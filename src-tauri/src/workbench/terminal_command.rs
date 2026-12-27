@@ -888,8 +888,10 @@ pub(crate) fn build_container_spawn_spec(
         detect_git_common_dir_best_effort, normalize_provider_name,
     };
 
-    let git_common_dir =
-        detect_git_common_dir_best_effort(repo_root).map(|p| p.to_string_lossy().into_owned());
+    let git_common_dir = detect_git_common_dir_best_effort(repo_root);
+    let env_gap = crate::isolation::repo_env::applies(policy, git_common_dir.as_deref())
+        .then(|| crate::isolation::repo_env::NOT_HIDDEN_IN_CONTAINER.to_owned());
+    let git_common_dir = git_common_dir.map(|p| p.to_string_lossy().into_owned());
     let owner = if cfg!(target_os = "macos")
         && matches!(policy.runtime, ContainerRuntimeKind::AppleContainer)
     {
@@ -920,10 +922,11 @@ pub(crate) fn build_container_spawn_spec(
         provider: norm_provider,
         egress_proxy_addr: None,
         egress_proxy_bridge_socket: None,
-        degraded_reason: None,
+        degraded_reason: env_gap,
         slirp4netns_verified: false,
         scoped_git_signing: policy.scoped_git_signing,
         signing_broker_endpoint: None,
+        scrub_agent_credentials: policy.scrub_agent_credentials,
     }
 }
 

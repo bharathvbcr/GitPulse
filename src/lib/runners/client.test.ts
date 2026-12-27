@@ -53,6 +53,7 @@ import {
   signinAccountNameError,
   startSigninChoices,
   setProvisionBudget,
+  signinRunner,
   startRunnerSession,
   stopRunnerSession,
   teardownProvisionedVm,
@@ -175,6 +176,28 @@ describe("runners/client — all 17 Wave-2 runner & cloud_vms IPCs", () => {
       cols: 100,
       onOutput: channel,
     });
+    expect(release).toHaveBeenCalledTimes(1);
+  });
+
+  it("opens a sign-in terminal in the repository, and lets its output go when it is refused", async () => {
+    const channel = { id: 8 };
+    const bind = vi.fn();
+    const release = vi.fn();
+    const bus = { openOutput: () => ({ channel, bind, release }) } as never;
+    invokeMock.mockResolvedValueOnce({ id: "term-4" });
+    await expect(signinRunner({ runnerId: "r-1", repoPath: "/repo", bus })).resolves.toEqual({ id: "term-4" });
+    expect(invokeMock).toHaveBeenLastCalledWith("cmd_runner_signin", {
+      runnerId: "r-1",
+      repoPath: "/repo",
+      rows: 32,
+      cols: 120,
+      onOutput: channel,
+    });
+    expect(bind).toHaveBeenCalledWith("term-4");
+    expect(release).not.toHaveBeenCalled();
+
+    invokeMock.mockRejectedValueOnce(new Error("no tab was opened"));
+    await expect(signinRunner({ runnerId: "r-1", repoPath: "/repo", bus })).rejects.toThrow("no tab was opened");
     expect(release).toHaveBeenCalledTimes(1);
   });
 

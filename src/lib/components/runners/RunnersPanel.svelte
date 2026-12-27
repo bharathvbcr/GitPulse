@@ -2,11 +2,12 @@
 <!-- SPDX-License-Identifier: MIT OR Apache-2.0 -->
 
 <script lang="ts">
-  import { onMount, tick } from "svelte";
+  import { onMount, tick, untrack } from "svelte";
   import Cloud from "@lucide/svelte/icons/cloud";
   import Cpu from "@lucide/svelte/icons/cpu";
   import Download from "@lucide/svelte/icons/download";
   import HardDrive from "@lucide/svelte/icons/hard-drive";
+  import LogIn from "@lucide/svelte/icons/log-in";
   import Pencil from "@lucide/svelte/icons/pencil";
   import Play from "@lucide/svelte/icons/play";
   import Plus from "@lucide/svelte/icons/plus";
@@ -58,6 +59,7 @@
     renameRunner,
     saveCloudVmsConfig,
     setProvisionBudget,
+    signinRunner,
     startRunnerSession,
     stopRunnerSession,
     teardownProvisionedVm,
@@ -78,6 +80,7 @@
   } from "../../runners/client";
   import {
     MAX_PARALLEL_CHECKS,
+    offersSignin,
     pinInputError,
     reachFailure,
     runLimited,
@@ -90,11 +93,11 @@
   import { currentRepoPath } from "../../stores/repoStore";
   import { formatError } from "../../ui/formatError";
 
-  /** A runner session's local terminal, already started, for the host to show in a tab. */
+  /** A runner session's (or a sign-in's) local terminal, already started, for the host to show in a tab. */
   interface RunnerTerminalTab {
     repoPath: string;
     terminal: TerminalSpawned;
-    launcher: RunnerLauncher;
+    launcher: RunnerLauncher | "shell";
     title: string;
     /** The runner session it shows, so its tab can reconnect it. */
     runnerSessionId?: string;
@@ -240,6 +243,15 @@
     if (active) void maviClient.sshHosts().then((list) => (sshHosts = list)).catch(() => {});
   });
 
+  /** Runners whose sign-in tab was opened, each checked once when the panel is back on screen. */
+  let awaitingSignin: string[] = [];
+  $effect(() => {
+    if (!active) return;
+    const ids = awaitingSignin;
+    awaitingSignin = [];
+    untrack(() => { for (const id of ids) void checkRunner(id); });
+  });
+
   onMount(() => {
     if (active && !status && !loading) void refreshAll();
   });
@@ -276,7 +288,9 @@
       newLabel = "";
       newHostKey = "";
       newHostCa = "";
-      notice = `Added SSH runner "${added.label}" ${how}.`;
+      notice = added.last_probe
+        ? `Added SSH runner "${added.label}" ${how}.`
+        : `Added SSH runner "${added.label}" without a check. Sign in to it, then probe it.`;
     } catch (err) {
       error = formatError(err);
     } finally {
@@ -450,6 +464,28 @@
     } catch (err) {
       error = `The session is running, but its terminal tab did not open: ${formatError(err)}`;
       return false;
+    }
+  }
+
+  /** Opens ssh to the host in a tab of the open repository, for the person to answer its prompts. */
+  async function handleSignin(runner: RunnerView) {
+    const repo = $currentRepoPath;
+    if (!repo) {
+      error = "Open a repository first to show the sign-in tab.";
+      return;
+    }
+    if (!onOpenTerminalTab) return;
+    busyId = `runner-signin:${runner.id}`;
+    error = null;
+    notice = null;
+    try {
+      const terminal = await signinRunner({ runnerId: runner.id, repoPath: repo });
+      awaitingSignin = [...awaitingSignin.filter((id) => id !== runner.id), runner.id];
+      await onOpenTerminalTab({ repoPath: repo, terminal, launcher: "shell", title: `Sign in · ${runner.label}` });
+    } catch (err) {
+      error = formatError(err);
+    } finally {
+      busyId = null;
     }
   }
 
@@ -843,6 +879,21 @@
                   <div class="text-micro text-textMuted font-mono truncate">{runner.target} · {runner.origin}</div>
                 </div>
                 <div class="flex items-center gap-1 shrink-0">
+                  {#if onOpenTerminalTab && offersSignin(runner, reach[runner.id])}
+                    <button
+                      type="button"
+                      class="gp-btn"
+                      data-size="sm"
+                      disabled={busyId === `runner-signin:${runner.id}`}
+                      onclick={() => void handleSignin(runner)}
+                      aria-label={`Sign in to ${runner.label}`}
+                      aria-describedby={`runner-signin-note-${runner.id}`}
+                      data-testid="runner-signin-btn"
+                    >
+                      <LogIn size={11} />
+                      <span>Sign in…</span>
+                    </button>
+                  {/if}
                   <button
                     type="button"
                     class="gp-btn"
@@ -879,6 +930,12 @@
                 </div>
               </div>
               <RunnerReach failure={reach[runner.id] ?? null} probe={runner.last_probe} />
+              {#if onOpenTerminalTab && offersSignin(runner, reach[runner.id])}
+                <p class="text-micro text-textMuted" id={`runner-signin-note-${runner.id}`}>
+                  Sign in opens ssh in a terminal tab so you can answer its prompts. Waylode then reuses that connection
+                  for up to 10 minutes after its last use.
+                </p>
+              {/if}
               {#if runner.last_probe}
                 <div class="flex flex-wrap items-center gap-1.5 text-micro">
                   {#if runner.last_probe.os || runner.last_probe.arch}

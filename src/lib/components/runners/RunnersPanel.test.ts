@@ -106,7 +106,7 @@ describe("RunnersPanel", () => {
     // and only a toast: nothing is passed back to the panel's error line.
     const handoff = fleet.slice(fleet.indexOf("async function openRunnerTerminalTab"), fleet.indexOf("The Fleet dashboard:"));
     expect(handoff.indexOf('interfaceStore.setGlobalSurface("repository")')).toBeLessThan(handoff.indexOf("await attached;"));
-    expect(handoff).toMatch(/try \{\s*await attached;\s*return true;\s*\} catch \(err\) \{[\s\S]*?toastStore\.error\(`The runner session is running, but its terminal tab did not open: \$\{reason\}`\);\s*return false;\s*\}/);
+    expect(handoff).toMatch(/try \{\s*await attached;\s*return true;\s*\} catch \(err\) \{[\s\S]*?const what = tab\.launcher === "shell" \? "sign-in" : "runner session";\s*toastStore\.error\(`The \$\{what\} is running, but its terminal tab did not open: \$\{reason\}`\);\s*return false;\s*\}/);
     // whose panel opens a tab on it, and whose session adopts it without
     // asking the host for an attach it would refuse.
     const panel = read("TerminalPanel.svelte");
@@ -178,6 +178,20 @@ describe("RunnersPanel", () => {
     expect(routeAddRunnerHostKey("  ")).toEqual({ hostPublicKey: null, hostCaLine: null });
     expect(source).toContain("maviClient.sshHosts()");
     expect(source).not.toContain('" with pinned host key.');
+  });
+
+  it("signs in to a host in a shell tab of the open repository, and checks it once afterwards", () => {
+    const signin = source.slice(source.indexOf("async function handleSignin"), source.indexOf("async function handleReconnect"));
+    // No tab without a repository to show it in, said before ssh starts.
+    expect(signin.indexOf("Open a repository first to show the sign-in tab.")).toBeLessThan(signin.indexOf("await signinRunner("));
+    expect(signin).toContain('launcher: "shell"');
+    // It is no runner session: nothing may reconnect or restart it as one.
+    expect(signin).not.toContain("runnerSessionId");
+    // Only from the button.
+    expect(source.match(/handleSignin\(/g)).toHaveLength(2);
+    expect(source).toContain("onclick={() => void handleSignin(runner)}");
+    expect(source).toContain("awaitingSignin = [];\n    untrack(");
+    expect(source).toContain("without a check. Sign in to it, then probe it.");
   });
 
   it("checks every runner only on a click, a few at a time", () => {

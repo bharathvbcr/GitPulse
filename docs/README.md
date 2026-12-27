@@ -68,6 +68,7 @@ local-first desktop workspace with 11 specialized sections across 5 views. This 
 | [Architecture](ARCHITECTURE.md) | Source ownership, IPC, state, execution paths |
 | [Good first issues](GOOD_FIRST_ISSUES.md) | Scoped contribution ideas |
 | [Dependency health](DEPENDENCY_HEALTH.md) | Dependency maintenance and unresolved advisories |
+| [CodeQL code scanning](CODEQL_SETUP.md) | What CodeQL scans, and the switch from default to advanced setup |
 | [Performance](PERFORMANCE.md) | Performance design and measurement boundaries |
 | [Zero-copy agentic worktrees](ZERO_COPY_AGENTIC_WORKTREES.md) | Sparse cones, DevMap overlays, `waylode-rustc` build cache, parallel agent radar |
 | [Overview hardening](OVERVIEW_HARDENING.md) | Worktree identity and incomplete-state contracts |

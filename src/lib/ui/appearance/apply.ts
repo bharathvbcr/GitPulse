@@ -54,7 +54,7 @@ import {
 } from "../color/oklch";
 import { setUserTransparencyReduced } from "../transparencyPreference";
 import { DEFAULT_MONO_STACK, DEFAULT_UI_STACK, fontStack, normalizeFamily } from "./fonts";
-import { derivedPalette, measureFloor } from "./materialModel";
+import { derivedPalette, measureFloor, measureTierFloors, shippedPalette, type TierFloors } from "./materialModel";
 import { ANSI_COLOR_KEYS, RADIUS_SCALE_RANGE, THEME_SYNTAX_KEYS, validateTheme, type AnsiColorKey, type GitPulseTheme } from "./themeSchema";
 import {
   backdropCssValue,
@@ -102,6 +102,11 @@ export interface AppearancePrefs {
    * up to its floor leaves dark alone. Each is held to its own measured floor while it draws.
    */
   readonly materialIntensity: Readonly<Record<Appearance, number>>;
+  /**
+   * Puts a backing behind the title, view and status bars and thickens the glass
+   * around the workspace to what `materialModel.ts` measures for 4.5:1. Off by default.
+   */
+  readonly holdChromeContrast: boolean;
   /** Float blur radius in px. 0 means `backdrop-filter: none`. */
   readonly floatBlur: number;
   readonly fieldLevel: FieldLevel;
@@ -148,6 +153,7 @@ export const APPEARANCE_DEFAULTS: AppearancePrefs = {
   density: "comfortable",
   radiusScale: SHIPPED_RADIUS_SCALE,
   materialIntensity: { light: 0, dark: 0 },
+  holdChromeContrast: false,
   floatBlur: FLOAT_BLUR_SHIPPED,
   fieldLevel: "vivid",
   fieldHue: 0,
@@ -266,6 +272,7 @@ export function sanitizeAppearance(raw: Readonly<Record<string, unknown>>): Appe
       RADIUS_SCALE_RANGE.max,
     ),
     materialIntensity: readIntensity(raw.materialIntensity),
+    holdChromeContrast: raw.holdChromeContrast === true,
     floatBlur: Math.round(clamp(finite(raw.floatBlur, FLOAT_BLUR_SHIPPED), 0, FLOAT_BLUR_MAX)),
     fieldLevel: isFieldLevel(raw.fieldLevel) ? raw.fieldLevel : APPEARANCE_DEFAULTS.fieldLevel,
     fieldHue: normalizeHue(finite(raw.fieldHue, 0)),
@@ -388,6 +395,8 @@ export interface AppearancePlan {
    * shipped one. The settings slider reads it too.
    */
   readonly materialFloor: number;
+  /** How thick the title, view and status bars are held, or null while they are not. */
+  readonly heldChrome: number | null;
   readonly notes: readonly AppearanceNote[];
 }
 
@@ -419,6 +428,10 @@ export const MANAGED_VARS: readonly string[] = [
   "--gp-font-mono",
   "--gp-radius-scale",
   "--gp-material",
+  "--gp-material-chrome",
+  "--gp-material-sidebar",
+  "--gp-material-glass",
+  "--gp-material-plate",
   "--gp-float-blur",
   "--mac-hue-a",
   "--mac-hue-b",
@@ -436,6 +449,7 @@ export const MANAGED_ATTRIBUTES: readonly string[] = [
   "data-float-blur",
   "data-backdrop",
   "data-backdrop-dim",
+  "data-chrome-contrast",
 ];
 
 function themeInputs(theme: GitPulseTheme, accent: string): DeriveInputs {
@@ -591,19 +605,23 @@ export function planAppearance(prefs: AppearancePrefs, context: AppearanceContex
   // changes the veil, the surfaces and the inks, so its floor is measured over
   // its own derived ladder: a theme is never held to a floor computed for a
   // palette it does not draw.
-  const materialFloor =
-    appliedTokens === null
-      ? MATERIAL_FLOOR[theme]
-      : heldFloor(
-          theme,
-          measureFloor(
-            theme,
-            derivedPalette(theme, appliedTokens, {
-              blobs: hues.map((hue) => rotateHue(hue as Rgb, prefs.fieldHue)),
-              gain: shipped.gain * share,
-            }),
-          ).floor,
-        );
+  const field = () => ({
+    blobs: hues.map((hue) => rotateHue(hue as Rgb, prefs.fieldHue)),
+    gain: shipped.gain * share,
+  });
+  const appliedPalette = appliedTokens === null ? null : derivedPalette(theme, appliedTokens, field());
+  const paletteFloor =
+    appliedPalette === null ? MATERIAL_FLOOR[theme] : heldFloor(theme, measureFloor(theme, appliedPalette).floor);
+  // With the chrome contrast held, every tier has a floor of its own, measured
+  // over the field in force (its rotated hues included). It only ever adds
+  // thickness: the floor above stays the least the workspace may draw at.
+  let tiers: TierFloors | null = null;
+  if (context.nativeMaterial && prefs.holdChromeContrast) {
+    const base = appliedPalette ?? shippedPalette(theme);
+    tiers = measureTierFloors({ ...base, stack: { ...base.stack, ...field() } });
+  }
+  const materialFloor = tiers === null ? paletteFloor : Math.max(paletteFloor, tiers.workspace);
+  let heldChrome: number | null = null;
 
   // Material, float blur, background field: the `html.macos` tokens.
   attributes["data-float-blur"] = null;
@@ -614,6 +632,14 @@ export function planAppearance(prefs: AppearancePrefs, context: AppearanceContex
     const wanted = prefs.materialIntensity[theme];
     const intensity = clamp(wanted, floor, 1);
     if (intensity > 0) vars["--gp-material"] = String(Number(intensity.toFixed(3)));
+    if (tiers !== null) {
+      attributes["data-chrome-contrast"] = "held";
+      for (const tier of ["chrome", "sidebar", "glass", "plate"] as const) {
+        const held = Number(Math.max(intensity, tiers[tier]).toFixed(3));
+        vars[`--gp-material-${tier}`] = String(held);
+        if (tier === "chrome") heldChrome = held;
+      }
+    }
     if (wanted < floor) {
       notes.push({
         id: "material-floor",
@@ -688,6 +714,7 @@ export function planAppearance(prefs: AppearancePrefs, context: AppearanceContex
     accentOverride,
     transparencyReduced: context.nativeMaterial && prefs.reduceTransparency,
     materialFloor,
+    heldChrome,
     notes,
   };
 }
@@ -759,6 +786,10 @@ const floorStore = writable<number>(0);
 /** The material floor the last plan measured, for the intensity slider's minimum. */
 export const appearanceMaterialFloor: Readable<number> = { subscribe: floorStore.subscribe };
 
+const heldChromeStore = writable<number | null>(null);
+/** How thick the last plan holds the title and status bars, or null while it does not. */
+export const appearanceHeldChrome: Readable<number | null> = { subscribe: heldChromeStore.subscribe };
+
 const NO_CUSTOM_BACKDROP: Readable<CustomBackdrop> = { subscribe: (run) => (run({ status: "none" }), () => {}) };
 
 export interface AppearanceSources {
@@ -798,6 +829,7 @@ export function installAppearance(sources: AppearanceSources): () => void {
       customBackdrop: snapshot.customBackdrop,
     });
     floorStore.set(plan.materialFloor);
+    heldChromeStore.set(plan.heldChrome);
     // Order matters: the override first, so the `applyAccent` below (and the one
     // App.svelte runs on every accent change) writes the same value.
     setAccentOverride(plan.accentOverride);

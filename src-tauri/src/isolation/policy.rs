@@ -110,6 +110,20 @@ impl SandboxOwner {
             Self::OciContainer | Self::AppleMicrovm | Self::RemoteContainer
         )
     }
+
+    /// The variables this provider signs in with, which it always keeps.
+    const fn sign_in_env_vars(self) -> &'static [&'static str] {
+        match self {
+            Self::ProviderClaude => &[
+                "ANTHROPIC_API_KEY",
+                "ANTHROPIC_AUTH_TOKEN",
+                "CLAUDE_CODE_OAUTH_TOKEN",
+            ],
+            Self::ProviderCodex => &["OPENAI_API_KEY", "CODEX_API_KEY"],
+            Self::ProviderAgy => &["GEMINI_API_KEY", "GOOGLE_API_KEY"],
+            _ => &[],
+        }
+    }
 }
 
 /// Container runtime preference for [`IsolationPosture::Container`].
@@ -401,6 +415,17 @@ pub struct IsolationPolicy {
     /// `v1.schema.json` parity.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub host_signing_profile: Option<HostSigningProfile>,
+    /// Opt-in: hide the repository's `.env` files from Contained sessions.
+    /// Omitted on the wire while off, as the next two are, for the same parity.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub protect_repo_env: bool,
+    /// Shared Git directories of the repositories `protect_repo_env` leaves alone.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub repo_env_readable: Vec<String>,
+    /// Opt-in: a Contained Claude, Codex or Antigravity does not inherit
+    /// credential variables other than its own sign-in ones.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub scrub_agent_credentials: bool,
 }
 
 /// Effective isolation state resolved for a running or planned session.
@@ -469,6 +494,9 @@ pub struct IsolationSpawnSpec {
     /// populated by the host spawn path when `scoped_git_signing` is enabled.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub signing_broker_endpoint: Option<String>,
+    /// `IsolationPolicy::scrub_agent_credentials`, for a provider's own sandbox.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub scrub_agent_credentials: bool,
 }
 
 /// Why an `Allowlist` session's egress is not restricted to its allowed
@@ -506,6 +534,27 @@ pub fn proxy_port(proxy_addr: &str) -> Option<u16> {
 }
 
 impl IsolationSpawnSpec {
+    /// Whether credential variables are kept from this session because the
+    /// person turned that on: the provider's own sandbox runs it. A session in
+    /// Waylode's own sandbox is scrubbed whatever this says.
+    pub(crate) fn withholds_credentials(&self) -> bool {
+        self.scrub_agent_credentials
+            && self.posture == IsolationPosture::Contained
+            && self.owner.is_provider_owned()
+    }
+
+    /// Whether this session must not inherit the variable `name`: it is kept
+    /// from credentials, and `name` holds one the provider does not sign in with.
+    pub(crate) fn withholds_env(&self, name: &str) -> bool {
+        self.withholds_credentials()
+            && crate::engine::process::is_credential_env_name(name)
+            && !self
+                .owner
+                .sign_in_env_vars()
+                .iter()
+                .any(|kept| kept.eq_ignore_ascii_case(name))
+    }
+
     /// Whether the spawn path starts its own egress proxy for this session: it
     /// was handed none, and the session either filters egress by domain or
     /// injects credentials. Both sandbox branches of the spawn ask here.
@@ -1537,6 +1586,63 @@ mod tests {
         assert!(parsed.break_glass_devcontainer);
     }
 
+    /// Files written before these switches existed read as off, and a policy
+    /// with them off is written as before.
+    #[test]
+    fn the_env_and_token_switches_are_off_and_unwritten_until_turned_on() {
+        let old: IsolationPolicy = serde_json::from_str(r#"{"posture":"contained"}"#).unwrap();
+        assert!(!old.protect_repo_env && !old.scrub_agent_credentials);
+        assert!(old.repo_env_readable.is_empty());
+        let wire = serde_json::to_string(&old).unwrap();
+        for key in [
+            "protect_repo_env",
+            "repo_env_readable",
+            "scrub_agent_credentials",
+        ] {
+            assert!(!wire.contains(key), "{key}");
+        }
+        let on = IsolationPolicy {
+            protect_repo_env: true,
+            scrub_agent_credentials: true,
+            repo_env_readable: vec!["/work/app/.git".into()],
+            ..old
+        };
+        let read: IsolationPolicy =
+            serde_json::from_str(&serde_json::to_string(&on).unwrap()).unwrap();
+        assert_eq!(read, on);
+    }
+
+    #[test]
+    fn a_provider_keeps_its_own_sign_in_and_loses_other_credentials_only_when_asked() {
+        let spec = |owner: SandboxOwner, on: bool| -> IsolationSpawnSpec {
+            serde_json::from_value(serde_json::json!({
+                "posture": "contained",
+                "owner": owner,
+                "scrub_agent_credentials": on,
+            }))
+            .unwrap()
+        };
+        for (owner, kept) in [
+            (SandboxOwner::ProviderClaude, "ANTHROPIC_API_KEY"),
+            (SandboxOwner::ProviderClaude, "ANTHROPIC_AUTH_TOKEN"),
+            (SandboxOwner::ProviderClaude, "CLAUDE_CODE_OAUTH_TOKEN"),
+            (SandboxOwner::ProviderCodex, "OPENAI_API_KEY"),
+            (SandboxOwner::ProviderCodex, "CODEX_API_KEY"),
+            (SandboxOwner::ProviderAgy, "GEMINI_API_KEY"),
+            (SandboxOwner::ProviderAgy, "GOOGLE_API_KEY"),
+        ] {
+            let on = spec(owner, true);
+            assert!(!on.withholds_env(kept), "{kept}");
+            assert!(!on.withholds_env("PATH"));
+            for name in ["GH_TOKEN", "AWS_SECRET_ACCESS_KEY"] {
+                assert!(on.withholds_env(name), "{name}");
+                assert!(!spec(owner, false).withholds_env(name), "{name}");
+            }
+        }
+        assert!(spec(SandboxOwner::ProviderClaude, true).withholds_env("OPENAI_API_KEY"));
+        assert!(!spec(SandboxOwner::OciContainer, true).withholds_env("GH_TOKEN"));
+    }
+
     #[test]
     fn oci_container_allowlist_degrades_effective_egress_to_open_honestly() {
         let spec = IsolationSpawnSpec {
@@ -1560,6 +1666,7 @@ mod tests {
             slirp4netns_verified: false,
             scoped_git_signing: false,
             signing_broker_endpoint: None,
+            scrub_agent_credentials: false,
         };
         let eff = spec.effective();
         assert_eq!(eff.egress_mode, EgressMode::Open);
@@ -1601,6 +1708,7 @@ mod tests {
             slirp4netns_verified: false,
             scoped_git_signing: false,
             signing_broker_endpoint: None,
+            scrub_agent_credentials: false,
         }
     }
 

@@ -10,6 +10,14 @@ export interface SpendBreakerConfig {
   enabled: boolean;
   daily_cap_usd: number | null;
   session_cap_usd: number | null;
+  /** Whether a reached cap stops agents. It does nothing while `enabled` is off. */
+  enforce: boolean;
+}
+
+/** The saved caps, and what is wrong with the file they came from. */
+export interface SpendBreakerSettings {
+  config: SpendBreakerConfig;
+  problem?: string;
 }
 
 export interface SessionSpendRow {
@@ -121,9 +129,18 @@ export const SPEND_BREAKERS_UPDATED_EVENT = "waylode:spend-breakers-updated";
 export const spendApi = {
   summary: async (repoPath: string): Promise<SpendSummary> =>
     invoke<SpendSummary>("cmd_spend_summary", { repoPath }),
+  /** The saved caps alone: needs no repository and no readable ledger. */
+  breakers: async (): Promise<SpendBreakerSettings> =>
+    invoke<SpendBreakerSettings>("cmd_spend_breakers_get"),
   saveBreakers: async (config: SpendBreakerConfig): Promise<SpendBreakerConfig> =>
     invoke<SpendBreakerConfig>("cmd_spend_breakers_save", { config }),
 };
+
+/**
+ * Sent by the app after it read the usage agents have added, once a minute
+ * while the caps stop agents (`src-tauri/src/insights/spend_refresh.rs`).
+ */
+export const SPEND_USAGE_READ_EVENT = "spend-usage-read";
 
 /**
  * Waits for `cmd_main_ready` before invoking `cmd_spend_summary` so the

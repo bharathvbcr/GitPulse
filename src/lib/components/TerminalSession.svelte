@@ -335,11 +335,16 @@
   import { isTauri } from "../platform";
   import { hostPlatform } from "../stores/platformStore";
   import { invoke } from "../ipc/invoke";
-  import { Terminal as XTerm, type ILinkProvider, type IMarker } from "@xterm/xterm";
+  import { Terminal as XTerm, type ILinkProvider, type IMarker, type ITerminalAddon } from "@xterm/xterm";
   import { SearchAddon } from "@xterm/addon-search";
   import { SerializeAddon } from "@xterm/addon-serialize";
   import { Unicode11Addon } from "@xterm/addon-unicode11";
+  import { UnicodeGraphemesAddon } from "@xterm/addon-unicode-graphemes";
   import { WebglAddon } from "@xterm/addon-webgl";
+  import {
+    installUnicodeGraphemesAndMode2027,
+    type GraphemeModeController,
+  } from "../terminal/graphemeMode";
   import "@xterm/xterm/css/xterm.css";
   import AlertCircle from "@lucide/svelte/icons/alert-circle";
   import AlertTriangle from "@lucide/svelte/icons/alert-triangle";
@@ -372,7 +377,7 @@
   import { CONTEXT_READ_MS, terminalDeadline } from "../terminal/inputQueue";
   import { foregroundName, isProvablyIdle, isShellProgram, parseTerminalContext, readSessionContext, type ContextRead } from "../terminal/sessionContext";
   import { isEditingElsewhere, isTypingBesideTerminal } from "../keyboard/terminalFocus";
-  import { offMacMenuChord } from "../ui/webviewShortcuts";
+  import { offMacMenuKey } from "../ui/webviewShortcuts";
   import { planInsert, planPaste } from "../terminal/pasteGuard";
   import { adaptBroadcastInput } from "../terminal/broadcastPanes";
   import { composerHold, submitComposedPrompt, type ComposerOutcome } from "../terminal/agentComposer";
@@ -550,6 +555,7 @@
     initialPrompt,
     initialAutoWake = false,
     purpose,
+    kickoffId,
     customLauncher,
     startDir,
     taskRunId,
@@ -603,6 +609,8 @@
     initialAutoWake?: boolean;
     /** What this session was launched for; selects the model it starts on (`cmd_terminal_spawn`'s `purpose`). */
     purpose?: "commit";
+    /** The kickoff an agent asked for this session with; sent with the spawn (`tabs.ts` `kickoffId`). */
+    kickoffId?: string;
     /** The saved launcher this `shell` session runs instead of the login shell (`cmd_terminal_spawn`'s `customLauncherId`). */
     customLauncher?: CustomLauncherRef;
     /** Directory below the checkout to start in; absent starts at its root. */
@@ -955,6 +963,10 @@
   const frameProbe = createFrameProbe();
   let searchAddon: SearchAddon | null = null;
   let serializeAddon: SerializeAddon | null = null;
+  let graphemeMode: GraphemeModeController | null = null;
+  let ligaturesAddon: ITerminalAddon | null = null;
+  /** The xterm on screen, for what an addon needs an open terminal for. */
+  let openXterm: XTerm | null = null;
   let searchKey: string | null = null;
   let linkProvider: { dispose(): void } | null = null;
   let stopResize: (() => void) | null = null;
@@ -1706,14 +1718,18 @@
     // Before anything is written, and before `adoptTerm` follows prompts on the same input handler.
     boundRepeats(created);
     // xterm's built-in width table is Unicode 6, which gives every emoji one
-    // cell while the font draws two. The addon registers the Unicode 11 table
-    // and the version is switched before anything is written, so the cursor
-    // column, wrapping and the cells links and search read all agree with what
-    // a program that measured the glyph as wide has laid out. Here and not
-    // later: this is the one place a terminal is built, including a recreated
-    // one that is given an ended session's remembered tail.
-    created.loadAddon(new Unicode11Addon());
-    created.unicode.activeVersion = "11";
+    // cell while the font draws two. Both newer tables are loaded before
+    // anything is written. The terminal starts on Unicode 11, as the Rust engine
+    // counts (crates/waylode-term/vt/src/width.rs): a screen handed over between
+    // the two must not change its columns. A program that measures whole grapheme
+    // clusters turns them on with DEC mode 2027 (`CSI ? 2027 h`).
+    graphemeMode?.dispose();
+    graphemeMode = installUnicodeGraphemesAndMode2027(
+      created,
+      Unicode11Addon,
+      UnicodeGraphemesAddon,
+      false,
+    );
     searchAddon = new SearchAddon({ highlightLimit: SEARCH_HIGHLIGHT_LIMIT });
     created.loadAddon(searchAddon);
     serializeAddon = new SerializeAddon();
@@ -1978,7 +1994,7 @@
       if (created.options.screenReaderMode !== true) return;
       domEvent.stopPropagation();
       if (domEvent.key === "Tab") domEvent.preventDefault();
-      if (offMacMenuChord(domEvent)) domEvent.preventDefault();
+      if (offMacMenuKey(domEvent)) domEvent.preventDefault();
     });
     created.onSelectionChange(() => {
       hasActiveSelection = created.hasSelection();
@@ -2476,6 +2492,7 @@
             prompt: initialPrompt ?? null,
             overrideConflicts: overridePreflightConflicts,
             customLauncherId: customLauncher?.id ?? null,
+            kickoffId: kickoffId ?? null,
             onOutput,
           }));
         },
@@ -3762,6 +3779,9 @@
         observedHelper.addEventListener("blur", onHelperBlur);
       };
       const mountXterm = (t: XTerm) => {
+        openXterm = t;
+        ligaturesAddon = null;
+        void applyLigatures();
         // One cell width under both renderers: a swap never changes the grid (see cellAdvance.ts).
         host.setAttribute("data-cell-pin", pinCellAdvance(t) ? "on" : "off");
         scrollFeel = createScrollFeel(t, { enabled: () => get(interfaceStore).terminalSmoothWheel, onSample: wheelDiagnostic() });
@@ -3903,6 +3923,11 @@
       frameProbe.stop();
       commandDecorations.clear();
       commandBlocks.clear();
+      graphemeMode?.dispose();
+      graphemeMode = null;
+      openXterm = null;
+      ligaturesAddon?.dispose();
+      ligaturesAddon = null;
       term?.dispose();
       term = null;
       searchAddon = null;
@@ -3925,6 +3950,35 @@
   const optionAsMetaSetting = $derived($interfaceStore.terminalOptionAsMeta);
   const fontSizeSetting = $derived($interfaceStore.terminalFontSize);
   const gpuSetting = $derived($interfaceStore.terminalGpu);
+  const ligaturesSetting = $derived($interfaceStore.terminalLigatures);
+  $effect(() => {
+    void ligaturesSetting;
+    untrack(() => void applyLigatures());
+  });
+  /**
+   * Puts the setting on the xterm on screen. The addon can only join a terminal
+   * that is open, and is read when it is first wanted: it brings a font parser,
+   * which nobody who leaves this off should load, or depend on to get a terminal.
+   */
+  async function applyLigatures(): Promise<void> {
+    const wanted = () => get(interfaceStore).terminalLigatures;
+    if (!wanted()) {
+      ligaturesAddon?.dispose();
+      ligaturesAddon = null;
+      return;
+    }
+    const target = openXterm;
+    if (!target || ligaturesAddon) return;
+    try {
+      const { LigaturesAddon } = await import("@xterm/addon-ligatures");
+      if (disposed || openXterm !== target || ligaturesAddon || !wanted()) return;
+      const addon = new LigaturesAddon({ fontFeatureSettings: '"calt" on, "liga" on' });
+      target.loadAddon(addon);
+      ligaturesAddon = addon;
+    } catch (error) {
+      diagnostics.warn("terminal:ligatures", `Font ligatures could not be turned on: ${error instanceof Error ? error.message : String(error)}`);
+    }
+  }
   $effect(() => {
     const on = screenReaderSetting;
     // Rust draws on a canvas, which a screen reader cannot read.

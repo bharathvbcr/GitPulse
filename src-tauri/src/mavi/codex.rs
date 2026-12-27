@@ -101,6 +101,9 @@ pub struct StreamTracker {
     active_block: Option<(usize, StreamBlockKind)>,
     active_buffer: String,
     completed_blocks: Vec<(StreamBlockKind, String)>,
+    /// The two usage windows Codex last reported: percent used and when each
+    /// resets, in Unix seconds.
+    usage_windows: [Option<(f64, u64)>; 2],
 }
 
 impl StreamTracker {
@@ -113,7 +116,32 @@ impl StreamTracker {
             active_block: None,
             active_buffer: String::new(),
             completed_blocks: Vec::new(),
+            usage_windows: [None; 2],
         }
+    }
+
+    /// Takes in an `account/rateLimits/updated`. A window it leaves out keeps
+    /// what was last said of it.
+    fn note_usage(&mut self, params: &Value) {
+        for (window, name) in self.usage_windows.iter_mut().zip(["primary", "secondary"]) {
+            let told = params.pointer(&format!("/rateLimits/{name}"));
+            let Some(told) = told.filter(|told| !told.is_null()) else {
+                continue;
+            };
+            let used = told.get("usedPercent").and_then(Value::as_f64);
+            let resets = told.get("resetsAt").and_then(Value::as_u64);
+            *window = used.zip(resets);
+        }
+    }
+
+    /// When the limit is over, in Unix seconds: the last of the used-up windows.
+    fn limit_resets_at(&self) -> Option<u64> {
+        self.usage_windows
+            .iter()
+            .flatten()
+            .filter(|(used, _)| *used >= 100.0)
+            .map(|(_, resets)| *resets)
+            .max()
     }
 
     fn alloc_message_id(&mut self) -> String {
@@ -487,6 +515,7 @@ pub fn translate_codex_notification(
                 }),
             ));
         }
+        "account/rateLimits/updated" => tracker.note_usage(params),
         "turn/completed" => {
             // Whatever is still streaming ends with the turn.
             tracker.flush_message(&mut out.lines);
@@ -497,6 +526,17 @@ pub fn translate_codex_notification(
                 .unwrap_or("completed");
             let is_error = matches!(status, "failed" | "interrupted" | "cancelled");
             let subtype = if is_error { status } else { "success" };
+            let limited = status == "failed"
+                && params
+                    .pointer("/turn/error/codexErrorInfo")
+                    .and_then(Value::as_str)
+                    == Some("usageLimitExceeded");
+            if let Some(resets_at) = tracker.limit_resets_at().filter(|_| limited) {
+                out.lines.push(super::wire::synthetic(
+                    "mavi_usage_limit",
+                    json!({ "resets_at": resets_at }),
+                ));
+            }
             let cost = extract_cost_usd(params);
             out.cost_usd = cost;
             let mut result_obj = json!({
@@ -1392,6 +1432,50 @@ mod tests {
             .iter()
             .map(|l| serde_json::from_str(l).unwrap())
             .collect()
+    }
+
+    #[test]
+    fn a_codex_limit_needs_its_error_code_and_a_used_up_window() {
+        let failed = |info: Value| {
+            json!({"turn": {"id": "t", "status": "failed", "error": {
+                "message": "You've hit your usage limit.", "codexErrorInfo": info
+            }}})
+        };
+        let limits = |lines: &[Value]| {
+            lines
+                .iter()
+                .filter(|line| line["type"] == "mavi_usage_limit")
+                .cloned()
+                .collect::<Vec<_>>()
+        };
+        let exceeded = || failed(json!("usageLimitExceeded"));
+        let mut tracker = StreamTracker::new("codex");
+        // The code alone does not say when to go on.
+        assert!(limits(&codex(&mut tracker, "turn/completed", exceeded())).is_empty());
+        let told = codex(
+            &mut tracker,
+            "account/rateLimits/updated",
+            json!({"rateLimits": {
+                "primary": {"usedPercent": 100, "resetsAt": 1_800_000_000},
+                "secondary": {"usedPercent": 40.5, "resetsAt": 1_900_000_000}
+            }}),
+        );
+        assert!(told.is_empty());
+        let lines = codex(&mut tracker, "turn/completed", exceeded());
+        assert_eq!(limits(&lines)[0]["resets_at"], 1_800_000_000);
+        assert_eq!(lines.last().unwrap()["type"], "result");
+        // Another failure whose words mention a limit is not one.
+        for info in [json!("serverOverloaded"), Value::Null] {
+            assert!(limits(&codex(&mut tracker, "turn/completed", failed(info))).is_empty());
+        }
+        // Both windows used up: the later one decides. A window left out keeps.
+        codex(
+            &mut tracker,
+            "account/rateLimits/updated",
+            json!({"rateLimits": {"secondary": {"usedPercent": 100, "resetsAt": 1_900_000_000}}}),
+        );
+        let lines = codex(&mut tracker, "turn/completed", exceeded());
+        assert_eq!(limits(&lines)[0]["resets_at"], 1_900_000_000);
     }
 
     #[test]

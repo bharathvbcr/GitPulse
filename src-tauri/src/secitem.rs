@@ -28,6 +28,21 @@ pub(crate) trait GenericPasswords: Send + Sync {
     fn add(&self, service: &str, account: &str, secret: &[u8]) -> Result<(), String>;
     /// Removes the item. Removing one that is not there succeeds.
     fn delete(&self, service: &str, account: &str) -> Result<(), String>;
+    /// Puts `secret` in place of whatever is there. By deleting and creating,
+    /// never updating, unless the store has no access list to get rid of.
+    fn replace(&self, service: &str, account: &str, secret: &[u8]) -> Result<(), String> {
+        self.delete(service, account)?;
+        self.add(service, account, secret)
+    }
+    /// What a message calls this store.
+    fn store_name(&self) -> &'static str {
+        "Keychain"
+    }
+    /// Whether the `claude setup-token` tokens may be kept here too, and not
+    /// only the API key.
+    fn keeps_setup_tokens(&self) -> bool {
+        true
+    }
 }
 
 /// An in-memory [`GenericPasswords`] that keeps its items and a log of every

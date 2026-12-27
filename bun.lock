@@ -9,8 +9,10 @@
         "@tauri-apps/api": "^2.13.0",
         "@tauri-apps/plugin-autostart": "^2.7.0",
         "@tauri-apps/plugin-opener": "^2.7.3",
+        "@xterm/addon-ligatures": "0.11.0-beta.334",
         "@xterm/addon-search": "0.17.0-beta.334",
         "@xterm/addon-serialize": "0.15.0-beta.334",
+        "@xterm/addon-unicode-graphemes": "0.5.0-beta.334",
         "@xterm/addon-unicode11": "0.10.0-beta.334",
         "@xterm/addon-webgl": "0.20.0-beta.333",
         "@xterm/xterm": "6.1.0-beta.340",
@@ -218,9 +220,13 @@
 
     "@vitest/spy": ["@vitest/spy@5.1.2", "", {}, "sha512-PQl0/3+p9GaY71+MHywN6oyHfLhVDD5kcbm7oNRldA2F0ExMU3S8RQdnpteJ9gFAdK5P6KCgE6LqCpUgy57KzA=="],
 
+    "@xterm/addon-ligatures": ["@xterm/addon-ligatures@0.11.0-beta.334", "", { "dependencies": { "lru-cache": "^11.3.6", "opentype.js": "^2.0.0" }, "peerDependencies": { "@xterm/xterm": "^6.1.0-beta.340" } }, "sha512-EoiKl3uqnSPlKLoUf6dwSDdSy5JG18/ahWYrpQXczlLte0H3Mry7c0J/XDAKw+VtItCWHztpC0bUjXHtP0Awsw=="],
+
     "@xterm/addon-search": ["@xterm/addon-search@0.17.0-beta.334", "", { "peerDependencies": { "@xterm/xterm": "^6.1.0-beta.340" } }, "sha512-EWfEkYY5Dx7/NxPkjsd/11s81TXgdnPa2fSpDmI9dEzqrk3OTdNqFArmDlunmKs6WSsawwjGpacxfkihDfRvTA=="],
 
     "@xterm/addon-serialize": ["@xterm/addon-serialize@0.15.0-beta.334", "", { "peerDependencies": { "@xterm/xterm": "^6.1.0-beta.340" } }, "sha512-3h9JG/MS4WljK8dDK7C/sQPDCq4SpYL2qVTYxm20Bd1NwFDFrRrgRVe7NGORrvA2miJh4nDI2gNzN1qXrAj3tw=="],
+
+    "@xterm/addon-unicode-graphemes": ["@xterm/addon-unicode-graphemes@0.5.0-beta.334", "", { "peerDependencies": { "@xterm/xterm": "^6.1.0-beta.340" } }, "sha512-7rNQaaA4v5ttAlWf6tbksCyhtwvUKmKXGo9nswLnu7dtflhGVXxyG06nMzLp1X7vCSXQ/Mr1ywRN6TDzdQsu2Q=="],
 
     "@xterm/addon-unicode11": ["@xterm/addon-unicode11@0.10.0-beta.334", "", { "peerDependencies": { "@xterm/xterm": "^6.1.0-beta.340" } }, "sha512-fTuRLTlQkjLWQ/csZCgC5W+W8HmfT12bg+6oiQySTyPLmfqVWd0I1I9WIYcB24YKAsY6CjfBExPz/VSwe1OTaw=="],
 
@@ -298,6 +304,8 @@
 
     "locate-character": ["locate-character@3.0.0", "", {}, "sha512-SW13ws7BjaeJ6p7Q6CO2nchbYEc3X3J6WrmTTDto7yMPqVSZTUyY5Tjbid+Ab8gLnATtygYtiDIJGQRRn2ZOiA=="],
 
+    "lru-cache": ["lru-cache@11.6.8", "", {}, "sha512-i5hM0ZXY5JtjWdztpdosleuUR+K6aeGoSVFH/Z7lDjIqUnnBtE/2HtDUvlunLvWM1o/iGRUmjzV6mN1iDgtCyA=="],
+
     "magic-string": ["magic-string@0.30.21", "", { "dependencies": { "@jridgewell/sourcemap-codec": "^1.5.5" } }, "sha512-vd2F4YUyEXKGcLHoq+TEyCjxueSeHnFxyyjNp80yg0XV4vUhnDer/lvvlqM/arB5bXQN5K2/3oinyCRyx8T2CQ=="],
 
     "magicast": ["magicast@0.5.5", "", { "dependencies": { "@babel/parser": "^7.29.7", "@babel/types": "^7.29.7", "source-map-js": "^1.2.1" } }, "sha512-UicdXN8zQ3JHlxVq+28afMXPr1z7WNY6+7EJnzTdQWkTAlMLF5fNCCKxJHBQwGaNGR11581EiQmQzx73+MvszA=="],
@@ -309,6 +317,8 @@
     "napi-windows-process-start-time": ["napi-windows-process-start-time@0.1.0", "", { "os": "win32", "cpu": [ "x64", "arm64", ] }, "sha512-zHxhzKsIFu3elch3eFw69WEUGc79DFhbc3nD/WEOzWL/pFFLZRW13EHnuO0c+0YjncE5uCaS9ICHxOBXkb6vPw=="],
 
     "obug": ["obug@3.0.0", "", {}, "sha512-5vvB5+W7ePv+p3uqxi+RcW1XAzLW0/hxt3/4X4Lc4qHudzOhmBiBwOY6DRob4WnanAEGvNcLjF+KNOufrUoEQw=="],
+
+    "opentype.js": ["opentype.js@2.0.2", "", { "bin": { "ot": "bin/ot" } }, "sha512-LliKRkSHBh8+muxnIv+d+C09WDH8KOJWttdsbRDpekgfSet0KkhbVVFPci+W8D+ijV52VhPvTipL+6FuYL0F+w=="],
 
     "picocolors": ["picocolors@1.1.1", "", {}, "sha512-xceH2snhtb5M9liqDsmEw56le376mTZkEX/jEb/RxNFyegNul7eNslCXP9FDj/Lcu0X8KEyMceP2ntpaHrDEVA=="],
 

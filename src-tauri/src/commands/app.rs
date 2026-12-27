@@ -586,20 +586,32 @@ pub async fn cmd_idle_memory_settings_save(
 
 /// Turn checkpoint settings payload exposed to Settings and TurnCheckpointsPanel.
 ///
-/// `supported` reports whether automatic hook-driven turn checkpoint capture is
-/// available on this host (`cfg!(target_os = "macos")`) so non-macOS builds can
-/// explain why the toggle is disabled without hiding the preference.
+/// `enabled` is whether turns are captured on this system, which off macOS
+/// needs more than the stored `enabled`
+/// ([`crate::tool_config::TurnCheckpointSettings::captures`]). `supported`
+/// reports whether hook-driven capture is built for this system, so that other
+/// builds can explain why the toggle is disabled without hiding the preference.
+/// `direct` is whether the agent's hook writes the checkpoint itself.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TurnCheckpointSettingsView {
     pub enabled: bool,
     pub supported: bool,
+    pub direct: bool,
+    /// Whether local Mavi threads are captured too, while `enabled`.
+    pub mavi: bool,
 }
 
 impl TurnCheckpointSettingsView {
     fn from_stored(stored: crate::tool_config::TurnCheckpointSettings) -> Self {
         Self {
-            enabled: stored.enabled,
-            supported: cfg!(target_os = "macos"),
+            enabled: stored.captures(),
+            supported: cfg!(any(
+                target_os = "macos",
+                target_os = "linux",
+                target_os = "windows"
+            )),
+            direct: !cfg!(target_os = "macos"),
+            mavi: stored.mavi,
         }
     }
 }
@@ -622,6 +634,20 @@ pub async fn cmd_turn_checkpoint_settings_save(
 ) -> Result<TurnCheckpointSettingsView, IpcError> {
     off_thread(move || {
         crate::tool_config::set_turn_checkpoints_enabled(enabled).map_err(CommandError::from)?;
+        Ok(TurnCheckpointSettingsView::from_stored(
+            crate::tool_config::turn_checkpoint_settings(),
+        ))
+    })
+    .await
+}
+
+/// Persists `turn_checkpoints.mavi` in `tools.json`.
+#[tauri::command(async)]
+pub async fn cmd_turn_checkpoint_mavi_save(
+    enabled: bool,
+) -> Result<TurnCheckpointSettingsView, IpcError> {
+    off_thread(move || {
+        crate::tool_config::set_turn_checkpoints_mavi(enabled).map_err(CommandError::from)?;
         Ok(TurnCheckpointSettingsView::from_stored(
             crate::tool_config::turn_checkpoint_settings(),
         ))
@@ -817,6 +843,66 @@ pub async fn cmd_attempt_review_record(
     .await
 }
 
+/// What is known about the AI review of one agent run, and whether finished runs
+/// of its repository are reviewed on their own. Starts nothing.
+#[tauri::command(async)]
+pub async fn cmd_attempt_ai_review(
+    run_id: String,
+    workbench: State<'_, crate::workbench::WorkbenchState>,
+) -> Result<crate::workbench::attempt_ai_review::AttemptAiReview, IpcError> {
+    let workbench = workbench.inner().clone();
+    off_thread(move || crate::workbench::attempt_ai_review::view(&workbench, &run_id)).await
+}
+
+/// Reviews what an ended agent run committed with AI. `confirmed_model` is the
+/// cloud model the person agreed to; another one is refused.
+#[tauri::command(async)]
+pub async fn cmd_attempt_ai_review_start(
+    run_id: String,
+    confirmed_model: Option<String>,
+    base_url: Option<String>,
+    model: Option<String>,
+    workbench: State<'_, crate::workbench::WorkbenchState>,
+) -> Result<crate::workbench::attempt_ai_review::AttemptAiReview, IpcError> {
+    let workbench = workbench.inner().clone();
+    off_thread(move || {
+        crate::workbench::attempt_ai_review::start(
+            &workbench,
+            &run_id,
+            confirmed_model,
+            base_url,
+            model,
+        )
+    })
+    .await
+}
+
+/// Turns the AI review of finished agent runs on or off for the repository
+/// `repo_path` belongs to. On binds it to the model in use now, which for a
+/// cloud model must be the one the person agreed to.
+#[tauri::command(async)]
+pub async fn cmd_attempt_ai_review_settings_save(
+    repo_path: String,
+    enabled: bool,
+    confirmed_model: Option<String>,
+    base_url: Option<String>,
+    model: Option<String>,
+    workbench: State<'_, crate::workbench::WorkbenchState>,
+) -> Result<(), IpcError> {
+    let workbench = workbench.inner().clone();
+    off_thread(move || {
+        crate::workbench::attempt_ai_review::set_automatic(
+            &workbench,
+            &repo_path,
+            enabled,
+            confirmed_model,
+            base_url,
+            model,
+        )
+    })
+    .await
+}
+
 /// Turns the review gate on or off for the repository `repo_path` belongs to.
 #[tauri::command(async)]
 pub async fn cmd_review_gate_save(repo_path: String, enabled: bool) -> Result<(), IpcError> {
@@ -912,6 +998,34 @@ pub async fn cmd_tool_preflight(
     tool: crate::tool_install::ExternalTool,
 ) -> Result<crate::tool_install::PreflightReport, IpcError> {
     off_thread(move || Ok(crate::tool_install::preflight(tool))).await
+}
+
+/// Looks for the ordinary programs Waylode works with, and how to install each.
+#[tauri::command(async)]
+pub async fn cmd_runtime_deps_preflight(
+) -> Result<crate::tool_install::runtime_catalog::RuntimeDepsPreflightReport, IpcError> {
+    off_thread(|| Ok(crate::tool_install::runtime_catalog::preflight())).await
+}
+
+/// Installs one of them, once the person has said Yes to the exact command in a
+/// dialog the system draws. The page chooses which program, and nothing else.
+#[tauri::command(async)]
+pub async fn cmd_runtime_dep_install_run(
+    dep: crate::tool_install::runtime_catalog::RuntimeDepId,
+) -> Result<crate::tool_install::runtime_catalog::RuntimeDepInstallOutcome, IpcError> {
+    off_thread(move || {
+        Ok(crate::tool_install::runtime_catalog::run_install(
+            dep,
+            &crate::desktop::confirm::native,
+        ))
+    })
+    .await
+}
+
+/// Cancel an in-flight [`cmd_runtime_dep_install_run`]. Best-effort.
+#[tauri::command]
+pub fn cmd_runtime_dep_install_cancel() {
+    crate::tool_install::runtime_catalog::request_cancel();
 }
 
 #[tauri::command(async)]
@@ -1069,13 +1183,14 @@ mod tests {
         with_temp_tool_config(|path| {
             let initial = tauri::async_runtime::block_on(cmd_turn_checkpoint_settings())
                 .expect("initial read");
-            assert!(!initial.enabled);
-            assert_eq!(initial.supported, cfg!(target_os = "macos"));
+            assert!(!initial.enabled && !initial.mavi);
+            assert!(initial.supported);
+            assert_eq!(initial.direct, !cfg!(target_os = "macos"));
 
             let enabled = tauri::async_runtime::block_on(cmd_turn_checkpoint_settings_save(true))
                 .expect("save enabled=true");
             assert!(enabled.enabled);
-            assert_eq!(enabled.supported, cfg!(target_os = "macos"));
+            assert!(!enabled.mavi, "Mavi threads are a choice of their own");
 
             let reread = tauri::async_runtime::block_on(cmd_turn_checkpoint_settings())
                 .expect("reread enabled=true");
@@ -1085,6 +1200,13 @@ mod tests {
                 serde_json::from_str(&std::fs::read_to_string(path).expect("read tools.json"))
                     .expect("parse tools.json");
             assert_eq!(disk_enabled["turn_checkpoints"]["enabled"], true);
+
+            let mavi = tauri::async_runtime::block_on(cmd_turn_checkpoint_mavi_save(true))
+                .expect("save mavi=true");
+            assert!(mavi.enabled && mavi.mavi);
+            let mavi = tauri::async_runtime::block_on(cmd_turn_checkpoint_mavi_save(false))
+                .expect("save mavi=false");
+            assert!(mavi.enabled && !mavi.mavi);
 
             let disabled = tauri::async_runtime::block_on(cmd_turn_checkpoint_settings_save(false))
                 .expect("save enabled=false");

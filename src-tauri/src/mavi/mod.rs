@@ -37,9 +37,13 @@ pub mod codex;
 pub mod commands;
 pub(crate) mod delegate;
 pub mod history;
+pub mod manvi;
+pub mod message_search;
 pub mod session;
+mod spend_gate;
 pub mod ssh;
 pub mod summary;
+mod usage_limit;
 pub(crate) mod wire;
 pub(crate) mod worktree;
 
@@ -138,6 +142,54 @@ pub struct MaviState {
     closing: Arc<AtomicBool>,
     /// The threads these threads handed work to.
     delegates: Arc<delegate::Registry>,
+    /// Counts the message searches: a newer one ends the one before it.
+    searches: Arc<AtomicU64>,
+}
+
+impl crate::workbench::ci_watch::MaviThreads for MaviState {
+    fn branches(&self) -> Vec<crate::workbench::ci_watch::MaviBranch> {
+        let mut threads: Vec<_> = self
+            .all()
+            .into_iter()
+            .filter_map(|session| {
+                let MaviTarget::Local { root } = &session.target else {
+                    return None;
+                };
+                let worktree = Path::new(root);
+                let branch = crate::engine::worktree::head_branch_from_metadata(worktree)?;
+                let (_, common) = crate::repository_trust::git_directories(worktree).ok()?;
+                let checkout = common
+                    .file_name()
+                    .is_some_and(|name| name == ".git")
+                    .then(|| common.parent()?.to_str().map(str::to_owned))
+                    .flatten()
+                    .unwrap_or_else(|| root.clone());
+                let summary = session.summary();
+                Some(crate::workbench::ci_watch::MaviBranch {
+                    live: summary.phase != session::MaviPhase::Ended,
+                    last_activity_secs: i64::try_from(summary.last_activity_ms / 1000)
+                        .unwrap_or(i64::MAX),
+                    session_id: summary.id,
+                    checkout,
+                    worktree: root.clone(),
+                    branch,
+                })
+            })
+            .collect();
+        // A thread continued by another shares its branch: the newest is told.
+        threads.sort_by_key(|t| std::cmp::Reverse((t.live, t.last_activity_secs)));
+        threads
+    }
+
+    fn tell(
+        &self,
+        session_id: &str,
+        worktree: &str,
+        branch: &str,
+        run: &crate::github::WorkflowRunInfo,
+    ) {
+        alerts::offer_ci(session_id, worktree, branch, run);
+    }
 }
 
 /// Releases a start's claims however the start ends.
@@ -171,6 +223,18 @@ impl MaviState {
             .unwrap_or_else(|p| p.into_inner())
             .values()
             .cloned()
+            .collect()
+    }
+
+    /// The folder of each live thread on this computer.
+    pub(crate) fn live_local_roots(&self) -> Vec<String> {
+        self.all()
+            .into_iter()
+            .filter(|session| session.is_live())
+            .filter_map(|session| match &session.target {
+                MaviTarget::Local { root } => Some(root.clone()),
+                MaviTarget::Ssh { .. } => None,
+            })
             .collect()
     }
 
@@ -348,12 +412,18 @@ pub struct StartRequest {
     /// it becomes the agent's orchestrate owner key.
     #[serde(default)]
     thread_key: Option<String>,
-    /// Backend runtime (`claude` default, `codex`, or `acp`).
+    /// Backend runtime (`claude` default, `codex`, `acp` or `manvi`).
     #[serde(default)]
     backend: MaviBackend,
     /// Custom BYO ACP launcher profile id in `tools.json` when `backend == Acp`.
     #[serde(default)]
     launcher_id: Option<String>,
+    /// The model a Manvi thread runs on, as the person was shown it.
+    #[serde(default)]
+    manvi_target: Option<crate::github::manvi_review::ManviReviewTarget>,
+    /// Manvi, for the one start that may use it: the person's own.
+    #[serde(skip)]
+    manvi: Option<manvi::ManviHost>,
     /// Adds [`WORKTREE_EDIT_ARGS`]. Set only by the constructors that take
     /// proof of a person's consent; the page cannot send it.
     #[serde(skip)]
@@ -412,6 +482,8 @@ impl StartRequest {
             worktree_edits,
             one_of_many: true,
             parent_key: None,
+            manvi_target: None,
+            manvi: None,
         }
     }
 
@@ -444,6 +516,8 @@ impl StartRequest {
             worktree_edits,
             one_of_many: true,
             parent_key: None,
+            manvi_target: None,
+            manvi: None,
         }
     }
 }
@@ -481,6 +555,8 @@ impl StartRequest {
             worktree_edits: false,
             one_of_many: false,
             parent_key: Some(start.parent_key),
+            manvi_target: None,
+            manvi: None,
         }
     }
 
@@ -923,6 +999,9 @@ fn start_inner(
     program_override: Option<String>,
     policy_override: Option<&crate::isolation::policy::IsolationPolicy>,
 ) -> Result<MaviSummary, CommandError> {
+    if request.backend == MaviBackend::Manvi {
+        manvi::check(&request)?;
+    }
     if request.backend != MaviBackend::Claude && request.host.is_some() {
         return Err(CommandError::plain(
             "Codex and ACP Mavi threads currently run only in a local worktree.",
@@ -977,6 +1056,9 @@ fn start_inner(
         None => crate::isolation::effective::effective_isolation_policy().ok(),
     };
     let posture = policy.as_ref().map(|policy| policy.posture);
+    if request.backend == MaviBackend::Manvi {
+        manvi::require_native(posture)?;
+    }
     // Marks every agent this thread starts on a host.
     let remote_owner = ssh::new_uuid()?;
     let (target, claude_command) = match (&request.repo_path, &request.host) {
@@ -1008,6 +1090,12 @@ fn start_inner(
                     policy.as_ref(),
                 )
                 .map_err(CommandError::plain)?;
+                // Said only when something the person turned on is not whole.
+                notices.extend(
+                    isolation_spec
+                        .as_ref()
+                        .and_then(|spec| spec.degraded_reason.clone()),
+                );
                 let isolated_args = without_bypass_switch(
                     isolated_args,
                     isolation_spec.is_some() || unchecked_commands,
@@ -1273,6 +1361,9 @@ fn start_inner(
             cfg.sandbox_mode = sandbox_mode;
             cfg.developer_instructions = Some(request.guidance());
             cfg.env_remove = inherited_identity().map(str::to_owned).collect();
+            // Removed before `cfg.env` is set, so what the launch sets stays.
+            cfg.env_remove
+                .extend(session::withheld_env(isolation_spec.as_ref()));
             if let Some(path) = path {
                 cfg.env.push(("PATH".into(), path));
             }
@@ -1320,8 +1411,10 @@ fn start_inner(
                     owner,
                 );
             }
-            session::apply_acp_isolation(&mut cfg, &mode, policy.as_ref())
-                .map_err(CommandError::plain)?;
+            notices.extend(
+                session::apply_acp_isolation(&mut cfg, &mode, policy.as_ref())
+                    .map_err(CommandError::plain)?,
+            );
             // After isolation, which sets the list. A name set above stays.
             cfg.env_remove
                 .extend(inherited_identity().map(str::to_owned));
@@ -1336,6 +1429,16 @@ fn start_inner(
                 emit,
                 ties,
             )?
+        }
+        MaviBackend::Manvi => {
+            let MaviTarget::Local { root } = target else {
+                return Err(CommandError::plain("Manvi requires a local worktree."));
+            };
+            let (Some(host), Some(confirmed)) = (request.manvi, request.manvi_target) else {
+                return Err(CommandError::plain("The model was not confirmed."));
+            };
+            let rpc = host.open(&confirmed)?;
+            manvi::spawn(id.clone(), root, mode, confirmed, rpc, emit, ties)?
         }
     };
     session.set_posture(posture);
@@ -1430,12 +1533,27 @@ fn tauri_emit(app: tauri::AppHandle, state: &MaviState) -> session::Emit {
 pub async fn cmd_mavi_start(
     app: tauri::AppHandle,
     state: tauri::State<'_, MaviState>,
+    workbench: tauri::State<'_, crate::workbench::WorkbenchState>,
     request: StartRequest,
 ) -> Result<MaviSummary, IpcError> {
     let state = state.inner().clone();
+    let mut request = request;
+    if request.backend == MaviBackend::Manvi {
+        request.manvi = Some(manvi::ManviHost::of(workbench.inner().clone()));
+    }
     delegate::attach(&app, &state);
     let emit = tauri_emit(app, &state);
     off_thread(move || person_starts(&state, request, emit, None, None)).await
+}
+
+/// Whether the new-thread form can offer Manvi, and the model it would run on.
+/// With the setting off it looks at nothing and starts nothing.
+#[tauri::command(async)]
+pub async fn cmd_mavi_manvi_status(
+    workbench: tauri::State<'_, crate::workbench::WorkbenchState>,
+) -> Result<manvi::MaviManviStatus, IpcError> {
+    let workbench = workbench.inner().clone();
+    off_thread(move || Ok(manvi::status(&workbench))).await
 }
 
 /// Sends one user turn; returns the sequence number of its timeline line.
@@ -1565,6 +1683,27 @@ pub async fn cmd_mavi_interrupt(
         Ok(())
     })
     .await
+}
+
+/// Has a thread that hit its usage limit continue by itself once the limit has
+/// reset. This once: whether every thread does is a setting.
+#[tauri::command(async)]
+pub async fn cmd_mavi_schedule_resume(
+    state: tauri::State<'_, MaviState>,
+    id: String,
+) -> Result<MaviSummary, IpcError> {
+    let state = state.inner().clone();
+    off_thread(move || Ok(state.get(&id)?.schedule_resume()?)).await
+}
+
+/// Calls off the turn a thread would send itself after its usage limit.
+#[tauri::command(async)]
+pub async fn cmd_mavi_cancel_resume(
+    state: tauri::State<'_, MaviState>,
+    id: String,
+) -> Result<MaviSummary, IpcError> {
+    let state = state.inner().clone();
+    off_thread(move || Ok(state.get(&id)?.cancel_resume())).await
 }
 
 /// Changes a running thread's permission mode live over the control stream.
@@ -1877,6 +2016,18 @@ pub async fn cmd_mavi_history(request: HistoryRequest) -> Result<MaviHistory, Ip
     off_thread(move || load_history(request)).await
 }
 
+/// Looks for words in the saved messages of local Claude Code threads. Reads
+/// only what [`cmd_mavi_history`] reads, and like it is not gated on repository
+/// trust: no agent and no git runs, and nothing is written.
+#[tauri::command(async)]
+pub async fn cmd_mavi_search_messages(
+    state: tauri::State<'_, MaviState>,
+    request: message_search::MessageSearchRequest,
+) -> Result<message_search::MaviMessageSearch, IpcError> {
+    let state = state.inner().clone();
+    off_thread(move || message_search::search(request, &state.searches)).await
+}
+
 /// Whether a conversation can be resumed in `repo_path`: its transcript is
 /// saved for that checkout, for another directory, or not at all. Asked before
 /// a terminal tab is ended to move its conversation here.
@@ -1954,6 +2105,8 @@ mod tests {
             worktree_edits: false,
             one_of_many: false,
             parent_key: None,
+            manvi_target: None,
+            manvi: None,
         }
     }
 

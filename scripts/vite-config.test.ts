@@ -43,6 +43,8 @@ describe("gitpulseManualChunk", () => {
   });
 
   it("is cross-platform and leaves application modules in the entry graph", () => {
+    // Not with the addons every terminal loads.
+    expect(gitpulseManualChunk("/repo/node_modules/@xterm/addon-ligatures/lib/addon-ligatures.mjs")).toBe("vendor-xterm-ligatures");
     expect(gitpulseManualChunk("C:\\repo\\node_modules\\@xterm\\addon-webgl\\lib.js")).toBe(
       "vendor-xterm-addons",
     );

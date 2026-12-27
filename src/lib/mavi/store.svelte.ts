@@ -22,6 +22,7 @@ import {
   type SharedContext,
   type SharedContextKind,
 } from "./sharedContext";
+import type { ManviReviewTarget } from "../github/manviReview";
 import type { EffortLevel } from "../terminal/agentDefaults";
 import { childTabs, closeThreadChildren } from "./childTabs.svelte";
 import { maviClient, onMaviEvents, onMaviStatus, type MaviModeId, type StartRequest } from "./client";
@@ -35,6 +36,7 @@ import {
   type ThreadRecord,
   type ThreadStatus,
 } from "./threads";
+import { confirmManviStart } from "./manviThread";
 import { maviSummary } from "./summaryFacade.svelte";
 import { buildClientTranscript } from "./transcript";
 import { attachmentsNote, canResumeConversation, providerLabel, takesAttachments } from "./providers";
@@ -164,6 +166,8 @@ export interface StartThreadOptions {
   title: string;
   /** The thread this one continues, when another agent takes over. */
   handedOffFrom?: string;
+  /** The model a `manvi` thread runs on, as the person agreed to it. */
+  manviTarget?: ManviReviewTarget;
   /** Puts what the thread starts with beside its composer, before it is shown. */
   beforeShown?: (key: string) => void;
   /** The pane the thread opens in; the focused one when absent. */
@@ -221,6 +225,8 @@ class MaviStore {
   /** Counts requests apart from the current one, which goes once it is taken. */
   #composeId = 0;
   errors = $state<Record<string, string>>({});
+  /** Words the pane showing `key` opens its find field on, once. */
+  pendingFind = $state<{ key: string; query: string } | null>(null);
   /**
    * Why a thread's session could not be replayed. Its timeline then holds only
    * the lines that arrived live, so it does not count as loaded: opening the
@@ -992,6 +998,7 @@ class MaviStore {
     const backend = options.backend ?? "claude";
     if (backend !== "claude") request.backend = backend;
     if (backend === "acp" && options.launcherId) request.launcherId = options.launcherId;
+    if (backend === "manvi") request.manviTarget = options.manviTarget;
     // The key exists before the agent does: the host names the agent's tabs by it.
     const threadKey = newKey();
     request.threadKey = threadKey;
@@ -1059,6 +1066,12 @@ class MaviStore {
     const backend = backendOf(record);
     if (backend !== "claude") base.backend = backend;
     if (backend === "acp" && record.launcherId) base.launcherId = record.launcherId;
+    if (backend === "manvi") {
+      // Its model may have been changed since, so it is shown again.
+      const target = await confirmManviStart();
+      if (!target) return;
+      base.manviTarget = target;
+    }
     // An ACP agent's conversation ended with its process; asking for it back
     // would be refused, so a new start says what it is.
     const resumes = !!record.conversationId && canResumeConversation(backend);
@@ -1431,6 +1444,14 @@ class MaviStore {
   async interrupt(key: string): Promise<void> {
     const record = this.record(key);
     if (record?.sessionId) await maviClient.interrupt(record.sessionId);
+  }
+
+  /** Whether a thread at its usage limit continues by itself after it, this once. */
+  async setResume(key: string, wanted: boolean): Promise<void> {
+    const record = this.record(key);
+    if (!record?.sessionId) return;
+    const answer = wanted ? maviClient.scheduleResume : maviClient.cancelResume;
+    this.#takeSwitched(key, await answer(record.sessionId));
   }
 
   async stop(key: string): Promise<void> {

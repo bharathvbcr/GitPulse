@@ -40,12 +40,19 @@ pub const CONTROL_DIR_NAME: &str = ".gitpulse-ssh";
 /// master never lingers (holding its port and a half-dead link) between them.
 const CONTROL_PERSIST_SECS: u32 = transport::DEFAULT_CONTROL_PERSIST_SECS;
 
+/// How long the connection of a sign-in tab outlives its last use, in seconds:
+/// the person answered its prompts, and is not asked again meanwhile.
+const SIGNIN_CONTROL_PERSIST_SECS: u32 = 600;
+
 /// `sun_path` is 104 bytes on macOS, NUL included.
 const MAX_SOCKET_PATH: usize = 103;
 /// `%C` expands to a 40-character hash.
 const CONTROL_HASH_LEN: usize = 40;
 /// While it binds, ssh names the socket `<path>.` plus 16 random characters.
 const SSH_TEMP_SUFFIX: usize = 17;
+
+/// How long the local sharing socket may take to answer [`is_shared`].
+const CONTROL_CHECK_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// What a stderr tail in an error can hold.
 pub const MAX_STDERR_TAIL: usize = 4096;
@@ -245,6 +252,54 @@ pub fn stream_argv(env: &SshEnv, alias: &str, remote: &str) -> Result<Vec<String
     args.extend(keepalive_args());
     args.extend(["--".into(), alias.into(), remote.into()]);
     Ok(args)
+}
+
+/// [`stream_argv`] over the connection a sign-in left open, for a host that
+/// turned the stream's own login down. It joins that connection and never
+/// becomes one: ssh takes the first value given for an option.
+pub fn shared_stream_argv(
+    env: &SshEnv,
+    alias: &str,
+    remote: &str,
+) -> Result<Vec<String>, RunnerRefusal> {
+    let mut args = vec!["-o".to_string(), "ControlMaster=no".to_string()];
+    args.extend(batch_argv(env, alias, remote)?);
+    Ok(args)
+}
+
+/// The sign-in tab: ssh may ask the person anything, the host key is checked as
+/// strictly as ever, and the connection stays for the batch calls to join.
+/// `true` rather than no command, so exit 0 means the login went through. The
+/// caller refuses an `env` with no `control_dir`: nothing would be kept.
+pub fn signin_argv(env: &SshEnv, alias: &str) -> Result<Vec<String>, RunnerRefusal> {
+    let mut args = transport::build_common_options(
+        env.config_file.as_deref(),
+        env.known_hosts_file.as_deref(),
+        env.control_dir.as_deref(),
+        SIGNIN_CONTROL_PERSIST_SECS,
+    )?;
+    args.extend(keepalive_args());
+    args.push("-t".into());
+    args.extend(["--".into(), alias.into(), "true".into()]);
+    Ok(args)
+}
+
+/// `ssh -O check`: whether a shared connection to `alias` is open. Asks the
+/// local socket only.
+fn control_check_argv(env: &SshEnv, alias: &str) -> Result<Vec<String>, RunnerRefusal> {
+    let mut args = common_options(env, true)?;
+    args.extend(["-O".into(), "check".into()]);
+    args.extend(["--".into(), alias.into()]);
+    Ok(args)
+}
+
+/// Whether a shared connection to `alias` is open now. `false` when it could
+/// not be asked.
+pub fn is_shared(env: &SshEnv, alias: &str) -> bool {
+    env.control_dir.is_some()
+        && control_check_argv(env, alias)
+            .and_then(|argv| run(env, &argv, None, CONTROL_CHECK_TIMEOUT, MAX_OUTPUT))
+            .is_ok_and(|run| run.status == 0)
 }
 
 /// `ssh -G`: what the alias resolves to, without connecting.
@@ -1063,6 +1118,9 @@ mod tests {
                 batch_argv(&e, "mini", "'true'").unwrap(),
                 tab_argv(&e, "mini", "'true'").unwrap(),
                 stream_argv(&e, "mini", "'true'").unwrap(),
+                shared_stream_argv(&e, "mini", "'true'").unwrap(),
+                signin_argv(&e, "mini").unwrap(),
+                control_check_argv(&e, "mini").unwrap(),
                 config_argv(&e, "mini").unwrap(),
             ];
             for argv in all {
@@ -1251,6 +1309,32 @@ mod tests {
             &route.build_pipe_command(&argv).unwrap().args,
             "ControlMaster=auto"
         ));
+    }
+
+    /// Real OpenSSH: the stream that takes a sign-in's connection never becomes
+    /// one itself, and the sign-in outlives its tab.
+    #[cfg(unix)]
+    #[test]
+    fn a_joined_stream_is_no_master_and_a_sign_in_is_kept() {
+        if !Path::new(SSH_PATH).exists() {
+            return;
+        }
+        let e = env(Some("/tmp/gp-ssh"), Some("/dev/null"));
+        let resolved = |argv: Vec<String>| {
+            let mut resolve = vec!["-G".to_string()];
+            resolve.extend(argv);
+            let out = command(&e, &resolve).output_locked().unwrap();
+            assert!(out.status.success(), "{out:?}");
+            String::from_utf8_lossy(&out.stdout).to_lowercase()
+        };
+        let stream = resolved(shared_stream_argv(&e, "mini", "'true'").unwrap());
+        assert!(stream.contains("controlmaster false"), "{stream}");
+        assert!(stream.contains("controlpath /tmp/gp-ssh/"), "{stream}");
+        assert!(stream.contains("batchmode yes"), "{stream}");
+        let signin = resolved(signin_argv(&e, "mini").unwrap());
+        assert!(signin.contains("controlmaster auto"), "{signin}");
+        assert!(signin.contains("controlpersist 600"), "{signin}");
+        assert!(signin.contains("batchmode no"), "{signin}");
     }
 
     /// Real OpenSSH: neither the person's own sharing nor their `RemoteCommand`

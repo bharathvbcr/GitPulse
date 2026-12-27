@@ -266,11 +266,21 @@ pub enum Request {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         task_id: Option<String>,
         /// The capability token of the terminal session a `teardown:*` request
-        /// names as its caller (in `branch`); the owner checks the pair before
-        /// acting. Absent on every other request, and when the teardown caller
-        /// names no session, so those keep the frame older owners accept.
+        /// names as its caller (in `branch`), or a kickoff in
+        /// `caller_session_id`; the owner checks the pair before acting. Absent
+        /// on every other request, and when the caller names no session, so
+        /// those keep the frame older owners accept.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         caller_token: Option<String>,
+        /// The terminal session a kickoff, or its `kickoff-check:`, comes from.
+        /// An owner that predates it refuses the frame; the asker then sends the
+        /// kickoff again without it (`mcp::a2a::dispatch_kickoff_spawn`).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        caller_session_id: Option<String>,
+        /// The Mavi thread it comes from, when it comes from no terminal. Its
+        /// agent only says so: this is a name, not a credential.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        caller_thread: Option<String>,
     },
     /// Asks the app owner to snapshot `refs/heads`, `refs/tags`, and
     /// `git stash create` under `refs/gitpulse/ops/<n>` before a gated agent
@@ -523,6 +533,8 @@ impl Request {
                 prompt,
                 task_id,
                 caller_token,
+                caller_session_id,
+                caller_thread,
             } => {
                 if id.is_empty() || id.len() > MAX_NATIVE_ID || id.chars().any(char::is_control) {
                     return Err("deliver request id is empty, too long or not printable".into());
@@ -577,9 +589,31 @@ impl Request {
                         return Err("deliver task_id is empty, too long or not printable".into());
                     }
                 }
+                let kickoff = spawn.is_some() || peer_id.starts_with("kickoff-check:");
+                for (field, value) in [
+                    ("caller_session_id", caller_session_id),
+                    ("caller_thread", caller_thread),
+                ] {
+                    let Some(value) = value.as_deref() else {
+                        continue;
+                    };
+                    if !kickoff {
+                        return Err(format!("deliver {field} is for a kickoff only"));
+                    }
+                    if value.is_empty()
+                        || value.len() > MAX_NATIVE_ID
+                        || value.chars().any(char::is_control)
+                    {
+                        return Err(format!(
+                            "deliver {field} is empty, too long or not printable"
+                        ));
+                    }
+                }
                 if let Some(tok) = caller_token.as_deref() {
-                    if !peer_id.starts_with("teardown:") {
-                        return Err("deliver caller_token is for a teardown request only".into());
+                    if !kickoff && !peer_id.starts_with("teardown:") {
+                        return Err(
+                            "deliver caller_token is for a teardown or a kickoff only".into()
+                        );
                     }
                     if tok.is_empty()
                         || tok.len() > MAX_NATIVE_ID

@@ -214,7 +214,7 @@
   import { openExternal } from "./lib/desktop/openExternal";
   import { dispatchNativeMenu, type NativeEvent } from "./lib/desktop/nativeActions";
   import { shellOwnsKey } from "./lib/keyboard/terminalFocus";
-  import { offMacMenuChord, shouldSkipWebviewShortcut } from "./lib/ui/webviewShortcuts";
+  import { menuItemOrDirect, offMacMenuChord, offMacMenuKey, shouldSkipWebviewShortcut } from "./lib/ui/webviewShortcuts";
   import { applyUiScale, nativeZoomSetter } from "./lib/ui/uiScale";
   import { applyAccent } from "./lib/ui/accents";
   import { applyTabWidth } from "./lib/ui/codeDisplay";
@@ -243,6 +243,7 @@
     unsavedEditorDrafts,
   } from "./lib/files/editorDraftRegistry";
   import { editorFileSaveQueue } from "./lib/files/serialSave";
+  import { explorerBrowseFolder } from "./lib/files/explorerFolder";
   // Loaded at startup: it restores recovered conflict drafts into the
   // unsaved-drafts registry, and registers its own quit flush.
   import "./lib/diff/conflictSession";
@@ -291,6 +292,11 @@
   let paletteInitialQuery = $state("");
 
   function openCloneDialog() { isCloneModalOpen = true; }
+  function openFolder() {
+    void import("./lib/files/openDropped")
+      .then(({ pickAndOpenFolder }) => pickAndOpenFolder())
+      .catch((error) => toastStore.error(formatError(error)));
+  }
   function openRebaseDialog() { isRebaseModalOpen = true; }
   function openBranchCleanupDialog() { isBranchCleanupOpen = true; }
 
@@ -963,6 +969,9 @@
       }
     };
 
+    const menuOrDirect = (id: string, direct: () => boolean): boolean =>
+      menuItemOrDirect(() => runMenuItem({ id, repo_path: get(repoStore).currentPath }), isTauri(), direct);
+
     const dispatchKeyAction = (action: string, fromLeader = false): boolean => {
       const gitHandled = dispatchGitShortcutAction(action, fromLeader, { openCommandPalette });
       if (gitHandled !== null) return gitHandled;
@@ -1072,6 +1081,32 @@
         case "zen.toggle":
           interfaceStore.toggleZenMode();
           return true;
+        case "appearance.toggle_theme":
+          return menuOrDirect("toggle-theme", () => {
+            themeStore.toggle();
+            return true;
+          });
+        case "repo.open":
+          return menuOrDirect("open", () => {
+            void repoStore.pickAndOpenRepo();
+            return true;
+          });
+        case "repo.clone":
+          return menuOrDirect("clone", () => {
+            openCloneDialog();
+            return true;
+          });
+        case "repo.reopen_tab":
+          return menuOrDirect("reopen-repo-tab", () => {
+            void repoStore.reopenLastClosed();
+            return true;
+          });
+        case "git.refresh":
+          return menuOrDirect("refresh", () => {
+            if (!$repoStore.currentPath) return fromLeader;
+            void repoStore.refresh();
+            return true;
+          });
         case "zoom.in":
           interfaceStore.zoomIn();
           return true;
@@ -1104,8 +1139,13 @@
     let runMenuItem: (event: NativeEvent) => boolean = () => false;
 
     const handleGlobalKeydown = (e: KeyboardEvent) => {
-      if (shouldSkipWebviewShortcut(e, isTauri())) return;
-      const menuChord = isTauri() ? offMacMenuChord(e, macos) : null;
+      // Set for these keys whatever they are bound to now: WebView2 acts on them itself.
+      const menuChord = isTauri() ? offMacMenuKey(e, macos) : null;
+      if (shouldSkipWebviewShortcut(e, isTauri())) {
+        // The menu runs the item, and while that item is off nothing takes the key.
+        if (menuChord) e.preventDefault();
+        return;
+      }
       if (menuChord && shellOwnsKey(e)) {
         // The terminal has had the key; this only stops WebView2 from also
         // reloading the page or opening its own find bar.
@@ -1223,7 +1263,8 @@
       if (menuChord && !e.defaultPrevented) {
         // Prevented even when the item is off: WebView2 would act on the key.
         e.preventDefault();
-        if (isImeComposition(e)) return;
+        // Rebound or unbound in Settings: the old chord runs nothing.
+        if (isImeComposition(e) || !offMacMenuChord(e, macos)) return;
         if (menuChord === "focus-filter") {
           // An F was the field's above; this one is typed on a layout without it.
           if ($repoStore.currentPath) focusPageSearch();
@@ -1639,11 +1680,13 @@
    * untouched; only a real key change re-arms the window.
    */
   const graphScheduler = createGraphFetchScheduler({
-    load: ({ path, query, revision, refScope, refCap, collapseLinearRuns }) =>
+    load: ({ path, query, revision, refScope, refCap, collapseLinearRuns, graphOrder, laneLayout }) =>
       void graphStore.loadGraph(path, query, revision, {
         refScope,
         refCap,
         collapseLinearRuns,
+        graphOrder,
+        laneLayout,
       }),
     debounceMs: GRAPH_FETCH_DEBOUNCE_MS,
   });
@@ -1653,6 +1696,8 @@
   const graphRefScope = $derived($interfaceStore.graphRefScope);
   const graphRefCap = $derived($interfaceStore.graphRefCap);
   const graphCollapseLinearRuns = $derived($interfaceStore.graphCollapseLinearRuns);
+  const graphOrder = $derived($interfaceStore.graphOrder);
+  const graphLaneLayout = $derived($interfaceStore.graphLaneLayout);
   $effect(() => {
     graphScheduler.sync({
       path: trustRequired ? null : $currentRepoPath,
@@ -1665,6 +1710,8 @@
       refScope: graphRefScope,
       refCap: graphRefCap,
       collapseLinearRuns: graphCollapseLinearRuns,
+      graphOrder,
+      laneLayout: graphLaneLayout,
     });
   });
 
@@ -1873,7 +1920,16 @@
 
   <!-- The repository surface. Hidden, not unmounted, while Fleet is open. -->
   <div class="flex-1 flex flex-col min-h-0" class:hidden={globalSurface !== "repository"} data-popover-page>
-  {#if !$repoStore.currentPath}
+  {#if !$repoStore.currentPath && $explorerBrowseFolder?.sourceRepoPath === null}
+    <!-- A plain folder with no repository open: the Code page alone. -->
+    <svelte:boundary failed={paneFailed} onerror={(error) => paneCrashes.report("workspace", error)}>
+      <main id={VIEW_PANE_ID} class="gp-workspace flex-1 flex flex-col min-w-0 min-h-0 bg-background gp-pane" data-waylode-view="code">
+        <div class="gp-view flex-1 flex flex-col min-w-0 min-h-0">
+          <LazyView load={loadCodeView} name="Code" props={{ loadMap: loadRepoMapPanel }} />
+        </div>
+      </main>
+    </svelte:boundary>
+  {:else if !$repoStore.currentPath}
     <!-- Welcome & Open Repository Screen -->
     <div class="gp-welcome flex-1 flex flex-col items-center justify-center p-8 bg-background select-none relative overflow-hidden">
       <!-- Ambient brand glow behind the hero card. -->
@@ -1903,6 +1959,10 @@
             <span>Clone repository</span>
           </button>
         </div>
+        <button onclick={openFolder} class="gp-btn w-full py-2.5! px-4!" title="Browse any folder, in a Git repository or not">
+          <FolderOpen size={15} />
+          <span>Open folder…</span>
+        </button>
 
         {#if $repoStore.recentRepos.length > 0}
           <div class="w-full text-left pt-4">

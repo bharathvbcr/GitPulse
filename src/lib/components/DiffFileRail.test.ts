@@ -8,6 +8,7 @@ import { render } from "svelte/server";
 import DiffFileRail from "./DiffFileRail.svelte";
 import DiffHistoryGraph from "./DiffHistoryGraph.svelte";
 import CommitGraphRail from "./CommitGraphRail.svelte";
+import { eventMatchesChord } from "../keyboard/keymap";
 import { filterStore } from "../stores/filterStore";
 import { graphStore } from "../stores/graphStore";
 import { buildFileRail, type RailInput } from "../diff/fileRail";
@@ -244,7 +245,9 @@ describe("DiffViewer wiring", () => {
 
   it("toggles the History tab with ⌥H by physical key", () => {
     // Option+H types "˙" on macOS; matching `event.key` would never fire there.
-    expect(source).toContain('event.code === "KeyH"');
+    expect(source).toContain('case "diff.toggle_history":');
+    const pressed = { key: "˙", code: "KeyH", altKey: true, metaKey: false, ctrlKey: false, shiftKey: false };
+    expect(eventMatchesChord(pressed, "Alt+H", "macos")).toBe(true);
   });
 });
 

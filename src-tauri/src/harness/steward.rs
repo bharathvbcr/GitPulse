@@ -554,11 +554,11 @@ fn detect_steward_claude_credential(
 
 /// The Keychain a status probe may ask about Waylode's Claude key.
 ///
-/// `None` means no key can exist here (not macOS, or a `HOME` with no login
-/// Keychain), which the probes read as "no key saved". A process that is not
-/// the Waylode app is an `Err` instead: it cannot see the key, which is not the
-/// same as there being none, and answering "none" would tell the person to
-/// save a key that is already there.
+/// `None` means no key can be kept here (a `HOME` with no login Keychain, Linux
+/// without `secret-tool`, or Windows), which the probes read as "no key saved".
+/// A process that is not the Waylode app is an `Err` instead: it cannot see the
+/// key, which is not the same as there being none, and answering "none" would
+/// tell the person to save a key that is already there.
 fn steward_keychain(
 ) -> Result<Option<crate::harness::claude_key::Keychain>, crate::ipc_error::CommandError> {
     probe_keychain(
@@ -653,7 +653,10 @@ pub(crate) fn resolve_steward_manvi_status(
             let model = manvi.model.trim().to_string();
             Ok(manvi_use::promote_default_cloud(
                 manvi,
-                format!("Claude API via Manvi default ({model}, Keychain key)"),
+                format!(
+                    "Claude API via Manvi default ({model}, {} key)",
+                    crate::harness::claude_key::STORE_NAME
+                ),
             ))
         }
         StewardClaudeCredential::BrokenAccount(why) => {
@@ -6727,8 +6730,10 @@ mod tests {
             "a saved key alone must not let the steward use Claude"
         );
         assert!(
-            via_key.detail.contains("Keychain key"),
-            "the detail does not say the Keychain key was used"
+            via_key
+                .detail
+                .contains(&format!("{} key", crate::harness::claude_key::STORE_NAME)),
+            "the detail does not say the saved key was used"
         );
 
         // 3. Broken ~/.anthropic-accounts MUST NOT silently fall back to Keychain key,

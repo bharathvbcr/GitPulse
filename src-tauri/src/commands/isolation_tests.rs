@@ -299,6 +299,35 @@ fn every_widening_field_is_a_weakening() {
     }
 }
 
+/// Each switch about `.env` files and tokens asks when it is loosened, and
+/// turning one on does not.
+#[test]
+fn loosening_the_env_and_token_switches_is_a_weakening() {
+    let off = allowlist_policy();
+    let on = IsolationPolicy {
+        protect_repo_env: true,
+        scrub_agent_credentials: true,
+        ..off.clone()
+    };
+    assert_eq!(describe_policy_weakenings(&off, &on), Vec::<String>::new());
+    assert_eq!(
+        describe_policy_weakenings(&on, &off),
+        [
+            "let Contained sessions read .env files",
+            "pass your tokens to Claude, Codex and Antigravity"
+        ]
+    );
+    let excepted = IsolationPolicy {
+        repo_env_readable: vec!["/work/app/.git".into()],
+        ..on.clone()
+    };
+    assert_eq!(
+        describe_policy_weakenings(&on, &excepted),
+        ["let Contained sessions read .env files in /work/app/.git"]
+    );
+    assert!(describe_policy_weakenings(&excepted, &on).is_empty());
+}
+
 /// Narrowing changes save without asking.
 #[test]
 fn every_narrowing_change_saves_without_asking() {

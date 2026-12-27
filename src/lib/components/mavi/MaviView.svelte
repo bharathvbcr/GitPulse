@@ -226,6 +226,13 @@
     paneRefs[maviStore.focusedPaneId]?.resetView();
   }
 
+  /** A thread the message search found, at the words it was found by. */
+  async function openHit(key: string, query: string) {
+    maviStore.pendingFind = null;
+    await open(key);
+    if (maviStore.openKey === key) maviStore.pendingFind = { key, query };
+  }
+
   async function openInSplit(key: string | null = null) {
     const id = await maviStore.split(key);
     if (id === null) {
@@ -356,7 +363,7 @@
 >
   {#if railOpen}
     <div class="mavi-rail-col relative shrink-0" style:width="{maviPrefs.railWidth}px">
-      <MaviRail onNew={startFreshThread} onOpen={open} onOpenSplit={openInSplit} />
+      <MaviRail onNew={startFreshThread} onOpen={open} onOpenSplit={openInSplit} onOpenHit={openHit} />
       <!-- Justified: WAI-ARIA window-splitter pattern — a focusable `separator` with aria-valuenow/min/max is interactive by spec, though the linter treats every `separator` as non-interactive. -->
       <!-- svelte-ignore a11y_no_noninteractive_tabindex -->
       <!-- svelte-ignore a11y_no_noninteractive_element_interactions -->

@@ -130,6 +130,7 @@
   import { VIEW_NAV } from "../views/viewNav";
   import type { GraphWidthMode } from "../graph/graphLayout";
   import { parseGraphRefCap, type GraphRefCap, type LinearRunCollapseMode, type RefScope } from "../graph/refScope";
+  import type { GraphOrder, LaneLayout } from "../graph/graphOrder";
   import type { StatusBarMode } from "../ui/statusBarMode";
   import type { DiagnosticsButtonMode } from "../ui/diagnosticsButton";
   import type { HeaderLabelMode } from "../ui/headerLabels";
@@ -184,7 +185,13 @@
   import KeepTerminalsSetting from "./KeepTerminalsSetting.svelte";
   import AgentShellReadsSetting from "./AgentShellReadsSetting.svelte";
   import AgentDelegationSetting from "./AgentDelegationSetting.svelte";
+  import MaviManviSetting from "./MaviManviSetting.svelte";
+  import UsageLimitResumeSetting from "./UsageLimitResumeSetting.svelte";
+  import AgentStartSettings from "./AgentStartSettings.svelte";
+  import CursorCommandGateSetting from "./CursorCommandGateSetting.svelte";
+  import MaviCiWatchSetting from "./MaviCiWatchSetting.svelte";
   import SpendBreakerSettings from "./SpendBreakerSettings.svelte";
+  import ManviPrReviewSetting from "./ManviPrReviewSetting.svelte";
   import AgentSettingSourcesSetting from "./AgentSettingSourcesSetting.svelte";
   import AgentModelSettings from "./AgentModelSettings.svelte";
   import GlobalCleaner from "./GlobalCleaner.svelte";
@@ -817,6 +824,8 @@
   let ptydPreservationNote = $derived(
     updaterReadiness?.ptyd_note || "waylode-ptyd preserves terminal sessions across restart.",
   );
+  /** Counted up when the Cursor command check is saved, so the connect panel reads its plan again. */
+  let cursorGateSaves = $state(0);
   let mcpInfo = $state<McpInfo | null>(null);
   let mcpError = $state<string | null>(null);
   let mcpCopied = $state("");
@@ -1123,6 +1132,21 @@
       label: "All refs",
       title:
         "Also walk custom namespaces (agent checkpoints, prefetch mirrors, CI pull refs); they are labelled by their full ref path",
+    },
+  ];
+
+  const GRAPH_ORDER_OPTIONS: readonly { value: GraphOrder; label: string; title: string }[] = [
+    { value: "topo", label: "By branch", title: "Keep each branch's commits together" },
+    { value: "mainline_first", label: "Main first", title: "List your current branch and main near the top" },
+    { value: "date", label: "By date", title: "List the newest commits first, whichever branch they are on" },
+  ];
+
+  const GRAPH_LANE_OPTIONS: readonly { value: LaneLayout; label: string; title: string }[] = [
+    { value: "compact", label: "Compact", title: "Use as few columns as possible" },
+    {
+      value: "head_beside_main",
+      label: "Current branch beside main",
+      title: "Draw the branch you have checked out in the second column",
     },
   ];
 
@@ -1850,7 +1874,7 @@
                 </div>
               {:else if entry.id === "graph"}
                 <div class="flex flex-col gap-4">
-                  <section class="gp-card p-4 flex flex-col gap-4" hidden={!any(["graph-width", "ref-scope", "ref-cap", "linear-run-collapse"])}>
+                  <section class="gp-card p-4 flex flex-col gap-4" hidden={!any(["graph-width", "ref-scope", "graph-order", "graph-columns", "ref-cap", "linear-run-collapse"])}>
                     <h3 class="gp-label">Graph</h3>
                   <div data-setting="graph-width" hidden={!shown("graph-width")}>
                     <div class="text-textPrimary text-meta font-medium mb-2">Width</div>
@@ -1875,6 +1899,34 @@
                       branches nothing in the UI can name. They are left out by default,
                       and whatever is left out is named above the graph rather than
                       silently dropped.
+                    </p>
+                  </div>
+                  <div data-setting="graph-order" hidden={!shown("graph-order")}>
+                    <div class="text-textPrimary text-meta font-medium mb-2">Commit order</div>
+                    <SettingSegment
+                      ariaLabel="Commit order"
+                      options={GRAPH_ORDER_OPTIONS}
+                      value={$interfaceStore.graphOrder}
+                      onselect={(order) => interfaceStore.setGraphOrder(order)}
+                    />
+                    <p class="text-textMuted text-micro mt-1.5">
+                      By branch keeps each branch's commits together. Main first shows your
+                      current branch and main near the top even when an unmerged branch is
+                      long. By date follows commit dates and can draw more crossings.
+                    </p>
+                  </div>
+                  <div data-setting="graph-columns" hidden={!shown("graph-columns")}>
+                    <div class="text-textPrimary text-meta font-medium mb-2">Branch columns</div>
+                    <SettingSegment
+                      ariaLabel="Branch columns"
+                      options={GRAPH_LANE_OPTIONS}
+                      value={$interfaceStore.graphLaneLayout}
+                      onselect={(layout) => interfaceStore.setGraphLaneLayout(layout)}
+                    />
+                    <p class="text-textMuted text-micro mt-1.5">
+                      Current branch beside main keeps the branch you have checked out in the
+                      second column and puts your local branches before remote ones. Columns move
+                      when you switch branches, and the graph can be wider.
                     </p>
                   </div>
                   <div data-setting="ref-cap" hidden={!shown("ref-cap")}>
@@ -2039,6 +2091,28 @@
                     </p>
                   </div>
                   </section>
+
+                  <section class="gp-card p-4 flex flex-col gap-1" hidden={!any(["markdown-code-colors", "markdown-math"])}>
+                    <h3 class="gp-label mb-1">Markdown</h3>
+                    <div data-setting="markdown-code-colors" hidden={!shown("markdown-code-colors")}>
+                      <SettingToggle
+                        label="Color code in Markdown"
+                        description="Colors fenced code in rendered Markdown and names its language. Off, it stays plain. Colors step aside while you search inside a file."
+                        ariaLabel="Color code in Markdown"
+                        checked={$interfaceStore.markdownCodeColors}
+                        onchange={(next) => interfaceStore.setMarkdownCodeColors(next)}
+                      />
+                    </div>
+                    <div data-setting="markdown-math" hidden={!shown("markdown-math")}>
+                      <SettingToggle
+                        label="Typeset math in Markdown"
+                        description="Shows LaTeX between dollar signs and in math blocks as formulas. Off, or when one can't be typeset, you see its LaTeX source."
+                        ariaLabel="Typeset math in Markdown"
+                        checked={$interfaceStore.markdownMath}
+                        onchange={(next) => interfaceStore.setMarkdownMath(next)}
+                      />
+                    </div>
+                  </section>
                 </div>
               {:else if entry.id === "analysis"}
                 <section
@@ -2102,7 +2176,7 @@
                     <ClaimGuardSettings active={isOpen && activeSection === "agents"} />
                   </div>
                 </section>
-                <section class="gp-card p-4 flex flex-col gap-4" hidden={!any(["agent-live-runs", "terminal-sessions", "keep-terminals", "agent-shell-reads", "agent-delegation", "compiler-cache", "spend-breakers"])}>
+                <section class="gp-card p-4 flex flex-col gap-4" hidden={!any(["agent-live-runs", "terminal-sessions", "keep-terminals", "agent-shell-reads", "agent-delegation", "usage-limit-resume", "mavi-manvi-threads", "agent-starts", "compiler-cache", "spend-breakers"])}>
                   <h3 class="gp-label">Sessions and limits</h3>
                   <div data-setting="agent-live-runs" hidden={!shown("agent-live-runs")}>
                     <AgentLimitSetting
@@ -2140,6 +2214,15 @@
                   <div data-setting="agent-delegation" hidden={!shown("agent-delegation")}>
                     <AgentDelegationSetting active={isOpen && activeSection === "agents"} />
                   </div>
+                  <div data-setting="mavi-manvi-threads" hidden={!shown("mavi-manvi-threads")}>
+                    <MaviManviSetting active={isOpen && activeSection === "agents"} />
+                  </div>
+                  <div data-setting="usage-limit-resume" hidden={!shown("usage-limit-resume")}>
+                    <UsageLimitResumeSetting active={isOpen && activeSection === "agents"} />
+                  </div>
+                  <div data-setting="agent-starts" hidden={!shown("agent-starts")}>
+                    <AgentStartSettings active={isOpen && activeSection === "agents"} />
+                  </div>
                   <div data-setting="compiler-cache" hidden={!shown("compiler-cache")}>
                     <CompilerCacheSettings active={isOpen && activeSection === "agents"} />
                   </div>
@@ -2150,7 +2233,7 @@
                     />
                   </div>
                 </section>
-                <section class="gp-card p-4 flex flex-col gap-3" hidden={!any(["session-alerts", "bell-asks"])}>
+                <section class="gp-card p-4 flex flex-col gap-3" hidden={!any(["session-alerts", "bell-asks", "mavi-ci-watch"])}>
                   <!-- Siblings of the external-tools wrapper, never inside it:
                        a search that matched one of these but not the CLIs hid
                        its parent and so hid it too, leaving an empty panel. -->
@@ -2165,6 +2248,9 @@
                       checked={$interfaceStore.bellAsksForReader}
                       onchange={(next) => interfaceStore.setBellAsksForReader(next)}
                     />
+                  </div>
+                  <div data-setting="mavi-ci-watch" hidden={!shown("mavi-ci-watch")}>
+                    <MaviCiWatchSetting active={isOpen && activeSection === "agents"} />
                   </div>
                 </section>
                 <section class="gp-card p-4 flex flex-col gap-4" hidden={!any(["agent-setting-sources", "agent-models"])}>
@@ -2186,7 +2272,7 @@
                     <div>
                       <h4 class="gp-label">Workspace &amp; MCP Importer</h4>
                       <p class="text-micro text-textMuted">
-                        Preview and import repositories and MCP servers from Cursor, VS Code, GitKraken, Claude Code, or Codex.
+                        Preview and import repositories and MCP servers from Cursor, VS Code, GitKraken, GitHub Desktop, Sublime Merge, Claude Code, or Codex.
                       </p>
                     </div>
                     <button
@@ -2308,7 +2394,7 @@
                     <TrustedFoldersSetting active={isOpen && activeSection === "agents"} />
                   </div>
                 </section>
-                <section class="gp-card p-4 flex flex-col gap-3" hidden={!any(["mcp-plugin"])}>
+                <section class="gp-card p-4 flex flex-col gap-3" hidden={!any(["mcp-plugin", "cursor-command-gate"])}>
                   <h3 class="gp-label">MCP plugin</h3>
                   <div data-setting="mcp-plugin" hidden={!shown("mcp-plugin")}>
                     <p class="text-textMuted text-micro mb-2">
@@ -2455,11 +2541,17 @@
                       </div>
                     {/if}
                     <div class="pt-3">
-                      <AgentConnectPanel active={isOpen && activeSection === "agents"} />
+                      <AgentConnectPanel active={isOpen && activeSection === "agents"} revision={cursorGateSaves} />
                     </div>
                   </div>
+                  <div data-setting="cursor-command-gate" hidden={!shown("cursor-command-gate")}>
+                    <CursorCommandGateSetting
+                      active={isOpen && activeSection === "agents"}
+                      onsaved={() => (cursorGateSaves += 1)}
+                    />
+                  </div>
                 </section>
-                <section class="gp-card p-4 flex flex-col gap-3" hidden={!any(["external-tools"])}>
+                <section class="gp-card p-4 flex flex-col gap-3" hidden={!any(["external-tools", "manvi-pr-review"])}>
                   <div data-setting="external-tools" hidden={!shown("external-tools")} class="flex flex-col gap-2">
                     <h4 class="gp-label">
                       External CLIs
@@ -2484,6 +2576,9 @@
                         active={isOpen && activeSection === "agents"}
                       />
                     </div>
+                  </div>
+                  <div data-setting="manvi-pr-review" hidden={!shown("manvi-pr-review")}>
+                    <ManviPrReviewSetting active={isOpen && activeSection === "agents"} />
                   </div>
                 </section>
                 <section class="gp-card p-4 flex flex-col gap-3" hidden={!any(["external-tools"])}>

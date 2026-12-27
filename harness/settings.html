@@ -631,7 +631,10 @@
             };
           }
           if (cmd === "cmd_turn_checkpoint_settings" || cmd === "cmd_turn_checkpoint_settings_save") {
-            return { enabled: args?.enabled ?? false, supported: true };
+            return { enabled: args?.enabled ?? false, supported: true, direct: false, mavi: false };
+          }
+          if (cmd === "cmd_turn_checkpoint_mavi_save") {
+            return { enabled: true, supported: true, direct: false, mavi: args?.enabled ?? false };
           }
           // ClaimGuardSettingsView (commands/app.rs): both guards ask by default.
           if (cmd === "cmd_claim_guard_settings" || cmd === "cmd_claim_guard_settings_save") {

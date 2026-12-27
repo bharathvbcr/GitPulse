@@ -85,6 +85,7 @@ export const SETTINGS_CATALOG: readonly SettingEntry[] = [
     label: "Agent session notifications",
     keywords: "notification notifications banner alert agent session terminal claude codex bell osc permission idle finished quiet hours sound hook socket attention desktop notify",
   },
+  { id: "mavi-ci-watch", section: "agents", label: "Tell me when CI finishes on a Mavi thread's branch", keywords: "ci github actions workflow run checks passed failed notification notify mavi thread branch worktree gh poll watch" },
   { id: "bell-asks", section: "agents", label: "Count a terminal bell as waiting for you", keywords: "bell osc notice signalled needs you waiting codex cursor hookless tray board count" },
   {
     id: "agent-defaults",
@@ -96,7 +97,7 @@ export const SETTINGS_CATALOG: readonly SettingEntry[] = [
     id: "turn-checkpoints",
     section: "agents",
     label: "Capture agent turn checkpoints",
-    keywords: "turn checkpoints snapshot snapshots restore rollback undo refs gitpulse turns history agent safety macos",
+    keywords: "turn checkpoints snapshot snapshots restore rollback undo refs gitpulse turns history agent safety also capture mavi threads",
   },
   {
     id: "claim-guards",
@@ -108,17 +109,22 @@ export const SETTINGS_CATALOG: readonly SettingEntry[] = [
   { id: "terminal-sessions", section: "agents", label: "Terminal sessions open at once", keywords: "terminal sessions shells tabs pty open at once concurrent parallel many limit capacity maximum console agent tabs task terminals" },
   { id: "keep-terminals", section: "agents", label: "Keep managed agent runs running when Waylode quits", keywords: "terminal host ptyd keep running survive quit crash restart detach reattach background sessions agents persist outlive managed manvi codex claude runs adopt" },
   { id: "agent-shell-reads", section: "agents", label: "Allow agents to read repository shell outputs", keywords: "terminal shell output read inspect mcp agent logs errors stdout scrollback user shells opt in" },
+  { id: "mavi-manvi-threads", section: "agents", label: "Run Manvi threads in Mavi (experimental)", keywords: "manvi mavi thread agent backend experimental serve model cloud local billing opt in" },
+  { id: "usage-limit-resume", section: "agents", label: "Continue Mavi threads after a usage limit resets", keywords: "usage limit rate limit quota reset resume auto-resume continue automatically unattended five hour weekly claude codex thread" },
   { id: "agent-delegation", section: "agents", label: "Let agents start other agent threads", keywords: "delegate delegation thread sub-agent subagent child spawn waylode_thread money spend tools.json mcp opt in" },
+  { id: "agent-starts", section: "agents", label: "Agents that agents start: permissions and limits", keywords: "hold agents same permissions limit how many rate per minute task depth levels automatic checks verification loop runaway kickoff spawn child sub-agent subagent start permission mode plan preapproved escalate hold caller refuse agent_starts tools.json" },
+  { id: "cursor-command-gate", section: "agents", label: "Check Cursor's shell commands", keywords: "cursor command gate check guard hook deny ask refuse shell bash plugin preToolUse policy manvi force push claude codex coverage" },
   { id: "compiler-cache", section: "agents", label: "Compiler cache for agent terminals", keywords: "compiler cache rust cargo rustc wrapper sccache build dependencies disk clear worktree" },
-  { id: "spend-breakers", section: "agents", label: "Spend circuit breakers", keywords: "spend budget cost usd dollars cap daily session circuit breaker runaway limit tokens" },
+  { id: "spend-breakers", section: "agents", label: "Spend circuit breakers", keywords: "spend budget cost usd dollars cap daily session circuit breaker runaway limit tokens stop agents enforce block" },
+  { id: "manvi-pr-review", section: "agents", label: "Review pull requests with Manvi", keywords: "manvi pull request pr review ai findings claude cost spend github send opt in" },
   { id: "agent-setting-sources", section: "agents", label: "Claude Code settings files", keywords: "claude settings sources setting-sources project local user settings.json settings.local.json hooks allow list permissions repository trust power advanced" },
   { id: "agent-models", section: "agents", label: "Agent models", keywords: "model models claude antigravity agy codex grok opus sonnet haiku fable opusplan gemini effort reasoning thinking fallback advisor routing --model --effort --fallback-model advisorModel" },
   { id: "custom-launchers", section: "agents", label: "Custom CLI launchers", keywords: "custom cli launchers tools.json byo acp opencode gemini goose cursor agent harness" },
-  { id: "workspace-importer", section: "agents", label: "Import from Cursor, VS Code, or GitKraken", keywords: "import workspace cursor vscode code-workspace gitkraken mcp claude codex migrate" },
+  { id: "workspace-importer", section: "agents", label: "Import from Cursor, VS Code, or GitKraken", keywords: "import workspace cursor vscode code-workspace gitkraken github desktop sublime merge mcp claude codex migrate" },
   { id: "diagnostics-bundle", section: "agents", label: "Redacted diagnostics support bundle", keywords: "diagnostics bundle support export dc-redact redacted logs troubleshooting" },
   { id: "crash-reports", section: "agents", label: "Offer to report crashes", keywords: "crash report quit unexpectedly panic privacy diagnostics github issue send" },
   { id: "hygiene-defaults", section: "hygiene", label: "Hygiene defaults", keywords: "repository hygiene default retention days inherit override per repository shared cache review weekly all repositories scope storage preview" },
-  { id: "global-cleaner", section: "hygiene", label: "Global build cleaner", keywords: "repository hygiene storage disk cache clean cleanup schedule scheduled retention exclusions roots cargo go build artifacts reclaim worktree worktrees stale prune clone clones budget target idle disk space per-project vetoes" },
+  { id: "global-cleaner", section: "hygiene", label: "Global build cleaner", keywords: "repository hygiene storage disk cache clean cleanup schedule scheduled retention exclusions roots cargo go build artifacts reclaim worktree worktrees stale prune clone clones budget target idle disk space per-project vetoes uncommitted dirty next vite gradle cmake python" },
   {
     id: "awake-session-control",
     section: "awake",
@@ -308,6 +314,13 @@ export const SETTINGS_CATALOG: readonly SettingEntry[] = [
     requires: "nativeMaterial",
   },
   {
+    id: "chrome-contrast",
+    section: "appearance",
+    label: "Hold title and status bar contrast",
+    keywords: "contrast readable title bar status bar wallpaper glass text accessibility",
+    requires: "nativeMaterial",
+  },
+  {
     id: "float-blur",
     section: "appearance",
     label: "Float blur",
@@ -362,58 +375,6 @@ export const SETTINGS_CATALOG: readonly SettingEntry[] = [
     section: "appearance",
     label: "Reduce motion",
     keywords: "animation animations transition accessibility vestibular reduce motion",
-  },
-  {
-    id: "terminal-screen-reader",
-    section: "appearance",
-    label: "Terminal screen reader support",
-    keywords: "terminal screen reader voiceover accessibility a11y announce assistive shell console",
-  },
-  {
-    id: "terminal-option-as-meta",
-    section: "appearance",
-    label: "Option as Meta in terminals",
-    keywords:
-      "terminal option alt meta mac macos keyboard layout at sign german word motion escape b f shell console",
-    requires: "macos",
-  },
-  {
-    id: "terminal-gpu",
-    section: "appearance",
-    label: "GPU terminal rendering",
-    keywords: "terminal gpu webgl hardware acceleration renderer rendering draw cpu performance glitch shell console",
-  },
-  {
-    id: "terminal-rust-engine",
-    section: "appearance",
-    label: "Rust terminal engine",
-    keywords: "terminal rust engine xterm renderer worker thread smooth scrolling fast memory performance shell console",
-  },
-  {
-    id: "terminal-smooth-wheel",
-    section: "appearance",
-    label: "Smooth mouse-wheel scrolling",
-    keywords: "terminal smooth mouse wheel scroll scrolling glide animate animation notch trackpad shell console",
-  },
-  {
-    id: "terminal-copy-on-select",
-    section: "appearance",
-    label: "Select to copy in terminals",
-    keywords: "terminal select to copy selection auto copy mouse highlight clipboard xterm shell console",
-  },
-  {
-    id: "terminal-agent-composer",
-    section: "appearance",
-    label: "Prompt box under agent terminals",
-    keywords:
-      "terminal agent prompt box composer input field message claude codex dictation voice typing proofread devtype writing tools send",
-  },
-  {
-    id: "terminal-scrollback",
-    section: "appearance",
-    label: "Terminal scrollback",
-    keywords:
-      "terminal scrollback history rows lines buffer memory ram agent shell console output scroll back",
   },
   {
     id: "timestamps",
@@ -544,6 +505,18 @@ export const SETTINGS_CATALOG: readonly SettingEntry[] = [
     keywords: "branches remotes tags namespaces all named checkpoints prefetch",
   },
   {
+    id: "graph-order",
+    section: "graph",
+    label: "Commit order",
+    keywords: "commit order sort date topological main first head buried",
+  },
+  {
+    id: "graph-columns",
+    section: "graph",
+    label: "Branch columns",
+    keywords: "lane column placement layout compact current branch head beside main local remote",
+  },
+  {
     id: "ref-cap",
     section: "graph",
     label: "Branch & remote cap",
@@ -604,6 +577,18 @@ export const SETTINGS_CATALOG: readonly SettingEntry[] = [
     keywords: "open in editor external ide vs code vscode antigravity cursor zed line goto launch preferred default auto",
   },
   {
+    id: "markdown-code-colors",
+    section: "diff",
+    label: "Color code in Markdown",
+    keywords: "markdown readme fence code block syntax highlighting colour color language label notes",
+  },
+  {
+    id: "markdown-math",
+    section: "diff",
+    label: "Typeset math in Markdown",
+    keywords: "markdown readme math latex tex formula equation mathml typeset notes",
+  },
+  {
     id: "auto-github-alerts",
     section: "analysis",
     label: "Check GitHub alerts on launch",
@@ -625,7 +610,7 @@ export const SETTINGS_CATALOG: readonly SettingEntry[] = [
     id: "agent-isolation",
     section: "agents",
     label: "Runtime isolation level",
-    keywords: "isolation sandbox posture native contained container seatbelt bwrap docker podman orbstack apple microvm devcontainer enterprise floor egress commit signing sign gpg openpgp ssh key",
+    keywords: "isolation sandbox posture native contained container seatbelt bwrap docker podman orbstack apple microvm devcontainer enterprise floor egress commit signing sign gpg openpgp ssh key hide .env dotenv secrets tokens credentials environment",
   },
   {
     id: "trusted-folders",
@@ -839,19 +824,21 @@ export const SETTINGS_CATALOG: readonly SettingEntry[] = [
     id: "terminal-dock",
     section: "terminal",
     label: "Terminal dock & default new tab",
-    keywords: "terminal dock bottom right placement position launcher default new tab session type shell agent",
+    keywords: "terminal dock bottom right placement position launcher default new tab session type shell agent splits after a restart reopen restore layout panes",
   },
   {
     id: "terminal-type",
     section: "terminal",
     label: "Terminal font size & scrollback",
-    keywords: "terminal font size text scrollback rows lines buffer history shell agent session memory",
+    keywords:
+      "terminal font size text scrollback scroll back rows lines buffer history shell console agent session memory ram output",
   },
   {
     id: "terminal-input",
     section: "terminal",
     label: "Terminal input & rendering",
-    keywords: "terminal copy select option alt meta smooth wheel scroll webgl gpu renderer hardware screen reader voiceover accessibility",
+    keywords:
+      "terminal copy select selection auto mouse highlight clipboard option alt meta mac macos keyboard layout at sign german word motion escape b f smooth wheel scroll scrolling glide animate animation notch trackpad ligatures calt liga programming font webgl gpu renderer rendering hardware acceleration draw cpu performance glitch rust engine xterm worker thread fast memory screen reader voiceover accessibility a11y announce assistive agent prompt box composer input field message claude codex dictation voice typing proofread devtype writing tools send shell console",
   },
   {
     id: "terminal-browser",
@@ -898,6 +885,7 @@ export const SECTION_RESET_FIELDS: Partial<
     "density",
     "radiusScale",
     "materialIntensity",
+    "holdChromeContrast",
     "floatBlur",
     "fieldLevel",
     "fieldHue",
@@ -933,6 +921,7 @@ export const SECTION_RESET_FIELDS: Partial<
   views: ["hiddenViews", "hiddenSections", "hiddenSurfaces", "viewOrder"],
   terminal: [
     "terminalDockPosition",
+    "terminalReopenSplits",
     "terminalFontSize",
     "terminalScrollback",
     "terminalAgentScrollback",
@@ -943,10 +932,11 @@ export const SECTION_RESET_FIELDS: Partial<
     "terminalSmoothWheel",
     "terminalGpu",
     "terminalRustEngine",
+    "terminalLigatures",
     "terminalScreenReader",
   ],
-  graph: ["graphWidthMode", "graphRefScope", "showGraphAvatars", "showGithubAvatars"],
-  diff: ["diffLayout", "diffWordWrap", "diffSyntaxHighlight", "diffIgnoreWhitespace", "tabWidth"],
+  graph: ["graphWidthMode", "graphRefScope", "graphOrder", "graphLaneLayout", "showGraphAvatars", "showGithubAvatars"],
+  diff: ["diffLayout", "diffWordWrap", "diffSyntaxHighlight", "diffIgnoreWhitespace", "tabWidth", "markdownCodeColors", "markdownMath"],
   analysis: ["autoRunCoverage", "autoScanGithubAlerts"],
   updates: ["checkForUpdates", "includeBetaUpdates"],
 };

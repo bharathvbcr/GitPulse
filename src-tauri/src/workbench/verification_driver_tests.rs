@@ -338,6 +338,58 @@ fn a_verification_that_never_settles_is_recorded_as_could_not_run() {
     );
 }
 
+/// A card whose agent keeps claiming done gets as many automatic checks as the
+/// person allows, and a person's own Verify is not one of them.
+#[test]
+fn a_card_past_its_automatic_checks_waits_for_the_person_only_while_checks_are_limited() {
+    for (settings, started) in [
+        (r#"{"version":1}"#, 4),
+        (
+            r#"{"version":1,"agent_starts":{"limits":true,"checks_per_card":3}}"#,
+            3,
+        ),
+    ] {
+        let config = tempfile::tempdir().unwrap();
+        let file = config.path().join("tools.json");
+        std::fs::write(&file, settings).unwrap();
+        let _env = crate::test_support::env::bind_env_owned(crate::test_support::env::env_serial())
+            .set(crate::tool_config::TOOL_CONFIG_ENV, &file)
+            .invalidating(crate::tool_config::invalidate_cache);
+        crate::tool_config::invalidate_cache();
+        let (_d, store, repo, id) = setup();
+        let fake = Fake::new();
+        let mut driver = Driver::default();
+        let mut last = Report::default();
+        for round in 0..4 {
+            commit(repo.path(), &format!("attempt {round}"));
+            claim(&store, &repo, &id);
+            last = driver.sweep(&store, &fake);
+            // The agent takes the card back before it claims it again.
+            person_edits(&store, &id, |i| {
+                i.insert("status".into(), json!("in_progress"));
+            });
+            driver.sweep(&store, &fake);
+        }
+        assert_eq!(fake.starts.borrow().len(), started, "{settings}");
+        if started == 4 {
+            assert_eq!(last.started, 1, "{settings}");
+            continue;
+        }
+        assert_eq!((last.started, last.could_not_run), (0, 1));
+        let history = logs(&store, &id);
+        assert!(
+            history.contains("3 automatic checks have run on this card"),
+            "{history}"
+        );
+        assert_eq!(
+            status(&store, &fake, &id).unwrap()["state"],
+            "could_not_run"
+        );
+        run_now(&store, &fake, &id, None).expect("the person may always check");
+        assert_eq!(fake.starts.borrow().len(), started + 1);
+    }
+}
+
 #[test]
 fn a_host_that_is_shutting_down_starts_nothing() {
     let (_d, store, repo, id) = setup();

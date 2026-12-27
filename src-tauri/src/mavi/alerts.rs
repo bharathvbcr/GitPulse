@@ -162,9 +162,105 @@ pub(crate) fn offer(summary: &MaviSummary, event: &'static str) {
     }
 }
 
+/// The notice for a finished CI run on a thread's branch.
+///
+/// Its key is not the thread's own: a result is news about a branch, so it must
+/// neither answer nor replace what the thread stands asking for, nor say that
+/// the thread is done. `hook-` is the hub's namespace for a key no session has,
+/// which leaves a banner and nothing else; the page finds the thread in it. One
+/// key per outcome, so a pass right behind a failure does not hide it.
+pub(crate) fn ci_notice(
+    session_id: &str,
+    worktree: &str,
+    branch: &str,
+    run: &crate::github::WorkflowRunInfo,
+) -> Option<crate::alerts::Notice> {
+    use crate::github::outcome::RunOutcome;
+    let (word, said) = match run.outcome {
+        RunOutcome::Passed => ("passed", "passed"),
+        RunOutcome::Failed => ("failed", "failed"),
+        RunOutcome::Cancelled => ("cancelled", "was cancelled"),
+        _ => return None,
+    };
+    let key = format!("hook-ci-{word}-{session_id}");
+    if !crate::alerts::bridge::valid_key(&key) {
+        return None;
+    }
+    let workflow = match run.name.trim() {
+        "" => "CI",
+        name => name,
+    };
+    Some(crate::alerts::Notice {
+        key,
+        origin: crate::alerts::Origin::Terminal,
+        label: LABEL.to_owned(),
+        place: place(&MaviTarget::Local {
+            root: worktree.to_owned(),
+        }),
+        event: None,
+        detail: Some(format!("{workflow} {said} on {branch}")),
+        is_agent: true,
+        channel: CHANNEL,
+        subject: None,
+        subagent: false,
+        agent_id: None,
+        fully_idle: None,
+        provider_session_id: None,
+    })
+}
+
+/// Tells the hub of a finished CI run on a thread's branch.
+pub(crate) fn offer_ci(
+    session_id: &str,
+    worktree: &str,
+    branch: &str,
+    run: &crate::github::WorkflowRunInfo,
+) {
+    if let Some(notice) = ci_notice(session_id, worktree, branch, run) {
+        crate::alerts::offer(notice);
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_ci_result_is_a_banner_that_leaves_the_threads_own_state_alone() {
+        let run = |conclusion: &str| crate::github::WorkflowRunInfo {
+            id: 7,
+            name: "Tests".into(),
+            title: String::new(),
+            status: "completed".into(),
+            conclusion: conclusion.into(),
+            head_branch: "mavi/docs-1a2b".into(),
+            url: String::new(),
+            created_at: String::new(),
+            started_at: String::new(),
+            updated_at: String::new(),
+            head_sha: String::new(),
+            event: "push".into(),
+            outcome: crate::github::outcome::classify("completed", conclusion),
+        };
+        let of =
+            |conclusion: &str| ci_notice("mavi-1-2", "/w/docs", "mavi/docs-1a2b", &run(conclusion));
+        let failed = of("failure").unwrap();
+        assert_eq!(failed.key, "hook-ci-failed-mavi-1-2");
+        assert_eq!(
+            failed.detail.as_deref(),
+            Some("Tests failed on mavi/docs-1a2b")
+        );
+        assert_eq!(failed.place.as_deref(), Some("docs"));
+        assert_eq!((failed.event, failed.is_agent), (None, true));
+        assert_ne!(of("success").unwrap().key, failed.key);
+        assert!(of("cancelled")
+            .unwrap()
+            .detail
+            .unwrap()
+            .contains("was cancelled"));
+        assert!(of("skipped").is_none_or(|notice| notice.key != failed.key));
+        assert!(ci_notice("mavi/../x", "/w", "b", &run("failure")).is_none());
+    }
 
     fn summary(
         phase: MaviPhase,
@@ -205,6 +301,8 @@ mod tests {
             thread_key: None,
             parent_key: None,
             launcher_id: None,
+            limit_resets_at_ms: None,
+            resume: None,
         }
     }
 

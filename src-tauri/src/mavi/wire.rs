@@ -91,6 +91,10 @@ pub(crate) enum Signal {
     StatusPermissionMode(String),
     /// The agent's `system/init`, carrying its conversation id.
     Init { session_id: String },
+    /// The agent is held by a usage limit, which resets then if it said.
+    UsageLimit { resets_at_ms: Option<u64> },
+    /// The agent reported its usage and is not held.
+    UsageLimitLifted,
     /// Nothing for the host to do.
     None,
 }
@@ -106,6 +110,14 @@ fn sanitize_control_error(raw: &str) -> Option<String> {
     Some(trimmed.chars().take(MAX_CONTROL_ERROR_CHARS).collect())
 }
 
+/// A time in Unix seconds, in milliseconds.
+fn seconds_to_ms(seconds: Option<&Value>) -> Option<u64> {
+    seconds
+        .and_then(Value::as_u64)
+        .filter(|seconds| *seconds > 0)
+        .and_then(|seconds| seconds.checked_mul(1000))
+}
+
 /// Classifies one complete line. A line that is not JSON is `None`. The page
 /// still gets it and shows it as unparsed output.
 pub(crate) fn classify(line: &str) -> (Signal, Option<Value>) {
@@ -118,6 +130,20 @@ pub(crate) fn classify(line: &str) -> (Signal, Option<Value>) {
         .unwrap_or_default();
     let signal = match kind {
         "result" => Signal::TurnEnded,
+        "rate_limit_event" => {
+            let info = value.get("rate_limit_info");
+            match info.and_then(|i| i.get("status")).and_then(Value::as_str) {
+                Some("allowed" | "allowed_warning") => Signal::UsageLimitLifted,
+                Some(_) => Signal::UsageLimit {
+                    resets_at_ms: seconds_to_ms(info.and_then(|i| i.get("resetsAt"))),
+                },
+                None => Signal::None,
+            }
+        }
+        // From the Codex bridge (`super::codex`); a process cannot print one.
+        "mavi_usage_limit" => Signal::UsageLimit {
+            resets_at_ms: seconds_to_ms(value.get("resets_at")),
+        },
         "control_request"
             if value.pointer("/request/subtype").and_then(Value::as_str)
                 == Some("can_use_tool") =>
@@ -182,7 +208,7 @@ pub(crate) fn classify(line: &str) -> (Signal, Option<Value>) {
         "system" if value.get("subtype").and_then(Value::as_str) == Some("init") => {
             let is_structured_backend = matches!(
                 value.get("backend").and_then(Value::as_str),
-                Some("codex" | "acp")
+                Some("codex" | "acp" | "manvi")
             );
             match value.get("session_id").and_then(Value::as_str) {
                 Some(id) if super::ssh::is_uuid(id) => Signal::Init {
@@ -1397,6 +1423,28 @@ const MAX_PATCH_HUNKS: usize = 64;
 /// and the longest name among them.
 const MAX_COMMAND_NAMES: usize = 200;
 const MAX_COMMAND_NAME_BYTES: usize = 160;
+/// The most MCP servers an `init` lists, and characters of one's name and status.
+const MAX_MCP_SERVERS: usize = 64;
+const MAX_MCP_NAME_CHARS: usize = 160;
+const MAX_MCP_STATUS_CHARS: usize = 64;
+
+/// What the page shows of the MCP servers an `init` lists: names and statuses.
+fn slim_mcp_servers(servers: &[Value]) -> Vec<Value> {
+    let plain = |server: &Value, key: &str, max: usize| -> Option<String> {
+        let text = server.get(key)?.as_str()?;
+        Some(text.chars().filter(|c| !c.is_control()).take(max).collect())
+    };
+    servers
+        .iter()
+        .filter_map(|server| {
+            Some(json!({
+                "name": plain(server, "name", MAX_MCP_NAME_CHARS)?,
+                "status": plain(server, "status", MAX_MCP_STATUS_CHARS)?,
+            }))
+        })
+        .take(MAX_MCP_SERVERS)
+        .collect()
+}
 
 fn cut_text(text: &str, max: usize) -> Option<String> {
     if text.len() <= max {
@@ -1439,6 +1487,10 @@ pub(crate) fn slim(value: &mut Value) {
             if let Some(object) = value.as_object_mut() {
                 let tools = object.get("tools").and_then(Value::as_array).map(Vec::len);
                 object.retain(|key, value| {
+                    if let ("mcp_servers", Value::Array(servers)) = (key.as_str(), &mut *value) {
+                        *servers = slim_mcp_servers(servers);
+                        return true;
+                    }
                     if let ("slash_commands" | "skills", Value::Array(names)) =
                         (key.as_str(), value)
                     {
@@ -1804,6 +1856,23 @@ mod tests {
         assert_eq!(kept[..2], [json!("deploy"), json!("c0")]);
         assert!(init.get("skills").is_none(), "not a list of names");
 
+        let mut servers = vec![
+            json!({"name":"wayl\node","status":"connected","url":"https://example.com"}),
+            json!({"name":"no status"}),
+            json!("devmap"),
+            json!({"name":"n".repeat(500),"status":"failed"}),
+        ];
+        servers.extend((0..100).map(|n| json!({"name":format!("s{n}"),"status":"pending"})));
+        let mut init = json!({"type":"system","subtype":"init","mcp_servers":servers});
+        slim(&mut init);
+        let kept = init["mcp_servers"].as_array().unwrap();
+        assert_eq!(kept.len(), MAX_MCP_SERVERS);
+        assert_eq!(kept[0], json!({"name":"waylode","status":"connected"}));
+        assert_eq!(
+            kept[1]["name"].as_str().map(str::len),
+            Some(MAX_MCP_NAME_CHARS)
+        );
+
         let big = "x".repeat(MAX_RESULT_TEXT * 2);
         let mut edit = json!({"type":"user","message":{"role":"user","content":[{"type":"tool_result","tool_use_id":"t","content":big}]},
             "tool_use_result":{"filePath":"/r/a","originalFile":"whole file","structuredPatch":[{"oldStart":1,"lines":["-a","+b"]}],"file":{"content":"dup"}}});
@@ -1814,6 +1883,48 @@ mod tests {
         assert_eq!(result["structuredPatch"][0]["lines"][1], "+b");
         let text = edit["message"]["content"][0]["content"].as_str().unwrap();
         assert!(text.len() < MAX_RESULT_TEXT + 100 && text.ends_with("more bytes not shown]"));
+    }
+
+    #[test]
+    fn only_a_structured_limit_event_is_a_usage_limit() {
+        let event = |info: Value| {
+            classify(&json!({"type": "rate_limit_event", "rate_limit_info": info}).to_string()).0
+        };
+        assert_eq!(
+            event(
+                json!({"status": "rejected", "resetsAt": 1_800_000_000, "rateLimitType": "five_hour"})
+            ),
+            Signal::UsageLimit {
+                resets_at_ms: Some(1_800_000_000_000)
+            }
+        );
+        for resets in [
+            json!(0),
+            json!(-5),
+            json!("soon"),
+            json!(u64::MAX),
+            Value::Null,
+        ] {
+            assert_eq!(
+                event(json!({"status": "rejected", "resetsAt": resets})),
+                Signal::UsageLimit { resets_at_ms: None }
+            );
+        }
+        for status in ["allowed", "allowed_warning"] {
+            assert_eq!(
+                event(json!({"status": status, "resetsAt": 1_800_000_000})),
+                Signal::UsageLimitLifted
+            );
+        }
+        assert_eq!(event(Value::Null), Signal::None);
+        for said in [
+            json!({"type": "assistant", "message": {"content": [{"type": "text", "text": "usage limit reached, resets at 5pm"}]}}),
+            json!({"type": "system", "subtype": "notice", "text": "rate_limit_event"}),
+        ] {
+            assert_eq!(classify(&said.to_string()).0, Signal::None);
+        }
+        let printed = synthetic("mavi_usage_limit", json!({"resets_at": 1_800_000_000}));
+        assert_eq!(from_process(printed), None, "only this host may say so");
     }
 
     #[test]

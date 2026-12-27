@@ -436,9 +436,14 @@ describe("FileViewer", () => {
     expect(source).toContain("explorerBrowseFolder");
     expect(source).toContain("syncBrowseFolderWithRepo(repo)");
     expect(source).toContain("repoPath={activeRoot}");
-    expect(group).toContain("readOnly={isBrowseFolder}");
+    expect(group).toContain("readOnly={isBrowseFolder && (activeDoc?.readOnly ?? true)}");
     expect(group).toContain('data-testid="file-viewer-readonly-badge"');
-    expect(source).toContain('throw new Error("Browsed folders are read-only")');
+    // A folder is saved into only once the person allowed it, and never when it left the page.
+    const save = functionBody(source, "saveDraft");
+    const refused = save.indexOf("if (inFolder && !isWritableBrowseFolder(repo))");
+    expect(refused).toBeGreaterThan(-1);
+    expect(refused).toBeLessThan(save.indexOf("saveDocument("));
+    expect(save).toContain("inFolder ? !isExplorerBrowseFolder(repo) : $repoStore.currentPath !== repo");
     expect(source).toContain("onOpenRepo={openOtherRepo}");
     expect(source).toContain("supportsBrowseFolder={true}");
     expect(group).toContain('isBrowseFolder ? "clean" : classifyFileChange');

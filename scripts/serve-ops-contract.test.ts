@@ -241,8 +241,8 @@ describe("the ops GitPulse names are served", () => {
     expect(allow, "profile worker allowlist not found").not.toBeNull();
     const ops = [...allow![1].matchAll(/"([^"]+)"/g)].map((m) => m[1]);
     expect(ops.filter((op) => !served.has(op))).toEqual([]);
-    expect(ops).toHaveLength(17);
-    expect(ops).toEqual(expect.arrayContaining(["work.verify.task", "work.verify.get", "work.scan.gaps", "work.scan.get", "work.scan.cancel", "work.enhancements.refine", "work.assist.complete", "work.tasks.suggest", "work.tasks.organize", "work.runs.managed.continue"]));
+    expect(ops).toHaveLength(19);
+    expect(ops).toEqual(expect.arrayContaining(["work.verify.task", "work.verify.get", "work.scan.gaps", "work.scan.get", "work.scan.cancel", "work.enhancements.refine", "work.assist.complete", "work.tasks.suggest", "work.tasks.organize", "work.runs.managed.continue", "work.review.pr", "work.mavi.start"]));
   });
 
   it("what GitPulse sends work.verify.task and work.verify.get is declared, and nothing required is missing", () => {
@@ -334,6 +334,49 @@ describe("the ops GitPulse names are served", () => {
       expect(missingRequired(keys, "AssistCompleteParams")).toEqual([]);
     }
     expect(declared("AssistCompleteParams")).toEqual(expect.arrayContaining(["system", "user", "max_output_tokens", "dry_run"]));
+  });
+
+  it("what GitPulse sends work.review.pr is declared, and never asks to run or fix anything", () => {
+    expect(contract.ops.optional).toContain("work.review.pr");
+    const rs = read("src-tauri", "src", "github", "manvi_review.rs");
+    const body = rs.slice(rs.indexOf("fn params("), rs.indexOf("fn read_answer("));
+    const sent = [...body.matchAll(/^ {8}"(\w+)":/gm)].map((m) => m[1]);
+    expect(sent).toContain("egress_consent");
+    expect(undeclared(sent, "PRReviewParams")).toEqual([]);
+    expect(missingRequired(sent, "PRReviewParams")).toEqual([]);
+    expect(body).toContain('"run_affected_tests": false');
+    expect(sent).not.toContain("auto_fix");
+    expect(sent).not.toContain("required_checks");
+  });
+
+  it("what GitPulse sends and reads of work.mavi.* is declared, and nothing required is missing", () => {
+    const ops = [...protocolRs.matchAll(/pub const OP_MAVI_\w+: &str = "([^"]+)";/g)].map((m) => m[1]);
+    expect(ops).toHaveLength(6);
+    for (const op of ops) expect(contract.ops.optional).toContain(op);
+    for (const type of ["MaviStartParams", "MaviSendParams", "MaviPollParams", "MaviAnswerParams", "MaviControlParams"]) {
+      const sent = structFields(protocolRs, type);
+      expect(undeclared(sent, type), type).toEqual([]);
+      expect(missingRequired(sent, type), type).toEqual([]);
+    }
+    // A bypass, a resume and a budget are Manvi's to offer; Waylode sends none.
+    expect(structFields(protocolRs, "MaviStartParams")).not.toContain("acknowledge_bypass");
+    for (const type of ["MaviStartResult", "MaviPollResult"]) {
+      expect(undeclared(structFields(protocolRs, type), type), type).toEqual([]);
+    }
+    expect(undeclared(structFields(protocolRs, "MaviOkResult"), "OKResult")).toEqual([]);
+    const poll = contract.types.MaviPollResult.fields!;
+    const event = poll.events.items!.fields!;
+    const nested: [string, Record<string, Field>][] = [
+      ["MaviEvent", event],
+      ["MaviTool", event.tools.items!.fields!],
+      ["MaviApprovalRequest", event.request.fields!],
+      ["MaviApprovalRequest", poll.pending.items!.fields!],
+    ];
+    for (const [name, fields] of nested) {
+      const read = structFields(protocolRs, name);
+      expect(read.length).toBeGreaterThan(0);
+      expect(read.filter((field) => !(field in fields)), name).toEqual([]);
+    }
   });
 
   it("the evidence type the completion gate reads is the one Manvi stores a verification under", () => {

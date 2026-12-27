@@ -300,6 +300,23 @@ const ALIAS_MAP: Readonly<Record<string, string>> = {
   "zoom-out": "zoom.out",
   "reset-zoom": "zoom.reset",
   refresh: "git.refresh",
+  open: "repo.open",
+  clone: "repo.clone",
+  "close-tab": "repo.close_tab",
+  "reopen-repo-tab": "repo.reopen_tab",
+  "next-repo-tab": "repo.next_tab",
+  "prev-repo-tab": "repo.prev_tab",
+  "repo-tab-1": "repo.tab_1",
+  "repo-tab-2": "repo.tab_2",
+  "repo-tab-3": "repo.tab_3",
+  "repo-tab-4": "repo.tab_4",
+  "repo-tab-5": "repo.tab_5",
+  "repo-tab-6": "repo.tab_6",
+  "repo-tab-7": "repo.tab_7",
+  "repo-tab-8": "repo.tab_8",
+  "repo-tab-9": "repo.tab_9",
+  "toggle-theme": "appearance.toggle_theme",
+  "focus-filter": "search.find",
   quick_commit: "git.quick_commit",
   fetch: "git.fetch",
   pull: "git.pull",
@@ -334,6 +351,12 @@ function normKey(raw: string): string {
   if (l === "bracketleft") return "[";
   if (l === "bracketright") return "]";
   if (l === "backquote" || l === "grave") return "`";
+  if (l === "←") return "arrowleft";
+  if (l === "→") return "arrowright";
+  if (l === "↑") return "arrowup";
+  if (l === "↓") return "arrowdown";
+  if (l === "pgup") return "pageup";
+  if (l === "pgdn") return "pagedown";
   return l;
 }
 
@@ -560,19 +583,121 @@ function cloneDefaultKeys(preset: KeymapPresetId = "default"): UserKeysConfig {
   return cloneKeysConfig(DEFAULT_KEYS);
 }
 
-/** Merge newly-introduced catalog defaults into a persisted keymap without overwriting user customizations or unbinds. */
-function mergeMissingDefaults(keys: UserKeysConfig, preset: KeymapPresetId): UserKeysConfig {
-  const defaults = cloneDefaultKeys(preset);
+/**
+ * Actions that joined the catalog after builds had already written
+ * keybindings.json. The file holds the whole table, so for these a missing row
+ * means the build that wrote it did not know the action. Any other missing row
+ * means the person turned the action off, because older builds left no trace of
+ * an unbind that followed a rebind. This build writes `unbind` instead
+ * (`keepTurnedOff`), so an action added later belongs in this list too.
+ */
+const ACTIONS_NEW_TO_SAVED_FILES: ReadonlySet<string> = new Set([
+  "repo.open",
+  "repo.open_tab",
+  "repo.clone",
+  "repo.close_tab",
+  "repo.reopen_tab",
+  "repo.next_tab",
+  "repo.prev_tab",
+  "repo.tab_1",
+  "repo.tab_2",
+  "repo.tab_3",
+  "repo.tab_4",
+  "repo.tab_5",
+  "repo.tab_6",
+  "repo.tab_7",
+  "repo.tab_8",
+  "repo.tab_9",
+  "repo.move_tab_left",
+  "repo.move_tab_right",
+  "git.refresh",
+  "appearance.toggle_theme",
+  "diff.find",
+  "diff.find_next",
+  "diff.find_prev",
+  "diff.open_in_editor",
+  "diff.toggle_history",
+  "diff.toggle_turns",
+  "diff.next_hunk",
+  "diff.prev_hunk",
+  "diff.rail_next_file",
+  "diff.rail_prev_file",
+]);
+
+/**
+ * Chords the diff used to answer whatever the table held. The vim-triage and
+ * git-keyboard tables saved then bind these actions to j and k only, so having
+ * a row does not show that the person gave the chord up.
+ */
+const ONCE_FIXED_DIFF_CHORDS: Readonly<Record<string, string>> = {
+  "Alt+PageDown": "diff.next_hunk",
+  "Alt+PageUp": "diff.prev_hunk",
+};
+
+/**
+ * The default rows `bucket` lacks, leaving out every chord it already spends,
+ * however that is spelled. With `only`, just the catalog defaults of those
+ * actions; without it, every row of the preset.
+ */
+function missingDefaults(
+  bucket: Readonly<Record<string, string>>,
+  scope: "global" | "diff",
+  preset: KeymapPresetId,
+  only?: ReadonlySet<string>,
+): [string, string][] {
+  const mac = isMacOS();
+  const presetRows = cloneDefaultKeys(preset)[scope];
+  const bound = new Set(Object.values(bucket).map((act) => canonicalAction(act)));
+  const spent = new Set(Object.keys(bucket).map((chord) => normalizeChord(chord, mac)));
+  const rows = only
+    ? Object.entries(DEFAULT_KEYS[scope]).filter(([, action]) => only.has(action))
+    : Object.entries(presetRows);
+  return rows.filter(([chord, action]) => {
+    if (spent.has(normalizeChord(chord, mac))) return false;
+    if (!bound.has(action)) return true;
+    // Only beside the preset's own row: an action the person rebound keeps just that chord.
+    return (
+      ONCE_FIXED_DIFF_CHORDS[chord] === action &&
+      Object.entries(bucket).some(([held, act]) => canonicalAction(act) === action && presetRows[held] === action)
+    );
+  });
+}
+
+/**
+ * Merge catalog defaults a persisted keymap lacks, without overwriting user customizations or unbinds.
+ *
+ * The keymap is saved as a whole table, so one from a build that did not know
+ * an action has no row for it. Without this that action reads as unbound.
+ */
+function mergeMissingDefaults(
+  keys: UserKeysConfig,
+  preset: KeymapPresetId,
+  only?: ReadonlySet<string>,
+): UserKeysConfig {
   const next = cloneKeysConfig(keys);
   for (const scope of ["global", "diff"] as const) {
-    const bucket = next[scope];
-    const existingActions = new Set(Object.values(bucket).map((act) => canonicalAction(act)));
-    for (const [chord, action] of Object.entries(defaults[scope])) {
-      if (chord in bucket || existingActions.has(canonicalAction(action))) continue;
-      bucket[chord] = action;
-    }
+    for (const [chord, action] of missingDefaults(next[scope], scope, preset, only)) next[scope][chord] = action;
   }
   return next;
+}
+
+/**
+ * After an edit, writes `unbind` on each default chord that loading would
+ * otherwise give back: those of `action`, and those the edit `released` whose
+ * own action has no row left.
+ */
+function keepTurnedOff(
+  bucket: Record<string, string>,
+  scope: "global" | "diff",
+  preset: KeymapPresetId,
+  action: string,
+  released: readonly string[] = [],
+): void {
+  const mac = isMacOS();
+  const freed = new Set(released.map((chord) => normalizeChord(chord, mac)));
+  for (const [chord, owner] of missingDefaults(bucket, scope, preset)) {
+    if (owner === action || freed.has(normalizeChord(chord, mac))) bucket[chord] = UNBIND_VALUE;
+  }
 }
 
 /**
@@ -1185,8 +1310,16 @@ function createKeymapStore() {
     const next = cloneKeysConfig(state.keys);
     const canonical = canonicalAction(actionId);
     const bucket = next[scope];
+    const mac = isMacOS();
+    const target = normalizeChord(newChord, mac);
+    const released: string[] = [];
     for (const [chord, act] of Object.entries(bucket)) {
-      if (canonicalAction(act) === canonical) {
+      const held = canonicalAction(act);
+      if (held === canonical) {
+        delete bucket[chord];
+        released.push(chord);
+      } else if (scope !== "leader" && held === UNBIND_VALUE && normalizeChord(chord, mac) === target) {
+        // The same chord turned off under another spelling would still win the lookup.
         delete bucket[chord];
       }
     }
@@ -1204,6 +1337,7 @@ function createKeymapStore() {
     if (newChord.trim()) {
       bucket[newChord.trim()] = canonical;
     }
+    if (scope === "global" || scope === "diff") keepTurnedOff(bucket, scope, state.preset, canonical, released);
     publish({ ...state, keys: next, revision: state.revision + 1 }, true);
   }
 
@@ -1219,6 +1353,7 @@ function createKeymapStore() {
         bucket[chord] = UNBIND_VALUE;
       }
     }
+    if (scope === "global" || scope === "diff") keepTurnedOff(bucket, scope, state.preset, canonical);
     if (next.platform) {
       for (const osKey of ["macos", "windows", "linux"] as const) {
         const osBucket = next.platform[osKey]?.[scope];
@@ -1293,7 +1428,7 @@ function createKeymapStore() {
         {
           ...state,
           preset: snapPreset,
-          keys: snap.keys ? retireMovedDefaults(snap.keys) : cloneDefaultKeys(snapPreset),
+          keys: snap.keys ? mergeMissingDefaults(retireMovedDefaults(snap.keys), snapPreset, ACTIONS_NEW_TO_SAVED_FILES) : cloneDefaultKeys(snapPreset),
           leaderKey: leaderRaw.trim(),
           errors: snap.errors ?? [],
           revision: snap.revision ?? state.revision + 1,

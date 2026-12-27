@@ -14,10 +14,17 @@
 //! # Security-Impact Statement (`refs/gitpulse/turns/*`)
 //!
 //! - Namespace and authority: checkpoints live only under
-//!   `refs/gitpulse/turns/<key>/<stamp>`, written by the desktop app process
-//!   (`serve_turn_checkpoint`), never by the decide-only hook, which only sends
+//!   `refs/gitpulse/turns/<key>/<stamp>`. Three writers reach
+//!   [`capture_and_record_turn_checkpoint`], each behind the person's own switch
+//!   and all of them off by default. (1) On macOS the desktop app process
+//!   (`serve_turn_checkpoint`), asked by the decide-only hook, which only sends
 //!   `Request::RecordTurnCheckpoint` over the UID-authenticated single-instance
-//!   mailbox and only when `turn_checkpoints.enabled` is set (off by default).
+//!   mailbox and only when `turn_checkpoints.enabled` is set. (2) Elsewhere there
+//!   is no such mailbox, so the agent's hook process writes the checkpoint
+//!   itself, only for a trusted repository and only when
+//!   `turn_checkpoints.hook_writes` is set as well: a settings file that says
+//!   `enabled` alone starts nothing there. (3) The app, for a local Mavi thread,
+//!   when `turn_checkpoints.mavi` is set as well.
 //!   The app does not trust the hook for that: `serve_turn_checkpoint` reads
 //!   the setting itself and, when it is off or unreadable, answers `skipped`
 //!   before any Git process, ref or ledger row, so a hook of another version
@@ -66,7 +73,12 @@
 //!   alphabet.
 //! - Concurrency: a per-worktree capture guard, not the repository mutation
 //!   lock, so a long capture never blocks a user's commit. A second request for
-//!   a worktree whose capture is running is answered `coalesced`.
+//!   a worktree whose capture is running is answered `coalesced`. The guard is
+//!   also a file lock in the worktree's own Git directory, because a hook
+//!   process and the app can capture the same worktree; a lock that cannot be
+//!   opened is `failed`, never an unlocked capture. A caller that stops waiting
+//!   passes `commit_by`, after which no ref is created: files read late are not
+//!   the files at the turn boundary.
 
 use crate::harness::HostCommand;
 use std::collections::{BTreeMap, BTreeSet, HashSet};
@@ -83,7 +95,7 @@ use sha2::{Digest, Sha256};
 use crate::engine::git_cli::find_git_root;
 use crate::engine::git_cli::{
     git_captured, git_captured_with_stdin, git_text_capped, git_with_index, resolve_git_common_dir,
-    validate_repo, validate_repo_git_safe,
+    resolve_git_dir, validate_repo, validate_repo_git_safe,
 };
 use crate::engine::git_writer::{
     absent_oid_for_len, is_full_oid, validate_oid, validate_ref_name, worktree_mutation_lock,
@@ -122,6 +134,14 @@ const MAX_TOUCHED_FILES: usize = 64;
 const MAX_SESSION_CHARS: usize = 96;
 const KEY_HEX_CHARS: usize = 16;
 const STAMP_DIGITS: usize = 16;
+/// The lock file in a worktree's own Git directory that a capture holds. It is
+/// never removed: removing it would let two captures lock two files.
+const CAPTURE_LOCK_FILE: &str = "waylode-turn-checkpoint.lock";
+/// The names of the private index files, all in one directory.
+const INDEX_PREFIX: &str = "gitpulse-turn-index-";
+/// How old a private index must be before a later capture removes it. A hook
+/// process can exit in the middle of a capture, and then nothing else does.
+const STALE_INDEX_AGE: Duration = Duration::from_secs(24 * 3600);
 /// Retries of the create-only ref when the stamp is already taken.
 const REF_CREATE_ATTEMPTS: usize = 8;
 
@@ -337,6 +357,8 @@ pub struct CaptureConfig {
     /// Where the private index is created; the user cache directory, else the
     /// system temporary directory, when absent.
     pub index_dir: Option<PathBuf>,
+    /// No ref is created after this moment; the capture is `skipped` then.
+    pub commit_by: Option<Instant>,
     /// `Ok(true)` when the bytes carry a credential shape; `Err` when the scan
     /// could not run.
     pub scanner: fn(&[u8]) -> Result<bool, String>,
@@ -354,6 +376,7 @@ impl CaptureConfig {
             max_untracked_bytes: MAX_UNTRACKED_BYTES,
             scan_budget: SCAN_BUDGET,
             index_dir: None,
+            commit_by: None,
             scanner: scan_for_secrets,
             #[cfg(test)]
             inject_failure: None,
@@ -414,25 +437,65 @@ fn running() -> &'static Mutex<HashSet<PathBuf>> {
     RUNNING.get_or_init(|| Mutex::new(HashSet::new()))
 }
 
-/// Held for the length of one capture of one worktree.
-struct CaptureGuard(PathBuf);
+/// Held for the length of one capture of one worktree, against this process and
+/// every other.
+struct CaptureGuard {
+    worktree: PathBuf,
+    /// `None` only while the guard is being taken.
+    file: Option<std::fs::File>,
+}
 
 impl CaptureGuard {
-    fn try_acquire(worktree: &Path) -> Option<Self> {
-        let mut set = running()
+    /// `Ok(None)` when another capture of `worktree` is running.
+    fn try_acquire(worktree: &Path) -> Result<Option<Self>, String> {
+        let free = running()
             .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        set.insert(worktree.to_path_buf())
-            .then(|| CaptureGuard(worktree.to_path_buf()))
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .insert(worktree.to_path_buf());
+        if !free {
+            return Ok(None);
+        }
+        // From here on, dropping `guard` gives the worktree back.
+        let mut guard = CaptureGuard {
+            worktree: worktree.to_path_buf(),
+            file: None,
+        };
+        let path = resolve_git_dir(worktree)
+            .map_err(|e| e.message().to_string())?
+            .join(CAPTURE_LOCK_FILE);
+        let mut options = std::fs::OpenOptions::new();
+        options.read(true).write(true).create(true).truncate(false);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.mode(0o600);
+        }
+        let refused =
+            |e: std::io::Error| format!("cannot lock {} for a capture: {e}", path.display());
+        let file = options.open(&path).map_err(refused)?;
+        match file.try_lock() {
+            Ok(()) => {
+                guard.file = Some(file);
+                Ok(Some(guard))
+            }
+            Err(std::fs::TryLockError::WouldBlock) => Ok(None),
+            Err(std::fs::TryLockError::Error(e)) => Err(refused(e)),
+        }
     }
 }
 
 impl Drop for CaptureGuard {
     fn drop(&mut self) {
+        // Unlocked by name, not by closing: a child process that was forked at
+        // this moment still holds a copy of the open file. Before the set, so
+        // that a thread that finds the worktree free finds the file free too.
+        if let Some(file) = self.file.take() {
+            let _ = file.unlock();
+        }
         running()
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .remove(&self.0);
+            .remove(&self.worktree);
     }
 }
 
@@ -452,9 +515,10 @@ impl TempIndex {
         };
         std::fs::create_dir_all(&dir)
             .map_err(|e| format!("cannot create {}: {e}", dir.display()))?;
+        remove_stale_indexes(&dir, std::time::SystemTime::now());
         static SEQUENCE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
         let name = format!(
-            "gitpulse-turn-index-{}-{}-{}",
+            "{INDEX_PREFIX}{}-{}-{}",
             std::process::id(),
             std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
@@ -518,6 +582,34 @@ impl Drop for TempIndex {
         let mut lock = self.path.clone().into_os_string();
         lock.push(".lock");
         let _ = std::fs::remove_file(PathBuf::from(lock));
+    }
+}
+
+/// Removes the private indexes, and their `.lock` files, that a process left
+/// behind [`STALE_INDEX_AGE`] ago. Their age is read from their name: the file's
+/// own time is that of the index it was copied from, which can be much older
+/// than a capture that is running now.
+fn remove_stale_indexes(dir: &Path, now: std::time::SystemTime) {
+    let Some(oldest) = now
+        .duration_since(std::time::UNIX_EPOCH)
+        .ok()
+        .and_then(|now| now.checked_sub(STALE_INDEX_AGE))
+    else {
+        return;
+    };
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let made_at = name
+            .to_str()
+            .and_then(|name| name.strip_prefix(INDEX_PREFIX))
+            .and_then(|rest| rest.split('-').nth(1))
+            .and_then(|nanos| nanos.parse::<u128>().ok());
+        if made_at.is_some_and(|made_at| made_at < oldest.as_nanos()) {
+            let _ = std::fs::remove_file(entry.path());
+        }
     }
 }
 
@@ -1033,12 +1125,16 @@ pub fn capture_turn_checkpoint(
             )
         }
     };
-    let Some(_guard) = CaptureGuard::try_acquire(&repo) else {
-        return CaptureResult::bare(
-            CaptureOutcome::Coalesced,
-            request.event,
-            Some("a capture of this worktree is already running".into()),
-        );
+    let _guard = match CaptureGuard::try_acquire(&repo) {
+        Ok(Some(guard)) => guard,
+        Ok(None) => {
+            return CaptureResult::bare(
+                CaptureOutcome::Coalesced,
+                request.event,
+                Some("a capture of this worktree is already running".into()),
+            )
+        }
+        Err(why) => return CaptureResult::bare(CaptureOutcome::Failed, request.event, Some(why)),
     };
     match capture_inner(&repo, request, cfg) {
         Ok(result) => result,
@@ -1151,6 +1247,11 @@ fn capture_inner(
         let stamp = stamp_text(stamp_ms);
         let ref_name = ref_for(&line.key, &stamp);
         validate_ref_name(&ref_name).map_err(|e| Stop::Fail(e.message().to_string()))?;
+        if cfg.commit_by.is_some_and(|by| Instant::now() >= by) {
+            return Err(Stop::Skip(
+                "it took too long: the files may be later than the turn boundary".into(),
+            ));
+        }
         match create_ref_exclusive(repo, &ref_name, &commit, absent) {
             Ok(()) => {
                 created = Some((stamp, ref_name));
@@ -2238,6 +2339,49 @@ pub fn restore_turn_checkpoint(
     })
 }
 
+// ── capture with its ledger row ───────────────────────────────────────────────
+
+/// Takes one checkpoint and writes the ledger row that names its outcome. The
+/// caller has already read the person's switch and, for a hook, checked that the
+/// repository is trusted.
+pub(crate) fn capture_and_record_turn_checkpoint(
+    root: &str,
+    request: &CaptureRequest<'_>,
+    cfg: &CaptureConfig,
+) -> CaptureResult {
+    let result = capture_turn_checkpoint(root, request, cfg);
+    crate::ledger::record_turn_checkpoint_event(
+        root,
+        request.session_id,
+        result.event.as_str(),
+        result.outcome.as_str(),
+        result.reason.as_deref(),
+        result.ref_name.as_deref(),
+        result.head.as_deref(),
+        &serde_json::json!({
+            "untracked_found": result.omissions.untracked_found,
+            "untracked_admitted": result.omissions.untracked_admitted,
+            "untracked_omitted": result.omissions.untracked_omitted(),
+            "env_files": result.omissions.env_files,
+            "secret_flagged": result.omissions.secret_flagged,
+            "unreadable_or_special": result.omissions.unreadable_or_special,
+            "too_large": result.omissions.too_large,
+            "database_files": result.omissions.database_files,
+            "nested_repos": result.omissions.nested_repos,
+            "tool_state": result.omissions.tool_state,
+            "wholesale": result.omissions.wholesale,
+            "wholesale_detail": result.omissions.wholesale_detail,
+            "cap_files": result.omissions.cap_files,
+            "cap_bytes": result.omissions.cap_bytes,
+            "found_bytes": result.omissions.found_bytes,
+            "pruned": result.pruned,
+            "prune_error": result.prune_error,
+        }),
+        cfg.now_ms,
+    );
+    result
+}
+
 // ── the app-side handler ──────────────────────────────────────────────────────
 
 /// Handles [`crate::desktop::instance::Request::RecordTurnCheckpoint`] inside
@@ -2283,44 +2427,14 @@ pub(crate) fn serve_turn_checkpoint_with(
     let root = find_git_root(Path::new(cwd))
         .map(|p| p.to_string_lossy().into_owned())
         .unwrap_or_else(|| cwd.clone());
-    let cfg = CaptureConfig::production();
-    let result = capture_turn_checkpoint(
+    let result = capture_and_record_turn_checkpoint(
         &root,
         &CaptureRequest {
             event,
             session_id: session_id.as_deref(),
             label: label.as_deref(),
         },
-        &cfg,
-    );
-    crate::ledger::record_turn_checkpoint_event(
-        &root,
-        session_id.as_deref(),
-        result.event.as_str(),
-        result.outcome.as_str(),
-        result.reason.as_deref(),
-        result.ref_name.as_deref(),
-        result.head.as_deref(),
-        &serde_json::json!({
-            "untracked_found": result.omissions.untracked_found,
-            "untracked_admitted": result.omissions.untracked_admitted,
-            "untracked_omitted": result.omissions.untracked_omitted(),
-            "env_files": result.omissions.env_files,
-            "secret_flagged": result.omissions.secret_flagged,
-            "unreadable_or_special": result.omissions.unreadable_or_special,
-            "too_large": result.omissions.too_large,
-            "database_files": result.omissions.database_files,
-            "nested_repos": result.omissions.nested_repos,
-            "tool_state": result.omissions.tool_state,
-            "wholesale": result.omissions.wholesale,
-            "wholesale_detail": result.omissions.wholesale_detail,
-            "cap_files": result.omissions.cap_files,
-            "cap_bytes": result.omissions.cap_bytes,
-            "found_bytes": result.omissions.found_bytes,
-            "pruned": result.pruned,
-            "prune_error": result.prune_error,
-        }),
-        cfg.now_ms,
+        &CaptureConfig::production(),
     );
     serde_json::to_value(&result).map_err(|e| e.to_string())
 }

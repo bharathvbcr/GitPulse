@@ -85,13 +85,16 @@ describe("thread records in storage", () => {
     writeThreadRecords(storage, [
       record("codex", { backend: "codex", launcherId: "stray", lastActivityAt: 4 }),
       record("acp", { backend: "acp", launcherId: "opencode", lastActivityAt: 3 }),
+      record("manvi", { backend: "manvi", lastActivityAt: 2.5 }),
       record("claude", { backend: "claude", lastActivityAt: 2 }),
       record("odd", { backend: "other" as never, lastActivityAt: 1 }),
     ]);
-    const [codex, acp, claude, odd] = readThreadRecords(storage);
+    const [codex, acp, manvi, claude, odd] = readThreadRecords(storage);
     expect(codex).toMatchObject({ key: "codex", backend: "codex" });
     expect(codex).not.toHaveProperty("launcherId");
     expect(acp).toMatchObject({ key: "acp", backend: "acp", launcherId: "opencode" });
+    // Readable whether or not Manvi threads are turned on.
+    expect(manvi).toMatchObject({ key: "manvi", backend: "manvi" });
     expect(claude).not.toHaveProperty("backend");
     // Not kept as Claude Code: resuming it would start a different agent.
     expect(odd).toBeUndefined();

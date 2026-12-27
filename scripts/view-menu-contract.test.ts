@@ -295,7 +295,7 @@ describe("no two native menu items claim the same accelerator", () => {
     // Screen reader mode stops the event at the terminal without cancelling it,
     // so the page's own Ctrl+R has to be cancelled there too.
     const session = readFileSync(new URL("../src/lib/components/TerminalSession.svelte", import.meta.url), "utf8");
-    expect(session).toContain("if (offMacMenuChord(domEvent)) domEvent.preventDefault();");
+    expect(session).toContain("if (offMacMenuKey(domEvent)) domEvent.preventDefault();");
     // Through the menu's own handlers, so a disabled item stays disabled.
     expect(handler).toContain("runMenuItem({ id: menuChord, repo_path: get(repoStore).currentPath })");
     expect(app).toMatch(

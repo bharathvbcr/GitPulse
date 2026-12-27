@@ -684,6 +684,39 @@ where
     }))
 }
 
+/// What the CI watch asks GitHub about beyond the branches of tasks.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct CiWatchSettings {
+    /// When true, the `mavi/` branches of recent local Mavi threads are watched
+    /// too, and a finished run raises a notification. Off by default: it asks
+    /// GitHub about repositories nothing else would.
+    #[serde(default)]
+    pub mavi_branches: bool,
+    /// Unknown keys from newer builds, preserved across round-trips.
+    #[serde(flatten, default)]
+    pub extra: serde_json::Map<String, serde_json::Value>,
+}
+
+impl CiWatchSettings {
+    pub fn is_default(&self) -> bool {
+        *self == Self::default()
+    }
+}
+
+fn lenient_ci_watch<'de, D>(deserializer: D) -> Result<CiWatchSettings, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let raw = serde_json::Value::deserialize(deserializer)?;
+    Ok(serde_json::from_value(raw).unwrap_or_else(|error| {
+        log::warn!(
+            target: "tool_config",
+            "ignoring unreadable ci_watch block, Mavi branches are not watched: {error}"
+        );
+        CiWatchSettings::default()
+    }))
+}
+
 /// Opt-in commit message provenance trailer settings.
 ///
 /// Off by default so generated commit messages stay trailer-free unless the
@@ -1828,12 +1861,19 @@ where
 ///
 /// Off unless turned on: a checkpoint hashes the worktree's files, so it is
 /// the person's choice, never a default. A block this cannot read is read as
-/// off, and says so in the log. No UI sets it yet; write the key by hand:
-/// `{ "turn_checkpoints": { "enabled": true } }`.
+/// off, and says so in the log.
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
 pub struct TurnCheckpointSettings {
     #[serde(default)]
     pub enabled: bool,
+    /// Off macOS, whether the agent's hook process may write the checkpoint
+    /// itself, there being no app to ask. Its own consent, so that `enabled` in
+    /// a file shared with a Mac, or in a policy, starts nothing here.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub hook_writes: bool,
+    /// Whether local Mavi threads are captured too, at each turn's two ends.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub mavi: bool,
     /// Unknown keys from newer builds, preserved across round-trips.
     #[serde(flatten, default)]
     pub extra: serde_json::Map<String, serde_json::Value>,
@@ -1842,6 +1882,16 @@ pub struct TurnCheckpointSettings {
 impl TurnCheckpointSettings {
     pub fn is_default(&self) -> bool {
         *self == Self::default()
+    }
+
+    /// Whether agent turns are captured on this system.
+    pub fn captures(&self) -> bool {
+        self.enabled && (cfg!(target_os = "macos") || self.hook_writes)
+    }
+
+    /// Whether the turns of local Mavi threads are.
+    pub fn captures_mavi(&self) -> bool {
+        self.captures() && self.mavi
     }
 }
 
@@ -1920,6 +1970,162 @@ where
             }
         }),
     )
+}
+
+/// What an agent may start on its own, by a kickoff or in a child terminal
+/// (`agent_starts` in `tools.json`). Off unless turned on.
+///
+/// A file without the block, or one that cannot be read at all, is off. A block
+/// that is there and cannot be read counts as on: a person who wrote it meant to
+/// restrict something. Like [`ReviewGateSettings`] it is then written back as it
+/// was.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct AgentStartSettings {
+    /// Refuse an agent that starts one which may do more than it can.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub hold_to_caller: bool,
+    /// Limit how many agents agents start, and how often a card is verified by
+    /// itself. The numbers below only count while this is on.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub limits: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub per_minute: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub per_task: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub depth: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub checks_per_card: Option<u32>,
+    /// Unknown keys from newer builds, preserved across round-trips.
+    #[serde(flatten, default)]
+    pub extra: serde_json::Map<String, serde_json::Value>,
+    #[serde(skip)]
+    pub unreadable: bool,
+    #[serde(skip)]
+    pub raw: Option<serde_json::Value>,
+}
+
+/// How many agents agents may start by a kickoff.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct StartLimits {
+    /// In any 60 seconds.
+    pub per_minute: u32,
+    /// For one task, since the app opened.
+    pub per_task: u32,
+    /// How many kickoffs deep an agent may be.
+    pub depth: u32,
+}
+
+impl AgentStartSettings {
+    // Mirrored by `agentStarts` in `externalTools.ts`.
+    const DEFAULT_PER_MINUTE: u32 = 6;
+    const DEFAULT_PER_TASK: u32 = 8;
+    const DEFAULT_DEPTH: u32 = 2;
+    const DEFAULT_CHECKS_PER_CARD: u32 = 3;
+
+    pub fn is_default(&self) -> bool {
+        *self == Self::default()
+    }
+
+    pub fn holds_to_caller(&self) -> bool {
+        self.unreadable || self.hold_to_caller
+    }
+
+    pub fn is_limited(&self) -> bool {
+        self.unreadable || self.limits
+    }
+
+    /// The limits in force on kickoffs; none unless they are on.
+    pub fn start_limits(&self) -> Option<StartLimits> {
+        let limit = |set: Option<u32>, default: u32| set.unwrap_or(default).clamp(1, 100);
+        self.is_limited().then(|| StartLimits {
+            per_minute: limit(self.per_minute, Self::DEFAULT_PER_MINUTE),
+            per_task: limit(self.per_task, Self::DEFAULT_PER_TASK),
+            depth: limit(self.depth, Self::DEFAULT_DEPTH),
+        })
+    }
+
+    /// How many automatic checks one card gets; no limit unless they are on.
+    pub fn check_limit(&self) -> Option<u32> {
+        self.is_limited().then(|| {
+            self.checks_per_card
+                .unwrap_or(Self::DEFAULT_CHECKS_PER_CARD)
+                .clamp(1, 100)
+        })
+    }
+
+    /// This block with what it amounts to spelled out, so that one key of a
+    /// block nobody could read can be set without loosening the others.
+    pub(crate) fn readable(&self) -> Self {
+        if !self.unreadable {
+            return self.clone();
+        }
+        Self {
+            hold_to_caller: true,
+            limits: true,
+            ..Self::default()
+        }
+    }
+}
+
+fn write_agent_starts<S>(settings: &AgentStartSettings, serializer: S) -> Result<S::Ok, S::Error>
+where
+    S: serde::Serializer,
+{
+    match (&settings.raw, settings.unreadable) {
+        (Some(raw), true) => raw.serialize(serializer),
+        _ => settings.serialize(serializer),
+    }
+}
+
+fn lenient_agent_starts<'de, D>(deserializer: D) -> Result<AgentStartSettings, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let raw = serde_json::Value::deserialize(deserializer)?;
+    if raw.is_null() {
+        return Ok(AgentStartSettings::default());
+    }
+    Ok(serde_json::from_value(raw.clone()).unwrap_or_else(|error| {
+        log::warn!(
+            target: "tool_config",
+            "unreadable agent_starts block; its restrictions count as on until it is fixed: {error}"
+        );
+        AgentStartSettings {
+            unreadable: true,
+            raw: Some(raw),
+            ..AgentStartSettings::default()
+        }
+    }))
+}
+
+/// Where changes are sent for an AI review, as the person confirmed it.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct AiReviewRoute {
+    /// Who answers: `anthropic` or `local` through Manvi, or `loopback`.
+    pub provider: String,
+    pub model: String,
+    /// The service or address, as it was named to the person.
+    pub destination: String,
+}
+
+/// Repositories (by canonical common Git directory) whose finished agent runs
+/// are reviewed with AI on their own, each with the one destination that was
+/// confirmed for it. An entry that cannot be read is "off": it names nowhere
+/// anybody agreed to send changes to.
+fn lenient_ai_review_ended_runs<'de, D>(
+    deserializer: D,
+) -> Result<std::collections::BTreeMap<String, AiReviewRoute>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let raw = serde_json::Value::deserialize(deserializer)?;
+    Ok(raw
+        .as_object()
+        .into_iter()
+        .flatten()
+        .filter_map(|(dir, route)| Some((dir.clone(), serde_json::from_value(route.clone()).ok()?)))
+        .collect())
 }
 
 /// Background work the person can turn off from Settings → Features, by id.
@@ -2644,6 +2850,53 @@ pub struct ToolConfig {
         skip_serializing_if = "CommitTrailerSettings::is_default"
     )]
     pub commit_trailers: CommitTrailerSettings,
+    /// What the CI watch asks about beyond the branches of tasks. Off by default.
+    #[serde(
+        default,
+        deserialize_with = "lenient_ci_watch",
+        skip_serializing_if = "CiWatchSettings::is_default"
+    )]
+    pub ci_watch: CiWatchSettings,
+    /// Whether Waylode's Cursor plugin judges each shell command. Off by
+    /// default; only a real `true` turns it on.
+    #[serde(
+        default,
+        deserialize_with = "lenient_opt_in",
+        skip_serializing_if = "std::ops::Not::not"
+    )]
+    pub cursor_command_gate: bool,
+    /// What an agent may start on its own. Off by default.
+    #[serde(
+        default,
+        deserialize_with = "lenient_agent_starts",
+        serialize_with = "write_agent_starts",
+        skip_serializing_if = "AgentStartSettings::is_default"
+    )]
+    pub agent_starts: AgentStartSettings,
+    /// Whether pull requests offer a review by Manvi, which sends their changes
+    /// to a model. Off by default; only a real `true` turns it on.
+    #[serde(
+        default,
+        deserialize_with = "lenient_opt_in",
+        skip_serializing_if = "std::ops::Not::not"
+    )]
+    pub manvi_pr_review: bool,
+    /// Whether a Mavi thread that hit its usage limit continues by itself once
+    /// the limit has reset. Off by default; only a real `true` turns it on.
+    #[serde(
+        default,
+        deserialize_with = "lenient_opt_in",
+        skip_serializing_if = "std::ops::Not::not"
+    )]
+    pub continue_after_usage_limit: bool,
+    /// Whether Mavi offers threads that Manvi runs, on the model it is set to
+    /// use. Off by default; only a real `true` turns it on.
+    #[serde(
+        default,
+        deserialize_with = "lenient_opt_in",
+        skip_serializing_if = "std::ops::Not::not"
+    )]
+    pub mavi_manvi_threads: bool,
     /// Whether an agent attempt's merge needs a recorded review.
     #[serde(
         default,
@@ -2652,6 +2905,13 @@ pub struct ToolConfig {
         skip_serializing_if = "ReviewGateSettings::is_default"
     )]
     pub review_gate: ReviewGateSettings,
+    /// Repositories whose finished runs are reviewed with AI on their own.
+    #[serde(
+        default,
+        deserialize_with = "lenient_ai_review_ended_runs",
+        skip_serializing_if = "std::collections::BTreeMap::is_empty"
+    )]
+    pub ai_review_ended_runs: std::collections::BTreeMap<String, AiReviewRoute>,
     /// Features the person turned off (spec 005). Absent means all enabled.
     #[serde(
         default,
@@ -2943,7 +3203,14 @@ impl Default for ToolConfig {
             agent_launch: StoredAgentLaunch::default(),
             lappi: LappiSettings::default(),
             commit_trailers: CommitTrailerSettings::default(),
+            ci_watch: CiWatchSettings::default(),
+            cursor_command_gate: false,
+            agent_starts: AgentStartSettings::default(),
+            manvi_pr_review: false,
+            continue_after_usage_limit: false,
+            mavi_manvi_threads: false,
             review_gate: ReviewGateSettings::default(),
+            ai_review_ended_runs: std::collections::BTreeMap::new(),
             features: FeatureSettings::default(),
             verify_status: VerifyStatusSettings::default(),
             host_load: HostLoadSettings::default(),
@@ -4518,6 +4785,8 @@ fn while_policy_unknown(own: ToolConfig) -> ToolConfig {
         review_gate: own.review_gate,
         features: own.features,
         turn_checkpoints: own.turn_checkpoints,
+        cursor_command_gate: own.cursor_command_gate,
+        agent_starts: own.agent_starts,
         ..ToolConfig::default()
     };
     cfg.mcp.devmap &= own.mcp.devmap;
@@ -5187,9 +5456,11 @@ fn confirm_executable_changes(
 ///
 /// The page sends back a whole config it may have read a while ago, so the
 /// `browser` block stays as it is on disk: only [`save_browser_settings`]
-/// changes it, and an old copy cannot lift the limit. The person's yes to Claude
-/// for the steward is kept the same way: only [`set_manvi_steward_settings`]
-/// records an answer.
+/// changes it, and an old copy cannot lift the limit. Two more are kept the same
+/// way. The person's yes to Claude for the steward: only
+/// [`set_manvi_steward_settings`] records an answer. And `ai_review_ended_runs`:
+/// only [`set_ai_review_ended_runs`] writes it, after a destination was
+/// confirmed, and an old copy cannot turn it back on.
 pub fn save_confirmed(
     config: &ToolConfig,
     confirm: &dyn Fn(&str, &str) -> bool,
@@ -5219,11 +5490,25 @@ pub fn save_confirmed_from(
             // Without the person's file, a value a policy enforced when `base`
             // was read cannot be told from their own.
             let own = own.as_ref().map_err(Clone::clone)?;
+            // An old copy must not start captures that were turned off since.
+            if next.turn_checkpoints == base.turn_checkpoints {
+                next.turn_checkpoints = own.turn_checkpoints.clone();
+            }
+            if next.continue_after_usage_limit == base.continue_after_usage_limit {
+                next.continue_after_usage_limit = own.continue_after_usage_limit;
+            }
+            if next.mavi_manvi_threads == base.mavi_manvi_threads {
+                next.mavi_manvi_threads = own.mavi_manvi_threads;
+            }
             policy_locks::ActiveLocks::keep_unedited(next, base, own);
         }
         next.manvi_steward.claude_allowed = own
             .as_ref()
             .is_ok_and(|cfg| cfg.manvi_steward.claude_allowed);
+        next.ai_review_ended_runs = own
+            .as_ref()
+            .map(|cfg| cfg.ai_review_ended_runs.clone())
+            .unwrap_or_default();
         next.browser = own.map_or(BrowserSettings { local_only: true }, |cfg| cfg.browser);
         Ok(())
     })
@@ -5723,6 +6008,53 @@ pub fn commit_trailer_settings() -> CommitTrailerSettings {
     load_or_default().commit_trailers
 }
 
+/// Whether the CI watch follows the branches of Mavi threads. Off on any read
+/// error: an unreadable file must not start asking GitHub.
+pub fn ci_watch_mavi_branches() -> bool {
+    load_or_default().ci_watch.mavi_branches
+}
+
+/// Whether Waylode's Cursor plugin judges shell commands. Off on any read
+/// error, as an unreadable file must not start refusing anything; a value the
+/// organization policy locks holds either way.
+pub fn cursor_command_gate() -> bool {
+    load_or_default().cursor_command_gate
+}
+
+/// What agents may start on their own. A `tools.json` that is missing or cannot
+/// be read restricts nothing; a value the organization policy locks holds either
+/// way.
+pub fn agent_starts() -> AgentStartSettings {
+    load_or_default().agent_starts
+}
+
+/// [`cursor_command_gate`] to be shown: `None` when it is off only because
+/// `tools.json` cannot be read.
+pub fn cursor_command_gate_shown() -> Option<bool> {
+    match load() {
+        Ok(cfg) => Some(cfg.cursor_command_gate),
+        Err(_) => cursor_command_gate().then_some(true),
+    }
+}
+
+/// Whether pull requests may be sent to Manvi for a review. A file that cannot
+/// be read is "no".
+pub fn manvi_pr_review() -> bool {
+    load().is_ok_and(|cfg| cfg.manvi_pr_review)
+}
+
+/// Whether a Mavi thread that hit its usage limit continues by itself. A file
+/// that cannot be read is "no".
+pub fn continue_after_usage_limit() -> bool {
+    load().is_ok_and(|cfg| cfg.continue_after_usage_limit)
+}
+
+/// Whether Mavi offers threads that Manvi runs. A file that cannot be read is
+/// "no".
+pub fn mavi_manvi_threads() -> bool {
+    load().is_ok_and(|cfg| cfg.mavi_manvi_threads)
+}
+
 /// Whether the agent-output review gate applies to the repository whose
 /// canonical common Git directory is `common_dir`.
 ///
@@ -5739,6 +6071,34 @@ pub fn review_gate_enabled(common_dir: &str) -> Result<bool, String> {
         .get(common_dir)
         .copied()
         .unwrap_or(settings.default_on))
+}
+
+/// Where finished agent runs of the repository at `common_dir` are sent for an
+/// AI review on their own, or `None` while that is off.
+pub fn ai_review_ended_runs(common_dir: &str) -> Result<Option<AiReviewRoute>, String> {
+    Ok(load()?.ai_review_ended_runs.remove(common_dir))
+}
+
+/// Whether any repository has that on. A file that cannot be read is "no".
+pub fn any_ai_review_ended_runs() -> bool {
+    load().is_ok_and(|cfg| !cfg.ai_review_ended_runs.is_empty())
+}
+
+/// Turns it on for one repository with the destination that was confirmed, or
+/// off with `None`.
+pub fn set_ai_review_ended_runs(
+    common_dir: &str,
+    route: Option<AiReviewRoute>,
+) -> Result<(), String> {
+    update(|cfg| {
+        match route {
+            Some(route) => cfg
+                .ai_review_ended_runs
+                .insert(common_dir.to_string(), route),
+            None => cfg.ai_review_ended_runs.remove(common_dir),
+        };
+        Ok(())
+    })
 }
 
 pub fn review_gate_settings() -> Result<ReviewGateSettings, String> {
@@ -6099,10 +6459,22 @@ pub fn turn_checkpoint_settings_in(dir: &Path) -> TurnCheckpointSettings {
 
 /// Turns turn checkpoints on or off. Only the switch changes: keys a newer
 /// build stored beside it ([`TurnCheckpointSettings::extra`]) are kept, which
-/// replacing the whole block would drop on every save.
+/// replacing the whole block would drop on every save. Off macOS the switch
+/// says that the hook writes them, so that is stored with it.
 pub fn set_turn_checkpoints_enabled(enabled: bool) -> Result<(), String> {
     update(|cfg| {
         cfg.turn_checkpoints.enabled = enabled;
+        if !cfg!(target_os = "macos") {
+            cfg.turn_checkpoints.hook_writes = enabled;
+        }
+        Ok(())
+    })
+}
+
+/// Turns the capture of local Mavi threads on or off, and nothing else.
+pub fn set_turn_checkpoints_mavi(enabled: bool) -> Result<(), String> {
+    update(|cfg| {
+        cfg.turn_checkpoints.mavi = enabled;
         Ok(())
     })
 }
@@ -6988,6 +7360,132 @@ mod tests {
         });
     }
 
+    #[test]
+    fn pull_request_reviews_by_manvi_are_on_only_for_a_real_true() {
+        with_temp_config(|path| {
+            assert!(!manvi_pr_review());
+            for (raw, on) in [
+                (r#"{"version":1,"manvi_pr_review":true}"#, true),
+                (r#"{"version":1,"manvi_pr_review":"yes"}"#, false),
+                (r#"{"version":1,"manvi_pr_review":true"#, false),
+            ] {
+                write_raw(path, raw);
+                assert_eq!(manvi_pr_review(), on, "{raw}");
+            }
+            // Another setting saved from a page read while this was on.
+            write_raw(path, r#"{"version":1,"manvi_pr_review":true}"#);
+            let base = load().unwrap();
+            write_raw(path, r#"{"version":1}"#);
+            let mut next = base.clone();
+            next.cursor_command_gate = true;
+            save_confirmed_from(&next, Some(&base), &|_, _| true).unwrap();
+            assert!(load().unwrap().cursor_command_gate);
+            assert!(!manvi_pr_review(), "an old copy turned it on");
+        });
+    }
+
+    #[test]
+    fn threads_continue_after_a_usage_limit_only_for_a_real_true() {
+        with_temp_config(|path| {
+            assert!(!continue_after_usage_limit());
+            for (raw, on) in [
+                (r#"{"version":1,"continue_after_usage_limit":true}"#, true),
+                (r#"{"version":1,"continue_after_usage_limit":"yes"}"#, false),
+                (r#"{"version":1,"continue_after_usage_limit":true"#, false),
+            ] {
+                write_raw(path, raw);
+                assert_eq!(continue_after_usage_limit(), on, "{raw}");
+            }
+            // Another setting saved from a page read while this was on.
+            write_raw(path, r#"{"version":1,"continue_after_usage_limit":true}"#);
+            let base = load().unwrap();
+            write_raw(path, r#"{"version":1}"#);
+            let mut next = base.clone();
+            next.cursor_command_gate = true;
+            save_confirmed_from(&next, Some(&base), &|_, _| true).unwrap();
+            assert!(!continue_after_usage_limit(), "an old copy turned it on");
+            // The page's own change is kept.
+            let base = load().unwrap();
+            let mut next = base.clone();
+            next.continue_after_usage_limit = true;
+            save_confirmed_from(&next, Some(&base), &|_, _| true).unwrap();
+            assert!(continue_after_usage_limit());
+        });
+    }
+
+    #[test]
+    fn mavi_offers_manvi_threads_only_for_a_real_true() {
+        with_temp_config(|path| {
+            assert!(!mavi_manvi_threads());
+            for (raw, on) in [
+                (r#"{"version":1,"mavi_manvi_threads":true}"#, true),
+                (r#"{"version":1,"mavi_manvi_threads":1}"#, false),
+                (r#"{"version":1,"mavi_manvi_threads":true"#, false),
+            ] {
+                write_raw(path, raw);
+                assert_eq!(mavi_manvi_threads(), on, "{raw}");
+            }
+            // Another setting saved from a page read while this was on.
+            write_raw(path, r#"{"version":1,"mavi_manvi_threads":true}"#);
+            let base = load().unwrap();
+            write_raw(path, r#"{"version":1}"#);
+            let mut next = base.clone();
+            next.cursor_command_gate = true;
+            save_confirmed_from(&next, Some(&base), &|_, _| true).unwrap();
+            assert!(!mavi_manvi_threads(), "an old copy turned it on");
+        });
+    }
+
+    #[test]
+    fn automatic_ai_review_is_off_until_a_destination_is_confirmed_for_the_repository() {
+        with_temp_config(|path| {
+            assert!(!any_ai_review_ended_runs());
+            let route = AiReviewRoute {
+                provider: "anthropic".into(),
+                model: "m".into(),
+                destination: "Claude API via Manvi".into(),
+            };
+            set_ai_review_ended_runs("/repo/.git", Some(route.clone())).unwrap();
+            assert_eq!(ai_review_ended_runs("/repo/.git").unwrap(), Some(route));
+            assert_eq!(ai_review_ended_runs("/other/.git").unwrap(), None);
+            set_ai_review_ended_runs("/repo/.git", None).unwrap();
+            assert!(!any_ai_review_ended_runs());
+            assert!(!fs::read_to_string(path)
+                .unwrap()
+                .contains("ai_review_ended_runs"));
+            // Neither a bare switch nor a broken file is a confirmation.
+            for raw in [
+                r#"{"version":1,"ai_review_ended_runs":true}"#,
+                r#"{"version":1,"ai_review_ended_runs":{"/repo/.git":true}}"#,
+                r#"{"version":1,"ai_review_ended_runs":{"/repo/.git":{"model":"m"}}}"#,
+                "{",
+            ] {
+                write_raw(path, raw);
+                assert!(!any_ai_review_ended_runs(), "{raw}");
+            }
+        });
+    }
+
+    #[test]
+    fn a_page_saving_a_config_never_turns_automatic_ai_review_on() {
+        with_temp_config(|path| {
+            let route = AiReviewRoute {
+                provider: "anthropic".into(),
+                model: "m".into(),
+                destination: "Claude API via Manvi".into(),
+            };
+            set_ai_review_ended_runs("/repo/.git", Some(route)).unwrap();
+            let on = load().unwrap();
+            set_ai_review_ended_runs("/repo/.git", None).unwrap();
+            let off = load().unwrap();
+            save_confirmed_from(&on, Some(&off), &|_, _| true).unwrap();
+            assert!(!any_ai_review_ended_runs(), "an old copy turned it on");
+            write_raw(path, "{ not json");
+            save_confirmed(&on, &|_, _| true).unwrap();
+            assert!(!any_ai_review_ended_runs(), "a broken file turned it on");
+        });
+    }
+
     /// An unreadable gate setting is an error, never "off", and saving any
     /// other setting writes it back as it was rather than as the default.
     #[test]
@@ -7205,6 +7703,91 @@ mod tests {
         assert_eq!(refused("waylode_worktree_create", &mcp), None);
         assert_eq!(refused("waylode_status", &mcp), None);
         assert_eq!(refused("waylode_agent_send", &mcp), None);
+    }
+
+    #[test]
+    fn mavi_branches_are_watched_only_when_the_file_says_so_and_can_be_read() {
+        for (block, on) in [
+            ("", false),
+            (r#","ci_watch":{"mavi_branches":true}"#, true),
+            (r#","ci_watch":{"mavi_branches":false}"#, false),
+            (r#","ci_watch":{"mavi_branches":"yes"}"#, false),
+            (r#","ci_watch":true"#, false),
+        ] {
+            let cfg = parse_config(&format!(r#"{{"version":1{block}}}"#)).unwrap();
+            assert_eq!(cfg.ci_watch.mavi_branches, on, "{block}");
+        }
+        // Off is not written, so nobody's file grows a block they never set.
+        let plain = serde_json::to_value(ToolConfig::default()).unwrap();
+        assert!(plain.get("ci_watch").is_none());
+    }
+
+    #[test]
+    fn the_cursor_command_gate_is_on_only_for_a_real_true() {
+        for (field, on) in [
+            ("", false),
+            (r#","cursor_command_gate":true"#, true),
+            (r#","cursor_command_gate":false"#, false),
+            (r#","cursor_command_gate":"yes""#, false),
+            (r#","cursor_command_gate":1"#, false),
+        ] {
+            let cfg = parse_config(&format!(r#"{{"version":1{field}}}"#)).unwrap();
+            assert_eq!(cfg.cursor_command_gate, on, "{field}");
+        }
+        let plain = serde_json::to_value(ToolConfig::default()).unwrap();
+        assert!(plain.get("cursor_command_gate").is_none());
+    }
+
+    #[test]
+    fn agent_starts_are_held_only_when_the_block_says_so_or_cannot_be_read() {
+        for (field, held) in [
+            ("", false),
+            (r#","agent_starts":null"#, false),
+            (r#","agent_starts":{}"#, false),
+            (r#","agent_starts":{"hold_to_caller":false}"#, false),
+            (r#","agent_starts":{"hold_to_caller":true}"#, true),
+            // There, and not readable: the person meant to restrict something.
+            (r#","agent_starts":{"hold_to_caller":"yes"}"#, true),
+            (r#","agent_starts":true"#, true),
+        ] {
+            let cfg = parse_config(&format!(r#"{{"version":1{field}}}"#)).unwrap();
+            assert_eq!(cfg.agent_starts.holds_to_caller(), held, "{field}");
+        }
+        for (block, minute, checks) in [
+            (r#"{"per_minute":1,"checks_per_card":1}"#, None, None),
+            (r#"{"limits":false}"#, None, None),
+            (r#"{"limits":true}"#, Some(6), Some(3)),
+            (
+                r#"{"limits":true,"per_minute":0,"checks_per_card":9999}"#,
+                Some(1),
+                Some(100),
+            ),
+            // A block nobody can read has the limits on, at the usual numbers.
+            (r#"{"limits":true,"per_minute":"ten"}"#, Some(6), Some(3)),
+            (r#"{"limits":"no"}"#, Some(6), Some(3)),
+        ] {
+            let cfg = parse_config(&format!(r#"{{"version":1,"agent_starts":{block}}}"#)).unwrap();
+            let limits = cfg.agent_starts.start_limits();
+            assert_eq!(limits.map(|limits| limits.per_minute), minute, "{block}");
+            assert_eq!(cfg.agent_starts.check_limit(), checks, "{block}");
+        }
+        let plain = serde_json::to_value(ToolConfig::default()).unwrap();
+        assert!(plain.get("agent_starts").is_none());
+        with_temp_config(|path| {
+            assert!(!agent_starts().holds_to_caller(), "no file");
+            write_raw(path, "{ not json");
+            assert!(!agent_starts().holds_to_caller(), "a file nobody can read");
+            // An unrelated save leaves a block nobody could read as it was.
+            write_raw(
+                path,
+                r#"{"version":1,"agent_starts":{"hold_to_caller":"yes"}}"#,
+            );
+            assert!(agent_starts().holds_to_caller());
+            set_turn_checkpoints_enabled(true).unwrap();
+            let stored: serde_json::Value =
+                serde_json::from_str(&std::fs::read_to_string(path).unwrap()).unwrap();
+            assert_eq!(stored["agent_starts"]["hold_to_caller"], "yes");
+        });
     }
 
     #[test]
@@ -11056,6 +11639,10 @@ mod model_setting_tests {
                 "assisted_by": true,
                 "future_trailer_style": "compact"
             },
+            "ci_watch": {
+                "mavi_branches": true,
+                "future_ci_watch": "all"
+            },
             "host_load": {
                 "enabled": false,
                 "govern_launches": true,
@@ -11122,6 +11709,8 @@ mod model_setting_tests {
             round_tripped["commit_trailers"]["future_trailer_style"],
             "compact"
         );
+        assert_eq!(round_tripped["ci_watch"]["mavi_branches"], true);
+        assert_eq!(round_tripped["ci_watch"]["future_ci_watch"], "all");
         assert_eq!(round_tripped["host_load"]["enabled"], false);
         assert_eq!(round_tripped["host_load"]["future_load_knob"], "adaptive");
         assert_eq!(round_tripped["turn_checkpoints"]["enabled"], true);

@@ -120,4 +120,16 @@ describe("appearance and graph preferences", () => {
     interfaceStore.setTerminalScreenReader(true);
     expect(get(interfaceStore)).toMatchObject({ graphRefScope: "all", terminalScreenReader: true });
   });
+
+  it("lists commits by branch until another order is chosen", () => {
+    expect(get(interfaceStore).graphOrder).toBe("topo");
+    interfaceStore.setGraphOrder("mainline_first");
+    expect(get(interfaceStore).graphOrder).toBe("mainline_first");
+  });
+
+  it("draws compact lanes until another placement is chosen", () => {
+    expect(get(interfaceStore).graphLaneLayout).toBe("compact");
+    interfaceStore.setGraphLaneLayout("head_beside_main");
+    expect(get(interfaceStore).graphLaneLayout).toBe("head_beside_main");
+  });
 });

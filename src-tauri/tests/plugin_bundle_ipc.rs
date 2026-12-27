@@ -92,6 +92,7 @@ fn read_only_plan_enforcement_and_fail_closed_blocked_states() {
         hook_bin: Ok(hook.clone()),
         find_tool: &find,
         runner: &PanicRunner,
+        cursor_command_gate: false,
     };
     let preview = execute(&ok_env, &preview_opts);
     assert!(preview.results.is_empty());
@@ -109,6 +110,7 @@ fn read_only_plan_enforcement_and_fail_closed_blocked_states() {
         hook_bin: Ok(hook.clone()),
         find_tool: &find,
         runner: &PanicRunner,
+        cursor_command_gate: false,
     };
     let install_cursor = PluginOptions {
         operation: PluginOperation::Install,

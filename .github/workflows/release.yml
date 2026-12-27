@@ -36,8 +36,8 @@ env:
   RELEASE_TAG: ${{ inputs.tag || github.ref_name }}
   # Keep in lockstep with ci.yml / coverage.yml / test-parallel.yml so preflight
   # tests the exact devmap and manvi commits CI verifies.
-  DEVMAP_REV: 3401f3eef1b9b5c63724f0ea8587da694efef782
-  MANVI_REV: 3b258553b7418f476a5b101ba44fd6703ff4956c
+  DEVMAP_REV: da38ade320a191bf91b9922f5f5e4ffc21dc5d15
+  MANVI_REV: ec8af95086224a6f60141997fc301b1dc4fe99a8
 
 jobs:
   preflight:
@@ -879,6 +879,112 @@ jobs:
           sysctl vm.swapusage
           df -h /
 
+  # Both SBOMs are made here, in a job that can only read the repository, and
+  # beside the builds: the third-party generators and the package install never
+  # run where the release can be written or signed. attest compares what it
+  # downloads with the two digests this job reports. The artifact is not named
+  # release-assets-*: those are installers, which publish puts on the draft.
+  sbom:
+    name: Generate SBOMs
+    needs: [preflight]
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    permissions:
+      contents: read
+    outputs:
+      spdx_sha256: ${{ steps.stage.outputs.spdx_sha256 }}
+      cargo_sha256: ${{ steps.stage.outputs.cargo_sha256 }}
+    steps:
+      # By tag, then compared: see the tests job for why.
+      - name: Checkout Release Tag
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          ref: refs/tags/${{ env.RELEASE_TAG }}
+          fetch-tags: true
+          persist-credentials: false
+
+      - name: Confirm Checkout Is The Preflight Commit
+        env:
+          PREFLIGHT_COMMIT: ${{ needs.preflight.outputs.commit }}
+        run: |
+          set -euo pipefail
+          head=$(git rev-parse HEAD)
+          echo "Preflight commit : $PREFLIGHT_COMMIT"
+          echo "Checked out      : $head"
+          if [ "$head" != "$PREFLIGHT_COMMIT" ]; then
+            echo "::error::The tag moved after preflight — refusing to describe a different commit."
+            exit 1
+          fi
+
+      - name: Setup Bun
+        uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2
+        with:
+          bun-version-file: package.json
+          # What attest signs must not pass through a cache any job on main can write.
+          no-cache: true
+
+      - name: Setup Rust Toolchain
+        uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec # stable
+        with:
+          toolchain: '1.100.0'
+
+      - name: Install cargo-cyclonedx
+        uses: taiki-e/install-action@cb21635faa06ceaf680d847699fdb2eecaf38b39 # v2
+        with:
+          tool: cargo-cyclonedx@0.5.9
+
+      # Syft reads installed node_modules only with the installed-package
+      # cataloger; bun.lock alone yields the direct dependencies and misses
+      # the bundled runtime. Scripts are not needed to describe packages.
+      - name: Install Frontend Dependencies
+        run: bun install --frozen-lockfile --ignore-scripts
+
+      - name: SPDX SBOM Of The Build Tree
+        uses: anchore/sbom-action@dfcb83b97731532d72be422cbc51ee64adb6fd56 # v0.24.4
+        env:
+          SYFT_SELECT_CATALOGERS: +javascript-package-cataloger
+        with:
+          path: .
+          format: spdx-json
+          output-file: ${{ runner.temp }}/sbom.spdx.json
+          upload-artifact: false
+          upload-release-assets: false
+
+      # --target all: one SBOM for every platform the matrix ships. The diff
+      # check refuses an SBOM of a lockfile cargo rewrote.
+      - name: CycloneDX SBOM Of The Rust Graph
+        shell: bash
+        run: |
+          set -euo pipefail
+          cargo cyclonedx --manifest-path src-tauri/Cargo.toml --format json --spec-version 1.5 --target all --override-filename waylode.cargo.cdx
+          git diff --exit-code -- src-tauri/Cargo.lock
+          mv src-tauri/waylode.cargo.cdx.json "$RUNNER_TEMP/sbom.cargo.cdx.json"
+
+      - name: Stage SBOMs
+        id: stage
+        shell: bash
+        run: |
+          set -euo pipefail
+          out="$RUNNER_TEMP/release-sboms"
+          mkdir -p "$out"
+          mv "$RUNNER_TEMP/sbom.spdx.json" "$RUNNER_TEMP/sbom.cargo.cdx.json" "$out/"
+          spdx=$(sha256sum "$out/sbom.spdx.json" | cut -d' ' -f1)
+          cargo=$(sha256sum "$out/sbom.cargo.cdx.json" | cut -d' ' -f1)
+          echo "sbom.spdx.json      : $spdx"
+          echo "sbom.cargo.cdx.json : $cargo"
+          echo "spdx_sha256=$spdx" >> "$GITHUB_OUTPUT"
+          echo "cargo_sha256=$cargo" >> "$GITHUB_OUTPUT"
+
+      # Seven days, like the installers: "Re-run failed jobs" on attest reads
+      # what the first attempt staged.
+      - name: Upload Staged SBOMs
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: release-sboms
+          path: ${{ runner.temp }}/release-sboms
+          if-no-files-found: error
+          retention-days: 7
+
   publish:
     name: Publish Draft Installers
     needs: [preflight, tests, prepare, release, sign, headless-cli, headless-suite]
@@ -1133,12 +1239,13 @@ jobs:
           NODE
 
   # Every installer is on the draft. Add the SHA-256 manifest and the two
-  # SBOMs, checked against GitHub's own asset digests, before finalize demands
-  # the complete set. release-state.mjs attest replaces its own earlier
-  # uploads on a rerun and never touches an installer.
+  # SBOMs the read-only sbom job made, checked against GitHub's own asset
+  # digests, before finalize demands the complete set. release-state.mjs
+  # attest replaces its own earlier uploads on a rerun and never touches an
+  # installer.
   attest:
     name: Checksums, SBOMs & Attestations
-    needs: [preflight, tests, prepare, release, publish]
+    needs: [preflight, tests, prepare, release, sbom, publish]
     if: github.ref == format('refs/tags/{0}', inputs.tag || github.ref_name)
     runs-on: ubuntu-latest
     timeout-minutes: 20
@@ -1162,58 +1269,39 @@ jobs:
         with:
           node-version: 22
 
-      - name: Setup Bun
-        uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2
-        with:
-          bun-version-file: package.json
-          # What this job attests must not pass through a cache any job on main can write.
-          no-cache: true
-
-      - name: Setup Rust Toolchain
-        uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec # stable
-        with:
-          toolchain: '1.100.0'
-
-      - name: Install cargo-cyclonedx
-        uses: taiki-e/install-action@cb21635faa06ceaf680d847699fdb2eecaf38b39 # v2
-        with:
-          tool: cargo-cyclonedx@0.5.9
-
       - name: Install Cosign
         uses: sigstore/cosign-installer@881c63bd87e38389154debd8331404ce7ca8a3ab # v4.1.4
 
-      # Syft reads installed node_modules only with the installed-package
-      # cataloger; bun.lock alone yields the direct dependencies and misses
-      # the bundled runtime. Scripts are not needed to describe packages.
-      - name: Install Frontend Dependencies
-        run: bun install --frozen-lockfile --ignore-scripts
-
-      - name: SPDX SBOM Of The Build Tree
-        uses: anchore/sbom-action@dfcb83b97731532d72be422cbc51ee64adb6fd56 # v0.24.4
-        env:
-          SYFT_SELECT_CATALOGERS: +javascript-package-cataloger
+      - name: Download Staged SBOMs
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
-          path: .
-          format: spdx-json
-          output-file: ${{ runner.temp }}/sbom.spdx.json
-          upload-artifact: false
-          upload-release-assets: false
+          name: release-sboms
+          path: ${{ runner.temp }}/release-sboms
 
-      # --target all: one SBOM for every platform the matrix ships. The diff
-      # check refuses an SBOM of a lockfile cargo rewrote.
-      - name: CycloneDX SBOM Of The Rust Graph
+      - name: Verify Staged SBOM Digests
+        env:
+          SPDX_SHA256: ${{ needs.sbom.outputs.spdx_sha256 }}
+          CARGO_SHA256: ${{ needs.sbom.outputs.cargo_sha256 }}
         shell: bash
         run: |
           set -euo pipefail
-          cargo cyclonedx --manifest-path src-tauri/Cargo.toml --format json --spec-version 1.5 --target all --override-filename waylode.cargo.cdx
-          git diff --exit-code -- src-tauri/Cargo.lock
-          mv src-tauri/waylode.cargo.cdx.json "$RUNNER_TEMP/sbom.cargo.cdx.json"
+          check() {
+            local file="$RUNNER_TEMP/release-sboms/$1" expected="$2" actual
+            actual=$(sha256sum "$file" | cut -d' ' -f1)
+            echo "$1: expected $expected, downloaded $actual"
+            if [ -z "$expected" ] || [ "$actual" != "$expected" ]; then
+              echo "::error::$1 is not the file the sbom job made. Nothing was signed or uploaded."
+              exit 1
+            fi
+          }
+          check sbom.spdx.json "$SPDX_SHA256"
+          check sbom.cargo.cdx.json "$CARGO_SHA256"
 
       - name: Sign And Upload Checksums And SBOMs To The Draft
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          RELEASE_SBOM_SPDX: ${{ runner.temp }}/sbom.spdx.json
-          RELEASE_SBOM_CARGO: ${{ runner.temp }}/sbom.cargo.cdx.json
+          RELEASE_SBOM_SPDX: ${{ runner.temp }}/release-sboms/sbom.spdx.json
+          RELEASE_SBOM_CARGO: ${{ runner.temp }}/release-sboms/sbom.cargo.cdx.json
           RELEASE_CHECKSUMS_DIR: ${{ runner.temp }}/release-checksums
           RELEASE_ATTEST_SUBJECTS_PATH: ${{ runner.temp }}/attest-subjects.sha256
         run: node scripts/release-state.mjs attest
@@ -1337,7 +1425,7 @@ jobs:
 
   verify:
     name: Verify Release Completeness
-    needs: [preflight, tests, prepare, release, sign, headless-cli, headless-suite, publish, attest, sign-manifests]
+    needs: [preflight, tests, prepare, release, sign, headless-cli, headless-suite, sbom, publish, attest, sign-manifests]
     # Runs even when a platform leg failed — that is precisely the case this
     # job exists to report. Without it, `fail-fast: false` produces a draft
     # release that looks finished while silently missing a platform. It can
@@ -1371,6 +1459,7 @@ jobs:
           echo "sign job result: ${{ needs.sign.result }}"
           echo "headless CLI job result: ${{ needs.headless-cli.result }}"
           echo "headless suite job aggregate result: ${{ needs.headless-suite.result }}"
+          echo "sbom job result: ${{ needs.sbom.result }}"
           echo "publish job result: ${{ needs.publish.result }}"
           echo "attest job result: ${{ needs.attest.result }}"
           echo "sign-manifests job result: ${{ needs.sign-manifests.result }}"
@@ -1400,6 +1489,10 @@ jobs:
           fi
           if [ "${{ needs.headless-suite.result }}" != "success" ]; then
             echo "::error::At least one headless suite target failed to build or stage. The draft release for $RELEASE_TAG is INCOMPLETE — do not publish it."
+            exit 1
+          fi
+          if [ "${{ needs.sbom.result }}" != "success" ]; then
+            echo "::error::Generating the SBOMs concluded ${{ needs.sbom.result }}. The draft release for $RELEASE_TAG is INCOMPLETE — do not publish it."
             exit 1
           fi
           if [ "${{ needs.publish.result }}" != "success" ]; then

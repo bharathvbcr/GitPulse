@@ -134,15 +134,13 @@ test; release verification is recorded in `docs/DEPENDENCY_HEALTH.md`.
 
 ## Maintenance
 
-`.github/codeql/codeql-config.yml` excludes this directory from CodeQL default
-setup, but the file only takes effect once a person attaches it in GitHub
-Settings, and until then the framework crates are analysed. So the port
-carries one fix of its own: `libappindicator-sys` measures its bindgen layout
-tests with `::std::mem::offset_of!` instead of `&(*ptr::null::<T>()).field`,
-which built a reference from a null pointer (undefined behaviour, and 40
+CodeQL scans this directory, because it ships. So the port carries one fix of
+its own: `libappindicator-sys` measures its bindgen layout tests with
+`::std::mem::offset_of!` instead of `&(*ptr::null::<T>()).field`, which built a
+reference from a null pointer (undefined behaviour, and 40
 `rust/access-invalid-pointer` alerts). The offsets asserted are unchanged. The
-WRY cookie conversion is not a GitPulse sink; do not "fix" it in the port.
-Revisit the exclusion when a published upstream replaces a snapshot.
+WRY cookie conversion is not a GitPulse sink; do not "fix" it in the port. Its
+alerts are dismissed as false positives.
 
 Unlike `../vendored`, these are intentionally maintained local ports. Do not
 refresh them with the sibling repository vendor command. For an update:

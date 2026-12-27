@@ -14,6 +14,7 @@
   import { renderMarkDevMarkdown } from "../files/markdevRender";
   import type { MarkdownCheckboxToggleEvent } from "../files/markdownLinks";
   import { humanBytes } from "../storage/format";
+  import { interfaceStore } from "../stores/interfaceStore";
   import { formatError } from "../ui/formatError";
   import MarkdownContent from "./MarkdownContent.svelte";
 
@@ -40,6 +41,7 @@
   let settled = $state(false);
   let error = $state<string | null>(null);
   const known = $derived(knownFor(repoPath));
+  const typesetMath = $derived($interfaceStore.markdownMath);
 
   $effect(() => {
     const text = source ?? "";
@@ -49,7 +51,7 @@
     settled = false;
     omittedBytes = 0;
     if (!text) return;
-    void renderMarkDevMarkdown(text, null, githubText)
+    void renderMarkDevMarkdown(text, null, githubText, typesetMath)
       .then((rendered) => {
         if (cancelled) return;
         bodyHtml = rendered.html;

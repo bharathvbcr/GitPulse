@@ -46,6 +46,7 @@ pub async fn cmd_terminal_spawn(
     prompt: Option<String>,
     override_conflicts: Option<bool>,
     custom_launcher_id: Option<String>,
+    kickoff_id: Option<String>,
     on_output: crate::terminal::OutputChannel,
 ) -> Result<crate::terminal::TerminalSpawned, IpcError> {
     let state = state.inner().clone();
@@ -241,6 +242,7 @@ pub async fn cmd_terminal_spawn(
             crate::terminal::session_ledger::SpawnHints {
                 native_id,
                 mode: permission_mode,
+                launch_mode: None,
                 reopen_row_id: reopen_row_id.clone(),
                 resumes,
                 // The launcher the tab strip asked for, by name. A program that
@@ -267,6 +269,14 @@ pub async fn cmd_terminal_spawn(
                 return Err(error);
             }
         };
+        if let Some(id) = kickoff_id {
+            use tauri::Manager as _;
+            app.state::<crate::desktop::DesktopState>().admission.claim(
+                &id,
+                &spawned.id,
+                std::time::Instant::now(),
+            );
+        }
         crate::desktop::detach_if_window_gone(&app, &label, &spawned.id);
         Ok(spawned)
     })

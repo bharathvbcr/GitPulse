@@ -271,6 +271,27 @@ pub async fn cmd_github_pr_diff(
     off_thread(move || crate::github::fetch_pull_request_diff(&repo_path, number)).await
 }
 
+/// Has Manvi review a pull request. Sends its changes, title and description
+/// to the model in `confirmed`, so it refuses without `consent`, while the
+/// setting is off, and for any other model.
+#[tauri::command(async)]
+pub async fn cmd_github_manvi_review(
+    repo_path: String,
+    number: u64,
+    head_oid: String,
+    consent: bool,
+    confirmed: crate::github::manvi_review::ManviReviewTarget,
+    workbench: State<'_, crate::workbench::WorkbenchState>,
+) -> Result<crate::github::manvi_review::ManviReview, IpcError> {
+    let workbench = workbench.inner().clone();
+    off_thread(move || {
+        crate::github::manvi_review::review_pull_request(
+            &workbench, &repo_path, number, &head_oid, consent, &confirmed,
+        )
+    })
+    .await
+}
+
 /// One page of a pull request's changed files, for a diff too large to load
 /// whole. Read-only and ungated, like [`cmd_github_pr_diff`].
 #[tauri::command(async)]
@@ -292,6 +313,48 @@ pub async fn cmd_github_pr_file_diff(
 ) -> Result<crate::github::PullRequestFileDiff, IpcError> {
     off_thread(move || crate::github::fetch_pull_request_file_diff(&repo_path, number, &file_path))
         .await
+}
+
+/// Lists commits in a pull request via `pulls/{number}/commits` for single-commit
+/// and incremental range filtering. Read-only and ungated.
+#[tauri::command(async)]
+pub async fn cmd_github_pr_commits(
+    repo_path: String,
+    number: u64,
+) -> Result<crate::github::PullRequestCommitsReport, IpcError> {
+    off_thread(move || crate::github::fetch_pull_request_commits(&repo_path, number)).await
+}
+
+/// Compares two commits or refs via `compare/{base}...{head}` for single-commit
+/// or incremental pull request review. Read-only and ungated.
+#[tauri::command(async)]
+pub async fn cmd_github_pr_compare(
+    repo_path: String,
+    base: String,
+    head: String,
+) -> Result<crate::github::PullRequestCompare, IpcError> {
+    off_thread(move || crate::github::fetch_pull_request_compare(&repo_path, &base, &head)).await
+}
+
+/// Fetches decoded file content from GitHub (`contents/{path}?ref=...` or
+/// `git/blobs/{sha}`) for remote hunk context expansion and missing-patch inspection.
+/// Read-only and ungated.
+#[tauri::command(async)]
+pub async fn cmd_github_pr_file_content(
+    repo_path: String,
+    file_path: String,
+    ref_name: String,
+    blob_sha: Option<String>,
+) -> Result<crate::github::PullRequestFileContent, IpcError> {
+    off_thread(move || {
+        crate::github::fetch_pull_request_file_content(
+            &repo_path,
+            &file_path,
+            &ref_name,
+            blob_sha.as_deref(),
+        )
+    })
+    .await
 }
 
 /// Fetches diagnostic annotations for a GitHub Check Run via `gh api`.

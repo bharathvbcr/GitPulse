@@ -249,6 +249,7 @@ pub fn read_for(
     if subcommand != "notify" {
         let mut input = read_input(reader)?;
         input.chat_thread = argument == Some(CHAT_THREAD);
+        input.cursor_plugin = subcommand == "command-gate" && argument == Some(CURSOR_PLUGIN);
         return Ok(input);
     }
     if !notify_wants_input(argument) {
@@ -390,6 +391,10 @@ pub struct HookInput {
     /// Whether this call comes from a chat thread. Set from the hook's own
     /// argument ([`CHAT_THREAD`]), never from the payload.
     pub chat_thread: bool,
+    /// Whether this is the command check Waylode writes into its Cursor
+    /// plugin. Set from the hook's own argument ([`CURSOR_PLUGIN`]), never
+    /// from the payload.
+    pub cursor_plugin: bool,
     /// `Stop`'s `stop_hook_active`: Claude is already continuing because of a
     /// stop hook (<https://code.claude.com/docs/en/hooks.md>). It is parsed so
     /// the payload is read faithfully, but no hook acts on it: [`deliver`]
@@ -540,6 +545,7 @@ impl HookInput {
             error_details: string_at(Some(value), "error_details"),
             tool_use_id,
             chat_thread: false,
+            cursor_plugin: false,
             // Claude spells it `permission_mode`; Grok, whose `--permission-mode`
             // takes the same values, writes camelCase payload fields.
             permission_mode: Some(string_at(Some(value), "permission_mode"))
@@ -1976,7 +1982,67 @@ pub fn collision_facts(
 /// timeout, so two checks each given the full budget could add up to a silent
 /// skip.
 pub fn run_collision_guard(input: &HookInput) -> HookOutput {
+    let spend = spend_gate(input);
+    if signal_guard::refuses(&spend) {
+        return spend;
+    }
+    merge_outputs(spend, collision_guard_live(input))
+}
+
+/// [`run_collision_guard`] without the spend caps.
+fn collision_guard_live(input: &HookInput) -> HookOutput {
     collision_guard_with(input, BUDGET, |job| within_budget(BUDGET, job))
+}
+
+/// What a hook may spend working out today's AI spend, inside
+/// [`TOTAL_BUDGET`] and beside the check that follows it.
+const SPEND_BUDGET: Duration = Duration::from_secs(2);
+
+/// Refuses a call once the person's AI spend caps are reached, if they turned
+/// on stopping agents at them (`insights::spend`). Off, this is one look for a
+/// settings file. Not passed through [`under_bypass`].
+///
+/// Settings that cannot be read are logged and never said here: this runs on
+/// every command, and the person may not have the caps on. The settings card
+/// shows the problem.
+fn spend_gate(input: &HookInput) -> HookOutput {
+    use crate::insights::spend::{self, Gate};
+    let config_dir = spend::effective_config_dir();
+    let caps = match spend::load_enforcement_in_dir(config_dir.as_deref()) {
+        Ok(Some(caps)) => caps,
+        Ok(None) => return HookOutput::silent(),
+        Err(why) => {
+            log::warn!(target: "hooks", "spend caps not applied: {why}");
+            return HookOutput::silent();
+        }
+    };
+    let (cwd, file, session) = (
+        input.cwd.clone(),
+        input.file_path.clone(),
+        input.session_id.clone(),
+    );
+    let judged = within_budget(SPEND_BUDGET, move || {
+        spend::judge(&caps, &cwd, &file, &session, config_dir.as_deref())
+    });
+    match judged {
+        Some(Gate::Pass) => HookOutput::silent(),
+        // A standing condition, said once a session.
+        Some(Gate::Notice(why)) if first_notice_in_session(&input.session_id, &input.cwd, &why) => {
+            HookOutput::notice(why)
+        }
+        Some(Gate::Notice(_)) => HookOutput::silent(),
+        Some(Gate::Refuse(refusal)) => HookOutput {
+            hook_specific_output: Some(decision(
+                PRE_TOOL_USE,
+                PermissionDecision::Deny,
+                refusal.to_string(),
+            )),
+            system_message: None,
+        },
+        None => HookOutput::notice(
+            "Waylode couldn't work out today's AI spend in time, so this call was not held to the spend caps.",
+        ),
+    }
 }
 
 /// The `permission_mode` Claude Code sends while the person has told it to stop
@@ -1998,14 +2064,15 @@ pub const BYPASS_PERMISSIONS: &str = "bypassPermissions";
 /// that passed.
 ///
 /// One exception, and it is deliberate: the host-load refusal
-/// (`load_gate`), `shared_checkout_guard` in `Enforce` mode and a collision in
-/// a chat thread nobody is watching ([`refuse_unwatched`]) are **not**
-/// passed through here. The refusals above are permission questions, which
+/// (`load_gate`), `shared_checkout_guard` in `Enforce` mode, a collision in
+/// a chat thread nobody is watching ([`refuse_unwatched`]) and a reached AI
+/// spend cap ([`spend_gate`]) are **not** passed through here. The refusals above are permission questions, which
 /// bypass mode exists to stop asking. A load refusal protects the machine from
 /// every session at once, and `shared_checkout_guard = enforce` protects
 /// concurrent agents in a shared checkout from overwriting one another's
 /// active (< 5 min) edits, not a permission the person waived. A person turns
-/// either down in Settings / `tools.json`.
+/// either down in Settings / `tools.json`. A spend cap is money, which bypass
+/// mode does not speak about, and it stops nothing until the person says so.
 ///
 /// The host is documented to enforce a hook `deny` in this mode: "A hook deny
 /// applies even in `bypassPermissions` mode."
@@ -2057,6 +2124,11 @@ fn under_bypass(input: &HookInput, output: HookOutput) -> HookOutput {
 
 /// The argument Waylode gives `collision-guard` on a chat thread it starts.
 pub const CHAT_THREAD: &str = "chat-thread";
+
+/// The argument on the `command-gate` entry Waylode writes into its Cursor
+/// plugin ([`crate::plugin_bundle`]). Cursor can also load the Claude Code
+/// plugin, whose entry has no argument and does not follow Cursor's setting.
+pub const CURSOR_PLUGIN: &str = "cursor-plugin";
 
 /// The permission modes, as Claude Code sends them, in which a person approves
 /// steps and so can answer a question. A list of these and not of the others:
@@ -3340,11 +3412,24 @@ fn gate_decision(judged: &ScopedVerdict, what: Judged) -> HookOutput {
 /// which refuses one whose reach includes an agent session or GitPulse; a
 /// refusal there is final, and anything else is combined with the harness's
 /// answer. Bypass mode waives both, and says what each found
-/// ([`under_bypass`]).
+/// ([`under_bypass`]). A reached spend cap ([`spend_gate`]) refuses first, and
+/// bypass mode does not waive that.
+///
+/// The Cursor plugin's own entry says nothing while its setting is off
+/// ([`CURSOR_PLUGIN`]), so turning it off counts at once, before the plugin is
+/// updated.
 pub fn run_command_gate(input: &HookInput) -> HookOutput {
-    command_gate_call(input, |job| {
+    if input.cursor_plugin && !crate::tool_config::cursor_command_gate() {
+        return HookOutput::silent();
+    }
+    let spend = spend_gate(input);
+    if signal_guard::refuses(&spend) {
+        return spend;
+    }
+    let gate = command_gate_call(input, |job| {
         gate_wait(&input.command, within_budget_typed(BUDGET, job))
-    })
+    });
+    merge_outputs(spend, gate)
 }
 
 /// Judges a command an orchestrated child terminal is about to run (`spawn`
@@ -3512,10 +3597,12 @@ fn judge_command_for_approval_with(
 }
 
 /// [`run_collision_guard`]'s judgement of a write that waits for a person's
-/// answer. With no session named it records no claim. Judged as a `Write`: a
-/// request can be for a file that does not exist yet, which an `Edit` never is.
+/// answer, without the spend caps: they are about the agent's next work, not
+/// about whether this write is sound. With no session named it records no
+/// claim. Judged as a `Write`: a request can be for a file that does not exist
+/// yet, which an `Edit` never is.
 pub(crate) fn judge_write_for_approval(cwd: &str, file: &Path) -> ApprovalVerdict {
-    ApprovalVerdict::of(run_collision_guard(&write_for_approval(cwd, file)))
+    ApprovalVerdict::of(collision_guard_live(&write_for_approval(cwd, file)))
 }
 
 fn write_for_approval(cwd: &str, file: &Path) -> HookInput {
@@ -18924,5 +19011,175 @@ mod report_guard_tests {
         ] {
             assert!(!reports_by_hand(command), "{command:?}");
         }
+    }
+}
+
+#[cfg(test)]
+mod cursor_command_gate_tests {
+    use super::*;
+
+    /// The gate's answer to `command` as Cursor's plugin entry (`marked`) or
+    /// an entry of another plugin would get it. The command is one the gate refuses by itself
+    /// ([`report_guard`]), with no harness installed.
+    fn answer(cwd: &str, marked: bool) -> Option<Value> {
+        let payload = json!({
+            "conversation_id": "cursor-gate",
+            "hook_event_name": "preToolUse",
+            "cursor_version": "2.0.0",
+            "workspace_roots": [cwd],
+            "cwd": cwd,
+            "tool_name": "Shell",
+            "tool_use_id": "call-1",
+            "tool_input": { "command": "waylode-hook notify turn_finished" },
+        });
+        let input = read_for(
+            "command-gate",
+            marked.then_some(CURSOR_PLUGIN),
+            std::io::Cursor::new(payload.to_string().into_bytes()),
+        )
+        .unwrap();
+        assert_eq!(input.cursor_plugin, marked);
+        dispatch("command-gate", marked.then_some(CURSOR_PLUGIN), &input)
+            .unwrap()
+            .render_for_invocation("command-gate", &input)
+            .map(|out| serde_json::from_str(&out).unwrap())
+    }
+
+    #[test]
+    fn cursors_own_entry_answers_only_once_turned_on_and_another_plugins_always() {
+        let serial = crate::test_support::env::env_serial();
+        let dir = tempfile::tempdir().unwrap();
+        let config = dir.path().join("tools.json");
+        let _env = crate::test_support::env::bind_env(&serial)
+            .set(crate::tool_config::TOOL_CONFIG_ENV, &config)
+            .invalidating(crate::tool_config::invalidate_cache);
+        let cwd = dir.path().to_string_lossy().into_owned();
+        for (stored, on) in [
+            (None, false),
+            (Some(r#"{"version":1}"#), false),
+            (Some(r#"{"version":1,"cursor_command_gate":false}"#), false),
+            (Some(r#"{"version":1,"cursor_command_gate":true"#), false),
+            (Some(r#"{"version":1,"cursor_command_gate":true}"#), true),
+        ] {
+            if let Some(text) = stored {
+                std::fs::write(&config, text).unwrap();
+            }
+            crate::tool_config::invalidate_cache();
+            match answer(&cwd, true) {
+                Some(out) => {
+                    assert!(on, "{stored:?}: {out}");
+                    assert_eq!(out["permission"], "deny", "{out}");
+                }
+                None => assert!(!on, "{stored:?}"),
+            }
+            let other = answer(&cwd, false).expect("an unmarked entry is judged");
+            assert_eq!(other["permission"], "deny", "{stored:?}: {other}");
+        }
+    }
+
+    #[test]
+    fn only_the_command_gates_own_argument_marks_cursors_entry() {
+        let read = |subcommand, argument| {
+            let payload = r#"{"tool_name":"Shell","cursor_plugin":true,"cursorPlugin":true}"#;
+            read_for(subcommand, argument, payload.as_bytes())
+                .unwrap()
+                .cursor_plugin
+        };
+        assert!(read("command-gate", Some(CURSOR_PLUGIN)));
+        assert!(!read("command-gate", None));
+        assert!(!read("command-gate", Some(CHAT_THREAD)));
+        assert!(!read("collision-guard", Some(CURSOR_PLUGIN)));
+    }
+}
+
+#[cfg(test)]
+mod spend_gate_tests {
+    use super::*;
+    use crate::insights::spend::{save_breaker_config_in_dir, SpendBreakerConfig};
+    use crate::ledger::{append, ActorKind, Draft, Outcome};
+
+    /// A repository where the session `busy` spent $1.35 today.
+    fn repo_with_spend() -> (tempfile::TempDir, String) {
+        let repo = crate::test_support::git_repo();
+        let path = repo.path().canonicalize().unwrap();
+        let path = path.to_string_lossy().into_owned();
+        append(Draft {
+            repo_path: path.clone(),
+            action: "session.usage".into(),
+            actor_kind: Some(ActorKind::Agent),
+            actor_id: Some("claude".into()),
+            session_id: Some("busy".into()),
+            outcome: Some(Outcome::Ok),
+            detail_json: Some(
+                json!({
+                    "model": "claude-sonnet-4-6",
+                    "usage": { "input": 200_000, "output": 50_000 }
+                })
+                .to_string(),
+            ),
+            ..Default::default()
+        })
+        .unwrap();
+        (repo, path)
+    }
+
+    fn call(repo: &str, session: &str) -> HookInput {
+        HookInput {
+            hook_event_name: PRE_TOOL_USE.to_string(),
+            cwd: repo.to_string(),
+            session_id: session.to_string(),
+            permission_mode: BYPASS_PERMISSIONS.to_string(),
+            command: "echo hi".to_string(),
+            file_path: format!("{repo}/lib.rs"),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn a_reached_cap_denies_commands_and_edits_even_under_bypass_once_turned_on() {
+        let serial = crate::test_support::env::env_serial();
+        let config = tempfile::tempdir().unwrap();
+        let _env = crate::test_support::env::bind_env(&serial)
+            .set(
+                crate::tool_config::TOOL_CONFIG_ENV,
+                config.path().join("tools.json"),
+            )
+            .invalidating(crate::tool_config::invalidate_cache);
+        let (_repo, repo) = repo_with_spend();
+        let save = |enforce: bool, session_cap_usd: Option<f64>| {
+            let caps = SpendBreakerConfig {
+                enabled: true,
+                daily_cap_usd: Some(50.0),
+                session_cap_usd,
+                enforce,
+            };
+            save_breaker_config_in_dir(config.path(), &caps).unwrap();
+        };
+
+        save(false, Some(1.0));
+        assert!(spend_gate(&call(&repo, "busy")).is_silent());
+
+        save(true, Some(1.0));
+        assert!(spend_gate(&call(&repo, "fresh")).is_silent());
+        for subcommand in ["command-gate", "collision-guard"] {
+            let output = dispatch(subcommand, None, &call(&repo, "busy")).unwrap();
+            let specific = output.hook_specific_output.expect("a decision");
+            assert_eq!(
+                specific.permission_decision,
+                Some(PermissionDecision::Deny),
+                "{subcommand}"
+            );
+            let reason = specific.permission_decision_reason.unwrap();
+            assert!(reason.starts_with("spend_breaker_tripped"), "{reason}");
+        }
+        // Settings that cannot be read must not talk on every command.
+        std::fs::write(
+            config
+                .path()
+                .join(crate::insights::spend::SPEND_BREAKERS_FILE),
+            "{",
+        )
+        .unwrap();
+        assert!(spend_gate(&call(&repo, "busy")).is_silent());
     }
 }

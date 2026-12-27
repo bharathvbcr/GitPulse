@@ -1472,3 +1472,40 @@ fn local_sshd_a_dead_host_delays_only_its_own_stops() {
     }
     assert_nothing_leaked(before);
 }
+
+/// The connection of a sign-in tab stays when the tab is gone, and the calls
+/// after it use that one: this host's sshd would refuse a login of their own.
+#[test]
+#[ignore = "starts real sshd, ssh and waylode-ptyd; see the module's doc"]
+fn local_sshd_a_sign_in_outlives_its_tab() {
+    let farm = Farm::new(&["mini"]);
+    let sockets = farm.root().join("s");
+    std::fs::create_dir(&sockets).unwrap();
+    let env = SshEnv {
+        control_dir: Some(sockets.clone()),
+        ..farm.env("")
+    };
+    let (w, runners) = world(env.clone(), &["mini"]);
+    let repo = laptop();
+    let window = Window::default();
+    w.service
+        .interactive_signin(&runners[0].id, repo.path().to_str().unwrap(), &window)
+        .unwrap();
+    let mut tab = open_pty(&window.last().0);
+    assert!(
+        wait_until(Duration::from_secs(20), || matches!(
+            tab.child.try_wait(),
+            Ok(Some(_))
+        )),
+        "the sign-in did not end: {}",
+        tab.text()
+    );
+    assert!(tab.child.wait().unwrap().success(), "{}", tab.text());
+    // The tab is closed.
+    drop(tab.master.take());
+    assert!(ssh::is_shared(&env, "mini"), "the connection is still open");
+    // With the key gone, only that connection gets through.
+    std::fs::write(farm.root().join("authorized"), "").unwrap();
+    assert!(w.service.probe(&runners[0].id).unwrap().ready);
+    // Farm's drop ends the master: its arguments name the folder.
+}

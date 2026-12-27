@@ -42,6 +42,16 @@ stable or beta release (nightly releases have none) and unpack it in such a fold
 not run as administrator the copy of a Waylode installed for one user, normally in
 `%LOCALAPPDATA%\Waylode`: that account can change it without being an administrator.
 
+On Windows, a program that has the installed `policy.json` open, of any user, can
+prevent that it is replaced. The command then fails, or waits for that program, and the
+file stays as it was: close the program or restart the machine, and run it again.
+
+If `ProgramData` itself is a link, because it was moved to another drive, the command
+refuses it, since others may be able to change where the link leads. Waylode does read a
+policy there. To put one in place yourself, first make sure that only administrators can
+change or rename the link, the folder it leads to and the folder above that. Then give
+the folders and the file the permissions above, and look at `wl policy status`.
+
 ## `policy.json`
 
 ```json
@@ -80,6 +90,11 @@ not run as administrator the copy of a Waylode installed for one user, normally 
 | `review_gate.default_on` | `true` or `false`. Repository overrides do not apply while it is locked |
 | `browser.local_only` | `true` limits Browser sessions to this machine's addresses |
 | `shared_checkout_guard`, `cross_worktree_claim_guard` | `"off"`, `"ask"` or `"enforce"` |
+| `cursor_command_gate` | `true` or `false`: whether Waylode's Cursor plugin judges shell commands. The plugin has to be updated once from **Connect your agent** after this turns on |
+| `manvi_pr_review` | `false` only: whether pull requests offer a review by Manvi, which sends their changes to a model. An administrator may forbid it, not turn it on for the person |
+| `ai_review_ended_runs` | `false` only: keeps finished agent runs from being sent to a model on their own, in every repository. A person can still ask for one review at a time |
+| `agent_starts.hold_to_caller` | `true` or `false`: whether an agent is refused when it starts one that may do more than it can |
+| `agent_starts.limits` | `true` or `false`: whether the limits on how many agents agents can start are on. The numbers are the person's |
 | `commit_trailers.assisted_by` | `true` or `false` |
 | `lappi.ask_on_ambiguous_commit_type`, `lappi.ask_on_pr_triage` | `true` or `false` |
 | `lappi.record_caller_data` | `false` only: `LAPPI_COLLECT=0` can stop recording even when the setting is on |

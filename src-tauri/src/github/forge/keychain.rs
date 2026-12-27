@@ -14,15 +14,20 @@
 //! must not share a name: asking for an item the other program made raises a
 //! Keychain prompt. On Linux both go through `secret-tool`, the token on stdin.
 
+#[cfg(any(target_os = "macos", all(test, unix)))]
 use crate::engine::process::{build_capture_command, run_bounded_capped};
+#[cfg(any(target_os = "macos", all(test, unix)))]
 use std::path::Path;
+#[cfg(unix)]
 use std::time::Duration;
 use zeroize::Zeroizing;
 
-const KEYCHAIN_TIMEOUT: Duration = Duration::from_secs(5);
-const MAX_SECRET_BYTES: usize = 8192;
-/// Long enough for a person to answer the keyring's own unlock prompt.
 #[cfg(unix)]
+const KEYCHAIN_TIMEOUT: Duration = Duration::from_secs(5);
+#[cfg(any(target_os = "macos", all(test, unix)))]
+const MAX_SECRET_BYTES: usize = 8192;
+/// Long enough for a person to answer the Keychain's own unlock prompt.
+#[cfg(any(target_os = "macos", all(test, unix)))]
 const WRITE_TIMEOUT: Duration = Duration::from_secs(60);
 /// Marks the account of an item the app made itself.
 #[cfg(any(target_os = "macos", all(test, unix)))]
@@ -93,20 +98,15 @@ pub(crate) fn load_non_interactive(
         if let Some(secret) = crate::headless_credentials::read_forge_token(service, account)? {
             return Ok(Some(secret));
         }
-        let Some(tool) = crate::engine::process::find_external_tool("secret-tool") else {
+        let Some(tool) = crate::secret_tool::find() else {
             return Ok(None);
         };
-        let _ = Path::new(&tool);
-        let cmd = build_capture_command(
+        let out = crate::secret_tool::lookup(
             &tool,
-            &["lookup", "service", service, "account", account],
-            None,
-            &[],
-            None,
-            None,
-        );
-        let out = run_bounded_capped(cmd, "secret-tool", KEYCHAIN_TIMEOUT, None, MAX_SECRET_BYTES)
-            .map_err(|e| format!("Secret service read failed: {}", e.into_message()))?;
+            &[("service", service), ("account", account)],
+            KEYCHAIN_TIMEOUT,
+        )
+        .map_err(|e| format!("Secret service read failed: {e}"))?;
         if !out.success {
             return Ok(None);
         }
@@ -122,13 +122,6 @@ pub(crate) fn load_non_interactive(
 
     #[cfg(not(unix))]
     {
-        let _ = (
-            KEYCHAIN_TIMEOUT,
-            MAX_SECRET_BYTES,
-            build_capture_command,
-            run_bounded_capped,
-            Path::new(""),
-        );
         Ok(None)
     }
 }
@@ -182,7 +175,7 @@ pub(super) fn write_refusal() -> Option<String> {
     }
     #[cfg(all(unix, not(target_os = "macos")))]
     {
-        crate::engine::process::find_external_tool("secret-tool")
+        crate::secret_tool::find()
             .is_none()
             .then(|| {
                 "Saving a token needs secret-tool. Install it (the libsecret-tools package on Debian and Ubuntu)."
@@ -249,12 +242,9 @@ pub(super) fn delete(service: &str, account: &str) -> Result<(), String> {
 
 #[cfg(all(unix, not(target_os = "macos")))]
 fn secret_tool() -> Result<String, String> {
-    crate::engine::process::find_external_tool("secret-tool")
-        .ok_or_else(|| "secret-tool isn't installed.".to_string())
+    crate::secret_tool::find().ok_or_else(|| "secret-tool isn't installed.".to_string())
 }
 
-/// The token goes in on stdin: a process's arguments are readable by every other
-/// process of this user.
 #[cfg(all(unix, not(target_os = "macos")))]
 fn store_via_secret_tool(
     tool: &str,
@@ -262,61 +252,31 @@ fn store_via_secret_tool(
     account: &str,
     token: &str,
 ) -> Result<(), String> {
-    let label = format!("Waylode token for {account}");
-    let cmd = build_capture_command(
+    use crate::secret_tool::Failure;
+    crate::secret_tool::store(
         tool,
-        &[
-            "store", "--label", &label, "service", service, "account", account,
-        ],
-        None,
-        &[],
-        None,
-        None,
-    );
-    let out = run_bounded_capped(
-        cmd,
-        "secret-tool",
-        WRITE_TIMEOUT,
-        Some(token.as_bytes()),
-        MAX_SECRET_BYTES,
+        &format!("Waylode token for {account}"),
+        &[("service", service), ("account", account)],
+        token.as_bytes(),
     )
-    .map_err(|e| format!("Couldn't save the token: {}", e.into_message()))?;
-    if out.success {
-        return Ok(());
-    }
-    Err(match first_line(&out.stderr) {
-        Some(why) => format!("The keyring refused the token: {why}"),
-        None => "The keyring refused the token.".to_string(),
+    .map_err(|failure| match failure {
+        Failure::NotRun(why) => format!("Couldn't save the token: {why}"),
+        Failure::Refused(Some(why)) => format!("The keyring refused the token: {why}"),
+        Failure::Refused(None) => "The keyring refused the token.".to_string(),
     })
 }
 
 #[cfg(all(unix, not(target_os = "macos")))]
 fn clear_via_secret_tool(tool: &str, service: &str, account: &str) -> Result<(), String> {
-    let cmd = build_capture_command(
-        tool,
-        &["clear", "service", service, "account", account],
-        None,
-        &[],
-        None,
-        None,
-    );
-    let out = run_bounded_capped(cmd, "secret-tool", WRITE_TIMEOUT, None, MAX_SECRET_BYTES)
-        .map_err(|e| format!("Couldn't remove the token: {}", e.into_message()))?;
-    // `clear` also fails, without a word, when there was nothing to remove.
-    match first_line(&out.stderr) {
-        Some(why) if !out.success => Err(format!("The keyring kept the token: {why}")),
-        _ => Ok(()),
-    }
-}
-
-/// The first line a tool wrote to stderr, short enough for a message.
-#[cfg(all(unix, not(target_os = "macos")))]
-fn first_line(stderr: &[u8]) -> Option<String> {
-    String::from_utf8_lossy(stderr)
-        .lines()
-        .map(str::trim)
-        .find(|line| !line.is_empty())
-        .map(|line| line.chars().take(200).collect())
+    use crate::secret_tool::Failure;
+    crate::secret_tool::clear(tool, &[("service", service), ("account", account)]).map_err(
+        |failure| match failure {
+            Failure::NotRun(why) => format!("Couldn't remove the token: {why}"),
+            Failure::Refused(why) => {
+                format!("The keyring kept the token: {}", why.unwrap_or_default())
+            }
+        },
+    )
 }
 
 /// Removes the item made with `security`; one that is not there is removed already.

@@ -7,8 +7,10 @@
  */
 import { listen, type UnlistenFn } from "@tauri-apps/api/event";
 import { invoke } from "../ipc/invoke";
+import type { ManviReviewTarget } from "../github/manviReview";
 import type { EffortLevel } from "../terminal/agentDefaults";
 import { readAnswerHandle } from "./answerHandle";
+import type { MessageSearchRequest } from "./messageSearch";
 import type {
   MaviAttachmentInfo,
   MaviAttachmentInput,
@@ -19,6 +21,8 @@ import type {
   MaviFileDiff,
   MaviHistory,
   MaviHistoryRequest,
+  MaviManviStatus,
+  MaviMessageSearch,
   MaviProbe,
   MaviProjectCommand,
   MaviReplay,
@@ -74,12 +78,16 @@ export interface StartRequest {
   backend?: MaviBackend;
   /** The custom launcher (an ACP profile in Settings) an `acp` thread runs. */
   launcherId?: string;
+  /** The model a `manvi` thread runs on, as the person agreed to it. */
+  manviTarget?: ManviReviewTarget;
 }
 
 export type Probe = MaviProbe;
 
 export const maviClient = {
   start: (request: StartRequest) => invoke<MaviSummary>("cmd_mavi_start", { request }),
+  /** Starts nothing while the setting is off. */
+  manviStatus: () => invoke<MaviManviStatus>("cmd_mavi_manvi_status"),
   send: (id: string, text: string, attachments?: readonly MaviAttachmentInput[]) =>
     invoke<number>("cmd_mavi_send", attachments?.length ? { id, text, attachments } : { id, text }),
   pickFiles: (defaultDir?: string | null) =>
@@ -96,10 +104,15 @@ export const maviClient = {
   /** `null` is the agent's own default. */
   setModel: (id: string, model: string | null) => invoke<MaviSummary>("cmd_mavi_set_model", { id, model }),
   interrupt: (id: string) => invoke<void>("cmd_mavi_interrupt", { id }),
+  /** Continues by itself once its usage limit has reset, this once. */
+  scheduleResume: (id: string) => invoke<MaviSummary>("cmd_mavi_schedule_resume", { id }),
+  cancelResume: (id: string) => invoke<MaviSummary>("cmd_mavi_cancel_resume", { id }),
   stop: (id: string) => invoke<void>("cmd_mavi_stop", { id }),
   list: () => invoke<MaviSummary[]>("cmd_mavi_list"),
   events: (id: string, after: number) => invoke<MaviReplay>("cmd_mavi_events", { id, after }),
   history: (request: MaviHistoryRequest) => invoke<MaviHistory>("cmd_mavi_history", { request }),
+  /** Reads saved transcripts; a later search ends an earlier one. */
+  searchMessages: (request: MessageSearchRequest) => invoke<MaviMessageSearch>("cmd_mavi_search_messages", { request }),
   fileDiff: (id: string, path: string) => invoke<MaviFileDiff>("cmd_mavi_file_diff", { id, path }),
   sshHosts: () => invoke<string[]>("cmd_mavi_ssh_hosts"),
   sshProbe: (host: string, dir: string) => invoke<MaviProbe>("cmd_mavi_ssh_probe", { host, dir }),

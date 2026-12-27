@@ -143,7 +143,7 @@ function createMockBackend() {
           total_cache_read_tokens: 0,
           total_cache_creation_tokens: 0,
           sessions: [],
-          breakers: { enabled: false, daily_cap_usd: null, session_cap_usd: null },
+          breakers: { enabled: false, daily_cap_usd: null, session_cap_usd: null, enforce: false },
           breaker_status: { armed: false, tripped: false, daily_tripped: false, tripped_sessions: [] },
         } as never;
       default:

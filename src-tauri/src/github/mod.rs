@@ -15,6 +15,8 @@ pub mod avatars;
 pub mod ci_watch_playbook;
 pub mod forge;
 pub mod inbox_sync;
+#[cfg(feature = "gui")]
+pub mod manvi_review;
 pub mod orchestrate;
 pub mod outcome;
 pub mod pr_coordinator;
@@ -5022,16 +5024,440 @@ pub struct PullRequestDiff {
     pub head_oid: String,
 }
 
-/// One changed file as `pulls/{number}/files` lists it. GitHub leaves `patch`
-/// out for binary files and large diffs.
+/// One changed file as `pulls/{number}/files` or `compare/{base}...{head}` lists it.
+/// GitHub leaves `patch` out for binary files and large diffs.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct PullRequestFileEntry {
+    /// Git blob SHA of the file revision, used for content-hash viewed tracking
+    /// and on-demand blob loading when GitHub omits the inline patch.
+    #[serde(default)]
+    pub sha: String,
     pub filename: String,
     pub previous_filename: Option<String>,
     pub status: String,
     pub additions: u64,
     pub deletions: u64,
     pub patch: Option<String>,
+}
+
+/// Cap on decoded remote file content returned for hunk context expansion or
+/// missing-patch inspection (2 MiB).
+pub const MAX_PR_FILE_CONTENT_BYTES: usize = 2 * 1024 * 1024;
+
+/// Commits requested per page of `pulls/{number}/commits` (GitHub REST max).
+pub const PR_COMMITS_PER_PAGE: usize = 100;
+
+/// One commit in a pull request, used for single-commit and incremental-range filtering.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct PullRequestCommit {
+    pub sha: String,
+    pub short_sha: String,
+    pub message_subject: String,
+    pub author_name: String,
+    pub author_login: String,
+    pub authored_at: String,
+    pub parents: Vec<String>,
+}
+
+/// Commits of a pull request returned by `pulls/{number}/commits`.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct PullRequestCommitsReport {
+    pub number: u64,
+    pub commits: Vec<PullRequestCommit>,
+    /// True when GitHub returned a full page (more commits may exist past the cap).
+    pub truncated: bool,
+}
+
+/// Result of `compare/{base}...{head}` for single-commit or incremental PR range review.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct PullRequestCompare {
+    pub base_sha: String,
+    pub head_sha: String,
+    pub total_commits: u64,
+    pub ahead_by: u64,
+    pub behind_by: u64,
+    pub files: Vec<PullRequestFileEntry>,
+    /// True when GitHub capped the compare file list (REST compare caps at 300 files).
+    pub truncated: bool,
+}
+
+/// Decoded remote file content from GitHub's `contents/{path}` or `git/blobs/{sha}`
+/// API, used for on-demand hunk context expansion and missing-patch inspection.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct PullRequestFileContent {
+    pub path: String,
+    pub ref_name: String,
+    pub sha: String,
+    pub content: String,
+    pub size: usize,
+    pub truncated: bool,
+    pub is_binary: bool,
+}
+
+/// Validates a commit SHA or git ref segment before embedding it in a GitHub REST
+/// endpoint so control characters, whitespace, `..`, or flag-shaped values are rejected.
+fn validate_github_ref_segment(raw: &str, label: &str) -> Result<String, CommandError> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty()
+        || trimmed.len() > 256
+        || trimmed.starts_with('-')
+        || trimmed.contains("..")
+        || trimmed.contains('?')
+        || trimmed.contains('#')
+        || trimmed.contains('\\')
+        || trimmed.chars().any(|c| c.is_control() || c.is_whitespace())
+    {
+        return Err(CommandError::from(format!("Invalid {label}")));
+    }
+    Ok(trimmed.to_string())
+}
+
+/// Percent-encodes each path segment for `repos/{owner}/{repo}/contents/{path}`
+/// while preserving `/` separators and rejecting traversal or control characters.
+fn encode_github_path_segments(path: &str) -> Result<String, CommandError> {
+    let trimmed = path.trim_start_matches('/');
+    if trimmed.is_empty() || trimmed.len() > 4096 || trimmed.chars().any(|c| c.is_control()) {
+        return Err(CommandError::from("Invalid file path"));
+    }
+    let mut encoded_segments = Vec::new();
+    for segment in trimmed.split('/') {
+        if segment.is_empty() || segment == "." || segment == ".." {
+            return Err(CommandError::from("Invalid file path"));
+        }
+        let mut out = String::with_capacity(segment.len());
+        for byte in segment.as_bytes() {
+            if byte.is_ascii_alphanumeric() || matches!(*byte, b'-' | b'_' | b'.' | b'~') {
+                out.push(*byte as char);
+            } else {
+                out.push_str(&format!("%{:02X}", byte));
+            }
+        }
+        encoded_segments.push(out);
+    }
+    Ok(encoded_segments.join("/"))
+}
+
+/// REST endpoint for one page of a pull request's commits.
+pub fn pr_commits_endpoint(remote: &GitHubRepoRef, number: u64, page: u32) -> String {
+    format!(
+        "repos/{}/{}/pulls/{number}/commits?per_page={PR_COMMITS_PER_PAGE}&page={page}",
+        remote.owner, remote.name
+    )
+}
+
+#[derive(Debug, Deserialize)]
+struct GhPrCommitAuthor {
+    #[serde(default)]
+    name: String,
+    #[serde(default)]
+    date: String,
+}
+
+#[derive(Debug, Deserialize)]
+struct GhPrCommitDetail {
+    #[serde(default)]
+    message: String,
+    author: Option<GhPrCommitAuthor>,
+}
+
+#[derive(Debug, Deserialize)]
+struct GhPrCommitLogin {
+    #[serde(default)]
+    login: String,
+}
+
+#[derive(Debug, Deserialize)]
+struct GhPrCommitParent {
+    #[serde(default)]
+    sha: String,
+}
+
+#[derive(Debug, Deserialize)]
+struct GhPrCommitEntry {
+    #[serde(default)]
+    sha: String,
+    commit: Option<GhPrCommitDetail>,
+    author: Option<GhPrCommitLogin>,
+    #[serde(default)]
+    parents: Vec<GhPrCommitParent>,
+}
+
+/// Parses a `pulls/{number}/commits` REST JSON payload.
+pub fn parse_pr_commits(number: u64, raw: &[u8]) -> Result<PullRequestCommitsReport, String> {
+    let entries: Vec<GhPrCommitEntry> = serde_json::from_slice(raw)
+        .map_err(|e| format!("could not parse pull request commits: {e}"))?;
+    let truncated = entries.len() >= PR_COMMITS_PER_PAGE;
+    let commits = entries
+        .into_iter()
+        .filter(|entry| !entry.sha.is_empty())
+        .map(|entry| {
+            let short_sha = entry.sha.chars().take(7).collect();
+            let message_subject = entry
+                .commit
+                .as_ref()
+                .and_then(|c| c.message.lines().next())
+                .unwrap_or("")
+                .trim()
+                .to_string();
+            let author_name = entry
+                .commit
+                .as_ref()
+                .and_then(|c| c.author.as_ref())
+                .map(|a| a.name.clone())
+                .unwrap_or_default();
+            let authored_at = entry
+                .commit
+                .as_ref()
+                .and_then(|c| c.author.as_ref())
+                .map(|a| a.date.clone())
+                .unwrap_or_default();
+            let author_login = entry.author.map(|a| a.login).unwrap_or_default();
+            let parents = entry
+                .parents
+                .into_iter()
+                .map(|p| p.sha)
+                .filter(|sha| !sha.is_empty())
+                .collect();
+            PullRequestCommit {
+                sha: entry.sha,
+                short_sha,
+                message_subject,
+                author_name,
+                author_login,
+                authored_at,
+                parents,
+            }
+        })
+        .collect();
+    Ok(PullRequestCommitsReport {
+        number,
+        commits,
+        truncated,
+    })
+}
+
+/// Reads a pull request's commit list via `gh api`. Read-only.
+pub fn fetch_pull_request_commits(
+    repo_path: &str,
+    number: u64,
+) -> Result<PullRequestCommitsReport, CommandError> {
+    if number == 0 {
+        return Err("Invalid pull request number".into());
+    }
+    let _repo = validate_repo(repo_path)?;
+    if let Some(reason) = gh_unavailable_reason(&probe_gh_cli()) {
+        return Err(reason.into());
+    }
+    let remote = discover_github_remote(repo_path)?
+        .ok_or_else(|| "No GitHub remote configured".to_string())?;
+    let out = capture_gh_api(
+        &remote,
+        &pr_commits_endpoint(&remote, number, 1),
+        Duration::from_secs(30),
+    )?;
+    if !out.success {
+        return Err(bounded_error(gh_api_error_message(&out)).into());
+    }
+    parse_pr_commits(number, &out.stdout).map_err(CommandError::from)
+}
+
+/// REST endpoint for comparing two commits/refs (`compare/{base}...{head}`).
+pub fn pr_compare_endpoint(remote: &GitHubRepoRef, base: &str, head: &str) -> String {
+    format!(
+        "repos/{}/{}/compare/{base}...{head}",
+        remote.owner, remote.name
+    )
+}
+
+#[derive(Debug, Deserialize)]
+struct GhCompareResponse {
+    #[serde(default)]
+    total_commits: u64,
+    #[serde(default)]
+    ahead_by: u64,
+    #[serde(default)]
+    behind_by: u64,
+    #[serde(default)]
+    files: Vec<PullRequestFileEntry>,
+}
+
+/// Parses a GitHub `compare/{base}...{head}` REST JSON payload.
+pub fn parse_pr_compare(base: &str, head: &str, raw: &[u8]) -> Result<PullRequestCompare, String> {
+    let parsed: GhCompareResponse = serde_json::from_slice(raw)
+        .map_err(|e| format!("could not parse commit comparison: {e}"))?;
+    // GitHub's REST compare endpoint caps `files` at 300 entries.
+    let truncated = parsed.files.len() >= 300;
+    Ok(PullRequestCompare {
+        base_sha: base.to_string(),
+        head_sha: head.to_string(),
+        total_commits: parsed.total_commits,
+        ahead_by: parsed.ahead_by,
+        behind_by: parsed.behind_by,
+        files: parsed.files,
+        truncated,
+    })
+}
+
+/// Compares two commits or refs on GitHub via `gh api repos/{owner}/{repo}/compare/{base}...{head}`.
+pub fn fetch_pull_request_compare(
+    repo_path: &str,
+    base: &str,
+    head: &str,
+) -> Result<PullRequestCompare, CommandError> {
+    let base_clean = validate_github_ref_segment(base, "base ref")?;
+    let head_clean = validate_github_ref_segment(head, "head ref")?;
+    let _repo = validate_repo(repo_path)?;
+    if let Some(reason) = gh_unavailable_reason(&probe_gh_cli()) {
+        return Err(reason.into());
+    }
+    let remote = discover_github_remote(repo_path)?
+        .ok_or_else(|| "No GitHub remote configured".to_string())?;
+    let out = capture_gh_api(
+        &remote,
+        &pr_compare_endpoint(&remote, &base_clean, &head_clean),
+        Duration::from_secs(45),
+    )?;
+    if !out.success {
+        return Err(bounded_error(gh_api_error_message(&out)).into());
+    }
+    parse_pr_compare(&base_clean, &head_clean, &out.stdout).map_err(CommandError::from)
+}
+
+/// REST endpoint for fetching a file's content at a specific ref/commit.
+pub fn pr_file_content_endpoint(
+    remote: &GitHubRepoRef,
+    path: &str,
+    ref_name: &str,
+) -> Result<String, CommandError> {
+    let encoded_path = encode_github_path_segments(path)?;
+    let clean_ref = validate_github_ref_segment(ref_name, "ref")?;
+    Ok(format!(
+        "repos/{}/{}/contents/{encoded_path}?ref={clean_ref}",
+        remote.owner, remote.name
+    ))
+}
+
+/// REST endpoint for fetching a raw git blob by SHA (handles files > 1 MiB where
+/// the `contents` endpoint omits inline base64 content).
+pub fn pr_git_blob_endpoint(remote: &GitHubRepoRef, sha: &str) -> Result<String, CommandError> {
+    let clean_sha = validate_github_ref_segment(sha, "blob sha")?;
+    if !clean_sha.bytes().all(|b| b.is_ascii_hexdigit()) || !(7..=64).contains(&clean_sha.len()) {
+        return Err(CommandError::from("Invalid blob sha"));
+    }
+    Ok(format!(
+        "repos/{}/{}/git/blobs/{clean_sha}",
+        remote.owner, remote.name
+    ))
+}
+
+#[derive(Debug, Deserialize)]
+struct GhContentPayload {
+    #[serde(default)]
+    sha: String,
+    #[serde(default)]
+    size: usize,
+    #[serde(default)]
+    encoding: String,
+    #[serde(default)]
+    content: Option<String>,
+}
+
+/// Decodes GitHub's line-wrapped base64 payload (which inserts `\n` every 60 chars).
+fn decode_github_base64(encoded: &str) -> Result<Vec<u8>, String> {
+    use base64::Engine;
+    let compact: String = encoded
+        .chars()
+        .filter(|c| !c.is_ascii_whitespace())
+        .collect();
+    base64::engine::general_purpose::STANDARD
+        .decode(compact.as_bytes())
+        .map_err(|e| format!("could not decode base64 file content: {e}"))
+}
+
+/// Parses a GitHub `contents/{path}` or `git/blobs/{sha}` JSON response into a
+/// bounded, binary-aware [`PullRequestFileContent`].
+pub fn parse_pr_file_content(
+    path: &str,
+    ref_name: &str,
+    raw: &[u8],
+) -> Result<PullRequestFileContent, String> {
+    let payload: GhContentPayload = serde_json::from_slice(raw)
+        .map_err(|e| format!("could not parse remote file content: {e}"))?;
+    let bytes = match (payload.encoding.as_str(), payload.content.as_deref()) {
+        ("base64", Some(encoded)) => decode_github_base64(encoded)?,
+        (_, Some(plain)) => plain.as_bytes().to_vec(),
+        (_, None) => {
+            return Err(
+                "GitHub omitted inline content for this file (try loading via git blob SHA)."
+                    .to_string(),
+            )
+        }
+    };
+    let size = payload.size.max(bytes.len());
+    // Detect binary blobs by scanning the first 8 KiB for NUL bytes, matching git.
+    let probe_len = bytes.len().min(8192);
+    if bytes[..probe_len].contains(&0) {
+        return Ok(PullRequestFileContent {
+            path: path.to_string(),
+            ref_name: ref_name.to_string(),
+            sha: payload.sha,
+            content: String::new(),
+            size,
+            truncated: false,
+            is_binary: true,
+        });
+    }
+    let truncated = bytes.len() > MAX_PR_FILE_CONTENT_BYTES;
+    let slice = if truncated {
+        &bytes[..MAX_PR_FILE_CONTENT_BYTES]
+    } else {
+        &bytes[..]
+    };
+    let text = String::from_utf8_lossy(slice);
+    let bounded = if truncated {
+        cut_at_line(&text, MAX_PR_FILE_CONTENT_BYTES).to_string()
+    } else {
+        text.into_owned()
+    };
+    Ok(PullRequestFileContent {
+        path: path.to_string(),
+        ref_name: ref_name.to_string(),
+        sha: payload.sha,
+        content: bounded,
+        size,
+        truncated,
+        is_binary: false,
+    })
+}
+
+/// Fetches a remote file's content at `ref_name` (or directly via `blob_sha` when
+/// supplied and preferred/fallback) via host-pinned `gh api`. Read-only.
+pub fn fetch_pull_request_file_content(
+    repo_path: &str,
+    path: &str,
+    ref_name: &str,
+    blob_sha: Option<&str>,
+) -> Result<PullRequestFileContent, CommandError> {
+    let _repo = validate_repo(repo_path)?;
+    if let Some(reason) = gh_unavailable_reason(&probe_gh_cli()) {
+        return Err(reason.into());
+    }
+    let remote = discover_github_remote(repo_path)?
+        .ok_or_else(|| "No GitHub remote configured".to_string())?;
+    if let Some(sha) = blob_sha.map(str::trim).filter(|s| !s.is_empty()) {
+        let endpoint = pr_git_blob_endpoint(&remote, sha)?;
+        let out = capture_gh_api(&remote, &endpoint, Duration::from_secs(45))?;
+        if out.success {
+            return parse_pr_file_content(path, ref_name, &out.stdout).map_err(CommandError::from);
+        }
+        // Fall through to contents endpoint if blob lookup fails for any reason.
+    }
+    let endpoint = pr_file_content_endpoint(&remote, path, ref_name)?;
+    let out = capture_gh_api(&remote, &endpoint, Duration::from_secs(45))?;
+    if !out.success {
+        return Err(bounded_error(gh_api_error_message(&out)).into());
+    }
+    parse_pr_file_content(path, ref_name, &out.stdout).map_err(CommandError::from)
 }
 
 /// One page of a pull request's changed files.
@@ -12776,6 +13202,173 @@ mod non_ascii_tail_tests {
         assert!(patch("caf\u{e9}.ts").ends_with("+quoted\n"));
         // A symlink replaced by a file is a deletion and an addition.
         assert!(patch("link").contains("-target\n") && patch("link").ends_with("+contents\n"));
+    }
+
+    #[test]
+    fn large_600kib_pr_fixture_preserves_trailing_file_past_whole_diff_cap() {
+        let mut raw = String::from(
+            "diff --git a/generated/bundle.js b/generated/bundle.js\n--- a/generated/bundle.js\n+++ b/generated/bundle.js\n@@ -0,0 +1,15000 @@\n",
+        );
+        while raw.len() < 600 * 1024 {
+            raw.push_str("+const generatedPayloadLine = '0123456789abcdef0123456789abcdef';\n");
+        }
+        raw.push_str(
+            "diff --git a/src/trailing_review.rs b/src/trailing_review.rs\n--- a/src/trailing_review.rs\n+++ b/src/trailing_review.rs\n@@ -1,2 +1,3 @@\n fn keep() {}\n+fn trailing_fix() -> bool { true }\n fn end() {}\n",
+        );
+
+        let whole = parse_pr_diff(404, &raw);
+        assert!(whole.truncated);
+        assert!(whole.total_bytes >= 600 * 1024);
+        assert!(!whole.patch.contains("trailing_review.rs"));
+
+        let trailing =
+            extract_pr_file_diff(404, &raw, "src/trailing_review.rs", MAX_PR_FILE_DIFF_BYTES);
+        assert!(trailing.found);
+        assert!(!trailing.truncated);
+        assert!(trailing
+            .patch
+            .contains("+fn trailing_fix() -> bool { true }"));
+    }
+
+    #[test]
+    fn pr_files_page_preserves_blob_sha_and_missing_patch_metadata() {
+        let raw = serde_json::to_vec(&serde_json::json!([
+            {
+                "sha": "e69de29bb2d1d6434b8b29ae775ad8c2e48c5391",
+                "filename": "src/lib.rs",
+                "status": "modified",
+                "additions": 12,
+                "deletions": 4,
+                "patch": "@@ -1 +1 @@\n-old\n+new"
+            },
+            {
+                "sha": "9f86d081884c7d659a2feaa0c55ad015a3bf4f1b",
+                "filename": "assets/generated.json",
+                "status": "added",
+                "additions": 8500,
+                "deletions": 0
+            }
+        ]))
+        .unwrap();
+        let page = parse_pr_files_page(55, 1, &raw).unwrap();
+        assert_eq!(page.files.len(), 2);
+        assert_eq!(
+            page.files[0].sha,
+            "e69de29bb2d1d6434b8b29ae775ad8c2e48c5391"
+        );
+        assert!(page.files[0].patch.is_some());
+        assert_eq!(
+            page.files[1].sha,
+            "9f86d081884c7d659a2feaa0c55ad015a3bf4f1b"
+        );
+        assert_eq!(page.files[1].patch, None);
+        assert_eq!(page.files[1].additions, 8500);
+    }
+
+    #[test]
+    fn pr_commits_and_compare_endpoints_and_parsers_work() {
+        let remote = GitHubRepoRef {
+            host: "github.com".into(),
+            owner: "acme".into(),
+            name: "waylode".into(),
+        };
+        assert_eq!(
+            pr_commits_endpoint(&remote, 42, 1),
+            "repos/acme/waylode/pulls/42/commits?per_page=100&page=1"
+        );
+        assert_eq!(
+            pr_compare_endpoint(&remote, "aaaa111", "bbbb222"),
+            "repos/acme/waylode/compare/aaaa111...bbbb222"
+        );
+
+        let commits_raw = serde_json::to_vec(&serde_json::json!([
+            {
+                "sha": "1111111222222233333334444444555555566666",
+                "commit": {
+                    "message": "feat: first commit\n\nbody line",
+                    "author": { "name": "Alice", "date": "2026-01-01T10:00:00Z" }
+                },
+                "author": { "login": "alice" },
+                "parents": [{ "sha": "0000000111111122222223333333444444455555" }]
+            }
+        ]))
+        .unwrap();
+        let report = parse_pr_commits(42, &commits_raw).unwrap();
+        assert_eq!(report.number, 42);
+        assert!(!report.truncated);
+        assert_eq!(report.commits.len(), 1);
+        assert_eq!(report.commits[0].short_sha, "1111111");
+        assert_eq!(report.commits[0].message_subject, "feat: first commit");
+        assert_eq!(report.commits[0].author_login, "alice");
+        assert_eq!(report.commits[0].parents.len(), 1);
+
+        let compare_raw = serde_json::to_vec(&serde_json::json!({
+            "total_commits": 2,
+            "ahead_by": 2,
+            "behind_by": 0,
+            "files": [
+                {
+                    "sha": "deadbeef1234",
+                    "filename": "src/auth.ts",
+                    "status": "modified",
+                    "additions": 3,
+                    "deletions": 1,
+                    "patch": "@@ -1 +1 @@\n-a\n+b"
+                }
+            ]
+        }))
+        .unwrap();
+        let cmp = parse_pr_compare("aaaa111", "bbbb222", &compare_raw).unwrap();
+        assert_eq!(cmp.total_commits, 2);
+        assert!(!cmp.truncated);
+        assert_eq!(cmp.files.len(), 1);
+        assert_eq!(cmp.files[0].sha, "deadbeef1234");
+    }
+
+    #[test]
+    fn pr_file_content_endpoint_decodes_base64_and_detects_binary() {
+        use base64::Engine;
+        let remote = GitHubRepoRef {
+            host: "github.com".into(),
+            owner: "acme".into(),
+            name: "waylode".into(),
+        };
+        assert_eq!(
+            pr_file_content_endpoint(&remote, "src/my file.ts", "abc1234").unwrap(),
+            "repos/acme/waylode/contents/src/my%20file.ts?ref=abc1234"
+        );
+        assert_eq!(
+            pr_git_blob_endpoint(&remote, "deadbeef1234").unwrap(),
+            "repos/acme/waylode/git/blobs/deadbeef1234"
+        );
+        assert!(pr_file_content_endpoint(&remote, "../etc/passwd", "main").is_err());
+        assert!(pr_git_blob_endpoint(&remote, "not-a-hex-sha!").is_err());
+
+        let text_b64 = base64::engine::general_purpose::STANDARD.encode("line 1\nline 2\n");
+        let text_raw = serde_json::to_vec(&serde_json::json!({
+            "sha": "deadbeef",
+            "size": 14,
+            "encoding": "base64",
+            "content": format!("{text_b64}\n")
+        }))
+        .unwrap();
+        let decoded = parse_pr_file_content("src/a.ts", "main", &text_raw).unwrap();
+        assert!(!decoded.is_binary);
+        assert!(!decoded.truncated);
+        assert_eq!(decoded.content, "line 1\nline 2\n");
+
+        let bin_b64 =
+            base64::engine::general_purpose::STANDARD.encode([0x89, b'P', b'N', b'G', 0x00, 0x01]);
+        let bin_raw = serde_json::to_vec(&serde_json::json!({
+            "sha": "cafebabe",
+            "size": 6,
+            "encoding": "base64",
+            "content": bin_b64
+        }))
+        .unwrap();
+        let binary = parse_pr_file_content("logo.png", "main", &bin_raw).unwrap();
+        assert!(binary.is_binary);
+        assert!(binary.content.is_empty());
     }
 
     #[test]

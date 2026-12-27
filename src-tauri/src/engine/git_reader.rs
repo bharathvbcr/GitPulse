@@ -15,7 +15,7 @@ use crate::engine::ref_cache;
 use crate::engine::remotes;
 use crate::engine::text_shape::{self, LineEnding};
 use crate::graph::lane_solver::RawCommitNode;
-use crate::graph::RefScope;
+use crate::graph::{GraphOrder, RefScope};
 use crate::ipc_error::CommandError;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeSet, HashMap, HashSet};
@@ -779,7 +779,8 @@ fn pickaxe_history_deadline() -> Duration {
     deadline_for(Bound::PickaxeHistory, PICKAXE_HISTORY_DEADLINE)
 }
 
-/// Filter predicates pushed down into `git log` during paged history walks.
+/// Filter predicates pushed down into `git log` during paged history walks, and
+/// the order the walk lists commits in ([`GraphOrder::Topo`] unless chosen).
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct HistoryWalkFilter<'a> {
     pub path: Option<&'a str>,
@@ -794,6 +795,7 @@ pub struct HistoryWalkFilter<'a> {
     pub first_parent: bool,
     pub pickaxe_string: Option<&'a str>,
     pub pickaxe_regex: Option<&'a str>,
+    pub order: GraphOrder,
 }
 
 impl<'a> HistoryWalkFilter<'a> {
@@ -812,6 +814,7 @@ impl<'a> HistoryWalkFilter<'a> {
             first_parent: filter.first_parent,
             pickaxe_string: filter.pickaxe_string.as_deref(),
             pickaxe_regex: filter.pickaxe_regex.as_deref(),
+            order: GraphOrder::default(),
         }
     }
 
@@ -6567,7 +6570,7 @@ fn history_log_args(
         "log".to_string(),
         format!("-n{count}"),
         format!("--skip={skip}"),
-        "--topo-order".to_string(),
+        walk_filter.order.git_log_arg().to_string(),
     ]);
     if spec.is_some() {
         // Parent rewriting only. `--parents` prepends parent oids to the
@@ -22095,6 +22098,32 @@ mod relocated_cli_cycle_tests {
         );
         let err = history_since_arg("2026-01-01", false).unwrap_err();
         assert!(err.message().contains("git 2.37"), "{}", err.message());
+    }
+
+    /// A walk nobody chose an order for is the topological one it always was.
+    #[test]
+    fn history_log_args_carry_exactly_one_order_flag_topological_by_default() {
+        let flags = |walk: &HistoryWalkFilter<'_>| -> Vec<String> {
+            history_log_args(0, 10, None, None, walk, RefScope::Named, None)
+                .unwrap()
+                .into_iter()
+                .filter(|arg| arg.ends_with("-order"))
+                .collect()
+        };
+        assert_eq!(flags(&HistoryWalkFilter::default()), ["--topo-order"]);
+        assert_eq!(
+            flags(&HistoryWalkFilter::from_commit_filter(
+                &crate::analyzer::CommitFilter::default()
+            )),
+            ["--topo-order"]
+        );
+        for order in [GraphOrder::MainlineFirst, GraphOrder::Date] {
+            let walk = HistoryWalkFilter {
+                order,
+                ..HistoryWalkFilter::default()
+            };
+            assert_eq!(flags(&walk), ["--date-order"], "{order:?}");
+        }
     }
 
     #[test]

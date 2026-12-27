@@ -181,14 +181,15 @@ export function liquidGlassRequirement(os: HostOS): string {
 }
 
 /**
- * Where automatic turn checkpoint capture runs. The hook-driven capture is
- * built for macOS only (the backend's `supported` flag is false elsewhere), so
- * the note shown off macOS names the host the reader is actually on.
+ * Where automatic turn checkpoint capture runs, shown where the backend's
+ * `supported` flag is false.
  */
-export function turnCheckpointCaptureAvailability(os: HostOS): string {
-  const base = "Automatic turn checkpoint capture is currently available on macOS only";
-  return os === "macos" || os === "unknown" ? `${base}.` : `${base}, not on ${osDisplayName(os)}.`;
-}
+export const TURN_CHECKPOINT_AVAILABILITY =
+  "Automatic turn checkpoint capture is available on macOS, Linux and Windows only.";
+
+/** What differs where the agent's hook writes the checkpoint (`direct`). */
+export const TURN_CHECKPOINT_DIRECT_NOTE =
+  "On this system the agent's hook writes the checkpoint itself. A repository too slow to snapshot in 3 seconds is skipped.";
 
 /**
  * What the watch-scope setting does on this host. The narrowing applies to the

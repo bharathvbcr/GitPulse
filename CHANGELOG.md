@@ -13,6 +13,31 @@ released version needs a heading of the form `## [x.y.z] - YYYY-MM-DD` (or
 
 ### Added
 
+- **Stop agents at your spend caps.** The spend circuit breakers only turned an
+  indicator red. **Settings → Agents → Stop agents at these caps**, off by default,
+  now refuses new agent runs and follow-ups, and an agent's commands and file edits,
+  once a cap is reached. Bypass mode does not waive it. A Mavi
+  thread takes no further turn then, and says why. Costs are estimates from the
+  usage read so far. While it is on, Waylode reads the usage once a minute, also with
+  its window hidden. The caps can also be changed with no repository open. While it
+  is on, Manvi is also given the caps for its own Claude calls.
+- **Agents that start agents.** Waylode tells you when an agent starts another one,
+  by kickoff or in a terminal, that may do more than it can. **Settings → Agents →
+  Hold agents that agents start to the same permissions**, off by default, refuses it.
+- **Limits on agents that agents start.** **Settings → Agents → Limit how many agents
+  agents can start**, off by default, limits kickoffs to 6 a minute, 8 for one task and
+  2 levels deep, and automatic verification to 3 checks for one card.
+- **Reopen a split after a restart.** When a restart ends the terminals of a split,
+  the split layouts menu offers to reopen it, for 14 days. Agents start fresh and
+  nothing opens by itself, unless you choose **Reopen shells** in **Settings →
+  Terminal → Splits after a restart**, for splits made only of shells and files.
+- **Command check in Cursor.** **Settings → Agents → Check Cursor's shell commands**,
+  off by default, lets Waylode's Cursor plugin judge each shell command and refuse it
+  or ask you. Update the plugin from **Connect your agent** after you turn it on.
+  The same page now lists which agents have the command check, as their files say.
+- **CI news for Mavi threads.** **Settings → Agents → Tell me when CI finishes on a
+  Mavi thread's branch**, off by default, notifies you when a GitHub Actions run
+  settles on a recent thread's `mavi/` branch. It asks GitHub through `gh`.
 - **A Mavi thread can hand work to other Mavi threads.** Once you allow it, its agent
   starts them with `waylode_thread_delegate`, each in a worktree of its own and with
   no more permission than its parent, or has one review what another finished. Results come back to the parent as messages, and only you answer a
@@ -395,7 +420,7 @@ released version needs a heading of the form `## [x.y.z] - YYYY-MM-DD` (or
 - **Landing several branches keeps a worktree that somebody works in by then.** It was
   only looked at before the landing in the app, and only for agents through MCP.
 - **The DevMap store moves one way to schema 48.** Waylode now reads and expects
-  the DevMap at DevCouncil `3401f3ee`. A repository's index is rebuilt once. The
+  the DevMap at DevCouncil `da38ade3`. A repository's index is rebuilt once. The
   reader floor stays 30, so an earlier Waylode still reads the new index, but an
   earlier `devmap` refuses to write it: update a separately installed `devmap`
   with the app. Manvi moves to the version that expects the same DevMap.
@@ -537,6 +562,10 @@ released version needs a heading of the form `## [x.y.z] - YYYY-MM-DD` (or
   index, is in an older format, is damaged or was built for another folder (a
   copied or moved worktree); otherwise the seeding is skipped and says why. Copying a map
   never writes through a map folder that links outside the worktree.
+- **`sudo wl` on macOS no longer stops your own logs.** Run before Waylode had made
+  its log folder, it made one that belonged to root, and the app could not write
+  there. Run as root among another user's files, Waylode now keeps no log file and
+  no crash record.
 - **A Mavi agent you stopped could be shown as failed.** If it ended while the
   stop was still under way, its exit was not yet known to be yours.
 - **`install.sh` no longer names a winget package that does not exist.** On Windows it
@@ -556,6 +585,12 @@ released version needs a heading of the form `## [x.y.z] - YYYY-MM-DD` (or
   have chosen Claude for Manvi. `PRIVACY.md` and `TELEMETRY.md` now say what each sends and
   where to turn it off. The Work view's reads have no setting for that, and the notice
   says so.
+- **The terminal dock no longer looks clear after an overlap check that stopped short.**
+  With more than 128 worktrees, or more than 2,048 changed files in one, the check
+  leaves some out. With no overlap found, the dock and its Console now say
+  "Collisions unverified" and the tooltip says what was left out. They say so too
+  when the check itself failed. An overlap it did find shows as a minimum,
+  such as "3+ cross-worktree collisions".
 - **The phone and the desktop speak the same protocol.** The phone's own types had
   drifted from the desktop's, so an inbox snapshot failed, terminal output came
   through empty and answered approvals stayed listed. Both now read one shared set

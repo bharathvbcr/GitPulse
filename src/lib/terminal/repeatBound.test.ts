@@ -2,7 +2,6 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
 import { readdirSync, readFileSync } from "node:fs";
-import { sep } from "node:path";
 import { Terminal } from "@xterm/xterm";
 import { afterEach, describe, expect, it } from "vitest";
 import { followPromptRepaints } from "./promptRepaint";
@@ -299,7 +298,7 @@ describe("where it stands", () => {
   // xterm's input handler is behind all of them: `write`, `writeln`, a replay, a screen handed over.
   it("on the way of all output into xterm", () => {
     const makes = readdirSync(root, { recursive: true, encoding: "utf8" })
-      .map((path) => path.split(sep).join("/"))
+      .map((path) => path.replaceAll("\\", "/"))
       .filter((path) => /\.(ts|js|svelte)$/.test(path) && !/\.test\.ts$/.test(path))
       .filter((path) => /import (?!type)[^;]*from "@xterm\/xterm"|import\("@xterm\/xterm"\)/.test(source(path)));
     expect(makes).toEqual(["lib/components/TerminalSession.svelte"]);

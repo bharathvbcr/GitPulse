@@ -128,6 +128,8 @@
             <option value="cursor">Cursor</option>
             <option value="vscode">VS Code (.code-workspace)</option>
             <option value="gitkraken">GitKraken</option>
+            <option value="github_desktop">GitHub Desktop</option>
+            <option value="sublime_merge">Sublime Merge</option>
             <option value="claude">Claude Code MCP</option>
             <option value="codex">Codex MCP</option>
           </select>

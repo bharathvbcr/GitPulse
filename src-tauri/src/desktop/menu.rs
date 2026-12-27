@@ -113,29 +113,193 @@ fn view_tab_bindings() -> &'static [(&'static str, &'static str, &'static str)] 
     }
 }
 
-/// The accelerator a menu item is built with, for the items a person can
-/// rebind (the view tabs); `None` for every other item.
+/// Sentinel sent by the frontend when a catalogued native menu item is
+/// explicitly unbound by the user. `MenuState::validate` rejects empty strings,
+/// so `"unbind"` (matching `UNBIND_VALUE` in `keymapStore.ts`) clears the
+/// accelerator in place without restarting.
+const UNBOUND_ACCEL: &str = "unbind";
+
+/// Always-bound default accelerators for catalogued native menu items outside
+/// the view-tab and repository-tab tables.
+const CATALOG_STATIC_DEFAULTS: &[(&str, &str)] = &[
+    (actions::CLONE, "CmdOrCtrl+Shift+O"),
+    (actions::CLOSE_TAB, CLOSE_REPO_TAB_ACCEL),
+    (actions::REOPEN_REPO_TAB, REOPEN_REPO_TAB_ACCEL),
+    (actions::NEXT_REPO_TAB, NEXT_REPO_TAB_ACCEL),
+    (actions::PREV_REPO_TAB, PREV_REPO_TAB_ACCEL),
+    (actions::SETTINGS, SETTINGS_ACCEL),
+    (actions::FLEET, FLEET_ACCEL),
+    (actions::AGENTS, AGENTS_ACCEL),
+    (actions::TERMINAL_DOCK, "Ctrl+`"),
+    (actions::TOGGLE_THEME, "CmdOrCtrl+Shift+T"),
+    (actions::ZOOM_IN, "CmdOrCtrl+="),
+    (actions::ZOOM_OUT, "CmdOrCtrl+-"),
+    (actions::RESET_ZOOM, "CmdOrCtrl+0"),
+    (actions::FETCH, "CmdOrCtrl+Shift+K"),
+    (actions::PULL, "CmdOrCtrl+Shift+P"),
+    (actions::SHORTCUTS, "CmdOrCtrl+/"),
+];
+
+/// macOS-only default accelerators (unbound natively off macOS to avoid
+/// colliding with shell keys or Linux IBus Unicode entry).
+const CATALOG_MACOS_ONLY_DEFAULTS: &[(&str, &str)] = &[
+    (actions::OPEN, OPEN_ACCEL),
+    (actions::FOCUS_FILTER, SEARCH_ACCEL),
+    (actions::REFRESH, REFRESH_ACCEL),
+    (actions::PUSH, PUSH_ACCEL),
+];
+
+/// Catalogued native menu items that ship with no default native accelerator,
+/// but can receive a user override and must clear back to `None` on reset.
+const CATALOG_NO_DEFAULT_ITEMS: &[&str] = &[
+    actions::PALETTE,
+    actions::STASH,
+    actions::STASH_POP,
+    actions::QUICK_COMMIT,
+    actions::CREATE_BRANCH,
+];
+
+/// Canonical host-resolved chord string (`mod+mod+KEY`), or `None` if malformed.
+fn normalize_accelerator_chord(accel: &str, macos: bool) -> Option<String> {
+    let trimmed = accel.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if !trimmed.contains('+') {
+        return Some(trimmed.to_ascii_uppercase());
+    }
+    let (modifiers, key) = trimmed.rsplit_once('+')?;
+    let key = key.trim();
+    if key.is_empty() {
+        return None;
+    }
+    let mut mods: Vec<&str> = Vec::new();
+    for token in modifiers.split('+') {
+        let m = match token.trim().to_ascii_lowercase().as_str() {
+            "cmdorctrl" | "cmdorcontrol" | "commandorcontrol" | "commandorctrl" => {
+                if macos {
+                    "cmd"
+                } else {
+                    "ctrl"
+                }
+            }
+            "cmd" | "command" | "super" | "meta" => "cmd",
+            "ctrl" | "control" => "ctrl",
+            "alt" | "option" => "alt",
+            "shift" => "shift",
+            _ => return None,
+        };
+        if !mods.contains(&m) {
+            mods.push(m);
+        }
+    }
+    mods.sort_unstable();
+    Some(format!("{}+{}", mods.join("+"), key.to_ascii_uppercase()))
+}
+
+/// Platform safety guard for user-supplied native accelerator overrides:
+/// refuses `Ctrl+Shift+U` off macOS (Linux IBus Unicode entry) and
+/// `Cmd+Shift+3/4/5` on macOS (system screenshot chords).
+fn is_safe_native_override(accel: &str, macos: bool) -> bool {
+    let Some(chord) = normalize_accelerator_chord(accel, macos) else {
+        return false;
+    };
+    if !macos && chord == "ctrl+shift+U" {
+        return false;
+    }
+    if macos
+        && matches!(
+            chord.as_str(),
+            "cmd+shift+3" | "cmd+shift+4" | "cmd+shift+5"
+        )
+    {
+        return false;
+    }
+    true
+}
+
+/// Whether `id` is a catalogued native menu item whose accelerator is managed
+/// by `apply_presentation` (so resets and unbinds clear stale chords in place).
+fn is_catalogued_native_item(id: &str) -> bool {
+    id == actions::TAB_WORK
+        || VIEW_TAB_BINDINGS_MACOS.iter().any(|(tab, _, _)| *tab == id)
+        || REPO_TAB_BINDINGS.iter().any(|(tab, _, _)| *tab == id)
+        || CATALOG_STATIC_DEFAULTS
+            .iter()
+            .any(|(item_id, _)| *item_id == id)
+        || CATALOG_MACOS_ONLY_DEFAULTS
+            .iter()
+            .any(|(item_id, _)| *item_id == id)
+        || CATALOG_NO_DEFAULT_ITEMS.contains(&id)
+}
+
+/// The accelerator a menu item is built with on `macos` vs non-macOS hosts.
+fn default_accelerator_for_host(id: &str, macos: bool) -> Option<&'static str> {
+    if id == actions::TAB_WORK {
+        let work_accel = WORK_ACCEL;
+        return Some(work_accel);
+    }
+    let view_bindings = if macos {
+        VIEW_TAB_BINDINGS_MACOS
+    } else {
+        VIEW_TAB_BINDINGS_OTHER
+    };
+    if let Some((_, _, accel)) = view_bindings.iter().find(|(tab, _, _)| *tab == id) {
+        return Some(*accel);
+    }
+    if let Some((_, _, accel)) = REPO_TAB_BINDINGS.iter().find(|(tab, _, _)| *tab == id) {
+        return Some(*accel);
+    }
+    if let Some((_, accel)) = CATALOG_STATIC_DEFAULTS
+        .iter()
+        .find(|(item_id, _)| *item_id == id)
+    {
+        return Some(*accel);
+    }
+    if let Some((_, accel)) = CATALOG_MACOS_ONLY_DEFAULTS
+        .iter()
+        .find(|(item_id, _)| *item_id == id)
+    {
+        return macos.then_some(*accel);
+    }
+    None
+}
+
+/// The accelerator a menu item is built with for the current host; `None` for
+/// items that carry no default accelerator.
 fn default_accelerator(id: &str) -> Option<&'static str> {
     if id == actions::TAB_WORK {
         return Some(WORK_ACCEL);
     }
-    view_tab_bindings()
-        .iter()
-        .find(|(tab, _, _)| *tab == id)
-        .map(|(_, _, accel)| *accel)
+    default_accelerator_for_host(id, cfg!(target_os = "macos"))
 }
 
-/// The accelerator to put on an item now: the person's override when one
-/// applies, otherwise its default, so removing or rejecting an override takes
-/// the old chord off instead of leaving it until restart.
+/// The accelerator to put on an item now for `macos` vs non-macOS hosts:
+/// `None` if explicitly unbound (`"unbind"`), the person's safe override when
+/// one applies, otherwise its host default so removing or rejecting an override
+/// takes the old chord off without requiring a restart.
+fn accelerator_to_apply_for_host<'a>(
+    id: &str,
+    overrides: &'a std::collections::BTreeMap<String, String>,
+    macos: bool,
+) -> Option<&'a str> {
+    if let Some(override_accel) = overrides.get(id) {
+        if override_accel == UNBOUND_ACCEL {
+            return None;
+        }
+        if is_safe_native_override(override_accel, macos) {
+            return Some(override_accel.as_str());
+        }
+    }
+    default_accelerator_for_host(id, macos)
+}
+
+/// The accelerator to put on an item now on the current host.
 fn accelerator_to_apply<'a>(
     id: &str,
     overrides: &'a std::collections::BTreeMap<String, String>,
 ) -> Option<&'a str> {
-    overrides
-        .get(id)
-        .map(String::as_str)
-        .or_else(|| default_accelerator(id))
+    accelerator_to_apply_for_host(id, overrides, cfg!(target_os = "macos"))
 }
 
 fn item<R: Runtime>(
@@ -631,8 +795,8 @@ pub fn apply_presentation<R: Runtime>(
                 MenuItemKind::Submenu(sub) => visit(sub.items()?, state)?,
                 MenuItemKind::MenuItem(item) if !dynamic && NativeAction::parse(id).is_some() => {
                     item.set_enabled(state.enabled(id))?;
-                    if let Some(accel) = accelerator_to_apply(id, &state.accelerators) {
-                        let _ = item.set_accelerator(Some(accel));
+                    if is_catalogued_native_item(id) || state.accelerators.contains_key(id) {
+                        let _ = item.set_accelerator(accelerator_to_apply(id, &state.accelerators));
                     }
                     if let Some(label) = label {
                         item.set_text(super::state::menu_text(&label.text))?;
@@ -651,8 +815,8 @@ pub fn apply_presentation<R: Runtime>(
                 }
                 MenuItemKind::Check(item) if !dynamic => {
                     item.set_enabled(state.enabled(id))?;
-                    if let Some(accel) = accelerator_to_apply(id, &state.accelerators) {
-                        let _ = item.set_accelerator(Some(accel));
+                    if is_catalogued_native_item(id) || state.accelerators.contains_key(id) {
+                        let _ = item.set_accelerator(accelerator_to_apply(id, &state.accelerators));
                     }
                     item.set_checked(state.checked.iter().any(|checked| checked == id))?;
                     if let Some(label) = label {
@@ -695,8 +859,113 @@ mod tests {
             default_accelerator(actions::TAB_CODE)
         );
         assert!(default_accelerator(actions::TAB_CODE).is_some());
-        // Items nobody can rebind are left as built.
-        assert_eq!(accelerator_to_apply(actions::FETCH, &overrides), None);
+        // File, View, and Repository menu items also restore their defaults.
+        assert_eq!(
+            accelerator_to_apply(actions::FETCH, &overrides),
+            Some("CmdOrCtrl+Shift+K")
+        );
+        assert_eq!(
+            accelerator_to_apply(actions::CLOSE_TAB, &overrides),
+            Some(CLOSE_REPO_TAB_ACCEL)
+        );
+        assert_eq!(
+            accelerator_to_apply(actions::CLONE, &overrides),
+            Some("CmdOrCtrl+Shift+O")
+        );
+        assert_eq!(
+            accelerator_to_apply(actions::TOGGLE_THEME, &overrides),
+            Some("CmdOrCtrl+Shift+T")
+        );
+        for (id, _, default) in REPO_TAB_BINDINGS {
+            assert_eq!(accelerator_to_apply(id, &overrides), Some(*default), "{id}");
+        }
+        // Items with no default clear back to None when reset.
+        overrides.insert(actions::STASH.to_string(), "CmdOrCtrl+Alt+X".to_string());
+        assert_eq!(
+            accelerator_to_apply(actions::STASH, &overrides),
+            Some("CmdOrCtrl+Alt+X")
+        );
+        overrides.clear();
+        assert_eq!(accelerator_to_apply(actions::STASH, &overrides), None);
+        // Explicitly unbound items clear to None instead of keeping the default.
+        overrides.insert(actions::CLOSE_TAB.to_string(), UNBOUND_ACCEL.to_string());
+        assert_eq!(accelerator_to_apply(actions::CLOSE_TAB, &overrides), None);
+        // Non-catalogued items remain None.
+        assert_eq!(
+            accelerator_to_apply(actions::DOCUMENTATION, &overrides),
+            None
+        );
+    }
+
+    #[test]
+    fn platform_safety_refuses_linux_ibus_and_macos_screenshot_overrides() {
+        use std::collections::BTreeMap;
+        let mut overrides = BTreeMap::new();
+        overrides.insert(actions::PUSH.to_string(), "Ctrl+Shift+U".to_string());
+        // Linux/Windows refuses Ctrl+Shift+U (IBus Unicode entry) and falls back to None.
+        assert_eq!(
+            accelerator_to_apply_for_host(actions::PUSH, &overrides, false),
+            None
+        );
+        // macOS allows CmdOrCtrl+Shift+U for Push.
+        overrides.insert(actions::PUSH.to_string(), "CmdOrCtrl+Shift+U".to_string());
+        assert_eq!(
+            accelerator_to_apply_for_host(actions::PUSH, &overrides, true),
+            Some("CmdOrCtrl+Shift+U")
+        );
+        // macOS refuses Cmd+Shift+3/4/5 screenshot chords and falls back to default.
+        for digit in 3..=5 {
+            overrides.insert(
+                actions::CLOSE_TAB.to_string(),
+                format!("Super+Shift+{digit}"),
+            );
+            assert_eq!(
+                accelerator_to_apply_for_host(actions::CLOSE_TAB, &overrides, true),
+                Some(CLOSE_REPO_TAB_ACCEL),
+                "macOS must refuse Super+Shift+{digit}"
+            );
+        }
+        // macOS-only defaults appear on macOS and are None off macOS.
+        let empty = BTreeMap::new();
+        for (id, accel) in [
+            (actions::OPEN, OPEN_ACCEL),
+            (actions::FOCUS_FILTER, SEARCH_ACCEL),
+            (actions::REFRESH, REFRESH_ACCEL),
+            (actions::PUSH, PUSH_ACCEL),
+        ] {
+            assert_eq!(default_accelerator_for_host(id, true), Some(accel), "{id}");
+            assert_eq!(default_accelerator_for_host(id, false), None, "{id}");
+            assert!(is_catalogued_native_item(id), "{id}");
+            assert_eq!(accelerator_to_apply_for_host(id, &empty, true), Some(accel));
+            assert_eq!(accelerator_to_apply_for_host(id, &empty, false), None);
+        }
+    }
+
+    #[test]
+    fn every_catalogued_native_item_is_a_known_action_with_consistent_defaults() {
+        for (id, _) in CATALOG_STATIC_DEFAULTS
+            .iter()
+            .chain(CATALOG_MACOS_ONLY_DEFAULTS)
+        {
+            assert!(
+                NativeAction::parse(id).is_some(),
+                "{id} is not a known NativeAction"
+            );
+            assert!(is_catalogued_native_item(id), "{id} must be catalogued");
+            assert!(
+                default_accelerator_for_host(id, true).is_some(),
+                "{id} must have a macOS default accelerator"
+            );
+        }
+        for id in CATALOG_NO_DEFAULT_ITEMS {
+            assert!(
+                NativeAction::parse(id).is_some(),
+                "{id} is not a known NativeAction"
+            );
+            assert!(is_catalogued_native_item(id), "{id} must be catalogued");
+            assert_eq!(default_accelerator_for_host(id, true), None);
+            assert_eq!(default_accelerator_for_host(id, false), None);
+        }
     }
 
     #[test]

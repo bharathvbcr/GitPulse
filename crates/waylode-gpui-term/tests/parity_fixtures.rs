@@ -19,6 +19,7 @@ struct FixtureCorpus {
     drag_coalesced_copy: DragCoalescedCase,
     search: Vec<SearchCase>,
     unicode11: Vec<Unicode11Case>,
+    graphemes_mode_2027: Vec<GraphemeMode2027Case>,
 }
 
 #[derive(Deserialize)]
@@ -82,6 +83,15 @@ struct Unicode11Case {
     expected_widths: Option<Vec<u8>>,
     expected_last_width: Option<u8>,
     check_cursor_equals_widths_len: Option<bool>,
+}
+
+#[derive(Deserialize)]
+struct GraphemeMode2027Case {
+    name: String,
+    stream: String,
+    expected_cursor_x: Option<usize>,
+    expected_widths: Option<Vec<u8>>,
+    expected_replies: Option<Vec<String>>,
 }
 
 fn load_corpus() -> FixtureCorpus {
@@ -232,6 +242,41 @@ fn parity_unicode11_wide_and_combining() {
                 cursor_x,
                 widths.len(),
                 "unicode11 cursor==len: {}",
+                case.name
+            );
+        }
+    }
+}
+
+#[test]
+fn parity_graphemes_and_mode_2027() {
+    let corpus = load_corpus();
+    for case in &corpus.graphemes_mode_2027 {
+        let mut pane = TerminalPaneState::new(4, 40, false, Some(200));
+        let replies = pane.feed(case.stream.as_bytes());
+        let (cursor_x, widths) = pane.row_widths_up_to_cursor(0);
+        if let Some(expected_x) = case.expected_cursor_x {
+            assert_eq!(
+                cursor_x, expected_x,
+                "graphemes_mode_2027 cursor_x: {}",
+                case.name
+            );
+        }
+        if let Some(expected_w) = &case.expected_widths {
+            assert_eq!(
+                &widths, expected_w,
+                "graphemes_mode_2027 widths: {}",
+                case.name
+            );
+        }
+        if let Some(expected_replies) = &case.expected_replies {
+            let actual_replies: Vec<String> = replies
+                .into_iter()
+                .map(|r| String::from_utf8(r).expect("valid UTF-8 reply"))
+                .collect();
+            assert_eq!(
+                &actual_replies, expected_replies,
+                "graphemes_mode_2027 replies: {}",
                 case.name
             );
         }

@@ -48,8 +48,12 @@
     PrPreflightReport,
     PrReviewVerdict,
     PullRequestCheckRun,
+    PullRequestCommit,
+    PullRequestCommitsReport,
+    PullRequestCompare,
     PullRequestDetail,
     PullRequestDiff,
+    PullRequestFileContent,
     PullRequestFileDiff,
     PullRequestFilesPage,
     PullRequestReviewThread,
@@ -63,9 +67,9 @@
   import { formatDate, shortHash } from "../../format";
   import { FORK_CHIP_TITLE, isForkPr, prHeadLabel } from "../../provenance/pullRequests";
   import type { MarkdownCheckboxToggleEvent } from "../../files/markdownLinks";
-  import UnifiedPatchView from "../UnifiedPatchView.svelte";
+  import PullRequestDiffViewer, { type RemoteCommitRangeSelection } from "./PullRequestDiffViewer.svelte";
   import { appendPullRequestFiles, withLoadedFileDiff } from "../../diff/pullRequestFiles";
-  import type { UnifiedPatchFile, UnifiedPatchFileState } from "../../diff/unifiedPatch";
+  import { splitUnifiedPatch, type UnifiedPatchFile, type UnifiedPatchFileState } from "../../diff/unifiedPatch";
   import {
     NO_REVIEW_COMMENT_SEND_PROGRESS,
     partitionReviewCommentsForAgent,
@@ -89,11 +93,17 @@
   import type { PullRequestTab } from "../../github/pullRequestFocus";
   import { handlePullRequestLink } from "../../github/pullRequestLink";
   import { associationLabel, hiddenLabel } from "../../github/reviewThread";
+  import {
+    applySuggestionToLocalFile,
+    type ApplyLocalSuggestionOutcome,
+    type ApplySuggestionRequest,
+  } from "../../github/suggestions";
   import { visiblePath } from "../../files/preview/archiveModel";
   import { parseTimestamp } from "../../github/prVelocity";
   import { openWebAddress, webAddress } from "../../github/webAddress";
   import { formatAge, formatSnapshotTime } from "../../storage/format";
   import { sendToAgentFromPage, sendUntrustedToAgentFromPage } from "../../terminal/sendFromPage";
+  import { askConfirm } from "../../stores/modalStore";
   import { toastStore } from "../../stores/toastStore";
   import { repoStore } from "../../stores/repoStore";
   import { openReviewThreads } from "../../github/failureText";
@@ -102,6 +112,8 @@
   import PullRequestBody from "./PullRequestBody.svelte";
   import PullRequestByline from "./PullRequestByline.svelte";
   import ReviewThreadCard from "./ReviewThreadCard.svelte";
+  import AiReviewPanel from "../AiReviewPanel.svelte";
+  import ManviReviewSection from "./ManviReviewSection.svelte";
   import { onDestroy, tick, untrack } from "svelte";
   import { SvelteSet } from "svelte/reactivity";
   import { crossfade } from "svelte/transition";
@@ -758,6 +770,19 @@
   let prFilesHasMore = $state(false);
   let prFilesLoading = $state(false);
   let prFilesError = $state<string | null>(null);
+  let prCommits = $state<PullRequestCommit[]>([]);
+  let commitsLoadedKey = $state("");
+  let commitsGuard: AsyncGuard | null = null;
+  let activeRange = $state<RemoteCommitRangeSelection>({ mode: "all" });
+  let rangeFiles = $state.raw<UnifiedPatchFile[] | null>(null);
+  /** GitHub lists at most 300 files of a range. */
+  let rangeTruncated = $state(false);
+  /** Only the first page of commits is read. */
+  let prCommitsTruncated = $state(false);
+  let rangeFileStates = $state.raw<Record<string, UnifiedPatchFileState>>({});
+  let rangeLoading = $state(false);
+  let rangeError = $state<string | null>(null);
+  let rangeGuard: AsyncGuard | null = null;
   /** The number and head on screen when the files were asked for. */
   let loadedDiffKey = $state("");
   let threads = $state<PullRequestThreadsReport | null>(null);
@@ -993,17 +1018,88 @@
     viewedSync?.dispose();
     viewedKey = key;
     // Bound now: a write can outlive this row, which a list reload may take away.
-    const [repo, pr, scope, shown] = [repoPath, number, `pr:${key}`, detail?.repository ?? ""];
+    // Scope local marks per PR (not per head_oid) so blob-SHA reconciliation keeps
+    // unchanged files viewed across pushes and invalidates modified ones.
+    const [repo, pr, scope, shown] = [repoPath, number, `pr:${repoPath}:${number}`, detail?.repository ?? ""];
+    // Marks used to be kept per head commit; those made on this one still hold.
+    if (detail?.head_oid) viewedFilesStore.adoptScope(scope, `${scope}:${detail.head_oid}`);
     viewedSync = createViewedSync({
       read: () => invoke<PullRequestViewedFiles>("cmd_github_pr_viewed_files", { repoPath: repo, number: pr }),
       write: (id, path, viewed) => setPullRequestFileViewed(repo, shown, pr, id, path, viewed),
       local: {
         paths: () => viewedFilesStore.getSet(scope),
-        set: (path, viewed) => void viewedFilesStore.setViewed(scope, path, viewed),
+        stale: () => viewedFilesStore.getStaleSet(scope),
+        set: (path, viewed, id) => void viewedFilesStore.setViewed(scope, path, viewed, id ?? ""),
+        reconcile: (ids) => viewedFilesStore.reconcile(scope, ids),
       },
       onChange: (next) => (viewedFiles = next),
     });
     void viewedSync.load();
+  }
+
+  async function loadCommits() {
+    const key = `${repoPath}:${number}:${detail?.head_oid ?? ""}`;
+    if (commitsLoadedKey === key) return;
+    commitsGuard?.cancel();
+    const guard = createAsyncGuard();
+    commitsGuard = guard;
+    try {
+      const report = await invoke<PullRequestCommitsReport>("cmd_github_pr_commits", { repoPath, number });
+      if (guard.isLive()) {
+        prCommits = report.commits;
+        prCommitsTruncated = report.truncated;
+        commitsLoadedKey = key;
+      }
+    } catch {
+      // Commit filter is optional enhancement; keep full-PR diff usable if unavailable.
+    }
+  }
+
+  async function selectCommitRange(selection: RemoteCommitRangeSelection) {
+    rangeGuard?.cancel();
+    rangeError = null;
+    if (selection.mode === "all") {
+      activeRange = { mode: "all" };
+      rangeFiles = null;
+      rangeFileStates = {};
+      rangeLoading = false;
+      return;
+    }
+    const base = selection.baseSha || detail?.base_ref || "";
+    const head = selection.headSha || detail?.head_oid || "";
+    if (!base || !head) return;
+    const guard = createAsyncGuard();
+    rangeGuard = guard;
+    activeRange = selection;
+    rangeLoading = true;
+    try {
+      const compared = await invoke<PullRequestCompare>("cmd_github_pr_compare", { repoPath, base, head });
+      if (!guard.isLive()) return;
+      const listed = appendPullRequestFiles([], {}, compared.files);
+      rangeFiles = listed.files;
+      rangeFileStates = listed.states;
+      rangeTruncated = compared.truncated;
+    } catch (error) {
+      if (guard.isLive()) {
+        rangeError = failure("compare", `${base.slice(0, 7)}...${head.slice(0, 7)}`, error);
+        // The files on screen are the whole pull request's again, so nothing may name the range.
+        activeRange = { mode: "all" };
+        rangeFiles = null;
+        rangeFileStates = {};
+      }
+    } finally {
+      if (guard.isLive()) rangeLoading = false;
+    }
+  }
+
+  async function loadPrFileContent(path: string, blobSha?: string): Promise<PullRequestFileContent | null> {
+    const refName = activeRange.headSha || detail?.head_oid || detail?.head_ref || "HEAD";
+    return invoke<PullRequestFileContent>("cmd_github_pr_file_content", {
+      repoPath,
+      filePath: path,
+      refName,
+      blobSha: blobSha || null,
+    });
   }
 
   const viewedError = $derived.by(() => {
@@ -1048,6 +1144,26 @@
       { kind: "resolve_thread", number, thread_id: threadId, resolved },
       resolved ? "Review thread resolved." : "Review thread unresolved.",
     );
+  }
+
+  async function applySuggestion(request: ApplySuggestionRequest): Promise<ApplyLocalSuggestionOutcome> {
+    // The lines can match on another branch too, and the edit would land there.
+    const head = await invoke<string>("cmd_get_head_id", { repoPath }).catch(() => "");
+    if (!detail || head !== detail.head_oid) {
+      const ok = await askConfirm({
+        title: "Apply this suggestion here?",
+        message: `This checkout is at ${head ? shortHash(head) : "a commit that could not be read"}, and the pull request is at ${shortHash(detail?.head_oid ?? "") || "an unknown commit"}. The change to ${visiblePath(request.filePath)} would be made in this checkout as it is.`,
+        confirmLabel: "Apply here",
+      });
+      if (!ok) return { ok: false, message: "The suggestion was not applied." };
+    }
+    const outcome = await applySuggestionToLocalFile(repoPath, request);
+    if (outcome.ok) {
+      toastStore.success(outcome.message);
+    } else {
+      toastStore.error(outcome.message);
+    }
+    return outcome;
   }
 
   async function loadDiff(force = false) {
@@ -1227,6 +1343,7 @@
     if (tab !== "conversation") return;
     conversationOpened = true;
     void loadTimeline();
+    void loadThreads();
   }
 
   function onTabKeydown(event: KeyboardEvent) {
@@ -1243,6 +1360,8 @@
     triageGuard?.cancel();
     timelineGuard?.cancel();
     threadsGuard?.cancel();
+    commitsGuard?.cancel();
+    rangeGuard?.cancel();
     conversationOpened = false;
     shownHidden.clear();
     showFilesReviewForm = false;
@@ -1264,6 +1383,13 @@
     prFilesHasMore = false;
     prFilesLoading = false;
     prFilesError = null;
+    prCommits = [];
+    commitsLoadedKey = "";
+    activeRange = { mode: "all" };
+    rangeFiles = null;
+    rangeFileStates = {};
+    rangeLoading = false;
+    rangeError = null;
     loadedDiffKey = "";
     threads = null;
     threadsLoading = false;
@@ -1282,6 +1408,8 @@
       triageGuard?.cancel();
       timelineGuard?.cancel();
       threadsGuard?.cancel();
+      commitsGuard?.cancel();
+      rangeGuard?.cancel();
       viewedSync?.dispose();
     };
   });
@@ -1305,11 +1433,25 @@
     const head = detail?.head_oid;
     if (activeTab !== "files" || head === undefined) return;
     untrack(loadViewed);
+    untrack(() => void loadCommits());
     if (threadsLoading || threadsError) return;
     // By key alone: an answer that held nothing was still an answer, and asking
     // again for it would never end.
     if (loadedThreadsKey === `${repoPath}:${number}:${head}`) return;
     untrack(() => void loadThreads());
+  });
+
+  // Reconcile persisted viewed-file blob SHAs whenever the loaded file list changes.
+  $effect(() => {
+    // An older commit's content is not what was marked: wait for the full diff.
+    if (rangeFiles) return;
+    const sourceFiles = prFiles ?? (diff?.patch ? splitUnifiedPatch(diff.patch) : null);
+    if (!sourceFiles || !viewedSync) return;
+    const shas = new Map<string, string>();
+    for (const file of sourceFiles) {
+      if (file.sha) shas.set(file.path, file.sha);
+    }
+    if (shas.size > 0) untrack(() => viewedSync?.reconcile(shas));
   });
 </script>
 
@@ -1619,6 +1761,40 @@
             <button type="button" class="gp-btn shrink-0" data-size="sm" onclick={() => void loadTimeline(lastTimelineLoad)}>Try again</button>
           </div>
         {/if}
+        {#if threadsError}
+          <div class="gp-notice flex items-center justify-between gap-2" data-tone="danger" role="alert">
+            <span>{threadsError}</span>
+            <button type="button" class="gp-btn shrink-0" data-size="sm" onclick={() => void loadThreads(true)}>Try again</button>
+          </div>
+        {/if}
+        {#if threads && threads.threads.length > 0}
+          <section class="space-y-2" aria-label="Review threads" data-testid="pr-conversation-threads">
+            <div class="flex flex-wrap items-center justify-between gap-2 text-micro text-textMuted">
+              <span>
+                Review threads ({openThreads.length} unresolved / {threads.threads.length} total)
+              </span>
+              {#if threads.truncated}
+                <span class="text-warn">Showing {threads.threads.length} of {threads.total_count} threads; the rest are on GitHub.</span>
+              {/if}
+            </div>
+            <div class="overflow-hidden rounded border border-border bg-background py-1">
+              {#each threads.threads as thread (thread.id)}
+                <ReviewThreadCard
+                  {thread}
+                  showLocation
+                  busy={busy || locked}
+                  draftKey={prReplyDraftKey(repoPath, number, thread.id)}
+                  onReply={replyToThread}
+                  onResolve={resolveThread}
+                  onApplySuggestion={applySuggestion}
+                  onSend={sendThreadToAgent}
+                  sending={sendingThread}
+                  {repoPath}
+                />
+              {/each}
+            </div>
+          </section>
+        {/if}
         {#if timelineLoaded && timelineItems.length === 0}
           <div class="text-meta text-textMuted italic">No comments or reviews yet.</div>
         {:else if timelineItems.length > 0}
@@ -1760,6 +1936,14 @@
           >Send to Mavi</button>
         </div>
       {/if}
+      {#if detail.head_oid}
+        <AiReviewPanel
+          {repoPath}
+          target={{ kind: "pull_request", number, head_oid: detail.head_oid }}
+          subject={`#${number}`}
+        />
+        <ManviReviewSection {repoPath} {number} headOid={detail.head_oid} />
+      {/if}
       {#if diffLoading && !diff && !prFiles}
         <Skeleton variant="text" count={4} />
       {:else if diffError}
@@ -1777,6 +1961,7 @@
                 draftKey={prReplyDraftKey(repoPath, number, thread.id)}
                 onReply={replyToThread}
                 onResolve={resolveThread}
+                onApplySuggestion={applySuggestion}
                 onSend={sendThreadToAgent}
                 sending={sendingThread}
                 {repoPath}
@@ -1972,29 +2157,42 @@
             {/if}
           </div>
         {/if}
-        <UnifiedPatchView
-          patch={diff?.patch ?? ""}
-          fileList={prFiles}
-          fileStates={prFileStates}
-          onLoadFile={(path) => void loadPrFile(path)}
-          truncated={!prFiles && diff?.truncated}
-          totalBytes={diff?.total_bytes}
+        {#if rangeError}
+          <div class="gp-notice flex items-center justify-between gap-2" data-tone="danger" role="alert">
+            <span>{rangeError}</span>
+            <button type="button" class="gp-btn shrink-0" data-size="sm" onclick={() => (rangeError = null)}>Dismiss</button>
+          </div>
+        {/if}
+        <PullRequestDiffViewer
+          patch={rangeFiles ? "" : (diff?.patch ?? "")}
+          fileList={rangeFiles ?? prFiles}
+          fileStates={rangeFiles ? rangeFileStates : prFileStates}
+          onLoadFile={rangeFiles ? undefined : (path) => void loadPrFile(path)}
+          onLoadFileContent={loadPrFileContent}
+          truncated={rangeFiles ? rangeTruncated : !prFiles && diff?.truncated}
+          totalBytes={rangeFiles ? undefined : diff?.total_bytes}
           emptyMessage="No textual file changes in this pull request."
           draftScopeKey={reviewScopeKey}
           comments={prComments}
-          onAddComment={patchHead === "other" || diffLoading ? undefined : addPrComment}
+          onAddComment={patchHead === "other" || diffLoading || rangeFiles ? undefined : addPrComment}
           onRemoveComment={removePrComment}
           reviewThreads={threads?.threads ?? []}
           threadsBusy={busy || locked}
           threadDraftKey={(threadId) => prReplyDraftKey(repoPath, number, threadId)}
           onReplyThread={replyToThread}
           onResolveThread={resolveThread}
+          onApplySuggestion={applySuggestion}
           viewedPaths={viewedFiles?.viewed}
           changedSinceViewed={viewedFiles?.changed}
-          onToggleViewed={(path, viewed) => viewedSync?.toggle(path, viewed)}
+          onToggleViewed={(path, viewed, sha) => viewedSync?.toggle(path, viewed, sha)}
           onSendThread={sendThreadToAgent}
           sendingThread={sendingThread}
           threadsRepoPath={repoPath}
+          commits={prCommits}
+          commitsTruncated={prCommitsTruncated}
+          {activeRange}
+          {rangeLoading}
+          onSelectRange={(selection) => void selectCommitRange(selection)}
         />
       {/if}
     {/if}

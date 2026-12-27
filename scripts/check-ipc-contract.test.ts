@@ -522,8 +522,20 @@ describe("annotated but unregistered commands", { timeout: 30_000 }, () => {
     // 614 with cmd_mavi_delegate_options (what the delegation form may offer).
     // 615 with cmd_github_write_target (where a write from this checkout goes).
     // 614 without cmd_github_pr_conversation: the timeline read serves the tab.
-    // 616 with cmd_auto_verify_status and cmd_auto_verify_save (automatic verification).
-    expect(found.size).toBe(616);
+    // 615 with cmd_spend_breakers_get (the spend caps, with no repository or ledger).
+    // 616 with cmd_runner_signin (a terminal tab to sign in to a runner's host).
+    // 619 with the setup wizard's other tools: look, install, cancel.
+    // 621 with cmd_allow_folder_edits and cmd_write_folder_file (saving in a plain folder).
+    // 622 with cmd_ai_review (Review with AI on one diff).
+    // 625 with cmd_attempt_ai_review and its _start and _settings_save (AI review of agent runs).
+    // 626 with cmd_github_manvi_review (a pull request review by Manvi).
+    // 627 with cmd_turn_checkpoint_mavi_save (turn checkpoints of local Mavi threads).
+    // 630 with cmd_mavi_schedule_resume and _cancel_resume (go on after a usage limit).
+    // 631 with cmd_mavi_manvi_status (whether Manvi can run a thread, and on which model).
+    // 634 with cmd_github_pr_commits, _pr_compare and _pr_file_content (a pull request's
+    // commits, one commit range, and a file's text for context lines).
+    // 636 with cmd_auto_verify_status and cmd_auto_verify_save (automatic verification).
+    expect(found.size).toBe(636);
     expect(found.has("cmd_set_task_planned_symbols")).toBe(true);
     expect(found.has("cmd_list_conflict_proposals")).toBe(true);
     expect(found.has("cmd_worktree_merge_queue_plan")).toBe(true);

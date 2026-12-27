@@ -6,10 +6,12 @@ import { get } from "svelte/store";
 import { invoke } from "@tauri-apps/api/core";
 import {
   cancelInstall,
+  cancelRuntimeInstall,
   cloneSource,
   closeSetupWizard,
   dismissFirstRun,
   ensureToolsStatus,
+  loadRuntimeDeps,
   finishSetup,
   markOnboardingComplete,
   onboardingStore,
@@ -19,6 +21,7 @@ import {
   retryWizardLoad,
   runInstall,
   runInstallStack,
+  runRuntimeInstall,
   runVerify,
   setupOutcome,
   setupStackOutcome,
@@ -1272,5 +1275,111 @@ describe("boot seeding and progress listener failures", () => {
     fresh.openSetupWizard("devmap");
     await flush();
     expect(listen).toHaveBeenCalledTimes(2);
+  });
+});
+
+describe("other tools Waylode can use", () => {
+  const gitRow = (found: boolean) => ({
+    id: "git",
+    label: "Git",
+    purpose: "p",
+    found,
+    satisfies: found,
+    path: null,
+    version: found ? "2.50.0" : null,
+    note: null,
+    plan: { command: "brew install git", runnable: true, manual_reason: null },
+  });
+  const idle = { dep: null, active: false, line: null, message: null, failed: false } as const;
+
+  beforeEach(() => {
+    onboardingStore.runtimeDeps.set(null);
+    onboardingStore.runtimeDepsError.set(null);
+    onboardingStore.runtimeInstall.set(idle);
+    onboardingStore.installing.set(null);
+  });
+
+  it("opening the wizard looks for none of them", async () => {
+    vi.mocked(invoke).mockResolvedValue({});
+    openSetupWizard("devmap", "preflight");
+    await flush();
+    const asked = vi.mocked(invoke).mock.calls.map(([cmd]) => cmd);
+    expect(asked).toContain("cmd_tool_ladder");
+    expect(asked.filter((cmd) => cmd.startsWith("cmd_runtime"))).toEqual([]);
+  });
+
+  it("says why a check failed and keeps what it knew", async () => {
+    onboardingStore.runtimeDeps.set({ dependencies: [gitRow(true)] } as never);
+    vi.mocked(invoke).mockRejectedValue("no bridge");
+    await loadRuntimeDeps();
+    expect(get(onboardingStore.runtimeDepsError)).toContain("no bridge");
+    expect(get(onboardingStore.runtimeDepsLoading)).toBe(false);
+    expect(get(onboardingStore.runtimeDeps)?.dependencies).toHaveLength(1);
+  });
+
+  it("sends only which program, and takes the row the installer left", async () => {
+    onboardingStore.runtimeDeps.set({ dependencies: [gitRow(false)] } as never);
+    vi.mocked(invoke).mockResolvedValue({ dep: "git", result: "installed", reason: null, status: gitRow(true) });
+    await runRuntimeInstall("git");
+    expect(vi.mocked(invoke).mock.calls).toEqual([["cmd_runtime_dep_install_run", { dep: "git" }]]);
+    expect(get(onboardingStore.runtimeDeps)?.dependencies[0]?.found).toBe(true);
+    expect(get(onboardingStore.runtimeInstall)).toEqual({ ...idle, dep: "git" });
+  });
+
+  it("a No is not a failure, and a second install waits", async () => {
+    let answer!: (value: unknown) => void;
+    vi.mocked(invoke).mockImplementation(() => new Promise((resolve) => { answer = resolve; }));
+    const first = runRuntimeInstall("git");
+    await flush();
+    expect(get(onboardingStore.runtimeInstall)).toMatchObject({ dep: "git", active: true });
+    await runRuntimeInstall("go");
+    expect(invoke).toHaveBeenCalledTimes(1);
+    answer({ dep: "git", result: "declined", reason: "Nothing was installed.", status: null });
+    await first;
+    expect(get(onboardingStore.runtimeInstall)).toEqual({ ...idle, dep: "git", message: "Nothing was installed." });
+  });
+
+  it("waits while the DevMap and Manvi stack is being installed", async () => {
+    const before = get(onboardingStore.stackInstall);
+    onboardingStore.stackInstall.set({ ...before, active: true });
+    vi.mocked(invoke).mockClear();
+    await runRuntimeInstall("git");
+    expect(invoke).not.toHaveBeenCalled();
+    onboardingStore.stackInstall.set(before);
+  });
+
+  it("shows an installer's lines on its own row, not on the DevMap install", async () => {
+    vi.resetModules();
+    const { listen } = await import("@tauri-apps/api/event");
+    let emit!: (tool: string, line: string) => void;
+    vi.mocked(listen).mockImplementationOnce(async (_event, handler) => {
+      emit = (tool, line) => handler({ payload: { tool, line, rung: null } } as never);
+      return () => {};
+    });
+    let answer!: (value: unknown) => void;
+    vi.mocked(invoke).mockImplementation(() => new Promise((resolve) => { answer = resolve; }));
+    const fresh = await import("./onboardingStore");
+    const running = fresh.runRuntimeInstall("git");
+    await flush();
+    emit("git", "pouring git");
+    expect(get(fresh.onboardingStore.runtimeInstall).line).toBe("pouring git");
+    expect(get(fresh.onboardingStore.progressLine)).toBeNull();
+    emit("devmap", "compiling");
+    expect(get(fresh.onboardingStore.progressLine)).toBe("compiling");
+    expect(get(fresh.onboardingStore.runtimeInstall).line).toBe("pouring git");
+    answer({ dep: "git", result: "cancelled", reason: "Cancelled.", status: null });
+    await running;
+    // A line that arrives late, or from another window's install, goes nowhere.
+    emit("git", "late");
+    emit("claude", "elsewhere");
+    expect(get(fresh.onboardingStore.progressLine)).toBe("compiling");
+    expect(get(fresh.onboardingStore.runtimeInstall).line).toBeNull();
+  });
+
+  it("a cancel that can't be sent says so", async () => {
+    vi.mocked(invoke).mockRejectedValue("gone");
+    await cancelRuntimeInstall();
+    expect(get(onboardingStore.runtimeInstall)).toMatchObject({ failed: true });
+    expect(get(onboardingStore.runtimeInstall).message).toContain("Couldn't cancel the install.");
   });
 });

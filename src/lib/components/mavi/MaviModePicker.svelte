@@ -42,7 +42,8 @@
     busy = false,
     place = "below",
     requireBypassAck = false,
-    remote = false,
+    remote: onHost = false,
+    limitNote,
     testId,
     onSelect,
   }: {
@@ -53,6 +54,8 @@
     requireBypassAck?: boolean;
     /** The thread runs over ssh: only the modes a remote thread may use are offered. */
     remote?: boolean;
+    /** Offers those same modes for another reason, which this says. */
+    limitNote?: string;
     testId?: string;
     onSelect: (mode: MaviModeId, acknowledged: boolean) => void | Promise<void>;
   } = $props();
@@ -68,6 +71,7 @@
   let localError = $state<string | null>(null);
 
   let modeInfo = $derived(MAVI_MODES.find((m) => m.id === mode) ?? MAVI_MODES[1]);
+  let remote = $derived(onHost || !!limitNote);
   let modes = $derived(maviModesFor(remote));
   let ModeIcon = $derived(MODE_ICONS[modeInfo.id]);
   let isBusy = $derived(busy || submitting);
@@ -275,7 +279,7 @@
             </button>
           {/each}
           {#if remote}
-            <p class="px-2 pt-1 pb-0.5 text-micro text-textMuted leading-snug" data-testid="mavi-mode-remote-note">{MAVI_SSH_MODE_NOTE}</p>
+            <p class="px-2 pt-1 pb-0.5 text-micro text-textMuted leading-snug" data-testid="mavi-mode-remote-note">{limitNote ?? MAVI_SSH_MODE_NOTE}</p>
           {/if}
         </div>
       {/if}

@@ -2,9 +2,11 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
 import { readFileSync } from "node:fs";
-import { describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it } from "vitest";
 import { COMMIT_FILTER_VIEW } from "../views/commitFilter";
 import { VIEW_REGISTRY } from "../views/viewRegistry";
+import { FIXED_SHORTCUT_CATALOG } from "../keyboard/keymap";
+import { keymapStore } from "../stores/keymapStore";
 import { render } from "svelte/server";
 import ShortcutsModal from "./ShortcutsModal.svelte";
 
@@ -104,5 +106,32 @@ describe("ShortcutsModal", () => {
     expect(body).toContain("Repositories — Switch tabs or open a recent repository");
     expect(body).toContain("Symbols — Search");
     expect(body).toContain("Files — File name or path");
+  });
+
+  describe("Fixed badges and live keymapStore updates", () => {
+    afterEach(() => {
+      keymapStore.resetToDefaults();
+    });
+
+    it("renders Fixed badges for FIXED_SHORTCUT_CATALOG entries", () => {
+      const { body } = render(ShortcutsModal, { props: { isOpen: true } });
+      expect(body).toContain("System &amp; Fixed");
+      expect(body).toContain("data-fixed-shortcut");
+      for (const entry of FIXED_SHORTCUT_CATALOG) {
+        expect(body, entry.id).toContain(entry.label);
+        expect(body, entry.id).toContain(`Fixed · ${entry.reason}`);
+      }
+    });
+
+    it("reflects live rebinds and unbinds for newly catalogued File, View, Repository, and Diff actions", () => {
+      keymapStore.rebindAction("global", "appearance.toggle_theme", "CmdOrCtrl+Alt+T");
+      keymapStore.unbindAction("global", "repo.reopen_tab");
+      keymapStore.rebindAction("diff", "diff.find", "CmdOrCtrl+Alt+F");
+
+      const { body } = render(ShortcutsModal, { props: { isOpen: true } });
+      expect(body).toContain("Unbound");
+      expect(body).toContain("Toggle dark / light appearance");
+      expect(body).toContain("Find in this diff");
+    });
   });
 });

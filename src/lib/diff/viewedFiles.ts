@@ -146,6 +146,10 @@ function createViewedFilesStore() {
     getSet(scopeKey: string): Set<string> {
       return new Set(viewedPaths(state[scopeKey]));
     },
+    /** Paths in `scopeKey` that were previously marked viewed but whose content id changed. */
+    getStaleSet(scopeKey: string): Set<string> {
+      return new Set((state[scopeKey] ?? []).filter((mark) => mark.stale).map((mark) => mark.path));
+    },
     /** `id` names the content that was viewed (see {@link shownContentIds}); "" when it is not known. */
     setViewed(scopeKey: string, path: string, viewed: boolean, id = ""): Set<string> {
       if (!scopeKey || !path) return this.getSet(scopeKey);
@@ -177,6 +181,16 @@ function createViewedFilesStore() {
         return { path: mark.path, id: mark.id || shown, stale };
       });
       if (changed) commit({ ...state, [scopeKey]: next });
+    },
+    /** Moves the marks kept under `oldKey` to `scopeKey`, unless that has marks of its own. */
+    adoptScope(scopeKey: string, oldKey: string): void {
+      if (scopeKey === oldKey || state[scopeKey]?.length || !state[oldKey]?.length) return;
+      const next = { ...state };
+      delete next[oldKey];
+      // An empty entry would keep its old place in the retention order.
+      delete next[scopeKey];
+      next[scopeKey] = state[oldKey];
+      commit(next);
     },
     clearScope(scopeKey: string): void {
       if (!(scopeKey in state)) return;

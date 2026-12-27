@@ -6,13 +6,13 @@
  * every pane that takes files itself.
  *
  * A repository opens; a file or folder inside one is shown in it; anything else
- * is browsed read-only. The window used to keep only the repository a path was
+ * is browsed as a plain folder. The window used to keep only the repository a path was
  * in, so dropping a file of the open repository did nothing at all.
  */
 
 import { get } from "svelte/store";
+import { invoke } from "../ipc/invoke";
 import { relativeToRepo } from "../terminal/dropFormatting";
-import { currentRepoPath } from "../stores/repoStore";
 import { toastStore } from "../stores/toastStore";
 import { formatError } from "../ui/formatError";
 import { clearExplorerBrowseFolder, explorerBrowseFolder, resolvePathTarget, type ResolvedPathTarget } from "./explorerFolder";
@@ -24,8 +24,7 @@ export interface DropOpeners {
   /** Opens or activates the repository; false when it stayed closed. */
   openRepository(root: string): Promise<boolean>;
   openFile(root: string, path: string, keep: boolean): Promise<boolean>;
-  /** Null when no repository is open, which is what the folder view needs beside it. */
-  openFolder: ((folder: string, file: string | null) => Promise<void>) | null;
+  openFolder(folder: string, file: string | null): Promise<void>;
   /** The plain folder being browsed now, if one is. */
   browsing(): string | null;
   /** Opens a file of that folder, by its path in it. */
@@ -43,7 +42,7 @@ function liveOpeners(): DropOpeners {
     resolve: (path) => resolvePathTarget(path),
     openRepository: bringRepositoryForward,
     openFile: (root, path, keep) => openFileInCode({ root, path, keep }),
-    openFolder: get(currentRepoPath) ? openFolderInCode : null,
+    openFolder: (folder, file) => openFolderInCode(folder, file),
     browsing: () => get(explorerBrowseFolder)?.folderPath ?? null,
     openBrowsed: openFileInBrowsedFolder,
     revealFolder: (path) => {
@@ -79,14 +78,24 @@ export async function openDroppedPaths(paths: readonly string[], open: DropOpene
       } else if (browsed) {
         // Its folder is on screen already: opening it again would shrink the tree to the file's own parent.
         open.openBrowsed(browsed);
-      } else if (target.folderPath && open.openFolder) {
+      } else if (target.folderPath) {
         await open.openFolder(target.folderPath, target.targetKind === "file" ? target.fileName : null);
       } else {
-        failures.push(`${path} is not in a Git repository. Open a repository first to browse other folders.`);
+        failures.push(`${path} is at the root of a disk, which Waylode doesn't browse. Open a folder instead.`);
       }
     } catch (cause) {
       failures.push(formatError(cause));
     }
   }
   for (const failure of failures) open.report(failure);
+}
+
+/** "Open folder…": a repository opens as one, anything else as a plain folder. */
+export async function pickAndOpenFolder(): Promise<void> {
+  try {
+    const picked = await invoke<string | null>("cmd_pick_folder", { anyFolder: true });
+    if (picked) await openDroppedPaths([picked]);
+  } catch (cause) {
+    toastStore.error(formatError(cause));
+  }
 }

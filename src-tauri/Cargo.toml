@@ -306,6 +306,10 @@ markdev-vault = { path = "vendored/markdev-vault" }
 # The parser under `markdev-html`, at the version it already resolves. Called
 # directly only to find rules in Markdown that is not a file (`src/markdown`).
 pulldown-cmark = { version = "0.13", default-features = false, features = ["html", "simd"] }
+# LaTeX to MathML for "Typeset math in Markdown", off by default
+# (`src/markdown/math.rs`). The version `markdev-html` names for its `mathml`
+# feature, which stays off because it cannot be switched at run time.
+pulldown-latex = { version = "0.8", default-features = false }
 # Fallback syntax highlighting for 100+ languages beyond markdev-highlight's six
 # Tree-sitter grammars. Pure-Rust fancy-regex avoids C oniguruma build deps.
 syntect = { version = "5.2", default-features = false, features = ["default-syntaxes", "regex-fancy"] }

@@ -820,6 +820,44 @@ describe("TerminalPanel session failures are visible in Shell mode", () => {
   });
 });
 
+describe("TerminalPanel lost splits", () => {
+  // What is kept and what may open is pure (splitRecovery.test.ts); these pin
+  // that the panel asks it, and that nothing opens unless it was asked for.
+  const between = (from: string, to: string) => source.slice(source.indexOf(from), source.indexOf(to));
+
+  it("reads what was lost before the first write, and every write keeps it", () => {
+    const hydrate = between("stripRestorePending || hydratedSplitForRepo === key", "let lastPersistedSplitKey");
+    expect(hydrate.indexOf("lostSplits = parseLostGroups(stored);")).toBeGreaterThan(-1);
+    expect(hydrate.indexOf("lostSplits = parseLostGroups(stored);")).toBeLessThan(hydrate.indexOf("if (splitGroups.length > 0) return;"));
+    expect(hydrate).toContain("lostSplits = captureLostGroups(parsed, paneIdMap) ?? lostSplits;");
+    expect(source.match(/composeWithLost\(/g)).toHaveLength(3);
+    expect(source.match(/composeWorkspaceWithStrip\(/g)).toHaveLength(3);
+  });
+  it("opens a split from the menu, or by itself only when set to and only for shells and files", () => {
+    const auto = between("if (!autoReopenArmed ||", "const splitSlotByTabId");
+    expect(auto).toContain("!visible");
+    expect(auto).toContain("$detachedAdoptionFailed || !reopenShells) return;");
+    expect(source).toContain('const reopenShells = $derived($interfaceStore.terminalReopenSplits === "shells");');
+    expect(auto).toContain("if (opensByItself(lost, group)) reopenLostSplit(group.id, true);");
+    // Its definition, the menu's click and the setting's effect.
+    expect(source.match(/reopenLostSplit\(/g)).toHaveLength(3);
+  });
+  it("checks room for the whole split before the first pane, and types nothing into it", () => {
+    const reopen = between("function reopenLostSplit(", "async function reopenFromMenu(");
+    expect(reopen.indexOf("planReopen(")).toBeGreaterThan(-1);
+    expect(reopen.indexOf("if (!plan.ok) {")).toBeLessThan(reopen.indexOf("openPanes("));
+    expect(reopen).not.toMatch(/initialCommand|initialPrompt|runs:/);
+    expect(reopen.indexOf("forgetLostSplit(groupId);")).toBeGreaterThan(reopen.indexOf("applyGroupsAndCoLocate("));
+  });
+  it("offers it in the recipes menu, with a way to forget it", () => {
+    const menu = between('data-testid="terminal-recipes-menu"', '<span class="gp-label">Split-pane recipes</span>');
+    expect(menu).toContain("onclick={() => void reopenFromMenu(group.id)}");
+    expect(menu).toContain("onclick={() => forgetLostSplit(group.id)}");
+    expect(source).toContain('data-testid="terminal-recipes-lost-dot"');
+    expect(render(TerminalPanel).body).not.toContain("terminal-recipes-lost-dot");
+  });
+});
+
 describe("TerminalPanel reload restore wiring", () => {
   // The restore decisions are pure (reloadRestore.test.ts); these pin that the
   // effects stay thin callers and run in the order the design needs.

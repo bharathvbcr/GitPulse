@@ -565,9 +565,34 @@ fn role_pty_owner() {
     std::thread::sleep(HOLD);
 }
 
+/// Holds as a client of the console it was started on, and publishes `attached`
+/// once it is one.
+///
+/// A process joins its console while it starts, after `CreateProcess` has given
+/// its parent a pid. Until then the console's end does not reach it.
+#[test]
+fn role_attached() {
+    let Some(dir) = fixture_dir() else { return };
+    // Opens only for a process that has a console, whatever its handles are.
+    match std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open("CONOUT$")
+    {
+        Ok(_console) => publish(&dir, "attached", ""),
+        Err(error) => publish(
+            &dir,
+            "error",
+            &format!("the attached grandchild has no console: {error}"),
+        ),
+    }
+    std::thread::sleep(HOLD);
+}
+
 /// The shell stand-in: a console client of the pseudoconsole. It starts one
 /// child that stays on that console and one that detaches from it, and
-/// publishes `pty-pids` as "self attached detached".
+/// publishes `pty-pids` as "self attached detached" once the first is a client
+/// of the console.
 #[test]
 fn role_pty_child() {
     let Some(dir) = fixture_dir() else { return };
@@ -577,18 +602,24 @@ fn role_pty_child() {
             .stdout(Stdio::null())
             .stderr(Stdio::null());
     };
-    let mut attached = role("role_sleeper");
+    let mut attached = role("role_attached");
     quiet(&mut attached);
     let mut detached = role("role_sleeper");
     quiet(&mut detached);
     // No console at all: what a GUI program, or a tool that detaches, has.
     let detached = procguard::spawn_locked_with_flags(&mut detached, DETACHED_PROCESS);
     match (attached.spawn_locked(), detached) {
-        (Ok(attached), Ok(detached)) => publish(
-            &dir,
-            "pty-pids",
-            &format!("{} {} {}", std::process::id(), attached.id(), detached.id()),
-        ),
+        (Ok(attached), Ok(detached)) => {
+            // Ended before this, the console would leave `attached` running and
+            // the test would blame the policy. `read` reports it if it never comes.
+            if hermetic_env::wait_until(READY_WAIT, || dir.join("attached").exists()) {
+                publish(
+                    &dir,
+                    "pty-pids",
+                    &format!("{} {} {}", std::process::id(), attached.id(), detached.id()),
+                );
+            }
+        }
         (attached, detached) => publish(
             &dir,
             "error",

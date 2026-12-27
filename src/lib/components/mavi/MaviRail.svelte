@@ -32,19 +32,22 @@
   import { backendOf, STATUS_LABEL, statusTone, type ThreadRecord, type ThreadStatus } from "../../mavi/threads";
   import { formatAge } from "../../storage/format";
   import { createAdaptiveTimer } from "../../runtime/adaptiveTimer";
+  import MaviMessageSearch from "./MaviMessageSearch.svelte";
   import MaviProviderIcon from "./MaviProviderIcon.svelte";
 
   let {
     onNew,
     onOpen,
     onOpenSplit,
-  }: { onNew: () => void; onOpen: (key: string) => void; onOpenSplit?: (key: string) => void } = $props();
+    onOpenHit,
+  }: { onNew: () => void; onOpen: (key: string) => void; onOpenSplit?: (key: string) => void; onOpenHit?: (key: string, query: string) => void } = $props();
 
   // Relative ages only need re-rendering while the rail is on screen.
   let now = $state(Date.now());
   $effect(() => createAdaptiveTimer(() => (now = Date.now()), 30_000));
 
   let query = $state("");
+  let messageSearch: ReturnType<typeof MaviMessageSearch> | undefined = $state();
 
   let groups = $derived(railGroups(maviStore.records, (record) => maviStore.status(record), query));
 
@@ -175,6 +178,11 @@
           data-size="sm"
           placeholder="Filter threads…"
           aria-label="Filter threads"
+          onkeydown={(event) => {
+            if (event.key !== "Enter" || event.isComposing) return;
+            event.preventDefault();
+            void messageSearch?.run();
+          }}
         />
         {#if query.length > 0}
           <span class="mavi-search-clear">
@@ -306,6 +314,9 @@
         {/each}
       </ul>
     {/each}
+    {#if onOpenHit && maviStore.records.length >= 6}
+      <MaviMessageSearch bind:this={messageSearch} {query} {onOpenHit} />
+    {/if}
   </div>
 </nav>
 
