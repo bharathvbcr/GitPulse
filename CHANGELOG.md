@@ -520,6 +520,8 @@ released version needs a heading of the form `## [x.y.z] - YYYY-MM-DD` (or
 
 ### Fixed
 
+- **A Mavi agent you stopped could be shown as failed.** If it ended while the
+  stop was still under way, its exit was not yet known to be yours.
 - **`install.sh` no longer names a winget package that does not exist.** On Windows it
   points to `distribution/install.ps1` alone.
 - **Repeated characters no longer freeze the terminal.** With the terminal's screen
