@@ -14,7 +14,8 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::sync::OnceLock;
 use std::time::Instant;
 
-use tree_sitter::{Language, Node, TreeCursor};
+use crate::syntax::{Node, TreeCursor};
+use tree_sitter::Language;
 
 use crate::model::{ExtractedLiteral, ExtractedSymbol, SymbolKind};
 
@@ -342,7 +343,7 @@ fn byte_in_spans(spans: &[(usize, usize)], byte: usize) -> bool {
 /// `#[cfg(...)]` / `#![cfg(...)]` predicate that only compiles under `test`
 /// (e.g. `#[cfg(test)]`, `#[cfg(all(test, feature = "parse"))]`).
 fn is_cfg_test_attribute(node: Node, source: &str) -> bool {
-    let Ok(text) = node.utf8_text(source.as_bytes()) else {
+    let Some(text) = node.text(source) else {
         return false;
     };
     let trimmed = text.trim();
@@ -570,10 +571,7 @@ fn propagate_rust_consts<'tree>(
             && module_level(node, kinds)
         {
             if let Some(name_node) = node.child_by_field_name("name") {
-                let name = name_node
-                    .utf8_text(source.as_bytes())
-                    .unwrap_or("")
-                    .to_string();
+                let name = name_node.text(source).unwrap_or("").to_string();
                 if !name.is_empty() {
                     let mut direct = Vec::new();
                     let mut aliases = Vec::new();
@@ -621,7 +619,7 @@ fn propagate_rust_consts<'tree>(
                     "const-use indexing stopped after {MAX_IDENTIFIERS} identifiers"
                 ));
             }
-            if let Ok(name) = node.utf8_text(source.as_bytes()) {
+            if let Some(name) = node.text(source) {
                 let Some(binding) = bindings.get(name) else {
                     if cursor.goto_first_child() {
                         continue;
@@ -699,7 +697,7 @@ fn collect_value<'tree>(
                 direct.push(text);
             }
         } else if node.kind_id() == kinds.identifier {
-            if let Ok(name) = node.utf8_text(source.as_bytes()) {
+            if let Some(name) = node.text(source) {
                 if !name.is_empty() && !aliases.iter().any(|have| have == name) {
                     aliases.push(name.to_string());
                 }
@@ -775,10 +773,10 @@ fn decode_string<'tree>(
 fn decode_rust_node(node: Node, source: &str, kinds: &LiteralKinds) -> Option<String> {
     let kind_id = node.kind_id();
     if kind_id == kinds.secondary_string {
-        let text = node.utf8_text(source.as_bytes()).ok()?;
+        let text = node.text(source)?;
         decode_rust_raw(text)
     } else if kind_id == kinds.primary_string {
-        let text = node.utf8_text(source.as_bytes()).ok()?;
+        let text = node.text(source)?;
         decode_quoted(text, '"', Escape::Rust)
     } else {
         None
@@ -788,11 +786,11 @@ fn decode_rust_node(node: Node, source: &str, kinds: &LiteralKinds) -> Option<St
 fn decode_go_node(node: Node, source: &str, kinds: &LiteralKinds) -> Option<String> {
     let kind_id = node.kind_id();
     if kind_id == kinds.secondary_string {
-        let text = node.utf8_text(source.as_bytes()).ok()?;
+        let text = node.text(source)?;
         let inner = text.strip_prefix('`')?.strip_suffix('`')?;
         Some(inner.to_string())
     } else if kind_id == kinds.primary_string {
-        let text = node.utf8_text(source.as_bytes()).ok()?;
+        let text = node.text(source)?;
         decode_quoted(text, '"', Escape::Go)
     } else {
         None
@@ -819,7 +817,7 @@ fn decode_python_node<'tree>(
             }
         }
     }
-    let text = node.utf8_text(source.as_bytes()).ok()?;
+    let text = node.text(source)?;
     let (quote, body_at) = python_quotes(text)?;
     let inner = text.get(body_at..text.len() - quote.len())?;
     let prefix = text[..body_at].to_ascii_lowercase();
@@ -836,7 +834,7 @@ fn decode_js_node(node: Node, source: &str, kinds: &LiteralKinds) -> Option<Stri
     if node.kind_id() != kinds.primary_string {
         return None;
     }
-    let text = node.utf8_text(source.as_bytes()).ok()?;
+    let text = node.text(source)?;
     let quote = text.chars().next()?;
     if quote != '"' && quote != '\'' {
         return None;
@@ -1061,7 +1059,7 @@ mod line_starts_tests {
         parser
             .set_language(&tree_sitter_rust::LANGUAGE.into())
             .unwrap();
-        let tree = parser.parse(&source, None).unwrap();
+        let tree = crate::syntax::Tree::new(parser.parse(&source, None).unwrap());
 
         LINE_BYTES_READ.with(|read| read.set(0));
         let deadline = Instant::now() + Duration::from_secs(600);
@@ -1132,7 +1130,7 @@ fn gated_test_helper() -> &'static str {
         parser
             .set_language(&tree_sitter_rust::LANGUAGE.into())
             .unwrap();
-        let tree = parser.parse(source, None).unwrap();
+        let tree = crate::syntax::Tree::new(parser.parse(source, None).unwrap());
         let deadline = Instant::now() + Duration::from_secs(60);
         let (sites, notes) = index_literals(tree.root_node(), source, "rust", &[], deadline);
         assert!(notes.is_empty(), "{notes:?}");
@@ -1170,7 +1168,7 @@ const OUTSIDE: &str = "protocols/outside/v1.json";
         parser
             .set_language(&tree_sitter_rust::LANGUAGE.into())
             .unwrap();
-        let tree = parser.parse(source, None).unwrap();
+        let tree = crate::syntax::Tree::new(parser.parse(source, None).unwrap());
         let deadline = Instant::now() + Duration::from_secs(60);
         let (sites, notes) = index_literals(tree.root_node(), source, "rust", &[], deadline);
         assert!(notes.is_empty(), "{notes:?}");

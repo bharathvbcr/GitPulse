@@ -147,6 +147,26 @@ pub(super) fn extract_node(
                     });
                 }
             }
+            // `self.type: types.ParamType = ..` declares the field's type, as a
+            // class-body annotation does. Recorded as a slot under the written
+            // name; the names inside it are referenced by their own nodes.
+            "assignment" => {
+                if let Some((field, written)) = python_self_field_annotation(node, source) {
+                    references.push(ExtractedReference {
+                        name: written,
+                        kind: ReferenceKind::Type,
+                        span: node_span(node),
+                        enclosing_symbol: enclosing_callable_qualified(
+                            node,
+                            source,
+                            file_symbol_name,
+                        ),
+                        assigned_to: Some(field),
+                        receiver_expr: None,
+                        access_mode: None,
+                    });
+                }
+            }
             "class_definition" => {
                 if let Some(n) = get_child_text(node, "name", source) {
                     symbols.push(ExtractedSymbol {
@@ -253,6 +273,8 @@ pub(super) fn extract_node(
                             callee_name,
                             receiver_expr,
                             receiver_chain: None,
+                            receiver_kind: None,
+                            receiver_dom_type: None,
                             span,
                         });
                     }
@@ -286,6 +308,8 @@ pub(super) fn extract_node(
                         callee_name: "__enter__".to_string(),
                         receiver_expr: Some(class_name),
                         receiver_chain: None,
+                        receiver_kind: None,
+                        receiver_dom_type: None,
                         span,
                     });
                 }
@@ -381,10 +405,11 @@ pub(super) fn extract_node(
                 if kind != "pair" && !js_field_is_static(node, source) {
                     if let Some(name_node) = node
                         .child_by_field_name("name")
-                        .filter(|n| n.kind() == "property_identifier")
+                        .or_else(|| node.child_by_field_name("property"))
+                        .filter(|n| is_js_property_ident_kind(n.kind()))
                     {
                         let field_name = get_node_text(name_node, source);
-                        if is_user_ident(&field_name) {
+                        if is_js_property_ident(&field_name) {
                             let binding = format!("this.{field_name}");
                             if let Some(type_ann) = node.child_by_field_name("type") {
                                 if let Some(builtin) =
@@ -1050,10 +1075,11 @@ pub(super) fn extract_node(
                                     match (obj, prop) {
                                         (Some(o), Some(p))
                                             if o.kind() == "this"
-                                                && p.kind() == "property_identifier" =>
+                                                && is_js_property_ident_kind(p.kind()) =>
                                         {
                                             let field = get_node_text(p, source);
-                                            is_user_ident(&field).then(|| format!("this.{field}"))
+                                            is_js_property_ident(&field)
+                                                .then(|| format!("this.{field}"))
                                         }
                                         _ => None,
                                     }
@@ -1178,12 +1204,15 @@ pub(super) fn extract_node(
                         // call so the namespace lands in the receiver, where
                         // import evidence can recognise it — otherwise the tag
                         // names a symbol nothing declares and joins to nothing.
-                        let (callee_name, receiver_expr) = match tag_name.rsplit_once('.') {
-                            Some((object, property)) if !property.is_empty() => {
-                                (property.to_string(), Some(object.to_string()))
-                            }
-                            _ => (tag_name, None),
-                        };
+                        let (callee_name, receiver_expr, receiver_kind) =
+                            match tag_name.rsplit_once('.') {
+                                Some((object, property)) if !property.is_empty() => (
+                                    property.to_string(),
+                                    Some(object.to_string()),
+                                    Some(ReceiverKind::PropertyPath),
+                                ),
+                                _ => (tag_name, None, None),
+                            };
                         calls.push(ExtractedCall {
                             caller_symbol: enclosing_callable_qualified(
                                 node,
@@ -1193,6 +1222,8 @@ pub(super) fn extract_node(
                             callee_name,
                             receiver_expr,
                             receiver_chain: None,
+                            receiver_kind,
+                            receiver_dom_type: None,
                             span,
                         });
                     }
@@ -1207,14 +1238,22 @@ pub(super) fn extract_node(
                     // edge and showed up as unwired / dead.
                     if callee == "require" || callee == "import" {
                         if let Some(args) = node.child_by_field_name("arguments") {
-                            if let Some(arg) = args.named_child(0) {
+                            let mut cursor = args.walk();
+                            // `import(/* why */ "./a")`: a comment is a child too.
+                            let arg = args
+                                .named_children(&mut cursor)
+                                .find(|child| child.kind() != "comment");
+                            if let Some(arg) = arg {
                                 let raw = get_node_text(arg, source);
                                 if !raw.contains("${") {
-                                    let mod_spec = raw
-                                        .trim_matches('"')
-                                        .trim_matches('\'')
-                                        .trim_matches('`')
-                                        .to_string();
+                                    // `"a" + b + "c"` starts and ends with a quote
+                                    // and is no string.
+                                    let string = matches!(arg.kind(), "string" | "template_string");
+                                    let mod_spec = if string {
+                                        raw.trim_matches(['"', '\'', '`']).to_string()
+                                    } else {
+                                        raw
+                                    };
                                     if !mod_spec.is_empty() {
                                         let (alias, imported_names, local_names) =
                                             if callee == "require" {
@@ -1259,14 +1298,16 @@ pub(super) fn extract_node(
                             // `goBack()` after `const { goBack } = useNav()` is
                             // `useNav().goBack()`: the member of the call's
                             // result, which the receiver rungs bind.
-                            let (callee_name, receiver_expr) = match receiver_expr {
+                            let (callee_name, receiver_expr, receiver_kind) = match receiver_expr {
                                 None if f.kind() == "identifier" => {
                                     match js_destructured_call_member(f, source) {
-                                        Some((member, receiver)) => (member, Some(receiver)),
-                                        None => (callee_name, None),
+                                        Some((member, receiver)) => {
+                                            (member, Some(receiver), Some(ReceiverKind::CallResult))
+                                        }
+                                        None => (callee_name, None, None),
                                     }
                                 }
-                                receiver_expr => (callee_name, receiver_expr),
+                                receiver_expr => (callee_name, receiver_expr, js_receiver_kind(f)),
                             };
                             calls.push(ExtractedCall {
                                 caller_symbol: enclosing_callable_qualified(
@@ -1277,6 +1318,8 @@ pub(super) fn extract_node(
                                 callee_name,
                                 receiver_expr,
                                 receiver_chain: None,
+                                receiver_kind,
+                                receiver_dom_type: None,
                                 span,
                             });
                         }
@@ -1325,6 +1368,8 @@ pub(super) fn extract_node(
                             callee_name,
                             receiver_expr,
                             receiver_chain: None,
+                            receiver_kind: js_receiver_kind(f),
+                            receiver_dom_type: None,
                             span,
                         });
                     }
@@ -1467,6 +1512,28 @@ pub(super) fn extract_node(
                         access_mode: None,
                     });
                 }
+                for (field_name, receiver_expr) in rust_macro_field_reads(node, source) {
+                    references.push(ExtractedReference {
+                        name: field_name,
+                        kind: ReferenceKind::Name,
+                        span: span.clone(),
+                        enclosing_symbol: caller.clone(),
+                        assigned_to: None,
+                        receiver_expr: Some(receiver_expr),
+                        access_mode: None,
+                    });
+                }
+                for capture_name in rust_format_string_captures(node, source) {
+                    references.push(ExtractedReference {
+                        name: capture_name,
+                        kind: ReferenceKind::Name,
+                        span: span.clone(),
+                        enclosing_symbol: caller.clone(),
+                        assigned_to: None,
+                        receiver_expr: None,
+                        access_mode: None,
+                    });
+                }
                 for (callee_name, receiver_expr) in rust_macro_calls(node, source, file_symbol_name)
                     .into_iter()
                     .map(|(callee_name, receiver_expr)| {
@@ -1493,6 +1560,8 @@ pub(super) fn extract_node(
                         callee_name,
                         receiver_expr,
                         receiver_chain: None,
+                        receiver_kind: None,
+                        receiver_dom_type: None,
                         span: span.clone(),
                     });
                 }
@@ -1647,6 +1716,43 @@ pub(super) fn extract_node(
             "attribute_item" => {
                 rust_attribute_callback_refs(node, source, file_symbol_name, references);
             }
+            "struct_pattern" => {
+                if let Some(type_node) = node.child_by_field_name("type") {
+                    let mut type_path = get_node_text(type_node, source);
+                    // Every field of the pattern stores a copy. No path a person
+                    // writes is this long, and a cut one resolves to nothing.
+                    if type_path.len() > 8 * MAX_RECEIVER_CHARS {
+                        type_path = bound_receiver_text(&type_path);
+                    }
+                    if !type_path.is_empty() {
+                        let caller = enclosing_callable_qualified(node, source, file_symbol_name);
+                        let mut pat_cursor = node.walk();
+                        for child in node.named_children(&mut pat_cursor) {
+                            let field_node = match child.kind() {
+                                "shorthand_field_identifier" => Some(child),
+                                "field_pattern" => child.child_by_field_name("name"),
+                                _ => None,
+                            };
+                            if let Some(field_node) = field_node {
+                                let field_name = get_node_text(field_node, source);
+                                if is_user_ident(&field_name) && field_name != "_" {
+                                    references.push(ExtractedReference {
+                                        name: field_name,
+                                        kind: ReferenceKind::Name,
+                                        span: node_span(field_node),
+                                        enclosing_symbol: caller.clone(),
+                                        assigned_to: None,
+                                        receiver_expr: Some(type_path.clone()),
+                                        // The resolver tells a pattern from a
+                                        // `Type::name` expression by this.
+                                        access_mode: None,
+                                    });
+                                }
+                            }
+                        }
+                    }
+                }
+            }
             "call_expression" => {
                 if let Some(f) = node.child_by_field_name("function") {
                     // Split `receiver.method()` the way every other language
@@ -1685,6 +1791,8 @@ pub(super) fn extract_node(
                             callee_name: callee,
                             receiver_expr,
                             receiver_chain: None,
+                            receiver_kind: None,
+                            receiver_dom_type: None,
                             span,
                         });
                     }
@@ -1771,7 +1879,7 @@ pub(super) fn extract_node(
                     }
                     // The directive comments directly above the declaration:
                     // cgo's `//export` and `//go:linkname`.
-                    let mut above = crate::parent_index::prev_sibling_of(node);
+                    let mut above = node.prev_sibling();
                     while let Some(comment) = above.filter(|sibling| sibling.kind() == "comment") {
                         let text = &source[comment.start_byte()..comment.end_byte()];
                         if let Some(reason) = crate::wiring::go_directive_entry_reason(text, &n) {
@@ -1782,7 +1890,7 @@ pub(super) fn extract_node(
                             });
                             break;
                         }
-                        above = crate::parent_index::prev_sibling_of(comment);
+                        above = comment.prev_sibling();
                     }
                     // Bind each parameter name to its declared type, scoped
                     // to this function so two functions using the same
@@ -2098,6 +2206,8 @@ pub(super) fn extract_node(
                             callee_name,
                             receiver_expr,
                             receiver_chain: None,
+                            receiver_kind: None,
+                            receiver_dom_type: None,
                             span,
                         });
                     }

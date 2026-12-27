@@ -29,7 +29,7 @@
 //! * **An enum constant** (`EARTH(…)` in `enum Planet`) is a field of its enum,
 //!   which is what `Planet.EARTH` names. Kotlin's `enum_entry` is the precedent.
 
-use tree_sitter::Node;
+use crate::syntax::Node;
 
 use crate::model::SymbolKind;
 use crate::treesitter::{bounded_parent, get_child_text, get_node_text};

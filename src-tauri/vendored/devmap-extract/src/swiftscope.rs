@@ -22,7 +22,7 @@ use std::cell::RefCell;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::rc::Rc;
 
-use tree_sitter::Node;
+use crate::syntax::Node;
 
 use crate::treesitter::{bounded_parent, get_node_text, note_nesting_cap, TYPE_NESTING_MAX_DEPTH};
 
@@ -50,17 +50,17 @@ pub(crate) struct Bound {
 pub(crate) type Bindings = BTreeMap<String, Bound>;
 
 thread_local! {
-    static CACHE: RefCell<HashMap<usize, Rc<Bindings>>> = RefCell::new(HashMap::new());
+    static CACHE: RefCell<HashMap<u64, Rc<Bindings>>> = RefCell::new(HashMap::new());
     /// Scopes whose bindings are being computed right now.
-    static IN_PROGRESS: RefCell<HashSet<usize>> = RefCell::new(HashSet::new());
+    static IN_PROGRESS: RefCell<HashSet<u64>> = RefCell::new(HashSet::new());
     /// One [`FileIndex`] per file, built the first time a typing rule needs a
     /// declaration outside the scope chain.
-    static FILE_INDEX: RefCell<HashMap<usize, Rc<FileIndex>>> = RefCell::new(HashMap::new());
+    static FILE_INDEX: RefCell<HashMap<u64, Rc<FileIndex>>> = RefCell::new(HashMap::new());
     /// One [`AliasIndex`] per file. Kept apart from [`FileIndex`] because reading
     /// a written type consults it, and building the file index reads written types.
-    static ALIAS_INDEX: RefCell<HashMap<usize, Rc<AliasIndex>>> = RefCell::new(HashMap::new());
+    static ALIAS_INDEX: RefCell<HashMap<u64, Rc<AliasIndex>>> = RefCell::new(HashMap::new());
     /// One [`WrapperIndex`] per file; `None` when the file was too large to read.
-    static WRAPPER_INDEX: RefCell<HashMap<usize, Option<Rc<WrapperIndex>>>> =
+    static WRAPPER_INDEX: RefCell<HashMap<u64, Option<Rc<WrapperIndex>>>> =
         RefCell::new(HashMap::new());
 }
 
@@ -2785,7 +2785,17 @@ fn normalize_within(
         }
         "array_type" => {
             let mut cursor = node.walk();
-            let element = node.named_children(&mut cursor).find_map(normalize)?;
+            let elements: Vec<Node> = node.named_children(&mut cursor).collect();
+            // `[Command.Type]` is still an array, whose methods are found on it;
+            // `_` is no type name, so its elements stay untyped. Only a written
+            // name says that: a nested array past the cap was not read.
+            let element = elements
+                .iter()
+                .find_map(|child| normalize(*child))
+                .or_else(|| {
+                    let named = elements.iter().any(|child| child.kind() == "user_type");
+                    (named && depth < TYPE_NESTING_MAX_DEPTH).then(|| "_".to_string())
+                })?;
             Some(format!("[{element}]"))
         }
         _ => None,
@@ -2803,7 +2813,7 @@ mod tests {
         parser
             .set_language(&tree_sitter_swift::LANGUAGE.into())
             .expect("swift grammar");
-        let tree = parser.parse(source, None).expect("parse");
+        let tree = crate::syntax::Tree::new(parser.parse(source, None).expect("parse"));
         let mut stack = vec![tree.root_node()];
         while let Some(node) = stack.pop() {
             if node.kind() == "function_declaration"
@@ -2828,7 +2838,7 @@ mod tests {
         parser
             .set_language(&tree_sitter_swift::LANGUAGE.into())
             .expect("swift grammar");
-        let tree = parser.parse(source, None).expect("parse");
+        let tree = crate::syntax::Tree::new(parser.parse(source, None).expect("parse"));
         let mut lambdas = Vec::new();
         let mut stack = vec![tree.root_node()];
         while let Some(node) = stack.pop() {
@@ -3153,7 +3163,7 @@ mod tests {
         parser
             .set_language(&tree_sitter_swift::LANGUAGE.into())
             .expect("swift grammar");
-        let tree = parser.parse(two.as_str(), None).expect("parse");
+        let tree = crate::syntax::Tree::new(parser.parse(two.as_str(), None).expect("parse"));
         let mut runs = Vec::new();
         let mut stack = vec![tree.root_node()];
         while let Some(node) = stack.pop() {
@@ -3340,7 +3350,7 @@ mod tests {
         parser
             .set_language(&tree_sitter_swift::LANGUAGE.into())
             .expect("swift grammar");
-        let tree = parser.parse(source, None).expect("parse");
+        let tree = crate::syntax::Tree::new(parser.parse(source, None).expect("parse"));
         let mut found = Vec::new();
         let mut stack = vec![tree.root_node()];
         while let Some(node) = stack.pop() {
@@ -3435,7 +3445,7 @@ mod tests {
         parser
             .set_language(&tree_sitter_swift::LANGUAGE.into())
             .expect("swift grammar");
-        let tree = parser.parse(source, None).expect("parse");
+        let tree = crate::syntax::Tree::new(parser.parse(source, None).expect("parse"));
         assert_eq!(
             declared_aliases(tree.root_node(), source),
             vec![
@@ -4478,13 +4488,13 @@ mod tests {
         assert_tuple_not_crossed(unicode_and_blank);
     }
 
-    fn with_property(source: &str, name: &str, check: impl Fn(tree_sitter::Node)) {
+    fn with_property(source: &str, name: &str, check: impl Fn(crate::syntax::Node)) {
         reset();
         let mut parser = tree_sitter::Parser::new();
         parser
             .set_language(&tree_sitter_swift::LANGUAGE.into())
             .expect("swift grammar");
-        let tree = parser.parse(source, None).expect("parse");
+        let tree = crate::syntax::Tree::new(parser.parse(source, None).expect("parse"));
         let mut stack = vec![tree.root_node()];
         while let Some(node) = stack.pop() {
             if node.kind() == "property_declaration" {

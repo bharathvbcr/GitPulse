@@ -148,6 +148,8 @@ fn seed_multihop_repo() -> (tempfile::TempDir, std::path::PathBuf) {
     )
     .unwrap();
 
+    conn.execute_batch(include_str!("fixtures/devmap_edge_rows.sql"))
+        .unwrap();
     conn.execute(
         "INSERT INTO edge_rows
            (edge_id, source_file_id, target_file_id,

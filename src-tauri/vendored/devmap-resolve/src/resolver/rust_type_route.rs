@@ -111,12 +111,15 @@ impl Resolver {
             Some(RustOrigin::Named | RustOrigin::Glob | RustOrigin::Absent)
         );
         if !declined_by_import {
-            if let Some(identity) = self.lexical_target(
-                &ext.file_path,
-                LangFamily::Rust,
-                reference.enclosing_symbol.as_deref(),
-                name,
-            ) {
+            if let Some(identity) = self
+                .lexical_target(
+                    &ext.file_path,
+                    LangFamily::Rust,
+                    reference.enclosing_symbol.as_deref(),
+                    name,
+                )
+                .or_else(|| self.rust_own_identity_at(&ext.file_path, name, site))
+            {
                 if self.file_declares_as(&ext.file_path, &identity, kind_allowed) {
                     return self.reference_edge(
                         ext,

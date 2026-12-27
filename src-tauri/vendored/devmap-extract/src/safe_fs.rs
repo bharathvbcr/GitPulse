@@ -207,9 +207,6 @@ impl PinnedDir {
         access: Access,
         creation: Creation,
     ) -> io::Result<SafeFile> {
-        check_child_name(name)?;
-        let file = open_regular_child(self, name, access, creation)?;
-        let initial = check_regular(&file, access != Access::Read)?;
         let parent = Self {
             path: self.path.clone(),
             chain: self
@@ -218,9 +215,18 @@ impl PinnedDir {
                 .map(File::try_clone)
                 .collect::<io::Result<_>>()?,
         };
+        parent.into_file(name, access, creation)
+    }
+
+    /// [`Self::open_file`] for a caller done with the directory: the file keeps
+    /// these handles instead of a duplicate of each.
+    fn into_file(self, name: &OsStr, access: Access, creation: Creation) -> io::Result<SafeFile> {
+        check_child_name(name)?;
+        let file = open_regular_child(&self, name, access, creation)?;
+        let initial = check_regular(&file, access != Access::Read)?;
         Ok(SafeFile {
             file,
-            _parent: parent,
+            _parent: self,
             name: name.to_os_string(),
             initial,
             access,
@@ -421,6 +427,10 @@ pub fn read_repo_source(root: Option<&Path>, path: &str, limit: u64) -> io::Resu
     if !resolved.starts_with(&root) {
         return Err(refused("source resolves outside the repository"));
     }
+    let name = candidate.strip_prefix(&root).unwrap_or(&candidate);
+    if crate::hides_a_secret_file(&root, &resolved, name) {
+        return Err(refused("source is a link to a secret file"));
+    }
     if names_a_database(&resolved) {
         return Err(refused("a SQLite database is not source"));
     }
@@ -433,6 +443,77 @@ pub fn read_repo_source(root: Option<&Path>, path: &str, limit: u64) -> io::Resu
         ));
     }
     file.read_text(limit)
+}
+
+/// [`read_repo_source`] for many files of one repository: the directories above
+/// the root are opened once and stay pinned, instead of once per file.
+pub struct RepoReader {
+    root: PathBuf,
+    pinned: Option<PinnedDir>,
+}
+
+impl RepoReader {
+    pub fn new(root: &Path) -> Self {
+        Self {
+            root: root.to_path_buf(),
+            pinned: root
+                .canonicalize()
+                .and_then(|root| PinnedDir::open(&root, false))
+                .ok(),
+        }
+    }
+
+    pub fn root(&self) -> &Path {
+        &self.root
+    }
+
+    /// The same answer as `read_repo_source(Some(root), path, limit)`. A path
+    /// with a link anywhere in it, and every failure, is left to that function,
+    /// so the containment rule and each refusal's wording have one owner.
+    pub fn read(&self, path: &str, limit: u64) -> io::Result<String> {
+        match self.read_unlinked(path, limit) {
+            Some(text) => Ok(text),
+            None => read_repo_source(Some(&self.root), path, limit),
+        }
+    }
+
+    /// `None` unless every component below the root opened without following a
+    /// link and the file read whole. No link followed means the target is under
+    /// the pinned root, with nothing to canonicalize.
+    fn read_unlinked(&self, path: &str, limit: u64) -> Option<String> {
+        let mut parts = Vec::new();
+        for part in Path::new(path).components() {
+            match part {
+                Component::Normal(name) => parts.push(name),
+                _ => return None,
+            }
+        }
+        let (name, directories) = parts.split_last()?;
+        // Refused before it is opened: closing it again would drop the locks
+        // of a store this process holds.
+        if names_a_database(Path::new(name)) {
+            return None;
+        }
+        let root = self.pinned.as_ref()?;
+        let mut parent = PinnedDir {
+            path: root.path.clone(),
+            chain: Vec::with_capacity(directories.len().max(1)),
+        };
+        for directory in directories {
+            parent.path.push(directory);
+            let above = parent.chain.last().or(root.chain.last())?;
+            let child = open_directory_child(above, &parent.path, directory, false).ok()?;
+            parent.chain.push(child);
+        }
+        if parent.chain.is_empty() {
+            parent.chain.push(root.chain.last()?.try_clone().ok()?);
+        }
+        parent
+            .into_file(name, Access::Read, Creation::Never)
+            .ok()?
+            .read_text(limit.min(crate::MAX_SOURCE_BYTES))
+            .ok()
+    }
 }
 
 /// Whether `path` is named like a SQLite database or one of its WAL files.
@@ -472,11 +553,11 @@ impl SafeFile {
             .file_name()
             .ok_or_else(|| refused("managed file has no filename"))?;
         check_name(name)?;
-        let parent = PinnedDir::open(
+        PinnedDir::open(
             path.parent().unwrap_or_else(|| Path::new(".")),
             creation != Creation::Never,
-        )?;
-        parent.open_file(name, access, creation)
+        )?
+        .into_file(name, access, creation)
     }
 
     #[cfg(unix)]
@@ -1529,5 +1610,80 @@ mod file_identity_tests {
             identity,
             FileIdentity::from_parts(7, 0x1111_2222_3333_4444, 0)
         );
+    }
+}
+
+#[cfg(all(test, unix))]
+mod repo_reader_tests {
+    use super::{read_repo_source, RepoReader};
+    use std::os::unix::fs::symlink;
+
+    /// `RepoReader` answers most reads without the function it stands in for,
+    /// so every shape a manifest path can take is asked of both.
+    #[test]
+    fn a_pinned_reader_answers_as_the_unpinned_read_does() {
+        let dir = std::env::temp_dir().join(format!("devmap-repo-reader-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let root = dir.join("repo");
+        std::fs::create_dir_all(root.join("a/b")).unwrap();
+        std::fs::write(root.join("top.toml"), "top").unwrap();
+        std::fs::write(root.join("a/b/deep.toml"), "deep").unwrap();
+        std::fs::write(root.join("a/latin1.toml"), b"\xff\xfe").unwrap();
+        std::fs::write(root.join("a/empty.toml"), "").unwrap();
+        std::fs::write(root.join("a/long.toml"), "0123456789").unwrap();
+        std::fs::write(root.join("store.sqlite"), "store").unwrap();
+        std::fs::write(root.join("a/store.DB-wal"), "wal").unwrap();
+        std::fs::write(dir.join("outside.toml"), "secret").unwrap();
+        symlink("a/store.DB-wal", root.join("store-link.toml")).unwrap();
+        symlink("a/b/deep.toml", root.join("inside-link.toml")).unwrap();
+        symlink("a/b", root.join("linked-dir")).unwrap();
+        symlink("../outside.toml", root.join("escape.toml")).unwrap();
+        symlink("..", root.join("escape-dir")).unwrap();
+        symlink("gone.toml", root.join("dangling.toml")).unwrap();
+        symlink("loop.toml", root.join("loop.toml")).unwrap();
+
+        let reader = RepoReader::new(&root);
+        let mut read = 0;
+        for path in [
+            "top.toml",
+            "a/b/deep.toml",
+            "./a/b/deep.toml",
+            "a/latin1.toml",
+            "a/empty.toml",
+            "a/long.toml",
+            "a/b",
+            "store.sqlite",
+            "a/store.DB-wal",
+            "store-link.toml",
+            "a/missing.sqlite",
+            "a/missing.toml",
+            "missing/deep.toml",
+            "top.toml/below",
+            "inside-link.toml",
+            "linked-dir/deep.toml",
+            "escape.toml",
+            "escape-dir/outside.toml",
+            "dangling.toml",
+            "loop.toml",
+            "../outside.toml",
+            "",
+        ] {
+            let plain = read_repo_source(Some(&root), path, 9);
+            let pinned = reader.read(path, 9);
+            match (plain, pinned) {
+                (Ok(plain), Ok(pinned)) => {
+                    assert_eq!(plain, pinned, "{path}");
+                    assert_ne!(plain, "secret", "{path}");
+                    read += 1;
+                }
+                (Err(plain), Err(pinned)) => {
+                    assert_eq!(plain.kind(), pinned.kind(), "{path}");
+                    assert_eq!(plain.to_string(), pinned.to_string(), "{path}");
+                }
+                (plain, pinned) => panic!("{path}: {plain:?} against {pinned:?}"),
+            }
+        }
+        assert_eq!(read, 6, "the readable shapes were read");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

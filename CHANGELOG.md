@@ -405,6 +405,14 @@ released version needs a heading of the form `## [x.y.z] - YYYY-MM-DD` (or
   snapshot with the old commits.
 - **Landing several branches keeps a worktree that somebody works in by then.** It was
   only looked at before the landing in the app, and only for agents through MCP.
+- **The DevMap store moves one way to schema 48.** Waylode now reads and expects
+  the DevMap at DevCouncil `3401f3ee`. A repository's index is rebuilt once. The
+  reader floor stays 30, so an earlier Waylode still reads the new index, but an
+  earlier `devmap` refuses to write it: update a separately installed `devmap`
+  with the app. Manvi moves to the version that expects the same DevMap.
+- The code map draws large graphs in far fewer strokes. When more than 12,000
+  unselected links are in view (6,000 when zoomed far out), it draws an even
+  sample of them. Links of a selected symbol are always all drawn.
 - **A detached window only suggests restacks**, also with automatic restacks on: it
   shows neither the result nor the undo.
 - **Restacking is refused when nobody can tell whether the branch was pushed**, for

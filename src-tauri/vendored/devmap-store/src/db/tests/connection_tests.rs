@@ -1,15 +1,12 @@
 use super::*;
+#[cfg(feature = "parse")]
+use crate::v45_shape;
+
 use crate::schema::declared_index_names;
 use rusqlite::params;
 
 fn scratch(label: &str) -> std::path::PathBuf {
-    let unique = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .expect("clock")
-        .as_nanos();
-    let dir = std::env::temp_dir().join(format!("devmap-{label}-{}-{unique}", std::process::id()));
-    std::fs::create_dir_all(&dir).expect("scratch dir");
-    dir
+    crate::testdir::create(label)
 }
 
 /// The reclaim cap is a byte budget, so it means the same at any page size.
@@ -893,12 +890,12 @@ fn wal_file_bytes(db_path: &std::path::Path) -> u64 {
 }
 
 /// An initial cold generation write on an empty file-backed store commits in
-/// `MEMORY` journal mode (bypassing the WAL) and restores `WAL` mode
+/// `DELETE` journal mode (bypassing the WAL) and restores `WAL` mode
 /// immediately after commit, leaving zero WAL bytes behind.
 #[cfg(feature = "parse")]
 #[test]
-fn cold_generation_commit_uses_memory_journal_and_restores_wal_with_zero_wal_bytes() {
-    let dir = scratch("cold-memory-journal");
+fn cold_generation_commit_uses_a_rollback_journal_and_restores_wal_with_zero_wal_bytes() {
+    let dir = scratch("cold-rollback-journal");
     let db_path = dir.join("devmap.sqlite");
     let store = Store::open(&db_path).expect("store");
 
@@ -941,12 +938,85 @@ fn cold_generation_commit_uses_memory_journal_and_restores_wal_with_zero_wal_byt
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// A first build killed while it writes leaves its pages in the main file. The
+/// next open of the store, by a writer or a reader, finds the empty store the
+/// build began with, never a malformed one that only deleting the file clears.
+#[cfg(feature = "parse")]
+#[test]
+fn a_first_build_killed_while_it_writes_leaves_a_store_the_next_open_repairs() {
+    let dir = scratch("cold-rollback-journal-killed");
+    let db_path = dir.join("devmap.sqlite");
+    let store = Store::open(&db_path).expect("store");
+    let conn = lock_conn(&store.conn).expect("connection");
+    assert!(Store::try_enter_cold_rollback_journal(&conn).expect("journal mode"));
+    // Small enough that pages spill to the main file long before a commit, and
+    // a second table so that the first one's root page is among them.
+    conn.execute_batch(
+        "PRAGMA cache_size = 8; BEGIN IMMEDIATE;
+         WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 60000)
+         INSERT INTO paths (path) SELECT 'some/long/directory/name/file-' || i || '.rs' FROM n;
+         CREATE TABLE next (i INTEGER);
+         WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 60000)
+         INSERT INTO next SELECT i FROM n;",
+    )
+    .expect("uncommitted rows");
+    // What the disk holds if the process dies here.
+    let left_behind = |name: &str| {
+        let copy = dir.join(name);
+        std::fs::create_dir_all(&copy).expect("copy dir");
+        for file in ["devmap.sqlite", "devmap.sqlite-journal"] {
+            if dir.join(file).exists() {
+                std::fs::copy(dir.join(file), copy.join(file)).expect("copy");
+            }
+        }
+        copy.join("devmap.sqlite")
+    };
+    let (for_writer, for_reader) = (left_behind("writer"), left_behind("reader"));
+    conn.execute_batch("ROLLBACK").expect("rollback");
+    drop(conn);
+    let empty = std::fs::metadata(&db_path).expect("store").len();
+    assert!(
+        std::fs::metadata(&for_writer).expect("copy").len() > 2 * empty,
+        "nothing reached the main file, so this kills nothing mid-write"
+    );
+
+    let paths = |store: &Store| -> i64 {
+        lock_conn(&store.conn)
+            .expect("connection")
+            .query_row("SELECT COUNT(*) FROM paths", [], |row| row.get(0))
+            .expect("paths")
+    };
+    let reader = Store::open_read_only(&for_reader).expect("a reader opens the store");
+    assert_eq!(reader.latest_generation_id().expect("generation"), None);
+    assert_eq!(paths(&reader), 0);
+
+    let writer = Store::open(&for_writer).expect("a writer opens the store");
+    assert_eq!(paths(&writer), 0);
+    let (extractions, resolution, analysis) =
+        cold_commit_fixture(&[("a.py", "def alpha():\n    return 1\n")]);
+    let (generation, _) = writer
+        .save_generation_timed_with_policy(
+            &extractions,
+            &resolution,
+            &analysis,
+            GenerationWriteOpts::default(),
+            "0000000000000000000000000000000000000001",
+            None,
+            None,
+        )
+        .expect("the next build");
+    assert_eq!(generation, 1);
+
+    drop((reader, writer, store));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// A cold generation write that errors mid-transaction rolls back cleanly in
-/// `MEMORY` journal mode and unconditionally restores `WAL` mode.
+/// `DELETE` journal mode and unconditionally restores `WAL` mode.
 #[cfg(feature = "parse")]
 #[test]
 fn failed_cold_generation_commit_rolls_back_and_restores_wal() {
-    let dir = scratch("cold-memory-journal-rollback");
+    let dir = scratch("cold-rollback-journal-rollback");
     let db_path = dir.join("devmap.sqlite");
     let store = Store::open(&db_path).expect("store");
 
@@ -997,12 +1067,12 @@ fn failed_cold_generation_commit_rolls_back_and_restores_wal() {
 }
 
 /// If a concurrent reader already holds a read lock on the empty database when
-/// the cold commit starts, switching to `MEMORY` journal mode falls back to
+/// the cold commit starts, switching to `DELETE` journal mode falls back to
 /// `WAL` rather than failing the build.
 #[cfg(feature = "parse")]
 #[test]
 fn cold_generation_commit_falls_back_to_wal_under_concurrent_reader_lock() {
-    let dir = scratch("cold-memory-journal-busy");
+    let dir = scratch("cold-rollback-journal-busy");
     let db_path = dir.join("devmap.sqlite");
     let store = Store::open(&db_path).expect("store");
 
@@ -1119,7 +1189,7 @@ fn incremental_generation_commit_keeps_wal_unchanged() {
 fn v42_generation_dead_symbols_persists_test_reachability_with_min_reader_unchanged() {
     use devmap_analyze::{AnalysisSummary, DeadSymbolReport, TestReachability};
 
-    assert_eq!(crate::schema::CURRENT_SCHEMA_VERSION, 45);
+    assert_eq!(crate::schema::CURRENT_SCHEMA_VERSION, 48);
     assert_eq!(crate::schema::MIN_READER_SCHEMA_VERSION, 30);
 
     let store = Store::open_in_memory().expect("store");
@@ -1199,7 +1269,7 @@ fn v42_generation_dead_symbols_persists_test_reachability_with_min_reader_unchan
 #[cfg(feature = "parse")]
 #[test]
 fn v44_migrates_to_v45_backfills_ask_body_fts_and_preserves_min_reader_30() {
-    assert_eq!(crate::schema::CURRENT_SCHEMA_VERSION, 45);
+    assert_eq!(crate::schema::CURRENT_SCHEMA_VERSION, 48);
     assert_eq!(crate::schema::MIN_READER_SCHEMA_VERSION, 30);
 
     let dir = std::env::temp_dir().join(format!(
@@ -1242,8 +1312,11 @@ fn v44_migrates_to_v45_backfills_ask_body_fts_and_preserves_min_reader_30() {
     // Simulate a schema v44 store by dropping `ask_body_fts` and downgrading `user_version`.
     {
         let raw = rusqlite::Connection::open(&db_path).expect("raw conn");
-        raw.execute_batch("DROP TABLE ask_body_fts; PRAGMA user_version = 44;")
-            .expect("downgrade to v44");
+        raw.execute_batch(&format!(
+            "{} DROP TABLE ask_body_fts; PRAGMA user_version = 44;",
+            v45_shape::REDUCE_TO_V45
+        ))
+        .expect("downgrade to v44");
     }
 
     // Reopening migrates v44 -> v45 and backfills `ask_body_fts` from disk.
@@ -1253,7 +1326,7 @@ fn v44_migrates_to_v45_backfills_ask_body_fts_and_preserves_min_reader_30() {
         let uv: i32 = conn
             .query_row("PRAGMA user_version", [], |row| row.get(0))
             .expect("user_version");
-        assert_eq!(uv, 45);
+        assert_eq!(uv, 48);
         let floor: i32 = conn
             .query_row(
                 "SELECT min_reader_schema FROM reader_compat WHERE singleton = 1",
@@ -1533,8 +1606,11 @@ fn secret_path_file_contributes_no_ask_body_fts_rows_across_write_backfill_and_s
     drop(store);
     {
         let raw = rusqlite::Connection::open(&db_path).expect("raw conn");
-        raw.execute_batch("DROP TABLE ask_body_fts; PRAGMA user_version = 44;")
-            .expect("downgrade to v44");
+        raw.execute_batch(&format!(
+            "{} DROP TABLE ask_body_fts; PRAGMA user_version = 44;",
+            v45_shape::REDUCE_TO_V45
+        ))
+        .expect("downgrade to v44");
     }
     let migrated = Store::open(&db_path).expect("migrate v44 -> v45");
     let (_, after_migrate_rows) = count_secret_body_rows(&migrated);
@@ -1637,5 +1713,50 @@ fn an_open_stalled_on_one_store_does_not_hold_up_opens_of_another() {
              (unrelated open {took:?}, stalled open {stalled_for:?})"
         );
     });
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// An unlocked peek at a store another opener is migrating can read half of the
+/// migration's pages and call the store malformed. Only a file that stood still
+/// is reported that way.
+#[test]
+fn a_failed_peek_is_repeated_only_while_the_file_changes() {
+    let dir = std::env::temp_dir().join(format!("devmap-still-peek-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let db = dir.join("store.sqlite");
+    std::fs::write(&db, b"pages").unwrap();
+    let calls = std::cell::Cell::new(0_u32);
+    let failing_with = |change: &dyn Fn(u32)| {
+        calls.set(0);
+        Store::peek_a_still_file(&db, || -> Result<u32> {
+            calls.set(calls.get() + 1);
+            change(calls.get());
+            Err(refusal("malformed"))
+        })
+    };
+
+    assert!(failing_with(&|_| ()).is_err());
+    assert_eq!(calls.get(), 1, "a damaged store is read once");
+
+    let grow = |call: u32| std::fs::write(&db, vec![0_u8; 100 + call as usize]).unwrap();
+    assert!(failing_with(&grow).is_err());
+    assert_eq!(
+        calls.get(),
+        5,
+        "a file that never settles is still an answer"
+    );
+
+    // The writer's `-wal` appearing is a change too, before it reaches the store.
+    calls.set(0);
+    let answer = Store::peek_a_still_file(&db, || {
+        calls.set(calls.get() + 1);
+        if calls.get() == 1 {
+            std::fs::write(dir.join("store.sqlite-wal"), b"frames").unwrap();
+            return Err(refusal("malformed"));
+        }
+        Ok(calls.get())
+    });
+    assert_eq!(answer.unwrap(), 2);
     let _ = std::fs::remove_dir_all(&dir);
 }

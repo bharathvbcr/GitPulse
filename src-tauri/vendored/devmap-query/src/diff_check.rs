@@ -29,9 +29,10 @@ use crate::engine::{
     graph_core_for_stacked_cancellable, graph_core_for_store_cancellable,
     PREVIEW_CALLER_MIN_CONFIDENCE,
 };
-use crate::model::PreviewCaller;
+use crate::honesty::{HonestyCategory, HonestyCaveat};
 #[cfg(feature = "parse")]
 use crate::model::PreviewChange;
+use crate::model::{CompletenessReport, CompositeCompleteness, PreviewCaller, SourceFreshness};
 use crate::stacked::StackedStore;
 
 /// Kind of breaking change reported by [`diff_check_store`].
@@ -119,6 +120,8 @@ pub struct DiffCheckReport {
     pub index_state: crate::model::IndexState,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub recovery_action: Option<crate::model::RecoveryAction>,
+    #[serde(flatten)]
+    pub completeness: CompositeCompleteness,
     pub change: String,
     pub base_sha: String,
     pub head_sha: String,
@@ -131,12 +134,55 @@ pub struct DiffCheckReport {
     pub degraded: Vec<DiffCheckDegraded>,
 }
 
+impl CompletenessReport for DiffCheckReport {
+    fn completeness(&self) -> &CompositeCompleteness {
+        &self.completeness
+    }
+
+    fn completeness_mut(&mut self) -> &mut CompositeCompleteness {
+        &mut self.completeness
+    }
+}
+
+fn diff_check_completeness(
+    degraded: &[DiffCheckDegraded],
+    source_freshness: SourceFreshness,
+) -> CompositeCompleteness {
+    let mut completeness = CompositeCompleteness {
+        truncated: false,
+        source_freshness,
+        ..CompositeCompleteness::default()
+    };
+    for deg in degraded {
+        let category = match deg.code.as_str() {
+            "parse_failed" | "parse_partial" | "parse_fallback" | "parse_unavailable" => {
+                HonestyCategory::ParseFailure
+            }
+            _ => HonestyCategory::CoverageGap,
+        };
+        let message = match &deg.path {
+            Some(path) => format!("[{}] ({path}): {}", deg.code, deg.reason),
+            None => format!("[{}]: {}", deg.code, deg.reason),
+        };
+        completeness.push_caveat(HonestyCaveat::coverage_gap(category, None, message));
+    }
+    completeness
+}
+
 impl DiffCheckReport {
     /// Construct an unbuilt report when no persisted generation exists in the store.
     pub fn unbuilt(since: &str, recovery: crate::model::RecoveryAction) -> Self {
+        let degraded = vec![DiffCheckDegraded {
+            code: "unbuilt".to_string(),
+            path: None,
+            reason: "no persisted generation is available; run `devmap build --manifest` first"
+                .to_string(),
+        }];
+        let completeness = diff_check_completeness(&degraded, SourceFreshness::default());
         Self {
             index_state: crate::model::IndexState::Unbuilt,
             recovery_action: Some(recovery),
+            completeness,
             change: format!("{since}..HEAD"),
             base_sha: String::new(),
             head_sha: String::new(),
@@ -146,12 +192,7 @@ impl DiffCheckReport {
             files_checked: 0,
             files_skipped_non_source: 0,
             findings: Vec::new(),
-            degraded: vec![DiffCheckDegraded {
-                code: "unbuilt".to_string(),
-                path: None,
-                reason: "no persisted generation is available; run `devmap build --manifest` first"
-                    .to_string(),
-            }],
+            degraded,
         }
     }
 }
@@ -640,10 +681,10 @@ fn diff_check_source(
         ),
     };
     if !has_generation {
-        return Ok(DiffCheckReport::unbuilt(
-            since,
-            crate::model::RecoveryAction::for_repo_root(root),
-        ));
+        let mut report =
+            DiffCheckReport::unbuilt(since, crate::model::RecoveryAction::for_repo_root(root));
+        report.completeness.source_freshness = freshness;
+        return Ok(report);
     }
     let (index_state, recovery_action) = if freshness.fresh == Some(false) {
         (
@@ -676,9 +717,11 @@ fn diff_check_source(
                 path: None,
                 reason: err.to_string(),
             });
+            let completeness = diff_check_completeness(&degraded, freshness);
             return Ok(DiffCheckReport {
                 index_state,
                 recovery_action,
+                completeness,
                 change,
                 base_sha,
                 head_sha,
@@ -842,6 +885,7 @@ fn diff_check_source(
     // A range that changed no eligible source file cannot have caused a route
     // mismatch, so it reports none rather than every pre-existing one.
     if !cancelled && !changed_eligible_paths.is_empty() {
+        let degraded_before = degraded.len();
         run_route_shape_checks(
             source,
             root,
@@ -850,6 +894,13 @@ fn diff_check_source(
             &mut findings,
             &mut degraded,
         )?;
+        // The route phase records whatever it left out as a degraded row. One
+        // left incomplete while the caller had cancelled was cancelled, as the
+        // changed-file loop reports; one that finished is not made incomplete
+        // by a late cancel.
+        if degraded.len() > degraded_before && options.cancel.is_cancelled() {
+            cancelled = true;
+        }
     }
 
     findings.sort_by(|a, b| {
@@ -863,9 +914,11 @@ fn diff_check_source(
     degraded.sort_by(|a, b| (&a.code, &a.path, &a.reason).cmp(&(&b.code, &b.path, &b.reason)));
 
     let complete = degraded.is_empty() && !cancelled;
+    let completeness = diff_check_completeness(&degraded, freshness);
     Ok(DiffCheckReport {
         index_state,
         recovery_action,
+        completeness,
         change,
         base_sha,
         head_sha,
@@ -1385,6 +1438,54 @@ mod tests {
             .collect()
     }
 
+    /// Cancellation the route phase observes (here, while it loads the graph,
+    /// after every changed file was analysed) leaves the report incomplete and
+    /// must say it was cancelled, as the changed-file loop does.
+    #[test]
+    fn cancellation_in_the_route_phase_marks_the_report_cancelled() {
+        let (repo, _) = init_repo();
+        let base_sha = write_and_commit(
+            &repo,
+            &[
+                ("server.ts", &route_server("meFull")),
+                ("handlers.ts", ROUTE_HANDLERS),
+                ("web/app.ts", ROUTE_CLIENT),
+            ],
+            "base",
+        );
+        let server_head = route_server("meShort");
+        let head_sha = write_and_commit(&repo, &[("server.ts", &server_head)], "rebind");
+        let store = build_store(
+            &repo,
+            &[
+                ("server.ts", &server_head),
+                ("handlers.ts", ROUTE_HANDLERS),
+                ("web/app.ts", ROUTE_CLIENT),
+            ],
+            &head_sha,
+        );
+
+        // The changed-file loop reads the flag without `check`, so the first
+        // `check` is the route phase's graph load: trip the flag there.
+        let flag = Cancel::new();
+        let trip = flag.clone();
+        let options = DiffCheckOptions {
+            cancel: flag.with_check_probe(move || trip.cancel()),
+            ..DiffCheckOptions::default()
+        };
+        let report = diff_check_store(&store, &repo, &base_sha, &options).unwrap();
+        assert_eq!(report.files_checked, report.files_total, "{report:?}");
+        assert!(!report.complete, "{report:?}");
+        assert!(report.cancelled, "{report:?}");
+        assert!(
+            report.degraded.iter().any(|d| d.code == "cancelled"),
+            "{report:?}"
+        );
+        assert!(api_shape_findings(&report).is_empty(), "{report:?}");
+
+        let _ = fs::remove_dir_all(&repo);
+    }
+
     /// A range that changes only prose cannot have caused a route mismatch
     /// that already existed at its base.
     #[test]
@@ -1457,6 +1558,17 @@ mod tests {
         assert_eq!(shape[0].path, "server.ts");
         assert_eq!(shape[0].missing_in_handler, vec!["nickname".to_string()]);
         assert!(report.complete, "degraded: {:?}", report.degraded);
+        let clean_json = serde_json::to_value(&report).unwrap();
+        assert_eq!(clean_json["truncated"], serde_json::json!(false));
+        assert!(clean_json["source_freshness"].is_object());
+        assert!(
+            clean_json.get("walk_incomplete").is_none(),
+            "clean diff_check must omit walk_incomplete: {clean_json}"
+        );
+        assert!(
+            clean_json.get("honesty").is_none(),
+            "clean diff_check must omit honesty: {clean_json}"
+        );
 
         let _ = fs::remove_dir_all(&repo);
     }
@@ -1497,6 +1609,20 @@ mod tests {
             report.degraded.iter().any(|d| d.code == "file_not_indexed"),
             "expected file_not_indexed, got {:?}",
             report.degraded
+        );
+        let degraded_json = serde_json::to_value(&report).unwrap();
+        assert_eq!(degraded_json["truncated"], serde_json::json!(false));
+        assert!(degraded_json["source_freshness"].is_object());
+        assert!(
+            degraded_json["walk_incomplete"]
+                .as_str()
+                .is_some_and(|s| s.contains("file_too_large") && s.contains("file_not_indexed")),
+            "degraded diff_check must roll up into walk_incomplete: {degraded_json}"
+        );
+        assert_eq!(
+            degraded_json["honesty"]["caveats"].as_array().map(Vec::len),
+            Some(2),
+            "degraded diff_check must roll up into honesty.caveats: {degraded_json}"
         );
 
         let _ = fs::remove_dir_all(&repo);

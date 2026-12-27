@@ -110,6 +110,10 @@ struct TypeInfo {
 #[derive(Debug, serde::Serialize, serde::Deserialize)]
 struct FuncInfo {
     file: String,
+    /// The declaration's signature. `start` and `end` are zero: a byte offset
+    /// is not part of what other files see, and a delta update keeps this copy
+    /// while the file's own spans move. A use position is placed by the fresh
+    /// [`GoFileIndex::func_at`].
     func: GoFunc,
 }
 
@@ -330,7 +334,11 @@ impl GoModel {
         for func in &facts.funcs {
             let info = FuncInfo {
                 file: ext.file_path.clone(),
-                func: func.clone(),
+                func: GoFunc {
+                    start: 0,
+                    end: 0,
+                    ..func.clone()
+                },
             };
             match &func.recv {
                 Some(recv) => pkg
@@ -1098,7 +1106,9 @@ impl Resolver {
 
     // ---------------------------------------------------------- expressions
 
-    fn go_pkg_member<'a>(&'a self, pkg: &PkgKey, name: &str, from: &str) -> Op<'a> {
+    /// `depth` is the caller's: a package variable is evaluated through its
+    /// initializer, which may name the variable again (`var a = a()`).
+    fn go_pkg_member<'a>(&'a self, pkg: &PkgKey, name: &str, from: &str, depth: usize) -> Op<'a> {
         let Some(go_pkg) = self.go_model.pkgs.get(pkg) else {
             return Op::Unknown;
         };
@@ -1120,7 +1130,7 @@ impl Resolver {
             return match (candidates.next(), candidates.next()) {
                 (Some((file, binding)), None) => {
                     let cx = Cx::decl(file, Vec::new());
-                    match self.go_binding_ty(&cx, binding, 0) {
+                    match self.go_binding_ty(&cx, binding, depth + 1) {
                         Some(ty) => Op::Val(ty),
                         None => Op::Unknown,
                     }
@@ -1146,7 +1156,7 @@ impl Resolver {
             GoExpr::Ident(name) => self.go_eval_ident(cx, name, depth),
             GoExpr::Selector(base, name) => {
                 let base = self.go_eval(cx, base, depth + 1);
-                self.go_eval_selector(cx, base, name)
+                self.go_eval_selector(cx, base, name, depth)
             }
             GoExpr::Call { fun, targs, arg0 } => {
                 let fun = self.go_eval(cx, fun, depth + 1);
@@ -1232,7 +1242,7 @@ impl Resolver {
             return Op::Pkg(import);
         }
         if let Some(pkg) = self.go_pkg_of_file(cx.file) {
-            let member = self.go_pkg_member(&pkg, name, cx.file);
+            let member = self.go_pkg_member(&pkg, name, cx.file, depth);
             if !matches!(member, Op::Unknown) {
                 return member;
             }
@@ -1253,9 +1263,9 @@ impl Resolver {
         Op::Unknown
     }
 
-    fn go_eval_selector<'a>(&'a self, cx: &Cx, base: Op<'a>, name: &str) -> Op<'a> {
+    fn go_eval_selector<'a>(&'a self, cx: &Cx, base: Op<'a>, name: &str, depth: usize) -> Op<'a> {
         match base {
-            Op::Pkg(ImportTargetRef::Repo(key)) => self.go_pkg_member(&key, name, cx.file),
+            Op::Pkg(ImportTargetRef::Repo(key)) => self.go_pkg_member(&key, name, cx.file, depth),
             Op::Pkg(ImportTargetRef::External(path)) => Op::ExternalPkgMember(path),
             Op::ExternalPkgMember(path) => Op::Val(Ty::External { path }),
             Op::Val(ty) | Op::Type(ty) => match self.go_member(&ty, name, cx.file) {

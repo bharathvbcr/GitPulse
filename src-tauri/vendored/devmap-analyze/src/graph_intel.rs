@@ -197,20 +197,13 @@ impl GraphIntel {
 /// rounding helper exists to prevent.
 const METRIC_FLOOR_MILLIS: i64 = 400;
 
-/// Whether an edge meets the `inferred` confidence floor (`METRIC_FLOOR_MILLIS`).
-fn meets_metric_floor(edge: &ResolvedEdge) -> bool {
-    devmap_extract::model::confidence_millis(edge.confidence.0) >= METRIC_FLOOR_MILLIS
+fn meets_metric_floor_conf(confidence: f32) -> bool {
+    devmap_extract::model::confidence_millis(confidence) >= METRIC_FLOOR_MILLIS
 }
 
-/// Whether an edge should influence the ranking.
-///
-/// `Imports` and `Calls` only, and only at or above the `inferred` tier — the
-/// same `{extracted, inferred}` set the Python original used. Its reason is
-/// worth keeping: one ambiguous call fans out to every candidate, so admitting
-/// those inflates exactly the hubs this ranking exists to find. An edge the
-/// resolver declined to resolve is not evidence that a symbol is central.
-fn is_metric_edge(edge: &ResolvedEdge) -> bool {
-    matches!(edge.edge_kind, EdgeKind::Imports | EdgeKind::Calls) && meets_metric_floor(edge)
+fn is_metric_edge_ref(edge: &devmap_resolve::interned::EdgeRef<'_>) -> bool {
+    matches!(edge.edge_kind, EdgeKind::Imports | EdgeKind::Calls)
+        && meets_metric_floor_conf(edge.confidence.0)
 }
 
 /// A node's file, which is everything before the `::` in its id.
@@ -334,6 +327,23 @@ pub fn compute_precomputed_intel(
     }
 }
 
+/// [`compute_precomputed_intel`] generalized over any [`devmap_resolve::interned::ResolutionView`].
+pub fn compute_precomputed_intel_view<R: devmap_resolve::interned::ResolutionView>(
+    resolution: &R,
+    known_files: &BTreeSet<&str>,
+    symbol_sizes: &[SymbolSizeRecord],
+) -> PrecomputedGraphIntel {
+    let god_nodes = compute_god_nodes_iter(resolution.edges_iter(), symbol_sizes);
+    let circular_imports = compute_import_cycles_iter(resolution.edges_iter());
+    let file_coupling =
+        compute_file_coupling_iter(resolution.edges_iter(), known_files, symbol_sizes);
+    PrecomputedGraphIntel {
+        god_nodes,
+        circular_imports,
+        file_coupling,
+    }
+}
+
 /// Score hotspots from precomputed per-file coupling records and live git churn.
 ///
 /// Returns `(hotspots, hotspots_total)` matching [`GraphIntel::with_hotspots`]
@@ -409,14 +419,26 @@ struct FileSizeStats {
 }
 
 fn compute_god_nodes(edges: &[ResolvedEdge], symbol_sizes: &[SymbolSizeRecord]) -> Vec<GodNode> {
+    compute_god_nodes_iter(
+        edges
+            .iter()
+            .map(devmap_resolve::interned::EdgeRef::from_resolved),
+        symbol_sizes,
+    )
+}
+
+fn compute_god_nodes_iter<'a>(
+    edges: impl Iterator<Item = devmap_resolve::interned::EdgeRef<'a>>,
+    symbol_sizes: &[SymbolSizeRecord],
+) -> Vec<GodNode> {
     // Deduplicate `(source_symbol, target_symbol)` pairs so repeated calls
     // or paired import+call edges between the same two symbols count once.
-    let mut pairs: BTreeSet<(&str, &str)> = BTreeSet::new();
+    let mut pairs: BTreeSet<(&'a str, &'a str)> = BTreeSet::new();
     for edge in edges {
-        if !is_metric_edge(edge) {
+        if !is_metric_edge_ref(&edge) {
             continue;
         }
-        let (source, target) = (edge.source_symbol.as_str(), edge.target_symbol.as_str());
+        let (source, target) = (edge.source_symbol, edge.target_symbol);
         if source == target {
             continue;
         }
@@ -488,17 +510,27 @@ fn compute_god_nodes(edges: &[ResolvedEdge], symbol_sizes: &[SymbolSizeRecord]) 
 }
 
 fn compute_import_cycles(edges: &[ResolvedEdge]) -> Vec<ImportCycle> {
+    compute_import_cycles_iter(
+        edges
+            .iter()
+            .map(devmap_resolve::interned::EdgeRef::from_resolved),
+    )
+}
+
+fn compute_import_cycles_iter<'a>(
+    edges: impl Iterator<Item = devmap_resolve::interned::EdgeRef<'a>>,
+) -> Vec<ImportCycle> {
     // File-level import edges at or above `METRIC_FLOOR_MILLIS`. A
     // symbol-level edge cannot make a file cycle, and a self-import is not
     // one either.
-    let mut index_of: BTreeMap<&str, u32> = BTreeMap::new();
-    let mut names: Vec<&str> = Vec::new();
+    let mut index_of: BTreeMap<&'a str, u32> = BTreeMap::new();
+    let mut names: Vec<&'a str> = Vec::new();
     let mut pairs: BTreeSet<(u32, u32)> = BTreeSet::new();
     for edge in edges {
-        if edge.edge_kind != EdgeKind::Imports || !meets_metric_floor(edge) {
+        if edge.edge_kind != EdgeKind::Imports || !meets_metric_floor_conf(edge.confidence.0) {
             continue;
         }
-        let (source, target) = (edge.source_file.as_str(), edge.target_file.as_str());
+        let (source, target) = (edge.source_file, edge.target_file);
         if source == target
             || is_excluded_cycle_path(source)
             || is_excluded_cycle_path(target)
@@ -564,16 +596,30 @@ fn compute_file_coupling(
     known_files: &BTreeSet<&str>,
     symbol_sizes: &[SymbolSizeRecord],
 ) -> Vec<FileCouplingRecord> {
+    compute_file_coupling_iter(
+        edges
+            .iter()
+            .map(devmap_resolve::interned::EdgeRef::from_resolved),
+        known_files,
+        symbol_sizes,
+    )
+}
+
+fn compute_file_coupling_iter<'a>(
+    edges: impl Iterator<Item = devmap_resolve::interned::EdgeRef<'a>>,
+    known_files: &BTreeSet<&str>,
+    symbol_sizes: &[SymbolSizeRecord],
+) -> Vec<FileCouplingRecord> {
     // File-level coupling fan-in across metric-grade `Imports` and `Calls`,
     // deduplicated by `(source_file, target_file)`: a file that imports or
     // calls five symbols in another is one coupled file, not five.
-    let mut coupling_pairs: BTreeSet<(&str, &str)> = BTreeSet::new();
-    let mut call_pairs: BTreeSet<(&str, &str)> = BTreeSet::new();
+    let mut coupling_pairs: BTreeSet<(&'a str, &'a str)> = BTreeSet::new();
+    let mut call_pairs: BTreeSet<(&'a str, &'a str)> = BTreeSet::new();
     for edge in edges {
-        if !is_metric_edge(edge) {
+        if !is_metric_edge_ref(&edge) {
             continue;
         }
-        let (source, target) = (edge.source_file.as_str(), edge.target_file.as_str());
+        let (source, target) = (edge.source_file, edge.target_file);
         if source == target
             || devmap_extract::languages::is_test_path(source)
             || devmap_extract::languages::is_test_path(target)

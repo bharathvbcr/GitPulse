@@ -34,10 +34,11 @@
 //! canonical target outside the root (a linked ancestor directory included).
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::path::Path;
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+
+use crate::safe_fs::RepoReader;
 
 /// A config larger than this is not a hand-written project config.
 pub const MAX_CONFIG_BYTES: u64 = 1 << 20;
@@ -295,14 +296,19 @@ pub struct TsConfigs {
     /// The configs among `examined` that exist and could not be read, by
     /// path, with the error that stopped the read.
     pub unreadable: BTreeMap<String, String>,
+    /// The identity of the bytes of every config read. One reached only
+    /// through `extends` or `references` may be a file no walk admits
+    /// (`.svelte-kit/tsconfig.json`), so no file hash says that it changed.
+    pub read: BTreeMap<String, u64>,
 }
 
 /// Reads configs by repo-relative path, bounded and memoised.
 struct Reader<'a> {
-    root: &'a Path,
+    repo: &'a RepoReader,
     cache: BTreeMap<String, Option<RawConfig>>,
     examined: BTreeSet<String>,
     unreadable: BTreeMap<String, String>,
+    read: BTreeMap<String, u64>,
 }
 
 impl Reader<'_> {
@@ -310,9 +316,11 @@ impl Reader<'_> {
         if let Some(cached) = self.cache.get(rel_path) {
             return cached.clone();
         }
-        let source = match crate::gomod::read_manifest(self.root, rel_path, MAX_CONFIG_BYTES) {
+        let source = match crate::gomod::read_manifest(self.repo, rel_path, MAX_CONFIG_BYTES) {
             crate::gomod::ManifestRead::Read(source) => {
                 self.examined.insert(rel_path.to_string());
+                self.read
+                    .insert(rel_path.to_string(), crate::source_identity(&source));
                 Some(source)
             }
             // Absent, or a directory or an oversized file passed over the way
@@ -381,7 +389,7 @@ impl Reader<'_> {
         // itself keeps it a candidate, and `read` records why it could not be
         // read.
         candidates.into_iter().find(|candidate| {
-            let path = self.root.join(candidate);
+            let path = self.repo.root().join(candidate);
             match std::fs::metadata(&path) {
                 Ok(meta) => meta.is_file(),
                 Err(error) if is_absent(&error) => std::fs::symlink_metadata(&path).is_ok(),
@@ -483,12 +491,13 @@ impl Reader<'_> {
 /// under `root` as needed, within the same bounds — which is how this pass
 /// comes to read configs discovery never sees, under `node_modules/` above
 /// all, and why it reports the ones it could not read itself.
-pub fn build_ts_projects(root: &Path, found: &[String]) -> TsConfigs {
+pub fn build_ts_projects(repo: &RepoReader, found: &[String]) -> TsConfigs {
     let mut reader = Reader {
-        root,
+        repo,
         cache: BTreeMap::new(),
         examined: BTreeSet::new(),
         unreadable: BTreeMap::new(),
+        read: BTreeMap::new(),
     };
     let mut projects = Vec::new();
     for rel_path in found.iter().filter(|path| governs_its_directory(path)) {
@@ -530,6 +539,7 @@ pub fn build_ts_projects(root: &Path, found: &[String]) -> TsConfigs {
         projects,
         examined: reader.examined,
         unreadable: reader.unreadable,
+        read: reader.read,
     }
 }
 

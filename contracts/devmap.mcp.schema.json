@@ -412,6 +412,7 @@
           "query": {
             "description": "A plain-language question or description of behaviour.",
             "maxLength": 4096,
+            "minLength": 1,
             "type": "string"
           },
           "repo_path": {
@@ -495,6 +496,7 @@
           "query": {
             "description": "A plain-language question or description of behaviour.",
             "maxLength": 4096,
+            "minLength": 1,
             "type": "string"
           },
           "repo_path": {

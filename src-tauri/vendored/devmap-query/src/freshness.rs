@@ -301,11 +301,11 @@ fn keep_indexable(
             // `devmap build` reported `files_indexed: 1,
             // discovery_refused_files: 1`.
             //
-            // Through `devmap_extract::escapes_root` rather than a second
+            // Through `devmap_extract::is_unindexed_link` rather than a second
             // containment test here, for the reason the cache check above is
             // shared: two implementations of one rule is how the two walks come
             // to disagree again.
-            if devmap_extract::escapes_root(root, &root.join(path)).is_some() {
+            if devmap_extract::is_unindexed_link(root, &root.join(path)) {
                 return false;
             }
             // Index entries whose working-tree file was deleted but not staged
@@ -637,15 +637,7 @@ mod tests {
 
     #[test]
     fn compute_from_generation_uses_file_table_and_marks_capped_inventory_not_fresh() {
-        let dir = std::env::temp_dir().join(format!(
-            "devmap-gen-freshness-{}-{}",
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap()
-                .as_nanos()
-        ));
-        std::fs::create_dir_all(&dir).unwrap();
+        let dir = crate::testdir::create("gen-freshness");
 
         let mut table = BTreeMap::new();
         table.insert("src/a.py".to_string(), 101u64);
@@ -729,15 +721,7 @@ mod tests {
 
     #[test]
     fn a_missing_file_fingerprints_as_a_dash_and_stays_stable() {
-        let dir = std::env::temp_dir().join(format!(
-            "devmap-freshness-{}-{}",
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap()
-                .as_nanos()
-        ));
-        std::fs::create_dir_all(&dir).unwrap();
+        let dir = crate::testdir::create("freshness");
         std::fs::write(dir.join("present.py"), b"x = 1\n").unwrap();
         let files = vec!["present.py".to_string(), "gone.py".to_string()];
 
@@ -758,15 +742,7 @@ mod tests {
 
     #[test]
     fn an_unavailable_inventory_computes_no_digest_and_says_why() {
-        let dir = std::env::temp_dir().join(format!(
-            "devmap-freshness-nogit-{}-{}",
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap()
-                .as_nanos()
-        ));
-        std::fs::create_dir_all(&dir).unwrap();
+        let dir = crate::testdir::create("freshness-nogit");
         // A directory that is not a work tree. `git ls-files` exits non-zero
         // there, and the answer must be "could not be computed", never an empty
         // inventory fingerprinted as though the repository held no files.

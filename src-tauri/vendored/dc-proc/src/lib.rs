@@ -1567,6 +1567,17 @@ fn spawn_with_retry(
     unreachable!("the final attempt always returns")
 }
 
+/// Start `command` as configured, retrying only while its file is still open for
+/// writing in another process. For a caller that talks to the child itself;
+/// waiting for it and killing it stay the caller's job.
+pub fn spawn_bounded(
+    command: &mut Command,
+    deadline: Duration,
+) -> Result<std::process::Child, Failure> {
+    let program = command.get_program().to_string_lossy().into_owned();
+    spawn_with_retry(|| command.spawn(), &program, Instant::now(), deadline)
+}
+
 /// Run `command` to completion within `bounds`.
 ///
 /// `stdin`, `stdout` and `stderr` are set here; anything the caller configured

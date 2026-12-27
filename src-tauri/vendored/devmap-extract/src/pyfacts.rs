@@ -21,7 +21,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::time::Instant;
 
-use tree_sitter::Node;
+use crate::syntax::Node;
 
 use crate::model::{
     DynamicDispatch, DynamicDispatchKind, ExtractedSymbol, PyAttrAssign, PyFixtureFact,
@@ -96,7 +96,7 @@ impl<'a> PyFactsCollector<'a> {
     }
 
     fn text(&self, node: Node) -> &'a str {
-        node.utf8_text(self.source.as_bytes()).unwrap_or("")
+        node.text(self.source).unwrap_or("")
     }
 
     fn check_limits(&mut self) -> bool {
@@ -1016,15 +1016,12 @@ fn dotted_chain_bounded(node: Node, source: &str, depth: usize) -> Option<String
     }
     match node.kind() {
         "identifier" => {
-            let text = node.utf8_text(source.as_bytes()).ok()?;
+            let text = node.text(source)?;
             is_plain_ident(text).then(|| text.to_string())
         }
         "attribute" => {
             let obj = dotted_chain_bounded(node.child_by_field_name("object")?, source, depth + 1)?;
-            let attr = node
-                .child_by_field_name("attribute")?
-                .utf8_text(source.as_bytes())
-                .ok()?;
+            let attr = node.child_by_field_name("attribute")?.text(source)?;
             is_plain_ident(attr).then(|| format!("{obj}.{attr}"))
         }
         _ => None,
@@ -1035,7 +1032,7 @@ fn extract_string_literal(node: Node, source: &str) -> Option<String> {
     if node.kind() != "string" {
         return None;
     }
-    let raw = node.utf8_text(source.as_bytes()).ok()?;
+    let raw = node.text(source)?;
     // Reject f-strings and byte strings.
     let prefix_end = raw.find(['\'', '"'])?;
     let prefix = &raw[..prefix_end];
@@ -1059,7 +1056,7 @@ fn extract_getattr_name_prefix(node: Node, source: &str) -> (Option<String>, boo
     if node.kind() == "binary_operator" {
         let is_add = node
             .child_by_field_name("operator")
-            .and_then(|op| op.utf8_text(source.as_bytes()).ok())
+            .and_then(|op| op.text(source))
             .is_some_and(|op| op == "+");
         if is_add {
             if let Some(left) = node.child_by_field_name("left") {
@@ -1070,7 +1067,7 @@ fn extract_getattr_name_prefix(node: Node, source: &str) -> (Option<String>, boo
         }
     }
     if node.kind() == "string" {
-        if let Ok(raw) = node.utf8_text(source.as_bytes()) {
+        if let Some(raw) = node.text(source) {
             if let Some(prefix_end) = raw.find(['\'', '"']) {
                 let prefix = &raw[..prefix_end];
                 if prefix.contains('f') || prefix.contains('F') {
@@ -1080,7 +1077,7 @@ fn extract_getattr_name_prefix(node: Node, source: &str) -> (Option<String>, boo
                     for child in node.named_children(&mut cursor) {
                         match child.kind() {
                             "string_content" if !saw_interp => {
-                                if let Ok(text) = child.utf8_text(source.as_bytes()) {
+                                if let Some(text) = child.text(source) {
                                     leading.push_str(text);
                                 }
                             }
@@ -1105,12 +1102,12 @@ mod tests {
     use super::*;
     use std::time::Duration;
 
-    fn parse_python(src: &str) -> tree_sitter::Tree {
+    fn parse_python(src: &str) -> crate::syntax::Tree {
         let mut parser = tree_sitter::Parser::new();
         parser
             .set_language(&tree_sitter_python::LANGUAGE.into())
             .expect("python grammar");
-        parser.parse(src, None).expect("parse")
+        crate::syntax::Tree::new(parser.parse(src, None).expect("parse"))
     }
 
     #[test]

@@ -175,6 +175,10 @@ pub fn socket_path() -> Option<PathBuf> {
 
 /// Sends one NDJSON request line over `socket` under a single wall-clock
 /// deadline and parses the reply envelope strictly.
+///
+/// The deadline covers the write and the read. `std` has no timed connect for a
+/// Unix socket, so on Linux a listener whose backlog is full can hold the connect
+/// past it; macOS refuses such a connect at once.
 pub fn ask(socket: &Path, line: &[u8], timeout: Duration) -> Outcome {
     ask_impl(socket, line, None, timeout)
 }

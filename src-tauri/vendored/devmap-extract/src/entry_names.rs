@@ -23,7 +23,8 @@
 
 use std::sync::{Arc, OnceLock};
 
-use tree_sitter::{Language, Node, TreeCursor};
+use crate::syntax::{Node, TreeCursor};
+use tree_sitter::Language;
 
 use crate::model::{ExtractedReference, ReferenceKind};
 
