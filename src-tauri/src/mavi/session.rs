@@ -2665,7 +2665,8 @@ impl Session {
         rules
     }
 
-    #[cfg(test)]
+    /// The active session rules. Only tests for Unix read them.
+    #[cfg(all(test, unix))]
     pub(crate) fn active_rules(&self) -> Vec<SessionRule> {
         self.core
             .lock()
