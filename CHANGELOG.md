@@ -92,6 +92,9 @@ released version needs a heading of the form `## [x.y.z] - YYYY-MM-DD` (or
   with every setting it can lock, have it checked as they type, compare it with the
   installed one, and search and export the isolation logs. It changes nothing on the
   machine: you install the file. `wl policy console` serves it without the app.
+  It gives the install commands for macOS, Linux and Windows (PowerShell).
+- On Windows, a policy file that is ignored because it does not belong to an
+  administrator is listed under **Organization policy** and in `wl policy status`.
 - **Settings → Updates** says when your organization manages updates, and why. A
   policy that could not be verified showed a default channel there instead.
 - A log of what Waylode's signer was asked to sign for sandboxed sessions, beside
