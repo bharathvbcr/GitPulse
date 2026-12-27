@@ -2151,7 +2151,7 @@
           emptyMessage="No textual file changes in this pull request."
           draftScopeKey={reviewScopeKey}
           comments={prComments}
-          onAddComment={patchHead === "other" || diffLoading ? undefined : addPrComment}
+          onAddComment={patchHead === "other" || diffLoading || rangeFiles ? undefined : addPrComment}
           onRemoveComment={removePrComment}
           reviewThreads={threads?.threads ?? []}
           threadsBusy={busy || locked}

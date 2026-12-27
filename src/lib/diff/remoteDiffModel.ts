@@ -9,6 +9,8 @@
  */
 
 import type { FileRail, RailEntry } from "./fileRail";
+import { diffSideGroup } from "./lineSelection";
+import type { ReviewCommentSide } from "./reviewComments";
 import { buildSplitRows, type SplitModel } from "./rowModel";
 import type { UnifiedDiffHunk, UnifiedPatchFile } from "./unifiedPatch";
 import type { AnnotatedDiffLine } from "./wordDiff";
@@ -290,7 +292,7 @@ export function buildRemoteFileDiffModel(
 export function buildRemoteFileRail(files: readonly UnifiedPatchFile[]): FileRail {
   const entries: RailEntry[] = files.map((file) => ({
     path: file.path,
-    status:
+    statusCode:
       file.status === "added"
         ? "A"
         : file.status === "deleted"
@@ -306,5 +308,34 @@ export function buildRemoteFileRail(files: readonly UnifiedPatchFile[]): FileRai
   return {
     source: "commit",
     entries,
+    truncated: false,
+    totalCount: entries.length,
   };
+}
+
+/**
+ * The number GitHub knows a row by on one side of the diff, or 0 when the row
+ * is not on that side. A context row has a number in both files, and they
+ * differ below any earlier change, so the side decides which one is meant.
+ */
+export function annotatedLineNumber(line: AnnotatedDiffLine, side: ReviewCommentSide): number {
+  if (line.type !== "add" && line.type !== "del" && line.type !== "ctx") return 0;
+  if (diffSideGroup(side) === "LEFT") return line.type === "add" ? 0 : (line.oldNo ?? 0);
+  return line.type === "del" ? 0 : (line.newNo ?? 0);
+}
+
+/** The rows of `[startLine, endLine]` on one side, as the diff shows them. */
+export function annotatedRangeSnippet(
+  lines: readonly AnnotatedDiffLine[],
+  side: ReviewCommentSide,
+  startLine: number,
+  endLine: number,
+): string {
+  return lines
+    .filter((line) => {
+      const number = annotatedLineNumber(line, side);
+      return number > 0 && number >= startLine && number <= endLine;
+    })
+    .map((line) => line.content)
+    .join("\n");
 }

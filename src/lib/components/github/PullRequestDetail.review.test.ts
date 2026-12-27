@@ -431,6 +431,22 @@ describe("PullRequestDiffViewer shared DiffViewer parity", () => {
     expect(body).toContain('<span class="text-syntax-number">2400</span>');
   });
 
+  it("offers a suggestion on every review thread it shows, and range selection in both layouts", () => {
+    const viewer = readFileSync(new URL("./PullRequestDiffViewer.svelte", import.meta.url), "utf8");
+    const cards = viewer.split("<ReviewThreadCard").slice(1).map((rest) => rest.slice(0, rest.indexOf("/>")));
+    expect(cards).toHaveLength(2);
+    for (const card of cards) expect(card).toContain("{onApplySuggestion}");
+    // One unified row and the two columns of a split row.
+    expect(viewer.match(/onpointerdown=/g)).toHaveLength(3);
+    expect(viewer.match(/onpointerenter=/g)).toHaveLength(3);
+  });
+
+  it("takes no new comment while an older commit range is shown", () => {
+    const detail = readFileSync(new URL("./PullRequestDetail.svelte", import.meta.url), "utf8");
+    // GitHub reads a comment's line against the head, which a range need not show.
+    expect(detail).toContain('onAddComment={patchHead === "other" || diffLoading || rangeFiles ? undefined : addPrComment}');
+  });
+
   it("invalidates locally persisted viewed state when a file's blob SHA changes on a new commit", async () => {
     const scope = "pr:/repo:42";
     viewedFilesStore.clearScope(scope);

@@ -3,6 +3,8 @@
 
 import { describe, expect, it } from "vitest";
 import {
+  annotatedLineNumber,
+  annotatedRangeSnippet,
   buildRemoteFileDiffModel,
   buildRemoteFileRail,
   LruCache,
@@ -129,11 +131,35 @@ describe("buildRemoteFileRail", () => {
       { path: "d.ts", oldPath: null, status: "modified", additions: 3, deletions: 1, binary: false, hunks: [] },
     ];
     const rail = buildRemoteFileRail(files);
-    expect(rail.entries.map((e) => e.status)).toEqual(["A", "D", "R", "M"]);
+    expect(rail.entries.map((e) => e.statusCode)).toEqual(["A", "D", "R", "M"]);
 
     const viewed = new Set(["a.ts", "c.ts"]);
     expect(stepUnviewedFile(rail, "a.ts", false, viewed, 1)?.path).toBe("b.ts");
     expect(stepUnviewedFile(rail, "b.ts", false, viewed, 1)?.path).toBe("d.ts");
     expect(stepUnviewedFile(rail, "d.ts", false, viewed, -1)?.path).toBe("b.ts");
+  });
+});
+
+describe("the lines a review comment names", () => {
+  // Two lines are added above the context, so its old and new numbers differ.
+  const [file] = splitUnifiedPatch(
+    ["diff --git a/x.ts b/x.ts", "--- a/x.ts", "+++ b/x.ts", "@@ -1,3 +1,4 @@", "+one", "+two", " keep", "-gone", " last"].join("\n"),
+  );
+  const { lines } = buildRemoteFileDiffModel(file);
+  const row = (content: string) => lines.find((line) => line.content === content)!;
+
+  it("knows a context line by its number in the new file, and by the old one only on the old side", () => {
+    expect(annotatedLineNumber(row(" keep"), "ctx")).toBe(3);
+    expect(annotatedLineNumber(row(" keep"), "old")).toBe(1);
+  });
+
+  it("gives no number to a row that is not on the side", () => {
+    expect(annotatedLineNumber(row("+one"), "old")).toBe(0);
+    expect(annotatedLineNumber(row("-gone"), "new")).toBe(0);
+  });
+
+  it("quotes only the rows of the chosen side", () => {
+    expect(annotatedRangeSnippet(lines, "new", 2, 4)).toBe("+two\n keep\n last");
+    expect(annotatedRangeSnippet(lines, "old", 1, 2)).toBe(" keep\n-gone");
   });
 });

@@ -40,8 +40,10 @@
   import { detectLanguageFromPath, tokenClass, type SupportedLanguage } from "../../files/syntaxHighlight";
   import { stepUnviewedFile } from "../../diff/viewedFiles";
   import type { AnnotatedDiffLine } from "../../diff/wordDiff";
-  import type { SplitRow } from "../../diff/rowModel";
   import type { AddReviewCommentInput, ReviewComment, ReviewCommentSide } from "../../diff/reviewComments";
+  import { computeLineRange, formatLineRange, isCompatibleDiffSide } from "../../diff/lineSelection";
+  import { annotatedLineNumber, annotatedRangeSnippet } from "../../diff/remoteDiffModel";
+  import type { ApplyLocalSuggestionOutcome, ApplySuggestionRequest } from "../../github/suggestions";
   import type {
     PullRequestCommit,
     PullRequestFileContent,
@@ -80,6 +82,8 @@
     threadDraftKey?: (threadId: string) => string;
     onReplyThread?: (threadId: string, body: string) => Promise<boolean>;
     onResolveThread?: (threadId: string, resolved: boolean) => Promise<boolean>;
+    /** Applies a fenced suggestion block in a review thread to the local checkout. */
+    onApplySuggestion?: (request: ApplySuggestionRequest) => Promise<ApplyLocalSuggestionOutcome>;
     viewedPaths?: ReadonlySet<string>;
     changedSinceViewed?: ReadonlySet<string>;
     onToggleViewed?: (path: string, viewed: boolean, blobSha?: string) => void;
@@ -115,6 +119,7 @@
     threadDraftKey,
     onReplyThread,
     onResolveThread,
+    onApplySuggestion,
     viewedPaths,
     changedSinceViewed,
     onToggleViewed,
@@ -320,10 +325,13 @@
   // Inline review comment composer with composerDraftStore persistence.
   interface DraftAnchor {
     filePath: string;
-    lineNumber: number;
+    startLine: number;
+    endLine: number;
+    /** The line where the current single- or multi-line selection started. */
+    anchorLine: number;
     side: ReviewCommentSide;
     snippet: string;
-    rowKey: string;
+    /** `draftScopeKey` when it was opened: its line number means nothing in another. */
     scopeKey: string | undefined;
   }
 
@@ -337,8 +345,8 @@
       anchor.scopeKey,
       anchor.filePath,
       anchor.side,
-      anchor.lineNumber,
-      anchor.lineNumber,
+      anchor.startLine,
+      anchor.endLine,
     );
   }
 
@@ -364,9 +372,90 @@
     });
   });
 
-  async function openDraftAnchor(opened: Omit<DraftAnchor, "scopeKey">): Promise<void> {
-    const next: DraftAnchor = { ...opened, scopeKey: draftScopeKey };
-    if (draftAnchor?.rowKey === next.rowKey) return;
+  interface DragSelectionState {
+    filePath: string;
+    anchorLine: number;
+    side: ReviewCommentSide;
+    moved: boolean;
+  }
+
+  let dragSelection = $state<DragSelectionState | null>(null);
+  let suppressNextClick = false;
+
+  $effect(() => {
+    if (!dragSelection) return;
+    const stop = () => {
+      if (dragSelection?.moved) {
+        // The click that ends a drag comes right after this event, if at all.
+        suppressNextClick = true;
+        setTimeout(() => (suppressNextClick = false), 0);
+      }
+      dragSelection = null;
+    };
+    window.addEventListener("pointerup", stop);
+    window.addEventListener("pointercancel", stop);
+    return () => {
+      window.removeEventListener("pointerup", stop);
+      window.removeEventListener("pointercancel", stop);
+    };
+  });
+
+  /** Stretches the open comment to `targetLine`. The note typed so far stays. */
+  function applyRangeUpdate(filePath: string, anchorLine: number, targetLine: number, side: ReviewCommentSide): void {
+    const { startLine, endLine } = computeLineRange(anchorLine, targetLine);
+    const prevKey = anchorDraftKey(draftAnchor);
+    const next: DraftAnchor = {
+      filePath,
+      startLine,
+      endLine,
+      anchorLine,
+      side,
+      snippet: annotatedRangeSnippet(activeModel?.lines ?? [], side, startLine, endLine),
+      scopeKey: draftScopeKey,
+    };
+    const nextKey = anchorDraftKey(next);
+    if (prevKey && prevKey !== nextKey && composerDraftStore.has(prevKey)) composerDraftStore.delete(prevKey);
+    hydratedDraftKey = nextKey;
+    draftAnchor = next;
+  }
+
+  /** The side and line GitHub gives a row: a context line is known by its number in the new file. */
+  function rowAnchor(line: AnnotatedDiffLine | null | undefined): { line: number; side: ReviewCommentSide } | null {
+    if (!line || (line.type !== "add" && line.type !== "del" && line.type !== "ctx")) return null;
+    const side: ReviewCommentSide = line.type === "del" ? "old" : line.type === "add" ? "new" : "ctx";
+    const number = annotatedLineNumber(line, side);
+    return number > 0 ? { line: number, side } : null;
+  }
+
+  async function openDraftAnchor(filePath: string, line: AnnotatedDiffLine, extendRange: boolean): Promise<void> {
+    const at = rowAnchor(line);
+    if (!at) return;
+    if (
+      extendRange &&
+      draftAnchor &&
+      draftAnchor.filePath === filePath &&
+      isCompatibleDiffSide(draftAnchor.side, at.side)
+    ) {
+      applyRangeUpdate(filePath, draftAnchor.anchorLine, at.line, draftAnchor.side);
+      return;
+    }
+    const next: DraftAnchor = {
+      filePath,
+      startLine: at.line,
+      endLine: at.line,
+      anchorLine: at.line,
+      side: at.side,
+      snippet: line.content,
+      scopeKey: draftScopeKey,
+    };
+    if (
+      draftAnchor?.filePath === filePath &&
+      draftAnchor.side === at.side &&
+      draftAnchor.startLine === at.line &&
+      draftAnchor.endLine === at.line
+    ) {
+      return;
+    }
     if (draftAnchor && draftNote.trim().length > 0) {
       const ok = await confirmDiscardDraft({
         dirty: true,
@@ -382,6 +471,45 @@
     hydratedDraftKey = nextKey;
     draftAnchor = next;
     draftNote = nextKey ? (composerDraftStore.get<DiffCommentDraft>(nextKey)?.note ?? "") : "";
+  }
+
+  function clickLine(event: MouseEvent, filePath: string, line: AnnotatedDiffLine): void {
+    if (suppressNextClick) {
+      suppressNextClick = false;
+      return;
+    }
+    void openDraftAnchor(filePath, line, event.shiftKey);
+  }
+
+  function startLineDrag(event: PointerEvent, filePath: string, line: AnnotatedDiffLine): void {
+    const at = rowAnchor(line);
+    if (event.button !== 0 || event.shiftKey || !onAddComment || !at) return;
+    dragSelection = { filePath, anchorLine: at.line, side: at.side, moved: false };
+  }
+
+  function extendLineDrag(filePath: string, line: AnnotatedDiffLine | null | undefined): void {
+    if (!dragSelection || dragSelection.filePath !== filePath) return;
+    const at = rowAnchor(line);
+    if (!at || !isCompatibleDiffSide(dragSelection.side, at.side)) return;
+    if (!dragSelection.moved) {
+      if (at.line === dragSelection.anchorLine) return;
+      // A drag must not take over a note written for other lines; a click asks first.
+      const same =
+        draftAnchor?.filePath === filePath &&
+        draftAnchor.anchorLine === dragSelection.anchorLine &&
+        isCompatibleDiffSide(draftAnchor.side, dragSelection.side);
+      if (draftAnchor && !same && draftNote.trim().length > 0) return;
+      if (!same) draftNote = "";
+      dragSelection.moved = true;
+    }
+    applyRangeUpdate(filePath, dragSelection.anchorLine, at.line, dragSelection.side);
+  }
+
+  function lineInDraftRange(filePath: string, line: AnnotatedDiffLine | null | undefined): boolean {
+    const at = rowAnchor(line);
+    if (!at || !draftAnchor || draftAnchor.filePath !== filePath) return false;
+    if (!isCompatibleDiffSide(draftAnchor.side, at.side)) return false;
+    return at.line >= draftAnchor.startLine && at.line <= draftAnchor.endLine;
   }
 
   async function closeDraftAnchor(): Promise<void> {
@@ -403,8 +531,8 @@
     const key = activeDraftKey;
     onAddComment({
       filePath: draftAnchor.filePath,
-      startLine: draftAnchor.lineNumber,
-      endLine: draftAnchor.lineNumber,
+      startLine: draftAnchor.startLine,
+      endLine: draftAnchor.endLine,
       side: draftAnchor.side,
       snippet: draftAnchor.snippet,
       note: draftNote.trim(),
@@ -444,7 +572,7 @@
   function lineHasComments(filePath: string, lineNo: number | undefined, side: ReviewCommentSide): boolean {
     if (!lineNo) return false;
     return comments.some(
-      (c) => c.filePath === filePath && c.side === side && lineNo >= c.startLine && lineNo <= c.endLine,
+      (c) => c.filePath === filePath && isCompatibleDiffSide(c.side, side) && lineNo >= c.startLine && lineNo <= c.endLine,
     );
   }
 
@@ -597,6 +725,7 @@
             draftKey={threadDraftKey?.(thread.id)}
             onReply={onReplyThread}
             onResolve={onResolveThread}
+            {onApplySuggestion}
             onSend={onSendThread}
             sending={sendingThread}
             repoPath={threadsRepoPath}
@@ -759,7 +888,7 @@
   </div>
 
   {#if activeRange.mode !== "all"}
-    <div class="flex items-center justify-between gap-2 rounded border border-accent/40 bg-accent/10 px-2.5 py-1 text-micro text-textPrimary" data-testid="pr-diff-active-range">
+    <div class="flex items-center justify-between gap-2 rounded border border-accent/35 bg-accent/10 px-2.5 py-1 text-micro text-textPrimary" data-testid="pr-diff-active-range">
       <span>Showing range: <span class="font-mono">{activeRange.label ?? `${activeRange.baseSha?.slice(0, 7)}...${activeRange.headSha?.slice(0, 7)}`}</span></span>
       {#if onSelectRange}
         <button type="button" class="gp-btn" data-size="sm" onclick={() => onSelectRange?.({ mode: "all" })}>
@@ -778,7 +907,7 @@
     <div class="flex flex-col gap-2 lg:flex-row">
       <!-- File rail -->
       <aside class="flex flex-col rounded border border-border bg-background overflow-hidden lg:w-56 shrink-0" style="max-height: 600px;" data-testid="pr-diff-file-rail">
-        <div class="flex items-center gap-1.5 border-b border-border/65 px-2 py-1.5">
+        <div class="flex items-center gap-1.5 bg-surface/50 px-2 py-1.5">
           <Filter size={11} class="shrink-0 text-textMuted" />
           <input
             bind:value={fileFilter}
@@ -844,7 +973,7 @@
       <!-- Active file diff viewport -->
       <section class="min-w-0 flex-1 rounded border border-border bg-background overflow-hidden flex flex-col">
         {#if activeFile}
-          <div class="flex flex-wrap items-center justify-between gap-2 border-b border-border bg-surface/50 px-3 py-1.5 text-micro">
+          <div class="flex flex-wrap items-center justify-between gap-2 bg-surface/50 px-3 py-1.5 text-micro">
             <div class="min-w-0 flex items-center gap-1.5 font-mono text-textPrimary">
               <FileCode size={13} class="shrink-0 text-textMuted" />
               <span class="truncate" data-testid="pr-diff-active-path">
@@ -883,7 +1012,7 @@
           {/if}
 
           {#if activeFileState?.truncated}
-            <div class="px-3 py-1.5 text-micro text-warn border-b border-border/50" data-testid="pr-diff-file-truncated">
+            <div class="px-3 py-1.5 text-micro text-warn" data-testid="pr-diff-file-truncated">
               This file's diff was cut{activeFileState.totalBytes ? ` (total size ${formatByteCount(activeFileState.totalBytes)})` : ""}.
             </div>
           {/if}
@@ -903,7 +1032,7 @@
                 <div class="flex items-center gap-1.5 shrink-0">
                   {#if onLoadFile && !activeFileState.loading}
                     <button type="button" class="gp-btn" data-size="sm" onclick={() => onLoadFile?.(activeFile.path)}>
-                      {activeFileState.error ? "Retry diff" : "Load diff"}
+                      {activeFileState.error ? "Try again" : "Load diff"}
                     </button>
                   {/if}
                   {#if onLoadFileContent}
@@ -959,9 +1088,12 @@
                     {:else}
                       {@const side = item.type === "del" ? "old" : item.type === "add" ? "new" : "ctx"}
                       {@const lineNum = side === "old" ? (item.oldNo ?? 0) : (item.newNo ?? item.oldNo ?? 0)}
-                      {@const rowKey = `${activeFile.path}:u:${index}`}
+                      {@const selected = lineInDraftRange(activeFile.path, item)}
                       <div
-                        class="group flex items-stretch {wordWrap ? 'whitespace-pre-wrap break-all' : 'whitespace-pre'} {item.type === 'add'
+                        role="presentation"
+                        class="group flex items-stretch {wordWrap ? 'whitespace-pre-wrap break-all' : 'whitespace-pre'} {selected
+                          ? 'bg-accent/15 text-textPrimary'
+                          : item.type === 'add'
                           ? 'bg-ok/10 text-textPrimary'
                           : item.type === 'del'
                             ? 'bg-danger/10 text-textPrimary'
@@ -972,6 +1104,8 @@
                         data-testid="pr-diff-row"
                         data-line-new={item.newNo ?? undefined}
                         data-line-old={item.oldNo ?? undefined}
+                        data-selected-range={selected ? "true" : undefined}
+                        onpointerenter={() => extendLineDrag(activeFile.path, item)}
                       >
                         {#if onAddComment && lineNum > 0 && item.type !== "meta"}
                           <button
@@ -979,14 +1113,9 @@
                             class="w-5 shrink-0 flex items-center justify-center opacity-0 group-hover:opacity-100 focus:opacity-100 text-accent hover:bg-accent/15"
                             aria-label={`Comment on ${activeFile.path}:${lineNum}`}
                             data-testid="pr-diff-line-comment-btn"
-                            onclick={() =>
-                              void openDraftAnchor({
-                                filePath: activeFile.path,
-                                lineNumber: lineNum,
-                                side,
-                                snippet: item.content,
-                                rowKey,
-                              })}
+                            title={`Add review comment at ${activeFile.path}:${lineNum} (Shift-click or drag to select multiple lines)`}
+                            onpointerdown={(e) => startLineDrag(e, activeFile.path, item)}
+                            onclick={(e) => clickLine(e, activeFile.path, item)}
                           >
                             <MessageSquarePlus size={11} />
                           </button>
@@ -1017,7 +1146,7 @@
                 bind:scrollTop
                 class="h-full"
               >
-                {#snippet row(splitRow, index)}
+                {#snippet row(splitRow)}
                   {#if splitRow}
                     {#if splitRow.kind === "span"}
                       {@const headerMeta = activeModel.hunkByHeaderIndex.get(splitRow.index)}
@@ -1041,7 +1170,12 @@
                       >
                         <!-- Left (old) column -->
                         <div
-                          class="group flex items-stretch min-w-0 {wordWrap ? 'whitespace-pre-wrap break-all' : 'whitespace-pre overflow-hidden'} {splitRow.left?.type === 'del'
+                          role="presentation"
+                          data-selected-range={lineInDraftRange(activeFile.path, splitRow.left) ? "true" : undefined}
+                          onpointerenter={() => extendLineDrag(activeFile.path, splitRow.left)}
+                          class="group flex items-stretch min-w-0 {wordWrap ? 'whitespace-pre-wrap break-all' : 'whitespace-pre overflow-hidden'} {lineInDraftRange(activeFile.path, splitRow.left)
+                            ? 'bg-accent/15 text-textPrimary'
+                            : splitRow.left?.type === 'del'
                             ? 'bg-danger/10 text-textPrimary'
                             : splitRow.left
                               ? 'text-textMuted'
@@ -1053,14 +1187,8 @@
                               class="w-5 shrink-0 flex items-center justify-center opacity-0 group-hover:opacity-100 focus:opacity-100 text-accent hover:bg-accent/15"
                               aria-label={`Comment on old line ${activeFile.path}:${splitRow.left.oldNo}`}
                               data-testid="pr-diff-split-comment-left"
-                              onclick={() =>
-                                void openDraftAnchor({
-                                  filePath: activeFile.path,
-                                  lineNumber: splitRow.left?.oldNo ?? 0,
-                                  side: splitRow.left?.type === "del" ? "old" : "ctx",
-                                  snippet: splitRow.left?.content ?? "",
-                                  rowKey: `${activeFile.path}:sl:${index}`,
-                                })}
+                              onpointerdown={(e) => splitRow.left && startLineDrag(e, activeFile.path, splitRow.left)}
+                              onclick={(e) => splitRow.left && clickLine(e, activeFile.path, splitRow.left)}
                             >
                               <MessageSquarePlus size={11} />
                             </button>
@@ -1071,7 +1199,12 @@
 
                         <!-- Right (new) column -->
                         <div
-                          class="group flex items-stretch min-w-0 {wordWrap ? 'whitespace-pre-wrap break-all' : 'whitespace-pre overflow-hidden'} {splitRow.right?.type === 'add'
+                          role="presentation"
+                          data-selected-range={lineInDraftRange(activeFile.path, splitRow.right) ? "true" : undefined}
+                          onpointerenter={() => extendLineDrag(activeFile.path, splitRow.right)}
+                          class="group flex items-stretch min-w-0 {wordWrap ? 'whitespace-pre-wrap break-all' : 'whitespace-pre overflow-hidden'} {lineInDraftRange(activeFile.path, splitRow.right)
+                            ? 'bg-accent/15 text-textPrimary'
+                            : splitRow.right?.type === 'add'
                             ? 'bg-ok/10 text-textPrimary'
                             : splitRow.right
                               ? 'text-textMuted'
@@ -1083,14 +1216,8 @@
                               class="w-5 shrink-0 flex items-center justify-center opacity-0 group-hover:opacity-100 focus:opacity-100 text-accent hover:bg-accent/15"
                               aria-label={`Comment on new line ${activeFile.path}:${splitRow.right.newNo}`}
                               data-testid="pr-diff-split-comment-right"
-                              onclick={() =>
-                                void openDraftAnchor({
-                                  filePath: activeFile.path,
-                                  lineNumber: splitRow.right?.newNo ?? 0,
-                                  side: splitRow.right?.type === "add" ? "new" : "ctx",
-                                  snippet: splitRow.right?.content ?? "",
-                                  rowKey: `${activeFile.path}:sr:${index}`,
-                                })}
+                              onpointerdown={(e) => splitRow.right && startLineDrag(e, activeFile.path, splitRow.right)}
+                              onclick={(e) => splitRow.right && clickLine(e, activeFile.path, splitRow.right)}
                             >
                               <MessageSquarePlus size={11} />
                             </button>
@@ -1108,14 +1235,15 @@
 
           <!-- Inline comment composer & anchored comments / review threads for active file -->
           {#if draftAnchor && draftAnchor.filePath === activeFile.path}
-            <div class="border-t border-accent/35 bg-surface p-2.5 font-sans space-y-1.5" data-testid="pr-diff-comment-composer">
+            {@const rangeLabel = formatLineRange(draftAnchor.filePath, draftAnchor.startLine, draftAnchor.endLine)}
+            <div class="bg-surface p-2.5 font-sans space-y-1.5" data-testid="pr-diff-comment-composer">
               <div class="text-micro font-mono text-textMuted">
-                Comment on {draftAnchor.filePath}:{draftAnchor.lineNumber} ({draftAnchor.side})
+                Comment on {rangeLabel} ({draftAnchor.side})
               </div>
               <textarea
                 class="gp-field-multi w-full min-h-12 text-xs"
                 placeholder="Write a review comment…"
-                aria-label={`Review note for ${draftAnchor.filePath}:${draftAnchor.lineNumber}`}
+                aria-label={`Review note for ${rangeLabel}`}
                 bind:value={draftNote}
                 onkeydown={(e) => {
                   if ((e.metaKey || e.ctrlKey) && e.key === "Enter") {
@@ -1135,7 +1263,7 @@
           {/if}
 
           {#if activeFileComments.length > 0 || activeFileThreads.length > 0}
-            <div class="border-t border-border bg-surface/30 p-2 space-y-1.5" data-testid="pr-diff-file-annotations">
+            <div class="bg-surface/30 p-2 space-y-1.5" data-testid="pr-diff-file-annotations">
               {#each activeFileComments as c (c.id)}
                 <div class="flex items-start justify-between gap-2 rounded border border-accent/35 bg-accent/10 px-2.5 py-1.5 font-sans text-micro text-textPrimary" data-testid="pr-diff-inline-comment">
                   <div class="min-w-0 flex-1">
@@ -1163,6 +1291,7 @@
                   draftKey={threadDraftKey?.(thread.id)}
                   onReply={onReplyThread}
                   onResolve={onResolveThread}
+                  {onApplySuggestion}
                   onSend={onSendThread}
                   sending={sendingThread}
                   repoPath={threadsRepoPath}
