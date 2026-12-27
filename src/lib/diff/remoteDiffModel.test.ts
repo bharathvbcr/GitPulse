@@ -59,7 +59,7 @@ describe("buildRemoteFileDiffModel", () => {
     const [file] = splitUnifiedPatch(patch);
     expect(file.sha).toBe("abcdef1");
     const model = buildRemoteFileDiffModel(file);
-    // 1 hunk header + 2500 added lines + 1 trailing expand row
+    // 1 hunk header + 2500 added lines
     expect(model.lines.length).toBeGreaterThanOrEqual(2501);
     const line2400 = model.lines.find((line) => line.newNo === 2400);
     expect(line2400?.content).toBe("+export const line_2400 = 2400;");
@@ -120,6 +120,35 @@ describe("buildRemoteFileDiffModel", () => {
     expect(model.hunks[1].canExpandAbove).toBe(true);
     expect(model.lines.some((line) => line.type === "meta")).toBe(true);
   });
+
+  it("offers no expansion on a file whose hunk already shows all of it", () => {
+    const build = (head: string[], hunk: string[], lines: string[]) => {
+      const [file] = splitUnifiedPatch(["diff --git a/x.ts b/x.ts", ...head, ...hunk].join("\n"));
+      const asked = new Map([["x.ts:0", 20]]);
+      return [
+        buildRemoteFileDiffModel(file),
+        buildRemoteFileDiffModel(file, { remoteFileLines: lines, expandedAbove: asked, expandedBelow: asked }),
+      ];
+    };
+    const deleted = ["deleted file mode 100644", "--- a/x.ts", "+++ /dev/null"];
+    const added = ["new file mode 100644", "--- /dev/null", "+++ b/x.ts"];
+    const whole = [
+      // GitHub names a deleted file's old content, which must not come back as unchanged lines.
+      ...build(deleted, ["@@ -1,2 +0,0 @@", "-one", "-two"], ["one", "two"]),
+      // Emptied, not deleted.
+      ...build(["--- a/x.ts", "+++ b/x.ts"], ["@@ -1,2 +0,0 @@", "-one", "-two"], []),
+      ...build(added, ["@@ -0,0 +1,2 @@", "+one", "+two"], ["one", "two"]),
+      ...build(added, ["@@ -0,0 +1 @@", "+one"], ["one"]),
+    ];
+    for (const model of whole) {
+      expect(model.hunks[0]).toMatchObject({ canExpandAbove: false, canExpandBelow: false });
+      expect(model.trailingExpandByRowIndex.size).toBe(0);
+      expect(model.lines.filter((line) => line.type === "ctx")).toEqual([]);
+    }
+    // A diff that was cut still has lines to show.
+    const [cut] = build(added, ["@@ -0,0 +1,3 @@", "+one"], []);
+    expect(cut.hunks[0].canExpandBelow).toBe(true);
+  });
 });
 
 describe("buildRemoteFileRail", () => {
@@ -161,5 +190,27 @@ describe("the lines a review comment names", () => {
   it("quotes only the rows of the chosen side", () => {
     expect(annotatedRangeSnippet(lines, "new", 2, 4)).toBe("+two\n keep\n last");
     expect(annotatedRangeSnippet(lines, "old", 1, 2)).toBe(" keep\n-gone");
+  });
+
+  it("gives no number to a revealed row, and says which hunk each row is in", () => {
+    const [two] = splitUnifiedPatch(
+      ["diff --git a/x.ts b/x.ts", "--- a/x.ts", "+++ b/x.ts", "@@ -3 +3 @@", "-3", "+three", "@@ -8 +8 @@", "-8", "+eight"].join("\n"),
+    );
+    const model = buildRemoteFileDiffModel(two, {
+      remoteFileLines: ["1", "2", "three", "4", "5", "6", "7", "eight", "9"],
+      expandedAbove: new Map([["x.ts:0", 1]]),
+      expandedBelow: new Map([["x.ts:0", 1], ["x.ts:1", 1]]),
+    });
+    const code = model.lines.filter((line) => line.type !== "hdr");
+    expect(code.map((line) => [line.content, line.hunk, line.expanded ?? false])).toEqual([
+      [" 2", 0, true], ["-3", 0, false], ["+three", 0, false], [" 4", 0, true],
+      ["-8", 1, false], ["+eight", 1, false], [" 9", 1, true],
+    ]);
+    const revealed = code.filter((line) => line.expanded);
+    expect(revealed.map((line) => annotatedLineNumber(line, "ctx"))).toEqual([0, 0, 0]);
+    expect(revealed.map((line) => annotatedLineNumber(line, "old"))).toEqual([0, 0, 0]);
+    expect(annotatedRangeSnippet(model.lines, "new", 1, 9)).toBe("+three\n+eight");
+    // The split rows are the same objects, so both layouts follow the same rule.
+    expect(model.split.rows.filter((row) => row.kind === "code" && row.right === revealed[0])).toHaveLength(1);
   });
 });

@@ -447,6 +447,31 @@ describe("PullRequestDiffViewer shared DiffViewer parity", () => {
     expect(detail).toContain('onAddComment={patchHead === "other" || diffLoading || rangeFiles ? undefined : addPrComment}');
   });
 
+  it("says a cut commit range is cut, not how large the pull request is", () => {
+    const detail = readFileSync(new URL("./PullRequestDetail.svelte", import.meta.url), "utf8");
+    expect(detail).toContain("totalBytes={rangeFiles ? undefined : diff?.total_bytes}");
+    const { body } = render(PullRequestDiffViewer, {
+      props: { patch: SAMPLE_PATCH, truncated: true, totalBytes: undefined, activeRange: { mode: "commit", headSha: "a".repeat(40) } },
+    });
+    expect(body).toContain("GitHub lists only the first files of this range.");
+  });
+
+  it("goes back to the whole pull request when a commit range cannot be compared", () => {
+    const detail = readFileSync(new URL("./PullRequestDetail.svelte", import.meta.url), "utf8");
+    const select = detail.slice(detail.indexOf("async function selectCommitRange("), detail.indexOf("async function loadPrFileContent("));
+    const failed = select.slice(select.indexOf("} catch (error) {"), select.indexOf("} finally {"));
+    expect(failed).toContain('activeRange = { mode: "all" };');
+    expect(failed).toContain("rangeError = failure(");
+  });
+
+  it("looks for viewed marks kept under the head commit before it reads the scope", () => {
+    const detail = readFileSync(new URL("./PullRequestDetail.svelte", import.meta.url), "utf8");
+    const load = detail.slice(detail.indexOf("function loadViewed("), detail.indexOf("async function loadCommits("));
+    const adopted = load.indexOf("viewedFilesStore.adoptScope(scope, `${scope}:${detail.head_oid}`)");
+    expect(adopted).toBeGreaterThan(-1);
+    expect(load.indexOf("createViewedSync(")).toBeGreaterThan(adopted);
+  });
+
   it("invalidates locally persisted viewed state when a file's blob SHA changes on a new commit", async () => {
     const scope = "pr:/repo:42";
     viewedFilesStore.clearScope(scope);

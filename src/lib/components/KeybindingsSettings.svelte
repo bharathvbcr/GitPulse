@@ -12,6 +12,7 @@
   import { hostPlatform } from "../stores/platformStore";
   import { isMacOS } from "../platform";
   import {
+    KEY_ACTION_BY_ID,
     KEY_ACTION_CATALOG,
     canonicalAction,
     chordToKeyTokens,
@@ -383,7 +384,8 @@
                   Unbind
                 </button>
               {/if}
-              {#if keymapStore.isActionOverridden(entry.id, $hostPlatform.os)}
+              <!-- Reset puts back the catalog chord, which belongs to one scope: a leader key for the same action has none. -->
+              {#if KEY_ACTION_BY_ID.get(entry.id)?.scope === effectiveActiveScope && keymapStore.isActionOverridden(entry.id, $hostPlatform.os)}
                 <button
                   type="button"
                   class="gp-btn text-textMuted"

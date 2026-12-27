@@ -92,6 +92,29 @@ describe("viewedFilesStore", () => {
     expect([...viewedFilesStore.getSet(scope)]).toEqual(["src/b.ts"]);
   });
 
+  it("moves marks from an older key to a scope that has none, and only then", () => {
+    const old = `${scope}:abc`;
+    localStorage.setItem("waylode.diff.viewed-files.v1", JSON.stringify({ [old]: ["src/a.ts", "src/b.ts"], other: ["src/c.ts"] }));
+    viewedFilesStore.reloadForTest();
+    viewedFilesStore.adoptScope(scope, `${scope}:another head`);
+    expect(viewedFilesStore.getSet(scope).size).toBe(0);
+
+    viewedFilesStore.adoptScope(scope, old);
+    viewedFilesStore.reloadForTest();
+    expect([...viewedFilesStore.getSet(scope)]).toEqual(["src/a.ts", "src/b.ts"]);
+    expect(viewedFilesStore.getSet(old).size).toBe(0);
+    expect([...viewedFilesStore.getSet("other")]).toEqual(["src/c.ts"]);
+    // The marks had no content id, and take the one on screen.
+    viewedFilesStore.reconcile(scope, shows("src/a.ts", "1111111"));
+    viewedFilesStore.reconcile(scope, shows("src/a.ts", "3333333"));
+    expect([...viewedFilesStore.getSet(scope)]).toEqual(["src/b.ts"]);
+
+    viewedFilesStore.setViewed(old, "src/d.ts", true);
+    viewedFilesStore.adoptScope(scope, old);
+    expect([...viewedFilesStore.getSet(scope)]).toEqual(["src/b.ts"]);
+    expect([...viewedFilesStore.getSet(old)]).toEqual(["src/d.ts"]);
+  });
+
   it("publishes nothing when no mark moved", () => {
     viewedFilesStore.setViewed(scope, "src/a.ts", true, "1111111");
     let published = 0;

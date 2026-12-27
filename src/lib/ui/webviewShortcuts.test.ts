@@ -2,10 +2,13 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
 import { nativeAccelerators } from "../keyboard/nativeAccelerators";
-import { afterEach, describe, expect, it } from "vitest";
+import { readFileSync } from "node:fs";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import {
   classifyShortcut,
+  menuItemOrDirect,
   offMacMenuChord,
+  offMacMenuKey,
   resolveRepoTabCycleDirection,
   resolveRepoTabJumpDigit,
   shouldSkipWebviewShortcut,
@@ -125,6 +128,63 @@ describe("offMacMenuChord", () => {
     }
     expect(offMacMenuChord(key({ key: "r" }), false)).toBeNull();
     expect(offMacMenuChord(key({ key: "e", ctrlKey: true }), false)).toBeNull();
+  });
+});
+
+describe("offMacMenuKey", () => {
+  afterEach(() => keymapStore.resetToDefaults());
+
+  it("keeps naming the keys WebView2 acts on after their action moved or was unbound", () => {
+    keymapStore.rebindAction("global", "git.refresh", "F5");
+    keymapStore.unbindAction("global", "repo.open");
+    for (const [value, item] of [["r", "refresh"], ["o", "open"], ["f", "focus-filter"]] as const) {
+      expect(offMacMenuKey(key({ key: value, ctrlKey: true }), false)).toBe(item);
+      expect(offMacMenuKey(key({ key: value, ctrlKey: true }), true)).toBeNull();
+      expect(offMacMenuKey(key({ key: value, ctrlKey: true, shiftKey: true }), false)).toBeNull();
+    }
+    expect(offMacMenuChord(key({ key: "r", ctrlKey: true }), false)).toBeNull();
+    expect(offMacMenuChord(key({ key: "f", ctrlKey: true }), false)).toBe("focus-filter");
+  });
+
+  it("is what App's key handler suppresses, while only a default chord runs the item", () => {
+    const app = readFileSync(new URL("../../App.svelte", import.meta.url), "utf8");
+    const handler = app.slice(
+      app.indexOf("const handleGlobalKeydown"),
+      app.indexOf('window.addEventListener("keydown", handleGlobalKeydown)'),
+    );
+    expect(handler).toContain("const menuChord = isTauri() ? offMacMenuKey(e, macos) : null;");
+    const fallback = handler.slice(handler.indexOf("if (menuChord && !e.defaultPrevented) {"));
+    const prevented = fallback.indexOf("e.preventDefault();");
+    const gated = fallback.indexOf("if (isImeComposition(e) || !offMacMenuChord(e, macos)) return;");
+    expect(prevented).toBeGreaterThan(-1);
+    expect(gated).toBeGreaterThan(prevented);
+    expect(fallback.indexOf("runMenuItem(")).toBeGreaterThan(gated);
+    // A disabled native item lets the key through to the page.
+    expect(handler).toMatch(/if \(shouldSkipWebviewShortcut\(e, isTauri\(\)\)\) \{[^}]*if \(menuChord\) e\.preventDefault\(\);\s*return;/);
+  });
+});
+
+describe("menuItemOrDirect", () => {
+  it("never does the work directly after the native menu's gate refused it", () => {
+    const direct = vi.fn(() => true);
+    expect(menuItemOrDirect(() => false, true, direct)).toBe(true);
+    expect(menuItemOrDirect(() => true, false, direct)).toBe(true);
+    expect(direct).not.toHaveBeenCalled();
+  });
+
+  it("does the work directly where there is no native menu", () => {
+    expect(menuItemOrDirect(() => false, false, () => true)).toBe(true);
+    expect(menuItemOrDirect(() => false, false, () => false)).toBe(false);
+  });
+
+  it("is the only way App's key actions run a menu item", () => {
+    const app = readFileSync(new URL("../../App.svelte", import.meta.url), "utf8");
+    const dispatch = app.slice(app.indexOf("const dispatchKeyAction ="), app.indexOf("let runMenuItem:"));
+    expect(dispatch).not.toContain("runMenuItem(");
+    for (const id of ["toggle-theme", "open", "clone", "reopen-repo-tab", "refresh"]) {
+      expect(dispatch).toContain(`return menuOrDirect("${id}", () => {`);
+    }
+    expect(app).toMatch(/menuItemOrDirect\(\(\) => runMenuItem\([^\n]*, isTauri\(\), direct\);/);
   });
 });
 
@@ -253,6 +313,41 @@ describe("shouldSkipWebviewShortcut", () => {
       expect(sent["close-tab"]).toBe("unbind");
       expect(sent["fetch"]).toMatch(/Shift.*W$/);
       expect(shouldSkipWebviewShortcut(key({ key: "w", metaKey: true, shiftKey: true }), true, true)).toBe(true);
+    });
+
+    it("stands down only for the chord the menu item holds when an action has two", () => {
+      const keys = structuredClone(keymapStore.getState().keys);
+      keys.global["CmdOrCtrl+Alt+F"] = "fleet.open";
+      keys.global["CmdOrCtrl+Alt+/"] = "shortcuts.open";
+      keymapStore.applyKeys(keys);
+      for (const macOS of [true, false]) {
+        const primary = macOS ? { metaKey: true } : { ctrlKey: true };
+        const skip = (over: Partial<ShortcutKeyState>) =>
+          shouldSkipWebviewShortcut(key({ ...primary, ...over }), true, macOS);
+        expect(nativeAccelerators(keys.global, macOS ? "macos" : "linux").fleet).toMatch(/Alt.*F$/);
+        expect(skip({ key: "f", code: "KeyF", altKey: true })).toBe(true);
+        expect(skip({ key: "F", code: "KeyF", shiftKey: true })).toBe(false);
+        // The Help item keeps its fixed chord; the menu knows nothing of the other.
+        expect(skip({ key: "/", code: "Slash" })).toBe(true);
+        expect(skip({ key: "/", code: "Slash", altKey: true })).toBe(false);
+      }
+    });
+
+    it("resolves an action's alias in a hand-written file like the store does", () => {
+      const keys = structuredClone(keymapStore.getState().keys);
+      keys.global["CmdOrCtrl+Shift+F"] = "fleet";
+      delete keys.global["CmdOrCtrl+Shift+A"];
+      keys.global["CmdOrCtrl+Alt+A"] = "agents";
+      keymapStore.applyKeys(keys);
+      const sent = nativeAccelerators(keys.global, "linux");
+      // Fleet is at its default, so the menu keeps it; Agents moved.
+      expect(sent.fleet).toBeUndefined();
+      expect(sent.agents).toBe("Ctrl+Alt+A");
+      expect(shouldSkipWebviewShortcut(key({ key: "F", ctrlKey: true, shiftKey: true }), true, false)).toBe(true);
+    });
+
+    it("sends the menu a real key for a chord on the plus key", () => {
+      expect(nativeAccelerators({ "CmdOrCtrl+Alt+=": "zoom.in" }, "linux")["zoom-in"]).toBe("Ctrl+Alt+Equal");
     });
 
     it("retires off-macOS default fallback chords when repo.open or git.refresh is rebound", () => {

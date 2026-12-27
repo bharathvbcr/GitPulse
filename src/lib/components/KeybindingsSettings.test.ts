@@ -87,4 +87,15 @@ describe("KeybindingsSettings & unified shortcut sync", () => {
     );
     expect(menu.accelerators?.["tab-code"]).toBe("Ctrl+Shift+8");
   });
+
+  it("offers Reset only in the scope whose chord it resets", () => {
+    // Bound in the global table as well, this diff action is listed on the Global tab.
+    keymapStore.rebindAction("diff", "diff.stage_line", "x");
+    keymapStore.rebindAction("global", "diff.stage_line", "CmdOrCtrl+Alt+S");
+    keymapStore.rebindAction("global", "palette.open", "CmdOrCtrl+J");
+    const { body } = render(KeybindingsSettings, { props: { mode: "editor" } });
+    expect(body).toContain('data-testid="keybindings-rebind-diff.stage_line"');
+    expect(body).not.toContain('data-testid="keybindings-reset-diff.stage_line"');
+    expect(body).toContain('data-testid="keybindings-reset-palette.open"');
+  });
 });

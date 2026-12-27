@@ -804,6 +804,7 @@ fn introduce(host: &Arc<Host>, conn: &Arc<Conn>, reader: &mut BufReader<UnixStre
                     // With no key nothing is saved at all.
                     encrypts_saved_output: true,
                     reports_prompts: true,
+                    withholds_env: true,
                 }),
             );
             if protocol != PROTOCOL {
@@ -1210,10 +1211,11 @@ mod tests {
             };
             write_frame(&mut stream, &hello, &[]).unwrap();
             let (reply, _) = read_frame(&mut stream).unwrap().unwrap();
-            assert!(decode::<serde_json::Value>(&reply)
-                .unwrap()
-                .get("ok")
-                .is_some());
+            let reply = decode::<serde_json::Value>(&reply).unwrap();
+            assert!(reply.get("ok").is_some());
+            // An app refuses to start a session here whose credentials are to
+            // be kept from it, unless the host says it does that.
+            assert_eq!(reply["ok"]["withholds_env"], true, "{reply}");
             // Short enough that the original deadline (500 ms away) is still
             // ahead when the app leaves.
             std::thread::sleep(Duration::from_millis(150));

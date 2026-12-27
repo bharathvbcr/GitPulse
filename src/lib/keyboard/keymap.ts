@@ -327,7 +327,10 @@ export function parseChord(chord: string, os: HostOS = "macos"): ParsedChord | n
     return { meta, ctrl, alt, shift, key };
   }
 
-  const parts = input.split("+").map((p) => p.trim()).filter(Boolean);
+  // A chord on the + key itself ends in "++", as formatParsedChord writes it.
+  const parts = (input.endsWith("++") ? [...input.slice(0, -2).split("+"), "plus"] : input.split("+"))
+    .map((p) => p.trim())
+    .filter(Boolean);
   if (parts.length === 0) return null;
   const rawKey = parts.pop()!;
   for (const mod of parts) {
@@ -477,7 +480,8 @@ export function chordToTauriAccelerator(chord: string, os: HostOS = "macos"): st
   if (parsed.shift) parts.push("Shift");
   if (parsed.meta) parts.push(os === "macos" ? "Super" : "CmdOrCtrl");
   const TAURI_KEY_NAMES: Readonly<Record<string, string>> = {
-    "+": "Plus",
+    // The one key that types = and +; the menu library has no name for it as +.
+    "+": "Equal",
     "-": "Minus",
     "=": "Equal",
     tab: "Tab",

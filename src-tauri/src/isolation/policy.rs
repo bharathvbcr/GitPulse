@@ -534,14 +534,19 @@ pub fn proxy_port(proxy_addr: &str) -> Option<u16> {
 }
 
 impl IsolationSpawnSpec {
-    /// Whether this session must not inherit the variable `name`: the person
-    /// turned that on, the provider's own sandbox runs the session, and `name`
-    /// holds a credential the provider does not sign in with. A session in
+    /// Whether credential variables are kept from this session because the
+    /// person turned that on: the provider's own sandbox runs it. A session in
     /// Waylode's own sandbox is scrubbed whatever this says.
-    pub(crate) fn withholds_env(&self, name: &str) -> bool {
+    pub(crate) fn withholds_credentials(&self) -> bool {
         self.scrub_agent_credentials
             && self.posture == IsolationPosture::Contained
             && self.owner.is_provider_owned()
+    }
+
+    /// Whether this session must not inherit the variable `name`: it is kept
+    /// from credentials, and `name` holds one the provider does not sign in with.
+    pub(crate) fn withholds_env(&self, name: &str) -> bool {
+        self.withholds_credentials()
             && crate::engine::process::is_credential_env_name(name)
             && !self
                 .owner

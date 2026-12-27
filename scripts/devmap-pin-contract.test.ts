@@ -189,6 +189,11 @@ describe("devmap pin contract", () => {
       expect(pin, `${path} builds manvi from ${pin}, sidecar-pins.json pins ${sidecarPins.manvi_rev}`).toBe(sidecarPins.manvi_rev);
     }
 
+    // The Gusset job compiles and race-tests go/ against a DevCouncil checkout
+    // of its own, so its pin has to move with every re-vendor too.
+    const devcouncilPins = [...ci.matchAll(/^\s+DEVCOUNCIL_PIN: (\S+)\s*$/gm)].map((m) => m[1]);
+    expect(devcouncilPins, "ci.yml DEVCOUNCIL_PIN is not sidecar-pins.json devmap_rev").toEqual([sidecarPins.devmap_rev]);
+
     // Headless suite packaging must read companion pins from sidecar-pins.json rather than checking out floating branches.
     const releaseWorkflow = read(".github/workflows/release.yml");
     const headlessSuite = jobText(releaseWorkflow, "headless-suite");

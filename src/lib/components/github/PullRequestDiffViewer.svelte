@@ -33,6 +33,7 @@
     LruCache,
     REMOTE_CONTEXT_EXPAND_STEP,
     splitRemoteFileLines,
+    type RemoteDiffLine,
     type RemoteFileDiffModel,
     type RemoteHunkMeta,
   } from "../../diff/remoteDiffModel";
@@ -344,6 +345,8 @@
     endLine: number;
     /** The line where the current single- or multi-line selection started. */
     anchorLine: number;
+    /** The hunk the lines are in: GitHub refuses a range that leaves it. */
+    hunk: number;
     side: ReviewCommentSide;
     snippet: string;
     /** `draftScopeKey` when it was opened: its line number means nothing in another. */
@@ -390,6 +393,7 @@
   interface DragSelectionState {
     filePath: string;
     anchorLine: number;
+    hunk: number;
     side: ReviewCommentSide;
     moved: boolean;
   }
@@ -419,7 +423,11 @@
   });
 
   /** Stretches the open comment to `targetLine`. The note typed so far stays. */
-  function applyRangeUpdate(filePath: string, anchorLine: number, targetLine: number, side: ReviewCommentSide): void {
+  function applyRangeUpdate(
+    filePath: string,
+    { anchorLine, hunk, side }: Pick<DraftAnchor, "anchorLine" | "hunk" | "side">,
+    targetLine: number,
+  ): void {
     const { startLine, endLine } = computeLineRange(anchorLine, targetLine);
     const prevKey = anchorDraftKey(draftAnchor);
     const next: DraftAnchor = {
@@ -427,6 +435,7 @@
       startLine,
       endLine,
       anchorLine,
+      hunk,
       side,
       snippet: annotatedRangeSnippet(activeModel?.lines ?? [], side, startLine, endLine),
       scopeKey: draftScopeKey,
@@ -437,31 +446,36 @@
     draftAnchor = next;
   }
 
-  /** The side and line GitHub gives a row: a context line is known by its number in the new file. */
-  function rowAnchor(line: AnnotatedDiffLine | null | undefined): { line: number; side: ReviewCommentSide } | null {
+  /**
+   * The side and line GitHub gives a row: a context line is known by its number
+   * in the new file. Null for a row it takes no comment on, as a revealed one.
+   */
+  function rowAnchor(
+    line: RemoteDiffLine | null | undefined,
+  ): { line: number; hunk: number; side: ReviewCommentSide } | null {
     if (!line || (line.type !== "add" && line.type !== "del" && line.type !== "ctx")) return null;
     const side: ReviewCommentSide = line.type === "del" ? "old" : line.type === "add" ? "new" : "ctx";
     const number = annotatedLineNumber(line, side);
-    return number > 0 ? { line: number, side } : null;
+    return number > 0 ? { line: number, hunk: line.hunk ?? 0, side } : null;
   }
 
   async function openDraftAnchor(filePath: string, line: AnnotatedDiffLine, extendRange: boolean): Promise<void> {
     const at = rowAnchor(line);
     if (!at) return;
-    if (
-      extendRange &&
-      draftAnchor &&
-      draftAnchor.filePath === filePath &&
-      isCompatibleDiffSide(draftAnchor.side, at.side)
-    ) {
-      applyRangeUpdate(filePath, draftAnchor.anchorLine, at.line, draftAnchor.side);
-      return;
+    if (extendRange && draftAnchor && draftAnchor.filePath === filePath) {
+      // GitHub refuses a review with a range across hunks, so the range stays as it was.
+      if (at.hunk !== draftAnchor.hunk) return;
+      if (isCompatibleDiffSide(draftAnchor.side, at.side)) {
+        applyRangeUpdate(filePath, draftAnchor, at.line);
+        return;
+      }
     }
     const next: DraftAnchor = {
       filePath,
       startLine: at.line,
       endLine: at.line,
       anchorLine: at.line,
+      hunk: at.hunk,
       side: at.side,
       snippet: line.content,
       scopeKey: draftScopeKey,
@@ -502,13 +516,13 @@
   function startLineDrag(event: PointerEvent, filePath: string, line: AnnotatedDiffLine): void {
     const at = rowAnchor(line);
     if (event.button !== 0 || event.shiftKey || !onAddComment || !at) return;
-    dragSelection = { filePath, anchorLine: at.line, side: at.side, moved: false };
+    dragSelection = { filePath, anchorLine: at.line, hunk: at.hunk, side: at.side, moved: false };
   }
 
   function extendLineDrag(filePath: string, line: AnnotatedDiffLine | null | undefined): void {
     if (!dragSelection || dragSelection.filePath !== filePath) return;
     const at = rowAnchor(line);
-    if (!at || !isCompatibleDiffSide(dragSelection.side, at.side)) return;
+    if (!at || at.hunk !== dragSelection.hunk || !isCompatibleDiffSide(dragSelection.side, at.side)) return;
     if (!dragSelection.moved) {
       if (at.line === dragSelection.anchorLine) return;
       // A drag must not take over a note written for other lines; a click asks first.
@@ -520,12 +534,12 @@
       if (!same) draftNote = "";
       dragSelection.moved = true;
     }
-    applyRangeUpdate(filePath, dragSelection.anchorLine, at.line, dragSelection.side);
+    applyRangeUpdate(filePath, dragSelection, at.line);
   }
 
   function lineInDraftRange(filePath: string, line: AnnotatedDiffLine | null | undefined): boolean {
     const at = rowAnchor(line);
-    if (!at || !draftAnchor || draftAnchor.filePath !== filePath) return false;
+    if (!onAddComment || !at || !draftAnchor || draftAnchor.filePath !== filePath) return false;
     if (!isCompatibleDiffSide(draftAnchor.side, at.side)) return false;
     return at.line >= draftAnchor.startLine && at.line <= draftAnchor.endLine;
   }
@@ -588,7 +602,8 @@
   });
 
   function lineHasComments(filePath: string, lineNo: number | undefined, side: ReviewCommentSide): boolean {
-    if (!lineNo) return false;
+    // In a commit range the same number can be other code.
+    if (!lineNo || activeRange.mode !== "all") return false;
     return comments.some(
       (c) => c.filePath === filePath && isCompatibleDiffSide(c.side, side) && lineNo >= c.startLine && lineNo <= c.endLine,
     );
@@ -1125,7 +1140,7 @@
                         data-selected-range={selected ? "true" : undefined}
                         onpointerenter={() => extendLineDrag(activeFile.path, item)}
                       >
-                        {#if onAddComment && lineNum > 0 && item.type !== "meta"}
+                        {#if onAddComment && rowAnchor(item)}
                           <button
                             type="button"
                             class="w-5 shrink-0 flex items-center justify-center opacity-0 group-hover:opacity-100 focus:opacity-100 text-accent hover:bg-accent/15"
@@ -1137,6 +1152,8 @@
                           >
                             <MessageSquarePlus size={11} />
                           </button>
+                        {:else if onAddComment}
+                          <span class="w-5 shrink-0"></span>
                         {/if}
                         <span class="w-10 shrink-0 px-1.5 text-right select-none opacity-60">{item.oldNo ?? ""}</span>
                         <span class="w-10 shrink-0 pr-2 pl-1.5 text-right select-none opacity-60">{item.newNo ?? ""}</span>
@@ -1199,7 +1216,7 @@
                               ? 'text-textMuted'
                               : 'bg-surface/30'}"
                         >
-                          {#if onAddComment && splitRow.left?.oldNo}
+                          {#if onAddComment && splitRow.left?.oldNo && rowAnchor(splitRow.left)}
                             <button
                               type="button"
                               class="w-5 shrink-0 flex items-center justify-center opacity-0 group-hover:opacity-100 focus:opacity-100 text-accent hover:bg-accent/15"
@@ -1210,6 +1227,8 @@
                             >
                               <MessageSquarePlus size={11} />
                             </button>
+                          {:else if onAddComment}
+                            <span class="w-5 shrink-0"></span>
                           {/if}
                           <span class="w-10 shrink-0 px-1.5 text-right select-none opacity-60">{splitRow.left?.oldNo ?? ""}</span>
                           <span class="px-1.5 flex-1 min-w-0">{#if splitRow.left}{@render renderSpans(splitRow.left)}{/if}</span>
@@ -1228,7 +1247,7 @@
                               ? 'text-textMuted'
                               : 'bg-surface/30'}"
                         >
-                          {#if onAddComment && splitRow.right?.newNo}
+                          {#if onAddComment && splitRow.right?.newNo && rowAnchor(splitRow.right)}
                             <button
                               type="button"
                               class="w-5 shrink-0 flex items-center justify-center opacity-0 group-hover:opacity-100 focus:opacity-100 text-accent hover:bg-accent/15"
@@ -1239,6 +1258,8 @@
                             >
                               <MessageSquarePlus size={11} />
                             </button>
+                          {:else if onAddComment}
+                            <span class="w-5 shrink-0"></span>
                           {/if}
                           <span class="w-10 shrink-0 px-1.5 text-right select-none opacity-60">{splitRow.right?.newNo ?? ""}</span>
                           <span class="px-1.5 flex-1 min-w-0">{#if splitRow.right}{@render renderSpans(splitRow.right)}{/if}</span>
@@ -1252,7 +1273,8 @@
           {/if}
 
           <!-- Inline comment composer & anchored comments / review threads for active file -->
-          {#if draftAnchor && draftAnchor.filePath === activeFile.path}
+          <!-- A commit range takes no comments: the note waits, and is back with the full diff. -->
+          {#if onAddComment && draftAnchor && draftAnchor.filePath === activeFile.path}
             {@const rangeLabel = formatLineRange(draftAnchor.filePath, draftAnchor.startLine, draftAnchor.endLine)}
             <div class="bg-surface p-2.5 font-sans space-y-1.5" data-testid="pr-diff-comment-composer">
               <div class="text-micro font-mono text-textMuted">

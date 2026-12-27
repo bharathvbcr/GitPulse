@@ -91,13 +91,21 @@ export interface RemoteHunkMeta {
 
 export interface RemoteFileDiffModel {
   filePath: string;
-  lines: AnnotatedDiffLine[];
+  lines: RemoteDiffLine[];
   split: SplitModel;
   hunks: RemoteHunkMeta[];
   /** Maps `headerRowIndex` -> `RemoteHunkMeta` for O(1) lookup during virtual rendering. */
   hunkByHeaderIndex: Map<number, RemoteHunkMeta>;
   /** Index of the trailing "expand below" synthetic meta row, if any. */
   trailingExpandByRowIndex: Map<number, RemoteHunkMeta>;
+}
+
+/** A row of the model. The extra fields are also on the split rows, which hold the same objects. */
+export interface RemoteDiffLine extends AnnotatedDiffLine {
+  /** On a code row: index of the hunk it belongs to or was revealed from. */
+  hunk?: number;
+  /** Read from the file, not part of the patch: GitHub takes no comment on it. */
+  expanded?: boolean;
 }
 
 /** Counts the last old/new line number touched by a hunk. */
@@ -109,6 +117,20 @@ function hunkEndLines(hunk: UnifiedDiffHunk): { oldEnd: number; newEnd: number }
     if (line.newLine !== null) newEnd = line.newLine;
   }
   return { oldEnd, newEnd };
+}
+
+/**
+ * Whether the file can have lines the hunks do not show. A deleted file has
+ * none at the head, and an added file's one hunk holds all of it, unless the
+ * diff was cut before the number of lines its header announces.
+ */
+function hasHiddenLines(file: UnifiedPatchFile): boolean {
+  // Line 0 in the new file: a deleted file, or one that was emptied.
+  if (file.status === "deleted" || file.hunks[0]?.newStart === 0) return false;
+  if (file.status !== "added" || file.hunks.length !== 1) return true;
+  const [hunk] = file.hunks;
+  const announced = Number(/ \+\d+(?:,(\d+))? @@/.exec(hunk.header)?.[1] ?? 1);
+  return hunk.newStart > 1 || hunk.lines.filter((line) => line.newLine !== null).length < announced;
 }
 
 /**
@@ -139,26 +161,27 @@ export function buildRemoteFileDiffModel(
   } = {},
 ): RemoteFileDiffModel {
   const { remoteFileLines, expandedAbove, expandedBelow } = options;
-  const lines: AnnotatedDiffLine[] = [];
+  const lines: RemoteDiffLine[] = [];
   const hunks: RemoteHunkMeta[] = [];
   const hunkByHeaderIndex = new Map<number, RemoteHunkMeta>();
   const trailingExpandByRowIndex = new Map<number, RemoteHunkMeta>();
 
+  const expandable = hasHiddenLines(file);
   let prevNewEnd = 0;
   let prevOldEnd = 0;
 
   for (let hunkIdx = 0; hunkIdx < file.hunks.length; hunkIdx += 1) {
     const hunk = file.hunks[hunkIdx];
     const key = `${file.path}:${hunkIdx}`;
-    const reqAbove = Math.max(0, expandedAbove?.get(key) ?? 0);
-    const reqBelow = Math.max(0, expandedBelow?.get(key) ?? 0);
+    const reqAbove = expandable ? Math.max(0, expandedAbove?.get(key) ?? 0) : 0;
+    const reqBelow = expandable ? Math.max(0, expandedBelow?.get(key) ?? 0) : 0;
 
     const maxAbove = Math.max(0, hunk.newStart - 1 - prevNewEnd);
     const actualAbove = remoteFileLines ? Math.min(reqAbove, maxAbove) : 0;
 
     const visibleNewStart = hunk.newStart - actualAbove;
     const visibleOldStart = Math.max(1, hunk.oldStart - actualAbove);
-    const canExpandAbove = visibleNewStart > prevNewEnd + 1;
+    const canExpandAbove = expandable && visibleNewStart > prevNewEnd + 1;
 
     const headerRowIndex = lines.length;
     lines.push({
@@ -177,6 +200,8 @@ export function buildRemoteFileDiffModel(
           content: ` ${text}`,
           oldNo: oldNo > 0 ? oldNo : undefined,
           newNo,
+          hunk: hunkIdx,
+          expanded: true,
         });
       }
     }
@@ -187,12 +212,14 @@ export function buildRemoteFileDiffModel(
           type: "add",
           content: `+${line.text}`,
           newNo: line.newLine ?? undefined,
+          hunk: hunkIdx,
         });
       } else if (line.kind === "del") {
         lines.push({
           type: "del",
           content: `-${line.text}`,
           oldNo: line.oldLine ?? undefined,
+          hunk: hunkIdx,
         });
       } else if (line.kind === "meta") {
         lines.push({
@@ -205,6 +232,7 @@ export function buildRemoteFileDiffModel(
           content: ` ${line.text}`,
           oldNo: line.oldLine ?? undefined,
           newNo: line.newLine ?? undefined,
+          hunk: hunkIdx,
         });
       }
     }
@@ -229,17 +257,21 @@ export function buildRemoteFileDiffModel(
           content: ` ${text}`,
           oldNo: oldNo > 0 ? oldNo : undefined,
           newNo,
+          hunk: hunkIdx,
+          expanded: true,
         });
       }
     }
 
     const visibleNewEnd = newEnd + actualBelow;
     const visibleOldEnd = oldEnd + actualBelow;
-    const canExpandBelow = nextHunk
-      ? visibleNewEnd < nextHunk.newStart - 1
-      : remoteFileLines
-        ? visibleNewEnd < remoteFileLines.length
-        : true;
+    const canExpandBelow =
+      expandable &&
+      (nextHunk
+        ? visibleNewEnd < nextHunk.newStart - 1
+        : remoteFileLines
+          ? visibleNewEnd < remoteFileLines.length
+          : true);
 
     const meta: RemoteHunkMeta = {
       key,
@@ -317,8 +349,10 @@ export function buildRemoteFileRail(files: readonly UnifiedPatchFile[]): FileRai
  * The number GitHub knows a row by on one side of the diff, or 0 when the row
  * is not on that side. A context row has a number in both files, and they
  * differ below any earlier change, so the side decides which one is meant.
+ * A revealed row is not in GitHub's diff at all.
  */
-export function annotatedLineNumber(line: AnnotatedDiffLine, side: ReviewCommentSide): number {
+export function annotatedLineNumber(line: RemoteDiffLine, side: ReviewCommentSide): number {
+  if (line.expanded) return 0;
   if (line.type !== "add" && line.type !== "del" && line.type !== "ctx") return 0;
   if (diffSideGroup(side) === "LEFT") return line.type === "add" ? 0 : (line.oldNo ?? 0);
   return line.type === "del" ? 0 : (line.newNo ?? 0);
@@ -326,7 +360,7 @@ export function annotatedLineNumber(line: AnnotatedDiffLine, side: ReviewComment
 
 /** The rows of `[startLine, endLine]` on one side, as the diff shows them. */
 export function annotatedRangeSnippet(
-  lines: readonly AnnotatedDiffLine[],
+  lines: readonly RemoteDiffLine[],
   side: ReviewCommentSide,
   startLine: number,
   endLine: number,
