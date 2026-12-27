@@ -303,10 +303,13 @@ async function openFile(file) {
 const quoted = (path) => `'${path.replaceAll("'", "'\\''")}'`;
 
 /** For PowerShell. Accounts are SIDs because their names are translated: 544 is
- *  Administrators, 545 Users and S-1-5-18 SYSTEM. Any user can add folders to
- *  ProgramData, and swap one they own for a link at any moment, so a folder that
- *  is not an administrator's already is refused, as is a link. Nothing is changed
- *  recursively. /reset drops grants to anyone else.
+ *  Administrators, 545 Users and S-1-5-18 SYSTEM.
+ *
+ *  Any user can add folders to ProgramData, and swap one of theirs for a link at
+ *  any moment. So permissions are set only on a folder made here: under a random
+ *  name, and then renamed, which fails when the name is taken. One that is there
+ *  already has to have exactly these permissions, and is not changed.
+ *
  *  The installed policy is replaced last, by a copy that is already complete and
  *  has its access set, so a step that fails leaves it in force. */
 function windowsInstall(path) {
@@ -318,12 +321,21 @@ function windowsInstall(path) {
   $source = Convert-Path -LiteralPath ${literal(fileName)}
   function Set-Access { icacls @args | Out-Null; if ($LASTEXITCODE) { throw "icacls failed: $args" } }
   foreach ($dir in ${literal(parent)}, ${literal(folder)}) {
-    New-Item -ItemType Directory -Force $dir | Out-Null
-    if ((Get-Acl -LiteralPath $dir).Sddl -notmatch '^O:(BA|SY)') { throw "$dir does not belong to an administrator. Look at what is in it, delete it and run this again" }
+    if (-not (Test-Path -LiteralPath $dir)) {
+      $new = "$dir.$([guid]::NewGuid())"
+      New-Item -ItemType Directory $new | Out-Null
+      try {
+        Set-Access $new /setowner '*S-1-5-32-544'
+        Set-Access $new /inheritance:r /grant:r '*S-1-5-32-544:(OI)(CI)F' '*S-1-5-18:(OI)(CI)F' '*S-1-5-32-545:(OI)(CI)RX'
+        [IO.Directory]::Move($new, $dir)
+      } catch {
+        try { [IO.Directory]::Delete($new) } catch { }
+        throw
+      }
+    }
+    $other = (Get-Acl -LiteralPath $dir).Sddl -replace '\\(A;OICI;(FA;;;(BA|SY)|0x1200a9;;;BU)\\)'
+    if ($other -notmatch '^O:(BA|SY)(G:[^:]*)?D:P(AI|AR)*$') { throw "$dir has other permissions than these commands set. Look at what is in it, delete it and run this again" }
     if ((Get-Item -Force $dir).Attributes.HasFlag([IO.FileAttributes]::ReparsePoint)) { throw "$dir is a link" }
-    Set-Access $dir /setowner '*S-1-5-32-544'
-    Set-Access $dir /reset
-    Set-Access $dir /inheritance:r /grant:r '*S-1-5-32-544:(OI)(CI)F' '*S-1-5-18:(OI)(CI)F' '*S-1-5-32-545:(OI)(CI)RX'
   }
   $file = ${literal(path)}
   if (Test-Path $file -PathType Container) { throw "$file is a folder" }

@@ -28,6 +28,8 @@ const WINDOWS = process.platform === "win32";
 const quoted = (path: string) => `'${path.replaceAll("'", "''")}'`;
 const SOURCE = "policy-1.json";
 const TIMEOUT = 60_000;
+/** What `Get-Acl` says of a folder these commands made. */
+const OURS = "O:BAG:SYD:PAI(A;OICI;FA;;;BA)(A;OICI;FA;;;SY)(A;OICI;0x1200a9;;;BU)";
 
 const run = (shell: string, script: string, cwd: string) =>
   spawnSync(shell, ["-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-File", script], {
@@ -76,20 +78,29 @@ describe.each(shells)("the Windows install commands in %s", (shell) => {
   afterEach(() => rmSync(root, { recursive: true, force: true }));
 
   /** Unless `real`, functions stand in for `icacls`, which fails on `failOn`, and
-   *  for `Get-Acl`, which only Windows has and which gives `owner`. */
-  function install({ failOn = "", owner = "BA", real = false, after = "" } = {}) {
-    // The page joins with "\", which is part of a name on other systems.
+   *  for `Get-Acl`, which only Windows has and which gives `sddl`. */
+  function install({ failOn = "", sddl = OURS, real = false, after = "" } = {}) {
+    // The page joins with "\\", which is part of a name on other systems.
     const text = commands("R:\\Waylode\\managed\\policy.json").replaceAll(
       /'R:\\([^']*)'/g,
       (_, path: string) => quoted(join(root, ...path.split("\\"))),
     );
-    const stub = `function icacls { $global:LASTEXITCODE = [int]('${failOn}' -and "$args" -like '*${failOn}*') }
-function Get-Acl { [pscustomobject]@{ Sddl = 'O:${owner}G:SYD:' } }\n`;
+    const stub = `function icacls {
+  Add-Content -LiteralPath ${quoted(join(root, "icacls.log"))} $args[0]
+  $global:LASTEXITCODE = [int]('${failOn}' -and "$args" -like '*${failOn}*')
+}
+function Get-Acl { [pscustomobject]@{ Sddl = '${sddl}' } }\n`;
     const script = join(root, "install.ps1");
     writeFileSync(script, `${real ? "" : stub}${text}\n${after}`);
     return run(shell, script, downloads);
   }
 
+  /** The files and folders whose access was set, by name. */
+  const changed = () => {
+    const log = join(root, "icacls.log");
+    if (!existsSync(log)) return [];
+    return readFileSync(log, "utf8").split(/\r?\n/).filter(Boolean).map((path) => path.slice(root.length + 1));
+  };
   const old = () => {
     mkdirSync(managed, { recursive: true });
     writeFileSync(installed, "old");
@@ -132,13 +143,33 @@ function Get-Acl { [pscustomobject]@{ Sddl = 'O:${owner}G:SYD:' } }\n`;
     expect(readFileSync(installed, "utf8")).toBe("old");
   });
 
-  it("refuses a folder that an ordinary user made", { timeout: TIMEOUT }, () => {
+  it("sets access only on what it made itself", { timeout: TIMEOUT }, () => {
+    old();
     download();
-    const result = install({ owner: "S-1-5-21-1-2-3-1001" });
+    expect(install()).toMatchObject({ status: 0 });
+    expect(changed()).toHaveLength(2);
+    for (const path of changed()) expect(path).toMatch(/policy\.json\.[0-9a-f-]{36}$/);
+  });
+
+  it.each([
+    ["an ordinary user owns", OURS.replace("O:BA", "O:S-1-5-21-1-2-3-1001")],
+    ["others can write to", `${OURS}(A;OICI;0x1301bf;;;AU)`],
+    ["inherits permissions", OURS.replace("D:PAI", "D:AI")],
+  ])("refuses a folder that %s, and does not change it", { timeout: TIMEOUT }, (_, sddl) => {
+    old();
+    download();
+    const result = install({ sddl });
     expect(result.status).not.toBe(0);
     // The error is wrapped at the width of the console.
-    expect(result.stderr.replaceAll(/[\s|]+/g, " ")).toContain("does not belong to an administrator");
-    expect(existsSync(managed)).toBe(false);
+    expect(result.stderr.replaceAll(/[\s|]+/g, " ")).toContain("other permissions");
+    expect(changed()).toEqual([]);
+    expect(readFileSync(installed, "utf8")).toBe("old");
+  });
+
+  it("leaves no folder behind when its access cannot be set", { timeout: TIMEOUT }, () => {
+    download();
+    expect(install({ failOn: "/inheritance:r" }).status).not.toBe(0);
+    expect(readdirSync(root).filter((name) => name.startsWith("Waylode"))).toEqual([]);
   });
 
   it("refuses a folder that is a link", { timeout: TIMEOUT }, () => {
@@ -167,12 +198,6 @@ function Get-Acl { [pscustomobject]@{ Sddl = 'O:${owner}G:SYD:' } }\n`;
 
   it.runIf(elevated)("leaves nobody but administrators able to write", { timeout: TIMEOUT }, () => {
     download();
-    // Authenticated Users may write, as in a folder set up by hand.
-    mkdirSync(managed, { recursive: true });
-    for (const folder of [join(root, "Waylode"), managed]) {
-      const grant = spawnSync("icacls", [folder, "/grant", "*S-1-5-11:(OI)(CI)M"], { encoding: "utf8" });
-      expect(grant).toMatchObject({ status: 0 });
-    }
     const report = `
 foreach ($path in ${[join(root, "Waylode"), managed, installed].map(quoted).join(", ")}) {
   $acl = Get-Acl -LiteralPath $path
@@ -193,5 +218,17 @@ foreach ($path in ${[join(root, "Waylode"), managed, installed].map(quoted).join
     expect(lines).toHaveLength(3 * expected.length);
     expect(new Set(lines)).toEqual(new Set(expected));
     expect(readFileSync(installed, "utf8")).toBe("new");
+
+    // Its own folders pass the check on the next install.
+    writeFileSync(join(downloads, SOURCE), "newer");
+    expect(install({ real: true })).toMatchObject({ status: 0 });
+    expect(readFileSync(installed, "utf8")).toBe("newer");
+
+    // Not once Authenticated Users may write there.
+    const grant = spawnSync("icacls", [managed, "/grant", "*S-1-5-11:(OI)(CI)M"], { encoding: "utf8" });
+    expect(grant).toMatchObject({ status: 0 });
+    download();
+    expect(install({ real: true }).status).not.toBe(0);
+    expect(readFileSync(installed, "utf8")).toBe("newer");
   });
 });

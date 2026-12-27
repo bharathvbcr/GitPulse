@@ -30,6 +30,10 @@ or is not valid, is **rejected**. One exception: on Windows a file that does not
 belong to an administrator is ignored, so a user cannot refuse the policy for everyone.
 Waylode lists such a file as not in force.
 
+The commands the policy console shows for Windows make these folders with the right
+permissions. They do not repair one that is there already: if its permissions differ,
+they stop without changing it.
+
 ## `policy.json`
 
 ```json
