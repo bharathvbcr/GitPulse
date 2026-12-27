@@ -297,11 +297,24 @@ links or copies `waylode-mcp` and `waylode-hook` into `%USERPROFILE%\.local\bin`
 registers the server. After an update, connect again, because a copy does not follow the
 app. Tracked in [issue #97](https://github.com/bharathvbcr/GitPulse/issues/97).
 
+**Upgrading while an agent is connected.** The `-setup.exe` closes no helper program.
+One that is running (`waylode-mcp.exe`, `wayloded.exe` and the others) is moved aside
+to a file ending `.waylode-old`, and the new one takes its place. An agent that was
+already connected keeps running the old one until you restart that agent. The next
+install deletes the old file. The `.msi` does none of this. This was written from the
+installer's source and has not been run on Windows.
+
+**An older install under the old name (`GitPulse`).** The `-setup.exe` removes one that
+was installed by its own `-setup.exe`. When only the old app's uninstall entry is left
+to say where it is, the installer asks first. A silent install, or an update started
+from the app, leaves the old app alone in that case.
+
 The schema rule under [Updates](#updates) still applies to a `waylode-mcp` you built
 or installed yourself: one older than the app cannot read a newer profile.
 
 **Uninstall.** Open Settings, Apps, Installed apps, find Waylode, and choose
-Uninstall. It is not established here whether uninstalling also removes Waylode's
+Uninstall. A helper program an agent is still running is moved to your temporary
+folder rather than closed, and stays there until you delete it. It is not established here whether uninstalling also removes Waylode's
 profile folder; delete it yourself if you want your data gone.
 
 **Known limits of this beta.**
