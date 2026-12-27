@@ -845,7 +845,7 @@ export const SETTINGS_CATALOG: readonly SettingEntry[] = [
     id: "terminal-input",
     section: "terminal",
     label: "Terminal input & rendering",
-    keywords: "terminal copy select option alt meta smooth wheel scroll webgl gpu renderer hardware screen reader voiceover accessibility",
+    keywords: "terminal copy select option alt meta smooth wheel scroll ligatures calt liga programming font webgl gpu renderer hardware screen reader voiceover accessibility",
   },
   {
     id: "terminal-browser",
@@ -937,6 +937,7 @@ export const SECTION_RESET_FIELDS: Partial<
     "terminalSmoothWheel",
     "terminalGpu",
     "terminalRustEngine",
+    "terminalLigatures",
     "terminalScreenReader",
   ],
   graph: ["graphWidthMode", "graphRefScope", "showGraphAvatars", "showGithubAvatars"],

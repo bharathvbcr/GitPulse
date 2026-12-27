@@ -24,8 +24,9 @@ use serde::{Deserialize, Serialize};
 
 use crate::terminal::TerminalPaneState;
 use crate::view::{
-    build_cell_text_run, measure_monospace_cell_metrics, ShapedCellCache, ShapedCellKey,
-    TerminalFontConfig, DEFAULT_SHAPED_CELL_CACHE_CAPACITY,
+    build_cell_text_run, build_cell_text_run_with_ligatures, group_row_shaping_runs,
+    measure_monospace_cell_metrics, ShapedCellCache, ShapedCellKey, TerminalFontConfig,
+    DEFAULT_SHAPED_CELL_CACHE_CAPACITY,
 };
 
 /// Full distribution spread for a metric across repeated runs.
@@ -694,12 +695,23 @@ pub fn run_per_cell_shaping_bench(
     cols: usize,
     rows: usize,
 ) -> PerCellShapingBenchReport {
+    run_per_cell_shaping_bench_with_ligatures(frames, cols, rows, false)
+}
+
+/// Benchmarks cached glyph shaping with `ligatures` toggled off (fast per-cell path)
+/// or on (contiguous same-style run shaping with OpenType `calt`/`liga`).
+pub fn run_per_cell_shaping_bench_with_ligatures(
+    frames: usize,
+    cols: usize,
+    rows: usize,
+    ligatures: bool,
+) -> PerCellShapingBenchReport {
     let frames = frames.max(2);
     let platform = gpui_platform::current_platform(true);
     let text_system = Arc::new(TextSystem::new(platform.text_system()));
     let window_text_system = WindowTextSystem::new(text_system);
 
-    let font_cfg = TerminalFontConfig::default();
+    let font_cfg = TerminalFontConfig::default().with_ligatures(ligatures);
     let base_font = font_cfg.to_gpui_font();
     let font_size = px(font_cfg.font_size_px);
     let metrics = measure_monospace_cell_metrics(&window_text_system, &base_font, font_size, 1.0);
@@ -718,21 +730,28 @@ pub fn run_per_cell_shaping_bench(
         let _ = pane.feed(frame_seq.as_bytes());
         let snap = pane.styled_viewport_snapshot();
 
-        // 1. Cached per-cell shaping.
+        // 1. Cached shaping (per-cell when ligatures off, grouped runs when ligatures on).
         let t0 = Instant::now();
         for row in &snap.rows {
-            for cell in &row.cells {
-                let key = ShapedCellKey::new(
-                    SharedString::from(cell.text.clone()),
-                    cell.style,
+            for run_group in group_row_shaping_runs(&row.cells, ligatures) {
+                let run_ligatures = ligatures && run_group.col_len > 1;
+                let key = ShapedCellKey::with_ligatures(
+                    SharedString::from(run_group.text.clone()),
+                    run_group.style,
                     metrics.font_id,
                     metrics.font_size_px,
                     metrics.scale_factor,
+                    run_ligatures,
                 );
                 let _shaped = cache.get_or_insert_with(key, || {
-                    let run = build_cell_text_run(&base_font, cell.style, cell.text.len());
+                    let run = build_cell_text_run_with_ligatures(
+                        &base_font,
+                        run_group.style,
+                        run_group.text.len(),
+                        run_ligatures,
+                    );
                     window_text_system.shape_line(
-                        SharedString::from(cell.text.clone()),
+                        SharedString::from(run_group.text.clone()),
                         font_size,
                         &[run],
                         None,
@@ -852,6 +871,28 @@ mod tests {
             report.warm_per_cell_p95_ms,
             report.uncached_per_cell_p50_ms,
             report.row_wide_baseline_p50_ms,
+            report.cache_hit_rate * 100.0,
+            report.cache_entries,
+            report.cache_capacity,
+        );
+    }
+
+    #[test]
+    fn stage1_ligatures_shaping_benchmark_stays_interactive_and_bounded() {
+        let report = run_per_cell_shaping_bench_with_ligatures(24, 80, 24, true);
+        assert!(report.measured_cell_width_px > 1.0);
+        assert!(report.cache_entries <= report.cache_capacity);
+        assert!(
+            report.warm_per_cell_p50_ms < 16.0,
+            "expected ligatures-enabled warm p50 < 16ms frame budget, got {:.4}ms",
+            report.warm_per_cell_p50_ms
+        );
+        eprintln!(
+            "Stage 1 ligatures shaping bench (80x24 x {} frames, ligatures=true): cold={:.3}ms warm_p50={:.3}ms warm_p95={:.3}ms hit_rate={:.2}% entries={}/{}",
+            report.frames,
+            report.cold_per_cell_ms,
+            report.warm_per_cell_p50_ms,
+            report.warm_per_cell_p95_ms,
             report.cache_hit_rate * 100.0,
             report.cache_entries,
             report.cache_capacity,

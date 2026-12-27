@@ -5,10 +5,13 @@ import { createRequire } from "node:module";
 import { describe, expect, it } from "vitest";
 import type { Terminal as XTerm } from "@xterm/xterm";
 import type { Unicode11Addon as Unicode11AddonType } from "@xterm/addon-unicode11";
+import type { UnicodeGraphemesAddon as UnicodeGraphemesAddonType } from "@xterm/addon-unicode-graphemes";
+import { installUnicodeGraphemesAndMode2027 } from "./graphemeMode";
 
 const require = createRequire(import.meta.url);
 const { Terminal } = require("@xterm/xterm") as { Terminal: new (options: { cols: number; rows: number; allowProposedApi: boolean }) => XTerm };
 const { Unicode11Addon } = require("@xterm/addon-unicode11") as { Unicode11Addon: new () => Unicode11AddonType };
+const { UnicodeGraphemesAddon } = require("@xterm/addon-unicode-graphemes") as { UnicodeGraphemesAddon: new () => UnicodeGraphemesAddonType };
 
 /**
  * The widths TerminalSession gets by loading the Unicode 11 addon, measured on
@@ -59,5 +62,36 @@ describe("terminal cell widths", () => {
       expect(widths.at(-1), `unicode11=${unicode11}`).toBe(1);
       expect(cursorX, `unicode11=${unicode11}`).toBe(widths.length);
     }
+  });
+
+  it("clusters ZWJ, VS16, skin-tone, and flag graphemes under Unicode 15+ and honors Mode 2027", async () => {
+    const run = async (stream: string) => {
+      const term = new Terminal({ cols: 40, rows: 4, allowProposedApi: true });
+      const ctrl = installUnicodeGraphemesAndMode2027(term, Unicode11Addon, UnicodeGraphemesAddon);
+      const replies: string[] = [];
+      term.onData((data) => replies.push(data));
+      await new Promise<void>((resolve) => term.write(stream, resolve));
+      const line = term.buffer.active.getLine(0);
+      const widths: number[] = [];
+      for (let x = 0; x < term.buffer.active.cursorX; x++) {
+        widths.push(line?.getCell(x)?.getWidth() ?? -1);
+      }
+      const cursorX = term.buffer.active.cursorX;
+      const enabled = ctrl.isMode2027Enabled();
+      ctrl.dispose();
+      term.dispose();
+      return { cursorX, widths, replies, enabled };
+    };
+
+    expect(await run("👨‍👩‍👧‍👦x")).toMatchObject({ cursorX: 3, widths: [2, 0, 1], enabled: true });
+    expect(await run("❤️x")).toMatchObject({ cursorX: 3, widths: [2, 0, 1], enabled: true });
+    expect(await run("👍🏽x")).toMatchObject({ cursorX: 3, widths: [2, 0, 1], enabled: true });
+    expect(await run("🇺🇸x")).toMatchObject({ cursorX: 3, widths: [2, 0, 1], enabled: true });
+    expect(await run("\x1b[?2027$p\x1b[?2027l\x1b[?2027$p❤️x")).toEqual({
+      cursorX: 2,
+      widths: [1, 1],
+      replies: ["\x1b[?2027;1$y", "\x1b[?2027;2$y"],
+      enabled: false,
+    });
   });
 });

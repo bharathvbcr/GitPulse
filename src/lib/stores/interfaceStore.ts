@@ -431,6 +431,11 @@ export interface InterfacePrefs extends AppearancePrefs {
    */
   terminalRustEngine: boolean;
   /**
+   * Enable OpenType programming font ligatures (`calt` / `liga`) in terminal panes.
+   * Opt-in (`false` by default) so ligature shaping only runs when explicitly requested.
+   */
+  terminalLigatures: boolean;
+  /**
    * Automatically copies non-whitespace terminal text selections to the
    * clipboard on mouse/keyboard selection completion. On by default.
    */
@@ -753,6 +758,7 @@ const DEFAULTS: InterfacePrefs = {
   terminalSmoothWheel: true,
   terminalGpu: true,
   terminalRustEngine: true,
+  terminalLigatures: false,
   terminalCopyOnSelect: true,
   terminalAgentComposer: false,
   terminalLauncher: "shell",
@@ -1032,6 +1038,7 @@ function readPrefs(): InterfacePrefs {
       terminalSmoothWheel: bool(parsed.terminalSmoothWheel, DEFAULTS.terminalSmoothWheel),
       terminalGpu: bool(parsed.terminalGpu, DEFAULTS.terminalGpu),
       terminalRustEngine: bool(parsed.terminalRustEngine, DEFAULTS.terminalRustEngine),
+      terminalLigatures: bool(parsed.terminalLigatures, DEFAULTS.terminalLigatures),
       terminalCopyOnSelect: bool(parsed.terminalCopyOnSelect, DEFAULTS.terminalCopyOnSelect),
       terminalAgentComposer: bool(parsed.terminalAgentComposer, DEFAULTS.terminalAgentComposer),
       terminalLauncher: SESSION_TYPES.find((launcher) => launcher.kind === parsed.terminalLauncher)?.kind ?? "shell",
@@ -1427,6 +1434,7 @@ function createInterfaceStore() {
     setTerminalSmoothWheel: (on: boolean) => patch({ terminalSmoothWheel: on }),
     setTerminalGpu: (on: boolean) => patch({ terminalGpu: on }),
     setTerminalRustEngine: (on: boolean) => patch({ terminalRustEngine: on }),
+    setTerminalLigatures: (on: boolean) => patch({ terminalLigatures: on }),
     setTerminalCopyOnSelect: (on: boolean) => patch({ terminalCopyOnSelect: on }),
     setTerminalAgentComposer: (on: boolean) => patch({ terminalAgentComposer: on }),
     setTerminalLauncher: (launcher: SessionKind) => patch({ terminalLauncher: SESSION_TYPES.find((l) => l.kind === launcher)?.kind ?? "shell" }),

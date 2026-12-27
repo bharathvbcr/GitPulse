@@ -571,7 +571,8 @@ pub struct StyledViewportSnapshot {
     pub a11y: A11yTerminalSnapshot,
 }
 
-/// Unicode 11 display width for a single scalar value aligned with `@xterm/addon-unicode11`.
+/// Single-scalar Unicode 11 display width fallback aligned with `@xterm/addon-unicode11`
+/// (used when DEC Private Mode 2027 is unset).
 pub fn unicode11_char_width(ch: char) -> u8 {
     if ch == '\u{FE0F}' || ch == '\u{FE0E}' || ch == '\u{200D}' {
         return 0;
@@ -581,6 +582,19 @@ pub fn unicode11_char_width(ch: char) -> u8 {
         Some(1) => 1,
         _ => 0,
     }
+}
+
+/// Computes the terminal display width (`0`, `1`, or `2`) for a grapheme cluster.
+///
+/// When `mode_2027` is `true`, delegates to `waylode_vt::grapheme_width` for full
+/// Unicode 15+ grapheme clustering (ZWJ, VS16, regional indicators, Fitzpatrick
+/// skin-tone modifiers). When `mode_2027` is `false`, falls back to single-scalar
+/// Unicode 11 width.
+pub fn grapheme_cluster_width(cluster: &str, mode_2027: bool) -> u8 {
+    if !mode_2027 {
+        return cluster.chars().next().map_or(0, unicode11_char_width);
+    }
+    waylode_vt::grapheme_width(cluster, true)
 }
 
 /// Full Stage 1 terminal pane state wrapping `waylode_vt::VtCore`.
@@ -891,8 +905,14 @@ impl TerminalPaneState {
             cols: self.cols(),
             cell_width_px: self.cell_width_px,
             cell_height_px: self.cell_height_px,
+            mode_2027: self.core.grapheme_clustering(),
             ..QueryContext::default()
         }
+    }
+
+    /// Returns whether DEC Private Mode 2027 (Unicode grapheme clustering) is currently active.
+    pub fn mode_2027_enabled(&self) -> bool {
+        self.core.grapheme_clustering()
     }
 
     pub fn set_selection(&mut self, range: Option<SelectionRange>) {
@@ -1241,12 +1261,15 @@ impl TerminalPaneState {
     }
 
     /// Returns cell widths (`0`, `1`, or `2`) on `screen_row` from column `0..cursor_x`
-    /// (for Unicode 11 parity verification against `@xterm/xterm` + `Unicode11Addon`).
+    /// using the shared grapheme-cluster width helper and grid flags (for Unicode 15+ /
+    /// Mode 2027 parity verification against `@xterm/xterm` + `UnicodeGraphemesAddon`).
     pub fn row_widths_up_to_cursor(&self, screen_row: usize) -> (usize, Vec<u8>) {
         let term = self.core.term();
+        let mode_2027 = self.core.grapheme_clustering();
         let cursor_x = term.grid().cursor.point.column.0;
         let row = &term.grid()[Line(screen_row as i32)];
         let mut widths = Vec::with_capacity(cursor_x);
+        let mut cluster = String::new();
         for col in 0..cursor_x {
             let cell = &row[Column(col)];
             let w = if cell.flags.contains(Flags::WIDE_CHAR) {
@@ -1254,7 +1277,12 @@ impl TerminalPaneState {
             } else if cell.flags.contains(Flags::WIDE_CHAR_SPACER) {
                 0
             } else {
-                1
+                cluster.clear();
+                cluster.push(cell.c);
+                if let Some(extra) = cell.zerowidth() {
+                    cluster.extend(extra.iter());
+                }
+                grapheme_cluster_width(&cluster, mode_2027).max(1)
             };
             widths.push(w);
         }
@@ -2016,5 +2044,42 @@ mod tests {
         assert_eq!(plain_range.start, GridPoint { line: 2, col: 0 });
         assert_eq!(plain_range.end, GridPoint { line: 2, col: 11 });
         assert_eq!(pane.extract_selection(plain_range), "plain line");
+    }
+
+    #[test]
+    fn search_selection_and_a11y_align_on_mixed_ligatures_cjk_and_zwj_emoji() {
+        let mut pane = TerminalPaneState::new(4, 40, false, Some(200));
+        pane.feed("a => 👨‍👩‍👧‍👦 != 世 -> ❤️ === 🇺🇸".as_bytes());
+
+        // Verify Mode 2027 grapheme clustering widths and exact columns.
+        assert!(pane.mode_2027_enabled());
+        assert_eq!(grapheme_cluster_width("👨‍👩‍👧‍👦", true), 2);
+        assert_eq!(grapheme_cluster_width("❤️", true), 2);
+        assert_eq!(grapheme_cluster_width("🇺🇸", true), 2);
+        assert_eq!(grapheme_cluster_width("❤️", false), 1);
+
+        // Search finds operators and emoji after wide ZWJ/CJK/VS16 clusters at exact grid columns.
+        pane.find_bar.open();
+        pane.find_bar.set_query("===");
+        assert_eq!(pane.run_search(), 1);
+        let m = pane.find_bar.active_match().unwrap();
+        assert_eq!(m.matched_text, "===");
+        // "a => " (5) + "👨‍👩‍👧‍👦" (2) + " != " (4) + "世" (2) + " -> " (4) + "❤️" (2) + " " (1) = col 20
+        assert_eq!(m.start, GridPoint { line: 0, col: 20 });
+        assert_eq!(m.end, GridPoint { line: 0, col: 22 });
+
+        // Selection across the full line extracts exact UTF-8 text without broken clusters.
+        let line_sel = pane.logical_line_selection_at(GridPoint { line: 0, col: 5 });
+        assert_eq!(
+            pane.extract_selection(line_sel),
+            "a => 👨‍👩‍👧‍👦 != 世 -> ❤️ === 🇺🇸"
+        );
+
+        // AccessKit snapshot carries the exact UTF-8 text.
+        let snap = pane.styled_viewport_snapshot();
+        assert_eq!(
+            snap.a11y.visible_text.lines().next(),
+            Some("a => 👨‍👩‍👧‍👦 != 世 -> ❤️ === 🇺🇸")
+        );
     }
 }

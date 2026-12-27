@@ -136,6 +136,11 @@
       onchange={(next) => interfaceStore.setTerminalSmoothWheel(next)}
     />
     <Checkbox
+      label="Programming font ligatures"
+      checked={$interfaceStore.terminalLigatures}
+      onchange={(next) => interfaceStore.setTerminalLigatures(next)}
+    />
+    <Checkbox
       label="Hardware-accelerated WebGL terminal renderer"
       checked={$interfaceStore.terminalGpu}
       onchange={(next) => interfaceStore.setTerminalGpu(next)}

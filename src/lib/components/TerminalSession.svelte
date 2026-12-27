@@ -339,7 +339,13 @@
   import { SearchAddon } from "@xterm/addon-search";
   import { SerializeAddon } from "@xterm/addon-serialize";
   import { Unicode11Addon } from "@xterm/addon-unicode11";
+  import { UnicodeGraphemesAddon } from "@xterm/addon-unicode-graphemes";
+  import { LigaturesAddon } from "@xterm/addon-ligatures";
   import { WebglAddon } from "@xterm/addon-webgl";
+  import {
+    installUnicodeGraphemesAndMode2027,
+    type GraphemeModeController,
+  } from "../terminal/graphemeMode";
   import "@xterm/xterm/css/xterm.css";
   import AlertCircle from "@lucide/svelte/icons/alert-circle";
   import AlertTriangle from "@lucide/svelte/icons/alert-triangle";
@@ -954,6 +960,8 @@
   const frameProbe = createFrameProbe();
   let searchAddon: SearchAddon | null = null;
   let serializeAddon: SerializeAddon | null = null;
+  let graphemeMode: GraphemeModeController | null = null;
+  let ligaturesAddon: LigaturesAddon | null = null;
   let searchKey: string | null = null;
   let linkProvider: { dispose(): void } | null = null;
   let stopResize: (() => void) | null = null;
@@ -1703,18 +1711,29 @@
       },
     });
     // xterm's built-in width table is Unicode 6, which gives every emoji one
-    // cell while the font draws two. The addon registers the Unicode 11 table
-    // and the version is switched before anything is written, so the cursor
-    // column, wrapping and the cells links and search read all agree with what
-    // a program that measured the glyph as wide has laid out. Here and not
-    // later: this is the one place a terminal is built, including a recreated
-    // one that is given an ended session's remembered tail.
-    created.loadAddon(new Unicode11Addon());
-    created.unicode.activeVersion = "11";
+    // cell while the font draws two. Loading both UnicodeGraphemesAddon
+    // ("15-graphemes") and Unicode11Addon ("11") before anything is written
+    // aligns cursor column, wrapping, ZWJ/VS16/skin-tone/flag clusters, links,
+    // and search with waylode-vt and Ghostty, while honoring DEC Private Mode
+    // 2027 (`CSI ? 2027 h/l/$p`) toggles back to single-scalar Unicode 11.
+    graphemeMode?.dispose();
+    graphemeMode = installUnicodeGraphemesAndMode2027(
+      created,
+      Unicode11Addon,
+      UnicodeGraphemesAddon,
+    );
     searchAddon = new SearchAddon({ highlightLimit: SEARCH_HIGHLIGHT_LIMIT });
     created.loadAddon(searchAddon);
     serializeAddon = new SerializeAddon();
     created.loadAddon(serializeAddon);
+    if (get(interfaceStore).terminalLigatures) {
+      try {
+        ligaturesAddon = new LigaturesAddon({ fontFeatureSettings: '"calt" on, "liga" on' });
+        created.loadAddon(ligaturesAddon);
+      } catch {
+        ligaturesAddon = null;
+      }
+    }
     searchAddon.onDidChangeResults((result) => {
       resultIndex = result.resultIndex;
       resultCount = result.resultCount;
@@ -3900,6 +3919,10 @@
       frameProbe.stop();
       commandDecorations.clear();
       commandBlocks.clear();
+      graphemeMode?.dispose();
+      graphemeMode = null;
+      ligaturesAddon?.dispose();
+      ligaturesAddon = null;
       term?.dispose();
       term = null;
       searchAddon = null;
@@ -3922,6 +3945,24 @@
   const optionAsMetaSetting = $derived($interfaceStore.terminalOptionAsMeta);
   const fontSizeSetting = $derived($interfaceStore.terminalFontSize);
   const gpuSetting = $derived($interfaceStore.terminalGpu);
+  const ligaturesSetting = $derived($interfaceStore.terminalLigatures);
+  $effect(() => {
+    const on = ligaturesSetting;
+    if (!term || term instanceof RustTerminal) return;
+    if (on) {
+      if (!ligaturesAddon) {
+        try {
+          ligaturesAddon = new LigaturesAddon({ fontFeatureSettings: '"calt" on, "liga" on' });
+          term.loadAddon(ligaturesAddon);
+        } catch {
+          ligaturesAddon = null;
+        }
+      }
+    } else if (ligaturesAddon) {
+      ligaturesAddon.dispose();
+      ligaturesAddon = null;
+    }
+  });
   $effect(() => {
     const on = screenReaderSetting;
     // Rust draws on a canvas, which a screen reader cannot read.
