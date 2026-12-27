@@ -315,6 +315,48 @@ pub async fn cmd_github_pr_file_diff(
         .await
 }
 
+/// Lists commits in a pull request via `pulls/{number}/commits` for single-commit
+/// and incremental range filtering. Read-only and ungated.
+#[tauri::command(async)]
+pub async fn cmd_github_pr_commits(
+    repo_path: String,
+    number: u64,
+) -> Result<crate::github::PullRequestCommitsReport, IpcError> {
+    off_thread(move || crate::github::fetch_pull_request_commits(&repo_path, number)).await
+}
+
+/// Compares two commits or refs via `compare/{base}...{head}` for single-commit
+/// or incremental pull request review. Read-only and ungated.
+#[tauri::command(async)]
+pub async fn cmd_github_pr_compare(
+    repo_path: String,
+    base: String,
+    head: String,
+) -> Result<crate::github::PullRequestCompare, IpcError> {
+    off_thread(move || crate::github::fetch_pull_request_compare(&repo_path, &base, &head)).await
+}
+
+/// Fetches decoded file content from GitHub (`contents/{path}?ref=...` or
+/// `git/blobs/{sha}`) for remote hunk context expansion and missing-patch inspection.
+/// Read-only and ungated.
+#[tauri::command(async)]
+pub async fn cmd_github_pr_file_content(
+    repo_path: String,
+    file_path: String,
+    ref_name: String,
+    blob_sha: Option<String>,
+) -> Result<crate::github::PullRequestFileContent, IpcError> {
+    off_thread(move || {
+        crate::github::fetch_pull_request_file_content(
+            &repo_path,
+            &file_path,
+            &ref_name,
+            blob_sha.as_deref(),
+        )
+    })
+    .await
+}
+
 /// Fetches diagnostic annotations for a GitHub Check Run via `gh api`.
 /// Read-only and ungated, with explicit `available: false` unavailable states.
 #[tauri::command(async)]

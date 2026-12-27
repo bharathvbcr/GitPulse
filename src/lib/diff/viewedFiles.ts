@@ -146,6 +146,10 @@ function createViewedFilesStore() {
     getSet(scopeKey: string): Set<string> {
       return new Set(viewedPaths(state[scopeKey]));
     },
+    /** Paths in `scopeKey` that were previously marked viewed but whose content id changed. */
+    getStaleSet(scopeKey: string): Set<string> {
+      return new Set((state[scopeKey] ?? []).filter((mark) => mark.stale).map((mark) => mark.path));
+    },
     /** `id` names the content that was viewed (see {@link shownContentIds}); "" when it is not known. */
     setViewed(scopeKey: string, path: string, viewed: boolean, id = ""): Set<string> {
       if (!scopeKey || !path) return this.getSet(scopeKey);
