@@ -74,6 +74,185 @@ fn node(n: usize, parents: Vec<String>) -> RawCommitNode {
     }
 }
 
+struct BenchRng(u64);
+
+impl BenchRng {
+    fn new(seed: u64) -> Self {
+        Self(seed)
+    }
+
+    fn next_u64(&mut self) -> u64 {
+        self.0 = self.0.wrapping_add(0x9e37_79b9_7f4a_7c15);
+        let mut z = self.0;
+        z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+        z ^ (z >> 31)
+    }
+
+    fn range(&mut self, upper: usize) -> usize {
+        if upper <= 1 {
+            return 0;
+        }
+        (self.next_u64() as usize) % upper
+    }
+}
+
+/// Deterministic wide 100k-commit multi-branch merge history with
+/// `concurrent_branches` active branches, merges, and shared-base deferred closes.
+fn wide_merge_history(
+    total_commits: usize,
+    concurrent_branches: usize,
+    seed: u64,
+) -> Vec<RawCommitNode> {
+    assert!(total_commits > concurrent_branches * 4 + 32);
+    let mut rng = BenchRng::new(seed);
+    let mut oldest_first: Vec<RawCommitNode> = Vec::with_capacity(total_commits);
+    let id_of = |idx: usize| format!("{:040x}", idx + 1);
+
+    oldest_first.push(node(1, Vec::new()));
+    let mut main_head = 0usize;
+    let mut shared_bases: Vec<usize> = vec![0];
+    let mut branch_heads: Vec<usize> = vec![0; concurrent_branches];
+
+    for b in 0..concurrent_branches {
+        let idx = oldest_first.len();
+        oldest_first.push(node(idx + 1, vec![id_of(0)]));
+        branch_heads[b] = idx;
+    }
+
+    let body_limit = total_commits - (concurrent_branches + 2);
+    while oldest_first.len() < body_limit {
+        let idx = oldest_first.len();
+        let roll = rng.range(100);
+        if roll < 12 {
+            let parents = if roll < 6 {
+                let b = rng.range(concurrent_branches);
+                let bh = branch_heads[b];
+                if bh != main_head {
+                    branch_heads[b] = shared_bases[rng.range(shared_bases.len())];
+                    vec![id_of(main_head), id_of(bh)]
+                } else {
+                    vec![id_of(main_head)]
+                }
+            } else {
+                vec![id_of(main_head)]
+            };
+            oldest_first.push(node(idx + 1, parents));
+            main_head = idx;
+            if idx % 2048 < 16 {
+                shared_bases.push(main_head);
+                if shared_bases.len() > 8 {
+                    shared_bases.remove(0);
+                }
+            }
+        } else if roll < 22 {
+            let b1 = rng.range(concurrent_branches);
+            let b2 = (b1 + 1 + rng.range(concurrent_branches - 1)) % concurrent_branches;
+            let p1 = branch_heads[b1];
+            let p2 = branch_heads[b2];
+            let parents = if p1 != p2 {
+                vec![id_of(p1), id_of(p2)]
+            } else {
+                vec![id_of(p1)]
+            };
+            oldest_first.push(node(idx + 1, parents));
+            branch_heads[b1] = idx;
+        } else {
+            let b = rng.range(concurrent_branches);
+            let p = branch_heads[b];
+            oldest_first.push(node(idx + 1, vec![id_of(p)]));
+            branch_heads[b] = idx;
+        }
+    }
+
+    for b in 0..concurrent_branches {
+        if oldest_first.len() >= total_commits - 1 {
+            break;
+        }
+        let idx = oldest_first.len();
+        let p = branch_heads[b];
+        oldest_first.push(node(idx + 1, vec![id_of(p)]));
+        branch_heads[b] = idx;
+    }
+    while oldest_first.len() < total_commits {
+        let idx = oldest_first.len();
+        oldest_first.push(node(idx + 1, vec![id_of(main_head)]));
+        main_head = idx;
+    }
+
+    oldest_first.reverse();
+    oldest_first
+}
+
+/// Deterministic wide 100k-commit shared-base closing burst (`concurrent_closers > 128`)
+/// where waves of branches close into shared release base commits.
+fn wide_shared_base_closing_history(
+    total_commits: usize,
+    concurrent_closers: usize,
+    seed: u64,
+) -> Vec<RawCommitNode> {
+    assert!(total_commits > concurrent_closers * 3 + 64);
+    let mut rng = BenchRng::new(seed);
+    let mut oldest_first: Vec<RawCommitNode> = Vec::with_capacity(total_commits);
+    let id_of = |idx: usize| format!("{:040x}", idx + 1_000_000);
+
+    oldest_first.push(node(1_000_000, Vec::new()));
+    let mut main_head = 0usize;
+    let waves = 4usize;
+    let wave_span = (total_commits - concurrent_closers * 2 - 16) / waves;
+    let mut active_tips: Vec<usize> = Vec::with_capacity(concurrent_closers);
+
+    for wave in 0..waves {
+        let base_idx = oldest_first.len();
+        oldest_first.push(node(base_idx + 1_000_000, vec![id_of(main_head)]));
+        main_head = base_idx;
+        active_tips.clear();
+        for _ in 0..concurrent_closers {
+            let idx = oldest_first.len();
+            oldest_first.push(node(idx + 1_000_000, vec![id_of(base_idx)]));
+            active_tips.push(idx);
+        }
+        let target_len = ((wave + 1) * wave_span).min(total_commits - concurrent_closers - 4);
+        while oldest_first.len() < target_len {
+            let idx = oldest_first.len();
+            if rng.range(100) < 10 {
+                let slot = rng.range(active_tips.len());
+                let merged = active_tips[slot];
+                let parents = if merged != main_head {
+                    vec![id_of(main_head), id_of(merged)]
+                } else {
+                    vec![id_of(main_head)]
+                };
+                oldest_first.push(node(idx + 1_000_000, parents));
+                main_head = idx;
+                active_tips[slot] = main_head;
+            } else {
+                let slot = rng.range(active_tips.len());
+                let p = active_tips[slot];
+                oldest_first.push(node(idx + 1_000_000, vec![id_of(p)]));
+                active_tips[slot] = idx;
+            }
+        }
+    }
+
+    for tip in &mut active_tips {
+        if oldest_first.len() >= total_commits - 1 {
+            break;
+        }
+        let idx = oldest_first.len();
+        oldest_first.push(node(idx + 1_000_000, vec![id_of(*tip)]));
+        *tip = idx;
+    }
+    while oldest_first.len() < total_commits {
+        let idx = oldest_first.len();
+        oldest_first.push(node(idx + 1_000_000, vec![id_of(main_head)]));
+        main_head = idx;
+    }
+
+    oldest_first.reverse();
+    oldest_first
+}
+
 /// Newest first, `count` commits: ids count down from `count`, parents are the
 /// next lower id (first parent the mainline), and every 12th mainline commit
 /// is a merge of a three-commit side branch.
@@ -245,11 +424,10 @@ fn count_horizontal_crossings(rows: &[VisualCommitRow]) -> u64 {
             } else {
                 (i + conn.to_row_offset as usize).min(rows.len() - 1)
             };
-            crossings += rows[check_row]
-                .active_lanes
-                .iter()
-                .filter(|&&col| col > lo && col < hi)
-                .count() as u64;
+            let lanes = &rows[check_row].active_lanes;
+            let start = lanes.partition_point(|&col| col <= lo);
+            let end = lanes.partition_point(|&col| col < hi);
+            crossings += end.saturating_sub(start) as u64;
         }
     }
     crossings
@@ -499,6 +677,74 @@ fn main() {
     // 100-branch worktree width stress fixture: uncapped vs bounded (cap = 32).
     let (branches_100_uncapped, refs_100_uncapped) = multi_branch_fixture(100, 100);
     let (branches_100_bounded, refs_100_bounded) = multi_branch_fixture(100, DEFAULT_REF_CAP);
+
+    // Wide 100k-commit multi-branch merge (64 concurrent branches) and >128-column
+    // shared-base closing burst (140 concurrent closers) fixtures.
+    let wide_merge_100k = wide_merge_history(100_000, 64, 0x5eed_6400);
+    let wide_merge_100k_hint = MainlineHint {
+        branch_tips: vec![wide_merge_100k[0].id.clone()],
+        fallback_tip: None,
+    };
+    let wide_merge_100k_base =
+        LaneSolver::new(12).solve_with_mainline(wide_merge_100k.clone(), &wide_merge_100k_hint);
+    let wide_merge_100k_hints: HashMap<String, LaneHint> = wide_merge_100k_base
+        .iter()
+        .map(|r| {
+            (
+                r.id.clone(),
+                LaneHint {
+                    column: r.lane,
+                    color: r.color_index,
+                },
+            )
+        })
+        .collect();
+    let wide_merge_100k_next_tip = node(200_001, vec![wide_merge_100k[0].id.clone()]);
+    let wide_merge_100k_next_hint = MainlineHint {
+        branch_tips: vec![wide_merge_100k_next_tip.id.clone()],
+        fallback_tip: None,
+    };
+    let mut wide_merge_100k_next = Vec::with_capacity(wide_merge_100k.len());
+    wide_merge_100k_next.push(wide_merge_100k_next_tip);
+    wide_merge_100k_next.extend(
+        wide_merge_100k
+            .iter()
+            .take(wide_merge_100k.len() - 1)
+            .cloned(),
+    );
+
+    let wide_close_100k = wide_shared_base_closing_history(100_000, 140, 0x5eed_1400);
+    let wide_close_100k_hint = MainlineHint {
+        branch_tips: vec![wide_close_100k[0].id.clone()],
+        fallback_tip: None,
+    };
+    let wide_close_100k_base =
+        LaneSolver::new(12).solve_with_mainline(wide_close_100k.clone(), &wide_close_100k_hint);
+    let wide_close_100k_hints: HashMap<String, LaneHint> = wide_close_100k_base
+        .iter()
+        .map(|r| {
+            (
+                r.id.clone(),
+                LaneHint {
+                    column: r.lane,
+                    color: r.color_index,
+                },
+            )
+        })
+        .collect();
+    let wide_close_100k_next_tip = node(2_200_001, vec![wide_close_100k[0].id.clone()]);
+    let wide_close_100k_next_hint = MainlineHint {
+        branch_tips: vec![wide_close_100k_next_tip.id.clone()],
+        fallback_tip: None,
+    };
+    let mut wide_close_100k_next = Vec::with_capacity(wide_close_100k.len());
+    wide_close_100k_next.push(wide_close_100k_next_tip);
+    wide_close_100k_next.extend(
+        wide_close_100k
+            .iter()
+            .take(wide_close_100k.len() - 1)
+            .cloned(),
+    );
     let unchanged = CommitGraphPayload {
         rows: Vec::new(),
         head_id: fixtures[0].1.first().map(|c| c.id.clone()),
@@ -769,6 +1015,97 @@ fn main() {
         std::hint::black_box(&out);
         Sample::default().counter("payload_bytes", out.len() as u64)
     }));
+
+    // Wide 100k-commit multi-branch merge & >128-column shared-base closing benchmarks.
+    let wide_merge_commits_ref = &wide_merge_100k;
+    let wide_merge_hint_ref = &wide_merge_100k_hint;
+    let wide_merge_base_ref = &wide_merge_100k_base;
+    let wide_merge_next_ref = &wide_merge_100k_next;
+    let wide_merge_next_hint_ref = &wide_merge_100k_next_hint;
+    let wide_merge_hints_ref = &wide_merge_100k_hints;
+    cases.push(Case::new(
+        "wide 100k 64-branch merge solve_dense",
+        move || {
+            let owned = wide_merge_commits_ref.clone();
+            let started = Instant::now();
+            let rows = LaneSolver::new(12).solve_with_mainline(owned, wide_merge_hint_ref);
+            let elapsed = started.elapsed();
+            let peak_lanes = rows.iter().map(|r| r.lane).max().unwrap_or(0) + 1;
+            let crossings = count_horizontal_crossings(&rows);
+            std::hint::black_box(&rows);
+            Sample::default()
+                .elapsed(elapsed)
+                .counter("rows", rows.len() as u64)
+                .counter("peak_lanes", peak_lanes as u64)
+                .counter("crossings", crossings)
+        },
+    ));
+    cases.push(Case::new(
+        "wide 100k 64-branch merge solve_with_hints",
+        move || {
+            let owned = wide_merge_next_ref.clone();
+            let started = Instant::now();
+            let rows = LaneSolver::new(12).solve_with_hints(
+                owned,
+                wide_merge_next_hint_ref,
+                wide_merge_hints_ref,
+            );
+            let elapsed = started.elapsed();
+            let crossings = count_horizontal_crossings(&rows);
+            let nodes_moved = count_moved_nodes(wide_merge_base_ref, &rows);
+            std::hint::black_box(&rows);
+            Sample::default()
+                .elapsed(elapsed)
+                .counter("rows", rows.len() as u64)
+                .counter("crossings", crossings)
+                .counter("nodes_moved", nodes_moved)
+        },
+    ));
+
+    let wide_close_commits_ref = &wide_close_100k;
+    let wide_close_hint_ref = &wide_close_100k_hint;
+    let wide_close_base_ref = &wide_close_100k_base;
+    let wide_close_next_ref = &wide_close_100k_next;
+    let wide_close_next_hint_ref = &wide_close_100k_next_hint;
+    let wide_close_hints_ref = &wide_close_100k_hints;
+    cases.push(Case::new(
+        "wide 100k 140-branch shared-base close solve_dense",
+        move || {
+            let owned = wide_close_commits_ref.clone();
+            let started = Instant::now();
+            let rows = LaneSolver::new(12).solve_with_mainline(owned, wide_close_hint_ref);
+            let elapsed = started.elapsed();
+            let peak_lanes = rows.iter().map(|r| r.lane).max().unwrap_or(0) + 1;
+            let crossings = count_horizontal_crossings(&rows);
+            std::hint::black_box(&rows);
+            Sample::default()
+                .elapsed(elapsed)
+                .counter("rows", rows.len() as u64)
+                .counter("peak_lanes", peak_lanes as u64)
+                .counter("crossings", crossings)
+        },
+    ));
+    cases.push(Case::new(
+        "wide 100k 140-branch shared-base close solve_with_hints",
+        move || {
+            let owned = wide_close_next_ref.clone();
+            let started = Instant::now();
+            let rows = LaneSolver::new(12).solve_with_hints(
+                owned,
+                wide_close_next_hint_ref,
+                wide_close_hints_ref,
+            );
+            let elapsed = started.elapsed();
+            let crossings = count_horizontal_crossings(&rows);
+            let nodes_moved = count_moved_nodes(wide_close_base_ref, &rows);
+            std::hint::black_box(&rows);
+            Sample::default()
+                .elapsed(elapsed)
+                .counter("rows", rows.len() as u64)
+                .counter("crossings", crossings)
+                .counter("nodes_moved", nodes_moved)
+        },
+    ));
 
     // Interleaved A/B cases for 100k prefix-only incremental updates vs full
     // 100k solves, plus a null pair for the noise floor.

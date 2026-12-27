@@ -321,3 +321,406 @@ fn fifty_in_flight_closes_hold_their_columns_against_churn() {
         "closes must land on base"
     );
 }
+
+/// Deterministic SplitMix64 PRNG so property-based scale tests reproduce
+/// identically across runs and platforms.
+struct SplitMix64(u64);
+
+impl SplitMix64 {
+    fn new(seed: u64) -> Self {
+        Self(seed)
+    }
+
+    fn next_u64(&mut self) -> u64 {
+        self.0 = self.0.wrapping_add(0x9e37_79b9_7f4a_7c15);
+        let mut z = self.0;
+        z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+        z ^ (z >> 31)
+    }
+
+    fn range(&mut self, upper: usize) -> usize {
+        if upper <= 1 {
+            return 0;
+        }
+        (self.next_u64() as usize) % upper
+    }
+}
+
+/// Verifies `(row, col)` non-overlap across commits, active lanes, and
+/// in-flight closing connectors, plus exact parent-lane landing, matching
+/// `tests/graph_placement.rs::assert_no_cell_collisions` in `O(N log N)` time
+/// so it scales cleanly to 100k-row wide graphs.
+fn assert_no_cell_collisions(rows: &[VisualCommitRow], seed: u64) {
+    let max_lane = max_lane_used(rows) as usize;
+    let mut lane_commit_rows: Vec<Vec<usize>> = vec![Vec::new(); max_lane + 1];
+
+    for (i, row) in rows.iter().enumerate() {
+        assert_eq!(
+            row.active_lanes.len(),
+            row.active_lane_colors.len(),
+            "seed {seed:#x} row {i}: active_lanes/colors len mismatch"
+        );
+        assert!(
+            row.active_lanes.windows(2).all(|w| w[0] < w[1]),
+            "seed {seed:#x} row {i}: active_lanes not strictly ascending"
+        );
+        let pos = row
+            .active_lanes
+            .binary_search(&row.lane)
+            .unwrap_or_else(|_| {
+                panic!(
+                    "seed {seed:#x} row {i} ({}): lane {} missing from active_lanes",
+                    row.id, row.lane
+                )
+            });
+        assert_eq!(
+            row.active_lane_colors[pos], row.color_index,
+            "seed {seed:#x} row {i} ({}): active_lane_colors mismatch",
+            row.id
+        );
+        assert_eq!(
+            row.connections.len(),
+            row.parent_ids.len(),
+            "seed {seed:#x} row {i}: connections/parent_ids len mismatch"
+        );
+        lane_commit_rows[row.lane as usize].push(i);
+    }
+
+    for (i, row) in rows.iter().enumerate() {
+        for (k, conn) in row.connections.iter().enumerate() {
+            if conn.is_dangling {
+                continue;
+            }
+            let target = i + conn.to_row_offset as usize;
+            assert!(
+                target < rows.len(),
+                "seed {seed:#x} row {i} conn {k}: target {target} out of bounds"
+            );
+            assert_eq!(
+                conn.to_lane, rows[target].lane,
+                "seed {seed:#x} row {i} ({}) conn {k}: landed on lane {} instead of parent {}'s lane {}",
+                row.id, conn.to_lane, rows[target].id, rows[target].lane
+            );
+            if k == 0 && conn.from_lane != conn.to_lane {
+                let col_rows = &lane_commit_rows[conn.from_lane as usize];
+                let idx = col_rows.partition_point(|&r| r <= i);
+                if let Some(&mid_row) = col_rows.get(idx) {
+                    assert!(
+                        mid_row >= target,
+                        "seed {seed:#x} cell collision at ({mid_row}, {}): commit {} sits on {}'s in-flight closing connector (row {i} -> {target})",
+                        conn.from_lane,
+                        rows[mid_row].id,
+                        row.id
+                    );
+                }
+            }
+        }
+    }
+}
+
+/// Counts horizontal edge crossings across all live non-vertical connections
+/// using `O(log W)` binary searches over each check row's sorted `active_lanes`.
+fn count_horizontal_crossings(rows: &[VisualCommitRow]) -> (usize, usize) {
+    let mut crossings = 0usize;
+    let mut non_vertical_edges = 0usize;
+    for (i, row) in rows.iter().enumerate() {
+        for conn in &row.connections {
+            if conn.is_dangling || conn.from_lane == conn.to_lane {
+                continue;
+            }
+            non_vertical_edges += 1;
+            let lo = conn.from_lane.min(conn.to_lane);
+            let hi = conn.from_lane.max(conn.to_lane);
+            let check_row = if conn.is_merge {
+                i
+            } else {
+                (i + conn.to_row_offset as usize).min(rows.len() - 1)
+            };
+            let lanes = &rows[check_row].active_lanes;
+            let start = lanes.partition_point(|&col| col <= lo);
+            let end = lanes.partition_point(|&col| col < hi);
+            crossings += end.saturating_sub(start);
+        }
+    }
+    (crossings, non_vertical_edges)
+}
+
+/// Generates a valid, topologically sorted (newest-first) commit DAG with
+/// `total_commits` commits, `concurrent_branches` active side branches,
+/// merges (mainline + cross-branch), and periodic shared-base fork/close bursts.
+fn generate_wide_merge_history(
+    total_commits: usize,
+    concurrent_branches: usize,
+    seed: u64,
+) -> Vec<RawCommitNode> {
+    assert!(total_commits > concurrent_branches * 4 + 32);
+    let mut rng = SplitMix64::new(seed);
+    // Build oldest-to-newest, then reverse so every parent has a strictly
+    // larger row index (valid topological order by construction).
+    let mut oldest_first: Vec<RawCommitNode> = Vec::with_capacity(total_commits);
+    let id_of = |idx: usize| format!("w{idx:06}");
+
+    // Root commit on mainline.
+    oldest_first.push(make_commit(id_of(0), Vec::new()));
+    let mut main_head: usize = 0;
+    let mut shared_bases: Vec<usize> = vec![0];
+    let mut branch_heads: Vec<usize> = vec![0; concurrent_branches];
+
+    // Seed initial branches off the root so all `concurrent_branches` are live early.
+    for b in 0..concurrent_branches {
+        let idx = oldest_first.len();
+        oldest_first.push(make_commit(id_of(idx), vec![id_of(0)]));
+        branch_heads[b] = idx;
+    }
+
+    // Reserve the final `concurrent_branches + 2` slots so every branch has a
+    // live tip near the top of the graph (ensuring peak width >= concurrent_branches).
+    let body_limit = total_commits - (concurrent_branches + 2);
+    while oldest_first.len() < body_limit {
+        let idx = oldest_first.len();
+        let roll = rng.range(100);
+        if roll < 12 {
+            // Advance mainline, merging a random active branch ~half the time.
+            let parents = if roll < 6 {
+                let b = rng.range(concurrent_branches);
+                let b_head = branch_heads[b];
+                if b_head != main_head {
+                    // Re-anchor branch `b` to a shared release base so it creates
+                    // a deferred-close burst when reversed.
+                    let base = shared_bases[rng.range(shared_bases.len())];
+                    branch_heads[b] = base;
+                    vec![id_of(main_head), id_of(b_head)]
+                } else {
+                    vec![id_of(main_head)]
+                }
+            } else {
+                vec![id_of(main_head)]
+            };
+            oldest_first.push(make_commit(id_of(idx), parents));
+            main_head = idx;
+            if shared_bases.len() < 32 && idx % 2048 < 16 {
+                shared_bases.push(main_head);
+            }
+        } else if roll < 18 {
+            // Shared-base burst: re-fork a small wave of branches from the latest
+            // mainline commit so many branches share the same close_target row.
+            let base = main_head;
+            if *shared_bases.last().unwrap_or(&0) != base {
+                shared_bases.push(base);
+                if shared_bases.len() > 16 {
+                    shared_bases.remove(0);
+                }
+            }
+            let wave = (4 + rng.range(6)).min(body_limit - oldest_first.len());
+            for _ in 0..wave {
+                let b = rng.range(concurrent_branches);
+                let c_idx = oldest_first.len();
+                oldest_first.push(make_commit(id_of(c_idx), vec![id_of(base)]));
+                branch_heads[b] = c_idx;
+            }
+        } else if roll < 28 {
+            // Cross-branch merge between two distinct active branches.
+            let b1 = rng.range(concurrent_branches);
+            let mut b2 = rng.range(concurrent_branches);
+            if b2 == b1 {
+                b2 = (b1 + 1) % concurrent_branches;
+            }
+            let p1 = branch_heads[b1];
+            let p2 = branch_heads[b2];
+            let parents = if p1 != p2 {
+                vec![id_of(p1), id_of(p2)]
+            } else {
+                vec![id_of(p1)]
+            };
+            oldest_first.push(make_commit(id_of(idx), parents));
+            branch_heads[b1] = idx;
+        } else {
+            // Linear commit on a random active branch.
+            let b = rng.range(concurrent_branches);
+            let p = branch_heads[b];
+            oldest_first.push(make_commit(id_of(idx), vec![id_of(p)]));
+            branch_heads[b] = idx;
+        }
+    }
+
+    // Finalize all branch tips + mainline tip at the top of the history.
+    for b in 0..concurrent_branches {
+        if oldest_first.len() >= total_commits - 1 {
+            break;
+        }
+        let idx = oldest_first.len();
+        let p = branch_heads[b];
+        oldest_first.push(make_commit(id_of(idx), vec![id_of(p)]));
+        branch_heads[b] = idx;
+    }
+    while oldest_first.len() < total_commits {
+        let idx = oldest_first.len();
+        oldest_first.push(make_commit(id_of(idx), vec![id_of(main_head)]));
+        main_head = idx;
+    }
+
+    oldest_first.reverse();
+    oldest_first
+}
+
+/// Generates a 100k-commit history where `concurrent_closers` (>128) branches
+/// close into shared release base commits amid merges and churn, directly
+/// stressing the Fenwick-tree row occupancy cache on wide graphs.
+fn generate_shared_base_closing_burst(
+    total_commits: usize,
+    concurrent_closers: usize,
+    seed: u64,
+) -> Vec<RawCommitNode> {
+    assert!(total_commits > concurrent_closers * 3 + 64);
+    let mut rng = SplitMix64::new(seed);
+    let mut oldest_first: Vec<RawCommitNode> = Vec::with_capacity(total_commits);
+    let id_of = |idx: usize| format!("sb{idx:06}");
+
+    oldest_first.push(make_commit(id_of(0), Vec::new()));
+    let mut main_head = 0usize;
+
+    // Create 4 shared release base commits spaced across the 100k history,
+    // each with a burst of `concurrent_closers` branches forking from it.
+    let waves = 4usize;
+    let wave_span = (total_commits - concurrent_closers * 2 - 16) / waves;
+    let mut active_tips: Vec<usize> = Vec::with_capacity(concurrent_closers);
+
+    for wave in 0..waves {
+        let base_idx = oldest_first.len();
+        oldest_first.push(make_commit(id_of(base_idx), vec![id_of(main_head)]));
+        main_head = base_idx;
+
+        active_tips.clear();
+        for _ in 0..concurrent_closers {
+            let idx = oldest_first.len();
+            oldest_first.push(make_commit(id_of(idx), vec![id_of(base_idx)]));
+            active_tips.push(idx);
+        }
+
+        let target_len = ((wave + 1) * wave_span).min(total_commits - concurrent_closers - 4);
+        while oldest_first.len() < target_len {
+            let idx = oldest_first.len();
+            let roll = rng.range(100);
+            if roll < 10 {
+                // Mainline commit merging one of the wave's branches.
+                let slot = rng.range(active_tips.len());
+                let merged = active_tips[slot];
+                let parents = if merged != main_head {
+                    vec![id_of(main_head), id_of(merged)]
+                } else {
+                    vec![id_of(main_head)]
+                };
+                oldest_first.push(make_commit(id_of(idx), parents));
+                main_head = idx;
+                // Re-fork that slot from the new mainline commit so width stays
+                // bounded near `concurrent_closers` while the wave's remaining
+                // branches still close into `base_idx`.
+                active_tips[slot] = main_head;
+            } else {
+                let slot = rng.range(active_tips.len());
+                let p = active_tips[slot];
+                oldest_first.push(make_commit(id_of(idx), vec![id_of(p)]));
+                active_tips[slot] = idx;
+            }
+        }
+    }
+
+    // Emit live tips for all `concurrent_closers` at the top so peak width > 128.
+    for tip in &mut active_tips {
+        if oldest_first.len() >= total_commits - 1 {
+            break;
+        }
+        let idx = oldest_first.len();
+        oldest_first.push(make_commit(id_of(idx), vec![id_of(*tip)]));
+        *tip = idx;
+    }
+    while oldest_first.len() < total_commits {
+        let idx = oldest_first.len();
+        oldest_first.push(make_commit(id_of(idx), vec![id_of(main_head)]));
+        main_head = idx;
+    }
+
+    oldest_first.reverse();
+    oldest_first
+}
+
+#[test]
+fn seeded_wide_100k_merge_graphs_preserve_invariants() {
+    const TOTAL_COMMITS: usize = 100_000;
+    const CONCURRENT_BRANCHES: usize = 56;
+    const SEEDS: [u64; 3] = [0x5eed_0001, 0x5eed_0002, 0x5eed_0003];
+
+    for (seed_idx, &seed) in SEEDS.iter().enumerate() {
+        let commits = generate_wide_merge_history(TOTAL_COMMITS, CONCURRENT_BRANCHES, seed);
+        let rows = timed(
+            &format!("wide 100k merge seed {seed:#x}"),
+            Duration::from_secs(30),
+            || LaneSolver::new(12).solve(commits.clone()),
+        );
+        assert_eq!(rows.len(), TOTAL_COMMITS);
+        assert_no_cell_collisions(&rows, seed);
+
+        let peak_width = max_lane_used(&rows) + 1;
+        assert!(
+            peak_width >= 50,
+            "seed {seed:#x}: expected wide >=50-branch graph, got peak_width={peak_width}"
+        );
+        assert!(
+            peak_width <= (CONCURRENT_BRANCHES as u32) * 3,
+            "seed {seed:#x}: unexpected width creep peak_width={peak_width}"
+        );
+
+        let (crossings, non_vertical_edges) = count_horizontal_crossings(&rows);
+        assert!(
+            non_vertical_edges > 0,
+            "seed {seed:#x}: expected non-vertical merge/close edges"
+        );
+        let max_allowed_crossings = non_vertical_edges.saturating_mul(peak_width as usize);
+        assert!(
+            crossings <= max_allowed_crossings,
+            "seed {seed:#x}: crossings {crossings} exceeded upper bound {max_allowed_crossings}"
+        );
+
+        if seed_idx == 0 {
+            let replay = LaneSolver::new(12).solve(commits);
+            assert_eq!(
+                rows, replay,
+                "seed {seed:#x}: wide 100k solve must be deterministic"
+            );
+        }
+    }
+}
+
+#[test]
+fn wide_100k_shared_base_closing_burst_exceeds_128_columns_and_stays_fast() {
+    const TOTAL_COMMITS: usize = 100_000;
+    const CONCURRENT_CLOSERS: usize = 140;
+    const SEED: u64 = 0x5eed_0140;
+
+    let commits = generate_shared_base_closing_burst(TOTAL_COMMITS, CONCURRENT_CLOSERS, SEED);
+    let rows = timed(
+        "wide 100k 140-branch shared-base closing burst",
+        Duration::from_secs(30),
+        || LaneSolver::new(12).solve(commits),
+    );
+    assert_eq!(rows.len(), TOTAL_COMMITS);
+    assert_no_cell_collisions(&rows, SEED);
+
+    let peak_width = max_lane_used(&rows) + 1;
+    assert!(
+        peak_width > 128,
+        "shared-base closing burst must exceed 128 columns (got {peak_width})"
+    );
+    assert!(
+        peak_width <= (CONCURRENT_CLOSERS as u32) * 2,
+        "shared-base closing burst leaked columns (got {peak_width})"
+    );
+
+    let (crossings, non_vertical_edges) = count_horizontal_crossings(&rows);
+    assert!(non_vertical_edges >= CONCURRENT_CLOSERS);
+    assert!(
+        crossings <= non_vertical_edges.saturating_mul(peak_width as usize),
+        "crossings {crossings} exceeded upper bound for {non_vertical_edges} edges at width {peak_width}"
+    );
+}
