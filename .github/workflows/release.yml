@@ -429,6 +429,8 @@ jobs:
       commit: ${{ needs.preflight.outputs.commit }}
       version: ${{ needs.preflight.outputs.version }}
       tag: ${{ inputs.tag || github.ref_name }}
+      # As long as the builds above, so a late "Re-run failed jobs" finds both.
+      retention-days: 7
 
   # Waylode-only headless CLI release archives (`wl`, `wayloded`, `waylode-mcp`,
   # `waylode-hook`, `waylode-ptyd`) built with `--no-default-features` (no GUI,
