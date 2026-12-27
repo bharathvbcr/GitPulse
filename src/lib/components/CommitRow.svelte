@@ -306,10 +306,18 @@
 </script>
 
 <div
-  role="listitem"
-  data-multi-selected={isMultiSelected ? "true" : undefined}
+  role="button"
+  tabindex="0"
+  onclick={handleRowClick}
+  onkeydown={handleKeydown}
+  onfocus={handleFocus}
+  onblur={() => onBlurRow?.()}
   oncontextmenu={handleContextMenu}
-  class="{isCompact ? 'h-[26px] px-2.5 gap-2 text-meta' : 'h-9 px-3 gap-3 text-xs'} flex items-center select-none transition-colors rounded-lg group {isSelected ? 'bg-accent/15 text-textPrimary font-medium ring-1 ring-inset ring-accent/35' : isMultiSelected ? 'bg-accent/10 text-textPrimary ring-1 ring-inset ring-accent/25' : 'hover:bg-surfaceHover text-textPrimary'}"
+  aria-pressed={isSelected || isMultiSelected}
+  data-multi-selected={isMultiSelected ? "true" : undefined}
+  aria-haspopup="menu"
+  aria-expanded={isMenuOpen}
+  class="{isCompact ? 'h-[26px] px-2.5 gap-2 text-meta' : 'h-9 px-3 gap-3 text-xs'} flex items-center cursor-pointer select-none transition-colors rounded-lg group {isSelected ? 'bg-accent/15 text-textPrimary font-medium ring-1 ring-inset ring-accent/35' : isMultiSelected ? 'bg-accent/10 text-textPrimary ring-1 ring-inset ring-accent/25' : 'hover:bg-surfaceHover text-textPrimary'}"
 >
   <!-- Short SHA with interactive Copy Button, or Supernode expand pill -->
   {#if row.supernode}
@@ -350,17 +358,7 @@
        they overflow the row's other three quarters (the summary keeps a
        quarter): a long ref name ellipsizes (see refChipFit), and a chip that
        still does not fit leaves the row whole (see data-row-refs). -->
-  <button
-    type="button"
-    onclick={handleRowClick}
-    onkeydown={handleKeydown}
-    onfocus={handleFocus}
-    onblur={() => onBlurRow?.()}
-    aria-pressed={isSelected || isMultiSelected}
-    aria-haspopup="menu"
-    aria-expanded={isMenuOpen}
-    class="flex min-w-0 flex-1 items-center gap-2 overflow-hidden text-left cursor-pointer bg-transparent border-0 p-0 text-inherit font-inherit"
-  >
+  <div class="flex min-w-0 flex-1 items-center gap-2 overflow-hidden">
     {#if row.supernode}
       <span
         class="gp-chip shrink-0 font-medium"
@@ -473,6 +471,23 @@
       </span>
     {/if}
 
+    {#if row.collapsed_run}
+      <button
+        type="button"
+        class="gp-chip shrink-0 font-mono cursor-pointer hover:brightness-110"
+        data-tone="info"
+        data-collapsed-run={row.collapsed_run.start_id}
+        title="Expand {row.collapsed_run.count} collapsed linear commits ({row.collapsed_run.start_id.slice(0, 7)}..{row.collapsed_run.end_id.slice(0, 7)})"
+        onclick={(e) => {
+          e.stopPropagation();
+          if (row.collapsed_run) onExpandRun?.(row.collapsed_run.start_id);
+        }}
+      >
+        <UnfoldVertical size={10} class="shrink-0" />
+        <span>+{row.collapsed_run.count} linear</span>
+      </button>
+    {/if}
+
     <span class="min-w-[25%] flex-1 basis-0 truncate select-text" title={row.summary || undefined}>{row.summary || "No commit message"}</span>
 
     {#if mergeTarget}
@@ -480,24 +495,7 @@
         Merges into {mergeTarget.id.slice(0, 7)} — {mergeTarget.summary || "no commit message"}
       </span>
     {/if}
-  </button>
-
-  {#if row.collapsed_run}
-    <button
-      type="button"
-      class="gp-chip shrink-0 font-mono cursor-pointer hover:brightness-110"
-      data-tone="info"
-      data-collapsed-run={row.collapsed_run.start_id}
-      title="Expand {row.collapsed_run.count} collapsed linear commits ({row.collapsed_run.start_id.slice(0, 7)}..{row.collapsed_run.end_id.slice(0, 7)})"
-      onclick={(e) => {
-        e.stopPropagation();
-        if (row.collapsed_run) onExpandRun?.(row.collapsed_run.start_id);
-      }}
-    >
-      <UnfoldVertical size={10} class="shrink-0" />
-      <span>+{row.collapsed_run.count} linear</span>
-    </button>
-  {/if}
+  </div>
 
   <!-- Author Name & Relative Date -->
   <span class="{isCompact ? 'text-micro w-24' : 'text-meta w-28'} text-textMuted shrink-0 truncate text-right font-medium select-text">
