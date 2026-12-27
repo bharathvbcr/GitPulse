@@ -534,7 +534,8 @@ describe("annotated but unregistered commands", { timeout: 30_000 }, () => {
     // 631 with cmd_mavi_manvi_status (whether Manvi can run a thread, and on which model).
     // 634 with cmd_github_pr_commits, _pr_compare and _pr_file_content (a pull request's
     // commits, one commit range, and a file's text for context lines).
-      expect(found.size).toBe(634);
+    // 636 with cmd_mavi_discover_sessions and cmd_mavi_search_sessions.
+    expect(found.size).toBe(636);
     expect(found.has("cmd_set_task_planned_symbols")).toBe(true);
     expect(found.has("cmd_list_conflict_proposals")).toBe(true);
     expect(found.has("cmd_worktree_merge_queue_plan")).toBe(true);
@@ -593,6 +594,8 @@ describe("annotated but unregistered commands", { timeout: 30_000 }, () => {
     expect(found.has("cmd_mavi_set_mode")).toBe(true);
     expect(found.has("cmd_mavi_set_model")).toBe(true);
     expect(found.has("cmd_mavi_summarize")).toBe(true);
+    expect(found.has("cmd_mavi_discover_sessions")).toBe(true);
+    expect(found.has("cmd_mavi_search_sessions")).toBe(true);
     expect(found.has("cmd_terminal_set_title")).toBe(true);
     for (const steward of ["status", "save", "set_repo", "run_now"]) {
       expect(found.has(`cmd_manvi_steward_${steward}`)).toBe(true);

@@ -43,6 +43,7 @@ pub mod session;
 mod spend_gate;
 pub mod ssh;
 pub mod summary;
+pub mod transcript_index;
 mod usage_limit;
 pub(crate) mod wire;
 pub(crate) mod worktree;
@@ -2083,6 +2084,32 @@ pub async fn cmd_mavi_summarize(
     let state = state.inner().clone();
     let workbench = workbench.inner().clone();
     off_thread(move || summary::summarize(&state, &workbench, request)).await
+}
+
+/// Scans local Claude, Codex, and Manvi CLI transcript stores (read-only),
+/// incrementally updates the SQLite FTS5 index, and returns discovered sessions.
+///
+/// Not gated on repository trust, as [`cmd_mavi_history`] is not: it spawns no
+/// agent or git process and only reads transcript files with redaction applied.
+#[tauri::command(async)]
+pub async fn cmd_mavi_discover_sessions(
+    request: Option<transcript_index::MaviDiscoverSessionsRequest>,
+) -> Result<Vec<transcript_index::MaviDiscoveredSession>, IpcError> {
+    let req = request.unwrap_or_default();
+    off_thread(move || transcript_index::discover_sessions(req).map_err(CommandError::plain)).await
+}
+
+/// Queries the incremental SQLite FTS5 transcript index across Claude, Codex,
+/// and Manvi sessions, returning BM25-ranked hits with highlighted snippets.
+///
+/// Not gated on repository trust, as [`cmd_mavi_history`] is not: it spawns no
+/// agent or git process and only reads the redacted local index.
+#[tauri::command(async)]
+pub async fn cmd_mavi_search_sessions(
+    request: transcript_index::MaviSearchSessionsRequest,
+) -> Result<Vec<transcript_index::MaviSessionSearchHit>, IpcError> {
+    off_thread(move || transcript_index::search_sessions(request).map_err(CommandError::plain))
+        .await
 }
 
 #[cfg(test)]

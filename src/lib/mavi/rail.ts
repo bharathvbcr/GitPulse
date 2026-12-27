@@ -11,7 +11,90 @@
  * instead, in the parent's group. A family is placed by its most urgent
  * member: a child waiting for an answer brings its parent up with it.
  */
-import { STATUS_LABEL, STATUS_PRIORITY, targetLabel, type ThreadRecord, type ThreadStatus } from "./threads";
+import { backendOf, STATUS_LABEL, STATUS_PRIORITY, targetLabel, type ThreadRecord, type ThreadStatus } from "./threads";
+import type { MaviDiscoveredSession } from "./types";
+
+export interface DiscoveredGroup {
+  readonly label: string;
+  readonly repoRoot: string | null;
+  readonly sessions: readonly MaviDiscoveredSession[];
+}
+
+export interface SnippetPart {
+  readonly text: string;
+  readonly hit: boolean;
+}
+
+/**
+ * Splits an FTS5 snippet with `[[...]]` markers into plain and highlighted
+ * segments so the rail can render `<mark>` safely without `{@html}`.
+ */
+export function parseSnippetParts(snippet: string): SnippetPart[] {
+  if (!snippet) return [];
+  const parts: SnippetPart[] = [];
+  const re = /\[\[([\s\S]*?)\]\]/g;
+  let last = 0;
+  let match: RegExpExecArray | null;
+  while ((match = re.exec(snippet)) !== null) {
+    if (match.index > last) {
+      parts.push({ text: snippet.slice(last, match.index), hit: false });
+    }
+    if (match[1]) {
+      parts.push({ text: match[1], hit: true });
+    }
+    last = re.lastIndex;
+  }
+  if (last < snippet.length) {
+    parts.push({ text: snippet.slice(last), hit: false });
+  }
+  return parts;
+}
+
+function normRoot(path: string | null | undefined): string {
+  if (!path) return "";
+  return path.trim().replace(/[\\/]+$/, "");
+}
+
+/**
+ * Groups discovered external CLI sessions by repository/workspace, excluding
+ * sessions that already exist as a tracked Mavi `ThreadRecord`.
+ */
+export function groupDiscoveredSessions(
+  sessions: readonly MaviDiscoveredSession[],
+  records: readonly ThreadRecord[],
+  query = "",
+): DiscoveredGroup[] {
+  const existing = new Set<string>();
+  for (const r of records) {
+    if (!r.conversationId) continue;
+    const root = r.target.kind === "local" ? normRoot(r.target.root) : "";
+    existing.add(`${backendOf(r)}:${r.conversationId.toLowerCase()}:${root}`);
+  }
+  const tokens = query.trim().toLowerCase().split(/\s+/).filter(Boolean);
+  const groups = new Map<string, { label: string; repoRoot: string | null; sessions: MaviDiscoveredSession[] }>();
+
+  for (const session of sessions) {
+    const root = normRoot(session.repoRoot);
+    const dedupKey = `${session.backend}:${session.resumeId.toLowerCase()}:${root}`;
+    if (existing.has(dedupKey)) continue;
+    const label = root ? targetLabel({ kind: "local", root }) : "External sessions";
+    if (tokens.length > 0) {
+      const haystack = `${session.title} ${label} ${session.backend} ${session.resumeId}`.toLowerCase();
+      if (!tokens.every((t) => haystack.includes(t))) continue;
+    }
+    const groupKey = root || "__external__";
+    const group = groups.get(groupKey) ?? { label, repoRoot: root || null, sessions: [] };
+    group.sessions.push(session);
+    groups.set(groupKey, group);
+  }
+
+  return [...groups.values()]
+    .map((group) => ({
+      ...group,
+      sessions: [...group.sessions].sort((a, b) => b.updatedAtMs - a.updatedAtMs),
+    }))
+    .sort((a, b) => (b.sessions[0]?.updatedAtMs ?? 0) - (a.sessions[0]?.updatedAtMs ?? 0));
+}
 
 export interface RailRow {
   readonly record: ThreadRecord;

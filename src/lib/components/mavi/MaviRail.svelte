@@ -28,8 +28,9 @@
   import { DELEGATION_STATUS_LABEL, DELEGATIONS_UNKNOWN } from "../../mavi/delegation";
   import { acpLaunchers } from "../../mavi/launchers.svelte";
   import { conversationKeptBy, providerLabel } from "../../mavi/providers";
-  import { railGroups } from "../../mavi/rail";
-  import { backendOf, STATUS_LABEL, statusTone, type ThreadRecord, type ThreadStatus } from "../../mavi/threads";
+  import { groupDiscoveredSessions, parseSnippetParts, railGroups } from "../../mavi/rail";
+  import { backendOf, STATUS_LABEL, statusTone, targetLabel, type ThreadRecord, type ThreadStatus } from "../../mavi/threads";
+  import type { MaviDiscoveredSession } from "../../mavi/types";
   import { formatAge } from "../../storage/format";
   import { createAdaptiveTimer } from "../../runtime/adaptiveTimer";
   import MaviMessageSearch from "./MaviMessageSearch.svelte";
@@ -48,8 +49,52 @@
 
   let query = $state("");
   let messageSearch: ReturnType<typeof MaviMessageSearch> | undefined = $state();
+  let adoptingId = $state<string | null>(null);
 
   let groups = $derived(railGroups(maviStore.records, (record) => maviStore.status(record), query));
+  let discoveredGroups = $derived(groupDiscoveredSessions(maviStore.discoveredSessions, maviStore.records, query));
+  let trimmedQuery = $derived(query.trim());
+
+  $effect(() => {
+    const q = trimmedQuery;
+    if (!q) {
+      maviStore.clearSearch();
+      return;
+    }
+    const timer = setTimeout(() => {
+      void maviStore.searchSessions(q);
+    }, 150);
+    return () => clearTimeout(timer);
+  });
+
+  async function openOrAdoptSession(session: MaviDiscoveredSession) {
+    const normRoot = session.repoRoot?.trim().replace(/[\\/]+$/, "") ?? "";
+    const existing = maviStore.records.find(
+      (r) =>
+        backendOf(r) === session.backend &&
+        r.conversationId?.toLowerCase() === session.resumeId.toLowerCase() &&
+        (!normRoot || (r.target.kind === "local" && r.target.root.replace(/[\\/]+$/, "") === normRoot)),
+    );
+    if (existing) {
+      onOpen(existing.key);
+      return;
+    }
+    if (!session.repoRoot) return;
+    adoptingId = session.sourcePath;
+    try {
+      const key = await maviStore.adopt({
+        root: session.repoRoot,
+        conversationId: session.resumeId,
+        mode: "ask",
+        title: session.title,
+        backend: session.backend,
+        launcherId: session.launcherId,
+      });
+      onOpen(key);
+    } finally {
+      adoptingId = null;
+    }
+  }
 
   let renaming = $state<string | null>(null);
   let draftTitle = $state("");
@@ -202,7 +247,38 @@
     </div>
   {/if}
   <div class="flex-1 min-h-0 overflow-y-auto py-1">
-    {#if maviStore.records.length === 0}
+    {#if trimmedQuery.length > 0 && maviStore.searchHits.length > 0}
+      <div class="mavi-section-label gp-label" data-testid="mavi-search-hits-heading">
+        Transcript matches ({maviStore.searchHits.length})
+      </div>
+      <ul data-testid="mavi-search-hits">
+        {#each maviStore.searchHits as hit (hit.sourcePath)}
+          <li class="mavi-thread">
+            <button
+              type="button"
+              class="mavi-thread-row rounded-lg flex flex-col gap-1 w-full text-left"
+              data-testid="mavi-search-hit"
+              disabled={adoptingId === hit.sourcePath}
+              onclick={() => void openOrAdoptSession(hit)}
+            >
+              <span class="flex items-center gap-1.5 text-xs text-textPrimary min-w-0 w-full">
+                <span class="truncate min-w-0 flex-1 font-medium">{hit.title}</span>
+                <MaviProviderIcon backend={hit.backend} size={11} label={providerLabel(hit.backend, hit.launcherId, acpLaunchers.profiles)} />
+              </span>
+              <span class="mavi-snippet text-micro text-textMuted" data-testid="mavi-search-snippet">
+                {#each parseSnippetParts(hit.snippet) as part}
+                  {#if part.hit}<mark class="mavi-snippet-hit">{part.text}</mark>{:else}{part.text}{/if}
+                {/each}
+              </span>
+              <span class="block text-micro text-textMuted">
+                {hit.repoRoot ? targetLabel({ kind: "local", root: hit.repoRoot }) : "External"}{hit.updatedAtMs ? ` · ${age(hit.updatedAtMs)}` : ""}
+              </span>
+            </button>
+          </li>
+        {/each}
+      </ul>
+    {/if}
+    {#if maviStore.records.length === 0 && discoveredGroups.length === 0 && maviStore.searchHits.length === 0}
       <div class="flex flex-col items-center text-center px-4 py-8 gap-2">
         <span class="mavi-empty-badge flex items-center justify-center rounded-xl text-textMuted">
           <MessagesSquare size={16} aria-hidden="true" />
@@ -210,10 +286,10 @@
         <p class="text-xs font-medium text-textPrimary">No threads yet</p>
         <p class="text-meta text-textMuted">A thread is one conversation with an agent in one repository or on one host.</p>
       </div>
-    {:else if groups.length === 0}
+    {:else if trimmedQuery.length > 0 && groups.length === 0 && discoveredGroups.length === 0 && maviStore.searchHits.length === 0 && !maviStore.searching}
       <div class="px-3 py-4 text-meta text-textMuted">
-        <p>No threads match “{query.trim()}”.</p>
-        <button class="gp-btn mt-1.5" data-variant="ghost" onclick={() => (query = "")}>Clear filter</button>
+        <p>No threads or transcripts match “{trimmedQuery}”.</p>
+        <button class="gp-btn mt-1.5" data-variant="ghost" onclick={() => (query = "")}>Clear search</button>
       </div>
     {/if}
     {#each groups as group (group.label + group.ssh)}
@@ -317,6 +393,42 @@
     {#if onOpenHit && maviStore.records.length >= 6}
       <MaviMessageSearch bind:this={messageSearch} {query} {onOpenHit} />
     {/if}
+    {#if discoveredGroups.length > 0}
+      <div class="mavi-discovered-section" data-testid="mavi-discovered-sessions">
+        <div class="mavi-section-label gp-label">Discovered CLI sessions</div>
+        {#each discoveredGroups as dgroup (dgroup.repoRoot ?? "__external__")}
+          <div class="mavi-group-label flex items-center gap-1.5 gp-label">
+            <Laptop size={11} aria-hidden="true" />
+            <span class="truncate" title={dgroup.repoRoot ?? dgroup.label}>{dgroup.label}</span>
+          </div>
+          <ul>
+            {#each dgroup.sessions as session (session.sourcePath)}
+              <li class="mavi-thread">
+                <button
+                  type="button"
+                  class="mavi-thread-row rounded-lg flex items-start gap-2 w-full text-left"
+                  data-testid="mavi-discovered-item"
+                  disabled={adoptingId === session.sourcePath || !session.repoRoot}
+                  title={session.repoRoot ? `Resume in ${session.repoRoot}` : "Repository path unavailable"}
+                  onclick={() => void openOrAdoptSession(session)}
+                >
+                  <span class="mavi-dot mt-1.5" data-tone="muted" aria-hidden="true"></span>
+                  <span class="min-w-0 flex-1">
+                    <span class="flex items-center gap-1.5 text-xs text-textPrimary min-w-0">
+                      <span class="truncate min-w-0">{session.title}</span>
+                      <MaviProviderIcon backend={session.backend} size={11} label={providerLabel(session.backend, session.launcherId, acpLaunchers.profiles)} />
+                    </span>
+                    <span class="block text-micro text-textMuted">
+                      {adoptingId === session.sourcePath ? "Resuming…" : `${session.turnCount} ${session.turnCount === 1 ? "turn" : "turns"}`}{session.updatedAtMs ? ` · ${age(session.updatedAtMs)}` : ""}
+                    </span>
+                  </span>
+                </button>
+              </li>
+            {/each}
+          </ul>
+        {/each}
+      </div>
+    {/if}
   </div>
 </nav>
 
@@ -348,6 +460,29 @@
   }
   .mavi-group-label {
     padding: 10px 12px 4px;
+  }
+  .mavi-section-label {
+    padding: 10px 12px 2px;
+    color: rgb(var(--c-text-muted));
+  }
+  .mavi-discovered-section {
+    margin-top: 8px;
+    padding-top: 4px;
+    border-top: 1px solid var(--gp-edge-soft);
+  }
+  .mavi-snippet {
+    display: -webkit-box;
+    -webkit-line-clamp: 2;
+    line-clamp: 2;
+    -webkit-box-orient: vertical;
+    overflow: hidden;
+    line-height: 1.35;
+  }
+  .mavi-snippet-hit {
+    background: rgb(var(--c-accent) / 0.22);
+    color: rgb(var(--c-text-primary));
+    border-radius: var(--gp-r-xs);
+    padding: 0 2px;
   }
   .mavi-thread {
     position: relative;
