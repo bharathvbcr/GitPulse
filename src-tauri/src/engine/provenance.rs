@@ -298,7 +298,7 @@ fn write_note(
 /// The third case used to be folded into the second. A commit whose note could
 /// not be read is *unexamined*, not *unverified*, and answering `None` for it
 /// puts a confident "no verification" badge on a commit that carries one.
-fn read_note<T: DeserializeOwned>(
+fn read_note<T: StoredNote>(
     repo: &Path,
     notes_ref: &str,
     commit_sha: &str,
@@ -334,38 +334,77 @@ fn read_note<T: DeserializeOwned>(
     decode_note(notes_ref, commit_sha, &run.stdout)
 }
 
+/// A note that can share its commit with others of its kind: a union merge of
+/// two notes refs (`cat_sort_uniq`) keeps one line for each.
+trait StoredNote: DeserializeOwned {
+    /// What decides between them, the greater one winning: when it was written,
+    /// then whether it is the one to believe at the same moment.
+    fn precedence(&self) -> (i64, bool);
+}
+
+impl StoredNote for VerificationNote {
+    /// At the same moment, what is not a full pass wins.
+    fn precedence(&self) -> (i64, bool) {
+        (self.verified_at, !self.passed_in_full())
+    }
+}
+
+impl StoredNote for SessionEpisodeNote {
+    /// At the same moment, a recorded session wins over a claimed one.
+    fn precedence(&self) -> (i64, bool) {
+        (self.created_at, !self.is_trailer_claim())
+    }
+}
+
 /// A note's bytes as this app's JSON. One owner for `notes show` and for a
 /// blob read in a batch, so the two can never disagree about a note.
 ///
-/// When `git notes merge -s cat_sort_uniq` merges two distinct notes on the
-/// same commit, each note occupies its own line. If whole-payload JSON parsing
-/// fails, fall back to the last non-empty JSON line that decodes cleanly.
-fn decode_note<T: DeserializeOwned>(
+/// Where a merge left several notes on the commit, one on each line, the newest
+/// counts ([`StoredNote::precedence`]); the order of the lines says nothing,
+/// because the merge sorts them by their bytes. A line that does not decode is
+/// an error, as it could be the one that counts.
+fn decode_note<T: StoredNote>(
     notes_ref: &str,
     commit_sha: &str,
     bytes: &[u8],
 ) -> Result<Option<T>, CommandError> {
     let text = String::from_utf8_lossy(bytes);
-    let trimmed = text.trim();
-    match serde_json::from_str::<T>(trimmed) {
-        Ok(note) => Ok(Some(note)),
-        Err(first_err) => {
-            if trimmed.contains('\n') {
-                for line in trimmed.lines().rev() {
-                    let candidate = line.trim();
-                    if candidate.is_empty() {
-                        continue;
-                    }
-                    if let Ok(note) = serde_json::from_str::<T>(candidate) {
-                        return Ok(Some(note));
-                    }
-                }
-            }
-            Err(CommandError::from(format!(
-                "the note on {notes_ref} for {commit_sha} did not decode: {first_err}"
-            )))
+    let whole = match serde_json::from_str::<T>(text.trim()) {
+        Ok(note) => return Ok(Some(note)),
+        Err(error) => error,
+    };
+    let undecoded = |error: serde_json::Error| {
+        CommandError::from(format!(
+            "the note on {notes_ref} for {commit_sha} did not decode: {error}"
+        ))
+    };
+    let lines: Vec<&str> = text
+        .lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty())
+        .collect();
+    if lines.len() < 2 {
+        return Err(undecoded(whole));
+    }
+    let mut newest: Option<T> = None;
+    for line in lines {
+        let note = serde_json::from_str::<T>(line).map_err(undecoded)?;
+        if newest
+            .as_ref()
+            .is_none_or(|kept| note.precedence() > kept.precedence())
+        {
+            newest = Some(note);
         }
     }
+    Ok(newest)
+}
+
+/// [`decode_note`] for a session note another reader took from the object store.
+pub(crate) fn decode_session_note(
+    commit_sha: &str,
+    bytes: &[u8],
+) -> Result<Option<SessionEpisodeNote>, CommandError> {
+    decode_note(SESSION_NOTES_REF, commit_sha, bytes)
 }
 
 /// What [`read_note_blobs`] expects at each id it is asked for.
@@ -3314,7 +3353,7 @@ impl NoteSource {
         }
     }
 
-    fn read<T: DeserializeOwned>(
+    fn read<T: StoredNote>(
         &self,
         repo: &Path,
         notes_ref: &str,
@@ -4079,6 +4118,75 @@ mod batch_tests {
             "the batch must say why, got {:?}",
             batched.unmeasured_reason
         );
+    }
+
+    /// Two notes on one commit, merged by git's own union: its lines are in the
+    /// order of their bytes, where `failed` comes before `passed`.
+    #[test]
+    fn the_newest_of_two_merged_notes_counts_and_a_failure_wins_a_tie() {
+        let note = |verdict: &str, verified_at: i64| VerificationNote {
+            verdict: verdict.into(),
+            verified_at,
+            checked_by: "ci".into(),
+            task_id: None,
+            details: None,
+            tree_oid: None,
+        };
+        for (ours, theirs, counts) in [
+            (note("failed", 200), note("passed", 100), "failed"),
+            (note("passed", 300), note("failed", 200), "passed"),
+            (note("passed", 200), note("failed", 200), "failed"),
+        ] {
+            // A repository of its own: a merge compares with the one before.
+            let repo = Repo::new(1);
+            let sha = repo.rev("HEAD");
+            let theirs = serde_json::to_string(&theirs).unwrap();
+            let other = "refs/notes/remotes/origin/gitpulse/verification";
+            write_note(repo.path(), other, &sha, &theirs).expect("their note");
+            write_verification_note(repo.as_str(), &sha, &ours).expect("our note");
+            repo.git(&[
+                "notes",
+                "--ref=refs/notes/gitpulse/verification",
+                "merge",
+                "-q",
+                "-s",
+                "cat_sort_uniq",
+                other,
+            ]);
+            let read = read_verification_note(repo.as_str(), &sha)
+                .expect("both lines decode")
+                .expect("a note");
+            assert_eq!(read.verdict, counts, "ours {ours:?}, theirs {theirs}");
+            let row = freshness_batch(repo.as_str(), std::slice::from_ref(&sha), Some("main"))
+                .pop()
+                .expect("one");
+            assert_eq!(row.verified, counts == "passed", "{row:?}");
+        }
+    }
+
+    /// A line nobody can read could be the newer failure, so what is left is
+    /// not an answer.
+    #[test]
+    fn a_merged_note_with_a_line_that_does_not_decode_is_unreadable() {
+        let passed = r#"{"verdict":"passed","verified_at":100,"checked_by":"ci","task_id":null,"details":null}"#;
+        let bytes = format!("not json\n{passed}\n");
+        let read = decode_note::<VerificationNote>(VERIFICATION_NOTES_REF, "abc", bytes.as_bytes());
+        assert!(read.unwrap_err().contains("did not decode"));
+    }
+
+    /// A session only the commit message claims does not hide a recorded one.
+    #[test]
+    fn a_recorded_session_wins_over_a_claimed_one_of_the_same_moment() {
+        let line = |session: &str, attribution: &str| {
+            format!(
+                r#"{{"session_id":"{session}","actor_kind":"agent","transcript_path":null,"created_at":5,"summary":null,"attribution":"{attribution}"}}"#
+            )
+        };
+        let recorded = line("a", ATTRIBUTION_RECORDED);
+        let claimed = line("b", ATTRIBUTION_TRAILER);
+        let bytes = format!("{recorded}\n{claimed}\n");
+        let read = decode_session_note("abc", bytes.as_bytes()).unwrap();
+        assert_eq!(read.expect("a note").session_id, "a");
     }
 
     /// The resolution cap is exercised at a size a test can build, and rows

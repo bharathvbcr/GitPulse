@@ -58,8 +58,8 @@ use crate::engine::object_quarantine::{
 };
 use crate::engine::process::{BoundedRun, StreamingChild, DEFAULT_TIMEOUT};
 use crate::engine::provenance::{
-    read_commit_trailer_session, read_session_note, write_session_note, SessionEpisodeNote,
-    ATTRIBUTION_TRAILER, SESSION_NOTES_REF,
+    decode_session_note, read_commit_trailer_session, read_session_note, write_session_note,
+    SessionEpisodeNote, ATTRIBUTION_TRAILER, SESSION_NOTES_REF,
 };
 use crate::engine::sqlite_wal::{enter_wal, LEDGER_WAL_PATIENCE};
 use crate::harness::{GateArgv, HostRoute};
@@ -9718,8 +9718,7 @@ impl QuarantineGix {
             // A subtree that cannot be read is not "no note": git is asked.
             if let Some(entry) = tree.lookup_entry_by_path(Path::new(rel)).ok()? {
                 let obj = entry.object().ok()?;
-                let note = serde_json::from_slice::<SessionEpisodeNote>(&obj.data).ok();
-                return Some(note);
+                return Some(decode_session_note(commit_oid, &obj.data).unwrap_or(None));
             }
         }
         Some(None)
