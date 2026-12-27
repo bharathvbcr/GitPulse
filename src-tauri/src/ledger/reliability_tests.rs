@@ -583,6 +583,49 @@ fn a_state_file_that_never_settles_is_an_error() {
     assert_eq!(found.unwrap_err().code, "state_path_changed");
 }
 
+/// A file that stays unreadable is refused with what it said, never taken for
+/// absent. Windows looks again first, within the same bound, because a denial
+/// there can be a deletion under way.
+#[test]
+fn a_state_file_that_stays_unreadable_is_refused() {
+    let (_dir, repo) = repo_dir();
+    drop(open(&ledger_path(&repo)).unwrap());
+    let shm = ledger_path(&repo).with_extension("sqlite-shm");
+    std::fs::write(&shm, b"").unwrap();
+    // ERROR_ACCESS_DENIED on Windows, EACCES elsewhere.
+    let denial = if cfg!(windows) { 5 } else { 13 };
+    let mut looks = 0;
+    let found = checked_state_file_metadata_with(&shm, Some(Path::new(&repo)), |_| {
+        looks += 1;
+        Err(std::io::Error::from_raw_os_error(denial))
+    });
+    let error = found.unwrap_err();
+    assert_eq!(error.code, "state_path_unreadable", "{error:?}");
+    assert!(error.message.starts_with("resolve "), "{error:?}");
+    assert_eq!(looks, if cfg!(windows) { 64 } else { 1 });
+}
+
+/// While its deletion is under way Windows denies access to a file. It is looked
+/// at again, and once it has gone it is absent.
+#[cfg(windows)]
+#[test]
+fn a_state_file_whose_deletion_is_not_over_is_looked_at_again() {
+    let (_dir, repo) = repo_dir();
+    drop(open(&ledger_path(&repo)).unwrap());
+    let shm = ledger_path(&repo).with_extension("sqlite-shm");
+    std::fs::write(&shm, b"").unwrap();
+    let mut looks = 0;
+    let found = checked_state_file_metadata_with(&shm, Some(Path::new(&repo)), |path| {
+        looks += 1;
+        if looks == 3 {
+            std::fs::remove_file(path).unwrap();
+        }
+        Err(std::io::Error::from_raw_os_error(5))
+    });
+    assert!(found.unwrap().is_none());
+    assert_eq!(looks, 3);
+}
+
 /// Windows answers with a name of its own for a file that is deleted while its path
 /// is resolved. That file is gone; the next look says what is there now. A path that
 /// only looks similar is outside the repository like any other.
