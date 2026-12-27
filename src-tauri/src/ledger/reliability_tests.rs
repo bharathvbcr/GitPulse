@@ -583,6 +583,68 @@ fn a_state_file_that_never_settles_is_an_error() {
     assert_eq!(found.unwrap_err().code, "state_path_changed");
 }
 
+/// The path Windows gives for a file that is deleted between being opened and
+/// being asked for its name is one inside the volume's `$Extend\$Deleted`.
+#[cfg(windows)]
+#[test]
+fn a_state_file_deleted_while_it_is_resolved_is_absent() {
+    let (_dir, repo) = repo_dir();
+    drop(open(&ledger_path(&repo)).unwrap());
+    let shm = ledger_path(&repo).with_extension("sqlite-shm");
+    std::fs::write(&shm, b"").unwrap();
+    let deleted = PathBuf::from(r"\\?\C:\$Extend\$Deleted\0002000000012F3C5A3B1D2E");
+    let found = checked_state_file_metadata_with(&shm, Some(Path::new(&repo)), |path| {
+        std::fs::remove_file(path).unwrap();
+        Ok(deleted.clone())
+    });
+    assert!(found.unwrap().is_none());
+
+    // One that is still there at every look is never let through.
+    std::fs::write(&shm, b"").unwrap();
+    let found =
+        checked_state_file_metadata_with(&shm, Some(Path::new(&repo)), |_| Ok(deleted.clone()));
+    assert_eq!(found.unwrap_err().code, "state_path_changed");
+
+    // Any other place outside is an escape, also one that only looks like it.
+    for outside in [
+        r"\\?\C:\elsewhere",
+        r"\\?\C:\a\$Extend\$Deleted\1",
+        r"\\?\C:\$Extend\x",
+    ] {
+        let found = checked_state_file_metadata_with(&shm, Some(Path::new(&repo)), |_| {
+            Ok(PathBuf::from(outside))
+        });
+        assert_eq!(found.unwrap_err().code, "state_path_escape", "{outside}");
+    }
+}
+
+/// While its deletion is under way Windows denies access to a file. That is
+/// looked at again, and one that stays denied keeps its own error.
+#[cfg(windows)]
+#[test]
+fn a_state_file_whose_deletion_is_not_over_is_looked_at_again() {
+    let (_dir, repo) = repo_dir();
+    drop(open(&ledger_path(&repo)).unwrap());
+    let shm = ledger_path(&repo).with_extension("sqlite-shm");
+    std::fs::write(&shm, b"").unwrap();
+    let denied = || Err(std::io::Error::from_raw_os_error(5));
+    let found = checked_state_file_metadata_with(&shm, Some(Path::new(&repo)), |_| denied());
+    let error = found.unwrap_err();
+    assert_eq!(error.code, "state_path_unreadable", "{error:?}");
+    assert!(error.message.contains("os error 5"), "{error:?}");
+
+    let mut looks = 0;
+    let found = checked_state_file_metadata_with(&shm, Some(Path::new(&repo)), |path| {
+        looks += 1;
+        if looks == 3 {
+            std::fs::remove_file(path).unwrap();
+        }
+        denied()
+    });
+    assert!(found.unwrap().is_none());
+    assert_eq!(looks, 3);
+}
+
 /// Several writers meeting a ledger that does not exist yet all open it. The
 /// journal-mode switch to WAL can answer `database is locked` at once, without
 /// consulting the busy handler, when another connection is switching the same
