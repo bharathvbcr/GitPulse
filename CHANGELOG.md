@@ -598,8 +598,8 @@ released version needs a heading of the form `## [x.y.z] - YYYY-MM-DD` (or
 
 - **The release workflow compiles the two macOS architectures side by side.** The
   macOS build was one job that compiled arm64 and then x86_64: 189m05s in the
-  December attempt at this release (run 47635513607), the longest job of the release. It is now three
-  jobs. One builds the frontend once, two compile one architecture each against
+  6 December attempt at this release (run 47635513607), its longest job. It is
+  now three jobs. One builds the frontend once, two compile one architecture each against
   that frontend, and one stitches the binaries and bundles the app without
   compiling. In two trial runs of those jobs the compiles took 117 and 98 minutes,
   then 89 and 95, so the macOS build takes about as long as its slower
@@ -610,7 +610,7 @@ released version needs a heading of the form `## [x.y.z] - YYYY-MM-DD` (or
 
 - **The release workflow runs its tests beside the platform builds, not in front
   of them.** Pre-flight used to run every gate and the full test suites before any
-  build started: 86 minutes in that attempt (run 47635513607), followed by a
+  build started: 86 minutes on 6 December (run 47635513607), followed by a
   189-minute macOS build. Pre-flight is now only the tag identity, version and
   changelog checks (9 seconds in that run). A new `tests` job runs the gates and
   suites while the build jobs run. The build jobs hold no token and only
@@ -1049,8 +1049,8 @@ released version needs a heading of the form `## [x.y.z] - YYYY-MM-DD` (or
 - **The release workflow can attach its checksums and SBOMs.** The step that adds
   `SHA256SUMS.txt` and the two SBOMs to the draft sent each file to GitHub's upload
   host with `gh api --input -`. `gh` sends a piped body without a `Content-Length`,
-  and the upload host answers `400 Bad Content-Length`, so the December attempt at this release
-  built and uploaded all ten installers and then failed at this step on every
+  and the upload host answers `400 Bad Content-Length`, so the 6 December
+  attempt at this release built and uploaded all ten installers and then failed at this step on every
   attempt (run 47635513607). The three files were attached outside the workflow.
   The step now sends each body from a temporary file, as the installer upload
   already did. A GitHub call that fails after its status line is printed now
@@ -1059,8 +1059,8 @@ released version needs a heading of the form `## [x.y.z] - YYYY-MM-DD` (or
 
 - **The release workflow's macOS leg has its own limit, sized for a cold universal
   build.** The build matrix shared one 90-minute limit, and the macOS leg of
-  the first attempt at this release was cancelled at it. A cold universal build at the release profile's
-  single codegen unit later measured 139 minutes (two passes of 73 and 63 minutes
+  the first attempt at this release was cancelled at it. A cold universal build at
+  the release profile's single codegen unit later measured 139 minutes (two passes of 73 and 63 minutes
   on a 7 GiB runner). Each matrix leg
   now sets `limit`: macOS 240, the others 90. Pre-flight, which took 100 of its
   120 minutes in that release run, now has 180. The macOS installers of that attempt
