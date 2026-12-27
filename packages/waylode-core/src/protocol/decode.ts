@@ -229,6 +229,7 @@ export function decodeControlPlaneEvent(value: unknown): ControlPlaneEvent | nul
         paired_devices: list(e.paired_devices, `${type}.paired_devices`).map((d, i) =>
           check(d, { device_id: "string" }, `${type}.paired_devices[${i}]`),
         ),
+        mavi_chat_enabled: e.mavi_chat_enabled === true,
       } as unknown as ControlPlaneEvent;
     case "session_delta":
       return { ...e, session: session(e.session, `${type}.session`) } as ControlPlaneEvent;

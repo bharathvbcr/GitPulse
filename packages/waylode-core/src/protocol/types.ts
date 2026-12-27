@@ -392,6 +392,8 @@ export type ControlPlaneEvent =
       /** Authoritative: a grant missing here is gone. */
       pty_grants?: PtyConsentGrant[];
       paired_devices?: PairedDeviceInfo[];
+      /** Whether this host lets a phone use Mavi chat; absent means no. */
+      mavi_chat_enabled?: boolean;
       generated_at_ms: number;
     }
   | {

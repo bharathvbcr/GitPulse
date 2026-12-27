@@ -1092,6 +1092,7 @@ fn kat_pinned_golden_digest_and_uniffi_tunnel_roundtrip() {
             probe_gaps: vec![],
             pty_grants: vec![],
             paired_devices: vec![],
+            mavi_chat_enabled: false,
             generated_at_ms: 1_800_000_005_000,
         },
         ControlPlaneEvent::ApprovalResolved {
@@ -1553,11 +1554,16 @@ fn a_snapshot_from_a_host_without_the_optional_lists_still_decodes() {
         probe_gaps,
         pty_grants,
         paired_devices,
+        mavi_chat_enabled,
         ..
     } = event
     else {
         panic!("snapshot expected");
     };
+    assert!(
+        !mavi_chat_enabled,
+        "a host that does not say so has Mavi chat off"
+    );
     assert!(probe_gaps.is_empty() && pty_grants.is_empty() && paired_devices.is_empty());
 }
 
@@ -1643,4 +1649,73 @@ fn kat_mavi_control_plane_events_roundtrip_and_64kib_cap() {
         assert!(encode_control_plane_event_bounded(&ev).is_ok());
     }
     assert_eq!(chunks.concat(), big_patch);
+}
+
+#[test]
+fn mavi_entries_that_do_not_fit_a_frame_become_json_markers_and_deltas_are_left_out() {
+    use waylode_protocol::wire::{
+        chunk_mavi_entries, encode_control_plane_event_bounded, MaviWireEntry,
+        MAX_MAVI_CONTROL_PAYLOAD_BYTES,
+    };
+    let entry = |seq, line: String| MaviWireEntry {
+        seq,
+        line,
+        at_ms: 1,
+    };
+    // Mostly quotes, so that encoding it doubles its size: under the budget as
+    // text, over it as JSON.
+    let escaped = json!({"type": "assistant", "text": "\"".repeat(25_000)}).to_string();
+    assert!(escaped.len() < MAX_MAVI_CONTROL_PAYLOAD_BYTES);
+    let batches = chunk_mavi_entries(
+        &[
+            entry(1, r#"{"type":"mavi_user","text":"hi"}"#.into()),
+            entry(
+                2,
+                r#"{"type":"stream_event","event":{"text":"half a sec"}}"#.into(),
+            ),
+            entry(3, escaped),
+            entry(4, r#"{"type":"mavi_user","text":"bye"}"#.into()),
+        ],
+        usize::MAX,
+    );
+    for batch in &batches {
+        encode_control_plane_event_bounded(&ControlPlaneEvent::MaviEventBatch {
+            thread_id: "mavi-1".into(),
+            entries: batch.clone(),
+        })
+        .expect("every batch fits a frame");
+    }
+    let sent: Vec<_> = batches.concat();
+    assert_eq!(sent.iter().map(|e| e.seq).collect::<Vec<_>>(), [1, 3, 4]);
+    let marker: Value = serde_json::from_str(&sent[1].line).expect("still JSON");
+    assert_eq!(marker["type"], "mavi_truncated");
+    assert_eq!(marker["original_type"], "assistant");
+}
+
+#[test]
+fn a_patch_of_escaped_characters_is_split_into_full_chunks() {
+    use waylode_protocol::wire::{chunk_mavi_diff_patch, MAX_MAVI_CONTROL_PAYLOAD_BYTES};
+    for unit in [
+        "\u{1}", "\"", "\\", "\n", "\u{8}", "\u{c}", "\u{7f}", "\u{2028}", "é",
+    ] {
+        let patch = unit.repeat(100_000);
+        let chunks = chunk_mavi_diff_patch(&patch, MAX_MAVI_CONTROL_PAYLOAD_BYTES);
+        assert_eq!(chunks.concat(), patch, "{unit:?}");
+        let sizes: Vec<usize> = chunks
+            .iter()
+            .map(|c| serde_json::to_vec(c).unwrap().len())
+            .collect();
+        assert!(
+            sizes.iter().all(|n| *n <= MAX_MAVI_CONTROL_PAYLOAD_BYTES),
+            "{unit:?}"
+        );
+        // Every chunk but the last is nearly full.
+        assert!(
+            sizes[..sizes.len() - 1]
+                .iter()
+                .all(|n| *n > MAX_MAVI_CONTROL_PAYLOAD_BYTES - 8),
+            "{unit:?}"
+        );
+    }
+    assert_eq!(chunk_mavi_diff_patch("", 1024), [""]);
 }

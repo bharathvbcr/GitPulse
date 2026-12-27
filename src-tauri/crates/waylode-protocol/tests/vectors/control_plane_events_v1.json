@@ -40,6 +40,7 @@
         "generated_at_ms": 1800000005000,
         "host_epoch": 9,
         "host_id": "dev_host_01",
+        "mavi_chat_enabled": true,
         "open_approvals": [
           {
             "channel": "presence_gated_hook",

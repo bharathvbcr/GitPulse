@@ -751,45 +751,70 @@ pub struct MaviWireEntry {
     pub at_ms: u64,
 }
 
-/// Serializes a [`ControlPlaneEvent`] and enforces the `MAX_CONTROL_FRAME_BYTES` (64 KiB) cap.
+/// Serializes a [`ControlPlaneEvent`], refusing one the tunnel would not carry
+/// ([`crate::crypto::MAX_TUNNEL_PLAINTEXT_BYTES`]).
 pub fn encode_control_plane_event_bounded(event: &ControlPlaneEvent) -> Result<Vec<u8>, String> {
     let bytes = serde_json::to_vec(event)
         .map_err(|e| format!("failed to serialize ControlPlaneEvent: {e}"))?;
-    if bytes.len() > MAX_CONTROL_FRAME_BYTES {
+    let limit = crate::crypto::MAX_TUNNEL_PLAINTEXT_BYTES;
+    if bytes.len() > limit {
         return Err(format!(
-            "ControlPlaneEvent exceeds MAX_CONTROL_FRAME_BYTES ({} > {})",
-            bytes.len(),
-            MAX_CONTROL_FRAME_BYTES
+            "ControlPlaneEvent is larger than one tunnel frame carries ({} > {limit})",
+            bytes.len()
         ));
     }
     Ok(bytes)
 }
 
-/// Splits a slice of [`MaviWireEntry`] items into ordered batches whose JSON
-/// encoding stays within `max_bytes`, preserving monotonic sequence numbers.
+/// The `type` of a Mavi timeline line; empty when it is not a JSON object with one.
+fn mavi_line_type(line: &str) -> String {
+    serde_json::from_str::<Value>(line)
+        .ok()
+        .and_then(|v| v.get("type").and_then(Value::as_str).map(str::to_owned))
+        .unwrap_or_default()
+}
+
+/// Splits [`MaviWireEntry`] items into ordered batches whose JSON encoding
+/// stays within `max_bytes`, preserving monotonic sequence numbers.
+///
+/// - Streaming deltas (`stream_event`) are left out. The host does not redact
+///   them one by one, because a secret can be split across two; the finished
+///   message that follows carries the same text, redacted.
+/// - A line too large for one frame becomes a `mavi_truncated` marker, as the
+///   desktop's own timeline does, so every line that is sent is still JSON.
 pub fn chunk_mavi_entries(entries: &[MaviWireEntry], max_bytes: usize) -> Vec<Vec<MaviWireEntry>> {
-    let budget = max_bytes.clamp(1024, MAX_CONTROL_FRAME_BYTES);
+    let budget = max_bytes.clamp(1024, MAX_MAVI_CONTROL_PAYLOAD_BYTES);
+    let encoded_len = |item: &MaviWireEntry| {
+        serde_json::to_vec(item)
+            .map(|v| v.len())
+            .unwrap_or(usize::MAX)
+    };
     let mut chunks: Vec<Vec<MaviWireEntry>> = Vec::new();
     let mut current: Vec<MaviWireEntry> = Vec::new();
     let mut current_bytes: usize = 2; // "[]"
 
     for entry in entries {
-        let mut item = entry.clone();
-        let mut encoded_len = serde_json::to_vec(&item).map(|v| v.len()).unwrap_or(budget);
-        if encoded_len + 2 > budget {
-            let max_line = budget.saturating_sub(256);
-            let mut end = item.line.len().min(max_line);
-            while end > 0 && !item.line.is_char_boundary(end) {
-                end -= 1;
-            }
-            item.line = format!("{}...[truncated]", &item.line[..end]);
-            encoded_len = serde_json::to_vec(&item).map(|v| v.len()).unwrap_or(budget);
+        let kind = mavi_line_type(&entry.line);
+        if kind == "stream_event" {
+            continue;
         }
-        if !current.is_empty() && current_bytes + encoded_len + 1 > budget {
+        let mut item = entry.clone();
+        let mut len = encoded_len(&item);
+        if len > budget - 3 {
+            let kind: String = kind.chars().take(64).collect();
+            item.line = serde_json::json!({
+                "type": "mavi_truncated",
+                "bytes": entry.line.len(),
+                "original_type": kind,
+            })
+            .to_string();
+            len = encoded_len(&item);
+        }
+        if !current.is_empty() && current_bytes + len + 1 > budget {
             chunks.push(std::mem::take(&mut current));
             current_bytes = 2;
         }
-        current_bytes += encoded_len + 1;
+        current_bytes += len + 1;
         current.push(item);
     }
     if !current.is_empty() {
@@ -798,45 +823,35 @@ pub fn chunk_mavi_entries(entries: &[MaviWireEntry], max_bytes: usize) -> Vec<Ve
     chunks
 }
 
-/// Splits a redacted file diff patch into UTF-8 char-boundary safe chunks whose
-/// JSON-escaped representation stays within `max_chunk_bytes` so every
-/// [`ControlPlaneEvent::MaviFileDiffResp`] stays strictly under 64 KiB.
+/// Bytes `c` takes inside a JSON string as `serde_json` writes it.
+fn json_escaped_len(c: char) -> usize {
+    match c {
+        '"' | '\\' | '\n' | '\r' | '\t' | '\u{8}' | '\u{c}' => 2,
+        c if c < ' ' => 6,
+        c => c.len_utf8(),
+    }
+}
+
+/// Splits a redacted file diff patch into chunks whose JSON string encoding
+/// stays within `max_chunk_bytes`, so every [`ControlPlaneEvent::MaviFileDiffResp`]
+/// fits one frame. Joined in order, the chunks are the patch.
 pub fn chunk_mavi_diff_patch(patch: &str, max_chunk_bytes: usize) -> Vec<String> {
     let budget = max_chunk_bytes.clamp(1024, MAX_MAVI_CONTROL_PAYLOAD_BYTES);
-    if patch.is_empty() {
-        return vec![String::new()];
-    }
     let mut chunks = Vec::new();
-    let mut start = 0;
-    while start < patch.len() {
-        let mut end = (start + budget).min(patch.len());
-        while end > start && !patch.is_char_boundary(end) {
-            end -= 1;
+    let mut current = String::new();
+    let mut current_bytes = 2; // the quotes
+    for c in patch.chars() {
+        let len = json_escaped_len(c);
+        if current_bytes + len > budget {
+            chunks.push(std::mem::take(&mut current));
+            current_bytes = 2;
         }
-        // Shrink if JSON escaping (e.g. `\n` -> `\\n`, quotes, control chars) expanded past budget.
-        while end > start {
-            let encoded_len = serde_json::to_vec(&patch[start..end])
-                .map(|v| v.len())
-                .unwrap_or(budget + 1);
-            if encoded_len <= budget {
-                break;
-            }
-            let excess = encoded_len - budget;
-            let step = (excess / 2).max(1);
-            end = end.saturating_sub(step).max(start);
-            while end > start && !patch.is_char_boundary(end) {
-                end -= 1;
-            }
-        }
-        if end == start {
-            end = patch[start..]
-                .chars()
-                .next()
-                .map(|c| start + c.len_utf8())
-                .unwrap_or(patch.len());
-        }
-        chunks.push(patch[start..end].to_string());
-        start = end;
+        current_bytes += len;
+        current.push(c);
+    }
+    // An empty patch is still one chunk.
+    if chunks.is_empty() || !current.is_empty() {
+        chunks.push(current);
     }
     chunks
 }
@@ -867,6 +882,11 @@ pub enum ControlPlaneEvent {
         /// Devices enrolled on the account.
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         paired_devices: Vec<PairedDeviceInfo>,
+        /// Whether this host lets a phone use Mavi chat. Off unless the host
+        /// says so; the phone asks for nothing while it is off. The host still
+        /// checks every request itself.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        mavi_chat_enabled: bool,
         /// Unix epoch milliseconds when generated.
         generated_at_ms: i64,
     },
@@ -1115,7 +1135,9 @@ pub enum ControlPlaneEvent {
     /// Hardware P-256 signed answer to an inline Mavi permission request (`cmd_mavi_answer`).
     ///
     /// Uses [`SignedApprovalDecision`] (`#[serde(deny_unknown_fields)]`) so `updatedInput`
-    /// and `updatedPermissions` are forbidden at the type level (Opus P0-4).
+    /// and `updatedPermissions` are forbidden at the type level. `decision.ticket_id`
+    /// is `permission_request_id`, and the host checks the signature with
+    /// [`crate::crypto::verify_approval_decision`] before it applies the answer.
     MaviAnswerReq {
         /// Client-generated correlation identifier.
         request_id: String,
