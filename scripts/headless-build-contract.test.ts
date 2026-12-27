@@ -335,3 +335,11 @@ describe("the musl check covers what the release builds", () => {
     }
   });
 });
+
+describe("the headless build check", () => {
+  it("runs on every system the release builds these programs for", () => {
+    const ci = readFileSync(path.join(REPO_ROOT, ".github", "workflows", "ci.yml"), "utf8");
+    const condition = /- name: Headless Build Check\n\s+if: (.*)\n\s+run: bun run check:headless\n/.exec(ci)?.[1];
+    expect(condition).toBe("${{ !cancelled() }}");
+  });
+});

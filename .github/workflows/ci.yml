@@ -354,8 +354,9 @@ jobs:
       # build with no Tauri in the graph (spec 004 T-25). The stand-ins that make
       # that possible (desktop_headless.rs, workbench/*_headless.rs) are compiled
       # only here, so without this step they drift from the real modules unnoticed.
+      # On every system: the release builds them for all three.
       - name: Headless Build Check
-        if: ${{ !cancelled() && runner.os == 'Linux' }}
+        if: ${{ !cancelled() }}
         run: bun run check:headless
 
       # check:headless only compiles. This runs the headless build's own tests
