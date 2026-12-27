@@ -59,6 +59,7 @@
   const loadTerminalSection = () => import("./settings/TerminalSettingsSection.svelte");
   const loadBrowserSection = () => import("./settings/BrowserSettingsSection.svelte");
   const loadProfilesSection = () => import("./settings/ProfilesSettingsSection.svelte");
+  const loadFolderSyncSection = () => import("./settings/FolderSyncSection.svelte");
   import { getMcpInfo } from "../insights/client";
   import type { McpInfo } from "../insights/types";
   import { copyText } from "../desktop/clipboard";
@@ -1839,6 +1840,11 @@
                   <div data-setting="profiles-presets" hidden={!shown("profiles-presets")}>
                     {#if isOpen && activeSection === "profiles"}
                       <LazyMount load={loadProfilesSection} name="Profiles & sync" props={{ part: "presets" }} />
+                    {/if}
+                  </div>
+                  <div data-setting="profiles-folder" hidden={!shown("profiles-folder")}>
+                    {#if isOpen && activeSection === "profiles"}
+                      <LazyMount load={loadFolderSyncSection} name="Settings sync" />
                     {/if}
                   </div>
                   <div data-setting="profiles-portable" hidden={!shown("profiles-portable")}>

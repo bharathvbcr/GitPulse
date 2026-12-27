@@ -4,6 +4,11 @@
 
 Newest first. Each re-check adds an entry, including one that changed nothing.
 
+## 2026-12-27: settings sync through a folder
+
+- Waylode's "Settings sync" stays ◐ with a new note. Settings now follow a file in a folder the user picks, and the user still brings the sync app or repository that moves it.
+- P4 is built and closes when it is merged.
+
 ## 2026-12-25: import opens several repositories
 
 - Waylode's "Import from other tools" goes from ◐ to ✅, with a † until it is in a release. It opens the chosen repositories together and keeps their groups as workspaces. The other products were rated ✅ for importing one kind of thing, so the same test applies.

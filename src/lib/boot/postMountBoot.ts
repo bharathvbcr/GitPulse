@@ -80,6 +80,17 @@ export function startPostMountBoot(options: PostMountBootOptions): void {
     (error) => diagnostics.warn("boot:window-state", error),
   );
 
+  // Settings kept in step through a folder, off until one is chosen. The main
+  // window alone does it: a popout shares its settings and would race it.
+  if (isTauri() && !popout) {
+    void import("../settings/folderSyncLive").then(
+      ({ startFolderSync }) => {
+        if (!isDisposed()) track(startFolderSync());
+      },
+      (error) => diagnostics.warn("boot:folder-sync", error),
+    );
+  }
+
   // Opt-in GitHub security alert scan. Preference off means no request at all.
   // The scan belongs to Insights -> Health, so it also needs that section on
   // (Settings -> Features). Feature flags are seeded from `cmd_boot_snapshot`

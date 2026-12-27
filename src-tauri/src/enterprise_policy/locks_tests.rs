@@ -212,6 +212,9 @@ fn locked_features_add_to_the_persons_own_choice() {
             with_policy(
                 &policy(json!({"features":{"disabled":["surface:fleet"]}})),
                 || {
+                    let view = config::features_view();
+                    assert_eq!(view.managed, ["surface:fleet"], "{:?}", view.disabled);
+                    assert!(view.disabled.contains(&"view:health".to_owned()));
                     assert!(!config::feature_enabled("view:health"));
                     assert!(!config::feature_enabled("surface:fleet"));
                     config::set_features(vec!["surface:fleet".into(), "surface:tasks".into()])

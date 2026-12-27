@@ -113,6 +113,7 @@ pub(crate) mod rt;
 pub mod runner;
 pub(crate) mod secitem;
 pub mod secrets;
+pub mod settings_folder;
 pub mod singleflight;
 pub mod stack;
 pub mod startup;
@@ -1519,6 +1520,10 @@ pub fn run_with_extension<E: core_extension::DesktopExtensionHook>(extension: &E
             cmd_vscode_extensions_uninstall,
             cmd_config_export,
             cmd_config_import,
+            cmd_settings_folder_status,
+            cmd_settings_folder_choose,
+            cmd_settings_folder_stop,
+            cmd_settings_folder_commit,
             cmd_keybindings_read,
             cmd_keybindings_write,
             cmd_keybindings_validate,
