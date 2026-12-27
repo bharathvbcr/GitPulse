@@ -3719,9 +3719,11 @@ impl CandidateLauncher for MaviCandidateLauncher {
             req.model.clone(),
             &req.consent,
         )
-        .with_race_id(req.race_id.clone())
-        .with_preflight_scope_text(req.prompt.clone())
-        .with_preflight_target(format!("{}/{}", req.race_id, req.candidate_id));
+        .one_of_run(
+            crate::engine::agent_bus::run_siblings::RunSiblings::Race(req.race_id.clone()),
+            &req.candidate_id,
+            &req.prompt,
+        );
         let summary = self.mavi.start_with_options(
             start_req,
             emit,
@@ -3847,10 +3849,8 @@ mod tests {
             None,
             &CandidateConsent(()),
         );
-        // Local Best-of-N candidates run with the unattended fail-closed collision
-        // guard (sibling lanes are excluded by race id in preflight rather than
-        // disabling the guard).
-        assert!(request.takes_collision_guard());
+        // Its rivals hold the same files dirty: guarded, only the first could work.
+        assert!(!request.takes_collision_guard());
         let args = claude_args(&request).expect("arguments");
         assert!(args
             .windows(2)

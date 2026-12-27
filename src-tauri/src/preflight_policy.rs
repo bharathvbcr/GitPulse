@@ -10,8 +10,9 @@
 //! blocked, degraded, unknown, unscoped, and errored preflight states.
 
 use crate::engine::agent_bus::{
-    evaluate_launch_preflight, format_preflight_refusal, LaunchPreflightRequest,
-    LaunchPreflightVerdict,
+    evaluate_launch_preflight, format_preflight_refusal,
+    run_siblings::{evaluate_launch_preflight_beside, RunSiblings},
+    LaunchPreflightRequest, LaunchPreflightVerdict,
 };
 use crate::engine::scope_inference::{infer_launch_scope, ScopeInferenceInput};
 use crate::ipc_error::{CommandError, IpcErrorKind};
@@ -604,8 +605,19 @@ impl LaunchCoordinator {
     /// launch orchestration without first enforcing repository trust.
     pub fn enforce_launch_gate(
         &self,
+        trusted_repo: &TrustedRepoRoot,
+        req: LaunchGateRequest,
+    ) -> Result<LaunchGateOutcome, Box<LaunchGateRefusal>> {
+        self.enforce_launch_gate_beside(trusted_repo, req, None)
+    }
+
+    /// [`Self::enforce_launch_gate`] for a launch that is one of `run`, if any:
+    /// what the run's other worktrees hold does not refuse it.
+    pub(crate) fn enforce_launch_gate_beside(
+        &self,
         _trusted_repo: &TrustedRepoRoot,
         mut req: LaunchGateRequest,
+        run: Option<&RunSiblings>,
     ) -> Result<LaunchGateOutcome, Box<LaunchGateRefusal>> {
         let scope = self.infer_scope(&req);
         req.preflight.candidate_files = scope.files.clone();
@@ -618,7 +630,7 @@ impl LaunchCoordinator {
         ) {
             // Not a conflict to override: the branch is being rewritten right now.
             Ok(Some(held)) => return Err(refuse_unconditionally(held, scope)),
-            Ok(None) => evaluate_launch_preflight(&req.preflight),
+            Ok(None) => evaluate_launch_preflight_beside(&req.preflight, run),
             Err(unknown) => Err(unknown),
         };
         let policy = self.gate_policy();

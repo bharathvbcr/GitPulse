@@ -183,8 +183,17 @@ impl CodexLaunchConfig {
             .iter()
             .rev()
             .find(|(k, _)| k == "GIT_CONFIG_COUNT")
-            .and_then(|(_, v)| v.to_str())
-            .and_then(|s| s.parse::<usize>().ok())
+            .map(|(_, v)| v.clone())
+            // Inherited settings are numbered too, and stay.
+            .or_else(|| {
+                (!self
+                    .env_remove
+                    .iter()
+                    .any(|name| name == "GIT_CONFIG_COUNT"))
+                .then(|| std::env::var_os("GIT_CONFIG_COUNT"))
+                .flatten()
+            })
+            .and_then(|count| count.to_str()?.parse().ok())
             .unwrap_or(0);
         for (key, value) in git_config_entries {
             self.env.push((

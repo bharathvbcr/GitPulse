@@ -2852,6 +2852,15 @@ pub struct ToolConfig {
         skip_serializing_if = "std::ops::Not::not"
     )]
     pub cursor_command_gate: bool,
+    /// Whether the agents of a race or campaign, and Codex threads, are checked
+    /// against other agents' work as a Claude thread is. Off by default, as it
+    /// refuses starts, edits and pushes; only a real `true` turns it on.
+    #[serde(
+        default,
+        deserialize_with = "lenient_opt_in",
+        skip_serializing_if = "std::ops::Not::not"
+    )]
+    pub launch_guard: bool,
     /// What an agent may start on its own. Off by default.
     #[serde(
         default,
@@ -3184,6 +3193,7 @@ impl Default for ToolConfig {
             commit_trailers: CommitTrailerSettings::default(),
             ci_watch: CiWatchSettings::default(),
             cursor_command_gate: false,
+            launch_guard: false,
             agent_starts: AgentStartSettings::default(),
             manvi_pr_review: false,
             continue_after_usage_limit: false,
@@ -4764,6 +4774,7 @@ fn while_policy_unknown(own: ToolConfig) -> ToolConfig {
         features: own.features,
         turn_checkpoints: own.turn_checkpoints,
         cursor_command_gate: own.cursor_command_gate,
+        launch_guard: own.launch_guard,
         agent_starts: own.agent_starts,
         ..ToolConfig::default()
     };
@@ -5994,6 +6005,14 @@ pub fn ci_watch_mavi_branches() -> bool {
 /// organization policy locks holds either way.
 pub fn cursor_command_gate() -> bool {
     load_or_default().cursor_command_gate
+}
+
+/// Whether races, campaigns and Codex threads are checked against other agents'
+/// work ([`crate::mavi`] starts them). Off on any read error, as an unreadable
+/// file must not start refusing anything; a value the organization policy locks
+/// holds either way.
+pub fn launch_guard() -> bool {
+    load_or_default().launch_guard
 }
 
 /// What agents may start on their own. A `tools.json` that is missing or cannot
@@ -7681,6 +7700,21 @@ mod tests {
         // Off is not written, so nobody's file grows a block they never set.
         let plain = serde_json::to_value(ToolConfig::default()).unwrap();
         assert!(plain.get("ci_watch").is_none());
+    }
+
+    #[test]
+    fn the_launch_guard_is_on_only_for_a_real_true() {
+        for (field, on) in [
+            ("", false),
+            (r#","launch_guard":true"#, true),
+            (r#","launch_guard":false"#, false),
+            (r#","launch_guard":"yes""#, false),
+        ] {
+            let cfg = parse_config(&format!(r#"{{"version":1{field}}}"#)).unwrap();
+            assert_eq!(cfg.launch_guard, on, "{field}");
+        }
+        let plain = serde_json::to_value(ToolConfig::default()).unwrap();
+        assert!(plain.get("launch_guard").is_none());
     }
 
     #[test]

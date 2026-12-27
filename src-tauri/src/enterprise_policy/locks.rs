@@ -247,6 +247,12 @@ pub static LOCKABLE: &[Lockable] = &[
         cursor_command_gate
     ),
     field!(
+        "launch_guard",
+        "Checks of races, campaigns and Codex threads against other agents' work",
+        is_bool,
+        launch_guard
+    ),
+    field!(
         "manvi_pr_review",
         "Pull request reviews by Manvi",
         is_sending_off,

@@ -54,6 +54,7 @@ use std::time::Duration;
 use serde::Serialize;
 use serde_json::{json, Value};
 
+use crate::engine::agent_bus::run_siblings::RunSiblings;
 use crate::engine::agent_session_slug;
 use crate::engine::git_cli::find_git_root;
 use crate::harness::{self, PolicyStatus, ScopedVerdict};
@@ -2130,9 +2131,9 @@ pub const CHAT_THREAD: &str = "chat-thread";
 /// plugin, whose entry has no argument and does not follow Cursor's setting.
 pub const CURSOR_PLUGIN: &str = "cursor-plugin";
 
-/// Environment variable set to `"1"` by `AgentLaunchGuard` for unattended runs
-/// (Campaigns and Best-of-N lanes) so `collision-guard` turns `"ask"` collision
-/// decisions into fail-closed `"deny"` outcomes regardless of permission mode.
+/// Set to `1` by [`crate::launch_guard`] for an agent of a race or campaign,
+/// where nobody answers a question: `collision-guard` refuses where it would ask,
+/// whatever the permission mode.
 pub const COLLISION_GUARD_UNATTENDED_ENV: &str = "WAYLODE_COLLISION_GUARD_UNATTENDED";
 
 /// The permission modes, as Claude Code sends them, in which a person approves
@@ -2156,12 +2157,10 @@ fn refuse_unwatched(
     let asks = |specific: &HookSpecificOutput| {
         specific.permission_decision == Some(PermissionDecision::Ask)
     };
-    let unattended_env = std::env::var(COLLISION_GUARD_UNATTENDED_ENV)
-        .ok()
-        .is_some_and(|v| matches!(v.trim(), "1" | "true" | "yes"));
+    let unattended = std::env::var(COLLISION_GUARD_UNATTENDED_ENV).is_ok_and(|v| v == "1");
     let unwatched_chat =
         input.chat_thread && !WATCHED_MODES.contains(&input.permission_mode.as_str());
-    if (!unattended_env && !unwatched_chat)
+    if !(unattended || unwatched_chat)
         || enforced.is_some()
         || !waivable.hook_specific_output.as_ref().is_some_and(asks)
     {
@@ -2435,7 +2434,10 @@ fn claim_notices(
         return ClaimNotices::default();
     }
     let store_degraded = read.degraded().unwrap_or_default();
-    let rows = read.rows;
+    let mut rows = read.rows;
+    if let Some(run) = RunSiblings::from_env() {
+        rows.retain(|claim| same_path(&claim.worktree, root) || !run.holds(&claim.worktree, None));
+    }
     let wanted = claims::normalize_rel(target).unwrap_or_else(|_| target.to_string());
     let shared_wt = risk
         .shared_worktrees
@@ -2906,6 +2908,14 @@ fn collision_guard_evaluated(
     let mut facts = collision_facts(&risk, &here, &target, &|path| {
         agent_session_slug(path).unwrap_or_default()
     });
+    // The rest of the race or campaign this agent is one of holds the same files
+    // on purpose.
+    let siblings = RunSiblings::from_env();
+    if let Some(run) = &siblings {
+        facts
+            .others
+            .retain(|other| !run.holds(&other.worktree, Some(&other.branch)));
+    }
     if let (Some(incoming), false) = (input.incoming.clone(), facts.others.is_empty()) {
         facts.entity = Some(classify_incoming_edit(
             &root_arg,
@@ -2963,6 +2973,11 @@ fn collision_guard_evaluated(
         notices.committed_others = committed
             .diverged
             .into_iter()
+            .filter(|d| {
+                !siblings
+                    .as_ref()
+                    .is_some_and(|run| run.holds(&d.worktree, Some(&d.branch)))
+            })
             .map(|d| CommittedConflict {
                 session: agent_session_slug(&d.worktree).unwrap_or_default(),
                 worktree: d.worktree,
@@ -11556,6 +11571,43 @@ done
         assert_eq!(decided(&free).0, None);
     }
 
+    /// A race's candidates all change the same files. Only what somebody else
+    /// holds stops one of them, or the first edit would end the race.
+    #[cfg(unix)]
+    #[test]
+    fn a_race_candidate_is_refused_for_outside_work_and_not_for_a_rivals() {
+        use crate::engine::agent_bus::run_siblings::RUN_SIBLINGS_ENV;
+        let farm = farm_bound(false, false, 2);
+        let rival = &farm.sibling_dirs[0];
+        crate::test_support::git_in(rival, &["checkout", "-q", "-b", "race/race-1-0/cand-2"]);
+        std::fs::write(rival.join("seed.txt"), "rival").unwrap();
+        let serial = crate::test_support::env::env_serial();
+        let _env = crate::test_support::env::bind_env(&serial)
+            .set(COLLISION_GUARD_UNATTENDED_ENV, "1")
+            .set(RUN_SIBLINGS_ENV, "race/race-1-0");
+        let edit = HookInput {
+            chat_thread: true,
+            ..in_mode(
+                edit_call(&farm.repo, &format!("{}/seed.txt", farm.repo)),
+                "dontAsk",
+            )
+        };
+        let decision = |output: &HookOutput| {
+            output
+                .hook_specific_output
+                .as_ref()
+                .and_then(|specific| specific.permission_decision)
+        };
+        let beside = guard_here(&edit);
+        assert_eq!(decision(&beside), None, "{}", said(&beside));
+
+        std::fs::write(farm.sibling_dirs[1].join("seed.txt"), "outsider").unwrap();
+        let held = guard_here(&edit);
+        assert_eq!(decision(&held), Some(PermissionDecision::Deny));
+        assert!(said(&held).contains("sibling-1"), "{}", said(&held));
+        assert!(!said(&held).contains("sibling-0"), "{}", said(&held));
+    }
+
     /// Bypass waives a refusal on task scope. That must not let the edit past
     /// the agent that holds the file.
     #[cfg(unix)]
@@ -19232,9 +19284,10 @@ mod unattended_collision_policy_tests {
         {
             let _env = crate::test_support::env::bind_env(&serial)
                 .set(COLLISION_GUARD_UNATTENDED_ENV, "1");
-            let (out, enforced) = refuse_unwatched(&input, make_ask(), None);
-            assert!(enforced.is_none());
-            let specific = out.hook_specific_output.unwrap();
+            let (rest, enforced) = refuse_unwatched(&input, make_ask(), None);
+            assert!(rest.hook_specific_output.is_none());
+            // In the enforced half, which bypass mode does not waive.
+            let specific = enforced.unwrap().hook_specific_output.unwrap();
             assert_eq!(specific.permission_decision, Some(PermissionDecision::Deny));
             assert!(
                 specific

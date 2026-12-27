@@ -294,14 +294,6 @@ impl CommandError {
         }
     }
 
-    /// Structured detail attached by the producer, when not wrapped.
-    pub(crate) fn detail(&self) -> Option<&serde_json::Value> {
-        match &self.origin {
-            Some((_, Some(detail))) if !self.wrapped => Some(detail),
-            _ => None,
-        }
-    }
-
     /// True when the message contains `needle`.
     pub fn contains(&self, needle: &str) -> bool {
         self.message.contains(needle)

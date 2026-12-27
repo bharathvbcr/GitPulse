@@ -42,7 +42,6 @@ fn says(reply: &str) -> CampaignAgentRun {
     CampaignAgentRun {
         reply: Ok(reply.to_string()),
         still_running: None,
-        refusal_code: None,
     }
 }
 
@@ -263,7 +262,6 @@ fn a_turn_that_ends_is_not_a_verdict() {
         ("a crash or a timeout", |_| CampaignAgentRun {
             reply: Err("ran past the time limit".to_string()),
             still_running: None,
-            refusal_code: None,
         }),
         ("an agent still at work", |r| CampaignAgentRun {
             still_running: Some("a process is left".to_string()),
@@ -699,8 +697,8 @@ fn only_an_author_step_of_a_consented_campaign_may_edit_its_worktree() {
     let args = |author: bool| {
         let request =
             StartRequest::for_campaign(f.repo.clone(), MaviBackend::Claude, None, &consent, author);
-        // Local campaign steps run with the unattended fail-closed collision guard.
-        assert!(request.takes_collision_guard());
+        // An earlier step's worktree can still hold the files this one changes.
+        assert!(!request.takes_collision_guard());
         claude_args(&request).expect("arguments")
     };
     let verifier = args(false);
