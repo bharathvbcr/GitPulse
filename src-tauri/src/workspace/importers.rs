@@ -1896,8 +1896,7 @@ enum PlistValue {
     Dict(Vec<(String, PlistValue)>),
     Array(Vec<PlistValue>),
     String(String),
-    Integer(i64),
-    Bool(bool),
+    /// Read past and not kept: numbers, booleans, dates and data.
     Other,
 }
 
@@ -2076,16 +2075,6 @@ impl<'a> XmlPlistParser<'a> {
                     Ok(PlistValue::String(self.read_text_until_close("string")?))
                 }
             }
-            "integer" => {
-                if is_self_closing {
-                    Ok(PlistValue::Integer(0))
-                } else {
-                    let raw = self.read_text_until_close("integer")?;
-                    Ok(PlistValue::Integer(raw.trim().parse::<i64>().unwrap_or(0)))
-                }
-            }
-            "true" => Ok(PlistValue::Bool(true)),
-            "false" => Ok(PlistValue::Bool(false)),
             other => {
                 if !is_self_closing {
                     let _ = self.read_text_until_close(other)?;
@@ -2138,9 +2127,7 @@ fn extract_tower_plist_node(
 
             if let Some(raw) = raw_path {
                 let group_id = current_group.map(|g| composite_group_id(file, g));
-                let group = current_group
-                    .zip(group_id.as_deref())
-                    .map(|(g, gid)| (g, gid));
+                let group = current_group.zip(group_id.as_deref());
                 acc.push_repo(raw, name, "tower", group);
             }
 
@@ -3506,6 +3493,31 @@ mod tests {
         assert_eq!(
             decode_xml_entities("a &amp;lt; b &lt; c &amp; d"),
             "a &lt; b < c & d"
+        );
+    }
+
+    #[test]
+    fn plist_values_the_importer_does_not_use_are_read_past() {
+        let root = parse_xml_plist_root(
+            "<plist><dict>\
+             <key>a</key><integer>7</integer>\
+             <key>b</key><integer/>\
+             <key>c</key><true/>\
+             <key>d</key><false></false>\
+             <key>e</key><date>2026-01-01T00:00:00Z</date>\
+             <key>name</key><string>App</string>\
+             </dict></plist>",
+        )
+        .unwrap();
+        for key in ["a", "b", "c", "d", "e"] {
+            assert!(
+                matches!(root.dict_get(key), Some(PlistValue::Other)),
+                "{key}"
+            );
+        }
+        assert_eq!(
+            root.dict_get("name").and_then(PlistValue::as_str),
+            Some("App")
         );
     }
 
