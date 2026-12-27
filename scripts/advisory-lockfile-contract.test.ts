@@ -302,7 +302,34 @@ const IGNORED_ADVISORY_PACKAGE: Record<string, string> = {
   "RUSTSEC-2026-0372": "zvariant_derive",
   "RUSTSEC-2025-0141": "bincode",
   "RUSTSEC-2026-0543": "chrono",
+  "RUSTSEC-2024-0436": "paste",
+  "RUSTSEC-2026-0192": "ttf-parser",
+  "RUSTSEC-2026-0724": "zbus",
 };
+
+// The first fixed release of an advisory that is excepted only because an older
+// major has none. An ignore covers every version in the lockfile, so one that
+// also holds an unfixed version of the fixed major goes without the ignore: that
+// version can be updated, and must stay reported until it is.
+const FIXED_IN: Record<string, string> = {
+  "RUSTSEC-2026-0724": "6.9.0",
+};
+
+/** The versions of `name` that a Cargo.lock resolves. */
+function lockedVersions(lockText: string, name: string): string[] {
+  return lockText
+    .split("[[package]]\n")
+    .filter((block) => block.startsWith(`name = "${name}"\n`))
+    .map((block) => /^version = "([^"]+)"/m.exec(block)?.[1] ?? "");
+}
+
+/** Whether ignoring `id` for this lockfile would hide a version that an update fixes. */
+function hidesAnUpdate(lockText: string, id: string): boolean {
+  const fixed = FIXED_IN[id];
+  if (fixed === undefined) return false;
+  const major = `${fixed.split(".")[0]}.0.0`;
+  return lockedVersions(lockText, IGNORED_ADVISORY_PACKAGE[id]).some((v) => atLeast(v, major) && !atLeast(v, fixed));
+}
 
 function repoFiles(...globs: string[]): string[] {
   return execFileSync("git", ["ls-files", "--cached", "--others", "--exclude-standard", "--", ...globs], {
@@ -379,6 +406,16 @@ describe("Scorecard's OSV ignores match the reasoned exceptions and the lockfile
     expect(lockHasPackage(bunLock, "x/bun.lock", "left"), "a patchedDependencies entry is not a resolved package").toBe(false);
   });
 
+  it("tells a version that an update fixes from one that has no fix", () => {
+    const lock = (...versions: string[]) => versions.map((v) => `[[package]]\nname = "zbus"\nversion = "${v}"\n`).join("\n");
+    const zbus = "RUSTSEC-2026-0724";
+    expect(hidesAnUpdate(lock("5.19.0"), zbus)).toBe(false);
+    expect(hidesAnUpdate(lock("5.19.0", "6.8.0"), zbus)).toBe(true);
+    expect(hidesAnUpdate(lock("5.19.0", "6.9.0"), zbus)).toBe(false);
+    expect(hidesAnUpdate(lock("5.19.0", "6.10.1"), zbus)).toBe(false);
+    expect(hidesAnUpdate(lock("6.6.0"), "RUSTSEC-2026-0370"), "an advisory without a fixed release").toBe(false);
+  });
+
   it("names the package of every exception in deny.toml, audit.toml and osv-scanner.toml", () => {
     const ids = [...denyIds, ...auditIds, ...configs.flatMap((c) => osvIgnores(c).map((e) => e.id))];
     for (const id of ids) expect(IGNORED_ADVISORY_PACKAGE[id], `${id} has a package in IGNORED_ADVISORY_PACKAGE`).toBeDefined();
@@ -404,12 +441,34 @@ describe("Scorecard's OSV ignores match the reasoned exceptions and the lockfile
     // Only Rust ids that a cargo tool also excepts, or npm ids, can be owed here.
     const excepted = new Set([...denyIds, ...auditIds]);
     for (const [id, pkg] of Object.entries(IGNORED_ADVISORY_PACKAGE)) {
+      if (hidesAnUpdate(lockText, id)) {
+        expect(listed, `${config} must not ignore ${id}: update ${pkg} to ${FIXED_IN[id]} first`).not.toContain(id);
+        continue;
+      }
       const owed = lockHasPackage(lockText, lockPath, pkg) && (!id.startsWith("RUSTSEC-") || excepted.has(id));
       if (owed) expect(listed, `${config} ignores ${id} (${pkg} is in ${lockPath})`).toContain(id);
     }
     for (const id of listed) {
       const pkg = IGNORED_ADVISORY_PACKAGE[id];
       expect(pkg !== undefined && lockHasPackage(lockText, lockPath, pkg), `${config} ignores ${id}, but ${pkg} left ${lockPath}`).toBe(true);
+    }
+  });
+});
+
+/**
+ * Dependabot runs Cargo on a copy that holds the manifests and none of the build
+ * scripts. Cargo then rejects a manifest that has `links` and leaves the script
+ * to be found by name, and with it every update of a lockfile that reaches it.
+ */
+describe("Dependabot can load every manifest", () => {
+  const withLinks = (manifest: string) => /^\s*links\s*=/m.test(manifest);
+  const namesBuildScript = (manifest: string) => /^\s*build\s*=\s*["'][^"']+["']/m.test(manifest);
+
+  it("names the build script wherever a manifest has links", () => {
+    const linked = repoFiles("*Cargo.toml").filter((p) => withLinks(readFileSync(join(REPO, p), "utf8")));
+    expect(linked, "found the manifest that has links").toContain("src-tauri/framework/tauri/Cargo.toml");
+    for (const path of linked) {
+      expect(namesBuildScript(readFileSync(join(REPO, path), "utf8")), `${path} has links, so it needs build = "build.rs"`).toBe(true);
     }
   });
 });

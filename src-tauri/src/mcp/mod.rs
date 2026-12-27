@@ -15042,10 +15042,12 @@ mod tests {
             .iter()
             .filter_map(|tool| {
                 let name = tool["name"].as_str().expect("name");
-                // Answered by the installed `devmap`: with lists, held to the
-                // budget above, or with a reason and none where it can not.
+                // Only whether the answer holds a list depends on the installed
+                // `devmap`, so this tool is not asked to be probed. What its
+                // schema declares does not depend on it, and stays checked.
                 if name == "devmap_preview" {
-                    return None;
+                    return schema_declares_array(&tool["outputSchema"])
+                        .then(|| format!("{name} declares a list: probe it like the others"));
                 }
                 let in_list =
                     |list: &[(&str, &str)]| list.iter().any(|(exempt, _)| *exempt == name);

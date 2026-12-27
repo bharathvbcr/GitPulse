@@ -48,8 +48,8 @@ OPTIONS:
 
 EXIT STATUS:
     0  no policy or isolation floor, or all of it is in force
-    1  the policy is rejected, part of it is not in force, or the isolation
-       floor cannot be verified
+    1  the policy is rejected or ignored, part of it is not in force, or the
+       isolation floor is ignored or cannot be verified
     2  wrong arguments
 
 SETTINGS A POLICY CAN LOCK (locked_tool_config):

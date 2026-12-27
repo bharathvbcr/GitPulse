@@ -92,6 +92,9 @@ released version needs a heading of the form `## [x.y.z] - YYYY-MM-DD` (or
   with every setting it can lock, have it checked as they type, compare it with the
   installed one, and search and export the isolation logs. It changes nothing on the
   machine: you install the file. `wl policy console` serves it without the app.
+  It gives the install commands for macOS, Linux and Windows (PowerShell).
+- On Windows, a policy file that is ignored because it does not belong to an
+  administrator is listed under **Organization policy** and in `wl policy status`.
 - **Settings → Updates** says when your organization manages updates, and why. A
   policy that could not be verified showed a default channel there instead.
 - A log of what Waylode's signer was asked to sign for sandboxed sessions, beside
@@ -517,6 +520,15 @@ released version needs a heading of the form `## [x.y.z] - YYYY-MM-DD` (or
 
 ### Fixed
 
+- **A Mavi agent you stopped could be shown as failed.** If it ended while the
+  stop was still under way, its exit was not yet known to be yours.
+- **`install.sh` no longer names a winget package that does not exist.** On Windows it
+  points to `distribution/install.ps1` alone.
+- **Repeated characters no longer freeze the terminal.** With the terminal's screen
+  reader setting on, a wide character followed by a very large repeat (`CSI Ps b`)
+  could stop the whole window, and one line of output was enough. The xterm terminal
+  now prints at most a screen of repeats for each sequence, and cuts scroll, line and
+  tab counts to the grid ([#2411](https://github.com/bharathvbcr/GitPulse/issues/2411)).
 - **The phone and the desktop speak the same protocol.** The phone's own types had
   drifted from the desktop's, so an inbox snapshot failed, terminal output came
   through empty and answered approvals stayed listed. Both now read one shared set
@@ -532,6 +544,9 @@ released version needs a heading of the form `## [x.y.z] - YYYY-MM-DD` (or
 - **Stopping a runner session holds.** The desktop app now retries a stop that could
   not reach its host, and a session stopped while it is being sent never starts its
   agent. One slow runner no longer holds up the list for the others.
+- **Reading a repository no longer waits up to 15 ms after git has finished** (macOS
+  and Linux). When git closed its output a moment before it exited, Waylode could
+  sleep out a full step before it noticed.
 - **Personal ssh settings no longer change runner connections.** Shared connections
   and `RemoteCommand` from `~/.ssh/config` are turned off for them, and a pinned host
   key follows `HostKeyAlias`.
@@ -889,6 +904,13 @@ released version needs a heading of the form `## [x.y.z] - YYYY-MM-DD` (or
 
 ### Security
 
+- **A malformed certificate file is not quoted in the log.** When `SSL_CERT_FILE` or
+  `SSL_CERT_DIR` named a private key that had lost its line breaks, the warning about
+  root certificates, and the error shown when none could be used, held the key's bytes.
+  They now name the kind of problem only.
+- **Release installers are built without a shared cache.** The build and attestation
+  jobs could restore the Bun executable from a cache that any job on `main` can write.
+  They now download it, and the installer builds restore no Rust cache either.
 - **Landing a branch scans it for credentials.** The land queue and lane merges
   that Waylode builds without a checkout run no commit hook, and nothing scanned
   what they added. A branch whose commits hold a credential is now refused, with
@@ -985,7 +1007,7 @@ released version needs a heading of the form `## [x.y.z] - YYYY-MM-DD` (or
 
 ### Upgrade
 
-- **The DevMap store moves one way from schema 29 to schema 45.** The reader
+- **The DevMap store moves one way from schema 29 to schema 48.** The reader
   floor is 30, so a `devmap` CLI or `waylode-mcp` that reads only schema 29
   (including the beta.1 builds) cannot read an index beta.2 writes. After
   updating the app, update a separately installed `devmap` CLI too. Run

@@ -5,10 +5,12 @@ import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "nod
 import os from "node:os";
 import path from "node:path";
 import { afterAll, describe, expect, it, vi } from "vitest";
+import { wallClockBudget } from "../src/lib/testing/wallClock";
 import {
   loadMatrix,
   main,
   normalizeText,
+  pageReadings,
   renderMatrix,
   renderSummary,
   staleSources,
@@ -165,6 +167,45 @@ describe("rendering and re-checks", () => {
     expect(page).toContain(normalizeText("You’re able to stage lines & hunks"));
     expect(page).not.toContain("no");
   });
+
+  it("reads ordinary markup as it did before the scanner", () => {
+    // The expected values are what the regular-expression version returned.
+    const pages: [string, { raw: string; text: string }][] = [
+      ["", { raw: "", text: "" }],
+      ["plain words, no markup", { raw: "plain words no markup", text: "plain words no markup" }],
+      ["<!DOCTYPE html><html><head><STYLE media=\"all\">p { color: red }</STYLE></head><body><p>Stage <b>lines</b>&nbsp;and hunks</p></body></html>", { raw: "p color red stage lines and hunks", text: "stage lines and hunks" }],
+      ["<script type=\"module\">if (a < b) document.write(\"<p></p>\")</script><p>after</p><Script></SCRIPT>end", { raw: "if a afterend", text: "after end" }],
+      ["wor<em>d</em>s joined <br/> split<br>here", { raw: "words joined splithere", text: "wor d s joined split here" }],
+      ["a <!-- note --> b <!-- a > b --> c", { raw: "a b b c", text: "a b b c" }],
+      ["<!-- <script>old()</script> --> kept <!-- <script> --> kept too", { raw: "old kept kept too", text: "kept kept too" }],
+      ["1 < 2 and 3 > 2, x <= y, trailing <", { raw: "1 2 x y trailing", text: "1 2 x y trailing" }],
+      ["<a<script>nested()</script>b <div title=\"<style>x{}</style>\">c</div>", { raw: "nested b x c", text: "c" }],
+      ["&lt;b&gt; stays &amp; &quot;quoted&quot; &#39;too&#39;", { raw: "lt b gt stays quoted too", text: "lt b gt stays quoted too" }],
+      ["<a href=\"https://example.com/?a=1&amp;b=2\">link</a><scripted>not a script</scripted>", { raw: "linknot a script", text: "link not a script" }],
+    ];
+    for (const [page, readings] of pages) expect(pageReadings(page), page).toEqual(readings);
+  });
+
+  it("drops a script however it is closed, and an unfinished opening tag", () => {
+    expect(normalizeText("a<script>hidden()</script >b")).toBe("a b");
+    expect(normalizeText("a<style>hidden {}</style\n\t>b")).toBe("a b");
+    expect(normalizeText("a<script>hidden()</script foo>b")).toBe("a b");
+    expect(normalizeText("a<script src=x")).toBe("a");
+    expect(pageReadings("a < b <script src=x")).toEqual({ raw: "a b", text: "a b" });
+    // `raw` keeps script bodies, so a quote copied from one is still found.
+    expect(pageReadings("<script>kept()</script >").raw).toBe("kept");
+  });
+
+  it("keeps the rest of a page that only mentions a script tag", () => {
+    expect(normalizeText("Add a `<script>` tag, then reload")).toBe("add a tag then reload");
+  });
+
+  it("reads a hostile page in one pass", () => {
+    const started = performance.now();
+    for (const piece of ["<", "<script>", "<script ", "</script ", "<!--", "<!--<script>"]) pageReadings(piece.repeat(40_000));
+    pageReadings(`${"</script ".repeat(40_000)}>`);
+    expect(performance.now() - started).toBeLessThan(wallClockBudget(2_000));
+  }, 60_000);
 
   it("fails --check when MATRIX.md is out of date", async () => {
     const root = mkdtempSync(path.join(os.tmpdir(), "parity-"));

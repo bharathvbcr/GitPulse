@@ -11,6 +11,7 @@ import { createHash } from "node:crypto";
 import { existsSync, readFileSync } from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
+import { SUITE_BINARIES } from "./check-release-assets.mjs";
 
 const REPO_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 
@@ -27,32 +28,15 @@ export const REQUIRED_TARGETS = [
   "aarch64-pc-windows-msvc",
 ];
 
-export const SUITE_BINARIES = [
-  "wl",
-  "wayloded",
-  "waylode-mcp",
-  "waylode-hook",
-  "waylode-ptyd",
-  "waylode-rustc",
-  "devcouncil",
-  "devmap",
-  "dcstore",
-  "dcverify",
-  "dcgrep",
-  "dcredact",
-  "dc-compat",
-  "manvi",
-  "manvi-desktop",
-  "anthropic-account",
-];
+export { SUITE_BINARIES };
 
 /** Linux-only companion binaries bundled beside `manvi` in Linux suite archives. */
 export const LINUX_SUITE_BINARIES = ["manvi-proxy-bridge"];
 
 /**
  * Returns the exact required binary list for `target`:
- * 16 binaries (15 cross-platform + `manvi-proxy-bridge`) on Linux targets,
- * 15 cross-platform binaries on macOS and Windows targets.
+ * on Linux targets the cross-platform list and `manvi-proxy-bridge`, elsewhere
+ * the list alone.
  *
  * @param {string} target
  * @returns {string[]}
@@ -393,7 +377,7 @@ export function validateSuiteLock(lock) {
   }
 
   // Verify complete, duplicate-free target-aware binary coverage per required target
-  // (15 binaries including manvi-proxy-bridge on Linux targets; 14 on macOS/Windows).
+  // (with manvi-proxy-bridge on Linux targets).
   for (const target of REQUIRED_TARGETS) {
     const expectedBins = expectedSuiteBinaries(target);
     const expectedSet = new Set(expectedBins);

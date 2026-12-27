@@ -352,7 +352,9 @@ mod unix {
         };
         #[cfg(target_os = "linux")]
         let result = unsafe {
-            libc::renameat2(
+            // Not `libc::renameat2`: see `fs_entry::rename_noreplace_at`.
+            libc::syscall(
+                libc::SYS_renameat2,
                 directory.as_raw_fd(),
                 from.as_ptr(),
                 directory.as_raw_fd(),

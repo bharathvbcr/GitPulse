@@ -542,6 +542,13 @@ jobs:
             --bin waylode --bin waylode-ptyd \
             --example webview_regressions --example e2e_seed_trust
 
+      # The release ships these for Windows too. Here, and not in ci.yml's Rust
+      # Lint, so that a first failure does not block a required check.
+      # waylode-worktree is left out: no Windows download holds it.
+      - name: Headless Programs Check
+        if: ${{ !cancelled() }}
+        run: bun run check:headless:programs
+
       - name: Native Windows WebView2 Runtime Smoke
         if: ${{ !cancelled() }}
         shell: bash
