@@ -634,7 +634,9 @@ impl<R: tauri::Runtime> SessionObserver for RunObserver<R> {
             observed.exit = Some(receipts::ObservedExit::from(payload));
         }) {
             log::error!(target: "workbench", "Task terminal exited but its receipt is unresolved: {}", message(error));
+            return;
         }
+        super::attempt_ai_review::maybe_enqueue(&self.host, &self.run_id);
     }
 }
 

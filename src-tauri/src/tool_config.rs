@@ -2069,6 +2069,35 @@ where
     }))
 }
 
+/// Where changes are sent for an AI review, as the person confirmed it.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct AiReviewRoute {
+    /// Who answers: `anthropic` or `local` through Manvi, or `loopback`.
+    pub provider: String,
+    pub model: String,
+    /// The service or address, as it was named to the person.
+    pub destination: String,
+}
+
+/// Repositories (by canonical common Git directory) whose finished agent runs
+/// are reviewed with AI on their own, each with the one destination that was
+/// confirmed for it. An entry that cannot be read is "off": it names nowhere
+/// anybody agreed to send changes to.
+fn lenient_ai_review_ended_runs<'de, D>(
+    deserializer: D,
+) -> Result<std::collections::BTreeMap<String, AiReviewRoute>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let raw = serde_json::Value::deserialize(deserializer)?;
+    Ok(raw
+        .as_object()
+        .into_iter()
+        .flatten()
+        .filter_map(|(dir, route)| Some((dir.clone(), serde_json::from_value(route.clone()).ok()?)))
+        .collect())
+}
+
 /// Background work the person can turn off from Settings → Features, by id.
 /// Mirrored by the frontend's background catalog (a parity test pins both).
 pub const KNOWN_BACKGROUND_FEATURES: &[&str] = &["bg:ci-watch", "bg:devmap-live-refresh"];
@@ -2813,6 +2842,13 @@ pub struct ToolConfig {
         skip_serializing_if = "ReviewGateSettings::is_default"
     )]
     pub review_gate: ReviewGateSettings,
+    /// Repositories whose finished runs are reviewed with AI on their own.
+    #[serde(
+        default,
+        deserialize_with = "lenient_ai_review_ended_runs",
+        skip_serializing_if = "std::collections::BTreeMap::is_empty"
+    )]
+    pub ai_review_ended_runs: std::collections::BTreeMap<String, AiReviewRoute>,
     /// Features the person turned off (spec 005). Absent means all enabled.
     #[serde(
         default,
@@ -3100,6 +3136,7 @@ impl Default for ToolConfig {
             cursor_command_gate: false,
             agent_starts: AgentStartSettings::default(),
             review_gate: ReviewGateSettings::default(),
+            ai_review_ended_runs: std::collections::BTreeMap::new(),
             features: FeatureSettings::default(),
             verify_status: VerifyStatusSettings::default(),
             host_load: HostLoadSettings::default(),
@@ -5344,7 +5381,9 @@ fn confirm_executable_changes(
 ///
 /// The page sends back a whole config it may have read a while ago, so the
 /// `browser` block stays as it is on disk: only [`save_browser_settings`]
-/// changes it, and an old copy cannot lift the limit.
+/// changes it, and an old copy cannot lift the limit. So does
+/// `ai_review_ended_runs`: only [`set_ai_review_ended_runs`] writes it, after a
+/// destination was confirmed, and an old copy cannot turn it back on.
 pub fn save_confirmed(
     config: &ToolConfig,
     confirm: &dyn Fn(&str, &str) -> bool,
@@ -5376,6 +5415,10 @@ pub fn save_confirmed_from(
             let own = own.as_ref().map_err(Clone::clone)?;
             policy_locks::ActiveLocks::keep_unedited(next, base, own);
         }
+        next.ai_review_ended_runs = own
+            .as_ref()
+            .map(|cfg| cfg.ai_review_ended_runs.clone())
+            .unwrap_or_default();
         next.browser = own.map_or(BrowserSettings { local_only: true }, |cfg| cfg.browser);
         Ok(())
     })
@@ -5917,6 +5960,34 @@ pub fn review_gate_enabled(common_dir: &str) -> Result<bool, String> {
         .get(common_dir)
         .copied()
         .unwrap_or(settings.default_on))
+}
+
+/// Where finished agent runs of the repository at `common_dir` are sent for an
+/// AI review on their own, or `None` while that is off.
+pub fn ai_review_ended_runs(common_dir: &str) -> Result<Option<AiReviewRoute>, String> {
+    Ok(load()?.ai_review_ended_runs.remove(common_dir))
+}
+
+/// Whether any repository has that on. A file that cannot be read is "no".
+pub fn any_ai_review_ended_runs() -> bool {
+    load().is_ok_and(|cfg| !cfg.ai_review_ended_runs.is_empty())
+}
+
+/// Turns it on for one repository with the destination that was confirmed, or
+/// off with `None`.
+pub fn set_ai_review_ended_runs(
+    common_dir: &str,
+    route: Option<AiReviewRoute>,
+) -> Result<(), String> {
+    update(|cfg| {
+        match route {
+            Some(route) => cfg
+                .ai_review_ended_runs
+                .insert(common_dir.to_string(), route),
+            None => cfg.ai_review_ended_runs.remove(common_dir),
+        };
+        Ok(())
+    })
 }
 
 pub fn review_gate_settings() -> Result<ReviewGateSettings, String> {
@@ -7138,6 +7209,56 @@ mod tests {
                 review_gate_enabled("/repo/.git").unwrap(),
                 "cleared to the default"
             );
+        });
+    }
+
+    #[test]
+    fn automatic_ai_review_is_off_until_a_destination_is_confirmed_for_the_repository() {
+        with_temp_config(|path| {
+            assert!(!any_ai_review_ended_runs());
+            let route = AiReviewRoute {
+                provider: "anthropic".into(),
+                model: "m".into(),
+                destination: "Claude API via Manvi".into(),
+            };
+            set_ai_review_ended_runs("/repo/.git", Some(route.clone())).unwrap();
+            assert_eq!(ai_review_ended_runs("/repo/.git").unwrap(), Some(route));
+            assert_eq!(ai_review_ended_runs("/other/.git").unwrap(), None);
+            set_ai_review_ended_runs("/repo/.git", None).unwrap();
+            assert!(!any_ai_review_ended_runs());
+            assert!(!fs::read_to_string(path)
+                .unwrap()
+                .contains("ai_review_ended_runs"));
+            // Neither a bare switch nor a broken file is a confirmation.
+            for raw in [
+                r#"{"version":1,"ai_review_ended_runs":true}"#,
+                r#"{"version":1,"ai_review_ended_runs":{"/repo/.git":true}}"#,
+                r#"{"version":1,"ai_review_ended_runs":{"/repo/.git":{"model":"m"}}}"#,
+                "{",
+            ] {
+                write_raw(path, raw);
+                assert!(!any_ai_review_ended_runs(), "{raw}");
+            }
+        });
+    }
+
+    #[test]
+    fn a_page_saving_a_config_never_turns_automatic_ai_review_on() {
+        with_temp_config(|path| {
+            let route = AiReviewRoute {
+                provider: "anthropic".into(),
+                model: "m".into(),
+                destination: "Claude API via Manvi".into(),
+            };
+            set_ai_review_ended_runs("/repo/.git", Some(route)).unwrap();
+            let on = load().unwrap();
+            set_ai_review_ended_runs("/repo/.git", None).unwrap();
+            let off = load().unwrap();
+            save_confirmed_from(&on, Some(&off), &|_, _| true).unwrap();
+            assert!(!any_ai_review_ended_runs(), "an old copy turned it on");
+            write_raw(path, "{ not json");
+            save_confirmed(&on, &|_, _| true).unwrap();
+            assert!(!any_ai_review_ended_runs(), "a broken file turned it on");
         });
     }
 

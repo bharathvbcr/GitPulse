@@ -21,6 +21,8 @@ pub(crate) mod agent_models;
 #[doc(hidden)]
 pub mod agent_worktree;
 pub(crate) mod agy_plugin;
+#[cfg(feature = "gui")]
+pub mod attempt_ai_review;
 pub(crate) mod board_adoption;
 #[doc(hidden)]
 pub(crate) mod ci_watch;
@@ -240,6 +242,9 @@ struct Inner {
     /// The PTY registry, attached at startup. Run reconciliation reads it to
     /// leave alone any run whose terminal this process still holds.
     terminals: OnceLock<crate::terminal::TerminalSessions>,
+    /// AI reviews of ended runs: waiting, running and finished.
+    #[cfg(feature = "gui")]
+    ai_reviews: attempt_ai_review::Queue,
 }
 
 #[derive(Clone, Default)]

@@ -797,6 +797,66 @@ pub async fn cmd_attempt_review_record(
     .await
 }
 
+/// What is known about the AI review of one agent run, and whether finished runs
+/// of its repository are reviewed on their own. Starts nothing.
+#[tauri::command(async)]
+pub async fn cmd_attempt_ai_review(
+    run_id: String,
+    workbench: State<'_, crate::workbench::WorkbenchState>,
+) -> Result<crate::workbench::attempt_ai_review::AttemptAiReview, IpcError> {
+    let workbench = workbench.inner().clone();
+    off_thread(move || crate::workbench::attempt_ai_review::view(&workbench, &run_id)).await
+}
+
+/// Reviews what an ended agent run committed with AI. `confirmed_model` is the
+/// cloud model the person agreed to; another one is refused.
+#[tauri::command(async)]
+pub async fn cmd_attempt_ai_review_start(
+    run_id: String,
+    confirmed_model: Option<String>,
+    base_url: Option<String>,
+    model: Option<String>,
+    workbench: State<'_, crate::workbench::WorkbenchState>,
+) -> Result<crate::workbench::attempt_ai_review::AttemptAiReview, IpcError> {
+    let workbench = workbench.inner().clone();
+    off_thread(move || {
+        crate::workbench::attempt_ai_review::start(
+            &workbench,
+            &run_id,
+            confirmed_model,
+            base_url,
+            model,
+        )
+    })
+    .await
+}
+
+/// Turns the AI review of finished agent runs on or off for the repository
+/// `repo_path` belongs to. On binds it to the model in use now, which for a
+/// cloud model must be the one the person agreed to.
+#[tauri::command(async)]
+pub async fn cmd_attempt_ai_review_settings_save(
+    repo_path: String,
+    enabled: bool,
+    confirmed_model: Option<String>,
+    base_url: Option<String>,
+    model: Option<String>,
+    workbench: State<'_, crate::workbench::WorkbenchState>,
+) -> Result<(), IpcError> {
+    let workbench = workbench.inner().clone();
+    off_thread(move || {
+        crate::workbench::attempt_ai_review::set_automatic(
+            &workbench,
+            &repo_path,
+            enabled,
+            confirmed_model,
+            base_url,
+            model,
+        )
+    })
+    .await
+}
+
 /// Turns the review gate on or off for the repository `repo_path` belongs to.
 #[tauri::command(async)]
 pub async fn cmd_review_gate_save(repo_path: String, enabled: bool) -> Result<(), IpcError> {

@@ -527,7 +527,8 @@ describe("annotated but unregistered commands", { timeout: 30_000 }, () => {
     // 619 with the setup wizard's other tools: look, install, cancel.
     // 621 with cmd_allow_folder_edits and cmd_write_folder_file (saving in a plain folder).
     // 622 with cmd_ai_review (Review with AI on one diff).
-      expect(found.size).toBe(622);
+    // 625 with cmd_attempt_ai_review and its _start and _settings_save (AI review of agent runs).
+      expect(found.size).toBe(625);
     expect(found.has("cmd_set_task_planned_symbols")).toBe(true);
     expect(found.has("cmd_list_conflict_proposals")).toBe(true);
     expect(found.has("cmd_worktree_merge_queue_plan")).toBe(true);
