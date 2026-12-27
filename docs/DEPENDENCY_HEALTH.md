@@ -213,7 +213,8 @@ Cargo/compiler checks provided the migration's impact evidence.
 (job `cargo-deny`) on push and pull request when a Cargo manifest, the lockfile
 or `src-tauri/deny.toml` changes, and on the Monday 06:00 UTC cron. The policy
 denies vulnerabilities, unsound, unmaintained and yanked crates (the strict
-`cargo audit --deny warnings` equivalent) with nothing ignored, allows only the
+`cargo audit --deny warnings` equivalent) apart from the reasoned exceptions
+listed in `src-tauri/deny.toml`, allows only the
 licences the graph actually uses (MPL-2.0 is the one file-level copyleft, for
 cssparser, selectors, dtoa-short and option-ext), and restricts sources to
 crates.io plus the pinned Tauri Git revision. Duplicate versions are reported

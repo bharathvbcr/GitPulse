@@ -27,4 +27,4 @@ reason = "chrono is unmaintained (no vulnerability) and never compiled: serde_wi
 
 [[IgnoredVulns]]
 id = "RUSTSEC-2026-0724"
-reason = "excepted 2026-12-27: a local program can cut the app off from D-Bus on Linux, no data is exposed; zbus 5 has no patched release and tauri-plugin-opener and tauri-plugin-single-instance still require it; remove when both accept zbus 6.9"
+reason = "excepted 2026-12-27: a program of the same user can cut the app off from D-Bus on Linux, no data is exposed; zbus 5 has no patched release and tauri-plugin-opener and tauri-plugin-single-instance still require it; remove when both accept zbus 6.9"
