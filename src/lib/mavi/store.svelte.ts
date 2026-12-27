@@ -52,9 +52,13 @@ import {
 import type {
   MaviAttachmentDraft,
   MaviBackend,
+  MaviDiscoveredSession,
+  MaviDiscoverSessionsRequest,
   MaviEntry,
   MaviHistoryRequest,
   MaviHistoryStatus,
+  MaviSearchSessionsRequest,
+  MaviSessionSearchHit,
   MaviSummary,
   MaviSummaryEngine,
   MaviTarget,
@@ -238,6 +242,13 @@ class MaviStore {
   /** Whether the host's list has been read. Until then "no delegations" is not known. */
   delegationsState = $state<"loading" | "ready" | "failed">("loading");
   delegationsError = $state<string | null>(null);
+  /** Local CLI sessions discovered from Claude, Codex, and Manvi transcript stores. */
+  discoveredSessions = $state<MaviDiscoveredSession[]>([]);
+  discovering = $state(false);
+  /** Ranked SQLite FTS5 search hits for the current rail query. */
+  searchHits = $state<MaviSessionSearchHit[]>([]);
+  searching = $state(false);
+  #searchSerial = 0;
   /** Counts `mavi-delegation` events, so an answer older than the newest event never overwrites it. */
   #delegationSerial = 0;
   #delegationSeen = new Map<string, number>();
@@ -323,10 +334,60 @@ class MaviStore {
     // After the sessions, so a child's session is known when its record is linked.
     await this.refreshDelegations();
     this.#persist();
+    // Background read-only scan of external CLI stores (Claude, Codex, Manvi).
+    void this.discoverSessions();
     // If Mavi is already on screen when metadata finishes, replay visible panes now.
     if (this.viewing) {
       void this.hydrateVisiblePanes();
     }
+  }
+
+  /** Scans external CLI transcript stores and refreshes `discoveredSessions`. */
+  async discoverSessions(request?: MaviDiscoverSessionsRequest): Promise<MaviDiscoveredSession[]> {
+    if (typeof maviClient.discoverSessions !== "function") return this.discoveredSessions;
+    this.discovering = true;
+    try {
+      const sessions = await maviClient.discoverSessions(request);
+      this.discoveredSessions = Array.isArray(sessions) ? sessions : [];
+      return this.discoveredSessions;
+    } catch {
+      return this.discoveredSessions;
+    } finally {
+      this.discovering = false;
+    }
+  }
+
+  /** Runs a ranked FTS5 transcript search across all indexed Mavi and CLI sessions. */
+  async searchSessions(
+    query: string,
+    opts?: Omit<MaviSearchSessionsRequest, "query">,
+  ): Promise<MaviSessionSearchHit[]> {
+    const trimmed = query.trim();
+    const serial = ++this.#searchSerial;
+    if (!trimmed || typeof maviClient.searchSessions !== "function") {
+      this.searchHits = [];
+      this.searching = false;
+      return [];
+    }
+    this.searching = true;
+    try {
+      const hits = await maviClient.searchSessions({ query: trimmed, ...opts });
+      if (serial !== this.#searchSerial) return this.searchHits;
+      this.searchHits = Array.isArray(hits) ? hits : [];
+      return this.searchHits;
+    } catch {
+      if (serial === this.#searchSerial) this.searchHits = [];
+      return [];
+    } finally {
+      if (serial === this.#searchSerial) this.searching = false;
+    }
+  }
+
+  /** Clears active FTS5 search results and invalidates any in-flight search. */
+  clearSearch(): void {
+    this.#searchSerial += 1;
+    this.searchHits = [];
+    this.searching = false;
   }
 
   recordFor(sessionId: string): ThreadRecord | undefined {
@@ -1117,15 +1178,24 @@ class MaviStore {
     mode: MaviModeId;
     acknowledged?: boolean;
     title?: string;
+    backend?: MaviBackend;
+    launcherId?: string | null;
   }): Promise<string> {
     const paneId = this.focusedPaneId;
-    const request: StartRequest = { repoPath: options.root, mode: options.mode, resume: options.conversationId };
+    const backend: MaviBackend = options.backend ?? "claude";
+    const request: StartRequest = {
+      repoPath: options.root,
+      mode: options.mode,
+      ...(backend !== "acp" ? { resume: options.conversationId } : {}),
+      ...(options.backend ? { backend: options.backend } : {}),
+      ...(backend === "acp" && options.launcherId ? { launcherId: options.launcherId } : {}),
+    };
     if (options.acknowledged) request.acknowledged = true;
     // A thread this conversation already had keeps its key (and its tabs);
     // otherwise the key minted here becomes the new thread's.
     const known = this.records.find(
       (r) =>
-        backendOf(r) === "claude" &&
+        backendOf(r) === backend &&
         r.conversationId?.toLowerCase() === options.conversationId.toLowerCase() &&
         r.target.kind === "local" &&
         r.target.root === options.root,
@@ -1136,7 +1206,7 @@ class MaviStore {
     const startedIn = summary.target.kind === "local" ? summary.target.root : null;
     const existing = this.records.find(
       (r) =>
-        backendOf(r) === "claude" &&
+        backendOf(r) === backend &&
         r.conversationId?.toLowerCase() === options.conversationId.toLowerCase() &&
         r.target.kind === "local" &&
         r.target.root === startedIn,
@@ -1155,6 +1225,7 @@ class MaviStore {
       this.#leaveHistory(key);
     } else {
       key = mintedKey;
+      const storedId = backend === "claude" ? options.conversationId.toLowerCase() : options.conversationId;
       record = {
         key,
         sessionId: summary.id,
@@ -1162,11 +1233,13 @@ class MaviStore {
         target: summary.target,
         mode: options.mode,
         model: null,
-        conversationId: options.conversationId.toLowerCase(),
+        conversationId: storedId,
         createdAt: now,
         lastActivityAt: now,
         seenAt: now,
         movedToTerminalAt: null,
+        ...(backend !== "claude" ? { backend } : {}),
+        ...(backend === "acp" ? { launcherId: options.launcherId ?? null } : {}),
       };
       this.records = [record, ...this.records];
     }

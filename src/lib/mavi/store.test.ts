@@ -35,6 +35,9 @@ const host = vi.hoisted(() => {
     setModeError: null as Error | null,
     setModels: [] as { id: string; model: string | null }[],
     setModelError: null as Error | null,
+    discovered: [] as unknown[],
+    searchHits: [] as unknown[],
+    searchCalls: [] as unknown[],
   };
   return state;
 });
@@ -95,6 +98,11 @@ vi.mock("./client", () => ({
     }),
     interrupt: vi.fn(async () => {}),
     stop: vi.fn(async () => {}),
+    discoverSessions: vi.fn(async () => host.discovered),
+    searchSessions: vi.fn(async (request: unknown) => {
+      host.searchCalls.push(request);
+      return host.searchHits;
+    }),
   },
 }));
 
@@ -1663,5 +1671,120 @@ describe("panes and the shell facade", () => {
     await opening;
     expect(store.historyStatus.old).toBeUndefined();
     expect(store.timelines.old!.items).toMatchObject([{ kind: "user", text: "From the session" }]);
+  });
+});
+
+describe("FTS5 transcript search, CLI discovery, and multi-backend adopt", () => {
+  it("always renders rail search without a 6-thread gate and displays snippet & discovery sections", () => {
+    const railSource = readFileSync("src/lib/components/mavi/MaviRail.svelte", "utf8");
+    expect(railSource).not.toContain("records.length >= 6");
+    expect(railSource).toContain('data-testid="mavi-rail-search"');
+    expect(railSource).toContain('data-testid="mavi-search-snippet"');
+    expect(railSource).toContain('data-testid="mavi-discovered-sessions"');
+    expect(railSource).toContain("parseSnippetParts");
+    expect(railSource).toContain("groupDiscoveredSessions");
+  });
+
+  it("discovers external CLI sessions and returns FTS5 search hits with snippets", async () => {
+    host.discovered = [
+      {
+        resumeId: "codex-rollout-01",
+        backend: "codex",
+        repoRoot: "/repo",
+        title: "Add retry backoff",
+        sourcePath: "/home/.codex/sessions/2026/12/21/rollout-01.jsonl",
+        updatedAtMs: 5_000,
+        turnCount: 4,
+        model: "gpt-5-codex",
+        launcherId: null,
+      },
+      {
+        resumeId: "manvi-sess-01",
+        backend: "acp",
+        repoRoot: "/repo",
+        title: "Tune BM25 ranking",
+        sourcePath: "/home/.manvi/sessions/manvi-sess-01.jsonl",
+        updatedAtMs: 6_000,
+        turnCount: 2,
+        model: "qwen3-coder",
+        launcherId: "manvi",
+      },
+    ];
+    host.searchHits = [
+      {
+        ...((host.discovered[0] as Record<string, unknown>)),
+        snippet: "Implemented exponential backoff for [[SQLITE_BUSY]] errors",
+        score: 4.2,
+      },
+    ];
+    host.searchCalls = [];
+
+    const store = await freshStore();
+    await store.discoverSessions();
+    expect(store.discoveredSessions).toHaveLength(2);
+    expect(store.discoveredSessions.map((s) => s.backend)).toEqual(["codex", "acp"]);
+
+    const hits = await store.searchSessions("SQLITE_BUSY");
+    expect(hits).toHaveLength(1);
+    expect(store.searchHits[0]?.snippet).toContain("[[SQLITE_BUSY]]");
+    expect(host.searchCalls).toEqual([{ query: "SQLITE_BUSY" }]);
+
+    store.clearSearch();
+    expect(store.searchHits).toEqual([]);
+  });
+
+  it("adopts discovered Codex and Manvi sessions beyond 60 stored threads without dropping history", async () => {
+    const { THREADS_STORAGE_KEY, readThreadRecords } = await import("./threads");
+    const seeded = Array.from({ length: 65 }, (_, i) => ({
+      key: `existing-${i}`,
+      sessionId: null,
+      title: `Existing thread ${i}`,
+      target: { kind: "local", root: "/repo" },
+      mode: "ask",
+      model: null,
+      conversationId: `00000000-0000-4000-8000-${String(i).padStart(12, "0")}`,
+      createdAt: i + 1,
+      lastActivityAt: i + 1,
+      seenAt: i + 1,
+      movedToTerminalAt: null,
+    }));
+    storage.setItem(THREADS_STORAGE_KEY, JSON.stringify(seeded));
+
+    const store = await freshStore();
+    expect(store.records).toHaveLength(65);
+
+    const codexKey = await store.adopt({
+      root: "/repo",
+      conversationId: "codex-rollout-2026-01",
+      mode: "ask",
+      title: "Codex retry backoff",
+      backend: "codex",
+    });
+    expect(store.record(codexKey)).toMatchObject({
+      backend: "codex",
+      conversationId: "codex-rollout-2026-01",
+      title: "Codex retry backoff",
+    });
+
+    const manviKey = await store.adopt({
+      root: "/repo",
+      conversationId: "manvi-sess-20261222-01",
+      mode: "ask",
+      title: "Manvi BM25 tuning",
+      backend: "acp",
+      launcherId: "manvi",
+    });
+    expect(store.record(manviKey)).toMatchObject({
+      backend: "acp",
+      launcherId: "manvi",
+      conversationId: "manvi-sess-20261222-01",
+      title: "Manvi BM25 tuning",
+    });
+
+    // All 67 threads persist beyond the old 60-record cap with non-UUID IDs intact.
+    const persisted = readThreadRecords(storage);
+    expect(persisted).toHaveLength(67);
+    expect(persisted.find((r) => r.key === codexKey)?.conversationId).toBe("codex-rollout-2026-01");
+    expect(persisted.find((r) => r.key === manviKey)?.conversationId).toBe("manvi-sess-20261222-01");
   });
 });

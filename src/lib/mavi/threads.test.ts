@@ -109,6 +109,48 @@ describe("thread records in storage", () => {
     writeThreadRecords(null, [record("a")]);
     writeThreadRecords({ getItem: () => null, setItem: () => { throw new Error("full"); } }, [record("a")]);
   });
+
+  it("retains archived threads beyond 60 stored records", () => {
+    const storage = new MemoryStorage();
+    const many = Array.from({ length: 75 }, (_, i) =>
+      record(`t-${i}`, { lastActivityAt: i + 1, title: `Thread ${i}` }),
+    );
+    writeThreadRecords(storage, many);
+    const loaded = readThreadRecords(storage);
+    expect(loaded).toHaveLength(75);
+    expect(loaded[0]!.key).toBe("t-74");
+    expect(loaded[74]!.key).toBe("t-0");
+  });
+
+  it("preserves non-UUID external session ids for Codex and Manvi (ACP) threads", () => {
+    const storage = new MemoryStorage();
+    writeThreadRecords(storage, [
+      record("manvi-ext", {
+        backend: "acp",
+        launcherId: "manvi",
+        conversationId: "manvi-sess-20261222-01",
+        lastActivityAt: 20,
+      }),
+      record("codex-ext", {
+        backend: "codex",
+        conversationId: "rollout_2026_abc123",
+        lastActivityAt: 10,
+      }),
+    ]);
+    const loaded = readThreadRecords(storage);
+    expect(loaded).toHaveLength(2);
+    expect(loaded[0]).toMatchObject({
+      key: "manvi-ext",
+      backend: "acp",
+      launcherId: "manvi",
+      conversationId: "manvi-sess-20261222-01",
+    });
+    expect(loaded[1]).toMatchObject({
+      key: "codex-ext",
+      backend: "codex",
+      conversationId: "rollout_2026_abc123",
+    });
+  });
 });
 
 describe("labels", () => {

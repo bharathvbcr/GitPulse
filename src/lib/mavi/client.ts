@@ -14,6 +14,8 @@ import type {
   MaviAttachmentInput,
   MaviBackend,
   MaviConversationCheck,
+  MaviDiscoveredSession,
+  MaviDiscoverSessionsRequest,
   MaviEntry,
   MaviEventPayload,
   MaviFileDiff,
@@ -22,6 +24,8 @@ import type {
   MaviProbe,
   MaviProjectCommand,
   MaviReplay,
+  MaviSearchSessionsRequest,
+  MaviSessionSearchHit,
   MaviSummary,
   MaviWorkSummary,
   SummarizeRequest,
@@ -107,6 +111,10 @@ export const maviClient = {
     invoke<MaviConversationCheck>("cmd_mavi_conversation_check", { repoPath, conversationId }),
   listCommands: (repoPath: string) => invoke<MaviProjectCommand[]>("cmd_mavi_list_commands", { repoPath }),
   summarize: (request: SummarizeRequest) => invoke<MaviWorkSummary>("cmd_mavi_summarize", { request }),
+  discoverSessions: (request?: MaviDiscoverSessionsRequest) =>
+    invoke<MaviDiscoveredSession[]>("cmd_mavi_discover_sessions", request ? { request } : { request: null }),
+  searchSessions: (request: MaviSearchSessionsRequest) =>
+    invoke<MaviSessionSearchHit[]>("cmd_mavi_search_sessions", { request }),
 };
 
 export function onMaviEvents(handler: (id: string, entries: MaviEntry[]) => void): Promise<UnlistenFn> {

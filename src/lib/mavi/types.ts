@@ -401,3 +401,39 @@ export interface ThreadWorkSummary {
   readonly truncated?: boolean;
   readonly warnings?: readonly string[];
 }
+
+/** `MaviDiscoverSessionsRequest` in `src-tauri/src/mavi/transcript_index.rs`. */
+export interface MaviDiscoverSessionsRequest {
+  readonly repoPath?: string;
+  readonly backend?: MaviBackend;
+  readonly limit?: number;
+  readonly refresh?: boolean;
+}
+
+/** `MaviSearchSessionsRequest` in `src-tauri/src/mavi/transcript_index.rs`. */
+export interface MaviSearchSessionsRequest {
+  readonly query: string;
+  readonly repoPath?: string;
+  readonly backend?: MaviBackend;
+  readonly limit?: number;
+  readonly refresh?: boolean;
+}
+
+/** `MaviDiscoveredSession` in `src-tauri/src/mavi/transcript_index.rs`. */
+export interface MaviDiscoveredSession {
+  readonly resumeId: string;
+  readonly backend: MaviBackend;
+  readonly repoRoot: string | null;
+  readonly title: string;
+  readonly sourcePath: string;
+  readonly updatedAtMs: number;
+  readonly turnCount: number;
+  readonly model: string | null;
+  readonly launcherId: string | null;
+}
+
+/** `MaviSessionSearchHit` in `src-tauri/src/mavi/transcript_index.rs`. */
+export interface MaviSessionSearchHit extends MaviDiscoveredSession {
+  readonly snippet: string;
+  readonly score: number;
+}

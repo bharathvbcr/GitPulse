@@ -522,7 +522,8 @@ describe("annotated but unregistered commands", { timeout: 30_000 }, () => {
     // 614 with cmd_mavi_delegate_options (what the delegation form may offer).
     // 615 with cmd_github_write_target (where a write from this checkout goes).
     // 614 without cmd_github_pr_conversation: the timeline read serves the tab.
-    expect(found.size).toBe(614);
+    // 616 with cmd_mavi_discover_sessions and cmd_mavi_search_sessions.
+    expect(found.size).toBe(616);
     expect(found.has("cmd_set_task_planned_symbols")).toBe(true);
     expect(found.has("cmd_list_conflict_proposals")).toBe(true);
     expect(found.has("cmd_worktree_merge_queue_plan")).toBe(true);
@@ -581,6 +582,8 @@ describe("annotated but unregistered commands", { timeout: 30_000 }, () => {
     expect(found.has("cmd_mavi_set_mode")).toBe(true);
     expect(found.has("cmd_mavi_set_model")).toBe(true);
     expect(found.has("cmd_mavi_summarize")).toBe(true);
+    expect(found.has("cmd_mavi_discover_sessions")).toBe(true);
+    expect(found.has("cmd_mavi_search_sessions")).toBe(true);
     expect(found.has("cmd_terminal_set_title")).toBe(true);
     for (const steward of ["status", "save", "set_repo", "run_now"]) {
       expect(found.has(`cmd_manvi_steward_${steward}`)).toBe(true);
