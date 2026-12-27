@@ -116,20 +116,13 @@ impl Resolver {
                 .iter()
                 .filter(|(file, _)| self.rust_crate_key(file) != key)
                 .any(|(file, scope)| {
-                    scope
-                        .glob_specifiers()
-                        // These name this crate, never another.
-                        .filter(|specifier| {
-                            !matches!(
-                                specifier.split("::").next(),
-                                Some("crate" | "self" | "super" | "std" | "core" | "alloc")
-                            )
-                        })
-                        .any(|specifier| {
-                            self.resolve_import_path(file, "rust", specifier)
-                                .map(ResolvedImportTarget::into_path)
-                                .is_some_and(|target| self.rust_crate_key(&target) == key)
-                        })
+                    // Whatever root it starts at: a `#[path]` module puts another
+                    // crate's file below `crate` and `super`.
+                    scope.glob_specifiers().any(|specifier| {
+                        self.resolve_import_path(file, "rust", specifier)
+                            .map(ResolvedImportTarget::into_path)
+                            .is_some_and(|target| self.rust_crate_key(&target) == key)
+                    })
                 })
     }
 
@@ -149,13 +142,6 @@ impl Resolver {
                 // package speak for it. The surface hash holds both still.
                 LangFamily::Go => continue,
                 LangFamily::Rust => {
-                    let opaque = self.rust_file_is_opaque(ext);
-                    self.rust_opaque_publishers.note_fingerprint(file, before);
-                    if opaque {
-                        self.rust_opaque_publishers.insert(file.to_string());
-                    } else {
-                        self.rust_opaque_publishers.remove(file);
-                    }
                     let key = self.rust_crate_key(file);
                     self.rust_crate_macros.note_fingerprint(&key, before);
                     if let Some(env) = self.rust_crate_macros.as_mut_untracked().get_mut(&key) {
@@ -179,5 +165,27 @@ impl Resolver {
             self.declaration_loss_scopes.remove(file);
         }
         crates
+    }
+
+    /// Say again which of the edited files may publish a name the index does not
+    /// hold. Asked once all of them are indexed, as a re-export names another.
+    pub(super) fn update_rust_opaque_publishers(
+        &mut self,
+        changed: &[Extraction],
+        before: &mut NotedEntries,
+    ) {
+        for ext in changed {
+            if LangFamily::from_lang(&ext.language) != LangFamily::Rust {
+                continue;
+            }
+            let file = ext.file_path.as_str();
+            let opaque = self.rust_file_is_opaque(ext);
+            self.rust_opaque_publishers.note_fingerprint(file, before);
+            if opaque {
+                self.rust_opaque_publishers.insert(file.to_string());
+            } else {
+                self.rust_opaque_publishers.remove(file);
+            }
+        }
     }
 }
