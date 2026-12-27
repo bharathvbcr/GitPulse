@@ -64,6 +64,8 @@ it.runIf(WINDOWS)("finds the PowerShell that comes with Windows", () => {
 
 describe.each(shells)("the Windows install commands in %s", (shell) => {
   let root: string;
+  /** Stands for `ProgramData`. */
+  let base: string;
   let downloads: string;
   let managed: string;
   let installed: string;
@@ -71,11 +73,16 @@ describe.each(shells)("the Windows install commands in %s", (shell) => {
   beforeEach(() => {
     root = realpathSync.native(mkdtempSync(join(tmpdir(), "waylode-install-")));
     downloads = join(root, "downloads");
-    managed = join(root, "Waylode", "managed");
-    installed = join(managed, "policy.json");
     mkdirSync(downloads);
+    use(root);
   });
   afterEach(() => rmSync(root, { recursive: true, force: true }));
+
+  function use(folder: string) {
+    base = folder;
+    managed = join(base, "Waylode", "managed");
+    installed = join(managed, "policy.json");
+  }
 
   /** Unless `real`, functions stand in for `icacls`, which fails on `failOn`, and
    *  for `Get-Acl`, which only Windows has and which gives `sddl`. */
@@ -83,7 +90,7 @@ describe.each(shells)("the Windows install commands in %s", (shell) => {
     // The page joins with "\\", which is part of a name on other systems.
     const text = commands("R:\\Waylode\\managed\\policy.json").replaceAll(
       /'R:\\([^']*)'/g,
-      (_, path: string) => quoted(join(root, ...path.split("\\"))),
+      (_, path: string) => quoted(join(base, ...path.split("\\"))),
     );
     const stub = `function icacls {
   Add-Content -LiteralPath ${quoted(join(root, "icacls.log"))} $args[0]
@@ -115,6 +122,25 @@ function Get-Acl { [pscustomobject]@{ Sddl = '${sddl}' } }\n`;
     expect(install()).toMatchObject({ status: 0 });
     expect(readFileSync(installed, "utf8")).toBe("new");
     expect(readdirSync(managed)).toEqual(["policy.json"]);
+  });
+
+  it("takes brackets in the path as they are, not as a pattern", { timeout: TIMEOUT }, () => {
+    // What the pattern would match instead.
+    const decoy = join(root, "Datac", "Waylode", "managed", "policy.json");
+    mkdirSync(join(decoy, ".."), { recursive: true });
+    writeFileSync(decoy, "decoy");
+    use(join(root, "Data[corp]"));
+    mkdirSync(base);
+    download();
+    expect(install()).toMatchObject({ status: 0 });
+    writeFileSync(installed, "old");
+    expect(install({ failOn: "/reset" }).status).not.toBe(0);
+    expect(readFileSync(installed, "utf8")).toBe("old");
+    expect(readdirSync(managed)).toEqual(["policy.json"]);
+    expect(install()).toMatchObject({ status: 0 });
+    expect(readFileSync(installed, "utf8")).toBe("new");
+    expect(readdirSync(managed)).toEqual(["policy.json"]);
+    expect(readFileSync(decoy, "utf8")).toBe("decoy");
   });
 
   it("keeps the installed policy when the new file is not in this folder", { timeout: TIMEOUT }, () => {
