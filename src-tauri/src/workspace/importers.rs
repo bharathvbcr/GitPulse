@@ -262,6 +262,56 @@ pub fn contains_unredacted_secret(value: &str) -> bool {
     crate::ledger::redact::full_text(value) != value || dc_redact::contains_secret(value)
 }
 
+/// Masks credentials in a server's arguments. The list is read as one command
+/// line, so the value after `--token` is a secret whatever it looks like.
+fn redact_mcp_args(args: &[String]) -> Vec<String> {
+    let mask = || crate::ledger::redact::REDACTED.to_owned();
+    // The redactor pairs flags with values in a serialized argument list.
+    let paired = serde_json::to_string(args)
+        .ok()
+        .map(|line| crate::ledger::redact::text(&line))
+        .and_then(|line| serde_json::from_str::<Vec<String>>(&line).ok())
+        .filter(|paired| paired.len() == args.len());
+    // A list that could not be checked is not shown or saved.
+    let Some(mut clean) = paired else {
+        return args.iter().map(|_| mask()).collect();
+    };
+    for index in 0..clean.len() {
+        match clean[index].split_once('=') {
+            Some((flag, value)) if !value.is_empty() && is_short_secret_flag(flag) => {
+                clean[index] = format!("{flag}={}", mask());
+            }
+            None if is_short_secret_flag(&clean[index]) => {
+                if let Some(value) = clean.get_mut(index + 1) {
+                    if !value.starts_with('-') {
+                        *value = mask();
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    clean
+        .iter()
+        .map(|arg| crate::ledger::redact::full_text(arg))
+        .collect()
+}
+
+/// Flags the shared table leaves out because their last word is common in
+/// logs. In a server definition that is stored, `--key` names a credential.
+fn is_short_secret_flag(flag: &str) -> bool {
+    flag.starts_with('-')
+        && !flag.ends_with("public-key")
+        && matches!(
+            flag.rsplit(['-', '_'])
+                .next()
+                .unwrap_or_default()
+                .to_ascii_lowercase()
+                .as_str(),
+            "key" | "pat" | "pwd" | "pass" | "auth" | "bearer" | "credential" | "credentials"
+        )
+}
+
 /// Reads previously imported MCP server definitions from Waylode's `tools.json`.
 pub fn saved_mcp_servers() -> Vec<SavedMcpServerEntry> {
     let cfg = crate::tool_config::load_or_default();
@@ -439,6 +489,7 @@ fn apply_mcp_imports_in_memory(
         // Requirement 4: refuse to import unreviewed raw credential strings.
         if contains_unredacted_secret(command)
             || item.args.iter().any(|arg| contains_unredacted_secret(arg))
+            || redact_mcp_args(&item.args) != item.args
         {
             failed.push(FailedMcpImport {
                 name: base_name,
@@ -765,37 +816,30 @@ impl Accumulator {
     }
 
     fn push_mcp(&mut self, name: &str, command: &str, args: Vec<String>, source: &str) {
-        let name = name.trim();
         let raw_command = command.trim();
         let command = crate::ledger::redact::full_text(raw_command);
-        if name.is_empty() || command.is_empty() {
-            return;
-        }
-        let mut redacted = command != raw_command;
-        let clean_args: Vec<String> = args
-            .into_iter()
-            .map(|a| {
-                let cleaned = crate::ledger::redact::full_text(&a);
-                if cleaned != a {
-                    redacted = true;
-                }
-                cleaned
-            })
-            .collect();
-        self.record_detected(source);
-        if !self
-            .seen_mcps
-            .insert((source.to_owned(), name.to_owned(), command.clone()))
-        {
-            return;
-        }
-        self.mcp_servers.push(ImportedMcpEntry {
-            name: name.to_owned(),
+        let clean_args = redact_mcp_args(&args);
+        self.push_redacted_mcp(ImportedMcpEntry {
+            name: name.trim().to_owned(),
+            redacted: command != raw_command || clean_args != args,
             command,
             args: clean_args,
             source: source.to_owned(),
-            redacted,
         });
+    }
+
+    fn push_redacted_mcp(&mut self, entry: ImportedMcpEntry) {
+        if entry.name.is_empty() || entry.command.is_empty() {
+            return;
+        }
+        self.record_detected(&entry.source);
+        if self.seen_mcps.insert((
+            entry.source.clone(),
+            entry.name.clone(),
+            entry.command.clone(),
+        )) {
+            self.mcp_servers.push(entry);
+        }
     }
 
     fn finish(self) -> WorkspaceImportPreview {
@@ -1460,7 +1504,7 @@ fn scan_codex_toml(path: &Path, acc: &mut Accumulator) {
         acc.push_repo(&r, None, "codex", None);
     }
     for m in mcps {
-        acc.push_mcp(&m.name, &m.command, m.args, "codex");
+        acc.push_redacted_mcp(m);
     }
 }
 
@@ -1532,18 +1576,8 @@ pub fn parse_codex_toml(text: &str) -> (Vec<String>, Vec<ImportedMcpEntry>) {
             }
             let command = spec.command.or(spec.url)?;
             let clean_cmd = crate::ledger::redact::full_text(&command);
-            let mut redacted = clean_cmd != command;
-            let args: Vec<String> = spec
-                .args
-                .into_iter()
-                .map(|a| {
-                    let clean = crate::ledger::redact::full_text(&a);
-                    if clean != a {
-                        redacted = true;
-                    }
-                    clean
-                })
-                .collect();
+            let args = redact_mcp_args(&spec.args);
+            let redacted = clean_cmd != command || args != spec.args;
             Some(ImportedMcpEntry {
                 name,
                 command: clean_cmd,
@@ -3473,5 +3507,81 @@ mod tests {
             decode_xml_entities("a &amp;lt; b &lt; c &amp; d"),
             "a &lt; b < c & d"
         );
+    }
+
+    /// None of these values has a prefix that gives it away.
+    #[test]
+    fn a_secret_in_the_argument_after_its_flag_is_masked_and_refused() {
+        let home = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(home.path().join(".codex")).unwrap();
+        std::fs::write(
+            home.path().join(".codex/config.toml"),
+            "[mcp_servers.toml]\ncommand = \"srv\"\nargs = [\"--token\", \"hunter2hunter2\"]\n",
+        )
+        .unwrap();
+        let args = |list: &[&str]| list.iter().map(|a| (*a).to_owned()).collect::<Vec<_>>();
+        let cases = [
+            args(&["--token", "hunter2hunter2"]),
+            args(&["serve", "--api-key", "hunter2hunter2", "--stdio"]),
+            args(&["--github-token", "hunter2hunter2"]),
+            args(&["--key", "hunter2hunter2"]),
+            args(&["--key=hunter2hunter2"]),
+            args(&["-u", "me:hunter2hunter2"]),
+        ];
+        let servers: serde_json::Map<String, Value> = cases
+            .iter()
+            .enumerate()
+            .map(|(index, args)| {
+                (
+                    format!("json-{index}"),
+                    serde_json::json!({ "command": "srv", "args": args }),
+                )
+            })
+            .collect();
+        std::fs::write(
+            home.path().join(".claude.json"),
+            serde_json::json!({ "mcpServers": servers }).to_string(),
+        )
+        .unwrap();
+
+        let found = preview_workspace_imports_with_roots(
+            Some(home.path()),
+            None,
+            ImportSourceFilter::All,
+            None,
+        )
+        .unwrap();
+        assert_eq!(found.mcp_servers.len(), cases.len() + 1);
+        assert!(!serde_json::to_string(&found).unwrap().contains("hunter2"));
+        assert!(
+            found.mcp_servers.iter().all(|m| m.redacted),
+            "{:?}",
+            found.mcp_servers
+        );
+
+        let item = |args: Vec<String>| McpImportItem {
+            name: "srv".to_owned(),
+            target_name: None,
+            command: "srv".to_owned(),
+            args,
+            source: "codex".to_owned(),
+            on_conflict: McpConflictPolicy::Skip,
+        };
+        for args in cases {
+            let mut store = Vec::new();
+            let (_, _, failed) = apply_mcp_imports_in_memory(&mut store, &[item(args.clone())]);
+            assert_eq!(failed.len(), 1, "{args:?}");
+            assert!(store.is_empty(), "{args:?}");
+        }
+        // What the preview masked can be stored, and plain arguments are untouched.
+        for args in [
+            args(&["--token", "<redacted>"]),
+            args(&["mcp", "--stdio", "--port", "8080", "--public-key", "a.pem"]),
+        ] {
+            let mut store = Vec::new();
+            apply_mcp_imports_in_memory(&mut store, &[item(args.clone())]);
+            assert_eq!(store.len(), 1, "{args:?}");
+            assert_eq!(store[0].args, args);
+        }
     }
 }
