@@ -383,6 +383,7 @@
   import { composerHold, submitComposedPrompt, type ComposerOutcome } from "../terminal/agentComposer";
   import AgentComposer from "./AgentComposer.svelte";
   import AccessibleTerminalInput from "./AccessibleTerminalInput.svelte";
+  import { commandBarHold, isPlainShell } from "../terminal/commandBar";
   import { osScreenReaderState, resolveScreenReaderActive, screenReaderActive } from "../ui/screenReader";
   import { askConfirm } from "../stores/modalStore";
   import { createAckCoalescer, createOutputCredit, planTerminalOutput, type PaintToken } from "../terminal/outputCredit";
@@ -3215,9 +3216,9 @@
     return !disposed && !exited;
   }
 
-  /** Sends a composed command line from the accessible input bar straight to the PTY. */
+  /** Sends a command line from the accessible input bar to a plain shell's PTY. An agent's text goes through `submitPrompt`. */
   export function submitAccessibleCommand(command: string): boolean {
-    if (disposed || exited) return false;
+    if (disposed || exited || !plainShell || commandHoldReason !== null) return false;
     const payload = `${command}\r`;
     const to = term ?? leaving;
     if (to) {
@@ -4371,6 +4372,16 @@
   });
 
   const liveActivity = $derived(activePtyId ? $sessionActivity.get(activePtyId) : undefined);
+  const plainShell = $derived(
+    isPlainShell({ launcher, customLauncher: Boolean(customLauncher), attached: Boolean(attachSessionId), program: shellPath }),
+  );
+  /** The command bar waits while an agent started inside the shell is asking something. */
+  const commandHoldReason = $derived(
+    commandBarHold({
+      blocking: isBlockingAttention(liveActivity?.attention),
+      oscBlocked: attentionLabel?.startsWith("Needs input") ?? false,
+    }),
+  );
   /** The prompt box waits while the agent is asking something (`composerHold`). */
   const composerHoldReason = $derived(
     launcher === "shell"
@@ -4778,12 +4789,13 @@
       submit={submitPrompt}
       onLeave={() => term?.focus()}
     />
-  {:else if screenReaderSetting}
+  {:else if screenReaderSetting && plainShell}
     <!-- Outside `container`: keeps typing, cursor navigation, and text
          expansion inside a real input control rather than xterm's empty
          helper textarea, with a direct-input bypass for full-screen TUIs. -->
     <AccessibleTerminalInput
       disabled={exited || spawning}
+      hold={commandHoldReason}
       onSubmit={submitAccessibleCommand}
       onFocusTerminal={() => term?.focus()}
     />

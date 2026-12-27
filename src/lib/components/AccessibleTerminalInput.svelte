@@ -3,8 +3,8 @@
 
 <script lang="ts">
   /**
-   * Accessible command input bar paired with `xterm.js` when app-wide screen
-   * reader mode is active.
+   * Accessible command input bar paired with `xterm.js` under a plain shell
+   * when screen reader mode is active (`terminal/commandBar.ts`).
    *
    * `xterm.js` keeps its helper textarea empty by design, so assistive
    * technology and text-expansion tools cannot review or edit the current
@@ -15,14 +15,19 @@
    */
   import CornerDownLeft from "@lucide/svelte/icons/corner-down-left";
   import Keyboard from "@lucide/svelte/icons/keyboard";
+  import { composerKeyAction } from "../terminal/agentComposer";
+  import { rememberCommand } from "../terminal/commandBar";
 
   let {
     disabled = false,
+    hold = null,
     onSubmit,
     onFocusTerminal,
   }: {
     /** True while the session is spawning or has exited. */
     disabled?: boolean;
+    /** Why Run waits (`commandBarHold`). The text stays editable; only sending is held. */
+    hold?: string | null;
     /** Sends the composed command + Return to the live PTY. */
     onSubmit: (command: string) => boolean | void;
     /** Hands focus directly to the underlying xterm.js terminal. */
@@ -44,13 +49,11 @@
   }
 
   function submit(): void {
-    if (disabled) return;
+    if (disabled || hold) return;
     const text = command;
     const ok = onSubmit(text);
     if (ok === false) return;
-    if (text.trim().length > 0 && history[history.length - 1] !== text) {
-      history = [...history.slice(-99), text];
-    }
+    history = rememberCommand(history, text);
     historyIndex = -1;
     savedDraft = "";
     command = "";
@@ -67,12 +70,15 @@
   }
 
   function handleKeydown(event: KeyboardEvent): void {
-    if (event.key === "Enter" && !event.shiftKey && !event.isComposing) {
+    // An input method that is composing owns every key, arrows included.
+    if (event.isComposing || event.keyCode === 229) return;
+    const action = composerKeyAction(event);
+    if (action === "send") {
       event.preventDefault();
       submit();
       return;
     }
-    if (event.key === "Escape") {
+    if (action === "leave") {
       event.preventDefault();
       onFocusTerminal?.();
       return;
@@ -140,7 +146,7 @@
       onkeydown={handleKeydown}
     />
     <span id={hintId} class="sr-only">
-      Type and edit a shell command. Press Enter to run, Up or Down for command history, or Escape to focus the terminal for direct keystrokes.
+      Type and edit a shell command. Press Enter to run, Up or Down for command history, or Escape to focus the terminal for direct keystrokes. Use direct input for passwords: what you type here is shown and can be recalled, unless the line starts with a space.
     </span>
     <button
       type="button"
@@ -149,7 +155,7 @@
       data-variant="primary"
       data-testid="accessible-terminal-run"
       title="Run command in terminal (Enter)"
-      {disabled}
+      disabled={disabled || !!hold}
       onclick={submit}
     >
       <CornerDownLeft size={12} aria-hidden="true" />
@@ -170,3 +176,6 @@
     </button>
   {/if}
 </div>
+{#if hold && !directMode}
+  <p class="shrink-0 px-2 pb-1.5 text-micro text-warn" role="status" data-testid="accessible-terminal-hold">{hold}</p>
+{/if}

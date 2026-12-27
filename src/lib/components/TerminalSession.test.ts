@@ -495,6 +495,16 @@ describe("TerminalSession accessibility", () => {
     expect(source).toContain("term.options.screenReaderMode = on");
     expect(source).toContain("<AccessibleTerminalInput");
   });
+
+  it("gives the command bar to plain shells only, and holds it while an agent inside the shell is asking", () => {
+    expect(source).toContain("{:else if screenReaderSetting && plainShell}");
+    expect(source).not.toContain("{:else if screenReaderSetting}");
+    const start = source.indexOf("export function submitAccessibleCommand(");
+    expect(source.slice(start, source.indexOf("const payload", start))).toContain(
+      "if (disposed || exited || !plainShell || commandHoldReason !== null) return false;",
+    );
+    expect(source).toContain("hold={commandHoldReason}");
+  });
 });
 
 describe("TerminalSession task link", () => {
