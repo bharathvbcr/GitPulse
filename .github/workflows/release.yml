@@ -429,6 +429,8 @@ jobs:
       commit: ${{ needs.preflight.outputs.commit }}
       version: ${{ needs.preflight.outputs.version }}
       tag: ${{ inputs.tag || github.ref_name }}
+      # As long as the builds above, so a late "Re-run failed jobs" finds both.
+      retention-days: 7
 
   # Waylode-only headless CLI release archives (`wl`, `wayloded`, `waylode-mcp`,
   # `waylode-hook`, `waylode-ptyd`) built with `--no-default-features` (no GUI,
@@ -1218,17 +1220,20 @@ jobs:
           checksums="$RUNNER_TEMP/release-checksums/Waylode_${version}_SHA256SUMS.txt"
           out_asc="$RUNNER_TEMP/signed-manifests/Waylode_${version}_SHA256SUMS.txt.asc"
           GNUPGHOME="$(mktemp -d)"
-          chmod 700 "$GNUPGHOME"
+          public_home="$(mktemp -d)"
+          chmod 700 "$GNUPGHOME" "$public_home"
           export GNUPGHOME
-          trap 'rm -rf "$GNUPGHOME"' EXIT
+          trap 'rm -rf "$GNUPGHOME" "$public_home"' EXIT
           printf '%s\n' "$GPG_PRIVATE_KEY" | gpg --batch --import
           if [ -n "${GPG_PASSPHRASE:-}" ]; then
             printf '%s' "$GPG_PASSPHRASE" | gpg --batch --yes --pinentry-mode loopback --passphrase-fd 0 --armor --detach-sign --output "$out_asc" "$checksums"
           else
             gpg --batch --yes --armor --detach-sign --output "$out_asc" "$checksums"
           fi
-          gpg --batch --import docs/security/WAYLODE_RELEASE_GPG.asc
-          gpg --batch --verify "$out_asc" "$checksums"
+          # Checked in a keyring holding only the committed public key: the signing
+          # keyring holds the secret key's own public half, which verifies any key.
+          GNUPGHOME="$public_home" gpg --batch --import docs/security/WAYLODE_RELEASE_GPG.asc
+          GNUPGHOME="$public_home" gpg --batch --verify "$out_asc" "$checksums"
 
       - name: Upload Signed Manifests Artifact
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
