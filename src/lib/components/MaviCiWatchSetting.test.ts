@@ -10,7 +10,7 @@ import { featureStore } from "../features/featureStore";
 const { default: MaviCiWatchSetting } = await import("./MaviCiWatchSetting.svelte");
 
 const source = readFileSync(new URL("./MaviCiWatchSetting.svelte", import.meta.url), "utf8");
-const view = (disabled: string[]) => ({ disabled, unreadable: false, error: null, knownBackground: [] });
+const view = (disabled: string[]) => ({ disabled, managed: [], unreadable: false, error: null, knownBackground: [] });
 const body = () => render(MaviCiWatchSetting, { props: { active: false } }).body.replace(/\s+/g, " ");
 
 describe("MaviCiWatchSetting", () => {

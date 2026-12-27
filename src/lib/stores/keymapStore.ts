@@ -529,7 +529,7 @@ export interface KeymapState {
 export type KeymapPersistenceHandler = (
   keys: UserKeysConfig,
   options?: { force?: boolean; migrated?: boolean },
-) => void;
+) => void | Promise<boolean>;
 
 function cloneScopedOverrides(src: ScopedKeyOverrides | undefined): ScopedKeyOverrides | undefined {
   if (!src) return undefined;
@@ -679,6 +679,11 @@ function mergeMissingDefaults(
     for (const [chord, action] of missingDefaults(next[scope], scope, preset, only)) next[scope][chord] = action;
   }
   return next;
+}
+
+/** `keys` as they come back once saved and read again, so that the two compare equal. */
+export function keysAsLoaded(keys: UserKeysConfig, preset: KeymapPresetId): UserKeysConfig {
+  return mergeMissingDefaults(retireMovedDefaults(keys), preset, ACTIONS_NEW_TO_SAVED_FILES);
 }
 
 /**
@@ -1075,6 +1080,9 @@ function createKeymapStore() {
   };
   let leaderTimer: ReturnType<typeof setTimeout> | null = null;
   let persistenceHandler: KeymapPersistenceHandler | null = null;
+  /** The newest save to the shortcuts file, and whether it has failed. */
+  let lastSave: Promise<boolean> = Promise.resolve(true);
+  let lastSaveFailed = false;
   const { subscribe, set } = writable<KeymapState>(state);
 
   function publish(
@@ -1090,10 +1098,18 @@ function createKeymapStore() {
         !options?.skipFilePersist &&
         (next.errors.length === 0 || options?.force)
       ) {
-        persistenceHandler(serializeKeymapStateToFile(next), {
+        const answer = persistenceHandler(serializeKeymapStateToFile(next), {
           force: options?.force,
           migrated: options?.migrated,
         });
+        const save: Promise<boolean> = Promise.resolve(answer)
+          .then((written) => written !== false, () => false)
+          .then((written) => {
+            if (save === lastSave) lastSaveFailed = !written;
+            return written;
+          });
+        lastSave = save;
+        lastSaveFailed = false;
       }
     }
     set(next);
@@ -1391,6 +1407,14 @@ function createKeymapStore() {
     setPersistenceHandler: (handler: KeymapPersistenceHandler | null) => {
       persistenceHandler = handler;
     },
+    /** Waits for the shortcuts file. False when what is here could not be saved to it. */
+    saved: async (): Promise<boolean> => {
+      for (;;) {
+        const save = lastSave;
+        const written = await save;
+        if (save === lastSave) return written;
+      }
+    },
     setLeaderKey: (leaderKey: string) => {
       const trimmed = leaderKey.trim();
       if (state.leaderKey === trimmed) return;
@@ -1415,6 +1439,11 @@ function createKeymapStore() {
         );
         return;
       }
+      if (lastSaveFailed) {
+        // What is here now is what the file holds.
+        lastSave = Promise.resolve(true);
+        lastSaveFailed = false;
+      }
       const snapPreset: KeymapPresetId =
         snap.keys?.preset === "vim-triage"
           ? "vim-triage"
@@ -1428,7 +1457,7 @@ function createKeymapStore() {
         {
           ...state,
           preset: snapPreset,
-          keys: snap.keys ? mergeMissingDefaults(retireMovedDefaults(snap.keys), snapPreset, ACTIONS_NEW_TO_SAVED_FILES) : cloneDefaultKeys(snapPreset),
+          keys: snap.keys ? keysAsLoaded(snap.keys, snapPreset) : cloneDefaultKeys(snapPreset),
           leaderKey: leaderRaw.trim(),
           errors: snap.errors ?? [],
           revision: snap.revision ?? state.revision + 1,

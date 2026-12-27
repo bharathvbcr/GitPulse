@@ -7,7 +7,7 @@ import { memoryStorage } from "../repos/persist";
 import { createFeatureStore, FEATURES_CACHE_KEY, type FeaturesView } from "./featureStore";
 
 function answer(over: Partial<FeaturesView> = {}): FeaturesView {
-  return { disabled: [], unreadable: false, error: null, knownBackground: [], ...over };
+  return { disabled: [], managed: [], unreadable: false, error: null, knownBackground: [], ...over };
 }
 
 describe("featureStore", () => {

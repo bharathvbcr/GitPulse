@@ -16,8 +16,8 @@
  *   (c) a shared field whose normalized wire type or backend-required
  *       presence no longer agrees.
  *
- * SCOPE: see CONTRACTS below for exactly what is checked — 243 contracts over
- * 667 structs, spanning both wire surfaces: command returns and event payloads.
+ * SCOPE: see CONTRACTS below for exactly what is checked — 244 contracts over
+ * 669 structs, spanning both wire surfaces: command returns and event payloads.
  * Enums are still skipped here and covered separately, by
  * scripts/enum-variant-contract.test.ts. That is most, not all, of the named types crossing the IPC
  * boundary: the ones still missing declare their TypeScript interface inside a
@@ -329,6 +329,7 @@ export const CONTRACTS = Object.freeze([
   // What an agent stood asking for while no page listened. A renamed field
   // here would replay every waiting agent as asking nothing.
   { label: "session-attention-standing", rustPath: rust("alerts", "mod.rs"), tsPath: ts("terminal", "sessionActivity.ts"), structs: ["StandingAttention"] },
+  { label: "settings-folder", rustPath: rust("settings_folder.rs"), tsPath: ts("settings", "folderSync.ts"), structs: ["SettingsFolderStatus", "SettingsFolderCommit"] },
   { label: "session-alert-settings", rustPath: rust("tool_config.rs"), tsPath: ts("stores", "sessionAlertsStore.ts"), structs: ["SessionAlertSettings"] },
   { label: "lappi", rustPath: rust("lappi", "mod.rs"), tsPath: ts("stores", "lappiStore.ts"), structs: ["LappiView"] },
   { label: "lappi-settings", rustPath: rust("tool_config.rs"), tsPath: ts("stores", "lappiStore.ts"), structs: ["LappiSettings"] },
