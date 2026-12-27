@@ -1828,7 +1828,9 @@ jobs:
         run: |
           set -euo pipefail
           python3 -m venv /tmp/reuse-venv
-          /tmp/reuse-venv/bin/pip install --quiet reuse==6.3.0
+          # Every package is pinned by sha256 and installed from a wheel, so no
+          # setup script runs. reuse.in says how to regenerate the list.
+          /tmp/reuse-venv/bin/pip install --quiet --require-hashes --only-binary :all: --requirement .github/requirements/reuse.txt
           /tmp/reuse-venv/bin/reuse lint
 
       - name: Reject proprietary Labs license annotations
