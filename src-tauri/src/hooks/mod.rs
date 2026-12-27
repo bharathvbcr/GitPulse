@@ -65,6 +65,8 @@ pub mod git_hooks;
 mod heavy_commands;
 pub mod lease_env;
 #[cfg(unix)]
+pub mod lease_shim;
+#[cfg(unix)]
 pub mod lease_wrapper;
 pub mod permission_bridge;
 pub mod pre_push;
@@ -6715,6 +6717,9 @@ fn summary(name: &str) -> &'static str {
         }
         "worktree-remove" => "WorktreeRemove: remove the worktree",
         "lease" => "lease -- <program> [args]: run a build once a build slot is free",
+        "waylode-lease-env" => {
+            "waylode-lease-env -- <program> [args]: preserve lease-bin on PATH and register process group"
+        }
         _ => "",
     }
 }
@@ -6775,10 +6780,12 @@ pub fn identity() -> String {
 }
 
 /// What this binary does besides answer a hook: it is the build-lease wrapper
-/// (`gitpulse-hook lease -- cargo build`, `lease_wrapper`). Advertised on the
-/// `--version` line so `mcp:doctor` can tell a binary that has it from an older
-/// one, but not a hook subcommand: no host sends it and `dispatch` refuses it.
-pub const BINARY_MODES: [&str; 1] = ["lease"];
+/// (`waylode-hook lease -- cargo build`, `lease_wrapper`) and the unified
+/// shell lease shim (`waylode-hook waylode-lease-env -- <cmd>`, `lease_shim`).
+/// Advertised on the `--version` line so `mcp:doctor` can tell a binary that
+/// has them from an older one, but not hook subcommands: no host sends them
+/// and `dispatch` refuses them.
+pub const BINARY_MODES: [&str; 2] = ["lease", lease_env::SHIM_SUBCOMMAND];
 
 /// Routes one parsed payload to its handler.
 ///
@@ -14883,7 +14890,10 @@ done
         assert_eq!(lines.next(), Some(SCAN_ANSWER_LINE));
         assert!(served.contains(&"lease"), "the lease wrapper is advertised");
         #[cfg(unix)]
-        assert_eq!(BINARY_MODES, [lease_wrapper::SUBCOMMAND]);
+        assert_eq!(
+            BINARY_MODES,
+            [lease_wrapper::SUBCOMMAND, lease_shim::SUBCOMMAND]
+        );
         assert_eq!(VERSION, env!("CARGO_PKG_VERSION"));
     }
 

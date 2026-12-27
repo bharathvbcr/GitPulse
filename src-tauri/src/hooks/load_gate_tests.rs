@@ -2165,3 +2165,56 @@ mod relief {
         assert!(text.contains('…') && text.len() < MAX_TEXT, "{text}");
     }
 }
+
+#[cfg(unix)]
+#[test]
+fn live_lease_facts_reports_gated_for_shimmed_non_claude_sessions_without_env_file() {
+    let serial = crate::test_support::env::env_serial();
+    let temp = tempfile::tempdir().unwrap();
+    let config = temp.path().join("state");
+    let hook = temp.path().join("waylode-hook");
+    crate::test_support::fake_lease_hook(&hook);
+    crate::sysload::lease::ensure_links(&config, &hook).unwrap();
+    let bin = crate::sysload::lease::bin_dir(&config);
+
+    let avail = verdict(Tier::Clear, None, true);
+    let _guard = crate::test_support::env::bind_env(&serial)
+        .set("WAYLODE_STATE_DIR", &config)
+        .set("WAYLODE_CONFIG_DIR", &config)
+        .set(crate::hooks::lease_env::BIN_ENV, &bin)
+        .set(crate::hooks::lease_env::SHIM_ACTIVE_ENV, "1")
+        .remove("CLAUDE_ENV_FILE");
+
+    for agent_session in [
+        "codex-sess-1",
+        "cursor-sess-1",
+        "antigravity-sess-1",
+        "gemini-sess-1",
+    ] {
+        let mut input = call("pytest -q");
+        input.session_id = agent_session.to_string();
+        let facts = live_lease_facts(&input, &avail);
+        assert!(facts.on, "{agent_session}: leases should be on");
+        assert_eq!(
+            facts.not_gated, None,
+            "{agent_session}: active waylode-lease-env shim must report gated without CLAUDE_ENV_FILE"
+        );
+    }
+
+    // Without the shim marker and without CLAUDE_ENV_FILE, an unverified session
+    // is still reported as not_gated.
+    drop(_guard);
+    let _guard_off = crate::test_support::env::bind_env(&serial)
+        .set("WAYLODE_STATE_DIR", &config)
+        .set("WAYLODE_CONFIG_DIR", &config)
+        .set(crate::hooks::lease_env::BIN_ENV, &bin)
+        .remove(crate::hooks::lease_env::SHIM_ACTIVE_ENV)
+        .remove("CLAUDE_ENV_FILE");
+    let mut unshimmed = call("pytest -q");
+    unshimmed.session_id = "codex-unshimmed-1".to_string();
+    let facts = live_lease_facts(&unshimmed, &avail);
+    assert!(
+        facts.not_gated.is_some(),
+        "unshimmed session without CLAUDE_ENV_FILE must remain not_gated"
+    );
+}

@@ -57,6 +57,10 @@ fn main() {
         std::process::exit(code);
     }
     #[cfg(unix)]
+    if let Some(code) = hooks::lease_shim::maybe_run() {
+        std::process::exit(code);
+    }
+    #[cfg(unix)]
     if let Some(code) = hooks::lease_wrapper::maybe_run() {
         std::process::exit(code);
     }

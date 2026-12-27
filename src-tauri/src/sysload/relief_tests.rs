@@ -273,6 +273,10 @@ struct FakeProbe {
     leases: Arc<Mutex<Result<LeaseBoard, String>>>,
     /// How many times the environment of each process was read.
     env_reads: Arc<Mutex<HashMap<i32, u32>>>,
+    /// Simulated OS process group IDs per PID.
+    pgids: Arc<Mutex<HashMap<i32, i32>>>,
+    /// Simulated registered command process groups per `WAYLODE_SESSION_ID`.
+    pgroups: Arc<Mutex<HashMap<String, Vec<crate::procguard::pgroup_registry::PgroupRecord>>>>,
 }
 
 impl FakeProbe {
@@ -287,6 +291,8 @@ impl FakeProbe {
             argv_unreadable: Arc::default(),
             leases: Arc::new(Mutex::new(Ok(LeaseBoard::default()))),
             env_reads: Arc::default(),
+            pgids: Arc::default(),
+            pgroups: Arc::default(),
         }
     }
 
@@ -351,6 +357,22 @@ impl Probe for FakeProbe {
 
     fn lease_board(&self) -> Result<LeaseBoard, String> {
         self.leases.lock().unwrap().clone()
+    }
+
+    fn pgid(&self, pid: i32) -> Option<i32> {
+        self.pgids.lock().unwrap().get(&pid).copied()
+    }
+
+    fn registered_pgroups(
+        &self,
+        session_id: &str,
+    ) -> Vec<crate::procguard::pgroup_registry::PgroupRecord> {
+        self.pgroups
+            .lock()
+            .unwrap()
+            .get(session_id)
+            .cloned()
+            .unwrap_or_default()
     }
 }
 
@@ -4236,4 +4258,248 @@ fn relief_watchdog_parks_when_frozen_empty_and_wakes_on_frozen_entry() {
 
     watch.stop();
     handle.join().expect("watchdog thread joins cleanly");
+}
+
+#[test]
+fn registered_non_claude_pgroup_freezes_and_thaws_including_reparented_worker() {
+    use crate::procguard::pgroup_registry::{PgroupRecord, RECORD_VERSION};
+    use crate::sysload::procscan::AgentKind;
+
+    let _serial = act_serial();
+    let clean = clean_worktree();
+    let state = tempfile::tempdir().unwrap();
+    let probe = FakeProbe::new(clean.path());
+
+    // Codex session with NO TOOL_SHELL_MARK on any child shell.
+    let sid = "sess-codex-reparent";
+    probe
+        .argv
+        .lock()
+        .unwrap()
+        .insert(200, vec!["/bin/zsh".into(), "-c".into(), "pytest".into()]);
+    // Leader (pid 500) and reparented daemon worker (pid 501, ppid == 1) both
+    // share the registered OS process group (pgid 500).
+    probe.pgids.lock().unwrap().insert(500, 500);
+    probe.pgids.lock().unwrap().insert(501, 500);
+    probe.pgroups.lock().unwrap().insert(
+        sid.into(),
+        vec![PgroupRecord {
+            version: RECORD_VERSION,
+            pid: 500,
+            pgid: 500,
+            start_us: 5_000,
+            session_id: sid.into(),
+            command: "pytest".into(),
+            cgroup_path: None,
+            created_unix_ms: 1_700_000_000_000,
+        }],
+    );
+
+    let session = ReliefSession {
+        root: ReliefProc {
+            pid: 100,
+            ppid: 1,
+            start_us: 1_000,
+            name: "codex".into(),
+            footprint: Some(128 * MIB),
+            exempt: true,
+        },
+        kind: AgentKind::Codex,
+        launched: true,
+        terminal_session_id: Some(sid.into()),
+        run_id: None,
+        members: vec![
+            // Plain shell without TOOL_SHELL_MARK.
+            ReliefProc {
+                pid: 200,
+                ppid: 100,
+                start_us: 2_000,
+                name: "zsh".into(),
+                footprint: Some(8 * MIB),
+                exempt: false,
+            },
+            // Registered pytest leader.
+            ReliefProc {
+                pid: 500,
+                ppid: 200,
+                start_us: 5_000,
+                name: "pytest".into(),
+                footprint: Some(120 * MIB),
+                exempt: false,
+            },
+            // Reparented child worker (ppid == 1, same pgid 500).
+            ReliefProc {
+                pid: 501,
+                ppid: 1,
+                start_us: 5_100,
+                name: "python3".into(),
+                footprint: Some(300 * MIB),
+                exempt: false,
+            },
+            // Unrelated MCP server in the same session: must never be frozen.
+            ReliefProc {
+                pid: 600,
+                ppid: 100,
+                start_us: 3_000,
+                name: "waylode-mcp".into(),
+                footprint: Some(512 * MIB),
+                exempt: false,
+            },
+        ],
+    };
+    let table = ReliefTable {
+        sessions: vec![session],
+    };
+    let busy = BTreeSet::new();
+    let spent = HashSet::new();
+    let want = Want {
+        busy: &busy,
+        room: 1,
+        refusing: true,
+        spent: &spent,
+    };
+    let mut marks = MarkCache::default();
+    let mut notes = Vec::new();
+    let picks = select(&table, &probe, &|_| true, &want, &mut marks, &mut notes).unwrap();
+    assert_eq!(picks.len(), 1, "notes: {notes:?}");
+    let pick = &picks[0];
+    let member_pids: Vec<i32> = pick.members.iter().map(|m| m.pid).collect();
+    assert_eq!(
+        member_pids,
+        vec![500, 501],
+        "must select both leader and reparented worker in registered pgid"
+    );
+    assert_eq!(pick.footprint, 420 * MIB);
+
+    // Freeze and thaw through Relief with Fake actuator.
+    let fake = Fake::default();
+    fake.live.lock().unwrap().insert(500, 5_000);
+    fake.live.lock().unwrap().insert(501, 5_100);
+    let mut relief = Relief::new(
+        state.path().to_path_buf(),
+        Box::new(fake.clone()),
+        Box::new(probe),
+        Box::new(|| SupervisorMode::Act),
+        Box::new(|_| true),
+    );
+    let now = Instant::now();
+    assert!(relief.freeze(pick, now), "Rung B freeze must succeed");
+    assert_eq!(
+        fake.stops(),
+        vec![500, 501],
+        "both leader and reparented worker stopped"
+    );
+    assert!(
+        !fake.stops().contains(&600),
+        "MCP server must never be stopped"
+    );
+
+    relief.resume_frozen(ResumeReason::Flat);
+    assert_eq!(
+        fake.conts(),
+        vec![500, 501],
+        "both leader and reparented worker resumed"
+    );
+}
+
+#[test]
+fn registered_pgroup_retains_all_screen_exemptions() {
+    use crate::procguard::pgroup_registry::{PgroupRecord, RECORD_VERSION};
+    use crate::sysload::procscan::AgentKind;
+
+    let clean = clean_worktree();
+    let locked = clean_worktree();
+    std::fs::write(locked.path().join(".git/index.lock"), b"").unwrap();
+
+    for (case, worker_name, worker_env, worker_cwd) in [
+        ("git process", "git", vec![], clean.path().to_path_buf()),
+        (
+            "mcp server",
+            "waylode-mcp",
+            vec![],
+            clean.path().to_path_buf(),
+        ),
+        (
+            "MAC_HEAVY_LABEL",
+            "cmake",
+            vec!["MAC_HEAVY_LABEL=1".to_string()],
+            clean.path().to_path_buf(),
+        ),
+        (
+            "live index.lock",
+            "pytest",
+            vec![],
+            locked.path().to_path_buf(),
+        ),
+    ] {
+        let probe = FakeProbe::new(clean.path());
+        let sid = "sess-exempt-check";
+        probe.pgids.lock().unwrap().insert(700, 700);
+        probe.pgids.lock().unwrap().insert(701, 700);
+        probe.env.lock().unwrap().insert(701, worker_env);
+        probe.cwd.lock().unwrap().insert(701, worker_cwd);
+        probe.pgroups.lock().unwrap().insert(
+            sid.into(),
+            vec![PgroupRecord {
+                version: RECORD_VERSION,
+                pid: 700,
+                pgid: 700,
+                start_us: 7_000,
+                session_id: sid.into(),
+                command: "build".into(),
+                cgroup_path: None,
+                created_unix_ms: 1_700_000_000_000,
+            }],
+        );
+        let session = ReliefSession {
+            root: ReliefProc {
+                pid: 100,
+                ppid: 1,
+                start_us: 1_000,
+                name: "codex".into(),
+                footprint: Some(64 * MIB),
+                exempt: true,
+            },
+            kind: AgentKind::Codex,
+            launched: true,
+            terminal_session_id: Some(sid.into()),
+            run_id: None,
+            members: vec![
+                ReliefProc {
+                    pid: 700,
+                    ppid: 100,
+                    start_us: 7_000,
+                    name: "sh".into(),
+                    footprint: Some(64 * MIB),
+                    exempt: false,
+                },
+                ReliefProc {
+                    pid: 701,
+                    ppid: 700,
+                    start_us: 7_100,
+                    name: worker_name.into(),
+                    footprint: Some(512 * MIB),
+                    exempt: false,
+                },
+            ],
+        };
+        let table = ReliefTable {
+            sessions: vec![session],
+        };
+        let busy = BTreeSet::new();
+        let spent = HashSet::new();
+        let want = Want {
+            busy: &busy,
+            room: 1,
+            refusing: true,
+            spent: &spent,
+        };
+        let mut marks = MarkCache::default();
+        let mut notes = Vec::new();
+        let picks = select(&table, &probe, &|_| true, &want, &mut marks, &mut notes).unwrap();
+        assert!(
+            picks.is_empty(),
+            "case `{case}` must be spared by Screen exemptions; picks={picks:?}, notes={notes:?}"
+        );
+    }
 }
