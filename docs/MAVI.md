@@ -557,6 +557,15 @@ opt-in test against a real host
 (`WAYLODE_TEST_MAVI_SSH_HOST=<alias> cargo test --lib -- --ignored a_live_host_fingerprints`);
 CI runs no sshd.
 
+### CI on a thread's branch
+
+**Settings → Agents → Tell me when CI finishes on a Mavi thread's branch**, off by
+default, notifies you when a GitHub Actions run settles on the `mavi/` branch of a
+thread on this computer that is running or was busy in the last two hours. Waylode
+asks GitHub through your `gh` sign-in, only for repositories you trust, at most every
+30 seconds while a run is moving, within the CI watch's limits. It needs **CI watch**
+on in **Settings → Features**. A thread whose worktree is gone is no longer followed.
+
 ## Not yet
 
 Codex or ACP threads on an SSH host, with attachments, or chosen from the

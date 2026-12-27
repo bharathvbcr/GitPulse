@@ -183,6 +183,7 @@
   import KeepTerminalsSetting from "./KeepTerminalsSetting.svelte";
   import AgentShellReadsSetting from "./AgentShellReadsSetting.svelte";
   import AgentDelegationSetting from "./AgentDelegationSetting.svelte";
+  import MaviCiWatchSetting from "./MaviCiWatchSetting.svelte";
   import SpendBreakerSettings from "./SpendBreakerSettings.svelte";
   import AgentSettingSourcesSetting from "./AgentSettingSourcesSetting.svelte";
   import AgentModelSettings from "./AgentModelSettings.svelte";
@@ -2149,7 +2150,7 @@
                     />
                   </div>
                 </section>
-                <section class="gp-card p-4 flex flex-col gap-3" hidden={!any(["session-alerts", "bell-asks"])}>
+                <section class="gp-card p-4 flex flex-col gap-3" hidden={!any(["session-alerts", "bell-asks", "mavi-ci-watch"])}>
                   <!-- Siblings of the external-tools wrapper, never inside it:
                        a search that matched one of these but not the CLIs hid
                        its parent and so hid it too, leaving an empty panel. -->
@@ -2164,6 +2165,9 @@
                       checked={$interfaceStore.bellAsksForReader}
                       onchange={(next) => interfaceStore.setBellAsksForReader(next)}
                     />
+                  </div>
+                  <div data-setting="mavi-ci-watch" hidden={!shown("mavi-ci-watch")}>
+                    <MaviCiWatchSetting active={isOpen && activeSection === "agents"} />
                   </div>
                 </section>
                 <section class="gp-card p-4 flex flex-col gap-4" hidden={!any(["agent-setting-sources", "agent-models"])}>

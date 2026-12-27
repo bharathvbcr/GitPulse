@@ -20,6 +20,9 @@ released version needs a heading of the form `## [x.y.z] - YYYY-MM-DD` (or
   thread takes no further turn then, and says why. Costs are estimates from the
   usage read so far. The caps can also be changed with no repository open. While it
   is on, Manvi is also given the caps for its own Claude calls.
+- **CI news for Mavi threads.** **Settings → Agents → Tell me when CI finishes on a
+  Mavi thread's branch**, off by default, notifies you when a GitHub Actions run
+  settles on a recent thread's `mavi/` branch. It asks GitHub through `gh`.
 - **A Mavi thread can hand work to other Mavi threads.** Once you allow it, its agent
   starts them with `waylode_thread_delegate`, each in a worktree of its own and with
   no more permission than its parent, or has one review what another finished. Results come back to the parent as messages, and only you answer a

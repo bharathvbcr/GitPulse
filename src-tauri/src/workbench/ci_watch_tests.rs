@@ -1132,3 +1132,187 @@ fn an_enabled_watcher_still_sweeps() {
         .sweep_if_enabled(true, &world.store, &fake)
         .is_some());
 }
+
+// --- Mavi threads' branches -------------------------------------------------
+
+const MAVI: &str = "mavi/docs-1a2b";
+
+/// [`Fake`] with Mavi threads beside it.
+struct WithMavi {
+    fake: Fake,
+    on: Cell<bool>,
+    threads: Vec<MaviBranch>,
+    read: Cell<usize>,
+    told: RefCell<Vec<(String, u64)>>,
+}
+
+impl WithMavi {
+    fn new(threads: Vec<MaviBranch>) -> Self {
+        Self {
+            fake: Fake::new(),
+            on: Cell::new(true),
+            threads,
+            read: Cell::new(0),
+            told: RefCell::new(Vec::new()),
+        }
+    }
+    /// A listing, a sweep with no task profile, and time for the next ask.
+    fn step(&self, watcher: &mut Watcher, run: WorkflowRunInfo) -> Report {
+        self.fake.say(listing(vec![run]));
+        let report = watcher.sweep_with(None, self);
+        self.fake.advance(IDLE_POLL + Duration::from_secs(1));
+        report
+    }
+}
+
+impl Backend for WithMavi {
+    fn trusted(&self, checkout: &str) -> Result<bool, String> {
+        self.fake.trusted(checkout)
+    }
+    fn remote(&self, checkout: &str) -> Result<Option<String>, String> {
+        self.fake.remote(checkout)
+    }
+    fn runs(&self, checkout: &str) -> GitHubRunsReport {
+        self.fake.runs(checkout)
+    }
+    fn take_finished(&self, max: usize) -> Vec<Finished> {
+        self.fake.take_finished(max)
+    }
+    fn dropped(&self) -> u64 {
+        self.fake.dropped()
+    }
+    fn wake(&self) {
+        self.fake.wake();
+    }
+    fn now(&self) -> Instant {
+        self.fake.now()
+    }
+    fn unix_now(&self) -> i64 {
+        self.fake.unix_now()
+    }
+    fn cancelled(&self) -> bool {
+        self.fake.cancelled()
+    }
+    fn mavi_on(&self) -> bool {
+        self.on.get()
+    }
+    fn mavi_branches(&self) -> Vec<MaviBranch> {
+        self.read.set(self.read.get() + 1);
+        self.threads.clone()
+    }
+    fn tell_mavi(&self, session_id: &str, _: &str, _: &str, run: &WorkflowRunInfo) {
+        self.told.borrow_mut().push((session_id.to_owned(), run.id));
+    }
+}
+
+fn thread(checkout: &Path, branch: &str) -> MaviBranch {
+    MaviBranch {
+        session_id: "mavi-1-1".into(),
+        checkout: checkout.to_str().unwrap().into(),
+        worktree: checkout.to_str().unwrap().into(),
+        branch: branch.into(),
+        live: true,
+        last_activity_secs: 0,
+    }
+}
+
+#[test]
+fn only_a_mavi_branch_of_a_live_or_recent_thread_is_watched() {
+    let of = |branch: &str, live: bool, ago: i64| {
+        let mut thread = thread(Path::new("app"), branch);
+        thread.live = live;
+        thread.last_activity_secs = 100_000 - ago;
+        mavi_candidate_of(thread, 100_000)
+    };
+    assert!(of(MAVI, true, 90_000).is_some());
+    assert!(of(MAVI, false, FINISHED_WINDOW_SECS).is_some());
+    assert!(of(MAVI, false, FINISHED_WINDOW_SECS + 1).is_none());
+    assert!(of("main", true, 0).is_none());
+    assert!(
+        of(BRANCH, true, 0).is_none(),
+        "a task's branch is the task's"
+    );
+}
+
+#[test]
+fn a_mavi_result_is_told_once_with_no_task_profile_open() {
+    let checkout = tempfile::tempdir().unwrap();
+    let mavi = WithMavi::new(vec![thread(checkout.path(), MAVI)]);
+    let mut watcher = Watcher::default();
+    mavi.step(&mut watcher, ci_run(7, "in_progress", "", MAVI));
+    assert!(mavi.told.borrow().is_empty(), "a run in flight is not news");
+    let settled = ci_run(7, "completed", "failure", MAVI);
+    assert_eq!(mavi.step(&mut watcher, settled.clone()).recorded, 1);
+    assert_eq!(*mavi.told.borrow(), [("mavi-1-1".to_string(), 7)]);
+
+    // The same finish from two pollers is one notification.
+    mavi.fake.replay.borrow_mut().push(Finished {
+        repository: outcome::repository_key("acme", "app"),
+        run: settled.clone(),
+    });
+    let again = mavi.step(&mut watcher, settled);
+    assert_eq!((again.recorded, again.already_recorded), (0, 1));
+    assert_eq!(mavi.told.borrow().len(), 1);
+    assert_eq!(mavi.fake.wakes.get(), 0, "there is no inbox notice to post");
+}
+
+#[test]
+fn a_mavi_result_never_becomes_a_tasks_signal() {
+    let world = world();
+    let repo = world.attempt("a", Some(BRANCH));
+    let checkout = repo.path().canonicalize().unwrap();
+    let mavi = WithMavi::new(vec![thread(&checkout, MAVI)]);
+    let mut watcher = Watcher::default();
+    for (status, conclusion) in [("in_progress", ""), ("completed", "failure")] {
+        mavi.fake.say(listing(vec![
+            ci_run(7, status, conclusion, MAVI),
+            ci_run(8, status, conclusion, "somebody-elses"),
+        ]));
+        watcher.sweep(&world.store, &mavi);
+        mavi.fake.advance(IDLE_POLL + Duration::from_secs(1));
+    }
+    assert_eq!(*mavi.told.borrow(), [("mavi-1-1".to_string(), 7)]);
+    assert!(world.inbox().is_empty());
+    assert!(world.logs("a").is_empty());
+}
+
+#[test]
+fn a_tasks_result_seen_with_no_profile_open_waits_for_it() {
+    let world = world();
+    let repo = world.attempt("a", Some(BRANCH));
+    let checkout = repo.path().canonicalize().unwrap();
+    let mavi = WithMavi::new(vec![thread(&checkout, MAVI)]);
+    let mut watcher = Watcher::default();
+    mavi.step(&mut watcher, ci_run(7, "in_progress", "", BRANCH));
+    let settled = ci_run(7, "completed", "failure", BRANCH);
+    let waiting = mavi.step(&mut watcher, settled.clone());
+    assert_eq!((waiting.recorded, waiting.unmatched), (0, 0));
+
+    // The profile opens while the set read without it is still fresh.
+    mavi.fake.say(listing(vec![settled]));
+    watcher.sweep_with(None, &mavi);
+    assert_eq!(watcher.sweep(&world.store, &mavi).recorded, 1);
+    assert_eq!(world.inbox().len(), 1);
+    assert!(mavi.told.borrow().is_empty());
+}
+
+#[test]
+fn without_the_switch_no_thread_is_read_and_github_is_not_asked() {
+    let checkout = tempfile::tempdir().unwrap();
+    let mavi = WithMavi::new(vec![thread(checkout.path(), MAVI)]);
+    mavi.on.set(false);
+    let world = world();
+    let mut watcher = Watcher::default();
+    watcher.sweep(&world.store, &mavi);
+    assert_eq!((mavi.read.get(), mavi.fake.asked.get()), (0, 0));
+
+    // Turned off while a run is moving, its result is not told.
+    mavi.on.set(true);
+    mavi.step(&mut watcher, ci_run(7, "in_progress", "", MAVI));
+    let asked = mavi.fake.asked.get();
+    assert_eq!(asked, 1);
+    mavi.on.set(false);
+    watcher.sweep(&world.store, &mavi);
+    assert_eq!(mavi.fake.asked.get(), asked);
+    assert!(mavi.told.borrow().is_empty());
+}

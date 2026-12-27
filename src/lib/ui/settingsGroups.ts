@@ -114,7 +114,7 @@ export const SETTINGS_GROUPS: readonly SettingsGroup[] = [
     label: "Sessions and limits",
     settings: ["agent-live-runs", "terminal-sessions", "keep-terminals", "agent-shell-reads", "agent-delegation", "compiler-cache", "spend-breakers"],
   },
-  { section: "agents", label: "Notifications", settings: ["session-alerts", "bell-asks"] },
+  { section: "agents", label: "Notifications", settings: ["session-alerts", "bell-asks", "mavi-ci-watch"] },
   { section: "agents", label: "Settings files and models", settings: ["agent-setting-sources", "agent-models"] },
   { section: "agents", label: "Custom launchers", settings: ["custom-launchers"] },
   { section: "agents", label: "Import and support", settings: ["workspace-importer", "diagnostics-bundle", "crash-reports"] },

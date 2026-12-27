@@ -684,6 +684,39 @@ where
     }))
 }
 
+/// What the CI watch asks GitHub about beyond the branches of tasks.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct CiWatchSettings {
+    /// When true, the `mavi/` branches of recent local Mavi threads are watched
+    /// too, and a finished run raises a notification. Off by default: it asks
+    /// GitHub about repositories nothing else would.
+    #[serde(default)]
+    pub mavi_branches: bool,
+    /// Unknown keys from newer builds, preserved across round-trips.
+    #[serde(flatten, default)]
+    pub extra: serde_json::Map<String, serde_json::Value>,
+}
+
+impl CiWatchSettings {
+    pub fn is_default(&self) -> bool {
+        *self == Self::default()
+    }
+}
+
+fn lenient_ci_watch<'de, D>(deserializer: D) -> Result<CiWatchSettings, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let raw = serde_json::Value::deserialize(deserializer)?;
+    Ok(serde_json::from_value(raw).unwrap_or_else(|error| {
+        log::warn!(
+            target: "tool_config",
+            "ignoring unreadable ci_watch block, Mavi branches are not watched: {error}"
+        );
+        CiWatchSettings::default()
+    }))
+}
+
 /// Opt-in commit message provenance trailer settings.
 ///
 /// Off by default so generated commit messages stay trailer-free unless the
@@ -2622,6 +2655,13 @@ pub struct ToolConfig {
         skip_serializing_if = "CommitTrailerSettings::is_default"
     )]
     pub commit_trailers: CommitTrailerSettings,
+    /// What the CI watch asks about beyond the branches of tasks. Off by default.
+    #[serde(
+        default,
+        deserialize_with = "lenient_ci_watch",
+        skip_serializing_if = "CiWatchSettings::is_default"
+    )]
+    pub ci_watch: CiWatchSettings,
     /// Whether an agent attempt's merge needs a recorded review.
     #[serde(
         default,
@@ -2913,6 +2953,7 @@ impl Default for ToolConfig {
             agent_launch: StoredAgentLaunch::default(),
             lappi: LappiSettings::default(),
             commit_trailers: CommitTrailerSettings::default(),
+            ci_watch: CiWatchSettings::default(),
             review_gate: ReviewGateSettings::default(),
             features: FeatureSettings::default(),
             verify_status: VerifyStatusSettings::default(),
@@ -5684,6 +5725,12 @@ pub fn commit_trailer_settings() -> CommitTrailerSettings {
     load_or_default().commit_trailers
 }
 
+/// Whether the CI watch follows the branches of Mavi threads. Off on any read
+/// error: an unreadable file must not start asking GitHub.
+pub fn ci_watch_mavi_branches() -> bool {
+    load_or_default().ci_watch.mavi_branches
+}
+
 /// Whether the agent-output review gate applies to the repository whose
 /// canonical common Git directory is `common_dir`.
 ///
@@ -7141,6 +7188,23 @@ mod tests {
         assert_eq!(refused("waylode_worktree_create", &mcp), None);
         assert_eq!(refused("waylode_status", &mcp), None);
         assert_eq!(refused("waylode_agent_send", &mcp), None);
+    }
+
+    #[test]
+    fn mavi_branches_are_watched_only_when_the_file_says_so_and_can_be_read() {
+        for (block, on) in [
+            ("", false),
+            (r#","ci_watch":{"mavi_branches":true}"#, true),
+            (r#","ci_watch":{"mavi_branches":false}"#, false),
+            (r#","ci_watch":{"mavi_branches":"yes"}"#, false),
+            (r#","ci_watch":true"#, false),
+        ] {
+            let cfg = parse_config(&format!(r#"{{"version":1{block}}}"#)).unwrap();
+            assert_eq!(cfg.ci_watch.mavi_branches, on, "{block}");
+        }
+        // Off is not written, so nobody's file grows a block they never set.
+        let plain = serde_json::to_value(ToolConfig::default()).unwrap();
+        assert!(plain.get("ci_watch").is_none());
     }
 
     #[test]
@@ -10905,6 +10969,10 @@ mod model_setting_tests {
                 "assisted_by": true,
                 "future_trailer_style": "compact"
             },
+            "ci_watch": {
+                "mavi_branches": true,
+                "future_ci_watch": "all"
+            },
             "host_load": {
                 "enabled": false,
                 "govern_launches": true,
@@ -10971,6 +11039,8 @@ mod model_setting_tests {
             round_tripped["commit_trailers"]["future_trailer_style"],
             "compact"
         );
+        assert_eq!(round_tripped["ci_watch"]["mavi_branches"], true);
+        assert_eq!(round_tripped["ci_watch"]["future_ci_watch"], "all");
         assert_eq!(round_tripped["host_load"]["enabled"], false);
         assert_eq!(round_tripped["host_load"]["future_load_knob"], "adaptive");
         assert_eq!(round_tripped["turn_checkpoints"]["enabled"], true);

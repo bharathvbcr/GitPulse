@@ -141,6 +141,52 @@ pub struct MaviState {
     delegates: Arc<delegate::Registry>,
 }
 
+impl crate::workbench::ci_watch::MaviThreads for MaviState {
+    fn branches(&self) -> Vec<crate::workbench::ci_watch::MaviBranch> {
+        let mut threads: Vec<_> = self
+            .all()
+            .into_iter()
+            .filter_map(|session| {
+                let MaviTarget::Local { root } = &session.target else {
+                    return None;
+                };
+                let worktree = Path::new(root);
+                let branch = crate::engine::worktree::head_branch_from_metadata(worktree)?;
+                let (_, common) = crate::repository_trust::git_directories(worktree).ok()?;
+                let checkout = common
+                    .file_name()
+                    .is_some_and(|name| name == ".git")
+                    .then(|| common.parent()?.to_str().map(str::to_owned))
+                    .flatten()
+                    .unwrap_or_else(|| root.clone());
+                let summary = session.summary();
+                Some(crate::workbench::ci_watch::MaviBranch {
+                    live: summary.phase != session::MaviPhase::Ended,
+                    last_activity_secs: i64::try_from(summary.last_activity_ms / 1000)
+                        .unwrap_or(i64::MAX),
+                    session_id: summary.id,
+                    checkout,
+                    worktree: root.clone(),
+                    branch,
+                })
+            })
+            .collect();
+        // A thread continued by another shares its branch: the newest is told.
+        threads.sort_by_key(|t| std::cmp::Reverse((t.live, t.last_activity_secs)));
+        threads
+    }
+
+    fn tell(
+        &self,
+        session_id: &str,
+        worktree: &str,
+        branch: &str,
+        run: &crate::github::WorkflowRunInfo,
+    ) {
+        alerts::offer_ci(session_id, worktree, branch, run);
+    }
+}
+
 /// Releases a start's claims however the start ends.
 struct Claim {
     set: Arc<Mutex<std::collections::HashSet<String>>>,

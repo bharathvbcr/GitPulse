@@ -691,9 +691,11 @@ pub fn run_with_extension<E: core_extension::DesktopExtensionHook>(extension: &E
                     app.state::<workbench::WorkbenchState>().inner().clone(),
                 );
                 // CI results on an agent's branch reach its task and the
-                // inbox; delivery is the notification coordinator above.
+                // inbox; delivery is the notification coordinator above. Those
+                // on a Mavi thread's branch are a notification, once turned on.
                 workbench::ci_watch::install(
                     app.state::<workbench::WorkbenchState>().inner().clone(),
+                    std::sync::Arc::new(app.state::<mavi::MaviState>().inner().clone()),
                 );
             }
             // A crash or force-quit leaves its task runs holding their
