@@ -194,6 +194,7 @@
   import type { EffectiveIsolation } from "../isolation/types";
   import { getCollisionRisk } from "../insights/client";
   import { subscribeCollisionRisk } from "../insights/collisionEvents";
+  import { failedCollisionScan } from "../insights/collisionScan";
   import type { CollisionRisk } from "../insights/types";
   import {
     adjacentPane,
@@ -2086,15 +2087,19 @@
       return;
     }
     let cancelled = false;
+    let pushed = false;
     void getCollisionRisk(here)
       .then((risk) => {
         if (!cancelled) collisionSummary = risk;
       })
-      .catch(() => {
-        if (!cancelled) collisionSummary = null;
+      .catch((error: unknown) => {
+        // A scan that was pushed meanwhile did succeed; the failure says nothing about it.
+        if (!cancelled && !pushed) collisionSummary = failedCollisionScan(describeError(error, "terminal"));
       });
     const unsubscribe = subscribeCollisionRisk(here, (risk) => {
-      if (!cancelled) collisionSummary = risk;
+      if (cancelled) return;
+      pushed = true;
+      collisionSummary = risk;
     });
     return () => {
       cancelled = true;

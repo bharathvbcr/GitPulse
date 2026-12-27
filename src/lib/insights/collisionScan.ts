@@ -53,3 +53,22 @@ export function overlapScanGap(risk: CollisionCoverage): string | null {
   if (cut > 0) parts.push(`${cut} ${cut === 1 ? "worktree has" : "worktrees have"} too many changed files to check them all`);
   return parts.join("; ") || "Not every changed file was checked";
 }
+
+/** The answer that stands for a scan whose request failed: nothing was read, so nothing is known to be clear. */
+export function failedCollisionScan(error: string): CollisionRisk {
+  return {
+    ok: false,
+    error,
+    overlapping_files: 0,
+    worktrees_involved: 0,
+    scanned_worktrees: 0,
+    unscanned_worktrees: 0,
+    failed_worktrees: 0,
+    truncated: false,
+    items: [],
+    shared_worktree_files: 0,
+    shared_worktrees: [],
+    sessions_ok: false,
+    sessions_error: error,
+  };
+}
