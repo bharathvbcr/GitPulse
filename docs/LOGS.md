@@ -19,6 +19,12 @@ folder, its size and what was last cleaned up, and opens it for you.
 transition-era `gitpulse*` binaries still write to a `GitPulse` folder in the same
 place (and `GITPULSE_LOG_DIR`); the same retention applies to it.
 
+On macOS and Linux, Waylode run as root keeps no log file and no crash record when
+this folder is among another user's files, as with `sudo wl` on macOS: files that
+root made there would stop that user's Waylode from writing its own logs. Its
+warnings and errors still go to the terminal, and a folder named with
+`WAYLODE_LOG_DIR` is used.
+
 **Diagnostics → Log files → Copy folder path** gives the exact folder on your
 machine, and **Open logs folder** opens it.
 
