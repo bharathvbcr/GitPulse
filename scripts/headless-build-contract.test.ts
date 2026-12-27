@@ -15,6 +15,7 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { describe, expect, it } from "vitest";
 import { CARGO_ARGS } from "./check-headless-tests.mjs";
+import { REQUIRED_WORKFLOW_JOBS } from "./release-state.mjs";
 
 const REPO_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const cargo = readFileSync(path.join(REPO_ROOT, "src-tauri", "Cargo.toml"), "utf8");
@@ -208,8 +209,9 @@ describe("the headless gates cover what the manifest and workflow claim", () => 
   }
 
   it("check:headless builds exactly the binaries that need no gui feature, locked", () => {
-    const script = pkg.scripts["check:headless"];
-    expect(script, "check:headless must exist").toBeDefined();
+    expect(pkg.scripts["check:headless"]).toMatch(/^bun run check:headless:programs && /);
+    const script = pkg.scripts["check:headless:programs"];
+    expect(script, "check:headless:programs must exist").toBeDefined();
     expect(script).toContain("--no-default-features");
     expect(script).toContain("--locked");
     const built = [...script.matchAll(/--bin\s+(\S+)/g)].map((match) => match[1]).sort();
@@ -337,9 +339,22 @@ describe("the musl check covers what the release builds", () => {
 });
 
 describe("the headless build check", () => {
-  it("runs on every system the release builds these programs for", () => {
-    const ci = readFileSync(path.join(REPO_ROOT, ".github", "workflows", "ci.yml"), "utf8");
-    const condition = /- name: Headless Build Check\n\s+if: (.*)\n\s+run: bun run check:headless\n/.exec(ci)?.[1];
-    expect(condition).toBe("${{ !cancelled() }}");
+  const workflow = (name: string) => readFileSync(path.join(REPO_ROOT, ".github", "workflows", name), "utf8");
+  const step = (yaml: string, name: string) => new RegExp(`- name: ${name}\\n\\s+if: (.*)\\n\\s+run: (.*)\\n`).exec(yaml)?.slice(1);
+
+  it("runs on Linux and macOS in the required job, both halves", () => {
+    expect(step(workflow("ci.yml"), "Headless Build Check")).toEqual([
+      "${{ !cancelled() && runner.os != 'Windows' }}",
+      "bun run check:headless",
+    ]);
+  });
+
+  it("checks the released programs on Windows where no required check can turn red for it", () => {
+    const e2e = workflow("e2e-desktop.yml");
+    const windows = e2e.slice(e2e.indexOf("\n  e2e-windows:\n"));
+    expect(windows).toContain("runs-on: windows-latest");
+    expect(step(windows, "Headless Programs Check")).toEqual(["${{ !cancelled() }}", "bun run check:headless:programs"]);
+    // Its job is not one a release or a branch rule waits for by name.
+    expect(Object.values(REQUIRED_WORKFLOW_JOBS).flat()).not.toContain("Desktop E2E & Native WebView2 (windows-latest)");
   });
 });

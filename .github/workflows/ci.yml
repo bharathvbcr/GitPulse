@@ -354,9 +354,11 @@ jobs:
       # build with no Tauri in the graph (spec 004 T-25). The stand-ins that make
       # that possible (desktop_headless.rs, workbench/*_headless.rs) are compiled
       # only here, so without this step they drift from the real modules unnoticed.
-      # On every system: the release builds them for all three.
+      # Linux and macOS here. Windows runs the programs' half in e2e-desktop.yml,
+      # which no branch rule requires: waylode-worktree, the other half, is in no
+      # release download and has never been compiled on Windows.
       - name: Headless Build Check
-        if: ${{ !cancelled() }}
+        if: ${{ !cancelled() && runner.os != 'Windows' }}
         run: bun run check:headless
 
       # check:headless only compiles. This runs the headless build's own tests
