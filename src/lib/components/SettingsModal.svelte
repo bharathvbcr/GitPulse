@@ -188,6 +188,7 @@
   import UsageLimitResumeSetting from "./UsageLimitResumeSetting.svelte";
   import AgentStartSettings from "./AgentStartSettings.svelte";
   import CursorCommandGateSetting from "./CursorCommandGateSetting.svelte";
+  import LaunchGuardSetting from "./LaunchGuardSetting.svelte";
   import MaviCiWatchSetting from "./MaviCiWatchSetting.svelte";
   import SpendBreakerSettings from "./SpendBreakerSettings.svelte";
   import ManviPrReviewSetting from "./ManviPrReviewSetting.svelte";
@@ -2166,13 +2167,16 @@
                     />
                   </div>
                 </section>
-                <section class="gp-card p-4 flex flex-col gap-4" hidden={!any(["turn-checkpoints", "claim-guards"])}>
+                <section class="gp-card p-4 flex flex-col gap-4" hidden={!any(["turn-checkpoints", "claim-guards", "launch-guard"])}>
                   <h3 class="gp-label">Agent safety and checkpoints</h3>
                   <div data-setting="turn-checkpoints" hidden={!shown("turn-checkpoints")}>
                     <TurnCheckpointsSetting active={isOpen && activeSection === "agents"} />
                   </div>
                   <div data-setting="claim-guards" hidden={!shown("claim-guards")}>
                     <ClaimGuardSettings active={isOpen && activeSection === "agents"} />
+                  </div>
+                  <div data-setting="launch-guard" hidden={!shown("launch-guard")}>
+                    <LaunchGuardSetting active={isOpen && activeSection === "agents"} />
                   </div>
                 </section>
                 <section class="gp-card p-4 flex flex-col gap-4" hidden={!any(["agent-live-runs", "terminal-sessions", "keep-terminals", "agent-shell-reads", "agent-delegation", "usage-limit-resume", "mavi-manvi-threads", "agent-starts", "compiler-cache", "spend-breakers"])}>

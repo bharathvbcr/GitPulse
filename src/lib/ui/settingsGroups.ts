@@ -94,7 +94,7 @@ export const SETTINGS_GROUPS: readonly SettingsGroup[] = [
   {
     section: "agents",
     label: "Agent safety and checkpoints",
-    settings: ["turn-checkpoints", "claim-guards"],
+    settings: ["turn-checkpoints", "claim-guards", "launch-guard"],
   },
   {
     section: "agents",
