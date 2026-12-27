@@ -537,6 +537,49 @@ fn a_folder_that_takes_anothers_place_is_judged_anew() {
     std::fs::rename(disk.at("project"), disk.at("tools")).unwrap();
     let found = find(&disk.at("project"), &dirs);
     assert_found(&found, &outside, std::slice::from_ref(&outside));
+    // Asked from where it is now, it is inside on every system.
+    let found = find(&disk.at("tools"), &dirs);
+    assert_found(&found, &outside, std::slice::from_ref(&outside));
+}
+
+/// On Windows also where the times do not tell the two apart, and however the root is
+/// spelled: once it is gone, the system no longer says that both spellings are one.
+#[cfg(windows)]
+#[test]
+fn a_folder_that_takes_anothers_place_is_known_by_its_number() {
+    use std::os::windows::fs::{FileTimesExt, OpenOptionsExt};
+    let verbatim = |path: PathBuf| PathBuf::from(format!(r"\\?\{}", path.display()));
+    for (first, then) in [(false, false), (false, true), (true, false), (true, true)] {
+        let disk = Disk::new();
+        let (tools, outside) = (disk.at("tools/bin"), disk.at("usr/bin"));
+        for dir in ["project/bin", "tools/bin", "usr/bin"] {
+            tool_in(&disk.at(dir));
+        }
+        let time = std::time::SystemTime::UNIX_EPOCH + Duration::from_secs(1_700_000_000);
+        for dir in ["project/bin", "project", "tools/bin", "tools"] {
+            std::fs::OpenOptions::new()
+                .write(true)
+                .custom_flags(0x0200_0000) // FILE_FLAG_BACKUP_SEMANTICS
+                .open(disk.at(dir))
+                .unwrap()
+                .set_times(
+                    std::fs::FileTimes::new()
+                        .set_created(time)
+                        .set_modified(time),
+                )
+                .unwrap();
+        }
+        let root = |spelled| match spelled {
+            true => verbatim(disk.at("project")),
+            false => disk.at("project"),
+        };
+        let dirs = [tools.clone(), outside.clone()];
+        assert_found(&find(&root(first), &dirs), &tools, &dirs);
+        std::fs::rename(disk.at("tools"), disk.at("old")).unwrap();
+        std::fs::rename(disk.at("project"), disk.at("tools")).unwrap();
+        let found = find(&root(then), &dirs);
+        assert_found(&found, &outside, std::slice::from_ref(&outside));
+    }
 }
 
 /// A checkout added after the first question counts at once, and so does a `.git` that
@@ -867,14 +910,15 @@ fn a_child_gets_the_repositorys_folders_only_where_it_is_meant_to() {
 }
 
 /// A `.cmd` that starts a program by name, in a repository that has one of that name in its
-/// top folder. A person's own command and a local CI step mean the one that is there.
+/// top folder. A person's own command and a local CI step mean the one that is there. The
+/// script runs in that repository, so it is made with `git init` and then approved, both
+/// by `git_in`.
 #[cfg(windows)]
 #[test]
 fn a_script_does_not_look_in_the_current_folder_first() {
     let disk = Disk::new();
-    // A program is started here, which takes a whole repository that was approved.
-    git_dir(&disk.at("repo/.git"));
-    crate::test_support::trust_repo(&disk.at("repo"));
+    std::fs::create_dir_all(disk.at("repo")).unwrap();
+    crate::test_support::git_in(&disk.at("repo"), &["init", "-b", "main"]);
     write(&disk.at("usr/bin/shim.cmd"), "@echo off\r\ncall helper\r\n");
     write(&disk.at("usr/bin/helper.cmd"), "@echo outside\r\n");
     write(&disk.at("repo/helper.cmd"), "@echo inside\r\n");

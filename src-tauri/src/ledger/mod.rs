@@ -1743,14 +1743,15 @@ fn checked_state_file_metadata_with(
     // SQLite removes `-wal` and `-shm` when the last connection closes, which
     // can fall between the look and the resolution. The file is then looked at
     // again from the start: gone is absent, and whatever took its place gets
-    // the same validation. The bound is for a file that never settles.
-    const LOOKS: usize = 32;
-    // Looks made back to back can fall in step with whatever removes the file
-    // and meet every removal, however many there are. A pause breaks the step.
-    const LOOKS_WITHOUT_PAUSE: usize = 4;
+    // the same validation. The bound is for a file that never settles. After the
+    // first looks each one waits a moment, so that they do not all fall into one
+    // burst of short-lived files.
+    const LOOKS: usize = 64;
+    const AT_ONCE: usize = 8;
+    const BETWEEN_LOOKS: std::time::Duration = std::time::Duration::from_millis(1);
     for look in 0..LOOKS {
-        if look >= LOOKS_WITHOUT_PAUSE {
-            std::thread::sleep(std::time::Duration::from_micros(50 * look as u64));
+        if look >= AT_ONCE {
+            std::thread::sleep(BETWEEN_LOOKS);
         }
         match look_at_state_file(path, allowed_root, &mut resolve)? {
             StateFileLook::Seen(metadata) => return Ok(metadata),
@@ -1828,6 +1829,9 @@ fn look_at_state_file(
                 ))
             }
         };
+        if deleted_while_resolved(&resolved) {
+            return Ok(StateFileLook::Vanished);
+        }
         if !resolved.starts_with(&root) {
             return Err(LedgerError::new(
                 "state_path_escape",
@@ -1840,6 +1844,28 @@ fn look_at_state_file(
         }
     }
     Ok(StateFileLook::Seen(Some(metadata)))
+}
+
+/// Whether a path is the name Windows gives a file that was deleted while it was
+/// open: `$Extend\$Deleted\<id>` at the top of its volume, where NTFS keeps it until
+/// the last handle closes. Resolving a path opens the file, so a deletion at that
+/// moment answers with this name. No other place on the volume counts.
+#[cfg(windows)]
+fn deleted_while_resolved(resolved: &Path) -> bool {
+    use std::path::Component;
+    let mut parts = resolved.components();
+    matches!(parts.next(), Some(Component::Prefix(_)))
+        && matches!(parts.next(), Some(Component::RootDir))
+        && matches!(parts.next(), Some(Component::Normal(name)) if name.eq_ignore_ascii_case("$Extend"))
+        && matches!(parts.next(), Some(Component::Normal(name)) if name.eq_ignore_ascii_case("$Deleted"))
+        && matches!(parts.next(), Some(Component::Normal(_)))
+        && parts.next().is_none()
+}
+
+/// Elsewhere a deleted file has no name to resolve to.
+#[cfg(not(windows))]
+fn deleted_while_resolved(_resolved: &Path) -> bool {
+    false
 }
 
 fn same_file(before: &std::fs::Metadata, opened: &std::fs::Metadata) -> bool {

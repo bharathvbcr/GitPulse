@@ -21,8 +21,8 @@
 //! the root of the disk or holds the home folder.
 //!
 //! All of it is read from files. Git is never started to find out, because Git is one of
-//! the programs being looked for. This file needs nothing but the standard library, and on
-//! Windows the ID of a file, which that library does not give.
+//! the programs being looked for. This file needs the standard library, and on Windows
+//! the number and the plain spelling of a folder, which it does not offer.
 
 use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
 use std::ffi::{OsStr, OsString};
@@ -79,25 +79,6 @@ pub(super) mod disk {
         std::fs::symlink_metadata(path)
     }
 
-    /// The ID of what is at `path` itself, a link not followed. It asks for attributes
-    /// only and shares everything, so it is in nobody's way.
-    #[cfg(windows)]
-    pub(super) fn entry_id(path: &Path) -> io::Result<(u64, [u8; 16])> {
-        use std::os::windows::fs::OpenOptionsExt;
-        const READ_ATTRIBUTES: u32 = 0x80;
-        const SHARE_ALL: u32 = 1 | 2 | 4;
-        /// `FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_BACKUP_SEMANTICS`; the second is what
-        /// lets a folder be opened.
-        const AS_ITSELF: u32 = 0x0020_0000 | 0x0200_0000;
-        count();
-        let entry = std::fs::OpenOptions::new()
-            .access_mode(READ_ATTRIBUTES)
-            .share_mode(SHARE_ALL)
-            .custom_flags(AS_ITSELF)
-            .open(path)?;
-        crate::fs_entry::windows_file_identity(&entry)
-    }
-
     pub(super) fn read_link(path: &Path) -> io::Result<PathBuf> {
         count();
         std::fs::read_link(path)
@@ -117,15 +98,44 @@ pub(super) mod disk {
         count();
         std::fs::read_dir(path)
     }
+
+    /// The number the file system gives what is at `path`, a link itself and not where it
+    /// leads. `None` where it cannot be asked or the file system has none to give.
+    #[cfg(windows)]
+    pub(super) fn number(path: &Path) -> Option<(u64, [u8; 16])> {
+        use std::os::windows::fs::OpenOptionsExt;
+        count();
+        let file = std::fs::OpenOptions::new()
+            .access_mode(0x80) // FILE_READ_ATTRIBUTES
+            .share_mode(1 | 2 | 4) // nobody is kept from renaming or removing it
+            .custom_flags(0x0200_0000 | 0x0020_0000) // BACKUP_SEMANTICS | OPEN_REPARSE_POINT
+            .open(path)
+            .ok()?;
+        let (volume, id) = crate::fs_entry::windows_file_identity(&file).ok()?;
+        (id != [0; 16] && id != [0xff; 16]).then_some((volume, id))
+    }
 }
 
-/// What makes two paths the same folder: device and inode, or on Windows, where the
-/// standard library offers no such number, the one name the system gives the folder.
+/// What makes two paths the same folder: device and inode, or on Windows the number the
+/// file system gives it, which it keeps when it is renamed. A file system there can have no
+/// number to give, so the one name the system has for the folder counts as well.
 #[cfg(unix)]
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct FileId(u64, u64);
 #[cfg(windows)]
-type FileId = PathBuf;
+#[derive(Clone, Debug)]
+struct FileId {
+    name: PathBuf,
+    number: Option<(u64, [u8; 16])>,
+}
+
+/// Either is enough: a doubt counts against a folder.
+#[cfg(windows)]
+impl PartialEq for FileId {
+    fn eq(&self, other: &Self) -> bool {
+        self.name == other.name || (self.number.is_some() && self.number == other.number)
+    }
+}
 
 #[cfg(unix)]
 fn id_of(meta: &std::fs::Metadata) -> FileId {
@@ -140,7 +150,9 @@ fn file_id(path: &Path) -> io::Result<FileId> {
 
 #[cfg(windows)]
 fn file_id(path: &Path) -> io::Result<FileId> {
-    disk::canonicalize(path)
+    let name = disk::canonicalize(path)?;
+    let number = disk::number(&name);
+    Ok(FileId { name, number })
 }
 
 fn missing(error: &io::Error) -> bool {
@@ -314,39 +326,27 @@ struct Watched {
     seen: Option<Seen>,
 }
 
-#[derive(Debug)]
+#[derive(Debug, PartialEq, Eq)]
 struct Seen {
     #[cfg(unix)]
     id: FileId,
-    /// Volume and file ID, or `None` where the file system has none. The time a folder was
-    /// made does not tell two apart: NTFS gives a folder that takes a name the time of the
-    /// one that had it a few seconds before.
+    /// The times alone do not tell two folders apart that were made in one tick.
     #[cfg(windows)]
-    id: Option<(u64, [u8; 16])>,
+    id: (Option<(u64, [u8; 16])>, Option<SystemTime>),
     changed: Option<(Option<SystemTime>, u64)>,
 }
 
 impl Seen {
-    /// What is at `path`, which `meta` describes.
+    /// What `meta` says about `path`.
     #[cfg_attr(unix, allow(unused_variables))]
     fn of(path: &Path, meta: &std::fs::Metadata, timed: bool) -> Self {
         Self {
             #[cfg(unix)]
             id: id_of(meta),
             #[cfg(windows)]
-            id: disk::entry_id(path).ok(),
+            id: (disk::number(path), meta.created().ok()),
             changed: (timed || !meta.is_dir()).then(|| (meta.modified().ok(), meta.len())),
         }
-    }
-
-    /// Whether nothing took the place of what was seen, and it did not change. Without an
-    /// ID that cannot be said, so it is read again.
-    fn still(&self, before: &Self) -> bool {
-        #[cfg(windows)]
-        if self.id.is_none() {
-            return false;
-        }
-        self.id == before.id && self.changed == before.changed
     }
 }
 
@@ -510,20 +510,16 @@ impl Boundary {
     }
 
     fn unchanged(&self) -> bool {
-        self.watched.iter().all(|watched| {
-            match (seen(&watched.path, watched.timed), &watched.seen) {
-                (Some(now), Some(before)) => now.still(before),
-                (None, None) => true,
-                _ => false,
-            }
-        })
+        self.watched
+            .iter()
+            .all(|watched| seen(&watched.path, watched.timed) == watched.seen)
     }
 
     /// Whether `dir`, which `meta` describes, is one of the tops or a checkout of the same
     /// repository. What it lies in is not asked: a walk has been there before.
     fn inside(&mut self, dir: &Path, meta: &std::fs::Metadata) -> io::Result<bool> {
         let now = Seen::of(dir, meta, true);
-        if (self.judged.get(dir)).is_some_and(|before| now.still(before)) {
+        if self.judged.get(dir) == Some(&now) {
             return Ok(false);
         }
         #[cfg(unix)]
@@ -752,14 +748,23 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
 /// repository has changed.
 ///
 /// Remembered by where the system finds the roots now, not by how they are written: a link
-/// on the way, or a `..` behind one, can lead elsewhere the next time.
+/// on the way, or a `..` behind one, can lead elsewhere the next time. One that is gone is
+/// remembered as it is written, so both are put in the plain spelling; what is opened is
+/// not, because Windows reads some names differently in that one.
 fn boundary(roots: &[PathBuf], home: Option<&Path>) -> io::Result<Arc<Mutex<Remembered>>> {
     let found: Vec<PathBuf> = roots
         .iter()
         .map(|root| disk::canonicalize(root).unwrap_or_else(|_| root.clone()))
         .collect();
     let roots = &found[..];
-    let asked = (roots.to_vec(), home.map(Path::to_path_buf));
+    let plain = |root: &PathBuf| match root.to_str() {
+        Some(text) => PathBuf::from(super::plain_path_text(text)),
+        None => root.clone(),
+    };
+    let asked = (
+        roots.iter().map(plain).collect(),
+        home.map(Path::to_path_buf),
+    );
     let known = lock(&BOUNDARIES)
         .as_ref()
         .and_then(|boundaries| boundaries.get(&asked).cloned());
