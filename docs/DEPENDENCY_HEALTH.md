@@ -229,8 +229,11 @@ rejections, so the licence gate is live.
 
 ### Release SBOMs and checksums
 
-A new `attest` job in `release.yml` runs after every platform has uploaded and
-before `verify`. It adds three assets, which the exact-asset manifest
+The `sbom` job in `release.yml` makes the two SBOMs with `contents: read` only, so
+the third-party generators and the package install never run where a release can
+be written or signed. The `attest` job runs after every platform has uploaded and
+before `verify`; it refuses an SBOM whose SHA-256 is not the one `sbom` reported,
+then signs. Together they add three assets, which the exact-asset manifest
 (`scripts/check-release-assets.mjs`) now requires:
 
 - `Waylode_<v>_sbom.spdx.json`: Syft (`anchore/sbom-action`) over the checked-out
