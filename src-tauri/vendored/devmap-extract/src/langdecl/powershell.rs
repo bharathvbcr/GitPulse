@@ -1,6 +1,6 @@
 //! PowerShell declarations: `function`, `filter`, `workflow`, `class`, methods, and `enum`.
 
-use tree_sitter::Node;
+use crate::syntax::Node;
 
 use crate::model::SymbolKind;
 use crate::treesitter::get_node_text;

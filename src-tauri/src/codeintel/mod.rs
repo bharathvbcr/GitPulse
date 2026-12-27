@@ -4807,6 +4807,8 @@ pub(crate) mod tests {
 
         // Since schema v18 `generation_edges` is a view over `edge_rows`
         // joined to generations by validity range.
+        conn.execute_batch(include_str!("../../tests/fixtures/devmap_edge_rows.sql"))
+            .unwrap();
         conn.execute(
             "INSERT INTO edge_rows
                (edge_id, source_file_id, target_file_id,
@@ -5174,6 +5176,8 @@ pub(crate) mod tests {
             [],
         )
         .unwrap();
+        conn.execute_batch(include_str!("../../tests/fixtures/devmap_edge_rows.sql"))
+            .unwrap();
         conn.execute(
             "INSERT INTO edge_rows
                (edge_id, source_file_id, target_file_id,
@@ -6843,6 +6847,8 @@ pub(crate) mod tests {
             )
             .unwrap();
         }
+        conn.execute_batch(include_str!("../../tests/fixtures/devmap_edge_rows.sql"))
+            .unwrap();
         conn.execute(
             "INSERT INTO edge_rows
                (edge_id, source_file_id, target_file_id,

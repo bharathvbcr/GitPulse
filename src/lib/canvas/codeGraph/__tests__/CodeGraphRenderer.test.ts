@@ -38,6 +38,25 @@ function recordingCtx() {
   return { ctx, calls };
 }
 
+/**
+ * What each circle was filled with, in painting order. Nodes that look alike
+ * share one fill, so a count of fills says nothing about a single node.
+ */
+function recordCircleFills(ctx: CanvasRenderingContext2D) {
+  const circles: { x: number; y: number; alpha: number; color: string }[] = [];
+  let path: { x: number; y: number }[] = [];
+  let color = "";
+  vi.spyOn(ctx, "beginPath").mockImplementation(() => { path = []; });
+  vi.spyOn(ctx, "arc").mockImplementation((x, y) => { path.push({ x, y }); });
+  vi.spyOn(ctx, "fillStyle", "set").mockImplementation((value) => { color = String(value); });
+  vi.spyOn(ctx, "fill").mockImplementation(() => {
+    for (const at of path) circles.push({ ...at, alpha: ctx.globalAlpha, color });
+  });
+  /** The last fill at a point is the node; a selected node has a halo under it. */
+  const nodeAt = (x: number, y: number) => circles.filter((c) => c.x === x && c.y === y).at(-1);
+  return { circles, nodeAt };
+}
+
 const payload: GraphVizPayload = {
   level: "file",
   counts: {
@@ -85,10 +104,9 @@ describe("CodeGraphRenderer", () => {
       {id:"a",name:"A",x:100,y:100},{id:"b",name:"B",x:150,y:100},{id:"c",name:"C",x:250,y:100},
     ],links:[{source:"a",target:"b"}]});
     const {ctx} = recordingCtx();
-    const opacity:number[] = [];
-    vi.spyOn(ctx,"fill").mockImplementation(() => {opacity.push(ctx.globalAlpha);});
+    const {nodeAt} = recordCircleFills(ctx);
     paintCodeGraph(ctx,{model,widthCss:400,heightCss:300,panX:0,panY:0,scale:1,selectedId:"a",hoveredId:"c",theme:DEFAULT_CODE_GRAPH_THEME,showLabels:false});
-    expect(opacity[2]).toBe(1); // B remains emphasized with the selected A.
+    expect(nodeAt(150,100)?.alpha).toBe(1); // B remains emphasized with the selected A.
   });
 
   it("culls offscreen label candidates before applying the label budget", () => {
@@ -105,14 +123,16 @@ describe("CodeGraphRenderer", () => {
       { id: "c", name: "c", path: "c.rs", community: "first", x: 300, y: 100, flags: [{flag: "dead"}] },
     ], links: [] });
     const { ctx } = recordingCtx();
-    const fills = vi.spyOn(ctx, "fillStyle", "set");
+    const { circles } = recordCircleFills(ctx);
     paintCodeGraph(ctx, {
       model, widthCss: 400, heightCss: 300, panX: 0, panY: 0, scale: 1,
       selectedId: null, hoveredId: null, theme: DEFAULT_CODE_GRAPH_THEME, showLabels: false, light,
     });
     const theme = light ? "light" : "dark";
-    expect(fills.mock.calls.map(([color]) => color)).toEqual([
-      getLanguageIconColor("swift", theme), getLanguageIconColor("swift", theme), getLanguageIconColor("rust", theme),
+    expect(circles.map(({ x, color }) => [x, color])).toEqual([
+      [100, getLanguageIconColor("swift", theme)],
+      [200, getLanguageIconColor("swift", theme)],
+      [300, getLanguageIconColor("rust", theme)],
     ]);
   });
 
@@ -121,14 +141,15 @@ describe("CodeGraphRenderer", () => {
       { id: "c", name: "c", x: 300, y: 200 },
     ] }, 400, 300);
     const { ctx } = recordingCtx();
-    const opacity: number[] = [];
-    vi.spyOn(ctx, "fill").mockImplementation(() => { opacity.push(ctx.globalAlpha); });
+    const { nodeAt } = recordCircleFills(ctx);
     paintCodeGraph(ctx, {
       model, widthCss: 400, heightCss: 300, panX: 0, panY: 0, scale: 1,
       selectedId: "a", hoveredId: null, matchingIds: new Set(["a"]),
       theme: DEFAULT_CODE_GRAPH_THEME, showLabels: false,
     });
-    expect(opacity).toEqual([1, 1, 1, 0.16]);
+    expect(nodeAt(100, 100)?.alpha).toBe(1); // selected
+    expect(nodeAt(200, 100)?.alpha).toBe(1); // its neighbor
+    expect(nodeAt(300, 200)?.alpha).toBe(0.16); // unrelated
   });
 
   it("picks the closest node when enlarged hit targets overlap", () => {
@@ -204,13 +225,16 @@ describe("CodeGraphRenderer globe mode", () => {
 
   it("paints the limb, draws the far hemisphere first and dimmer, and skips edges into it", () => {
     const { ctx, calls } = recordingCtx();
-    const alphas: number[] = [];
-    vi.spyOn(ctx, "fill").mockImplementation(() => { alphas.push(ctx.globalAlpha); });
+    const arcs = vi.spyOn(ctx, "arc");
     paintCodeGraph(ctx, { ...base, showLabels: false });
-    expect(calls.filter(c => c === "arc")).toHaveLength(4); // limb + three nodes
-    expect(alphas[0]).toBeCloseTo(0.18); // far, painted first
-    expect(alphas.slice(1)).toEqual([1, 1]);
+    expect(arcs).toHaveBeenCalledTimes(4); // limb + three nodes
     expect(calls.filter(c => c === "lineTo")).toHaveLength(1); // near-limb link; near-far hidden
+    arcs.mockRestore();
+    const { circles } = recordCircleFills(ctx);
+    paintCodeGraph(ctx, { ...base, showLabels: false });
+    expect(circles.map(({ x, y }) => [x, y])).toEqual([[200, 200], [100, 100], [300, 100]]); // far first
+    expect(circles[0].alpha).toBeCloseTo(0.18);
+    expect(circles.slice(1).map((c) => c.alpha)).toEqual([1, 1]);
   });
 
   it("never labels back-face or limb-hugging nodes", () => {

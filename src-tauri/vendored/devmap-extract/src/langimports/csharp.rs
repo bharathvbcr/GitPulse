@@ -16,8 +16,8 @@ use crate::model::{
     CSharpNamespaceScope, CSharpUsingFact, CSharpUsingKind, ExtractedImport, TextRange,
     MAX_CSHARP_NAMESPACE_SCOPES_PER_FILE, MAX_CSHARP_USINGS_PER_FILE,
 };
+use crate::syntax::Node;
 use crate::treesitter::{bounded_parent, get_child_text, get_node_text, node_span};
-use tree_sitter::Node;
 
 #[derive(Debug, Default)]
 pub(crate) struct CSharpUsingExtraction {

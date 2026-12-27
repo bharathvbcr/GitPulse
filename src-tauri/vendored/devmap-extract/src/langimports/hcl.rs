@@ -13,7 +13,7 @@
 //! registry addresses somewhere cannot silently start treating a provider as a
 //! local module.
 
-use tree_sitter::Node;
+use crate::syntax::Node;
 
 use super::{file_import, unquote};
 use crate::model::ExtractedImport;

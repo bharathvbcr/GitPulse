@@ -144,7 +144,7 @@ pub struct ExtractedSeams {
 /// Extract all durable cross-language seam facts from a parsed file.
 #[cfg(feature = "parse")]
 pub fn extract_seams(
-    root: tree_sitter::Node<'_>,
+    root: crate::syntax::Node<'_>,
     source: &str,
     lang: &str,
     symbols: &[ExtractedSymbol],
@@ -225,18 +225,18 @@ fn is_plausible_binary_name(value: &str) -> bool {
 }
 
 #[cfg(feature = "parse")]
-fn go_exec_package_alias(root: tree_sitter::Node<'_>, source: &str) -> Option<String> {
+fn go_exec_package_alias(root: crate::syntax::Node<'_>, source: &str) -> Option<String> {
     let mut stack = vec![root];
     while let Some(node) = stack.pop() {
         if node.kind() == "import_spec" {
             let path_text = node
                 .child_by_field_name("path")
-                .and_then(|n| n.utf8_text(source.as_bytes()).ok())
+                .and_then(|n| n.text(source))
                 .and_then(unquote_string_literal);
             if path_text.as_deref() == Some("os/exec") {
                 if let Some(name) = node
                     .child_by_field_name("name")
-                    .and_then(|n| n.utf8_text(source.as_bytes()).ok())
+                    .and_then(|n| n.text(source))
                 {
                     let alias = name.trim();
                     if alias != "." && alias != "_" && !alias.is_empty() {
@@ -265,7 +265,7 @@ fn go_exec_package_alias(root: tree_sitter::Node<'_>, source: &str) -> Option<St
 }
 
 #[cfg(feature = "parse")]
-fn call_arguments<'a>(call_node: tree_sitter::Node<'a>) -> Vec<tree_sitter::Node<'a>> {
+fn call_arguments<'a>(call_node: crate::syntax::Node<'a>) -> Vec<crate::syntax::Node<'a>> {
     let Some(args_node) = call_node.child_by_field_name("arguments") else {
         return Vec::new();
     };
@@ -287,7 +287,7 @@ fn call_arguments<'a>(call_node: tree_sitter::Node<'a>) -> Vec<tree_sitter::Node
 
 #[cfg(feature = "parse")]
 fn extract_go_seams(
-    root: tree_sitter::Node<'_>,
+    root: crate::syntax::Node<'_>,
     source: &str,
     symbols: &[ExtractedSymbol],
     out: &mut ExtractedSeams,
@@ -309,7 +309,7 @@ fn extract_go_seams(
                         if spec.kind() == "const_spec" {
                             let const_name = spec
                                 .child_by_field_name("name")
-                                .and_then(|n| n.utf8_text(source.as_bytes()).ok())
+                                .and_then(|n| n.text(source))
                                 .map(str::trim);
                             if let Some(val_list) = spec.child_by_field_name("value") {
                                 let mut vc = val_list.walk();
@@ -321,7 +321,7 @@ fn extract_go_seams(
                                             expr.kind(),
                                             "interpreted_string_literal" | "raw_string_literal"
                                         ) {
-                                            if let Ok(raw) = expr.utf8_text(source.as_bytes()) {
+                                            if let Some(raw) = expr.text(source) {
                                                 if let Some(val) = unquote_string_literal(raw) {
                                                     if is_plausible_binary_name(&val) {
                                                         if val_idx == 0 {
@@ -365,7 +365,7 @@ fn extract_go_seams(
     while let Some(node) = stack.pop() {
         match node.kind() {
             "comment" => {
-                if let Ok(text) = node.utf8_text(source.as_bytes()) {
+                if let Some(text) = node.text(source) {
                     if let Some(rest) = text.strip_prefix("//go:embed ") {
                         let line = node.start_position().row + 1;
                         for token in rest.split_whitespace() {
@@ -390,11 +390,11 @@ fn extract_go_seams(
                     if func.kind() == "selector_expression" {
                         let operand = func
                             .child_by_field_name("operand")
-                            .and_then(|n| n.utf8_text(source.as_bytes()).ok())
+                            .and_then(|n| n.text(source))
                             .map(str::trim);
                         let field = func
                             .child_by_field_name("field")
-                            .and_then(|n| n.utf8_text(source.as_bytes()).ok())
+                            .and_then(|n| n.text(source))
                             .map(str::trim);
 
                         // Process invocation: exec.Command(name, ...) / exec.CommandContext(ctx, name, ...)
@@ -412,10 +412,8 @@ fn extract_go_seams(
                                         bin_arg.kind(),
                                         "interpreted_string_literal" | "raw_string_literal"
                                     ) {
-                                        if let Some(lit) = bin_arg
-                                            .utf8_text(source.as_bytes())
-                                            .ok()
-                                            .and_then(unquote_string_literal)
+                                        if let Some(lit) =
+                                            bin_arg.text(source).and_then(unquote_string_literal)
                                         {
                                             out.process_invocations.push(ProcessInvocationSite {
                                                 command_literal: Some(lit),
@@ -424,9 +422,7 @@ fn extract_go_seams(
                                                 line,
                                             });
                                         }
-                                    } else if let Ok(expr_text) =
-                                        bin_arg.utf8_text(source.as_bytes())
-                                    {
+                                    } else if let Some(expr_text) = bin_arg.text(source) {
                                         let trimmed = expr_text.trim();
                                         if bin_arg.kind() == "identifier" {
                                             if let Some(lit) = same_file_consts.get(trimmed) {
@@ -463,10 +459,8 @@ fn extract_go_seams(
                                     first.kind(),
                                     "interpreted_string_literal" | "raw_string_literal"
                                 ) {
-                                    if let Some(val) = first
-                                        .utf8_text(source.as_bytes())
-                                        .ok()
-                                        .and_then(unquote_string_literal)
+                                    if let Some(val) =
+                                        first.text(source).and_then(unquote_string_literal)
                                     {
                                         if is_plausible_binary_name(&val) {
                                             out.go_binary_hints.push(GoBinaryHint {
@@ -501,7 +495,7 @@ fn extract_go_seams(
 
 #[cfg(feature = "parse")]
 fn extract_rust_seams(
-    root: tree_sitter::Node<'_>,
+    root: crate::syntax::Node<'_>,
     source: &str,
     symbols: &[ExtractedSymbol],
     out: &mut ExtractedSeams,
@@ -512,7 +506,7 @@ fn extract_rust_seams(
             "macro_invocation" => {
                 let macro_name = node
                     .child_by_field_name("macro")
-                    .and_then(|n| n.utf8_text(source.as_bytes()).ok())
+                    .and_then(|n| n.text(source))
                     .map(str::trim);
                 if matches!(
                     macro_name,
@@ -546,10 +540,8 @@ fn extract_rust_seams(
                                     }
                                 }
                                 if lit_nodes.len() == 1 && !has_other_named {
-                                    if let Some(path) = lit_nodes[0]
-                                        .utf8_text(source.as_bytes())
-                                        .ok()
-                                        .and_then(unquote_string_literal)
+                                    if let Some(path) =
+                                        lit_nodes[0].text(source).and_then(unquote_string_literal)
                                     {
                                         if !path.is_empty() {
                                             out.embedded_assets.push(EmbeddedAssetSite {
@@ -573,16 +565,14 @@ fn extract_rust_seams(
             }
             "call_expression" => {
                 if let Some(func) = node.child_by_field_name("function") {
-                    if let Ok(func_text) = func.utf8_text(source.as_bytes()) {
+                    if let Some(func_text) = func.text(source) {
                         let trimmed = func_text.trim();
                         if trimmed == "Command::new" || trimmed.ends_with("::Command::new") {
                             let args = call_arguments(node);
                             if let Some(first) = args.first() {
                                 if matches!(first.kind(), "string_literal" | "raw_string_literal") {
-                                    if let Some(lit) = first
-                                        .utf8_text(source.as_bytes())
-                                        .ok()
-                                        .and_then(unquote_string_literal)
+                                    if let Some(lit) =
+                                        first.text(source).and_then(unquote_string_literal)
                                     {
                                         out.process_invocations.push(ProcessInvocationSite {
                                             command_literal: Some(lit),
@@ -620,7 +610,7 @@ fn extract_rust_seams(
 
 #[cfg(feature = "parse")]
 fn extract_js_process_seams(
-    root: tree_sitter::Node<'_>,
+    root: crate::syntax::Node<'_>,
     source: &str,
     symbols: &[ExtractedSymbol],
     out: &mut ExtractedSeams,
@@ -629,16 +619,14 @@ fn extract_js_process_seams(
     while let Some(node) = stack.pop() {
         if node.kind() == "call_expression" {
             if let Some(func) = node.child_by_field_name("function") {
-                if let Ok(func_text) = func.utf8_text(source.as_bytes()) {
+                if let Some(func_text) = func.text(source) {
                     let callee = func_text.trim().rsplit('.').next().unwrap_or("");
                     if matches!(callee, "execFile" | "execFileSync" | "spawn" | "spawnSync") {
                         let args = call_arguments(node);
                         if let Some(first) = args.first() {
                             if first.kind() == "string" {
-                                if let Some(lit) = first
-                                    .utf8_text(source.as_bytes())
-                                    .ok()
-                                    .and_then(unquote_string_literal)
+                                if let Some(lit) =
+                                    first.text(source).and_then(unquote_string_literal)
                                 {
                                     out.process_invocations.push(ProcessInvocationSite {
                                         command_literal: Some(lit),
@@ -674,7 +662,7 @@ fn extract_js_process_seams(
 
 #[cfg(feature = "parse")]
 fn extract_python_process_seams(
-    root: tree_sitter::Node<'_>,
+    root: crate::syntax::Node<'_>,
     source: &str,
     symbols: &[ExtractedSymbol],
     out: &mut ExtractedSeams,
@@ -683,7 +671,7 @@ fn extract_python_process_seams(
     while let Some(node) = stack.pop() {
         if node.kind() == "call" {
             if let Some(func) = node.child_by_field_name("function") {
-                if let Ok(func_text) = func.utf8_text(source.as_bytes()) {
+                if let Some(func_text) = func.text(source) {
                     let trimmed = func_text.trim();
                     if matches!(
                         trimmed,
@@ -718,10 +706,8 @@ fn extract_python_process_seams(
                             };
                             if let Some(lit_node) = literal_node {
                                 if lit_node.kind() == "string" {
-                                    if let Some(lit) = lit_node
-                                        .utf8_text(source.as_bytes())
-                                        .ok()
-                                        .and_then(unquote_string_literal)
+                                    if let Some(lit) =
+                                        lit_node.text(source).and_then(unquote_string_literal)
                                     {
                                         out.process_invocations.push(ProcessInvocationSite {
                                             command_literal: Some(lit),

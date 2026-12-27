@@ -132,27 +132,6 @@ const MINHASH_SEEDS: [(u64, u64); SHINGLE_SKETCH_LEN] = [
     (0xb00327c898fb213f, 0xbf597fc7beef0ee4),
 ];
 
-#[cfg(feature = "parse")]
-fn compute_shingle_sketch(tokens: &[u64]) -> Option<[u32; SHINGLE_SKETCH_LEN]> {
-    if tokens.len() < SHINGLE_WINDOW {
-        return None;
-    }
-    let mut sketch = [u32::MAX; SHINGLE_SKETCH_LEN];
-    for window in tokens.windows(SHINGLE_WINDOW) {
-        let mut h = FNV_OFFSET_BASIS;
-        for &tok in window {
-            h = mix(h, &tok.to_le_bytes());
-        }
-        for (slot, &(a, b)) in sketch.iter_mut().zip(MINHASH_SEEDS.iter()) {
-            let permuted = (h.wrapping_mul(a).wrapping_add(b) >> 32) as u32;
-            if permuted < *slot {
-                *slot = permuted;
-            }
-        }
-    }
-    Some(sketch)
-}
-
 /// Whether a node kind names a comment in some grammar.
 ///
 /// Grammars disagree on spelling — `comment`, `line_comment`, `block_comment`,
@@ -169,124 +148,366 @@ fn is_comment_kind(kind: &str) -> bool {
 
 #[cfg(feature = "parse")]
 mod parse_impl {
+    use std::cell::{Cell, RefCell};
+    use std::collections::HashMap;
+    use std::sync::{OnceLock, RwLock};
+
     use super::*;
     use crate::model::{ExtractedSymbol, Span, SymbolKind};
-    use tree_sitter::Node;
+    use crate::syntax::{Node, NodeIdBuildHasher};
+    use crate::treesitter::DEADLINE_CHECK_STRIDE;
 
-    enum WalkEvent<'a> {
-        Enter(Node<'a>),
-        Exit,
+    /// What mixing one fixed byte string does to an FNV-1a state.
+    ///
+    /// `(h ^ b) * P` touches only the low byte of `h` before a multiplication,
+    /// so a whole string is `h * P^len` plus a term decided by that low byte.
+    /// One multiply and one load replace two operations per byte.
+    struct Step {
+        mul: u64,
+        add: [u64; 256],
     }
 
-    /// Hash the subtree rooted at `node` into a Type-1 exact signature, a
-    /// Type-2 structural signature, and a Type-3 AST shingle MinHash sketch.
+    impl Step {
+        /// The step for mixing `len` bytes the way `run` does.
+        fn of(len: usize, run: impl Fn(u64) -> u64) -> Box<Self> {
+            let mul = (0..len).fold(1u64, |mul, _| mul.wrapping_mul(FNV_PRIME));
+            let add = std::array::from_fn(|low| {
+                run(low as u64).wrapping_sub(mul.wrapping_mul(low as u64))
+            });
+            Box::new(Step { mul, add })
+        }
+
+        #[inline]
+        fn apply(&self, hash: u64) -> u64 {
+            hash.wrapping_mul(self.mul)
+                .wrapping_add(self.add[(hash & 0xff) as usize])
+        }
+    }
+
+    /// Bytes [`mix_delimited`] mixes before the text: the tag and the length.
+    const DELIMITER_BYTES: usize = 1 + size_of::<u32>();
+
+    /// [`mix_delimited`] for a leaf's text, with the delimiter from a table for
+    /// the lengths names and operators have.
+    #[inline]
+    fn mix_leaf_text(hash: u64, text: &[u8]) -> u64 {
+        const TABLED: usize = 32;
+        static DELIMITERS: [OnceLock<Box<Step>>; TABLED] = [const { OnceLock::new() }; TABLED];
+        let Some(delimiter) = DELIMITERS.get(text.len()) else {
+            return mix_delimited(hash, TAG_LEAF_TEXT, text);
+        };
+        let delimiter = delimiter.get_or_init(|| {
+            let len = (text.len() as u32).to_le_bytes();
+            Step::of(DELIMITER_BYTES, |hash| {
+                mix(mix(hash, &[TAG_LEAF_TEXT]), &len)
+            })
+        });
+        mix(delimiter.apply(hash), text)
+    }
+
+    /// What these passes need to know of one node kind.
+    struct Kind {
+        comment: bool,
+        nested_declaration: bool,
+        compound_block: bool,
+        /// Its shingle token: the kind's own entry, mixed from the basis.
+        token: u64,
+        name: &'static str,
+        /// Entering a node of this kind. Built when first seen, because a
+        /// grammar has hundreds of kinds and a repository uses few.
+        enter: OnceLock<Box<Step>>,
+    }
+
+    impl Kind {
+        #[inline]
+        fn enter(&self) -> &Step {
+            self.enter.get_or_init(|| {
+                let name = self.name.as_bytes();
+                Step::of(DELIMITER_BYTES + name.len(), |hash| {
+                    mix_delimited(hash, TAG_ENTER, name)
+                })
+            })
+        }
+    }
+
+    /// The kinds of `node`'s grammar, by [`Node::kind_slot`]. One leaked table
+    /// per linked grammar, like the grammar tables in `crate::syntax`.
+    fn kinds_of(node: Node) -> &'static [Kind] {
+        static KNOWN: RwLock<Vec<(usize, &'static [Kind])>> = RwLock::new(Vec::new());
+        let names = node.kinds();
+        let key = names.as_ptr() as usize;
+        let find = |known: &[(usize, &'static [Kind])]| {
+            let found = known.iter().find(|(grammar, _)| *grammar == key);
+            found.map(|(_, kinds)| *kinds)
+        };
+        let known = KNOWN.read().unwrap_or_else(|held| held.into_inner());
+        if let Some(kinds) = find(&known) {
+            return kinds;
+        }
+        drop(known);
+        let mut known = KNOWN.write().unwrap_or_else(|held| held.into_inner());
+        if let Some(kinds) = find(&known) {
+            return kinds;
+        }
+        let kinds: Vec<Kind> = names
+            .iter()
+            .map(|name| Kind {
+                comment: is_comment_kind(name),
+                nested_declaration: is_nested_declaration_kind(name),
+                compound_block: is_compound_block_kind(name),
+                token: mix_delimited(FNV_OFFSET_BASIS, TAG_ENTER, name.as_bytes()),
+                name,
+                enter: OnceLock::new(),
+            })
+            .collect();
+        let kinds: &'static [Kind] = Box::leak(kinds.into_boxed_slice());
+        known.push((key, kinds));
+        kinds
+    }
+
+    /// Visit the subtree of `node` as balanced enter and exit events, comments
+    /// and what is under them left out.
     ///
-    /// Uses an explicit `Enter`/`Exit` stack walk with length-prefixed node
-    /// kinds and leaf text so distinct AST nesting shapes with the same
-    /// pre-order node kinds produce distinct hashes.
-    ///
-    /// Returns `None` when the body is smaller than [`MIN_SIGNATURE_NODES`],
-    /// which is a claim about the *body*, not a failure: there is nothing there
-    /// to duplicate.
+    /// Balanced, so distinct nesting shapes with the same pre-order kinds make
+    /// distinct sequences. A cursor rather than recursion: a deeply nested
+    /// expression must not overflow the stack.
+    #[inline]
+    fn walk_events<'tree>(
+        node: Node<'tree>,
+        kinds: &[Kind],
+        mut enter: impl FnMut(Node<'tree>, usize, bool),
+        mut exit: impl FnMut(),
+    ) {
+        let mut cursor = node.walk();
+        loop {
+            let current = cursor.node();
+            let slot = current.kind_slot();
+            if !kinds[slot].comment {
+                let leaf = !cursor.goto_first_child();
+                enter(current, slot, leaf);
+                if !leaf {
+                    continue;
+                }
+                exit();
+            }
+            while !cursor.goto_next_sibling() {
+                if !cursor.goto_parent() {
+                    return;
+                }
+                exit();
+            }
+        }
+    }
+
+    /// `(exact, structural)` over the subtree at `node`: Type-1 and Type-2.
     ///
     /// Anonymous nodes are hashed alongside named ones because in tree-sitter an
     /// anonymous node's kind *is* its text. Dropping them would erase operators
     /// and keywords, and `a + b` would carry the same structural signature as
     /// `a - b` — a "same shape" report that is simply wrong.
-    pub fn signature_of(node: Node, source: &str) -> Option<BodySignature> {
+    fn subtree_hashes(node: Node, source: &str, kinds: &[Kind]) -> (u64, u64) {
         let bytes = source.as_bytes();
-        let mut exact = FNV_OFFSET_BASIS;
-        let mut structural = FNV_OFFSET_BASIS;
-        let mut nodes: u32 = 0;
-        let mut shingle_tokens: Vec<u64> = Vec::new();
-
-        // Explicit worklist rather than recursion, for the same reason
-        // `walk_tree` uses one: a deeply nested expression must not overflow
-        // the stack. Pushing `Exit` before children (which are pushed in
-        // reverse) yields balanced pre-order Enter / post-order Exit events,
-        // uniquely encoding the ordered tree shape.
-        let mut stack = vec![WalkEvent::Enter(node)];
-        let mut cursor = node.walk();
-        while let Some(event) = stack.pop() {
-            match event {
-                WalkEvent::Exit => {
-                    structural = mix(structural, &[TAG_EXIT]);
-                    exact = mix(exact, &[TAG_EXIT]);
-                    shingle_tokens.push(SHINGLE_EXIT_TOKEN);
-                }
-                WalkEvent::Enter(current) => {
-                    let kind = current.kind();
-                    if is_comment_kind(kind) {
-                        continue;
+        let hashes = Cell::new((FNV_OFFSET_BASIS, FNV_OFFSET_BASIS));
+        walk_events(
+            node,
+            kinds,
+            |current, slot, leaf| {
+                let step = kinds[slot].enter();
+                let (exact, structural) = hashes.get();
+                let mut exact = step.apply(exact);
+                if leaf {
+                    // A leaf carries the only text the kind sequence cannot: the
+                    // identifier or literal. It separates Type-1 from Type-2.
+                    if let Some(text) = bytes.get(current.byte_range()) {
+                        exact = mix_leaf_text(exact, text);
                     }
-                    nodes = nodes.saturating_add(1);
-                    let kind_bytes = kind.as_bytes();
-                    structural = mix_delimited(structural, TAG_ENTER, kind_bytes);
-                    exact = mix_delimited(exact, TAG_ENTER, kind_bytes);
-                    shingle_tokens.push(mix_delimited(FNV_OFFSET_BASIS, TAG_ENTER, kind_bytes));
-
-                    let child_count = current.child_count();
-                    if child_count == 0 {
-                        // A leaf carries the only text the kind sequence cannot: the
-                        // identifier or literal. It separates Type-1 from Type-2.
-                        let range = current.byte_range();
-                        if let Some(text) = bytes.get(range.start..range.end) {
-                            exact = mix_delimited(exact, TAG_LEAF_TEXT, text);
-                        }
-                        structural = mix(structural, &[TAG_EXIT]);
-                        exact = mix(exact, &[TAG_EXIT]);
-                        shingle_tokens.push(SHINGLE_EXIT_TOKEN);
-                        continue;
-                    }
-                    stack.push(WalkEvent::Exit);
-                    let children: Vec<Node> = current.children(&mut cursor).collect();
-                    stack.extend(children.into_iter().rev().map(WalkEvent::Enter));
                 }
-            }
-        }
-
-        (nodes >= MIN_SIGNATURE_NODES).then(|| BodySignature {
-            exact,
-            structural,
-            nodes,
-            sketch: compute_shingle_sketch(&shingle_tokens),
-        })
+                hashes.set((exact, step.apply(structural)));
+            },
+            || {
+                let (exact, structural) = hashes.get();
+                hashes.set((mix(exact, &[TAG_EXIT]), mix(structural, &[TAG_EXIT])));
+            },
+        );
+        hashes.get()
     }
 
     /// Computes a comment-immune, whitespace-immune Type-1 exact AST hash over
     /// an arbitrary tree-sitter node (such as a file's root node) with no
     /// minimum node floor.
     pub fn exact_hash_of_node(node: Node, source: &str) -> u64 {
-        let bytes = source.as_bytes();
-        let mut exact = FNV_OFFSET_BASIS;
-        let mut stack = vec![WalkEvent::Enter(node)];
-        let mut cursor = node.walk();
-        while let Some(event) = stack.pop() {
-            match event {
-                WalkEvent::Exit => {
-                    exact = mix(exact, &[TAG_EXIT]);
+        subtree_hashes(node, source, kinds_of(node)).0
+    }
+
+    /// Hash the subtree rooted at `node` into a Type-1 exact signature, a
+    /// Type-2 structural signature, and a Type-3 AST shingle MinHash sketch.
+    ///
+    /// Returns `None` when the body is smaller than [`MIN_SIGNATURE_NODES`],
+    /// which is a claim about the *body*, not a failure: there is nothing there
+    /// to duplicate.
+    pub fn signature_of(node: Node, source: &str) -> Option<BodySignature> {
+        BodySignatures::new(node, source).of(node)
+    }
+
+    /// The signatures of the bodies in one tree.
+    ///
+    /// A block is hashed again for every block and body around it, and the
+    /// sketch is the dear part: 32 permutations of every token window. The
+    /// windows of a body are a run of its file's, and few of them are distinct,
+    /// so they are permuted once here and each sketch takes minima over a run.
+    pub struct BodySignatures<'tree, 'source> {
+        root: Node<'tree>,
+        source: &'source str,
+        kinds: &'static [Kind],
+        shingles: Option<Shingles>,
+    }
+
+    /// The token sequence of one tree, as windows of [`SHINGLE_WINDOW`].
+    struct Shingles {
+        /// By node position from the root: the tokens of its entry and exit, or
+        /// [`UNTOKENED`] under a comment.
+        entry: Vec<u32>,
+        exit: Vec<u32>,
+        /// By token: which distinct window starts there.
+        windows: Vec<u32>,
+        /// By distinct window: its hash under each of [`MINHASH_SEEDS`].
+        permuted: Vec<[u32; SHINGLE_SKETCH_LEN]>,
+        /// By distinct window: the last sketch that counted it.
+        counted: Vec<u32>,
+        sketches: u32,
+    }
+
+    const UNTOKENED: u32 = u32::MAX;
+
+    /// The token of leaving a node, among tokens that are kind slots.
+    const EXIT: u16 = u16::MAX;
+
+    impl Shingles {
+        /// `None` when the file's deadline passed first, which is latched.
+        fn build(root: Node, kinds: &[Kind]) -> Option<Self> {
+            let nodes = root.descendant_count();
+            let tokens = RefCell::new(Vec::<u16>::with_capacity(2 * nodes));
+            let mut entry = vec![UNTOKENED; nodes];
+            let exit = RefCell::new(vec![UNTOKENED; nodes]);
+            let open = RefCell::new(Vec::<u32>::new());
+            walk_events(
+                root,
+                kinds,
+                |node, slot, _| {
+                    let position = node.position() - root.position();
+                    let mut tokens = tokens.borrow_mut();
+                    entry[position] = tokens.len() as u32;
+                    open.borrow_mut().push(position as u32);
+                    tokens.push(slot as u16);
+                },
+                || {
+                    if let Some(position) = open.borrow_mut().pop() {
+                        let mut tokens = tokens.borrow_mut();
+                        exit.borrow_mut()[position as usize] = tokens.len() as u32;
+                        tokens.push(EXIT);
+                    }
+                },
+            );
+            let (tokens, exit) = (tokens.into_inner(), exit.into_inner());
+            let value = |token: u16| match kinds.get(token as usize) {
+                Some(kind) => kind.token,
+                None => SHINGLE_EXIT_TOKEN,
+            };
+            let mut known: HashMap<(u64, u64), u32, NodeIdBuildHasher> = HashMap::default();
+            let mut windows = Vec::with_capacity(tokens.len());
+            let mut permuted = Vec::new();
+            for (at, window) in tokens.windows(SHINGLE_WINDOW).enumerate() {
+                if at % DEADLINE_CHECK_STRIDE as usize == 0
+                    && crate::treesitter::walk_deadline_passed()
+                {
+                    return None;
                 }
-                WalkEvent::Enter(current) => {
-                    let kind = current.kind();
-                    if is_comment_kind(kind) {
-                        continue;
-                    }
-                    exact = mix_delimited(exact, TAG_ENTER, kind.as_bytes());
-                    if current.child_count() == 0 {
-                        let range = current.byte_range();
-                        if let Some(text) = bytes.get(range.start..range.end) {
-                            exact = mix_delimited(exact, TAG_LEAF_TEXT, text);
-                        }
-                        exact = mix(exact, &[TAG_EXIT]);
-                        continue;
-                    }
-                    stack.push(WalkEvent::Exit);
-                    let children: Vec<Node> = current.children(&mut cursor).collect();
-                    stack.extend(children.into_iter().rev().map(WalkEvent::Enter));
+                let (first, rest) = window.split_first().expect("a window is not empty");
+                let packed = rest.iter().fold(0u64, |packed, token| {
+                    packed << u16::BITS | u64::from(*token)
+                });
+                windows.push(
+                    *known.entry((u64::from(*first), packed)).or_insert_with(|| {
+                        let hash = window.iter().fold(FNV_OFFSET_BASIS, |hash, &token| {
+                            mix(hash, &value(token).to_le_bytes())
+                        });
+                        permuted.push(
+                            MINHASH_SEEDS
+                                .map(|(a, b)| (hash.wrapping_mul(a).wrapping_add(b) >> 32) as u32),
+                        );
+                        permuted.len() as u32 - 1
+                    }),
+                );
+            }
+            Some(Shingles {
+                entry,
+                exit,
+                windows,
+                counted: vec![0; permuted.len()],
+                permuted,
+                sketches: 0,
+            })
+        }
+
+        fn sketch(&mut self, entry: u32, exit: u32) -> Option<[u32; SHINGLE_SKETCH_LEN]> {
+            let last = (exit as usize + 1).checked_sub(SHINGLE_WINDOW)?;
+            let windows = self.windows.get(entry as usize..=last)?;
+            self.sketches += 1;
+            let mut sketch = [u32::MAX; SHINGLE_SKETCH_LEN];
+            for &window in windows {
+                let counted = &mut self.counted[window as usize];
+                if *counted == self.sketches {
+                    continue;
+                }
+                *counted = self.sketches;
+                for (slot, permuted) in sketch.iter_mut().zip(&self.permuted[window as usize]) {
+                    *slot = (*slot).min(*permuted);
                 }
             }
+            Some(sketch)
         }
-        exact
+    }
+
+    impl<'tree, 'source> BodySignatures<'tree, 'source> {
+        pub fn new(root: Node<'tree>, source: &'source str) -> Self {
+            BodySignatures {
+                root,
+                source,
+                kinds: kinds_of(root),
+                shingles: None,
+            }
+        }
+
+        /// The signature of `node`, which is in this tree. See [`signature_of`].
+        fn of(&mut self, node: Node<'tree>) -> Option<BodySignature> {
+            if self.kinds[node.kind_slot()].comment
+                || node.descendant_count() < MIN_SIGNATURE_NODES as usize
+            {
+                return None;
+            }
+            if self.shingles.is_none() {
+                self.shingles = Some(Shingles::build(self.root, self.kinds)?);
+            }
+            let shingles = self.shingles.as_mut()?;
+            let position = node.position() - self.root.position();
+            let (entry, exit) = (shingles.entry[position], shingles.exit[position]);
+            if entry == UNTOKENED {
+                // Under a comment, which the file's sequence leaves out.
+                return signature_of(node, self.source);
+            }
+            // Entries and exits balance, so half the run is entries.
+            let nodes = (exit - entry).div_ceil(2);
+            if nodes < MIN_SIGNATURE_NODES {
+                return None;
+            }
+            let (exact, structural) = subtree_hashes(node, self.source, self.kinds);
+            Some(BodySignature {
+                exact,
+                structural,
+                nodes,
+                sketch: shingles.sketch(entry, exit),
+            })
+        }
     }
 
     /// Isolate the body subtree of a declaration node so that the symbol's own
@@ -495,31 +716,31 @@ mod parse_impl {
         let bytes = source.as_bytes();
         let mut hash = FNV_OFFSET_BASIS;
 
+        let kinds = kinds_of(node);
         let mut cursor = node.walk();
-        let mut stack = vec![node];
-        while let Some(current) = stack.pop() {
-            let kind = current.kind();
-            if is_comment_kind(kind) {
-                continue;
-            }
+        loop {
+            let current = cursor.node();
+            let kind = &kinds[current.kind_slot()];
             let range = current.byte_range();
             // Skip the body subtree wholesale. Comparing ranges rather than
             // node identity keeps this correct for grammars that wrap the body
             // in an extra node.
-            if range.start >= body_range.start && range.end <= body_range.end {
-                continue;
-            }
-            hash = mix(hash, kind.as_bytes());
-            if current.child_count() == 0 {
-                if let Some(text) = bytes.get(range.start..range.end) {
+            let in_body = range.start >= body_range.start && range.end <= body_range.end;
+            if !kind.comment && !in_body {
+                hash = mix(hash, kind.name.as_bytes());
+                if cursor.goto_first_child() {
+                    continue;
+                }
+                if let Some(text) = bytes.get(range) {
                     hash = mix(hash, text);
                 }
-                continue;
             }
-            let children: Vec<Node> = current.children(&mut cursor).collect();
-            stack.extend(children.into_iter().rev());
+            while !cursor.goto_next_sibling() {
+                if !cursor.goto_parent() {
+                    return Some(hash);
+                }
+            }
         }
-        Some(hash)
     }
 
     /// Stamp every eligible symbol in `symbols` with its isolated body signature.
@@ -528,7 +749,8 @@ mod parse_impl {
     /// walk: the walk emits symbols from thirty-odd language-specific arms, and
     /// threading a hash through each is thirty places to forget one. Locating
     /// the node from the span keeps this a single owner.
-    pub fn stamp_signatures(symbols: &mut [ExtractedSymbol], root: Node, source: &str) {
+    pub fn stamp_signatures(symbols: &mut [ExtractedSymbol], bodies: &mut BodySignatures) {
+        let (root, source) = (bodies.root, bodies.source);
         for symbol in symbols.iter_mut() {
             if crate::treesitter::walk_deadline_passed() {
                 break;
@@ -552,7 +774,7 @@ mod parse_impl {
             let Some(body) = body_node_of(node, symbol.kind) else {
                 continue;
             };
-            symbol.body_signature = signature_of(body, source);
+            symbol.body_signature = bodies.of(body);
         }
     }
 
@@ -561,9 +783,9 @@ mod parse_impl {
     /// [`MAX_CLONE_BLOCKS_PER_SYMBOL`] per symbol.
     pub fn extract_clone_blocks(
         symbols: &[ExtractedSymbol],
-        root: Node,
-        source: &str,
+        bodies: &mut BodySignatures,
     ) -> Vec<ExtractedCloneBlock> {
+        let (root, source, kinds) = (bodies.root, bodies.source, bodies.kinds);
         let mut blocks = Vec::new();
         for symbol in symbols {
             if crate::treesitter::walk_deadline_passed() {
@@ -587,27 +809,21 @@ mod parse_impl {
             let mut emitted_for_symbol = 0usize;
 
             let mut cursor = body.walk();
-            let initial_children: Vec<Node> = body.named_children(&mut cursor).collect();
-            let mut stack: Vec<Node> = initial_children.into_iter().rev().collect();
-
-            while let Some(current) = stack.pop() {
-                if crate::treesitter::walk_deadline_passed() {
+            let mut inside = cursor.goto_first_child();
+            while inside {
+                let current = cursor.node();
+                let kind = &kinds[current.kind_slot()];
+                if current.is_named() && crate::treesitter::walk_deadline_passed() {
                     break;
                 }
-                if emitted_for_symbol >= MAX_CLONE_BLOCKS_PER_SYMBOL {
-                    break;
-                }
-                let kind = current.kind();
-                if is_comment_kind(kind) || is_nested_declaration_kind(kind) {
-                    continue;
-                }
+                let skipped = !current.is_named() || kind.comment || kind.nested_declaration;
                 let range = current.byte_range();
-                if is_compound_block_kind(kind) && range != body_range {
-                    if let Some(sig) = signature_of(current, source) {
+                if !skipped && kind.compound_block && range != body_range {
+                    if let Some(sig) = bodies.of(current) {
                         blocks.push(ExtractedCloneBlock {
                             owner_name: symbol.name.clone(),
                             owner_qualified_name: symbol.qualified_name.clone(),
-                            block_kind: kind.to_string(),
+                            block_kind: kind.name.to_string(),
                             span: Span {
                                 start_byte: range.start,
                                 end_byte: range.end,
@@ -618,11 +834,17 @@ mod parse_impl {
                             sketch: sig.sketch,
                         });
                         emitted_for_symbol += 1;
+                        if emitted_for_symbol >= MAX_CLONE_BLOCKS_PER_SYMBOL {
+                            break;
+                        }
                     }
                 }
-                let mut child_cursor = current.walk();
-                let children: Vec<Node> = current.named_children(&mut child_cursor).collect();
-                stack.extend(children.into_iter().rev());
+                if !skipped && cursor.goto_first_child() {
+                    continue;
+                }
+                while inside && !cursor.goto_next_sibling() {
+                    inside = cursor.goto_parent();
+                }
             }
         }
         blocks
@@ -654,7 +876,7 @@ mod parse_impl {
 #[cfg(feature = "parse")]
 pub use parse_impl::{
     body_node_of, declaration_hash_of, exact_hash_of_node, extract_clone_blocks, signature_of,
-    stamp_declaration_hashes, stamp_signatures,
+    stamp_declaration_hashes, stamp_signatures, BodySignatures,
 };
 
 #[cfg(all(test, feature = "parse"))]

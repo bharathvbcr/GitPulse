@@ -48,7 +48,8 @@
 
 use std::time::Instant;
 
-use tree_sitter::{Node, Parser, Tree};
+use crate::syntax::{Node, Tree};
+use tree_sitter::Parser;
 
 use crate::treesitter::{parse_until, DEADLINE_CHECK_STRIDE};
 
@@ -533,7 +534,7 @@ mod tests {
         parser
             .set_language(&tree_sitter_svelte_ng::LANGUAGE.into())
             .expect("the svelte grammar loads");
-        parser.parse(source, None).expect("a tree")
+        crate::syntax::Tree::new(parser.parse(source, None).expect("a tree"))
     }
 
     fn far() -> Instant {

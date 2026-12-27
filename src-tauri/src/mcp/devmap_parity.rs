@@ -1223,6 +1223,8 @@ mod tests {
         let root = dir.path().to_string_lossy().into_owned();
         let conn = rusqlite::Connection::open(crate::codeintel::devmap_db_path(&root))
             .expect("open fixture db");
+        conn.execute_batch(include_str!("../../tests/fixtures/devmap_edge_rows.sql"))
+            .unwrap();
         conn.execute(
             "INSERT INTO edge_rows
                (edge_id, source_file_id, target_file_id,
@@ -1419,6 +1421,8 @@ mod tests {
     fn add_links(root: &str, links: &[(i64, &str, i64, &str, f64)]) {
         let conn = rusqlite::Connection::open(crate::codeintel::devmap_db_path(root))
             .expect("open fixture db");
+        conn.execute_batch(include_str!("../../tests/fixtures/devmap_edge_rows.sql"))
+            .unwrap();
         for (id, link) in (100i64..).zip(links) {
             conn.execute(
                 "INSERT INTO edge_rows
@@ -1556,8 +1560,10 @@ mod tests {
         let (_dir, root) = two_hop_repo();
         let conn = rusqlite::Connection::open(crate::codeintel::devmap_db_path(&root))
             .expect("open fixture db");
+        conn.execute_batch(include_str!("../../tests/fixtures/devmap_ledger_rows.sql"))
+            .unwrap();
         conn.execute_batch(
-            r#"UPDATE edge_rows SET confidence = 0.3;
+            r#"UPDATE edge_facts SET confidence = 0.3;
                UPDATE generations SET analysis_json = json_set(analysis_json,
                  '$.unresolved_calls', 1,
                  '$.resolution_rate', json('{"unresolved_sites":1,"explained_sites":0}'));
@@ -1758,6 +1764,8 @@ mod tests {
             )
             .expect("insert chain fts row");
             if k > 0 {
+                conn.execute_batch(include_str!("../../tests/fixtures/devmap_edge_rows.sql"))
+                    .unwrap();
                 conn.execute(
                     "INSERT INTO edge_rows
                        (edge_id, source_file_id, target_file_id,
@@ -2430,6 +2438,8 @@ mod tests {
     fn dead_symbols_say_what_was_left_out_and_why_a_row_may_be_live() {
         let (_dir, root) = two_hop_repo();
         let conn = rusqlite::Connection::open(crate::codeintel::devmap_db_path(&root)).unwrap();
+        conn.execute_batch(include_str!("../../tests/fixtures/devmap_ledger_rows.sql"))
+            .unwrap();
         conn.execute(
             "INSERT INTO generation_dead_symbols
                (generation_id, ordinal, file_path, symbol_name, confidence, is_exempt,
@@ -2480,9 +2490,10 @@ mod tests {
     fn impact_lists_the_call_sites_that_may_be_callers() {
         let (_dir, root) = two_hop_repo();
         let conn = rusqlite::Connection::open(crate::codeintel::devmap_db_path(&root)).unwrap();
+        conn.execute_batch(include_str!("../../tests/fixtures/devmap_ledger_rows.sql"))
+            .unwrap();
         conn.execute(
-            "INSERT INTO unresolved_texts (text) VALUES ('uninferred_receiver')
-             ON CONFLICT(text) DO NOTHING",
+            "INSERT INTO unresolved_texts (text) VALUES ('uninferred_receiver')",
             [],
         )
         .unwrap();

@@ -30,7 +30,7 @@
 //! declaration arm. The shared helper mirrors that arm's own tables; the
 //! per-language disagreements it exists to avoid are listed there.
 
-use tree_sitter::Node;
+use crate::syntax::Node;
 
 use super::scope::{
     clamp_receiver, enclosing_emitted_symbol, finish_value_chain, MAX_CHAIN_SEGMENTS,
@@ -146,6 +146,8 @@ pub(crate) fn extract_php_calls(
         callee_name,
         receiver_expr,
         receiver_chain,
+        receiver_kind: None,
+        receiver_dom_type: None,
         span: node_span(node),
     });
 }

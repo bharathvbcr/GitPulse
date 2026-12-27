@@ -136,6 +136,15 @@ pub(super) fn member_access_fields(kind: &str) -> Option<(&'static str, &'static
     }
 }
 
+/// Whether the first argument of a Rust call is a range (`1..3`, `2..`, `..`).
+pub(crate) fn rust_first_argument_is_range(call: Node) -> bool {
+    call.kind() == "call_expression"
+        && call
+            .child_by_field_name("arguments")
+            .and_then(|arguments| arguments.named_child(0))
+            .is_some_and(|first| first.kind() == "range_expression")
+}
+
 /// What a receiver expression *is*, rather than what it says.
 ///
 /// X44. The receiver used to be `get_node_text` of the receiver node, whole, so
@@ -189,7 +198,13 @@ pub(crate) fn receiver_identity(node: Node, source: &str, depth: usize) -> Strin
                 // external — is recorded. `runner.invoke` keeps that root and
                 // still drops the argument list, which is the part that made
                 // the string unique.
-                let (name, receiver) = split_call_target_inner(target, source, depth + 1);
+                let (mut name, receiver) = split_call_target_inner(target, source, depth + 1);
+                // Rust's `items.get(1..3)` hands out a slice and `items.get(1)`
+                // an element. What is called on it next is another type's.
+                if matches!(name.as_str(), "get" | "get_mut") && rust_first_argument_is_range(node)
+                {
+                    name.push_str("(..)");
+                }
                 match receiver.filter(|receiver| !receiver.is_empty()) {
                     Some(receiver) if !name.is_empty() => format!("{receiver}.{name}"),
                     _ => name,
@@ -215,6 +230,88 @@ pub(crate) fn receiver_identity(node: Node, source: &str, depth: usize) -> Strin
         };
     }
     fallback()
+}
+
+/// Unwrap transparent expression wrappers in JS/TS/TSX ASTs.
+pub(super) fn unwrap_js_transparent(mut node: Node) -> Node {
+    for _ in 0..16 {
+        match node.kind() {
+            "parenthesized_expression"
+            | "non_null_expression"
+            | "as_expression"
+            | "satisfies_expression"
+            | "type_assertion" => {
+                let next = node
+                    .child_by_field_name("expression")
+                    .or_else(|| node.named_child(0));
+                match next {
+                    Some(inner) => node = inner,
+                    None => break,
+                }
+            }
+            _ => break,
+        }
+    }
+    node
+}
+
+/// Classify a JS/TS/TSX receiver AST node directly from its syntax shape,
+/// before structural receiver reduction strips call parentheses.
+pub(super) fn js_classify_receiver_node(node: Node, depth: usize) -> Option<ReceiverKind> {
+    if depth > 16 {
+        return None;
+    }
+    let node = unwrap_js_transparent(node);
+    match node.kind() {
+        "string" | "template_string" => Some(ReceiverKind::StringLiteral),
+        "regex" => Some(ReceiverKind::RegexLiteral),
+        "array" => Some(ReceiverKind::ArrayLiteral),
+        "identifier" | "this" | "super" => Some(ReceiverKind::PropertyPath),
+        "call_expression" | "new_expression" | "await_expression" => Some(ReceiverKind::CallResult),
+        "member_expression" => {
+            let object = node.child_by_field_name("object")?;
+            match js_classify_receiver_node(object, depth + 1) {
+                Some(ReceiverKind::PropertyPath) => Some(ReceiverKind::PropertyPath),
+                Some(ReceiverKind::CallResult) => Some(ReceiverKind::CallResult),
+                _ => None,
+            }
+        }
+        _ => None,
+    }
+}
+
+/// Structural receiver kind for a JS/TS/TSX call target (`function` or
+/// `constructor` field of `call_expression` / `new_expression`).
+pub(super) fn js_receiver_kind(function_node: Node) -> Option<ReceiverKind> {
+    let mut target = function_node;
+    for _ in 0..16 {
+        match target.kind() {
+            "await_expression"
+            | "parenthesized_expression"
+            | "non_null_expression"
+            | "as_expression"
+            | "satisfies_expression"
+            | "type_assertion" => {
+                let next = target
+                    .child_by_field_name("expression")
+                    .or_else(|| target.named_child(0));
+                match next {
+                    Some(inner) => target = inner,
+                    None => break,
+                }
+            }
+            "generic_function" => match target.child_by_field_name("function") {
+                Some(inner) => target = inner,
+                None => break,
+            },
+            _ => break,
+        }
+    }
+    if target.kind() == "member_expression" {
+        let object = target.child_by_field_name("object")?;
+        return js_classify_receiver_node(object, 0);
+    }
+    None
 }
 
 /// The receiver named by `field` on `node`, as an identity.
@@ -431,7 +528,15 @@ thread_local! {
     /// One parser reused for macro-body probes. Creating a `Parser` per macro
     /// invocation would dominate the cost of the recovery below.
     pub(super) static MACRO_PROBE_PARSER: RefCell<Option<Parser>> = const { RefCell::new(None) };
+
+    /// What the macro bodies of one tree hold, by body text: two passes ask
+    /// about every invocation, and a test module repeats many of them. Dropped
+    /// when another tree asks, so it never outgrows a file.
+    static MACRO_CALLS: RefCell<(u64, HashMap<String, MacroCalls>)> = RefCell::default();
 }
+
+/// `(callee, receiver)` of each call in a macro body, sorted, once each.
+type MacroCalls = Vec<(String, Option<String>)>;
 
 /// Recover calls hidden inside a Rust macro invocation (SC13).
 ///
@@ -449,11 +554,7 @@ thread_local! {
 /// Fail-closed: a token tree that is not a valid argument list (a declarative
 /// macro body, a pattern-matching macro) yields nothing rather than a guess.
 /// Spans point at the macro invocation, which is where the call textually is.
-pub(super) fn rust_macro_calls(
-    node: Node,
-    source: &str,
-    file_symbol_name: &str,
-) -> Vec<(String, Option<String>)> {
+pub(super) fn rust_macro_calls(node: Node, source: &str, file_symbol_name: &str) -> MacroCalls {
     let _ = file_symbol_name;
     let mut token_cursor = node.walk();
     let Some(tokens) = node
@@ -466,13 +567,24 @@ pub(super) fn rust_macro_calls(
         return Vec::new();
     };
 
+    let known = MACRO_CALLS.with_borrow_mut(|(tree, known)| {
+        if *tree != node.tree_id() {
+            *tree = node.tree_id();
+            known.clear();
+        }
+        known.get(&inner).cloned()
+    });
+    if let Some(calls) = known {
+        return calls;
+    }
+
     // Macros nest — `assert_eq!(a, format!("{}", b.c()))` hides a call two
     // levels down — so inner macro bodies are queued and probed in turn rather
     // than recursed into, which keeps the thread-local parser borrow scoped to
     // one parse at a time. The depth bound stops a pathological nest from
     // running away.
     const MAX_MACRO_DEPTH: usize = 4;
-    let mut pending = vec![(inner, 0usize)];
+    let mut pending = vec![(inner.clone(), 0usize)];
     let mut found = Vec::new();
     while let Some((body, depth)) = pending.pop() {
         if depth > MAX_MACRO_DEPTH {
@@ -484,7 +596,472 @@ pub(super) fn rust_macro_calls(
     }
     found.sort();
     found.dedup();
+    // A probe the deadline stopped read nothing, which is no fact about the body.
+    if !walk_overran() {
+        MACRO_CALLS.with_borrow_mut(|(_, known)| known.insert(inner, found.clone()));
+    }
     found
+}
+
+/// Non-call field reads (`receiver.field`) written inside a Rust macro's token
+/// tree, e.g. `println!("{}", row.p95)`, `params![event.actor_id]`, or
+/// `serde_json::json!({ "system": turn.system })`.
+///
+/// `rust_macro_member_name` suppresses loose `.ident` tokens in macro trees so
+/// they never bind as bare names to free functions; this recovers them with
+/// their receiver so the resolver can bind them strictly against `type_fields`.
+pub(super) fn rust_macro_field_reads(node: Node, source: &str) -> Vec<(String, String)> {
+    let mut token_cursor = node.walk();
+    let Some(tokens) = node
+        .named_children(&mut token_cursor)
+        .find(|child| child.kind() == "token_tree")
+    else {
+        return Vec::new();
+    };
+    let Some(inner) = macro_token_body_for_fields(&get_node_text(tokens, source)) else {
+        return Vec::new();
+    };
+
+    const MAX_MACRO_DEPTH: usize = 4;
+    let mut pending = vec![(inner, 0usize)];
+    let mut found = Vec::new();
+    while let Some((body, depth)) = pending.pop() {
+        if depth > MAX_MACRO_DEPTH {
+            continue;
+        }
+        let (reads, nested) = probe_macro_field_reads(&body);
+        found.extend(reads);
+        pending.extend(nested.into_iter().map(|b| (b, depth + 1)));
+    }
+    found.sort();
+    found.dedup();
+    found
+}
+
+fn probe_macro_field_reads(inner: &str) -> (Vec<(String, String)>, Vec<String>) {
+    const PROBE: &str = "__devmap_macro_probe";
+    let probe_source = format!("fn {PROBE}() {{ {PROBE}({inner}); }}");
+
+    let parsed = MACRO_PROBE_PARSER.with(|cell| {
+        let mut slot = cell.borrow_mut();
+        if slot.is_none() {
+            let mut parser = Parser::new();
+            if parser
+                .set_language(&tree_sitter_rust::LANGUAGE.into())
+                .is_err()
+            {
+                return None;
+            }
+            *slot = Some(parser);
+        }
+        slot.as_mut()
+            .and_then(|parser| parse_probe(parser, &probe_source))
+    });
+
+    let Some(tree) = parsed else {
+        if walk_overran() {
+            return (Vec::new(), Vec::new());
+        }
+        return (scan_rust_token_tree_field_reads(inner), Vec::new());
+    };
+    let root = tree.root_node();
+    if root.has_error() {
+        return (scan_rust_token_tree_field_reads(inner), Vec::new());
+    }
+
+    let mut reads = Vec::new();
+    let mut nested = Vec::new();
+    let mut stack = vec![root];
+    let mut cursor = root.walk();
+    let mut visited = 0usize;
+    while let Some(current) = stack.pop() {
+        if visited.is_multiple_of(DEADLINE_CHECK_STRIDE as usize) && walk_deadline_passed() {
+            return (Vec::new(), Vec::new());
+        }
+        visited += 1;
+        match current.kind() {
+            "field_expression" => {
+                // Skip method calls (`x.foo()`): those are handled by `rust_macro_calls`.
+                let is_call_fn = current.parent().is_some_and(|p| {
+                    p.kind() == "call_expression"
+                        && p.child_by_field_name("function")
+                            .is_some_and(|f| f.id() == current.id())
+                });
+                if !is_call_fn {
+                    if let (Some(val), Some(field)) = (
+                        current.child_by_field_name("value"),
+                        current.child_by_field_name("field"),
+                    ) {
+                        let field_name = get_node_text(field, &probe_source);
+                        let receiver = bounded_macro_receiver(&probe_source[val.byte_range()]);
+                        if is_user_ident(&field_name) && !receiver.is_empty() {
+                            reads.push((field_name, receiver));
+                        }
+                    }
+                }
+            }
+            "macro_invocation" => {
+                let mut nested_cursor = current.walk();
+                let tokens = current
+                    .named_children(&mut nested_cursor)
+                    .find(|child| child.kind() == "token_tree");
+                if let Some(tokens) = tokens {
+                    if let Some(body) =
+                        macro_token_body_for_fields(&get_node_text(tokens, &probe_source))
+                    {
+                        nested.push(body);
+                    }
+                }
+            }
+            _ => {}
+        }
+        push_named_children(current, &mut cursor, &mut stack);
+    }
+    (reads, nested)
+}
+
+/// [`bound_receiver_text`] without first reading a receiver of any length: a
+/// chain of `n` links has `n` receivers, each holding the ones before it.
+fn bounded_macro_receiver(text: &str) -> String {
+    const READ_BYTES: usize = 8 * MAX_RECEIVER_CHARS;
+    if text.len() <= READ_BYTES {
+        return bound_receiver_text(text);
+    }
+    let mut end = READ_BYTES;
+    while !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    let mut out = bound_receiver_text(&text[..end]);
+    if !out.ends_with('\u{2026}') {
+        out.push('\u{2026}');
+    }
+    out
+}
+
+fn macro_token_body_for_fields(raw: &str) -> Option<String> {
+    let inner = raw
+        .strip_prefix('(')
+        .and_then(|rest| rest.strip_suffix(')'))
+        .or_else(|| {
+            raw.strip_prefix('[')
+                .and_then(|rest| rest.strip_suffix(']'))
+        })
+        .or_else(|| {
+            raw.strip_prefix('{')
+                .and_then(|rest| rest.strip_suffix('}'))
+        })?;
+    (inner.contains('.') && !inner.trim().is_empty()).then(|| inner.to_string())
+}
+
+/// Where the raw string that starts at `at` ends (`r".."`, `br#".."#`,
+/// `cr##".."##`), or `None` if none starts there. It has no escapes, and holds
+/// bare quotes, so reading it as an ordinary string would take its text for code.
+fn rust_raw_string_end(chars: &[char], at: usize) -> Option<usize> {
+    let prefix = match chars.get(at..)? {
+        ['r', ..] => 1,
+        ['b' | 'c', 'r', ..] => 2,
+        _ => return None,
+    };
+    let after = &chars[at + prefix..];
+    let hashes = after.iter().take_while(|c| **c == '#').count();
+    if after.get(hashes) != Some(&'"') {
+        return None;
+    }
+    let body = at + prefix + hashes + 1;
+    let close = (body..chars.len()).find(|&i| {
+        chars[i] == '"'
+            && chars.len() - i > hashes
+            && chars[i + 1..=i + hashes].iter().all(|c| *c == '#')
+    });
+    Some(close.map_or(chars.len(), |i| i + 1 + hashes))
+}
+
+/// Conservative token-tree fallback for `recv.field` reads inside macros whose
+/// body is not a valid Rust argument list (such as `serde_json::json!({ ... })`).
+/// Skips comments, string/char literals, method calls (`recv.field(` or
+/// `recv.field::<`), tuple indices (`x.0`), and keywords.
+fn scan_rust_token_tree_field_reads(source: &str) -> Vec<(String, String)> {
+    const KEYWORDS: &[&str] = &[
+        "as", "async", "await", "break", "const", "continue", "crate", "dyn", "else", "enum",
+        "extern", "false", "fn", "for", "if", "impl", "in", "let", "loop", "match", "mod", "move",
+        "mut", "pub", "ref", "return", "static", "struct", "super", "trait", "true", "type",
+        "unsafe", "use", "where", "while",
+    ];
+    let chars: Vec<char> = source.chars().collect();
+    let mut i = 0usize;
+    let mut prev_ident: Option<String> = None;
+    let mut after_dot = false;
+    let mut found = Vec::new();
+
+    while i < chars.len() {
+        let ch = chars[i];
+        if ch.is_whitespace() {
+            i += 1;
+            continue;
+        }
+        if ch == '/' && i + 1 < chars.len() {
+            if chars[i + 1] == '/' {
+                i += 2;
+                while i < chars.len() && chars[i] != '\n' {
+                    i += 1;
+                }
+                continue;
+            }
+            if chars[i + 1] == '*' {
+                i += 2;
+                while i + 1 < chars.len() && !(chars[i] == '*' && chars[i + 1] == '/') {
+                    i += 1;
+                }
+                i = i.saturating_add(2).min(chars.len());
+                continue;
+            }
+        }
+        if ch == '"' {
+            prev_ident = None;
+            after_dot = false;
+            i += 1;
+            while i < chars.len() {
+                if chars[i] == '\\' {
+                    i = i.saturating_add(2);
+                    continue;
+                }
+                if chars[i] == '"' {
+                    i += 1;
+                    break;
+                }
+                i += 1;
+            }
+            continue;
+        }
+        if ch == '\'' {
+            prev_ident = None;
+            after_dot = false;
+            i += 1;
+            if i < chars.len() && chars[i] == '\\' {
+                i = i.saturating_add(2);
+            }
+            while i < chars.len() && chars[i] != '\'' && !chars[i].is_whitespace() {
+                i += 1;
+            }
+            if i < chars.len() && chars[i] == '\'' {
+                i += 1;
+            }
+            continue;
+        }
+        if ch == '.' {
+            if i + 1 < chars.len() && chars[i + 1] == '.' {
+                prev_ident = None;
+                after_dot = false;
+                i += 2;
+                continue;
+            }
+            after_dot = prev_ident.is_some();
+            i += 1;
+            continue;
+        }
+        if let Some(end) = rust_raw_string_end(&chars, i) {
+            prev_ident = None;
+            after_dot = false;
+            i = end;
+            continue;
+        }
+        if ch.is_ascii_alphabetic() || ch == '_' {
+            let start = i;
+            i += 1;
+            while i < chars.len() && (chars[i].is_ascii_alphanumeric() || chars[i] == '_') {
+                i += 1;
+            }
+            let ident: String = chars[start..i].iter().collect();
+            let mut look = i;
+            while look < chars.len() && chars[look].is_whitespace() {
+                look += 1;
+            }
+            let followed_by_call = look < chars.len()
+                && (chars[look] == '('
+                    || chars[look] == '!'
+                    || (chars[look] == ':'
+                        && look + 2 < chars.len()
+                        && chars[look + 1] == ':'
+                        && chars[look + 2] == '<'));
+            if after_dot {
+                if !followed_by_call && !KEYWORDS.contains(&ident.as_str()) && ident != "_" {
+                    if let Some(recv) = prev_ident.as_ref() {
+                        found.push((ident.clone(), recv.clone()));
+                        // A receiver already cut stays cut: every link of a long
+                        // chain would otherwise copy all the links before it.
+                        prev_ident = Some(if recv.ends_with('\u{2026}') {
+                            recv.clone()
+                        } else {
+                            bounded_macro_receiver(&format!("{recv}.{ident}"))
+                        });
+                    } else {
+                        prev_ident = Some(ident);
+                    }
+                } else {
+                    prev_ident = None;
+                }
+                after_dot = false;
+            } else if !KEYWORDS.contains(&ident.as_str()) {
+                prev_ident = Some(ident);
+            } else {
+                prev_ident = None;
+            }
+            continue;
+        }
+        prev_ident = None;
+        after_dot = false;
+        i += 1;
+    }
+    found
+}
+
+/// Implicit identifier captures (`{NAME}`, `{NAME:?}`, `{:width$}`) inside
+/// string literals of Rust formatting macros (`format!`, `println!`, `write!`,
+/// `panic!`, `tracing::*`, `log::*`, `anyhow!`, `bail!`, etc.).
+pub(super) fn rust_format_string_captures(node: Node, source: &str) -> Vec<String> {
+    const FORMAT_MACROS: &[&str] = &[
+        "format",
+        "format_args",
+        "print",
+        "println",
+        "eprint",
+        "eprintln",
+        "write",
+        "writeln",
+        "panic",
+        "unimplemented",
+        "todo",
+        "unreachable",
+        "assert",
+        "assert_eq",
+        "assert_ne",
+        "debug_assert",
+        "debug_assert_eq",
+        "debug_assert_ne",
+        "trace",
+        "debug",
+        "info",
+        "warn",
+        "error",
+        "event",
+        "span",
+        "bail",
+        "anyhow",
+        "format_err",
+        "eyre",
+        "log",
+    ];
+    let Some(macro_node) = node.child_by_field_name("macro") else {
+        return Vec::new();
+    };
+    let macro_text = get_node_text(macro_node, source);
+    let macro_name = macro_text
+        .rsplit("::")
+        .next()
+        .unwrap_or(macro_text.as_str());
+    if !FORMAT_MACROS.contains(&macro_name) {
+        return Vec::new();
+    }
+    let mut token_cursor = node.walk();
+    let Some(tokens) = node
+        .named_children(&mut token_cursor)
+        .find(|child| child.kind() == "token_tree")
+    else {
+        return Vec::new();
+    };
+
+    let mut captures = Vec::new();
+    let mut stack = vec![tokens];
+    let mut cursor = tokens.walk();
+    while let Some(current) = stack.pop() {
+        match current.kind() {
+            "string_literal" | "raw_string_literal" => {
+                let raw = get_node_text(current, source);
+                extract_rust_format_captures_from_literal(&raw, &mut captures);
+            }
+            _ => push_named_children(current, &mut cursor, &mut stack),
+        }
+    }
+    captures.sort();
+    captures.dedup();
+    captures
+}
+
+fn extract_rust_format_captures_from_literal(literal: &str, out: &mut Vec<String>) {
+    let inner = if let Some(rest) = literal.strip_prefix('r') {
+        let hashes = rest.bytes().take_while(|&b| b == b'#').count();
+        let body = &rest[hashes..];
+        let trimmed = body
+            .strip_prefix('"')
+            .and_then(|s| s.strip_suffix(&format!("\"{}", "#".repeat(hashes))));
+        trimmed.unwrap_or(literal)
+    } else {
+        literal
+            .strip_prefix('"')
+            .and_then(|s| s.strip_suffix('"'))
+            .unwrap_or(literal)
+    };
+
+    let bytes = inner.as_bytes();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if bytes[i] == b'{' {
+            if i + 1 < bytes.len() && bytes[i + 1] == b'{' {
+                i += 2;
+                continue;
+            }
+            let start = i + 1;
+            let mut end = start;
+            while end < bytes.len() && bytes[end] != b'}' {
+                end += 1;
+            }
+            if end >= bytes.len() {
+                break;
+            }
+            let spec = &inner[start..end];
+            let (head, tail) = match spec.split_once(':') {
+                Some((h, t)) => (h.trim(), Some(t)),
+                None => (spec.trim(), None),
+            };
+            if is_valid_format_capture_ident(head) {
+                out.push(head.to_string());
+            }
+            if let Some(fmt_spec) = tail {
+                let mut rest = fmt_spec;
+                while let Some((before, after)) = rest.split_once('$') {
+                    let ident: String = before
+                        .chars()
+                        .rev()
+                        .take_while(|c| c.is_ascii_alphanumeric() || *c == '_')
+                        .collect::<String>()
+                        .chars()
+                        .rev()
+                        .collect();
+                    if is_valid_format_capture_ident(&ident) {
+                        out.push(ident);
+                    }
+                    rest = after;
+                }
+            }
+            i = end + 1;
+            continue;
+        }
+        i += 1;
+    }
+}
+
+fn is_valid_format_capture_ident(s: &str) -> bool {
+    let mut chars = s.chars();
+    let Some(first) = chars.next() else {
+        return false;
+    };
+    if !(first.is_ascii_alphabetic() || first == '_') {
+        return false;
+    }
+    if !chars.all(|c| c.is_ascii_alphanumeric() || c == '_') {
+        return false;
+    }
+    !s.bytes().all(|b| b == b'_')
 }
 
 /// Most implicit calls one file records.
@@ -554,6 +1131,8 @@ pub(super) fn rust_collect_implicit_calls(
                 callee_name: callee.to_string(),
                 receiver_expr: Some(receiver),
                 receiver_chain: None,
+                receiver_kind: None,
+                receiver_dom_type: None,
                 span: node_span(node),
             });
         }
@@ -706,6 +1285,8 @@ pub(super) fn rust_collect_try_conversions(
                             callee_name: "from".to_string(),
                             receiver_expr: Some(error.clone()),
                             receiver_chain: None,
+                            receiver_kind: None,
+                            receiver_dom_type: None,
                             span: node_span(node),
                         });
                     }
@@ -825,6 +1406,8 @@ pub(super) fn rust_calls_through_fn_pointer_items(
                 callee_name,
                 receiver_expr,
                 receiver_chain: None,
+                receiver_kind: None,
+                receiver_dom_type: None,
                 span: call.span.clone(),
             })
         })
@@ -983,6 +1566,8 @@ pub(super) fn rust_expand_local_macros(
                 callee_name: callee_name.clone(),
                 receiver_expr,
                 receiver_chain: None,
+                receiver_kind: None,
+                receiver_dom_type: None,
                 span,
             });
         }
@@ -1226,6 +1811,15 @@ pub(super) fn scan_rust_token_tree_calls(source: &str) -> Vec<(String, Option<St
             {
                 index += 1;
             }
+            continue;
+        }
+        if let Some(end) = rust_raw_string_end(&chars, index) {
+            pending_callee = None;
+            pending_receiver = None;
+            after_dot = false;
+            after_path = false;
+            after_bang = false;
+            index = end;
             continue;
         }
         if ch.is_ascii_alphabetic() || ch == '_' {

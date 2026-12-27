@@ -3,7 +3,7 @@ use devmap_extract::model::*;
 use devmap_resolve::model::*;
 use devmap_store::{GenerationEdges, Store, StoredEdge, StoredSymbol};
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::path::{Path, PathBuf};
 
 use crate::cancel::Cancel;
@@ -38,17 +38,20 @@ use self::dependencies::{
     dependency_note, dependency_order, shadowed_symbol_count, DependencyFacts, InboundTarget,
 };
 use self::gaps::{
-    analysis_coverage_gap, analysis_status_gap, attribution_coverage_gap, empty_ask_gap,
-    empty_result_gap, empty_semantic_gap, empty_single_term_ask_note,
-    empty_single_term_search_note, empty_single_term_semantic_note, failed_parse_note,
-    file_edge_coverage_gap, qualify_response, query_file, rank_symbol_rows, ranking_coverage_gap,
-    search_coverage_gap, CallBlindStarts, RadiusSide, MAX_CALL_BLIND_FILES_CHECKED,
+    analysis_coverage_gap, analysis_status_gap, analysis_status_gap_from_status,
+    attribution_coverage_gap, empty_ask_gap, empty_result_gap, empty_semantic_gap,
+    empty_single_term_ask_note, empty_single_term_search_note, empty_single_term_semantic_note,
+    failed_parse_note, file_edge_coverage_gap, qualify_response, query_file, rank_symbol_rows,
+    ranking_coverage_gap, search_coverage_gap, CallBlindStarts, RadiusSide,
+    MAX_CALL_BLIND_FILES_CHECKED,
 };
 use self::hits::{
     cap_source_span, hit_from_stored, literal_site_tokens, resolve_skeleton_path,
     scope_report_from_narrowing, LITERAL_PAGE_CAP,
 };
-pub(crate) use self::hits::{search_hit_tokens, skeleton_symbol, skeleton_symbol_tokens};
+pub(crate) use self::hits::{
+    search_hit_tokens, skeleton_symbol, skeleton_symbol_tokens, SkeletonSource,
+};
 pub use self::hits::{EVIDENCE_TEST_BUDGET_SHARE, EVIDENCE_TEST_DEPTH};
 #[cfg(all(test, feature = "parse"))]
 use self::trace::shortest_path;
@@ -59,10 +62,30 @@ use self::traversal::{
     indexed_traversed_edges, node_id_of, reached_by, refuse_ambiguous_endpoint,
     sort_traversed_edges_by_hop_depth, stratify_edges_by_depth, symbol_not_indexed_reason,
     BlastBand, BlastWalk, NamesakeRead, AFFECTED_SYMBOL_SAMPLE, DEAD_SYMBOL_TOKENS,
-    EXPLORE_DEFINITION_OVERHEAD_TOKENS, MAX_NEAR_MATCH_CANDIDATES, NO_TARGET_MATCHED_REASON,
-    TRAVERSAL_MAX_NODES,
+    EXPLORE_DEFINITION_OVERHEAD_TOKENS, MAX_NEAR_MATCH_CANDIDATES, TRAVERSAL_MAX_NODES,
 };
 pub use self::traversal::{traversal_starts, traversed_resolution_edges, BLAST_LAYER_NODE_SAMPLE};
+
+fn attach_composite_caveats<T>(
+    resp: &mut Response<T>,
+    corpus_gap: Option<&str>,
+    churn_caveat: Option<&str>,
+) {
+    if let Some(gap) = corpus_gap {
+        resp.add_honesty_caveat(crate::honesty::HonestyCaveat::coverage_gap(
+            crate::honesty::HonestyCategory::CoverageGap,
+            None,
+            gap,
+        ));
+    }
+    if let Some(note) = churn_caveat {
+        resp.add_honesty_caveat(crate::honesty::HonestyCaveat::coverage_gap(
+            crate::honesty::HonestyCategory::CoverageGap,
+            None,
+            note,
+        ));
+    }
+}
 
 fn validate_blast_cursor_bounds(cursor: Option<&BlastBandCursor>) -> anyhow::Result<()> {
     let Some(cursor) = cursor else {
@@ -224,6 +247,9 @@ pub struct StoreQueryEngine<'a> {
     interleave: Option<Box<dyn Fn() + Send + Sync + 'a>>,
 }
 
+/// One answer's test-entry symbols, filled on first use.
+type TestSymbols = std::cell::OnceCell<std::collections::HashSet<String>>;
+
 struct DeferredAttributionGap {
     side: RadiusSide,
     reached: BTreeSet<(String, String)>,
@@ -327,6 +353,27 @@ impl<'a> StoreQueryEngine<'a> {
         }
     }
 
+    /// Apply an `access_modes` filter to stored edges, reading each edge's mode
+    /// from its source file's extraction. The third value discloses a spent
+    /// file budget. See [`crate::access::hydrate_and_narrow`].
+    fn narrow_by_access(
+        &self,
+        edges: Vec<ResolvedEdge>,
+        access_modes: Option<&[devmap_resolve::model::AccessMode]>,
+    ) -> anyhow::Result<(
+        Vec<ResolvedEdge>,
+        Option<crate::access::AccessAccounting>,
+        Option<String>,
+    )> {
+        crate::access::hydrate_and_narrow(
+            edges,
+            access_modes,
+            crate::access::DEFAULT_HYDRATION_FILE_BUDGET,
+            &self.cancel,
+            |path| self.latest_extraction_for_path(path),
+        )
+    }
+
     fn generation_edges_with_id(
         &self,
     ) -> anyhow::Result<Option<(u32, std::sync::Arc<GenerationEdges>)>> {
@@ -347,6 +394,19 @@ impl<'a> StoreQueryEngine<'a> {
         } else {
             Ok(self.store.latest_test_entry_symbols()?)
         }
+    }
+
+    /// [`Self::latest_test_entry_symbols`], read at most once per answer: the
+    /// read walks every file's payload row.
+    fn test_symbols_once<'c>(
+        &self,
+        cell: &'c TestSymbols,
+    ) -> anyhow::Result<&'c std::collections::HashSet<String>> {
+        if let Some(symbols) = cell.get() {
+            return Ok(symbols);
+        }
+        let symbols = self.latest_test_entry_symbols()?;
+        Ok(cell.get_or_init(|| symbols))
     }
 
     /// Forward access query: inspect what symbols `target` (typically a function
@@ -476,6 +536,12 @@ impl<'a> StoreQueryEngine<'a> {
         self
     }
 
+    /// The flag this engine answers under, for the query paths that live in
+    /// other modules and run their own long loops.
+    pub(crate) fn cancel(&self) -> &Cancel {
+        &self.cancel
+    }
+
     /// The one exit of every public method that returns a [`Response`] or a
     /// report built of them.
     ///
@@ -591,7 +657,10 @@ impl<'a> StoreQueryEngine<'a> {
                     );
                     let recovery = if state.is_ready() {
                         None
-                    } else if health.search_index_damage.is_some() || health.extraction_obsolete {
+                    } else if default_rec.is_none()
+                        || health.search_index_damage.is_some()
+                        || health.extraction_obsolete
+                    {
                         default_rec
                     } else {
                         Some(self.index_recovery_action())
@@ -896,7 +965,8 @@ impl<'a> StoreQueryEngine<'a> {
                 .into_iter()
                 .map(stored_edge_to_resolved)
                 .collect::<anyhow::Result<Vec<_>>>()?;
-            let (edges, mut access_accounting) = crate::access::narrow(edges, access_modes);
+            let (edges, mut access_accounting, hydration_note) =
+                self.narrow_by_access(edges, access_modes)?;
             let outbound_before_rung = edges.len();
             let (mut edges, rungs) = crate::rung::narrow(edges, min_rung);
             edges.sort_by(dependency_order);
@@ -930,7 +1000,7 @@ impl<'a> StoreQueryEngine<'a> {
                 .as_ref()
                 .and_then(crate::access::unrecorded_reason);
             if let Some(accounting) = access_accounting.as_mut() {
-                accounting.truncated = response.truncated || coverage_gap.is_some();
+                accounting.truncated |= response.truncated || coverage_gap.is_some();
             }
             response.access_accounting = access_accounting;
             // Composed, not assigned: `budget_take` may already have set a reason
@@ -938,7 +1008,7 @@ impl<'a> StoreQueryEngine<'a> {
             // every qualification the answer holds, not the last one written.
             response.walk_incomplete = devmap_analyze::combine_reasons(
                 devmap_analyze::combine_reasons(response.walk_incomplete.take(), coverage_gap),
-                unrecorded_note,
+                devmap_analyze::combine_reasons(unrecorded_note, hydration_note),
             );
             Ok(response)
         })
@@ -1036,7 +1106,8 @@ impl<'a> StoreQueryEngine<'a> {
             self.cancel.check_every(checked)?;
             edges.push(stored_edge_to_resolved(index.stored_edge(id))?);
         }
-        let (edges, mut access_accounting) = crate::access::narrow(edges, access_modes);
+        let (edges, mut access_accounting, hydration_note) =
+            self.narrow_by_access(edges, access_modes)?;
         let outbound_before_rung = edges.len();
         let (mut edges, rungs) = crate::rung::narrow(edges, min_rung);
         edges.sort_by(dependency_order);
@@ -1104,7 +1175,7 @@ impl<'a> StoreQueryEngine<'a> {
             .as_ref()
             .and_then(crate::access::unrecorded_reason);
         if let Some(accounting) = access_accounting.as_mut() {
-            accounting.truncated =
+            accounting.truncated |=
                 response.truncated || coverage_gap.is_some() || call_blind.reason().is_some();
         }
         response.access_accounting = access_accounting;
@@ -1118,7 +1189,7 @@ impl<'a> StoreQueryEngine<'a> {
         if let Some(caveat) = call_blind.honesty_caveat() {
             response.add_honesty_caveat(caveat);
         }
-        if let Some(note) = unrecorded_note {
+        for note in unrecorded_note.into_iter().chain(hydration_note) {
             response.add_honesty_caveat(crate::honesty::HonestyCaveat::coverage_gap(
                 crate::honesty::HonestyCategory::CoverageGap,
                 None,
@@ -1141,6 +1212,89 @@ impl<'a> StoreQueryEngine<'a> {
         access_modes: Option<&[devmap_resolve::model::AccessMode]>,
     ) -> anyhow::Result<Response<ResolvedEdge>> {
         self.exit(|| self.traverse(req, true, min_rung, access_modes))
+    }
+
+    /// [`Self::impact`], with the direct accesses its token budget hid put back.
+    ///
+    /// The walk `devmap access` and `devmap writers` classify is budgeted, and
+    /// its budget ranks edges by confidence and path, not by what they do. A
+    /// field read from enough places crowds out its one writer, and the answer
+    /// to "who writes this" was then an empty list with a caveat beside it.
+    ///
+    /// When edges were hidden, the one-hop walk is taken again without a
+    /// budget and every hidden direct edge whose access mode can be read is
+    /// appended with that mode. Both walks resolve the target the same way, so
+    /// a namesake `impact` keeps apart is not merged in, and each appended edge
+    /// is one the first walk counted as hidden: it moves from `hidden` (and
+    /// from the depth-1 omissions) to `shown`, leaving `total` as it was. An
+    /// edge whose mode could not be read, because its file is past the
+    /// hydration budget or does not say, stays hidden. `tokens_used` stays the
+    /// budgeted walk's.
+    pub fn impact_with_direct_accesses(
+        &self,
+        req: Request<String>,
+    ) -> anyhow::Result<Response<ResolvedEdge>> {
+        self.exit(|| {
+            let generation = self.generation_edges_with_id()?.map(|(id, _)| id);
+            let direct = Request {
+                query: req.query.clone(),
+                token_budget: u32::MAX,
+                min_confidence: req.min_confidence,
+                max_depth: req.max_depth.min(1),
+            };
+            let mut response = self.traverse(req, true, None, None)?;
+            if response.hidden == 0 {
+                return Ok(response);
+            }
+            let key = |edge: &ResolvedEdge| {
+                (
+                    edge.source_file.clone(),
+                    edge.target_file.clone(),
+                    edge.source_symbol.clone(),
+                    edge.target_symbol.clone(),
+                    edge.edge_kind,
+                )
+            };
+            let mut seen: HashSet<_> = response.items.iter().map(key).collect();
+            let (references, mut found): (Vec<_>, Vec<_>) = self
+                .traverse(direct, true, None, None)?
+                .items
+                .into_iter()
+                .filter(|edge| {
+                    matches!(edge.edge_kind, EdgeKind::References | EdgeKind::TaintFlow)
+                        && seen.insert(key(edge))
+                })
+                .partition(|edge| edge.edge_kind == EdgeKind::References);
+            let (references, _, _) = self.narrow_by_access(
+                references,
+                Some(&[
+                    devmap_resolve::model::AccessMode::Read,
+                    devmap_resolve::model::AccessMode::Write,
+                    devmap_resolve::model::AccessMode::ReadWrite,
+                ]),
+            )?;
+            found.extend(references);
+            // Two walks over two generations do not describe one set of edges,
+            // so nothing can be moved between their counts.
+            if self.generation_edges_with_id()?.map(|(id, _)| id) != generation {
+                return Ok(response);
+            }
+            let moved = u32::try_from(found.len())
+                .unwrap_or(u32::MAX)
+                .min(response.hidden);
+            found.truncate(moved as usize);
+            response.items.extend(found);
+            response.shown += moved;
+            response.hidden -= moved;
+            response.truncated = response.hidden > 0;
+            if let Some(omitted) = response.honesty.omitted_by_depth.get_mut(&1) {
+                *omitted = omitted.saturating_sub(moved as usize);
+                if *omitted == 0 {
+                    response.honesty.omitted_by_depth.remove(&1);
+                }
+            }
+            Ok(response)
+        })
     }
 
     /// [`Self::impact`], with the reached symbols banded by distance.
@@ -1410,12 +1564,9 @@ impl<'a> StoreQueryEngine<'a> {
             ));
         };
         let walk = self.blast_walk(&index, targets, max_depth, min_confidence)?;
-        let resolution = if walk.unresolved_seeds {
-            ResolutionAvailability::Unavailable {
-                reason: NO_TARGET_MATCHED_REASON.to_string(),
-            }
-        } else {
-            ResolutionAvailability::Available
+        let resolution = match walk.unavailable_reason() {
+            Some(reason) => ResolutionAvailability::Unavailable { reason },
+            None => ResolutionAvailability::Available,
         };
         let mut honesty = walk.honesty_summary();
         let mut notes_sink = budget_take(Vec::<ResolvedEdge>::new(), 0, |_| EDGE_TOKENS);
@@ -1914,15 +2065,33 @@ path, or `file::symbol` for both `from` and `to`"
                 radius_side,
                 analysis_status_gap(index.analysis()),
             )?;
-            let coverage_gap = devmap_analyze::combine_reasons(
-                devmap_analyze::combine_reasons(corpus, attribution),
-                call_blind.reason(),
+            let mut envelope = crate::honesty::HonestyEnvelope::with_freshness(
+                crate::model::SourceFreshness::default(),
             );
+            if let Some(gap) = corpus {
+                envelope.push_coverage_gap(crate::honesty::HonestyCategory::CoverageGap, None, gap);
+            }
+            if let Some(gap) = attribution {
+                envelope.push_coverage_gap(
+                    crate::honesty::HonestyCategory::UnresolvedAttribution,
+                    None,
+                    gap,
+                );
+            }
+            if let Some(caveat) = call_blind.honesty_caveat() {
+                envelope.push_caveat(caveat);
+            }
             let unavailable_with_recovery =
-                |reason: String, recovery: Option<crate::model::RecoveryHint>| {
+                |reason: String,
+                 recovery: Option<crate::model::RecoveryHint>,
+                 extra: Option<crate::honesty::HonestySummary>| {
                     let mut response =
                         unavailable_response(ResolutionAvailability::Unavailable { reason });
-                    response.walk_incomplete = coverage_gap.clone();
+                    let mut env = envelope.clone();
+                    if let Some(extra) = extra {
+                        env.extend_summary(extra);
+                    }
+                    env.apply_honesty_to_response(&mut response);
                     response.recovery = recovery;
                     response
                 };
@@ -1934,7 +2103,7 @@ path, or `file::symbol` for both `from` and `to`"
                 PathSearch::NoPath => {
                     if from_indexed && to_indexed {
                         let reason = format!("no indexed path from {from:?} to {to:?}");
-                        return Ok(unavailable_with_recovery(reason, None));
+                        return Ok(unavailable_with_recovery(reason, None, None));
                     }
                     let from_candidates = if from_indexed {
                         Vec::new()
@@ -2007,7 +2176,7 @@ path, or `file::symbol` for both `from` and `to`"
                         (!to_indexed).then_some(to),
                         suggestions,
                     );
-                    return Ok(unavailable_with_recovery(reason, Some(hint)));
+                    return Ok(unavailable_with_recovery(reason, Some(hint), None));
                 }
                 // A limit stopped the walk, so the graph was never asked. Saying
                 // "no path" here is how an agent concludes two symbols are
@@ -2033,11 +2202,32 @@ path, or `file::symbol` for both `from` and `to`"
                     };
                     let (reason, hint) =
                         crate::recovery::path_exhausted_hint(from, to, &limits, visited);
-                    return Ok(unavailable_with_recovery(reason, Some(hint)));
+                    let stop = TraversalStop {
+                        depth_capped,
+                        node_capped,
+                        ..TraversalStop::default()
+                    };
+                    let mut stop_summary = crate::honesty::HonestySummary::from_traversal_stop(
+                        &stop, max_depth, max_nodes,
+                    );
+                    if stop_summary.is_empty() {
+                        stop_summary.push(crate::honesty::HonestyCaveat::WalkCap {
+                            category: crate::honesty::HonestyCategory::NodeLimit,
+                            count: Some(visited),
+                            message: format!(
+                                "path search exhausted {limits} after visiting {visited} node(s)"
+                            ),
+                        });
+                    }
+                    return Ok(unavailable_with_recovery(
+                        reason,
+                        Some(hint),
+                        Some(stop_summary),
+                    ));
                 }
             };
             let mut response = atomic_budget_take(path, req.token_budget, |_| 25);
-            response.walk_incomplete = coverage_gap;
+            envelope.apply_honesty_to_response(&mut response);
             Ok(response)
         })
     }
@@ -2371,18 +2561,18 @@ path, or `file::symbol` for both `from` and `to`"
 
         let has_concrete_starts = wanted.iter().any(|(_, _, sf)| !sf.is_empty());
         if has_concrete_starts {
-            let mut sym_names = Vec::new();
+            let mut symbols: Vec<(String, String)> = Vec::new();
             let mut target_files = Vec::new();
             for (_, _, sym_files) in &wanted {
                 for (sym, file) in sym_files {
-                    sym_names.push(sym.clone());
+                    symbols.push((sym.clone(), file.clone()));
                     target_files.push(file.clone());
                 }
             }
             let manifests = self.store.package_manifests_for_generation(generation)?;
             let Some(export_map) = self
                 .store
-                .symbol_export_status_at_generation(generation, &sym_names)?
+                .symbol_export_status_at_generation(generation, &symbols)?
             else {
                 return Ok(NamesakeRead::GenerationGone);
             };
@@ -3115,9 +3305,12 @@ path, or `file::symbol` for both `from` and `to`"
             },
         );
         self.cancel.check()?;
-        let (mut traversed, mut access_accounting) =
-            indexed_traversed_edges(index, &walk, min_confidence, access_modes, &self.cancel)?;
+        let mut traversed = indexed_traversed_edges(index, &walk, min_confidence, &self.cancel)?;
         sort_traversed_edges_by_hop_depth(&mut traversed, &walk.node_depths, reverse);
+        // After the sort, so that a walk over more files than the hydration
+        // budget holds reads the nearest ones.
+        let (traversed, mut access_accounting, hydration_note) =
+            self.narrow_by_access(traversed, access_modes)?;
         let node_depths = compute_node_depths(&start, &traversed, reverse);
         // Before the budget, deliberately: a floor applied to the packed slice
         // would report a distribution of whatever happened to fit, and would
@@ -3182,7 +3375,7 @@ path, or `file::symbol` for both `from` and `to`"
                 honesty.push(caveat);
             }
         }
-        if let Some(note) = unrecorded_note {
+        for note in unrecorded_note.into_iter().chain(hydration_note) {
             honesty.push_coverage_gap(crate::honesty::HonestyCategory::CoverageGap, None, note);
         }
         let incomplete = honesty.legacy_walk_incomplete();
@@ -3223,7 +3416,7 @@ path, or `file::symbol` for both `from` and `to`"
         let mut response = budget_take(stratified, req.token_budget, |_| EDGE_TOKENS);
         response.rungs = Some(rungs);
         if let Some(accounting) = access_accounting.as_mut() {
-            accounting.truncated = response.truncated || walk_stop_reason.is_some();
+            accounting.truncated |= response.truncated || walk_stop_reason.is_some();
         }
         response.access_accounting = access_accounting;
         // Two independent qualifications, composed rather than ranked.
@@ -3799,23 +3992,39 @@ path, or `file::symbol` for both `from` and `to`"
         validate_blast_cursor_bounds(cursor)?;
         let layer_budget = token_budget / 2;
         let list_budget = token_budget.saturating_sub(layer_budget);
-        let empty_report = |reason: String| AffectedTestsReport {
-            index_state: IndexState::Ready,
-            recovery_action: None,
-            targets: targets.to_vec(),
-            tests: unavailable_response(ResolutionAvailability::Unavailable {
+        let empty_report = |reason: String| {
+            let tests = unavailable_response(ResolutionAvailability::Unavailable {
                 reason: reason.clone(),
-            }),
-            blast_radius: BlastRadius {
+            });
+            let blast_radius = BlastRadius {
                 seeds: Vec::new(),
                 unmatched_targets: targets.to_vec(),
-                layers: unavailable_response(ResolutionAvailability::Unavailable { reason }),
+                layers: unavailable_response(ResolutionAvailability::Unavailable {
+                    reason: reason.clone(),
+                }),
                 seeds_total: 0,
                 seeds_omitted: 0,
                 total_impacted: 0,
                 nodes_omitted: 0,
                 next_cursor: None,
-            },
+            };
+            let mut completeness = CompositeCompleteness::from_responses([
+                ResponseCompleteness::from(&tests),
+                ResponseCompleteness::from(&blast_radius.layers),
+            ]);
+            completeness.push_caveat(crate::honesty::HonestyCaveat::coverage_gap(
+                crate::honesty::HonestyCategory::CoverageGap,
+                None,
+                reason,
+            ));
+            AffectedTestsReport {
+                index_state: IndexState::Ready,
+                recovery_action: None,
+                completeness,
+                targets: targets.to_vec(),
+                tests,
+                blast_radius,
+            }
         };
         let latest_gen = self.store.latest_generation_id()?;
         if latest_gen.is_none() {
@@ -3890,20 +4099,49 @@ path, or `file::symbol` for both `from` and `to`"
         // Nearest first, then alphabetically — ranked before the budgeter cuts.
         tests.sort_by(|a, b| a.depth.cmp(&b.depth).then_with(|| a.path.cmp(&b.path)));
         let mut response = budget_take(tests, list_budget, affected_test_tokens);
-        if walk.unresolved_seeds {
+        if let Some(reason) = walk.unavailable_reason() {
+            if walk.unresolved_seeds || response.items.is_empty() {
+                response.resolution = ResolutionAvailability::Unavailable { reason };
+            }
+        } else if walk.every_start_is_blind && response.items.is_empty() {
+            let detail = walk
+                .call_blind_caveat
+                .as_ref()
+                .map(|caveat| caveat.message())
+                .unwrap_or("target is in a language with no call extractor");
             response.resolution = ResolutionAvailability::Unavailable {
-                reason: NO_TARGET_MATCHED_REASON.to_string(),
+                reason: format!(
+                    "{} has no measured affected tests: {detail}",
+                    targets.join(", ")
+                ),
             };
+        }
+        // Nothing matched: the same next step `impact` gives for a miss, so a
+        // typo comes back with the names it was closest to.
+        if walk.unresolved_seeds && !walk.every_start_is_blind {
+            let label = walk.unmatched.first().or(targets.first());
+            if let Some(label) = label {
+                let suggestions =
+                    crate::recovery::suggest_symbols_from_edges(&index, label, &self.cancel)?;
+                let (_, hint) = crate::recovery::symbol_miss_hint(label, suggestions, None);
+                response.recovery = Some(hint);
+            }
         }
         // A test list derived from a walk that stopped early is a lower bound,
         // and the counters above cannot say so — they describe the budget.
         response.merge_honesty(walk.honesty_summary());
+        let blast_radius = walk.into_radius_paginated(layer_budget, cursor, index.generation());
+        let completeness = CompositeCompleteness::from_responses([
+            ResponseCompleteness::from(&response),
+            ResponseCompleteness::from(&blast_radius.layers),
+        ]);
         Ok(AffectedTestsReport {
             index_state: IndexState::Ready,
             recovery_action: None,
+            completeness,
             targets: targets.to_vec(),
             tests: response,
-            blast_radius: walk.into_radius_paginated(layer_budget, cursor, index.generation()),
+            blast_radius,
         })
     }
 
@@ -3951,14 +4189,14 @@ path, or `file::symbol` for both `from` and `to`"
         let depth_cap = max_depth.min(MAX_TRAVERSAL_DEPTH);
         let mut seed_set: BTreeSet<(String, String)> = BTreeSet::new();
         let mut unmatched: Vec<String> = Vec::new();
+        let repo_root = self.latest_repo_root()?;
+        let normalized: Vec<String> = targets
+            .iter()
+            .map(|t| crate::path_norm::normalize_query_target(t, repo_root.as_deref()))
+            .collect();
         let resolved_starts = match precomputed_starts {
             Some(starts) => starts,
             None => {
-                let repo_root = self.latest_repo_root()?;
-                let normalized: Vec<String> = targets
-                    .iter()
-                    .map(|t| crate::path_norm::normalize_query_target(t, repo_root.as_deref()))
-                    .collect();
                 let target_refs: Vec<&str> = normalized.iter().map(|t| t.trim()).collect();
                 indexed_traversal_starts_batch(
                     index,
@@ -3969,13 +4207,24 @@ path, or `file::symbol` for both `from` and `to`"
                 )?
             }
         };
-        for (target, matched) in targets.iter().zip(resolved_starts) {
+        let mut unmatched_files: Vec<&str> = Vec::new();
+        for ((target, norm), matched) in targets.iter().zip(&normalized).zip(resolved_starts) {
             if matched.is_empty() {
                 unmatched.push(target.clone());
+                if let Some(file) = query_file(norm.trim()) {
+                    unmatched_files.push(file);
+                }
                 continue;
             }
             seed_set.extend(matched);
         }
+        let call_blind = self.call_blind_starts_with_summary(
+            seed_set
+                .iter()
+                .map(|(_, file)| file.as_str())
+                .chain(unmatched_files),
+            summary,
+        )?;
         let starts_dropped = seed_set.len().saturating_sub(TRAVERSAL_MAX_NODES);
         let seeds: Vec<(String, String)> = seed_set.into_iter().take(TRAVERSAL_MAX_NODES).collect();
         let mut walk = BlastWalk {
@@ -3992,9 +4241,18 @@ path, or `file::symbol` for both `from` and `to`"
             // The corpus half; the reached radius adds its own below.
             coverage_gap: analysis_status_gap(index.analysis()),
             attribution_gap: None,
+            call_blind_caveat: call_blind.honesty_caveat(),
+            call_blind_refusal: None,
+            every_start_is_blind: call_blind.every_start_is_blind(),
         };
         if walk.seeds.is_empty() {
             walk.unresolved_seeds = true;
+            if let Some(blind) = call_blind.reason() {
+                walk.call_blind_refusal = Some(format!(
+                    "{} has no indexed call edges: {blind}",
+                    targets.join(", ")
+                ));
+            }
             return Ok(walk);
         }
 
@@ -4127,6 +4385,14 @@ path, or `file::symbol` for both `from` and `to`"
         )?;
         walk.coverage_gap = corpus;
         walk.attribution_gap = radius;
+        if call_blind.every_start_is_blind() && walk.bands.is_empty() {
+            if let Some(blind) = call_blind.reason() {
+                walk.call_blind_refusal = Some(format!(
+                    "{} has no indexed call edges: {blind}",
+                    targets.join(", ")
+                ));
+            }
+        }
         Ok(walk)
     }
 
@@ -4668,7 +4934,11 @@ path, or `file::symbol` for both `from` and `to`"
                 )?;
                 if let Some(reason) = basis.delta_incomplete.clone() {
                     let mut groups = budget_take(Vec::new(), token_budget, clone_group_tokens);
-                    groups.walk_incomplete = Some(reason);
+                    crate::honesty::HonestyEnvelope::with_freshness(
+                        crate::model::SourceFreshness::default(),
+                    )
+                    .with_coverage_gap(crate::honesty::HonestyCategory::CoverageGap, None, reason)
+                    .apply_honesty_to_response(&mut groups);
                     groups.delta_basis = Some(basis.clone());
                     let signed_symbols = candidates.iter().filter(|c| !c.is_block).count();
                     return Ok(CloneReport {
@@ -4701,7 +4971,15 @@ path, or `file::symbol` for both `from` and `to`"
                                 basis.delta_incomplete = Some(reason.clone());
                                 let mut groups =
                                     budget_take(Vec::new(), token_budget, clone_group_tokens);
-                                groups.walk_incomplete = Some(reason);
+                                crate::honesty::HonestyEnvelope::with_freshness(
+                                    crate::model::SourceFreshness::default(),
+                                )
+                                .with_coverage_gap(
+                                    crate::honesty::HonestyCategory::CoverageGap,
+                                    None,
+                                    reason,
+                                )
+                                .apply_honesty_to_response(&mut groups);
                                 groups.delta_basis = Some(basis.clone());
                                 let signed_symbols =
                                     candidates.iter().filter(|c| !c.is_block).count();
@@ -4803,7 +5081,11 @@ path, or `file::symbol` for both `from` and `to`"
                         basis.delta_incomplete = Some(reason.clone());
                     }
                     let mut groups = budget_take(Vec::new(), token_budget, clone_group_tokens);
-                    groups.walk_incomplete = Some(reason);
+                    crate::honesty::HonestyEnvelope::with_freshness(
+                        crate::model::SourceFreshness::default(),
+                    )
+                    .with_coverage_gap(crate::honesty::HonestyCategory::CoverageGap, None, reason)
+                    .apply_honesty_to_response(&mut groups);
                     groups.delta_basis = delta_basis.clone();
                     return Ok(CloneReport {
                         index_state: IndexState::Ready,
@@ -4850,6 +5132,23 @@ path, or `file::symbol` for both `from` and `to`"
             }
 
             let mut groups = budget_take(matching, token_budget, clone_group_tokens);
+            let mut envelope = crate::honesty::HonestyEnvelope::with_freshness(
+                crate::model::SourceFreshness::default(),
+            )
+            .with_store_analysis_status(self.store)
+            .with_store_pattern_recovered(self.store);
+            if summary.lsh_incomplete {
+                envelope.push_caveat(crate::honesty::HonestyCaveat::WalkCap {
+                    category: crate::honesty::HonestyCategory::CoverageGap,
+                    count: Some(summary.lsh_buckets_skipped),
+                    message: format!(
+                        "LSH near-clone scan skipped {} oversized bucket(s) affecting {} \
+                         candidate(s); clone groups are a lower bound",
+                        summary.lsh_buckets_skipped, summary.lsh_candidates_affected
+                    ),
+                });
+            }
+            envelope.apply_honesty_to_response(&mut groups);
             groups.delta_basis = delta_basis.clone();
             Ok(CloneReport {
                 index_state: IndexState::Ready,
@@ -4895,15 +5194,22 @@ path, or `file::symbol` for both `from` and `to`"
             let view = self.view();
             if view.latest_generation_id()?.is_none() {
                 let reason = "no persisted generation is available";
+                let oversized_symbols = unavailable_response(ResolutionAvailability::Unavailable {
+                    reason: reason.to_string(),
+                });
+                let god_files = unavailable_response(ResolutionAvailability::Unavailable {
+                    reason: reason.to_string(),
+                });
+                let completeness = CompositeCompleteness::from_responses([
+                    ResponseCompleteness::from(&oversized_symbols),
+                    ResponseCompleteness::from(&god_files),
+                ]);
                 return Ok(BloatReport {
                     index_state: IndexState::Ready,
                     recovery_action: None,
-                    oversized_symbols: unavailable_response(ResolutionAvailability::Unavailable {
-                        reason: reason.to_string(),
-                    }),
-                    god_files: unavailable_response(ResolutionAvailability::Unavailable {
-                        reason: reason.to_string(),
-                    }),
+                    completeness,
+                    oversized_symbols,
+                    god_files,
                     total_symbols: 0,
                     measured_symbols: 0,
                     unmeasured_symbols: 0,
@@ -4947,7 +5253,7 @@ path, or `file::symbol` for both `from` and `to`"
             };
 
             let mut edges = Vec::new();
-            if let Some((_, index)) = self.generation_edges_with_id()? {
+            let corpus_gap = if let Some((_, index)) = self.generation_edges_with_id()? {
                 for id in 0..index.len() as u32 {
                     if id & 4095 == 0 {
                         self.cancel.check()?;
@@ -4962,7 +5268,10 @@ path, or `file::symbol` for both `from` and `to`"
                     }
                     edges.push(resolved_edge_from_stored(stored)?);
                 }
-            }
+                analysis_status_gap(index.analysis())
+            } else {
+                analysis_status_gap(None)
+            };
             self.cancel.check()?;
 
             let churn = match repo_root.as_deref() {
@@ -4999,15 +5308,28 @@ path, or `file::symbol` for both `from` and `to`"
                 (sym, file)
             };
 
+            let mut oversized_symbols = budget_take(
+                summary.oversized_symbols,
+                symbol_budget,
+                oversized_symbol_tokens,
+            );
+            let mut god_files = budget_take(summary.god_files, file_budget, god_file_tokens);
+            let churn_caveat = summary.churn_truncated.then_some(
+                "git churn history window was truncated; churn counts and bloat scores are a lower bound",
+            );
+            attach_composite_caveats(&mut oversized_symbols, corpus_gap.as_deref(), churn_caveat);
+            attach_composite_caveats(&mut god_files, corpus_gap.as_deref(), churn_caveat);
+            let completeness = CompositeCompleteness::from_responses([
+                ResponseCompleteness::from(&oversized_symbols),
+                ResponseCompleteness::from(&god_files),
+            ]);
+
             Ok(BloatReport {
                 index_state: IndexState::Ready,
                 recovery_action: None,
-                oversized_symbols: budget_take(
-                    summary.oversized_symbols,
-                    symbol_budget,
-                    oversized_symbol_tokens,
-                ),
-                god_files: budget_take(summary.god_files, file_budget, god_file_tokens),
+                completeness,
+                oversized_symbols,
+                god_files,
                 total_symbols: summary.total_symbols,
                 measured_symbols: summary.measured_symbols,
                 unmeasured_symbols: summary.unmeasured_symbols,
@@ -5036,18 +5358,27 @@ path, or `file::symbol` for both `from` and `to`"
         self.exit(|| {
             let Some((gen_id, repo_root, files)) = self.latest_scope_inputs()? else {
                 let reason = "no persisted generation is available";
+                let god_nodes = unavailable_response(ResolutionAvailability::Unavailable {
+                    reason: reason.to_string(),
+                });
+                let circular_imports = unavailable_response(ResolutionAvailability::Unavailable {
+                    reason: reason.to_string(),
+                });
+                let hotspots = unavailable_response(ResolutionAvailability::Unavailable {
+                    reason: reason.to_string(),
+                });
+                let completeness = CompositeCompleteness::from_responses([
+                    ResponseCompleteness::from(&god_nodes),
+                    ResponseCompleteness::from(&circular_imports),
+                    ResponseCompleteness::from(&hotspots),
+                ]);
                 return Ok(GraphIntelReport {
                     index_state: IndexState::Ready,
                     recovery_action: None,
-                    god_nodes: unavailable_response(ResolutionAvailability::Unavailable {
-                        reason: reason.to_string(),
-                    }),
-                    circular_imports: unavailable_response(ResolutionAvailability::Unavailable {
-                        reason: reason.to_string(),
-                    }),
-                    hotspots: unavailable_response(ResolutionAvailability::Unavailable {
-                        reason: reason.to_string(),
-                    }),
+                    completeness,
+                    god_nodes,
+                    circular_imports,
+                    hotspots,
                     hotspots_computed: false,
                     hotspots_unavailable_reason: reason.to_string(),
                     hotspots_churn_truncated: false,
@@ -5185,21 +5516,36 @@ path, or `file::symbol` for both `from` and `to`"
                     }
                 };
 
+                let analysis_status = persisted.latest_analysis_status()?;
+                let corpus_gap = analysis_status_gap_from_status(analysis_status.as_ref());
+                let churn_caveat = churn.truncated.then_some(
+                    "git churn history window was truncated; hotspot churn counts and scores are a lower bound",
+                );
+                let mut god_nodes = budget_take_with_total(
+                    god_nodes,
+                    u32::try_from(god_nodes_total).unwrap_or(u32::MAX),
+                    god_budget,
+                    god_node_tokens,
+                );
+                let mut circular_imports =
+                    budget_take(circular_imports, cycle_budget, import_cycle_tokens);
+                let mut hotspots = budget_take(hotspots, hotspot_budget, hotspot_tokens);
+                attach_composite_caveats(&mut god_nodes, corpus_gap.as_deref(), None);
+                attach_composite_caveats(&mut circular_imports, corpus_gap.as_deref(), None);
+                attach_composite_caveats(&mut hotspots, corpus_gap.as_deref(), churn_caveat);
+                let completeness = CompositeCompleteness::from_responses([
+                    ResponseCompleteness::from(&god_nodes),
+                    ResponseCompleteness::from(&circular_imports),
+                    ResponseCompleteness::from(&hotspots),
+                ]);
+
                 return Ok(GraphIntelReport {
                     index_state: IndexState::Ready,
                     recovery_action: None,
-                    god_nodes: budget_take_with_total(
-                        god_nodes,
-                        u32::try_from(god_nodes_total).unwrap_or(u32::MAX),
-                        god_budget,
-                        god_node_tokens,
-                    ),
-                    circular_imports: budget_take(
-                        circular_imports,
-                        cycle_budget,
-                        import_cycle_tokens,
-                    ),
-                    hotspots: budget_take(hotspots, hotspot_budget, hotspot_tokens),
+                    completeness,
+                    god_nodes,
+                    circular_imports,
+                    hotspots,
                     hotspots_computed: churn.computed,
                     hotspots_unavailable_reason: churn.unavailable_reason,
                     hotspots_churn_truncated: churn.truncated,
@@ -5207,7 +5553,7 @@ path, or `file::symbol` for both `from` and `to`"
             }
 
             let mut edges = Vec::new();
-            if let Some((_, index)) = self.generation_edges_with_id()? {
+            let corpus_gap = if let Some((_, index)) = self.generation_edges_with_id()? {
                 for id in 0..index.len() as u32 {
                     if id & 4095 == 0 {
                         self.cancel.check()?;
@@ -5218,7 +5564,10 @@ path, or `file::symbol` for both `from` and `to`"
                     }
                     edges.push(resolved_edge_from_stored(index.stored_edge(id))?);
                 }
-            }
+                analysis_status_gap(index.analysis())
+            } else {
+                analysis_status_gap(None)
+            };
             self.cancel.check()?;
 
             let (symbol_sizes, _) = self.view().latest_symbol_sizes()?;
@@ -5300,12 +5649,29 @@ path, or `file::symbol` for both `from` and `to`"
                 }
             };
 
+            let mut god_nodes = budget_take(god_nodes, god_budget, god_node_tokens);
+            let mut circular_imports =
+                budget_take(circular_imports, cycle_budget, import_cycle_tokens);
+            let mut hotspots = budget_take(hotspots, hotspot_budget, hotspot_tokens);
+            let churn_caveat = intel.hotspots_churn_truncated.then_some(
+                "git churn history window was truncated; hotspot churn counts and scores are a lower bound",
+            );
+            attach_composite_caveats(&mut god_nodes, corpus_gap.as_deref(), None);
+            attach_composite_caveats(&mut circular_imports, corpus_gap.as_deref(), None);
+            attach_composite_caveats(&mut hotspots, corpus_gap.as_deref(), churn_caveat);
+            let completeness = CompositeCompleteness::from_responses([
+                ResponseCompleteness::from(&god_nodes),
+                ResponseCompleteness::from(&circular_imports),
+                ResponseCompleteness::from(&hotspots),
+            ]);
+
             Ok(GraphIntelReport {
                 index_state: IndexState::Ready,
                 recovery_action: None,
-                god_nodes: budget_take(god_nodes, god_budget, god_node_tokens),
-                circular_imports: budget_take(circular_imports, cycle_budget, import_cycle_tokens),
-                hotspots: budget_take(hotspots, hotspot_budget, hotspot_tokens),
+                completeness,
+                god_nodes,
+                circular_imports,
+                hotspots,
                 hotspots_computed: intel.hotspots_computed,
                 hotspots_unavailable_reason: intel.hotspots_unavailable_reason,
                 hotspots_churn_truncated: intel.hotspots_churn_truncated,
@@ -5356,42 +5722,54 @@ path, or `file::symbol` for both `from` and `to`"
             let freshness = view.source_freshness();
             let Some(gen_before) = view.latest_generation_id()? else {
                 let reason = "no persisted generation is available".to_string();
+                let dead = unavailable_response(ResolutionAvailability::Unavailable {
+                    reason: reason.clone(),
+                });
+                let unwired = UnwiredReport {
+                    incomplete_reason: Some(reason.clone()),
+                    ..UnwiredReport::default()
+                };
+                let clones = CloneReport {
+                    index_state: IndexState::Ready,
+                    recovery_action: None,
+                    groups: unavailable_response(ResolutionAvailability::Unavailable {
+                        reason: reason.clone(),
+                    }),
+                    signed_symbols: 0,
+                    unsigned_symbols: 0,
+                    lsh_buckets_skipped: 0,
+                    lsh_candidates_affected: 0,
+                    lsh_incomplete: false,
+                    delta_basis: None,
+                };
+                let graph_intel = DiagnosticsGraphIntel {
+                    hotspots_computed: false,
+                    hotspots_unavailable_reason: reason.clone(),
+                    incomplete_reason: Some(reason),
+                    ..DiagnosticsGraphIntel::default()
+                };
+                let completeness = diagnostics_completeness(
+                    &dead,
+                    &unwired,
+                    &clones,
+                    &graph_intel,
+                    None,
+                    freshness,
+                );
                 return Ok(DiagnosticsReport {
                     index_state: IndexState::Ready,
                     recovery_action: None,
+                    completeness,
                     schema_version: DIAGNOSTICS_SCHEMA_VERSION,
                     generation_id: None,
-                    source_freshness: freshness,
                     resolution: ResolutionAvailability::Unavailable {
-                        reason: reason.clone(),
+                        reason: "no persisted generation is available".to_string(),
                     },
                     scoped_paths: Vec::new(),
-                    dead: unavailable_response(ResolutionAvailability::Unavailable {
-                        reason: reason.clone(),
-                    }),
-                    unwired: UnwiredReport {
-                        incomplete_reason: Some(reason.clone()),
-                        ..UnwiredReport::default()
-                    },
-                    clones: CloneReport {
-                        index_state: IndexState::Ready,
-                        recovery_action: None,
-                        groups: unavailable_response(ResolutionAvailability::Unavailable {
-                            reason: reason.clone(),
-                        }),
-                        signed_symbols: 0,
-                        unsigned_symbols: 0,
-                        lsh_buckets_skipped: 0,
-                        lsh_candidates_affected: 0,
-                        lsh_incomplete: false,
-                        delta_basis: None,
-                    },
-                    graph_intel: DiagnosticsGraphIntel {
-                        hotspots_computed: false,
-                        hotspots_unavailable_reason: reason.clone(),
-                        incomplete_reason: Some(reason),
-                        ..DiagnosticsGraphIntel::default()
-                    },
+                    dead,
+                    unwired,
+                    clones,
+                    graph_intel,
                     delta_basis: None,
                 });
             };
@@ -5644,12 +6022,20 @@ path, or `file::symbol` for both `from` and `to`"
                 graph_intel.incomplete_reason = Some(torn);
             }
 
+            let completeness = diagnostics_completeness(
+                &dead,
+                &unwired,
+                &clones,
+                &graph_intel,
+                delta_basis.as_ref(),
+                freshness,
+            );
             Ok(DiagnosticsReport {
                 index_state: IndexState::Ready,
                 recovery_action: None,
+                completeness,
                 schema_version: DIAGNOSTICS_SCHEMA_VERSION,
                 generation_id: Some(gen_before),
-                source_freshness: freshness,
                 resolution: ResolutionAvailability::Available,
                 scoped_paths,
                 dead,
@@ -5765,7 +6151,9 @@ path, or `file::symbol` for both `from` and `to`"
             let mut items: Vec<SkeletonSymbol> = extraction
                 .symbols
                 .iter()
-                .map(|sym| skeleton_symbol(&path, sym, withheld.as_deref(), line_index.as_ref()))
+                .map(|sym| {
+                    skeleton_symbol(&path, sym.into(), withheld.as_deref(), line_index.as_ref())
+                })
                 .collect();
             // Stable order: declaration order in the file (by start byte), then name.
             items.sort_by(|a, b| {
@@ -5840,10 +6228,13 @@ path, or `file::symbol` for both `from` and `to`"
                 Some(scope) => Some(scope.resolve(&files, scope_root.as_deref())?),
                 None => None,
             };
-            let extractions = latest_extractions_cancellable(self.store, &self.cancel)?;
+            let files: Vec<crate::repo_map::RepoMapFile> = self
+                .store
+                .latest_extractions_as_until(&mut || self.cancel.check().is_err())?
+                .ok_or_else(|| anyhow::Error::new(crate::cancel::QueryCancelled))?;
             let edges = self.generation_edges()?;
             crate::repo_map::build_repo_map(
-                &extractions,
+                &files,
                 edges.as_deref(),
                 source_root.as_deref(),
                 query,
@@ -6182,7 +6573,7 @@ path, or `file::symbol` for both `from` and `to`"
         &self,
         opts: &crate::arch_check::ArchCheckOptions,
     ) -> anyhow::Result<crate::arch_check::ArchCheckReport> {
-        crate::arch_check::arch_check_report_on_view(self.view(), &self.cancel, opts)
+        self.exit(|| crate::arch_check::arch_check_report_on_view(self.view(), &self.cancel, opts))
     }
 
     fn search_semantic_over(
@@ -6345,6 +6736,7 @@ path, or `file::symbol` for both `from` and `to`"
                     min_confidence,
                     crate::ask::AskShape::Hits,
                     scope,
+                    &TestSymbols::new(),
                 )?
                 .0)
         })
@@ -6382,24 +6774,30 @@ path, or `file::symbol` for both `from` and `to`"
     ) -> anyhow::Result<crate::evidence::EvidencePack> {
         self.exit(|| {
             let test_budget = token_budget / EVIDENCE_TEST_BUDGET_SHARE;
+            let test_cell = TestSymbols::new();
             let (response, qualified, ranked_files, resolved) = self.ask_ranked(
                 query,
                 token_budget - test_budget,
                 min_confidence,
                 crate::ask::AskShape::Evidence,
                 scope,
+                &test_cell,
             )?;
+            let no_tests = std::collections::HashSet::new();
             let (edges, test_symbols) = if response.items.is_empty() {
-                (None, std::collections::HashSet::new())
+                (None, &no_tests)
             } else {
-                (self.generation_edges()?, self.latest_test_entry_symbols()?)
+                (
+                    self.generation_edges()?,
+                    self.test_symbols_once(&test_cell)?,
+                )
             };
             let (related_tests, coverage_gap, outside_scope) = match edges.as_deref() {
                 Some(edges) => self.evidence_related_tests(
                     edges,
                     &response,
                     &qualified,
-                    &test_symbols,
+                    test_symbols,
                     test_budget,
                     min_confidence,
                     resolved.as_ref(),
@@ -6432,7 +6830,7 @@ path, or `file::symbol` for both `from` and `to`"
                 &qualified,
                 edges.as_deref(),
                 min_confidence,
-                &test_symbols,
+                test_symbols,
                 related_tests,
                 &self.cancel,
             )?;
@@ -6553,6 +6951,7 @@ path, or `file::symbol` for both `from` and `to`"
         min_confidence: f32,
         shape: crate::ask::AskShape,
         scope: Option<&crate::scope::SymbolScope>,
+        test_cell: &TestSymbols,
     ) -> anyhow::Result<(
         Response<SymbolHit>,
         Vec<String>,
@@ -6614,16 +7013,10 @@ path, or `file::symbol` for both `from` and `to`"
             let lex_handle = if run_lexical {
                 let root_path = PathBuf::from(hybrid_root.as_deref().unwrap_or_default());
                 let query_owned = query.to_string();
-                Some(thread_scope.spawn(move || {
-                    dc_grep::ranked_search(&dc_grep::RankedRequest {
-                        query: query_owned,
-                        root: root_path,
-                        path: String::new(),
-                        max_results: crate::hybrid::HYBRID_CANDIDATE_DEPTH,
-                        fallback_max_files: 0,
-                        fallback_max_duration_ms: 0,
-                    })
-                }))
+                Some(
+                    thread_scope
+                        .spawn(move || crate::hybrid::ranked_lexical(&root_path, &query_owned)),
+                )
             } else {
                 None
             };
@@ -6676,6 +7069,7 @@ path, or `file::symbol` for both `from` and `to`"
             scope,
             resolved.as_ref(),
             lex_result,
+            test_cell,
         )?;
         response.scope = resolved.as_ref().map(|resolved| resolved.report.clone());
         Ok((response, qualified, ranked_files, resolved))
@@ -6697,6 +7091,7 @@ path, or `file::symbol` for both `from` and `to`"
         symbol_scope: Option<&crate::scope::SymbolScope>,
         scope: Option<&crate::scope::ResolvedScope>,
         lex_result: Option<Result<dc_grep::RankedResponse, String>>,
+        test_cell: &TestSymbols,
     ) -> anyhow::Result<(
         Response<SymbolHit>,
         Vec<String>,
@@ -6777,7 +7172,7 @@ path, or `file::symbol` for both `from` and `to`"
             if page.scoped_symbols == 0 || page.candidates.is_empty() {
                 (Vec::new(), Vec::new(), 0u32, None)
             } else {
-                self.ask_symbol_candidates(min_confidence, page, probe_terms, scope)?
+                self.ask_symbol_candidates(min_confidence, page, probe_terms, scope, test_cell)?
             };
 
         if ordered.is_empty() && lex_files.is_empty() {
@@ -6827,12 +7222,12 @@ path, or `file::symbol` for both `from` and `to`"
         // `ask` keeps fused score order and needs no test set.
         let (ordered, ranked_files) = match shape {
             crate::ask::AskShape::Evidence => {
-                let test_symbols = self.latest_test_entry_symbols()?;
-                let ordered = crate::ask::implementation_first(&symbols, ordered, &test_symbols);
+                let test_symbols = self.test_symbols_once(test_cell)?;
+                let ordered = crate::ask::implementation_first(&symbols, ordered, test_symbols);
                 let ranked_files = crate::evidence::build_ranked_files(
                     &symbols,
                     &ordered,
-                    &test_symbols,
+                    test_symbols,
                     crate::evidence::EVIDENCE_MAX_RANKED_FILES,
                 );
                 (ordered, ranked_files)
@@ -6867,6 +7262,7 @@ path, or `file::symbol` for both `from` and `to`"
         page: devmap_store::AskFtsPage,
         probe_terms: &[String],
         scope: Option<&crate::scope::ResolvedScope>,
+        test_cell: &TestSymbols,
     ) -> anyhow::Result<(Vec<StoredSymbol>, Vec<(usize, f32)>, u32, Option<String>)> {
         const MIN_PROMOTED_NORM_PPR: f32 = 0.05;
         let generation = page.generation;
@@ -7003,7 +7399,7 @@ path, or `file::symbol` for both `from` and `to`"
         // `related_tests`) and secret paths (whose source is withheld and
         // which should only appear when matched directly by the query).
         if max_graph > 0.0 {
-            let test_symbols = self.latest_test_entry_symbols()?;
+            let test_symbols = self.test_symbols_once(test_cell)?;
             let mut promoted: Vec<(&str, f32)> = nodes
                 .iter()
                 .enumerate()
@@ -7427,23 +7823,31 @@ path, or `file::symbol` for both `from` and `to`"
             if let ParseOutcome::Failed { reason } | ParseOutcome::Skipped { reason } =
                 &candidate.parse_outcome
             {
+                let degraded_reason = Some(format!(
+                    "the buffer was not parsed ({reason}); no delta is reported, \
+                     because an unparsed file yields no symbols and would read \
+                     as a deletion of every symbol in it"
+                ));
+                let broken_callers = empty_callers();
+                let completeness = preview_completeness(
+                    &broken_callers,
+                    &parse_status,
+                    degraded_reason.as_deref(),
+                );
                 return Ok(PreviewReport {
                     index_state: IndexState::Ready,
                     recovery_action: None,
+                    completeness,
                     file_path: canonical_path.to_string(),
                     parse_status,
                     delta_available: false,
                     file_is_indexed: self.latest_extraction_for_path(canonical_path)?.is_some(),
                     compared_against: "nothing".to_string(),
-                    degraded_reason: Some(format!(
-                        "the buffer was not parsed ({reason}); no delta is reported, \
-                     because an unparsed file yields no symbols and would read \
-                     as a deletion of every symbol in it"
-                    )),
+                    degraded_reason,
                     symbols: Vec::new(),
                     bodies_not_compared: 0,
                     ambiguous_callers: 0,
-                    broken_callers: empty_callers(),
+                    broken_callers,
                 });
             }
 
@@ -7702,9 +8106,12 @@ against nothing and no symbol can be reported as removed; this is not a clean de
                 }
             }
 
+            let completeness =
+                preview_completeness(&broken_callers, &parse_status, degraded_reason.as_deref());
             Ok(PreviewReport {
                 index_state: IndexState::Ready,
                 recovery_action: None,
+                completeness,
                 file_path: canonical_path.to_string(),
                 parse_status,
                 delta_available,
@@ -7718,6 +8125,79 @@ against nothing and no symbol can be reported as removed; this is not a clean de
             })
         })
     }
+}
+
+fn diagnostics_completeness(
+    dead: &Response<devmap_analyze::DeadSymbolReport>,
+    unwired: &UnwiredReport,
+    clones: &CloneReport,
+    graph_intel: &DiagnosticsGraphIntel,
+    delta_basis: Option<&DeltaBasis>,
+    freshness: SourceFreshness,
+) -> CompositeCompleteness {
+    let mut completeness = CompositeCompleteness::from_responses([
+        ResponseCompleteness::from(dead),
+        ResponseCompleteness::from(&clones.groups),
+    ]);
+    completeness.source_freshness = freshness;
+    completeness.truncated |= unwired.truncated
+        || graph_intel.god_nodes_truncated
+        || graph_intel.circular_imports_truncated
+        || graph_intel.hotspots_truncated
+        || graph_intel.hotspots_churn_truncated
+        || dead.dead_clusters_truncated > 0;
+    if let Some(reason) = dead.dead_clusters_incomplete.as_deref() {
+        completeness.push_legacy_reason(reason);
+    }
+    if let Some(reason) = unwired.incomplete_reason.as_deref() {
+        completeness.push_legacy_reason(reason);
+    }
+    if let Some(reason) = graph_intel.incomplete_reason.as_deref() {
+        completeness.push_legacy_reason(reason);
+    }
+    if clones.lsh_incomplete {
+        completeness.push_caveat(crate::honesty::HonestyCaveat::coverage_gap(
+            crate::honesty::HonestyCategory::CoverageGap,
+            Some(clones.lsh_candidates_affected),
+            format!(
+                "near-clone LSH skipped {} oversized bucket(s) affecting {} candidate(s)",
+                clones.lsh_buckets_skipped, clones.lsh_candidates_affected
+            ),
+        ));
+    }
+    if graph_intel.hotspots_churn_truncated {
+        completeness.push_caveat(crate::honesty::HonestyCaveat::coverage_gap(
+            crate::honesty::HonestyCategory::CoverageGap,
+            None,
+            "git churn history window was truncated; hotspot churn counts and scores are a lower bound",
+        ));
+    }
+    if let Some(reason) = delta_basis.and_then(|basis| basis.delta_incomplete.as_deref()) {
+        completeness.push_legacy_reason(reason);
+    }
+    completeness
+}
+
+#[cfg(feature = "parse")]
+fn preview_completeness(
+    broken_callers: &Response<PreviewCaller>,
+    parse_status: &str,
+    degraded_reason: Option<&str>,
+) -> CompositeCompleteness {
+    let mut completeness =
+        CompositeCompleteness::from_responses([ResponseCompleteness::from(broken_callers)]);
+    if let Some(reason) = degraded_reason {
+        let category = match parse_status {
+            "Failed" | "Partial" | "Fallback" | "Skipped" => {
+                crate::honesty::HonestyCategory::ParseFailure
+            }
+            _ => crate::honesty::HonestyCategory::CoverageGap,
+        };
+        completeness.push_caveat(crate::honesty::HonestyCaveat::coverage_gap(
+            category, None, reason,
+        ));
+    }
+    completeness
 }
 
 #[cfg(test)]
@@ -8364,8 +8844,16 @@ fn stored_edge_to_resolved(edge: StoredEdge) -> anyhow::Result<ResolvedEdge> {
 /// `Fallback`, or `Skipped`) or `decl_gaps` is non-empty, and `None`
 /// otherwise so cleanly parsed files omit `walk_incomplete` from JSON.
 pub(crate) fn skeleton_walk_incomplete(extraction: &Extraction) -> Option<String> {
-    let parse_reason = if extraction.parse_outcome.may_have_lost_declarations() {
-        match &extraction.parse_outcome {
+    declarations_incomplete(&extraction.parse_outcome, extraction.decl_gaps.len())
+}
+
+/// [`skeleton_walk_incomplete`] from the two facts it is decided on.
+pub(crate) fn declarations_incomplete(
+    parse_outcome: &ParseOutcome,
+    decl_gaps: usize,
+) -> Option<String> {
+    let parse_reason = if parse_outcome.may_have_lost_declarations() {
+        match parse_outcome {
             ParseOutcome::Clean => None,
             ParseOutcome::Partial {
                 error_ranges,
@@ -8416,12 +8904,8 @@ pub(crate) fn skeleton_walk_incomplete(extraction: &Extraction) -> Option<String
         None
     };
 
-    let gap_reason = (!extraction.decl_gaps.is_empty()).then(|| {
-        format!(
-            "{} declaration gap(s); some declarations may be missing",
-            extraction.decl_gaps.len()
-        )
-    });
+    let gap_reason = (decl_gaps != 0)
+        .then(|| format!("{decl_gaps} declaration gap(s); some declarations may be missing"));
 
     devmap_analyze::combine_reasons(parse_reason, gap_reason)
 }

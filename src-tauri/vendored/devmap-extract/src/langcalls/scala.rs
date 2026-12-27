@@ -23,7 +23,7 @@
 //! baseline does not record them either — its regex requires a `(` — so this
 //! costs no measured parity.
 
-use tree_sitter::Node;
+use crate::syntax::Node;
 
 use crate::model::{ExtractedCall, ExtractedReference, ReferenceKind};
 use crate::treesitter::{
@@ -66,6 +66,8 @@ pub fn extract_scala_call(
         callee_name: call.callee_name,
         receiver_expr: call.receiver_expr,
         receiver_chain: None,
+        receiver_kind: None,
+        receiver_dom_type: None,
         span: node_span(node),
     });
 }
@@ -119,7 +121,7 @@ fn scala_instance_call<'tree>(node: Node<'tree>, source: &str) -> Option<ScalaCa
 /// unnamed alongside the `arguments` field.
 fn scala_constructed_type<'tree>(
     node: Node<'tree>,
-    cursor: &mut tree_sitter::TreeCursor<'tree>,
+    cursor: &mut crate::syntax::TreeCursor<'tree>,
 ) -> Option<Node<'tree>> {
     for child in node.named_children(cursor) {
         if !matches!(child.kind(), "arguments" | "comment" | "block_comment") {

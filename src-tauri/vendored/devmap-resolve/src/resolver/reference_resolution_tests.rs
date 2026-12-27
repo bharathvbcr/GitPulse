@@ -766,3 +766,162 @@ fn rust_unique_rung_declines_absent_and_preserves_glob_and_sole_block_glob() {
         "rust_unique_rung_declines must not decline RustOrigin::Glob"
     );
 }
+
+#[test]
+#[cfg(feature = "parse")]
+fn js_ts_module_boundary_blocks_unimported_bare_unique_global() {
+    let unimported = resolve(&[
+        ("src/other.ts", "export function otherHelper() { return 2; }\n"),
+        ("src/defs.ts", "export function uniqueHelper() { return 1; }\n"),
+        (
+            "src/caller.ts",
+            "import { otherHelper } from './other';\nexport function run() { return otherHelper() + uniqueHelper(); }\n",
+        ),
+    ]);
+    assert!(
+        !edge_rows(&unimported)
+            .iter()
+            .any(|e| e == "src/caller.ts::run->src/defs.ts::uniqueHelper"),
+        "unimported bare call across TS modules must not bind via UniqueGlobal: {:?}",
+        edge_rows(&unimported)
+    );
+
+    let imported = resolve(&[
+        ("src/defs.ts", "export function uniqueHelper() { return 1; }\n"),
+        (
+            "src/caller.ts",
+            "import { uniqueHelper } from './defs';\nexport function run() { return uniqueHelper(); }\n",
+        ),
+    ]);
+    assert!(
+        edge_rows(&imported)
+            .iter()
+            .any(|e| e == "src/caller.ts::run->src/defs.ts::uniqueHelper"),
+        "imported call across TS modules must bind via ImportScoped: {:?}",
+        edge_rows(&imported)
+    );
+}
+
+#[test]
+#[cfg(feature = "parse")]
+fn go_package_boundary_blocks_unimported_bare_unique_global() {
+    let cross_pkg = resolve(&[
+        (
+            "pkg_a/defs.go",
+            "package pkga\nfunc UniqueGoHelper() int { return 1 }\n",
+        ),
+        (
+            "pkg_b/caller.go",
+            "package pkgb\nfunc Run() int { return UniqueGoHelper() }\n",
+        ),
+    ]);
+    assert!(
+        !edge_rows(&cross_pkg)
+            .iter()
+            .any(|e| e == "pkg_b/caller.go::Run->pkg_a/defs.go::UniqueGoHelper"),
+        "unimported bare call across Go packages must not bind via UniqueGlobal: {:?}",
+        edge_rows(&cross_pkg)
+    );
+
+    let same_pkg = resolve(&[
+        (
+            "pkg_a/defs.go",
+            "package pkga\nfunc UniqueGoHelper() int { return 1 }\n",
+        ),
+        (
+            "pkg_a/caller.go",
+            "package pkga\nfunc Run() int { return UniqueGoHelper() }\n",
+        ),
+    ]);
+    assert!(
+        edge_rows(&same_pkg)
+            .iter()
+            .any(|e| e == "pkg_a/caller.go::Run->pkg_a/defs.go::UniqueGoHelper"),
+        "same-package bare call in Go must still resolve: {:?}",
+        edge_rows(&same_pkg)
+    );
+}
+
+#[test]
+#[cfg(feature = "parse")]
+fn auto_imported_composables_are_reached_without_an_import_line() {
+    let vue = "<script setup lang=\"ts\">\nimport { ref } from 'vue';\nconst n = ref(0);\nconst cart = useCart();\nconst p = formatPrice(n);\n</script>\n";
+    let result = resolve(&[
+        (
+            "composables/useCart.ts",
+            "export function useCart() { return 1; }\n",
+        ),
+        (
+            "utils/price.ts",
+            "export function formatPrice(n: number) { return n; }\n",
+        ),
+        ("pages/index.vue", vue),
+        (
+            "server/utils/db.ts",
+            "export function openDb() { return 1; }\n",
+        ),
+        (
+            "server/api/cart.ts",
+            "import { z } from 'zod';\nexport function handler() { return openDb(); }\n",
+        ),
+        (
+            "src/plain.ts",
+            "import { z } from 'zod';\nexport function plain() { return formatPrice(1); }\n",
+        ),
+    ]);
+    let rows = edge_rows(&result);
+    for target in [
+        "composables/useCart.ts::useCart",
+        "utils/price.ts::formatPrice",
+        "server/utils/db.ts::openDb",
+    ] {
+        assert!(
+            rows.iter().any(|row| row.ends_with(&format!("->{target}"))),
+            "{target} is auto-imported: {rows:?}"
+        );
+    }
+    assert!(
+        !rows
+            .iter()
+            .any(|row| row.starts_with("src/plain.ts") && row.ends_with("::formatPrice")),
+        "`utils/` is an ordinary directory to a plain module: {rows:?}"
+    );
+}
+
+#[test]
+#[cfg(feature = "parse")]
+fn a_rust_method_path_is_not_a_field_and_a_variant_is_not_a_struct() {
+    let result = resolve(&[
+        (
+            "src/types.rs",
+            "pub struct Item { pub score: u32 }\npub struct Circle { pub radius: u32 }\npub enum Shape { Circle { radius: u32 } }\n",
+        ),
+        (
+            "src/acc.rs",
+            "use crate::types::Item;\nimpl Item { pub fn score(&self) -> u32 { 1 } }\n",
+        ),
+        (
+            "src/lib.rs",
+            "mod types;\nmod acc;\nuse types::{Item, Shape};\npub fn total(v: &[Item]) -> u32 { v.iter().map(Item::score).sum() }\npub fn size(s: &Shape) -> u32 { match s { Shape::Circle { radius } => *radius } }\npub fn take(i: Item) -> u32 { let Item { score } = i; score }\n",
+        ),
+    ]);
+    let rows = edge_rows(&result);
+    let has = |row: &str| rows.iter().any(|r| r == row);
+    assert!(has("src/lib.rs::total->src/acc.rs::Item.score"), "{rows:?}");
+    assert!(
+        !has("src/lib.rs::total->src/types.rs::Item.score"),
+        "{rows:?}"
+    );
+    assert!(
+        has("src/lib.rs::size->src/types.rs::Shape.radius"),
+        "{rows:?}"
+    );
+    assert!(
+        !has("src/lib.rs::size->src/types.rs::Circle.radius"),
+        "{rows:?}"
+    );
+    assert!(
+        has("src/lib.rs::take->src/types.rs::Item.score"),
+        "{rows:?}"
+    );
+}

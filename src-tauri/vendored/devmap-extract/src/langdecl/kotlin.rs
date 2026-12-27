@@ -17,7 +17,7 @@
 //! * A property is a `Field` keyed on its **name node**, not on the
 //!   `property_declaration`: see [`property_declaring_node`].
 
-use tree_sitter::Node;
+use crate::syntax::Node;
 
 use crate::model::{ExtractedSymbol, SymbolKind, WiringKind};
 use crate::treesitter::{bounded_parent, get_child_text, get_node_text};

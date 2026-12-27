@@ -21,9 +21,9 @@
 //! skipped, so a reader cannot take its absence for "nothing else was written".
 
 use crate::model::{JsObjectFact, JsObjectPart};
+use crate::syntax::Node;
 use crate::treesitter::{is_module_level, push_named_children, walk_deadline_passed};
 use std::collections::HashSet;
-use tree_sitter::Node;
 
 /// How deep object literals may nest inside a spread or `Object.assign` source
 /// before the rest is read as unknown. A real spread chain is one or two deep.

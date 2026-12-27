@@ -3,7 +3,8 @@
 //! `import { x } from "@acme/shared"` names a file only through the workspace
 //! that links `@acme/shared` to a directory of this tree: a root `package.json`
 //! lists member directories in `workspaces` (an array, or `{ "packages": [...] }`
-//! as yarn writes it), and each member's own `name` is the specifier. Without
+//! as yarn writes it), or a `pnpm-workspace.yaml` lists them under `packages:`,
+//! and each member's own `name` is the specifier. Without
 //! the mapping every such import was filed `External` — the corpus was told a
 //! local package came from outside it — while the calls through it bound by
 //! bare name at the global tier, right only because the name happened to be
@@ -12,10 +13,9 @@
 //! What is modelled: member discovery by the workspace patterns (`*` and `**`,
 //! `!` negations), the member's `name`, and the entry its `types` / `module` /
 //! `main` / `exports["."]` strings name. Not modelled, and recorded in
-//! `docs/devmap/DIVERGENCES.md`: conditional `exports` subpaths, `imports`
-//! (`#internal` specifiers), and pnpm's `pnpm-workspace.yaml` (YAML a build
-//! tool owns; reopen when an owner repository has one without a `workspaces`
-//! field).
+//! `docs/devmap/DIVERGENCES.md`: custom `exports` conditions, `imports`
+//! (`#internal` specifiers), and pnpm's implicit root member: only what a
+//! pattern selects is linked.
 //!
 //! The manifest is data collected alongside source, never as source: a
 //! `package.json` that cannot be parsed, and a workspace pattern that names no
@@ -25,6 +25,7 @@
 //! meant.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::path::Path;
 
 use regex::Regex;
 use serde::{Deserialize, Serialize};
@@ -105,6 +106,94 @@ pub fn parse_package_json(source: &str) -> Result<PackageManifest, String> {
         entries,
         subpath_exports,
     })
+}
+
+/// The file pnpm lists workspace members in, in place of `workspaces`.
+pub const PNPM_WORKSPACE: &str = "pnpm-workspace.yaml";
+
+/// The member patterns a `pnpm-workspace.yaml` lists under `packages:`.
+///
+/// `Ok(None)` is a file with content but no top-level `packages:` key: pnpm
+/// also keeps settings and catalogs here, so that declares no members. A list
+/// this reader cannot follow is an error, never an empty list.
+pub fn parse_pnpm_workspace(source: &str) -> Result<Option<Vec<String>>, String> {
+    let mut patterns = Vec::new();
+    let mut in_packages = false;
+    let mut saw_key = false;
+    let mut has_content = false;
+    for raw_line in source.lines() {
+        let line = strip_yaml_comment(raw_line);
+        let trimmed = line.trim();
+        if trimmed.is_empty() || trimmed == "---" {
+            continue;
+        }
+        has_content = true;
+        let top_level = !raw_line.starts_with([' ', '\t']);
+        if let Some(inline) = trimmed.strip_prefix("packages:").filter(|_| top_level) {
+            saw_key = true;
+            let inline = inline.trim();
+            in_packages = inline.is_empty();
+            if in_packages {
+                continue;
+            }
+            let items = inline
+                .strip_prefix('[')
+                .and_then(|rest| rest.strip_suffix(']'))
+                .ok_or("has an inline `packages:` value that is not a one-line array")?;
+            for item in items.split(',').filter(|item| !item.trim().is_empty()) {
+                patterns
+                    .push(unquote_yaml_scalar(item).ok_or("has a malformed entry in `packages:`")?);
+            }
+        } else if in_packages {
+            if let Some(item) = trimmed.strip_prefix('-') {
+                patterns.push(
+                    unquote_yaml_scalar(item)
+                        .ok_or("has a malformed list item under `packages:`")?,
+                );
+            } else if top_level {
+                in_packages = false;
+            } else {
+                return Err("has a `packages:` value that is not a list".to_string());
+            }
+        }
+    }
+    patterns.retain(|pattern| !pattern.is_empty());
+    Ok((saw_key || !has_content).then_some(patterns))
+}
+
+fn strip_yaml_comment(line: &str) -> &str {
+    let mut in_single = false;
+    let mut in_double = false;
+    // YAML starts a comment at a `#` only at the line's start or after a space:
+    // `packages/c#x` is a name.
+    let mut after_space = true;
+    for (idx, ch) in line.char_indices() {
+        match ch {
+            '\'' if !in_double => in_single = !in_single,
+            '"' if !in_single => in_double = !in_double,
+            '#' if after_space && !in_single && !in_double => return &line[..idx],
+            _ => {}
+        }
+        after_space = ch.is_ascii_whitespace();
+    }
+    line
+}
+
+fn unquote_yaml_scalar(raw: &str) -> Option<String> {
+    let s = raw.trim();
+    if s.is_empty() {
+        return Some(String::new());
+    }
+    if let Some(rest) = s.strip_prefix('"') {
+        return rest.strip_suffix('"').map(str::to_string);
+    }
+    if let Some(rest) = s.strip_prefix('\'') {
+        return rest.strip_suffix('\'').map(str::to_string);
+    }
+    if s.contains('"') || s.contains('\'') {
+        return None;
+    }
+    Some(s.to_string())
 }
 
 /// Collect string leaf paths from an `exports` value or nested conditions
@@ -192,6 +281,53 @@ fn pattern_regex(pattern: &str) -> Option<Regex> {
     Regex::new(&out).ok()
 }
 
+/// The directories on disk one member pattern names, repo-relative, under the
+/// workspace root `base`. Empty for a negation and for a `**` pattern, which
+/// would be a second walk of the tree; `node_modules`, dot directories and
+/// links are never members.
+pub(crate) fn member_dirs(root: &Path, base: &str, pattern: &str) -> Vec<String> {
+    let pattern = pattern.trim_start_matches("./").trim_end_matches('/');
+    if pattern.starts_with(['!', '/']) || pattern.contains("**") {
+        return Vec::new();
+    }
+    let mut dirs = vec![base.to_string()];
+    for segment in pattern.split('/') {
+        if matches!(segment, "" | "." | "..") {
+            return Vec::new();
+        }
+        let join = |dir: &str, name: &str| {
+            if dir.is_empty() {
+                name.to_string()
+            } else {
+                format!("{dir}/{name}")
+            }
+        };
+        if !segment.contains(['*', '?']) {
+            dirs = dirs.iter().map(|dir| join(dir, segment)).collect();
+            continue;
+        }
+        let Some(regex) = pattern_regex(segment) else {
+            return Vec::new();
+        };
+        let mut next = Vec::new();
+        for dir in &dirs {
+            let Ok(entries) = std::fs::read_dir(root.join(dir)) else {
+                continue;
+            };
+            next.extend(entries.flatten().filter_map(|entry| {
+                let name = entry.file_name().into_string().ok()?;
+                (entry.file_type().is_ok_and(|kind| kind.is_dir())
+                    && !name.starts_with('.')
+                    && name != "node_modules"
+                    && regex.is_match(&name))
+                .then(|| join(dir, &name))
+            }));
+        }
+        dirs = next;
+    }
+    dirs
+}
+
 /// Whether `dir`, relative to a workspace root, is selected by `patterns`: it
 /// matches a positive pattern and no `!` negation.
 fn selected(relative_dir: &str, positives: &[Regex], negatives: &[Regex]) -> bool {
@@ -220,6 +356,32 @@ pub struct Workspaces {
 /// patterns select; the root itself is a member only when a pattern selects
 /// `.`. Two members claiming one name are both dropped and reported.
 pub fn link_workspaces(manifests: &[(String, PackageManifest)]) -> Workspaces {
+    link_workspaces_excluding(manifests, |_| false, &BTreeSet::new())
+}
+
+/// The directory a pattern is confined to: its leading segments up to the first
+/// wildcard, joined to the workspace root's own directory.
+fn literal_base(root_dir: &str, pattern: &str) -> String {
+    let literal = pattern
+        .split('/')
+        .take_while(|segment| !segment.contains(['*', '?']))
+        .filter(|segment| !segment.is_empty() && *segment != ".");
+    std::iter::once(root_dir)
+        .filter(|dir| !dir.is_empty())
+        .chain(literal)
+        .collect::<Vec<_>>()
+        .join("/")
+}
+
+/// [`link_workspaces`] for a manifest set collected without the directories
+/// `excluded` names. A pattern confined to one of them selects nothing because
+/// nothing there was read, which is not a gap in the manifest. Neither is one
+/// that selects only `excluded_members`, the member directories left out.
+pub(crate) fn link_workspaces_excluding(
+    manifests: &[(String, PackageManifest)],
+    excluded: impl Fn(&str) -> bool,
+    excluded_members: &BTreeSet<String>,
+) -> Workspaces {
     let dir_of = |path: &str| -> String {
         path.rsplit_once('/')
             .map(|(dir, _)| dir.to_string())
@@ -229,6 +391,17 @@ pub fn link_workspaces(manifests: &[(String, PackageManifest)]) -> Workspaces {
     let mut claims: BTreeMap<String, Vec<WorkspacePackage>> = BTreeMap::new();
     for (root_path, root) in manifests.iter().filter(|(_, m)| !m.workspaces.is_empty()) {
         let root_dir = dir_of(root_path);
+        // `dir` relative to this workspace root; `None` when it is outside it.
+        let relative_to_root = |dir: &str| -> Option<String> {
+            if root_dir.is_empty() {
+                Some(dir.to_string())
+            } else if dir == root_dir {
+                Some(String::new())
+            } else {
+                dir.strip_prefix(&format!("{root_dir}/"))
+                    .map(str::to_string)
+            }
+        };
         let (negated, positive): (Vec<&String>, Vec<&String>) = root
             .workspaces
             .iter()
@@ -251,16 +424,10 @@ pub fn link_workspaces(manifests: &[(String, PackageManifest)]) -> Workspaces {
             let mut matched_any = false;
             for (member_path, member) in manifests {
                 let member_dir = dir_of(member_path);
-                let relative = if root_dir.is_empty() {
-                    member_dir.as_str()
-                } else if member_dir == root_dir {
-                    ""
-                } else if let Some(rest) = member_dir.strip_prefix(&format!("{root_dir}/")) {
-                    rest
-                } else {
+                let Some(relative) = relative_to_root(&member_dir) else {
                     continue;
                 };
-                if !selected(relative, &one, &negatives) {
+                if !selected(&relative, &one, &negatives) {
                     continue;
                 }
                 matched_any = true;
@@ -277,7 +444,13 @@ pub fn link_workspaces(manifests: &[(String, PackageManifest)]) -> Workspaces {
                     }
                 }
             }
-            if !matched_any {
+            let selects_excluded = || {
+                excluded_members.iter().any(|dir| {
+                    relative_to_root(dir)
+                        .is_some_and(|relative| selected(&relative, &one, &negatives))
+                })
+            };
+            if !matched_any && !excluded(&literal_base(&root_dir, pattern)) && !selects_excluded() {
                 gaps.push((
                     root_path.clone(),
                     format!("workspace pattern {pattern:?} names no directory with a package.json"),
@@ -331,6 +504,42 @@ mod tests {
             parse_package_json(r#"{"workspaces": {"packages": ["libs/*"], "nohoist": ["x"]}}"#)
                 .unwrap();
         assert_eq!(object.workspaces, ["libs/*"]);
+    }
+
+    #[test]
+    fn pnpm_patterns_parse_from_block_and_inline_lists() {
+        let block = "# members\npackages:\n  - packages/*  # all\n  - '!packages/skip'\n\ncatalog:\n  packages: 1.0.0\n  react: ^19\n";
+        assert_eq!(
+            parse_pnpm_workspace(block),
+            Ok(Some(vec!["packages/*".into(), "!packages/skip".into()]))
+        );
+        assert_eq!(
+            parse_pnpm_workspace("packages: ['a/*', \"b\"]\nhoist: false\n"),
+            Ok(Some(vec!["a/*".into(), "b".into()]))
+        );
+        // YAML allows the list at the key's own indentation.
+        assert_eq!(
+            parse_pnpm_workspace("packages:\n- a\n- b\n"),
+            Ok(Some(vec!["a".into(), "b".into()]))
+        );
+    }
+
+    #[test]
+    fn a_pnpm_settings_file_declares_no_members_and_a_broken_list_is_an_error() {
+        assert_eq!(
+            parse_pnpm_workspace("onlyBuiltDependencies:\n  - esbuild\n"),
+            Ok(None)
+        );
+        assert!(parse_pnpm_workspace("packages: ['a/*',\n  'b']\n").is_err());
+        assert!(parse_pnpm_workspace("packages:\n  - 'a/*\n").is_err());
+    }
+
+    #[test]
+    fn a_pnpm_comment_starts_only_after_a_space() {
+        assert_eq!(
+            parse_pnpm_workspace("# top\npackages: # list\n  - packages/c#x # one\n  - 'b #y'\n"),
+            Ok(Some(vec!["packages/c#x".to_string(), "b #y".to_string()]))
+        );
     }
 
     #[test]
