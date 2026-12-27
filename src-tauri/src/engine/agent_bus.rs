@@ -10096,10 +10096,14 @@ pub fn format_preflight_refusal(verdict: &LaunchPreflightVerdict) -> String {
 ///
 /// When no `.devmap` store or CSR sidecar exists, falls back cleanly to file
 /// and symbol overlap edges and emits a degraded coverage notice.
+///
+/// Reads only: a repository that is neither approved nor inert is refused, and
+/// no ledger is created or consolidated to answer.
 pub fn plan_wave_batch(req: &WaveBatchPlanRequest) -> Result<WaveBatchPlanResult, CommandError> {
-    let anchor_path = crate::ledger::bindings::repository_address(&req.repo_path)
+    let repo = validate_repo_git_safe(&req.repo_path)?;
+    let anchor_path = crate::ledger::bindings::repository_address_readonly(&req.repo_path)
         .map(|addr| PathBuf::from(addr.anchor))
-        .unwrap_or_else(|_| Path::new(&req.repo_path).to_path_buf());
+        .unwrap_or(repo);
     let csr_reader = crate::codeintel::open_local_indexed_store(&anchor_path)
         .ok()
         .and_then(|store| store.open_latest_csr_sidecar().ok().flatten());
@@ -11577,6 +11581,68 @@ mod tests {
             .unwrap_or_else(|| panic!("scan failure must be surfaced: {radar:?}"));
         assert!(!failed.error.is_empty());
         assert!(radar.worktrees_unscanned >= 1, "{radar:?}");
+    }
+
+    /// Both planning tools say that they only read. Taking a sibling checkout's
+    /// older ledger rows into the repository's own ledger is a write, and one of
+    /// them used to do it on the way to finding the code map.
+    #[test]
+    fn planning_a_launch_or_a_wave_creates_no_ledger() {
+        use crate::ledger::{append, ledger_path, ActorKind, Draft, Outcome};
+        let repo_dir = crate::test_support::git_repo();
+        let root = repo_dir.path().canonicalize().unwrap();
+        crate::test_support::write(&root, "a.txt", "a\n");
+        git(&root, &["add", "."]);
+        git(&root, &["commit", "-q", "-m", "base"]);
+        let lanes = tempfile::tempdir().unwrap();
+        let lane = lanes.path().canonicalize().unwrap().join("lane");
+        let lane_path = lane.to_str().unwrap().to_string();
+        git(&root, &["worktree", "add", "-q", "-b", "lane", &lane_path]);
+        crate::test_support::trust_repo(&lane);
+        append(Draft {
+            repo_path: lane_path.clone(),
+            worktree_path: Some(lane_path),
+            action: "git.commit".to_string(),
+            object: Some("older row of the lane's own".to_string()),
+            actor_kind: Some(ActorKind::Human),
+            outcome: Some(Outcome::Ok),
+            ..Default::default()
+        })
+        .expect("the lane's own ledger");
+        let repo = root.to_str().unwrap().to_string();
+        assert!(!ledger_path(&repo).exists());
+
+        plan_wave_batch(&WaveBatchPlanRequest {
+            repo_path: repo.clone(),
+            max_batch_size: 2,
+            candidates: Vec::new(),
+        })
+        .expect("a plan");
+        assert!(
+            !ledger_path(&repo).exists(),
+            "planning a wave wrote a ledger"
+        );
+
+        let cache = tempfile::tempdir().unwrap();
+        crate::preflight_policy::LaunchCoordinator::with_cache_dir(
+            root.clone(),
+            cache.path().to_path_buf(),
+        )
+        .evaluate_launch(crate::preflight_policy::LaunchGateRequest {
+            preflight: LaunchPreflightRequest {
+                repo_path: repo.clone(),
+                candidate_files: vec!["a.txt".into()],
+                isolate_worktree: true,
+                ..Default::default()
+            },
+            task_id: Some("TASK-1".into()),
+            ..Default::default()
+        })
+        .expect("a verdict");
+        assert!(
+            !ledger_path(&repo).exists(),
+            "checking a launch wrote a ledger"
+        );
     }
 
     fn listed_worktree_with_dirty_files(

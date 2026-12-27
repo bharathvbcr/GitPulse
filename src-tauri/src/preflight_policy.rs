@@ -573,6 +573,8 @@ impl LaunchCoordinator {
         &self,
         mut req: LaunchGateRequest,
     ) -> Result<LaunchPreflightVerdict, CommandError> {
+        // Before the scope is inferred: that reads the repository too.
+        crate::engine::git_cli::validate_repo_git_safe(&req.preflight.repo_path)?;
         let scope = self.infer_scope(&req);
         req.preflight.candidate_files = scope.files.clone();
         req.preflight.candidate_symbols = scope.symbols.clone();
