@@ -1214,7 +1214,8 @@ exit 2
         assert_eq!(keychain.item_exists(), Ok(true));
         assert!(keychain.load().unwrap().as_deref() == Some(KEY));
 
-        let newer = concat!("sk-ant-", "api03-Newer_key-", "0123456789abcdef");
+        let newer = KEY.replace("Test", "Newer");
+        let newer = newer.as_str();
         keychain.save(newer).unwrap();
         assert!(
             !argv(dir.path()).contains("clear "),
