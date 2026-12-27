@@ -465,6 +465,55 @@ jobs:
         if: ${{ !cancelled() && runner.os == 'Linux' }}
         run: cargo clippy --manifest-path crates/waylode-cred-broker/Cargo.toml --locked --all-targets -- -D warnings
 
+  # The release downloads include command-line programs linked against musl, and
+  # nothing else here compiles for it: a libc type that differs from glibc's was
+  # first seen in a release build. This builds what release.yml's headless-cli
+  # job builds, for one of its two Linux targets (scripts/headless-build-contract.test.ts
+  # holds them together). It builds rather than checks: a function musl does not
+  # export type checks and fails only at the link. The dev profile links the same
+  # code in much less time and memory than the release's.
+  headless-musl:
+    name: Headless Programs Compile (musl)
+    runs-on: ubuntu-22.04
+    timeout-minutes: 45
+    steps:
+      - name: Checkout Repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+
+      - name: Install musl toolchain
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y musl-tools
+
+      - name: Setup Rust Toolchain
+        uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec # stable
+        with:
+          toolchain: '1.100.0'
+          targets: x86_64-unknown-linux-musl
+
+      - name: Key the Rust cache to this runner image
+        shell: bash
+        run: echo "RUST_CACHE_PREFIX=${ImageOS:-unknown}-${ImageVersion:-unknown}-gp3" >> "$GITHUB_ENV"
+
+      - name: Rust Cache
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        with:
+          workspaces: src-tauri
+          prefix-key: ${{ env.RUST_CACHE_PREFIX }}
+          cache-on-failure: true
+
+      - name: Build Headless Binaries
+        shell: bash
+        env:
+          CC_x86_64_unknown_linux_musl: musl-gcc
+          CARGO_TARGET_X86_64_UNKNOWN_LINUX_MUSL_LINKER: musl-gcc
+          CARGO_PROFILE_DEV_DEBUG: '0'
+        run: |
+          cargo build --manifest-path src-tauri/Cargo.toml --locked --no-default-features --target x86_64-unknown-linux-musl \
+            --bin wl --bin wayloded --bin waylode-mcp --bin waylode-hook --bin waylode-ptyd --bin waylode-rustc
+
   # All three OSes run the Rust suite as serial `cargo nextest` shards
   # (`--partition hash:M/N`, `--profile ci` in src-tauri/.config/nextest.toml):
   # macOS timed out at 120 minutes unsharded (run 43351016929), Windows hit the
