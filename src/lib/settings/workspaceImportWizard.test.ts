@@ -7,6 +7,7 @@ import {
   detectMcpConflicts,
   IMPORT_SOURCE_OPTIONS,
   mcpEntryKey,
+  mcpStoredSummary,
   PICKED_SOURCES_NOTE,
   suggestedMcpRename,
   WIZARD_STEPS,
@@ -58,6 +59,13 @@ describe("workspaceImportWizard", () => {
       effectiveName: "devmap",
       policy: "skip",
     });
+  });
+
+  it("says that stored MCP definitions are not started or given to an agent", () => {
+    const text = mcpStoredSummary([{ name: "waylode" }, { name: "devmap" }]);
+    expect(text).toContain("Stored 2 MCP server definitions: waylode, devmap.");
+    expect(text).toContain("does not start these servers, and no agent gets them");
+    expect(mcpStoredSummary([{ name: "waylode" }])).toContain("Stored 1 MCP server definition: waylode.");
   });
 
   it("builds apply requests honoring rename overrides and repository groups", () => {

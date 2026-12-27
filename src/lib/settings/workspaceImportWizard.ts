@@ -52,6 +52,18 @@ export const IMPORT_SOURCE_OPTIONS: readonly ImportSourceOption[] = [
   { value: "t3_code", label: "T3 Code" },
 ] as const;
 
+/** Nothing in Waylode reads the stored definitions. */
+export const MCP_STORED_NOTE =
+  "Definitions are only stored in Waylode's own tools.json, for reference. Waylode does not start these servers, and no agent gets them.";
+
+/** What storing the chosen definitions did, for the receipt. */
+export function mcpStoredSummary(
+  stored: readonly { name: string }[],
+): string {
+  const what = stored.length === 1 ? "MCP server definition" : "MCP server definitions";
+  return `Stored ${stored.length} ${what}: ${stored.map((entry) => entry.name).join(", ")}. ${MCP_STORED_NOTE}`;
+}
+
 export interface McpConflictOverride {
   policy: McpConflictPolicy;
   targetName: string;

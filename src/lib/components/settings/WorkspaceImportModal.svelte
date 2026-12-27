@@ -30,6 +30,8 @@
     detectMcpConflicts,
     IMPORT_SOURCE_OPTIONS,
     mcpEntryKey,
+    MCP_STORED_NOTE,
+    mcpStoredSummary,
     PICKED_SOURCES_NOTE,
     suggestedMcpRename,
     WIZARD_STEPS,
@@ -416,7 +418,7 @@
         {:else if step === 3}
           <div class="flex flex-col gap-2">
             <div class="gp-notice text-micro" data-tone="info">
-              Selected MCP servers are saved to Waylode’s local config only. Secrets are redacted with dc-redact before preview, and commands are never executed during import.
+              {MCP_STORED_NOTE} Values that look like credentials are masked, so an entry marked “Secret removed” is not ready to use.
             </div>
             <div class="flex items-center justify-between gap-2">
               <h4 class="gp-label">Discovered MCP Servers ({mcps.length})</h4>
@@ -448,7 +450,7 @@
                       <Checkbox
                         checked={isSelected}
                         disabled={running}
-                        ariaLabel={`Import MCP server ${mcp.name} from ${mcp.source}`}
+                        ariaLabel={`Store the definition of MCP server ${mcp.name} from ${mcp.source}`}
                         onchange={() => toggleMcp(key)}
                       />
                       <span class="min-w-0 flex-1">
@@ -459,7 +461,7 @@
                           {#if mcp.redacted}
                             <span class="gp-chip" data-tone="warn">
                               <ShieldAlert size={10} />
-                              Redacted
+                              Secret removed
                             </span>
                           {/if}
                           {#if conflict}
@@ -566,19 +568,16 @@
 
             {#if applyReceipt}
               <div class="gp-card p-3 bg-background/40 flex flex-col gap-1" data-testid="import-mcp-receipt">
-                <h4 class="gp-label">MCP Servers</h4>
+                <h4 class="gp-label">MCP Server Definitions</h4>
                 {#if applyReceipt.imported_mcp_servers.length > 0}
-                  <p>
-                    Saved {applyReceipt.imported_mcp_servers.length} MCP {applyReceipt.imported_mcp_servers.length === 1 ? "server" : "servers"}:
-                    {applyReceipt.imported_mcp_servers.map((s) => s.name).join(", ")}.
-                  </p>
+                  <p class="break-words">{mcpStoredSummary(applyReceipt.imported_mcp_servers)}</p>
                 {:else if applyReceipt.skipped_mcp_servers.length === 0 && applyReceipt.failed_mcp_servers.length === 0}
                   <p class="text-textMuted">No MCP servers were selected for import.</p>
                 {/if}
-                {#each applyReceipt.skipped_mcp_servers as entry (`${entry.source}:${entry.name}`)}
+                {#each applyReceipt.skipped_mcp_servers as entry, index (index)}
                   <p class="text-textMuted break-words">Skipped MCP “{entry.name}”: {entry.reason}</p>
                 {/each}
-                {#each applyReceipt.failed_mcp_servers as entry (`${entry.source}:${entry.name}`)}
+                {#each applyReceipt.failed_mcp_servers as entry, index (index)}
                   <p class="text-danger break-words">Refused MCP “{entry.name}”: {entry.error}</p>
                 {/each}
               </div>
