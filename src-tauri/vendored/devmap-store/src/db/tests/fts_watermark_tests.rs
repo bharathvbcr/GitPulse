@@ -350,6 +350,166 @@ fn analysis_status_reads_additive_metadata_and_falls_back_on_legacy_stores() {
     );
 }
 
+/// Save `gamma` edited, as an incremental build would.
+fn save_edit(store: &Store, value: u32) -> u32 {
+    let alpha =
+        "pub fn alpha_symbol() -> i32 { 41 }\npub fn beta_symbol() -> i32 { alpha_symbol() + 1 }\n";
+    let extractions = vec![
+        extract_file("src/alpha.rs", alpha),
+        extract_file(
+            "src/gamma.rs",
+            &format!("pub fn gamma_symbol(x: i32) -> i32 {{ x * {value} }}\n"),
+        ),
+    ];
+    let mut resolver = Resolver::new();
+    resolver.index_extractions(&extractions);
+    let resolution = resolver.resolve_all(&extractions).expect("resolve_all");
+    let analysis = analyze(&extractions, &resolution);
+    store
+        .save_generation_with_opts(
+            &extractions,
+            &resolution,
+            &analysis,
+            GenerationWriteOpts {
+                affected_paths: vec!["src/gamma.rs".to_string()],
+                build_started: Some(std::time::Instant::now()),
+                architecture: Some(crate::architecture::derive_generation_architecture(
+                    0,
+                    &extractions,
+                    &resolution,
+                    &analysis,
+                )),
+                ..GenerationWriteOpts::default()
+            },
+        )
+        .expect("save edit")
+}
+
+fn corrupt_ask_segment(db_path: &Path) {
+    let raw = Connection::open(db_path).expect("raw open");
+    let corrupted = raw
+        .execute(
+            "UPDATE ask_fts_data SET block = X'DEADBEEFCAFEBABE'
+              WHERE id = (SELECT id FROM ask_fts_data WHERE id > 10 LIMIT 1)",
+            [],
+        )
+        .expect("corrupt segment block");
+    assert_eq!(corrupted, 1);
+}
+
+/// `(damage reported, deep checks run)` for a fresh read-only process.
+fn read_verdict(db_path: &Path) -> (bool, u64) {
+    let reader = Store::open_read_only(db_path).expect("read-only open");
+    let damage = reader.search_index_unreadable().expect("check");
+    (damage.is_some(), reader.fts_deep_check_calls())
+}
+
+/// A build writes after its save: the prunes, the queue, the build time. The
+/// stamp names the file's time, so it must be made after the last of them.
+#[test]
+fn the_stamp_survives_the_writes_a_build_makes_after_its_save() {
+    let dir = TestTempDir::new("fts_wm_last");
+    let (_repo, db_path, _) = build_sample_store(dir.path());
+    let store = Store::open(&db_path).expect("open writer");
+    let started = std::time::Instant::now();
+    let generation = save_edit(&store, 3);
+    store.prune_generations_except_latest(1).expect("prune");
+    assert!(store.finalize_build_ms(generation, started).expect("close"));
+    store.renew_fts_watermark().expect("renew");
+    assert_eq!(
+        store.fts_deep_check_calls(),
+        0,
+        "an index already verified is not walked again by the build"
+    );
+    drop(store);
+    assert_eq!(read_verdict(&db_path), (false, 0));
+}
+
+/// A save appends to the index and does not read it, so damage it did not
+/// touch must not come out stamped as verified.
+#[test]
+fn a_build_never_vouches_for_damage_that_was_there_before_it() {
+    let dir = TestTempDir::new("fts_wm_prior_damage");
+    let (_repo, db_path, _) = build_sample_store(dir.path());
+    corrupt_ask_segment(&db_path);
+    let store = Store::open(&db_path).expect("open writer");
+    let generation = save_edit(&store, 3);
+    store
+        .finalize_build_ms(generation, std::time::Instant::now())
+        .expect("close");
+    store.renew_fts_watermark().expect("renew");
+    drop(store);
+    let (damaged, deep_checks) = read_verdict(&db_path);
+    assert!(
+        damaged,
+        "the damage was there before the build and is still there"
+    );
+    assert!(deep_checks >= 1);
+}
+
+/// Another connection's commit between the save and the last write is not this
+/// build's to vouch for.
+#[test]
+fn a_foreign_commit_during_a_build_is_not_vouched_for() {
+    let dir = TestTempDir::new("fts_wm_foreign");
+    let (_repo, db_path, _) = build_sample_store(dir.path());
+    let store = Store::open(&db_path).expect("open writer");
+    let generation = save_edit(&store, 3);
+    corrupt_ask_segment(&db_path);
+    store
+        .finalize_build_ms(generation, std::time::Instant::now())
+        .expect("close");
+    store.renew_fts_watermark().expect("renew");
+    drop(store);
+    assert!(read_verdict(&db_path).0);
+}
+
+/// A migration rewrites the file, so its stamp has to be made again, and only
+/// over an index that was looked at: `ask_fts` is carried across unread.
+#[test]
+fn a_migrated_index_is_checked_and_then_stamped() {
+    for damaged in [false, true] {
+        let dir = TestTempDir::new("fts_wm_migrated");
+        let (_repo, db_path, _) = build_sample_store(dir.path());
+        Connection::open(&db_path)
+            .expect("raw open")
+            .execute_batch(crate::v45_shape::REDUCE_V47_TO_V45)
+            .expect("reduce to v45");
+        if damaged {
+            corrupt_ask_segment(&db_path);
+        }
+        drop(Store::open(&db_path).expect("migrate"));
+        let (reported, deep_checks) = read_verdict(&db_path);
+        assert_eq!(reported, damaged);
+        assert_eq!(deep_checks == 0, !damaged, "damaged: {damaged}");
+        let meta: i64 = Connection::open(&db_path)
+            .expect("raw open")
+            .query_row("SELECT COUNT(*) FROM generation_analysis_meta", [], |row| {
+                row.get(0)
+            })
+            .expect("count");
+        assert_eq!(meta == 0, !damaged, "a new stamp must not revive it");
+    }
+}
+
+/// The first load sets the posting buffer once, in the index itself.
+#[test]
+fn a_first_load_leaves_each_index_its_posting_buffer() {
+    let dir = TestTempDir::new("fts_wm_buffer");
+    let (_repo, db_path, _) = build_sample_store(dir.path());
+    let raw = Connection::open(&db_path).expect("raw open");
+    for index in ["nodes_fts", "ask_fts", "ask_body_fts"] {
+        let bytes: i64 = raw
+            .query_row(
+                &format!("SELECT v FROM {index}_config WHERE k = 'hashsize'"),
+                [],
+                |row| row.get(0),
+            )
+            .expect("the setting is stored");
+        assert_eq!(bytes, 4 << 20, "{index}");
+    }
+}
+
 /// The watermark takes the last commit from the `-wal` file, because `-shm`, where
 /// SQLite publishes it, must not be opened. `wal_checkpoint(NOOP)` reports
 /// SQLite's own number and is the oracle.

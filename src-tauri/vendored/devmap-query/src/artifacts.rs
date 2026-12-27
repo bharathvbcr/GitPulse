@@ -1042,6 +1042,167 @@ pub(crate) fn is_foreign_artifact(path: &Path, engine_pointer: &str) -> anyhow::
         != Some(CONSUMER_MAP_ENGINE))
 }
 
+/// The exports of an index that a clean-up came upon and did not write again.
+#[derive(Debug, Default, PartialEq, Eq)]
+pub struct UnrenewedExports {
+    /// Left as they are: made on request, a link or in a linked directory, or
+    /// what another program wrote.
+    pub left: Vec<std::path::PathBuf>,
+    /// Ours, and deleted because they cannot be written beside a foreign one.
+    pub removed: Vec<std::path::PathBuf>,
+}
+
+impl UnrenewedExports {
+    /// What to say of them, if there are any.
+    pub fn note(&self) -> Option<String> {
+        let list = |paths: &[std::path::PathBuf]| {
+            let names: Vec<_> = paths
+                .iter()
+                .map(|path| path.display().to_string())
+                .collect();
+            names.join(", ")
+        };
+        let mut parts = Vec::new();
+        if !self.left.is_empty() {
+            parts.push(format!(
+                "made from an earlier index and not written again, so they may hold text that \
+                 this version withholds; make them again or delete them: {}",
+                list(&self.left)
+            ));
+        }
+        if !self.removed.is_empty() {
+            parts.push(format!(
+                "deleted, because they were made from an earlier index and cannot be written \
+                 again beside a file of another program: {}",
+                list(&self.removed)
+            ));
+        }
+        (!parts.is_empty()).then(|| parts.join("; "))
+    }
+}
+
+/// Whose an export is.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Export {
+    Absent,
+    Ours,
+    NotOurs,
+}
+
+fn whose_export(path: &Path, engine_pointer: &str) -> anyhow::Result<Export> {
+    let missing = |error: &std::io::Error| error.kind() == std::io::ErrorKind::NotFound;
+    match fs::symlink_metadata(path) {
+        Err(error) if missing(&error) => return Ok(Export::Absent),
+        Err(error) => return Err(error.into()),
+        Ok(meta) if !meta.is_file() => return Ok(Export::NotOurs),
+        Ok(_) => {}
+    }
+    // The writer refuses a linked directory, whose files are somebody else's.
+    if devmap_extract::safe_fs::PinnedDir::open(path.parent().unwrap_or(Path::new(".")), false)
+        .is_err()
+        || is_foreign_artifact(path, engine_pointer)?
+    {
+        return Ok(Export::NotOurs);
+    }
+    Ok(Export::Ours)
+}
+
+/// Delete an export of ours from the directory itself, never through a link.
+fn remove_own_export(path: &Path, engine_pointer: &str) -> anyhow::Result<bool> {
+    if whose_export(path, engine_pointer)? != Export::Ours {
+        return Ok(false);
+    }
+    let (Some(parent), Some(name)) = (path.parent(), path.file_name()) else {
+        return Ok(false);
+    };
+    devmap_extract::safe_fs::PinnedDir::open(parent, false)?.remove_child(name)?;
+    Ok(true)
+}
+
+/// The files a build exports for `root`, and where each names its maker.
+fn build_exports(root: &Path) -> [(std::path::PathBuf, &'static str); 3] {
+    use devmap_extract::paths;
+    [
+        (paths::repo_map_path(root), "/map_engine"),
+        (paths::code_graph_path(root), "/meta/map_engine"),
+        (paths::compact_code_graph_path(root), "/meta/map_engine"),
+    ]
+}
+
+/// Delete what an earlier index of `root` exported, for a worktree that gets
+/// the index of another one, and its exports.
+pub fn remove_own_exports(root: &Path) -> anyhow::Result<()> {
+    let root = root.canonicalize()?;
+    for (path, engine) in build_exports(&root) {
+        remove_own_export(&path, engine)?;
+    }
+    Ok(())
+}
+
+/// Write the files again that were exported from `root`'s index, for a store
+/// that is about to be cleaned of what an earlier extractor put into it: they
+/// repeat it.
+pub fn renew_exports(store: &devmap_store::Store, root: &Path) -> anyhow::Result<UnrenewedExports> {
+    use devmap_extract::paths;
+    let mut unrenewed = UnrenewedExports::default();
+    let root = root.canonicalize()?;
+    let db = paths::store_path(&root);
+    // The files beside `root` come from its own store, not from a staged or a
+    // separate one.
+    let open = store.path().and_then(|path| path.canonicalize().ok());
+    if open.is_none() || open != db.canonicalize().ok() {
+        return Ok(unrenewed);
+    }
+    let state = paths::state_dir(&root);
+    unrenewed.left.extend(
+        devmap_store::EXPORTS_ON_REQUEST
+            .iter()
+            .map(|name| state.join(name))
+            .filter(|path| path.symlink_metadata().is_ok()),
+    );
+    let exports = build_exports(&root);
+    let mut whose = [Export::Absent; 3];
+    for (whose, (path, engine)) in whose.iter_mut().zip(&exports) {
+        *whose = whose_export(path, engine)?;
+        if *whose == Export::NotOurs {
+            unrenewed.left.push(path.clone());
+        }
+    }
+    let [(map, _), (graph, _), (compact, _)] = &exports;
+    let [map_is, graph_is, compact_is] = whose;
+    // The writer always writes the map, and the compact graph with the graph.
+    let writes_map =
+        map_is == Export::Ours || (map_is == Export::Absent && graph_is == Export::Ours);
+    let writes_graph = writes_map && graph_is == Export::Ours;
+    if writes_map {
+        write_consumer_artifacts_default(
+            store,
+            ConsumerArtifactRequest {
+                path: &root,
+                db: &db,
+                output: map,
+                graph_output: graph,
+                compact_graph_output: (compact_is == Export::Ours).then_some(compact.as_path()),
+                include_code_graph: writes_graph,
+                force: false,
+                supplied_stamps: None,
+                inventory: crate::freshness::InventoryLimits::default(),
+                guides: GuideRefreshMode::None,
+                cancel: None,
+                build_cancel: None,
+            },
+        )?;
+    }
+    if !writes_graph {
+        for (path, engine) in &exports[1..] {
+            if remove_own_export(path, engine)? {
+                unrenewed.removed.push(path.clone());
+            }
+        }
+    }
+    Ok(unrenewed)
+}
+
 /// `<db>.artifacts.json` — the stamp beside the store the artifacts came from.
 ///
 /// Beside the store rather than beside the artifacts: it describes what *this*
@@ -1603,7 +1764,6 @@ pub fn write_consumer_artifacts(
 #[cfg(all(test, feature = "parse"))]
 pub(crate) mod test_support {
     use std::path::PathBuf;
-    use std::sync::atomic::{AtomicU64, Ordering};
 
     use crate::model::FreshnessInfo;
     use devmap_analyze::model::{
@@ -1644,16 +1804,7 @@ pub(crate) mod test_support {
     }
 
     pub(crate) fn tmp_scratch_dir(prefix: &str) -> PathBuf {
-        static COUNTER: AtomicU64 = AtomicU64::new(0);
-        let stamp = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
-            .as_nanos();
-        let seq = COUNTER.fetch_add(1, Ordering::Relaxed);
-        let dir =
-            std::env::temp_dir().join(format!("{prefix}-{}-{stamp}-{seq}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
-        dir
+        crate::testdir::create(prefix)
     }
 
     pub(crate) fn tmp_artifact_file(prefix: &str, filename: &str, contents: &str) -> PathBuf {

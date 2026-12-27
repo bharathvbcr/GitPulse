@@ -1193,6 +1193,78 @@ mod tests {
             ),
             "node-capped walk must report Incomplete with 5000-node reason: {capped_status:?}"
         );
+
+        let (_, capped_tests_status) = dc_regress::CodeGraph::affected_tests(
+            &wide_graph,
+            &["core/hub.rs::hub".to_string()],
+            2,
+        );
+        assert!(
+            capped_tests_status
+                .reason()
+                .is_some_and(|r| r.contains("5000 nodes")),
+            "node-capped affected_tests must carry the 5000-node reason: {capped_tests_status:?}"
+        );
+
+        // The cone walks callees, so its cap needs a fan-out rather than a fan-in.
+        let fan_out_resolution = devmap_resolve::ResolutionResult {
+            edges: (0..5_005)
+                .map(|i| {
+                    call_edge(
+                        "core/hub.rs::hub",
+                        &format!("wide/f_{i:04}.rs::callee_{i:04}"),
+                        1.0,
+                    )
+                })
+                .collect(),
+            receiver_types: std::collections::BTreeMap::new(),
+            reexport_chains: std::collections::BTreeMap::new(),
+            unresolved: Vec::new(),
+        };
+        let fan_out_analysis = devmap_analyze::analyze(&[], &fan_out_resolution);
+        let fan_out_store = devmap_store::Store::open_in_memory().unwrap();
+        fan_out_store
+            .save_generation(&[], &fan_out_resolution, &fan_out_analysis)
+            .unwrap();
+        let fan_out_graph =
+            super::StoreGraph::new(&fan_out_store, std::path::Path::new(".")).unwrap();
+
+        let (_, capped_cone_status) =
+            dc_regress::CodeGraph::cone(&fan_out_graph, "core/hub.rs::hub", 2);
+        assert!(
+            capped_cone_status
+                .reason()
+                .is_some_and(|r| r.contains("5000 nodes")),
+            "node-capped cone must carry the 5000-node reason: {capped_cone_status:?}"
+        );
+    }
+
+    /// A store that has never persisted a generation has no graph to walk, so
+    /// an empty answer from any of the three walks must not read as complete.
+    #[test]
+    fn unavailable_generation_reports_incomplete_across_all_walks() {
+        let store = devmap_store::Store::open_in_memory().unwrap();
+        let graph = super::StoreGraph::new(&store, std::path::Path::new(".")).unwrap();
+        let seeds = vec!["src/lib.rs::target_fn".to_string()];
+
+        let (_, cone) = dc_regress::CodeGraph::cone(&graph, &seeds[0], 3);
+        let (_, impacted) = dc_regress::CodeGraph::impacted(&graph, &seeds, 3);
+        let (_, tests) = dc_regress::CodeGraph::affected_tests(&graph, &seeds, 3);
+
+        // The unknown seed is itself a reason for the last two, so require the
+        // missing generation to be named.
+        for (walk, completeness) in [
+            ("cone", cone),
+            ("impacted", impacted),
+            ("affected_tests", tests),
+        ] {
+            assert!(
+                completeness
+                    .reason()
+                    .is_some_and(|r| r.contains("no persisted generation")),
+                "{walk} over an empty store must name the missing generation: {completeness:?}"
+            );
+        }
     }
 
     mod stacked_tests {
@@ -1531,6 +1603,12 @@ mod tests {
             )
             .unwrap();
 
+            fs::write(
+                root.join("src/entry_test.rs"),
+                "use crate::entry::entry;\n#[test]\nfn entry_smoke() {\n    assert_eq!(entry(1), 2);\n}\n",
+            )
+            .unwrap();
+
             git(&root, &["init", "-b", "main"]);
             git(&root, &["add", "."]);
             git(&root, &["commit", "-m", "initial"]);
@@ -1545,7 +1623,15 @@ mod tests {
             git(&root, &["commit", "-m", "edit leaf"]);
             let c2 = git(&root, &["rev-parse", "HEAD"]);
 
-            let store = index_repo(&root, &["src/leaf.rs", "src/mid.rs", "src/entry.rs"]);
+            let store = index_repo(
+                &root,
+                &[
+                    "src/leaf.rs",
+                    "src/mid.rs",
+                    "src/entry.rs",
+                    "src/entry_test.rs",
+                ],
+            );
             let graph = StoreGraph::new(&store, &root).unwrap();
 
             // Depth 1 from entry stops before leaf: suspects must report complete=false with the
@@ -1593,6 +1679,29 @@ mod tests {
                     .as_deref()
                     .is_some_and(|r| r.contains("depth")),
                 "ImpactIncomplete should carry depth-limit reason from devmap-query: {impact_gap:?}"
+            );
+
+            // The test sits three hops above leaf. A deep enough walk finds it
+            // and is complete; a depth-1 walk must not claim there is none.
+            let seeds = vec!["src/leaf.rs::leaf".to_string()];
+            let (found, deep) = graph.affected_tests(&seeds, 8);
+            assert!(!deep.is_incomplete(), "control walk: {deep:?}");
+            assert!(
+                found.iter().any(|t| t.path == "src/entry_test.rs"),
+                "control walk must reach the test: {found:?}"
+            );
+            let (_, shallow) = graph.affected_tests(&seeds, 1);
+            assert!(
+                shallow.reason().is_some_and(|r| r.contains("depth")),
+                "depth-1 affected_tests must be incomplete for depth: {shallow:?}"
+            );
+            assert!(
+                blast_report.unavailable.iter().any(|u| matches!(
+                    u,
+                    Unavailable::AffectedTestsIncomplete { reason, .. }
+                        if reason.as_deref().is_some_and(|r| r.contains("depth"))
+                )),
+                "blast must report AffectedTestsIncomplete: {blast_report:#?}"
             );
 
             drop(graph);
@@ -1709,13 +1818,13 @@ mod tests {
         #[test]
         fn multi_seed_impacted_and_hoisted_affected_tests_preserve_parity() {
             let root = temp_dir("multi-seed-parity");
-            fs::create_dir_all(root.join("src")).unwrap();
-            fs::create_dir_all(root.join("tests")).unwrap();
+            fs::create_dir_all(root.join("app/src")).unwrap();
+            fs::create_dir_all(root.join("app/tests")).unwrap();
 
             // Create > MAX_NEIGHBOR_TARGETS seeds so affected_tests spans
             // multiple chunks while reusing one hoisted latest_test_entry_symbols.
             let seed_count = devmap_query::MAX_NEIGHBOR_TARGETS + 4;
-            let mut lib_src = String::new();
+            let mut lib_src = String::from("pub mod callers;\n");
             let mut caller_src = String::new();
             let mut test_src = String::new();
             let mut seeds = Vec::with_capacity(seed_count);
@@ -1725,28 +1834,28 @@ mod tests {
                     "pub fn caller_{i}() -> i32 {{ crate::leaf_{i}() }}\n"
                 ));
                 test_src.push_str(&format!(
-                    "#[test]\nfn test_leaf_{i}() {{ assert_eq!(caller_{i}(), {i}); }}\n"
+                    "#[test]\nfn test_leaf_{i}() {{ assert_eq!(app::callers::caller_{i}(), {i}); }}\n"
                 ));
-                seeds.push(format!("src/lib.rs::leaf_{i}"));
+                seeds.push(format!("app/src/lib.rs::leaf_{i}"));
             }
-            fs::write(root.join("src/lib.rs"), lib_src).unwrap();
-            fs::write(root.join("src/callers.rs"), caller_src).unwrap();
-            fs::write(root.join("tests/all_test.rs"), test_src).unwrap();
+            fs::write(root.join("app/src/lib.rs"), lib_src).unwrap();
+            fs::write(root.join("app/src/callers.rs"), caller_src).unwrap();
+            fs::write(root.join("app/tests/all_test.rs"), test_src).unwrap();
 
             let db_path = root.join("index.sqlite");
             let store = Store::open(&db_path).unwrap();
             let extractions = vec![
                 devmap_extract::extract_file(
-                    "src/lib.rs",
-                    &fs::read_to_string(root.join("src/lib.rs")).unwrap(),
+                    "app/src/lib.rs",
+                    &fs::read_to_string(root.join("app/src/lib.rs")).unwrap(),
                 ),
                 devmap_extract::extract_file(
-                    "src/callers.rs",
-                    &fs::read_to_string(root.join("src/callers.rs")).unwrap(),
+                    "app/src/callers.rs",
+                    &fs::read_to_string(root.join("app/src/callers.rs")).unwrap(),
                 ),
                 devmap_extract::extract_file(
-                    "tests/all_test.rs",
-                    &fs::read_to_string(root.join("tests/all_test.rs")).unwrap(),
+                    "app/tests/all_test.rs",
+                    &fs::read_to_string(root.join("app/tests/all_test.rs")).unwrap(),
                 ),
             ];
             let mut resolver = devmap_resolve::Resolver::new();
@@ -1780,7 +1889,7 @@ mod tests {
                 devmap_query::MAX_NAMESAKE_NAMES
             );
             for i in 0..seed_count {
-                let expected = format!("src/callers.rs::caller_{i}");
+                let expected = format!("app/src/callers.rs::caller_{i}");
                 assert!(
                     impacted.iter().any(|e| e.qualified_name == expected),
                     "missing {expected} from multi-seed impacted: {impacted:?}"
@@ -1789,14 +1898,14 @@ mod tests {
 
             // An unmatched seed must still be reported, by name.
             let mut with_missing = seeds.clone();
-            with_missing.push("src/lib.rs::does_not_exist".to_string());
+            with_missing.push("app/src/lib.rs::does_not_exist".to_string());
             let (_, missing_completeness) = graph.impacted(&with_missing, depth);
             let missing_reason = missing_completeness
                 .reason()
                 .expect("unmatched seed must mark impacted as incomplete with a reason");
             assert!(
                 missing_reason.contains("unmatched target")
-                    && missing_reason.contains("src/lib.rs::does_not_exist"),
+                    && missing_reason.contains("app/src/lib.rs::does_not_exist"),
                 "unmatched seed must be named in the impacted reason: {missing_reason}"
             );
 
@@ -1809,7 +1918,7 @@ mod tests {
                 "expected complete affected_tests: {tests_completeness:?}"
             );
             assert!(
-                tests.iter().any(|t| t.path == "tests/all_test.rs"),
+                tests.iter().any(|t| t.path == "app/tests/all_test.rs"),
                 "expected tests/all_test.rs in hoisted affected_tests: {tests:?}"
             );
 

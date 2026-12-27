@@ -40,7 +40,7 @@
 use std::cell::Cell;
 use std::time::Instant;
 
-use tree_sitter::Node;
+use crate::syntax::Node;
 
 use crate::model::{
     ExtractedCall, ExtractedReference, ExtractedSymbol, Extraction, JvmDeclFact, LocalBinding,
@@ -199,12 +199,12 @@ pub(crate) fn detect_capped(root: Node, source: &str, cap: usize) -> LostScan {
 fn follows_double_colon(node: Node) -> bool {
     // A comment between the colons and the word (`String:: /* c */ class`) is a
     // sibling too, and says nothing about what the word is.
-    let mut before = crate::parent_index::prev_sibling_of(node);
+    let mut before = node.prev_sibling();
     while let Some(sibling) = before {
         if !sibling.kind().ends_with("comment") {
             return sibling.kind() == "::";
         }
-        before = crate::parent_index::prev_sibling_of(sibling);
+        before = sibling.prev_sibling();
     }
     false
 }
@@ -800,7 +800,7 @@ mod tests {
         let (_, language) = crate::treesitter::grammar_for("kotlin").expect("kotlin grammar");
         let mut parser = tree_sitter::Parser::new();
         parser.set_language(&language).expect("load grammar");
-        let tree = parser.parse(source, None).expect("tree");
+        let tree = crate::syntax::Tree::new(parser.parse(source, None).expect("tree"));
         match cap {
             Some(cap) => detect_capped(tree.root_node(), source, cap),
             None => detect(tree.root_node(), source),

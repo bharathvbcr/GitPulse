@@ -1,10 +1,16 @@
+#[cfg(feature = "parse")]
+use super::interned::{
+    close_edges, close_ledger_rows, insert_clone_block, insert_literals, intern_ledger_texts,
+    literal_values_of, retire_literal_values, CloneBlockRow, EdgeInsert, EdgeRow, LedgerInsert,
+    LedgerRow, LiteralRow, TextIds, LITERAL_VALUES, SYMBOL_TEXTS,
+};
 use super::Store;
 #[cfg(feature = "parse")]
 use super::{
-    bucket_identities, charge, claim_matching_candidate, decode_stored_outcome, edge_tuple,
+    bucket_identities, charge, claim_matching_candidate, decode_stored_outcome, edge_tuple_ref,
     lock_conn, payload_digest, refusal, stored_is_parse_failure, validate_head_sha, EdgeTuple,
-    GenerationWriteOpts, PersistFastPathStats, RowSetDigest, StoredPayload, UnresolvedTuple,
-    WriteBreakdown,
+    GenerationSidecars, GenerationWriteOpts, PersistFastPathStats, RowSetDigest, StoredPayload,
+    UnresolvedTuple, WriteBreakdown,
 };
 #[cfg(feature = "parse")]
 use crate::payload_codec::{
@@ -15,9 +21,14 @@ use crate::schema::BUILD_HISTORY_RETENTION;
 #[cfg(feature = "parse")]
 use devmap_analyze::model::AnalysisSummary;
 #[cfg(feature = "parse")]
-use devmap_extract::model::{confidence_millis, EdgeKind, Extraction};
+use devmap_extract::model::{confidence_millis, Confidence, EdgeKind, Extraction};
 #[cfg(feature = "parse")]
-use devmap_resolve::model::ResolutionResult;
+use devmap_resolve::interned::{ResolutionView, UnresolvedRef};
+#[cfg(feature = "parse")]
+use devmap_resolve::model::{
+    Resolution, ResolutionResult, ResolvedEdge, UnresolvedClass, UnresolvedKind,
+    UnresolvedReference,
+};
 #[cfg(feature = "parse")]
 use rusqlite::OptionalExtension;
 #[cfg(feature = "parse")]
@@ -77,11 +88,6 @@ const ASK_BODY_FTS_50_SQL: &str = concat!(
     "(?, ?), (?, ?), (?, ?), (?, ?), (?, ?)"
 );
 
-#[cfg(feature = "parse")]
-const LITERAL_INSERT_SQL: &str = "INSERT OR IGNORE INTO payload_literals
-    (payload_id, line, span_start, value, qualified_name, symbol_name)
- VALUES (?1, ?2, ?3, ?4, ?5, ?6)";
-
 /// How many extractions may be handed to the serializer threads, per thread,
 /// ahead of the one being inserted. The window of a write is this times the
 /// threads it started.
@@ -138,30 +144,30 @@ enum PayloadState {
 /// The documents a fresh `file_payloads` row holds for one extraction: two JSON
 /// texts, the extraction compressed, and what `affected_tests` reads of it.
 #[cfg(feature = "parse")]
-pub(super) struct PayloadJson {
-    parse_outcome: String,
-    engine: String,
+pub(crate) struct PayloadJson {
+    pub(crate) parse_outcome: String,
+    pub(crate) engine: String,
     /// The extraction's JSON as a zstd frame ([`compress_document`]), made where
     /// the JSON is made, on a serializer thread, so compression never runs on
     /// the thread holding the writer lock.
-    extraction: Vec<u8>,
+    pub(crate) extraction: Vec<u8>,
     /// Bytes of the JSON `extraction` was compressed from. The window budget is
     /// counted in this, not in the frame's length: the budget bounds what a
     /// serializer thread had to hold while it made the document, which is the
     /// text, and a ratio that varies with the content must not vary the bound.
-    extraction_json_bytes: usize,
+    pub(crate) extraction_json_bytes: usize,
     /// [`entry_wiring_json`] of the extraction.
-    entry_wiring: String,
+    pub(crate) entry_wiring: String,
     /// [`payload_digest`] of the three documents *as text*, taken before the
     /// extraction is compressed, where they are made, so that it is computed on
     /// a serializer thread and never on the one holding the writer lock, and so
     /// no document can be paired with another's digest. Compression is beneath
     /// identity: the digest a v28 store stamped on a payload is the digest of
     /// the same payload at v29.
-    digest: [u8; 16],
+    pub(crate) digest: [u8; 16],
     /// HTTP client call sites scanned from `extraction.source_code` on the
     /// serializer thread, or `None` when `source_code` was absent.
-    route_sites: Option<devmap_extract::route_sites::ScannedRouteSites>,
+    pub(crate) route_sites: Option<devmap_extract::route_sites::ScannedRouteSites>,
 }
 
 #[cfg(feature = "parse")]
@@ -262,7 +268,7 @@ fn default_payload_threads() -> usize {
 /// this allocates one extraction's worth of memory per call: bounded by the
 /// number of threads serializing, not by the window. Takes no lock.
 #[cfg(feature = "parse")]
-pub(super) fn serialize_payload(extraction: &Extraction) -> Result<PayloadJson> {
+pub(crate) fn serialize_payload(extraction: &Extraction) -> Result<PayloadJson> {
     let parse_outcome = serde_json::to_string(&extraction.parse_outcome).map_err(|error| {
         refusal(format!(
             "parse outcome serialization failed for {}: {error}",
@@ -287,7 +293,7 @@ pub(super) fn serialize_payload(extraction: &Extraction) -> Result<PayloadJson> 
     let route_sites = extraction
         .source_code
         .as_deref()
-        .map(devmap_extract::route_sites::scan_source);
+        .map(|text| devmap_extract::route_sites::scan_file(&extraction.file_path, text));
     let mut payload = PayloadJson::new(parse_outcome, engine, &extraction_json, entry_wiring)?;
     payload.route_sites = route_sites;
     Ok(payload)
@@ -595,8 +601,25 @@ impl Store {
     ///
     /// Inserted then deleted rather than updated in place: `value` is in the
     /// key, and two values at one site collapse to one marker row.
+    ///
+    /// SQLite leaves a rewritten or deleted cell's old bytes in the page's
+    /// free space, so the scrub runs with `secure_delete` on: the value it
+    /// replaces is zeroed, not just unlinked. The connection's own setting is
+    /// put back afterwards.
     #[cfg(feature = "parse")]
     fn scrub_secret_values(tx: &Connection) -> Result<()> {
+        let previous: i64 = tx.query_row("PRAGMA secure_delete", [], |row| row.get(0))?;
+        tx.query_row("PRAGMA secure_delete = ON", [], |row| row.get::<_, i64>(0))?;
+        let scrubbed = Self::scrub_secret_values_zeroing(tx);
+        // 0 is off, 1 on, 2 the "fast" mode: all three are accepted back.
+        tx.query_row(&format!("PRAGMA secure_delete = {previous}"), [], |row| {
+            row.get::<_, i64>(0)
+        })?;
+        scrubbed
+    }
+
+    #[cfg(feature = "parse")]
+    fn scrub_secret_values_zeroing(tx: &Connection) -> Result<()> {
         use devmap_extract::secret::{
             is_secret_path, withhold_secret_values_json, WITHHELD_LITERAL_VALUE,
         };
@@ -617,18 +640,13 @@ impl Store {
         // Every payload of a secret file, retained or not yet pruned: a
         // payload is the only place a literal lives, so there is no per-
         // generation copy to reach separately.
-        let mut withhold = tx.prepare(
-            "INSERT OR IGNORE INTO payload_literals
-                (payload_id, line, span_start, value, qualified_name, symbol_name)
-             SELECT payload_id, line, span_start, ?2, qualified_name, symbol_name
-               FROM payload_literals
-              WHERE payload_id IN (SELECT payload_id FROM file_payloads WHERE file_id = ?1)
-                AND value <> ?2",
-        )?;
-        let mut drop_values = tx.prepare(
-            "DELETE FROM payload_literals
-              WHERE payload_id IN (SELECT payload_id FROM file_payloads WHERE file_id = ?1)
-                AND value <> ?2",
+        const SECRET_LITERALS: &str =
+            "payload_id IN (SELECT payload_id FROM file_payloads WHERE file_id = ?1)
+             AND value_id <> ?2";
+        let mut marker: Option<i64> = None;
+        let mut holds_values = tx.prepare(
+            "SELECT EXISTS(SELECT 1 FROM literal_rows l JOIN file_payloads f USING (payload_id)
+                            WHERE f.file_id = ?1)",
         )?;
         let mut payloads =
             tx.prepare("SELECT payload_id, extraction_json FROM file_payloads WHERE file_id = ?1")?;
@@ -636,6 +654,8 @@ impl Store {
             "UPDATE file_payloads SET extraction_json = ?2, entry_wiring_json = ?3
               WHERE payload_id = ?1",
         )?;
+        // What a scanned client call site quotes is kept in its own table.
+        let has_route_sites = Self::relation_is_table(tx, "payload_route_sites")?;
         let has_ask_body_fts = Self::has_ask_body_fts(tx)?;
         let mut drop_body_fts = if has_ask_body_fts {
             Some(tx.prepare("DELETE FROM ask_body_fts WHERE rowid >= ?1 AND rowid < ?2")?)
@@ -643,8 +663,34 @@ impl Store {
             None
         };
         for (id, path) in secret_ids {
-            withhold.execute(params![id, WITHHELD_LITERAL_VALUE])?;
-            drop_values.execute(params![id, WITHHELD_LITERAL_VALUE])?;
+            if holds_values.query_row(params![id], |row| row.get(0))? {
+                let marker = match marker {
+                    Some(marker) => marker,
+                    None => {
+                        let mut values = TextIds::open(tx, LITERAL_VALUES)?;
+                        values.intern_all(tx, std::iter::once(WITHHELD_LITERAL_VALUE))?;
+                        *marker.insert(values.id(WITHHELD_LITERAL_VALUE)?)
+                    }
+                };
+                tx.execute(
+                    &format!(
+                        "INSERT OR IGNORE INTO literal_rows
+                             (payload_id, span_start, value_id, owner_id, name_id, line)
+                         SELECT payload_id, span_start, ?2, owner_id, name_id, line
+                           FROM literal_rows WHERE {SECRET_LITERALS}"
+                    ),
+                    params![id, marker],
+                )?;
+                let withheld = literal_values_of(tx, SECRET_LITERALS, &[&id, &marker])?;
+                tx.execute(
+                    &format!("DELETE FROM literal_rows WHERE {SECRET_LITERALS}"),
+                    params![id, marker],
+                )?;
+                retire_literal_values(tx, &withheld)?;
+            }
+            if has_route_sites {
+                crate::route_site_rows::withhold(tx, Some(id))?;
+            }
             let rows = payloads
                 .query_map(params![id], |row| {
                     let payload_id: i64 = row.get(0)?;
@@ -677,6 +723,37 @@ impl Store {
                     ])?;
                 }
             }
+        }
+        Ok(())
+    }
+
+    /// Let each full-text index gather 4 MiB of postings before it writes a
+    /// segment, instead of FTS5's 1 MiB. A first load then writes and merges
+    /// fewer segments: 5.9 G instructions against 7.5 G for this repository's
+    /// three indexes. 16 and 64 MiB save 0.1 G more.
+    ///
+    /// The index keeps the setting. It is a ceiling on what one transaction
+    /// buffers, so a small write still uses little, and a search is unaffected.
+    #[cfg(feature = "parse")]
+    fn widen_fts_buffers_of_an_empty_store(tx: &Connection) -> Result<()> {
+        const POSTINGS_BYTES: i64 = 4 << 20;
+        let empty: bool = tx.query_row(
+            "SELECT NOT EXISTS (SELECT 1 FROM file_payloads)",
+            [],
+            |row| row.get(0),
+        )?;
+        if !empty {
+            return Ok(());
+        }
+        let mut indexes = vec!["nodes_fts", "ask_fts"];
+        if Self::has_ask_body_fts(tx)? {
+            indexes.push("ask_body_fts");
+        }
+        for index in indexes {
+            tx.execute(
+                &format!("INSERT INTO {index} ({index}, rank) VALUES ('hashsize', ?1)"),
+                [POSTINGS_BYTES],
+            )?;
         }
         Ok(())
     }
@@ -726,14 +803,21 @@ impl Store {
     }
 
     #[cfg(feature = "parse")]
+    #[allow(clippy::too_many_arguments)]
     fn write_payload_rows(
         tx: &Connection,
         payload_id: i64,
         state: PayloadState,
         extraction: &Extraction,
         route_sites: Option<&devmap_extract::route_sites::ScannedRouteSites>,
+        symbols: &mut TextIds,
+        values: &mut TextIds,
         spent: &mut WriteBreakdown,
     ) -> Result<()> {
+        let clone_blocks_slice: &[devmap_extract::model::ExtractedCloneBlock] =
+            extraction.clone_blocks.as_slice();
+        let literals_slice: &[devmap_extract::model::ExtractedLiteral] =
+            extraction.literals.as_slice();
         if state == PayloadState::Reused {
             let stored_nodes: i64 = tx
                 .prepare_cached("SELECT COUNT(*) FROM payload_nodes WHERE payload_id = ?1")?
@@ -742,11 +826,11 @@ impl Store {
                 .prepare_cached("SELECT COUNT(*) FROM payload_routes WHERE payload_id = ?1")?
                 .query_row(params![payload_id], |row| row.get(0))?;
             let stored_blocks: i64 = tx
-                .prepare_cached("SELECT COUNT(*) FROM payload_clone_blocks WHERE payload_id = ?1")?
+                .prepare_cached("SELECT COUNT(*) FROM clone_block_rows WHERE payload_id = ?1")?
                 .query_row(params![payload_id], |row| row.get(0))?;
             if usize::try_from(stored_nodes).ok() == Some(extraction.symbols.len())
                 && usize::try_from(stored_routes).ok() == Some(extraction.routes.len())
-                && usize::try_from(stored_blocks).ok() == Some(extraction.clone_blocks.len())
+                && usize::try_from(stored_blocks).ok() == Some(clone_blocks_slice.len())
             {
                 if let Some(scanned) = route_sites {
                     let stored_bytes: Option<i64> = tx
@@ -774,7 +858,9 @@ impl Store {
                 }
                 return Ok(());
             }
-            Self::delete_payload_rows(tx, payload_id)?;
+            if Self::delete_payload_rows(tx, payload_id)?.literal_values > 0 {
+                values.forget();
+            }
             if let Some(scanned) = route_sites {
                 let expected_bytes = i64::try_from(scanned.source_bytes).unwrap_or(i64::MAX);
                 tx.prepare_cached(
@@ -798,11 +884,16 @@ impl Store {
             Vec::with_capacity(FTS_CHUNK_SIZE);
         let mut ask_body_fts_chunk: Vec<(i64, String)> = Vec::with_capacity(FTS_CHUNK_SIZE);
         let source_code = extraction.source_code.as_deref();
-        let is_secret_file = devmap_extract::secret::is_secret_path(&extraction.file_path);
-        let has_non_file_symbols = extraction
-            .symbols
-            .iter()
-            .any(|s| s.kind != devmap_extract::model::SymbolKind::File);
+        let (is_secret_file, has_non_file_symbols) = {
+            let _charge = charge(&mut spent.fts);
+            (
+                devmap_extract::secret::is_secret_path(&extraction.file_path),
+                extraction
+                    .symbols
+                    .iter()
+                    .any(|s| s.kind != devmap_extract::model::SymbolKind::File),
+            )
+        };
         for (ord_in_file, sym) in extraction.symbols.iter().enumerate() {
             let fts_rowid = Self::fts_rowid(payload_id, ord_in_file)?;
             {
@@ -836,6 +927,8 @@ impl Store {
                     sketch_blob,
                 ])?;
             }
+            // Splitting the text into search words is most of the cost of these rows.
+            let tokenize_charge = charge(&mut spent.fts);
             fts_chunk.push((fts_rowid, sym.name.as_str(), sym.qualified_name.as_str()));
             let ask_name = crate::ask_fts::tokenize_for_fts(&sym.name, None);
             let ask_qname = crate::ask_fts::tokenize_for_fts(&sym.qualified_name, None);
@@ -868,6 +961,7 @@ impl Store {
                 };
                 ask_body_fts_chunk.push((fts_rowid, ask_body));
             }
+            drop(tokenize_charge);
             if fts_chunk.len() == FTS_CHUNK_SIZE {
                 let _charge = charge(&mut spent.fts);
                 let mut params_vec: Vec<&dyn ToSql> = Vec::with_capacity(FTS_CHUNK_SIZE * 4);
@@ -931,48 +1025,52 @@ impl Store {
                 }
             }
         }
-        if !extraction.clone_blocks.is_empty() {
+        if !clone_blocks_slice.is_empty() {
             let _charge = charge(&mut spent.nodes);
-            let mut block_stmt = tx.prepare_cached(
-                "INSERT INTO payload_clone_blocks
-                    (payload_id, ord_in_file, owner_name, owner_qualified_name, block_kind,
-                     span_start, span_end, body_exact, body_structural, body_nodes, body_sketch)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
-            )?;
-            for (ord_in_file, block) in extraction.clone_blocks.iter().enumerate() {
-                let sketch_blob = encode_sketch(block.sketch);
-                block_stmt.execute(params![
+            for (ord_in_file, block) in clone_blocks_slice.iter().enumerate() {
+                insert_clone_block(
+                    tx,
+                    symbols,
                     payload_id,
-                    ord_in_file as i64,
-                    block.owner_name,
-                    block.owner_qualified_name,
-                    block.block_kind,
-                    i64::try_from(block.span.start_byte).map_err(|error| {
-                        rusqlite::Error::ToSqlConversionFailure(Box::new(error))
-                    })?,
-                    i64::try_from(block.span.end_byte).map_err(|error| {
-                        rusqlite::Error::ToSqlConversionFailure(Box::new(error))
-                    })?,
-                    block.exact as i64,
-                    block.structural as i64,
-                    i64::from(block.nodes),
-                    sketch_blob,
-                ])?;
+                    &CloneBlockRow {
+                        ord_in_file: ord_in_file as i64,
+                        owner_name: &block.owner_name,
+                        owner_qualified_name: &block.owner_qualified_name,
+                        block_kind: &block.block_kind,
+                        span_start: i64::try_from(block.span.start_byte).map_err(|error| {
+                            rusqlite::Error::ToSqlConversionFailure(Box::new(error))
+                        })?,
+                        span_end: i64::try_from(block.span.end_byte).map_err(|error| {
+                            rusqlite::Error::ToSqlConversionFailure(Box::new(error))
+                        })?,
+                        body_exact: block.exact as i64,
+                        body_structural: block.structural as i64,
+                        body_nodes: i64::from(block.nodes),
+                        body_sketch: encode_sketch(block.sketch),
+                    },
+                )?;
             }
         }
-        let _charge = charge(&mut spent.literals);
-        for lit in &extraction.literals {
-            if lit.value.is_empty() || lit.value.as_bytes().contains(&0) {
-                continue;
-            }
-            tx.prepare_cached(LITERAL_INSERT_SQL)?.execute(params![
-                payload_id,
-                i64::from(lit.line),
-                i64::try_from(lit.start_byte).unwrap_or(i64::MAX),
-                lit.value,
-                lit.enclosing_qualified_name,
-                lit.enclosing_name,
-            ])?;
+        {
+            let _charge = charge(&mut spent.literals);
+            let rows: Vec<LiteralRow<'_>> = literals_slice
+                .iter()
+                .filter(|lit| !lit.value.is_empty() && !lit.value.as_bytes().contains(&0))
+                .map(|lit| LiteralRow {
+                    line: i64::from(lit.line),
+                    span_start: i64::try_from(lit.start_byte).unwrap_or(i64::MAX),
+                    // A cache row older than the withholding rule still carries
+                    // the value; it must not reach a page of the store.
+                    value: if is_secret_file {
+                        devmap_extract::secret::WITHHELD_LITERAL_VALUE
+                    } else {
+                        &lit.value
+                    },
+                    qualified_name: &lit.enclosing_qualified_name,
+                    symbol_name: &lit.enclosing_name,
+                })
+                .collect();
+            insert_literals(tx, symbols, values, payload_id, &rows)?;
         }
         for (ord_in_file, route) in extraction.routes.iter().enumerate() {
             let node_id = route.node_id(&extraction.file_path);
@@ -1107,15 +1205,83 @@ impl Store {
         excluded_by_policy: Option<&[crate::DiscoveryRefusal]>,
         policy_rule_set: Option<&str>,
     ) -> Result<(u32, WriteBreakdown)> {
-        self.save_generation_tuned_with_policy(
+        self.save_generation_tuned_with_policy_view(
             extractions,
             resolution,
             analysis,
             opts,
+            GenerationSidecars::default(),
             head_sha,
             &PayloadTuning::default(),
             excluded_by_policy,
             policy_rule_set,
+            None,
+        )
+    }
+
+    /// [`ResolutionView`]-generic variant of [`Self::save_generation_timed_with_policy`],
+    /// allowing interned resolution results to persist without materializing
+    /// owned `String` copies of every edge and unresolved call, and accepting
+    /// optional Stage 2-4 [`GenerationSidecars`].
+    #[cfg(feature = "parse")]
+    #[allow(clippy::too_many_arguments)]
+    pub fn save_generation_view_with_policy<R: ResolutionView + Sync>(
+        &self,
+        extractions: &[Extraction],
+        resolution: &R,
+        analysis: &AnalysisSummary,
+        opts: GenerationWriteOpts,
+        sidecars: GenerationSidecars,
+        head_sha: &str,
+        excluded_by_policy: Option<&[crate::DiscoveryRefusal]>,
+        policy_rule_set: Option<&str>,
+    ) -> Result<(u32, WriteBreakdown)> {
+        self.save_generation_tuned_with_policy_view(
+            extractions,
+            resolution,
+            analysis,
+            opts,
+            sidecars,
+            head_sha,
+            &PayloadTuning::default(),
+            excluded_by_policy,
+            policy_rule_set,
+            None,
+        )
+    }
+
+    /// Staged variant of [`Self::save_generation_view_with_policy`] that
+    /// streams `file_payloads`, `payload_nodes`, `nodes_fts`, `ask_fts`,
+    /// `ask_body_fts`, `payload_clone_blocks`, `payload_literals`,
+    /// `payload_routes`, and `payload_route_sites` sequentially out of a
+    /// [`crate::payload_stage::PayloadStagingDb`] while `extractions` holds
+    /// only lightweight liveness projections, paired with Stage 2-4
+    /// [`GenerationSidecars`].
+    #[cfg(feature = "parse")]
+    #[allow(clippy::too_many_arguments)]
+    pub fn save_generation_staged_with_policy<R: ResolutionView + Sync>(
+        &self,
+        extractions: &[Extraction],
+        resolution: &R,
+        analysis: &AnalysisSummary,
+        opts: GenerationWriteOpts,
+        sidecars: GenerationSidecars,
+        head_sha: &str,
+        excluded_by_policy: Option<&[crate::DiscoveryRefusal]>,
+        policy_rule_set: Option<&str>,
+        staged: &crate::payload_stage::PayloadStagingDb,
+    ) -> Result<(u32, WriteBreakdown)> {
+        self.save_generation_tuned_with_policy_view(
+            extractions,
+            resolution,
+            analysis,
+            opts,
+            sidecars,
+            head_sha,
+            &PayloadTuning::default(),
+            excluded_by_policy,
+            policy_rule_set,
+            Some(staged),
         )
     }
 
@@ -1222,6 +1388,7 @@ impl Store {
             resolution,
             analysis,
             opts,
+            GenerationSidecars::default(),
             head_sha,
             tuning,
             None,
@@ -1237,10 +1404,40 @@ impl Store {
         resolution: &ResolutionResult,
         analysis: &AnalysisSummary,
         opts: GenerationWriteOpts,
+        sidecars: GenerationSidecars,
         head_sha: &str,
         tuning: &PayloadTuning,
         excluded_by_policy: Option<&[crate::DiscoveryRefusal]>,
         policy_rule_set: Option<&str>,
+    ) -> Result<(u32, WriteBreakdown)> {
+        self.save_generation_tuned_with_policy_view(
+            extractions,
+            resolution,
+            analysis,
+            opts,
+            sidecars,
+            head_sha,
+            tuning,
+            excluded_by_policy,
+            policy_rule_set,
+            None,
+        )
+    }
+
+    #[cfg(feature = "parse")]
+    #[allow(clippy::too_many_arguments)]
+    fn save_generation_tuned_with_policy_view<R: ResolutionView + Sync>(
+        &self,
+        extractions: &[Extraction],
+        resolution: &R,
+        analysis: &AnalysisSummary,
+        opts: GenerationWriteOpts,
+        sidecars: GenerationSidecars,
+        head_sha: &str,
+        tuning: &PayloadTuning,
+        excluded_by_policy: Option<&[crate::DiscoveryRefusal]>,
+        policy_rule_set: Option<&str>,
+        staged: Option<&crate::payload_stage::PayloadStagingDb>,
     ) -> Result<(u32, WriteBreakdown)> {
         if tuning.threads == 0 {
             return Err(refusal(
@@ -1283,9 +1480,13 @@ impl Store {
             )));
         }
         let mut conn = lock_conn(&self.conn)?;
-        let used_memory_journal = if self.db_path.is_some() {
+        let index_was_whole = {
+            let _charge = charge(&mut spent.fts);
+            self.fts_whole_before_write(&conn)?
+        };
+        let used_rollback_journal = if self.db_path.is_some() {
             let _charge = charge(&mut spent.commit);
-            Self::try_enter_cold_memory_journal(&conn)?
+            Self::try_enter_cold_rollback_journal(&conn)?
         } else {
             false
         };
@@ -1295,19 +1496,21 @@ impl Store {
             resolution,
             analysis,
             opts,
+            sidecars,
             head_sha,
             tuning,
             excluded_by_policy,
             policy_rule_set,
             &unique_paths,
+            staged,
             &mut spent,
         );
         // Back to WAL whether or not the write worked, following the
         // restore-on-failure pattern in `Store::convert_page_size`.
-        let restored = if used_memory_journal {
+        let restored = if used_rollback_journal {
             let _charge = charge(&mut spent.commit);
             Self::enable_wal(&conn).and_then(|()| {
-                // Switching from MEMORY back to WAL updates the database header
+                // Switching from DELETE back to WAL updates the database header
                 // without opening the WAL pager handle until the next
                 // transaction. Trigger a read transaction now so an immediate
                 // `checkpoint_wal()` does not hit SQLITE_LOCKED on SQLite's
@@ -1320,7 +1523,15 @@ impl Store {
         };
         let gen_id = tx_result?;
         restored?;
-        Self::record_fts_watermark(&conn, self.db_path.as_deref(), gen_id, true)?;
+        {
+            // A second commit, with its own sync: the first one's span is closed.
+            let _charge = charge(&mut spent.commit);
+            if index_was_whole {
+                self.vouch_for_fts(&conn, gen_id)?;
+            } else {
+                self.withhold_fts_vouch();
+            }
+        }
         if let Ok(mut cache) = self.docstrings_cache.lock() {
             *cache = None;
         }
@@ -1328,17 +1539,24 @@ impl Store {
         Ok((gen_id, spent))
     }
 
-    /// Switch an empty file-backed store to `MEMORY` journal mode for its
+    /// Switch an empty file-backed store to `DELETE` journal mode for its
     /// initial cold generation commit so SQLite writes pages directly to the
     /// main file once instead of double-writing through the WAL and running a
     /// synchronous auto-checkpoint on commit.
     ///
+    /// The rollback journal is on disk, not in memory: pages reach the main file
+    /// before the commit, and a build killed after the first of them (Ctrl-C is
+    /// enough) left a malformed store that no later build could open. A journal
+    /// holds only pages that existed when the transaction began, which in an
+    /// empty store is the schema, so it stays small, and the next connection
+    /// that can write rolls the store back to empty from it.
+    ///
     /// Returns `Ok(true)` only when the database had zero generations and
-    /// SQLite confirmed `memory` mode. Lock contention (`SQLITE_BUSY` /
-    /// `SQLITE_LOCKED`) or any non-`memory` reply is treated as a no-op so the
-    /// write proceeds safely in `WAL` mode.
+    /// SQLite confirmed `delete` mode. Lock contention (`SQLITE_BUSY` /
+    /// `SQLITE_LOCKED`) or any other reply is treated as a no-op so the write
+    /// proceeds safely in `WAL` mode.
     #[cfg(feature = "parse")]
-    fn try_enter_cold_memory_journal(conn: &Connection) -> Result<bool> {
+    pub(super) fn try_enter_cold_rollback_journal(conn: &Connection) -> Result<bool> {
         let has_generation = conn
             .query_row("SELECT 1 FROM generations LIMIT 1", [], |_| Ok(()))
             .optional()?
@@ -1346,10 +1564,10 @@ impl Store {
         if has_generation {
             return Ok(false);
         }
-        match conn.query_row("PRAGMA journal_mode = MEMORY", [], |row| {
+        match conn.query_row("PRAGMA journal_mode = DELETE", [], |row| {
             row.get::<_, String>(0)
         }) {
-            Ok(mode) => Ok(mode.eq_ignore_ascii_case("memory")),
+            Ok(mode) => Ok(mode.eq_ignore_ascii_case("delete")),
             Err(error)
                 if matches!(
                     error.sqlite_error_code(),
@@ -1364,18 +1582,20 @@ impl Store {
 
     #[cfg(feature = "parse")]
     #[allow(clippy::too_many_arguments)]
-    fn save_generation_tx(
+    fn save_generation_tx<R: ResolutionView + Sync>(
         &self,
         conn: &mut Connection,
         extractions: &[Extraction],
-        resolution: &ResolutionResult,
+        resolution: &R,
         analysis: &AnalysisSummary,
         opts: GenerationWriteOpts,
+        sidecars: GenerationSidecars,
         head_sha: &str,
         tuning: &PayloadTuning,
         excluded_by_policy: Option<&[crate::DiscoveryRefusal]>,
         policy_rule_set: Option<&str>,
         unique_paths: &std::collections::BTreeSet<&str>,
+        staged: Option<&crate::payload_stage::PayloadStagingDb>,
         spent: &mut WriteBreakdown,
     ) -> Result<u32> {
         let tx = conn.transaction_with_behavior(Self::GENERATION_TX_BEHAVIOR)?;
@@ -1391,6 +1611,7 @@ impl Store {
         // `ensure_path_id_cached`: the edge loop alone asks for two ids per
         // edge drawn from a file set two orders of magnitude smaller.
         let mut path_ids: std::collections::HashMap<String, u32> = std::collections::HashMap::new();
+        let mut symbols = TextIds::open_bulk(&tx, SYMBOL_TEXTS)?;
         let now = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .unwrap_or_default()
@@ -1629,96 +1850,80 @@ impl Store {
             })
             .collect();
 
-        // The serializer threads, started once for the whole write and only
-        // when there is more than one extraction and more than one thread to
-        // give it. `job_tx` and `done_tx` are moved into the scope below, so
-        // they are dropped when it ends on any path, which is what stops the
-        // threads; the scope joins them before the write goes on.
-        let threads = tuning.threads.min(fresh.len());
-        let (job_tx, job_rx) = mpsc::channel::<PayloadJob<'_>>();
-        let job_rx = Mutex::new(job_rx);
-        let (done_tx, done_rx) = mpsc::channel::<PayloadDone>();
-        std::thread::scope(|scope| -> Result<()> {
-            let job_tx = job_tx;
-            let mut handles = Vec::new();
-            if threads > 1 {
-                // Starting and joining the threads is serialization machinery
-                // and is charged to `serialize` with the work it exists for;
-                // left out, it would be an unattributed remainder that grows
-                // with the thread count and with the load the OS is under.
-                let _charge = charge(&mut spent.serialize);
-                for number in 0..threads {
-                    let done = done_tx.clone();
-                    let jobs = &job_rx;
-                    let serialize = tuning.serialize;
-                    // A thread the OS will not give is not an error: the write
-                    // goes on with the threads it has, or inline with none.
-                    match std::thread::Builder::new()
-                        .name(format!("devmap-payload-{number}"))
-                        .spawn_scoped(scope, move || payload_worker(jobs, done, serialize))
-                    {
-                        Ok(handle) => handles.push(handle),
-                        Err(_) => break,
-                    }
-                }
-            }
-            drop(done_tx);
-            let mut feed = if handles.is_empty() {
-                PayloadFeed::Inline {
-                    serialize: tuning.serialize,
-                    fresh: &fresh,
-                }
-            } else {
-                PayloadFeed::Windowed(PayloadWindow {
-                    jobs: &job_tx,
-                    done: &done_rx,
-                    fresh: &fresh,
-                    window: PAYLOAD_WINDOW_PER_THREAD * handles.len(),
-                    budget: tuning.window_bytes,
-                    next_dispatch: 0,
-                    held_bytes: 0,
-                    arrived: BTreeMap::new(),
-                })
-            };
-            let inserted = (|| -> Result<()> {
-                // On a cold write into an empty `payload_literals` table, drop
-                // `idx_payload_literals_value` before the bulk insert loop and
-                // rebuild it once afterwards so SQLite sorts the index entries
-                // in one pass instead of doing random B-tree inserts per row.
-                //
-                // Only when the table is empty and `fresh` actually has at
-                // least one insertable literal: incremental writes must keep
-                // the index live to avoid rebuilding retained rows, and
-                // zero-literal writes leave the schema-created index untouched.
-                // Discard any cached `LITERAL_INSERT_SQL` statement before the
-                // drop and again before the rebuild so rusqlite never reuses a
-                // statement planned against the wrong index state.
-                let rebuild_literals_index = {
-                    let _charge = charge(&mut spent.literals);
-                    let inserting_literals = fresh.iter().any(|extraction| {
-                        extraction
-                            .literals
-                            .iter()
-                            .any(|lit| !lit.value.is_empty() && !lit.value.as_bytes().contains(&0))
-                    });
-                    if inserting_literals {
-                        let literals_table_empty: bool = tx.query_row(
-                            "SELECT NOT EXISTS(SELECT 1 FROM payload_literals)",
-                            [],
-                            |row| row.get(0),
-                        )?;
-                        if literals_table_empty {
-                            tx.prepare_cached(LITERAL_INSERT_SQL)?.discard();
-                            tx.execute_batch("DROP INDEX IF EXISTS idx_payload_literals_value")?;
-                            true
-                        } else {
-                            false
+        let mut values = TextIds::open_bulk(&tx, LITERAL_VALUES)?;
+        {
+            let _charge = charge(&mut spent.fts);
+            Self::widen_fts_buffers_of_an_empty_store(&tx)?;
+        }
+
+        if let Some(stage) = staged {
+            Self::write_staged_payloads_tx(
+                &tx,
+                stage,
+                gen_id,
+                full_rewrite,
+                &carry,
+                &deleted,
+                &open_rows,
+                &mut path_ids,
+                &mut member_files,
+                &mut symbols,
+                &mut values,
+                spent,
+            )?;
+        } else {
+            // The serializer threads, started once for the whole write and only
+            // when there is more than one extraction and more than one thread to
+            // give it. `job_tx` and `done_tx` are moved into the scope below, so
+            // they are dropped when it ends on any path, which is what stops the
+            // threads; the scope joins them before the write goes on.
+            let threads = tuning.threads.min(fresh.len());
+            let (job_tx, job_rx) = mpsc::channel::<PayloadJob<'_>>();
+            let job_rx = Mutex::new(job_rx);
+            let (done_tx, done_rx) = mpsc::channel::<PayloadDone>();
+            std::thread::scope(|scope| -> Result<()> {
+                let job_tx = job_tx;
+                let mut handles = Vec::new();
+                if threads > 1 {
+                    // Starting and joining the threads is serialization machinery
+                    // and is charged to `serialize` with the work it exists for;
+                    // left out, it would be an unattributed remainder that grows
+                    // with the thread count and with the load the OS is under.
+                    let _charge = charge(&mut spent.serialize);
+                    for number in 0..threads {
+                        let done = done_tx.clone();
+                        let jobs = &job_rx;
+                        let serialize = tuning.serialize;
+                        // A thread the OS will not give is not an error: the write
+                        // goes on with the threads it has, or inline with none.
+                        match std::thread::Builder::new()
+                            .name(format!("devmap-payload-{number}"))
+                            .spawn_scoped(scope, move || payload_worker(jobs, done, serialize))
+                        {
+                            Ok(handle) => handles.push(handle),
+                            Err(_) => break,
                         }
-                    } else {
-                        false
                     }
+                }
+                drop(done_tx);
+                let mut feed = if handles.is_empty() {
+                    PayloadFeed::Inline {
+                        serialize: tuning.serialize,
+                        fresh: &fresh,
+                    }
+                } else {
+                    PayloadFeed::Windowed(PayloadWindow {
+                        jobs: &job_tx,
+                        done: &done_rx,
+                        fresh: &fresh,
+                        window: PAYLOAD_WINDOW_PER_THREAD * handles.len(),
+                        budget: tuning.window_bytes,
+                        next_dispatch: 0,
+                        held_bytes: 0,
+                        arrived: BTreeMap::new(),
+                    })
                 };
-                let loop_result = (|| -> Result<()> {
+                let inserted = (|| -> Result<()> {
                     for (index, extraction) in fresh.iter().copied().enumerate() {
                         // The documents of the next extraction in order. See
                         // `save_generation_tuned` for why the thread waiting here
@@ -1743,13 +1948,18 @@ impl Store {
                         let route_sites_bytes = route_sites
                             .as_ref()
                             .map(|s| i64::try_from(s.source_bytes).unwrap_or(i64::MAX));
-                        let file_id =
-                            Self::ensure_path_id_cached(&tx, &mut path_ids, &extraction.file_path)?;
+                        let file_id = {
+                            let _charge = charge(&mut spent.payloads);
+                            Self::ensure_path_id_cached(&tx, &mut path_ids, &extraction.file_path)?
+                        };
                         // The identity this payload was produced with, so a stored
                         // row is usable as a cache fallback without discarding the
                         // staleness guarantee the cache key exists to enforce (SC8).
                         // Since v17 it is also the payload's own key.
-                        let identity = devmap_extract::cache::CacheKey::for_extraction(extraction);
+                        let identity = {
+                            let _charge = charge(&mut spent.payloads);
+                            devmap_extract::cache::CacheKey::for_extraction(extraction)
+                        };
                         let (payload_id, payload_state) = {
                             let _charge = charge(&mut spent.payloads);
                             Self::ensure_payload_id(
@@ -1777,6 +1987,8 @@ impl Store {
                             payload_state,
                             extraction,
                             route_sites.as_ref(),
+                            &mut symbols,
+                            &mut values,
                             spent,
                         )?;
                         // This file's membership as a delta: nothing when its open
@@ -1791,13 +2003,13 @@ impl Store {
                                     if let Some((row_id, _)) = existing {
                                         tx.prepare_cached(
                                             "UPDATE file_rows SET valid_to = ?2
-                                              WHERE row_id = ?1 AND valid_to IS NULL",
+                                                  WHERE row_id = ?1 AND valid_to IS NULL",
                                         )?
                                         .execute(params![row_id, gen_id])?;
                                     }
                                     tx.prepare_cached(
                                         "INSERT INTO file_rows (file_id, payload_id, valid_from)
-                                         VALUES (?1, ?2, ?3)",
+                                             VALUES (?1, ?2, ?3)",
                                     )?
                                     .execute(params![file_id, payload_id, gen_id])?;
                                 }
@@ -1806,46 +2018,38 @@ impl Store {
                     }
                     Ok(())
                 })();
-                if rebuild_literals_index {
-                    let _charge = charge(&mut spent.literals);
-                    let _ = tx
-                        .prepare_cached(LITERAL_INSERT_SQL)
-                        .map(|stmt| stmt.discard());
-                    if loop_result.is_ok() {
-                        tx.execute_batch(
-                            "CREATE INDEX IF NOT EXISTS idx_payload_literals_value
-                                ON payload_literals (value)",
-                        )?;
+                // However the inserts ended: nothing more is handed out, the job
+                // channel is closed so the threads stop, and every one of them is
+                // joined (a panic of its own, outside the serializer's catch, is
+                // remembered and fails the write after all are joined). Joining is
+                // charged with the rest of the serialization machinery.
+                feed.discard_arrived();
+                drop(feed);
+                drop(job_tx);
+                let mut thread_panicked = false;
+                {
+                    let _charge = charge(&mut spent.serialize);
+                    for handle in handles {
+                        thread_panicked |= handle.join().is_err();
                     }
                 }
-                loop_result
-            })();
-            // However the inserts ended: nothing more is handed out, the job
-            // channel is closed so the threads stop, and every one of them is
-            // joined (a panic of its own, outside the serializer's catch, is
-            // remembered and fails the write after all are joined). Joining is
-            // charged with the rest of the serialization machinery.
-            feed.discard_arrived();
-            drop(feed);
-            drop(job_tx);
-            let mut thread_panicked = false;
-            {
-                let _charge = charge(&mut spent.serialize);
-                for handle in handles {
-                    thread_panicked |= handle.join().is_err();
+                // Results the threads sent after the last one was consumed are
+                // dropped here, on the same guarded path as the arrived ones.
+                while let Ok((_, outcome)) = done_rx.try_recv() {
+                    discard(outcome);
                 }
-            }
-            // Results the threads sent after the last one was consumed are
-            // dropped here, on the same guarded path as the arrived ones.
-            while let Ok((_, outcome)) = done_rx.try_recv() {
-                discard(outcome);
-            }
-            inserted?;
-            if thread_panicked {
-                return Err(refusal("a payload serializer thread panicked"));
-            }
-            Ok(())
-        })?;
+                inserted?;
+                if thread_panicked {
+                    return Err(refusal("a payload serializer thread panicked"));
+                }
+                Ok(())
+            })?;
+        }
+
+        {
+            let _charge = charge(&mut spent.literals);
+            values.finish(&tx)?;
+        }
 
         // Retire the membership this generation does not keep: every row that
         // was open before the write and names a file that is neither carried nor
@@ -1868,7 +2072,8 @@ impl Store {
         let files_membership_changed = !deleted.is_empty()
             || member_files.len() != open_rows.len()
             || member_files.iter().any(|id| !open_rows.contains_key(id));
-        let fresh_cmp = if !opts.verify_every_row
+        let fresh_cmp = if staged.is_none()
+            && !opts.verify_every_row
             && !full_rewrite
             && prev_gen.is_some()
             && !files_membership_changed
@@ -2008,7 +2213,7 @@ impl Store {
         let mut kind_labels: std::collections::HashMap<EdgeKind, String> =
             std::collections::HashMap::new();
         let edge_charge = charge(&mut spent.edges);
-        for edge in &resolution.edges {
+        for edge in resolution.edges_iter() {
             kind_labels
                 .entry(edge.edge_kind)
                 .or_insert_with(|| format!("{:?}", edge.edge_kind));
@@ -2022,6 +2227,9 @@ impl Store {
         // back automatically to the full-workspace digest and comparison loop.
         let trust_affected_resolution_scope = self
             .trust_affected_resolution_scope
+            .swap(false, std::sync::atomic::Ordering::AcqRel);
+        let scoped_resolution_slice = self
+            .scoped_resolution_slice
             .swap(false, std::sync::atomic::Ordering::AcqRel);
         let can_try_scoped_digests =
             scope_by_digest && trust_affected_resolution_scope && stale_identity.is_empty();
@@ -2067,9 +2275,9 @@ impl Store {
                 .map(|digest| digest.rows)
                 .fold(0u64, u64::saturating_add);
             let total_edges: i64 =
-                tx.query_row("SELECT COUNT(*) FROM edge_rows", [], |row| row.get(0))?;
+                tx.query_row("SELECT COUNT(*) FROM edge_facts", [], |row| row.get(0))?;
             let closed_edges: i64 = tx.query_row(
-                "SELECT COUNT(*) FROM edge_rows WHERE valid_to IS NOT NULL",
+                "SELECT COUNT(*) FROM edge_facts WHERE valid_to IS NOT NULL",
                 [],
                 |row| row.get(0),
             )?;
@@ -2077,25 +2285,28 @@ impl Store {
             if actual_live_edges == expected_live_edges {
                 let mut scoped_entries: Vec<(usize, u32, u32)> = Vec::new();
                 let mut scoped_ord: u32 = 0;
-                for (index, edge) in resolution.edges.iter().enumerate() {
+                let mut unexpected_out_of_scope_edge = false;
+                for (index, edge) in resolution.edges_iter().enumerate() {
                     if !deleted.is_empty()
-                        && (deleted.contains(&edge.source_file)
-                            || deleted.contains(&edge.target_file))
+                        && (deleted.contains(edge.source_file)
+                            || deleted.contains(edge.target_file))
                     {
                         continue;
                     }
                     scoped_ord += 1;
-                    if scoped_paths.contains(edge.source_file.as_str()) {
+                    if scoped_paths.contains(edge.source_file) {
                         let src_f_id =
-                            Self::ensure_path_id_cached(&tx, &mut path_ids, &edge.source_file)?;
+                            Self::ensure_path_id_cached(&tx, &mut path_ids, edge.source_file)?;
                         let tgt_f_id =
-                            Self::ensure_path_id_cached(&tx, &mut path_ids, &edge.target_file)?;
+                            Self::ensure_path_id_cached(&tx, &mut path_ids, edge.target_file)?;
                         scoped_file_ids.insert(src_f_id);
                         scoped_entries.push((index, src_f_id, tgt_f_id));
                         fresh_edge_digests
                             .entry(src_f_id)
                             .or_default()
-                            .absorb(&edge_tuple(edge, &kind_labels, src_f_id, tgt_f_id));
+                            .absorb(&edge_tuple_ref(edge, &kind_labels, src_f_id, tgt_f_id));
+                    } else if scoped_resolution_slice && edge.edge_kind != EdgeKind::WiredTo {
+                        unexpected_out_of_scope_edge = true;
                     }
                 }
                 let stored_scoped_edges: u64 = scoped_file_ids
@@ -2110,9 +2321,18 @@ impl Store {
                 let expected_total_edges = expected_live_edges
                     .saturating_sub(stored_scoped_edges)
                     .saturating_add(fresh_scoped_edges);
-                if u64::from(scoped_ord) == expected_total_edges {
+                let scoped_edge_count_matches = if scoped_resolution_slice {
+                    !unexpected_out_of_scope_edge && u32::try_from(expected_total_edges).is_ok()
+                } else {
+                    u64::from(scoped_ord) == expected_total_edges
+                };
+                if scoped_edge_count_matches {
                     used_scoped_edge_digests = true;
-                    edge_ord = scoped_ord;
+                    edge_ord = if scoped_resolution_slice {
+                        u32::try_from(expected_total_edges).unwrap_or(u32::MAX)
+                    } else {
+                        scoped_ord
+                    };
                     let mut changed_scoped_files: Vec<u32> = Vec::new();
                     for &fid in &scoped_file_ids {
                         let stored = stored_edge_digests.get(&fid).copied().unwrap_or_default();
@@ -2131,8 +2351,8 @@ impl Store {
                             if !changed_set.contains(&src_f_id) {
                                 return None;
                             }
-                            Some(edge_tuple(
-                                &resolution.edges[edge_idx],
+                            Some(edge_tuple_ref(
+                                resolution.edge_at(edge_idx),
                                 &kind_labels,
                                 src_f_id,
                                 tgt_f_id,
@@ -2144,7 +2364,7 @@ impl Store {
                             .iter()
                             .map(|(_, src_f_id, _)| !changed_set.contains(src_f_id))
                             .collect();
-                        let mut close_edges: Vec<i64> = Vec::new();
+                        let mut closed_edges: Vec<i64> = Vec::new();
                         for chunk in changed_scoped_files.chunks(SCOPED_IN_CHUNK_SIZE) {
                             let sql = format!(
                                 "SELECT edge_id, source_file_id, target_file_id, source_symbol,
@@ -2177,49 +2397,25 @@ impl Store {
                                     scoped_identity,
                                 );
                                 if !still_valid {
-                                    close_edges.push(edge_id);
+                                    closed_edges.push(edge_id);
                                 }
                             }
                         }
-                        let mut close = tx.prepare_cached(
-                            "UPDATE edge_rows SET valid_to = ?2 WHERE edge_id = ?1 AND valid_to IS NULL",
-                        )?;
-                        for edge_id in &close_edges {
-                            close.execute(params![edge_id, gen_id])?;
-                        }
-                        let mut insert = tx.prepare_cached(
-                            "INSERT INTO edge_rows (source_file_id, target_file_id, source_symbol,
-                                                    target_symbol, edge_kind, confidence, resolution,
-                                                    candidate_total, valid_from, valid_to)
-                             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, NULL)",
-                        )?;
-                        let mut inserted_count = 0usize;
-                        for (slot, &(edge_idx, src_f_id, tgt_f_id)) in
-                            scoped_entries.iter().enumerate()
-                        {
-                            if scoped_matched[slot] {
-                                continue;
-                            }
-                            let tuple = edge_tuple(
-                                &resolution.edges[edge_idx],
-                                &kind_labels,
-                                src_f_id,
-                                tgt_f_id,
-                            );
-                            insert.execute(params![
-                                tuple.source_file_id,
-                                tuple.target_file_id,
-                                tuple.source_symbol.as_ref(),
-                                tuple.target_symbol.as_ref(),
-                                tuple.edge_kind.as_ref(),
-                                f64::from_bits(tuple.confidence),
-                                tuple.resolution.as_deref(),
-                                tuple.candidate_total,
-                                gen_id,
-                            ])?;
-                            inserted_count += 1;
-                        }
-                        edges_changed = !close_edges.is_empty() || inserted_count > 0;
+                        close_edges(&tx, &closed_edges, gen_id)?;
+                        let rows = scoped_entries
+                            .iter()
+                            .enumerate()
+                            .filter(|(slot, _)| !scoped_matched[*slot])
+                            .map(|(_, &(edge_idx, src_f_id, tgt_f_id))| {
+                                edge_tuple_ref(
+                                    resolution.edge_at(edge_idx),
+                                    &kind_labels,
+                                    src_f_id,
+                                    tgt_f_id,
+                                )
+                            });
+                        let inserted_count = insert_edges(&tx, &mut symbols, rows, gen_id)?;
+                        edges_changed = !closed_edges.is_empty() || inserted_count > 0;
                         if edges_changed {
                             for &fid in &changed_scoped_files {
                                 if let Some(path) = tx
@@ -2239,6 +2435,11 @@ impl Store {
         }
 
         if !used_scoped_edge_digests {
+            if scoped_resolution_slice {
+                return Err(refusal(
+                    "scoped resolution slice cannot fall back to full edge diff without full corpus edges",
+                ));
+            }
             // Which edges are in this generation at all, and under which path ids.
             //
             // `None` is the one owner of "not in this generation": deleted paths are
@@ -2247,15 +2448,15 @@ impl Store {
             // computed before the deletion. Every pass below reads this rather than
             // re-asking `deleted`, so they cannot come to disagree about which edges
             // they are talking about.
-            edge_ids = Vec::with_capacity(resolution.edges.len());
+            edge_ids = Vec::with_capacity(resolution.edges_len());
             edge_ord = 0;
-            for edge in &resolution.edges {
-                if deleted.contains(&edge.source_file) || deleted.contains(&edge.target_file) {
+            for edge in resolution.edges_iter() {
+                if deleted.contains(edge.source_file) || deleted.contains(edge.target_file) {
                     edge_ids.push(None);
                     continue;
                 }
-                let src_f_id = Self::ensure_path_id_cached(&tx, &mut path_ids, &edge.source_file)?;
-                let tgt_f_id = Self::ensure_path_id_cached(&tx, &mut path_ids, &edge.target_file)?;
+                let src_f_id = Self::ensure_path_id_cached(&tx, &mut path_ids, edge.source_file)?;
+                let tgt_f_id = Self::ensure_path_id_cached(&tx, &mut path_ids, edge.target_file)?;
                 edge_ids.push(Some((src_f_id, tgt_f_id)));
                 edge_ord += 1;
             }
@@ -2264,14 +2465,14 @@ impl Store {
             // each. Computed on every build and not only on scoped ones: it is what
             // the *next* build compares against, so a build that skipped it would
             // cost the following one the whole saving.
-            for (index, edge) in resolution.edges.iter().enumerate() {
+            for (index, edge) in resolution.edges_iter().enumerate() {
                 let Some((src_f_id, tgt_f_id)) = edge_ids[index] else {
                     continue;
                 };
                 fresh_edge_digests
                     .entry(src_f_id)
                     .or_default()
-                    .absorb(&edge_tuple(edge, &kind_labels, src_f_id, tgt_f_id));
+                    .absorb(&edge_tuple_ref(edge, &kind_labels, src_f_id, tgt_f_id));
             }
             // How many rows each of those files *actually* has live, asked of the
             // rows rather than of the record.
@@ -2311,9 +2512,9 @@ impl Store {
                 // Compute live edge count via covering indexes (`idx_edge_rows_source`
                 // and `idx_edge_rows_closed`) to avoid a full table scan of `edge_rows`.
                 let total_edges: i64 =
-                    tx.query_row("SELECT COUNT(*) FROM edge_rows", [], |row| row.get(0))?;
+                    tx.query_row("SELECT COUNT(*) FROM edge_facts", [], |row| row.get(0))?;
                 let closed_edges: i64 = tx.query_row(
-                    "SELECT COUNT(*) FROM edge_rows WHERE valid_to IS NOT NULL",
+                    "SELECT COUNT(*) FROM edge_facts WHERE valid_to IS NOT NULL",
                     [],
                     |row| row.get(0),
                 )?;
@@ -2326,7 +2527,7 @@ impl Store {
                         .map(|file_id| (*file_id, 0))
                         .collect();
                     let mut stmt =
-                        tx.prepare("SELECT source_file_id FROM edge_rows WHERE valid_to IS NULL")?;
+                        tx.prepare("SELECT source_file_id FROM edge_facts WHERE valid_to IS NULL")?;
                     let mut rows = stmt.query([])?;
                     while let Some(row) = rows.next()? {
                         // A file this build resolved nothing for is not a candidate to
@@ -2381,19 +2582,19 @@ impl Store {
                 if unchanged_edge_files.contains(&src_f_id) {
                     return None;
                 }
-                Some(edge_tuple(
-                    &resolution.edges[index],
+                Some(edge_tuple_ref(
+                    resolution.edge_at(index),
                     &kind_labels,
                     src_f_id,
                     tgt_f_id,
                 ))
             };
             let (edge_buckets, edge_chain) =
-                bucket_identities(resolution.edges.len(), edge_identity);
+                bucket_identities(resolution.edges_len(), edge_identity);
             // Pre-claimed rather than left false: an unchanged file's rows are
             // already valid, so the insert loop below must not write them again,
             // and it skips exactly what is marked here.
-            let mut edge_matched: Vec<bool> = (0..resolution.edges.len())
+            let mut edge_matched: Vec<bool> = (0..resolution.edges_len())
                 .map(|index| {
                     edge_ids[index]
                         .is_some_and(|(src_f_id, _)| unchanged_edge_files.contains(&src_f_id))
@@ -2403,7 +2604,7 @@ impl Store {
             // The rows already valid, streamed rather than materialised: the probe
             // key is built per row and dropped, so the peak is this map plus the
             // ids that need closing, not a second copy of the generation.
-            let mut close_edges: Vec<i64> = Vec::new();
+            let mut closed_edges: Vec<i64> = Vec::new();
             {
                 let mut process_edge_row = |row: &rusqlite::Row<'_>| -> Result<()> {
                     let source_file_id: u32 = row.get(1)?;
@@ -2437,7 +2638,7 @@ impl Store {
                         edge_identity,
                     );
                     if !still_valid {
-                        close_edges.push(edge_id);
+                        closed_edges.push(edge_id);
                     }
                     Ok(())
                 };
@@ -2488,51 +2689,28 @@ impl Store {
                 }
             }
             {
-                let mut close = tx.prepare_cached(
-                    "UPDATE edge_rows SET valid_to = ?2 WHERE edge_id = ?1 AND valid_to IS NULL",
-                )?;
-                for edge_id in &close_edges {
-                    close.execute(params![edge_id, gen_id])?;
-                }
-                // `prepare_cached` so this 10-parameter INSERT is compiled once per
-                // transaction rather than once per edge. It is the writer's
-                // highest-frequency statement on a cold build — one execution per
-                // resolved edge, 102,083 of them here — and on an incremental build
-                // it now runs for the delta alone.
-                let mut insert = tx.prepare_cached(
-                    "INSERT INTO edge_rows (source_file_id, target_file_id, source_symbol,
-                                        target_symbol, edge_kind, confidence, resolution,
-                                        candidate_total, valid_from, valid_to)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, NULL)",
-                )?;
+                close_edges(&tx, &closed_edges, gen_id)?;
                 // In emission order, and only the copies the live set did not
                 // already supply: a tuple wanted three times and valid twice is
                 // inserted once, at the position of its first occurrence.
-                let mut inserted_count = 0usize;
-                for (index, edge) in resolution.edges.iter().enumerate() {
-                    let Some((src_f_id, tgt_f_id)) = edge_ids[index] else {
-                        continue;
-                    };
-                    if edge_matched[index] {
-                        continue;
+                let fresh_edges = || {
+                    (0..resolution.edges_len()).filter_map(|index| {
+                        let ids = edge_ids[index]?;
+                        (!edge_matched[index]).then_some((index, ids))
+                    })
+                };
+                let rows = fresh_edges().map(|(index, (src_f_id, tgt_f_id))| {
+                    edge_tuple_ref(resolution.edge_at(index), &kind_labels, src_f_id, tgt_f_id)
+                });
+                let inserted_count = insert_edges(&tx, &mut symbols, rows, gen_id)?;
+                for (index, _) in fresh_edges() {
+                    let path = resolution.edge_at(index).source_file;
+                    if !changed_edge_source_paths.contains(path) {
+                        changed_edge_source_paths.insert(path.to_string());
                     }
-                    let tuple = edge_tuple(edge, &kind_labels, src_f_id, tgt_f_id);
-                    insert.execute(params![
-                        tuple.source_file_id,
-                        tuple.target_file_id,
-                        tuple.source_symbol.as_ref(),
-                        tuple.target_symbol.as_ref(),
-                        tuple.edge_kind.as_ref(),
-                        f64::from_bits(tuple.confidence),
-                        tuple.resolution.as_deref(),
-                        tuple.candidate_total,
-                        gen_id,
-                    ])?;
-                    inserted_count += 1;
-                    changed_edge_source_paths.insert(edge.source_file.clone());
                 }
-                edges_changed = !close_edges.is_empty() || inserted_count > 0;
-                if !close_edges.is_empty() {
+                edges_changed = !closed_edges.is_empty() || inserted_count > 0;
+                if !closed_edges.is_empty() {
                     for (&fid, digest) in &stored_edge_digests {
                         if digest.rows > 0 && !unchanged_edge_files.contains(&fid) {
                             if let Some(path) = tx
@@ -2654,8 +2832,13 @@ impl Store {
         }
         // A resolution budget that degraded candidate lists. Read off the
         // ledger rows this write is about to store, so the gap and the rows it
-        // describes are one fact.
-        for budget in resolution.budget_gaps() {
+        // describes are one fact. A streamed ledger is not in `resolution`, whose
+        // own list is then empty; its sidecar counted the same rows.
+        let budget_gaps = match &sidecars.streamed_unresolved {
+            Some(streamed) => streamed.analysis_summary().budget_gaps.clone(),
+            None => resolution.budget_gaps_view(),
+        };
+        for budget in budget_gaps {
             gap_rows.push((
                 crate::coverage::GAP_RESOLUTION_BUDGET.to_string(),
                 format!("resolve:{}", budget.limit),
@@ -2802,6 +2985,7 @@ impl Store {
         // v36: normalized architectural layers, subsystems, file membership,
         // and cross-subsystem edges so live queries never read `analysis_json`.
         let (arch_layer_ranks, arch_subsystem_layers) = {
+            let _charge = charge(&mut spent.architecture);
             let mut carried_arch = None;
             if scope_by_digest
                 && !edges_changed
@@ -2902,7 +3086,7 @@ impl Store {
             } else {
                 let mut arch = match opts.architecture {
                     Some(arch) => arch,
-                    None => crate::architecture::derive_generation_architecture(
+                    None => crate::architecture::derive_generation_architecture_view(
                         gen_id,
                         extractions,
                         resolution,
@@ -3024,15 +3208,15 @@ impl Store {
         let mut unresolved_changed = true;
         {
             let _charge = charge(&mut spent.unresolved);
-            if can_try_scoped_digests {
+            if can_try_scoped_digests && sidecars.streamed_unresolved.is_none() {
                 let expected_live_unresolved: u64 = stored_unresolved_digests
                     .values()
                     .map(|digest| digest.rows)
                     .fold(0u64, u64::saturating_add);
                 let total_unresolved: i64 =
-                    tx.query_row("SELECT COUNT(*) FROM unresolved_rows", [], |row| row.get(0))?;
+                    tx.query_row("SELECT COUNT(*) FROM ledger_rows", [], |row| row.get(0))?;
                 let closed_unresolved: i64 = tx.query_row(
-                    "SELECT COUNT(*) FROM unresolved_rows WHERE valid_to IS NOT NULL",
+                    "SELECT COUNT(*) FROM ledger_rows WHERE valid_to IS NOT NULL",
                     [],
                     |row| row.get(0),
                 )?;
@@ -3041,12 +3225,12 @@ impl Store {
                 if actual_live_unresolved == expected_live_unresolved {
                     let mut scoped_entries: Vec<(usize, u32)> = Vec::new();
                     let mut scratch = String::new();
-                    for (index, unresolved) in resolution.unresolved.iter().enumerate() {
-                        if scoped_paths.contains(unresolved.source_file.as_str()) {
+                    for (index, unresolved) in resolution.unresolved_iter().enumerate() {
+                        if scoped_paths.contains(unresolved.source_file) {
                             let file_id = Self::ensure_path_id_cached(
                                 &tx,
                                 &mut path_ids,
-                                unresolved.source_file.as_str(),
+                                unresolved.source_file,
                             )?;
                             scoped_file_ids.insert(file_id);
                             scoped_entries.push((index, file_id));
@@ -3070,7 +3254,12 @@ impl Store {
                     let expected_total_unresolved = expected_live_unresolved
                         .saturating_sub(stored_scoped_unresolved)
                         .saturating_add(fresh_scoped_unresolved);
-                    if resolution.unresolved.len() as u64 == expected_total_unresolved {
+                    let scoped_unresolved_count_matches = if scoped_resolution_slice {
+                        fresh_scoped_unresolved == resolution.unresolved_len() as u64
+                    } else {
+                        resolution.unresolved_len() as u64 == expected_total_unresolved
+                    };
+                    if scoped_unresolved_count_matches {
                         used_scoped_unresolved_digests = true;
                         let mut changed_scoped_files: Vec<u32> = Vec::new();
                         for &fid in &scoped_file_ids {
@@ -3091,7 +3280,6 @@ impl Store {
                         } else {
                             let changed_set: std::collections::HashSet<u32> =
                                 changed_scoped_files.iter().copied().collect();
-                            const UNASSIGNED: i64 = i64::MIN;
                             const UNASSIGNED_SLOT: u32 = u32::MAX;
                             let mut slot_of_text: std::collections::HashMap<std::rc::Rc<str>, u32> =
                                 std::collections::HashMap::new();
@@ -3138,8 +3326,8 @@ impl Store {
                                         continue;
                                     }
                                     use std::fmt::Write as _;
-                                    let unresolved = &resolution.unresolved[unres_idx];
-                                    let reason_slot = match unresolved.resolution.as_ref() {
+                                    let unresolved = resolution.unresolved_at(unres_idx);
+                                    let reason_slot = match unresolved.resolution {
                                         devmap_resolve::model::Resolution::Unresolved {
                                             reason,
                                         } => {
@@ -3177,61 +3365,22 @@ impl Store {
                                     )?;
                                 }
                             }
-                            let mut slot_ids: Vec<i64> = vec![UNASSIGNED; slot_text.len()];
-                            if !slot_text.is_empty() {
-                                if slot_text.len() <= INCREMENTAL_TEXT_LOOKUP_LIMIT {
-                                    let mut lookup = tx.prepare_cached(
-                                        "SELECT id FROM unresolved_texts WHERE text = ?1",
-                                    )?;
-                                    for (slot, text) in slot_text.iter().enumerate() {
-                                        if let Some(id) = lookup
-                                            .query_row(params![text.as_ref()], |row| {
-                                                row.get::<_, i64>(0)
-                                            })
-                                            .optional()?
-                                        {
-                                            slot_ids[slot] = id;
-                                        }
-                                    }
-                                } else {
-                                    let mut stmt =
-                                        tx.prepare("SELECT id, text FROM unresolved_texts")?;
-                                    let mut rows = stmt.query([])?;
-                                    while let Some(row) = rows.next()? {
-                                        let text = row.get_ref(1)?.as_str()?;
-                                        if let Some(slot) = slot_of_text.get(text) {
-                                            slot_ids[*slot as usize] = row.get(0)?;
-                                        }
-                                    }
-                                }
-                                let mut fresh_slots: Vec<u32> = (0..slot_text.len() as u32)
-                                    .filter(|slot| slot_ids[*slot as usize] == UNASSIGNED)
-                                    .collect();
-                                fresh_slots.sort_unstable_by(|left, right| {
-                                    slot_text[*left as usize].cmp(&slot_text[*right as usize])
-                                });
-                                insert_fresh_texts(&tx, &slot_text, &fresh_slots, &mut slot_ids)?;
-                            }
+                            let slot_ids = intern_slot_texts(&tx, &mut symbols, &slot_text)?;
                             let scoped_identity = |slot_idx: usize| -> Option<UnresolvedTuple<'_>> {
                                 let (unres_idx, fid) = scoped_entries[slot_idx];
                                 if !changed_set.contains(&fid) {
                                     return None;
                                 }
-                                let unresolved = &resolution.unresolved[unres_idx];
+                                let unresolved = resolution.unresolved_at(unres_idx);
                                 Some(UnresolvedTuple {
                                     source_file_id: fid,
                                     source_symbol: std::borrow::Cow::Borrowed(
-                                        unresolved.source_symbol.as_str(),
+                                        unresolved.source_symbol,
                                     ),
-                                    callee_name: std::borrow::Cow::Borrowed(
-                                        unresolved.callee_name.as_str(),
-                                    ),
+                                    callee_name: std::borrow::Cow::Borrowed(unresolved.callee_name),
                                     reason_id: slot_ids[reason_slots[slot_idx] as usize],
                                     classification_id: slot_ids[class_slots[slot_idx] as usize],
-                                    receiver: unresolved
-                                        .receiver
-                                        .as_deref()
-                                        .map(std::borrow::Cow::Borrowed),
+                                    receiver: unresolved.receiver.map(std::borrow::Cow::Borrowed),
                                 })
                             };
                             let (ledger_buckets, ledger_chain) =
@@ -3276,37 +3425,25 @@ impl Store {
                                     }
                                 }
                             }
-                            let mut close = tx.prepare_cached(
-                                "UPDATE unresolved_rows SET valid_to = ?2
-                                  WHERE unresolved_id = ?1 AND valid_to IS NULL",
-                            )?;
-                            for unresolved_id in &close_rows {
-                                close.execute(params![unresolved_id, gen_id])?;
-                            }
-                            let mut inserted_count = 0usize;
-                            let stmt = BoundStmt::prepare(&tx, UNRESOLVED_INSERT_SQL)?;
-                            let valid_from = i64::from(gen_id);
-                            for (slot_idx, still_valid) in ledger_matched.iter().enumerate() {
-                                if *still_valid {
-                                    continue;
-                                }
-                                let Some(tuple) = scoped_identity(slot_idx) else {
-                                    continue;
-                                };
-                                stmt.bind_i64(1, i64::from(tuple.source_file_id))?;
-                                stmt.bind_text(2, tuple.source_symbol.as_ref())?;
-                                stmt.bind_text(3, tuple.callee_name.as_ref())?;
-                                stmt.bind_i64(4, tuple.reason_id)?;
-                                stmt.bind_i64(5, tuple.classification_id)?;
-                                match tuple.receiver.as_deref() {
-                                    Some(receiver) => stmt.bind_text(6, receiver)?,
-                                    None => stmt.bind_null(6)?,
-                                }
-                                stmt.bind_i64(7, valid_from)?;
-                                stmt.step_done()?;
-                                inserted_count += 1;
-                            }
-                            unresolved_changed = !close_rows.is_empty() || inserted_count > 0;
+                            close_ledger_rows(&tx, &close_rows, gen_id)?;
+                            let rows = ledger_matched
+                                .iter()
+                                .enumerate()
+                                .filter(|(_, still_valid)| !**still_valid)
+                                .map(|(slot_idx, _)| {
+                                    let (unres_idx, fid) = scoped_entries[slot_idx];
+                                    let unresolved = resolution.unresolved_at(unres_idx);
+                                    LedgerRow {
+                                        source_file_id: fid,
+                                        source_symbol: unresolved.source_symbol,
+                                        callee_name: unresolved.callee_name,
+                                        receiver: unresolved.receiver,
+                                        reason_id: slot_ids[reason_slots[slot_idx] as usize],
+                                        classification_id: slot_ids[class_slots[slot_idx] as usize],
+                                    }
+                                });
+                            let inserted = insert_ledger_rows(&tx, &mut symbols, rows, gen_id)?;
+                            unresolved_changed = !close_rows.is_empty() || inserted > 0;
                         }
                     } else {
                         fresh_unresolved_digests.clear();
@@ -3315,6 +3452,11 @@ impl Store {
             }
 
             if !used_scoped_unresolved_digests {
+                if scoped_resolution_slice {
+                    return Err(refusal(
+                        "scoped resolution slice cannot fall back to full unresolved diff without full corpus unresolved list",
+                    ));
+                }
                 // 12,424 ledger tuples of this repository occur more than once in
                 // one generation (36,600 rows), so this is a multiset too — and
                 // `matched`, one bit a row, is what makes it one.
@@ -3383,14 +3525,14 @@ impl Store {
                 // incremental writes can fold per-file digests directly from
                 // in-memory strings and skip touching `unresolved_texts` for
                 // unchanged files.
-                let mut source_ids: Vec<u32> = Vec::with_capacity(resolution.unresolved.len());
+                let mut source_ids: Vec<u32> = Vec::with_capacity(resolution.unresolved_len());
                 {
                     // Consecutive rows overwhelmingly share a source file — the
                     // resolver emits per file — so one remembered path answers
                     // almost every lookup without hashing forty bytes again.
                     let mut last_path: Option<(&str, u32)> = None;
-                    for unresolved in &resolution.unresolved {
-                        let path = unresolved.source_file.as_str();
+                    for unresolved in resolution.unresolved_iter() {
+                        let path = unresolved.source_file;
                         let file_id = match last_path {
                             Some((seen, id)) if seen == path => id,
                             _ => {
@@ -3410,79 +3552,272 @@ impl Store {
                     fresh_unresolved_digests = fold_unresolved_digests(&source_ids, resolution);
                 }
 
-                // Global live-row count check via covering indexes (`idx_unresolved_rows_callee`
-                // via SQLite's fast `Count` opcode minus `idx_unresolved_rows_closed`),
-                // falling back to a per-file live-row count scan only on mismatch.
-                let mut unresolved_global_count_matches = false;
-                let mut live_unresolved_rows: std::collections::HashMap<u32, u64> =
-                    std::collections::HashMap::new();
-                if scope_by_digest {
-                    let expected_live_unresolved: u64 = stored_unresolved_digests
-                        .values()
-                        .map(|digest| digest.rows)
-                        .fold(0u64, u64::saturating_add);
-                    let total_unresolved: i64 =
-                        tx.query_row("SELECT COUNT(*) FROM unresolved_rows", [], |row| row.get(0))?;
-                    let closed_unresolved: i64 = tx.query_row(
-                        "SELECT COUNT(*) FROM unresolved_rows WHERE valid_to IS NOT NULL",
-                        [],
-                        |row| row.get(0),
-                    )?;
-                    let actual_live_unresolved =
-                        total_unresolved.saturating_sub(closed_unresolved).max(0) as u64;
-                    if actual_live_unresolved == expected_live_unresolved {
-                        unresolved_global_count_matches = true;
-                    } else {
-                        live_unresolved_rows = fresh_unresolved_digests
-                            .keys()
-                            .map(|file_id| (*file_id, 0))
-                            .collect();
+                if let Some(ref streamed_unresolved) = sidecars.streamed_unresolved {
+                    let ledger_table_empty: bool =
+                        tx.query_row("SELECT NOT EXISTS(SELECT 1 FROM ledger_rows)", [], |row| {
+                            row.get(0)
+                        })?;
+                    symbols.load(&tx)?;
+                    // A `BTreeSet<String>`, so already in the order ids are given in.
+                    let distinct_texts: Vec<&str> = streamed_unresolved
+                        .analysis_summary()
+                        .distinct_ledger_texts
+                        .iter()
+                        .map(String::as_str)
+                        .collect();
+                    let text_id_of: std::collections::HashMap<&str, i64> = distinct_texts
+                        .iter()
+                        .copied()
+                        .zip(intern_ledger_texts(&tx, &mut symbols, &distinct_texts)?)
+                        .collect();
+                    let text_id = |text: &str, what: &str, file: &str| -> Result<i64> {
+                        text_id_of.get(text).copied().ok_or_else(|| {
+                            refusal(format!("missing interned {what} text for {file}"))
+                        })
+                    };
+
+                    let rebuild_ledger_indexes =
+                        ledger_table_empty && streamed_unresolved.total_unresolved() > 0;
+                    if rebuild_ledger_indexes {
+                        drop_ledger_indexes(&tx)?;
+                    }
+
+                    // Chunk by chunk, so the ledger is never whole in memory. Over
+                    // a non-empty table (`devmap build --full` on an existing
+                    // store) each chunk is compared with its files' open rows and
+                    // an unchanged row keeps its `unresolved_id`.
+                    let mut seen_file_ids: std::collections::HashSet<u32> =
+                        std::collections::HashSet::new();
+                    let mut close_rows: Vec<i64> = Vec::new();
+                    let mut inserted = 0usize;
+                    let mut reason_scratch = String::new();
+                    let mut digest_scratch = String::new();
+                    let mut write_chunk = |chunk: &[UnresolvedReference]| -> Result<()> {
+                        use std::fmt::Write as _;
+                        let mut chunk_source_ids: Vec<u32> = Vec::with_capacity(chunk.len());
+                        let mut chunk_reason_ids: Vec<i64> = Vec::with_capacity(chunk.len());
+                        let mut chunk_class_ids: Vec<i64> = Vec::with_capacity(chunk.len());
+                        let mut last_path: Option<(&str, u32)> = None;
+                        for unresolved in chunk {
+                            let path = unresolved.source_file.as_str();
+                            let file_id = match last_path {
+                                Some((seen, id)) if seen == path => id,
+                                _ => {
+                                    let id = Self::ensure_path_id_cached(&tx, &mut path_ids, path)?;
+                                    last_path = Some((path, id));
+                                    id
+                                }
+                            };
+                            seen_file_ids.insert(file_id);
+                            chunk_source_ids.push(file_id);
+                            reason_scratch.clear();
+                            match unresolved.resolution.as_ref() {
+                                devmap_resolve::model::Resolution::Unresolved { reason } => {
+                                    let _ = write!(
+                                        reason_scratch,
+                                        "Unresolved {{ reason: {reason:?} }}"
+                                    );
+                                }
+                                other => {
+                                    let _ = write!(reason_scratch, "{other:?}");
+                                }
+                            }
+                            chunk_reason_ids.push(text_id(&reason_scratch, "reason", path)?);
+                            chunk_class_ids.push(text_id(unresolved.class.label(), "class", path)?);
+                            absorb_unresolved_digest(
+                                &mut fresh_unresolved_digests,
+                                file_id,
+                                UnresolvedRef::from_unresolved(unresolved),
+                                &mut digest_scratch,
+                            );
+                        }
+
+                        let mut chunk_matched = vec![false; chunk.len()];
+                        if !ledger_table_empty {
+                            let chunk_identity = |idx: usize| -> Option<UnresolvedTuple<'_>> {
+                                let u = &chunk[idx];
+                                Some(UnresolvedTuple {
+                                    source_file_id: chunk_source_ids[idx],
+                                    source_symbol: std::borrow::Cow::Borrowed(&u.source_symbol),
+                                    callee_name: std::borrow::Cow::Borrowed(&u.callee_name),
+                                    reason_id: chunk_reason_ids[idx],
+                                    classification_id: chunk_class_ids[idx],
+                                    receiver: u.receiver.as_deref().map(std::borrow::Cow::Borrowed),
+                                })
+                            };
+                            let mut chunk_index: Option<(
+                                std::collections::HashMap<u64, u32>,
+                                Vec<u32>,
+                            )> = None;
+                            let chunk_files: Vec<u32> = chunk_source_ids
+                                .iter()
+                                .copied()
+                                .collect::<std::collections::BTreeSet<u32>>()
+                                .into_iter()
+                                .collect();
+                            for file_chunk in chunk_files.chunks(SCOPED_IN_CHUNK_SIZE) {
+                                let sql = format!(
+                                    "SELECT unresolved_id, source_file_id, source_symbol, callee_name,
+                                            reason_id, classification_id, receiver
+                                       FROM unresolved_rows
+                                      WHERE source_file_id IN ({}) AND valid_to IS NULL",
+                                    placeholders(file_chunk.len()),
+                                );
+                                let mut stmt = tx.prepare(&sql)?;
+                                let mut rows =
+                                    stmt.query(params_from_iter(file_chunk.iter().copied()))?;
+                                while let Some(row) = rows.next()? {
+                                    let live = UnresolvedTuple {
+                                        source_file_id: row.get(1)?,
+                                        source_symbol: std::borrow::Cow::Owned(row.get(2)?),
+                                        callee_name: std::borrow::Cow::Owned(row.get(3)?),
+                                        reason_id: row.get(4)?,
+                                        classification_id: row.get(5)?,
+                                        receiver: row
+                                            .get::<_, Option<String>>(6)?
+                                            .map(std::borrow::Cow::Owned),
+                                    };
+                                    let (buckets, chain) = chunk_index.get_or_insert_with(|| {
+                                        bucket_identities(chunk.len(), chunk_identity)
+                                    });
+                                    if !claim_matching_candidate(
+                                        buckets,
+                                        chain,
+                                        &mut chunk_matched,
+                                        &live,
+                                        chunk_identity,
+                                    ) {
+                                        close_rows.push(row.get(0)?);
+                                    }
+                                }
+                            }
+                        }
+                        let rows = chunk_matched
+                            .iter()
+                            .enumerate()
+                            .filter(|(_, matched)| !**matched)
+                            .map(|(idx, _)| LedgerRow {
+                                source_file_id: chunk_source_ids[idx],
+                                source_symbol: &chunk[idx].source_symbol,
+                                callee_name: &chunk[idx].callee_name,
+                                receiver: chunk[idx].receiver.as_deref(),
+                                reason_id: chunk_reason_ids[idx],
+                                classification_id: chunk_class_ids[idx],
+                            });
+                        inserted += insert_ledger_rows(&tx, &mut symbols, rows, gen_id)?;
+                        Ok(())
+                    };
+                    let mut sql_err: Option<rusqlite::Error> = None;
+                    let stream_res = streamed_unresolved.for_each_chunk(|chunk| {
+                        write_chunk(&chunk).map_err(|error| {
+                            let message = error.to_string();
+                            sql_err = Some(error);
+                            message
+                        })
+                    });
+                    if let Some(err) = sql_err {
+                        return Err(err);
+                    }
+                    stream_res.map_err(refusal)?;
+
+                    if !ledger_table_empty {
+                        // Close any open rows belonging to files that produced no
+                        // unresolved rows in this generation.
                         let mut stmt = tx.prepare(
-                            "SELECT source_file_id FROM unresolved_rows WHERE valid_to IS NULL",
+                            "SELECT unresolved_id, source_file_id
+                               FROM ledger_rows WHERE valid_to IS NULL",
                         )?;
                         let mut rows = stmt.query([])?;
                         while let Some(row) = rows.next()? {
-                            if let Some(count) =
-                                live_unresolved_rows.get_mut(&row.get::<_, u32>(0)?)
-                            {
-                                *count += 1;
+                            if !seen_file_ids.contains(&row.get::<_, u32>(1)?) {
+                                close_rows.push(row.get(0)?);
                             }
                         }
                     }
-                }
-                let unchanged_unresolved_files: std::collections::HashSet<u32> = if scope_by_digest
-                {
-                    fresh_unresolved_digests
-                        .iter()
-                        .filter(|(file_id, fresh)| {
-                            stored_unresolved_digests.get(*file_id) == Some(*fresh)
-                                && (unresolved_global_count_matches
-                                    || live_unresolved_rows.get(*file_id) == Some(&fresh.rows))
-                        })
-                        .map(|(file_id, _)| *file_id)
-                        .collect()
+                    close_ledger_rows(&tx, &close_rows, gen_id)?;
+                    if rebuild_ledger_indexes {
+                        tx.execute_batch(crate::schema::V47_LEDGER_INDEXES)?;
+                    }
+                    unresolved_changed = !close_rows.is_empty() || inserted > 0;
                 } else {
-                    std::collections::HashSet::new()
-                };
+                    // Global live-row count check via covering indexes (`idx_unresolved_rows_callee`
+                    // via SQLite's fast `Count` opcode minus `idx_unresolved_rows_closed`),
+                    // falling back to a per-file live-row count scan only on mismatch.
+                    let mut unresolved_global_count_matches = false;
+                    let mut live_unresolved_rows: std::collections::HashMap<u32, u64> =
+                        std::collections::HashMap::new();
+                    if scope_by_digest {
+                        let expected_live_unresolved: u64 = stored_unresolved_digests
+                            .values()
+                            .map(|digest| digest.rows)
+                            .fold(0u64, u64::saturating_add);
+                        let total_unresolved: i64 =
+                            tx.query_row("SELECT COUNT(*) FROM ledger_rows", [], |row| row.get(0))?;
+                        let closed_unresolved: i64 = tx.query_row(
+                            "SELECT COUNT(*) FROM ledger_rows WHERE valid_to IS NOT NULL",
+                            [],
+                            |row| row.get(0),
+                        )?;
+                        let actual_live_unresolved =
+                            total_unresolved.saturating_sub(closed_unresolved).max(0) as u64;
+                        if actual_live_unresolved == expected_live_unresolved {
+                            unresolved_global_count_matches = true;
+                        } else {
+                            live_unresolved_rows = fresh_unresolved_digests
+                                .keys()
+                                .map(|file_id| (*file_id, 0))
+                                .collect();
+                            let mut stmt = tx.prepare(
+                                "SELECT source_file_id FROM ledger_rows WHERE valid_to IS NULL",
+                            )?;
+                            let mut rows = stmt.query([])?;
+                            while let Some(row) = rows.next()? {
+                                if let Some(count) =
+                                    live_unresolved_rows.get_mut(&row.get::<_, u32>(0)?)
+                                {
+                                    *count += 1;
+                                }
+                            }
+                        }
+                    }
+                    let unchanged_unresolved_files: std::collections::HashSet<u32> =
+                        if scope_by_digest {
+                            fresh_unresolved_digests
+                                .iter()
+                                .filter(|(file_id, fresh)| {
+                                    stored_unresolved_digests.get(*file_id) == Some(*fresh)
+                                        && (unresolved_global_count_matches
+                                            || live_unresolved_rows.get(*file_id)
+                                                == Some(&fresh.rows))
+                                })
+                                .map(|(file_id, _)| *file_id)
+                                .collect()
+                        } else {
+                            std::collections::HashSet::new()
+                        };
 
-                const UNASSIGNED: i64 = i64::MIN;
-                const UNASSIGNED_SLOT: u32 = u32::MAX;
-                let slot_hint = if scope_by_digest {
-                    0
-                } else {
-                    resolution.unresolved.len() / 4
-                };
-                let mut slot_of_text: std::collections::HashMap<std::rc::Rc<str>, u32> =
-                    std::collections::HashMap::with_capacity(slot_hint);
-                let mut slot_text: Vec<std::rc::Rc<str>> = Vec::new();
-                let mut reason_slots: Vec<u32> = vec![UNASSIGNED_SLOT; resolution.unresolved.len()];
-                let mut class_slots: Vec<u32> = vec![UNASSIGNED_SLOT; resolution.unresolved.len()];
-                {
-                    let mut scratch = String::new();
-                    let slot_for =
-                        |text: &str,
-                         slot_of_text: &mut std::collections::HashMap<std::rc::Rc<str>, u32>,
-                         slot_text: &mut Vec<std::rc::Rc<str>>|
+                    const UNASSIGNED: i64 = i64::MIN;
+                    const UNASSIGNED_SLOT: u32 = u32::MAX;
+                    let slot_hint = if scope_by_digest {
+                        0
+                    } else {
+                        resolution.unresolved_len() / 4
+                    };
+                    let mut slot_of_text: std::collections::HashMap<std::rc::Rc<str>, u32> =
+                        std::collections::HashMap::with_capacity(slot_hint);
+                    let mut slot_text: Vec<std::rc::Rc<str>> = Vec::new();
+                    let mut reason_slots: Vec<u32> =
+                        vec![UNASSIGNED_SLOT; resolution.unresolved_len()];
+                    let mut class_slots: Vec<u32> =
+                        vec![UNASSIGNED_SLOT; resolution.unresolved_len()];
+                    {
+                        let mut scratch = String::new();
+                        let slot_for = |text: &str,
+                                        slot_of_text: &mut std::collections::HashMap<
+                            std::rc::Rc<str>,
+                            u32,
+                        >,
+                                        slot_text: &mut Vec<std::rc::Rc<str>>|
                          -> Result<u32> {
                             if let Some(slot) = slot_of_text.get(text) {
                                 return Ok(*slot);
@@ -3500,368 +3835,328 @@ impl Store {
                             slot_of_text.insert(owned, slot);
                             Ok(slot)
                         };
-                    let mut class_memo: Vec<((*const u8, usize), u32)> = Vec::new();
-                    let mut by_reason: std::collections::HashMap<std::rc::Rc<str>, u32> =
-                        std::collections::HashMap::with_capacity(slot_hint);
+                        let mut class_memo: Vec<((*const u8, usize), u32)> = Vec::new();
+                        let mut by_reason: std::collections::HashMap<std::rc::Rc<str>, u32> =
+                            std::collections::HashMap::with_capacity(slot_hint);
 
-                    for (index, unresolved) in resolution.unresolved.iter().enumerate() {
-                        if unchanged_unresolved_files.contains(&source_ids[index]) {
-                            continue;
-                        }
-                        use std::fmt::Write as _;
-                        let reason_slot = match unresolved.resolution.as_ref() {
-                            devmap_resolve::model::Resolution::Unresolved { reason } => {
-                                if let Some(slot) = by_reason.get(reason.as_str()) {
-                                    *slot
-                                } else {
+                        for (index, unresolved) in resolution.unresolved_iter().enumerate() {
+                            if unchanged_unresolved_files.contains(&source_ids[index]) {
+                                continue;
+                            }
+                            use std::fmt::Write as _;
+                            let reason_slot = match unresolved.resolution {
+                                devmap_resolve::model::Resolution::Unresolved { reason } => {
+                                    if let Some(slot) = by_reason.get(reason.as_str()) {
+                                        *slot
+                                    } else {
+                                        scratch.clear();
+                                        let _ =
+                                            write!(scratch, "Unresolved {{ reason: {reason:?} }}");
+                                        let slot =
+                                            slot_for(&scratch, &mut slot_of_text, &mut slot_text)?;
+                                        by_reason.insert(std::rc::Rc::from(reason.as_str()), slot);
+                                        slot
+                                    }
+                                }
+                                other => {
                                     scratch.clear();
-                                    let _ = write!(scratch, "Unresolved {{ reason: {reason:?} }}");
-                                    let slot =
-                                        slot_for(&scratch, &mut slot_of_text, &mut slot_text)?;
-                                    by_reason.insert(std::rc::Rc::from(reason.as_str()), slot);
+                                    let _ = write!(scratch, "{other:?}");
+                                    slot_for(&scratch, &mut slot_of_text, &mut slot_text)?
+                                }
+                            };
+                            reason_slots[index] = reason_slot;
+
+                            let label = unresolved.class.label();
+                            let key = (label.as_ptr(), label.len());
+                            let class_slot = match class_memo.iter().find(|(seen, _)| *seen == key)
+                            {
+                                Some((_, slot)) => *slot,
+                                None => {
+                                    let slot = slot_for(label, &mut slot_of_text, &mut slot_text)?;
+                                    class_memo.push((key, slot));
                                     slot
                                 }
-                            }
-                            other => {
-                                scratch.clear();
-                                let _ = write!(scratch, "{other:?}");
-                                slot_for(&scratch, &mut slot_of_text, &mut slot_text)?
-                            }
-                        };
-                        reason_slots[index] = reason_slot;
-
-                        let label = unresolved.class.label();
-                        let key = (label.as_ptr(), label.len());
-                        let class_slot = match class_memo.iter().find(|(seen, _)| *seen == key) {
-                            Some((_, slot)) => *slot,
-                            None => {
-                                let slot = slot_for(label, &mut slot_of_text, &mut slot_text)?;
-                                class_memo.push((key, slot));
-                                slot
-                            }
-                        };
-                        class_slots[index] = class_slot;
-                    }
-                }
-
-                // Look up or insert only the texts belonging to changed files.
-                // On incremental writes with a bounded number of distinct texts,
-                // point-lookup via the `UNIQUE(text)` autoindex avoids scanning
-                // the entire `unresolved_texts` table.
-                let mut slot_ids: Vec<i64> = vec![UNASSIGNED; slot_text.len()];
-                if !slot_text.is_empty() {
-                    if scope_by_digest && slot_text.len() <= INCREMENTAL_TEXT_LOOKUP_LIMIT {
-                        let mut lookup =
-                            tx.prepare_cached("SELECT id FROM unresolved_texts WHERE text = ?1")?;
-                        for (slot, text) in slot_text.iter().enumerate() {
-                            if let Some(id) = lookup
-                                .query_row(params![text.as_ref()], |row| row.get::<_, i64>(0))
-                                .optional()?
-                            {
-                                slot_ids[slot] = id;
-                            }
-                        }
-                    } else {
-                        let mut stmt = tx.prepare("SELECT id, text FROM unresolved_texts")?;
-                        let mut rows = stmt.query([])?;
-                        while let Some(row) = rows.next()? {
-                            let text = row.get_ref(1)?.as_str()?;
-                            if let Some(slot) = slot_of_text.get(text) {
-                                slot_ids[*slot as usize] = row.get(0)?;
-                            }
+                            };
+                            class_slots[index] = class_slot;
                         }
                     }
-                    let mut fresh: Vec<u32> = (0..slot_text.len() as u32)
-                        .filter(|slot| slot_ids[*slot as usize] == UNASSIGNED)
+
+                    // Look up or insert only the texts belonging to changed files.
+                    if !scope_by_digest {
+                        symbols.load(&tx)?;
+                    }
+                    let slot_ids = intern_slot_texts(&tx, &mut symbols, &slot_text)?;
+                    let reason_ids: Vec<i64> = reason_slots
+                        .iter()
+                        .map(|&slot| {
+                            if slot == UNASSIGNED_SLOT {
+                                UNASSIGNED
+                            } else {
+                                slot_ids[slot as usize]
+                            }
+                        })
                         .collect();
-                    fresh.sort_unstable_by(|left, right| {
-                        slot_text[*left as usize].cmp(&slot_text[*right as usize])
-                    });
-                    insert_fresh_texts(&tx, &slot_text, &fresh, &mut slot_ids)?;
-                    if slot_ids.contains(&UNASSIGNED) {
-                        return Err(refusal(
-                            "an interned ledger text has no id after its own insert",
-                        ));
-                    }
-                }
-                let reason_ids: Vec<i64> = reason_slots
-                    .iter()
-                    .map(|&slot| {
-                        if slot == UNASSIGNED_SLOT {
-                            UNASSIGNED
-                        } else {
-                            slot_ids[slot as usize]
-                        }
-                    })
-                    .collect();
-                let class_ids: Vec<i64> = class_slots
-                    .iter()
-                    .map(|&slot| {
-                        if slot == UNASSIGNED_SLOT {
-                            UNASSIGNED
-                        } else {
-                            slot_ids[slot as usize]
-                        }
-                    })
-                    .collect();
+                    let class_ids: Vec<i64> = class_slots
+                        .iter()
+                        .map(|&slot| {
+                            if slot == UNASSIGNED_SLOT {
+                                UNASSIGNED
+                            } else {
+                                slot_ids[slot as usize]
+                            }
+                        })
+                        .collect();
 
-                let unresolved_tuple = |index: usize| -> UnresolvedTuple<'_> {
-                    unresolved_tuple_at(index, &source_ids, &reason_ids, &class_ids, resolution)
-                };
-
-                // One closure for the bucketing and the search, for the reason the
-                // edge pass names: the two must agree about which indexes are
-                // offered, not only about what an identity is.
-                let ledger_identity = |index: usize| -> Option<UnresolvedTuple<'_>> {
-                    if unchanged_unresolved_files.contains(&source_ids[index]) {
-                        return None;
-                    }
-                    Some(unresolved_tuple(index))
-                };
-                // Built on the first live row that reaches the comparison, not
-                // ahead of it.
-                let mut ledger_index: Option<(std::collections::HashMap<u64, u32>, Vec<u32>)> =
-                    None;
-                let mut ledger_matched: Vec<bool> = source_ids
-                    .iter()
-                    .map(|file_id| unchanged_unresolved_files.contains(file_id))
-                    .collect();
-
-                let mut close_rows: Vec<i64> = Vec::new();
-                {
-                    let mut process_unresolved_row = |row: &rusqlite::Row<'_>| -> Result<()> {
-                        let source_file_id: u32 = row.get(1)?;
-                        if unchanged_unresolved_files.contains(&source_file_id) {
-                            return Ok(());
-                        }
-                        let unresolved_id: i64 = row.get(0)?;
-                        let live = UnresolvedTuple {
-                            source_file_id,
-                            source_symbol: std::borrow::Cow::Owned(row.get(2)?),
-                            callee_name: std::borrow::Cow::Owned(row.get(3)?),
-                            reason_id: row.get(4)?,
-                            classification_id: row.get(5)?,
-                            receiver: row
-                                .get::<_, Option<String>>(6)?
-                                .map(std::borrow::Cow::Owned),
-                        };
-                        let (ledger_buckets, ledger_chain) =
-                            ledger_index.get_or_insert_with(|| {
-                                bucket_identities(resolution.unresolved.len(), ledger_identity)
-                            });
-                        let still_valid = claim_matching_candidate(
-                            ledger_buckets,
-                            ledger_chain,
-                            &mut ledger_matched,
-                            &live,
-                            ledger_identity,
-                        );
-                        if !still_valid {
-                            close_rows.push(unresolved_id);
-                        }
-                        Ok(())
+                    let unresolved_tuple = |index: usize| -> UnresolvedTuple<'_> {
+                        unresolved_tuple_at(index, &source_ids, &reason_ids, &class_ids, resolution)
                     };
-                    if scope_by_digest && unresolved_global_count_matches {
-                        let (changed_live_files, total_stored_live_files) =
-                            select_changed_live_files(
-                                &stored_unresolved_digests,
-                                &unchanged_unresolved_files,
+
+                    // One closure for the bucketing and the search, for the reason the
+                    // edge pass names: the two must agree about which indexes are
+                    // offered, not only about what an identity is.
+                    let ledger_identity = |index: usize| -> Option<UnresolvedTuple<'_>> {
+                        if unchanged_unresolved_files.contains(&source_ids[index]) {
+                            return None;
+                        }
+                        Some(unresolved_tuple(index))
+                    };
+                    // Built on the first live row that reaches the comparison, not
+                    // ahead of it.
+                    let mut ledger_index: Option<(std::collections::HashMap<u64, u32>, Vec<u32>)> =
+                        None;
+                    let mut ledger_matched: Vec<bool> = source_ids
+                        .iter()
+                        .map(|file_id| unchanged_unresolved_files.contains(file_id))
+                        .collect();
+
+                    let mut close_rows: Vec<i64> = Vec::new();
+                    {
+                        let mut process_unresolved_row = |row: &rusqlite::Row<'_>| -> Result<()> {
+                            let source_file_id: u32 = row.get(1)?;
+                            if unchanged_unresolved_files.contains(&source_file_id) {
+                                return Ok(());
+                            }
+                            let unresolved_id: i64 = row.get(0)?;
+                            let live = UnresolvedTuple {
+                                source_file_id,
+                                source_symbol: std::borrow::Cow::Owned(row.get(2)?),
+                                callee_name: std::borrow::Cow::Owned(row.get(3)?),
+                                reason_id: row.get(4)?,
+                                classification_id: row.get(5)?,
+                                receiver: row
+                                    .get::<_, Option<String>>(6)?
+                                    .map(std::borrow::Cow::Owned),
+                            };
+                            let (ledger_buckets, ledger_chain) =
+                                ledger_index.get_or_insert_with(|| {
+                                    bucket_identities(resolution.unresolved_len(), ledger_identity)
+                                });
+                            let still_valid = claim_matching_candidate(
+                                ledger_buckets,
+                                ledger_chain,
+                                &mut ledger_matched,
+                                &live,
+                                ledger_identity,
                             );
-                        if changed_live_files.is_empty() {
-                            // Every previously-live unresolved file is unchanged.
-                        } else if should_use_full_scan(
-                            changed_live_files.len(),
-                            total_stored_live_files,
-                        ) {
-                            let mut stmt = tx.prepare(
+                            if !still_valid {
+                                close_rows.push(unresolved_id);
+                            }
+                            Ok(())
+                        };
+                        if scope_by_digest && unresolved_global_count_matches {
+                            let (changed_live_files, total_stored_live_files) =
+                                select_changed_live_files(
+                                    &stored_unresolved_digests,
+                                    &unchanged_unresolved_files,
+                                );
+                            if changed_live_files.is_empty() {
+                                // Every previously-live unresolved file is unchanged.
+                            } else if should_use_full_scan(
+                                changed_live_files.len(),
+                                total_stored_live_files,
+                            ) {
+                                let mut stmt = tx.prepare(
                                 "SELECT unresolved_id, source_file_id, source_symbol, callee_name,
                                     reason_id, classification_id, receiver
                              FROM unresolved_rows WHERE valid_to IS NULL",
                             )?;
-                            let mut rows = stmt.query([])?;
-                            while let Some(row) = rows.next()? {
-                                process_unresolved_row(row)?;
-                            }
-                        } else {
-                            for chunk in changed_live_files.chunks(SCOPED_IN_CHUNK_SIZE) {
-                                let sql = format!(
+                                let mut rows = stmt.query([])?;
+                                while let Some(row) = rows.next()? {
+                                    process_unresolved_row(row)?;
+                                }
+                            } else {
+                                for chunk in changed_live_files.chunks(SCOPED_IN_CHUNK_SIZE) {
+                                    let sql = format!(
                                 "SELECT unresolved_id, source_file_id, source_symbol, callee_name,
                                         reason_id, classification_id, receiver
                                  FROM unresolved_rows
                                  WHERE source_file_id IN ({}) AND valid_to IS NULL",
                                 placeholders(chunk.len()),
                             );
-                                let mut stmt = tx.prepare(&sql)?;
-                                let mut rows =
-                                    stmt.query(params_from_iter(chunk.iter().copied()))?;
-                                while let Some(row) = rows.next()? {
-                                    process_unresolved_row(row)?;
+                                    let mut stmt = tx.prepare(&sql)?;
+                                    let mut rows =
+                                        stmt.query(params_from_iter(chunk.iter().copied()))?;
+                                    while let Some(row) = rows.next()? {
+                                        process_unresolved_row(row)?;
+                                    }
                                 }
                             }
-                        }
-                    } else {
-                        let mut stmt = tx.prepare(
-                            "SELECT unresolved_id, source_file_id, source_symbol, callee_name,
+                        } else {
+                            let mut stmt = tx.prepare(
+                                "SELECT unresolved_id, source_file_id, source_symbol, callee_name,
                                 reason_id, classification_id, receiver
                          FROM unresolved_rows WHERE valid_to IS NULL",
-                        )?;
-                        let mut rows = stmt.query([])?;
-                        while let Some(row) = rows.next()? {
-                            process_unresolved_row(row)?;
+                            )?;
+                            let mut rows = stmt.query([])?;
+                            while let Some(row) = rows.next()? {
+                                process_unresolved_row(row)?;
+                            }
                         }
                     }
-                }
-                let mut close = tx.prepare_cached(
-                    "UPDATE unresolved_rows SET valid_to = ?2
-                  WHERE unresolved_id = ?1 AND valid_to IS NULL",
-                )?;
-                for unresolved_id in &close_rows {
-                    close.execute(params![unresolved_id, gen_id])?;
-                }
-                // One prepared statement for the whole ledger. A repository of this
-                // size produces tens of thousands of unresolved calls per
-                // generation, and re-preparing the INSERT for each one cost seconds
-                // of the build — the self-build gate caught it as a regression the
-                // moment this table landed.
-                //
-                // One row per execute, deliberately, after multi-row batching was
-                // tried here and removed.
-                //
-                // The theory was that 180,679 executes of a cached statement pay
-                // 180,679 VDBE step/reset cycles that batches of 128 would amortise.
-                // Measured, in isolation, on the cold self-build: `persist:write`
-                // 0.4576 s at one row per statement against 0.4568 s at 128
-                // (min-of-4, interleaved) — no difference, with the ledger pass
-                // itself marginally worse batched. The insert's cost is b-tree page
-                // writes, not statement dispatch, which is also why dropping the
-                // two unread indexes on this table moved it 2.3x and batching moved
-                // it nothing.
-                //
-                // Not kept "in case it helps later". A batch has to build its SQL
-                // for a varying arity and bind positionally by hand, so a
-                // miscounted chunk or a transposed bind writes a wrong ledger with
-                // no error — and the varying-arity remainder statement is a new
-                // cache key every build, evicting one of the sixteen slots
-                // rusqlite's LRU has and this write already fills eleven of.
-                //
-                // Measured a second time at the size that matters, because the
-                // self-build's 180,679 rows are a third of a large repository's
-                // ledger. A 64-row `INSERT ... VALUES (...), (...)` chunk was
-                // restored for a while (ce71cae2) and A/B'd against this loop on
-                // the frozen GitPulse corpus (605,844 unresolved rows), a build
-                // of one commit with the chunk path switched off at runtime,
-                // interleaved, N=5, with a same-binary noise arm:
-                //
-                //   cold `unresolved` span, min / median  chunked 3.726 / 4.097 s
-                //                                         same binary again 3.762 / 3.896 s
-                //                                         single-row   2.574 / 2.894 s
-                //
-                // Single-row was faster than chunked in 5 of 5 paired reps, by
-                // 23-38% (ratios 0.77 0.69 0.70 0.70 0.62). The noise floor is the
-                // two chunked arms against each other: 1% apart on the minimum,
-                // and up to 17% apart in a single paired rep (0.83-1.03), so the
-                // worst single-row rep still beats the best noise rep. Whole cold
-                // `persist:write` min was 4.94 s against 6.50 s and 6.44 s. The
-                // mechanism is inferred, not measured: a 64-row statement binds
-                // 448 parameters through a `Vec<&dyn ToSql>` and an intermediate
-                // tuple vector per chunk, and an earlier sampling profile (not
-                // re-run) put 44% of the main thread's cold samples in the
-                // chunked `sqlite3_step`. Batching
-                // is neutral on a small table and a loss on a large one, and the
-                // loop below stays one row per execute.
-                // A cold ledger is an empty table. Rows arrive in resolution
-                // order, so maintaining `idx_unresolved_rows_callee` during the
-                // insert is a random write into that index. Building it once
-                // over the rows already written is one sort. The 2026-10-07
-                // measurement on `MIGRATION_V23_TO_V24` put the difference at
-                // 378 ms with the index against 263 ms without, and 42–88 ms to
-                // create the index afterwards. The create stays inside this
-                // charge: moving it into `commit` would shrink the span without
-                // doing less work.
-                //
-                // Only when the table is empty and this write has rows to
-                // insert. An incremental write would rebuild every retained row
-                // to add a handful, and a write that inserts nothing must leave
-                // the index schema creation already installed.
-                //
-                // The cold insert binds with `sqlite3_bind_text64` and
-                // `SQLITE_STATIC`, not rusqlite's `ToSql`. `ToSql` copies every
-                // string (`SQLITE_TRANSIENT`) and builds a parameter slice per
-                // row. The bytes bound here are the resolution's own strings,
-                // which outlive `sqlite3_step`, and the length is passed so an
-                // embedded NUL is stored whole. A cached statement is discarded
-                // before the index drop: rusqlite does not reprepare when SQLite
-                // reports a schema change, and a statement planned while the
-                // index existed would skip it on the next incremental insert.
-                // `defer_foreign_keys` is not set. Turning it off before COMMIT
-                // skips the check. The three foreign keys stay on, and
-                // `MIGRATION_V23_TO_V24` still runs before this charge ends.
-                drop(close);
-                let inserting = ledger_matched.iter().any(|kept| !*kept);
-                let ledger_table_empty: bool = tx.query_row(
-                    "SELECT NOT EXISTS(SELECT 1 FROM unresolved_rows)",
-                    [],
-                    |row| row.get(0),
-                )?;
-                let rebuild_ledger_indexes = inserting && ledger_table_empty;
-                let insert_rows = |tx: &rusqlite::Transaction<'_>| -> Result<()> {
-                    if !inserting {
-                        return Ok(());
-                    }
-                    if rebuild_ledger_indexes {
-                        tx.prepare_cached(UNRESOLVED_INSERT_SQL)?.discard();
-                        tx.execute_batch(
-                            "DROP INDEX IF EXISTS idx_unresolved_rows_callee;
-                         DROP INDEX IF EXISTS idx_unresolved_rows_live_source;
-                         DROP INDEX IF EXISTS idx_unresolved_rows_source_symbol;",
-                        )?;
-                    }
-                    write_unresolved_rows(
-                        tx,
-                        &ledger_matched,
-                        &source_ids,
-                        &reason_ids,
-                        &class_ids,
-                        resolution,
-                        gen_id,
-                    )?;
-                    if rebuild_ledger_indexes {
-                        tx.execute_batch(crate::schema::MIGRATION_V23_TO_V24)?;
-                        tx.execute_batch(crate::schema::MIGRATION_V30_TO_V31)?;
-                    }
-                    Ok(())
-                };
-                unresolved_changed = !close_rows.is_empty() || inserting;
-                if !scope_by_digest && !source_ids.is_empty() {
-                    std::thread::scope(|scope| {
-                        // `Scope::spawn` panics when the OS refuses the thread.
-                        // `spawn_scoped` returns that refusal, which is the same
-                        // contract as the payload workers above: keep the write.
-                        let worker = std::thread::Builder::new()
-                            .name("devmap-ledger-digest".to_string())
-                            .spawn_scoped(scope, || {
-                                fold_unresolved_digests(&source_ids, resolution)
+                    close_ledger_rows(&tx, &close_rows, gen_id)?;
+                    // One prepared statement for the whole ledger. A repository of this
+                    // size produces tens of thousands of unresolved calls per
+                    // generation, and re-preparing the INSERT for each one cost seconds
+                    // of the build — the self-build gate caught it as a regression the
+                    // moment this table landed.
+                    //
+                    // One row per execute, deliberately, after multi-row batching was
+                    // tried here and removed.
+                    //
+                    // The theory was that 180,679 executes of a cached statement pay
+                    // 180,679 VDBE step/reset cycles that batches of 128 would amortise.
+                    // Measured, in isolation, on the cold self-build: `persist:write`
+                    // 0.4576 s at one row per statement against 0.4568 s at 128
+                    // (min-of-4, interleaved) — no difference, with the ledger pass
+                    // itself marginally worse batched. The insert's cost is b-tree page
+                    // writes, not statement dispatch, which is also why dropping the
+                    // two unread indexes on this table moved it 2.3x and batching moved
+                    // it nothing.
+                    //
+                    // Not kept "in case it helps later". A batch has to build its SQL
+                    // for a varying arity and bind positionally by hand, so a
+                    // miscounted chunk or a transposed bind writes a wrong ledger with
+                    // no error — and the varying-arity remainder statement is a new
+                    // cache key every build, evicting one of the sixteen slots
+                    // rusqlite's LRU has and this write already fills eleven of.
+                    //
+                    // Measured a second time at the size that matters, because the
+                    // self-build's 180,679 rows are a third of a large repository's
+                    // ledger. A 64-row `INSERT ... VALUES (...), (...)` chunk was
+                    // restored for a while (ce71cae2) and A/B'd against this loop on
+                    // the frozen GitPulse corpus (605,844 unresolved rows), a build
+                    // of one commit with the chunk path switched off at runtime,
+                    // interleaved, N=5, with a same-binary noise arm:
+                    //
+                    //   cold `unresolved` span, min / median  chunked 3.726 / 4.097 s
+                    //                                         same binary again 3.762 / 3.896 s
+                    //                                         single-row   2.574 / 2.894 s
+                    //
+                    // Single-row was faster than chunked in 5 of 5 paired reps, by
+                    // 23-38% (ratios 0.77 0.69 0.70 0.70 0.62). The noise floor is the
+                    // two chunked arms against each other: 1% apart on the minimum,
+                    // and up to 17% apart in a single paired rep (0.83-1.03), so the
+                    // worst single-row rep still beats the best noise rep. Whole cold
+                    // `persist:write` min was 4.94 s against 6.50 s and 6.44 s. The
+                    // mechanism is inferred, not measured: a 64-row statement binds
+                    // 448 parameters through a `Vec<&dyn ToSql>` and an intermediate
+                    // tuple vector per chunk, and an earlier sampling profile (not
+                    // re-run) put 44% of the main thread's cold samples in the
+                    // chunked `sqlite3_step`. Batching
+                    // is neutral on a small table and a loss on a large one, and the
+                    // loop below stays one row per execute.
+                    // A cold ledger is an empty table. Rows arrive in resolution
+                    // order, so maintaining `idx_unresolved_rows_callee` during the
+                    // insert is a random write into that index. Building it once
+                    // over the rows already written is one sort. The 2026-10-07
+                    // measurement on `MIGRATION_V23_TO_V24` put the difference at
+                    // 378 ms with the index against 263 ms without, and 42–88 ms to
+                    // create the index afterwards. The create stays inside this
+                    // charge: moving it into `commit` would shrink the span without
+                    // doing less work.
+                    //
+                    // Only when the table is empty and this write has rows to
+                    // insert. An incremental write would rebuild every retained row
+                    // to add a handful, and a write that inserts nothing must leave
+                    // the index schema creation already installed.
+                    //
+                    // The insert binds with `sqlite3_bind_*`, not rusqlite's `ToSql`,
+                    // which builds a parameter slice per row. `defer_foreign_keys` is
+                    // not set: turning it off before COMMIT skips the check.
+                    let inserting = ledger_matched.iter().any(|kept| !*kept);
+                    let ledger_table_empty: bool =
+                        tx.query_row("SELECT NOT EXISTS(SELECT 1 FROM ledger_rows)", [], |row| {
+                            row.get(0)
+                        })?;
+                    let rebuild_ledger_indexes = inserting && ledger_table_empty;
+                    let mut insert_rows = |tx: &rusqlite::Transaction<'_>| -> Result<()> {
+                        if !inserting {
+                            return Ok(());
+                        }
+                        if rebuild_ledger_indexes {
+                            drop_ledger_indexes(tx)?;
+                        }
+                        let rows = ledger_matched
+                            .iter()
+                            .enumerate()
+                            .filter(|(_, kept)| !**kept)
+                            .map(|(index, _)| {
+                                let unresolved = resolution.unresolved_at(index);
+                                LedgerRow {
+                                    source_file_id: source_ids[index],
+                                    source_symbol: unresolved.source_symbol,
+                                    callee_name: unresolved.callee_name,
+                                    receiver: unresolved.receiver,
+                                    reason_id: reason_ids[index],
+                                    classification_id: class_ids[index],
+                                }
                             });
-                        match worker {
-                            Ok(handle) => {
-                                let inserted = insert_rows(&tx);
-                                fresh_unresolved_digests = handle
-                                    .join()
-                                    .unwrap_or_else(|panic| std::panic::resume_unwind(panic));
-                                inserted
-                            }
-                            Err(_) => {
-                                let inserted = insert_rows(&tx);
-                                fresh_unresolved_digests =
-                                    fold_unresolved_digests(&source_ids, resolution);
-                                inserted
-                            }
+                        insert_ledger_rows(tx, &mut symbols, rows, gen_id)?;
+                        if rebuild_ledger_indexes {
+                            tx.execute_batch(crate::schema::V47_LEDGER_INDEXES)?;
                         }
-                    })?;
-                } else {
-                    insert_rows(&tx)?;
-                }
+                        Ok(())
+                    };
+                    unresolved_changed = !close_rows.is_empty() || inserting;
+                    if !scope_by_digest && !source_ids.is_empty() {
+                        std::thread::scope(|scope| {
+                            // `Scope::spawn` panics when the OS refuses the thread.
+                            // `spawn_scoped` returns that refusal, which is the same
+                            // contract as the payload workers above: keep the write.
+                            let worker = std::thread::Builder::new()
+                                .name("devmap-ledger-digest".to_string())
+                                .spawn_scoped(scope, || {
+                                    fold_unresolved_digests(&source_ids, resolution)
+                                });
+                            match worker {
+                                Ok(handle) => {
+                                    let inserted = insert_rows(&tx);
+                                    fresh_unresolved_digests = handle
+                                        .join()
+                                        .unwrap_or_else(|panic| std::panic::resume_unwind(panic));
+                                    inserted
+                                }
+                                Err(_) => {
+                                    let inserted = insert_rows(&tx);
+                                    fresh_unresolved_digests =
+                                        fold_unresolved_digests(&source_ids, resolution);
+                                    inserted
+                                }
+                            }
+                        })?;
+                    } else {
+                        insert_rows(&tx)?;
+                    }
+                } // end else (!streamed_unresolved)
             } // end if !used_scoped_unresolved_digests
+        }
+
+        // The ledger is the last writer of symbols.
+        {
+            let _charge = charge(&mut spent.unresolved);
+            if symbols.finish(&tx)? {
+                Self::record_symbol_sweep(&tx)?;
+            }
         }
 
         {
@@ -3876,21 +4171,7 @@ impl Store {
                 && packages_unchanged
             {
                 if let Some(prev) = prev_gen {
-                    let prev_dead_count: i64 = tx.query_row(
-                        "SELECT COUNT(*) FROM generation_dead_symbols WHERE generation_id = ?1",
-                        params![prev],
-                        |row| row.get(0),
-                    )?;
-                    let fresh_paths: std::collections::HashSet<&str> =
-                        fresh.iter().map(|e| e.file_path.as_str()).collect();
-                    if prev_dead_count as usize == analysis.dead_symbols.len()
-                        && dead_symbols_match_prev_for_files(
-                            &tx,
-                            prev,
-                            &analysis.dead_symbols,
-                            &fresh_paths,
-                        )?
-                    {
+                    if dead_symbols_match_prev(&tx, prev, &analysis.dead_symbols)? {
                         tx.execute(
                             "INSERT INTO generation_dead_symbols
                              (generation_id, ordinal, file_path, symbol_name, confidence, is_exempt,
@@ -4074,7 +4355,8 @@ impl Store {
             i64::from(edge_ord)
         } else {
             tx.query_row(
-                "SELECT COUNT(*) FROM generation_edges WHERE generation_id = ?1",
+                "SELECT COUNT(*) FROM edge_facts
+                  WHERE valid_from <= ?1 AND (valid_to IS NULL OR valid_to > ?1)",
                 params![gen_id],
                 |row| row.get(0),
             )?
@@ -4245,6 +4527,9 @@ impl Store {
                 .and_then(|cfg| cfg.defaults.default_layer_checks)
                 .unwrap_or(true),
         };
+        let mut live_edges_for_scoped: Option<Vec<ResolvedEdge>> = None;
+        let mut live_unresolved_for_scoped: Option<Vec<UnresolvedReference>> = None;
+
         let (subsystem_cycles_total, boundary_violations_total, cross_subsystem_edges_total) = {
             let carried_arch_history = if fast_path_stats.architecture_carried
                 && boundary_cfg.is_none()
@@ -4273,13 +4558,27 @@ impl Store {
             if let Some(counts) = carried_arch_history {
                 counts
             } else {
-                let arch_summary = devmap_analyze::analyze_architecture_with_context(
-                    &resolution.edges,
-                    boundary_cfg.as_ref(),
-                    arch_min_conf,
-                    usize::MAX,
-                    &arch_ctx,
-                );
+                let arch_summary = if scoped_resolution_slice {
+                    if live_edges_for_scoped.is_none() {
+                        live_edges_for_scoped =
+                            Some(Self::load_live_resolved_edges_in_tx(&tx, &kind_labels)?);
+                    }
+                    devmap_analyze::analyze_architecture_with_context(
+                        live_edges_for_scoped.as_deref().unwrap_or(&[]),
+                        boundary_cfg.as_ref(),
+                        arch_min_conf,
+                        usize::MAX,
+                        &arch_ctx,
+                    )
+                } else {
+                    devmap_analyze::analyze_architecture_with_context_view(
+                        resolution,
+                        boundary_cfg.as_ref(),
+                        arch_min_conf,
+                        usize::MAX,
+                        &arch_ctx,
+                    )
+                };
                 (
                     arch_summary.subsystem_cycles_total as i64,
                     arch_summary.boundary_violations_total as i64,
@@ -4368,26 +4667,25 @@ impl Store {
                         let deleted_refs: std::collections::HashSet<&str> =
                             deleted.iter().map(String::as_str).collect();
                         let mut replacements: Vec<crate::edge_index::PatchEdge<'_>> = Vec::new();
-                        for edge in &resolution.edges {
+                        for edge in resolution.edges_iter() {
                             if !deleted.is_empty()
-                                && (deleted.contains(&edge.source_file)
-                                    || deleted.contains(&edge.target_file))
+                                && (deleted.contains(edge.source_file)
+                                    || deleted.contains(edge.target_file))
                             {
                                 continue;
                             }
-                            if !affected_refs.contains(edge.source_file.as_str()) {
+                            if !affected_refs.contains(edge.source_file) {
                                 continue;
                             }
                             replacements.push(crate::edge_index::PatchEdge {
-                                source_file: edge.source_file.as_str(),
-                                target_file: edge.target_file.as_str(),
-                                source_symbol: edge.source_symbol.as_str(),
-                                target_symbol: edge.target_symbol.as_str(),
+                                source_file: edge.source_file,
+                                target_file: edge.target_file,
+                                source_symbol: edge.source_symbol,
+                                target_symbol: edge.target_symbol,
                                 kind_label: kind_labels[&edge.edge_kind].as_str(),
                                 confidence: edge.confidence.persist_real(),
                                 resolution_label: edge
                                     .resolution
-                                    .as_deref()
                                     .map(crate::edge_index::resolution_kind_label),
                             });
                         }
@@ -4412,33 +4710,73 @@ impl Store {
                 if let Some((blob, len, mismatches)) = patched_snapshot {
                     fast_path_stats.edge_snapshot_patched = true;
                     (blob, len, mismatches)
+                } else if scoped_resolution_slice {
+                    let mut snapshot_builder =
+                        crate::edge_index::GenerationEdgesBuilder::with_capacity(edge_ord as usize);
+                    let mut stmt = tx.prepare(
+                        "SELECT sp.path, tp.path, e.source_symbol, e.target_symbol,
+                                e.edge_kind, e.confidence, e.resolution
+                           FROM edge_rows e
+                           JOIN paths sp ON sp.id = e.source_file_id
+                           JOIN paths tp ON tp.id = e.target_file_id
+                          WHERE e.valid_to IS NULL
+                          ORDER BY e.edge_id",
+                    )?;
+                    let mut rows = stmt.query([])?;
+                    while let Some(row) = rows.next()? {
+                        let source_file: String = row.get(0)?;
+                        let target_file: String = row.get(1)?;
+                        let source_symbol: String = row.get(2)?;
+                        let target_symbol: String = row.get(3)?;
+                        let kind_label: String = row.get(4)?;
+                        let confidence: f64 = row.get(5)?;
+                        let res_label: Option<String> = row.get(6)?;
+                        let sf = snapshot_builder.intern_file(&source_file);
+                        let tf = snapshot_builder.intern_file(&target_file);
+                        snapshot_builder
+                            .push_ranked(
+                                sf,
+                                tf,
+                                &source_symbol,
+                                &target_symbol,
+                                &kind_label,
+                                confidence,
+                                res_label.as_deref(),
+                            )
+                            .map_err(|err| refusal(err.to_string()))?;
+                    }
+                    let edge_index = snapshot_builder
+                        .finish_with_stored_evidence(None, crate::edge_index::EdgeOrder::ReadOrder)
+                        .map_err(|err| refusal(err.to_string()))?
+                        .with_generation(gen_id);
+                    let blob = edge_index.encode_snapshot(gen_id).map_err(refusal)?;
+                    (blob, edge_index.len(), edge_index.confidence_mismatches())
                 } else {
                     let mut snapshot_builder =
                         crate::edge_index::GenerationEdgesBuilder::with_capacity(edge_ord as usize);
-                    for (index, edge) in resolution.edges.iter().enumerate() {
+                    for (index, edge) in resolution.edges_iter().enumerate() {
                         let skip = if !edge_ids.is_empty() {
                             edge_ids[index].is_none()
                         } else {
                             !deleted.is_empty()
-                                && (deleted.contains(&edge.source_file)
-                                    || deleted.contains(&edge.target_file))
+                                && (deleted.contains(edge.source_file)
+                                    || deleted.contains(edge.target_file))
                         };
                         if skip {
                             continue;
                         }
-                        let sf = snapshot_builder.intern_file(&edge.source_file);
-                        let tf = snapshot_builder.intern_file(&edge.target_file);
+                        let sf = snapshot_builder.intern_file(edge.source_file);
+                        let tf = snapshot_builder.intern_file(edge.target_file);
                         let kind_label = kind_labels[&edge.edge_kind].as_str();
                         let res_label = edge
                             .resolution
-                            .as_deref()
                             .map(crate::edge_index::resolution_kind_label);
                         snapshot_builder
                             .push_ranked(
                                 sf,
                                 tf,
-                                &edge.source_symbol,
-                                &edge.target_symbol,
+                                edge.source_symbol,
+                                edge.target_symbol,
                                 kind_label,
                                 edge.confidence.persist_real(),
                                 res_label,
@@ -4449,8 +4787,11 @@ impl Store {
                         .finish_with_stored_evidence(None, crate::edge_index::EdgeOrder::ReadOrder)
                         .map_err(|err| refusal(err.to_string()))?
                         .with_generation(gen_id);
+                    let edge_len = edge_index.len();
+                    let mismatches = edge_index.confidence_mismatches();
                     let blob = edge_index.encode_snapshot(gen_id).map_err(refusal)?;
-                    (blob, edge_index.len(), edge_index.confidence_mismatches())
+                    drop(edge_index);
+                    (blob, edge_len, mismatches)
                 };
             tx.execute(
                 "INSERT OR REPLACE INTO generation_edge_snapshots
@@ -4463,6 +4804,7 @@ impl Store {
                     snapshot_blob,
                 ],
             )?;
+            drop(snapshot_blob);
             drop(edge_snapshot_charge);
 
             let _summary_charge = charge(&mut spent.history);
@@ -4708,26 +5050,131 @@ impl Store {
                     }
                     (files, sym_names)
                 };
-                {
+                if scoped_resolution_slice && live_unresolved_for_scoped.is_none() {
+                    live_unresolved_for_scoped = Some(Self::load_live_unresolved_in_tx(&tx)?);
+                }
+                if let Some(ref streamed_unresolved) = sidecars.streamed_unresolved {
+                    fast_path_stats.streamed_attribution_and_summary = true;
                     let live_sym_refs: std::collections::HashSet<&str> =
                         live_symbol_names.iter().map(String::as_str).collect();
-                    let scoped_buckets =
-                        crate::scoped_attribution::build_scoped_attribution_buckets(
-                            &resolution.unresolved,
+                    let mut scoped_builder =
+                        crate::scoped_attribution::ScopedAttributionStreamBuilder::new(
                             &live_sym_refs,
                             opts.package_manifests.as_ref(),
                         );
-                    if !scoped_buckets.is_empty() {
-                        let mut insert_bucket = tx.prepare(
+                    let mut summary_builder =
+                        crate::summary_snapshot::GenerationSummarySnapshotBuilder::new(
+                            gen_id,
+                            live_file_inputs,
+                            live_symbol_names.clone(),
+                        );
+                    let mut insert_bucket = tx.prepare(
                         "INSERT OR REPLACE INTO generation_scoped_attribution_buckets
                          (generation_id, scope_kind, scope_id, callee_name, sites_json, overflow_count)
                          VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
                     )?;
+                    let mut sql_err: Option<rusqlite::Error> = None;
+                    let stream_res = streamed_unresolved.for_each_chunk(|chunk| {
+                        let file_buckets = scoped_builder.push_chunk(&chunk);
+                        for (key, bucket) in &file_buckets {
+                            let sites_json =
+                                serde_json::to_string(&bucket.sites).map_err(|err| {
+                                    format!(
+                                        "could not encode scoped attribution bucket sites: {err}"
+                                    )
+                                })?;
+                            if let Err(err) = insert_bucket.execute(params![
+                                gen_id,
+                                key.scope_kind.as_str(),
+                                key.scope_id,
+                                key.callee_name,
+                                sites_json,
+                                i64::from(bucket.overflow_count),
+                            ]) {
+                                sql_err = Some(err);
+                                return Err("sqlite scoped bucket insert error".to_string());
+                            }
+                        }
+                        drop(file_buckets);
+                        for u in &chunk {
+                            summary_builder.push_site(
+                                crate::summary_snapshot::SummaryUnresolvedInput {
+                                    source_file: u.source_file.as_str(),
+                                    source_symbol: u.source_symbol.as_str(),
+                                    callee_name: u.callee_name.as_str(),
+                                    receiver: u.receiver.as_deref(),
+                                    is_explained: u.class.is_explained(),
+                                },
+                            );
+                        }
+                        Ok(())
+                    });
+                    if let Some(err) = sql_err {
+                        return Err(err);
+                    }
+                    stream_res.map_err(refusal)?;
+                    let outer_buckets = scoped_builder.finish();
+                    for (key, bucket) in &outer_buckets {
+                        let sites_json = serde_json::to_string(&bucket.sites).map_err(|err| {
+                            refusal(format!(
+                                "could not encode scoped attribution bucket sites: {err}"
+                            ))
+                        })?;
+                        insert_bucket.execute(params![
+                            gen_id,
+                            key.scope_kind.as_str(),
+                            key.scope_id,
+                            key.callee_name,
+                            sites_json,
+                            i64::from(bucket.overflow_count),
+                        ])?;
+                    }
+                    drop(outer_buckets);
+                    drop(insert_bucket);
+                    drop(live_sym_refs);
+                    drop(live_symbol_names);
+
+                    let summary_snapshot = summary_builder.finish().map_err(refusal)?;
+                    let summary_blob = summary_snapshot.encode_snapshot().map_err(refusal)?;
+                    drop(summary_snapshot);
+                    tx.execute(
+                        "INSERT OR REPLACE INTO generation_summary_snapshots
+                     (generation_id, format_version, snapshot_blob)
+                     VALUES (?1, ?2, ?3)",
+                        params![
+                            gen_id,
+                            i64::from(crate::summary_snapshot::SUMMARY_SNAPSHOT_FORMAT_VERSION),
+                            summary_blob,
+                        ],
+                    )?;
+                    drop(summary_blob);
+                } else {
+                    let live_sym_refs: std::collections::HashSet<&str> =
+                        live_symbol_names.iter().map(String::as_str).collect();
+                    let scoped_buckets = if scoped_resolution_slice {
+                        crate::scoped_attribution::build_scoped_attribution_buckets(
+                            live_unresolved_for_scoped.as_deref().unwrap_or(&[]),
+                            &live_sym_refs,
+                            opts.package_manifests.as_ref(),
+                        )
+                    } else {
+                        crate::scoped_attribution::build_scoped_attribution_buckets_view(
+                            resolution,
+                            &live_sym_refs,
+                            opts.package_manifests.as_ref(),
+                        )
+                    };
+                    if !scoped_buckets.is_empty() {
+                        let mut insert_bucket = tx.prepare(
+                            "INSERT OR REPLACE INTO generation_scoped_attribution_buckets
+                             (generation_id, scope_kind, scope_id, callee_name, sites_json, overflow_count)
+                             VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+                        )?;
                         for (key, bucket) in &scoped_buckets {
                             let sites_json =
                                 serde_json::to_string(&bucket.sites).map_err(|err| {
                                     refusal(format!(
-                                        "could not encode scoped attribution bucket sites: {err}"
+                                        "scoped attribution sites serialization failed: {err}"
                                     ))
                                 })?;
                             insert_bucket.execute(params![
@@ -4740,38 +5187,55 @@ impl Store {
                             ])?;
                         }
                     }
-                }
-                let unresolved_inputs: Vec<crate::summary_snapshot::SummaryUnresolvedInput<'_>> =
-                    resolution
-                        .unresolved
-                        .iter()
-                        .map(|u| crate::summary_snapshot::SummaryUnresolvedInput {
-                            source_file: u.source_file.as_str(),
-                            source_symbol: u.source_symbol.as_str(),
-                            callee_name: u.callee_name.as_str(),
-                            receiver: u.receiver.as_deref(),
-                            is_explained: u.class.is_explained(),
-                        })
-                        .collect();
-                let summary_snapshot = crate::summary_snapshot::GenerationSummarySnapshot::build(
-                    gen_id,
-                    &live_file_inputs,
-                    live_symbol_names,
-                    &unresolved_inputs,
-                )
-                .map_err(refusal)?;
-                let summary_blob = summary_snapshot.encode_snapshot().map_err(refusal)?;
-                tx.execute(
-                    "INSERT OR REPLACE INTO generation_summary_snapshots
+                    let unresolved_inputs: Vec<
+                        crate::summary_snapshot::SummaryUnresolvedInput<'_>,
+                    > = if scoped_resolution_slice {
+                        live_unresolved_for_scoped
+                            .as_deref()
+                            .unwrap_or(&[])
+                            .iter()
+                            .map(|u| crate::summary_snapshot::SummaryUnresolvedInput {
+                                source_file: u.source_file.as_str(),
+                                source_symbol: u.source_symbol.as_str(),
+                                callee_name: u.callee_name.as_str(),
+                                receiver: u.receiver.as_deref(),
+                                is_explained: u.class.is_explained(),
+                            })
+                            .collect()
+                    } else {
+                        resolution
+                            .unresolved_iter()
+                            .map(|u| crate::summary_snapshot::SummaryUnresolvedInput {
+                                source_file: u.source_file,
+                                source_symbol: u.source_symbol,
+                                callee_name: u.callee_name,
+                                receiver: u.receiver,
+                                is_explained: u.class.is_explained(),
+                            })
+                            .collect()
+                    };
+                    let summary_snapshot =
+                        crate::summary_snapshot::GenerationSummarySnapshot::build(
+                            gen_id,
+                            &live_file_inputs,
+                            live_symbol_names,
+                            &unresolved_inputs,
+                        )
+                        .map_err(refusal)?;
+                    let summary_blob = summary_snapshot.encode_snapshot().map_err(refusal)?;
+                    tx.execute(
+                        "INSERT OR REPLACE INTO generation_summary_snapshots
                  (generation_id, format_version, snapshot_blob)
                  VALUES (?1, ?2, ?3)",
-                    params![
-                        gen_id,
-                        i64::from(crate::summary_snapshot::SUMMARY_SNAPSHOT_FORMAT_VERSION),
-                        summary_blob,
-                    ],
-                )?;
-                live_file_inputs_opt = Some(live_file_inputs);
+                        params![
+                            gen_id,
+                            i64::from(crate::summary_snapshot::SUMMARY_SNAPSHOT_FORMAT_VERSION),
+                            summary_blob,
+                        ],
+                    )?;
+                    drop(summary_blob);
+                    live_file_inputs_opt = Some(live_file_inputs);
+                }
             } // end if !carried_summary_snapshot
 
             // v44: Persist precomputed graph-intelligence summary tables
@@ -4921,11 +5385,23 @@ impl Store {
                         known_files_owned = paths_out;
                         known_files_owned.iter().map(String::as_str).collect()
                     };
-                    devmap_analyze::compute_precomputed_intel(
-                        &resolution.edges,
-                        &known_files_set,
-                        &live_symbol_sizes,
-                    )
+                    if scoped_resolution_slice {
+                        if live_edges_for_scoped.is_none() {
+                            live_edges_for_scoped =
+                                Some(Self::load_live_resolved_edges_in_tx(&tx, &kind_labels)?);
+                        }
+                        devmap_analyze::compute_precomputed_intel(
+                            live_edges_for_scoped.as_deref().unwrap_or(&[]),
+                            &known_files_set,
+                            &live_symbol_sizes,
+                        )
+                    } else {
+                        devmap_analyze::compute_precomputed_intel_view(
+                            resolution,
+                            &known_files_set,
+                            &live_symbol_sizes,
+                        )
+                    }
                 };
                 {
                     let mut insert_god = tx.prepare(
@@ -4997,6 +5473,7 @@ impl Store {
                         i64::try_from(precomputed.file_coupling.len()).unwrap_or(i64::MAX),
                     ],
                 )?;
+                drop(precomputed);
             } // end if !carried_intel
         }
 
@@ -5071,12 +5548,28 @@ impl Store {
             }
         }
 
+        let staged_resolver_sidecar = self
+            .stage_delta_resolver_sidecar(
+                opts.delta_state.as_ref(),
+                sidecars.resolver_snapshot_file.as_deref(),
+            )
+            .map_err(refusal)?;
+        if sidecars.resolver_snapshot_file.is_some() && staged_resolver_sidecar.is_some() {
+            fast_path_stats.streamed_resolver_snapshot_sidecar = true;
+        }
+        if opts.delta_state.is_some() && sidecars.streamed_delta_file_state.is_some() {
+            fast_path_stats.streamed_delta_file_state = true;
+        }
+
         Self::persist_delta_state_in_tx(
             &tx,
             gen_id,
             &mut path_ids,
             resolution,
             opts.delta_state.as_ref(),
+            staged_resolver_sidecar.as_ref().map(|s| s.sha256_hex()),
+            sidecars.resolver_snapshot_file.as_deref(),
+            sidecars.streamed_delta_file_state.as_deref(),
             &opts.deleted_paths,
         )?;
 
@@ -5084,10 +5577,752 @@ impl Store {
             let _charge = charge(&mut spent.commit);
             tx.commit()?;
         }
+        if let Some(staged_sidecar) = staged_resolver_sidecar {
+            staged_sidecar.commit().map_err(refusal)?;
+        } else if opts.delta_state.is_none() {
+            // `Some` with neither a snapshot nor a patch means the resolver did
+            // not change: the committed metadata still binds this sidecar's digest.
+            self.remove_delta_resolver_sidecar_if_present();
+        }
         if let Ok(mut guard) = self.last_persist_stats.lock() {
             *guard = Some(fast_path_stats);
         }
         Ok(gen_id)
+    }
+
+    /// Streams pre-serialized `file_payloads`, `payload_nodes`, FTS tables,
+    /// `payload_clone_blocks`, `payload_literals`, `payload_routes`, and
+    /// `payload_route_sites` sequentially out of a [`crate::payload_stage::PayloadStagingDb`]
+    /// into the active generation commit transaction with O(1) memory overhead.
+    #[cfg(feature = "parse")]
+    #[allow(clippy::too_many_arguments, clippy::type_complexity)]
+    fn write_staged_payloads_tx(
+        tx: &rusqlite::Transaction<'_>,
+        stage: &crate::payload_stage::PayloadStagingDb,
+        gen_id: u32,
+        full_rewrite: bool,
+        carry: &std::collections::HashSet<String>,
+        deleted: &std::collections::HashSet<String>,
+        open_rows: &std::collections::HashMap<u32, (i64, i64)>,
+        path_ids: &mut std::collections::HashMap<String, u32>,
+        member_files: &mut std::collections::HashSet<u32>,
+        symbols: &mut TextIds,
+        values: &mut TextIds,
+        spent: &mut WriteBreakdown,
+    ) -> Result<()> {
+        struct StagedCursor<'s, T, F> {
+            rows: rusqlite::Rows<'s>,
+            peeked: Option<(i64, T)>,
+            decode: F,
+        }
+        impl<'s, T, F> StagedCursor<'s, T, F>
+        where
+            F: FnMut(&rusqlite::Row<'_>) -> Result<(i64, T)>,
+        {
+            fn new(mut rows: rusqlite::Rows<'s>, mut decode: F) -> Result<Self> {
+                let peeked = match rows.next()? {
+                    Some(row) => Some(decode(row)?),
+                    None => None,
+                };
+                Ok(Self {
+                    rows,
+                    peeked,
+                    decode,
+                })
+            }
+
+            fn advance(&mut self) -> Result<()> {
+                self.peeked = match self.rows.next()? {
+                    Some(row) => Some((self.decode)(row)?),
+                    None => None,
+                };
+                Ok(())
+            }
+
+            fn next_for_ord(&mut self, ord: i64) -> Result<Option<T>> {
+                while let Some((row_ord, _)) = self.peeked.as_ref() {
+                    if *row_ord < ord {
+                        self.advance()?;
+                    } else {
+                        break;
+                    }
+                }
+                if let Some((row_ord, _)) = self.peeked.as_ref() {
+                    if *row_ord == ord {
+                        let (_, val) = self.peeked.take().unwrap();
+                        self.advance()?;
+                        return Ok(Some(val));
+                    }
+                }
+                Ok(None)
+            }
+
+            fn skip_ord(&mut self, ord: i64) -> Result<()> {
+                while let Some((row_ord, _)) = self.peeked.as_ref() {
+                    if *row_ord <= ord {
+                        self.advance()?;
+                    } else {
+                        break;
+                    }
+                }
+                Ok(())
+            }
+        }
+
+        let stage_conn = stage.connection();
+        let mut payloads_stmt = stage_conn.prepare(
+            "SELECT ord, file_path, content_hash, language, grammar_version, analyzer_version,
+                        parse_outcome_json, engine_json, extraction_frame, entry_wiring_json,
+                        payload_digest, route_sites_bytes, symbol_count, route_count,
+                        clone_block_count
+                   FROM staged_payloads
+                  ORDER BY ord",
+        )?;
+        let mut nodes_stmt = stage_conn.prepare(
+            "SELECT ord, ord_in_file, name, qualified_name, kind, span_start, span_end,
+                        is_exported, body_exact, body_structural, body_nodes, body_sketch,
+                        ask_name, ask_qname, ask_doc, ask_body
+                   FROM staged_nodes",
+        )?;
+        let mut blocks_stmt = stage_conn.prepare(
+            "SELECT ord, ord_in_file, owner_name, owner_qualified_name, block_kind,
+                        span_start, span_end, body_exact, body_structural, body_nodes, body_sketch
+                   FROM staged_clone_blocks",
+        )?;
+        let mut literals_stmt = stage_conn.prepare(
+            "SELECT ord, line, span_start, value, qualified_name, symbol_name
+                   FROM staged_literals",
+        )?;
+        let mut routes_stmt = stage_conn.prepare(
+            "SELECT ord, ord_in_file, node_id, path_pattern, http_method, framework,
+                        span_start, span_end, middleware_json
+                   FROM staged_routes",
+        )?;
+        let mut sites_stmt = stage_conn.prepare(
+            "SELECT ord, ord_in_file, line, url, verb, response_var, keys_json,
+                        unreadable_count
+                   FROM staged_route_sites",
+        )?;
+
+        let mut nodes_cursor = StagedCursor::new(nodes_stmt.query([])?, |row| {
+            Ok((
+                row.get::<_, i64>(0)?,
+                (
+                    row.get::<_, i64>(1)?,
+                    row.get::<_, String>(2)?,
+                    row.get::<_, String>(3)?,
+                    row.get::<_, String>(4)?,
+                    row.get::<_, i64>(5)?,
+                    row.get::<_, i64>(6)?,
+                    row.get::<_, i32>(7)?,
+                    row.get::<_, Option<i64>>(8)?,
+                    row.get::<_, Option<i64>>(9)?,
+                    row.get::<_, Option<i64>>(10)?,
+                    row.get::<_, Option<Vec<u8>>>(11)?,
+                    row.get::<_, String>(12)?,
+                    row.get::<_, String>(13)?,
+                    row.get::<_, String>(14)?,
+                    row.get::<_, Option<String>>(15)?,
+                ),
+            ))
+        })?;
+        let mut blocks_cursor = StagedCursor::new(blocks_stmt.query([])?, |row| {
+            Ok((
+                row.get::<_, i64>(0)?,
+                (
+                    row.get::<_, i64>(1)?,
+                    row.get::<_, String>(2)?,
+                    row.get::<_, String>(3)?,
+                    row.get::<_, String>(4)?,
+                    row.get::<_, i64>(5)?,
+                    row.get::<_, i64>(6)?,
+                    row.get::<_, i64>(7)?,
+                    row.get::<_, i64>(8)?,
+                    row.get::<_, i64>(9)?,
+                    row.get::<_, Option<Vec<u8>>>(10)?,
+                ),
+            ))
+        })?;
+        let mut literals_cursor = StagedCursor::new(literals_stmt.query([])?, |row| {
+            Ok((
+                row.get::<_, i64>(0)?,
+                (
+                    row.get::<_, i64>(1)?,
+                    row.get::<_, i64>(2)?,
+                    row.get::<_, String>(3)?,
+                    row.get::<_, String>(4)?,
+                    row.get::<_, String>(5)?,
+                ),
+            ))
+        })?;
+        let mut routes_cursor = StagedCursor::new(routes_stmt.query([])?, |row| {
+            Ok((
+                row.get::<_, i64>(0)?,
+                (
+                    row.get::<_, i64>(1)?,
+                    row.get::<_, String>(2)?,
+                    row.get::<_, String>(3)?,
+                    row.get::<_, String>(4)?,
+                    row.get::<_, String>(5)?,
+                    row.get::<_, i64>(6)?,
+                    row.get::<_, i64>(7)?,
+                    row.get::<_, Option<String>>(8)?,
+                ),
+            ))
+        })?;
+        let mut sites_cursor = StagedCursor::new(sites_stmt.query([])?, |row| {
+            Ok((
+                row.get::<_, i64>(0)?,
+                (
+                    row.get::<_, i64>(1)?,
+                    row.get::<_, i64>(2)?,
+                    row.get::<_, String>(3)?,
+                    row.get::<_, String>(4)?,
+                    row.get::<_, String>(5)?,
+                    row.get::<_, String>(6)?,
+                    row.get::<_, i64>(7)?,
+                ),
+            ))
+        })?;
+
+        let mut fts_chunk: Vec<(i64, String, String)> = Vec::with_capacity(FTS_CHUNK_SIZE);
+        let mut ask_fts_chunk: Vec<(i64, String, String, String)> =
+            Vec::with_capacity(FTS_CHUNK_SIZE);
+        let mut ask_body_fts_chunk: Vec<(i64, String)> = Vec::with_capacity(FTS_CHUNK_SIZE);
+
+        let mut payload_rows = payloads_stmt.query([])?;
+        while let Some(row) = payload_rows.next()? {
+            let ord: i64 = row.get(0)?;
+            let file_path: String = row.get(1)?;
+            if (!full_rewrite && carry.contains(&file_path)) || deleted.contains(&file_path) {
+                nodes_cursor.skip_ord(ord)?;
+                blocks_cursor.skip_ord(ord)?;
+                literals_cursor.skip_ord(ord)?;
+                routes_cursor.skip_ord(ord)?;
+                sites_cursor.skip_ord(ord)?;
+                continue;
+            }
+            let content_hash: i64 = row.get(2)?;
+            let language: String = row.get(3)?;
+            let grammar_version: String = row.get(4)?;
+            let analyzer_version: String = row.get(5)?;
+            let parse_outcome_json: String = row.get(6)?;
+            let engine_json: String = row.get(7)?;
+            let extraction_frame: Vec<u8> = row.get(8)?;
+            let entry_wiring_json: String = row.get(9)?;
+            let digest_vec: Vec<u8> = row.get(10)?;
+            let payload_digest: [u8; 16] = digest_vec
+                .try_into()
+                .map_err(|_| refusal("staged payload_digest length != 16"))?;
+            let route_sites_bytes: Option<i64> = row.get(11)?;
+            let symbol_count: i64 = row.get(12)?;
+            let route_count: i64 = row.get(13)?;
+            let clone_block_count: i64 = row.get(14)?;
+
+            let file_id = Self::ensure_path_id_cached(tx, path_ids, &file_path)?;
+            let (payload_id, payload_state) = {
+                let _charge = charge(&mut spent.payloads);
+                Self::ensure_payload_id(
+                    tx,
+                    StoredPayload {
+                        file_id,
+                        content_hash,
+                        language: &language,
+                        grammar_version: &grammar_version,
+                        analyzer_version: &analyzer_version,
+                        parse_outcome_json: &parse_outcome_json,
+                        engine_json: &engine_json,
+                        extraction_frame: &extraction_frame,
+                        entry_wiring_json: &entry_wiring_json,
+                        payload_digest: &payload_digest,
+                        route_sites_bytes,
+                    },
+                )?
+            };
+
+            let mut write_children = true;
+            if payload_state == PayloadState::Reused {
+                let stored_nodes: i64 = tx
+                    .prepare_cached("SELECT COUNT(*) FROM payload_nodes WHERE payload_id = ?1")?
+                    .query_row(params![payload_id], |r| r.get(0))?;
+                let stored_routes: i64 = tx
+                    .prepare_cached("SELECT COUNT(*) FROM payload_routes WHERE payload_id = ?1")?
+                    .query_row(params![payload_id], |r| r.get(0))?;
+                let stored_blocks: i64 = tx
+                    .prepare_cached("SELECT COUNT(*) FROM clone_block_rows WHERE payload_id = ?1")?
+                    .query_row(params![payload_id], |r| r.get(0))?;
+                if stored_nodes == symbol_count
+                    && stored_routes == route_count
+                    && stored_blocks == clone_block_count
+                {
+                    nodes_cursor.skip_ord(ord)?;
+                    blocks_cursor.skip_ord(ord)?;
+                    literals_cursor.skip_ord(ord)?;
+                    routes_cursor.skip_ord(ord)?;
+                    if let Some(expected_bytes) = route_sites_bytes {
+                        let mut sites = Vec::new();
+                        while let Some(site) = sites_cursor.next_for_ord(ord)? {
+                            sites.push(site);
+                        }
+                        let stored_bytes: Option<i64> = tx
+                            .prepare_cached(
+                                "SELECT route_sites_bytes FROM file_payloads WHERE payload_id = ?1",
+                            )?
+                            .query_row(params![payload_id], |r| r.get(0))?;
+                        let stored_sites: i64 = tx
+                            .prepare_cached(
+                                "SELECT COUNT(*) FROM payload_route_sites WHERE payload_id = ?1",
+                            )?
+                            .query_row(params![payload_id], |r| r.get(0))?;
+                        if stored_bytes != Some(expected_bytes)
+                            || usize::try_from(stored_sites).ok() != Some(sites.len())
+                        {
+                            tx.prepare_cached(
+                                "DELETE FROM payload_route_sites WHERE payload_id = ?1",
+                            )?
+                            .execute(params![payload_id])?;
+                            let mut ins_site = tx.prepare_cached(
+                                "INSERT INTO payload_route_sites
+                                        (payload_id, ord_in_file, line, url, verb, response_var,
+                                         keys_json, unreadable_count)
+                                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+                            )?;
+                            for (
+                                ord_in_file,
+                                line,
+                                url,
+                                verb,
+                                response_var,
+                                keys_json,
+                                unreadable_count,
+                            ) in sites
+                            {
+                                ins_site.execute(params![
+                                    payload_id,
+                                    ord_in_file,
+                                    line,
+                                    url,
+                                    verb,
+                                    response_var,
+                                    keys_json,
+                                    unreadable_count,
+                                ])?;
+                            }
+                            tx.prepare_cached(
+                                    "UPDATE file_payloads SET route_sites_bytes = ?2 WHERE payload_id = ?1",
+                                )?
+                                .execute(params![payload_id, expected_bytes])?;
+                        }
+                    } else {
+                        sites_cursor.skip_ord(ord)?;
+                    }
+                    write_children = false;
+                } else {
+                    if Self::delete_payload_rows(tx, payload_id)?.literal_values > 0 {
+                        values.forget();
+                    }
+                    if let Some(expected_bytes) = route_sites_bytes {
+                        tx.prepare_cached(
+                            "UPDATE file_payloads SET route_sites_bytes = ?2 WHERE payload_id = ?1",
+                        )?
+                        .execute(params![payload_id, expected_bytes])?;
+                    }
+                }
+            }
+
+            if write_children {
+                fts_chunk.clear();
+                ask_fts_chunk.clear();
+                ask_body_fts_chunk.clear();
+                while let Some((
+                    ord_in_file,
+                    name,
+                    qualified_name,
+                    kind,
+                    span_start,
+                    span_end,
+                    is_exported,
+                    body_exact,
+                    body_structural,
+                    body_nodes,
+                    body_sketch,
+                    ask_name,
+                    ask_qname,
+                    ask_doc,
+                    ask_body,
+                )) = nodes_cursor.next_for_ord(ord)?
+                {
+                    let fts_rowid =
+                        Self::fts_rowid(payload_id, usize::try_from(ord_in_file).unwrap_or(0))?;
+                    {
+                        let _charge = charge(&mut spent.nodes);
+                        tx.prepare_cached(
+                                "INSERT INTO payload_nodes
+                                    (payload_id, ord_in_file, name, qualified_name, kind, span_start,
+                                     span_end, is_exported, body_exact, body_structural, body_nodes, body_sketch)
+                                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
+                            )?
+                            .execute(params![
+                                payload_id,
+                                ord_in_file,
+                                name,
+                                qualified_name,
+                                kind,
+                                span_start,
+                                span_end,
+                                is_exported,
+                                body_exact,
+                                body_structural,
+                                body_nodes,
+                                body_sketch,
+                            ])?;
+                    }
+                    fts_chunk.push((fts_rowid, name, qualified_name));
+                    ask_fts_chunk.push((fts_rowid, ask_name, ask_qname, ask_doc));
+                    if let Some(body) = ask_body {
+                        ask_body_fts_chunk.push((fts_rowid, body));
+                    }
+                    if fts_chunk.len() == FTS_CHUNK_SIZE {
+                        let _charge = charge(&mut spent.fts);
+                        let mut params_vec: Vec<&dyn ToSql> =
+                            Vec::with_capacity(FTS_CHUNK_SIZE * 4);
+                        for item in &fts_chunk {
+                            params_vec.push(&item.0);
+                            params_vec.push(&item.1);
+                            params_vec.push(&item.2);
+                            params_vec.push(&file_path);
+                        }
+                        tx.prepare_cached(FTS_50_SQL)?
+                            .execute(params_from_iter(params_vec.iter()))?;
+                        fts_chunk.clear();
+
+                        let mut ask_params: Vec<&dyn ToSql> =
+                            Vec::with_capacity(FTS_CHUNK_SIZE * 4);
+                        for item in &ask_fts_chunk {
+                            ask_params.push(&item.0);
+                            ask_params.push(&item.1);
+                            ask_params.push(&item.2);
+                            ask_params.push(&item.3);
+                        }
+                        tx.prepare_cached(ASK_FTS_50_SQL)?
+                            .execute(params_from_iter(ask_params.iter()))?;
+                        ask_fts_chunk.clear();
+
+                        if ask_body_fts_chunk.len() == FTS_CHUNK_SIZE {
+                            let mut ask_body_params: Vec<&dyn ToSql> =
+                                Vec::with_capacity(FTS_CHUNK_SIZE * 2);
+                            for item in &ask_body_fts_chunk {
+                                ask_body_params.push(&item.0);
+                                ask_body_params.push(&item.1);
+                            }
+                            tx.prepare_cached(ASK_BODY_FTS_50_SQL)?
+                                .execute(params_from_iter(ask_body_params.iter()))?;
+                            ask_body_fts_chunk.clear();
+                        }
+                    }
+                }
+                if !fts_chunk.is_empty() {
+                    let _charge = charge(&mut spent.fts);
+                    let mut single_stmt = tx.prepare_cached(
+                        "INSERT INTO nodes_fts (rowid, name, qualified_name, path)
+                             VALUES (?1, ?2, ?3, ?4)",
+                    )?;
+                    for (rowid, name, qname) in fts_chunk.drain(..) {
+                        single_stmt.execute(params![rowid, name, qname, file_path])?;
+                    }
+                    let mut single_ask_stmt = tx.prepare_cached(
+                        "INSERT INTO ask_fts (rowid, name, qualified_name, docstring)
+                             VALUES (?1, ?2, ?3, ?4)",
+                    )?;
+                    for (rowid, name, qname, doc) in ask_fts_chunk.drain(..) {
+                        single_ask_stmt.execute(params![rowid, name, qname, doc])?;
+                    }
+                    if !ask_body_fts_chunk.is_empty() {
+                        let mut single_ask_body_stmt = tx.prepare_cached(
+                            "INSERT INTO ask_body_fts (rowid, body)
+                                 VALUES (?1, ?2)",
+                        )?;
+                        for (rowid, body) in ask_body_fts_chunk.drain(..) {
+                            single_ask_body_stmt.execute(params![rowid, body])?;
+                        }
+                    }
+                }
+
+                {
+                    let _charge = charge(&mut spent.nodes);
+                    while let Some((
+                        ord_in_file,
+                        owner_name,
+                        owner_qualified_name,
+                        block_kind,
+                        span_start,
+                        span_end,
+                        body_exact,
+                        body_structural,
+                        body_nodes,
+                        body_sketch,
+                    )) = blocks_cursor.next_for_ord(ord)?
+                    {
+                        insert_clone_block(
+                            tx,
+                            symbols,
+                            payload_id,
+                            &CloneBlockRow {
+                                ord_in_file,
+                                owner_name: &owner_name,
+                                owner_qualified_name: &owner_qualified_name,
+                                block_kind: &block_kind,
+                                span_start,
+                                span_end,
+                                body_exact,
+                                body_structural,
+                                body_nodes,
+                                body_sketch,
+                            },
+                        )?;
+                    }
+                }
+
+                {
+                    let _charge = charge(&mut spent.literals);
+                    let mut staged = Vec::new();
+                    while let Some(row) = literals_cursor.next_for_ord(ord)? {
+                        staged.push(row);
+                    }
+                    let rows: Vec<LiteralRow<'_>> = staged
+                        .iter()
+                        .map(
+                            |(line, span_start, value, qualified_name, symbol_name)| LiteralRow {
+                                line: *line,
+                                span_start: *span_start,
+                                value,
+                                qualified_name,
+                                symbol_name,
+                            },
+                        )
+                        .collect();
+                    insert_literals(tx, symbols, values, payload_id, &rows)?;
+                }
+
+                {
+                    let mut route_stmt = tx.prepare_cached(
+                        "INSERT INTO payload_routes
+                                (payload_id, ord_in_file, node_id, path_pattern, http_method,
+                                 framework, span_start, span_end, middleware_json)
+                             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+                    )?;
+                    while let Some((
+                        ord_in_file,
+                        node_id,
+                        path_pattern,
+                        http_method,
+                        framework,
+                        span_start,
+                        span_end,
+                        middleware_json,
+                    )) = routes_cursor.next_for_ord(ord)?
+                    {
+                        route_stmt.execute(params![
+                            payload_id,
+                            ord_in_file,
+                            node_id,
+                            path_pattern,
+                            http_method,
+                            framework,
+                            span_start,
+                            span_end,
+                            middleware_json,
+                        ])?;
+                    }
+                }
+
+                {
+                    let mut site_stmt = tx.prepare_cached(
+                        "INSERT INTO payload_route_sites
+                                (payload_id, ord_in_file, line, url, verb, response_var,
+                                 keys_json, unreadable_count)
+                             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+                    )?;
+                    while let Some((
+                        ord_in_file,
+                        line,
+                        url,
+                        verb,
+                        response_var,
+                        keys_json,
+                        unreadable_count,
+                    )) = sites_cursor.next_for_ord(ord)?
+                    {
+                        site_stmt.execute(params![
+                            payload_id,
+                            ord_in_file,
+                            line,
+                            url,
+                            verb,
+                            response_var,
+                            keys_json,
+                            unreadable_count,
+                        ])?;
+                    }
+                }
+            }
+
+            {
+                let _charge = charge(&mut spent.file_rows);
+                member_files.insert(file_id);
+                match open_rows.get(&file_id) {
+                    Some((_, open_payload)) if *open_payload == payload_id => {}
+                    existing => {
+                        if let Some((row_id, _)) = existing {
+                            tx.prepare_cached(
+                                "UPDATE file_rows SET valid_to = ?2
+                                      WHERE row_id = ?1 AND valid_to IS NULL",
+                            )?
+                            .execute(params![row_id, gen_id])?;
+                        }
+                        tx.prepare_cached(
+                            "INSERT INTO file_rows (file_id, payload_id, valid_from)
+                                 VALUES (?1, ?2, ?3)",
+                        )?
+                        .execute(params![file_id, payload_id, gen_id])?;
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Load all live resolved edges from `edge_rows WHERE valid_to IS NULL`
+    /// inside an active commit transaction. Only called when
+    /// `scoped_resolution_slice` is active and a secondary summary/intel
+    /// carry-forward fast path could not be reused.
+    #[cfg(feature = "parse")]
+    fn load_live_resolved_edges_in_tx(
+        tx: &rusqlite::Transaction<'_>,
+        kind_labels: &std::collections::HashMap<EdgeKind, String>,
+    ) -> Result<Vec<ResolvedEdge>> {
+        let label_to_kind: std::collections::HashMap<&str, EdgeKind> =
+            kind_labels.iter().map(|(k, v)| (v.as_str(), *k)).collect();
+        let mut stmt = tx.prepare(
+            "SELECT sp.path, tp.path, e.source_symbol, e.target_symbol,
+                    e.edge_kind, e.confidence
+               FROM edge_rows e
+               JOIN paths sp ON sp.id = e.source_file_id
+               JOIN paths tp ON tp.id = e.target_file_id
+              WHERE e.valid_to IS NULL
+              ORDER BY e.edge_id",
+        )?;
+        let mut rows = stmt.query([])?;
+        let mut out = Vec::new();
+        while let Some(row) = rows.next()? {
+            let source_file: String = row.get(0)?;
+            let target_file: String = row.get(1)?;
+            let source_symbol: String = row.get(2)?;
+            let target_symbol: String = row.get(3)?;
+            let kind_str: String = row.get(4)?;
+            let confidence: f64 = row.get(5)?;
+            let edge_kind =
+                match label_to_kind.get(kind_str.as_str()).copied() {
+                    Some(kind) => kind,
+                    None => serde_json::from_str::<EdgeKind>(&format!("\"{kind_str}\"")).map_err(
+                        |err| refusal(format!("invalid persisted edge_kind '{kind_str}': {err}")),
+                    )?,
+                };
+            out.push(ResolvedEdge {
+                source_file,
+                target_file,
+                source_symbol,
+                target_symbol,
+                edge_kind,
+                confidence: Confidence(confidence as f32),
+                resolution: None,
+                evidence: None,
+                details: None,
+                access_mode: None,
+            });
+        }
+        Ok(out)
+    }
+
+    /// Load all live unresolved references from `unresolved_rows WHERE valid_to IS NULL`
+    /// inside an active commit transaction. Only called when
+    /// `scoped_resolution_slice` is active and the summary snapshot carry-forward
+    /// fast path could not be reused.
+    #[cfg(feature = "parse")]
+    fn load_live_unresolved_in_tx(
+        tx: &rusqlite::Transaction<'_>,
+    ) -> Result<Vec<UnresolvedReference>> {
+        let mut stmt = tx.prepare(
+            "SELECT p.path, u.source_symbol, u.callee_name, c.text, u.receiver
+               FROM unresolved_rows u
+               JOIN paths p ON p.id = u.source_file_id
+               JOIN unresolved_texts c ON c.id = u.classification_id
+              WHERE u.valid_to IS NULL
+              ORDER BY u.unresolved_id",
+        )?;
+        let mut rows = stmt.query([])?;
+        let mut out = Vec::new();
+        let placeholder_res = std::sync::Arc::new(Resolution::Unresolved {
+            reason: String::new(),
+        });
+        while let Some(row) = rows.next()? {
+            let source_file: String = row.get(0)?;
+            let source_symbol: String = row.get(1)?;
+            let callee_name: String = row.get(2)?;
+            let class_str: String = row.get(3)?;
+            let receiver: Option<String> = row.get(4)?;
+            let class = match class_str.as_str() {
+                "builtin" => UnresolvedClass::Builtin,
+                "host_global" => UnresolvedClass::HostGlobal {
+                    environment: String::new(),
+                },
+                "local_binding" => UnresolvedClass::LocalBinding,
+                "external" => UnresolvedClass::External {
+                    module: String::new(),
+                },
+                "uninferred_receiver" => UnresolvedClass::UninferredReceiver,
+                "unresolved_member" => UnresolvedClass::UnresolvedMember,
+                "no_namesake" => UnresolvedClass::NoNamesake,
+                "module_path" => UnresolvedClass::ModulePath,
+                _ => UnresolvedClass::Unresolved,
+            };
+            out.push(UnresolvedReference {
+                source_file,
+                source_symbol,
+                callee_name,
+                kind: UnresolvedKind::Call,
+                resolution: std::sync::Arc::clone(&placeholder_res),
+                class,
+                receiver,
+                site: None,
+            });
+        }
+        Ok(out)
+    }
+
+    /// Count live unresolved references grouped by persisted classification
+    /// label (`builtin`, `host_global`, etc.) for the latest committed
+    /// generation.
+    #[cfg(feature = "parse")]
+    pub fn latest_unresolved_class_counts(
+        &self,
+    ) -> Result<std::collections::BTreeMap<String, usize>> {
+        let conn = lock_conn(&self.conn)?;
+        let mut stmt = conn.prepare(
+            "SELECT c.text, COUNT(*)
+               FROM unresolved_rows u
+               JOIN unresolved_texts c ON c.id = u.classification_id
+              WHERE u.valid_to IS NULL
+              GROUP BY c.text",
+        )?;
+        let mut rows = stmt.query([])?;
+        let mut out = std::collections::BTreeMap::new();
+        while let Some(row) = rows.next()? {
+            let label: String = row.get(0)?;
+            let count: i64 = row.get(1)?;
+            out.insert(label, usize::try_from(count).unwrap_or(0));
+        }
+        Ok(out)
     }
 }
 
@@ -5096,9 +6331,6 @@ const SCOPED_IN_CHUNK_SIZE: usize = 500;
 
 #[cfg(feature = "parse")]
 const SCOPED_FULL_SCAN_MIN_CHANGED: usize = 50;
-
-#[cfg(feature = "parse")]
-const INCREMENTAL_TEXT_LOOKUP_LIMIT: usize = 20_000;
 
 #[cfg(feature = "parse")]
 fn placeholders(count: usize) -> String {
@@ -5139,32 +6371,23 @@ fn should_use_full_scan(changed_len: usize, total_stored_live_files: usize) -> b
 }
 
 #[cfg(feature = "parse")]
-const UNRESOLVED_INSERT_SQL: &str = "INSERT INTO unresolved_rows
-                 (source_file_id, source_symbol, callee_name, reason_id, classification_id,
-                  receiver, valid_from, valid_to)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, NULL)";
-
-#[cfg(feature = "parse")]
-fn unresolved_tuple_at<'a>(
+fn unresolved_tuple_at<'a, R: ResolutionView>(
     index: usize,
     source_ids: &[u32],
     reason_ids: &[i64],
     class_ids: &[i64],
-    resolution: &'a devmap_resolve::model::ResolutionResult,
+    resolution: &'a R,
 ) -> UnresolvedTuple<'a> {
-    let unresolved = &resolution.unresolved[index];
+    let unresolved = resolution.unresolved_at(index);
     debug_assert_ne!(reason_ids[index], i64::MIN);
     debug_assert_ne!(class_ids[index], i64::MIN);
     UnresolvedTuple {
         source_file_id: source_ids[index],
-        source_symbol: std::borrow::Cow::Borrowed(unresolved.source_symbol.as_str()),
-        callee_name: std::borrow::Cow::Borrowed(unresolved.callee_name.as_str()),
+        source_symbol: std::borrow::Cow::Borrowed(unresolved.source_symbol),
+        callee_name: std::borrow::Cow::Borrowed(unresolved.callee_name),
         reason_id: reason_ids[index],
         classification_id: class_ids[index],
-        receiver: unresolved
-            .receiver
-            .as_deref()
-            .map(std::borrow::Cow::Borrowed),
+        receiver: unresolved.receiver.map(std::borrow::Cow::Borrowed),
     }
 }
 
@@ -5190,11 +6413,11 @@ struct UnresolvedDigestTuple<'a> {
 fn absorb_unresolved_digest(
     digests: &mut std::collections::HashMap<u32, RowSetDigest>,
     source_file_id: u32,
-    unresolved: &devmap_resolve::model::UnresolvedReference,
+    unresolved: UnresolvedRef<'_>,
     scratch: &mut String,
 ) {
     use std::fmt::Write as _;
-    let reason = match &*unresolved.resolution {
+    let reason = match unresolved.resolution {
         devmap_resolve::model::Resolution::Unresolved { reason } => {
             UnresolvedReasonDigest::Unresolved(reason.as_str())
         }
@@ -5206,24 +6429,24 @@ fn absorb_unresolved_digest(
     };
     let tuple = UnresolvedDigestTuple {
         source_file_id,
-        source_symbol: unresolved.source_symbol.as_str(),
-        callee_name: unresolved.callee_name.as_str(),
+        source_symbol: unresolved.source_symbol,
+        callee_name: unresolved.callee_name,
         reason,
         classification: unresolved.class.label(),
-        receiver: unresolved.receiver.as_deref(),
+        receiver: unresolved.receiver,
     };
     digests.entry(source_file_id).or_default().absorb(&tuple);
 }
 
 #[cfg(feature = "parse")]
-fn fold_unresolved_digests(
+fn fold_unresolved_digests<R: ResolutionView>(
     source_ids: &[u32],
-    resolution: &devmap_resolve::model::ResolutionResult,
+    resolution: &R,
 ) -> std::collections::HashMap<u32, RowSetDigest> {
     let mut digests: std::collections::HashMap<u32, RowSetDigest> =
         std::collections::HashMap::new();
     let mut scratch = String::new();
-    for (index, unresolved) in resolution.unresolved.iter().enumerate() {
+    for (index, unresolved) in resolution.unresolved_iter().enumerate() {
         absorb_unresolved_digest(&mut digests, source_ids[index], unresolved, &mut scratch);
     }
     digests
@@ -5518,248 +6741,154 @@ fn packages_match_prev(
     Ok(prev_deps == cur_deps)
 }
 
+/// Whether the previous generation's dead-symbol rows are the ones this analysis
+/// would write, ordinal for ordinal.
+///
+/// Every row is compared, not only those of the files this build extracted: a
+/// row belongs to the file that declares the symbol, and what decides its
+/// verdict can sit in another. A Go function named as a value is one: the
+/// mention is an edge only when the package declares the name once.
+///
+/// The cited byte is compared for every row as well: a row may cite a call in
+/// another file, and an edit there moves the byte while this row's file is
+/// untouched.
+///
+/// The table has no index by file, so asking for some files' rows walked the
+/// whole generation too.
 #[cfg(feature = "parse")]
-fn dead_symbols_match_prev_for_files(
+fn dead_symbols_match_prev(
     tx: &rusqlite::Transaction<'_>,
     prev_gen: u32,
     dead_symbols: &[devmap_analyze::model::DeadSymbolReport],
-    fresh_paths: &std::collections::HashSet<&str>,
 ) -> Result<bool> {
-    type DeadRow = (
-        u32,
-        String,
-        String,
-        i64,
-        i32,
-        Option<String>,
-        Option<i64>,
-        Option<String>,
-        Option<i64>,
-        Option<String>,
-        Option<i64>,
-    );
     let mut stmt = tx.prepare_cached(
         "SELECT ordinal, file_path, symbol_name, confidence, is_exempt,
                 exemption_reason, evidence_sites, evidence_path, evidence_byte,
                 test_reachability, test_caller_count
            FROM generation_dead_symbols
-          WHERE generation_id = ?1 AND file_path = ?2
+          WHERE generation_id = ?1
           ORDER BY ordinal",
     )?;
-    for &path in fresh_paths {
-        let mut prev_rows: Vec<DeadRow> = Vec::new();
-        let mut rows = stmt.query(params![prev_gen, path])?;
-        while let Some(row) = rows.next()? {
-            let conf: f64 = row.get(3)?;
-            prev_rows.push((
-                row.get(0)?,
-                row.get(1)?,
-                row.get(2)?,
-                (conf * 1000.0).round() as i64,
-                row.get(4)?,
-                row.get(5)?,
-                row.get(6)?,
-                row.get(7)?,
-                row.get(8)?,
-                row.get(9)?,
-                row.get(10)?,
-            ));
-        }
-        let cur_rows: Vec<DeadRow> = dead_symbols
-            .iter()
-            .enumerate()
-            .filter(|(_, d)| d.file_path == path)
-            .map(|(ordinal, dead)| {
-                let evidence = dead.evidence.as_ref();
-                (
-                    ordinal as u32,
-                    dead.file_path.clone(),
-                    dead.symbol_name.clone(),
-                    confidence_millis(dead.confidence),
-                    dead.is_exempt as i32,
-                    dead.exemption_reason.clone(),
-                    evidence.map(|e| e.sites as i64),
-                    evidence.and_then(|e| e.first_path.clone()),
-                    evidence.and_then(|e| e.first_byte.map(|b| b as i64)),
-                    dead.test_reachability.map(|r| r.as_str().to_string()),
-                    dead.test_caller_count.map(|c| c as i64),
-                )
-            })
-            .collect();
-        if prev_rows != cur_rows {
+    let mut rows = stmt.query(params![prev_gen])?;
+    let mut ordinal = 0usize;
+    while let Some(row) = rows.next()? {
+        let Some(dead) = dead_symbols.get(ordinal) else {
+            return Ok(false);
+        };
+        let evidence = dead.evidence.as_ref();
+        let text =
+            |column: usize| -> Result<Option<&str>> { Ok(row.get_ref(column)?.as_str_or_null()?) };
+        let confidence: f64 = row.get(3)?;
+        if row.get::<_, i64>(0)? != ordinal as i64
+            || text(1)? != Some(dead.file_path.as_str())
+            || text(2)? != Some(dead.symbol_name.as_str())
+            || (confidence * 1000.0).round() as i64 != confidence_millis(dead.confidence)
+            || row.get::<_, bool>(4)? != dead.is_exempt
+            || text(5)? != dead.exemption_reason.as_deref()
+            || row.get::<_, Option<u32>>(6)? != evidence.map(|e| e.sites)
+            || text(7)? != evidence.and_then(|e| e.first_path.as_deref())
+            || row.get::<_, Option<u32>>(8)? != evidence.and_then(|e| e.first_byte)
+            || text(9)? != dead.test_reachability.map(|r| r.as_str())
+            || row.get::<_, Option<u32>>(10)? != dead.test_caller_count
+        {
             return Ok(false);
         }
+        ordinal += 1;
     }
-    Ok(true)
+    Ok(ordinal == dead_symbols.len())
 }
 
-/// One SQLite statement bound without rusqlite's per-row `ToSql` copy.
-///
-/// `SQLITE_STATIC` is safe only while every bound pointer stays valid until
-/// `sqlite3_step` returns. Callers pass strings owned by the resolution or by
-/// the intern table for this write, never a temporary.
+/// Ledger-text ids by slot, inserting the texts the store does not hold.
 #[cfg(feature = "parse")]
-struct BoundStmt {
-    db: *mut rusqlite::ffi::sqlite3,
-    stmt: *mut rusqlite::ffi::sqlite3_stmt,
-}
-
-#[cfg(feature = "parse")]
-impl Drop for BoundStmt {
-    fn drop(&mut self) {
-        unsafe { rusqlite::ffi::sqlite3_finalize(self.stmt) };
-    }
-}
-
-#[cfg(feature = "parse")]
-fn sqlite_call_error(
-    db: *mut rusqlite::ffi::sqlite3,
-    rc: i32,
-    what: &'static str,
-) -> rusqlite::Error {
-    let detail = unsafe {
-        let ptr = rusqlite::ffi::sqlite3_errmsg(db);
-        if ptr.is_null() {
-            None
-        } else {
-            Some(std::ffi::CStr::from_ptr(ptr).to_string_lossy().into_owned())
-        }
-    };
-    let message = match detail {
-        Some(text) if !text.is_empty() => format!("{what}: {text}"),
-        _ => what.to_string(),
-    };
-    rusqlite::Error::SqliteFailure(rusqlite::ffi::Error::new(rc), Some(message))
-}
-
-#[cfg(feature = "parse")]
-impl BoundStmt {
-    fn prepare(tx: &rusqlite::Transaction<'_>, sql: &str) -> Result<Self> {
-        // Safety: this thread is the only one using the connection. The
-        // digest worker hashes row identities and does not touch SQLite.
-        // The handle is not closed here; `Drop` finalizes only the statement.
-        let db = unsafe { tx.handle() };
-        let sql = std::ffi::CString::new(sql)
-            .map_err(|_| refusal("a ledger statement contains an embedded nul"))?;
-        let mut stmt = std::ptr::null_mut();
-        let rc = unsafe {
-            rusqlite::ffi::sqlite3_prepare_v2(db, sql.as_ptr(), -1, &mut stmt, std::ptr::null_mut())
-        };
-        if rc != rusqlite::ffi::SQLITE_OK {
-            return Err(sqlite_call_error(db, rc, "prepare ledger statement"));
-        }
-        Ok(Self { db, stmt })
-    }
-
-    fn fail(&self, rc: i32, what: &'static str) -> rusqlite::Error {
-        sqlite_call_error(self.db, rc, what)
-    }
-
-    fn bind_i64(&self, index: i32, value: i64) -> Result<()> {
-        let rc = unsafe { rusqlite::ffi::sqlite3_bind_int64(self.stmt, index, value) };
-        if rc != rusqlite::ffi::SQLITE_OK {
-            return Err(self.fail(rc, "bind ledger integer"));
-        }
-        Ok(())
-    }
-
-    fn bind_null(&self, index: i32) -> Result<()> {
-        let rc = unsafe { rusqlite::ffi::sqlite3_bind_null(self.stmt, index) };
-        if rc != rusqlite::ffi::SQLITE_OK {
-            return Err(self.fail(rc, "bind ledger null"));
-        }
-        Ok(())
-    }
-
-    fn bind_text(&self, index: i32, text: &str) -> Result<()> {
-        let rc = unsafe {
-            let (ptr, len) = if text.is_empty() {
-                (c"".as_ptr(), 0)
-            } else {
-                (
-                    text.as_ptr().cast::<std::os::raw::c_char>(),
-                    text.len() as rusqlite::ffi::sqlite3_uint64,
-                )
-            };
-            rusqlite::ffi::sqlite3_bind_text64(
-                self.stmt,
-                index,
-                ptr,
-                len,
-                rusqlite::ffi::SQLITE_STATIC(),
-                rusqlite::ffi::SQLITE_UTF8 as std::os::raw::c_uchar,
-            )
-        };
-        if rc != rusqlite::ffi::SQLITE_OK {
-            return Err(self.fail(rc, "bind ledger text"));
-        }
-        Ok(())
-    }
-
-    fn step_done(&self) -> Result<()> {
-        let stepped = unsafe { rusqlite::ffi::sqlite3_step(self.stmt) };
-        let reset = unsafe { rusqlite::ffi::sqlite3_reset(self.stmt) };
-        if stepped != rusqlite::ffi::SQLITE_DONE {
-            return Err(self.fail(stepped, "step ledger insert"));
-        }
-        if reset != rusqlite::ffi::SQLITE_OK {
-            return Err(self.fail(reset, "reset ledger insert"));
-        }
-        Ok(())
-    }
-
-    fn last_insert_rowid(&self) -> i64 {
-        unsafe { rusqlite::ffi::sqlite3_last_insert_rowid(self.db) }
-    }
-}
-
-#[cfg(feature = "parse")]
-fn insert_fresh_texts(
+fn intern_slot_texts(
     tx: &rusqlite::Transaction<'_>,
+    symbols: &mut TextIds,
     slot_text: &[std::rc::Rc<str>],
-    fresh: &[u32],
-    slot_ids: &mut [i64],
-) -> Result<()> {
-    if fresh.is_empty() {
-        return Ok(());
+) -> Result<Vec<i64>> {
+    let mut order: Vec<usize> = (0..slot_text.len()).collect();
+    order.sort_unstable_by(|left, right| slot_text[*left].cmp(&slot_text[*right]));
+    let sorted: Vec<&str> = order.iter().map(|slot| slot_text[*slot].as_ref()).collect();
+    let mut slot_ids = vec![0; slot_text.len()];
+    for (slot, id) in order.iter().zip(intern_ledger_texts(tx, symbols, &sorted)?) {
+        slot_ids[*slot] = id;
     }
-    let stmt = BoundStmt::prepare(tx, "INSERT INTO unresolved_texts (text) VALUES (?1)")?;
-    for slot in fresh {
-        stmt.bind_text(1, slot_text[*slot as usize].as_ref())?;
-        stmt.step_done()?;
-        slot_ids[*slot as usize] = stmt.last_insert_rowid();
-    }
-    Ok(())
+    Ok(slot_ids)
 }
 
+/// Intern the edges' symbols, then insert the edges. Returns how many.
 #[cfg(feature = "parse")]
-fn write_unresolved_rows(
+fn insert_edges<'a>(
     tx: &rusqlite::Transaction<'_>,
-    ledger_matched: &[bool],
-    source_ids: &[u32],
-    reason_ids: &[i64],
-    class_ids: &[i64],
-    resolution: &devmap_resolve::model::ResolutionResult,
+    symbols: &mut TextIds,
+    edges: impl Iterator<Item = EdgeTuple<'a>> + Clone,
     gen_id: u32,
-) -> Result<()> {
-    let stmt = BoundStmt::prepare(tx, UNRESOLVED_INSERT_SQL)?;
-    let valid_from = i64::from(gen_id);
-    for (index, still_valid) in ledger_matched.iter().enumerate() {
-        if *still_valid {
-            continue;
-        }
-        let tuple = unresolved_tuple_at(index, source_ids, reason_ids, class_ids, resolution);
-        stmt.bind_i64(1, i64::from(tuple.source_file_id))?;
-        stmt.bind_text(2, tuple.source_symbol.as_ref())?;
-        stmt.bind_text(3, tuple.callee_name.as_ref())?;
-        stmt.bind_i64(4, tuple.reason_id)?;
-        stmt.bind_i64(5, tuple.classification_id)?;
-        match tuple.receiver.as_deref() {
-            Some(receiver) => stmt.bind_text(6, receiver)?,
-            None => stmt.bind_null(6)?,
-        }
-        stmt.bind_i64(7, valid_from)?;
-        stmt.step_done()?;
+) -> Result<usize> {
+    // Both names of one file's edges at a time: a tuple owns its text only when
+    // it was read back, and these borrow from the resolution.
+    let borrowed = |text: std::borrow::Cow<'a, str>| match text {
+        std::borrow::Cow::Borrowed(text) => Ok(text),
+        std::borrow::Cow::Owned(_) => Err(refusal("a resolved edge must borrow its symbols")),
+    };
+    let mut names: Vec<&'a str> = Vec::new();
+    for edge in edges.clone() {
+        names.push(borrowed(edge.source_symbol)?);
+        names.push(borrowed(edge.target_symbol)?);
     }
-    Ok(())
+    let mut symbols = symbols.intern_borrowed(tx, names.into_iter())?;
+    let insert = EdgeInsert::prepare(tx)?;
+    let mut inserted = 0;
+    for edge in edges {
+        insert.insert(
+            &mut symbols,
+            &EdgeRow {
+                source_file_id: edge.source_file_id,
+                target_file_id: edge.target_file_id,
+                source_symbol: &edge.source_symbol,
+                target_symbol: &edge.target_symbol,
+                edge_kind: &edge.edge_kind,
+                confidence: f64::from_bits(edge.confidence),
+                resolution: edge.resolution.as_deref(),
+                candidate_total: edge.candidate_total,
+            },
+            gen_id,
+        )?;
+        inserted += 1;
+    }
+    Ok(inserted)
+}
+
+/// Intern the rows' symbols, then insert the rows. Returns how many.
+#[cfg(feature = "parse")]
+fn insert_ledger_rows<'a>(
+    tx: &rusqlite::Transaction<'_>,
+    symbols: &mut TextIds,
+    rows: impl Iterator<Item = LedgerRow<'a>> + Clone,
+    gen_id: u32,
+) -> Result<usize> {
+    let mut symbols = symbols.intern_borrowed(
+        tx,
+        rows.clone()
+            .map(|row| row.source_symbol)
+            .chain(rows.clone().map(|row| row.callee_name))
+            .chain(rows.clone().filter_map(|row| row.receiver)),
+    )?;
+    let insert = LedgerInsert::prepare(tx)?;
+    let mut inserted = 0;
+    for row in rows {
+        insert.insert(&mut symbols, &row, gen_id)?;
+        inserted += 1;
+    }
+    Ok(inserted)
+}
+
+/// Drop the ledger's secondary indexes for a write into an empty table, which
+/// recreates them with one sort each after its inserts
+/// ([`crate::schema::V47_LEDGER_INDEXES`]).
+#[cfg(feature = "parse")]
+fn drop_ledger_indexes(tx: &rusqlite::Transaction<'_>) -> Result<()> {
+    tx.execute_batch(
+        "DROP INDEX IF EXISTS idx_unresolved_rows_callee;
+         DROP INDEX IF EXISTS idx_unresolved_rows_live_source;
+         DROP INDEX IF EXISTS idx_unresolved_rows_source_symbol;",
+    )
 }

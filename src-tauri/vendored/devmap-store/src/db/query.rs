@@ -6,7 +6,7 @@ use super::{
     IndexedFiles, KeywordNarrowing, LiteralPage, PathRanks, PrecomputedIntelMeta, SearchNarrowing,
     SearchPage, Store, StoredEdge, StoredFile, StoredLiteral, StoredSymbol, StoredSymbolDefinition,
     ASK_BODY_FTS_ORD_SQL, ASK_BODY_FTS_PAYLOAD_SQL, ASK_FTS_ORD_SQL, ASK_FTS_PAYLOAD_SQL,
-    FTS_ORD_SQL, FTS_PAYLOAD_SQL, LITERAL_SITES,
+    FILE_PAYLOAD_IN, FTS_ORD_SQL, FTS_PAYLOAD_SQL, LITERAL_SITES,
 };
 use crate::edge_index::{EdgeOrder, GenerationEdges, GenerationEdgesBuilder};
 use devmap_analyze::bloat::SymbolSizeRecord;
@@ -554,11 +554,14 @@ impl Store {
         let total =
             u32::try_from(count).map_err(|_| rusqlite::Error::IntegralValueOutOfRange(0, count))?;
         let page_sql = format!(
-            "SELECT p.path, l.line, l.span_start, l.value, l.qualified_name, l.symbol_name
+            "SELECT p.path, l.line, l.span_start, x.text, q.text, n.text
              FROM {LITERAL_SITES}
              JOIN paths p ON p.id = r.file_id
+             LEFT JOIN literal_values x ON x.id = l.value_id
+             LEFT JOIN symbol_texts q   ON q.id = l.owner_id
+             LEFT JOIN symbol_texts n   ON n.id = l.name_id
              WHERE {predicate}
-             ORDER BY p.path, l.line, l.span_start
+             ORDER BY p.path, l.line, l.span_start, x.text, q.text
              LIMIT ?"
         );
         let limit = i64::try_from(page_cap.max(1)).unwrap_or(i64::MAX);
@@ -941,6 +944,8 @@ impl Store {
                 .collect();
             let decoded = decoded?;
             super::record_extraction_json_decodes(decoded.len());
+            self.latest_extractions_rows_decoded
+                .fetch_add(decoded.len() as u64, std::sync::atomic::Ordering::Relaxed);
             extractions.extend(decoded);
         }
         Ok(Some(extractions))
@@ -2231,67 +2236,45 @@ impl Store {
         Ok(Some(out))
     }
 
-    /// Batch-lookup `is_exported` for a set of symbol `qualified_name`s at
+    /// Batch-lookup `is_exported` for `(qualified_name, file)` pairs at
     /// `generation`. Returns `Ok(None)` if `generation` was pruned.
     ///
-    /// If a symbol name appears multiple times at `generation`, `true` wins
+    /// If a symbol name appears multiple times in the files named, `true` wins
     /// (fail-closed: any exported definition requires exported-scope probing).
     pub fn symbol_export_status_at_generation(
         &self,
         generation: u32,
-        qualified_names: &[String],
+        symbols: &[(String, String)],
     ) -> Result<Option<std::collections::HashMap<String, bool>>> {
         let conn = lock_conn(&self.conn)?;
         let Some(snapshot) = Self::generation_snapshot(&conn, generation)? else {
             return Ok(None);
         };
         let mut out = std::collections::HashMap::new();
-        if qualified_names.is_empty() {
-            return Ok(Some(out));
+        let mut wanted: BTreeMap<&str, BTreeSet<&str>> = BTreeMap::new();
+        for (name, file) in symbols {
+            wanted.entry(file).or_default().insert(name);
         }
-        let gen_i64 = i64::from(generation);
-        let latest_id: Option<i64> =
-            snapshot.query_row("SELECT MAX(id) FROM generations", [], |row| row.get(0))?;
-        let is_latest = latest_id == Some(gen_i64);
-        let validity = if is_latest {
-            "r.valid_from <= ? AND r.valid_to IS NULL"
-        } else {
-            "r.valid_from <= ? AND (r.valid_to IS NULL OR r.valid_to > ?)"
-        };
-        let unique: Vec<&str> = {
-            let mut seen = std::collections::BTreeSet::new();
-            qualified_names
-                .iter()
-                .map(String::as_str)
-                .filter(|s| seen.insert(*s))
-                .collect()
-        };
-        for chunk in unique.chunks(Self::MAX_CALLER_BATCH) {
-            let placeholders = vec!["?"; chunk.len()].join(", ");
-            let sql = format!(
-                "SELECT n.qualified_name, MAX(n.is_exported)
-                   FROM file_rows r
-                   JOIN payload_nodes n ON n.payload_id = r.payload_id
-                  WHERE {validity}
-                    AND n.qualified_name IN ({placeholders})
-                  GROUP BY n.qualified_name"
-            );
-            let mut stmt = snapshot.prepare(&sql)?;
-            let mut values: Vec<rusqlite::types::Value> = Vec::with_capacity(chunk.len() + 2);
-            values.push(rusqlite::types::Value::Integer(gen_i64));
-            if !is_latest {
-                values.push(rusqlite::types::Value::Integer(gen_i64));
-            }
-            values.extend(
-                chunk
-                    .iter()
-                    .map(|name| rusqlite::types::Value::Text((*name).to_string())),
-            );
-            let mut rows = stmt.query(rusqlite::params_from_iter(values.iter()))?;
+        let mut payload_of = snapshot.prepare(FILE_PAYLOAD_IN)?;
+        let mut stmt = snapshot.prepare(
+            "SELECT qualified_name, is_exported FROM payload_nodes WHERE payload_id = ?1",
+        )?;
+        for (file, names) in wanted {
+            let Some(payload) = payload_of
+                .query_row(params![i64::from(generation), file], |row| {
+                    row.get::<_, i64>(0)
+                })
+                .optional()?
+            else {
+                continue;
+            };
+            let mut rows = stmt.query(params![payload])?;
             while let Some(row) = rows.next()? {
-                let qn: String = row.get(0)?;
-                let exported: i64 = row.get(1)?;
-                out.insert(qn, exported != 0);
+                let name = row.get_ref(0)?.as_str()?;
+                if names.contains(name) {
+                    let exported = row.get::<_, i64>(1)? != 0;
+                    *out.entry(name.to_string()).or_insert(false) |= exported;
+                }
             }
         }
         Ok(Some(out))
@@ -2534,7 +2517,8 @@ impl Store {
         };
         let paths = PathRanks::read(&snapshot)?;
         let edge_count: i64 = snapshot.query_row(
-            "SELECT COUNT(*) FROM generation_edges WHERE generation_id = ?1",
+            "SELECT COUNT(*) FROM edge_facts
+              WHERE valid_from <= ?1 AND (valid_to IS NULL OR valid_to > ?1)",
             params![gen],
             |row| row.get(0),
         )?;
@@ -2660,6 +2644,48 @@ impl Store {
     /// One owner because two readers of the same column would eventually
     /// disagree about which arrays to strip, and the caller that strips less
     /// pulls 10 MB per query without anything saying so.
+    /// Lightweight [`AnalysisDisclosure`] for the latest generation, stripping
+    /// the unbounded `dead_symbols` and `communities` arrays inside SQLite so
+    /// callers checking corpus honesty pay ~200 bytes instead of decoding the
+    /// full `AnalysisSummary`.
+    pub fn latest_analysis_disclosure(&self) -> Result<Option<AnalysisDisclosure>> {
+        let conn = lock_conn(&self.conn)?;
+        let Some((snapshot, generation)) = Self::latest_snapshot(&conn)? else {
+            return Ok(None);
+        };
+        Self::analysis_disclosure_in(&snapshot, generation)
+    }
+
+    /// Count of `(pattern_recovered, parse_failed)` files in the latest
+    /// generation. Reads only `generation_coverage_gaps`, never touching
+    /// `file_payloads`.
+    pub fn latest_ast_gap_counts(&self) -> Result<(usize, usize)> {
+        let conn = lock_conn(&self.conn)?;
+        let Some((snapshot, generation)) = Self::latest_snapshot(&conn)? else {
+            return Ok((0, 0));
+        };
+        let mut stmt = snapshot.prepare(
+            "SELECT gap, COUNT(*) FROM generation_coverage_gaps
+             WHERE generation_id = ?1 AND gap IN ('pattern_recovered', 'parse_failed')
+             GROUP BY gap",
+        )?;
+        let mut pattern_recovered = 0usize;
+        let mut parse_failed = 0usize;
+        let rows = stmt.query_map(params![generation], |row| {
+            Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?))
+        })?;
+        for row in rows {
+            let (gap, count) = row?;
+            let n = usize::try_from(count).unwrap_or(0);
+            match gap.as_str() {
+                "pattern_recovered" => pattern_recovered = n,
+                "parse_failed" => parse_failed = n,
+                _ => {}
+            }
+        }
+        Ok((pattern_recovered, parse_failed))
+    }
+
     fn analysis_disclosure_in(
         snapshot: &Connection,
         generation: u32,
@@ -4304,17 +4330,8 @@ impl Store {
                 u32::try_from(scoped).unwrap_or(u32::MAX),
             )
         } else {
-            let count: i64 = snapshot.query_row(
-                "SELECT COUNT(*)
-                   FROM generations g
-                   JOIN file_rows r
-                     ON g.id >= r.valid_from AND (r.valid_to IS NULL OR g.id < r.valid_to)
-                   JOIN payload_nodes n ON n.payload_id = r.payload_id
-                  WHERE g.id = ?1",
-                params![generation],
-                |row| row.get(0),
-            )?;
-            let c = u32::try_from(count).unwrap_or(u32::MAX);
+            let symbols = self.generation_counts_locked(&snapshot, generation)?.0;
+            let c = u32::try_from(symbols).unwrap_or(u32::MAX);
             (c, c)
         };
 
@@ -5859,6 +5876,18 @@ impl Store {
                     }
                 }
 
+                const CONF_LABELS: [&str; 3] = ["ambiguous", "extracted", "inferred"];
+                let conf_ord_of = |id: u32| -> u8 {
+                    let millis = devmap_extract::model::confidence_millis(edges.confidence(id));
+                    if millis >= 800 {
+                        1 // "extracted"
+                    } else if millis >= 400 {
+                        2 // "inferred"
+                    } else {
+                        0 // "ambiguous"
+                    }
+                };
+
                 let mut seen: HashSet<(u32, u32, u8, u8)> = HashSet::new();
                 let mut heap: std::collections::BinaryHeap<RankedWinner> =
                     std::collections::BinaryHeap::with_capacity(limit.saturating_add(1));
@@ -5876,15 +5905,7 @@ impl Store {
                     if !is_live[src_rank as usize] || !is_live[tgt_rank as usize] {
                         continue;
                     }
-                    let millis = devmap_extract::model::confidence_millis(edges.confidence(id));
-                    let conf_ord: u8 = if millis >= 800 {
-                        1 // "extracted"
-                    } else if millis >= 400 {
-                        2 // "inferred"
-                    } else {
-                        0 // "ambiguous"
-                    };
-                    let key = (src_rank, tgt_rank, kind_ord, conf_ord);
+                    let key = (src_rank, tgt_rank, kind_ord, conf_ord_of(id));
                     if !seen.insert(key) {
                         continue;
                     }
@@ -5905,6 +5926,45 @@ impl Store {
 
                 let mut winners: Vec<RankedWinner> = heap.into_vec();
                 winners.sort();
+
+                // The edge that claimed a key in the scan above is whichever
+                // came first out of the store, and edges sharing a key can
+                // differ in evidence tier. Pick the smallest
+                // `(resolution kind, source)` label pair per winning key, the
+                // survivor `code_graph::graph_core` and the in-memory Cypher
+                // path keep, so the row does not depend on edge order. Only
+                // the `<= limit` winning keys are tracked.
+                let mut evidence: HashMap<(u32, u32, u8, u8), (&'static str, &'static str)> =
+                    winners
+                        .iter()
+                        .map(|winner| {
+                            let res = edges.resolution(winner.edge_id);
+                            (winner.key, (res.kind.label(), res.source.label()))
+                        })
+                        .collect();
+                if !evidence.is_empty() {
+                    for id in 0..edges.len() as u32 {
+                        if (id as usize).is_multiple_of(4096) && stop() {
+                            return Ok(None);
+                        }
+                        let Some(kind_ord) = kind_match[edges.kind_id(id) as usize] else {
+                            continue;
+                        };
+                        let key = (
+                            edges.source_symbol_rank(id),
+                            edges.target_symbol_rank(id),
+                            kind_ord,
+                            conf_ord_of(id),
+                        );
+                        if let Some(smallest) = evidence.get_mut(&key) {
+                            let res = edges.resolution(id);
+                            let pair = (res.kind.label(), res.source.label());
+                            if pair < *smallest {
+                                *smallest = pair;
+                            }
+                        }
+                    }
+                }
 
                 let mut hydrated_cache: HashMap<String, Option<super::CypherNodeRow>> =
                     HashMap::new();
@@ -5943,10 +6003,18 @@ impl Store {
                         hydrated_cache.insert(tgt_sym.to_string(), Some(h.clone()));
                         h
                     };
+                    let res = edges.resolution(winner.edge_id);
+                    let (resolution_kind, resolution_source) = evidence
+                        .get(&winner.key)
+                        .copied()
+                        .unwrap_or((res.kind.label(), res.source.label()));
                     out.push(super::CypherEdgeRow {
                         a,
                         rel_edge_kind: edges.kind_label(winner.edge_id).to_string(),
                         b,
+                        confidence: CONF_LABELS[winner.key.3 as usize],
+                        resolution_kind,
+                        resolution_source,
                     });
                 }
                 return Ok(Some((out, total)));
@@ -6041,13 +6109,24 @@ impl Store {
         // (via `paths` index + `idx_edge_rows_target`), and `GROUP BY`
         // deduplication on `(source_symbol, target_symbol, kind_label, conf)`
         // directly into SQLite so Rust allocates zero per-row Strings.
+        //
+        // The last column is the group's evidence: the smallest
+        // `(resolution kind, source)` label pair, the survivor
+        // `code_graph::graph_core` keeps when edges sharing an identity differ
+        // in tier. The pair is joined by a space, which sorts below every
+        // label byte, so `MIN` over the joined text is `MIN` over the pair. A
+        // row without the column gets the labelled reconstruction
+        // `edge_index::reconstructed_resolution` gives it.
         let mut bind_params: Vec<Box<dyn ToSql>> = Vec::new();
         let mut sql = String::from(
             "SELECT e.source_symbol, e.target_symbol, MIN(e.edge_kind),
                     CASE WHEN CAST(ROUND(e.confidence * 1000.0) AS INTEGER) >= 800 THEN 'extracted'
                          WHEN CAST(ROUND(e.confidence * 1000.0) AS INTEGER) >= 400 THEN 'inferred'
                          ELSE 'ambiguous' END AS conf,
-                    MIN(e.source_file_id), MIN(e.target_file_id)",
+                    MIN(e.source_file_id), MIN(e.target_file_id),
+                    MIN(CASE WHEN e.resolution IS NOT NULL THEN e.resolution || ' stored'
+                             WHEN e.source_file_id = e.target_file_id THEN 'SameFile reconstructed'
+                             ELSE 'UniqueGlobal reconstructed' END)",
         );
         if edge_kinds.len() > 1 {
             sql.push_str(", CASE e.edge_kind");
@@ -6104,6 +6183,7 @@ impl Store {
             raw_edge_kind: String,
             source_file_id: i64,
             target_file_id: i64,
+            evidence: String,
         }
         impl Ord for TopEdge {
             fn cmp(&self, other: &Self) -> std::cmp::Ordering {
@@ -6152,6 +6232,7 @@ impl Store {
             let conf_str = row.get_ref(3)?.as_str()?;
             let source_file_id: i64 = row.get(4)?;
             let target_file_id: i64 = row.get(5)?;
+            let evidence = row.get_ref(6)?.as_str()?;
 
             let kind_label = kind_label_of(raw_edge_kind);
             let conf_label: &'static str = match conf_str {
@@ -6226,6 +6307,7 @@ impl Store {
                         raw_edge_kind: raw_edge_kind.to_string(),
                         source_file_id,
                         target_file_id,
+                        evidence: evidence.to_string(),
                     });
                 }
             }
@@ -6271,10 +6353,34 @@ impl Store {
                 hydrated_cache.insert(edge.target.clone(), Some(h.clone()));
                 h
             };
+            // An unknown stored tier is refused, never rounded to a
+            // neighbour: the same rule `generation_edges` reads rows under.
+            let (stored_kind, stored_source) = edge
+                .evidence
+                .split_once(' ')
+                .unwrap_or((edge.evidence.as_str(), ""));
+            let resolution_kind = crate::edge_index::resolution_kind_from_stored(stored_kind)
+                .map_err(|error| {
+                    rusqlite::Error::FromSqlConversionFailure(
+                        6,
+                        rusqlite::types::Type::Text,
+                        Box::new(error),
+                    )
+                })?
+                .label();
+            let resolution_source = if stored_source == "stored" {
+                crate::edge_index::ResolutionSource::Stored
+            } else {
+                crate::edge_index::ResolutionSource::Reconstructed
+            }
+            .label();
             out.push(super::CypherEdgeRow {
                 a,
                 rel_edge_kind: edge.raw_edge_kind,
                 b,
+                confidence: edge.conf_label,
+                resolution_kind,
+                resolution_source,
             });
         }
 
@@ -6335,15 +6441,15 @@ impl Store {
         if unindexed > 0 {
             return Ok(None);
         }
-        let mut stmt = conn.prepare(
-            "SELECT p.path, prs.line, prs.url, prs.verb, prs.response_var,
-                    prs.keys_json, prs.unreadable_count
+        let mut stmt = conn.prepare(&format!(
+            "SELECT p.path, {}
                FROM file_rows r
                JOIN paths p ON p.id = r.file_id
                JOIN payload_route_sites prs ON prs.payload_id = r.payload_id
               WHERE r.valid_from <= ?1 AND (r.valid_to IS NULL OR ?1 < r.valid_to)
               ORDER BY p.path ASC, prs.ord_in_file ASC",
-        )?;
+            crate::route_site_rows::COLUMNS
+        ))?;
         let mut rows_iter = stmt.query(params![gen_id])?;
         let mut rows = Vec::new();
         let mut seen = 0usize;
@@ -6352,14 +6458,19 @@ impl Store {
             if seen.is_multiple_of(256) && stop() {
                 return Ok(None);
             }
+            // A row written before sites followed today's rule, and not yet
+            // rewritten, answers as a fresh one does.
+            let path: String = row.get(0)?;
+            let mut site = crate::route_site_rows::site_of(row, 1)?;
+            devmap_extract::route_sites::withhold_site(&path, &mut site);
             rows.push(super::StoredRouteSite {
-                path: row.get(0)?,
-                line: usize::try_from(row.get::<_, i64>(1)?.max(0)).unwrap_or(0),
-                url: row.get(2)?,
-                verb: row.get(3)?,
-                response_var: row.get(4)?,
-                keys_json: row.get(5)?,
-                unreadable_count: usize::try_from(row.get::<_, i64>(6)?.max(0)).unwrap_or(0),
+                path,
+                line: site.line,
+                url: site.url,
+                verb: site.verb,
+                response_var: site.response_var,
+                keys_json: serde_json::Value::from(site.accessed_keys).to_string(),
+                unreadable_count: site.unreadable_count,
             });
         }
         Ok(Some(super::StoredRouteSiteScan {

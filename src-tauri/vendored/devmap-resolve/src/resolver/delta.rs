@@ -196,7 +196,17 @@ pub(super) fn compute_global_surface_hash(ext: &Extraction) -> u64 {
             1u8.hash(&mut h);
             facts.truncated.hash(&mut h);
             deps::fingerprint_debug(&facts.types, &mut h);
-            deps::fingerprint_debug(&facts.funcs, &mut h);
+            // Without `start`/`end`: a body edit shifts the span of every
+            // function after it, and `GoModel` stores none of them.
+            facts.funcs.len().hash(&mut h);
+            for func in &facts.funcs {
+                func.qualified_name.fingerprint(&mut h);
+                func.name.fingerprint(&mut h);
+                deps::fingerprint_debug(&func.recv, &mut h);
+                func.type_params.fingerprint(&mut h);
+                deps::fingerprint_debug(&func.params, &mut h);
+                deps::fingerprint_debug(&func.results, &mut h);
+            }
             deps::fingerprint_debug(&facts.vars, &mut h);
         } else {
             0u8.hash(&mut h);
@@ -685,6 +695,7 @@ impl Resolver {
             return DeltaIndexOutcome::Applied {
                 mutated_buckets: BTreeSet::new(),
                 inert_values_changed: false,
+                resolver_mutated: false,
             };
         }
 
@@ -707,6 +718,7 @@ impl Resolver {
         // Pre-flight validation before mutating ANY table.
         let mut new_hashes: Vec<(u64, u64)> = Vec::with_capacity(changed.len());
         let mut prior_exts: Vec<&Extraction> = Vec::with_capacity(changed.len());
+        let mut surface_digests_changed = false;
         for ext in changed {
             let Some(old_digest) = self.file_surface_digests.get(&ext.file_path) else {
                 return DeltaIndexOutcome::FallbackRequired(format!(
@@ -755,13 +767,14 @@ impl Resolver {
                 ));
             }
             let new_exported_hash = compute_exported_names_hash(ext);
-            if new_exported_hash != old_digest.exported_names_hash
-                && self.is_glob_reexport_target(&ext.file_path)
-            {
-                return DeltaIndexOutcome::FallbackRequired(format!(
-                    "glob re-export target mutated: {}",
-                    ext.file_path
-                ));
+            if new_exported_hash != old_digest.exported_names_hash {
+                if self.is_glob_reexport_target(&ext.file_path) {
+                    return DeltaIndexOutcome::FallbackRequired(format!(
+                        "glob re-export target mutated: {}",
+                        ext.file_path
+                    ));
+                }
+                surface_digests_changed = true;
             }
             new_hashes.push((new_global_hash, new_exported_hash));
             prior_exts.push(prior_ext);
@@ -1450,9 +1463,13 @@ impl Resolver {
             &mut mutated,
         );
 
+        let mutated_buckets = Self::into_sorted_buckets(mutated);
+        let resolver_mutated =
+            !mutated_buckets.is_empty() || inert_values_changed || surface_digests_changed;
         DeltaIndexOutcome::Applied {
-            mutated_buckets: Self::into_sorted_buckets(mutated),
+            mutated_buckets,
             inert_values_changed,
+            resolver_mutated,
         }
     }
 }
@@ -1634,6 +1651,96 @@ mod tests {
             serde_json::to_string(&cold_result.unresolved).unwrap(),
             "delta-resolved unresolved ledger must match cold resolve_all bit-for-bit"
         );
+    }
+
+    /// A Go body edit that changes the file's length moves the span of every
+    /// later function and nothing another file can see: the delta path takes it,
+    /// and the Go model it keeps is the one a cold index builds, byte for byte.
+    #[test]
+    fn a_length_changing_go_body_edit_stays_on_the_delta_path() {
+        let manifests = devmap_extract::ProjectManifests::default();
+        let source = |body: &str| {
+            format!(
+                "package main\n\
+                 type Box[T any] struct {{ item T }}\n\
+                 type Tick struct{{}}\n\
+                 func (t Tick) Fire() int {{ return 1 }}\n\
+                 func work() int {{ {body} }}\n\
+                 func (b *Box[T]) Get() T {{ return b.item }}\n\
+                 func Pick[T any](b *Box[T]) T {{ return b.Get() }}\n\
+                 func main() {{ _ = work(); b := &Box[Tick]{{}}; b.Get().Fire(); Pick(b).Fire() }}\n"
+            )
+        };
+        let initial = vec![extract("main.go", &source("return 1"))];
+        let edited = vec![extract(
+            "main.go",
+            &source("total := 1; total += 41; return total"),
+        )];
+
+        let mut delta = Resolver::new();
+        delta.index_project_manifests(&manifests);
+        delta.index_extractions(&initial);
+        let outcome = delta.update_extractions_delta(&edited, &initial, &[]);
+        assert!(
+            matches!(outcome, DeltaIndexOutcome::Applied { .. }),
+            "{outcome:?}"
+        );
+
+        let mut cold = Resolver::new();
+        cold.index_project_manifests(&manifests);
+        cold.index_extractions(&edited);
+        assert_eq!(
+            delta.bucket_fingerprints_sorted(),
+            cold.bucket_fingerprints_sorted()
+        );
+        // The whole snapshot is not comparable: some of its hash sets encode in
+        // iteration order. The Go model, which holds the signatures, is.
+        let model = |resolver: &Resolver| {
+            crate::resolver::bincodec::to_bytes(&resolver.go_model).expect("encode Go model")
+        };
+        assert!(
+            model(&delta) == model(&cold),
+            "a delta-updated Go model must be a cold one"
+        );
+        let resolved = |resolver: &Resolver| {
+            let result = resolver
+                .resolve_all_with_limits(&edited, ResolutionLimits::default())
+                .expect("resolve");
+            (
+                serde_json::to_string(&result.edges).unwrap(),
+                serde_json::to_string(&result.unresolved).unwrap(),
+            )
+        };
+        let (edges, unresolved) = resolved(&delta);
+        assert!(edges.contains("Tick.Fire"), "{edges}");
+        assert_eq!((edges, unresolved), resolved(&cold));
+    }
+
+    /// Every part of a Go signature other files read still forces a full index.
+    #[test]
+    fn a_go_signature_edit_still_falls_back() {
+        let manifests = devmap_extract::ProjectManifests::default();
+        let base = "package main\ntype A struct{}\ntype B struct{}\nfunc (a A) F(x int) int { return x }\nfunc G[T any](t T) T { return t }\n";
+        let initial = vec![extract("main.go", base)];
+        for (what, from, to) in [
+            ("parameter", "F(x int)", "F(x string)"),
+            ("result", "F(x int) int", "F(x int) string"),
+            ("receiver", "(a A) F", "(a B) F"),
+            ("receiver pointer", "(a A) F", "(a *A) F"),
+            ("name", "func G[", "func H["),
+            ("type parameter", "G[T any](t T) T", "G[U any](t U) U"),
+            ("function added", "func G[", "func N() {}\nfunc G["),
+        ] {
+            let edited = extract("main.go", &base.replacen(from, to, 1));
+            let mut resolver = Resolver::new();
+            resolver.index_project_manifests(&manifests);
+            resolver.index_extractions(&initial);
+            let outcome = resolver.update_extractions_delta(&[edited], &initial, &[]);
+            assert!(
+                matches!(outcome, DeltaIndexOutcome::FallbackRequired(_)),
+                "{what}: {outcome:?}"
+            );
+        }
     }
 
     #[test]

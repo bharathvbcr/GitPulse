@@ -21,7 +21,7 @@
 //! Markdown cells are not scanned, for the reason `fallback` does not scan
 //! Markdown: a type described in prose is not a type the notebook declares.
 
-use crate::model::{Extraction, ExtractionEngine, ParseOutcome, Span};
+use crate::model::{Extraction, ExtractionEngine, LineIndex, ParseOutcome, Span};
 
 /// Cells beyond this are not read.
 ///
@@ -581,6 +581,7 @@ fn extract_notebook_with_parser(
     let mut partial_ranges = Vec::new();
     let mut nameless_ranges = Vec::new();
     let mut incomplete = Vec::new();
+    let lines = LineIndex::new(raw);
     for (index, cell) in cells.iter().enumerate() {
         let fail = |reason: String| {
             // A budget stamp stays first, so `is_budget_refusal` still
@@ -626,12 +627,7 @@ fn extract_notebook_with_parser(
         // `relocate_cell` moves the byte. The line is counted in the raw
         // notebook, which this loop has and the relocator does not.
         for literal in &mut parsed.literals {
-            literal.line = Span {
-                start_byte: literal.start_byte,
-                end_byte: literal.start_byte,
-            }
-            .line_range(raw)
-            .0;
+            literal.line = lines.line_at(literal.start_byte);
         }
         match parsed.parse_outcome {
             ParseOutcome::Clean => {}

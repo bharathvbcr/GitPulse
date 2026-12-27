@@ -5,7 +5,7 @@
 //! one `import_directive` node — the same claim JavaScript's `from` clause
 //! makes, and resolved the same way.
 
-use tree_sitter::Node;
+use crate::syntax::Node;
 
 use super::{file_import, first_string_literal};
 use crate::model::ExtractedImport;

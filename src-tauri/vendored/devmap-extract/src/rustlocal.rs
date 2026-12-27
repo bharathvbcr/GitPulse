@@ -37,9 +37,9 @@
 //! is not one of these shapes — answers `None`, which leaves the existing facts
 //! to answer exactly as before.
 
+use crate::syntax::Node;
 use crate::treesitter::{bounded_parent, get_node_text, rust_type_name};
 use std::collections::HashMap;
-use tree_sitter::Node;
 
 /// How many ancestors a binder search climbs, and how deep a type is peeled.
 ///
@@ -69,7 +69,7 @@ type BlockLets<'tree> = HashMap<String, Vec<(usize, Option<Binder<'tree>>)>>;
 pub(crate) struct Binders<'tree, 'src> {
     source: &'src str,
     /// Block id → that block's `let`s; see [`BlockLets`].
-    blocks: HashMap<usize, BlockLets<'tree>>,
+    blocks: HashMap<u64, BlockLets<'tree>>,
     /// Lazily computed `[vec_shadowed, format_shadowed]` for the file.
     shadowed_prelude_macros: Option<[bool; 2]>,
 }
@@ -629,6 +629,10 @@ fn index_block<'tree>(
                     .child_by_field_name("type")
                     .map(Binder::Typed)
                     .or_else(|| statement.child_by_field_name("value").map(Binder::Value))
+            } else if let Some(unwrapper) = unwrap_pattern(pattern, &name, source) {
+                statement
+                    .child_by_field_name("value")
+                    .map(|value| Binder::OkPattern(value, unwrapper))
             } else {
                 None
             };

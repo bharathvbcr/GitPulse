@@ -1,13 +1,12 @@
 use super::{
     blast_layer_tokens, budget_take, edge_kind_name, stored_edge_to_resolved, BYTES_PER_TOKEN,
 };
-use crate::access::AccessAccounting;
 use crate::cancel::Cancel;
 use crate::model::{
     BlastBandCursor, BlastLayer, BlastRadius, ResolutionAvailability, UnresolvedNamesakes,
 };
 use devmap_analyze::traversal::TraversalStop;
-use devmap_resolve::model::{AccessMode, LangFamily, ResolutionKind, ResolvedEdge};
+use devmap_resolve::model::{LangFamily, ResolutionKind, ResolvedEdge};
 use devmap_store::GenerationEdges;
 use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::path::Path;
@@ -138,9 +137,8 @@ pub(super) fn indexed_traversed_edges(
     index: &GenerationEdges,
     traversal: &devmap_analyze::traversal::TraversalResult,
     min_confidence: f32,
-    access_modes: Option<&[AccessMode]>,
     cancel: &Cancel,
-) -> anyhow::Result<(Vec<ResolvedEdge>, Option<AccessAccounting>)> {
+) -> anyhow::Result<Vec<ResolvedEdge>> {
     let traversed: std::collections::BTreeSet<(&str, &str, &str)> = traversal
         .traversed_edges
         .iter()
@@ -179,7 +177,7 @@ pub(super) fn indexed_traversed_edges(
         cancel.check_every(checked)?;
         edges.push(stored_edge_to_resolved(index.stored_edge(id))?);
     }
-    Ok(crate::access::narrow(edges, access_modes))
+    Ok(edges)
 }
 
 /// Sort traversed edges by shortest hop depth from the traversal starts,
@@ -944,6 +942,16 @@ pub(super) struct BlastWalk {
     pub(super) unresolved_seeds: bool,
     pub(super) coverage_gap: Option<String>,
     pub(super) attribution_gap: Option<String>,
+    /// Structured caveat when one or more start files belong to a call-blind
+    /// language (or exceeded `MAX_CALL_BLIND_FILES_CHECKED`).
+    pub(super) call_blind_caveat: Option<crate::honesty::HonestyCaveat>,
+    /// Refusal reason when nothing was measured because every checked start is
+    /// call-blind and no inbound edges were reached (or no start matched in a
+    /// call-blind file).
+    pub(super) call_blind_refusal: Option<String>,
+    /// True when at least one start was checked, every checked start is
+    /// call-blind, and none went unread.
+    pub(super) every_start_is_blind: bool,
 }
 
 /// Reason attached to `ResolutionAvailability::Unavailable` when no target
@@ -983,7 +991,23 @@ impl BlastWalk {
                 gap.clone(),
             );
         }
+        if let Some(caveat) = &self.call_blind_caveat {
+            summary.push(caveat.clone());
+        }
         summary
+    }
+
+    /// Refusal reason when the walk could not measure reachability, preferring
+    /// an explicit call-blind disclosure over the generic unmatched-target
+    /// message.
+    pub(super) fn unavailable_reason(&self) -> Option<String> {
+        if let Some(reason) = &self.call_blind_refusal {
+            Some(reason.clone())
+        } else if self.unresolved_seeds {
+            Some(NO_TARGET_MATCHED_REASON.to_string())
+        } else {
+            None
+        }
     }
 
     /// Why the walk is a lower bound, or `None` when it ran to completion:
@@ -1014,6 +1038,7 @@ impl BlastWalk {
         generation_id: Option<u32>,
     ) -> BlastRadius {
         let honesty = self.honesty_summary();
+        let unavailable_reason = self.unavailable_reason();
         let effective_page_limit = cursor
             .and_then(|c| c.page_limit)
             .unwrap_or(BLAST_LAYER_NODE_SAMPLE);
@@ -1085,10 +1110,8 @@ impl BlastWalk {
             effective_page_limit,
             generation_id,
         );
-        if self.unresolved_seeds {
-            radius.layers.resolution = ResolutionAvailability::Unavailable {
-                reason: NO_TARGET_MATCHED_REASON.to_string(),
-            };
+        if let Some(reason) = unavailable_reason {
+            radius.layers.resolution = ResolutionAvailability::Unavailable { reason };
         }
         radius.layers.merge_honesty(honesty);
         radius
@@ -1710,6 +1733,9 @@ mod tests {
             unresolved_seeds: false,
             coverage_gap: None,
             attribution_gap: None,
+            call_blind_caveat: None,
+            call_blind_refusal: None,
+            every_start_is_blind: false,
         };
         let depth_radius = depth_walk.into_radius(10_000);
         assert_eq!(depth_radius.layers.honesty.depth_only(), Some(2));
@@ -1735,6 +1761,9 @@ mod tests {
             unresolved_seeds: false,
             coverage_gap: Some("corpus had a partial file".to_string()),
             attribution_gap: Some("3 unresolved call site(s)".to_string()),
+            call_blind_caveat: None,
+            call_blind_refusal: None,
+            every_start_is_blind: false,
         };
         let capped_radius = capped_walk.into_radius(10_000);
         assert!(

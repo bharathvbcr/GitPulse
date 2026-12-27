@@ -20,8 +20,8 @@ use crate::model::{
     ExtractedCall, ExtractedReference, ReceiverChain, ReceiverChainStep, ReceiverChainStepKind,
     ReferenceKind,
 };
+use crate::syntax::Node;
 use crate::treesitter::get_node_text;
-use tree_sitter::Node;
 
 pub(crate) fn extract_csharp_call(
     node: Node,

@@ -1,6 +1,7 @@
 use crate::model::*;
 use devmap_extract::languages::{capabilities_for_language, Capability};
 use devmap_extract::model::*;
+use devmap_resolve::interned::{EdgeRef, ResolutionView, UnresolvedClassRef, UnresolvedRef};
 use devmap_resolve::model::*;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 
@@ -2137,16 +2138,19 @@ fn heritage_override_reason(supertype: &str) -> String {
 /// Ambiguous edges are excluded for the same reason the call join excludes
 /// them: an unresolved supertype is evidence that a base *might* exist, not
 /// proof of which one, and a speculative edge must not exempt a symbol.
-fn supertypes_by_type(resolution: &ResolutionResult) -> HashMap<(&str, &str), Vec<(&str, &str)>> {
+fn supertypes_by_type<R: ResolutionView>(
+    resolution: &R,
+) -> HashMap<(&str, &str), Vec<(&str, &str)>> {
     let mut by_type: HashMap<(&str, &str), Vec<(&str, &str)>> = HashMap::new();
-    for edge in &resolution.edges {
+    for edge in resolution.edges_iter() {
         if !matches!(edge.edge_kind, EdgeKind::Extends | EdgeKind::Implements) {
             continue;
         }
         if matches!(
-            edge.resolution.as_deref(),
+            edge.resolution,
             Some(Resolution::AmbiguousGlobal { .. })
                 | Some(Resolution::LanguageServerDispatch { .. })
+                | Some(Resolution::ScipDispatch { .. })
                 | Some(Resolution::Unresolved { .. })
         ) {
             continue;
@@ -2158,9 +2162,9 @@ fn supertypes_by_type(resolution: &ResolutionResult) -> HashMap<(&str, &str), Ve
             continue;
         };
         by_type
-            .entry((edge.source_file.as_str(), declarer))
+            .entry((edge.source_file, declarer))
             .or_default()
-            .push((edge.target_file.as_str(), supertype));
+            .push((edge.target_file, supertype));
     }
     by_type
 }
@@ -2285,12 +2289,11 @@ pub const UNRESOLVED_NAMESAKE_REASON: &str =
 /// the call graph at all, so an unbound one leaves a live handler looking dead.
 /// `Import` is excluded because its `callee_name` is a *module specifier*, not
 /// a symbol name, and matching specifiers against symbols is noise.
-pub(crate) fn unresolved_namesake_names(resolution: &ResolutionResult) -> HashSet<&str> {
+pub(crate) fn unresolved_namesake_names<R: ResolutionView>(resolution: &R) -> HashSet<&str> {
     resolution
-        .unresolved
-        .iter()
+        .unresolved_iter()
         .filter(|row| is_namesake_veto_row(row))
-        .map(|row| row.callee_name.as_str())
+        .map(|row| row.callee_name)
         .filter(|name| !name.is_empty())
         .collect()
 }
@@ -2298,20 +2301,20 @@ pub(crate) fn unresolved_namesake_names(resolution: &ResolutionResult) -> HashSe
 /// The one predicate for "this ledger row may be a call to a symbol of its
 /// name", shared by the veto and by the site evidence an unconfirmed row
 /// carries — so the count a reader sees is the count that demoted the row.
-fn is_namesake_veto_row(row: &UnresolvedReference) -> bool {
+pub(crate) fn is_namesake_veto_row(row: &UnresolvedRef<'_>) -> bool {
     matches!(
         row.kind,
         UnresolvedKind::Call | UnresolvedKind::Reference | UnresolvedKind::Route
     ) && matches!(
         row.class,
-        UnresolvedClass::UninferredReceiver
-            | UnresolvedClass::UnresolvedMember
-            | UnresolvedClass::Unresolved
-            | UnresolvedClass::LocalBinding
-    ) && match row.resolution.as_ref() {
+        UnresolvedClassRef::UninferredReceiver
+            | UnresolvedClassRef::UnresolvedMember
+            | UnresolvedClassRef::Unresolved
+            | UnresolvedClassRef::LocalBinding
+    ) && match row.resolution {
         Resolution::Unresolved { reason } => {
             reason != "implicit receiver method is overridden by an indexed subtype"
-                && !(row.class == UnresolvedClass::LocalBinding
+                && !(row.class == UnresolvedClassRef::LocalBinding
                     && reason.starts_with("no resolution rung matched Type reference "))
         }
         _ => true,
@@ -2322,13 +2325,12 @@ fn is_namesake_veto_row(row: &UnresolvedReference) -> bool {
 ///
 /// Shared by the liveness join and the site evidence, so an edge counted as an
 /// ambiguous caller is exactly an edge that made the row `only_ambiguous_callers`.
-fn is_ambiguous_edge(edge: &ResolvedEdge) -> bool {
+fn is_ambiguous_edge(edge: &EdgeRef<'_>) -> bool {
     !matches!(
         edge.edge_kind,
         EdgeKind::Contains | EdgeKind::Defines | EdgeKind::MemberOf
     ) && edge
         .resolution
-        .as_deref()
         .is_some_and(Resolution::is_unproven_candidate_set)
 }
 
@@ -2342,35 +2344,31 @@ pub const REACHED_BY_DISPATCH: &str = "reached_by_dispatch";
 /// the symbol *implements* what was called — and the reason says which. Keyed
 /// the way [`called_and_ambiguous_symbols`] keys its sets (qualified, short and
 /// member spellings), so the join cannot miss on spelling.
-fn dispatch_only_symbols(resolution: &ResolutionResult) -> HashSet<(String, String)> {
-    let spellings = |edge: &ResolvedEdge| -> Vec<(String, String)> {
+fn dispatch_only_symbols<R: ResolutionView>(resolution: &R) -> HashSet<(String, String)> {
+    let spellings = |edge: &EdgeRef<'_>| -> Vec<(String, String)> {
         let short = edge
             .target_symbol
             .rsplit("::")
             .next()
-            .unwrap_or(edge.target_symbol.as_str());
+            .unwrap_or(edge.target_symbol);
         let member = short.rsplit('.').next().unwrap_or(short);
-        [edge.target_symbol.as_str(), short, member]
+        [edge.target_symbol, short, member]
             .into_iter()
-            .map(|form| (edge.target_file.clone(), form.to_string()))
+            .map(|form| (edge.target_file.to_string(), form.to_string()))
             .collect()
     };
     let mut dispatched: HashSet<(String, String)> = HashSet::new();
     let mut other: HashSet<(String, String)> = HashSet::new();
     for edge in resolution
-        .edges
-        .iter()
+        .edges_iter()
         .filter(|edge| is_ambiguous_edge(edge))
     {
-        let bucket = if matches!(
-            edge.resolution.as_deref(),
-            Some(Resolution::Dispatch { .. })
-        ) {
+        let bucket = if matches!(edge.resolution, Some(Resolution::Dispatch { .. })) {
             &mut dispatched
         } else {
             &mut other
         };
-        bucket.extend(spellings(edge));
+        bucket.extend(spellings(&edge));
     }
     dispatched.retain(|key| !other.contains(key));
     dispatched
@@ -2584,9 +2582,16 @@ fn swift_member_may_witness(
 /// confident tier. The first site is the lexically smallest `(path, enclosing
 /// symbol)`, located to a byte by the call or reference that produced it, so a
 /// reader can jump straight to it and the choice is stable across builds.
-fn attach_site_evidence(
+/// Optional callback to resolve the byte offsets of a batch of first call
+/// sites `(file_path, enclosing_symbol, callee_name)` when `Extraction::calls`
+/// was shed after Stage 2.
+pub type SiteByteLookup<'a> = &'a dyn Fn(&[(&str, &str, &str)]) -> Vec<Option<u32>>;
+
+fn attach_site_evidence<R: ResolutionView>(
     extractions: &[Extraction],
-    resolution: &ResolutionResult,
+    resolution: &R,
+    unresolved_summary: Option<&UnresolvedAnalysisSummary>,
+    site_byte_lookup: Option<SiteByteLookup<'_>>,
     reports: &mut [DeadSymbolReport],
     pending: &[(usize, &str, &ExtractedSymbol)],
 ) {
@@ -2611,48 +2616,58 @@ fn attach_site_evidence(
     let mut found: Vec<NamesakeSites> = vec![(0, None); pending.len()];
 
     for edge in resolution
-        .edges
-        .iter()
+        .edges_iter()
         .filter(|edge| is_ambiguous_edge(edge))
     {
         let short = edge
             .target_symbol
             .rsplit("::")
             .next()
-            .unwrap_or(edge.target_symbol.as_str());
+            .unwrap_or(edge.target_symbol);
         let member = short.rsplit('.').next().unwrap_or(short);
         let mut slots: Vec<usize> = Vec::new();
-        for form in [edge.target_symbol.as_str(), short, member] {
-            if let Some(hit) = by_target.get(&(edge.target_file.as_str(), form)) {
+        for form in [edge.target_symbol, short, member] {
+            if let Some(hit) = by_target.get(&(edge.target_file, form)) {
                 slots.extend(hit.iter().copied());
             }
         }
         slots.sort_unstable();
         slots.dedup();
         for slot in slots {
-            let site = (
-                edge.source_file.as_str(),
-                edge.source_symbol.as_str(),
-                member,
-            );
+            let site = (edge.source_file, edge.source_symbol, member);
             record_namesake_site(&mut found[slot], site);
         }
     }
-    for row in resolution
-        .unresolved
-        .iter()
-        .filter(|row| is_namesake_veto_row(row))
-    {
-        let Some(slots) = by_name.get(row.callee_name.as_str()) else {
-            continue;
-        };
-        for &slot in slots {
-            let site = (
-                row.source_file.as_str(),
-                row.source_symbol.as_str(),
-                row.callee_name.as_str(),
-            );
-            record_namesake_site(&mut found[slot], site);
+    if let Some(summary) = unresolved_summary {
+        for (&callee_name, slots) in &by_name {
+            let Some((count, (source_file, source_symbol))) =
+                summary.namesake_veto_sites.get(callee_name)
+            else {
+                continue;
+            };
+            let site = (source_file.as_str(), source_symbol.as_str(), callee_name);
+            for &slot in slots {
+                found[slot].0 = found[slot]
+                    .0
+                    .saturating_add(u32::try_from(*count).unwrap_or(u32::MAX));
+                match found[slot].1 {
+                    Some(prev) if prev <= site => {}
+                    _ => found[slot].1 = Some(site),
+                }
+            }
+        }
+    } else {
+        for row in resolution
+            .unresolved_iter()
+            .filter(|row| is_namesake_veto_row(row))
+        {
+            let Some(slots) = by_name.get(row.callee_name) else {
+                continue;
+            };
+            for &slot in slots {
+                let site = (row.source_file, row.source_symbol, row.callee_name);
+                record_namesake_site(&mut found[slot], site);
+            }
         }
     }
 
@@ -2660,13 +2675,40 @@ fn attach_site_evidence(
         .iter()
         .map(|ext| (ext.file_path.as_str(), ext))
         .collect();
+    let mut batch_slots: Vec<usize> = Vec::new();
+    let mut batch_queries: Vec<(&str, &str, &str)> = Vec::new();
+    if site_byte_lookup.is_some() {
+        for (slot, _) in pending.iter().enumerate() {
+            if let Some((path, enclosing, callee)) = found[slot].1 {
+                if by_path.get(path).is_some_and(|ext| ext.calls.is_empty()) {
+                    batch_slots.push(slot);
+                    batch_queries.push((path, enclosing, callee));
+                }
+            }
+        }
+    }
+    let mut batch_results: HashMap<usize, u32> = HashMap::new();
+    if let Some(lookup) = site_byte_lookup {
+        if !batch_queries.is_empty() {
+            let resolved = lookup(&batch_queries);
+            for (slot, byte_opt) in batch_slots.into_iter().zip(resolved) {
+                if let Some(byte) = byte_opt {
+                    batch_results.insert(slot, byte);
+                }
+            }
+        }
+    }
     for (slot, (index, _, _)) in pending.iter().enumerate() {
         let (sites, first) = found[slot];
         let Some(report) = reports.get_mut(*index) else {
             continue;
         };
         let first_byte = first.and_then(|(path, enclosing, callee)| {
-            site_byte(by_path.get(path).copied()?, enclosing, callee)
+            if let Some(&byte) = batch_results.get(&slot) {
+                return Some(byte);
+            }
+            let ext = by_path.get(path).copied()?;
+            site_byte(ext, enclosing, callee)
         });
         report.evidence = Some(DeadEvidence {
             sites,
@@ -3351,14 +3393,14 @@ fn record_ambiguous(set: &mut HashSet<(String, String)>, file: &str, symbol: &st
 /// none of them (S2). A bare-name site with in-repo namesakes is carried by its
 /// ledger row — `Resolution::AmbiguousGlobal` with the complete candidate list
 /// — and never by edges, so liveness reads the ambiguity from the ledger.
-fn ambiguous_ledger_rows(
-    resolution: &ResolutionResult,
-) -> impl Iterator<Item = (&UnresolvedReference, &[(String, String)])> {
-    resolution.unresolved.iter().filter_map(|row| {
+pub(crate) fn ambiguous_ledger_rows<R: ResolutionView>(
+    resolution: &R,
+) -> impl Iterator<Item = (UnresolvedRef<'_>, &[(String, String)])> {
+    resolution.unresolved_iter().filter_map(|row| {
         if row.kind != UnresolvedKind::Call {
             return None;
         }
-        match row.resolution.as_ref() {
+        match row.resolution {
             Resolution::AmbiguousGlobal { candidates, .. }
             | Resolution::CappedGlobal { candidates, .. } => Some((row, &candidates[..])),
             _ => None,
@@ -3375,14 +3417,318 @@ pub(crate) struct TestScopeIndex {
     pub(crate) test_harness_entries: HashSet<String>,
 }
 
+/// Resolve a Rust `mod` import specifier (`self::foo`, `self::a::b`, or
+/// `self::custom.rs`) relative to `declaring_file` against the set of known
+/// Rust file paths in the corpus.
+fn resolve_rust_mod_file<'a>(
+    declaring_file: &str,
+    specifier: &str,
+    known_files: &'a HashSet<&str>,
+) -> Option<&'a str> {
+    let rel = specifier.strip_prefix("self::")?;
+    let (dir, stem) = match declaring_file.rsplit_once('/') {
+        Some((d, f)) => (d, f),
+        None => ("", declaring_file),
+    };
+    let is_mod_root = matches!(stem, "mod.rs" | "lib.rs" | "main.rs");
+    let base = if is_mod_root {
+        dir.to_string()
+    } else {
+        let bare = stem.strip_suffix(".rs").unwrap_or(stem);
+        if dir.is_empty() {
+            bare.to_string()
+        } else {
+            format!("{dir}/{bare}")
+        }
+    };
+    let join_base = |tail: &str| {
+        if base.is_empty() {
+            tail.to_string()
+        } else {
+            format!("{base}/{tail}")
+        }
+    };
+    if rel.ends_with(".rs") {
+        let direct = if dir.is_empty() {
+            rel.to_string()
+        } else {
+            format!("{dir}/{rel}")
+        };
+        if let Some(&found) = known_files.get(direct.as_str()) {
+            return Some(found);
+        }
+        let under_base = join_base(rel);
+        return known_files.get(under_base.as_str()).copied();
+    }
+    let path_rel = rel.replace("::", "/");
+    let as_file = join_base(&format!("{path_rel}.rs"));
+    if let Some(&found) = known_files.get(as_file.as_str()) {
+        return Some(found);
+    }
+    let as_mod = join_base(&format!("{path_rel}/mod.rs"));
+    known_files.get(as_mod.as_str()).copied()
+}
+
+/// Rust files declared exclusively via `#[cfg(test)] mod <name>;` (and any
+/// submodules nested inside them). These files do not carry `#[cfg(test)]`
+/// internally, so their test scope must be propagated from their parent module.
+fn rust_cfg_test_mod_files(extractions: &[Extraction]) -> HashSet<String> {
+    let known_rust: HashSet<&str> = extractions
+        .iter()
+        .filter(|e| e.language == "rust")
+        .map(|e| e.file_path.as_str())
+        .collect();
+    if known_rust.is_empty() {
+        return HashSet::new();
+    }
+    let by_path: HashMap<&str, &Extraction> = extractions
+        .iter()
+        .filter(|e| e.language == "rust")
+        .map(|e| (e.file_path.as_str(), e))
+        .collect();
+
+    let mut cfg_test_targets: HashSet<&str> = HashSet::new();
+    let mut non_test_targets: HashSet<&str> = HashSet::new();
+
+    for ext in extractions.iter().filter(|e| e.language == "rust") {
+        for imp in &ext.imports {
+            let trimmed = imp.raw_import.trim_start();
+            let is_cfg_test_mod = trimmed.starts_with("#[cfg(test)] ");
+            let is_plain_mod = !is_cfg_test_mod
+                && (trimmed.starts_with("mod ")
+                    || trimmed.starts_with("pub mod ")
+                    || trimmed.starts_with("pub("));
+            if !is_cfg_test_mod && !is_plain_mod {
+                continue;
+            }
+            if let Some(target) =
+                resolve_rust_mod_file(&ext.file_path, &imp.module_specifier, &known_rust)
+            {
+                if is_cfg_test_mod {
+                    cfg_test_targets.insert(target);
+                } else if is_plain_mod && imp.raw_import.contains("mod ") {
+                    non_test_targets.insert(target);
+                }
+            }
+        }
+    }
+
+    // Only mark files that are not also mounted as non-test modules elsewhere.
+    let mut result: HashSet<String> = cfg_test_targets
+        .into_iter()
+        .filter(|target| !non_test_targets.contains(target))
+        .map(str::to_string)
+        .collect();
+
+    // Propagate transitively to child `mod` files declared inside a test module.
+    let mut queue: Vec<String> = result.iter().cloned().collect();
+    while let Some(file) = queue.pop() {
+        let Some(ext) = by_path.get(file.as_str()) else {
+            continue;
+        };
+        for imp in &ext.imports {
+            if !imp.raw_import.contains("mod ") {
+                continue;
+            }
+            if let Some(target) =
+                resolve_rust_mod_file(&ext.file_path, &imp.module_specifier, &known_rust)
+            {
+                if !non_test_targets.contains(target) && result.insert(target.to_string()) {
+                    queue.push(target.to_string());
+                }
+            }
+        }
+    }
+    result
+}
+
+/// The symbols of one file, as a `pub use` of a module written in it finds them.
+struct InlineModuleSymbols<'a> {
+    by_name: HashMap<&'a str, Vec<&'a ExtractedSymbol>>,
+    /// Exported symbols by each module path they sit under.
+    exported_under: HashMap<&'a str, Vec<&'a ExtractedSymbol>>,
+}
+
+impl<'a> InlineModuleSymbols<'a> {
+    fn of(ext: &'a Extraction) -> Self {
+        let file_prefix = format!("{}::", ext.file_path);
+        let mut found = Self {
+            by_name: HashMap::new(),
+            exported_under: HashMap::new(),
+        };
+        for sym in &ext.symbols {
+            if sym.kind == SymbolKind::File {
+                continue;
+            }
+            let Some(rel_qname) = sym.qualified_name.strip_prefix(&file_prefix) else {
+                continue;
+            };
+            found
+                .by_name
+                .entry(sym.name.as_str())
+                .or_default()
+                .push(sym);
+            if sym.is_exported {
+                for (at, _) in rel_qname.match_indices("::") {
+                    found
+                        .exported_under
+                        .entry(&rel_qname[..at])
+                        .or_default()
+                        .push(sym);
+                }
+            }
+        }
+        found
+    }
+}
+
+/// Qualified names of Rust symbols re-exported via `pub use ...;` (named or
+/// glob), either from another file via an `Imports` edge or from an inline
+/// `mod` in the same file.
+fn rust_reexported_symbols<R: ResolutionView>(
+    extractions: &[Extraction],
+    resolution: &R,
+) -> HashSet<String> {
+    let mut import_targets_by_file: HashMap<&str, Vec<&str>> = HashMap::new();
+    for edge in resolution.edges_iter() {
+        if edge.edge_kind == EdgeKind::Imports && edge.source_file.ends_with(".rs") {
+            import_targets_by_file
+                .entry(edge.source_file)
+                .or_default()
+                .push(edge.target_file);
+        }
+    }
+    // One edge per `use` line, so a file re-exported a thousand times was read a
+    // thousand times for each of them.
+    for targets in import_targets_by_file.values_mut() {
+        targets.sort_unstable();
+        targets.dedup();
+    }
+    let by_path: HashMap<&str, &Extraction> = extractions
+        .iter()
+        .filter(|e| e.language == "rust")
+        .map(|e| (e.file_path.as_str(), e))
+        .collect();
+    let mut by_name: HashMap<&str, HashMap<&str, Vec<&ExtractedSymbol>>> = HashMap::new();
+
+    let mut reexported = HashSet::new();
+    for ext in extractions.iter().filter(|e| e.language == "rust") {
+        if ext.exports.is_empty() {
+            continue;
+        }
+        // `pub use` leaves are not capped, so none of them may cost a look
+        // through every symbol, and a repeated one costs nothing.
+        let mut seen: HashSet<(&str, Option<&str>)> = HashSet::new();
+        let mut globbed: HashSet<&str> = HashSet::new();
+        let mut inline: Option<InlineModuleSymbols> = None;
+        for exp in &ext.exports {
+            let Some(spec) = exp.module_specifier.as_deref() else {
+                continue;
+            };
+            let target_name = if exp.exported_name == "*" {
+                None
+            } else {
+                Some(exp.local_name.as_deref().unwrap_or(&exp.exported_name))
+            };
+            if !seen.insert((spec, target_name)) {
+                continue;
+            }
+            // 1. Cross-file `pub use` re-export via resolved `Imports` edges
+            // whose target file matches `spec`.
+            let first = spec.trim_start_matches("::").split("::").next();
+            if matches!(first, Some("std" | "core" | "alloc")) {
+                // Names nothing in this repository, whatever shares its name.
+                continue;
+            }
+            let mut matched_cross_file = false;
+            let target_files = import_targets_by_file.get(ext.file_path.as_str());
+            if let Some(files) = target_files {
+                for &tf in files {
+                    if !rust_file_matches_spec(tf, spec) {
+                        continue;
+                    }
+                    matched_cross_file = true;
+                    let Some(target_ext) = by_path.get(tf) else {
+                        continue;
+                    };
+                    if let Some(name) = target_name {
+                        let named = by_name.entry(tf).or_insert_with(|| {
+                            let mut names: HashMap<&str, Vec<&ExtractedSymbol>> = HashMap::new();
+                            for sym in &target_ext.symbols {
+                                if sym.kind != SymbolKind::File {
+                                    names.entry(sym.name.as_str()).or_default().push(sym);
+                                }
+                            }
+                            names
+                        });
+                        for sym in named.get(name).into_iter().flatten() {
+                            reexported.insert(sym.qualified_name.clone());
+                        }
+                        continue;
+                    }
+                    if !globbed.insert(tf) {
+                        continue;
+                    }
+                    for sym in &target_ext.symbols {
+                        if sym.kind != SymbolKind::File && sym.is_exported {
+                            reexported.insert(sym.qualified_name.clone());
+                        }
+                    }
+                }
+            }
+            // 2. Same-file inline module re-export (`mod inner { ... } pub use inner::foo;`).
+            if !matched_cross_file {
+                let inline_mod_prefix = spec
+                    .strip_prefix("self::")
+                    .or_else(|| spec.strip_prefix("crate::"))
+                    .unwrap_or(spec);
+                let inline = inline.get_or_insert_with(|| InlineModuleSymbols::of(ext));
+                let matched = match target_name {
+                    Some(name) => inline.by_name.get(name),
+                    None => inline.exported_under.get(inline_mod_prefix),
+                };
+                for sym in matched.into_iter().flatten() {
+                    reexported.insert(sym.qualified_name.clone());
+                }
+            }
+        }
+    }
+    reexported
+}
+
+/// Checks whether a Rust target file path corresponds to a `pub use` module
+/// specifier (e.g. `geo` -> `.../geo.rs` or `.../geo/mod.rs`, `shapes::circle`
+/// -> `.../shapes/circle.rs` or `.../shapes/circle/mod.rs`).
+fn rust_file_matches_spec(target_file: &str, spec: &str) -> bool {
+    let mut cleaned = spec.trim();
+    while let Some(rest) = cleaned
+        .strip_prefix("crate::")
+        .or_else(|| cleaned.strip_prefix("self::"))
+        .or_else(|| cleaned.strip_prefix("super::"))
+    {
+        cleaned = rest;
+    }
+    if cleaned.is_empty() {
+        return false;
+    }
+    let rel = cleaned.replace("::", "/");
+    let as_rs = format!("{rel}.rs");
+    let as_mod = format!("{rel}/mod.rs");
+    target_file == as_rs
+        || target_file == as_mod
+        || target_file.ends_with(&format!("/{as_rs}"))
+        || target_file.ends_with(&format!("/{as_mod}"))
+}
+
 impl TestScopeIndex {
     pub(crate) fn from_extractions(extractions: &[Extraction]) -> Self {
-        let mut test_files = HashSet::new();
+        let mut test_files = rust_cfg_test_mod_files(extractions);
         let mut test_symbols = HashSet::new();
         let mut test_harness_entries = HashSet::new();
 
         for ext in extractions {
-            let is_test_file = ext.wiring.iter().any(|w| w.kind == WiringKind::TestFile);
+            let is_test_file = test_files.contains(&ext.file_path)
+                || ext.wiring.iter().any(|w| w.kind == WiringKind::TestFile);
             if is_test_file {
                 test_files.insert(ext.file_path.clone());
                 for sym in &ext.symbols {
@@ -3427,8 +3773,8 @@ pub(crate) struct TestReachabilityGraph {
 }
 
 impl TestReachabilityGraph {
-    pub(crate) fn build(
-        resolution: &ResolutionResult,
+    pub(crate) fn build<R: ResolutionView>(
+        resolution: &R,
         test_scope: &TestScopeIndex,
         dead_prod_qualified: &HashSet<&str>,
         dead_prod_by_file_name: &HashMap<(&str, &str), Vec<&str>>,
@@ -3461,43 +3807,39 @@ impl TestReachabilityGraph {
             Some(id)
         };
 
-        for edge in &resolution.edges {
+        for edge in resolution.edges_iter() {
             if matches!(
                 edge.edge_kind,
                 EdgeKind::Contains | EdgeKind::Defines | EdgeKind::MemberOf | EdgeKind::Imports
             ) {
                 continue;
             }
-            if is_ambiguous_edge(edge)
-                || matches!(
-                    edge.resolution.as_deref(),
-                    Some(Resolution::Unresolved { .. })
-                )
+            if is_ambiguous_edge(&edge)
+                || matches!(edge.resolution, Some(Resolution::Unresolved { .. }))
             {
                 continue;
             }
 
-            let src_is_test = test_scope.is_test_source(&edge.source_file, &edge.source_symbol);
-            let src_is_dead =
-                !src_is_test && dead_prod_qualified.contains(edge.source_symbol.as_str());
+            let src_is_test = test_scope.is_test_source(edge.source_file, edge.source_symbol);
+            let src_is_dead = !src_is_test && dead_prod_qualified.contains(edge.source_symbol);
             if !src_is_test && !src_is_dead {
                 continue;
             }
 
-            let tgt_is_test = test_scope.is_test_source(&edge.target_file, &edge.target_symbol);
+            let tgt_is_test = test_scope.is_test_source(edge.target_file, edge.target_symbol);
             let mut targets: Vec<(&str, bool)> = Vec::new();
             if tgt_is_test {
-                targets.push((edge.target_symbol.as_str(), true));
+                targets.push((edge.target_symbol, true));
             } else {
-                if dead_prod_qualified.contains(edge.target_symbol.as_str()) {
-                    targets.push((edge.target_symbol.as_str(), false));
+                if dead_prod_qualified.contains(edge.target_symbol) {
+                    targets.push((edge.target_symbol, false));
                 }
                 if let Some(short_name) = edge.target_symbol.rsplit("::").next() {
                     if let Some(qnames) =
-                        dead_prod_by_file_name.get(&(edge.target_file.as_str(), short_name))
+                        dead_prod_by_file_name.get(&(edge.target_file, short_name))
                     {
                         for &qname in qnames {
-                            if qname != edge.target_symbol.as_str() {
+                            if qname != edge.target_symbol {
                                 targets.push((qname, false));
                             }
                         }
@@ -3510,7 +3852,7 @@ impl TestReachabilityGraph {
             }
 
             let Some(src_id) = intern(
-                edge.source_symbol.as_str(),
+                edge.source_symbol,
                 src_is_test,
                 &mut id_of,
                 &mut names,
@@ -3649,15 +3991,23 @@ impl TestReachabilityGraph {
     }
 }
 
-fn called_and_ambiguous_symbols(
-    resolution: &ResolutionResult,
+fn called_and_ambiguous_symbols<R: ResolutionView>(
+    resolution: &R,
+    test_scope: &TestScopeIndex,
+) -> CallIndex {
+    called_and_ambiguous_symbols_with_summary(resolution, None, test_scope)
+}
+
+fn called_and_ambiguous_symbols_with_summary<R: ResolutionView>(
+    resolution: &R,
+    unresolved_summary: Option<&UnresolvedAnalysisSummary>,
     test_scope: &TestScopeIndex,
 ) -> CallIndex {
     // File-scoped called symbols: (target_file, symbol_name_or_qualified_name)
     let mut called_symbols: HashSet<(String, String)> = HashSet::new();
     let mut ambiguous_symbols: HashSet<(String, String)> = HashSet::new();
 
-    for edge in &resolution.edges {
+    for edge in resolution.edges_iter() {
         // Structural edges describe where a symbol *lives*, not that anything
         // uses it. A file containing a symbol, or a type owning its method, is
         // not a call: counting it would mark every declared symbol as reached
@@ -3670,57 +4020,80 @@ fn called_and_ambiguous_symbols(
         }
         // Pass 1 (production reachability): edges originating from test-scoped
         // files or symbols do not establish production liveness.
-        if test_scope.is_test_source(&edge.source_file, &edge.source_symbol) {
+        if test_scope.is_test_source(edge.source_file, edge.source_symbol) {
             continue;
         }
         // An ambiguous or explicitly unresolved edge is evidence that a
         // symbol may be called, not proof that any one candidate is called.
         // Do not turn speculative resolution into a false liveness negative.
-        if is_ambiguous_edge(edge) {
-            record_ambiguous(
-                &mut ambiguous_symbols,
-                &edge.target_file,
-                &edge.target_symbol,
-            );
+        if is_ambiguous_edge(&edge) {
+            record_ambiguous(&mut ambiguous_symbols, edge.target_file, edge.target_symbol);
             continue;
         }
-        if matches!(
-            edge.resolution.as_deref(),
-            Some(Resolution::Unresolved { .. })
-        ) {
+        if matches!(edge.resolution, Some(Resolution::Unresolved { .. })) {
             continue;
         }
-        called_symbols.insert((edge.target_file.clone(), edge.target_symbol.clone()));
+        called_symbols.insert((edge.target_file.to_string(), edge.target_symbol.to_string()));
         if let Some(short_name) = edge.target_symbol.rsplit("::").next() {
-            called_symbols.insert((edge.target_file.clone(), short_name.to_string()));
+            called_symbols.insert((edge.target_file.to_string(), short_name.to_string()));
         }
     }
 
-    for (row, candidates) in ambiguous_ledger_rows(resolution) {
-        if test_scope.is_test_source(&row.source_file, &row.source_symbol) {
-            continue;
+    if let Some(summary) = unresolved_summary {
+        for site in &summary.ambiguous_call_sites {
+            if test_scope.is_test_source(&site.source_file, &site.source_symbol) {
+                continue;
+            }
+            match site.resolution.as_ref() {
+                Resolution::AmbiguousGlobal { candidates, .. }
+                | Resolution::CappedGlobal { candidates, .. } => {
+                    for (file, symbol) in candidates.iter() {
+                        record_ambiguous(&mut ambiguous_symbols, file, symbol);
+                    }
+                }
+                _ => {}
+            }
         }
-        for (file, symbol) in candidates {
-            record_ambiguous(&mut ambiguous_symbols, file, symbol);
+        for (source_file, source_symbol, callee_name) in &summary.implicit_override_sites {
+            if test_scope.is_test_source(source_file, source_symbol) {
+                continue;
+            }
+            if let Some(short_caller) = source_symbol.rsplit("::").next() {
+                if let Some((type_name, _)) = short_caller.rsplit_once('.') {
+                    called_symbols
+                        .insert((source_file.clone(), format!("{type_name}.{callee_name}")));
+                    called_symbols.insert((source_file.clone(), callee_name.clone()));
+                }
+            }
         }
-    }
+    } else {
+        for (row, candidates) in ambiguous_ledger_rows(resolution) {
+            if test_scope.is_test_source(row.source_file, row.source_symbol) {
+                continue;
+            }
+            for (file, symbol) in candidates {
+                record_ambiguous(&mut ambiguous_symbols, file, symbol);
+            }
+        }
 
-    for u in &resolution.unresolved {
-        if u.kind != UnresolvedKind::Call {
-            continue;
-        }
-        if test_scope.is_test_source(&u.source_file, &u.source_symbol) {
-            continue;
-        }
-        if let Resolution::Unresolved { ref reason } = *u.resolution {
-            if reason == "implicit receiver method is overridden by an indexed subtype" {
-                if let Some(short_caller) = u.source_symbol.rsplit("::").next() {
-                    if let Some((type_name, _)) = short_caller.rsplit_once('.') {
-                        called_symbols.insert((
-                            u.source_file.clone(),
-                            format!("{type_name}.{}", u.callee_name),
-                        ));
-                        called_symbols.insert((u.source_file.clone(), u.callee_name.clone()));
+        for u in resolution.unresolved_iter() {
+            if u.kind != UnresolvedKind::Call {
+                continue;
+            }
+            if test_scope.is_test_source(u.source_file, u.source_symbol) {
+                continue;
+            }
+            if let Resolution::Unresolved { ref reason } = *u.resolution {
+                if reason == "implicit receiver method is overridden by an indexed subtype" {
+                    if let Some(short_caller) = u.source_symbol.rsplit("::").next() {
+                        if let Some((type_name, _)) = short_caller.rsplit_once('.') {
+                            called_symbols.insert((
+                                u.source_file.to_string(),
+                                format!("{type_name}.{}", u.callee_name),
+                            ));
+                            called_symbols
+                                .insert((u.source_file.to_string(), u.callee_name.to_string()));
+                        }
                     }
                 }
             }
@@ -3827,9 +4200,9 @@ fn python_classes_with_bases(extractions: &[Extraction]) -> HashSet<String> {
         .collect()
 }
 
-fn symbol_exemption_index(
+fn symbol_exemption_index<R: ResolutionView>(
     extractions: &[Extraction],
-    resolution: &ResolutionResult,
+    resolution: &R,
     called: &HashSet<(String, String)>,
     ambiguous: &HashSet<(String, String)>,
 ) -> HashMap<(String, String), String> {
@@ -3846,6 +4219,8 @@ fn symbol_exemption_index(
     let go_exported_specs = go_exported_interface_specs(extractions);
     let swift_conforming = swift_types_with_supertypes(extractions);
     let python_inheriting = python_classes_with_bases(extractions);
+    let rust_cfg_test_files = rust_cfg_test_mod_files(extractions);
+    let rust_reexported = rust_reexported_symbols(extractions, resolution);
 
     // The one annotation kind whose target lives in a *different* file from the
     // one that carries it: `[project.scripts] cli = "pkg.mod:func"` is written
@@ -3993,8 +4368,14 @@ fn symbol_exemption_index(
                 .get(sym.qualified_name.as_str())
                 .map(|details| (*details).to_string())
                 .or_else(|| {
-                    sym.is_test_scoped
+                    (sym.is_test_scoped || rust_cfg_test_files.contains(&ext.file_path))
                         .then(|| TEST_SCOPE_EXEMPT_REASON.to_string())
+                })
+                .or_else(|| {
+                    (ext.language == "rust" && rust_reexported.contains(sym.qualified_name.as_str()))
+                        .then(|| {
+                            "Rust item re-exported via pub use — public module surface".to_string()
+                        })
                 })
                 .or_else(|| python_contracts.get(&sym.qualified_name).cloned())
                 // An explicit declaration in a manifest, ahead of every
@@ -4061,6 +4442,22 @@ fn symbol_exemption_index(
                             )
                         } else if ext.language == "rust"
                             && sym.signature.as_deref()
+                                == Some(devmap_extract::model::RUST_REPR_C_FIELD)
+                        {
+                            Some(
+                                "Rust field of a #[repr(C)] type — FFI ABI layout field"
+                                    .to_string(),
+                            )
+                        } else if ext.language == "rust"
+                            && sym.signature.as_deref()
+                                == Some(devmap_extract::model::RUST_SERDE_FIELD)
+                        {
+                            Some(
+                                "Rust serde-annotated field — read or written by serialization"
+                                    .to_string(),
+                            )
+                        } else if ext.language == "rust"
+                            && sym.signature.as_deref()
                                 == Some(devmap_extract::model::RUST_DERIVED_FIELD)
                         {
                             Some(
@@ -4090,6 +4487,36 @@ fn symbol_exemption_index(
                         {
                             Some(
                                 "Python @dataclass or inherited-class field — read by dataclass synthesis or base contract"
+                                    .to_string(),
+                            )
+                        } else {
+                            None
+                        }
+                    })
+                    .flatten()
+                })
+                .or_else(|| {
+                    (ext.language == "java" && sym.kind == SymbolKind::Method).then(|| {
+                        if matches!(
+                            sym.name.as_str(),
+                            "readObject"
+                                | "writeObject"
+                                | "readObjectNoData"
+                                | "writeReplace"
+                                | "readResolve"
+                        ) {
+                            Some(
+                                "Java Serializable protocol hook invoked reflectively by the JVM"
+                                    .to_string(),
+                            )
+                        } else if sym
+                            .parent_symbol
+                            .as_deref()
+                            .and_then(|parent| parent.rsplit(['.', ':']).next())
+                            .is_some_and(|owner| owner == sym.name)
+                        {
+                            Some(
+                                "Java constructor — invoked via new/super/enum or utility-class instantiation guard"
                                     .to_string(),
                             )
                         } else {
@@ -4414,9 +4841,9 @@ pub(crate) struct CorpusEligibility {
     pub(crate) module_private: BTreeMap<String, String>,
 }
 
-pub(crate) fn corpus_symbol_eligibility(
+pub(crate) fn corpus_symbol_eligibility<R: ResolutionView>(
     extractions: &[Extraction],
-    resolution: &ResolutionResult,
+    resolution: &R,
     exempt_names: &BTreeSet<String>,
 ) -> CorpusEligibility {
     let mut excluded = exempt_names.clone();
@@ -4481,16 +4908,31 @@ pub(crate) fn peeled_dead_symbol_names(
         .peeled_dead_names
 }
 
-fn implicit_override_called_symbols(
-    resolution: &ResolutionResult,
+fn implicit_override_called_symbols<R: ResolutionView>(
+    resolution: &R,
+    unresolved_summary: Option<&UnresolvedAnalysisSummary>,
     test_scope: &TestScopeIndex,
 ) -> HashSet<(String, String)> {
     let mut called = HashSet::new();
-    for u in &resolution.unresolved {
+    if let Some(summary) = unresolved_summary {
+        for (source_file, source_symbol, callee_name) in &summary.implicit_override_sites {
+            if test_scope.is_test_source(source_file, source_symbol) {
+                continue;
+            }
+            if let Some(short_caller) = source_symbol.rsplit("::").next() {
+                if let Some((type_name, _)) = short_caller.rsplit_once('.') {
+                    called.insert((source_file.clone(), format!("{type_name}.{callee_name}")));
+                    called.insert((source_file.clone(), callee_name.clone()));
+                }
+            }
+        }
+        return called;
+    }
+    for u in resolution.unresolved_iter() {
         if u.kind != UnresolvedKind::Call {
             continue;
         }
-        if test_scope.is_test_source(&u.source_file, &u.source_symbol) {
+        if test_scope.is_test_source(u.source_file, u.source_symbol) {
             continue;
         }
         if let Resolution::Unresolved { ref reason } = *u.resolution {
@@ -4498,10 +4940,10 @@ fn implicit_override_called_symbols(
                 if let Some(short_caller) = u.source_symbol.rsplit("::").next() {
                     if let Some((type_name, _)) = short_caller.rsplit_once('.') {
                         called.insert((
-                            u.source_file.clone(),
+                            u.source_file.to_string(),
                             format!("{type_name}.{}", u.callee_name),
                         ));
-                        called.insert((u.source_file.clone(), u.callee_name.clone()));
+                        called.insert((u.source_file.to_string(), u.callee_name.to_string()));
                     }
                 }
             }
@@ -4513,6 +4955,41 @@ fn implicit_override_called_symbols(
 pub fn analyze_liveness_with_coverage(
     extractions: &[Extraction],
     resolution: &ResolutionResult,
+    discovery: DiscoveryCoverage,
+) -> LivenessOutcome {
+    analyze_liveness_with_coverage_view(extractions, resolution, discovery)
+}
+
+/// [`analyze_liveness_with_coverage`] generalized over any [`ResolutionView`].
+pub fn analyze_liveness_with_coverage_view<R: ResolutionView>(
+    extractions: &[Extraction],
+    resolution: &R,
+    discovery: DiscoveryCoverage,
+) -> LivenessOutcome {
+    analyze_liveness_inner(extractions, resolution, None, None, discovery)
+}
+
+pub fn analyze_liveness_with_coverage_streaming_view<R: ResolutionView>(
+    extractions: &[Extraction],
+    resolution: &R,
+    unresolved_summary: &UnresolvedAnalysisSummary,
+    site_byte_lookup: Option<SiteByteLookup<'_>>,
+    discovery: DiscoveryCoverage,
+) -> LivenessOutcome {
+    analyze_liveness_inner(
+        extractions,
+        resolution,
+        Some(unresolved_summary),
+        site_byte_lookup,
+        discovery,
+    )
+}
+
+fn analyze_liveness_inner<R: ResolutionView>(
+    extractions: &[Extraction],
+    resolution: &R,
+    unresolved_summary: Option<&UnresolvedAnalysisSummary>,
+    site_byte_lookup: Option<SiteByteLookup<'_>>,
     discovery: DiscoveryCoverage,
 ) -> LivenessOutcome {
     let mut coverage = extraction_coverage(extractions);
@@ -4532,10 +5009,19 @@ pub fn analyze_liveness_with_coverage(
     }
     // Computed once for the whole corpus: the join is name-only, so it has no
     // per-file component to recompute.
-    let unresolved_names = unresolved_namesake_names(resolution);
+    let unresolved_names: HashSet<&str> = if let Some(summary) = unresolved_summary {
+        summary
+            .namesake_veto_sites
+            .keys()
+            .map(String::as_str)
+            .collect()
+    } else {
+        unresolved_namesake_names(resolution)
+    };
 
     let test_scope = TestScopeIndex::from_extractions(extractions);
-    let (called_symbols, ambiguous_symbols) = called_and_ambiguous_symbols(resolution, &test_scope);
+    let (called_symbols, ambiguous_symbols) =
+        called_and_ambiguous_symbols_with_summary(resolution, unresolved_summary, &test_scope);
     // The exemptions, computed ahead of the cascade rather than inside it, so
     // `dead_clusters` can read the same set. See `symbol_exemption_index`: the
     // cluster pass seeded its live set from `is_exported` and wiring alone and
@@ -4853,7 +5339,8 @@ pub fn analyze_liveness_with_coverage(
         && !peel_candidates.is_empty()
         && peel_candidates.len() <= crate::dead_clusters::DEAD_CLUSTER_MAX_NODES
     {
-        let implicit_override = implicit_override_called_symbols(resolution, &test_scope);
+        let implicit_override =
+            implicit_override_called_symbols(resolution, unresolved_summary, &test_scope);
         let mut by_qualified: HashMap<&str, usize> = HashMap::with_capacity(peel_candidates.len());
         let mut by_file_name: HashMap<(&str, &str), Vec<usize>> = HashMap::new();
         for (idx, cand) in peel_candidates.iter().enumerate() {
@@ -4865,31 +5352,28 @@ pub fn analyze_liveness_with_coverage(
         }
 
         let mut callers_of: Vec<HashSet<&str>> = vec![HashSet::new(); peel_candidates.len()];
-        for edge in &resolution.edges {
+        for edge in resolution.edges_iter() {
             if matches!(
                 edge.edge_kind,
                 EdgeKind::Contains | EdgeKind::Defines | EdgeKind::MemberOf | EdgeKind::Imports
             ) {
                 continue;
             }
-            if test_scope.is_test_source(&edge.source_file, &edge.source_symbol) {
+            if test_scope.is_test_source(edge.source_file, edge.source_symbol) {
                 continue;
             }
-            if is_ambiguous_edge(edge)
-                || matches!(
-                    edge.resolution.as_deref(),
-                    Some(Resolution::Unresolved { .. })
-                )
+            if is_ambiguous_edge(&edge)
+                || matches!(edge.resolution, Some(Resolution::Unresolved { .. }))
             {
                 continue;
             }
-            if let Some(&idx) = by_qualified.get(edge.target_symbol.as_str()) {
-                callers_of[idx].insert(edge.source_symbol.as_str());
+            if let Some(&idx) = by_qualified.get(edge.target_symbol) {
+                callers_of[idx].insert(edge.source_symbol);
             }
             if let Some(short_name) = edge.target_symbol.rsplit("::").next() {
-                if let Some(indices) = by_file_name.get(&(edge.target_file.as_str(), short_name)) {
+                if let Some(indices) = by_file_name.get(&(edge.target_file, short_name)) {
                     for &idx in indices {
-                        callers_of[idx].insert(edge.source_symbol.as_str());
+                        callers_of[idx].insert(edge.source_symbol);
                     }
                 }
             }
@@ -5077,7 +5561,14 @@ pub fn analyze_liveness_with_coverage(
         }
     }
 
-    attach_site_evidence(extractions, resolution, &mut reports, &pending);
+    attach_site_evidence(
+        extractions,
+        resolution,
+        unresolved_summary,
+        site_byte_lookup,
+        &mut reports,
+        &pending,
+    );
 
     // Pass 2 (test reachability): classify every production-unreachable
     // non-exempt symbol as `unreferenced` or `tested_only` with its exact

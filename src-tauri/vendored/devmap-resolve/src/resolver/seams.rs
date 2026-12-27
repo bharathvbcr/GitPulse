@@ -77,7 +77,7 @@ impl SeamIndexState {
         self.http_clients.remove(path);
     }
 
-    fn insert_file(&mut self, ext: &Extraction) {
+    pub fn insert_file(&mut self, ext: &Extraction) {
         let is_test = devmap_extract::is_test_path(&ext.file_path);
         if ext.language == "go" && !is_test && !ext.go_binary_hints.is_empty() {
             if let Some(pkg) = go_package_name_of(ext) {
@@ -153,6 +153,13 @@ impl SeamIndexState {
             self.http_clients.insert(ext.file_path.clone(), clients);
         }
     }
+}
+
+/// Whether an HTTP client call's URL is the marker a secret file's values are
+/// stored as. The marker is not a path: its `<...>` form normalizes to a
+/// wildcard segment, which would match any one-segment route.
+fn url_is_withheld(url: &str) -> bool {
+    url == devmap_extract::secret::WITHHELD_LITERAL_VALUE
 }
 
 fn parent_dir_str(path: &str) -> &str {
@@ -350,6 +357,9 @@ impl Resolver {
         }
         for (file_path, clients) in &state.http_clients {
             for (source_symbol, verb, url) in clients {
+                if url_is_withheld(url) {
+                    continue;
+                }
                 let mut matched: BTreeSet<(&str, &str)> = BTreeSet::new();
                 for (route_file, route_node_id, route_verb, route_path) in &routes {
                     if devmap_extract::seams::paths_match(route_path, url)
@@ -596,6 +606,9 @@ impl Resolver {
                 continue;
             }
             for site in &ext.http_client_calls {
+                if url_is_withheld(&site.url) {
+                    continue;
+                }
                 let mut matched: BTreeSet<(&str, &str)> = BTreeSet::new();
                 for (route_file, route_node_id, route_verb, route_path) in &routes {
                     if devmap_extract::seams::paths_match(route_path, &site.url)
@@ -667,5 +680,33 @@ fn anchor_relative_path(dir: &str, rel: &str) -> Option<String> {
         None
     } else {
         Some(parts.join("/"))
+    }
+}
+
+#[cfg(all(test, feature = "parse"))]
+mod tests {
+    use super::*;
+    use devmap_extract::extract_file;
+
+    /// The full pass and the pass over carried-forward state both skip a
+    /// withheld URL, and both still wire an ordinary one.
+    #[test]
+    fn a_withheld_url_is_skipped_by_both_passes() {
+        let server = extract_file(
+            "backend/routes.py",
+            "from fastapi import FastAPI\napp = FastAPI()\n\n@app.get(\"/health\")\ndef health():\n    return {}\n",
+        );
+        let source = "export function ping() {\n    return fetch('/health');\n}\n";
+        for (path, wired) in [("frontend/client.ts", 1), ("secrets/client.ts", 0)] {
+            let extractions = [server.clone(), extract_file(path, source)];
+            assert_eq!(extractions[1].http_client_calls.len(), 1, "{path}");
+            let resolver = Resolver::new();
+            let whole = resolver.resolve_cross_language_seams(&extractions);
+            let from_state = resolver.resolve_cross_language_seams_from_state(
+                &SeamIndexState::from_extractions(&extractions),
+            );
+            assert_eq!(whole.len(), wired, "{path}: {whole:?}");
+            assert_eq!(from_state.len(), wired, "{path}: {from_state:?}");
+        }
     }
 }

@@ -352,8 +352,9 @@ pub const GENERATION_RETENTION: usize = 2;
 
 /// High-water generation count below which narrow single-file delta CLI builds
 /// defer `prune_generations_keeping` and `vacuum_if_needed` to avoid per-edit
-/// maintenance overhead while still keeping total store size bounded.
-pub const DELTA_PRUNE_HIGH_WATER: usize = GENERATION_RETENTION + 1;
+/// maintenance overhead while enforcing [`GENERATION_RETENTION`] (2) as soon as
+/// a third generation is committed.
+pub const DELTA_PRUNE_HIGH_WATER: usize = GENERATION_RETENTION;
 
 /// Maximum number of extra baseline-branch generations pinned alongside the
 /// rolling [`GENERATION_RETENTION`] window so `--since <base> --delta` can
@@ -2232,7 +2233,373 @@ CREATE VIRTUAL TABLE IF NOT EXISTS ask_body_fts USING fts5(
 );
 "#;
 
-pub const CURRENT_SCHEMA_VERSION: i32 = 45;
+/// v47: rows name symbols, reasons and paths by id.
+///
+/// Measured on a cold DevCouncil store at v45 (3,538 files, 631 MiB): the
+/// ledger and its indexes were 169 MiB, of which 46 MiB was one partial index
+/// repeating `source_symbol` text (40,201 distinct values over 572,108 rows) and
+/// 33 MiB was reason text of 25 shapes. The rows are integers now, over
+/// `symbol_texts` and `ledger_texts`.
+///
+/// Compatibility views keep the old relation names, columns and ids, so the
+/// reader floor stays at 30. They are written for the planner as well as the
+/// result: a symbol is left-joined by its integer key, so `callee_name = ?`
+/// still drives from an index. A bare `COUNT(*)` does pay for the joins; no
+/// reader asks for one on a hot path.
+///
+/// The tables and the swap of each piece are separate batches because the rung
+/// copies rows between them (`Store::migrate_to_v47`).
+pub const V47_SYMBOL_TEXTS: &str = r#"
+CREATE TABLE IF NOT EXISTS symbol_texts (
+    id   INTEGER PRIMARY KEY,
+    text TEXT NOT NULL
+);
+CREATE UNIQUE INDEX IF NOT EXISTS idx_symbol_texts_text ON symbol_texts(text);
+
+-- How large `symbol_texts` was when unnamed rows were last deleted from it.
+CREATE TABLE IF NOT EXISTS symbol_text_sweep (
+    singleton INTEGER PRIMARY KEY CHECK (singleton = 1),
+    swept_at  INTEGER NOT NULL
+);
+"#;
+
+/// The unresolved-call ledger by id.
+pub const V47_LEDGER_TABLES: &str = r#"
+-- A ledger text is `head || symbol || mid || path || tail`. A text that quotes
+-- no symbol and path is a shape of its own: whole in `head`, with ids 0.
+CREATE TABLE IF NOT EXISTS ledger_text_shapes (
+    id   INTEGER PRIMARY KEY,
+    head TEXT NOT NULL,
+    mid  TEXT NOT NULL,
+    tail TEXT NOT NULL,
+    UNIQUE (head, mid, tail)
+);
+
+CREATE TABLE IF NOT EXISTS ledger_texts (
+    id        INTEGER PRIMARY KEY AUTOINCREMENT,
+    shape_id  INTEGER NOT NULL REFERENCES ledger_text_shapes(id),
+    symbol_id INTEGER NOT NULL,
+    file_id   INTEGER NOT NULL,
+    UNIQUE (symbol_id, file_id, shape_id)
+);
+
+CREATE TABLE IF NOT EXISTS ledger_rows (
+    unresolved_id     INTEGER PRIMARY KEY,
+    source_file_id    INTEGER NOT NULL REFERENCES paths(id),
+    source_id         INTEGER NOT NULL,
+    callee_id         INTEGER NOT NULL,
+    reason_id         INTEGER NOT NULL REFERENCES ledger_texts(id),
+    classification_id INTEGER NOT NULL REFERENCES ledger_texts(id),
+    receiver_id       INTEGER,
+    valid_from        INTEGER NOT NULL,
+    valid_to          INTEGER,
+    CHECK (valid_to IS NULL OR valid_to > valid_from)
+);
+"#;
+
+/// The ledger's secondary indexes, under the names v18, v24 and v31 gave them.
+/// A cold write drops them and runs this again after its inserts.
+pub const V47_LEDGER_INDEXES: &str = r#"
+CREATE INDEX IF NOT EXISTS idx_unresolved_rows_callee ON ledger_rows(callee_id);
+CREATE INDEX IF NOT EXISTS idx_unresolved_rows_live_source ON ledger_rows(source_file_id);
+CREATE INDEX IF NOT EXISTS idx_unresolved_rows_source_symbol
+    ON ledger_rows(source_id) WHERE valid_to IS NULL;
+CREATE INDEX IF NOT EXISTS idx_unresolved_rows_closed
+    ON ledger_rows(valid_to) WHERE valid_to IS NOT NULL;
+"#;
+
+/// Replace the v22 ledger tables with views of the v47 ones.
+pub const V47_LEDGER_SWAP: &str = r#"
+DROP VIEW IF EXISTS generation_unresolved;
+DROP TABLE unresolved_rows;
+DROP TABLE unresolved_texts;
+
+CREATE VIEW unresolved_texts AS
+SELECT t.id AS id,
+       CASE WHEN t.symbol_id = 0 THEN h.head
+            ELSE h.head || (SELECT s.text FROM symbol_texts s WHERE s.id = t.symbol_id)
+                 || h.mid || (SELECT p.path FROM paths p WHERE p.id = t.file_id) || h.tail
+       END AS text
+  FROM ledger_texts t
+  LEFT JOIN ledger_text_shapes h ON h.id = t.shape_id;
+
+CREATE VIEW unresolved_rows AS
+SELECT u.unresolved_id     AS unresolved_id,
+       u.source_file_id    AS source_file_id,
+       s.text              AS source_symbol,
+       c.text              AS callee_name,
+       u.reason_id         AS reason_id,
+       u.classification_id AS classification_id,
+       (SELECT r.text FROM symbol_texts r WHERE r.id = u.receiver_id) AS receiver,
+       u.valid_from        AS valid_from,
+       u.valid_to          AS valid_to
+  FROM ledger_rows u
+  LEFT JOIN symbol_texts s ON s.id = u.source_id
+  LEFT JOIN symbol_texts c ON c.id = u.callee_id;
+
+CREATE VIEW generation_unresolved AS
+SELECT g.id             AS generation_id,
+       u.unresolved_id  AS ordinal,
+       p.path           AS source_file,
+       u.source_symbol  AS source_symbol,
+       u.callee_name    AS callee_name,
+       r.text           AS reason,
+       c.text           AS classification,
+       u.receiver       AS receiver
+  FROM unresolved_rows u
+  JOIN generations g
+    ON g.id >= u.valid_from
+   AND (u.valid_to IS NULL OR g.id < u.valid_to)
+  JOIN paths p            ON p.id = u.source_file_id
+  JOIN unresolved_texts r ON r.id = u.reason_id
+  JOIN unresolved_texts c ON c.id = u.classification_id;
+"#;
+
+/// String literals and clone blocks by id.
+///
+/// 371,346 literal sites on the same store held 136,977 distinct values, each
+/// stored twice (row and `idx_payload_literals_value`) beside the owner's name
+/// and qualified name: 106 MiB. The values get a dictionary of their own rather
+/// than sharing `symbol_texts`, so removing literals from a store
+/// (`strip_staged_literals`, `scrub_secret_values`) is emptying one dictionary
+/// that holds nothing else.
+pub const V47_PAYLOAD_TABLES: &str = r#"
+CREATE TABLE IF NOT EXISTS literal_values (
+    id   INTEGER PRIMARY KEY,
+    text TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS literal_rows (
+    payload_id INTEGER NOT NULL REFERENCES file_payloads(payload_id),
+    span_start INTEGER NOT NULL,
+    value_id   INTEGER NOT NULL,
+    owner_id   INTEGER NOT NULL,
+    name_id    INTEGER NOT NULL,
+    line       INTEGER NOT NULL,
+    PRIMARY KEY (payload_id, span_start, value_id, owner_id)
+) WITHOUT ROWID;
+
+CREATE TABLE IF NOT EXISTS clone_block_rows (
+    payload_id      INTEGER NOT NULL REFERENCES file_payloads(payload_id),
+    ord_in_file     INTEGER NOT NULL CHECK (ord_in_file >= 0),
+    owner_id        INTEGER NOT NULL,
+    name_id         INTEGER NOT NULL,
+    block_kind      TEXT NOT NULL,
+    span_start      INTEGER NOT NULL,
+    span_end        INTEGER NOT NULL,
+    body_exact      INTEGER NOT NULL,
+    body_structural INTEGER NOT NULL,
+    body_nodes      INTEGER NOT NULL,
+    body_sketch     BLOB,
+    PRIMARY KEY (payload_id, ord_in_file)
+) WITHOUT ROWID;
+"#;
+
+/// Copy the v45 literals and clone blocks into [`V47_PAYLOAD_TABLES`].
+pub const V47_PAYLOAD_BACKFILL: &str = r#"
+INSERT INTO literal_values (text) SELECT DISTINCT value FROM payload_literals ORDER BY value;
+CREATE UNIQUE INDEX IF NOT EXISTS idx_literal_values_text ON literal_values(text);
+INSERT OR IGNORE INTO symbol_texts (text)
+SELECT qualified_name FROM payload_literals
+ UNION SELECT symbol_name FROM payload_literals
+ UNION SELECT owner_qualified_name FROM payload_clone_blocks
+ UNION SELECT owner_name FROM payload_clone_blocks
+ ORDER BY 1;
+INSERT INTO literal_rows (payload_id, span_start, value_id, owner_id, name_id, line)
+SELECT l.payload_id, l.span_start, v.id, q.id, n.id, l.line
+  FROM payload_literals l
+  JOIN literal_values v ON v.text = l.value
+  JOIN symbol_texts q   ON q.text = l.qualified_name
+  JOIN symbol_texts n   ON n.text = l.symbol_name;
+INSERT INTO clone_block_rows
+    (payload_id, ord_in_file, owner_id, name_id, block_kind, span_start, span_end,
+     body_exact, body_structural, body_nodes, body_sketch)
+SELECT b.payload_id, b.ord_in_file, q.id, n.id, b.block_kind, b.span_start, b.span_end,
+       b.body_exact, b.body_structural, b.body_nodes, b.body_sketch
+  FROM payload_clone_blocks b
+  JOIN symbol_texts q ON q.text = b.owner_qualified_name
+  JOIN symbol_texts n ON n.text = b.owner_name;
+"#;
+
+/// The literal indexes. A write into an empty table drops them and runs this
+/// after its inserts.
+pub const V47_LITERAL_INDEXES: &str = r#"
+CREATE UNIQUE INDEX IF NOT EXISTS idx_literal_values_text ON literal_values(text);
+CREATE INDEX IF NOT EXISTS idx_payload_literals_value ON literal_rows(value_id);
+-- For readers up to schema 45, which ask `payload_literals` for one symbol at a
+-- time: without it each asks for a scan, and `explore` cost them 4 to 6 times
+-- what it did.
+CREATE INDEX IF NOT EXISTS idx_literal_rows_owner ON literal_rows(owner_id);
+"#;
+
+/// Replace the v28 literal table and the v37 clone-block table with views.
+pub const V47_PAYLOAD_SWAP: &str = r#"
+DROP VIEW IF EXISTS generation_literals;
+DROP TABLE payload_literals;
+DROP TABLE payload_clone_blocks;
+
+CREATE VIEW payload_literals AS
+SELECT l.payload_id AS payload_id,
+       l.line       AS line,
+       l.span_start AS span_start,
+       v.text       AS value,
+       q.text       AS qualified_name,
+       n.text       AS symbol_name
+  FROM literal_rows l
+  LEFT JOIN literal_values v ON v.id = l.value_id
+  LEFT JOIN symbol_texts q   ON q.id = l.owner_id
+  LEFT JOIN symbol_texts n   ON n.id = l.name_id;
+
+CREATE VIEW payload_clone_blocks AS
+SELECT b.payload_id      AS payload_id,
+       b.ord_in_file     AS ord_in_file,
+       n.text            AS owner_name,
+       q.text            AS owner_qualified_name,
+       b.block_kind      AS block_kind,
+       b.span_start      AS span_start,
+       b.span_end        AS span_end,
+       b.body_exact      AS body_exact,
+       b.body_structural AS body_structural,
+       b.body_nodes      AS body_nodes,
+       b.body_sketch     AS body_sketch
+  FROM clone_block_rows b
+  LEFT JOIN symbol_texts n ON n.id = b.name_id
+  LEFT JOIN symbol_texts q ON q.id = b.owner_id;
+
+CREATE VIEW generation_literals AS
+SELECT g.id          AS generation_id,
+       r.file_id     AS file_id,
+       l.line        AS line,
+       l.span_start  AS span_start,
+       l.value       AS value,
+       l.qualified_name AS qualified_name,
+       l.symbol_name AS symbol_name
+  FROM file_rows r
+  JOIN generations g
+    ON g.id >= r.valid_from
+   AND (r.valid_to IS NULL OR g.id < r.valid_to)
+  JOIN payload_literals l ON l.payload_id = r.payload_id;
+"#;
+
+/// Resolved edges by id. `confidence` and `resolution` stay plain columns: the
+/// two partial indexes that answer "is any live edge mislabelled" test them.
+pub const V47_EDGE_TABLES: &str = r#"
+CREATE TABLE IF NOT EXISTS edge_facts (
+    edge_id         INTEGER PRIMARY KEY,
+    source_file_id  INTEGER NOT NULL REFERENCES paths(id),
+    target_file_id  INTEGER NOT NULL REFERENCES paths(id),
+    source_id       INTEGER NOT NULL,
+    target_id       INTEGER NOT NULL,
+    edge_kind       TEXT NOT NULL,
+    confidence      REAL NOT NULL,
+    resolution      TEXT,
+    candidate_total INTEGER,
+    valid_from      INTEGER NOT NULL,
+    valid_to        INTEGER,
+    CHECK (valid_to IS NULL OR valid_to > valid_from)
+);
+"#;
+
+/// Copy the v45 edges into [`V47_EDGE_TABLES`], keeping their ids.
+pub const V47_EDGE_BACKFILL: &str = r#"
+INSERT OR IGNORE INTO symbol_texts (text)
+SELECT source_symbol FROM edge_rows UNION SELECT target_symbol FROM edge_rows ORDER BY 1;
+INSERT INTO edge_facts
+    (edge_id, source_file_id, target_file_id, source_id, target_id, edge_kind, confidence,
+     resolution, candidate_total, valid_from, valid_to)
+SELECT e.edge_id, e.source_file_id, e.target_file_id, s.id, t.id, e.edge_kind, e.confidence,
+       e.resolution, e.candidate_total, e.valid_from, e.valid_to
+  FROM edge_rows e
+  JOIN symbol_texts s ON s.text = e.source_symbol
+  JOIN symbol_texts t ON t.text = e.target_symbol
+ ORDER BY e.edge_id;
+"#;
+
+/// Replace the v18 edge table with a view, and index the table behind it.
+pub const V47_EDGE_SWAP: &str = r#"
+DROP VIEW IF EXISTS generation_edges;
+DROP TABLE edge_rows;
+
+CREATE VIEW edge_rows AS
+SELECT e.edge_id         AS edge_id,
+       e.source_file_id  AS source_file_id,
+       e.target_file_id  AS target_file_id,
+       s.text            AS source_symbol,
+       t.text            AS target_symbol,
+       e.edge_kind       AS edge_kind,
+       e.confidence      AS confidence,
+       e.resolution      AS resolution,
+       e.candidate_total AS candidate_total,
+       e.valid_from      AS valid_from,
+       e.valid_to        AS valid_to
+  FROM edge_facts e
+  LEFT JOIN symbol_texts s ON s.id = e.source_id
+  LEFT JOIN symbol_texts t ON t.id = e.target_id;
+
+CREATE VIEW generation_edges AS
+SELECT g.id            AS generation_id,
+       e.edge_id       AS ordinal,
+       e.source_file_id  AS source_file_id,
+       e.target_file_id  AS target_file_id,
+       e.source_symbol   AS source_symbol,
+       e.target_symbol   AS target_symbol,
+       e.edge_kind       AS edge_kind,
+       e.confidence      AS confidence,
+       e.resolution      AS resolution,
+       e.candidate_total AS candidate_total
+  FROM edge_rows e
+  JOIN generations g
+    ON g.id >= e.valid_from
+   AND (e.valid_to IS NULL OR g.id < e.valid_to);
+
+CREATE INDEX IF NOT EXISTS idx_edge_rows_source ON edge_facts(source_file_id);
+CREATE INDEX IF NOT EXISTS idx_edge_rows_target ON edge_facts(target_file_id);
+CREATE INDEX IF NOT EXISTS idx_edge_rows_closed
+    ON edge_facts(valid_to) WHERE valid_to IS NOT NULL;
+CREATE INDEX IF NOT EXISTS idx_edge_rows_confidence_mismatch
+    ON edge_facts(valid_from)
+ WHERE valid_to IS NULL AND resolution IS NOT NULL
+   AND CAST(ROUND(confidence * 1000) AS INTEGER) != CASE resolution
+       WHEN 'SameFile' THEN 1000
+       WHEN 'SamePackage' THEN 1000
+       WHEN 'ImportScoped' THEN 1000
+       WHEN 'ReceiverType' THEN 1000
+       WHEN 'LanguageServer' THEN 900
+       WHEN 'UniqueGlobal' THEN 900
+       WHEN 'AmbiguousGlobal' THEN 200
+       WHEN 'LanguageServerDispatch' THEN 200
+       WHEN 'Dispatch' THEN 400
+       WHEN 'Unresolved' THEN 200
+       WHEN 'Structural' THEN 1000
+       ELSE -1 END;
+
+CREATE INDEX IF NOT EXISTS idx_edge_rows_missing_resolution
+    ON edge_facts(valid_from)
+ WHERE valid_to IS NULL AND resolution IS NULL;
+"#;
+
+/// The version check behind every query's freshness note reads three short
+/// columns per file. In the table each sits on a page with that file's
+/// document; here they are together.
+pub const V47_PAYLOAD_VERSION_INDEX: &str = r#"
+CREATE INDEX IF NOT EXISTS idx_file_payloads_version
+    ON file_payloads(payload_id, language, grammar_version, analyzer_version);
+"#;
+
+/// Relations earlier batches create as tables and index, and that v47 turned
+/// into views. Their old `CREATE INDEX` text is still in those batches; it is
+/// neither demanded by the index gate nor replayed against the view. Each name
+/// is declared again on the table that replaced it.
+pub const RELATIONS_MOVED_BY_V47: &[&str] = &["unresolved_rows", "payload_literals", "edge_rows"];
+
+pub const CURRENT_SCHEMA_VERSION: i32 = 47;
+
+/// Numbers below [`CURRENT_SCHEMA_VERSION`] that no release wrote.
+///
+/// 46 was stamped by two unreleased layouts that differ (pull request 936, and
+/// this one before it became 47). Nothing in the number says which one a store
+/// has, so such a store is neither read nor migrated.
+pub const SKIPPED_SCHEMA_VERSIONS: &[i32] = &[46];
 
 /// The oldest reader schema that can read a store this binary writes.
 ///
@@ -2291,6 +2658,7 @@ pub const SCHEMA_READER_FLOORS: &[(i32, i32)] = &[
     (43, 30),
     (44, 30),
     (45, 30),
+    (47, 30),
 ];
 
 /// Where a writer records [`MIN_READER_SCHEMA_VERSION`].
@@ -2398,6 +2766,28 @@ CREATE TABLE IF NOT EXISTS delta_file_state (
     edges_blob BLOB NOT NULL,
     unresolved_blob BLOB NOT NULL
 );
+
+CREATE TABLE IF NOT EXISTS delta_resolver_patches (
+    patch_seq INTEGER PRIMARY KEY AUTOINCREMENT,
+    generation_id INTEGER NOT NULL,
+    changed_paths_json TEXT NOT NULL,
+    prior_hashes_json TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS delta_patch_meta (
+    singleton INTEGER PRIMARY KEY CHECK (singleton = 1),
+    generation_id INTEGER NOT NULL,
+    usage_json TEXT NOT NULL,
+    seam_state_blob BLOB NOT NULL,
+    wired_to_edges_blob BLOB NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS delta_patch_prior_payloads (
+    path TEXT NOT NULL,
+    content_hash INTEGER NOT NULL,
+    extraction_blob BLOB NOT NULL,
+    PRIMARY KEY (path, content_hash)
+) WITHOUT ROWID;
 "#;
 
 /// The `user_version` the Python engine's `index.sqlite` carries — a database
@@ -2484,6 +2874,17 @@ pub const FRESH_SCHEMA_BATCHES: &[&str] = &[
     MIGRATION_V43_TO_V44,
     // v45 adds `ask_body_fts` for bounded symbol body-token BM25 seeding.
     MIGRATION_V44_TO_V45,
+    // v47 replaces the row tables' text with ids (see `Store::migrate_to_v47`).
+    V47_SYMBOL_TEXTS,
+    V47_LEDGER_TABLES,
+    V47_LEDGER_SWAP,
+    V47_LEDGER_INDEXES,
+    V47_PAYLOAD_TABLES,
+    V47_PAYLOAD_SWAP,
+    V47_LITERAL_INDEXES,
+    V47_EDGE_TABLES,
+    V47_EDGE_SWAP,
+    V47_PAYLOAD_VERSION_INDEX,
     // Not a rung: no `user_version` bump. Every writer open creates it — the
     // fresh path and the ladder alike — so both still land on one schema.
     READER_COMPAT_TABLE,
@@ -2507,6 +2908,18 @@ fn index_name_of(body: &str) -> &str {
     &rest[..end]
 }
 
+/// The relation the same chunk indexes: the word after ` ON `.
+fn indexed_relation_of(body: &str) -> &str {
+    let Some((_, rest)) = body.split_once(" ON ") else {
+        return "";
+    };
+    let rest = rest.trim_start();
+    let end = rest
+        .find(|c: char| c.is_whitespace() || c == '(')
+        .unwrap_or(rest.len());
+    &rest[..end]
+}
+
 /// Strip SQL line comments so a scan of DDL text cannot read prose as code.
 fn without_sql_comments(sql: &str) -> String {
     sql.lines()
@@ -2518,21 +2931,25 @@ fn without_sql_comments(sql: &str) -> String {
         .join("\n")
 }
 
-/// The indexes the current schema declares, read out of the DDL that creates
-/// them.
-///
-/// **Derived, because the alternative rotted once already.** `REQUIRED_SCHEMA`
-/// is a hand-written second copy of the column list and stayed correct only
-/// because a test compares it to a live store; an index list written the same
-/// way would need the same test and would have had none, which is precisely how
-/// `MIGRATION_V16_TO_V17` came to drop `idx_generation_files_cache_identity`
-/// and create no successor for it. Nothing reported that, because
-/// `validate_schema` checked columns and an index is not a column.
-///
-/// Parsing our own `const` is a real derivation rather than a guess: the text
-/// scanned is the text executed, in this crate, and
-/// `the_index_gate_reads_every_index_the_schema_creates` pins the parse against
-/// a store SQLite actually built.
+/// `batch` without its `CREATE INDEX` statements on relations v47 turned into
+/// views, for a rung re-run over a store that already has them.
+pub fn without_indexes_on_views(batch: &str) -> String {
+    let sql = without_sql_comments(batch);
+    let mut kept = String::with_capacity(sql.len());
+    for statement in sql.split_inclusive(';') {
+        let body = statement
+            .trim_start()
+            .trim_prefix("CREATE ")
+            .trim_prefix("UNIQUE ");
+        if !(body.starts_with("INDEX ")
+            && RELATIONS_MOVED_BY_V47.contains(&indexed_relation_of(body)))
+        {
+            kept.push_str(statement);
+        }
+    }
+    kept
+}
+
 /// Every `CREATE [UNIQUE] INDEX IF NOT EXISTS …;` statement the fresh schema
 /// runs, as text, so an open can *recreate* what [`declared_index_names`] lets
 /// the gate *demand*.
@@ -2579,9 +2996,8 @@ pub fn declared_index_statements() -> Vec<String> {
                 continue;
             };
             let statement = format!("CREATE {};", chunk[..end].trim());
-            if INDEXES_REMOVED_BY_V28
-                .iter()
-                .any(|removed| index_name_of(body) == *removed)
+            if INDEXES_REMOVED_BY_V28.contains(&index_name_of(body))
+                || RELATIONS_MOVED_BY_V47.contains(&indexed_relation_of(body))
             {
                 continue;
             }
@@ -2593,30 +3009,29 @@ pub fn declared_index_statements() -> Vec<String> {
     statements
 }
 
+/// The indexes the current schema declares, read out of the DDL that creates
+/// them.
+///
+/// **Derived, because the alternative rotted once already.** `REQUIRED_SCHEMA`
+/// is a hand-written second copy of the column list and stayed correct only
+/// because a test compares it to a live store; an index list written the same
+/// way would need the same test and would have had none, which is precisely how
+/// `MIGRATION_V16_TO_V17` came to drop `idx_generation_files_cache_identity`
+/// and create no successor for it. Nothing reported that, because
+/// `validate_schema` checked columns and an index is not a column.
+///
+/// Parsing our own `const` is a real derivation rather than a guess: the text
+/// scanned is the text executed, in this crate, and
+/// `the_index_gate_reads_every_index_the_schema_creates` pins the parse against
+/// a store SQLite actually built.
 pub fn declared_index_names() -> Vec<String> {
-    let mut names = Vec::new();
-    for batch in FRESH_SCHEMA_BATCHES {
-        let sql = without_sql_comments(batch);
-        for chunk in sql.split("CREATE ").skip(1) {
-            let rest = match chunk.strip_prefix("UNIQUE ") {
-                Some(rest) => rest,
-                None => chunk,
-            };
-            let Some(rest) = rest.strip_prefix("INDEX ") else {
-                continue;
-            };
-            let rest = rest.trim_start();
-            let rest = rest.trim_prefix("IF NOT EXISTS ");
-            let name: String = rest
-                .trim_start()
-                .chars()
-                .take_while(|c| !c.is_whitespace() && *c != '(' && *c != ';')
-                .collect();
-            if !name.is_empty() && !INDEXES_REMOVED_BY_V28.contains(&name.as_str()) {
-                names.push(name);
-            }
-        }
-    }
+    let mut names: Vec<String> = declared_index_statements()
+        .iter()
+        .map(|statement| {
+            let body = statement.trim_prefix("CREATE ").trim_prefix("UNIQUE ");
+            index_name_of(body).to_string()
+        })
+        .collect();
     names.sort();
     names.dedup();
     names

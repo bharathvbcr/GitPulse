@@ -874,7 +874,7 @@ export function pinnedContractRows({ gitpulseRoot, devcouncilRoot, manviRoot }) 
       consumerLabel: "GitPulse",
       pkgName: "@bharathvbcr/manvi-contracts",
       pkgFile: "serve.ops.schema.json",
-      consumerPath: path.join("contracts", "serve.ops.schema.json"),
+      consumerPath: path.join("packages", "shared-contracts", "serve.ops.schema.json"),
       producerRoot: manviRoot,
       producerPath: path.join("contracts", "serve.ops.schema.json"),
     }),

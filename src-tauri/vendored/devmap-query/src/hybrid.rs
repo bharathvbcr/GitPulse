@@ -277,6 +277,37 @@ pub fn lexical_stale_caveat() -> String {
         .to_string()
 }
 
+/// `dc_grep::ranked_search` as `ask` consumes it.
+///
+/// With no published index, `dc_grep` scores a live scan of the tree and `ask`
+/// throws that answer away (`fallback_used` with nothing indexed). So when the
+/// manifest is absent the scan is first capped to one file and one
+/// millisecond; only an answer `ask` would discard is taken from that call.
+/// Anything else is asked again with the default bounds.
+#[doc(hidden)]
+pub fn ranked_lexical(
+    root: &std::path::Path,
+    query: &str,
+) -> Result<dc_grep::RankedResponse, String> {
+    let search = |fallback_max_files, fallback_max_duration_ms| {
+        dc_grep::ranked_search(&dc_grep::RankedRequest {
+            query: query.to_string(),
+            root: root.to_path_buf(),
+            path: String::new(),
+            max_results: HYBRID_CANDIDATE_DEPTH,
+            fallback_max_files,
+            fallback_max_duration_ms,
+        })
+    };
+    if !root.join(".devcouncil/dcgrep/manifest.json").exists() {
+        let probe = search(1, 1)?;
+        if probe.fallback_used && probe.files_indexed == 0 {
+            return Ok(probe);
+        }
+    }
+    search(0, 0)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

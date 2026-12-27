@@ -38,7 +38,7 @@
 //! direction that cannot. Their callee is the bare atom the reference names, so
 //! the edge joins to exactly the symbol `langdecl::erlang` emitted.
 
-use tree_sitter::Node;
+use crate::syntax::Node;
 
 use crate::model::{ExtractedCall, ExtractedReference, ReferenceKind};
 use crate::treesitter::{get_child_text, get_node_text, node_span, split_call_target};
@@ -103,6 +103,8 @@ pub fn extract_erlang_call(
         callee_name: site.callee,
         receiver_expr: site.receiver,
         receiver_chain: None,
+        receiver_kind: None,
+        receiver_dom_type: None,
         span: node_span(site.span),
     });
 }

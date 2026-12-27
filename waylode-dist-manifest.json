@@ -1,7 +1,7 @@
 {
   "schema_version": 1,
   "expected_schemas": {
-    "devmap_store_schema": 45,
+    "devmap_store_schema": 47,
     "dc_store_schema": 12,
     "workbench_schema": 20
   },

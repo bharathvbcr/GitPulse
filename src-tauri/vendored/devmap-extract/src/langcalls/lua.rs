@@ -29,8 +29,8 @@
 //!   `(callee, receiver)` pair.
 
 use crate::model::{ExtractedCall, ExtractedReference, ReferenceKind};
+use crate::syntax::Node;
 use crate::treesitter::{get_child_text, node_span, split_call_target};
-use tree_sitter::Node;
 
 /// Record the call `node` makes, if it makes one.
 ///
@@ -73,6 +73,8 @@ pub fn extract_lua_call(
         callee_name,
         receiver_expr,
         receiver_chain: None,
+        receiver_kind: None,
+        receiver_dom_type: None,
         span: node_span(node),
     });
 }
@@ -166,7 +168,7 @@ mod tests {
     fn calls_of(lang: tree_sitter::Language, path: &str, source: &str) -> Vec<ExtractedCall> {
         let mut parser = Parser::new();
         parser.set_language(&lang).expect("grammar loads");
-        let tree = parser.parse(source, None).expect("source parses");
+        let tree = crate::syntax::Tree::new(parser.parse(source, None).expect("source parses"));
         let mut calls = Vec::new();
         let mut references = Vec::new();
         let mut worklist = vec![tree.root_node()];
@@ -196,7 +198,7 @@ mod tests {
         parser
             .set_language(&tree_sitter_lua::LANGUAGE.into())
             .unwrap();
-        let tree = parser.parse(NESTED, None).unwrap();
+        let tree = crate::syntax::Tree::new(parser.parse(NESTED, None).unwrap());
 
         // A node inside `inner`, which is itself inside `outer`.
         let mut worklist = vec![tree.root_node()];

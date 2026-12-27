@@ -59,7 +59,7 @@
 //! a wrong `DETERMINISTIC` edge is worse than the missing one it replaces.
 //! Both original arms already abstained here; the rule is theirs, made explicit.
 
-use tree_sitter::Node;
+use crate::syntax::Node;
 
 use crate::model::{ExtractedReference, ReferenceKind};
 use crate::treesitter::{

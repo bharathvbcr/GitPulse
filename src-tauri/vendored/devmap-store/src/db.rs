@@ -13,16 +13,31 @@ use rusqlite::{params_from_iter, Connection, Result};
 use std::collections::{BTreeMap, BTreeSet};
 
 mod breaking_cache;
+mod clean;
+#[cfg(any(test, feature = "test-hooks"))]
+pub use clean::interruption;
+pub use clean::EXPORTS_ON_REQUEST;
 mod delta_reuse;
-pub use delta_reuse::DeltaGenerationPersist;
+#[cfg(feature = "parse")]
+pub(crate) use delta_reuse::{
+    create_private_temp, encode_raw_deps_blob, encode_zst_bincode, release_freed_heap_pages,
+    sweep_orphaned_build_temps, unique_temp_path, STAGE2_DELTA_STATE_TEMP_PREFIX,
+    STAGE2_UNRESOLVED_TEMP_PREFIX,
+};
 #[cfg(feature = "parse")]
 pub use delta_reuse::{
-    encode_resolver_snapshot_zst, encode_seam_state_zst, serialize_delta_limits_json,
-    serialize_delta_usage_json,
+    encode_resolver_snapshot_zst, encode_resolver_snapshot_zst_to_temp_file, encode_seam_state_zst,
+    serialize_delta_limits_json, serialize_delta_usage_json, store_names_its_resolver_snapshot,
+};
+pub use delta_reuse::{
+    resolver_snapshot_sidecar_path, DeltaGenerationPersist, DeltaResolverPatchPersist,
+    StreamedDeltaFileState, TempBlobFile, DELTA_RESOLVER_PATCH_COMPACT_THRESHOLD,
+    RESOLVER_SNAPSHOT_SIDECAR_NAME,
 };
 mod generation;
 pub use generation::{ResolverStamp, RESOLVER_NEWER_REASON};
 mod integrity;
+mod interned;
 mod maintenance;
 mod migrate;
 mod open;
@@ -429,6 +444,8 @@ impl UnsupportedSchema {
             crate::RecoveryAction::upgrade_devmap(found, expected)
         } else if (1..=PYTHON_INDEX_SCHEMA_VERSION).contains(&found) {
             crate::RecoveryAction::replace_legacy_python_store(found)
+        } else if SKIPPED_SCHEMA_VERSIONS.contains(&found) {
+            crate::RecoveryAction::replace_unreleased_store(found)
         } else {
             crate::RecoveryAction::migrate_store(found, expected)
         };
@@ -458,6 +475,42 @@ impl std::error::Error for UnsupportedSchema {}
 fn unsupported_schema_error(store: &str, found: i32) -> rusqlite::Error {
     rusqlite::Error::ToSqlConversionFailure(Box::new(UnsupportedSchema::new(store, found)))
 }
+
+/// Typed refusal to upgrade a store whose disk has no room for it, so that a
+/// caller does not answer it with another large write to the same disk.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NoRoomForUpgrade {
+    /// Free bytes asked for.
+    pub needed: u64,
+    /// Free bytes there were.
+    pub free: u64,
+    message: String,
+}
+
+impl NoRoomForUpgrade {
+    /// The refusal of `store`, found at schema `found`.
+    pub fn new(store: &str, found: i32, needed: u64, free: u64) -> Self {
+        Self {
+            needed,
+            free,
+            message: format!(
+                "devmap store {store} is at schema {found}, and upgrading it to schema \
+                 {CURRENT_SCHEMA_VERSION} asks for {} MiB of free space on its disk; {} MiB \
+                 are free. The store was not upgraded; make room and run `devmap build` again",
+                needed.div_ceil(1 << 20),
+                free >> 20
+            ),
+        }
+    }
+}
+
+impl std::fmt::Display for NoRoomForUpgrade {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.message)
+    }
+}
+
+impl std::error::Error for NoRoomForUpgrade {}
 
 /// Typed refusal when one or more declared indexes are missing from a store.
 ///
@@ -521,7 +574,7 @@ fn validate_head_sha(head_sha: &str) -> Result<()> {
 }
 
 use crate::coverage::{CoverageGaps, DiscoveryRefusal};
-use crate::schema::{CURRENT_SCHEMA_VERSION, PYTHON_INDEX_SCHEMA_VERSION};
+use crate::schema::{CURRENT_SCHEMA_VERSION, PYTHON_INDEX_SCHEMA_VERSION, SKIPPED_SCHEMA_VERSIONS};
 
 /// Failed drain attempts after which a pending path stops being retried.
 ///
@@ -798,6 +851,18 @@ fn classify_pending_entry(
              are queued under their own names"
                 .to_string(),
         ),
+        // As for a refused path below: work only while the graph has rows for it.
+        devmap_extract::CandidateKind::NotUnderThisName => {
+            if still_claimed(canonical, indexed) {
+                Ok(())
+            } else {
+                Err(
+                    "reached through a linked directory, which discovery never descends; a file \
+                     in the repository is queued under its own name"
+                        .to_string(),
+                )
+            }
+        }
         // A socket, fifo or device. Never a source this build reads.
         devmap_extract::CandidateKind::Other => Err("not a regular file or directory".to_string()),
         // Refused by discovery — a link out of the repository, or one whose
@@ -1095,6 +1160,8 @@ pub struct Store {
     /// Number of deep [`Store::check_full_text_index_integrity`] scans run on
     /// this handle (incremented only when the FTS5 watermark is absent or stale).
     fts_deep_check_calls: std::sync::atomic::AtomicU64,
+    /// Whether this handle knows the full-text index to be whole.
+    fts_vouch: Mutex<integrity::FtsVouch>,
     /// Number of uncached [`Store::store_health`] probes performed on this
     /// handle (cache misses that inspected SQLite tables).
     store_health_probe_calls: std::sync::atomic::AtomicU64,
@@ -1106,6 +1173,17 @@ pub struct Store {
     /// unresolved calls are unchanged from the prior generation. Consumed and
     /// reset by the next `save_generation_*` call.
     trust_affected_resolution_scope: std::sync::atomic::AtomicBool,
+    /// One-shot hint set by incremental builders when `resolution` passed to
+    /// `save_generation_*` contains only the affected-file slice (plus all
+    /// `WiredTo` edges) rather than the full corpus. Consumed and reset by
+    /// the next `save_generation_*` call.
+    scoped_resolution_slice: std::sync::atomic::AtomicBool,
+    /// Number of `delta_file_state` rows decoded by
+    /// `load_delta_resolution_edges*` on this handle.
+    delta_file_state_rows_decoded: std::sync::atomic::AtomicU64,
+    /// Number of `file_payloads.extraction_json` rows decoded by
+    /// `latest_extractions_until` on this handle.
+    latest_extractions_rows_decoded: std::sync::atomic::AtomicU64,
     /// The latest generation's full edge set, kept for the life of that
     /// generation.
     ///
@@ -2401,8 +2479,8 @@ fn claim_matching_candidate<T: std::hash::Hash + PartialEq>(
 /// generation. Formatting per *edge* instead is 102,083 heap allocations held
 /// for the length of the write, for a value that takes one of a dozen values.
 #[cfg(feature = "parse")]
-fn edge_tuple<'a>(
-    edge: &'a ResolvedEdge,
+fn edge_tuple_ref<'a>(
+    edge: devmap_resolve::interned::EdgeRef<'a>,
     kind_labels: &'a std::collections::HashMap<EdgeKind, String>,
     source_file_id: u32,
     target_file_id: u32,
@@ -2410,8 +2488,8 @@ fn edge_tuple<'a>(
     EdgeTuple {
         source_file_id,
         target_file_id,
-        source_symbol: std::borrow::Cow::Borrowed(edge.source_symbol.as_str()),
-        target_symbol: std::borrow::Cow::Borrowed(edge.target_symbol.as_str()),
+        source_symbol: std::borrow::Cow::Borrowed(edge.source_symbol),
+        target_symbol: std::borrow::Cow::Borrowed(edge.target_symbol),
         edge_kind: std::borrow::Cow::Borrowed(kind_labels[&edge.edge_kind].as_str()),
         // Compared by bit pattern, which is what SQLite stores and what the read
         // path compares. `f64` has no `Eq`, and rounding the key would let two
@@ -2422,7 +2500,7 @@ fn edge_tuple<'a>(
         // resolution at all, which the resolver never produces —
         // `ResolvedEdge::new` takes one — and which the read path therefore
         // reports as `ResolutionSource::Reconstructed`.
-        resolution: edge.resolution.as_ref().map(|resolution| {
+        resolution: edge.resolution.map(|resolution| {
             std::borrow::Cow::Borrowed(crate::edge_index::resolution_kind_label(resolution))
         }),
         // How many candidates the ambiguous rung actually weighed, which since
@@ -2430,8 +2508,24 @@ fn edge_tuple<'a>(
         // produces. NULL for every other rung: a resolution that names one
         // target has no candidate list, and writing 1 there would make a certain
         // edge look like a one-candidate ambiguity.
-        candidate_total: crate::edge_index::ambiguous_candidate_total(edge.resolution.as_deref()),
+        candidate_total: crate::edge_index::ambiguous_candidate_total(edge.resolution),
     }
+}
+
+#[cfg(feature = "parse")]
+#[allow(dead_code)]
+fn edge_tuple<'a>(
+    edge: &'a ResolvedEdge,
+    kind_labels: &'a std::collections::HashMap<EdgeKind, String>,
+    source_file_id: u32,
+    target_file_id: u32,
+) -> EdgeTuple<'a> {
+    edge_tuple_ref(
+        devmap_resolve::interned::EdgeRef::from_resolved(edge),
+        kind_labels,
+        source_file_id,
+        target_file_id,
+    )
 }
 
 /// The same identity for one row of the unresolved-call ledger.
@@ -2474,11 +2568,23 @@ pub struct CypherNodeRow {
 }
 
 /// Lightweight edge projection returned by SQLite-pushed Cypher queries.
+///
+/// One row stands for every stored edge sharing `(a.id, b.id, relationship
+/// label, confidence)`. When those edges disagree on their evidence tier the
+/// row carries the smallest `(resolution_kind, resolution_source)` pair, the
+/// same survivor `code_graph::graph_core` keeps.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CypherEdgeRow {
     pub a: CypherNodeRow,
     pub rel_edge_kind: String,
     pub b: CypherNodeRow,
+    /// `extracted`, `inferred` or `ambiguous`.
+    pub confidence: &'static str,
+    /// The evidence tier the confidence rests on (`ResolutionKind::label`).
+    pub resolution_kind: &'static str,
+    /// `stored` when the tier was read from the row, `reconstructed` when the
+    /// row predates the column and the tier is a labelled guess.
+    pub resolution_source: &'static str,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -2585,6 +2691,27 @@ pub struct GenerationWriteOpts {
     pub delta_state: Option<DeltaGenerationPersist>,
 }
 
+/// Optional temporary sidecar handles passed alongside [`GenerationWriteOpts`]
+/// on streaming cold/full builds so Stage 4 streams `unresolved_rows`,
+/// `delta_file_state`, and `resolver_snapshot_blob` directly from disk without
+/// keeping full-corpus buffers in RAM.
+#[derive(Debug, Clone, Default)]
+pub struct GenerationSidecars {
+    /// Optional temporary file holding the pre-compressed `resolver_snapshot_blob`
+    /// so cold builds do not keep the ~58 MiB buffer in memory across Stage 3/4.
+    pub resolver_snapshot_file: Option<std::sync::Arc<TempBlobFile>>,
+    /// Optional temporary Stage 2 sidecar holding pre-encoded `(file_path,
+    /// deps_blob, unresolved_blob)` chunks for streaming `delta_file_state`
+    /// inserts.
+    pub streamed_delta_file_state: Option<std::sync::Arc<StreamedDeltaFileState>>,
+    /// Optional Stage 2 unresolved sidecar streamed directly into
+    /// `unresolved_rows`, `generation_scoped_attribution_buckets`, and
+    /// `generation_summary_snapshots` without materializing
+    /// `Vec<UnresolvedReference>` on the heap.
+    #[cfg(feature = "parse")]
+    pub streamed_unresolved: Option<std::sync::Arc<crate::reuse_cache::StreamedUnresolvedSidecar>>,
+}
+
 /// Diagnostics from the most recent `save_generation_*` call on a [`Store`],
 /// recording which incremental persistence fast paths were taken vs. fallen
 /// back to a full rebuild.
@@ -2609,6 +2736,19 @@ pub struct PersistFastPathStats {
     /// `generation_packages`, `generation_package_members`, and
     /// `generation_package_deps` were carried forward from the prior generation.
     pub packages_carried: bool,
+    /// `generation_scoped_attribution_buckets` and `generation_summary_snapshots`
+    /// were streamed via `ScopedAttributionStreamBuilder` and
+    /// `GenerationSummarySnapshotBuilder` from `streamed_unresolved`.
+    #[serde(default)]
+    pub streamed_attribution_and_summary: bool,
+    /// `resolver-snapshot.bin.zst` was staged from a temp file via
+    /// `GenerationSidecars::resolver_snapshot_file` instead of a heap buffer.
+    #[serde(default)]
+    pub streamed_resolver_snapshot_sidecar: bool,
+    /// `delta_file_state`, with each file's dependencies, was streamed from
+    /// `GenerationSidecars::streamed_delta_file_state`.
+    #[serde(default)]
+    pub streamed_delta_file_state: bool,
 }
 
 /// What one generation write spent, charged to the relation that spent it.
@@ -2663,16 +2803,21 @@ pub struct WriteBreakdown {
     pub digests: f64,
     /// `generation_coverage_gaps`, including the carry-forward scan.
     pub gaps: f64,
+    /// The four architecture tables (`generation_layers`, `generation_subsystems`,
+    /// `generation_file_subsystems`, `generation_subsystem_edges`), whether
+    /// carried from the previous generation or derived and inserted.
+    pub architecture: f64,
     /// `generation_dead_symbols`.
     pub dead: f64,
     /// `build_history` and the aggregate queries it is computed from.
     pub history: f64,
-    /// `tx.commit()` -- the durability the whole write is waiting for.
+    /// `tx.commit()` -- the durability the whole write is waiting for -- and the
+    /// second commit that records the search-index watermark after it.
     pub commit: f64,
-    /// Everything the thirteen spans above do not bracket, as a residual.
+    /// Everything the fourteen spans above do not bracket, as a residual.
     ///
     /// Set once by [`Self::attribute_residual`] at the end of the write, as
-    /// `total - (the thirteen named spans)`, so the split adds up to the write by
+    /// `total - (the fourteen named spans)`, so the split adds up to the write by
     /// construction rather than by anyone remembering to bracket a new
     /// statement.
     ///
@@ -2716,6 +2861,7 @@ impl WriteBreakdown {
             unresolved,
             digests,
             gaps,
+            architecture,
             dead,
             history,
             commit,
@@ -2732,6 +2878,7 @@ impl WriteBreakdown {
             ("unresolved", unresolved),
             ("digests", digests),
             ("gaps", gaps),
+            ("architecture", architecture),
             ("dead", dead),
             ("history", history),
             ("commit", commit),
@@ -2739,7 +2886,7 @@ impl WriteBreakdown {
         ]
     }
 
-    /// The thirteen bracketed spans, without the residual.
+    /// The fourteen bracketed spans, without the residual.
     ///
     /// Separate from [`Self::parts`] because the residual is *defined* as the
     /// total minus this, and a sum that included it would define `other` in
@@ -2923,6 +3070,9 @@ pub enum VacuumAction {
     /// Whole-file rewrite that also converts a legacy store to incremental
     /// mode, so this is the last time that store pays for one.
     FullConverting,
+    /// Whole-file rewrite that took out what earlier extractors had stored.
+    /// Once per store and withholding rule.
+    CleanedOlderText,
 }
 
 impl std::fmt::Display for VacuumAction {
@@ -2931,6 +3081,7 @@ impl std::fmt::Display for VacuumAction {
             Self::Declined => write!(f, "declined"),
             Self::Incremental { requested } => write!(f, "incremental(<={requested} pages)"),
             Self::FullConverting => write!(f, "full+convert"),
+            Self::CleanedOlderText => write!(f, "full, older text taken out"),
         }
     }
 }
@@ -3064,17 +3215,23 @@ fn append_kinds(sql: &mut String, params: &mut Vec<Box<dyn ToSql>>, kinds: &[Str
     sql.push(')');
 }
 
-/// The payload a `nodes_fts` rowid names, as SQL. Decodes
-/// [`Store::fts_rowid`]; the test beside it holds the literal to
-/// [`crate::schema::NODE_ORD_BITS`].
 /// The literal sites of one generation, as `l`, under the file row `r` that
 /// brings each payload into it. Binds the generation with the first `?`; a
 /// caller adds `JOIN paths p ON p.id = r.file_id` for the path.
-pub(crate) const LITERAL_SITES: &str = "payload_literals l
+pub(crate) const LITERAL_SITES: &str = "literal_rows l
      JOIN file_rows r ON r.payload_id = l.payload_id
      JOIN generations g
        ON g.id = ? AND g.id >= r.valid_from AND (r.valid_to IS NULL OR g.id < r.valid_to)";
 
+/// The payload of the file at path `?2` in generation `?1`.
+pub(crate) const FILE_PAYLOAD_IN: &str = "SELECT r.payload_id FROM paths p
+       JOIN file_rows r ON r.file_id = p.id
+        AND ?1 >= r.valid_from AND (r.valid_to IS NULL OR ?1 < r.valid_to)
+      WHERE p.path = ?2";
+
+/// The payload a `nodes_fts` rowid names, as SQL. Decodes
+/// [`Store::fts_rowid`]; the test beside it holds the literal to
+/// [`crate::schema::NODE_ORD_BITS`].
 pub(crate) const FTS_PAYLOAD_SQL: &str = "(nodes_fts.rowid >> 24)";
 
 /// The symbol's place in its payload, as SQL: the other half of
@@ -3202,10 +3359,12 @@ fn distinct_kinds(
 fn literal_predicate(generation: u32, query: &str, exact: bool) -> (String, Vec<Box<dyn ToSql>>) {
     let params: Vec<Box<dyn ToSql>> =
         vec![Box::new(i64::from(generation)), Box::new(query.to_string())];
+    // Over the dictionary, so each distinct value is compared once and the rows
+    // are reached by its id.
     let predicate = if exact {
-        "l.value = ?"
+        "l.value_id = (SELECT v.id FROM literal_values v WHERE v.text = ?)"
     } else {
-        "instr(l.value, ?) > 0"
+        "l.value_id IN (SELECT v.id FROM literal_values v WHERE instr(v.text, ?) > 0)"
     };
     (predicate.to_string(), params)
 }
@@ -3430,12 +3589,15 @@ pub(crate) const OPTIONAL_RELATIONS: &[&str] = &[
     "generation_analysis_meta",
     "delta_resolution_meta",
     "delta_file_state",
+    "delta_resolver_patches",
+    "delta_patch_meta",
+    "delta_patch_prior_payloads",
 ];
 
 /// Serialise `ExtractedRoute::middleware` into the JSON array shape that
 /// `code_graph.rs` and `api_routes.rs` consume, or `None` when no middleware
 /// producer ran for this route (`None` vs `Some([])` is semantically distinct).
-pub(super) fn serialize_route_middleware(
+pub(crate) fn serialize_route_middleware(
     middleware: Option<&[devmap_extract::model::ExtractedMiddleware]>,
 ) -> Result<Option<String>> {
     let Some(entries) = middleware else {
@@ -3636,6 +3798,69 @@ const REQUIRED_SCHEMA: &[(&str, &[&str])] = &[
     // built the pool with the wrong columns would pass the gate and fail at the
     // first write.
     ("unresolved_texts", &["id", "text"]),
+    // v47's base tables, for the same reason.
+    ("symbol_texts", &["id", "text"]),
+    ("symbol_text_sweep", &["singleton", "swept_at"]),
+    ("ledger_text_shapes", &["id", "head", "mid", "tail"]),
+    ("ledger_texts", &["id", "shape_id", "symbol_id", "file_id"]),
+    ("literal_values", &["id", "text"]),
+    (
+        "literal_rows",
+        &[
+            "payload_id",
+            "span_start",
+            "value_id",
+            "owner_id",
+            "name_id",
+            "line",
+        ],
+    ),
+    (
+        "clone_block_rows",
+        &[
+            "payload_id",
+            "ord_in_file",
+            "owner_id",
+            "name_id",
+            "block_kind",
+            "span_start",
+            "span_end",
+            "body_exact",
+            "body_structural",
+            "body_nodes",
+            "body_sketch",
+        ],
+    ),
+    (
+        "edge_facts",
+        &[
+            "edge_id",
+            "source_file_id",
+            "target_file_id",
+            "source_id",
+            "target_id",
+            "edge_kind",
+            "confidence",
+            "resolution",
+            "candidate_total",
+            "valid_from",
+            "valid_to",
+        ],
+    ),
+    (
+        "ledger_rows",
+        &[
+            "unresolved_id",
+            "source_file_id",
+            "source_id",
+            "callee_id",
+            "reason_id",
+            "classification_id",
+            "receiver_id",
+            "valid_from",
+            "valid_to",
+        ],
+    ),
     (
         "generation_coverage_gaps",
         &["generation_id", "gap", "path", "reason"],

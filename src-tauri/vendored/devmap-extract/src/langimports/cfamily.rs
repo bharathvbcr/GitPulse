@@ -11,7 +11,7 @@
 //! every linked C-family grammar, and `tree-sitter-objc` gives `#import` the
 //! same `preproc_include` node rather than a kind of its own.
 
-use tree_sitter::Node;
+use crate::syntax::Node;
 
 use super::{file_import, unquote};
 use crate::model::ExtractedImport;

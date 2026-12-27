@@ -103,7 +103,7 @@ describe("pinned contract packages", () => {
       loadContractText("@bharathvbcr/devcouncil-contracts", "protocols/unpinned.json", clone, { cacheRoot }),
     ).toThrow(/unpinned contract file/);
 
-    writeFileSync(path.join(clone, "contracts", "packages", "manvi-contracts-0.0.6.tgz"), "tampered\n");
+    writeFileSync(path.join(clone, "contracts", "packages", "manvi-contracts-0.0.7.tgz"), "tampered\n");
     expect(() =>
       loadContractText("@bharathvbcr/manvi-contracts", "serve.ops.schema.json", clone, { cacheRoot }),
     ).toThrow(/tarball SHA-256 mismatch/);

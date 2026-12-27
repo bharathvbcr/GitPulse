@@ -5,6 +5,9 @@
 // across several builders.
 #![recursion_limit = "512"]
 
+#[cfg(test)]
+include!("../../testsupport/scratch.rs");
+
 pub mod access;
 pub mod access_report;
 pub mod api_routes;
@@ -87,10 +90,11 @@ pub use architecture::{
     ArchitectureReport, ArchitectureSubsystem, DEFAULT_ARCHITECTURE_BUDGET,
 };
 pub use artifacts::{
-    artifact_stamp_path, should_regenerate, write_atomic, write_atomic_streaming,
-    write_consumer_artifacts, write_consumer_artifacts_default, writer_identity, ArtifactCurrency,
-    ArtifactFingerprint, ArtifactHooks, ArtifactRecord, ArtifactStamp, ArtifactWriteCancelled,
-    ConsumerArtifactOutcome, ConsumerArtifactRequest, GuideRefreshMode, NoopArtifactHooks,
+    artifact_stamp_path, remove_own_exports, renew_exports, should_regenerate, write_atomic,
+    write_atomic_streaming, write_consumer_artifacts, write_consumer_artifacts_default,
+    writer_identity, ArtifactCurrency, ArtifactFingerprint, ArtifactHooks, ArtifactRecord,
+    ArtifactStamp, ArtifactWriteCancelled, ConsumerArtifactOutcome, ConsumerArtifactRequest,
+    GuideRefreshMode, NoopArtifactHooks, UnrenewedExports,
 };
 pub use ask::*;
 pub use bounded::{
@@ -155,11 +159,13 @@ pub use federate::{
     FederatedDeadFilter, FederatedDeadReport, FederatedDefinition, FederatedDegradedRepo,
     FederatedExportLiveness, FederatedExportedSymbol, FederatedHitKind, FederatedImpactHit,
     FederatedImpactReport, FederatedInternalDeadSymbol, FederatedRepoSpec, FederatedRepoStatus,
-    FederatedStatusReport, FederatedWorkspaceManifest, Freshness, OpenedWorkspace, RootConfinement,
-    WorkspaceBound, DEFAULT_FEDERATE_LIMIT, MAX_FEDERATE_LIMIT, MAX_INTRA_REPO_EXPANSION_NODES,
-    MAX_INTRA_REPO_HOPS, MAX_REEXPORT_HOPS,
+    FederatedSourceFreshness, FederatedStatusReport, FederatedWorkspaceManifest, Freshness,
+    OpenedWorkspace, RootConfinement, WorkspaceBound, DEFAULT_FEDERATE_LIMIT, MAX_FEDERATE_LIMIT,
+    MAX_INTRA_REPO_EXPANSION_NODES, MAX_INTRA_REPO_HOPS, MAX_REEXPORT_HOPS,
 };
-pub use honesty::{HonestyCategory, HonestyCaveat, HonestySeverity, HonestySummary};
+pub use honesty::{
+    HonestyCategory, HonestyCaveat, HonestyEnvelope, HonestySeverity, HonestySummary,
+};
 pub use hybrid::{
     fuse_calibrated, lexical_stale_caveat, lexical_unavailable_caveat, FusionConfig, ScoredPath,
     CALIBRATED_FUSION_K, CALIBRATED_MAX_SYMMETRIC_DEPTH, CALIBRATED_MIN_SYMMETRIC_DEPTH,

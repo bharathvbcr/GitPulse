@@ -28,6 +28,11 @@
       "serve.status",
       "serve.stop_all",
       "serve.takeover",
+      "session.approvals.decide",
+      "session.approvals.list",
+      "session.schedule.cancel",
+      "session.schedule.create",
+      "session.schedule.list",
       "work.assist.complete",
       "work.attention.get",
       "work.attention.list",
@@ -212,6 +217,26 @@
     },
     "serve.takeover": {
       "result": "ServeTakeoverResult"
+    },
+    "session.approvals.decide": {
+      "params": "SessionApprovalsDecideParams",
+      "result": "SessionApprovalsDecideResult"
+    },
+    "session.approvals.list": {
+      "params": "SessionApprovalsListParams",
+      "result": "SessionApprovalsListResult"
+    },
+    "session.schedule.cancel": {
+      "params": "SessionScheduleCancelParams",
+      "result": "SessionScheduleCancelResult"
+    },
+    "session.schedule.create": {
+      "params": "SessionScheduleCreateParams",
+      "result": "SessionScheduleResult"
+    },
+    "session.schedule.list": {
+      "params": "SessionScheduleListParams",
+      "result": "SessionScheduleListResult"
     },
     "work.assist.complete": {
       "params": "AssistCompleteParams",
@@ -651,6 +676,11 @@
     "serve.status": "ignore",
     "serve.stop_all": "ignore",
     "serve.takeover": "ignore",
+    "session.approvals.decide": "ignore",
+    "session.approvals.list": "ignore",
+    "session.schedule.cancel": "ignore",
+    "session.schedule.create": "ignore",
+    "session.schedule.list": "ignore",
     "work.assist.complete": "ignore",
     "work.attention.get": "reject",
     "work.attention.list": "reject",
@@ -6186,6 +6216,26 @@
                     }
                   }
                 },
+                "affected_test_details": {
+                  "type": "array",
+                  "required": false,
+                  "omitempty": true,
+                  "nullable": true,
+                  "items": {
+                    "type": "object",
+                    "required": false,
+                    "fields": {
+                      "distance": {
+                        "type": "integer",
+                        "required": true
+                      },
+                      "path": {
+                        "type": "string",
+                        "required": true
+                      }
+                    }
+                  }
+                },
                 "affected_tests": {
                   "type": "array",
                   "required": true,
@@ -6332,6 +6382,90 @@
                 "impacted_count": {
                   "type": "integer",
                   "required": true
+                },
+                "impacted_files": {
+                  "type": "array",
+                  "required": false,
+                  "omitempty": true,
+                  "nullable": true,
+                  "items": {
+                    "type": "object",
+                    "required": false,
+                    "fields": {
+                      "changed": {
+                        "type": "boolean",
+                        "required": true
+                      },
+                      "nearest_distance": {
+                        "type": "integer",
+                        "required": true
+                      },
+                      "path": {
+                        "type": "string",
+                        "required": true
+                      },
+                      "symbols": {
+                        "type": "integer",
+                        "required": true
+                      }
+                    }
+                  }
+                },
+                "impacted_files_count": {
+                  "type": "integer",
+                  "required": false,
+                  "omitempty": true
+                },
+                "impacted_modules": {
+                  "type": "array",
+                  "required": false,
+                  "omitempty": true,
+                  "nullable": true,
+                  "items": {
+                    "type": "object",
+                    "required": false,
+                    "fields": {
+                      "changed": {
+                        "type": "boolean",
+                        "required": true
+                      },
+                      "files": {
+                        "type": "integer",
+                        "required": true
+                      },
+                      "nearest_distance": {
+                        "type": "integer",
+                        "required": true
+                      },
+                      "path": {
+                        "type": "string",
+                        "required": true
+                      },
+                      "symbols": {
+                        "type": "integer",
+                        "required": true
+                      },
+                      "test_signal": {
+                        "type": "string",
+                        "required": true
+                      }
+                    }
+                  }
+                },
+                "impacted_modules_count": {
+                  "type": "integer",
+                  "required": false,
+                  "omitempty": true
+                },
+                "module_test_signals": {
+                  "type": "map",
+                  "required": false,
+                  "omitempty": true,
+                  "nullable": true,
+                  "items": {
+                    "type": "integer",
+                    "required": false
+                  }
                 },
                 "notices": {
                   "type": "array",
@@ -6750,6 +6884,11 @@
                       "caller_callee_links": {
                         "type": "integer",
                         "required": true
+                      },
+                      "cycle_break_edge": {
+                        "type": "boolean",
+                        "required": false,
+                        "omitempty": true
                       },
                       "dependency_direction": {
                         "type": "string",
@@ -9446,6 +9585,72 @@
           "type": "string",
           "required": true
         },
+        "pending_approvals": {
+          "type": "array",
+          "required": false,
+          "omitempty": true,
+          "nullable": true,
+          "items": {
+            "type": "object",
+            "required": false,
+            "fields": {
+              "approval_id": {
+                "type": "string",
+                "required": true
+              },
+              "diff": {
+                "type": "string",
+                "required": false,
+                "omitempty": true
+              },
+              "grantable": {
+                "type": "boolean",
+                "required": false,
+                "omitempty": true
+              },
+              "parked_at": {
+                "type": "string",
+                "required": true
+              },
+              "path": {
+                "type": "string",
+                "required": false,
+                "omitempty": true
+              },
+              "reason": {
+                "type": "string",
+                "required": true
+              },
+              "rule": {
+                "type": "string",
+                "required": true
+              },
+              "schedule_id": {
+                "type": "string",
+                "required": true
+              },
+              "session_id": {
+                "type": "string",
+                "required": true
+              },
+              "severity": {
+                "type": "string",
+                "required": false,
+                "omitempty": true
+              },
+              "subject": {
+                "type": "string",
+                "required": false,
+                "omitempty": true
+              },
+              "task_id": {
+                "type": "string",
+                "required": false,
+                "omitempty": true
+              }
+            }
+          }
+        },
         "process_id": {
           "type": "integer",
           "required": true
@@ -9453,6 +9658,86 @@
         "protocol": {
           "type": "integer",
           "required": true
+        },
+        "scheduled_sessions": {
+          "type": "array",
+          "required": false,
+          "omitempty": true,
+          "nullable": true,
+          "items": {
+            "type": "object",
+            "required": false,
+            "fields": {
+              "approval_id": {
+                "type": "string",
+                "required": false,
+                "omitempty": true
+              },
+              "created_at": {
+                "type": "string",
+                "required": true
+              },
+              "finished_at": {
+                "type": "string",
+                "required": false,
+                "omitempty": true
+              },
+              "id": {
+                "type": "string",
+                "required": true
+              },
+              "last_error": {
+                "type": "string",
+                "required": false,
+                "omitempty": true
+              },
+              "permission_mode": {
+                "type": "string",
+                "required": false,
+                "omitempty": true
+              },
+              "prompt": {
+                "type": "string",
+                "required": true
+              },
+              "run_at": {
+                "type": "string",
+                "required": true
+              },
+              "session_id": {
+                "type": "string",
+                "required": true
+              },
+              "started_at": {
+                "type": "string",
+                "required": false,
+                "omitempty": true
+              },
+              "status": {
+                "type": "string",
+                "required": true
+              },
+              "updated_at": {
+                "type": "string",
+                "required": true
+              },
+              "weakened_settings": {
+                "type": "array",
+                "required": false,
+                "omitempty": true,
+                "nullable": true,
+                "items": {
+                  "type": "string",
+                  "required": false
+                }
+              },
+              "work_dir": {
+                "type": "string",
+                "required": false,
+                "omitempty": true
+              }
+            }
+          }
         },
         "waiting_clients": {
           "type": "integer",
@@ -9507,6 +9792,465 @@
         "took_over": {
           "type": "boolean",
           "required": true
+        }
+      }
+    },
+    "SessionApprovalsDecideParams": {
+      "type": "object",
+      "required": false,
+      "fields": {
+        "allow": {
+          "type": "boolean",
+          "required": true
+        },
+        "approval_id": {
+          "type": "string",
+          "required": true
+        },
+        "by": {
+          "type": "string",
+          "required": false,
+          "omitempty": true
+        },
+        "chosen": {
+          "type": "array",
+          "required": false,
+          "omitempty": true,
+          "nullable": true,
+          "items": {
+            "type": "string",
+            "required": false
+          }
+        },
+        "reason": {
+          "type": "string",
+          "required": false,
+          "omitempty": true
+        },
+        "write_in": {
+          "type": "string",
+          "required": false,
+          "omitempty": true
+        }
+      }
+    },
+    "SessionApprovalsDecideResult": {
+      "type": "object",
+      "required": false,
+      "fields": {
+        "allow": {
+          "type": "boolean",
+          "required": true
+        },
+        "approval_id": {
+          "type": "string",
+          "required": true
+        },
+        "decided": {
+          "type": "boolean",
+          "required": true
+        }
+      }
+    },
+    "SessionApprovalsListParams": {
+      "type": "object",
+      "required": false,
+      "fields": {
+        "session_id": {
+          "type": "string",
+          "required": false,
+          "omitempty": true
+        }
+      }
+    },
+    "SessionApprovalsListResult": {
+      "type": "object",
+      "required": false,
+      "fields": {
+        "approvals": {
+          "type": "array",
+          "required": true,
+          "nullable": true,
+          "items": {
+            "type": "object",
+            "required": false,
+            "fields": {
+              "approval_id": {
+                "type": "string",
+                "required": true
+              },
+              "diff": {
+                "type": "string",
+                "required": false,
+                "omitempty": true
+              },
+              "grantable": {
+                "type": "boolean",
+                "required": false,
+                "omitempty": true
+              },
+              "parked_at": {
+                "type": "string",
+                "required": true
+              },
+              "path": {
+                "type": "string",
+                "required": false,
+                "omitempty": true
+              },
+              "reason": {
+                "type": "string",
+                "required": true
+              },
+              "rule": {
+                "type": "string",
+                "required": true
+              },
+              "schedule_id": {
+                "type": "string",
+                "required": true
+              },
+              "session_id": {
+                "type": "string",
+                "required": true
+              },
+              "severity": {
+                "type": "string",
+                "required": false,
+                "omitempty": true
+              },
+              "subject": {
+                "type": "string",
+                "required": false,
+                "omitempty": true
+              },
+              "task_id": {
+                "type": "string",
+                "required": false,
+                "omitempty": true
+              }
+            }
+          }
+        }
+      }
+    },
+    "SessionScheduleCancelParams": {
+      "type": "object",
+      "required": false,
+      "fields": {
+        "id": {
+          "type": "string",
+          "required": true
+        }
+      }
+    },
+    "SessionScheduleCancelResult": {
+      "type": "object",
+      "required": false,
+      "fields": {
+        "cancelled": {
+          "type": "boolean",
+          "required": true
+        },
+        "schedule": {
+          "type": "object",
+          "required": true,
+          "fields": {
+            "approval_id": {
+              "type": "string",
+              "required": false,
+              "omitempty": true
+            },
+            "created_at": {
+              "type": "string",
+              "required": true
+            },
+            "finished_at": {
+              "type": "string",
+              "required": false,
+              "omitempty": true
+            },
+            "id": {
+              "type": "string",
+              "required": true
+            },
+            "last_error": {
+              "type": "string",
+              "required": false,
+              "omitempty": true
+            },
+            "permission_mode": {
+              "type": "string",
+              "required": false,
+              "omitempty": true
+            },
+            "prompt": {
+              "type": "string",
+              "required": true
+            },
+            "run_at": {
+              "type": "string",
+              "required": true
+            },
+            "session_id": {
+              "type": "string",
+              "required": true
+            },
+            "started_at": {
+              "type": "string",
+              "required": false,
+              "omitempty": true
+            },
+            "status": {
+              "type": "string",
+              "required": true
+            },
+            "updated_at": {
+              "type": "string",
+              "required": true
+            },
+            "weakened_settings": {
+              "type": "array",
+              "required": false,
+              "omitempty": true,
+              "nullable": true,
+              "items": {
+                "type": "string",
+                "required": false
+              }
+            },
+            "work_dir": {
+              "type": "string",
+              "required": false,
+              "omitempty": true
+            }
+          }
+        }
+      }
+    },
+    "SessionScheduleCreateParams": {
+      "type": "object",
+      "required": false,
+      "fields": {
+        "delay_ms": {
+          "type": "integer",
+          "required": false,
+          "omitempty": true
+        },
+        "permission_mode": {
+          "type": "string",
+          "required": false,
+          "omitempty": true
+        },
+        "prompt": {
+          "type": "string",
+          "required": false,
+          "omitempty": true
+        },
+        "run_at": {
+          "type": "string",
+          "required": false,
+          "omitempty": true
+        },
+        "session_id": {
+          "type": "string",
+          "required": true
+        },
+        "weakened_settings": {
+          "type": "array",
+          "required": false,
+          "omitempty": true,
+          "nullable": true,
+          "items": {
+            "type": "string",
+            "required": false
+          }
+        },
+        "work_dir": {
+          "type": "string",
+          "required": false,
+          "omitempty": true
+        }
+      }
+    },
+    "SessionScheduleListParams": {
+      "type": "object",
+      "required": false,
+      "fields": {
+        "session_id": {
+          "type": "string",
+          "required": false,
+          "omitempty": true
+        },
+        "status": {
+          "type": "string",
+          "required": false,
+          "omitempty": true
+        }
+      }
+    },
+    "SessionScheduleListResult": {
+      "type": "object",
+      "required": false,
+      "fields": {
+        "schedules": {
+          "type": "array",
+          "required": true,
+          "nullable": true,
+          "items": {
+            "type": "object",
+            "required": false,
+            "fields": {
+              "approval_id": {
+                "type": "string",
+                "required": false,
+                "omitempty": true
+              },
+              "created_at": {
+                "type": "string",
+                "required": true
+              },
+              "finished_at": {
+                "type": "string",
+                "required": false,
+                "omitempty": true
+              },
+              "id": {
+                "type": "string",
+                "required": true
+              },
+              "last_error": {
+                "type": "string",
+                "required": false,
+                "omitempty": true
+              },
+              "permission_mode": {
+                "type": "string",
+                "required": false,
+                "omitempty": true
+              },
+              "prompt": {
+                "type": "string",
+                "required": true
+              },
+              "run_at": {
+                "type": "string",
+                "required": true
+              },
+              "session_id": {
+                "type": "string",
+                "required": true
+              },
+              "started_at": {
+                "type": "string",
+                "required": false,
+                "omitempty": true
+              },
+              "status": {
+                "type": "string",
+                "required": true
+              },
+              "updated_at": {
+                "type": "string",
+                "required": true
+              },
+              "weakened_settings": {
+                "type": "array",
+                "required": false,
+                "omitempty": true,
+                "nullable": true,
+                "items": {
+                  "type": "string",
+                  "required": false
+                }
+              },
+              "work_dir": {
+                "type": "string",
+                "required": false,
+                "omitempty": true
+              }
+            }
+          }
+        }
+      }
+    },
+    "SessionScheduleResult": {
+      "type": "object",
+      "required": false,
+      "fields": {
+        "schedule": {
+          "type": "object",
+          "required": true,
+          "fields": {
+            "approval_id": {
+              "type": "string",
+              "required": false,
+              "omitempty": true
+            },
+            "created_at": {
+              "type": "string",
+              "required": true
+            },
+            "finished_at": {
+              "type": "string",
+              "required": false,
+              "omitempty": true
+            },
+            "id": {
+              "type": "string",
+              "required": true
+            },
+            "last_error": {
+              "type": "string",
+              "required": false,
+              "omitempty": true
+            },
+            "permission_mode": {
+              "type": "string",
+              "required": false,
+              "omitempty": true
+            },
+            "prompt": {
+              "type": "string",
+              "required": true
+            },
+            "run_at": {
+              "type": "string",
+              "required": true
+            },
+            "session_id": {
+              "type": "string",
+              "required": true
+            },
+            "started_at": {
+              "type": "string",
+              "required": false,
+              "omitempty": true
+            },
+            "status": {
+              "type": "string",
+              "required": true
+            },
+            "updated_at": {
+              "type": "string",
+              "required": true
+            },
+            "weakened_settings": {
+              "type": "array",
+              "required": false,
+              "omitempty": true,
+              "nullable": true,
+              "items": {
+                "type": "string",
+                "required": false
+              }
+            },
+            "work_dir": {
+              "type": "string",
+              "required": false,
+              "omitempty": true
+            }
+          }
         }
       }
     },

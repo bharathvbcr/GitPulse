@@ -18,7 +18,8 @@ use serde::{Deserialize, Serialize};
 
 use crate::cancel::Cancel;
 use crate::engine::resolved_edge_from_stored;
-use crate::model::{IndexState, RecoveryAction};
+use crate::honesty::{HonestyCategory, HonestyCaveat};
+use crate::model::{CompletenessReport, CompositeCompleteness, IndexState, RecoveryAction};
 use crate::query_view::QueryView;
 
 /// Default repo-relative path for declarative boundary rules.
@@ -70,6 +71,8 @@ pub struct ArchCheckReport {
     /// from JSON on healthy `Ready` answers.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub recovery_action: Option<RecoveryAction>,
+    #[serde(flatten)]
+    pub completeness: CompositeCompleteness,
     pub available: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub generation_id: Option<u32>,
@@ -92,6 +95,16 @@ pub struct ArchCheckReport {
     pub diff: Option<ArchDiffReport>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub note: Option<String>,
+}
+
+impl CompletenessReport for ArchCheckReport {
+    fn completeness(&self) -> &CompositeCompleteness {
+        &self.completeness
+    }
+
+    fn completeness_mut(&mut self) -> &mut CompositeCompleteness {
+        &mut self.completeness
+    }
 }
 
 /// Run an architectural check against the store's latest generation.
@@ -119,13 +132,25 @@ pub(crate) fn arch_check_report_on_view(
         anyhow::bail!("limit must be at least 1, got 0");
     }
 
+    let freshness = view.source_freshness();
     let Some(gen_id) = view.latest_generation_id()? else {
         let min_conf = opts
             .min_confidence
             .unwrap_or(DEFAULT_SUBSYSTEM_MIN_CONFIDENCE);
+        let note = "no generation is persisted — run `devmap build` first".to_string();
+        let mut completeness = CompositeCompleteness {
+            source_freshness: freshness,
+            ..CompositeCompleteness::default()
+        };
+        completeness.push_caveat(HonestyCaveat::coverage_gap(
+            HonestyCategory::CoverageGap,
+            None,
+            note.clone(),
+        ));
         return Ok(ArchCheckReport {
             index_state: IndexState::Unbuilt,
             recovery_action: Some(RecoveryAction::build_index()),
+            completeness,
             available: false,
             generation_id: None,
             granularity: opts.granularity.unwrap_or_default(),
@@ -142,7 +167,7 @@ pub(crate) fn arch_check_report_on_view(
             budget_exceeded: false,
             passed: false,
             diff: None,
-            note: Some("no generation is persisted — run `devmap build` first".to_string()),
+            note: Some(note),
         });
     };
 
@@ -242,10 +267,34 @@ pub(crate) fn arch_check_report_on_view(
     };
 
     let diff_available = diff.as_ref().is_none_or(|d| d.available);
+    let diff_truncated = diff.as_ref().is_some_and(|d| {
+        d.available
+            && (d.diff.added_cross_subsystem_edges.len() < d.diff.added_cross_subsystem_edges_total
+                || d.diff.removed_cross_subsystem_edges.len()
+                    < d.diff.removed_cross_subsystem_edges_total)
+    });
+    let truncated = analysis.subsystem_cycles.len() < analysis.subsystem_cycles_total
+        || analysis.boundary_violations.len() < analysis.boundary_violations_total
+        || diff_truncated;
+    let mut completeness = CompositeCompleteness {
+        truncated,
+        source_freshness: freshness,
+        ..CompositeCompleteness::default()
+    };
+    if let Some(d) = diff.as_ref().filter(|d| !d.available) {
+        completeness.push_caveat(HonestyCaveat::coverage_gap(
+            HonestyCategory::CoverageGap,
+            None,
+            d.unavailable_reason
+                .as_deref()
+                .unwrap_or("requested baseline generation is unavailable"),
+        ));
+    }
     let passed = analysis.passed() && diff_available;
     Ok(ArchCheckReport {
         index_state: IndexState::Ready,
         recovery_action: None,
+        completeness,
         available: true,
         generation_id: Some(gen_id),
         granularity,
@@ -552,6 +601,17 @@ mod tests {
         assert!(baseline.available);
         assert!(baseline.passed);
         assert!(baseline.diff.is_none());
+        let baseline_json = serde_json::to_value(&baseline).unwrap();
+        assert_eq!(baseline_json["truncated"], serde_json::json!(false));
+        assert!(baseline_json["source_freshness"].is_object());
+        assert!(
+            baseline_json.get("walk_incomplete").is_none(),
+            "clean arch_check must omit walk_incomplete: {baseline_json}"
+        );
+        assert!(
+            baseline_json.get("honesty").is_none(),
+            "clean arch_check must omit honesty: {baseline_json}"
+        );
 
         let missing_gen = gen_id + 99;
         let report = arch_check_report(
@@ -570,6 +630,15 @@ mod tests {
         assert!(
             !report.passed,
             "missing --since baseline must mark report.passed as false"
+        );
+        assert!(
+            report
+                .completeness()
+                .walk_incomplete
+                .as_deref()
+                .is_some_and(|s| s.contains(&missing_gen.to_string())),
+            "missing --since must roll up into completeness.walk_incomplete: {:?}",
+            report.completeness()
         );
         let diff = report.diff.expect("diff section expected when --since set");
         assert!(!diff.available);

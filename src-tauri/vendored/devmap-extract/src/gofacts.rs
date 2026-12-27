@@ -251,7 +251,7 @@ pub struct GoFacts {
 #[cfg(feature = "parse")]
 mod build {
     use super::*;
-    use tree_sitter::Node;
+    use crate::syntax::Node;
 
     /// Deepest expression or type nesting recorded; deeper becomes `Unknown`.
     const MAX_DEPTH: usize = 24;

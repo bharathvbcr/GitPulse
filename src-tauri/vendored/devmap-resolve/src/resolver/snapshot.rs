@@ -51,6 +51,11 @@ pub enum DeltaIndexOutcome {
         mutated_buckets: BTreeSet<u64>,
         /// Whether `inert_values` changed (signals incremental post-pass).
         inert_values_changed: bool,
+        /// Whether any serialized resolver snapshot table or surface digest
+        /// mutated relative to the loaded snapshot. When `false`, the persisted
+        /// `resolver_snapshot_blob` in SQLite is already identical and need not
+        /// be re-encoded or rewritten.
+        resolver_mutated: bool,
     },
     /// A cross-file global table, unsupported language, or structural path
     /// invariant mutated; caller must fall back cleanly to full

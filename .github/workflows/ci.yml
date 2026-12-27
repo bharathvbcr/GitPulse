@@ -19,16 +19,16 @@ permissions:
 
 env:
   # The DevCouncil commit `devmap` is built from for the tests that drive the CLI:
-  # the one the vendored devmap crates were synced to (store schema 45). A new
+  # the one the vendored devmap crates were synced to (store schema 47). A new
   # re-vendor moves this with it: `bun run check:vendor-schema` below fails the
   # job when the schema numbers disagree, and scripts/devmap-pin-contract.test.ts
   # fails when this is not the commit VENDOR.json records for the devmap crates.
-  DEVMAP_REV: 5fd773d26878ca71e8493432c83a47a1442cd144
+  DEVMAP_REV: d984bb6b19f68ceacaae624fe85e2aece1fd2418
   # The Manvi commit the MANVI gate tests run against (see the manvi steps),
   # kept in lockstep with sidecar-pins.json. Its own scripts/module-pins.txt
   # pins the DevCouncil and gusset it builds with, and manvi/go.mod must have
   # no local `replace` directives so Rung 3 `go install` succeeds.
-  MANVI_REV: c6741bf443d3006a2109d697c9448183a3b979a1
+  MANVI_REV: b829d42b096a5ab1b94f112518a093f0d36f33c8
 
 jobs:
   # One job per OS used to run everything in a row: the contract checks, the
@@ -1761,8 +1761,8 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 20
     env:
-      DEVCOUNCIL_PIN: 3b58dd7ce790fedb8510fa581cba492727e749ad
-      GUSSET_PIN: 92c205609f02ab116a12844a074a8b424c121359
+      DEVCOUNCIL_PIN: d984bb6b19f68ceacaae624fe85e2aece1fd2418
+      GUSSET_PIN: 4bf426aeaa18a3f70908b87f7385835be553bd9a
     steps:
       - name: Checkout Repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7

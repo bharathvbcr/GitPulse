@@ -9,7 +9,7 @@
 //! and not a generic, a tuple, a union or an optional — is the resolver's
 //! decision (`Resolver::admissible_nominal_type`), so the rule has one home.
 
-use tree_sitter::Node;
+use crate::syntax::Node;
 
 use crate::model::{ExtractedSymbol, SymbolKind};
 
@@ -135,7 +135,7 @@ fn kotlin_expr_body_return(callable: Node, source: &str) -> Option<String> {
     if name_node.kind() != "identifier" {
         return None;
     }
-    let text = name_node.utf8_text(source.as_bytes()).ok()?.trim();
+    let text = name_node.text(source)?.trim();
     (!text.is_empty()
         && text.len() <= MAX_RETURN_TYPE_BYTES
         && text.chars().next().is_some_and(|c| c.is_ascii_uppercase()))
@@ -185,15 +185,16 @@ fn written_return(callable: Node, source: &str) -> Option<String> {
     } else {
         node
     };
-    let text = node.utf8_text(source.as_bytes()).ok()?;
-    // TypeScript's `type_annotation` keeps its colon; Python string
-    // annotations keep their quotes.
-    let text = text
-        .trim()
-        .trim_start_matches(':')
-        .trim()
-        .trim_matches(|c| c == '"' || c == '\'')
-        .trim();
+    let text = node.text(source)?;
+    // TypeScript's `type_annotation` keeps its colon, and a quoted type there is
+    // a string literal type: a value, which keeps its quotes and names nothing.
+    // Python quotes a type's name, so its quotes come off.
+    let text = text.trim().trim_start_matches(':').trim();
+    let text = if node.kind() == "type_annotation" {
+        text
+    } else {
+        text.trim_matches(|c| c == '"' || c == '\'').trim()
+    };
     (!text.is_empty() && text.len() <= MAX_RETURN_TYPE_BYTES).then(|| text.to_string())
 }
 

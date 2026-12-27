@@ -63,7 +63,8 @@
 
 use std::time::Instant;
 
-use tree_sitter::{Node, Parser, Tree};
+use crate::syntax::{Node, Tree};
+use tree_sitter::Parser;
 
 use crate::model::TextRange;
 use crate::treesitter::{bounded_parent, parse_until, walk_deadline_passed, DEADLINE_CHECK_STRIDE};
