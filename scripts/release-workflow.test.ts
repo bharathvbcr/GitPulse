@@ -300,7 +300,7 @@ describe("release workflow contracts", () => {
     expect(buildManvi).toContain(
       'cargo build --manifest-path _suite_deps/Manvi/native/Cargo.toml --locked --release --target "$TARGET" -p manvi-desktop --bin manvi-desktop',
     );
-    expect(buildManvi).toContain(
+    expect(suiteSteps.find((step) => step.includes("- name: Build Go Programs"))).toContain(
       'CGO_ENABLED=0 go build -o "${RUNNER_TEMP}/manvi-proxy-bridge" ./cmd/manvi-proxy-bridge',
     );
     expect(stageSuite).toContain(
@@ -1081,5 +1081,16 @@ it.skipIf(process.platform === "win32")("writes every zip inside the folder that
       env: { PATH: process.env.PATH, STAGE_DIR: "S", OUT_DIR: "O", ASSET: "a.zip" },
     });
     expect(ran.stdout, line.trim()).toBe("Compress-Archive -Path 'S\\*' -DestinationPath 'O\\a.zip' -Force");
+  }
+});
+
+it("builds the suite's Go programs before any of its Rust builds", () => {
+  const suite = job("headless-suite");
+  const firstRust = suite.indexOf("cargo build");
+  for (const program of ["./cmd/devcouncil", "./cmd/manvi", "./cmd/anthropic-account", "./cmd/manvi-proxy-bridge"]) {
+    const at = suite.indexOf(`go build -o`, suite.indexOf("- name: Build Go Programs"));
+    expect(at, program).toBeGreaterThan(0);
+    expect(suite.indexOf(`${program})`), program).toBeGreaterThan(0);
+    expect(suite.indexOf(`${program})`), program).toBeLessThan(firstRust);
   }
 });
