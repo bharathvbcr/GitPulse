@@ -100,6 +100,14 @@ const ALLOWED: &[(&str, &str)] = &[
          tears down the entire sandbox PID namespace if the host exits",
     ),
     (
+        "src/hooks/git_wrapper.rs",
+        "`waylode-hook` PATH `git` wrapper: passthrough wrapper for plain \
+         `git commit` in managed terminals that inherits PTY stdio/TTY, waits \
+         for the real `git` binary, preserves its exact exit code, and writes \
+         a deterministic session note under `repo_mutation_lock` if `HEAD` \
+         advanced; all non-commit calls `execve` directly",
+    ),
+    (
         "src/procguard/mod.rs",
         "the Windows arm of the tree kill (`taskkill /T /F`), which moved here \
          from `git_cli::kill_process_tree` when process-group teardown became \

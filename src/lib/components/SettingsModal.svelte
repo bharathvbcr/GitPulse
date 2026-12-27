@@ -187,6 +187,7 @@
   import MaviManviSetting from "./MaviManviSetting.svelte";
   import UsageLimitResumeSetting from "./UsageLimitResumeSetting.svelte";
   import AgentStartSettings from "./AgentStartSettings.svelte";
+  import AgentGitWrapperSetting from "./AgentGitWrapperSetting.svelte";
   import CursorCommandGateSetting from "./CursorCommandGateSetting.svelte";
   import MaviCiWatchSetting from "./MaviCiWatchSetting.svelte";
   import SpendBreakerSettings from "./SpendBreakerSettings.svelte";
@@ -2390,7 +2391,7 @@
                     <TrustedFoldersSetting active={isOpen && activeSection === "agents"} />
                   </div>
                 </section>
-                <section class="gp-card p-4 flex flex-col gap-3" hidden={!any(["mcp-plugin", "cursor-command-gate"])}>
+                <section class="gp-card p-4 flex flex-col gap-3" hidden={!any(["mcp-plugin", "cursor-command-gate", "agent-git-wrapper"])}>
                   <h3 class="gp-label">MCP plugin</h3>
                   <div data-setting="mcp-plugin" hidden={!shown("mcp-plugin")}>
                     <p class="text-textMuted text-micro mb-2">
@@ -2545,6 +2546,9 @@
                       active={isOpen && activeSection === "agents"}
                       onsaved={() => (cursorGateSaves += 1)}
                     />
+                  </div>
+                  <div data-setting="agent-git-wrapper" hidden={!shown("agent-git-wrapper")}>
+                    <AgentGitWrapperSetting active={isOpen && activeSection === "agents"} />
                   </div>
                 </section>
                 <section class="gp-card p-4 flex flex-col gap-3" hidden={!any(["external-tools", "manvi-pr-review"])}>

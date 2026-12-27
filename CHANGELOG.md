@@ -56,6 +56,15 @@ released version needs a heading of the form `## [x.y.z] - YYYY-MM-DD` (or
   offers **Try again** and **Admit anyway**, which asks you in a system dialog.
 - **File overlaps on agent tabs.** Antigravity, Gemini CLI and OpenCode tabs, whose
   agents have no check before an edit, show when another agent holds the same files.
+- **The session on commits from agent terminals.** **Settings → Agents → Record the
+  session on commits from agent terminals**, off by default, gives each commit an agent
+  makes in one of Waylode's terminals a local git note naming the session. The commit
+  and its message are not changed.
+- **Provenance notes shared with your team.** `wl provenance sync` fetches, merges and
+  pushes Waylode's session and verification notes. `wl provenance config --notes-sync
+  true`, off by default, does it with each fetch and branch push of that repository.
+  Notes are scanned for secrets before they are sent, and local transcript paths are
+  left out.
 - **CI news for Mavi threads.** **Settings → Agents → Tell me when CI finishes on a
   Mavi thread's branch**, off by default, notifies you when a GitHub Actions run
   settles on a recent thread's `mavi/` branch. It asks GitHub through `gh`.
