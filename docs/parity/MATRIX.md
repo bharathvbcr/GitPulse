@@ -12,7 +12,7 @@
 
 | Product | Version read | Checked | Verified cells |
 | --- | --- | --- | ---: |
-| [Waylode](#waylode) | main at f6c00e7f (0.2.0-beta.2, not published) | 2026-12-25 | 66 / 67 |
+| [Waylode](#waylode) | main at f6c00e7f (0.2.0-beta.2, not published) | 2026-12-27 | 66 / 67 |
 | [GitKraken Desktop](#gitkraken) | 12.8.0 (15 December 2026) | 2026-12-25 | 39 / 67 |
 | [Tower](#tower) | 18.6 for Mac (15 December 2026); 16.0 for Windows (27 November 2026) | 2026-12-25 | 45 / 67 |
 | [Fork](#fork) | 2.73 for Mac (18 December 2026); 2.24 for Windows (6 November 2026) | 2026-12-25 | 24 / 67 |
@@ -471,7 +471,7 @@ One table per product. Unverified cells are listed by name under it.
 | macOS | ◐ | The only published build is the v0.2.0-beta.1 pre-release for macOS, which is not notarised; there is no stable release. | [README release status](../../README.md) 2026-12-25<br>[Release workflow](../../.github/workflows/release.yml) 2026-12-25 |
 | Windows | ❌ | The published release holds macOS files only; Windows installers are configured for beta 2, which is not published. | [README release status](../../README.md) 2026-12-25<br>[Release workflow](../../.github/workflows/release.yml) 2026-12-25 |
 | Linux | ❌ | The published release holds macOS files only; Linux packages are configured for beta 2, which is not published. | [README release status](../../README.md) 2026-12-25<br>[Release workflow](../../.github/workflows/release.yml) 2026-12-25 |
-| Settings sync | ◐† | Settings move between machines only by manually exporting and importing JSON. | [Profile export and import](../../src/lib/components/settings/ProfilesSettingsSection.svelte) 2026-12-25<br>[IPC handler list](../../src-tauri/src/lib.rs) 2026-12-25 |
+| Settings sync | ◐† | Appearance, layout, features and shortcuts stay in step through a file in a folder the user picks, with conflicts shown. The user brings their own sync app or repository; other settings move by export and import. | [Settings sync through a folder](../../src/lib/settings/folderSync.ts) 2026-12-27<br>[Profile export and import](../../src/lib/components/settings/ProfilesSettingsSection.svelte) 2026-12-25<br>[IPC handler list](../../src-tauri/src/lib.rs) 2026-12-25 |
 | Import from other tools | ✅† | Opens the repositories chosen from those Cursor, VS Code, GitKraken, GitHub Desktop, Sublime Merge, Claude Code and Codex list, and keeps their groups as workspaces. MCP entries are only listed; no settings or sessions are imported. | [Workspace import window](../../src/lib/components/settings/WorkspaceImportModal.svelte) 2026-12-25<br>[Workspace importers](../../src-tauri/src/workspace/importers.rs) 2026-12-25 |
 | Usable at no cost | ✅ | Free, with no paid tier needed for the desktop app; agent plans are paid for separately. | [Licence file](../../LICENSE) 2026-12-25<br>[Package manifest with licence and version](../../package.json) 2026-12-25 |
 | Free for commercial and private repositories | ✅ | The MIT or Apache 2.0 terms allow commercial use, with no limit on private repositories. | [Licence file](../../LICENSE) 2026-12-25 |

@@ -2294,6 +2294,9 @@ where
 #[serde(rename_all = "camelCase")]
 pub struct FeaturesView {
     pub disabled: Vec<String>,
+    /// Those in `disabled` that only the organization policy turned off. They
+    /// are not the person's choice, so nothing may pass them on as one.
+    pub managed: Vec<String>,
     pub unreadable: bool,
     pub error: Option<String>,
     pub known_background: Vec<String>,
@@ -6119,6 +6122,7 @@ pub fn features_view() -> FeaturesView {
     match load() {
         Ok(cfg) if cfg.features.unreadable => FeaturesView {
             disabled: Vec::new(),
+            managed: Vec::new(),
             unreadable: true,
             error: Some(
                 "the features block in tools.json could not be read; every feature stays enabled until it is fixed"
@@ -6126,20 +6130,30 @@ pub fn features_view() -> FeaturesView {
             ),
             known_background,
         },
-        Ok(cfg) => FeaturesView {
-            disabled: cfg
+        Ok(cfg) => {
+            let own = load_own().unwrap_or_default().features.disabled;
+            let disabled: Vec<String> = cfg
                 .features
                 .disabled
                 .into_iter()
                 .filter(|id| !PINNED_FEATURES.contains(&id.as_str()))
-                .collect(),
-            unreadable: false,
-            error: None,
-            known_background,
-        },
+                .collect();
+            FeaturesView {
+                managed: disabled
+                    .iter()
+                    .filter(|id| !own.contains(id))
+                    .cloned()
+                    .collect(),
+                disabled,
+                unreadable: false,
+                error: None,
+                known_background,
+            }
+        }
         Err(error) => FeaturesView {
             // Only what the organization policy turns off, if anything.
             disabled: load_or_default().features.disabled,
+            managed: Vec::new(),
             unreadable: true,
             error: Some(error),
             known_background,

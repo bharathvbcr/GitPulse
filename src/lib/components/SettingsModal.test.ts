@@ -1001,7 +1001,8 @@ describe("SettingsModal group pills and rail tooltips", () => {
     const browser = source.slice(source.indexOf('data-setting="terminal-browser"'));
     expect(browser.slice(0, browser.indexOf("</div>"))).toContain("load={loadBrowserSection}");
     expect(SETTINGS_GROUPS.filter((group) => group.section === "terminal")).toHaveLength(4);
-    expect(SETTINGS_GROUPS.filter((group) => group.section === "profiles")).toHaveLength(2);
+    expect(SETTINGS_GROUPS.filter((group) => group.section === "profiles")).toHaveLength(3);
+    expect(source).toMatch(/data-setting="profiles-folder"[\s\S]{0,160}load=\{loadFolderSyncSection\}/);
   });
 
   it("lists a page's groups and settings in its rail tab's tooltip", () => {

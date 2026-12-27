@@ -49,6 +49,18 @@ In **Settings → Profiles & Sync**, export or import:
 - **UI Profiles (`waylode-profile/1`)**: portable JSON snapshots of your allow-listed appearance, layout, keybinding overrides, and `disabledFeatures` settings.
 - **Tool Settings (`waylode-tools-export/1`)**: portable `tools.json` settings (secrets and protection modes are never exported or imported).
 
+## Sync Settings Through a Folder
+
+**Settings → Profiles & Sync → Sync settings through a folder** keeps several computers in step without an account or a server. Choose the same folder on each: one that iCloud Drive, Dropbox or Syncthing already keeps, or a dotfiles repository. Waylode only reads and writes `waylode-settings.json` there, and your sync app or `git` moves it.
+
+- **What syncs:** the settings in a UI profile (appearance, layout, features that are off, and shortcuts), except Zen mode. Secrets, trusted repositories, approvals, protection modes, terminal recipes and repository paths are never in the file, and a file that names one has no effect.
+- **When:** at start, when you come back to the window, and shortly after you change a setting.
+- **Conflicts:** when a setting was changed on two computers, both values are shown and neither is changed until you choose. This includes a change that your sync app dropped in favour of another computer's copy. The other settings keep syncing.
+- **When something is wrong:** a file that is damaged, from a newer version, or in a folder that is not there is left alone, and the card says why. If the file has gone from the folder, Waylode asks before it writes it again.
+- **Stop syncing** leaves the file in the folder and your settings as they are.
+- **Shortcuts always ask.** A shortcut can approve what an agent asks for, or push, so a change to shortcuts from the folder is shown in full and used only when you say so. They count as one setting.
+- **Features your organization turned off** are not written to the file, and a file cannot turn them on.
+
 ## More Coming Soon
 
 Customization is an active, foundational part of Waylode. Upcoming additions include expanded mod extension points, additional workspace modes and layout presets, and richer per-workspace appearance and workflow tailoring.

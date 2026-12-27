@@ -12,6 +12,8 @@ export const FEATURES_CACHE_KEY = "waylode_features_cache_v1";
 /** What `cmd_features` and `cmd_features_save` answer (camelCase on the wire). */
 export interface FeaturesView {
   disabled: string[];
+  /** Those in `disabled` that only an organization policy turned off. */
+  managed: string[];
   unreadable: boolean;
   error: string | null;
   knownBackground: string[];
@@ -20,6 +22,8 @@ export interface FeaturesView {
 export interface FeatureState {
   /** Known, non-pinned ids that are off. The only list the doors read. */
   disabled: readonly string[];
+  /** Off only because an organization policy says so: not the person's choice. */
+  managed: readonly string[];
   /** Ids this build does not know; kept so a save does not drop them. */
   unknown: readonly string[];
   /** The `features` block could not be read: everything is on, saves are refused. */
@@ -60,6 +64,8 @@ export interface FeatureStore extends Readable<FeatureState> {
   recordError(error: string): void;
   /** Writes the user's disabled set; resolves false when it was refused. */
   save(disabled: readonly string[]): Promise<boolean>;
+  /** As `save`, but records only what differs, so a policy's ids stay the policy's. */
+  saveDifference(disabled: readonly string[]): Promise<boolean>;
   /**
    * Turns one feature on or off against the set as it stands when the write
    * runs, so quick toggles in different panes never drop one another.
@@ -72,6 +78,7 @@ export function createFeatureStore(deps: FeatureStoreDeps = {}): FeatureStore {
   const storage = deps.storage === undefined ? browserStorage() : deps.storage;
   const state = writable<FeatureState>({
     disabled: readCache(storage),
+    managed: [],
     unknown: [],
     unreadable: false,
     error: null,
@@ -83,6 +90,7 @@ export function createFeatureStore(deps: FeatureStoreDeps = {}): FeatureStore {
     const disabled = reconcileDisabled(view.disabled);
     state.set({
       disabled,
+      managed: reconcileDisabled(view.managed),
       unknown: unknownDisabled(view.disabled),
       unreadable: view.unreadable === true,
       error: typeof view.error === "string" ? view.error : null,
@@ -125,6 +133,7 @@ export function createFeatureStore(deps: FeatureStoreDeps = {}): FeatureStore {
     },
     // A preset or a profile asks for exactly this set, so there is no `base`.
     save: (disabled) => serial(() => saveNow(() => disabled, false)),
+    saveDifference: (disabled) => serial(() => saveNow(() => disabled)),
     setFeature: (id, on) =>
       serial(() => saveNow((current) => withFeatureState(current, id, on))),
   };

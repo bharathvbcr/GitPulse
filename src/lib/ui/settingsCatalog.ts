@@ -848,6 +848,12 @@ export const SETTINGS_CATALOG: readonly SettingEntry[] = [
     keywords: "preset presets full agentic pure git minimal workspace profile apply",
   },
   {
+    id: "profiles-folder",
+    section: "profiles",
+    label: "Sync settings through a folder",
+    keywords: "sync settings folder dotfiles icloud dropbox syncthing computers machines devices share conflict",
+  },
+  {
     id: "profiles-portable",
     section: "profiles",
     label: "Portable profile export & import",

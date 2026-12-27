@@ -4,6 +4,11 @@
 
 Newest first. Each re-check adds an entry, including one that changed nothing.
 
+## 2026-12-27: settings sync through a folder
+
+- Waylode's "Settings sync" stays ◐ with a new note. Settings now follow a file in a folder the user picks, and the user still brings the sync app or repository that moves it.
+- P4 is built and closes when it is merged.
+
 ## 2026-12-26: import reads Sublime Merge
 
 - Waylode's import also lists Sublime Merge's recent and open repositories. "Import from other tools" stays ✅ †; its note names the seventh source.

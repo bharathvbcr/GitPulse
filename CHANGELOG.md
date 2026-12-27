@@ -38,6 +38,12 @@ released version needs a heading of the form `## [x.y.z] - YYYY-MM-DD` (or
 - **CI news for Mavi threads.** **Settings → Agents → Tell me when CI finishes on a
   Mavi thread's branch**, off by default, notifies you when a GitHub Actions run
   settles on a recent thread's `mavi/` branch. It asks GitHub through `gh`.
+- **Settings sync through a folder you choose.** Pick the same folder on each computer
+  in **Settings → Profiles & Sync**, such as one your sync app keeps or a dotfiles
+  repository, and appearance, layout, features and shortcuts stay in step. There is no
+  account and no server. A setting changed on two computers is shown for you to choose,
+  never overwritten, and shortcuts always ask first. Secrets, trust and approvals are never in the file. See
+  [Customization](docs/CUSTOMIZATION.md#sync-settings-through-a-folder).
 - **A Mavi thread can hand work to other Mavi threads.** Once you allow it, its agent
   starts them with `waylode_thread_delegate`, each in a worktree of its own and with
   no more permission than its parent, or has one review what another finished. Results come back to the parent as messages, and only you answer a

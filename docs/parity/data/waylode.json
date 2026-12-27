@@ -3,7 +3,7 @@
   "id": "waylode",
   "name": "Waylode",
   "version": "main at f6c00e7f (0.2.0-beta.2, not published)",
-  "checked": "2026-12-25",
+  "checked": "2026-12-27",
   "sources": {
     "lib": {
       "kind": "repo",
@@ -502,6 +502,12 @@
       "title": "Profile export and import",
       "path": "src/lib/components/settings/ProfilesSettingsSection.svelte",
       "checked": "2026-12-25"
+    },
+    "foldersync": {
+      "kind": "repo",
+      "title": "Settings sync through a folder",
+      "path": "src/lib/settings/folderSync.ts",
+      "checked": "2026-12-27"
     },
     "importui": {
       "kind": "repo",
@@ -1130,8 +1136,9 @@
     },
     "platform.settings_sync": {
       "status": "partial",
-      "note": "Settings move between machines only by manually exporting and importing JSON.",
+      "note": "Appearance, layout, features and shortcuts stay in step through a file in a folder the user picks, with conflicts shown. The user brings their own sync app or repository; other settings move by export and import.",
       "sources": [
+        "foldersync",
         "profiles",
         "lib"
       ],
