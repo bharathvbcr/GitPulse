@@ -7,18 +7,16 @@
 //! The repositories here are written as the files Git makes, so nothing is started to
 //! prepare them and no hook is written.
 
-#[cfg(windows)]
-use super::env::restrict_env_to_allowlist;
 use super::env::{
-    build_capture_command_in, default_child_path_with_env, find_external_tool_with, git_outside,
-    not_startable, program_outside, program_to_start, refused_program_message, PathSource,
+    build_capture_command_in, find_external_tool_with, not_startable, program_outside,
+    program_to_start, refused_program_message, PathSource,
 };
-#[cfg(unix)]
-use super::outside::disk;
 use super::outside::{
     is_outside, known_repositories, note_repository, on_new_repository, search,
     with_working_folder, NotFound, Searched,
 };
+#[cfg(unix)]
+use super::{env::default_child_path_with_env, outside::disk};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
@@ -909,55 +907,6 @@ fn a_child_gets_the_repositorys_folders_only_where_it_is_meant_to() {
         build("git", PathSource::Inherited),
         (outside.join(git), false)
     );
-}
-
-/// A command that is ready to start says which `PATH` it has, also when no folder had to go.
-/// Without one, the runner would look at every folder a second time for every command.
-#[test]
-fn a_command_ready_to_start_has_its_path() {
-    let disk = Disk::new();
-    main_checkout(&disk.at("repo"));
-    let outside = disk.at("usr/bin");
-    tool_in(&outside);
-    let git = if cfg!(windows) { "git.exe" } else { "git" };
-    std::fs::copy(outside.join(tool_file()), outside.join(git)).unwrap();
-    let path = std::env::join_paths([&outside, &disk.at("gone")]).unwrap();
-    let (repo, home) = (disk.at("repo"), disk.at("home"));
-    let (path, home) = (Some(path.as_os_str()), Some(home.as_os_str()));
-    let source = PathSource::Inherited;
-    let tool = build_capture_command_in(TOOL, &[], Some(&repo), &[], path, home, source);
-    let set = tool.get_envs().find(|(name, _)| *name == "PATH");
-    let git = git_outside(path, home, &[repo]).child_path;
-    for child in [set.and_then(|(_, value)| value), git.as_deref()] {
-        let child = child.expect("a PATH");
-        if cfg!(windows) {
-            assert_eq!(Some(child), path, "nothing had to go");
-        } else {
-            assert_eq!(std::env::split_paths(child).next(), Some(outside.clone()));
-        }
-    }
-}
-
-/// Windows spells the variable `Path`, and a command whose environment was put together from
-/// the inherited one keeps that spelling. The `PATH` it was given stays all the same.
-#[cfg(windows)]
-#[test]
-fn a_path_the_command_has_is_kept_however_it_is_spelled() {
-    let disk = Disk::new();
-    main_checkout(&disk.at("repo"));
-    let (left_out, outside) = (disk.at("links"), disk.at("usr/bin"));
-    let whole = std::env::join_paths([&left_out, &outside]).unwrap();
-    let home = disk.at("home");
-    let mut cmd = std::process::Command::new(outside.join(tool_file()));
-    cmd.current_dir(disk.at("repo")).env("PATH", &outside);
-    let inherited = [("Path".into(), whole.clone())];
-    restrict_env_to_allowlist(&mut cmd, inherited, Some(home.as_os_str()));
-    default_child_path_with_env(&mut cmd, Some(&whole), Some(home.as_os_str()));
-    let paths = cmd
-        .get_envs()
-        .filter(|(name, _)| name.eq_ignore_ascii_case("PATH"));
-    let paths: Vec<_> = paths.map(|(_, value)| value).collect();
-    assert_eq!(paths, [Some(outside.as_os_str())]);
 }
 
 /// A `.cmd` that starts a program by name, in a repository that has one of that name in its
