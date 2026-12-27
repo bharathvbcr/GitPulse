@@ -62,6 +62,7 @@ use crate::insights::{self, same_path, CollisionRisk, InsightsSnapshot};
 pub mod advisory_once;
 pub mod deliver;
 pub mod git_hooks;
+pub mod git_wrapper;
 mod heavy_commands;
 pub mod lease_env;
 #[cfg(unix)]

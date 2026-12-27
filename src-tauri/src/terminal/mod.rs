@@ -7240,6 +7240,27 @@ fn start_session_with<O: SessionObserver + ?Sized + 'static>(
                 None => cmd.env_remove(name),
             }
         }
+        // Prepend the PATH `git` wrapper symlink directory for host-local
+        // managed agent terminals so plain `git commit` (including
+        // `--no-verify`) records deterministic session notes without touching
+        // commit messages.
+        let on_host = isolation.as_ref().is_none_or(|spec| {
+            spec.posture != crate::isolation::policy::IsolationPosture::Container
+        });
+        if on_host {
+            let path_now = cmd
+                .get_env("PATH")
+                .map(std::ffi::OsStr::to_os_string)
+                .or_else(|| std::env::var_os("PATH"));
+            for (name, value) in crate::hooks::git_wrapper::agent_launch_env(path_now.as_deref()) {
+                match value {
+                    Some(value) => cmd.env(name, value),
+                    None => cmd.env_remove(name),
+                }
+            }
+        } else {
+            cmd.env_remove(crate::hooks::git_wrapper::BIN_ENV);
+        }
     }
     if launcher_kind(&resolved).is_some() || run_id.is_some() {
         // A sandbox or container may not see the wrapper, and a build that

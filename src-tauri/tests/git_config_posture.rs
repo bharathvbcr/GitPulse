@@ -691,7 +691,9 @@ fn the_settings_panel_writes_only_the_keys_it_offers() {
             "core.autocrlf",
             "rerere.enabled",
             "user.name",
-            "user.email"
+            "user.email",
+            "waylode.provenanceTrailers",
+            "waylode.provenanceNotesSync",
         ]
     );
     let mut files = Vec::new();
