@@ -433,18 +433,26 @@ fn validate_batch_repositories(
     (valid, missing)
 }
 
-fn validate_mcp_name(raw: &str) -> Result<String, String> {
+/// Checks the name or the source of a server before it is stored.
+fn validate_mcp_label(field: &str, raw: &str) -> Result<String, String> {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
-        return Err("MCP server name cannot be empty.".to_owned());
+        return Err(format!("MCP server {field} cannot be empty."));
     }
     if trimmed.len() > MAX_MCP_NAME_BYTES {
         return Err(format!(
-            "MCP server name exceeds {MAX_MCP_NAME_BYTES} bytes."
+            "MCP server {field} exceeds {MAX_MCP_NAME_BYTES} bytes."
         ));
     }
     if trimmed.chars().any(|c| c.is_control()) {
-        return Err("MCP server name cannot contain control characters.".to_owned());
+        return Err(format!(
+            "MCP server {field} cannot contain control characters."
+        ));
+    }
+    if contains_unredacted_secret(trimmed) {
+        return Err(format!(
+            "MCP server {field} looks like a raw credential and was not stored."
+        ));
     }
     Ok(trimmed.to_owned())
 }
@@ -466,13 +474,14 @@ fn apply_mcp_imports_in_memory(
         .collect();
 
     for item in items {
-        let source = item.source.trim().to_owned();
-        let base_name = match validate_mcp_name(&item.name) {
-            Ok(name) => name,
-            Err(err) => {
+        let name = validate_mcp_label("name", &item.name);
+        let source = validate_mcp_label("source", &item.source);
+        let (base_name, source) = match (name, source) {
+            (Ok(name), Ok(source)) => (name, source),
+            (Err(err), _) | (_, Err(err)) => {
                 failed.push(FailedMcpImport {
-                    name: item.name.clone(),
-                    source,
+                    name: crate::ledger::redact::full_text(&item.name),
+                    source: crate::ledger::redact::full_text(&item.source),
                     error: err,
                 });
                 continue;
@@ -524,7 +533,7 @@ fn apply_mcp_imports_in_memory(
             if trimmed.is_empty() {
                 base_name.clone()
             } else {
-                match validate_mcp_name(trimmed) {
+                match validate_mcp_label("name", trimmed) {
                     Ok(valid) => valid,
                     Err(err) => {
                         failed.push(FailedMcpImport {
@@ -3556,6 +3565,38 @@ mod tests {
         assert!(preview.existing_mcp_names.is_empty());
         assert_eq!(preview.warnings.len(), 1);
         assert!(preview.warnings[0].contains(IMPORTED_MCP_SERVERS_KEY));
+    }
+
+    #[test]
+    fn the_name_and_source_of_a_server_are_checked_before_storing() {
+        const TOKEN: &str = "sk-proj-abcdefghijklmnopqrstuvwxyz123456";
+        let item = |name: &str, target: Option<&str>, source: &str| McpImportItem {
+            name: name.to_owned(),
+            target_name: target.map(str::to_owned),
+            command: "srv".to_owned(),
+            args: vec![],
+            source: source.to_owned(),
+            on_conflict: McpConflictPolicy::Skip,
+        };
+        let long = "s".repeat(MAX_MCP_NAME_BYTES + 1);
+        for bad in [
+            item(TOKEN, None, "codex"),
+            item("srv", Some(TOKEN), "codex"),
+            item("srv", None, TOKEN),
+            item("srv", None, "co\ndex"),
+            item("srv", None, &long),
+            item("srv", None, " "),
+        ] {
+            let mut store = Vec::new();
+            let (imported, _, failed) =
+                apply_mcp_imports_in_memory(&mut store, std::slice::from_ref(&bad));
+            assert!(imported.is_empty() && store.is_empty(), "{bad:?}");
+            assert_eq!(failed.len(), 1, "{bad:?}");
+            assert!(!format!("{failed:?}").contains(TOKEN), "{failed:?}");
+        }
+        let mut store = Vec::new();
+        apply_mcp_imports_in_memory(&mut store, &[item("github-token", None, "claude_code")]);
+        assert_eq!(store.len(), 1);
     }
 
     /// None of these values has a prefix that gives it away.
