@@ -7368,9 +7368,12 @@ mod tests {
             for polls in 1..=4 {
                 poll(state, path);
                 assert_eq!(reads_of(reads), polls);
+                // One time for the whole wait: a kept read that only grew too old
+                // would end it without any report.
+                let polled = Instant::now();
                 assert!(
                     crate::test_support::env::wait_until(PRIME_DEADLINE, || {
-                        filter.skip().begin(Instant::now(), true).served.is_none()
+                        filter.skip().begin(polled, true).served.is_none()
                     }),
                     "read {polls} was never reported, so the next poll would not read"
                 );
