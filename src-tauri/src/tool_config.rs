@@ -5423,9 +5423,6 @@ pub fn save_confirmed_from(
             // was read cannot be told from their own.
             let own = own.as_ref().map_err(Clone::clone)?;
             policy_locks::ActiveLocks::keep_unedited(next, base, own);
-            if next.manvi_pr_review == base.manvi_pr_review {
-                next.manvi_pr_review = own.manvi_pr_review;
-            }
         }
         next.ai_review_ended_runs = own
             .as_ref()

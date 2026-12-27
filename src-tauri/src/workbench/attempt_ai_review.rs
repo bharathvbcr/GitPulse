@@ -732,6 +732,32 @@ mod tests {
         });
     }
 
+    /// Turned on by the person, then forbidden by the organization: a run that
+    /// ends sends nothing, also one that was already waiting.
+    #[test]
+    fn a_policy_that_locks_the_setting_off_sends_nothing() {
+        use crate::enterprise_policy::{locks::with_policy, parse_policy, PolicyLoadOutcome};
+        with_settings(|_| {
+            let fixture = fixture("work\n");
+            let (route, calls) = cloud("m", || {});
+            fixture.turn_on(&route);
+            let lock = PolicyLoadOutcome::Loaded {
+                policy: parse_policy(r#"{"locked_tool_config":{"ai_review_ended_runs":false}}"#)
+                    .unwrap(),
+                path: "/etc/waylode/policy.json".into(),
+            };
+            with_policy(&lock, || {
+                maybe_enqueue(&fixture.state, "attempt");
+                assert!(!fixture.state.0.ai_reviews.waits("attempt"));
+                fixture.run_ends(&route);
+                assert_eq!(fixture.view().automatic, None);
+            });
+            assert!(calls.lock().unwrap().is_empty());
+            fixture.run_ends(&route);
+            assert_eq!(calls.lock().unwrap().len(), 2, "lifted with the policy");
+        });
+    }
+
     #[test]
     fn an_ended_run_is_reviewed_once_and_the_merge_gate_and_disk_are_untouched() {
         with_settings(|config| {

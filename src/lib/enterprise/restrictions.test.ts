@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
 import { describe, expect, it } from "vitest";
-import { updateRestriction } from "./restrictions";
+import { settingRestriction, updateRestriction } from "./restrictions";
 import { policyStatus } from "./testStatus";
 import { postureLabel } from "./types";
 
@@ -38,6 +38,20 @@ describe("updateRestriction", () => {
       channelLocked: true,
       reason: `The release channel is fixed to oss-beta in ${path}.`,
     });
+  });
+});
+
+describe("settingRestriction", () => {
+  const lock = { path: "manvi_pr_review", label: "Pull request reviews by Manvi", value: "false" };
+
+  it("names only a setting the policy locks, and freezes every one under a rejected policy", () => {
+    const managed = policyStatus({ state: "managed", path, locked_settings: [lock] });
+    expect(settingRestriction(managed, "manvi_pr_review")).toBe("Turned off by your organization.");
+    expect(settingRestriction(managed, "ai_review_ended_runs")).toBe("");
+    for (const status of [null, policyStatus(), policyStatus({ state: "managed", path })]) {
+      expect(settingRestriction(status, "manvi_pr_review")).toBe("");
+    }
+    expect(settingRestriction(policyStatus({ state: "rejected" }), "manvi_pr_review")).toContain("can't be changed");
   });
 });
 

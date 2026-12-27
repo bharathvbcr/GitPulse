@@ -19,6 +19,8 @@
     startAttemptAiReview,
     type AttemptAiReview,
   } from "../workbench/attemptAiReview";
+  import { settingRestriction } from "../enterprise/restrictions";
+  import { enterprisePolicyStore, loadEnterprisePolicy } from "../stores/enterprisePolicyStore";
   import { requestAiReview } from "../diff/aiReview";
   import { aiReadiness, describeAiTarget, harnessStore } from "../stores/harnessStore";
   import { askConfirm } from "../stores/modalStore";
@@ -45,6 +47,8 @@
   let disposed = false;
 
   const pending = $derived(isPending(view));
+  /** Why the automatic switch is not the person's to change; the button above stays theirs. */
+  const managed = $derived(settingRestriction($enterprisePolicyStore.status, "ai_review_ended_runs"));
   const reviewable = $derived(range.ended && range.head_oid !== range.base_oid);
   /** The answer is about commits the branch has since moved past. */
   const outdated = $derived(view !== null && view.head_oid !== "" && view.head_oid !== range.head_oid);
@@ -101,7 +105,10 @@
       "automatic AI review",
     );
 
-  onMount(() => void read());
+  onMount(() => {
+    void read();
+    void loadEnterprisePolicy();
+  });
   onDestroy(() => {
     disposed = true;
     if (timer !== null) clearTimeout(timer);
@@ -129,11 +136,13 @@
   {/if}
   <Toggle
     checked={view?.automatic != null}
-    disabled={busy || view === null || (view.automatic === null && !$aiReadiness.ready)}
+    disabled={managed !== "" || busy || view === null || (view.automatic === null && !$aiReadiness.ready)}
     label="Review finished runs with AI automatically in this repository"
     description={automaticReviewNote(view?.automatic ?? null, $aiReadiness)}
     onchange={(next) => void toggle(next)}
   />
-  {#if view?.automatic_error}<div class="gp-notice" data-tone="unknown" role="status">Couldn't check whether automatic AI review is on, so it is off. {view.automatic_error}</div>{/if}
+  {#if managed}
+    <p class="text-micro text-textMuted" data-testid="attempt-ai-review-managed">{managed}</p>
+  {:else if view?.automatic_error}<div class="gp-notice" data-tone="unknown" role="status">Couldn't check whether automatic AI review is on, so it is off. {view.automatic_error}</div>{/if}
   {#if error}<div class="gp-notice" data-tone="danger" role="alert">{error}</div>{/if}
 </div>

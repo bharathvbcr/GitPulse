@@ -98,6 +98,19 @@ fn is_off(value: &Value) -> Result<(), String> {
     }
 }
 
+/// A switch that sends code to a model. Whether to send it is the person's
+/// choice: a policy can forbid it but never make it.
+fn is_sending_off(value: &Value) -> Result<(), String> {
+    match typed::<bool>(value) {
+        Ok(false) => Ok(()),
+        Ok(true) => Err(
+            "can only be locked to false: a policy cannot choose to send a person's code to a model"
+                .into(),
+        ),
+        Err(_) => Err("expected false".into()),
+    }
+}
+
 fn is_guard_mode(value: &Value) -> Result<(), String> {
     typed::<SharedCheckoutGuardMode>(value)
         .map(drop)
@@ -233,6 +246,22 @@ pub static LOCKABLE: &[Lockable] = &[
         is_bool,
         cursor_command_gate
     ),
+    field!(
+        "manvi_pr_review",
+        "Pull request reviews by Manvi",
+        is_sending_off,
+        manvi_pr_review
+    ),
+    // The file has one entry for each repository it is on in, so `false` in a
+    // policy is "in none".
+    Lockable {
+        path: "ai_review_ended_runs",
+        label: "Automatic AI review of finished agent runs",
+        validate: is_sending_off,
+        apply: |cfg, _| cfg.ai_review_ended_runs.clear(),
+        unchanged: |current, next| current.ai_review_ended_runs == next.ai_review_ended_runs,
+        restore: |next, own, _| next.ai_review_ended_runs = own.ai_review_ended_runs.clone(),
+    },
     Lockable {
         path: "agent_starts.hold_to_caller",
         label: "Agents held to the permissions of the agent that starts them",

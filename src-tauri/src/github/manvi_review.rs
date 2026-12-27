@@ -102,6 +102,9 @@ pub(crate) fn review_pull_request(
     consent: bool,
     confirmed: &ManviReviewTarget,
 ) -> Result<ManviReview, CommandError> {
+    if crate::enterprise_policy::locks::active().is_locked("manvi_pr_review") {
+        return Err(MANAGED_OFF.into());
+    }
     require_consent(consent, crate::tool_config::manvi_pr_review())?;
     // Read once: the model compared with the confirmed one is the model the
     // worker is started for.
@@ -128,6 +131,10 @@ pub(crate) fn review_pull_request(
             .map_err(|error| error.message.into())
     })
 }
+
+/// A policy can lock the setting to "off" only.
+const MANAGED_OFF: &str =
+    "Your organization's policy turns off pull request reviews by Manvi. Nothing was sent.";
 
 fn require_consent(consent: bool, setting_on: bool) -> Result<(), CommandError> {
     if !setting_on {
@@ -580,6 +587,22 @@ mod tests {
         }
         let kept = pull(&secret, "changed");
         assert!(run(&kept, &local(), answer(&kept, LOOPBACK)).1.is_some());
+    }
+
+    #[test]
+    fn a_policy_that_locks_the_setting_off_refuses_before_anything_is_read() {
+        use crate::enterprise_policy::{locks::with_policy, parse_policy, PolicyLoadOutcome};
+        let lock = PolicyLoadOutcome::Loaded {
+            policy: parse_policy(r#"{"locked_tool_config":{"manvi_pr_review":false}}"#).unwrap(),
+            path: "/etc/waylode/policy.json".into(),
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let state = crate::workbench::WorkbenchState::for_profile(&dir.path().join("p.sqlite"));
+        let target = ManviReviewTarget::of(&claude());
+        let refused = with_policy(&lock, || {
+            review_pull_request(&state, "/nowhere", 7, "head", true, &target).unwrap_err()
+        });
+        assert_eq!(refused.message(), MANAGED_OFF);
     }
 
     #[test]

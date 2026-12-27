@@ -83,6 +83,8 @@ describe("one run's AI review", () => {
   it("is off until read as on, says it decides nothing, and stops polling when closed", () => {
     const panel = read("../components/AttemptAiReview.svelte");
     expect(panel).toContain("checked={view?.automatic != null}");
+    expect(panel).toContain('settingRestriction($enterprisePolicyStore.status, "ai_review_ended_runs")');
+    expect(panel).toContain('disabled={managed !== "" || busy');
     expect(panel).toContain("AI findings never allow or block a merge.");
     expect(panel).toContain("isPending(view) ? setTimeout(");
     expect(panel).toContain("if (timer !== null) clearTimeout(timer);");
