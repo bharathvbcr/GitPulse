@@ -16,7 +16,8 @@ released version needs a heading of the form `## [x.y.z] - YYYY-MM-DD` (or
 - **Stop agents at your spend caps.** The spend circuit breakers only turned an
   indicator red. **Settings → Agents → Stop agents at these caps**, off by default,
   now refuses new agent runs and follow-ups, and an agent's commands and file edits,
-  once a cap is reached. Bypass mode does not waive it. Costs are estimates from the
+  once a cap is reached. Bypass mode does not waive it. A Mavi
+  thread takes no further turn then, and says why. Costs are estimates from the
   usage read so far. The caps can also be changed with no repository open. While it
   is on, Manvi is also given the caps for its own Claude calls.
 - **A Mavi thread can hand work to other Mavi threads.** Once you allow it, its agent

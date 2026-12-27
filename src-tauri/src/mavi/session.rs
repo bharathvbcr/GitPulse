@@ -559,6 +559,9 @@ pub(crate) struct Session {
     /// (`super::alerts`). Its own lock, taken before `core` and held while
     /// offering, so the hub hears status changes in the order they happened.
     alert: Mutex<super::alerts::Tracker>,
+    /// What the spend caps already said in the timeline, so a notice is not
+    /// repeated with every turn nor a refusal with every try of the host.
+    spend_said: Mutex<HashSet<String>>,
     /// Ending the local ssh does not end the agent on the host when the link is
     /// down, so the host is asked too ([`Session::end_on_host`]).
     remote_end: Mutex<Option<RemoteEnd>>,
@@ -1212,6 +1215,7 @@ impl Session {
             #[cfg(test)]
             judge: Mutex::new(None),
             alert: Mutex::new(super::alerts::Tracker::default()),
+            spend_said: Mutex::default(),
             remote_end: Mutex::new(None),
             commands_unchecked: std::sync::atomic::AtomicBool::new(false),
             emit,
@@ -1385,6 +1389,7 @@ impl Session {
             #[cfg(test)]
             judge: Mutex::new(None),
             alert: Mutex::new(super::alerts::Tracker::default()),
+            spend_said: Mutex::default(),
             remote_end: Mutex::new(None),
             commands_unchecked: std::sync::atomic::AtomicBool::new(false),
             emit,
@@ -2014,6 +2019,7 @@ impl Session {
                     .into(),
             );
         }
+        self.hold_to_spend_caps(host.is_none())?;
         let (line, timeline_attachments) = match &self.target {
             MaviTarget::Local { root } => {
                 wire::user_message_with_attachments(&to_agent, attachments, Some(root.as_str()))?
@@ -2095,6 +2101,61 @@ impl Session {
             }
             None | Some(Ok(Ok(())) | Err(RecvTimeoutError::Timeout)) => Ok(u64::from(turn)),
         }
+    }
+
+    /// Refuses a turn the spend caps don't allow, before anything is copied or
+    /// sent for it, and says so in the timeline. Off unless the person turned on
+    /// stopping agents at the caps. Holds no lock while it reads the usage.
+    fn hold_to_spend_caps(&self, by_person: bool) -> Result<(), String> {
+        let (conversation, cost) = {
+            let core = self.core.lock().unwrap_or_else(|p| p.into_inner());
+            if let Err(busy) = Self::may_start_turn(&core) {
+                drop(core);
+                // Refused here when there are caps to hold it to: the running
+                // turn may end before the caller looks again, and this one
+                // would then start unchecked. Otherwise the caller says why.
+                return if super::spend_gate::applies() {
+                    Err(busy)
+                } else {
+                    Ok(())
+                };
+            }
+            let conversation = core
+                .conversation_id
+                .clone()
+                .or_else(|| self.resumed.clone())
+                .unwrap_or_else(|| self.id.clone());
+            (conversation, core.cost_usd)
+        };
+        let answer = super::spend_gate::check(&self.target, &conversation, cost, by_person);
+        let mut said = self.spend_said.lock().unwrap_or_else(|p| p.into_inner());
+        let (reason, advisory, new) = match &answer {
+            Ok(None) => (None, true, false),
+            Ok(Some(why)) => (Some(why.clone()), true, said.insert(why.clone())),
+            Err(refusal) => (
+                Some(refusal.reason.clone()),
+                false,
+                said.insert(refusal.code.to_owned()) || by_person,
+            ),
+        };
+        if answer.is_ok() {
+            // Said again when a later turn is refused.
+            said.remove(crate::insights::spend::TRIPPED);
+            said.remove(crate::insights::spend::UNREADABLE);
+        }
+        drop(said);
+        if new {
+            self.note(
+                "mavi_guardrail_refusal",
+                json!({
+                    "kind": "spend_breaker",
+                    "reason": reason,
+                    "advisory": advisory,
+                    "at": now_ms(),
+                }),
+            );
+        }
+        answer.map(drop).map_err(|refusal| refusal.reason)
     }
 
     /// Opens the next turn, unless the thread moved on while its worktree was
@@ -4142,6 +4203,103 @@ mod tests {
             .flat_map(|(_, v)| v["entries"].as_array().cloned().unwrap_or_default())
             .map(|e| serde_json::from_str(e["line"].as_str().unwrap()).unwrap_or(Value::Null))
             .collect()
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_reached_spend_cap_refuses_a_turn_before_anything_reaches_the_agent() {
+        let serial = crate::test_support::env::env_serial();
+        let config = tempfile::tempdir().unwrap();
+        let _env = crate::test_support::env::bind_env(&serial)
+            .set(
+                crate::tool_config::TOOL_CONFIG_ENV,
+                config.path().join("tools.json"),
+            )
+            .invalidating(crate::tool_config::invalidate_cache);
+        let caps = |enforce: bool| {
+            crate::insights::spend::save_breaker_config_in_dir(
+                config.path(),
+                &crate::insights::spend::SpendBreakerConfig {
+                    enabled: true,
+                    daily_cap_usd: None,
+                    session_cap_usd: Some(0.05),
+                    enforce,
+                },
+            )
+            .unwrap();
+        };
+        caps(false);
+        let dir = tempfile::tempdir().unwrap();
+        let mut command = Command::new("sh");
+        command
+            .args([
+                "-c",
+                r#"while read line; do
+echo "$line" >> got
+echo '{"type":"result","subtype":"success","total_cost_usd":0.1}'
+done"#,
+            ])
+            .current_dir(dir.path());
+        let (emit, seen) = collector();
+        let session = Session::spawn(
+            "t".into(),
+            MaviTarget::Local {
+                root: dir.path().to_string_lossy().into_owned(),
+            },
+            "ask".into(),
+            None,
+            command,
+            emit,
+            super::super::history::History::default(),
+        )
+        .unwrap();
+        let got = || {
+            std::fs::read_to_string(dir.path().join("got"))
+                .unwrap_or_default()
+                .lines()
+                .count()
+        };
+        let idle_after = |turns: usize| {
+            crate::test_support::wait_until(Duration::from_secs(10), || {
+                got() == turns && session.summary().phase == MaviPhase::Idle
+            })
+        };
+        // Caps that only colour the indicator refuse nothing.
+        session.send("one").unwrap();
+        assert!(idle_after(1));
+        session.send("two").unwrap();
+        assert!(idle_after(2));
+
+        caps(true);
+        let why = session.send("three").unwrap_err();
+        assert!(why.contains("per-session AI spend cap"), "{why}");
+        // The host's own tries are refused too, without a line for each.
+        assert!(session.send_between_turns("four").is_err());
+        assert!(session
+            .send_delegation_results("five", &|| panic!("nothing is begun"))
+            .is_err());
+        let summary = session.summary();
+        assert_eq!((summary.turns, summary.phase), (2, MaviPhase::Idle));
+        let refusals = || {
+            lines_of(&seen.lock().unwrap())
+                .into_iter()
+                .filter(|line| line["type"] == "mavi_guardrail_refusal")
+                .collect::<Vec<_>>()
+        };
+        assert!(crate::test_support::wait_until(
+            Duration::from_secs(10),
+            || !refusals().is_empty()
+        ));
+
+        caps(false);
+        session.send("six").unwrap();
+        assert!(idle_after(3), "only the sent turns reached the agent");
+        let refusals = refusals();
+        assert_eq!(refusals.len(), 1, "{refusals:?}");
+        assert_eq!(refusals[0]["kind"], "spend_breaker");
+        assert_eq!(refusals[0]["advisory"], false);
+        assert_eq!(refusals[0]["reason"], why.as_str());
+        session.stop();
     }
 
     /// A fake agent that asks `AskUserQuestion` (two questions, one multi

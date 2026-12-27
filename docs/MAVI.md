@@ -454,6 +454,13 @@ Mavi view (Svelte)                       Rust host (src-tauri/src/mavi)
   the person, and Allow waits until the check is done. A check that could not
   run, and a request that names no command or file, say so. Only what the agent
   asks about is judged: in a mode where it does not ask, nothing is.
+- **Spend caps.** With **Settings → Agents → Stop agents at these caps** on (off by
+  default), a thread's next turn is refused once its repository's daily cap or the
+  thread's per-session cap is reached, and the thread says why; what you wrote stays
+  in the composer. A running turn is not cut off here. The cost the agent itself
+  reports counts too. An SSH thread is held only to the per-session cap, by that
+  cost, and says that the daily cap isn't checked. A Codex or ACP agent may report
+  no cost.
 - **Answers are the host's.** The page sends a request id and allow or deny.
   The host echoes back the input the agent proposed, from the request it
   received, so what was shown is what runs. There is no "allow for the session":

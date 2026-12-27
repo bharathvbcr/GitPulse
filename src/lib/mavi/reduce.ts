@@ -988,6 +988,12 @@ function onMavi(state: ThreadState, line: Json): void {
       if (text) push(state, { kind: "notice", id: `n${uid(state)}`, turn: state.turn, tone: "warn", text });
       break;
     }
+    case "mavi_guardrail_refusal": {
+      const text = str(line.reason)?.trim();
+      const tone = line.advisory === true ? "warn" : "error";
+      if (text) push(state, { kind: "notice", id: `n${uid(state)}`, turn: state.turn, tone, text });
+      break;
+    }
     case "mavi_truncated":
       push(state, { kind: "notice", id: `n${uid(state)}`, turn: state.turn, tone: "warn", text: `A ${num(line.bytes) ?? "very large"}-byte line from the agent was too long to show.` });
       break;

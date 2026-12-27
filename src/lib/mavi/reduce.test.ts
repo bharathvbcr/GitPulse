@@ -120,6 +120,18 @@ describe("replay without deltas", () => {
     expect(state.items).toMatchObject([{ kind: "notice", tone: "warn", text: "Not enforced here." }]);
   });
 
+  it("shows a turn refused at the spend caps as an error, and what wasn't checked as a warning", () => {
+    const state = emptyThread();
+    const line = { type: "mavi_guardrail_refusal", kind: "spend_breaker" };
+    applyLine(state, JSON.stringify({ ...line, reason: "Cap reached.", advisory: false }), 1);
+    applyLine(state, JSON.stringify({ ...line, reason: "Not checked.", advisory: true }), 2);
+    applyLine(state, JSON.stringify(line), 3);
+    expect(state.items).toMatchObject([
+      { kind: "notice", tone: "error", text: "Cap reached." },
+      { kind: "notice", tone: "warn", text: "Not checked." },
+    ]);
+  });
+
   it("skips lines at or below the last sequence number", () => {
     const state = emptyThread();
     applyLine(state, JSON.stringify({ type: "mavi_user", text: "hi", turn: 1 }), 5);

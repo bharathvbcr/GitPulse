@@ -38,6 +38,7 @@ pub mod commands;
 pub(crate) mod delegate;
 pub mod history;
 pub mod session;
+mod spend_gate;
 pub mod ssh;
 pub mod summary;
 pub(crate) mod wire;
