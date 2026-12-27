@@ -836,16 +836,15 @@ pub(super) fn collect_site_bindings<'tree>(
     // Rust only; built lazily per block, so it costs nothing elsewhere.
     let mut binders = crate::rustlocal::Binders::new(source);
     // JS/TS/TSX only; built lazily per block to avoid O(N^2) scans on large blocks.
-    // Skip entirely when the file has no JS_ELEMENT_SLOT collection declarations.
+    // Skip entirely when the file annotates no name: an element's collection is
+    // one it declares, or a field of a name whose type another file declares.
     let has_js_elements = matches!(lang, "javascript" | "typescript" | "tsx")
-        && references.iter().any(|r| {
-            r.kind == ReferenceKind::Type
-                && r.assigned_to
-                    .as_deref()
-                    .is_some_and(|s| s.ends_with(crate::model::JS_ELEMENT_SLOT))
-        });
+        && references
+            .iter()
+            .any(|r| r.kind == ReferenceKind::Type && r.assigned_to.is_some());
     let mut js_blocks = JsBlockIndex::default();
     let is_js_ts = matches!(lang, "javascript" | "typescript" | "tsx");
+    let is_rust = lang == "rust";
     let has_js_dom_roots = is_js_ts && js_source_may_have_dom_roots(source);
     let document_imported = has_js_dom_roots && js_file_imports_name(imports, "document");
     fn dotted_root(recv: &str) -> Option<&str> {
@@ -906,8 +905,31 @@ pub(super) fn collect_site_bindings<'tree>(
                     let root = dotted_root(r.receiver_expr.as_deref()?)?;
                     Some((&r.span, root, false))
                 }),
+        )
+        .map(|(span, name, is_name)| (span, name, is_name, false))
+        // The root of a Rust chain that reads a value out of a container
+        // (`o.inner.lock().unwrap().put()`), where a shadowing binder makes it
+        // another value than the parameter of its name.
+        .chain(
+            calls
+                .iter()
+                .map(|call| (&call.span, call.receiver_expr.as_deref()))
+                .chain(
+                    references
+                        .iter()
+                        .filter(|r| r.kind == ReferenceKind::Name)
+                        .map(|r| (&r.span, r.receiver_expr.as_deref())),
+                )
+                .filter(move |_| is_rust)
+                .filter_map(|(span, receiver)| {
+                    let receiver = receiver?;
+                    let root = dotted_root(receiver).filter(|root| *root != "self")?;
+                    crate::model::rust_container_accesses(receiver)
+                        .any(|(container, ..)| container != root)
+                        .then_some((span, root, false, true))
+                }),
         );
-    for (span, name, is_name_reference) in inputs {
+    for (span, name, is_name_reference, rust_chain_root) in inputs {
         if walk_deadline_passed() {
             break;
         }
@@ -976,6 +998,7 @@ pub(super) fn collect_site_bindings<'tree>(
                             element_of,
                             lambda_param_of: None,
                             dom_type: None,
+                            holds: None,
                         });
                         break;
                     }
@@ -994,6 +1017,15 @@ pub(super) fn collect_site_bindings<'tree>(
                     if names.contains(name)
                         || with_scope_locals(scope, source, |locals| locals.contains(name))
                     {
+                        // Asked for a chain's root, which the function's own
+                        // `(scope, name)` facts type unless a nearer binder
+                        // took the name over.
+                        if rust_chain_root
+                            && scope.kind() == "function_item"
+                            && !binders.binder_shadows_param(node, name, scope)
+                        {
+                            break;
+                        }
                         // A pytest signature requests a declared fixture. Preserve
                         // that dependency at the signature only; uses in its body
                         // refer to the injected value and are still local bindings.
@@ -1085,7 +1117,9 @@ pub(super) fn collect_site_bindings<'tree>(
                             // resolver as an initializer shape, in place of the
                             // facts' guess at the same binding.
                             let mut held_by = None;
+                            let mut holds = None;
                             if lang == "rust" {
+                                holds = binders.binder_holds(node, name, scope);
                                 if let Some(stated) = binders.binder_type(node, name, scope) {
                                     declared_type = Some(stated);
                                 } else {
@@ -1132,6 +1166,7 @@ pub(super) fn collect_site_bindings<'tree>(
                                 element_of,
                                 lambda_param_of,
                                 dom_type,
+                                holds,
                             });
                             emitted_binding = true;
                         }
@@ -1163,6 +1198,7 @@ pub(super) fn collect_site_bindings<'tree>(
                     element_of,
                     lambda_param_of: None,
                     dom_type,
+                    holds: None,
                 });
             }
         }
@@ -1196,6 +1232,7 @@ pub(super) fn collect_site_bindings<'tree>(
                     element_of: None,
                     lambda_param_of: None,
                     dom_type: None,
+                    holds: None,
                 });
             }
         }
@@ -2338,8 +2375,15 @@ pub(super) fn collect_scope_locals(
         }
         // What `from this_module import *` takes, when `__all__` says: filed
         // under a scope no symbol can have (`{file}::__all__`), so a reader that
-        // asks about a real scope never sees it.
-        let all = python_all_exports(root, source);
+        // asks about a real scope never sees it. `*` there says the names
+        // are not what the list holds, and the empty name that it holds none.
+        let list = python_all_list(root, source);
+        let mut all = list.names;
+        if list.computed || facts.rebound.contains("__all__") {
+            all.insert("*".to_string());
+        } else if list.empty {
+            all.insert(String::new());
+        }
         if !all.is_empty() {
             by_scope
                 .entry(format!("{file_symbol_name}::__all__"))
@@ -4124,7 +4168,7 @@ pub(super) fn ts_new_collection_element(mut node: Node, source: &str) -> Option<
     ts_unwrap_nominal_element_type(elem, source)
 }
 
-/// Extract the collection receiver name (`nodes` or `this.nodes`) from a JS/TS
+/// Extract the collection receiver name (`nodes`, `this.nodes` or `model.nodes`) from a JS/TS
 /// collection expression, unwrapping parentheses, non-null assertions,
 /// single-spread copies (`[...nodes]`), and element-preserving array methods
 /// (`.filter`, `.slice`, `.sort`, `.reverse`, `.toSorted`, `.toReversed`).
@@ -4169,12 +4213,21 @@ fn js_collection_receiver_name(mut node: Node, source: &str) -> Option<String> {
         "member_expression" => {
             let obj = node.child_by_field_name("object")?;
             let prop = node.child_by_field_name("property")?;
-            if obj.kind() == "this" && is_js_property_ident_kind(prop.kind()) {
-                let field = get_node_text(prop, source);
-                is_js_property_ident(&field).then(|| format!("this.{field}"))
-            } else {
-                None
+            if !is_js_property_ident_kind(prop.kind()) {
+                return None;
             }
+            let field = get_node_text(prop, source);
+            let owner = match obj.kind() {
+                "this" => "this".to_string(),
+                // `model.nodes`: a field of whatever `model` is declared as,
+                // which the resolver reads across files. One level only.
+                "identifier" => {
+                    let name = get_node_text(obj, source);
+                    is_user_ident(&name).then_some(name)?
+                }
+                _ => return None,
+            };
+            is_js_property_ident(&field).then(|| format!("{owner}.{field}"))
         }
         _ => None,
     }
@@ -4318,6 +4371,11 @@ fn js_for_in_is_of(for_node: Node) -> bool {
 /// Verify that `coll` (a bare identifier referenced at `binder`) is not lexically
 /// shadowed by an untyped/non-collection local or parameter, nor declared only
 /// inside an anonymous callable whose bindings are not indexed in the outer scope.
+///
+/// For a field of a name (`model.nodes`) the question is asked of `model`, and
+/// the binding that answers has to state a type of its own: the resolver types
+/// `model` by name within the function, so one bound by a loop, by a callback or
+/// to a value nobody annotated would be read as an outer namesake.
 fn js_ts_collection_binding_valid_at<'tree>(
     binder: Node<'tree>,
     source: &str,
@@ -4327,6 +4385,10 @@ fn js_ts_collection_binding_valid_at<'tree>(
     if coll.starts_with("this.") {
         return true;
     }
+    let (coll, of_field) = match coll.split_once('.') {
+        Some((root, _)) => (root, true),
+        None => (coll, false),
+    };
     let mut current = bounded_parent(binder);
     for _ in 0..64 {
         let Some(node) = current else {
@@ -4353,6 +4415,12 @@ fn js_ts_collection_binding_valid_at<'tree>(
                     if js_node_in_anonymous_callable(decl, source) {
                         return false;
                     }
+                    if of_field {
+                        return decl.child_by_field_name("type").is_some()
+                            || decl
+                                .child_by_field_name("value")
+                                .is_some_and(|value| value.kind() == "new_expression");
+                    }
                     let has_elem = decl
                         .child_by_field_name("type")
                         .and_then(|ty| ts_type_annotation_collection_element(ty, source))
@@ -4376,6 +4444,9 @@ fn js_ts_collection_binding_valid_at<'tree>(
                     if !is_simple || callable_binding_name(node, source).is_none() {
                         return false;
                     }
+                    if of_field {
+                        return param_node.child_by_field_name("type").is_some();
+                    }
                     return param_node
                         .child_by_field_name("type")
                         .and_then(|ty| ts_type_annotation_collection_element(ty, source))
@@ -4386,7 +4457,9 @@ fn js_ts_collection_binding_valid_at<'tree>(
         }
         current = bounded_parent(node);
     }
-    true
+    // Nothing here declares it. A field of such a name (`process.argv`) has no type
+    // to read.
+    !of_field
 }
 
 /// If `callable` is an anonymous callback passed as the first argument to a
@@ -4515,6 +4588,11 @@ fn js_ts_element_of_at<'tree>(
                         }
                         _ => return None,
                     };
+                    // A module's own constant is a symbol. A site that called it a
+                    // local would hide it from the bare names that read it.
+                    if node.kind() == "program" && coll.contains('.') {
+                        return None;
+                    }
                     return js_ts_collection_binding_valid_at(decl, source, &coll, js_blocks)
                         .then_some(coll);
                 }

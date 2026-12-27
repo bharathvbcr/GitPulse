@@ -473,7 +473,7 @@ fn a_migrated_index_is_checked_and_then_stamped() {
         let (_repo, db_path, _) = build_sample_store(dir.path());
         Connection::open(&db_path)
             .expect("raw open")
-            .execute_batch(crate::v45_shape::REDUCE_V47_TO_V45)
+            .execute_batch(crate::v45_shape::REDUCE_TO_V45)
             .expect("reduce to v45");
         if damaged {
             corrupt_ask_segment(&db_path);

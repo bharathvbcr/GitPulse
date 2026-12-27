@@ -296,6 +296,10 @@ pub struct TsConfigs {
     /// The configs among `examined` that exist and could not be read, by
     /// path, with the error that stopped the read.
     pub unreadable: BTreeMap<String, String>,
+    /// The identity of the bytes of every config read. One reached only
+    /// through `extends` or `references` may be a file no walk admits
+    /// (`.svelte-kit/tsconfig.json`), so no file hash says that it changed.
+    pub read: BTreeMap<String, u64>,
 }
 
 /// Reads configs by repo-relative path, bounded and memoised.
@@ -304,6 +308,7 @@ struct Reader<'a> {
     cache: BTreeMap<String, Option<RawConfig>>,
     examined: BTreeSet<String>,
     unreadable: BTreeMap<String, String>,
+    read: BTreeMap<String, u64>,
 }
 
 impl Reader<'_> {
@@ -314,6 +319,8 @@ impl Reader<'_> {
         let source = match crate::gomod::read_manifest(self.repo, rel_path, MAX_CONFIG_BYTES) {
             crate::gomod::ManifestRead::Read(source) => {
                 self.examined.insert(rel_path.to_string());
+                self.read
+                    .insert(rel_path.to_string(), crate::source_identity(&source));
                 Some(source)
             }
             // Absent, or a directory or an oversized file passed over the way
@@ -490,6 +497,7 @@ pub fn build_ts_projects(repo: &RepoReader, found: &[String]) -> TsConfigs {
         cache: BTreeMap::new(),
         examined: BTreeSet::new(),
         unreadable: BTreeMap::new(),
+        read: BTreeMap::new(),
     };
     let mut projects = Vec::new();
     for rel_path in found.iter().filter(|path| governs_its_directory(path)) {
@@ -531,6 +539,7 @@ pub fn build_ts_projects(repo: &RepoReader, found: &[String]) -> TsConfigs {
         projects,
         examined: reader.examined,
         unreadable: reader.unreadable,
+        read: reader.read,
     }
 }
 

@@ -639,6 +639,40 @@ impl DiscoveryCoverage {
     }
 }
 
+/// Whether `reason` says only that some files cannot be read in full, so
+/// building again with this binary would leave the same reason behind.
+///
+/// Reads the sentence [`ExtractionCoverage::degraded_reason`] writes, as the
+/// store carries it (`partial: ...`): that string is all a status payload
+/// keeps. Every clause has to be one of the permanent ones. A clause this does
+/// not know, a file discovery refused or the parse budget cut (the next build
+/// tries those again) or a reason joined on by another check answers `false`,
+/// which keeps the advice to rebuild.
+pub fn is_only_unreadable_corpus(reason: &str) -> bool {
+    let Some(clauses) =
+        reason.strip_prefix("partial: call extraction did not cover the whole corpus: ")
+    else {
+        return false;
+    };
+    clauses
+        .split("; ")
+        .enumerate()
+        .all(|(at, clause)| match at {
+            0 => {
+                clause.contains(", 0 refused by discovery and never read at all")
+                    && clause.ends_with("dead-code and unwired findings are a lower bound")
+            }
+            _ => {
+                clause.starts_with("findings are capped below the confident tier only for ")
+                    || clause == "findings in every language are capped below the confident tier"
+                    || clause.ends_with(" remain eligible for it")
+                    || clause.contains(" file(s) in a language with no call extractor at all ")
+                    || clause.contains(" listed under `partial_parse` parsed with ")
+                    || clause.contains(" were skipped for exceeding the source size limit")
+            }
+        })
+}
+
 impl ExtractionCoverage {
     /// Whether every file in the corpus had its calls looked for.
     ///
@@ -3469,77 +3503,54 @@ fn resolve_rust_mod_file<'a>(
     known_files.get(as_mod.as_str()).copied()
 }
 
-/// Rust files declared exclusively via `#[cfg(test)] mod <name>;` (and any
-/// submodules nested inside them). These files do not carry `#[cfg(test)]`
-/// internally, so their test scope must be propagated from their parent module.
-fn rust_cfg_test_mod_files(extractions: &[Extraction]) -> HashSet<String> {
-    let known_rust: HashSet<&str> = extractions
-        .iter()
-        .filter(|e| e.language == "rust")
-        .map(|e| e.file_path.as_str())
-        .collect();
-    if known_rust.is_empty() {
+/// Rust files only a test build compiles: every `mod` declaration that mounts
+/// one is under `#[cfg(test)]`, or is written in a file of this set. The file
+/// itself does not say so, so the scope has to come from its parents.
+pub(crate) fn rust_cfg_test_mod_files(extractions: &[Extraction]) -> HashSet<String> {
+    const TEST_SCOPED: &str = "#[cfg(test)] ";
+    let rust = || extractions.iter().filter(|ext| ext.language == "rust");
+    let is_test_scoped = |raw_import: &str| raw_import.trim_start().starts_with(TEST_SCOPED);
+    if !rust().any(|ext| {
+        ext.imports
+            .iter()
+            .any(|import| is_test_scoped(&import.raw_import))
+    }) {
         return HashSet::new();
     }
-    let by_path: HashMap<&str, &Extraction> = extractions
-        .iter()
-        .filter(|e| e.language == "rust")
-        .map(|e| (e.file_path.as_str(), e))
-        .collect();
-
-    let mut cfg_test_targets: HashSet<&str> = HashSet::new();
-    let mut non_test_targets: HashSet<&str> = HashSet::new();
-
-    for ext in extractions.iter().filter(|e| e.language == "rust") {
-        for imp in &ext.imports {
-            let trimmed = imp.raw_import.trim_start();
-            let is_cfg_test_mod = trimmed.starts_with("#[cfg(test)] ");
-            let is_plain_mod = !is_cfg_test_mod
-                && (trimmed.starts_with("mod ")
-                    || trimmed.starts_with("pub mod ")
-                    || trimmed.starts_with("pub("));
-            if !is_cfg_test_mod && !is_plain_mod {
+    let known: HashSet<&str> = rust().map(|ext| ext.file_path.as_str()).collect();
+    // Mounted file -> the files declaring it, and whether the declaration is
+    // itself test-only; and the other way round.
+    let mut mounts: HashMap<&str, Vec<(&str, bool)>> = HashMap::new();
+    let mut children: HashMap<&str, Vec<&str>> = HashMap::new();
+    for ext in rust() {
+        let parent = ext.file_path.as_str();
+        for import in &ext.imports {
+            if rust_mod_declaration_name(&import.raw_import).is_none() {
                 continue;
             }
-            if let Some(target) =
-                resolve_rust_mod_file(&ext.file_path, &imp.module_specifier, &known_rust)
-            {
-                if is_cfg_test_mod {
-                    cfg_test_targets.insert(target);
-                } else if is_plain_mod && imp.raw_import.contains("mod ") {
-                    non_test_targets.insert(target);
-                }
+            if let Some(target) = resolve_rust_mod_file(parent, &import.module_specifier, &known) {
+                mounts
+                    .entry(target)
+                    .or_default()
+                    .push((parent, is_test_scoped(&import.raw_import)));
+                children.entry(parent).or_default().push(target);
             }
         }
     }
-
-    // Only mark files that are not also mounted as non-test modules elsewhere.
-    let mut result: HashSet<String> = cfg_test_targets
-        .into_iter()
-        .filter(|target| !non_test_targets.contains(target))
-        .map(str::to_string)
-        .collect();
-
-    // Propagate transitively to child `mod` files declared inside a test module.
-    let mut queue: Vec<String> = result.iter().cloned().collect();
-    while let Some(file) = queue.pop() {
-        let Some(ext) = by_path.get(file.as_str()) else {
+    let mut test_only: HashSet<&str> = HashSet::new();
+    let mut pending: Vec<&str> = mounts.keys().copied().collect();
+    while let Some(file) = pending.pop() {
+        if test_only.contains(file)
+            || !mounts[file]
+                .iter()
+                .all(|(parent, test_scoped)| *test_scoped || test_only.contains(parent))
+        {
             continue;
-        };
-        for imp in &ext.imports {
-            if !imp.raw_import.contains("mod ") {
-                continue;
-            }
-            if let Some(target) =
-                resolve_rust_mod_file(&ext.file_path, &imp.module_specifier, &known_rust)
-            {
-                if !non_test_targets.contains(target) && result.insert(target.to_string()) {
-                    queue.push(target.to_string());
-                }
-            }
         }
+        test_only.insert(file);
+        pending.extend(children.get(file).into_iter().flatten().copied());
     }
-    result
+    test_only.into_iter().map(str::to_string).collect()
 }
 
 /// The symbols of one file, as a `pub use` of a module written in it finds them.
@@ -6409,5 +6420,59 @@ UNUSED_CONST = 42
                     && r.contains("scope `all_unexported`")),
             "python module constant must be capped with scope-specific reason: {constant:?}"
         );
+    }
+
+    /// Read against the sentence itself, so a clause reworded there and not in
+    /// `is_only_unreadable_corpus` fails here instead of bringing the advice to
+    /// rebuild back.
+    #[test]
+    fn only_a_reason_another_build_would_repeat_is_an_unreadable_corpus() {
+        let every_permanent_clause = ExtractionCoverage {
+            parse_failed_files: 2,
+            pattern_recovered_files: 23,
+            call_blind_files: 4,
+            partial_parse_files: 5,
+            partial_parse_listed_files: 11,
+            over_limit_files: 1,
+            ..ExtractionCoverage::default()
+        };
+        let stored = |coverage: &ExtractionCoverage| {
+            format!("partial: {}", coverage.degraded_reason().expect("degraded"))
+        };
+        let reason = stored(&every_permanent_clause);
+        assert!(is_only_unreadable_corpus(&reason), "{reason}");
+
+        // Per-language counts spell the confident-tier clause the other way.
+        let mut scoped = every_permanent_clause.clone();
+        scoped.covered_by_language = [("go".to_string(), 40), ("shell".to_string(), 9)].into();
+        scoped.blind_by_language = [("shell".to_string(), 23)].into();
+        let reason = stored(&scoped);
+        assert!(reason.contains("only for"), "{reason}");
+        assert!(is_only_unreadable_corpus(&reason), "{reason}");
+
+        // The next build retries a budget refusal.
+        let retried = ExtractionCoverage {
+            budget_refused_files: 1,
+            ..every_permanent_clause.clone()
+        };
+        assert!(!is_only_unreadable_corpus(&stored(&retried)));
+        // And walks again for a file discovery could not reach.
+        let refused = ExtractionCoverage {
+            discovery_refused_files: 1,
+            ..every_permanent_clause.clone()
+        };
+        assert!(!is_only_unreadable_corpus(&stored(&refused)));
+
+        // Anything this did not write, before or after, keeps its remedy.
+        let reason = stored(&every_permanent_clause);
+        for other in [
+            format!("{reason}; budget-degraded: 1 file(s) refused for the parse budget"),
+            format!("resolver epoch unverified; {reason}"),
+            format!("timeout: {reason}"),
+            "partial".to_string(),
+            String::new(),
+        ] {
+            assert!(!is_only_unreadable_corpus(&other), "{other}");
+        }
     }
 }

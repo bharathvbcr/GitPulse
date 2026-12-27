@@ -911,17 +911,8 @@ impl Resolver {
         if self.python_dynamic_all.contains(&module) {
             return true;
         }
-        let all_key = format!("{module}::__all__");
-        let lowest = (module.clone(), all_key.clone(), String::new());
-        let has_all = self
-            .scope_locals
-            .range(lowest..)
-            .next()
-            .is_some_and(|(path, scope, _)| *path == module && *scope == all_key);
-        if has_all {
-            return self
-                .scope_locals
-                .contains(&(module, all_key, name.to_string()));
+        if let Some(listed) = self.python_literal_all(&module) {
+            return listed.contains(name);
         }
         if name.starts_with('_') {
             return false;
@@ -931,6 +922,23 @@ impl Resolver {
             .is_some_and(|bound| bound.contains_key(name) || bound.contains_key("*"))
             || self.python_declares_at_file_level(&module, name)
             || self.file_scope_declares(&module, name)
+    }
+
+    /// The names the `__all__` of the indexed module `file` lists, when it is a
+    /// literal list. `None` when the module has none, or computes it.
+    pub(super) fn python_literal_all(&self, file: &str) -> Option<BTreeSet<&str>> {
+        if self.python_dynamic_all.contains(file) {
+            return None;
+        }
+        let all_key = format!("{file}::__all__");
+        let lowest = (file.to_string(), all_key.clone(), String::new());
+        let listed: BTreeSet<&str> = self
+            .scope_locals
+            .range(lowest..)
+            .take_while(|(path, scope, _)| *path == file && *scope == all_key)
+            .map(|(_, _, name)| name.as_str())
+            .collect();
+        (!listed.is_empty()).then_some(listed)
     }
 
     /// Whether `file` binds `name` more than once at module scope — two
@@ -1814,72 +1822,53 @@ impl Resolver {
     }
 }
 
-/// Whether a Python module's `__all__` is anything but the one literal list the
-/// extractor reads names from.
+/// Whether a Python module's `__all__` is anything but the literal list the
+/// extractor reads names from, so that `import *` may take any name the module
+/// binds.
 ///
-/// The extractor files the strings of a literal `__all__ = [..]` (and `+= [..]`)
-/// as locals of the scope `{file}::__all__`, and keeps nothing of any other
-/// way to build the list, so a reader of those names alone would take a
-/// module whose list is also extended by a call as exporting only the
-/// literal part. The other ways are each recorded under another fact:
+/// The extractor files the strings of a module-scope `__all__ = [..]` (and `+=
+/// [..]`) as locals of the scope `{file}::__all__`, with `*` beside them when a
+/// statement gives the list anything else. Three ways to change the list are
+/// recorded under other facts:
 ///
-/// * a call or comprehension on the right of `=` / `+=` is a reference assigned
-///   to `__all__`, and a concatenation of literals is one too (its strings
-///   become `EntryName` references assigned to it);
-/// * `__all__.extend(..)`, `.append(..)` and every other method on it is a
-///   call whose receiver is `__all__`;
-/// * `other.__all__` read at module level is a `Name` with a receiver;
+/// * `__all__.extend(..)`, `.append(..)` and every other mutating method on it
+///   is a call whose receiver is `__all__`;
 /// * a `def __all__` or `class __all__` is a symbol of that name, whose
 ///   locals share the `{file}::__all__` scope key with the literal list;
-/// * the extractor reads those names from the source *text*, wherever
-///   `__all__ = [..]` is written: a docstring, a function body or a class body
-///   file names under the same key. A name with no string literal at module
-///   level is therefore not a name a module-level `__all__` lists;
-/// * the string `"__all__"` written anywhere (`globals()["__all__"]`,
-///   `setattr(module, "__all__", ..)`) is the list being read or set by name.
+/// * the string `"__all__"` as a key of `globals()` or an argument of
+///   `setattr` is the list being read or set by name.
 ///
-/// Any of them means `import *` may take any name the module binds.
+/// A file whose parse may have lost declarations may have lost part of the list.
 pub(super) fn python_all_is_dynamic(ext: &Extraction) -> bool {
     let all_scope = format!("{}::__all__", ext.file_path);
-    ext.scope_locals.iter().any(|(scope, name)| {
-        *scope == all_scope
-            && !ext.literals.iter().any(|literal| {
-                literal.value == *name && literal.enclosing_qualified_name.is_empty()
-            })
-    }) || ext.symbols.iter().any(|symbol| {
-        symbol.name == "__all__"
-            && matches!(symbol.kind, SymbolKind::Function | SymbolKind::Class)
-            && symbol.parent_symbol.as_deref() == Some(ext.file_path.as_str())
-    }) || ext.references.iter().any(|reference| {
-        reference.enclosing_symbol.is_none()
-            && (reference.assigned_to.as_deref() == Some("__all__")
-                // `other.__all__` read at module level and handed to no call
-                // (`['x'] + other.__all__`) is an operand of the list being
-                // built; one inside a call (`len(os.__all__)`,
-                // `os.__all__.copy()`) is a read of someone else's list.
-                || (reference.kind == ReferenceKind::Name
-                    && reference.name == "__all__"
-                    && reference.receiver_expr.is_some()
-                    && !ext.calls.iter().any(|call| {
-                        call.span.start_byte <= reference.span.start_byte
-                            && reference.span.end_byte <= call.span.end_byte
-                    })))
-    }) || ext.calls.iter().any(|call| {
-        // A mutating method on the bare name `__all__`, from any scope: a
-        // function the module runs at import can append to it as well as the
-        // module body can. `globals()["__all__"].append(..)` spells the
-        // receiver around it. `os.__all__`, `my__all__` and a read such as
-        // `__all__.__len__()` are not mutations of this module's list.
-        const MUTATORS: [&str; 9] = [
-            "append", "extend", "insert", "remove", "pop", "clear", "sort", "reverse", "__iadd__",
-        ];
-        call.receiver_expr.as_deref().is_some_and(|receiver| {
-            (receiver == "__all__"
-                || (receiver.starts_with("globals()[")
-                    && (receiver.contains("\"__all__\"") || receiver.contains("'__all__'"))))
-                && MUTATORS.contains(&call.callee_name.as_str())
+    ext.parse_outcome.may_have_lost_declarations()
+        || ext
+            .scope_locals
+            .iter()
+            .any(|(scope, name)| name == "*" && *scope == all_scope)
+        || ext.symbols.iter().any(|symbol| {
+            symbol.name == "__all__"
+                && matches!(symbol.kind, SymbolKind::Function | SymbolKind::Class)
+                && symbol.parent_symbol.as_deref() == Some(ext.file_path.as_str())
         })
-    }) || python_all_named_by_string(ext)
+        || ext.calls.iter().any(|call| {
+            // A mutating method on the bare name `__all__`, from any scope: a
+            // function the module runs at import can append to it as well as the
+            // module body can. `globals()["__all__"].append(..)` spells the
+            // receiver around it. `os.__all__`, `my__all__` and a read such as
+            // `__all__.__len__()` are not mutations of this module's list.
+            const MUTATORS: [&str; 9] = [
+                "append", "extend", "insert", "remove", "pop", "clear", "sort", "reverse",
+                "__iadd__",
+            ];
+            call.receiver_expr.as_deref().is_some_and(|receiver| {
+                (receiver == "__all__"
+                    || (receiver.starts_with("globals()[")
+                        && (receiver.contains("\"__all__\"") || receiver.contains("'__all__'"))))
+                    && MUTATORS.contains(&call.callee_name.as_str())
+            })
+        })
+        || python_all_named_by_string(ext)
 }
 
 /// Whether the string `"__all__"` is the key of `globals()[..]` or the

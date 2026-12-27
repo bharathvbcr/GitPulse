@@ -1,5 +1,33 @@
 use super::*;
 
+/// One file's spans in order of their starts, asked which lie inside another.
+///
+/// Every module-level declaration asks what its own span holds. Scanning the
+/// file for each costs the square of a long run of `const b = a;`.
+struct SpanIndex<'a, T> {
+    by_start: Vec<(&'a Span, &'a T)>,
+}
+
+impl<'a, T> SpanIndex<'a, T> {
+    fn new(items: impl Iterator<Item = (&'a Span, &'a T)>) -> Self {
+        let mut by_start: Vec<_> = items.collect();
+        by_start.sort_by_key(|(span, _)| span.start_byte);
+        Self { by_start }
+    }
+
+    /// The items whose span starts and ends inside `outer`, by start.
+    fn within<'i>(&'i self, outer: &'i Span) -> impl Iterator<Item = &'a T> + 'i {
+        let first = self
+            .by_start
+            .partition_point(|(span, _)| span.start_byte < outer.start_byte);
+        self.by_start[first..]
+            .iter()
+            .take_while(|(span, _)| span.start_byte <= outer.end_byte)
+            .filter(|(span, _)| span.end_byte <= outer.end_byte)
+            .map(|(_, item)| *item)
+    }
+}
+
 #[derive(Clone, Copy)]
 pub(super) enum CallTypeArgs<'a> {
     Kotlin(&'a devmap_extract::model::KotlinCallTypeArg),
@@ -135,6 +163,43 @@ impl Resolver {
                 }
             }
         }
+        if declarations.is_empty() {
+            return;
+        }
+        // Members are read only for a value import, which Go does not have —
+        // and a Go declaration's span may be the whole file, which would make
+        // every symbol in it a member.
+        let member_spans = (ext.language != "go").then(|| {
+            let symbols = SpanIndex::new(ext.symbols.iter().map(|symbol| (&symbol.span, symbol)));
+            let reads = SpanIndex::new(
+                ext.references
+                    .iter()
+                    .filter(|reference| {
+                        reference.enclosing_symbol.is_none()
+                            && reference.receiver_expr.is_none()
+                            && matches!(reference.kind, ReferenceKind::Name)
+                    })
+                    .map(|reference| (&reference.span, reference)),
+            );
+            (symbols, reads)
+        });
+        // The constructions and calls assigned to each declared name, in the
+        // order the file's references hold them.
+        let mut assigned: std::collections::HashMap<&str, Vec<&ExtractedReference>> =
+            std::collections::HashMap::new();
+        for reference in &ext.references {
+            if !matches!(
+                reference.kind,
+                ReferenceKind::Constructor | ReferenceKind::Call
+            ) {
+                continue;
+            }
+            if let Some(bound) = reference.assigned_to.as_deref() {
+                if declarations.contains_key(bound) {
+                    assigned.entry(bound).or_default().push(reference);
+                }
+            }
+        }
         let calls = CallIndex::new(&ext.calls);
         for (name, spans) in declarations {
             // Two module-level declarations of one name: the type is whichever
@@ -142,49 +207,26 @@ impl Resolver {
             let [span] = spans.as_slice() else {
                 continue;
             };
-            let within = |inner: &Span| {
-                inner.start_byte >= span.start_byte && inner.end_byte <= span.end_byte
-            };
             // What the declaration itself spells: methods written inside it,
             // and names it reads at module scope (`{ get, post }`). A name read
             // inside one of those methods' bodies has an enclosing symbol and
             // is not a member.
-            let members: BTreeSet<String> = ext
-                .symbols
-                .iter()
-                .filter(|symbol| symbol.name != name && within(&symbol.span))
-                .map(|symbol| symbol.name.clone())
-                .chain(
-                    ext.references
-                        .iter()
-                        .filter(|reference| {
-                            reference.enclosing_symbol.is_none()
-                                && reference.receiver_expr.is_none()
-                                && matches!(reference.kind, ReferenceKind::Name)
-                                && within(&reference.span)
-                        })
-                        .map(|reference| reference.name.clone()),
-                )
-                .collect();
-            // Members are read only for a value import, which Go does not have
-            // — and a Go declaration's span may be the whole file, which would
-            // make every symbol in it a member.
-            if !members.is_empty() && ext.language != "go" {
-                self.module_value_members
-                    .insert((ext.file_path.clone(), name.to_string()), members);
+            if let Some((symbols, reads)) = &member_spans {
+                let members: BTreeSet<String> = symbols
+                    .within(span)
+                    .filter(|symbol| symbol.name != name)
+                    .map(|symbol| symbol.name.clone())
+                    .chain(reads.within(span).map(|reference| reference.name.clone()))
+                    .collect();
+                if !members.is_empty() {
+                    self.module_value_members
+                        .insert((ext.file_path.clone(), name.to_string()), members);
+                }
             }
             let mut earliest: Option<(usize, &ExtractedReference)> = None;
             let mut tied = false;
             let mut reassigned = false;
-            for reference in &ext.references {
-                if reference.assigned_to.as_deref() != Some(name)
-                    || !matches!(
-                        reference.kind,
-                        ReferenceKind::Constructor | ReferenceKind::Call
-                    )
-                {
-                    continue;
-                }
+            for reference in assigned.get(name).into_iter().flatten().copied() {
                 let in_declaration = reference.enclosing_symbol.is_none()
                     && reference.span.start_byte >= span.start_byte
                     && reference.span.end_byte <= span.end_byte;
@@ -1123,6 +1165,42 @@ impl Resolver {
             _ => {
                 map.insert(key, type_name.to_string());
             }
+        }
+    }
+}
+
+#[cfg(test)]
+mod span_index_tests {
+    use super::*;
+
+    /// The index holds what a scan of every span finds, for nested, touching,
+    /// overlapping, empty and repeated spans alike.
+    #[test]
+    fn a_span_index_finds_what_a_scan_finds() {
+        let mut spans = Vec::new();
+        for start in (0..7).rev() {
+            for end in start..7 {
+                let span = Span {
+                    start_byte: start,
+                    end_byte: end,
+                };
+                spans.push(span.clone());
+                spans.push(span);
+            }
+        }
+        let index = SpanIndex::new(spans.iter().map(|span| (span, span)));
+        for outer in &spans {
+            let mut found: Vec<_> = index.within(outer).map(std::ptr::from_ref).collect();
+            let mut scanned: Vec<_> = spans
+                .iter()
+                .filter(|inner| {
+                    inner.start_byte >= outer.start_byte && inner.end_byte <= outer.end_byte
+                })
+                .map(std::ptr::from_ref)
+                .collect();
+            found.sort();
+            scanned.sort();
+            assert_eq!(found, scanned, "inside {outer:?}");
         }
     }
 }

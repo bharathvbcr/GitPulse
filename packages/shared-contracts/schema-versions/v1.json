@@ -1,13 +1,13 @@
 {
   "description": "Schema numbers owned by DevCouncil. Each is pinned to the crate constant by dc-parity and integration tests (devmap-cli, devmap-store, dc-store, dc-verify, dc-evidence, and dc-grep tests/schema_versions_manifest.rs); change the code and this file together. `sources` maps each `<group>.<key>` to its relative Rust file under `rust/` and `pub const` identifier so downstream parity checks (e.g. Waylode scripts/check-schema-parity.mjs) discover every format constant dynamically.",
   "devmap_store": {
-    "current_schema_version": 47,
+    "current_schema_version": 48,
     "min_reader_schema_version": 30
   },
   "devmap_formats": {
-    "extraction_schema_version": "157",
+    "extraction_schema_version": "159",
     "code_graph_schema_version": 2,
-    "resolution_reuse_epoch": "48",
+    "resolution_reuse_epoch": "50",
     "stack_lease_format": 3,
     "host_contract_version": 4,
     "csr_graph_version": 2

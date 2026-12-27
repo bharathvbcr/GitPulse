@@ -293,6 +293,8 @@ pub(crate) const STAGE2_UNRESOLVED_TEMP_PREFIX: &str = ".devmap-stage2-unresolve
 pub(crate) const STAGE2_DELTA_STATE_TEMP_PREFIX: &str = ".devmap-stage2-delta-state.";
 #[cfg(feature = "parse")]
 const RESOLVER_SNAPSHOT_TEMP_PREFIX: &str = ".devmap-resolver-snapshot.";
+#[cfg(feature = "parse")]
+pub(crate) const STAGING_DB_PREFIX: &str = ".devmap-stage-";
 
 /// Allocate a unique temporary file path in `dir`.
 #[cfg(feature = "parse")]
@@ -329,16 +331,16 @@ pub(crate) fn sweep_orphaned_build_temps(dir: &Path) {
             STAGE2_UNRESOLVED_TEMP_PREFIX,
             STAGE2_DELTA_STATE_TEMP_PREFIX,
             RESOLVER_SNAPSHOT_TEMP_PREFIX,
-            crate::payload_stage::STAGE_DB_PREFIX,
+            STAGING_DB_PREFIX,
         ],
     );
 }
 
 /// Hint the system allocator on Linux/glibc to return freed heap pages
 /// (including non-main-arena pages from short-lived streaming reader threads)
-/// back to the OS at Stage 4 sub-phase boundaries.
+/// back to the OS where a build drops much of what it holds.
 #[cfg(all(feature = "parse", target_os = "linux", target_env = "gnu"))]
-pub(crate) fn release_freed_heap_pages() {
+pub fn release_freed_heap_pages() {
     extern "C" {
         fn malloc_trim(pad: usize) -> i32;
     }
@@ -348,7 +350,7 @@ pub(crate) fn release_freed_heap_pages() {
 }
 
 #[cfg(all(feature = "parse", not(all(target_os = "linux", target_env = "gnu"))))]
-pub(crate) fn release_freed_heap_pages() {}
+pub fn release_freed_heap_pages() {}
 
 /// RAII temporary file beside the store holding a pre-encoded blob
 /// (such as the compressed `resolver_snapshot_blob`) so large buffers do not
@@ -654,7 +656,8 @@ fn sweep_orphaned_resolver_sidecar_temps(dir: &Path) {
     sweep_orphaned_temps(dir, &[RESOLVER_SIDECAR_TEMP_PREFIX]);
 }
 
-/// Remove files in `dir` named `<prefix><pid>.…` whose process is gone.
+/// Remove files in `dir` named `<prefix><pid>`, then anything but a digit,
+/// whose process is gone.
 #[cfg(feature = "parse")]
 fn sweep_orphaned_temps(dir: &Path, prefixes: &[&str]) {
     let Ok(entries) = std::fs::read_dir(dir) else {

@@ -1,5 +1,5 @@
 //! Precomputed per-generation scoped attribution buckets stored in
-//! `generation_scoped_attribution_buckets` (schema v43).
+//! `attribution_chunks` (schema v48; JSON rows since v43).
 //!
 //! Each unattributed call site (classes in [`devmap_resolve::UNATTRIBUTED_LABELS`],
 //! excluding explained classes and receiver calls whose method name no live
@@ -49,7 +49,7 @@ impl AttributionScopeKind {
     }
 }
 
-/// Lookup key for one row in `generation_scoped_attribution_buckets`.
+/// Lookup key for one bucket in `attribution_chunks`.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct ScopedBucketKey {
     pub scope_kind: AttributionScopeKind,
@@ -113,7 +113,7 @@ impl ScopedAttributionBucket {
 }
 
 /// In-memory per-generation index loaded once from
-/// `generation_scoped_attribution_buckets`.
+/// `attribution_chunks`.
 #[derive(Debug, Clone)]
 pub struct ScopedAttributionIndex {
     generation_id: u32,
@@ -494,7 +494,7 @@ fn owned_site(u: &UnresolvedReference) -> ScopedAttributionSite {
     }
 }
 
-/// Streaming builder for `generation_scoped_attribution_buckets`.
+/// Streaming builder for `attribution_chunks`.
 ///
 /// Consumes unresolved references in bounded chunks, flushing per-file buckets
 /// at the end of each chunk while accumulating `Package` and `Lang` outer

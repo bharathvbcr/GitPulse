@@ -8,6 +8,16 @@ use rusqlite::{params, Connection, Result, TransactionBehavior};
 use std::ops::{Deref, DerefMut};
 use std::sync::MutexGuard;
 
+/// Most index pages one prune merges in each full-text index.
+const FULL_TEXT_MERGE_PAGES: i64 = 500;
+
+/// Delete the labels that no dead row names.
+pub(crate) const RETIRE_DEAD_LABELS: &str = "DELETE FROM dead_labels WHERE id NOT IN (
+         SELECT exemption_reason_id FROM dead_reports WHERE exemption_reason_id IS NOT NULL
+          UNION SELECT evidence_path_id FROM dead_reports WHERE evidence_path_id IS NOT NULL
+          UNION SELECT test_reachability_id FROM dead_reports
+          WHERE test_reachability_id IS NOT NULL)";
+
 struct FtsSourceRow {
     payload_id: i64,
     ord: usize,
@@ -1331,7 +1341,7 @@ impl Store {
                 params![old_gen],
             )?;
             tx.execute(
-                "DELETE FROM generation_dead_symbols WHERE generation_id = ?1",
+                "DELETE FROM dead_lists WHERE generation_id = ?1",
                 params![old_gen],
             )?;
             tx.execute(
@@ -1340,10 +1350,6 @@ impl Store {
             )?;
             tx.execute(
                 "DELETE FROM generation_summary_snapshots WHERE generation_id = ?1",
-                params![old_gen],
-            )?;
-            tx.execute(
-                "DELETE FROM generation_scoped_attribution_buckets WHERE generation_id = ?1",
                 params![old_gen],
             )?;
             tx.execute(
@@ -1440,6 +1446,27 @@ impl Store {
             "DELETE FROM digest_rows WHERE valid_to IS NOT NULL AND valid_to <= ?1",
             params![cutoff],
         )?;
+        // Not by the cutoff: a pinned baseline holds that still for as long as it
+        // is pinned, and every build in between closes a few runs that neither the
+        // baseline nor the latest generations can see. `generations` holds only
+        // the retained ones by now.
+        tx.execute(
+            "DELETE FROM attribution_chunks
+              WHERE valid_to IS NOT NULL
+                AND NOT EXISTS (SELECT 1 FROM generations g
+                                 WHERE g.id >= valid_from AND g.id < valid_to)",
+            [],
+        )?;
+        // A dead list outlives the generation that wrote it for as long as a
+        // retained one still points at it, and a label for as long as a list
+        // names it.
+        let dead_rows_deleted = tx.execute(
+            "DELETE FROM dead_reports WHERE list_id NOT IN (SELECT list_id FROM dead_lists)",
+            [],
+        )?;
+        if dead_rows_deleted > 0 || thorough {
+            tx.execute(RETIRE_DEAD_LABELS, [])?;
+        }
 
         // A payload outlives its generations only for as long as some range
         // still names it. Closing and deleting the ranges above frees nothing on
@@ -1520,7 +1547,8 @@ impl Store {
                 AND id NOT IN (SELECT source_file_id FROM edge_facts)
                 AND id NOT IN (SELECT target_file_id FROM edge_facts)
                 AND id NOT IN (SELECT source_file_id FROM ledger_rows)
-                AND id NOT IN (SELECT file_id FROM ledger_texts)",
+                AND id NOT IN (SELECT file_id FROM ledger_texts)
+                AND id NOT IN (SELECT file_id FROM dead_reports)",
             [],
         )?;
 
@@ -1547,23 +1575,65 @@ impl Store {
         // FTS5 deletes only tombstone their postings; without a merge the freed
         // space stays inside the index and the prune reclaims nothing there.
         //
-        // Only when this prune removed full-text rows. Until v28 every prune
-        // removed a whole generation's worth, so the merge was unconditional --
-        // and it is a rewrite of every segment, which is not a cost to pay for a
-        // prune that deleted nothing from the index. A one-file edit retires one
-        // payload's rows, and the rows it adds are a small new segment the
-        // index merges on its own schedule.
+        // Only when this prune removed full-text rows: a prune that deleted
+        // nothing from the indexes owes them nothing.
         //
         // After a thorough prune the indexes are made anew: a merge can keep the
         // words, see `full_text.rs`.
         if fts_rows_removed > 0 && !thorough {
-            tx.execute("INSERT INTO nodes_fts(nodes_fts) VALUES('optimize')", [])?;
-            tx.execute("INSERT INTO ask_fts(ask_fts) VALUES('optimize')", [])?;
+            Self::compact_full_text(&tx, fts_rows_removed)?;
         }
 
         tx.commit()?;
         conn.restore()?;
         Ok(pruned_count)
+    }
+
+    /// Give back the space `removed` deleted full-text rows still hold.
+    ///
+    /// `optimize` rewrites every segment of an index, which a one-file edit
+    /// must not pay for: it retires one payload's rows. So the indexes get a
+    /// `merge` of at most [`FULL_TEXT_MERGE_PAGES`] pages, which keeps their
+    /// segments few, and are rewritten only once the rows deleted since the
+    /// last rewrite come to a quarter of the rows they hold. `merge` alone is
+    /// not enough: it never reaches a large old segment, and an index churned
+    /// a few percent at a time grew to three times its content.
+    ///
+    /// `nodes_fts` is counted for all three, which are keyed alike.
+    fn compact_full_text(tx: &Connection, removed: usize) -> Result<()> {
+        const INDEXES: [&str; 3] = ["nodes_fts", "ask_fts", "ask_body_fts"];
+        let held: i64 = tx.query_row("SELECT COUNT(*) FROM nodes_fts_docsize", [], |row| {
+            row.get(0)
+        })?;
+        let deleted: i64 = tx
+            .query_row(
+                "SELECT rows_deleted FROM full_text_compaction WHERE singleton = 1",
+                [],
+                |row| row.get(0),
+            )
+            .optional()?
+            .unwrap_or(0_i64)
+            .saturating_add(removed as i64);
+        let rewrite = deleted.saturating_mul(4) >= held;
+        for index in INDEXES {
+            if rewrite {
+                tx.execute(
+                    &format!("INSERT INTO {index}({index}) VALUES('optimize')"),
+                    [],
+                )?;
+            } else {
+                tx.execute(
+                    &format!("INSERT INTO {index}({index}, rank) VALUES('merge', ?1)"),
+                    params![FULL_TEXT_MERGE_PAGES],
+                )?;
+            }
+        }
+        tx.execute(
+            "INSERT INTO full_text_compaction (singleton, rows_deleted) VALUES (1, ?1)
+             ON CONFLICT (singleton) DO UPDATE SET rows_deleted = excluded.rows_deleted",
+            params![if rewrite { 0 } else { deleted }],
+        )?;
+        Ok(())
     }
 
     /// Drop cached extractions no retained generation can still use (SC7).

@@ -140,6 +140,39 @@ fn manifest_core_profile_caveat() -> String {
     )
 }
 
+/// Which of the `devmap_*` tools `waylode-mcp` serves, read from the manifest's
+/// `waylode` profile: how many, and what an agent there uses for the two
+/// change-analysis tools the `core` profile leaves out. Written by hand it once
+/// said "12 tools, without them" after both had joined the profile, which
+/// steered agents away from tools the server had.
+fn manifest_waylode_profile_caveat() -> String {
+    let served: Vec<&str> = tool_manifest()
+        .tools
+        .iter()
+        .filter(|entry| entry.profiles.iter().any(|p| p == "waylode"))
+        .map(|entry| entry.name.as_str())
+        .collect();
+    waylode_profile_caveat(&served)
+}
+
+fn waylode_profile_caveat(served: &[&str]) -> String {
+    let (included, missing): (Vec<&str>, Vec<&str>) = ["devmap_blast", "devmap_suspects"]
+        .into_iter()
+        .partition(|name| served.contains(name));
+    let mut coverage = Vec::new();
+    if !included.is_empty() {
+        coverage.push(format!("including {}", join_backticked_with_and(&included)));
+    }
+    if !missing.is_empty() {
+        coverage.push(format!("without {}", join_backticked_with_and(&missing)));
+    }
+    format!(
+        "`waylode-mcp` serves a {}-tool `devmap_*` subset, {}; `waylode_codeintel_blast` and `waylode_codeintel_suspects` answer the same two questions there.",
+        served.len(),
+        coverage.join(" and ")
+    )
+}
+
 /// The marker that says a guide is ours to rewrite.
 ///
 /// A file without it is left completely alone: `CLAUDE.md` is far more often a
@@ -810,7 +843,7 @@ On an `impact` answer read `unresolved_namesakes` before trusting the caller lis
 call sites that name the target but were never bound to it — an untyped receiver, a \
 module loaded by file path — are listed there as candidates to verify, and pass \
 `layers: true` (standalone `devmap mcp` or `devmap impact --layers` CLI only) to separate the direct callers (band 1) from the rest of the walk. \
-`devmap_blast` and `devmap_suspects` require `devmap mcp --tools all` (`DEVMAP_MCP_TOOLS=all`) or the `devmap` CLI (`devmap blast`, `devmap suspects`), while `layers: true` requires standalone `devmap mcp` or the `devmap` CLI — `waylode-mcp` serves a 12-tool `devmap_*` subset without them (use `waylode_codeintel_blast`, `waylode_codeintel_suspects`, or the `devmap` CLI on `waylode-mcp`). \
+`devmap_blast` and `devmap_suspects` require `devmap mcp --tools all` (`DEVMAP_MCP_TOOLS=all`) or the `devmap` CLI (`devmap blast`, `devmap suspects`), while `layers: true` requires standalone `devmap mcp` or the `devmap` CLI. {waylode_profile} \
 {core_caveat} \
 Always pass `repo_path` (the absolute repository path) on every `devmap_*` call, and \
 check `repository.root` in the envelope before trusting the answer — Cursor shares one \
@@ -820,6 +853,7 @@ Read `truncated` and `total` on every envelope before treating a list as complet
             recommended_mcp = manifest_recommended_mcp_list(),
             recommended_cli = manifest_recommended_cli_list(),
             core_caveat = manifest_core_profile_caveat(),
+            waylode_profile = manifest_waylode_profile_caveat(),
         ),
         format!(
             "9. The store (`{store_rel}`) is canonical — prefer `devmap` commands when \
@@ -894,7 +928,7 @@ alwaysApply: true\n\
 \n\
 Use `{map_rel}` as the primary file index for this workspace. {preflight}\n\
 \n\
-Prefer DevMap MCP tools ({recommended_mcp}) or the matching `devmap` CLI commands. For a behaviour whose name you do not know, start with `devmap_ask_evidence`: ranked files, their source and the tests that reach them in one answer. `devmap blast` (MCP `devmap_blast` with `--tools all`) answers what a change affects and `devmap suspects` (MCP `devmap_suspects` with `--tools all`) what could have caused a symptom; they walk opposite directions and a `blast` report's `unattributed` list must be read before its `impacted` one, because changed lines inside no symbol make the impact a lower bound. An `impact` answer's `unresolved_namesakes` lists call sites that name the target but were never bound to it — candidates to verify before trusting the caller list — and `layers: true` (standalone `devmap mcp` or `devmap impact --layers` CLI only) separates the direct callers (band 1) from the rest of the walk. `devmap_blast` and `devmap_suspects` require `devmap mcp --tools all` (`DEVMAP_MCP_TOOLS=all`) or the `devmap` CLI (`devmap blast`, `devmap suspects`), while `layers: true` requires standalone `devmap mcp` or the `devmap` CLI — `waylode-mcp` serves a 12-tool `devmap_*` subset without them (use `waylode_codeintel_blast`, `waylode_codeintel_suspects`, or the `devmap` CLI on `waylode-mcp`). {core_caveat} Always pass `repo_path` (the absolute repository path) on every `devmap_*` call, and check `repository.root` in the envelope before trusting the answer — Cursor shares one MCP process across workspace tabs. Read `truncated` and `total` on every envelope before treating a list as complete. {gap_record}\n\
+Prefer DevMap MCP tools ({recommended_mcp}) or the matching `devmap` CLI commands. For a behaviour whose name you do not know, start with `devmap_ask_evidence`: ranked files, their source and the tests that reach them in one answer. `devmap blast` (MCP `devmap_blast` with `--tools all`) answers what a change affects and `devmap suspects` (MCP `devmap_suspects` with `--tools all`) what could have caused a symptom; they walk opposite directions and a `blast` report's `unattributed` list must be read before its `impacted` one, because changed lines inside no symbol make the impact a lower bound. An `impact` answer's `unresolved_namesakes` lists call sites that name the target but were never bound to it — candidates to verify before trusting the caller list — and `layers: true` (standalone `devmap mcp` or `devmap impact --layers` CLI only) separates the direct callers (band 1) from the rest of the walk. `devmap_blast` and `devmap_suspects` require `devmap mcp --tools all` (`DEVMAP_MCP_TOOLS=all`) or the `devmap` CLI (`devmap blast`, `devmap suspects`), while `layers: true` requires standalone `devmap mcp` or the `devmap` CLI. {waylode_profile} {core_caveat} Always pass `repo_path` (the absolute repository path) on every `devmap_*` call, and check `repository.root` in the envelope before trusting the answer — Cursor shares one MCP process across workspace tabs. Read `truncated` and `total` on every envelope before treating a list as complete. {gap_record}\n\
 \n\
 Before editing a symbol, run impact analysis. Before committing, review the diff and query affected tests. Neither the index nor a skill replaces source review and the repository's required verification commands.\n\
 \n\
@@ -906,6 +940,7 @@ Before editing a symbol, run impact analysis. Before committing, review the diff
         waylode = WAYLODE_STEP,
         recommended_mcp = manifest_recommended_mcp_list(),
         core_caveat = manifest_core_profile_caveat(),
+        waylode_profile = manifest_waylode_profile_caveat(),
         gap_record = GAP_RECORD_RULE,
         delegation = DELEGATION_RULE,
         rules = crate::hygiene::AGENT_RULES
@@ -3084,6 +3119,43 @@ mod tests {
             compact.contains(&manifest_core_nav_mcp_list()),
             "compact agent guide must contain manifest core navigation tools"
         );
+    }
+
+    #[test]
+    fn guides_describe_the_waylode_profile_the_manifest_declares() {
+        let served: Vec<&str> = tool_manifest()
+            .tools
+            .iter()
+            .filter(|t| t.profiles.iter().any(|p| p == "waylode"))
+            .map(|t| t.name.as_str())
+            .collect();
+        let count = format!("serves a {}-tool `devmap_*` subset", served.len());
+        let reference = agent_reference_text(&computed_map(), "m.json", "g.json", "s.sqlite");
+        let rule = cursor_rule_text("m.json");
+        for text in [&reference, &rule] {
+            assert!(text.contains(&count), "want `{count}` in: {text}");
+            let sentence = text
+                .split("`waylode-mcp` serves a ")
+                .nth(1)
+                .and_then(|rest| rest.split('.').next())
+                .expect("the waylode-mcp sentence");
+            let without = sentence.split("without").nth(1).unwrap_or("");
+            for name in &served {
+                assert!(
+                    !without.contains(name),
+                    "`{name}` is in the waylode profile but called missing: {sentence}"
+                );
+            }
+            for name in ["devmap_blast", "devmap_suspects"] {
+                assert!(sentence.contains(name), "{name} unmentioned: {sentence}");
+            }
+        }
+
+        // A profile that lost one of the two says so.
+        let caveat = waylode_profile_caveat(&["devmap_status", "devmap_blast"]);
+        assert!(caveat.contains("serves a 2-tool"), "{caveat}");
+        assert!(caveat.contains("including `devmap_blast`"), "{caveat}");
+        assert!(caveat.contains("without `devmap_suspects`"), "{caveat}");
     }
 
     #[test]

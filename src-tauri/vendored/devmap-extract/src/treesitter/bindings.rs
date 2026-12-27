@@ -11,16 +11,45 @@ use super::*;
 /// accumulation, and module-level conditionals (`if TYPE_CHECKING:`) are all
 /// recognized.
 pub(super) fn python_all_exports(root: Node, source: &str) -> std::collections::BTreeSet<String> {
+    python_all_list(root, source).names
+}
+
+/// What the module-scope statements of a Python file say of `__all__`.
+#[derive(Default)]
+pub(super) struct PythonAllList {
+    pub(super) names: std::collections::BTreeSet<String>,
+    /// A statement also puts something other than a string literal into the
+    /// list (`__all__ += NAMES`, `[*NAMES]`, `sorted(NAMES)`) or changes it in
+    /// place, so that the names are not what it holds.
+    pub(super) computed: bool,
+    /// `__all__ = []`, and the file never writes `__all__` again: `import *`
+    /// takes nothing. An empty list that is named once more is most likely
+    /// filled there.
+    pub(super) empty: bool,
+}
+
+/// [`python_all_exports`], with what else the module does to the list.
+pub(super) fn python_all_list(root: Node, source: &str) -> PythonAllList {
     let mut exported = std::collections::BTreeSet::new();
+    let mut computed = false;
+    let mut assigned = false;
     if root.kind() != "module" {
-        return exported;
+        return PythonAllList::default();
     }
+
+    // `__all__[1:] = NAMES`, `a, __all__ = ..`, `del __all__[0]`.
+    let writes_part_of_all =
+        |node: Node| node.kind() != "identifier" && get_node_text(node, source).contains("__all__");
 
     let mut stack = vec![root];
     while let Some(node) = stack.pop() {
         match node.kind() {
             "function_definition" | "class_definition" | "lambda" => continue,
+            "delete_statement" => computed |= writes_part_of_all(node),
             "assignment" => {
+                computed |= node
+                    .child_by_field_name("left")
+                    .is_some_and(writes_part_of_all);
                 let is_all = node.child_by_field_name("left").is_some_and(|left| {
                     left.kind() == "identifier" && get_node_text(left, source) == "__all__"
                 });
@@ -30,7 +59,8 @@ pub(super) fn python_all_exports(root: Node, source: &str) -> std::collections::
                         if current.kind() == "assignment" {
                             rhs = current.child_by_field_name("right");
                         } else {
-                            collect_python_all_strings(current, source, &mut exported);
+                            computed |= !collect_python_all_strings(current, source, &mut exported);
+                            assigned = true;
                             break;
                         }
                     }
@@ -38,17 +68,19 @@ pub(super) fn python_all_exports(root: Node, source: &str) -> std::collections::
                 }
             }
             "augmented_assignment" => {
-                let is_all_plus_eq = node.child_by_field_name("left").is_some_and(|left| {
+                let is_all = node.child_by_field_name("left").is_some_and(|left| {
                     left.kind() == "identifier" && get_node_text(left, source) == "__all__"
-                }) && node
+                });
+                let is_plus_eq = node
                     .child_by_field_name("operator")
                     .is_some_and(|op| get_node_text(op, source) == "+=");
-                if is_all_plus_eq {
+                if is_all && is_plus_eq {
                     if let Some(rhs) = node.child_by_field_name("right") {
-                        collect_python_all_strings(rhs, source, &mut exported);
+                        computed |= !collect_python_all_strings(rhs, source, &mut exported);
                     }
                     continue;
                 }
+                computed |= is_all;
             }
             _ => {}
         }
@@ -58,7 +90,14 @@ pub(super) fn python_all_exports(root: Node, source: &str) -> std::collections::
         stack.extend(children.into_iter().rev());
     }
 
-    exported
+    PythonAllList {
+        empty: assigned
+            && !computed
+            && exported.is_empty()
+            && source.matches("__all__").count() == 1,
+        names: exported,
+        computed,
+    }
 }
 
 /// Unwrap any enclosing `parenthesized_expression` nodes, ignoring inline comments.
@@ -134,38 +173,39 @@ fn python_string_literal(node: Node, source: &str) -> Option<String> {
     }
 }
 
-/// Collect static string literal entries from a Python `__all__` right-hand side.
+/// Collect static string literal entries from a Python `__all__` right-hand
+/// side. `false` when the right-hand side holds anything else.
 fn collect_python_all_strings(
     rhs: Node,
     source: &str,
     out: &mut std::collections::BTreeSet<String>,
-) {
+) -> bool {
     let was_parenthesized = rhs.kind() == "parenthesized_expression";
     let Some(container) = unwrap_python_parens(rhs) else {
-        return;
+        return false;
+    };
+    let mut take = |node: Node| match python_string_literal(node, source) {
+        Some(name) => {
+            if !name.is_empty() {
+                out.insert(name);
+            }
+            true
+        }
+        None => false,
     };
     match container.kind() {
         "list" | "tuple" | "expression_list" => {
             let mut cursor = container.walk();
+            let mut only_strings = true;
             for child in container.named_children(&mut cursor) {
-                if child.kind() == "comment" {
-                    continue;
-                }
-                if let Some(name) = python_string_literal(child, source) {
-                    if !name.is_empty() {
-                        out.insert(name);
-                    }
+                if child.kind() != "comment" {
+                    only_strings &= take(child);
                 }
             }
+            only_strings
         }
-        "string" | "concatenated_string" if was_parenthesized => {
-            if let Some(name) = python_string_literal(container, source) {
-                if !name.is_empty() {
-                    out.insert(name);
-                }
-            }
-        }
-        _ => {}
+        "string" | "concatenated_string" if was_parenthesized => take(container),
+        _ => false,
     }
 }
 

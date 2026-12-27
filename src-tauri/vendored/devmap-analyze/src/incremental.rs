@@ -11,7 +11,7 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 
 use devmap_extract::languages::{is_test_path, report_language};
-use devmap_extract::model::{EdgeKind, Extraction, ExtractionEngine};
+use devmap_extract::model::{EdgeKind, Extraction, ExtractionEngine, ReferenceKind, WiringKind};
 use devmap_extract::wiring::is_vendored_path;
 use devmap_extract::PackageManifestSet;
 use devmap_resolve::interned::{EdgeRef, ResolutionView};
@@ -29,7 +29,8 @@ use crate::graph_intel::{
     PrecomputedGraphIntel,
 };
 use crate::liveness::{
-    ambiguous_ledger_rows, analyze_liveness_with_coverage, is_namesake_veto_row, DiscoveryCoverage,
+    ambiguous_ledger_rows, analyze_liveness_with_coverage, is_namesake_veto_row,
+    rust_cfg_test_mod_files, DiscoveryCoverage,
 };
 use crate::model::{AnalysisStatus, AnalysisSummary};
 use crate::resolution_rate::{
@@ -833,6 +834,28 @@ fn open_names<'a, R: ResolutionView>(
     (names, reached)
 }
 
+/// The enclosing symbol of every unresolved row of `files` that counts as a site
+/// of each name it may be a call of.
+fn open_sites<'a, R: ResolutionView>(
+    resolution: &'a R,
+    files: &BTreeSet<String>,
+) -> BTreeMap<&'a str, Vec<[&'a str; 2]>> {
+    let mut sites: BTreeMap<&str, Vec<[&str; 2]>> = BTreeMap::new();
+    for row in resolution
+        .unresolved_iter()
+        .filter(|row| files.contains(row.source_file) && is_namesake_veto_row(row))
+    {
+        sites
+            .entry(row.callee_name)
+            .or_default()
+            .push([row.source_file, row.source_symbol]);
+    }
+    for named in sites.values_mut() {
+        named.sort_unstable();
+    }
+    sites
+}
+
 /// Check whether a set of changed cross-file edges touches a cross-subsystem
 /// cycle in the new resolution graph.
 fn touches_cross_subsystem_cycle<R: ResolutionView>(
@@ -937,6 +960,29 @@ fn affected_file_component<R: ResolutionView>(
         }
     }
     Some(visited)
+}
+
+/// What `ext` says about files it has no edge to, with everything else about it
+/// taken out: a package manifest decides whether an exported symbol below it can
+/// be reached from outside, a configuration file names entry points, and whether
+/// a Cargo package has a `src/lib.rs` decides what its manifest proves. Liveness
+/// read over part of the corpus needs these files too. `None` for the rest.
+fn configuration_for_others(ext: &Extraction) -> Option<Extraction> {
+    let speaks = devmap_extract::wiring::module_manifest_family(&ext.file_path).is_some()
+        || ext.file_path == "src/lib.rs"
+        || ext.file_path.ends_with("/src/lib.rs")
+        || ext
+            .wiring
+            .iter()
+            .any(|w| w.kind == WiringKind::ConfigEntryPoint);
+    speaks.then(|| Extraction {
+        symbols: Vec::new(),
+        calls: Vec::new(),
+        references: Vec::new(),
+        imports: Vec::new(),
+        exports: Vec::new(),
+        ..ext.clone()
+    })
 }
 
 /// Attempt to incrementally update [`AnalysisSummary`] using ONLY affected-file
@@ -1361,8 +1407,13 @@ pub fn analyze_incremental_view<R: ResolutionView>(
     let component_extractions: Vec<Extraction> = input
         .new_extractions
         .iter()
-        .filter(|e| component_files.contains(&e.file_path))
-        .cloned()
+        .filter_map(|e| {
+            if component_files.contains(&e.file_path) {
+                Some(e.clone())
+            } else {
+                configuration_for_others(e)
+            }
+        })
         .collect();
     let component_sym_names: HashSet<&str> = component_extractions
         .iter()
@@ -1386,6 +1437,7 @@ pub fn analyze_incremental_view<R: ResolutionView>(
         .filter(|e| e.language == "go")
         .map(|e| e.file_path.rsplit_once('/').map_or("", |(d, _)| d))
         .collect();
+    let component_has_swift = component_extractions.iter().any(|e| e.language == "swift");
     let external_exemption_hits_component = input.new_extractions.iter().any(|e| {
         if component_files.contains(&e.file_path) {
             return false;
@@ -1397,6 +1449,23 @@ pub fn analyze_incremental_view<R: ResolutionView>(
         {
             return true;
         }
+        // An exported Go interface is satisfied by a type of any package, and a
+        // Swift `extension` in any file gives a type a conformance.
+        if e.language == "go" && !component_go_dirs.is_empty() && !e.go_interface_methods.is_empty()
+        {
+            return true;
+        }
+        if e.language == "swift"
+            && component_has_swift
+            && e.references.iter().any(|r| {
+                matches!(
+                    r.kind,
+                    ReferenceKind::Heritage | ReferenceKind::HeritageInterface
+                )
+            })
+        {
+            return true;
+        }
         if e.language == "go" && !component_go_dirs.is_empty() {
             let dir = e.file_path.rsplit_once('/').map_or("", |(d, _)| d);
             if component_go_dirs.contains(dir) {
@@ -1405,11 +1474,49 @@ pub fn analyze_incremental_view<R: ResolutionView>(
         }
         false
     });
-    if external_exemption_hits_component {
+    // Whether a Rust file is test-only is decided by the files that mount it,
+    // and theirs by the files above. The mount edges normally hold all of them in
+    // one component; where they do not, the component alone would read the file
+    // as production code, or keep the old verdict of a file outside it.
+    let test_mods = rust_cfg_test_mod_files(input.new_extractions);
+    let test_mods_differ = test_mods != rust_cfg_test_mod_files(input.prev_extractions)
+        || (!test_mods.is_empty() && {
+            let own = rust_cfg_test_mod_files(&component_extractions);
+            component_files
+                .iter()
+                .any(|file| test_mods.contains(file) != own.contains(file))
+        });
+    if external_exemption_hits_component || test_mods_differ {
         return fallback_full(
             &input,
             precomputed_clone_coverage,
             IncrementalFallbackReason::GlobalExemptionChanged,
+        );
+    }
+
+    // A row of a file outside the component keeps its evidence, and a call the
+    // affected files leave unbound is counted there by name alone: the row says
+    // how many sites name it, and where in which file the first one is.
+    let was = open_sites(input.prev_resolution, input.affected_files);
+    let is = open_sites(input.new_resolution, input.affected_files);
+    let outside_evidence_moved = input.prev_analysis.dead_symbols.iter().any(|row| {
+        let Some(evidence) = &row.evidence else {
+            return false;
+        };
+        let name = row.symbol_name.rsplit("::").next().unwrap_or_default();
+        let name = name.rsplit('.').next().unwrap_or(name);
+        !component_files.contains(&row.file_path)
+            && (was.get(name) != is.get(name)
+                || evidence
+                    .first_path
+                    .as_ref()
+                    .is_some_and(|path| input.affected_files.contains(path)))
+    });
+    if outside_evidence_moved {
+        return fallback_full(
+            &input,
+            precomputed_clone_coverage,
+            IncrementalFallbackReason::EvidenceLost,
         );
     }
 
@@ -2181,11 +2288,163 @@ mod tests {
         }
     }
 
+    /// A row of a file with no edge to the edited one counts the sites the edited
+    /// file leaves unbound under its name. `edit` asserts parity.
+    #[test]
+    fn a_row_elsewhere_that_counts_an_unbound_call_here_matches_a_full_pass() {
+        let one = "def d(x):\n    x.orphan()\nd(1)\n";
+        let lib = (
+            "src/lib.py",
+            "class K:\n    def orphan(self):\n        return 1\n",
+        );
+        for now in [
+            "def d(x):\n    x.orphan()\n    x.orphan()\nd(1)\n",
+            "def d(x):\n    y = 1\n    y = d\n    x.orphan()\nd(1)\n",
+        ] {
+            let (before, _, full) = edit(&[("src/a.py", one), lib], now);
+            let evidence = |summary: &AnalysisSummary| {
+                summary
+                    .dead_symbols
+                    .iter()
+                    .find(|row| row.file_path == lib.0 && row.symbol_name.ends_with("orphan"))
+                    .and_then(|row| row.evidence.clone())
+            };
+            assert!(evidence(&before).is_some(), "fixture precondition");
+            assert_ne!(evidence(&before), evidence(&full), "fixture precondition");
+        }
+    }
+
+    /// Files with no edge to the edited one decide what its declarations are:
+    /// the manifest above it, the file that says the package has a library, the
+    /// one that names it as an entry point, an interface or a conformance
+    /// declared elsewhere. `edit` asserts parity.
+    #[test]
+    fn a_declaration_judged_through_a_file_it_has_no_edge_to_matches_a_full_pass() {
+        let cargo = (
+            "Cargo.toml",
+            "[package]\nname = \"d\"\nversion = \"0.1.0\"\n",
+        );
+        let bin = "fn main() { run(); }\nfn run() { help(); }\nfn help() {}\npub fn dead() {}\n";
+        let bin_now =
+            "fn main() { run(); help(); }\nfn run() { help(); }\nfn help() {}\npub fn dead() {}\n";
+        let lib = ("src/lib.rs", "pub fn z() {}\n");
+        let (_, outcome, full) = edit(&[("src/main.rs", bin), cargo], bin_now);
+        assert!(outcome.incremental, "{:?}", outcome.fallback_reason);
+        let proof = |summary: &AnalysisSummary| {
+            summary
+                .dead_symbols
+                .iter()
+                .any(|row| row.symbol_name == "dead" && !row.is_exempt)
+        };
+        assert!(proof(&full), "fixture precondition: the manifest judges it");
+        let (_, _, full) = edit(&[("src/main.rs", bin), cargo, lib], bin_now);
+        assert!(
+            !proof(&full),
+            "fixture precondition: a library publishes it"
+        );
+
+        let ts = "export function dead() { return 1; }\nfunction help() { return 1; }\nfunction run() { return help(); }\nrun();\n";
+        edit(
+            &[
+                ("m.ts", ts),
+                ("package.json", "{\"name\":\"x\",\"private\":true}\n"),
+            ],
+            &format!("{ts}help();\n"),
+        );
+        let py = "def dead():\n    return 1\ndef help():\n    return 1\nif __name__ == \"__main__\":\n    help()\n";
+        edit(
+            &[
+                ("m.py", py),
+                (
+                    "pyproject.toml",
+                    "[project]\nname = \"x\"\n[project.scripts]\ny = \"m:dead\"\n",
+                ),
+            ],
+            &format!("{py}    help()\n"),
+        );
+        let go = "package main\n\ntype K struct{}\n\nfunc (k *K) Go() {}\nfunc help() {}\nfunc main() { var k K; _ = k; help() }\n";
+        edit(
+            &[
+                ("cmd/main.go", go),
+                ("p/p.go", "package p\n\ntype Doer interface { Go() }\n"),
+            ],
+            &go.replace("help() }", "help(); help() }"),
+        );
+        let swift =
+            "struct K { private var x: Int = 1 }\nfunc help() {}\nfunc run() { help() }\nrun()\n";
+        edit(
+            &[("a.swift", swift), ("b.swift", "extension K: Codable {}\n")],
+            &format!("{swift}help()\n"),
+        );
+        let module = "fn help() {}\nfn run() { help(); }\npub fn dead() { run(); }\n";
+        edit(
+            &[
+                ("src/m/t.rs", module),
+                ("src/m.rs", "#[cfg(test)]\nmod t;\n"),
+                ("src/lib.rs", "mod m;\n"),
+                cargo,
+            ],
+            &module.replace("run(); }", "run(); help(); }"),
+        );
+    }
+
     #[test]
     fn a_partially_parsed_file_is_never_carried() {
         let broken = "def ok():\n    return 1\n\ndef broken(:\n    pass )(\n";
         let (_, outcome, _) = edit(&[("src/a.py", broken), HOLE], &format!("# c\n{broken}"));
         assert!(!outcome.incremental);
+    }
+
+    /// What mounts a Rust file decides whether it is a test file. A component
+    /// that holds the file and not what mounts it must not answer for it.
+    #[test]
+    fn a_component_without_the_mounting_file_does_not_answer_for_a_test_module() {
+        let mounts = [
+            extract_file("src/lib.rs", "#[cfg(test)]\nmod suite;\n"),
+            extract_file("src/suite.rs", "mod helpers;\n"),
+        ];
+        let helpers = |body: &str| extract_file("src/suite/helpers.rs", body);
+        let unlinked = |extractions: &[Extraction]| {
+            let mut resolution = resolve(extractions);
+            resolution
+                .edges
+                .retain(|edge| edge.edge_kind != EdgeKind::Imports);
+            resolution
+        };
+        let mut e1 = mounts.to_vec();
+        e1.push(helpers("fn one() -> u32 { 1 }\n"));
+        let r1 = unlinked(&e1);
+        let a1 = crate::analyze_with_packages(&e1, &r1, DiscoveryCoverage::none(), None);
+        let mut e2 = mounts.to_vec();
+        e2.push(helpers("fn one() -> u32 { 1 }\nfn two() -> u32 { 2 }\n"));
+        let r2 = unlinked(&e2);
+        let full = crate::analyze_with_packages(&e2, &r2, DiscoveryCoverage::none(), None);
+        assert!(
+            full.dead_symbols
+                .iter()
+                .any(|row| row.symbol_name.ends_with("two") && row.is_exempt),
+            "{:?}",
+            full.dead_symbols
+        );
+        let affected = BTreeSet::from(["src/suite/helpers.rs".to_string()]);
+        let deleted = BTreeSet::new();
+        let outcome = analyze_incremental(IncrementalAnalysisInput {
+            prev_extractions: &e1,
+            prev_resolution: &r1,
+            prev_analysis: &a1,
+            new_extractions: &e2,
+            new_resolution: &r2,
+            discovery: DiscoveryCoverage::none(),
+            packages: None,
+            affected_files: &affected,
+            deleted_files: &deleted,
+            full: false,
+            manifest_changed: false,
+        });
+        assert_eq!(
+            serde_json::to_string(&outcome.summary.dead_symbols).unwrap(),
+            serde_json::to_string(&full.dead_symbols).unwrap(),
+        );
     }
 
     #[test]

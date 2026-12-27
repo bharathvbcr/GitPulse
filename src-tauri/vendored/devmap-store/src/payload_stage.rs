@@ -31,9 +31,6 @@ use crate::ask_fts::{extract_symbol_body_tokens, tokenize_for_fts, MAX_ASK_FTS_D
 use crate::db::{payload_digest, refusal, serialize_route_middleware};
 use crate::payload_codec::{compress_document, entry_wiring_json, inflate_json_frame};
 
-/// Name prefix of the staging database; the owning process id follows it.
-pub(crate) const STAGE_DB_PREFIX: &str = ".devmap-stage-";
-
 static STAGE_NONCE: AtomicU64 = AtomicU64::new(0);
 
 /// One staged file's precomputed rows ready for a single transaction append
@@ -332,6 +329,43 @@ fn prepare_staged_file(ord: usize, extraction: &Extraction) -> Result<PreparedSt
     })
 }
 
+/// The rows of one batch of files, ready to append. Preparing them needs no
+/// connection, so a build prepares a batch while a writer thread appends the
+/// one before it.
+pub struct PreparedStagedBatch {
+    base_ord: usize,
+    files: Vec<PreparedStagedFile>,
+}
+
+impl PreparedStagedBatch {
+    /// Encodes `extractions` in parallel, the first of them as file `base_ord`.
+    pub fn prepare(base_ord: usize, extractions: &[Extraction]) -> Result<Self> {
+        let files: Result<Vec<PreparedStagedFile>> = devmap_extract::par_map_largest_first(
+            extractions,
+            |ext| ext.source_code.as_ref().map_or(0, String::len),
+            |offset, ext| prepare_staged_file(base_ord + offset, ext),
+        )
+        .into_iter()
+        .collect();
+        Ok(Self {
+            base_ord,
+            files: files?,
+        })
+    }
+}
+
+/// Hands prepared batches to the thread that appends them.
+pub struct StagedBatchSender(std::sync::mpsc::SyncSender<PreparedStagedBatch>);
+
+impl StagedBatchSender {
+    /// `false` when the writer has stopped on an error, which
+    /// [`PayloadStagingDb::append_while`] returns.
+    #[must_use]
+    pub fn send(&self, batch: PreparedStagedBatch) -> bool {
+        self.0.send(batch).is_ok()
+    }
+}
+
 /// Temporary unindexed SQLite staging database for a single build.
 ///
 /// Automatically deletes its backing file on [`Drop`], including on error or
@@ -358,7 +392,13 @@ impl PayloadStagingDb {
             .duration_since(std::time::UNIX_EPOCH)
             .unwrap_or_default()
             .as_nanos();
-        let path = dir.join(format!("{STAGE_DB_PREFIX}{pid}-{nonce}-{nanos}.sqlite"));
+        // A build that was killed left its own behind, hundreds of megabytes of
+        // it on a large tree.
+        crate::db::sweep_orphaned_build_temps(dir);
+        let path = dir.join(format!(
+            "{}{pid}-{nonce}-{nanos}.sqlite",
+            crate::db::STAGING_DB_PREFIX
+        ));
         let conn = Connection::open(&path)?;
         conn.execute_batch(
             "PRAGMA journal_mode = OFF;
@@ -479,16 +519,54 @@ impl PayloadStagingDb {
     /// appends them in deterministic `ord` order in a single SQLite
     /// transaction.
     pub fn stage_batch(&mut self, extractions: &[Extraction]) -> Result<()> {
-        if extractions.is_empty() {
+        self.append_batch(PreparedStagedBatch::prepare(self.next_ord, extractions)?)
+    }
+
+    /// Runs `produce` on this thread while another appends what it sends.
+    ///
+    /// Encoding a batch needs the thread pool and appending it needs one
+    /// thread, so the pool can start on the next batch instead of waiting for
+    /// SQLite. One batch may wait in between: the writer is the faster side,
+    /// and a longer queue would only hold memory. `produce`'s error is returned
+    /// before the writer's.
+    pub fn append_while<T, E: From<rusqlite::Error>>(
+        &mut self,
+        produce: impl FnOnce(StagedBatchSender) -> std::result::Result<T, E>,
+    ) -> std::result::Result<T, E> {
+        std::thread::scope(|scope| {
+            let (sender, batches) = std::sync::mpsc::sync_channel(1);
+            let writer = scope.spawn(move || -> Result<()> {
+                for batch in batches {
+                    self.append_batch(batch)?;
+                }
+                Ok(())
+            });
+            let produced = produce(StagedBatchSender(sender));
+            let written = writer
+                .join()
+                .unwrap_or_else(|panic| std::panic::resume_unwind(panic));
+            let produced = produced?;
+            written?;
+            Ok(produced)
+        })
+    }
+
+    /// Appends a prepared batch in a single SQLite transaction. Batches are
+    /// appended in the order of their files: each starts where the last ended.
+    pub fn append_batch(&mut self, batch: PreparedStagedBatch) -> Result<()> {
+        let PreparedStagedBatch {
+            base_ord,
+            files: prepared,
+        } = batch;
+        if prepared.is_empty() {
             return Ok(());
         }
-        let base_ord = self.next_ord;
-        let prepared: Result<Vec<PreparedStagedFile>> = extractions
-            .par_iter()
-            .enumerate()
-            .map(|(offset, ext)| prepare_staged_file(base_ord + offset, ext))
-            .collect();
-        let prepared = prepared?;
+        if base_ord != self.next_ord {
+            return Err(refusal(format!(
+                "a staged batch starts at file {base_ord}, but {} file(s) are staged",
+                self.next_ord
+            )));
+        }
 
         let conn = self
             .conn
@@ -783,6 +861,70 @@ mod tests {
 
     fn sample_extraction(path: &str) -> Extraction {
         devmap_extract::extract_file(path, "pub fn hello() -> i32 { 1 }\n")
+    }
+
+    #[test]
+    fn a_new_staging_db_removes_what_a_killed_build_left_and_no_live_one() {
+        let dir = tempfile_dir("orphan");
+        std::fs::create_dir_all(&dir).expect("create dir");
+        // Above the largest pid Linux hands out, so no process has it.
+        let orphan = dir.join(".devmap-stage-4194305-0-1.sqlite");
+        std::fs::write(&orphan, b"left behind").expect("write orphan");
+        let first = PayloadStagingDb::create_in_dir(&dir).expect("create staging db");
+        assert!(!orphan.exists());
+        let second = PayloadStagingDb::create_in_dir(&dir).expect("create staging db");
+        assert!(first.path.exists() && second.path.exists());
+        drop((first, second));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_batch_prepared_for_another_position_is_refused() {
+        let dir = tempfile_dir("order");
+        let mut db = PayloadStagingDb::create_in_dir(&dir).expect("create staging db");
+        let files = [sample_extraction("src/a.rs"), sample_extraction("src/b.rs")];
+        let second = PreparedStagedBatch::prepare(1, &files[1..]).expect("prepare");
+        assert!(db.append_batch(second).is_err());
+        assert_eq!(db.len(), 0);
+        db.append_batch(PreparedStagedBatch::prepare(0, &files[..1]).expect("prepare"))
+            .expect("append first");
+        db.append_batch(PreparedStagedBatch::prepare(1, &files[1..]).expect("prepare"))
+            .expect("append second");
+        let loaded = db.load_extractions_range(0, 2).expect("load range");
+        assert_eq!(loaded[1].file_path, "src/b.rs");
+        drop(db);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_refused_append_stops_the_producer_and_is_the_error_returned() {
+        let dir = tempfile_dir("writer");
+        let mut db = PayloadStagingDb::create_in_dir(&dir).expect("create staging db");
+        let files = [sample_extraction("src/a.rs")];
+        let batch = |at| PreparedStagedBatch::prepare(at, &files).expect("prepare");
+        let staged: Result<usize> = db.append_while(|rows| {
+            assert!(rows.send(batch(0)));
+            assert!(rows.send(batch(1)));
+            Ok(2)
+        });
+        assert_eq!(staged.expect("both batches append"), 2);
+        assert_eq!(db.len(), 2);
+        let refused: Result<()> = db.append_while(|rows| {
+            // Not the next position. The writer stops, and a later send says so.
+            while rows.send(batch(9)) {}
+            Ok(())
+        });
+        assert!(refused
+            .unwrap_err()
+            .to_string()
+            .contains("starts at file 9"));
+        assert_eq!(db.len(), 2);
+        drop(db);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn tempfile_dir(name: &str) -> PathBuf {
+        std::env::temp_dir().join(format!("devmap-stage-{name}-{}", std::process::id()))
     }
 
     #[test]

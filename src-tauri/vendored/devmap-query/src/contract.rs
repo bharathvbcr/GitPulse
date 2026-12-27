@@ -666,8 +666,13 @@ pub fn status_index_health(
     if !is_fresh {
         return (devmap_store::IndexState::Stale, Some(default_recovery()));
     }
-    if degraded_reason.is_some() {
-        return (devmap_store::IndexState::Degraded, Some(default_recovery()));
+    if let Some(reason) = degraded_reason {
+        // Files no build of this binary can read in full leave the index
+        // degraded for good: naming a build here would send a reader round the
+        // same loop on every answer. Any other reason keeps its remedy.
+        let recovery =
+            (!devmap_analyze::liveness::is_only_unreadable_corpus(reason)).then(default_recovery);
+        return (devmap_store::IndexState::Degraded, recovery);
     }
     (devmap_store::IndexState::Ready, None)
 }
@@ -872,6 +877,15 @@ pub fn stamp_json_index_health(
         merge(&mut best, nested_state, nested_recovery);
     }
 
+    let declared_degraded = best.0 == devmap_store::IndexState::Degraded;
+    let healthy_store = matches!(
+        &store_verdict,
+        Some((devmap_store::IndexState::Ready, None))
+    );
+    let unimprovable_store = matches!(
+        &store_verdict,
+        Some((devmap_store::IndexState::Degraded, None))
+    );
     // 3. Store-derived health verdict (when backed by a repository store).
     if let Some((store_state, store_recovery)) = store_verdict {
         let rec_val = store_recovery.and_then(|r| serde_json::to_value(r).ok());
@@ -901,12 +915,40 @@ pub fn stamp_json_index_health(
     if payload_stale {
         merge(&mut best, devmap_store::IndexState::Stale, None);
     }
+    // Rows that carry a `kind` say what one analysis could not do (a walk that
+    // stopped at its depth, a revision git could not resolve); building the
+    // index again changes none of that. `graph_empty` is the one that is about
+    // the index, as is a bare panel name from `graph_health`.
+    let unavailable = object
+        .get("unavailable")
+        .and_then(Value::as_array)
+        .map_or(&[][..], Vec::as_slice);
+    let index_named_unavailable = unavailable.iter().any(|row| {
+        row.get("kind")
+            .and_then(Value::as_str)
+            .is_none_or(|kind| kind == "graph_empty")
+    });
+    // A payload that calls itself degraded over a healthy store, and gives no
+    // such row, has not said why, so it keeps the general advice.
+    let explained =
+        unimprovable_store || (healthy_store && !(declared_degraded && unavailable.is_empty()));
+    let no_remedy = best.0 == devmap_store::IndexState::Degraded
+        && explained
+        && !index_named_unavailable
+        && !payload_stale;
 
     if let Some(object) = value.as_object_mut() {
         object.insert("index_state".into(), json!(best.0.as_str()));
         if !best.0.is_ready() {
+            // No remedy is made up for a state a build would not change: see
+            // `status_index_health`.
             let recovery = best.1.or_else(|| {
-                serde_json::to_value(devmap_store::RecoveryAction::for_repo_root(repo_root)).ok()
+                (!no_remedy)
+                    .then(|| {
+                        serde_json::to_value(devmap_store::RecoveryAction::for_repo_root(repo_root))
+                            .ok()
+                    })
+                    .flatten()
             });
             if let Some(rec) = recovery {
                 object.insert("recovery_action".into(), rec);
@@ -1389,6 +1431,75 @@ mod tests {
             crate::overlay::MAX_SEMANTIC_CONFLICTS_LIMIT + 1
         )
         .is_err());
+    }
+
+    /// A build that would leave the same reason behind is not a remedy; every
+    /// other degraded, stale or unbuilt state still names one.
+    #[test]
+    fn a_state_a_build_would_repeat_names_no_build() {
+        let root = std::path::Path::new("/tmp/devmap-contract-test");
+        let unreadable = "partial: call extraction did not cover the whole corpus: 0 file(s) \
+failed to parse, 23 recovered by pattern (no calls extracted), 0 refused by discovery and never \
+read at all — dead-code and unwired findings are a lower bound; findings in every language are \
+capped below the confident tier";
+        let health = |fresh, damaged, rebuild, reason| {
+            status_index_health(
+                true,
+                false,
+                Some(1),
+                fresh,
+                damaged,
+                rebuild,
+                reason,
+                Some(root),
+            )
+        };
+        let (state, recovery) = health(true, false, false, Some(unreadable));
+        assert_eq!(state, devmap_store::IndexState::Degraded);
+        assert_eq!(recovery, None);
+        for (fresh, damaged, rebuild, reason) in [
+            (false, false, false, unreadable),
+            (true, true, false, unreadable),
+            (true, false, true, unreadable),
+            (true, false, false, "resolver epoch unverified: locked"),
+            (true, false, false, "partial"),
+        ] {
+            let (_, recovery) = health(fresh, damaged, rebuild, Some(reason));
+            assert!(recovery.is_some(), "{fresh} {damaged} {rebuild} {reason}");
+        }
+
+        let stamped = |mut payload: Value, state| {
+            stamp_json_index_health(&mut payload, root, Some((state, None)));
+            payload
+        };
+        let (ready, degraded) = (
+            devmap_store::IndexState::Ready,
+            devmap_store::IndexState::Degraded,
+        );
+        let answer = stamped(json!({"items": []}), degraded);
+        assert_eq!(answer["index_state"], json!("degraded"));
+        assert!(answer.get("recovery_action").is_none(), "{answer}");
+        // What an analysis could not do is not a fault of the index.
+        let depth = json!({"unavailable": [{"kind": "impact_incomplete", "depth": 3}]});
+        let once = stamped(depth, ready);
+        assert_eq!(once["index_state"], json!("degraded"));
+        assert!(once.get("recovery_action").is_none(), "{once}");
+        assert_eq!(
+            stamped(once.clone(), ready),
+            once,
+            "a second stamp adds nothing"
+        );
+        for payload in [
+            json!({"unavailable": ["hotspots"]}),
+            json!({"unavailable": [{"kind": "graph_empty", "reason": "unbuilt"}]}),
+            json!({"stale": true}),
+            json!({"index_state": "degraded"}),
+        ] {
+            let answer = stamped(payload, ready);
+            assert!(answer["recovery_action"].is_object(), "{answer}");
+        }
+        let stale = stamped(json!({"stale": ["a.py"]}), degraded);
+        assert!(stale["recovery_action"].is_object(), "{stale}");
     }
 
     #[test]

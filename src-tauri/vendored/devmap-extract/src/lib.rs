@@ -1938,6 +1938,51 @@ impl std::fmt::Display for ScanBudgetExceeded {
 
 impl std::error::Error for ScanBudgetExceeded {}
 
+/// [`Extraction::into_index_projection`] for a whole batch. In parallel because
+/// what it mostly does is free what the projection leaves out.
+pub fn into_index_projections(extractions: Vec<Extraction>) -> Vec<Extraction> {
+    extractions
+        .into_par_iter()
+        .map(Extraction::into_index_projection)
+        .collect()
+}
+
+/// `work` over every item in parallel, the items of largest `size` started
+/// first, the results in item order.
+///
+/// One file can cost as much as the rest of its batch together. Started last,
+/// it runs alone while the other workers wait for the batch to end.
+pub fn par_map_largest_first<T: Sync, R: Send>(
+    items: &[T],
+    size: impl Fn(&T) -> usize,
+    work: impl Fn(usize, &T) -> R + Sync,
+) -> Vec<R> {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let mut order: Vec<usize> = (0..items.len()).collect();
+    order.sort_by_key(|&index| std::cmp::Reverse(size(&items[index])));
+    let next = AtomicUsize::new(0);
+    let done: Vec<Vec<(usize, R)>> = (0..rayon::current_num_threads().min(items.len()))
+        .into_par_iter()
+        .with_max_len(1)
+        .map(|_| {
+            let mut done = Vec::new();
+            while let Some(&index) = order.get(next.fetch_add(1, Ordering::Relaxed)) {
+                done.push((index, work(index, &items[index])));
+            }
+            done
+        })
+        .collect();
+    let mut results: Vec<Option<R>> = (0..items.len()).map(|_| None).collect();
+    for (index, result) in done.into_iter().flatten() {
+        results[index] = Some(result);
+    }
+    results
+        .into_iter()
+        .map(|result| result.expect("every index is claimed once"))
+        .collect()
+}
+
 /// [`extract_all_with_progress`] with explicit budgets, a cancellation flag
 /// for the retry, and the retry's report.
 ///
@@ -1955,9 +2000,10 @@ pub fn extract_chunk_first_pass(
     progress: Option<&progress::FileProgress>,
     first_pass_budget: std::time::Duration,
 ) -> Vec<Extraction> {
-    files
-        .par_iter()
-        .map(|f| {
+    par_map_largest_first(
+        files,
+        |f| f.source.len(),
+        |_, f| {
             let extraction = extract_file_with_budget(f.path, f.source, first_pass_budget);
             // A budget refusal is not final yet; the retry reports it.
             if let Some(progress) = progress {
@@ -1966,8 +2012,8 @@ pub fn extract_chunk_first_pass(
                 }
             }
             extraction
-        })
-        .collect()
+        },
+    )
 }
 
 #[cfg(feature = "parse")]
@@ -2117,6 +2163,43 @@ pub fn retry_budget_refusals(
     cancel: Option<&std::sync::atomic::AtomicBool>,
 ) -> BudgetRetryReport {
     retry_budget_refusals_observing(files, extractions, progress, budgets, cancel, &mut |_| {})
+}
+
+#[cfg(test)]
+mod par_map_tests {
+    use super::par_map_largest_first;
+
+    #[test]
+    fn results_keep_item_order_and_the_largest_item_starts_first() {
+        let items = [3usize, 50, 1, 7, 50, 0];
+        let started = std::sync::Mutex::new(Vec::new());
+        let doubled = par_map_largest_first(
+            &items,
+            |&n| n,
+            |index, &n| {
+                started.lock().unwrap().push(index);
+                (index, n * 2)
+            },
+        );
+        assert_eq!(
+            doubled,
+            [(0, 6), (1, 100), (2, 2), (3, 14), (4, 100), (5, 0)]
+        );
+        let mut started = started.into_inner().unwrap();
+        started.sort_unstable();
+        assert_eq!(started, [0, 1, 2, 3, 4, 5]);
+
+        let pool = rayon::ThreadPoolBuilder::new()
+            .num_threads(1)
+            .build()
+            .unwrap();
+        let order = std::sync::Mutex::new(Vec::new());
+        pool.install(|| {
+            par_map_largest_first(&items, |&n| n, |index, _| order.lock().unwrap().push(index))
+        });
+        assert_eq!(order.into_inner().unwrap(), [1, 4, 3, 0, 2, 5]);
+        assert!(par_map_largest_first(&[] as &[u8], |_| 0, |_, _| ()).is_empty());
+    }
 }
 
 #[cfg(test)]

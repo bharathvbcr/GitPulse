@@ -190,10 +190,132 @@ impl<'tree, 'src> Binders<'tree, 'src> {
                 }
                 associated_call_hint(inner, unwrapped, source)
                     .or_else(|| weak_upgrade_hint(inner, unwrapped, source))
+                    .or_else(|| self.container_value_hint(inner, unwrapped, scope))
+            }
+            Binder::OkPattern(scrutinee, unwrapper) => {
+                let mut value = scrutinee;
+                for _ in 0..MAX_PEEL {
+                    if !matches!(
+                        value.kind(),
+                        "reference_expression" | "parenthesized_expression"
+                    ) {
+                        break;
+                    }
+                    value = value
+                        .child_by_field_name("value")
+                        .or_else(|| value.named_child(0))?;
+                }
+                // `Ok(g)` opens a lock and `Some(x)` everything else.
+                let locks = method_call(value, source).is_some_and(|(_, method, _)| {
+                    matches!(method.as_str(), "lock" | "read" | "write")
+                });
+                (locks == matches!(unwrapper, Unwrapper::Ok))
+                    .then(|| self.container_value_hint(value, true, scope))
+                    .flatten()
             }
             Binder::ClosureParam(closure, index) => closure_argument_hint(closure, index, source),
-            Binder::Typed(_) | Binder::OkPattern(..) | Binder::Loop(_) => None,
+            Binder::Typed(_) | Binder::Loop(_) => None,
         }
+    }
+
+    /// A value read out of a standard container this file may not declare:
+    /// `self.store.lock()` unwrapped, `self.cell.borrow()`, `ctx.items[0]`,
+    /// `self.stores.get(k)` under `Some(..)`. Handed on as the access spelled
+    /// the way a receiver spells it, with [`crate::model::RUST_VALUE_OF`], for
+    /// the resolver to read off the container slot the declaration filed.
+    ///
+    /// Rooted at `self`, or at a name the resolver can read by name within the
+    /// function: see [`Self::root_is_typed_by_name`].
+    fn container_value_hint(
+        &mut self,
+        value: Node<'tree>,
+        unwrapped: bool,
+        scope: Node<'tree>,
+    ) -> Option<String> {
+        let source = self.source;
+        let (container, method) = if value.kind() == "index_expression" {
+            if value
+                .named_child(1)
+                .is_none_or(|index| index.kind() == "range_expression")
+            {
+                return None;
+            }
+            (value.named_child(0)?, "[]".to_string())
+        } else if let Some((receiver, method, _)) = method_call(value, source) {
+            if crate::treesitter::rust_first_argument_is_range(value) {
+                return None;
+            }
+            (receiver, method)
+        } else {
+            (value, String::new())
+        };
+        crate::model::rust_container_slots(&method, unwrapped)?;
+        let chain = plain_chain(container, source, 0)?;
+        let mut root = container;
+        while root.kind() == "field_expression" {
+            root = root.child_by_field_name("value")?;
+        }
+        if root.kind() != "self" {
+            let name = get_node_text(root, source);
+            if name != "self" && !self.root_is_typed_by_name(root, &name, scope, container) {
+                return None;
+            }
+        }
+        let access = match method.as_str() {
+            "" => String::new(),
+            "[]" => "[_]".to_string(),
+            method => format!(".{method}"),
+        };
+        let opened = if unwrapped { ".unwrap" } else { "" };
+        Some(format!(
+            "{chain}{access}{opened}{}",
+            crate::model::RUST_VALUE_OF
+        ))
+    }
+
+    /// Whether what the function's `(scope, name)` facts say of `name` is what
+    /// its nearest binder says at `root`, the root of `container`.
+    ///
+    /// The facts hold the function's own typed parameters, with the slots of a
+    /// container one, and the type of every typed `let`, without them. So a
+    /// parameter answers where nothing nearer took its name over, and a typed
+    /// `let` answers for a field of it (`bundle.outcome`) where no parameter
+    /// around it shares the name. A closure's parameter and a loop variable are
+    /// in neither.
+    fn root_is_typed_by_name(
+        &mut self,
+        root: Node<'tree>,
+        name: &str,
+        scope: Node<'tree>,
+        container: Node<'tree>,
+    ) -> bool {
+        let source = self.source;
+        let Some(Binder::Typed(ty)) = binder_of(self, root, name, scope) else {
+            return false;
+        };
+        if scope.kind() == "function_item" && !self.binder_shadows_param(root, name, scope) {
+            return true;
+        }
+        if container.id() == root.id() || rust_type_name(ty, source, 0).is_none() {
+            return false;
+        }
+        let mut callable = Some(scope);
+        for _ in 0..MAX_CLIMB {
+            let Some(node) = callable else {
+                return true;
+            };
+            if node
+                .child_by_field_name("parameters")
+                .is_some_and(|params| pattern_mentions(params, name, source))
+            {
+                return false;
+            }
+            if node.kind() == "function_item" {
+                return true;
+            }
+            callable = bounded_parent(node);
+        }
+        false
     }
 
     /// The deref-transparent wrappers (`Arc`, `Rc`, `Box`) `name` holds its
@@ -269,6 +391,27 @@ impl<'tree, 'src> Binders<'tree, 'src> {
         }
     }
 
+    /// What the container `name` is declared as holds, and the slot that says
+    /// which container; see `LocalBinding::holds`.
+    pub(crate) fn binder_holds(
+        &mut self,
+        use_node: Node<'tree>,
+        name: &str,
+        scope: Node<'tree>,
+    ) -> Option<(String, String)> {
+        let ty = type_of_local(self, use_node, name, scope, 0)?;
+        if let Some((slot, held)) = crate::treesitter::rust_container_target(ty, self.source) {
+            return Some((slot.to_string(), held));
+        }
+        let written = get_node_text(ty, self.source);
+        crate::rustsig::peel_collection_element(&written).map(|element| {
+            (
+                crate::model::RUST_ELEMENT_SLOT.to_string(),
+                element.to_string(),
+            )
+        })
+    }
+
     /// Whether `name` at `use_node` is bound by a local `let`, `for`, `match`,
     /// `if let`/`while let`, or closure parameter inside `scope` (rather than
     /// `scope`'s own parameter), shadowing any parameter-level `declared_type`.
@@ -324,13 +467,22 @@ impl<'tree, 'src> Binders<'tree, 'src> {
                     }
                 }
                 "if_expression" | "while_expression" => {
-                    if let Some(cond) = parent.child_by_field_name("condition") {
-                        if cond.id() != child.id()
-                            && matches!(cond.kind(), "let_condition" | "let_chain")
-                            && pattern_mentions(cond, name, source)
-                        {
-                            return true;
-                        }
+                    // Only the body sees what the pattern binds, and the value
+                    // matched (`if let Some(x) = &o.f`) binds nothing. A chain
+                    // is read whole: any part of it may bind.
+                    let in_body = parent
+                        .child_by_field_name("consequence")
+                        .or_else(|| parent.child_by_field_name("body"))
+                        .is_some_and(|body| body.id() == child.id());
+                    let bound = parent
+                        .child_by_field_name("condition")
+                        .and_then(|cond| match cond.kind() {
+                            "let_condition" => cond.child_by_field_name("pattern"),
+                            "let_chain" => Some(cond),
+                            _ => None,
+                        });
+                    if in_body && bound.is_some_and(|bound| pattern_mentions(bound, name, source)) {
+                        return true;
                     }
                 }
                 _ => {}

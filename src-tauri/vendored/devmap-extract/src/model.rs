@@ -1603,9 +1603,113 @@ pub const JS_ELEMENT_SLOT: &str = ".<js_element>";
 /// of their own.
 pub const PYTHON_FIELD_TYPE_SLOT: &str = ".<py_field_type>";
 
+/// The slots a Rust field or parameter held in a standard container files what
+/// the container holds under, one per container: `store: Mutex<Store>` files
+/// `Store` as `store.<mutex>`. The binding's own type stays `Mutex`, whose
+/// methods are not `Store`'s; only an access that reaches the value reads the
+/// slot, and only the one its container answers (see [`rust_container_slots`]).
+/// The text is the type as written (`Arc<Store>`), so a reader can tell a
+/// wrapper's own methods from the value's.
+pub const RUST_CONTAINER_SLOTS: &[(&str, &str)] = &[
+    ("Mutex", ".<mutex>"),
+    ("RwLock", ".<rwlock>"),
+    ("RefCell", ".<refcell>"),
+    ("Option", ".<option>"),
+    ("HashMap", ".<map_value>"),
+    ("BTreeMap", ".<map_value>"),
+];
+
+/// The slots `method` can read off a Rust container, and `None` for a method
+/// that hands out no value. `method` is empty for the container itself
+/// (`self.opt.unwrap()`, `if let Some(x) = &self.opt`) and `[]` for an index.
+///
+/// `unwrapped` says the call's `Option` or `Result` was opened. A `lock()` that
+/// was not is a `LockResult`, and `borrow()` that was is another type's.
+pub fn rust_container_slots(method: &str, unwrapped: bool) -> Option<&'static [&'static str]> {
+    Some(match (method, unwrapped) {
+        ("lock", true) => &[".<mutex>"],
+        ("read" | "write", true) => &[".<rwlock>"],
+        ("borrow" | "borrow_mut", false) => &[".<refcell>"],
+        ("" | "as_ref" | "as_mut" | "take", true) => &[".<option>"],
+        ("get" | "get_mut", true) => &[RUST_ELEMENT_SLOT, ".<map_value>"],
+        ("remove", true) => &[".<map_value>"],
+        (
+            "first" | "first_mut" | "last" | "last_mut" | "front" | "front_mut" | "back"
+            | "back_mut" | "pop" | "pop_front" | "pop_back",
+            true,
+        ) => &[RUST_ELEMENT_SLOT],
+        ("[]", false) => &[RUST_ELEMENT_SLOT, ".<map_value>"],
+        _ => return None,
+    })
+}
+
+/// The containers a Rust receiver may read a value out of, as (container,
+/// method, slots that say what it holds): `self.store.lock.unwrap` is
+/// `(self.store, lock, mutex)`, `self.items[0]` is `(self.items, get,
+/// element or map value)`. See [`rust_container_slots`].
+///
+/// `self.last.unwrap` reads two ways, `last()` of a collection and the
+/// `Option` field `last`; the declarations tell which.
+pub fn rust_container_accesses(
+    receiver: &str,
+) -> impl Iterator<Item = (&str, &str, &'static [&'static str])> {
+    let is_plain_ident = |part: &str| {
+        !part.is_empty() && part.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
+    };
+    let is_chain = |chain: &str| !chain.is_empty() && chain.split('.').all(is_plain_ident);
+    // The bracket opened first has to be the one closed last: in
+    // `self.rows[i].cells[j]` and `self.m[i][j]` it is not, and what is read is
+    // no element of the container before it.
+    let is_one_index = |index: &str| {
+        let mut depth = 0usize;
+        index.chars().all(|c| match c {
+            '[' => {
+                depth += 1;
+                true
+            }
+            ']' => {
+                let open = depth > 0;
+                depth = depth.saturating_sub(1);
+                open
+            }
+            _ => true,
+        })
+    };
+    // A range yields a slice, not an element.
+    let indexed = receiver
+        .strip_suffix(']')
+        .and_then(|text| text.split_once('['))
+        .filter(|(chain, index)| is_chain(chain) && !index.contains("..") && is_one_index(index))
+        .and_then(|(chain, _)| Some((chain, "get", rust_container_slots("[]", false)?)));
+    let opened = receiver
+        .strip_suffix(".unwrap")
+        .or_else(|| receiver.strip_suffix(".expect"))
+        .or_else(|| receiver.strip_suffix('?'));
+    let access = Some(opened.unwrap_or(receiver)).filter(|access| is_chain(access));
+    let called = access
+        .and_then(|access| access.rsplit_once('.'))
+        .and_then(|(chain, method)| {
+            Some((
+                chain,
+                method,
+                rust_container_slots(method, opened.is_some())?,
+            ))
+        });
+    let itself =
+        access.and_then(|access| Some((access, "", rust_container_slots("", opened.is_some())?)));
+    [indexed, called, itself].into_iter().flatten()
+}
+
+/// The binder hint for a Rust local bound to a value read out of a container:
+/// `let s = self.store.lock().unwrap()` and `if let Some(s) = self.stores.get(k)`
+/// hand the resolver `self.store.lock.unwrap.<value>`, the access as a receiver
+/// spells it.
+pub const RUST_VALUE_OF: &str = ".<value>";
+
 /// Whether a reference is one of the receiver-typing slots filed for
 /// receiver typing (`RUST_HELD_BY`, `RUST_UPGRADE_SLOT`, `JS_BUILTIN_SLOT`,
-/// `JS_LITERAL_SLOT`, `JS_ELEMENT_SLOT`, `PYTHON_FIELD_TYPE_SLOT`) rather than a use of a type. Such a
+/// `JS_LITERAL_SLOT`, `JS_ELEMENT_SLOT`, `PYTHON_FIELD_TYPE_SLOT`,
+/// `RUST_CONTAINER_SLOTS`) rather than a use of a type. Such a
 /// reference is a fact the resolver indexes for typing receivers: a reader
 /// counting uses must skip the slot.
 pub fn is_receiver_slot(reference: &ExtractedReference) -> bool {
@@ -1618,6 +1722,9 @@ pub fn is_receiver_slot(reference: &ExtractedReference) -> bool {
                 || slot.ends_with(JS_LITERAL_SLOT)
                 || slot.ends_with(JS_ELEMENT_SLOT)
                 || slot.ends_with(PYTHON_FIELD_TYPE_SLOT)
+                || RUST_CONTAINER_SLOTS
+                    .iter()
+                    .any(|(_, container)| slot.ends_with(container))
         })
 }
 
@@ -1698,6 +1805,19 @@ pub struct ExtractedReference {
 }
 
 impl ExtractedReference {
+    /// Whether liveness reads this use site: heritage in any language, and in
+    /// a Go file the types it names and the bare names it reads.
+    fn is_read_by_liveness(&self, is_go: bool) -> bool {
+        matches!(
+            self.kind,
+            ReferenceKind::Heritage | ReferenceKind::HeritageInterface
+        ) || (is_go
+            && (matches!(
+                self.kind,
+                ReferenceKind::Type | ReferenceKind::TypeQualifier
+            ) || (self.kind == ReferenceKind::Name && self.receiver_expr.is_none())))
+    }
+
     /// The simple shape of the expression this reference starts, when it is an
     /// initializer: `T{..}` for a constructor, `T::new` for a Rust associated
     /// constructor, `recv.f` for a call through a receiver, and the bare callee
@@ -2409,6 +2529,29 @@ pub struct RustMacroCall {
     /// all it declares. Empty for every other macro.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub declares: Vec<String>,
+    /// `Some` when the invocation's own tokens hold nothing that could declare
+    /// a name whatever the macro does with them (see [`RustInertMacro`]); the
+    /// list is the macros invoked among those tokens. `None` otherwise, and for
+    /// a payload written before this was recorded.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub plain_arguments: Option<Vec<String>>,
+}
+
+/// A `macro_rules!` definition that cannot declare a name in the scope of its
+/// invocation by itself: none of its tokens is a keyword that opens an item, a
+/// `use`, an `extern crate` or a `let`, and every macro it invokes is written
+/// as a bare name, listed in `invokes`. What such a macro expands to can still
+/// declare a name through the tokens it is handed
+/// ([`RustMacroCall::plain_arguments`]) or through a macro it invokes, so a
+/// reader checks those too.
+///
+/// A name with two definitions in one file is listed only when both qualify,
+/// with the union of what they invoke.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RustInertMacro {
+    pub name: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub invokes: Vec<String>,
 }
 
 /// An attribute macro (anything but a known inert built-in) written on an item
@@ -2462,6 +2605,11 @@ pub struct RustMacroFacts {
     pub facts_version: u32,
     pub calls: Vec<RustMacroCall>,
     pub defined: Vec<String>,
+    /// The definitions among `defined` that declare nothing by themselves.
+    /// Absent from a payload written before it was recorded, which reads as
+    /// "none known": the cautious direction.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub inert: Vec<RustInertMacro>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub attrs: Vec<RustAttrMacro>,
     /// A `#[macro_use]` sits on something this file cannot account for: not an
@@ -3896,6 +4044,13 @@ pub struct LocalBinding {
     /// `document` query/creation API or DOM property accessor.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub dom_type: Option<DomType>,
+    /// Rust: the slot and the written type of what the standard container this
+    /// very binding is declared as holds (`(".<option>", "Store")` for
+    /// `o: Option<Store>`, `RUST_ELEMENT_SLOT` for a `Vec<Store>`). The binding
+    /// carries it, so a loop variable, a closure parameter or a block's `let`
+    /// that shadows a parameter is never read as the parameter's container.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub holds: Option<(String, String)>,
 }
 
 impl Extraction {
@@ -4204,6 +4359,9 @@ impl Extraction {
     /// cache. Re-resolve needs symbols, imports, calls, and name/type
     /// references. It does not need source text, matcher diagnostics, or the
     /// call-kind references that duplicate `calls`.
+    ///
+    /// The resolver must read nothing this drops: a build over stored rows and
+    /// one over fresh extractions give the same graph.
     pub fn for_durable_store(&self) -> Self {
         let mut durable = self.clone();
         durable.source_code = None;
@@ -4220,6 +4378,11 @@ impl Extraction {
                 .capabilities()
                 .contains(crate::languages::Capability::Calls)
                 || matches!(self.parse_outcome, ParseOutcome::Fallback { .. }));
+        // C# and PHP read a constructed type by the namespace the call is written
+        // in, and a method or function by other rules. `calls` holds `new T()`
+        // and `T()` alike, so in these two the Constructor reference is the only
+        // record of which one was written.
+        let constructor_is_the_record = matches!(self.language.as_str(), "csharp" | "php");
         durable.references.retain(|reference| {
             // A call-kind reference duplicates an entry in `calls` and carries
             // no extra information — *unless* it records a receiver binding.
@@ -4233,6 +4396,7 @@ impl Extraction {
             // converged (SC16).
             reference.assigned_to.is_some()
                 || (call_site_is_the_reference && reference.kind == ReferenceKind::Call)
+                || (constructor_is_the_record && reference.kind == ReferenceKind::Constructor)
                 || !matches!(
                     reference.kind,
                     ReferenceKind::Call | ReferenceKind::Constructor | ReferenceKind::JsxTag
@@ -4285,14 +4449,7 @@ impl Extraction {
             Vec::new()
         };
         let mut references = self.references;
-        references.retain(|r| {
-            matches!(
-                r.kind,
-                ReferenceKind::Heritage | ReferenceKind::HeritageInterface
-            ) || (is_go
-                && (matches!(r.kind, ReferenceKind::Type | ReferenceKind::TypeQualifier)
-                    || (r.kind == ReferenceKind::Name && r.receiver_expr.is_none())))
-        });
+        references.retain(|r| r.is_read_by_liveness(is_go));
         references.shrink_to_fit();
 
         Self {
@@ -4368,9 +4525,28 @@ impl Extraction {
     /// full `Extraction` has been staged to SQLite and ingested into
     /// `SeamIndexState`. Body signatures stay: they are stored inline, so
     /// clearing them frees nothing, and the store reads symbol sizes from them.
+    ///
+    /// The string `"__all__"` is kept: in a Python file it says that code may
+    /// read or set the export list by name, which the index has to know.
+    ///
+    /// In the languages whose index passes read a use site only as the
+    /// initializer of a binding, the other use sites go too: they are most of
+    /// what a file holds, and a cold build keeps every file's projection until
+    /// the resolver has indexed the last one.
     pub fn into_index_projection(mut self) -> Self {
+        if matches!(
+            self.language.as_str(),
+            "rust" | "go" | "javascript" | "typescript" | "tsx"
+        ) {
+            self.shed_unindexed_use_sites();
+        }
         self.source_code = None;
-        self.literals = Vec::new();
+        if self.language == "python" {
+            self.literals.retain(|literal| literal.value == "__all__");
+            self.literals.shrink_to_fit();
+        } else {
+            self.literals = Vec::new();
+        }
         self.diagnostics = Vec::new();
         self.routes = Vec::new();
         self.clone_blocks = Vec::new();
@@ -4383,6 +4559,42 @@ impl Extraction {
             sym.declaration_hash = None;
         }
         self
+    }
+
+    /// Keep the use sites `Resolver::index_extractions` and
+    /// [`Self::into_liveness_projection`] read: heritage, anything bound to a
+    /// name, anything outside every symbol (a module-scope value's members),
+    /// what a Go file's liveness reads, and the calls
+    /// [`ExtractedReference::initializer_shape`] searches for a bound call's
+    /// receiver.
+    ///
+    /// `index_projection_parity.rs` in `devmap-resolve` compares the index
+    /// built from what this keeps with the one built from everything. An index
+    /// pass that reads another use site has to add it here.
+    fn shed_unindexed_use_sites(&mut self) {
+        let is_go = self.language == "go";
+        self.references.retain(|r| {
+            r.is_read_by_liveness(is_go) || r.assigned_to.is_some() || r.enclosing_symbol.is_none()
+        });
+        let bound_calls: std::collections::HashSet<&str> = self
+            .references
+            .iter()
+            .filter(|r| {
+                r.kind == ReferenceKind::Call
+                    && r.assigned_to.is_some()
+                    && r.receiver_expr.is_none()
+            })
+            .map(|r| r.name.as_str())
+            .collect();
+        self.calls
+            .retain(|call| bound_calls.contains(call.callee_name.as_str()));
+        self.references.shrink_to_fit();
+        self.calls.shrink_to_fit();
+        self.rust_implicit_calls = Vec::new();
+        self.rust_try_conversions = Vec::new();
+        if self.language != "rust" {
+            self.local_bindings = Vec::new();
+        }
     }
 }
 

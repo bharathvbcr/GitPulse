@@ -318,6 +318,9 @@ pub(super) fn collect_rust_item_facts(root: Node, source: &str) -> RustItemFacts
     let mut macros = BTreeSet::new();
     let mut macro_calls: Vec<RustMacroCall> = Vec::new();
     let mut macros_defined = BTreeSet::new();
+    // Per `macro_rules!` name: what its definitions invoke, while every one of
+    // them declares nothing by itself.
+    let mut macro_inertness: BTreeMap<String, Option<Vec<String>>> = BTreeMap::new();
     let mut attr_macros: Vec<RustAttrMacro> = Vec::new();
     let mut macro_use = false;
     let mut no_std = false;
@@ -413,6 +416,8 @@ pub(super) fn collect_rust_item_facts(root: Node, source: &str) -> RustItemFacts
                             name,
                             start: node.start_byte(),
                             declares,
+                            plain_arguments: rust_macro_invocation_tokens(node)
+                                .and_then(|tokens| rust_tokens_declare_nothing(tokens, source)),
                         });
                     }
                 }
@@ -529,6 +534,14 @@ pub(super) fn collect_rust_item_facts(root: Node, source: &str) -> RustItemFacts
             }
             "macro_definition" => {
                 if let Some(name) = get_child_text(node, "name", source) {
+                    let inert = rust_macro_definition_declares_nothing(node, source);
+                    match (macro_inertness.get_mut(&name), inert) {
+                        (None, inert) => {
+                            macro_inertness.insert(name.clone(), inert);
+                        }
+                        (Some(Some(known)), Some(more)) => known.extend(more),
+                        (Some(known), _) => *known = None,
+                    }
                     macros_defined.insert(name);
                 }
             }
@@ -631,6 +644,15 @@ pub(super) fn collect_rust_item_facts(root: Node, source: &str) -> RustItemFacts
                 no_implicit_prelude,
                 calls: macro_calls,
                 defined: macros_defined.into_iter().collect(),
+                inert: macro_inertness
+                    .into_iter()
+                    .filter_map(|(name, invokes)| {
+                        let mut invokes = invokes?;
+                        invokes.sort();
+                        invokes.dedup();
+                        Some(RustInertMacro { name, invokes })
+                    })
+                    .collect(),
                 attrs: attr_macros,
                 macro_use,
                 extern_crates,
@@ -1317,6 +1339,156 @@ fn rust_macro_stands_as_statement(node: Node) -> bool {
     }
 }
 
+/// The token tree of a macro invocation.
+fn rust_macro_invocation_tokens(invocation: Node) -> Option<Node> {
+    let mut cursor = invocation.walk();
+    let tokens = invocation
+        .children(&mut cursor)
+        .find(|child| child.kind() == "token_tree");
+    tokens
+}
+
+/// [`rust_tokens_declare_nothing`] over what a `macro_rules!` definition can
+/// expand to: the right-hand side of each of its rules. A rule the grammar
+/// could not split into its two sides answers `None`.
+fn rust_macro_definition_declares_nothing(definition: Node, source: &str) -> Option<Vec<String>> {
+    let mut invoked: Vec<String> = Vec::new();
+    let mut cursor = definition.walk();
+    let mut rules = 0usize;
+    for child in definition.children(&mut cursor) {
+        if child.is_error() || child.is_missing() {
+            return None;
+        }
+        if child.kind() != "macro_rule" {
+            continue;
+        }
+        rules += 1;
+        let right = child.child_by_field_name("right")?;
+        invoked.extend(rust_tokens_declare_nothing(right, source)?);
+    }
+    if rules == 0 {
+        return None;
+    }
+    Some(invoked)
+}
+
+/// The keywords one of which every declaration of a name in a scope needs: an
+/// item, a `use`, an `extern crate`, a `let`, or a macro definition.
+const RUST_DECLARING_KEYWORDS: &[&str] = &[
+    "fn",
+    "struct",
+    "enum",
+    "union",
+    "trait",
+    "impl",
+    "mod",
+    "use",
+    "type",
+    "const",
+    "static",
+    "extern",
+    "let",
+    "macro",
+    "macro_rules",
+];
+
+/// The reserved words that can stand before the operator `!`. A macro cannot
+/// have a reserved word for its name.
+const RUST_KEYWORDS_BEFORE_A_NOT: &[&str] = &[
+    "as", "async", "await", "box", "break", "const", "do", "dyn", "else", "false", "if", "in",
+    "loop", "match", "move", "mut", "ref", "return", "true", "unsafe", "where", "while", "yield",
+];
+
+/// Whether the tokens under `root` (a `macro_rules!` definition, or the token
+/// tree of an invocation) hold nothing that can declare a name: `Some` with the
+/// macros invoked among them when no token is one of
+/// [`RUST_DECLARING_KEYWORDS`] and every macro invoked is written as a bare
+/// name; `None` otherwise, and when the walk is cut short.
+///
+/// Strings, characters and comments are nodes of their own and are not read.
+/// The name of the `'static` lifetime is not the keyword. A token the grammar
+/// could not place (an error node) answers `None`.
+fn rust_tokens_declare_nothing(root: Node, source: &str) -> Option<Vec<String>> {
+    const MAX_TOKENS: usize = 4096;
+    let mut invoked: Vec<String> = Vec::new();
+    let mut seen = 0usize;
+    // Depth-first, in source order: the last three leaves decide what a `!` is.
+    let mut stack = vec![root];
+    let mut previous: [Option<(&str, &str)>; 2] = [None, None];
+    let mut pending_bang: Option<String> = None;
+    while let Some(node) = stack.pop() {
+        if node.is_error() || node.is_missing() {
+            return None;
+        }
+        let kind = node.kind();
+        // `name ! /* why */ ( .. )` is an invocation too.
+        if matches!(kind, "line_comment" | "block_comment") {
+            continue;
+        }
+        if matches!(
+            kind,
+            "string_literal" | "raw_string_literal" | "char_literal"
+        ) {
+            pending_bang = None;
+            previous = [previous[1], Some((kind, ""))];
+            continue;
+        }
+        if node.child_count() > 0 {
+            // `name ! ( .. )`: the delimited tree right after the `!`.
+            if matches!(kind, "token_tree" | "token_tree_pattern") {
+                if let Some(name) = pending_bang.take() {
+                    invoked.push(name);
+                }
+            }
+            let mut cursor = node.walk();
+            let children: Vec<Node> = node.children(&mut cursor).collect();
+            stack.extend(children.into_iter().rev());
+            continue;
+        }
+        seen += 1;
+        if seen > MAX_TOKENS {
+            return None;
+        }
+        let text = source.get(node.byte_range())?;
+        // A `!` that was not followed by a delimited tree invoked nothing.
+        let opens_tree = matches!(text, "(" | "[" | "{");
+        if !opens_tree {
+            pending_bang = None;
+        }
+        let after_apostrophe = previous[1].is_some_and(|(_, text)| text == "'");
+        if RUST_DECLARING_KEYWORDS.contains(&text) && !(text == "static" && after_apostrophe) {
+            return None;
+        }
+        if text == "!" {
+            if let Some((prev_kind, prev_text)) = previous[1] {
+                // `$m!(..)` invokes whatever macro the caller names.
+                if prev_kind == "metavariable" {
+                    return None;
+                }
+                // Any other word names a macro. The grammar has kinds of
+                // their own for some words a macro may be called (`str`, `u8`,
+                // `gen`, `default`), so the kind alone does not say.
+                if prev_text.starts_with(|c: char| c == '_' || c.is_alphabetic())
+                    && !RUST_KEYWORDS_BEFORE_A_NOT.contains(&prev_text)
+                {
+                    // A path (`a::b!`, `$crate::b!`) names a macro this reader
+                    // cannot place.
+                    if previous[0].is_some_and(|(_, before)| before.ends_with("::")) {
+                        return None;
+                    }
+                    pending_bang = Some(prev_text.to_string());
+                }
+            }
+        }
+        if !opens_tree {
+            previous = [previous[1], Some((kind, text))];
+        }
+    }
+    invoked.sort();
+    invoked.dedup();
+    Some(invoked)
+}
+
 /// Whether a child of a block is a statement-position macro invocation.
 fn rust_statement_macro(child: Node) -> bool {
     match child.kind() {
@@ -1721,6 +1893,9 @@ pub(super) fn param_type_bindings(
                     name.as_deref().filter(|name| is_rust_binding_ident(name)),
                     ty_node,
                 ) {
+                    if let Some((slot, held)) = rust_container_target(ty_node, source) {
+                        out.push((format!("{name}{slot}"), held, None));
+                    }
                     let raw_ty = get_node_text(ty_node, source);
                     if let Some(elem) = crate::rustsig::peel_collection_element(&raw_ty) {
                         out.push((
@@ -1845,6 +2020,70 @@ pub(crate) fn rust_weak_target(node: Node, source: &str) -> Option<String> {
                     return None;
                 }
                 ty = *only;
+            }
+            _ => return None,
+        }
+    }
+    None
+}
+
+/// What a standard container a Rust type is written as holds, and the slot it
+/// is filed under (`model::RUST_CONTAINER_SLOTS`): `&Mutex<Store>` and
+/// `Arc<Mutex<Store>>` are `(".<mutex>", "Store")`, `HashMap<K, V>` is `V`.
+///
+/// `None` for a type that names no nominal value, for a type parameter of the
+/// item around it, and for a path into another crate (`Option<serde_json::Value>`),
+/// whose last segment alone would name an unrelated type here.
+pub(crate) fn rust_container_target(node: Node, source: &str) -> Option<(&'static str, String)> {
+    let mut ty = node;
+    for _ in 0..16 {
+        match ty.kind() {
+            "reference_type" | "pointer_type" => ty = ty.child_by_field_name("type")?,
+            "generic_type" => {
+                let head = get_node_text(ty.child_by_field_name("type")?, source);
+                let bare = head.rsplit("::").next().unwrap_or(&head).trim().to_string();
+                let args = ty.child_by_field_name("type_arguments")?;
+                let mut cursor = args.walk();
+                let types: Vec<Node> = args
+                    .named_children(&mut cursor)
+                    .filter(|arg| arg.kind() != "lifetime")
+                    .collect();
+                let Some((_, slot)) = crate::model::RUST_CONTAINER_SLOTS
+                    .iter()
+                    .find(|(container, _)| *container == bare)
+                else {
+                    let [only] = types.as_slice() else {
+                        return None;
+                    };
+                    if !crate::deref::RUST_DEREF_TRANSPARENT.contains(&bare.as_str()) {
+                        return None;
+                    }
+                    ty = *only;
+                    continue;
+                };
+                // A map with a third argument names its hasher.
+                let held = match (bare.as_str(), types.as_slice()) {
+                    ("HashMap" | "BTreeMap", [_, value] | [_, value, _]) => *value,
+                    ("HashMap" | "BTreeMap", _) => return None,
+                    (_, [only]) => *only,
+                    _ => return None,
+                };
+                let nominal = rust_type_name(held, source, 0).filter(|name| {
+                    name != "Self"
+                        && !name.is_empty()
+                        && !is_rust_primitive_or_slice_type(name)
+                        && !rust_is_enclosing_type_parameter(node, source, name)
+                })?;
+                if rust_type_qualifier(held, source, 0).is_some_and(|qualifier| {
+                    !matches!(
+                        qualifier.split("::").next(),
+                        Some("" | "crate" | "self" | "super")
+                    )
+                }) || nominal.contains('<')
+                {
+                    return None;
+                }
+                return Some((*slot, get_node_text(held, source)));
             }
             _ => return None,
         }

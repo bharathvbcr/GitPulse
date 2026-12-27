@@ -130,9 +130,10 @@ pub fn extract_selective_from_sources(
     if let Some(progress) = progress {
         progress.start(selected.len());
     }
-    let mut extractions = selected
-        .par_iter()
-        .map(|(path, src)| {
+    let mut extractions = devmap_extract::par_map_largest_first(
+        selected,
+        |(_, src)| src.len(),
+        |_, (path, src)| {
             if cancel.is_some_and(|flag| flag.load(Ordering::Relaxed)) {
                 return Err(anyhow::Error::new(devmap_extract::BuildCancelled));
             }
@@ -152,8 +153,10 @@ pub fn extract_selective_from_sources(
                 }
             }
             result.map(|(extraction, _)| extraction)
-        })
-        .collect::<anyhow::Result<Vec<_>>>()?;
+        },
+    )
+    .into_iter()
+    .collect::<anyhow::Result<Vec<_>>>()?;
     let files: Vec<devmap_extract::FileRef<'_>> = selected
         .iter()
         .map(|(path, src)| devmap_extract::FileRef {

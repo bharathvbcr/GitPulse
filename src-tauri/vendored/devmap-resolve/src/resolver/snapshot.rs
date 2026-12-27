@@ -14,7 +14,7 @@ use super::Resolver;
 
 /// Format magic and version header for serialized [`Resolver`] snapshots.
 /// Bump this whenever any serialized field or semantic invariant changes.
-const RESOLVER_SNAPSHOT_MAGIC: &[u8; 8] = b"DMRSLV03";
+const RESOLVER_SNAPSHOT_MAGIC: &[u8; 8] = b"DMRSLV05";
 
 /// Lightweight per-file surface digest recorded during
 /// [`Resolver::index_extractions`] and maintained by
@@ -25,8 +25,8 @@ const RESOLVER_SNAPSHOT_MAGIC: &[u8; 8] = b"DMRSLV03";
 /// - If a changed file mutates any cross-file global table (reexports,
 ///   heritage/supertypes, Rust globs/macros/mod-graph/deref/blanket/
 ///   slice_impls/aliased, Python dynamic `__all__`/star-imports, Go model,
-///   Svelte store types, structural types, seam targets, parse-loss state,
-///   etc.), `update_extractions_delta` returns
+///   Svelte store types, structural types, seam targets, the parse state of a
+///   file whose names others take whole, etc.), `update_extractions_delta` returns
 ///   `DeltaIndexOutcome::FallbackRequired` cleanly.
 /// - Per-file shared-table key lists are **not** retained inside [`Resolver`];
 ///   they are computed on demand for changed files only from their prior

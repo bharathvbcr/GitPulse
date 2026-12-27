@@ -21,6 +21,26 @@ pub(crate) fn search_hit_tokens(hit: &SymbolHit) -> u32 {
         .saturating_add(SEARCH_HIT_OVERHEAD_TOKENS)
 }
 
+/// What a skeleton row is made from, whichever type it was read into.
+#[derive(Clone, Copy)]
+pub(crate) struct SkeletonSource<'a> {
+    pub(crate) qualified_name: &'a str,
+    pub(crate) kind: devmap_extract::model::SymbolKind,
+    pub(crate) span: &'a devmap_extract::model::Span,
+    pub(crate) signature: Option<&'a str>,
+}
+
+impl<'a> From<&'a ExtractedSymbol> for SkeletonSource<'a> {
+    fn from(symbol: &'a ExtractedSymbol) -> Self {
+        Self {
+            qualified_name: &symbol.qualified_name,
+            kind: symbol.kind,
+            span: &symbol.span,
+            signature: symbol.signature.as_deref(),
+        }
+    }
+}
+
 /// One indexed definition as a skeleton row: signature and span, never the body.
 ///
 /// The single owner of how a symbol becomes a [`SkeletonSymbol`], shared by
@@ -30,18 +50,18 @@ pub(crate) fn search_hit_tokens(hit: &SymbolHit) -> u32 {
 /// back to a lower bound derived from the bytes and sets `lines_from_bytes`.
 pub(crate) fn skeleton_symbol(
     path: &str,
-    sym: &ExtractedSymbol,
+    sym: SkeletonSource<'_>,
     withheld: Option<&str>,
     line_index: Option<&LineIndex>,
 ) -> SkeletonSymbol {
     let (start_line, end_line) = match line_index {
-        Some(index) => super::byte_span_to_line_range_in(index, &sym.span),
+        Some(index) => super::byte_span_to_line_range_in(index, sym.span),
         None => (
             (sym.span.start_byte as u32).saturating_add(1),
             (sym.span.end_byte as u32).saturating_add(1).max(1),
         ),
     };
-    let (signature, signature_note) = match &sym.signature {
+    let (signature, signature_note) = match sym.signature {
         _ if withheld.is_some() => (
             None,
             Some(format!(
@@ -49,12 +69,12 @@ pub(crate) fn skeleton_symbol(
                 devmap_extract::secret::WITHHELD_SECRET_PATH
             )),
         ),
-        Some(text) if !text.is_empty() => (Some(text.clone()), None),
+        Some(text) if !text.is_empty() => (Some(text.to_string()), None),
         _ => (None, Some("not extracted".to_string())),
     };
     SkeletonSymbol {
         file_path: path.to_string(),
-        qualified_name: sym.qualified_name.clone(),
+        qualified_name: sym.qualified_name.to_string(),
         kind: sym.kind.as_str().to_string(),
         start_line,
         end_line,

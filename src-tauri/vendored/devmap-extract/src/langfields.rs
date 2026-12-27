@@ -145,6 +145,17 @@ pub(crate) fn extract_field_type(
     // nominal-type early return below so slice/array fields are covered too.
     if lang == "rust" {
         if let Some(ty_node) = node.child_by_field_name("type") {
+            if let Some((slot, held)) = crate::treesitter::rust_container_target(ty_node, source) {
+                references.push(ExtractedReference {
+                    name: held,
+                    kind: ReferenceKind::Type,
+                    span: node_span(node),
+                    enclosing_symbol: Some(enclosing.clone()),
+                    assigned_to: Some(format!("{}{slot}", field.name)),
+                    receiver_expr: None,
+                    access_mode: None,
+                });
+            }
             let raw_ty = get_node_text(ty_node, source);
             if let Some(elem) = crate::rustsig::peel_collection_element(&raw_ty) {
                 references.push(ExtractedReference {
@@ -284,6 +295,17 @@ fn extract_rust_tuple_struct_fields(
         let field_name = field_index.to_string();
         field_index += 1;
         let span = node_span(child);
+        if let Some((slot, held)) = crate::treesitter::rust_container_target(child, source) {
+            references.push(ExtractedReference {
+                name: held,
+                kind: ReferenceKind::Type,
+                span: span.clone(),
+                enclosing_symbol: Some(enclosing.clone()),
+                assigned_to: Some(format!("{field_name}{slot}")),
+                receiver_expr: None,
+                access_mode: None,
+            });
+        }
         let raw_ty = get_node_text(child, source);
         if let Some(elem) = crate::rustsig::peel_collection_element(&raw_ty) {
             references.push(ExtractedReference {

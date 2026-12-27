@@ -49,7 +49,9 @@ use self::hits::{
     cap_source_span, hit_from_stored, literal_site_tokens, resolve_skeleton_path,
     scope_report_from_narrowing, LITERAL_PAGE_CAP,
 };
-pub(crate) use self::hits::{search_hit_tokens, skeleton_symbol, skeleton_symbol_tokens};
+pub(crate) use self::hits::{
+    search_hit_tokens, skeleton_symbol, skeleton_symbol_tokens, SkeletonSource,
+};
 pub use self::hits::{EVIDENCE_TEST_BUDGET_SHARE, EVIDENCE_TEST_DEPTH};
 #[cfg(all(test, feature = "parse"))]
 use self::trace::shortest_path;
@@ -655,7 +657,10 @@ impl<'a> StoreQueryEngine<'a> {
                     );
                     let recovery = if state.is_ready() {
                         None
-                    } else if health.search_index_damage.is_some() || health.extraction_obsolete {
+                    } else if default_rec.is_none()
+                        || health.search_index_damage.is_some()
+                        || health.extraction_obsolete
+                    {
                         default_rec
                     } else {
                         Some(self.index_recovery_action())
@@ -4111,6 +4116,17 @@ path, or `file::symbol` for both `from` and `to`"
                 ),
             };
         }
+        // Nothing matched: the same next step `impact` gives for a miss, so a
+        // typo comes back with the names it was closest to.
+        if walk.unresolved_seeds && !walk.every_start_is_blind {
+            let label = walk.unmatched.first().or(targets.first());
+            if let Some(label) = label {
+                let suggestions =
+                    crate::recovery::suggest_symbols_from_edges(&index, label, &self.cancel)?;
+                let (_, hint) = crate::recovery::symbol_miss_hint(label, suggestions, None);
+                response.recovery = Some(hint);
+            }
+        }
         // A test list derived from a walk that stopped early is a lower bound,
         // and the counters above cannot say so — they describe the budget.
         response.merge_honesty(walk.honesty_summary());
@@ -6135,7 +6151,9 @@ path, or `file::symbol` for both `from` and `to`"
             let mut items: Vec<SkeletonSymbol> = extraction
                 .symbols
                 .iter()
-                .map(|sym| skeleton_symbol(&path, sym, withheld.as_deref(), line_index.as_ref()))
+                .map(|sym| {
+                    skeleton_symbol(&path, sym.into(), withheld.as_deref(), line_index.as_ref())
+                })
                 .collect();
             // Stable order: declaration order in the file (by start byte), then name.
             items.sort_by(|a, b| {
@@ -6210,10 +6228,13 @@ path, or `file::symbol` for both `from` and `to`"
                 Some(scope) => Some(scope.resolve(&files, scope_root.as_deref())?),
                 None => None,
             };
-            let extractions = latest_extractions_cancellable(self.store, &self.cancel)?;
+            let files: Vec<crate::repo_map::RepoMapFile> = self
+                .store
+                .latest_extractions_as_until(&mut || self.cancel.check().is_err())?
+                .ok_or_else(|| anyhow::Error::new(crate::cancel::QueryCancelled))?;
             let edges = self.generation_edges()?;
             crate::repo_map::build_repo_map(
-                &extractions,
+                &files,
                 edges.as_deref(),
                 source_root.as_deref(),
                 query,
@@ -8823,8 +8844,16 @@ fn stored_edge_to_resolved(edge: StoredEdge) -> anyhow::Result<ResolvedEdge> {
 /// `Fallback`, or `Skipped`) or `decl_gaps` is non-empty, and `None`
 /// otherwise so cleanly parsed files omit `walk_incomplete` from JSON.
 pub(crate) fn skeleton_walk_incomplete(extraction: &Extraction) -> Option<String> {
-    let parse_reason = if extraction.parse_outcome.may_have_lost_declarations() {
-        match &extraction.parse_outcome {
+    declarations_incomplete(&extraction.parse_outcome, extraction.decl_gaps.len())
+}
+
+/// [`skeleton_walk_incomplete`] from the two facts it is decided on.
+pub(crate) fn declarations_incomplete(
+    parse_outcome: &ParseOutcome,
+    decl_gaps: usize,
+) -> Option<String> {
+    let parse_reason = if parse_outcome.may_have_lost_declarations() {
+        match parse_outcome {
             ParseOutcome::Clean => None,
             ParseOutcome::Partial {
                 error_ranges,
@@ -8875,12 +8904,8 @@ pub(crate) fn skeleton_walk_incomplete(extraction: &Extraction) -> Option<String
         None
     };
 
-    let gap_reason = (!extraction.decl_gaps.is_empty()).then(|| {
-        format!(
-            "{} declaration gap(s); some declarations may be missing",
-            extraction.decl_gaps.len()
-        )
-    });
+    let gap_reason = (decl_gaps != 0)
+        .then(|| format!("{decl_gaps} declaration gap(s); some declarations may be missing"));
 
     devmap_analyze::combine_reasons(parse_reason, gap_reason)
 }

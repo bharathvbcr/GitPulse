@@ -273,7 +273,25 @@ use super::*;
 /// 48: a Java static import with a comment in it binds in every file, and the
 /// language-server answers saved before extraction v156 name receivers as that
 /// version no longer writes them. Their folder was not keyed by it until now.
-pub const RESOLUTION_REUSE_EPOCH: &str = "48";
+///
+/// 49: a Go package that names several workspace binaries gets a low-confidence
+/// `WiredTo` edge to each, two names for one binary count once, and a C# or PHP
+/// `new T()` binds the type its namespace names in stored extractions too, so
+/// stored seam edges and C# and PHP edges are stale.
+///
+/// 50: v49 together with a change made beside it. A Rust macro that cannot declare a name no longer hides the names beside
+/// it, a glob is read through a file whose only item macro is `thread_local!`,
+/// two inline modules may declare one name, and a value read out of a standard
+/// container has its type (all against extraction v159). `from m import *` takes
+/// what a literal `__all__` lists. A file mounted by a test-only file is a test
+/// file. An update of the edited files alone is refused when it moves a name
+/// another file's index entries were built from, so edges kept to where a
+/// Python package used to lift a name from, to the first of two classes of one
+/// name, or past a private Rust item a child module globs are gone. The surface
+/// digest covers what each of these is read from, and how bucket fingerprints
+/// are summed changed. Stored Rust, Python and JS/TS edges, unresolved rows,
+/// dead verdicts and digests are stale.
+pub const RESOLUTION_REUSE_EPOCH: &str = "50";
 
 /// How the reuse cache's per-file blobs are encoded on disk.
 ///
@@ -1165,6 +1183,9 @@ impl Resolver {
 
             sink.accept_chunk(chunk_outputs)
                 .map_err(StreamedResolutionError::Sink)?;
+            // In parallel: a chunk's extractions are many small allocations, and
+            // the next chunk waits for them to be freed.
+            chunk_exts.into_par_iter().for_each(drop);
         }
 
         let budget = {
@@ -1820,6 +1841,7 @@ impl Resolver {
         global_candidates: &Mutex<GlobalCandidateCache>,
     ) -> Result<FileResolution, ResolutionLimitError> {
         let dep_guard = deps::DepRecordGuard::push();
+        let _glob_memo = super::glob_memo::GlobMemoGuard::open();
         let mut local_candidates: BTreeMap<(&str, bool), Arc<GlobalCandidates>> = BTreeMap::new();
         let mut rust_cache = super::rust_site_scope::RustPathCache::default();
         let mut edges: Vec<ResolvedEdge> = Vec::new();
@@ -3479,6 +3501,20 @@ impl Resolver {
                                 call.caller_symbol.as_deref(),
                                 &call.callee_name,
                             )
+                            .or_else(|| {
+                                // Two declarations of the name in this file,
+                                // in different modules: the scope walk names
+                                // the one in scope at the call.
+                                (family == LangFamily::Rust)
+                                    .then(|| {
+                                        self.rust_own_identity_at(
+                                            &ext.file_path,
+                                            &call.callee_name,
+                                            Site::of(call.span.start_byte),
+                                        )
+                                    })
+                                    .flatten()
+                            })
                             .filter(|_| {
                                 !self.rust_same_file_rung_declines(
                                     family,

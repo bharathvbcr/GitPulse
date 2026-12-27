@@ -5,9 +5,9 @@ use super::{
 use crate::schema::{
     declared_index_names, declared_index_statements, without_indexes_on_views, BUILD_HISTORY_TABLE,
     COVERAGE_GAPS_TABLE, CREATE_SCHEMA_V3, CURRENT_SCHEMA_VERSION, DELTA_REUSE_TABLES,
-    FTS_INTEGRITY_WATERMARK_TABLE, GENERATION_ANALYSIS_META_TABLE, MIGRATION_V10_TO_V11,
-    MIGRATION_V11_TO_V12, MIGRATION_V12_TO_V13, MIGRATION_V14_TO_V15, MIGRATION_V15_TO_V16,
-    MIGRATION_V16_TO_V17, MIGRATION_V17_TO_V18_BACKFILL_EDGES,
+    FTS_INTEGRITY_WATERMARK_TABLE, FULL_TEXT_COMPACTION_TABLE, GENERATION_ANALYSIS_META_TABLE,
+    MIGRATION_V10_TO_V11, MIGRATION_V11_TO_V12, MIGRATION_V12_TO_V13, MIGRATION_V14_TO_V15,
+    MIGRATION_V15_TO_V16, MIGRATION_V16_TO_V17, MIGRATION_V17_TO_V18_BACKFILL_EDGES,
     MIGRATION_V17_TO_V18_BACKFILL_UNRESOLVED, MIGRATION_V17_TO_V18_RENAME_EDGES,
     MIGRATION_V17_TO_V18_RENAME_UNRESOLVED, MIGRATION_V18_TO_V19, MIGRATION_V19_TO_V20,
     MIGRATION_V20_TO_V21, MIGRATION_V21_TO_V22, MIGRATION_V23_TO_V24, MIGRATION_V25_TO_V26,
@@ -22,7 +22,7 @@ use crate::schema::{
     SEED_REBIND_TABLE, SKIPPED_SCHEMA_VERSIONS, V47_EDGE_BACKFILL, V47_EDGE_SWAP, V47_EDGE_TABLES,
     V47_LEDGER_INDEXES, V47_LEDGER_SWAP, V47_LEDGER_TABLES, V47_LITERAL_INDEXES,
     V47_PAYLOAD_BACKFILL, V47_PAYLOAD_SWAP, V47_PAYLOAD_TABLES, V47_PAYLOAD_VERSION_INDEX,
-    V47_SYMBOL_TEXTS, VALIDITY_RANGE_TABLES,
+    V47_SYMBOL_TEXTS, V48_DEAD_BACKFILL, V48_DEAD_SWAP, V48_TABLES, VALIDITY_RANGE_TABLES,
 };
 use rusqlite::OptionalExtension;
 use rusqlite::{params, Connection, Result, TransactionBehavior};
@@ -649,6 +649,64 @@ impl Store {
         conn.execute_batch(V47_PAYLOAD_VERSION_INDEX)
     }
 
+    /// The v48 rung: attribution buckets, dead lists and the superseded
+    /// analysis documents' copies of them, each held once ([`V48_TABLES`]).
+    ///
+    /// Guarded on the shape and counted on both sides like the v47 rung: the
+    /// dead rows and the buckets of every generation, by generation.
+    fn migrate_to_v48(conn: &Connection) -> Result<()> {
+        conn.execute_batch(V48_TABLES)?;
+        if !Self::relation_is_table(conn, "generation_dead_symbols")? {
+            return Ok(());
+        }
+        let dead_rows = || -> Result<Vec<(i64, i64)>> {
+            conn.prepare(
+                "SELECT generation_id, COUNT(*) FROM generation_dead_symbols
+                  GROUP BY generation_id ORDER BY generation_id",
+            )?
+            .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?
+            .collect()
+        };
+        let before = dead_rows()?;
+        conn.execute_batch(V48_DEAD_BACKFILL)?;
+        conn.execute_batch(V48_DEAD_SWAP)?;
+        let after = dead_rows()?;
+        if before != after {
+            return Err(refusal(format!(
+                "moving `generation_dead_symbols` to schema 48 changed its rows per generation: \
+                 {before:?} before, {after:?} after; the store has been left unmigrated"
+            )));
+        }
+        crate::attribution_chunks::convert_bucket_rows(conn)?;
+        let newest: i64 =
+            conn.query_row("SELECT COALESCE(MAX(id), 0) FROM generations", [], |row| {
+                row.get(0)
+            })?;
+        Self::drop_dead_lists_before(conn, newest)
+    }
+
+    /// Take the dead-symbol list out of the analysis document of every
+    /// generation before `newest`.
+    ///
+    /// The list is 8.0 of the document's 8.5 MB on this repository, and
+    /// `dead_reports` holds it too. Only the newest generation's document is
+    /// ever read as a whole summary (`Store::latest_analysis`, in this binary
+    /// and in every binary back to the reader floor), so that one keeps it. The
+    /// field goes rather than becoming `[]`: a summary without it does not
+    /// parse, where an empty list would read as a generation with no dead code.
+    pub(super) fn drop_dead_lists_before(conn: &Connection, newest: i64) -> Result<()> {
+        conn.execute(
+            "UPDATE generations
+                SET analysis_json = json_remove(analysis_json, '$.dead_symbols')
+              WHERE id < ?1
+                AND CASE WHEN json_valid(analysis_json)
+                         THEN json_type(analysis_json, '$.dead_symbols') IS NOT NULL
+                         ELSE 0 END",
+            params![newest],
+        )?;
+        Ok(())
+    }
+
     /// Populate `ask_body_fts` for every stored payload, reading one file at a
     /// time so migration and `repair_fts` keep memory bounded.
     ///
@@ -925,6 +983,7 @@ impl Store {
         if !conn.is_readonly(rusqlite::MAIN_DB)? {
             conn.execute_batch(FTS_INTEGRITY_WATERMARK_TABLE)?;
             conn.execute_batch(GENERATION_ANALYSIS_META_TABLE)?;
+            conn.execute_batch(FULL_TEXT_COMPACTION_TABLE)?;
             conn.execute_batch(DELTA_REUSE_TABLES)?;
         }
         Ok(())
@@ -1237,6 +1296,10 @@ impl Store {
         if !path.is_file() {
             return Ok(None);
         }
+        Self::peek_a_still_file(path, || Self::peek_schema_version(path)).map(Some)
+    }
+
+    fn peek_schema_version(path: &Path) -> Result<i32> {
         let conn = Self::open_owner_peek(path)?;
         // The same wait every other connection gets. A store locked for a
         // moment — a vacuum, a competing opener — must make `status` and
@@ -1254,7 +1317,7 @@ impl Store {
             }
             Err(error) => return Err(error),
         };
-        Ok(Some(version))
+        Ok(version)
     }
 
     /// Whether the migration chain has a path from `version` to
@@ -1467,6 +1530,7 @@ impl Store {
             Self::migrate_to_v44(tx)?;
             Self::migrate_to_v45(tx)?;
             Self::migrate_to_v47(tx)?;
+            Self::migrate_to_v48(tx)?;
             // v28 drops the six flat tables the batches above just made
             // empty, which on a store with no content yet leaves their pages
             // on the freelist: a brand-new file that already reads as "worth
@@ -1978,6 +2042,11 @@ impl Store {
             conn.execute("PRAGMA user_version = 47", [])?;
             version = 47;
         }
+        if version == 47 {
+            Self::migrate_to_v48(conn)?;
+            conn.execute("PRAGMA user_version = 48", [])?;
+            version = 48;
+        }
         if version != CURRENT_SCHEMA_VERSION {
             return Err(Self::unsupported_schema(store, version));
         }
@@ -2008,24 +2077,62 @@ fn collapse_whitespace(sql: &str) -> String {
     sql.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
-/// The views a fresh store defines, `(name, sql)`, built once by running the
-/// schema's own batches in a throwaway in-memory database.
+/// The views a fresh store defines, `(name, sql)`, as SQLite stores their text.
+///
+/// Every open compares the store's views to these, so this runs once in every
+/// process that opens one. Only the statements that define a view are run, in
+/// an empty in-memory database: SQLite does not resolve the tables a view names
+/// until it is read, and running the whole schema to get the same few rows was
+/// nine tenths of an open. `declared_views_are_the_ones_a_whole_schema_defines`
+/// compares the two.
 fn declared_views() -> &'static [(String, String)] {
     static VIEWS: std::sync::OnceLock<Vec<(String, String)>> = std::sync::OnceLock::new();
     VIEWS.get_or_init(|| {
-        let conn = Connection::open_in_memory().expect("an in-memory database opens");
-        for batch in crate::schema::FRESH_SCHEMA_BATCHES {
-            conn.execute_batch(batch)
-                .expect("the schema's own batches run on an empty database");
-        }
-        let mut stmt = conn
-            .prepare("SELECT name, sql FROM sqlite_schema WHERE type = 'view' ORDER BY name")
-            .expect("sqlite_schema is readable");
-        let rows = stmt
-            .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))
-            .expect("sqlite_schema is readable")
-            .collect::<std::result::Result<Vec<_>, _>>()
-            .expect("sqlite_schema rows decode");
-        rows
+        views_defined_by(
+            crate::schema::FRESH_SCHEMA_BATCHES
+                .iter()
+                .flat_map(|batch| view_statements(batch)),
+        )
     })
+}
+
+/// The `CREATE VIEW` and `DROP VIEW` statements of a schema batch, in order. No
+/// view in the schema holds a `;` or an unbalanced quote in its text; the test
+/// that compares the result to the whole schema's would say so.
+fn view_statements(batch: &str) -> impl Iterator<Item = &str> {
+    batch
+        .match_indices("CREATE VIEW ")
+        .chain(batch.match_indices("DROP VIEW "))
+        .map(|(at, _)| at)
+        .collect::<std::collections::BTreeSet<_>>()
+        .into_iter()
+        .filter_map(|at| batch[at..].find(';').map(|end| &batch[at..=at + end]))
+}
+
+/// Run `batches` in a throwaway in-memory database and list the views it holds.
+fn views_defined_by<'a>(batches: impl IntoIterator<Item = &'a str>) -> Vec<(String, String)> {
+    let conn = Connection::open_in_memory().expect("an in-memory database opens");
+    for batch in batches {
+        conn.execute_batch(batch)
+            .expect("the schema's own batches run on an empty database");
+    }
+    let mut stmt = conn
+        .prepare("SELECT name, sql FROM sqlite_schema WHERE type = 'view' ORDER BY name")
+        .expect("sqlite_schema is readable");
+    let rows = stmt
+        .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))
+        .expect("sqlite_schema is readable")
+        .collect::<std::result::Result<Vec<_>, _>>()
+        .expect("sqlite_schema rows decode");
+    rows
+}
+
+#[cfg(test)]
+mod declared_view_tests {
+    #[test]
+    fn declared_views_are_the_ones_a_whole_schema_defines() {
+        let whole = super::views_defined_by(crate::schema::FRESH_SCHEMA_BATCHES.iter().copied());
+        assert!(!whole.is_empty(), "the schema defines views");
+        assert_eq!(super::declared_views(), whole);
+    }
 }

@@ -23,6 +23,11 @@ pub(crate) fn rebuild(conn: &Connection) -> Result<()> {
             [],
         )?;
     }
+    // Nothing deleted is left in them for a prune to compact. The table came
+    // without a version of its own, so a snapshot of a store that no writer has
+    // opened since may lack it.
+    conn.execute_batch(crate::schema::FULL_TEXT_COMPACTION_TABLE)?;
+    conn.execute("DELETE FROM full_text_compaction", [])?;
     Ok(())
 }
 

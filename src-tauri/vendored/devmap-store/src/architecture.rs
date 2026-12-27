@@ -815,7 +815,7 @@ mod tests {
             let seed = Store::open(&v30_path).expect("seed");
             drop(seed);
             let conn = rusqlite::Connection::open(&v30_path).unwrap();
-            conn.execute_batch(v45_shape::REDUCE_V47_TO_V45).unwrap();
+            conn.execute_batch(v45_shape::REDUCE_TO_V45).unwrap();
             conn.execute_batch(
                 "DROP TABLE generation_layers;
                  DROP TABLE generation_subsystems;
