@@ -33,8 +33,14 @@ Waylode lists such a file as not in force.
 `wl policy install <file>` puts a policy there with the right permissions. Run it as
 an administrator, or with `sudo`. It does not install a policy that would be rejected,
 and it does not repair folders: if others can change one that is there already, or
-users cannot open it, it stops without changing it. `wl` is part of the command line
-tools in the `waylode-cli` archive of a release; the desktop app does not install it.
+users cannot open it, it stops without changing it.
+
+On Windows, run `wl.exe` by its full path, from a folder that only administrators can
+change. A Waylode installed for all users has it in its folder, normally
+`C:\Program Files\Waylode`. Without one, take it from the `waylode-cli` archive of a
+stable or beta release (nightly releases have none) and unpack it in such a folder. Do
+not run as administrator the copy of a Waylode installed for one user, normally in
+`%LOCALAPPDATA%\Waylode`: that account can change it without being an administrator.
 
 ## `policy.json`
 
