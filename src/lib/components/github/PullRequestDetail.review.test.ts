@@ -198,6 +198,8 @@ describe("GitHub review threads on the diff", () => {
     diff_side: "RIGHT",
     is_resolved: false,
     is_outdated: false,
+    resolved_by: "",
+    diff_hunk: "",
     comments_truncated: false,
     comments: [
       {
@@ -299,5 +301,21 @@ describe("GitHub review threads on the diff", () => {
     expect(action).toContain("await confirmAndRunPrAction(repoPath, action, detail.repository, { pr: detail })");
     expect(action).toContain("if (busy || locked || !detail) return false;");
     expect(action.indexOf("if (!result) return false;")).toBeLessThan(action.indexOf("onChanged("));
+  });
+});
+
+describe("review threads sent to an agent", () => {
+  it("name the commit they were read at, not one that arrived since", () => {
+    const source = readFileSync(new URL("./PullRequestDetail.svelte", import.meta.url), "utf8");
+    expect(source).toContain("reviewThreadPrompt({ number, head_oid: threadsHead }, slug, thread)");
+    expect(source).toContain("headOid: threadsHead }, threads.threads, threads.truncated)");
+    expect(source).toContain("const threadsHead = $derived(threads?.head_oid ?? \"\");");
+  });
+
+  it("put the same commit on a task made from them", () => {
+    const source = readFileSync(new URL("./PullRequestDetail.svelte", import.meta.url), "utf8");
+    expect(source).toContain('headOid: subject.kind === "threads" ? threadsHead : detail.head_oid');
+    // A file path in the conversation is spelled out as the thread card spells it.
+    expect(source).toContain("{visiblePath(rc.path)}");
   });
 });

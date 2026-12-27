@@ -294,27 +294,6 @@ pub async fn cmd_github_pr_file_diff(
         .await
 }
 
-/// What people wrote on one pull request: comments, reviews and inline threads,
-/// through one GraphQL read. Read-only and ungated like [`cmd_github_pr_view`],
-/// with an explicit `available: false` when nothing was read.
-#[tauri::command(async)]
-pub async fn cmd_github_pr_conversation(
-    repo_path: String,
-    number: u64,
-) -> crate::github::pr_conversation::PullRequestConversation {
-    off_thread(move || {
-        Ok::<_, String>(
-            crate::github::pr_conversation::load_pull_request_conversation(&repo_path, number),
-        )
-        .map_err(CommandError::from)
-    })
-    .await
-    .map_err(|e| e.message)
-    .unwrap_or_else(|e| {
-        crate::github::pr_conversation::PullRequestConversation::unavailable(number, e)
-    })
-}
-
 /// Fetches diagnostic annotations for a GitHub Check Run via `gh api`.
 /// Read-only and ungated, with explicit `available: false` unavailable states.
 #[tauri::command(async)]

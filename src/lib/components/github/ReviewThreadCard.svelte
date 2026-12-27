@@ -7,6 +7,9 @@
    *
    * Replying and resolving publish on GitHub, so both go through the callbacks,
    * whose owner confirms first. A callback resolves `true` once it was sent.
+   *
+   * Away from its line (`showLocation`) it shows the end of the diff it was
+   * written on: the lines an outdated thread is about are nowhere else here.
    */
   import CheckCircle2 from "@lucide/svelte/icons/check-circle-2";
   import ChevronDown from "@lucide/svelte/icons/chevron-down";
@@ -20,7 +23,12 @@
     confirmDiscardDraft,
     type PullRequestReplyDraft,
   } from "../../stores/composerDraftStore";
-  import MarkdownBody from "../MarkdownBody.svelte";
+  import { authorName } from "../../github/prPresentation";
+  import { hunkTail } from "../../github/reviewThread";
+  import { visiblePath } from "../../files/preview/archiveModel";
+  import { openWebAddress, webAddress } from "../../github/webAddress";
+  import PullRequestBody from "./PullRequestBody.svelte";
+  import PullRequestByline from "./PullRequestByline.svelte";
 
   interface Props {
     thread: PullRequestReviewThread;
@@ -31,9 +39,14 @@
     draftKey?: string;
     onReply?: (threadId: string, body: string) => Promise<boolean>;
     onResolve?: (threadId: string, resolved: boolean) => Promise<boolean>;
+    /** Places the thread in an agent's prompt; it sends nothing by itself. */
+    onSend?: (thread: PullRequestReviewThread) => void;
+    sending?: boolean;
+    /** The checkout its `#12` references belong to. */
+    repoPath?: string;
   }
 
-  let { thread, showLocation = false, busy = false, draftKey, onReply, onResolve }: Props = $props();
+  let { thread, showLocation = false, busy = false, draftKey, onReply, onResolve, onSend, sending = false, repoPath = "" }: Props = $props();
 
   // The card is keyed by thread, so its draft is read once.
   let replyBody = $state(
@@ -49,6 +62,7 @@
   });
 
   const expanded = $derived(expandedOverride ?? !thread.is_resolved);
+  const hunk = $derived(showLocation ? hunkTail(thread.diff_hunk) : []);
   const firstComment = $derived(thread.comments[0] ?? null);
   const preview = $derived(firstComment?.body.trim().slice(0, 200).replace(/\s+/g, " ") ?? "");
   const commentCount = $derived(
@@ -56,17 +70,13 @@
   );
   const location = $derived.by(() => {
     const line = thread.line ?? thread.original_line;
-    if (line === null) return thread.path;
+    // Shown only; the path's value is what GitHub is asked about.
+    const path = visiblePath(thread.path);
+    if (line === null) return path;
     return thread.line !== null && thread.start_line !== null && thread.start_line < line
-      ? `${thread.path}:${thread.start_line}-${line}`
-      : `${thread.path}:${line}`;
+      ? `${path}:${thread.start_line}-${line}`
+      : `${path}:${line}`;
   });
-
-  function formatDate(iso: string): string {
-    const parsed = new Date(iso);
-    if (Number.isNaN(parsed.getTime())) return iso;
-    return parsed.toLocaleString(undefined, { month: "short", day: "numeric", hour: "2-digit", minute: "2-digit" });
-  }
 
   async function submitReply() {
     const body = replyBody.trim();
@@ -111,7 +121,7 @@
         <ChevronRight size={12} class="shrink-0" />
       {/if}
       <span class="gp-chip shrink-0" data-tone={thread.is_resolved ? "ok" : "warn"}>
-        {thread.is_resolved ? "Resolved" : "Unresolved"}
+        {thread.is_resolved ? `Resolved${thread.resolved_by ? ` by ${authorName(thread.resolved_by)}` : ""}` : "Unresolved"}
       </span>
       {#if thread.is_outdated}
         <span class="gp-chip shrink-0" data-tone="neutral">Outdated</span>
@@ -120,10 +130,21 @@
         <span class="truncate font-mono text-textPrimary">{location}</span>
       {/if}
       {#if !expanded && firstComment}
-        <span class="min-w-0 flex-1 truncate">{firstComment.author || "ghost"}: {preview}</span>
+        <span class="min-w-0 flex-1 truncate">{authorName(firstComment.author) || "ghost"}: {preview}</span>
       {/if}
       <span class="shrink-0 font-mono">{commentCount}</span>
     </button>
+    {#if onSend}
+      <button
+        type="button"
+        class="gp-btn shrink-0"
+        data-size="sm"
+        data-variant="ghost"
+        disabled={sending || thread.comments.length === 0}
+        data-testid="review-thread-send"
+        onclick={() => onSend?.(thread)}
+      >Send to agent</button>
+    {/if}
     {#if onResolve}
       <button
         type="button"
@@ -146,22 +167,27 @@
 
   {#if expanded}
     <div class="space-y-1.5 px-2.5 pb-2">
+      {#if hunk.length > 0}
+        <pre class="overflow-x-auto rounded bg-background/60 py-1 font-mono text-micro text-textPrimary" aria-label="Diff the thread is on">{#each hunk as line, index (index)}<span
+              class="block px-2 {line.kind === 'add' ? 'bg-ok/10' : line.kind === 'del' ? 'bg-danger/10' : ''}"
+              >{line.text || " "}</span
+            >{/each}</pre>
+      {/if}
       {#each thread.comments as comment (comment.id)}
         <div class="space-y-1 rounded-md bg-background/60 p-2">
-          <div class="flex flex-wrap items-center gap-2 text-textMuted">
-            <span class="font-medium text-textPrimary">{comment.author || "ghost"}</span>
-            {#if comment.created_at}
-              <span class="font-mono">{formatDate(comment.created_at)}</span>
-            {/if}
-          </div>
-          <MarkdownBody source={comment.body} class="text-meta text-textPrimary/90 select-text" />
-          {#if comment.body_truncated}
-            <div class="text-warn">This comment is longer than shown here; open it on GitHub for the rest.</div>
-          {/if}
+          <PullRequestByline author={authorName(comment.author) || "ghost"} at={comment.created_at} url={comment.url} what="comment" />
+          <PullRequestBody source={comment.body} truncated={comment.body_truncated} {repoPath} what="comment" />
         </div>
       {/each}
       {#if thread.comments_truncated}
-        <div class="text-warn">More replies are on GitHub.</div>
+        <div class="flex flex-wrap items-center gap-1.5 text-warn" data-testid="review-thread-truncated">
+          <span>Only the first {thread.comments.length} comments are shown.</span>
+          {#if firstComment && webAddress(firstComment.url)}
+            <button type="button" class="gp-btn" data-size="sm" data-variant="ghost" onclick={() => void openWebAddress(firstComment.url)}>Read the rest on GitHub</button>
+          {/if}
+        </div>
+      {:else if thread.comments.length === 0}
+        <div class="text-warn">The comments in this thread couldn't be read.</div>
       {/if}
 
       {#if onReply && replyOpen}
