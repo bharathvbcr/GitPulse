@@ -224,6 +224,14 @@ flowchart TD
   - **Best-of-N races.** A race starts several agents, so a person consents to each
     one in the app. No MCP tool, daemon method or `wl` command starts, verifies,
     promotes, cancels or records a run of a race, whatever consent the call claims.
+  - **Agents that start agents.** By default an agent can start another one that
+    may do more than it can, and you are told. **Hold agents that agents start to
+    the same permissions** refuses it. It compares permission modes, not what an
+    agent does: a command typed into a plain child shell is judged by the command
+    check alone, and an agent that writes `tools.json` can change the setting, as
+    it can any other. A terminal session proves itself with its token. A Mavi
+    thread only names itself, so it counts as `edit` at most, and only while it
+    runs in the same repository and may start other threads.
   - **Agents that edit without asking.** After that consent, or a campaign's,
     Claude Code may edit files in its own worktree. With some Git hooks, you
     commit its work yourself. No agent is run where the Git settings name a
@@ -591,6 +599,10 @@ opening it, so a preview cannot reach outside the repository or the opened folde
     - **Claude Code:** injects lane-scoped `--settings` JSON combining `permissions.deny` rules (`Read(//...)` / `Edit(//...)` / `WebFetch` for protected credential and `.git` admin paths), `permissions.disableBypassPermissionsMode: "disable"`, and Claude Code's built-in Bash sandbox (`sandbox.filesystem.denyRead`/`denyWrite`, `network.allowedDomains`) while leaving outer `claude` able to read macOS Keychain OAuth tokens.
     - **Codex & Antigravity (`agy`):** pass native `--sandbox` flags. Codex enforces its CLI sandbox (`workspace-write`/`read-only`); Antigravity's `--sandbox` enforces terminal command restrictions only (not filesystem/network isolation), and Waylode reports only what each CLI actually enforces rather than claiming full `deny_read` or egress allowlisting for Codex or Agy.
     - **Grok & raw shells:** wrapped via Waylode OS sandbox (`sandbox-exec`/`bwrap`), denying reads to protected credential paths (`~/.ssh`, `~/.aws`, Waylode config, shell and REPL histories (`~/.zsh_history`, `~/.zsh_sessions`, `~/.bash_history`, fish, Python, Node, psql and MySQL histories, which routinely hold pasted secrets — so a contained shell starts without history recall), the `pass` store `~/.password-store`, and on Linux the keyring stores `~/.local/share/keyrings` and `~/.local/share/kwalletd`), denying writes to `.git/hooks`, `.git/config`, and `<git-common-dir>` admin paths, and blocking Unix domain sockets (`SSH_AUTH_SOCK`, `DOCKER_HOST`) in both `Allowlist` and `DenyAll` modes. On Linux the root is bind-mounted read-only, which does not stop `connect(2)` to a socket, so the profile also overlays an empty tmpfs on `/run/user/<uid>` (the D-Bus session bus that fronts Secret Service, gnome-keyring and KWallet, `gcr/ssh`, the gpg and keyring sockets), on `/run/dbus`, and on the folders that hold Waylode's own sockets (its runtime directory, which is under the state directory without `XDG_RUNTIME_DIR` and wherever `WAYLODE_RUNTIME_DIR` or `WAYLODE_HOME` says, and those of the terminal hosts of earlier versions), and masks `/run/docker.sock` (also reached as `/var/run/docker.sock`) with `/dev/null`. The wrapped shell's environment loses the variables that name those channels (`SSH_AUTH_SOCK`, `DOCKER_HOST`, `DBUS_SESSION_BUS_ADDRESS`, `DBUS_SYSTEM_BUS_ADDRESS`, `XDG_RUNTIME_DIR`, `GNOME_KEYRING_CONTROL`, `GPG_AGENT_INFO`, `KRB5CCNAME`, `SESSION_MANAGER`) and, on macOS and Linux alike, every inherited variable whose name says it is a credential (`GH_TOKEN`, `AWS_SECRET_ACCESS_KEY`, `NPM_TOKEN`, `*_API_KEY`, `*_TOKEN`, `*_SECRET`, ...), classified by `is_credential_env_name`. A variable the launcher passes explicitly (a provider key for the CLI being run) is kept, and a key bound to the egress proxy arrives as its placeholder. On macOS the profile also denies `mach-lookup` of `com.apple.SecurityServer` in every egress mode, so a wrapped lane cannot query any keychain: an item whose access list trusts `/usr/bin/security` would otherwise be readable by running that tool. Keychain-backed credential helpers (git's `osxkeychain`) therefore do not work inside these lanes.
+    - **The repository's `.env` files are readable, and Waylode's tokens are inherited, until you say otherwise.** Two switches appear below the level when it is `Contained`. Both are off, and turning one off again, or excepting a repository, asks in a system dialog.
+      - **Hide .env files from Contained sessions** (`protect_repo_env` in `isolation-policy.json`) adds each `.env` and `.env.*` file in the checkout, except names ending in `.example`, `.sample` or `.template`, to the paths a session may not read. For a linked worktree the main checkout is searched as well, and for a link the file it leads to is hidden too. It works for Claude Code, Grok and shells. Codex and Antigravity cannot hide a file, and a container has its own copy of the repository, so those sessions say that the switch does not cover them. One repository can be excepted (`repo_env_readable`, by its shared Git directory).
+      - It is not complete. `node_modules`, `target`, `dist`, `build`, `.next`, `vendor`, `.venv` and `__pycache__` are not searched, nor `.envrc` or other secret files (name those in `deny_read`). At most 4,096 folders and 64 files per checkout are covered, and the session says when that cut the list. A hard link to the file stays readable, and so does its content in Git's history if it was ever committed. On Linux, in a Grok or shell session, a file created after it starts stays readable and so does a `.env` that is a named pipe (as some password managers make), and where only Landlock is available the session is refused.
+      - **Do not pass my tokens to Claude, Codex and Antigravity** (`scrub_agent_credentials`) removes inherited variables whose names look like credentials, as Waylode's own sandbox already does. What Waylode sets for the launch stays, and so do `ANTHROPIC_API_KEY`, `ANTHROPIC_AUTH_TOKEN` and `CLAUDE_CODE_OAUTH_TOKEN` for Claude, `OPENAI_API_KEY` and `CODEX_API_KEY` for Codex, and `GEMINI_API_KEY` and `GOOGLE_API_KEY` for Antigravity. Claude on Bedrock or Vertex loses its cloud credentials. A terminal host left over from an earlier version does not know this switch.
     - **What is protected in `.git`, for Grok and raw shells:** the settings (`config`, `config.worktree`, `commondir`), files those settings include, the hooks folder they name, the folders above all of these, and nested repositories that the index lists. A session can read them and not change them. Commits, branches and stashes work.
       - **macOS (Seatbelt):** a protected name is denied even when it does not exist yet. Making a repository or a worktree inside the checkout is denied too, so `git init`, `git clone`, `git submodule add` and `git worktree add` there fail with "Operation not permitted". Clones in temporary folders work. This stops the usual ways and not all of them: a folder made elsewhere and moved in can bring a repository along, which the check below looks for.
       - **Linux (bwrap):** only what exists can be protected, so Waylode adds what is missing just before a contained session starts: in the shared Git directory, `commondir` containing `.`, an empty `config.worktree`, and empty `hooks`, `modules` and `worktrees` folders; in each linked worktree's own directory, an empty `config.worktree`; and the folder `core.hooksPath` names. Git reads these as it reads their absence. Nothing already there is replaced. They stay afterwards, because another session may depend on them, and can be deleted when no contained session is running. While `commondir` is there, git ignores `core.bare` and `core.worktree`: delete it if you set either one later. `git worktree add` fails with "Read-only file system". A new nested repository can be made, and is noticed afterwards.
@@ -962,6 +974,13 @@ opening it, so a preview cannot reach outside the repository or the opened folde
 - **Undoing a whole operation is a person's**: `waylode_checkpoint_restore` refuses an operation snapshot (`op_snapshot_ref`), with or without `force`, before it reads or changes anything and whether or not Manvi is installed, because that moves every branch and tag back and deletes the ones made since. A person does it in the app under Graph › HEAD moves. Agents can still list the snapshots and restore a turn checkpoint.
 - **What `waylode-rustc` will and will not reuse**: it hands rustc, untouched, build scripts, tests, incremental units, `dylib`/`cdylib`/`staticlib` crates, `--sysroot`, `-Z` and custom target files, nested wrappers and any proc-macro not on its list, which names registry crates at the versions whose source was read. Debug information in a reused artifact can carry the paths of the worktree that first built it. A compiler wrapper from the environment (`CARGO_BUILD_RUSTC_WRAPPER`) or from cargo's configuration for the folder you build in (`build.rustc-wrapper`) is run in its place; one set with `cargo --config`, or configured only for a folder cargo was started in without the shell changing into it, is not seen. A hit re-verifies every `.d` file dependency and `# env-dep:` variable and every blob digest. The cache is a per-user folder (`build-cache` in Waylode's state folder, mode 0700, refused if others may write it). The cache is not a boundary against programs running as you. A proc-macro reached only through another crate's re-export may not be checked. **If the app is moved or removed** while a terminal is open, Rust builds there fail on the missing wrapper (and may for a moment while an update replaces it): open a new terminal, or `unset RUSTC_WRAPPER` in that one.
 
+### Spend Caps That Stop Agents
+- Off until the person turns on **Settings → Agents → Stop agents at these caps** (`enforce` in `spend-breakers.json`); a file saved before that switch existed, or one that cannot be parsed, never turns it on.
+- On, `insights/spend.rs` is asked before an agent run is prepared, before a follow-up to a managed run or a requested terminal agent, and by the `command-gate` and `collision-guard` hooks. A reached cap refuses (`spend_breaker_tripped`), also in bypass mode. Caps or a usage ledger that cannot be read refuse too (`spend_breaker_unreadable`) and name the way out. A repository nobody trusted is let through with a notice.
+- While on, the app process reads agents' usage into the ledger once a minute (`insights/spend_refresh.rs`), whatever its windows are doing: for each trusted repository that is open in the app, or that a terminal, a live Mavi thread on this computer or an agent process seen by the host-load scan is in. It does not run while the app is closed.
+- It is a brake, not a budget: costs are list-price estimates from usage already read into the ledger, a session started without Waylode's hooks is stopped only at a launch or follow-up, and read-only tools are not held.
+- While on, and only when Claude is Manvi's model, `manvi serve` is started with the caps (`MANVI_BUDGET_DAILY_USD`, `MANVI_BUDGET_RUN_USD`, `MANVI_BUDGET_LEDGER`). A lower limit set in the shell stays. Whether Manvi holds to them is Manvi's own doing, and an older one may ignore them; its count is separate from Waylode's.
+
 ### Process Signal Guard (Linux & macOS Models)
 - The signal guard protects Waylode, `waylode-ptyd`, and child agent sessions from accidental mass-termination by external tools (e.g. `pkill`, `killall`, `pgrep`, `pidof`).
 - **Linux Tool Modeling**: On Linux, the signal guard directly models `procps pkill`/`pgrep`, `psmisc killall`, and `sysvinit pidof` (`ft-06723bb7`, `d9954240`, `1ba087a0`).
@@ -1070,6 +1089,18 @@ opening it, so a preview cannot reach outside the repository or the opened folde
   Seatbelt-wrapped Contained lanes (grok and raw shells on macOS) also cannot
   reach the Keychain daemon, because their profile denies it (see *Terminal &
   Process Isolation*).
+  **On a Linux desktop** the key goes into the desktop's keyring instead
+  (GNOME Keyring or KWallet, through `secret-tool`;
+  `src-tauri/src/secret_tool.rs`), and only when a person saves one. This is a
+  weaker place: an unlocked keyring gives the key to any process of the same
+  user without asking, an agent at the Native level included. The Manvi pane
+  says so beside the button. The key goes to `secret-tool` on stdin, never in
+  its arguments. A status check never asks to unlock the keyring, and an answer
+  Waylode doesn't recognise is shown as an error rather than "no key saved".
+  Reading the key, when Manvi starts or its credential is first checked, can
+  raise the keyring's own unlock prompt. A provisioned headless source still
+  wins, the headless binaries never reach the keyring, and `claude setup-token`
+  tokens are not kept there. Windows stores no Claude key.
   The key does not travel in Manvi's environment. Waylode writes one JSON
   object (`{"ANTHROPIC_API_KEY": ...}`, at most 16 KiB) into a pipe, closes the
   write end, and gives `manvi serve` the read end as descriptor 3, named by the
@@ -1132,6 +1163,17 @@ opening it, so a preview cannot reach outside the repository or the opened folde
   frames cannot evict genuine entries; a frame whose `stream_id` carries no
   parseable host epoch is refused; org policy bundles are verified with strict
   Ed25519.
+
+### Installing Other Tools From Setup
+- The setup wizard can install a program it did not find (`tool_install/runtime_catalog.rs`). The page sends
+  only which one. The command is a constant of the app, run without a shell, from a temporary folder, for at
+  most 10 minutes, and one install runs at a time.
+- Before anything starts, a system dialog shows the exact command with the program's full path and says whether
+  it downloads from Homebrew, npm or Apple. The page cannot answer that dialog.
+- Only `brew install`, `npm install -g` and `xcode-select --install` can be started. Waylode never runs `sudo`,
+  `winget` or the `rustup` script: it shows those commands to be copied.
+- Like the same command in a terminal, `brew` and `npm` run the package's own install code with the user's
+  permissions.
 
 ### Webview Content Security Policy (CSP)
 The webview operates under a strict CSP configured in `src-tauri/tauri.conf.json`:

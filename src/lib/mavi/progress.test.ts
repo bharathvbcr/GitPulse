@@ -111,6 +111,20 @@ describe("turnWait", () => {
     expect(turnWait(state, T0 + 65_000).timer).toBe("");
   });
 
+  it("counts down to the reset a Codex limit reports", () => {
+    const state = turn();
+    applyLine(state, JSON.stringify({ type: "mavi_usage_limit", resets_at: T0 / 1000 + 60 }));
+    expect(turnWait(state, T0)).toMatchObject({ limited: true, timer: "resets in 1m 00s" });
+    expect(state.items.at(-1)).toMatchObject({ kind: "notice", text: expect.stringContaining("The agent hit its usage limit. It resets ") });
+  });
+
+  it("does not put the turn sent after a limit in the person's words", () => {
+    const state = turn();
+    applyLine(state, JSON.stringify({ type: "mavi_user", text: "Continue from where you left off.", turn: 2, origin: "auto_resume" }));
+    expect(state.items.at(-1)).toMatchObject({ kind: "notice", turn: 2, text: "The usage limit reset, and Waylode asked the agent to continue." });
+    expect(state.items.filter((item) => item.kind === "user")).toHaveLength(1);
+  });
+
   it("says the agent is compacting until that ends or it writes again", () => {
     const compacting = { label: "Compacting the conversation…", held: true, limited: false };
     const state = turn();

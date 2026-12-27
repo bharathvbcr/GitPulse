@@ -26,6 +26,12 @@ import {
   type LinearRunCollapseMode,
   type RefScope,
 } from "../graph/refScope";
+import {
+  isGraphLaneLayout,
+  isGraphOrder,
+  type LaneLayout,
+  type GraphOrder,
+} from "../graph/graphOrder";
 import { sanitizeHiddenSections, sanitizeHiddenViews } from "../views/viewVisibility";
 import { sanitizeViewOrder } from "../views/viewNav";
 import type { GlobalSurfaceName } from "../features/catalog";
@@ -183,6 +189,10 @@ export interface InterfacePrefs extends AppearancePrefs {
   diffWordWrap: boolean;
   /** Whether a diff opens with syntax colouring on. */
   diffSyntaxHighlight: boolean;
+  /** Whether fenced code in rendered Markdown is coloured and names its language. */
+  markdownCodeColors: boolean;
+  /** Whether formulas in rendered Markdown are typeset instead of shown as LaTeX. */
+  markdownMath: boolean;
   /** Whether a newly opened repository ignores whitespace-only changes. */
   diffIgnoreWhitespace: boolean;
   /** Columns a literal tab advances to, everywhere code is drawn. */
@@ -208,6 +218,10 @@ export interface InterfacePrefs extends AppearancePrefs {
   graphRefCap: GraphRefCap;
   /** Whether unlabelled linear commit chains collapse into expandable summary rows. */
   graphCollapseLinearRuns: LinearRunCollapseMode;
+  /** The order the commit graph lists commits in: by branch, main first, or by date. */
+  graphOrder: GraphOrder;
+  /** How the commit graph places branches: compact, or the current branch beside main. */
+  graphLaneLayout: LaneLayout;
   /** Global UI font / zoom scale factor (e.g. 1.0 = 100%, 0.9 = 90%, 1.1 = 110%). */
   uiFontScale: number;
   /**
@@ -533,6 +547,11 @@ export interface InterfacePrefs extends AppearancePrefs {
   sidebarSide: SidebarSide;
   /** Edge of the workspace the terminal dock attaches to when docked. */
   terminalDockPosition: TerminalDockPosition;
+  /**
+   * A split whose terminals ended with the app: `ask` offers it in the split
+   * layouts menu; `shells` also reopens splits of plain shells and files.
+   */
+  terminalReopenSplits: TerminalReopenSplits;
   /** Focus / Zen mode: hides non-essential window chrome while keeping shortcuts & palette live. */
   zenMode: boolean;
   /** Per-widget visibility toggles on the bottom StatusBar. */
@@ -545,6 +564,8 @@ export interface InterfacePrefs extends AppearancePrefs {
 
 export type SidebarSide = "left" | "right";
 export type TerminalDockPosition = "bottom" | "right";
+
+export type TerminalReopenSplits = "ask" | "shells";
 export type StatusBarWidgetId =
   | "language"
   | "cadence"
@@ -698,6 +719,8 @@ const DEFAULTS: InterfacePrefs = {
   diffLayout: "unified",
   diffWordWrap: false,
   diffSyntaxHighlight: true,
+  markdownCodeColors: false,
+  markdownMath: false,
   diffIgnoreWhitespace: false,
   tabWidth: DEFAULT_TAB_WIDTH,
   showLanguageBar: true,
@@ -709,6 +732,8 @@ const DEFAULTS: InterfacePrefs = {
   graphRefScope: "named",
   graphRefCap: "auto",
   graphCollapseLinearRuns: "auto",
+  graphOrder: "topo",
+  graphLaneLayout: "compact",
   uiFontScale: 1.0,
   hiddenViews: [],
   statusBarMode: "full",
@@ -774,6 +799,7 @@ const DEFAULTS: InterfacePrefs = {
   hiddenSurfaces: [],
   sidebarSide: "left",
   terminalDockPosition: "bottom",
+  terminalReopenSplits: "ask",
   zenMode: false,
   statusBarWidgets: { ...DEFAULT_STATUS_BAR_WIDGETS },
   activeProfileId: null,
@@ -947,6 +973,8 @@ function readPrefs(): InterfacePrefs {
         parsed.diffSyntaxHighlight,
         DEFAULTS.diffSyntaxHighlight,
       ),
+      markdownCodeColors: bool(parsed.markdownCodeColors, DEFAULTS.markdownCodeColors),
+      markdownMath: bool(parsed.markdownMath, DEFAULTS.markdownMath),
       diffIgnoreWhitespace: bool(
         parsed.diffIgnoreWhitespace,
         DEFAULTS.diffIgnoreWhitespace,
@@ -968,6 +996,10 @@ function readPrefs(): InterfacePrefs {
       graphCollapseLinearRuns: isLinearRunCollapseMode(parsed.graphCollapseLinearRuns)
         ? parsed.graphCollapseLinearRuns
         : DEFAULTS.graphCollapseLinearRuns,
+      graphOrder: isGraphOrder(parsed.graphOrder) ? parsed.graphOrder : DEFAULTS.graphOrder,
+      graphLaneLayout: isGraphLaneLayout(parsed.graphLaneLayout)
+        ? parsed.graphLaneLayout
+        : DEFAULTS.graphLaneLayout,
       uiFontScale:
         typeof parsed.uiFontScale === "number" &&
         parsed.uiFontScale >= 0.75 &&
@@ -1089,6 +1121,7 @@ function readPrefs(): InterfacePrefs {
       hiddenSurfaces: sanitizeHiddenSurfaces(parsed.hiddenSurfaces),
       sidebarSide: parsed.sidebarSide === "right" ? "right" : "left",
       terminalDockPosition: parsed.terminalDockPosition === "right" ? "right" : "bottom",
+      terminalReopenSplits: parsed.terminalReopenSplits === "shells" ? "shells" : "ask",
       zenMode: parsed.zenMode === true,
       statusBarWidgets: sanitizeStatusBarWidgets(parsed.statusBarWidgets),
       activeProfileId:
@@ -1196,6 +1229,7 @@ function createInterfaceStore() {
     /** Sets one appearance's intensity; the other keeps its own. */
     setMaterialIntensity: (theme: Appearance, intensity: number) =>
       patch((prefs) => ({ materialIntensity: { ...prefs.materialIntensity, [theme]: intensity } })),
+    setHoldChromeContrast: (hold: boolean) => patch({ holdChromeContrast: hold }),
     setFloatBlur: (px: number) => patch({ floatBlur: Math.round(Math.min(FLOAT_BLUR_MAX, Math.max(0, px))) }),
     setFieldLevel: (level: FieldLevel) => patch({ fieldLevel: level }),
     setFieldHue: (degrees: number) => patch({ fieldHue: degrees }),
@@ -1264,6 +1298,8 @@ function createInterfaceStore() {
     setDiffLayout: (layout: DiffLayout) => patch({ diffLayout: layout }),
     setDiffWordWrap: (wrap: boolean) => patch({ diffWordWrap: wrap }),
     setDiffSyntaxHighlight: (on: boolean) => patch({ diffSyntaxHighlight: on }),
+    setMarkdownCodeColors: (on: boolean) => patch({ markdownCodeColors: on }),
+    setMarkdownMath: (on: boolean) => patch({ markdownMath: on }),
     setDiffIgnoreWhitespace: (ignore: boolean) => patch({ diffIgnoreWhitespace: ignore }),
     setTabWidth: (width: TabWidth) => patch({ tabWidth: width }),
     setShowLanguageBar: (show: boolean) => patch({ showLanguageBar: show }),
@@ -1276,6 +1312,8 @@ function createInterfaceStore() {
     setGraphRefCap: (cap: GraphRefCap) => patch({ graphRefCap: cap }),
     setGraphCollapseLinearRuns: (mode: LinearRunCollapseMode) =>
       patch({ graphCollapseLinearRuns: mode }),
+    setGraphOrder: (order: GraphOrder) => patch({ graphOrder: order }),
+    setGraphLaneLayout: (layout: LaneLayout) => patch({ graphLaneLayout: layout }),
     toggleGraphAvatars: () =>
       patch((prefs) => ({ showGraphAvatars: !prefs.showGraphAvatars })),
     setStatusBarMode: (mode: StatusBarMode) => patch({ statusBarMode: mode }),
@@ -1488,6 +1526,8 @@ function createInterfaceStore() {
       patch({ sidebarSide: sidebarSide === "right" ? "right" : "left" }),
     setTerminalDockPosition: (terminalDockPosition: TerminalDockPosition) =>
       patch({ terminalDockPosition: terminalDockPosition === "right" ? "right" : "bottom" }),
+    setTerminalReopenSplits: (reopen: TerminalReopenSplits) =>
+      patch({ terminalReopenSplits: reopen === "shells" ? "shells" : "ask" }),
     setZenMode: (zenMode: boolean) => patch({ zenMode }),
     toggleZenMode: () => patch((prefs) => ({ zenMode: !prefs.zenMode })),
     setStatusBarWidget: (id: StatusBarWidgetId, shown: boolean) =>

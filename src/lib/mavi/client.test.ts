@@ -45,6 +45,8 @@ describe("maviClient", () => {
     await maviClient.setModel("s", "opus");
     await maviClient.setModel("s", null);
     await maviClient.interrupt("s");
+    await maviClient.scheduleResume("s");
+    await maviClient.cancelResume("s");
     await maviClient.stop("s");
     await maviClient.list();
     await maviClient.events("s", 4);
@@ -70,6 +72,8 @@ describe("maviClient", () => {
       ["cmd_mavi_set_model", { id: "s", model: "opus" }],
       ["cmd_mavi_set_model", { id: "s", model: null }],
       ["cmd_mavi_interrupt", { id: "s" }],
+      ["cmd_mavi_schedule_resume", { id: "s" }],
+      ["cmd_mavi_cancel_resume", { id: "s" }],
       ["cmd_mavi_stop", { id: "s" }],
       ["cmd_mavi_list", undefined],
       ["cmd_mavi_events", { id: "s", after: 4 }],

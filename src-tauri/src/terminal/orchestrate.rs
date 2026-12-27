@@ -390,6 +390,12 @@ pub trait OrchestrateUiSink: Send + Sync {
     fn child_spawned(&self, payload: TerminalChildSpawnedPayload);
     fn child_closed(&self, payload: TerminalChildClosedPayload);
     fn open_file_requested(&self, payload: TerminalOpenFileRequestPayload);
+    /// An agent started one that may do more than it can.
+    fn started_beyond_caller(&self, _start: &crate::agent_start::Beyond) {}
+    /// The live Mavi thread `key` of `repo`, where there is a page to have one.
+    fn thread_caller(&self, _repo: &str, _key: &str) -> Option<crate::agent_start::Caller> {
+        None
+    }
     fn session_events(&self, state: &TerminalSessions) -> std::sync::Arc<dyn SessionEvents>;
 }
 
@@ -429,6 +435,14 @@ impl<R: tauri::Runtime> OrchestrateUiSink for AppOrchestrateUiSink<R> {
         if let Err(error) = self.app.emit(OPEN_FILE_REQUEST_EVENT, payload) {
             log::warn!(target: "terminal", "could not announce terminal open-file request: {error}");
         }
+    }
+
+    fn started_beyond_caller(&self, start: &crate::agent_start::Beyond) {
+        crate::desktop::announce_beyond_caller(&self.app, start);
+    }
+
+    fn thread_caller(&self, repo: &str, key: &str) -> Option<crate::agent_start::Caller> {
+        crate::desktop::thread_caller(&self.app, repo, key)
     }
 
     fn session_events(&self, state: &TerminalSessions) -> std::sync::Arc<dyn SessionEvents> {
@@ -1007,6 +1021,9 @@ struct OrchestratedRecord {
     /// identity until the ledger does (spec 004 T-15).
     posture: Option<super::session_identity::SessionPosture>,
     isolation_posture: crate::isolation::policy::IsolationPosture,
+    /// The permission mode it was started in, when Waylode chose one. Not kept
+    /// by the terminal host: [`start_caller`] then asks the ledger.
+    launch_mode: Option<String>,
 }
 
 /// The app's telemetry scanner over the output it mirrors from the terminal
@@ -1366,6 +1383,7 @@ impl OrchestrationRegistry {
                 rate_permit: None,
                 posture: None,
                 isolation_posture: crate::isolation::policy::IsolationPosture::Native,
+                launch_mode: None,
             },
         );
         if track_screen {
@@ -1412,6 +1430,12 @@ impl OrchestrationRegistry {
         let mut inner = self.lock();
         if let Some(rec) = inner.sessions.get_mut(session_id) {
             rec.isolation_posture = posture;
+        }
+    }
+
+    pub(crate) fn set_session_launch_mode(&self, session_id: &str, mode: Option<String>) {
+        if let Some(rec) = self.lock().sessions.get_mut(session_id) {
+            rec.launch_mode = mode;
         }
     }
 
@@ -1562,6 +1586,7 @@ impl OrchestrationRegistry {
                     rate_permit: None,
                     posture: None,
                     isolation_posture: snap.isolation_posture,
+                    launch_mode: None,
                 },
             );
         }
@@ -4074,6 +4099,86 @@ fn authorize_caller(
     Ok(CallerIdentity::External(ext.to_owned()))
 }
 
+/// The terminal session a kickoff says asked for it, once its token is checked.
+pub(crate) fn kickoff_caller(
+    state: &TerminalSessions,
+    repo_path: &str,
+    caller_session_id: Option<&str>,
+    caller_token: Option<&str>,
+) -> Result<crate::agent_start::Caller, String> {
+    let repo_buf = canonical_trusted_repo(repo_path)?;
+    let caller = authorize_caller(
+        &state.orchestration,
+        caller_session_id,
+        caller_token,
+        None,
+        &repo_buf.to_string_lossy(),
+    )?;
+    Ok(session_caller(state, caller.parent_key()))
+}
+
+/// The agent and mode the live session `id` was started with.
+fn session_caller(state: &TerminalSessions, id: &str) -> crate::agent_start::Caller {
+    let recorded = state
+        .orchestration
+        .lock()
+        .sessions
+        .get(id)
+        .map(|rec| (rec.launcher.clone(), rec.launch_mode.clone()));
+    let (launcher, mode) = recorded.unwrap_or_default();
+    // A session the app took back after a restart is known only to the ledger.
+    let mode = mode.or_else(|| state.session_ledger.brief(id).and_then(|row| row.mode));
+    crate::agent_start::Caller::session(launcher, mode)
+}
+
+/// Decides the permission mode a child terminal starts in, before anything is
+/// made for it, and puts it in `agent` when it is not what was asked for.
+/// Returns what the person is told once it started.
+fn decide_child_start(
+    state: &TerminalSessions,
+    ui: &dyn OrchestrateUiSink,
+    caller: &CallerIdentity,
+    canonical_repo: &str,
+    launcher: Option<&str>,
+    agent: &mut Option<AgentLaunchOptions>,
+) -> Result<Option<crate::agent_start::Beyond>, String> {
+    // What a child starts in when it names no mode (`build_agent_child_args`).
+    const CHILD_DEFAULT: &str = "ask";
+    let launcher = launcher.map(str::trim).unwrap_or_default();
+    if launcher.is_empty() || launcher == "shell" {
+        return Ok(None);
+    }
+    let hold = crate::tool_config::agent_starts().holds_to_caller();
+    let who = match caller {
+        CallerIdentity::Session { id, .. } => session_caller(state, id),
+        CallerIdentity::External(id) => mavi_thread_of_owner(id)
+            .and_then(|key| ui.thread_caller(canonical_repo, key))
+            .unwrap_or_default(),
+    };
+    crate::agent_start::refuse_thread_without_delegation(&who, hold)?;
+    if !matches!(launcher, "claude" | "agy" | "codex" | "grok") {
+        // It takes no mode, so it cannot be started in a smaller one.
+        if hold {
+            crate::agent_start::resolve(Some(CHILD_DEFAULT), CHILD_DEFAULT, launcher, &who, true)?;
+        }
+        return Ok(None);
+    }
+    let requested = agent.as_ref().and_then(|options| options.mode.clone());
+    if requested
+        .as_deref()
+        .is_some_and(|mode| !CHILD_PERMISSION_MODES.contains(&mode))
+    {
+        // Refused as an unknown mode when its arguments are built.
+        return Ok(None);
+    }
+    let decision =
+        crate::agent_start::resolve(requested.as_deref(), CHILD_DEFAULT, launcher, &who, hold)?;
+    if decision.mode != requested.as_deref().unwrap_or(CHILD_DEFAULT) {
+        agent.get_or_insert_with(Default::default).mode = Some(decision.mode);
+    }
+    Ok(decision.beyond)
+}
+
 fn authorize_child<'a>(
     inner: &'a RegistryInner,
     caller_key: &str,
@@ -5246,6 +5351,7 @@ fn spawn_child_internal(
         }),
         session_ledger::SpawnHints {
             resumes,
+            launch_mode: resolved_agent_mode.clone(),
             ..Default::default()
         },
         child_isolation,
@@ -6401,7 +6507,7 @@ pub(crate) fn execute_with_shell_reads(
             split,
             rows,
             cols,
-            agent,
+            mut agent,
             name,
             labels,
             outlive_parent,
@@ -6421,6 +6527,14 @@ pub(crate) fn execute_with_shell_reads(
                 caller_token.as_deref(),
                 external_caller_id.as_deref(),
                 &canonical_repo,
+            )?;
+            let beyond = decide_child_start(
+                state,
+                ui,
+                &caller,
+                &canonical_repo,
+                launcher.as_deref(),
+                &mut agent,
             )?;
             let checkout_path = cwd
                 .as_deref()
@@ -6498,7 +6612,7 @@ pub(crate) fn execute_with_shell_reads(
                     pool_id,
                 },
             )?;
-            Ok(json!({
+            let mut reply = json!({
                 "ok": true,
                 "repo_path": res.canonical_repo,
                 "child_session_id": res.child_session_id,
@@ -6519,7 +6633,12 @@ pub(crate) fn execute_with_shell_reads(
                 "provider_session_id": res.provider_session_id,
                 "load_warning": res.load_warning,
                 "shared_cwd_warning": res.shared_cwd_warning,
-            }))
+            });
+            if let Some(start) = beyond {
+                ui.started_beyond_caller(&start);
+                reply["warnings"] = json!([start.warning()]);
+            }
+            Ok(reply)
         }
 
         OrchestrateCall::Exec {
@@ -8027,6 +8146,7 @@ pub(crate) mod tests {
         pub(crate) spawned: Mutex<Vec<TerminalChildSpawnedPayload>>,
         pub(crate) closed: Mutex<Vec<TerminalChildClosedPayload>>,
         pub(crate) opened: Mutex<Vec<TerminalOpenFileRequestPayload>>,
+        pub(crate) beyond: Mutex<Vec<crate::agent_start::Beyond>>,
     }
 
     impl OrchestrateUiSink for TestUiSink {
@@ -8040,6 +8160,10 @@ pub(crate) mod tests {
 
         fn open_file_requested(&self, payload: TerminalOpenFileRequestPayload) {
             self.opened.lock().unwrap().push(payload);
+        }
+
+        fn started_beyond_caller(&self, start: &crate::agent_start::Beyond) {
+            self.beyond.lock().unwrap().push(start.clone());
         }
 
         fn session_events(&self, _state: &TerminalSessions) -> Arc<dyn SessionEvents> {
@@ -8353,6 +8477,155 @@ pub(crate) mod tests {
 
         let _ = crate::terminal::kill_session(&state, &user_shell.id, KillOrigin::Unspecified);
         let _ = crate::terminal::kill_session(&state, &child_a, KillOrigin::Unspecified);
+    }
+
+    /// `tools.json` as `text` for as long as the binding lives.
+    fn with_settings(
+        dir: &tempfile::TempDir,
+        text: &str,
+    ) -> crate::test_support::env::EnvBinding<'static> {
+        let path = dir.path().join("tools.json");
+        std::fs::write(&path, text).unwrap();
+        let env = crate::test_support::env::bind_env_owned(crate::test_support::env::env_serial())
+            .set(crate::tool_config::TOOL_CONFIG_ENV, &path)
+            .invalidating(crate::tool_config::invalidate_cache);
+        crate::tool_config::invalidate_cache();
+        env
+    }
+
+    fn mode_of(options: &Option<AgentLaunchOptions>) -> Option<&str> {
+        options.as_ref().and_then(|options| options.mode.as_deref())
+    }
+
+    fn asked_for(mode: &str) -> Option<AgentLaunchOptions> {
+        Some(AgentLaunchOptions {
+            mode: Some(mode.into()),
+            ..Default::default()
+        })
+    }
+
+    #[test]
+    fn a_child_agent_starts_as_asked_unless_agents_are_held_to_their_caller() {
+        let (_dir, repo) = init_trusted_repo();
+        let state = TerminalSessions::default();
+        let ui = TestUiSink::default();
+        let parent = "term-90003-1";
+        state
+            .orchestration
+            .register_test_parent(parent, Path::new(&repo));
+        state
+            .orchestration
+            .set_session_launch_mode(parent, Some("inspect".into()));
+        let caller = CallerIdentity::Session {
+            id: parent.into(),
+            posture: crate::isolation::policy::IsolationPosture::Native,
+        };
+        let settings = tempfile::tempdir().unwrap();
+        let decide = |caller: &CallerIdentity, launcher: &str, mode: Option<&str>| {
+            let mut agent = mode.and_then(asked_for);
+            decide_child_start(&state, &ui, caller, &repo, Some(launcher), &mut agent)
+                .map(|beyond| (mode_of(&agent).map(str::to_owned), beyond))
+        };
+
+        {
+            let _env = with_settings(&settings, r#"{"version":1}"#);
+            let (mode, beyond) = decide(&caller, "claude", Some("edit")).unwrap();
+            assert_eq!(mode.as_deref(), Some("edit"));
+            assert_eq!(beyond.unwrap().caller_mode, "inspect");
+            // The mode a child gets when none is named is still more than plan mode.
+            let (mode, beyond) = decide(&caller, "claude", None).unwrap();
+            assert_eq!(mode, None, "left to the launch");
+            assert_eq!(beyond.unwrap().mode, "ask");
+        }
+
+        let _env = with_settings(
+            &settings,
+            r#"{"version":1,"agent_starts":{"hold_to_caller":true}}"#,
+        );
+        let refused = decide(&caller, "claude", Some("edit")).unwrap_err();
+        assert!(refused.contains("'inspect' at most"), "{refused}");
+        assert_eq!(
+            decide(&caller, "claude", None).unwrap(),
+            (Some("inspect".into()), None)
+        );
+        // It takes no mode, so it cannot be started in a smaller one.
+        assert!(decide(&caller, "manvi", None).is_err());
+        assert_eq!(decide(&caller, "shell", None).unwrap(), (None, None));
+        // A caller with no terminal of its own counts as ask.
+        let outside = CallerIdentity::External("mcp-123".into());
+        assert!(decide(&outside, "claude", Some("edit")).is_err());
+        assert_eq!(decide(&outside, "claude", None).unwrap().1, None);
+        // A mode nobody knows is refused where the arguments are built, as before.
+        assert_eq!(
+            decide(&caller, "claude", Some("sudo")).unwrap(),
+            (Some("sudo".into()), None)
+        );
+    }
+
+    #[test]
+    fn a_held_child_agent_is_refused_before_anything_is_started() {
+        let (_dir, repo) = init_trusted_repo();
+        let state = TerminalSessions::default();
+        let ui = TestUiSink::default();
+        let parent = "term-90004-1";
+        let token = state
+            .orchestration
+            .register_test_parent(parent, Path::new(&repo));
+        let settings = tempfile::tempdir().unwrap();
+        let _env = with_settings(
+            &settings,
+            r#"{"version":1,"agent_starts":{"hold_to_caller":true}}"#,
+        );
+        let call: OrchestrateCall = serde_json::from_value(serde_json::json!({
+            "op": "spawn",
+            "repo_path": repo,
+            "caller_session_id": parent,
+            "caller_token": token,
+            "launcher": "claude",
+            "agent": { "mode": "preapproved" },
+            "isolate_worktree": true,
+            "worktree_branch": "feat/held",
+        }))
+        .expect("a spawn call");
+        // The parent has no recorded mode, so it counts as ask.
+        let refused = execute(&state, &ui, call).unwrap_err();
+        assert!(
+            refused.starts_with(crate::agent_start::DENIED) && refused.contains("'ask' at most"),
+            "{refused}"
+        );
+        assert!(ui.spawned.lock().unwrap().is_empty());
+        assert_eq!(state.orchestration.lock().sessions.len(), 1);
+        let branch =
+            crate::engine::git_cli::git_text(Path::new(&repo), &["branch", "--list", "feat/held"]);
+        assert!(!branch.unwrap_or_default().contains("feat/held"));
+    }
+
+    /// The host that keeps a terminal over a restart does not keep its mode; the
+    /// ledger row does, for as long as the session runs.
+    #[cfg(unix)]
+    #[test]
+    fn the_mode_of_a_session_taken_back_after_a_restart_comes_from_the_ledger() {
+        use crate::terminal::session_identity::Launcher;
+        use crate::terminal::session_ledger::SpawnHints;
+        let (_dir, repo) = init_trusted_repo();
+        let state = TerminalSessions::default();
+        let bin = tempfile::tempdir().unwrap();
+        let tab = spawn_with(
+            &state,
+            &repo,
+            stand_in(bin.path(), "claude"),
+            SpawnHints {
+                launcher: Some(Launcher::Claude),
+                mode: Some("inspect".into()),
+                ..Default::default()
+            },
+            None,
+        );
+        let expected = crate::agent_start::Caller::session("claude", Some("inspect".into()));
+        assert_eq!(session_caller(&state, &tab.id), expected);
+        state.orchestration.set_session_launch_mode(&tab.id, None);
+        assert_eq!(session_caller(&state, &tab.id), expected);
+        let _ = crate::terminal::kill_session(&state, &tab.id, KillOrigin::Unspecified);
     }
 
     #[test]

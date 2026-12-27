@@ -339,6 +339,9 @@ pub struct NewSessionRow {
 pub struct SpawnHints {
     pub native_id: Option<String>,
     pub mode: Option<String>,
+    /// The mode it starts in when that is not one to reopen it in: an agent's
+    /// child terminal, whose row never recorded one.
+    pub launch_mode: Option<String>,
     pub reopen_row_id: Option<String>,
     /// The earlier conversation it continues, unless as a fork.
     pub resumes: Option<Resumes>,
@@ -491,6 +494,8 @@ pub struct SessionBrief {
     pub launcher: String,
     pub repo_path: String,
     pub protected: bool,
+    /// The permission mode a session still running was started in.
+    pub mode: Option<String>,
 }
 
 impl SessionLedger {
@@ -672,15 +677,15 @@ impl SessionLedger {
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         guard.entries.iter().rev().find_map(|entry| match entry {
             Entry::Valid(row) if row.terminal_id.as_deref() == Some(terminal_id) => {
+                let running = !row.withdrawn && row.end_state == SessionEndState::Running;
                 Some(SessionBrief {
                     launcher: row.launcher.clone(),
                     repo_path: row.repo_path.clone(),
                     // Only a live, unwithdrawn row protects: terminal ids
                     // repeat across restarts, and an old row that ended must
                     // never shield an unrelated session that reuses its id.
-                    protected: row.protected
-                        && !row.withdrawn
-                        && row.end_state == SessionEndState::Running,
+                    protected: row.protected && running,
+                    mode: row.mode.clone().filter(|_| running),
                 })
             }
             _ => None,

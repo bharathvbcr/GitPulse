@@ -13,7 +13,8 @@
   import { onMount } from "svelte";
   import { harnessStore, manviWritable } from "../stores/harnessStore";
   import { CLAUDE_MODELS } from "../workbench/taskModel";
-  import { claudeKey, claudeKeyProblem, type ClaudeCredentialStatus } from "../workbench/claudeKey";
+  import { claudeKey, claudeKeyPlace, claudeKeyProblem, type ClaudeCredentialStatus } from "../workbench/claudeKey";
+  import { hostPlatform } from "../stores/platformStore";
   import { formatDisplayFailure } from "../diagnostics/report";
   import BrandMark from "./BrandMark.svelte";
 
@@ -39,6 +40,7 @@
   );
   /** The registry decides; a key saved here is not used while it exists. */
   let registryInUse = $derived(Boolean(account || accountError));
+  let place = $derived(claudeKeyPlace($hostPlatform.os));
   let draft = $state("");
   let working = $state(false);
   let error = $state<string | null>(null);
@@ -179,7 +181,7 @@
         <div class="text-textMuted">Change it with <span class="font-mono">anthropic-account</span>; Waylode never reads the key.</div>
         {#if keySaved}
           <div class="flex items-center gap-2 text-textMuted" data-testid="manvi-claude-unused-key">
-            <span>A key is also saved in Waylode's Keychain entry; it is not used while this account is.</span>
+            <span>A key is also saved in {place.entry}; it is not used while this account is.</span>
             <button
               class="hover:text-textPrimary underline disabled:opacity-50"
               disabled={working}
@@ -200,7 +202,7 @@
       </p>
     {:else if keySaved}
       <div class="flex items-center gap-2">
-        <span>Claude API key saved in the Keychain.</span>
+        <span>Claude API key saved in {place.name}.</span>
         <button
           class="text-textMuted hover:text-textPrimary underline disabled:opacity-50"
           disabled={working}
@@ -244,6 +246,9 @@
         {working ? "Saving…" : "Save key"}
       </button>
     </form>
+    {#if place.warning && !keySaved}
+      <p class="text-textMuted" data-testid="manvi-claude-keyring-note">{place.warning}</p>
+    {/if}
     {/if}
     {#if error}
       <p role="alert" class="text-danger">{error}</p>

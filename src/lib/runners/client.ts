@@ -550,6 +550,31 @@ export async function reconnectRunnerSession(params: {
   }
 }
 
+/** Opens ssh to the runner's host in a terminal, for the person to answer its prompts. */
+export async function signinRunner(params: {
+  runnerId: string;
+  repoPath: string;
+  rows?: number;
+  cols?: number;
+  bus?: Pick<PtyBus, "openOutput">;
+}): Promise<TerminalSpawned> {
+  const output = (params.bus ?? ptyBus).openOutput();
+  try {
+    const spawned = await invoke<TerminalSpawned>("cmd_runner_signin", {
+      runnerId: params.runnerId,
+      repoPath: params.repoPath,
+      rows: params.rows ?? 32,
+      cols: params.cols ?? 120,
+      onOutput: output.channel,
+    });
+    output.bind(spawned.id);
+    return spawned;
+  } catch (err) {
+    output.release();
+    throw err;
+  }
+}
+
 export function listRunnerSessions(repoPath?: string | null): Promise<RunnerSession[]> {
   return invoke<RunnerSession[]>("cmd_runner_sessions", {
     repoPath: repoPath?.trim() ? repoPath.trim() : null,

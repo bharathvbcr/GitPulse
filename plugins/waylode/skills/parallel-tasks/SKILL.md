@@ -58,6 +58,8 @@ Choose the launch path that matches the task:
 Use when launching directly from a Waylode board card (accepts both internal `ft-*` `item_id` and external `gp-*` `task_id` slugs):
 
 - Pass `repo_path`, `task_id`, `branch`, `isolate_worktree: true` (default), `spawn: "terminal" | "managed"`, and `permission_mode` (`"edit"` default for implementation; `"auto_review"`, `"preapproved"`, `"ask"`, or `"inspect"` for read-only review — `"inspect"` strips write tools).
+- If the person holds agents to the permissions of the one that starts them, a mode above your own is refused with `kickoff_permission_denied` and the most you may ask for. Ask for that mode or tell the person; do not start the agent another way.
+- `kickoff_rate_limited`, `kickoff_task_cap_reached` and `kickoff_depth_exceeded` are limits the person set. Wait a minute for the first; for the others do the work yourself or tell the person.
 - Read the returned `worktree_path` and `run_id` so you can track the worker in `waylode_sessions` and `waylode_agent_peers`.
 
 ### Path B — Scoped child PTY (`waylode_terminal_spawn`)

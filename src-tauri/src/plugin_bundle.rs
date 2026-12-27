@@ -18,6 +18,7 @@ use crate::agent_connect::{
 };
 use crate::devmap::IntegrationHost;
 use crate::engine::process;
+use crate::hooks::CURSOR_PLUGIN;
 use crate::workbench::agy_plugin::{
     check_existing_ancestors_no_symlink, ensure_non_symlink_dir, for_antigravity,
     remove_managed_plugin, resolve_antigravity_config_dir, verify_owned_or_absent,
@@ -349,6 +350,9 @@ pub struct PluginEnv<'a> {
     pub hook_bin: Result<PathBuf, String>,
     pub find_tool: &'a dyn Fn(&str) -> Option<String>,
     pub runner: &'a dyn CliRunner,
+    /// Whether the Cursor plugin is written with the command check
+    /// (`cursor_command_gate` in `tools.json`).
+    pub cursor_command_gate: bool,
 }
 
 #[derive(Serialize, Clone, Debug, PartialEq, Eq)]
@@ -620,7 +624,8 @@ fn plan_cursor_install(
         }
         Ok(already_owned) => {
             let hook_bin = env.hook_bin.as_ref().ok().map(PathBuf::as_path);
-            let up_to_date = already_owned && cursor_bundle_matches(&plugin_dir, hook_bin);
+            let up_to_date = already_owned
+                && cursor_bundle_matches(&plugin_dir, hook_bin, env.cursor_command_gate);
             steps.push(PluginStep {
                 id: "plugin:cursor".into(),
                 agent: Some("cursor".into()),
@@ -1236,7 +1241,7 @@ fn apply_step(env: &PluginEnv<'_>, step: &PluginStep) -> Result<String, String> 
     if step.id == "plugin:cursor" {
         let plugin_dir = cursor_plugin_dir(&env.home);
         let hook_bin = env.hook_bin.as_ref().ok().map(PathBuf::as_path);
-        write_cursor_bundle(&plugin_dir, hook_bin)?;
+        write_cursor_bundle(&plugin_dir, hook_bin, env.cursor_command_gate)?;
         let cleaned = cleanup_waylode_json_mcp(&env.home.join(".cursor/mcp.json"))?;
         return Ok(if cleaned {
             format!(
@@ -1643,7 +1648,37 @@ pub(crate) fn rewrite_cursor_hooks_for(
     Ok(out)
 }
 
-fn write_cursor_bundle(plugin_dir: &Path, hook_bin: Option<&Path>) -> Result<(), String> {
+/// The `cursor-hooks.json` Waylode installs: the shipped file, and with
+/// `command_gate` one more `preToolUse` entry, marked [`CURSOR_PLUGIN`], that
+/// judges each shell command. The entry is not in the shipped file because
+/// Cursor would then start a process for every command of everyone who has the
+/// plugin, whether they asked for the check or not.
+fn cursor_hooks_json(hook_bin: Option<&Path>, command_gate: bool) -> Result<String, String> {
+    if !command_gate {
+        return rewrite_cursor_hooks_for(CANONICAL_CURSOR_HOOKS_JSON, hook_bin, cfg!(windows));
+    }
+    let mut parsed: serde_json::Value = serde_json::from_str(CANONICAL_CURSOR_HOOKS_JSON)
+        .map_err(|e| format!("plugins/waylode/hooks/cursor-hooks.json is invalid JSON: {e}"))?;
+    parsed
+        .pointer_mut("/hooks/preToolUse")
+        .and_then(serde_json::Value::as_array_mut)
+        .ok_or("plugins/waylode/hooks/cursor-hooks.json has no preToolUse list")?
+        .push(serde_json::json!({
+            "matcher": "^(Shell|Bash)$",
+            "command": format!("waylode-hook command-gate {CURSOR_PLUGIN}"),
+            "timeout": 10,
+        }));
+    let mut raw = serde_json::to_string_pretty(&parsed)
+        .map_err(|e| format!("could not serialize cursor-hooks.json: {e}"))?;
+    raw.push('\n');
+    rewrite_cursor_hooks_for(&raw, hook_bin, cfg!(windows))
+}
+
+fn write_cursor_bundle(
+    plugin_dir: &Path,
+    hook_bin: Option<&Path>,
+    command_gate: bool,
+) -> Result<(), String> {
     check_existing_ancestors_no_symlink(plugin_dir)?;
     let _ = verify_owned_or_absent(plugin_dir)?;
     ensure_non_symlink_dir_all(plugin_dir)?;
@@ -1675,8 +1710,7 @@ fn write_cursor_bundle(plugin_dir: &Path, hook_bin: Option<&Path>) -> Result<(),
         CANONICAL_MCP_JSON.as_bytes(),
         false,
     )?;
-    let cursor_hooks_json =
-        rewrite_cursor_hooks_for(CANONICAL_CURSOR_HOOKS_JSON, hook_bin, cfg!(windows))?;
+    let cursor_hooks_json = cursor_hooks_json(hook_bin, command_gate)?;
     write_regular_file(
         &plugin_dir.join("hooks").join("cursor-hooks.json"),
         cursor_hooks_json.as_bytes(),
@@ -1687,10 +1721,8 @@ fn write_cursor_bundle(plugin_dir: &Path, hook_bin: Option<&Path>) -> Result<(),
     Ok(())
 }
 
-fn cursor_bundle_matches(plugin_dir: &Path, hook_bin: Option<&Path>) -> bool {
-    let Ok(expected_hooks) =
-        rewrite_cursor_hooks_for(CANONICAL_CURSOR_HOOKS_JSON, hook_bin, cfg!(windows))
-    else {
+fn cursor_bundle_matches(plugin_dir: &Path, hook_bin: Option<&Path>, command_gate: bool) -> bool {
+    let Ok(expected_hooks) = cursor_hooks_json(hook_bin, command_gate) else {
         return false;
     };
     file_matches(
@@ -2056,6 +2088,7 @@ pub fn run_for_this_host(opts: &PluginOptions) -> PluginOutcome {
         hook_bin,
         find_tool: &find,
         runner: &BoundedCliRunner,
+        cursor_command_gate: crate::tool_config::cursor_command_gate(),
     };
     execute(&env, opts)
 }
@@ -2197,6 +2230,7 @@ mod tests {
             hook_bin: Ok(hook),
             find_tool,
             runner,
+            cursor_command_gate: false,
         }
     }
 
@@ -2841,6 +2875,58 @@ mod tests {
         assert!(posix_missing.iter().any(|l| l.contains("export PATH=")));
     }
 
+    #[test]
+    fn the_cursor_command_check_is_written_only_when_on_and_the_up_to_date_check_agrees() {
+        let tmp = tempfile::tempdir().unwrap();
+        let hook = tmp.path().join("bin with spaces").join("waylode-hook");
+        for hook_bin in [None, Some(hook.as_path())] {
+            // Off, the file is what it was before the setting existed.
+            assert_eq!(
+                cursor_hooks_json(hook_bin, false).unwrap(),
+                rewrite_cursor_hooks_for(CANONICAL_CURSOR_HOOKS_JSON, hook_bin, cfg!(windows))
+                    .unwrap()
+            );
+            let plugin_dir = tmp
+                .path()
+                .join(if hook_bin.is_some() { "full" } else { "bare" });
+            for on in [false, true, false] {
+                assert!(!cursor_bundle_matches(&plugin_dir, hook_bin, on));
+                write_cursor_bundle(&plugin_dir, hook_bin, on).unwrap();
+                assert!(cursor_bundle_matches(&plugin_dir, hook_bin, on));
+                assert!(!cursor_bundle_matches(&plugin_dir, hook_bin, !on));
+
+                let raw =
+                    std::fs::read_to_string(plugin_dir.join("hooks/cursor-hooks.json")).unwrap();
+                let file: serde_json::Value = serde_json::from_str(&raw).unwrap();
+                let entries = file["hooks"]["preToolUse"].as_array().unwrap();
+                assert_eq!(entries.len(), if on { 2 } else { 1 }, "{raw}");
+                assert!(entries[0]["command"]
+                    .as_str()
+                    .unwrap()
+                    .ends_with(" collision-guard"));
+                if on {
+                    assert_eq!(entries[1]["matcher"], "^(Shell|Bash)$");
+                    assert_eq!(entries[1]["timeout"], 10);
+                    let command = entries[1]["command"].as_str().unwrap();
+                    assert!(command.ends_with("command-gate cursor-plugin"), "{command}");
+                    assert_eq!(command.starts_with("waylode-hook "), hook_bin.is_none());
+                }
+            }
+        }
+        // Both platforms' quoting keeps the argument.
+        let entry =
+            r#"{"hooks":{"preToolUse":[{"command":"waylode-hook command-gate cursor-plugin"}]}}"#;
+        for windows in [false, true] {
+            let raw = rewrite_cursor_hooks_for(entry, Some(&hook), windows).unwrap();
+            let file: serde_json::Value = serde_json::from_str(&raw).unwrap();
+            let command = file["hooks"]["preToolUse"][0]["command"].as_str().unwrap();
+            assert!(
+                command.ends_with(" command-gate cursor-plugin"),
+                "{command}"
+            );
+        }
+    }
+
     #[cfg(unix)]
     #[test]
     fn cursor_hooks_rewrites_waylode_hook_path_and_runs_without_path() {
@@ -2864,10 +2950,10 @@ mod tests {
         std::fs::set_permissions(&stub_hook, std::fs::Permissions::from_mode(0o755)).unwrap();
 
         let plugin_dir = tmp.path().join("cursor-waylode");
-        write_cursor_bundle(&plugin_dir, Some(&stub_hook)).unwrap();
-        assert!(cursor_bundle_matches(&plugin_dir, Some(&stub_hook)));
+        write_cursor_bundle(&plugin_dir, Some(&stub_hook), false).unwrap();
+        assert!(cursor_bundle_matches(&plugin_dir, Some(&stub_hook), false));
         // Bare canonical hooks no longer match when a resolved hook_bin is provided.
-        assert!(!cursor_bundle_matches(&plugin_dir, None));
+        assert!(!cursor_bundle_matches(&plugin_dir, None, false));
 
         let raw = std::fs::read_to_string(plugin_dir.join("hooks/cursor-hooks.json")).unwrap();
         let parsed: serde_json::Value = serde_json::from_str(&raw).unwrap();

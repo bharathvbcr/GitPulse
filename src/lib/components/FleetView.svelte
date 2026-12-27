@@ -61,14 +61,14 @@
   let reviewsOpen = $state(false);
 
   /**
-   * A runner session started or reconnected from the panel below is already
-   * running: its repository is brought forward, its dock shown, and the dock's
+   * A runner session started or reconnected from the panel below (or a sign-in
+   * to a runner's host, a `shell`) is already running: its repository is brought forward, its dock shown, and the dock's
    * panel handed the session to put in a tab (`terminalLaunchRequests`).
    */
   async function openRunnerTerminalTab(tab: {
     repoPath: string;
     terminal: TerminalSpawned;
-    launcher: "claude" | "codex";
+    launcher: "claude" | "codex" | "shell";
     title: string;
     runnerSessionId?: string;
   }): Promise<boolean> {
@@ -91,7 +91,8 @@
       // is full, say). So it is said where the person is looking, and only
       // here: passed on, the panel would repeat it on its own line.
       const reason = err instanceof Error ? err.message : String(err);
-      toastStore.error(`The runner session is running, but its terminal tab did not open: ${reason}`);
+      const what = tab.launcher === "shell" ? "sign-in" : "runner session";
+      toastStore.error(`The ${what} is running, but its terminal tab did not open: ${reason}`);
       return false;
     }
   }

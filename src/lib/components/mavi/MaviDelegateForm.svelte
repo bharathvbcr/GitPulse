@@ -121,7 +121,7 @@
   let parsedFiles = $derived(parseDelegateFiles(files));
   /** What the fields ask for now; null while they cannot be sent. */
   let body = $derived.by<Omit<DelegateRequest, "force"> | null>(() => {
-    if (!request || !choice || "error" in parsedFiles) return null;
+    if (!request || !choice || choice.backend === "manvi" || "error" in parsedFiles) return null;
     return {
       parent_key: request.parentKey,
       task: task.trim(),

@@ -16,10 +16,14 @@
 //! The ring is memory only. It is never written to disk or logged: tool
 //! results are the agent's view of the person's files.
 
+use super::usage_limit::{self, MaviResume};
 use super::wire::{self, Signal};
 use super::worktree::{self, Fingerprint};
 use crate::campaigns::runner::ReplyCollector;
 use crate::delegation::{allows_more, bounded, DelegateBackend, MAX_RESULT_BYTES};
+use crate::engine::turn_checkpoint::{
+    capture_and_record_turn_checkpoint, CaptureConfig, CaptureRequest, TurnEvent,
+};
 use crate::hooks::ApprovalVerdict;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -55,6 +59,12 @@ const WAIT_POLL: Duration = Duration::from_millis(50);
 const SUBSYSTEM: &str = "mavi";
 /// The longest a new turn waits for the previous turn's closing fingerprint.
 const FINISH_WAIT: Duration = Duration::from_secs(25);
+/// How long a turn waits for the checkpoint of the files it starts from, and how
+/// long the next one may be held up by the checkpoint of the files this one left.
+/// Only while the person has Mavi threads captured. A test is about what is
+/// captured, not about how fast the machine that runs it is.
+const START_CHECKPOINT_WAIT: Duration = Duration::from_secs(if cfg!(test) { 60 } else { 3 });
+const END_CHECKPOINT_WAIT: Duration = Duration::from_secs(if cfg!(test) { 60 } else { 10 });
 /// How long the exit waits for the output pipes to drain after the process
 /// has been reaped.
 const READER_DRAIN: Duration = Duration::from_millis(1500);
@@ -86,14 +96,19 @@ pub enum MaviBackend {
     Claude,
     Codex,
     Acp,
+    Manvi,
 }
 
-impl From<MaviBackend> for DelegateBackend {
-    fn from(backend: MaviBackend) -> Self {
+/// Fails for Manvi, whose threads neither delegate nor are delegated to.
+impl TryFrom<MaviBackend> for DelegateBackend {
+    type Error = ();
+
+    fn try_from(backend: MaviBackend) -> Result<Self, ()> {
         match backend {
-            MaviBackend::Claude => Self::Claude,
-            MaviBackend::Codex => Self::Codex,
-            MaviBackend::Acp => Self::Acp,
+            MaviBackend::Claude => Ok(Self::Claude),
+            MaviBackend::Codex => Ok(Self::Codex),
+            MaviBackend::Acp => Ok(Self::Acp),
+            MaviBackend::Manvi => Err(()),
         }
     }
 }
@@ -174,6 +189,13 @@ pub struct MaviSummary {
     pub parent_key: Option<String>,
     /// The custom ACP agent's launcher profile, when it runs one.
     pub launcher_id: Option<String>,
+    /// The last turn failed at a usage limit that resets then, and the thread
+    /// can be asked to continue once it has.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub limit_resets_at_ms: Option<u64>,
+    /// The turn the thread will send itself after that.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub resume: Option<MaviResume>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -343,6 +365,7 @@ struct Core {
     /// The agent is saying something in a turn nobody here sent (see
     /// `turn_ends`): the phase stays `Idle`, but it is not between turns.
     own_turn: bool,
+    limit: usage_limit::Limit,
 }
 
 /// How long a turn of the agent's own may be silent before it is taken for
@@ -559,6 +582,9 @@ pub(crate) struct Session {
     /// (`super::alerts`). Its own lock, taken before `core` and held while
     /// offering, so the hub hears status changes in the order they happened.
     alert: Mutex<super::alerts::Tracker>,
+    /// What the spend caps already said in the timeline, so a notice is not
+    /// repeated with every turn nor a refusal with every try of the host.
+    spend_said: Mutex<HashSet<String>>,
     /// Ending the local ssh does not end the agent on the host when the link is
     /// down, so the host is asked too ([`Session::end_on_host`]).
     remote_end: Mutex<Option<RemoteEnd>>,
@@ -894,6 +920,20 @@ pub(crate) fn require_provider_sandbox(
     }
 }
 
+/// The variables Waylode has that an agent in its provider's own sandbox must
+/// not inherit, as in a terminal. Empty unless the person turned that on.
+pub(crate) fn withheld_env(
+    spec: Option<&crate::isolation::policy::IsolationSpawnSpec>,
+) -> Vec<String> {
+    let Some(spec) = spec else {
+        return Vec::new();
+    };
+    std::env::vars_os()
+        .filter_map(|(name, _)| name.into_string().ok())
+        .filter(|name| spec.withholds_env(name))
+        .collect()
+}
+
 /// A thread's process inside Waylode's OS sandbox.
 struct SandboxedStart {
     program: String,
@@ -955,8 +995,15 @@ pub(crate) fn apply_command_isolation(
     spec: Option<&crate::isolation::policy::IsolationSpawnSpec>,
     mut command: Command,
 ) -> Result<Command, String> {
+    let withheld = withheld_env(spec);
     let spec = match thread_isolation(spec)? {
         ThreadIsolation::AsAsked => {
+            for name in withheld {
+                // What the launch itself set is its own grant.
+                if !command.get_envs().any(|(set, _)| set == name.as_str()) {
+                    command.env_remove(name);
+                }
+            }
             command.args(args).current_dir(cwd);
             return Ok(command);
         }
@@ -985,12 +1032,12 @@ pub(crate) fn apply_command_isolation(
 /// Applies the isolation in force to a custom ACP agent's launch. `Native`
 /// leaves it as it is. Under `Contained` it runs in Waylode's OS sandbox, as a
 /// program with no sandbox of its own does in a terminal. What Waylode cannot
-/// apply to it is refused.
+/// apply to it is refused, and what it applies only in part is returned, to say.
 pub(crate) fn apply_acp_isolation(
     config: &mut crate::acp::AcpLaunchConfig,
     mode: &str,
     policy_override: Option<&crate::isolation::policy::IsolationPolicy>,
-) -> Result<(), String> {
+) -> Result<Option<String>, String> {
     use crate::isolation::policy::IsolationPosture;
 
     let policy = match policy_override {
@@ -998,7 +1045,7 @@ pub(crate) fn apply_acp_isolation(
         None => crate::isolation::effective::effective_isolation_policy()?,
     };
     if policy.posture == IsolationPosture::Native {
-        return Ok(());
+        return Ok(None);
     }
     let sandbox_here = cfg!(any(target_os = "macos", target_os = "linux"));
     let refusal = || {
@@ -1045,6 +1092,7 @@ pub(crate) fn apply_acp_isolation(
         return Err(why);
     }
     let granted: Vec<&std::ffi::OsStr> = config.env.keys().map(std::ffi::OsStr::new).collect();
+    let incomplete = spec.degraded_reason.clone();
     let start = sandboxed_thread_start(&agent, &config.args, &granted, spec)?;
     config.program = start.program;
     config.args = start.args;
@@ -1053,7 +1101,7 @@ pub(crate) fn apply_acp_isolation(
         .retain(|name, _| !start.env_remove.contains(name));
     config.env.extend(start.env);
     config.env_remove = start.env_remove;
-    Ok(())
+    Ok(incomplete)
 }
 
 /// Signing for a thread in Waylode's sandbox, judged as a terminal's is. A
@@ -1207,11 +1255,13 @@ impl Session {
                 turn_ends: 0,
                 reply: ReplyTracker::default(),
                 own_turn: false,
+                limit: usage_limit::Limit::default(),
             }),
             gated: Condvar::new(),
             #[cfg(test)]
             judge: Mutex::new(None),
             alert: Mutex::new(super::alerts::Tracker::default()),
+            spend_said: Mutex::default(),
             remote_end: Mutex::new(None),
             commands_unchecked: std::sync::atomic::AtomicBool::new(false),
             emit,
@@ -1310,7 +1360,7 @@ impl Session {
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn new_backend_session(
+    pub(super) fn new_backend_session(
         id: String,
         backend: MaviBackend,
         target: MaviTarget,
@@ -1380,11 +1430,13 @@ impl Session {
                 turn_ends: 0,
                 reply: ReplyTracker::default(),
                 own_turn: false,
+                limit: usage_limit::Limit::default(),
             }),
             gated: Condvar::new(),
             #[cfg(test)]
             judge: Mutex::new(None),
             alert: Mutex::new(super::alerts::Tracker::default()),
+            spend_said: Mutex::default(),
             remote_end: Mutex::new(None),
             commands_unchecked: std::sync::atomic::AtomicBool::new(false),
             emit,
@@ -1704,6 +1756,8 @@ impl Session {
             thread_key: self.ties.thread_key.clone(),
             parent_key: self.ties.parent_key.clone(),
             launcher_id: self.ties.launcher_id.clone(),
+            limit_resets_at_ms: core.limit.resets_at_ms(),
+            resume: core.limit.shown(),
         }
     }
 
@@ -2014,6 +2068,7 @@ impl Session {
                     .into(),
             );
         }
+        self.hold_to_spend_caps(host.is_none())?;
         let (line, timeline_attachments) = match &self.target {
             MaviTarget::Local { root } => {
                 wire::user_message_with_attachments(&to_agent, attachments, Some(root.as_str()))?
@@ -2047,6 +2102,8 @@ impl Session {
             std::thread::sleep(Duration::from_millis(50));
         }
         let (baseline, baseline_note) = turn_baseline(take_fingerprint(&self.target));
+        let next = self.core.lock().unwrap_or_else(|p| p.into_inner()).turns + 1;
+        self.checkpoint_turn(TurnEvent::TurnStart, next, START_CHECKPOINT_WAIT);
         let turn = self.begin_turn(baseline, baseline_note, host.as_ref())?;
         let mut note = json!({
             "text": text.trim_end(),
@@ -2097,6 +2154,67 @@ impl Session {
         }
     }
 
+    /// The id this thread's usage is recorded under, and what the agent itself
+    /// says it cost.
+    fn usage_of(&self, core: &Core) -> (String, f64) {
+        let conversation = core
+            .conversation_id
+            .clone()
+            .or_else(|| self.resumed.clone())
+            .unwrap_or_else(|| self.id.clone());
+        (conversation, core.cost_usd)
+    }
+
+    /// Refuses a turn the spend caps don't allow, before anything is copied or
+    /// sent for it, and says so in the timeline. Off unless the person turned on
+    /// stopping agents at the caps. Holds no lock while it reads the usage.
+    fn hold_to_spend_caps(&self, by_person: bool) -> Result<(), String> {
+        let (conversation, cost) = {
+            let core = self.core.lock().unwrap_or_else(|p| p.into_inner());
+            if let Err(busy) = Self::may_start_turn(&core) {
+                drop(core);
+                // Refused here when there are caps to hold it to: the running
+                // turn may end before the caller looks again, and this one
+                // would then start unchecked. Otherwise the caller says why.
+                return if super::spend_gate::applies() {
+                    Err(busy)
+                } else {
+                    Ok(())
+                };
+            }
+            self.usage_of(&core)
+        };
+        let answer = super::spend_gate::check(&self.target, &conversation, cost, by_person);
+        let mut said = self.spend_said.lock().unwrap_or_else(|p| p.into_inner());
+        let (reason, advisory, new) = match &answer {
+            Ok(None) => (None, true, false),
+            Ok(Some(why)) => (Some(why.clone()), true, said.insert(why.clone())),
+            Err(refusal) => (
+                Some(refusal.reason.clone()),
+                false,
+                said.insert(refusal.code.to_owned()) || by_person,
+            ),
+        };
+        if answer.is_ok() {
+            // Said again when a later turn is refused.
+            said.remove(crate::insights::spend::TRIPPED);
+            said.remove(crate::insights::spend::UNREADABLE);
+        }
+        drop(said);
+        if new {
+            self.note(
+                "mavi_guardrail_refusal",
+                json!({
+                    "kind": "spend_breaker",
+                    "reason": reason,
+                    "advisory": advisory,
+                    "at": now_ms(),
+                }),
+            );
+        }
+        answer.map(drop).map_err(|refusal| refusal.reason)
+    }
+
     /// Opens the next turn, unless the thread moved on while its worktree was
     /// read or, for a turn the person did not send, it is not free for it.
     /// Returns the turn's number.
@@ -2130,7 +2248,179 @@ impl Session {
         core.interrupting = false;
         core.reply = ReplyTracker::default();
         core.last_activity_ms = now_ms();
+        core.limit.turn_began(
+            host.is_some_and(|host| host.origin == Some(usage_limit::ORIGIN)),
+            host.is_none(),
+        );
         Ok(core.turns)
+    }
+
+    /// Whether this thread may continue by itself after a usage limit. Not one
+    /// another thread delegated: that one decides. Not one on an SSH host: what
+    /// it spends isn't recorded here, so nothing could hold it to the caps.
+    fn may_continue_itself(&self) -> bool {
+        matches!(self.backend, MaviBackend::Claude | MaviBackend::Codex)
+            && self.ties.parent_key.is_none()
+            && matches!(self.target, MaviTarget::Local { .. })
+    }
+
+    /// After a turn that failed at a usage limit: waits for the reset, if the
+    /// person turned that on. Returns whether the summary changed.
+    fn wait_for_reset(&self) -> bool {
+        let limited = {
+            let core = self.core.lock().unwrap_or_else(|p| p.into_inner());
+            core.limit.resets_at_ms().is_some()
+        };
+        if !limited || !crate::tool_config::continue_after_usage_limit() {
+            return false;
+        }
+        let now = now_ms();
+        let mut core = self.core.lock().unwrap_or_else(|p| p.into_inner());
+        match usage_limit::plan(core.limit.resets_at_ms(), now, core.limit.tries()) {
+            usage_limit::Plan::At(at) => {
+                core.limit.wait_until(usage_limit::book(at, now), false);
+                true
+            }
+            usage_limit::Plan::No(why) => {
+                drop(core);
+                if why == usage_limit::Reason::TriesUsed {
+                    self.say_not_continued("It hit the limit again after every try.");
+                }
+                false
+            }
+        }
+    }
+
+    /// The person asks that this thread continue once its usage limit has reset.
+    pub(crate) fn schedule_resume(&self) -> Result<MaviSummary, String> {
+        let now = now_ms();
+        {
+            let mut core = self.core.lock().unwrap_or_else(|p| p.into_inner());
+            Self::may_start_turn(&core)?;
+            let resets = core.limit.resets_at_ms();
+            match usage_limit::plan(resets, now, 0) {
+                usage_limit::Plan::At(_) if core.limit.waiting().is_some() => {}
+                usage_limit::Plan::At(at) => {
+                    core.limit.wait_until(usage_limit::book(at, now), true);
+                }
+                usage_limit::Plan::No(usage_limit::Reason::AlreadyReset) => {
+                    return Err(
+                        "The usage limit has already reset. Send a message to continue.".into(),
+                    );
+                }
+                usage_limit::Plan::No(_) => {
+                    return Err("This thread is not waiting for a usage limit.".into());
+                }
+            }
+        }
+        self.emit_status();
+        Ok(self.summary())
+    }
+
+    /// The person calls off what the thread would have sent itself.
+    pub(crate) fn cancel_resume(&self) -> MaviSummary {
+        self.core
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .limit
+            .call_off();
+        self.emit_status();
+        self.summary()
+    }
+
+    /// Continues the thread when its time has come. Asked over and over by the
+    /// processor.
+    fn look_at_resume(self: &Arc<Self>) {
+        let (waiting, round) = {
+            let core = self.core.lock().unwrap_or_else(|p| p.into_inner());
+            match core.limit.waiting() {
+                Some(waiting) => (waiting, core.limit.round()),
+                None => return,
+            }
+        };
+        if !waiting.once && !crate::tool_config::continue_after_usage_limit() {
+            self.give_up_resume(round, None);
+            return;
+        }
+        let now = now_ms();
+        if waiting.sending || now < waiting.at_ms {
+            return;
+        }
+        if usage_limit::too_late(waiting.at_ms, now) {
+            self.give_up_resume(
+                round,
+                Some("Its time passed while this computer was asleep or busy."),
+            );
+            return;
+        }
+        {
+            let mut core = self.core.lock().unwrap_or_else(|p| p.into_inner());
+            if core.limit.round() != round {
+                return;
+            }
+            core.limit.sending();
+        }
+        let me = Arc::clone(self);
+        let work = AtWork::begin(&self.at_work);
+        let started = crate::supervisor::spawn_one_of_many("mavi-resume", SUBSYSTEM, move || {
+            let _work = work;
+            me.continue_after_reset(round);
+        });
+        if let Err(why) = started {
+            self.give_up_resume(round, Some(&why.to_string()));
+        }
+    }
+
+    /// Sends the turn waited for in `round`, unless it was called off or the
+    /// spend caps are reached.
+    fn continue_after_reset(&self, round: u64) {
+        let MaviTarget::Local { root } = &self.target else {
+            return;
+        };
+        let ((conversation, cost), token) = {
+            let core = self.core.lock().unwrap_or_else(|p| p.into_inner());
+            (self.usage_of(&core), core.limit.token())
+        };
+        if let Some(why) = crate::insights::spend::unattended_refusal(root, &conversation, cost) {
+            self.give_up_resume(round, Some(&why));
+            return;
+        }
+        let sent = self.send_turn(
+            usage_limit::TEXT,
+            &[],
+            Some(HostTurn {
+                origin: Some(usage_limit::ORIGIN),
+                proceed: &|| token.load(std::sync::atomic::Ordering::Acquire) == round,
+                confirmed: true,
+            }),
+            None,
+        );
+        if let Err(why) = sent {
+            // Nothing to say once the turn began or somebody called it off.
+            self.give_up_resume(round, Some(&why));
+        }
+    }
+
+    /// Stops waiting, if `round` is still what is waited for, and says why.
+    fn give_up_resume(&self, round: u64, why: Option<&str>) {
+        {
+            let mut core = self.core.lock().unwrap_or_else(|p| p.into_inner());
+            if core.limit.round() != round {
+                return;
+            }
+            core.limit.call_off();
+        }
+        if let Some(why) = why {
+            self.say_not_continued(why);
+        }
+        self.emit_status();
+    }
+
+    fn say_not_continued(&self, why: &str) {
+        self.note(
+            "mavi_notice",
+            json!({"text": format!("Waylode didn't continue this thread after its usage limit. {why}")}),
+        );
     }
 
     /// [`Session::answer_asked`] for the request now open under `request_id`.
@@ -2520,7 +2810,10 @@ impl Session {
         if core.chosen_mode.is_none() {
             core.chosen_mode = Some(core.widest_mode.clone());
         }
-        if allows_more(self.backend.into(), widest, &core.widest_mode) {
+        // Nothing is delegated from an agent delegation does not know.
+        if DelegateBackend::try_from(self.backend)
+            .is_ok_and(|backend| allows_more(backend, widest, &core.widest_mode))
+        {
             core.widest_mode = widest.to_owned();
         }
     }
@@ -2538,7 +2831,7 @@ impl Session {
         let mut core = self.core.lock().unwrap_or_else(|p| p.into_inner());
         let mut now = core.chosen_mode.take()?;
         // The agent was let out of it meanwhile.
-        let backend = self.backend.into();
+        let backend = DelegateBackend::try_from(self.backend).ok()?;
         if allows_more(backend, &core.mode, &now) {
             now.clone_from(&core.mode);
         }
@@ -2552,7 +2845,9 @@ impl Session {
         self.note_descendants();
         // Before anything that can end the agent, so its exit is known as asked for.
         if !self.has_exited() {
-            self.core.lock().unwrap_or_else(|p| p.into_inner()).stopped = true;
+            let mut core = self.core.lock().unwrap_or_else(|p| p.into_inner());
+            core.stopped = true;
+            core.limit.clear();
         }
         self.stopped
             .store(true, std::sync::atomic::Ordering::Release);
@@ -2830,7 +3125,12 @@ impl Session {
         let mut batch: Vec<MaviEntry> = Vec::new();
         let mut status_dirty = false;
         let mut window_opened: Option<std::time::Instant> = None;
+        let mut looked = std::time::Instant::now();
         loop {
+            if looked.elapsed() >= usage_limit::LOOK_EVERY {
+                looked = std::time::Instant::now();
+                self.look_at_resume();
+            }
             let wait = window_opened.map_or(COALESCE, |at| COALESCE.saturating_sub(at.elapsed()));
             let msg = match rx.recv_timeout(wait.max(Duration::from_millis(1))) {
                 Ok(msg) => Some(msg),
@@ -2852,6 +3152,7 @@ impl Session {
                         self.judge_request(job);
                     }
                     if let Some((baseline, turn)) = outcome.turn_ended {
+                        status_dirty |= self.wait_for_reset();
                         self.flush(&mut batch, &mut status_dirty);
                         self.finish_turn(baseline, turn);
                     } else if flush_now {
@@ -2986,6 +3287,7 @@ impl Session {
                     let entry = {
                         let mut core = self.core.lock().unwrap_or_else(|p| p.into_inner());
                         core.phase = MaviPhase::Ended;
+                        core.limit.clear();
                         core.close_requests();
                         // The turn it died in did not end well, whatever the one
                         // before it did.
@@ -3123,8 +3425,8 @@ impl Session {
         Some(Self::push(core, line, true))
     }
 
-    /// Opens the check of a request just recorded. Only a local Codex or ACP
-    /// thread has one: a local Claude agent's own hook has already judged what
+    /// Opens the check of a request just recorded. Only a local thread of
+    /// another agent than Claude Code has one: a local Claude agent's own hook has already judged what
     /// it asks about, and a remote agent's paths mean nothing here.
     fn gate_request(&self, core: &mut Core, request_id: &str) -> Option<GateJob> {
         if self.backend == MaviBackend::Claude {
@@ -3211,6 +3513,8 @@ impl Session {
                     }
                     .to_owned(),
                 );
+                let limited = !succeeded && !core.interrupting && self.may_continue_itself();
+                core.limit.turn_ended(succeeded, limited, now_ms());
                 core.interrupting = false;
                 // The baseline leaves with the phase change, in one step, so a
                 // turn sent right after cannot replace it first.
@@ -3347,6 +3651,8 @@ impl Session {
                     confirmed_mode = Some(mapped.to_owned());
                 }
             }
+            Signal::UsageLimit { resets_at_ms } => core.limit.reported(*resets_at_ms),
+            Signal::UsageLimitLifted => core.limit.lifted(),
             Signal::None => {}
         }
         if let Some(value) = &prepared.value {
@@ -3451,6 +3757,18 @@ impl Session {
                 core.phase = MaviPhase::Working;
                 dirty = true;
             }
+            // Manvi took back a request; its bridge writes the line.
+            Some("control_cancel_request") if self.backend == MaviBackend::Manvi => {
+                if let Some(id) = value.get("request_id").and_then(Value::as_str) {
+                    core.pending.take(id);
+                    core.gates.remove(id);
+                    self.gated.notify_all();
+                    if core.pending.len() == 0 && core.phase == MaviPhase::Approval {
+                        core.phase = MaviPhase::Working;
+                    }
+                    dirty = true;
+                }
+            }
             Some("mavi_codex_diff") => {
                 for path in value
                     .get("files")
@@ -3519,8 +3837,66 @@ impl Session {
                     );
                 }
             }
+            me.checkpoint_turn(TurnEvent::TurnEnd, turn, END_CHECKPOINT_WAIT);
             me.core.lock().unwrap_or_else(|p| p.into_inner()).finishing = false;
         });
+    }
+
+    /// Takes a turn checkpoint of a local thread's worktree when the person asked
+    /// for that ([`crate::tool_config::TurnCheckpointSettings::captures_mavi`]).
+    /// Waits for `limit` at most, and a capture that takes longer leaves nothing
+    /// in the list: by then the agent may be editing. Whatever comes of it, the
+    /// turn goes on.
+    fn checkpoint_turn(&self, event: TurnEvent, turn: u32, limit: Duration) {
+        let MaviTarget::Local { root } = &self.target else {
+            return;
+        };
+        if !crate::tool_config::turn_checkpoint_settings().captures_mavi() {
+            return;
+        }
+        let root = root.clone();
+        let conversation = self
+            .core
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .conversation_id
+            .clone()
+            .or_else(|| self.resumed.clone())
+            .unwrap_or_else(|| self.id.clone());
+        let commit_by = std::time::Instant::now() + limit;
+        let (done, taken) = mpsc::channel();
+        let spawned =
+            crate::supervisor::spawn_one_of_many("mavi-turn-checkpoint", SUBSYSTEM, move || {
+                if crate::repository_trust::require(std::path::Path::new(&root)).is_err() {
+                    return;
+                }
+                let result = capture_and_record_turn_checkpoint(
+                    &root,
+                    &CaptureRequest {
+                        event,
+                        session_id: Some(&conversation),
+                        label: Some(&format!("Mavi turn {turn}")),
+                    },
+                    &CaptureConfig {
+                        commit_by: Some(commit_by),
+                        ..CaptureConfig::production()
+                    },
+                );
+                log::debug!(
+                    target: "mavi",
+                    "turn checkpoint ({}): {} {:?}",
+                    event.as_str(),
+                    result.outcome.as_str(),
+                    result.reason
+                );
+                let _ = done.send(());
+            });
+        match spawned {
+            Ok(_) => {
+                let _ = taken.recv_timeout(limit);
+            }
+            Err(error) => log::warn!(target: "mavi", "no turn checkpoint was taken: {error}"),
+        }
     }
 }
 
@@ -4145,6 +4521,391 @@ mod tests {
             .flat_map(|(_, v)| v["entries"].as_array().cloned().unwrap_or_default())
             .map(|e| serde_json::from_str(e["line"].as_str().unwrap()).unwrap_or(Value::Null))
             .collect()
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_reached_spend_cap_refuses_a_turn_before_anything_reaches_the_agent() {
+        let serial = crate::test_support::env::env_serial();
+        let config = tempfile::tempdir().unwrap();
+        let _env = crate::test_support::env::bind_env(&serial)
+            .set(
+                crate::tool_config::TOOL_CONFIG_ENV,
+                config.path().join("tools.json"),
+            )
+            .invalidating(crate::tool_config::invalidate_cache);
+        let caps = |enforce: bool| {
+            crate::insights::spend::save_breaker_config_in_dir(
+                config.path(),
+                &crate::insights::spend::SpendBreakerConfig {
+                    enabled: true,
+                    daily_cap_usd: None,
+                    session_cap_usd: Some(0.05),
+                    enforce,
+                },
+            )
+            .unwrap();
+        };
+        caps(false);
+        let dir = tempfile::tempdir().unwrap();
+        let mut command = Command::new("sh");
+        command
+            .args([
+                "-c",
+                r#"while read line; do
+echo "$line" >> got
+echo '{"type":"result","subtype":"success","total_cost_usd":0.1}'
+done"#,
+            ])
+            .current_dir(dir.path());
+        let (emit, seen) = collector();
+        let session = Session::spawn(
+            "t".into(),
+            MaviTarget::Local {
+                root: dir.path().to_string_lossy().into_owned(),
+            },
+            "ask".into(),
+            None,
+            command,
+            emit,
+            super::super::history::History::default(),
+        )
+        .unwrap();
+        let got = || {
+            std::fs::read_to_string(dir.path().join("got"))
+                .unwrap_or_default()
+                .lines()
+                .count()
+        };
+        let idle_after = |turns: usize| {
+            crate::test_support::wait_until(Duration::from_secs(10), || {
+                got() == turns && session.summary().phase == MaviPhase::Idle
+            })
+        };
+        // Caps that only colour the indicator refuse nothing.
+        session.send("one").unwrap();
+        assert!(idle_after(1));
+        session.send("two").unwrap();
+        assert!(idle_after(2));
+
+        caps(true);
+        let why = session.send("three").unwrap_err();
+        assert!(why.contains("per-session AI spend cap"), "{why}");
+        // The host's own tries are refused too, without a line for each.
+        assert!(session.send_between_turns("four").is_err());
+        assert!(session
+            .send_delegation_results("five", &|| panic!("nothing is begun"))
+            .is_err());
+        let summary = session.summary();
+        assert_eq!((summary.turns, summary.phase), (2, MaviPhase::Idle));
+        let refusals = || {
+            lines_of(&seen.lock().unwrap())
+                .into_iter()
+                .filter(|line| line["type"] == "mavi_guardrail_refusal")
+                .collect::<Vec<_>>()
+        };
+        assert!(crate::test_support::wait_until(
+            Duration::from_secs(10),
+            || !refusals().is_empty()
+        ));
+
+        caps(false);
+        session.send("six").unwrap();
+        assert!(idle_after(3), "only the sent turns reached the agent");
+        let refusals = refusals();
+        assert_eq!(refusals.len(), 1, "{refusals:?}");
+        assert_eq!(refusals[0]["kind"], "spend_breaker");
+        assert_eq!(refusals[0]["advisory"], false);
+        assert_eq!(refusals[0]["reason"], why.as_str());
+        session.stop();
+    }
+
+    /// A local Claude thread whose agent answers each message with the lines in
+    /// the file `say`, and the settings it reads.
+    #[cfg(unix)]
+    struct Limited {
+        session: Arc<Session>,
+        seen: Seen,
+        dir: tempfile::TempDir,
+        config: tempfile::TempDir,
+    }
+
+    #[cfg(unix)]
+    const RESULT_OK: &str = r#"{"type":"result","subtype":"success"}"#;
+    #[cfg(unix)]
+    const RESULT_FAILED: &str =
+        r#"{"type":"result","subtype":"success","is_error":true,"total_cost_usd":0.1}"#;
+
+    #[cfg(unix)]
+    fn limit_line(resets_at_ms: u64) -> String {
+        json!({"type": "rate_limit_event", "rate_limit_info": {
+            "status": "rejected", "resetsAt": resets_at_ms / 1000, "rateLimitType": "five_hour"
+        }})
+        .to_string()
+    }
+
+    #[cfg(unix)]
+    impl Limited {
+        /// Runs `check` with the setting as given.
+        fn with(on: bool, ties: ThreadTies, check: impl FnOnce(&Limited)) {
+            let serial = crate::test_support::env::env_serial();
+            let config = tempfile::tempdir().unwrap();
+            let _env = crate::test_support::env::bind_env(&serial)
+                .set(
+                    crate::tool_config::TOOL_CONFIG_ENV,
+                    config.path().join("tools.json"),
+                )
+                .invalidating(crate::tool_config::invalidate_cache);
+            let dir = tempfile::tempdir().unwrap();
+            let mut command = Command::new("sh");
+            command
+                .args([
+                    "-c",
+                    r#"while read line; do echo "$line" >> got; cat say; done"#,
+                ])
+                .current_dir(dir.path());
+            let (emit, seen) = collector();
+            let session = Session::spawn_with_reconnect(
+                "t".into(),
+                MaviTarget::Local {
+                    root: dir.path().to_string_lossy().into_owned(),
+                },
+                "ask".into(),
+                None,
+                command,
+                emit,
+                super::super::history::History::default(),
+                None,
+                ties,
+            )
+            .unwrap();
+            let thread = Limited {
+                session,
+                seen,
+                dir,
+                config,
+            };
+            thread.setting(on);
+            check(&thread);
+            thread.session.stop();
+        }
+
+        fn setting(&self, on: bool) {
+            let saved = json!({"version": 1, "continue_after_usage_limit": on});
+            std::fs::write(self.config.path().join("tools.json"), saved.to_string()).unwrap();
+            crate::tool_config::invalidate_cache();
+        }
+
+        /// The person sends a message, which the agent answers with `lines`.
+        fn turn(&self, lines: &[&str]) {
+            std::fs::write(self.dir.path().join("say"), lines.join("\n") + "\n").unwrap();
+            let sent = self.got().len();
+            self.session.send("go").unwrap();
+            self.settled(sent + 1);
+        }
+
+        /// The agent got `sent` messages and answered the last.
+        fn settled(&self, sent: usize) {
+            assert!(
+                crate::test_support::wait_until(Duration::from_secs(10), || {
+                    let core = self.session.core.lock().unwrap();
+                    self.got().len() == sent && core.phase == MaviPhase::Idle && !core.finishing
+                }),
+                "the agent got {:?}",
+                self.got()
+            );
+        }
+
+        fn fails_at_a_limit(&self) -> u64 {
+            let resets = (now_ms() / 1000 + 3600) * 1000;
+            self.turn(&[&limit_line(resets), RESULT_FAILED]);
+            resets
+        }
+
+        fn got(&self) -> Vec<String> {
+            std::fs::read_to_string(self.dir.path().join("got"))
+                .unwrap_or_default()
+                .lines()
+                .map(str::to_owned)
+                .collect()
+        }
+
+        /// The turn the thread waits to send itself.
+        fn waits(&self) -> MaviResume {
+            assert!(crate::test_support::wait_until(
+                Duration::from_secs(10),
+                || self.session.summary().resume.is_some()
+            ));
+            self.session.summary().resume.unwrap()
+        }
+
+        fn time_comes(&self, late_ms: u64) {
+            self.waits();
+            let mut core = self.session.core.lock().unwrap();
+            core.limit.move_to(now_ms() - late_ms);
+        }
+
+        fn stops_waiting(&self) {
+            assert!(crate::test_support::wait_until(
+                Duration::from_secs(10),
+                || self.session.summary().resume.is_none()
+            ));
+        }
+
+        fn lines(&self, kind: &str) -> Vec<Value> {
+            lines_of(&self.seen.lock().unwrap())
+                .into_iter()
+                .filter(|line| line["type"] == kind)
+                .collect()
+        }
+
+        fn says(&self, words: &str) {
+            assert!(
+                crate::test_support::wait_until(Duration::from_secs(10), || {
+                    self.lines("mavi_notice")
+                        .iter()
+                        .any(|line| line["text"].as_str().is_some_and(|t| t.contains(words)))
+                }),
+                "{:?}",
+                self.lines("mavi_notice")
+            );
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_limited_thread_sends_nothing_by_itself_until_the_person_asks() {
+        Limited::with(false, ThreadTies::default(), |thread| {
+            let resets = thread.fails_at_a_limit();
+            let summary = thread.session.summary();
+            assert_eq!(summary.last_turn.as_deref(), Some("failed"));
+            assert_eq!(summary.limit_resets_at_ms, Some(resets));
+            assert_eq!(summary.resume, None);
+
+            // Asked for on the thread, and called off again.
+            let waiting = thread.session.schedule_resume().unwrap().resume.unwrap();
+            assert!(waiting.at_ms >= resets + 60_000);
+            assert_eq!((waiting.attempt, waiting.max), (1, 3));
+            assert_eq!(thread.session.cancel_resume().resume, None);
+            assert_eq!(thread.got().len(), 1);
+
+            // Asked for again: it goes out once, and not in the person's name.
+            thread.session.schedule_resume().unwrap();
+            std::fs::write(thread.dir.path().join("say"), format!("{RESULT_OK}\n")).unwrap();
+            thread.time_comes(0);
+            thread.settled(2);
+            assert!(thread.got()[1].contains(usage_limit::TEXT));
+            let sent = thread.lines("mavi_user");
+            assert_eq!(sent.last().unwrap()["origin"], usage_limit::ORIGIN);
+            let summary = thread.session.summary();
+            assert_eq!((summary.resume, summary.limit_resets_at_ms), (None, None));
+            assert!(thread.session.schedule_resume().is_err());
+        });
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn with_the_setting_on_a_limited_thread_continues_once_and_only_so_often() {
+        Limited::with(true, ThreadTies::default(), |thread| {
+            thread.fails_at_a_limit();
+            for attempt in 1..=3 {
+                assert_eq!(thread.waits().attempt, attempt);
+                let sent = thread.got().len();
+                assert_eq!(sent, attempt as usize, "each is sent once");
+                thread.time_comes(0);
+                thread.settled(sent + 1);
+            }
+            thread.says("after every try");
+            assert_eq!(thread.session.summary().resume, None);
+        });
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn the_person_or_the_setting_calls_off_a_waiting_turn() {
+        Limited::with(true, ThreadTies::default(), |thread| {
+            thread.fails_at_a_limit();
+            thread.setting(false);
+            thread.stops_waiting();
+            assert_eq!(thread.got().len(), 1);
+
+            thread.setting(true);
+            thread.fails_at_a_limit();
+            thread.waits();
+            thread.turn(&[RESULT_OK]);
+            assert_eq!(thread.session.summary().resume, None);
+            assert_eq!(thread.got().len(), 3);
+
+            // A computer that slept through it.
+            thread.fails_at_a_limit();
+            thread.time_comes(31 * 60 * 1000);
+            thread.stops_waiting();
+            thread.says("asleep");
+            assert_eq!(thread.got().len(), 4);
+
+            thread.fails_at_a_limit();
+            thread.session.stop();
+            assert_eq!(thread.session.summary().resume, None);
+        });
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn only_a_failed_turn_at_a_reported_limit_waits() {
+        Limited::with(true, ThreadTies::default(), |thread| {
+            let resets = now_ms() + 3_600_000;
+            // Covered by extra usage: the turn went through.
+            thread.turn(&[&limit_line(resets), RESULT_OK]);
+            assert_eq!(thread.session.summary().resume, None);
+            // Words are not a limit.
+            thread.turn(&[
+                r#"{"type":"assistant","message":{"content":[{"type":"text","text":"usage limit"}]}}"#,
+                RESULT_FAILED,
+            ]);
+            let summary = thread.session.summary();
+            assert_eq!((summary.resume, summary.limit_resets_at_ms), (None, None));
+        });
+        let delegated = ThreadTies {
+            parent_key: Some("parent".into()),
+            ..ThreadTies::default()
+        };
+        Limited::with(true, delegated, |thread| {
+            thread.fails_at_a_limit();
+            let summary = thread.session.summary();
+            assert_eq!((summary.resume, summary.limit_resets_at_ms), (None, None));
+            assert!(thread.session.schedule_resume().is_err());
+        });
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_reached_or_unreadable_spend_cap_stops_a_waiting_turn_but_not_the_person() {
+        Limited::with(true, ThreadTies::default(), |thread| {
+            let caps = thread.config.path();
+            crate::insights::spend::save_breaker_config_in_dir(
+                caps,
+                &crate::insights::spend::SpendBreakerConfig {
+                    enabled: true,
+                    daily_cap_usd: None,
+                    session_cap_usd: Some(0.05),
+                    enforce: false,
+                },
+            )
+            .unwrap();
+            thread.fails_at_a_limit();
+            thread.time_comes(0);
+            thread.stops_waiting();
+            thread.says("per-session AI spend cap");
+            assert_eq!(thread.got().len(), 1);
+
+            std::fs::write(caps.join("spend-breakers.json"), "{ not json").unwrap();
+            thread.fails_at_a_limit();
+            assert_eq!(thread.got().len(), 2, "the person's own send goes out");
+            thread.time_comes(0);
+            thread.stops_waiting();
+            thread.says("can't be used");
+            assert_eq!(thread.got().len(), 2);
+        });
     }
 
     /// A fake agent that asks `AskUserQuestion` (two questions, one multi
@@ -6863,6 +7624,117 @@ done
             || { session.summary().phase == MaviPhase::Ended }
         ));
     }
+
+    /// One turn that edits a file, in a thread whose settings file holds
+    /// `block`. Returns the events of the checkpoints it left.
+    fn checkpoints_of_a_turn(block: &str) -> Vec<String> {
+        use crate::test_support::git_in;
+        let serial = crate::test_support::env::env_serial();
+        let home = tempfile::tempdir().unwrap();
+        let config = home.path().join("tools.json");
+        std::fs::write(
+            &config,
+            format!(r#"{{"version":1,"turn_checkpoints":{block}}}"#),
+        )
+        .unwrap();
+        let _env = crate::test_support::env::bind_env(&serial)
+            .set("HOME", home.path())
+            .set("XDG_CONFIG_HOME", home.path().join(".config"))
+            .set(crate::tool_config::TOOL_CONFIG_ENV, &config)
+            .invalidating(crate::tool_config::invalidate_cache);
+        let dir = tempfile::tempdir().unwrap();
+        let root = std::fs::canonicalize(dir.path()).unwrap();
+        git_in(&root, &["init", "-q", "-b", "main"]);
+        std::fs::write(root.join("app.rs"), "one\n").unwrap();
+        git_in(&root, &["add", "app.rs"]);
+        git_in(&root, &["commit", "-q", "-m", "init"]);
+        let script = home.path().join("mock-codex.sh");
+        std::fs::write(
+            &script,
+            format!(
+                r#"#!/bin/sh
+while IFS= read -r line; do
+  case "$line" in
+    *'"method":"initialize"'*)
+      printf '{{"jsonrpc":"2.0","id":1,"result":{{"serverInfo":{{"name":"mock-codex"}}}}}}\n'
+      ;;
+    *'"method":"thread/start"'*)
+      printf '{{"jsonrpc":"2.0","id":2,"result":{{"threadId":"thr-checkpoints"}}}}\n'
+      ;;
+    *'"method":"turn/start"'*)
+      printf '{{"jsonrpc":"2.0","id":3,"result":{{"turnId":"turn-1"}}}}\n'
+      printf '{{"jsonrpc":"2.0","method":"turn/started","params":{{"turnId":"turn-1"}}}}\n'
+      printf 'two\n' > "{}/app.rs"
+      printf '{{"jsonrpc":"2.0","method":"turn/completed","params":{{"status":"completed"}}}}\n'
+      ;;
+  esac
+done
+"#,
+                root.display()
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let cfg = CodexLaunchConfig {
+            program: script,
+            args: vec![],
+            cwd: root.clone(),
+            approval_policy: CodexApprovalPolicy::Never,
+            sandbox_mode: CodexSandboxMode::WorkspaceWrite,
+            rpc_timeout: Duration::from_secs(5),
+            ..CodexLaunchConfig::default_for_repo(&root)
+        };
+        let (emit, _seen) = collector();
+        let session = Session::spawn_codex(
+            "mavi-checkpoints".into(),
+            MaviTarget::Local {
+                root: root.to_string_lossy().into_owned(),
+            },
+            "ask".into(),
+            None,
+            cfg,
+            emit,
+            None,
+            ThreadTies::default(),
+        )
+        .unwrap();
+        let limit = Duration::from_secs(60);
+        assert!(crate::test_support::wait_until(limit, || {
+            session.summary().conversation_id.is_some()
+        }));
+        session.send("Edit app.rs").unwrap();
+        assert!(crate::test_support::wait_until(limit, || {
+            session.summary().phase == MaviPhase::Idle
+                && !session
+                    .core
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .finishing
+        }));
+        session.stop();
+        assert!(crate::test_support::wait_until(limit, || {
+            session.summary().phase == MaviPhase::Ended
+        }));
+        let taken =
+            crate::engine::turn_checkpoint::list_turn_checkpoints(root.to_str().unwrap(), 10)
+                .unwrap()
+                .entries;
+        assert!(taken
+            .iter()
+            .all(|c| c.session_id.as_deref() == Some("thr-checkpoints")));
+        taken.into_iter().filter_map(|c| c.event).collect()
+    }
+
+    #[test]
+    fn a_local_turn_is_captured_at_both_ends_only_when_the_person_asked_for_mavi() {
+        let without = r#"{"enabled":true,"hook_writes":true}"#;
+        assert!(checkpoints_of_a_turn(without).is_empty());
+        let mavi_alone = r#"{"mavi":true}"#;
+        assert!(checkpoints_of_a_turn(mavi_alone).is_empty());
+        let mut both = checkpoints_of_a_turn(r#"{"enabled":true,"hook_writes":true,"mavi":true}"#);
+        both.sort();
+        assert_eq!(both, ["turn_end", "turn_start"]);
+    }
 }
 
 /// Which isolation each Mavi backend's launch gets, judged where its program
@@ -6955,6 +7827,35 @@ mod thread_isolation_tests {
         }
         let refusal = start(Some(&spec("container", "oci_container"))).unwrap_err();
         assert!(refusal.contains("'container'"), "{refusal}");
+    }
+
+    #[test]
+    fn a_claude_thread_loses_inherited_credentials_only_when_asked() {
+        let serial = crate::test_support::env::env_serial();
+        let _env = crate::test_support::env::bind_env(&serial)
+            .set("WAYLODE_TEST_API_KEY", "inherited")
+            .set("WAYLODE_TEST_GRANTED_API_KEY", "inherited");
+        for on in [false, true] {
+            let mut wanted = spec("contained", "provider_claude");
+            wanted.scrub_agent_credentials = on;
+            let mut command = Command::new("claude");
+            command.env("WAYLODE_TEST_GRANTED_API_KEY", "set");
+            let command = apply_command_isolation(
+                "claude",
+                &[],
+                std::path::Path::new("/"),
+                Some(&wanted),
+                command,
+            )
+            .unwrap();
+            let removed = |name: &str| {
+                command
+                    .get_envs()
+                    .any(|(key, value)| key == name && value.is_none())
+            };
+            assert_eq!(removed("WAYLODE_TEST_API_KEY"), on);
+            assert!(!removed("WAYLODE_TEST_GRANTED_API_KEY"));
+        }
     }
 
     #[test]

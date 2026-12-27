@@ -97,6 +97,11 @@ For real WebView2 GPU rendering, ConPTY behavior, NSIS/MSI install & upgrade flo
   1. Install Rust (`msvc` toolchain), Node 22, Bun, Git for Windows, Visual Studio Build Tools (C++ workload + Windows SDK), `cargo-nextest`, `tauri-driver`, and `msedgedriver` whose major version matches the installed Edge WebView2 Runtime.
   2. Build the frontend once (`bun run build`), then run `cargo test --manifest-path src-tauri/Cargo.toml --locked --test windows_runtime -- --nocapture` to exercise real WebView2 + custom URI scheme + Win32 menus + owner child window + UTF-8 JS evaluation.
   3. Run `bun run test:native:all` for native WebView2 regressions and `bun run test:e2e:driver` (after the `--features tauri/custom-protocol` build in Section 3) for real-binary E2E + screenshots.
+- **Installer hooks (`src-tauri/windows/nsis-hooks.nsh`), by hand**. No CI job runs an installer; `scripts/windows-installer-contract.test.ts` reads the hook's text only. With an agent connected and holding `waylode-mcp.exe`:
+  1. Install a newer `-setup.exe` over the old one. It must finish without a "file in use" error, the agent must stay connected, and `waylode-mcp.exe --version` in the install folder must be the new version. `waylode-mcp.exe.waylode-old` stays until the agent exits and the next install runs.
+  2. Repeat, and cancel when the installer asks to close Waylode. `waylode-mcp.exe` must still be there and still start. Do the same for an uninstall.
+  3. Uninstall while the agent runs. The install folder must be gone; the running helper is left in `%TEMP%`.
+  4. With `GitPulse` installed, delete `HKCU\Software\vbcr\GitPulse` and `HKCU\Software\gitpulse\GitPulse`, then install Waylode three times: answer No, install with `/S` (no question, the old app stays), and answer Yes (the old app and its entry are gone, its data is kept).
 - **Linux VMs (Ubuntu 22.04 / Fedora Wayland)**:
   - Install the system packages from `Containerfile.linux-test`, run `bun run build`, then run `gtk_runtime`, `bun run test:native:all`, and `bun run test:e2e:driver` natively on Wayland or X11.
 

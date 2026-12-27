@@ -7,7 +7,8 @@ requests answered in place and a live view of what each turn changed. It runs on
 this computer or, for Claude Code, on another machine over SSH. An agent can also
 hand work to other agents, each in a worktree of its own.
 
-Mavi is not Manvi. Manvi is the policy tool; Mavi is a view.
+Mavi is not Manvi. Manvi is the policy tool; Mavi is a view. Mavi can show a
+thread that Manvi runs ([experimental](#manvi-threads-experimental), off by default).
 
 ## Using it
 
@@ -133,6 +134,9 @@ exits). Paths whose state moved are the turn's changes. A fingerprint is
 read-only and kept in memory: no commit, no ref, no file contents. This is
 deliberately not a turn checkpoint (`engine::turn_checkpoint`), which writes
 file contents under a hidden ref and is off unless the person turns it on.
+**Settings → Agents → Also capture Mavi threads** takes one at the start and end
+of each turn of a local thread: the turn waits for it for up to 3 seconds, and a
+slower one is not kept.
 
 Limits: two edits within one filesystem timestamp tick that leave the size
 unchanged read as one state (git's own racy-clean caveat); a worktree with more
@@ -198,6 +202,49 @@ tab holding the conversation.
 - Your unsent draft moves too. Attachments move only to Claude Code.
 - Both threads stay in the list and link to each other.
 
+### Manvi threads (experimental)
+
+**Settings → Agents → Run Manvi threads in Mavi** adds Manvi to the agents a new
+thread can run. It is off by default, and off means that no Manvi is started or
+asked for Mavi. It follows Manvi's published contract (`work.mavi.*`) and has not
+been tested against a real Manvi.
+
+- Manvi runs the agent on the model it is set to use (`manvi use`). A cloud model
+  bills your account, so every start shows the provider and model and asks. If
+  that changed in between, or Manvi reports another model, nothing runs.
+- A Manvi that does not offer these operations is listed but can't be chosen. A
+  start it refuses shows its reason, and is not tried another way.
+- Only in a trusted worktree on this computer, as **Plan only**, **Ask first** or
+  **Edit files**, and not when your isolation level asks for a sandbox: Waylode
+  can't put one around what Manvi runs. Nor while agents are kept running after
+  Waylode quits.
+- It takes text only and its conversation can't be resumed. It neither delegates
+  nor is delegated to, and races and campaigns don't use it.
+- What it asks for is checked as for Codex, then shown to you. Stopping the
+  thread or quitting stops its agent. If its Manvi ends, the thread ends with the
+  reason and nothing starts it again.
+
+### After a usage limit
+
+When a turn fails at a usage limit and the agent says when that resets, the
+thread shows the time. **Continue then** sends "Continue from where you left
+off." a minute after the reset, this once. **Settings → Agents → Continue Mavi
+threads after a usage limit resets** does it for every thread; it is off by
+default.
+
+- It runs with nobody present, in the thread's own permission mode, and uses
+  your quota. A thread in a mode that does not ask acts with nobody watching.
+- At most 3 times in a row, only for a limit that resets within 6 hours, and
+  threads go one after the other, 30 seconds apart.
+- It stops at the caps under **Spend circuit breakers**, whether or not agents
+  are stopped at them, and when what was spent can't be worked out. Your own
+  messages, **Continue now** among them, are not held to that.
+- Sending a message, **Cancel**, stopping the thread or turning the setting off
+  calls it off. So does more than 30 minutes of delay, as when the computer
+  slept, and quitting Waylode.
+- Only local Claude Code and Codex threads, and not ones another thread
+  delegated.
+
 ### The Agents window
 
 Mavi threads are listed under the plane's rows (checkouts, terminals, task
@@ -254,6 +301,18 @@ redaction (`cmd_mavi_history`) and starts no agent. A thread on an SSH host is
 read over ssh, so opening it connects to that host. When there is nothing to
 show, the thread says why (saved for another directory, not saved, or not
 readable; the last is tried again the next time the thread is opened).
+
+**Searching messages.** With six or more threads the list has a filter, and
+under what it finds **Search messages for "…"**. Nothing is read until you
+choose it. Conversations already loaded are searched in the app, whichever agent
+they belong to; the saved transcripts of your other local Claude Code threads
+are read with the bounds and redaction above (`cmd_mavi_search_messages`). Only
+your prompts and the agent's answers are searched, not tool output or thinking.
+A search shows the three newest matches of a thread, stops after five seconds or
+128 MiB, and says so when it stopped early. It keeps no index and writes
+nothing. Threads on SSH hosts, and Codex or ACP threads that are not loaded, are
+counted as not searched. Choosing a match opens the thread with its find field
+on the same words.
 
 A transcript shared into another thread, or given to the work summary, is cut
 at 24,000 characters. A longer one keeps its first message and its newest
@@ -454,6 +513,13 @@ Mavi view (Svelte)                       Rust host (src-tauri/src/mavi)
   the person, and Allow waits until the check is done. A check that could not
   run, and a request that names no command or file, say so. Only what the agent
   asks about is judged: in a mode where it does not ask, nothing is.
+- **Spend caps.** With **Settings → Agents → Stop agents at these caps** on (off by
+  default), a thread's next turn is refused once its repository's daily cap or the
+  thread's per-session cap is reached, and the thread says why; what you wrote stays
+  in the composer. A running turn is not cut off here. The cost the agent itself
+  reports counts too. An SSH thread is held only to the per-session cap, by that
+  cost, and says that the daily cap isn't checked. A Codex or ACP agent may report
+  no cost.
 - **Answers are the host's.** The page sends a request id and allow or deny.
   The host echoes back the input the agent proposed, from the request it
   received, so what was shown is what runs. There is no "allow for the session":
@@ -549,6 +615,15 @@ fingerprint is checked against the local one on the same worktree), and an
 opt-in test against a real host
 (`WAYLODE_TEST_MAVI_SSH_HOST=<alias> cargo test --lib -- --ignored a_live_host_fingerprints`);
 CI runs no sshd.
+
+### CI on a thread's branch
+
+**Settings → Agents → Tell me when CI finishes on a Mavi thread's branch**, off by
+default, notifies you when a GitHub Actions run settles on the `mavi/` branch of a
+thread on this computer that is running or was busy in the last two hours. Waylode
+asks GitHub through your `gh` sign-in, only for repositories you trust, at most every
+30 seconds while a run is moving, within the CI watch's limits. It needs **CI watch**
+on in **Settings → Features**. A thread whose worktree is gone is no longer followed.
 
 ## Not yet
 

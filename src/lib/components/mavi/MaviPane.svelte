@@ -22,7 +22,7 @@
    * column, the customize popover and the end-agent dialog stay with the page
    * (`MaviView`), which points them at the focused pane.
    */
-  import { onMount, tick, type Snippet } from "svelte";
+  import { onMount, tick, untrack, type Snippet } from "svelte";
   import ArrowRightLeft from "@lucide/svelte/icons/arrow-right-left";
   import CircleAlert from "@lucide/svelte/icons/circle-alert";
   import Columns2 from "@lucide/svelte/icons/columns-2";
@@ -60,6 +60,7 @@
   import { openApprovals } from "../../mavi/reduce";
   import { collectChanges, hasAnyChange } from "../../mavi/changes";
   import { backendOf, STATUS_LABEL, statusTone, targetLabel } from "../../mavi/threads";
+  import { MANVI_MODE_NOTE } from "../../mavi/manviThread";
   import { attachmentsNote, canResumeConversation, noResumeNote, providerLabel, takesAttachments } from "../../mavi/providers";
   import { acpLaunchers } from "../../mavi/launchers.svelte";
   import type { AgentModelOption, MaviAgentKind } from "../../mavi/composerTriggers";
@@ -76,8 +77,10 @@
   import type { DelegateFormRequest } from "./MaviDelegateForm.svelte";
   import MaviProviderIcon from "./MaviProviderIcon.svelte";
   import MaviProgress from "./MaviProgress.svelte";
+  import MaviUsageLimit from "./MaviUsageLimit.svelte";
   import MaviNewThread from "./MaviNewThread.svelte";
   import MaviModePicker from "./MaviModePicker.svelte";
+  import MaviMcpStatus from "./MaviMcpStatus.svelte";
   import MaviShareContext from "./MaviShareContext.svelte";
   import MaviSharedContextBar from "./MaviSharedContextBar.svelte";
   import Checkbox from "../Checkbox.svelte";
@@ -670,6 +673,18 @@
     timelineRef.openFind();
   }
 
+  // The message search opened this thread: its find field starts on the words,
+  // once, when the conversation is there to look in.
+  $effect(() => {
+    const find = maviStore.pendingFind;
+    if (!find || !focused || showNew || find.key !== record?.key || !timelineRef) return;
+    const timeline = timelineRef;
+    untrack(() => {
+      maviStore.pendingFind = null;
+      timeline.openFind(find.query);
+    });
+  });
+
   onMount(() => {
     document.addEventListener("keydown", onFindChord);
     return () => document.removeEventListener("keydown", onFindChord);
@@ -841,6 +856,7 @@
           >
             <Search size={14} aria-hidden="true" />
           </button>
+          {#if maviPrefs.showMcpStatus && thread}<MaviMcpStatus servers={thread.mcpServers} />{/if}
           <MaviShareContext targetKey={record.key} disabledReason={running ? null : "Resume this thread to share context into it."} />
         {/if}
         <button
@@ -963,13 +979,26 @@
         <MaviProgress {thread} />
       {/if}
       <MaviChildTabs threadKey={record.key} onAsk={(text) => maviStore.send(record.key, text)} />
-      <MaviDelegates
-        threadKey={record.key}
-        {running}
-        onOpen={onOpenChild}
-        onReview={(id) => onDelegate({ parentKey: record.key, task: "", reviewOf: id })}
-      />
+      {#if backend !== "manvi"}
+        <MaviDelegates
+          threadKey={record.key}
+          {running}
+          onOpen={onOpenChild}
+          onReview={(id) => onDelegate({ parentKey: record.key, task: "", reviewOf: id })}
+        />
+      {/if}
       {#if running}
+        {#if summary?.limit_resets_at_ms}
+          {#key summary.limit_resets_at_ms}
+            <MaviUsageLimit
+              resetsAt={summary.limit_resets_at_ms}
+              resume={summary.resume}
+              onLater={() => maviStore.setResume(record.key, true)}
+              onNow={() => maviStore.send(record.key, "Continue from where you left off.")}
+              onCancel={() => maviStore.setResume(record.key, false)}
+            />
+          {/key}
+        {/if}
         <MaviSharedContextBar threadKey={record.key} />
         {#key record.key}
           <MaviComposer
@@ -1025,6 +1054,7 @@
                   place="above"
                   requireBypassAck={false}
                   remote={record.target.kind === "ssh"}
+                  limitNote={backend === "manvi" ? MANVI_MODE_NOTE : undefined}
                   disabled={moving || resuming}
                   testId="mavi-moved-mode-pill"
                   onSelect={(next) => {
@@ -1073,6 +1103,7 @@
                   place="above"
                   requireBypassAck={false}
                   remote={record.target.kind === "ssh"}
+                  limitNote={backend === "manvi" ? MANVI_MODE_NOTE : undefined}
                   disabled={moving || resuming}
                   testId="mavi-resume-mode-pill"
                   onSelect={(next) => {

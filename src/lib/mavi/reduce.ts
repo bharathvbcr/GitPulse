@@ -53,6 +53,7 @@ export function emptyThread(): ThreadState {
     agentVersion: null,
     slashCommands: [],
     skills: [],
+    mcpServers: [],
     activity: null,
     compacting: false,
     usageLimit: null,
@@ -336,6 +337,12 @@ function limitNotice(limit: UsageLimit): string {
   if (limit.resetsAt === null) return text;
   const at = new Date(limit.resetsAt).toLocaleString([], { weekday: "short", hour: "2-digit", minute: "2-digit" });
   return `${text} It resets ${at}.`;
+}
+
+/** `resets` is in Unix seconds, as the agents send it. */
+function reportLimit(state: ThreadState, type: string | null, resets: number | null): void {
+  state.usageLimit = { type, resetsAt: resets !== null && resets > 0 ? resets * 1000 : null };
+  push(state, { kind: "notice", id: `n${uid(state)}`, turn: state.turn, tone: "warn", text: limitNotice(state.usageLimit) });
 }
 
 /** The text and thinking items of one API message, in arrival order. */
@@ -641,6 +648,13 @@ function onSystem(state: ThreadState, line: Json, s: Scratch): void {
       state.agentVersion = str(line.claude_code_version) ?? state.agentVersion;
       if (Array.isArray(line.slash_commands)) state.slashCommands = line.slash_commands.filter((name) => typeof name === "string");
       if (Array.isArray(line.skills)) state.skills = line.skills.filter((name) => typeof name === "string");
+      if (Array.isArray(line.mcp_servers)) {
+        state.mcpServers = line.mcp_servers.flatMap((server) => {
+          const name = str(server?.name);
+          const status = str(server?.status);
+          return name && status ? [{ name, status }] : [];
+        });
+      }
       break;
     case "status":
       // `status` also reports a mode change (null) and each request
@@ -791,6 +805,10 @@ function onMavi(state: ThreadState, line: Json): void {
         // A turn Claude Code started itself (a background task reporting
         // back): not the person's words, so not a message bubble.
         push(state, { kind: "notice", id: `auto:${turn}:${uid(state)}`, turn, tone: "info", text: "A background task reported back, and the agent continued." });
+        break;
+      }
+      if (line.origin === "auto_resume") {
+        push(state, { kind: "notice", id: `resume:${turn}:${uid(state)}`, turn, tone: "info", text: "The usage limit reset, and Waylode asked the agent to continue." });
         break;
       }
       const attachments = parseUserAttachments(line.attachments);
@@ -988,6 +1006,16 @@ function onMavi(state: ThreadState, line: Json): void {
       if (text) push(state, { kind: "notice", id: `n${uid(state)}`, turn: state.turn, tone: "warn", text });
       break;
     }
+    // What the Codex bridge makes of the limit its agent reported.
+    case "mavi_usage_limit":
+      reportLimit(state, null, num(line.resets_at));
+      break;
+    case "mavi_guardrail_refusal": {
+      const text = str(line.reason)?.trim();
+      const tone = line.advisory === true ? "warn" : "error";
+      if (text) push(state, { kind: "notice", id: `n${uid(state)}`, turn: state.turn, tone, text });
+      break;
+    }
     case "mavi_truncated":
       push(state, { kind: "notice", id: `n${uid(state)}`, turn: state.turn, tone: "warn", text: `A ${num(line.bytes) ?? "very large"}-byte line from the agent was too long to show.` });
       break;
@@ -1045,12 +1073,7 @@ export function applyLine(state: ThreadState, line: string, seq = 0, at: number 
       const info = obj(json.rate_limit_info);
       const status = str(info?.status);
       if (status === "allowed" || status === "allowed_warning") state.usageLimit = null;
-      else if (status) {
-        // Claude Code sends `resetsAt` in Unix seconds.
-        const resets = num(info?.resetsAt);
-        state.usageLimit = { type: str(info?.rateLimitType), resetsAt: resets !== null && resets > 0 ? resets * 1000 : null };
-        push(state, { kind: "notice", id: `n${uid(state)}`, turn: state.turn, tone: "warn", text: limitNotice(state.usageLimit) });
-      }
+      else if (status) reportLimit(state, str(info?.rateLimitType), num(info?.resetsAt));
       return;
     }
     default:

@@ -21,6 +21,8 @@ pub(crate) mod agent_models;
 #[doc(hidden)]
 pub mod agent_worktree;
 pub(crate) mod agy_plugin;
+#[cfg(feature = "gui")]
+pub mod attempt_ai_review;
 pub(crate) mod board_adoption;
 #[doc(hidden)]
 pub(crate) mod ci_watch;
@@ -133,6 +135,12 @@ impl WorkbenchError {
     }
 }
 
+impl From<crate::insights::spend::Refusal> for WorkbenchError {
+    fn from(refusal: crate::insights::spend::Refusal) -> Self {
+        Self::new(refusal.code, refusal.reason)
+    }
+}
+
 impl From<dc_store::workbench::Error> for WorkbenchError {
     fn from(error: dc_store::workbench::Error) -> Self {
         Self::new(error.code, error.message)
@@ -234,6 +242,9 @@ struct Inner {
     /// The PTY registry, attached at startup. Run reconciliation reads it to
     /// leave alone any run whose terminal this process still holds.
     terminals: OnceLock<crate::terminal::TerminalSessions>,
+    /// AI reviews of ended runs: waiting, running and finished.
+    #[cfg(feature = "gui")]
+    ai_reviews: attempt_ai_review::Queue,
 }
 
 #[derive(Clone, Default)]
@@ -452,7 +463,7 @@ impl WorkbenchState {
         released
     }
 
-    fn check_open(&self) -> Result<(), WorkbenchError> {
+    pub(crate) fn check_open(&self) -> Result<(), WorkbenchError> {
         if self.0.closed.load(Ordering::Acquire) {
             return Err(WorkbenchError::new(
                 "closed",
@@ -517,6 +528,23 @@ impl WorkbenchState {
                 log::warn!(target: "workbench", "Claude worker retire could not acquire the active request; it stops when that request ends");
             }
         }
+    }
+
+    /// [`Self::retire_claude_worker`] for a change of spend caps, which is not
+    /// worth ending runs over: a worker that holds them itself is left, and gets
+    /// the new caps when it is next started.
+    pub(crate) fn retire_claude_worker_unless_running(&self) {
+        let worker = match crate::supervisor::lock_or_recover(&self.0.worker).as_ref() {
+            Some((Some(crate::harness::sidecar::ModelSelection::Claude { .. }), worker)) => {
+                worker.clone()
+            }
+            _ => return,
+        };
+        if worker.would_end_runs() {
+            log::info!(target: "workbench", "Manvi holds runs; it gets the new spend caps when it is next started");
+            return;
+        }
+        self.retire_claude_worker();
     }
 
     /// Resolves a board task for `waylode_kickoff_agent(spawn: "managed")` by
@@ -1308,6 +1336,67 @@ impl WorkbenchState {
         }
     }
 
+    /// Runs Manvi's `work.review.pr` on the worker for `selection`, which was
+    /// started for exactly that model.
+    #[cfg(feature = "gui")]
+    pub(crate) fn call_pr_review(
+        &self,
+        selection: crate::harness::sidecar::ModelSelection,
+        params: Value,
+    ) -> Result<Value, WorkbenchError> {
+        self.worker_call("work.review.pr", params, Some(selection))
+    }
+
+    /// The worker a Mavi thread runs on: the one for `selection`, which was
+    /// started for exactly that model. One on another model that hosts agents is
+    /// left alone, and the thread is refused.
+    #[cfg(feature = "gui")]
+    pub(crate) fn mavi_worker(
+        &self,
+        selection: &crate::harness::sidecar::ModelSelection,
+    ) -> Result<Arc<crate::harness::sidecar::ProfileConnection>, WorkbenchError> {
+        let other = {
+            let guard = crate::supervisor::lock_or_recover(&self.0.worker);
+            guard
+                .as_ref()
+                .filter(|(current, _)| current.as_ref() != Some(selection))
+                .map(|(_, live)| Arc::clone(live))
+        };
+        if other.is_some_and(|live| live.would_end_runs()) {
+            return Err(WorkbenchError::new(
+                "busy",
+                "Manvi is still running agents on another model. Start this thread when they have ended.",
+            ));
+        }
+        let worker = self.worker(Some(selection.clone()))?;
+        ends_with_the_app(&worker)?;
+        Ok(worker)
+    }
+
+    /// What Manvi said of itself at its handshake: the live worker's, whatever
+    /// its model, or that of one started for `selection`.
+    #[cfg(feature = "gui")]
+    pub(crate) fn mavi_hello(
+        &self,
+        selection: &crate::harness::sidecar::ModelSelection,
+    ) -> Result<crate::harness::protocol::HelloResult, WorkbenchError> {
+        let live = {
+            let guard = crate::supervisor::lock_or_recover(&self.0.worker);
+            guard.as_ref().map(|(_, live)| Arc::clone(live))
+        };
+        let worker = match live {
+            Some(live) => {
+                ends_with_the_app(&live)?;
+                live
+            }
+            None => self.mavi_worker(selection)?,
+        };
+        worker
+            .handshake()
+            .map(|(_, hello)| hello)
+            .map_err(|error| worker_error(&self.profile_label(), error))
+    }
+
     /// Whether the worker for `selection` serves `work.assist.complete`
     /// (its handshake lists the op). Builds that worker, which is the one the
     /// call would use anyway. An error is the worker not starting (Manvi not
@@ -1792,6 +1881,22 @@ fn upgrade_owned_profile(store: &Store, profile: &Path) -> Result<(), WorkbenchE
 /// What a person is told when Manvi's worker refuses because the profile has
 /// not been upgraded: the host owns that step, so the way out is to let it.
 const SCHEMA_UPGRADE_REQUIRED: &str = "The task profile is on an older schema and Manvi's worker does not upgrade a shared profile. Waylode upgrades it, after a backup, the first time it opens the profile: restart Waylode, and see Diagnostics if it reports the upgrade failed.";
+
+/// Refuses a worker whose agents keep running when the app quits: no Mavi agent
+/// outlives the app that shows it.
+#[cfg(feature = "gui")]
+fn ends_with_the_app(
+    worker: &crate::harness::sidecar::ProfileConnection,
+) -> Result<(), WorkbenchError> {
+    match worker.outlives_app() {
+        Some(false) => Ok(()),
+        Some(true) => Err(WorkbenchError::new(
+            "unavailable",
+            "Manvi threads don't run while agents are kept running after Waylode quits.",
+        )),
+        None => Err(WorkbenchError::new("busy", "Manvi is busy. Try again.")),
+    }
+}
 
 fn worker_error(profile: &Path, error: crate::harness::HarnessError) -> WorkbenchError {
     match error {

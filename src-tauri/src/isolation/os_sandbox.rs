@@ -2282,6 +2282,7 @@ mod tests {
             slirp4netns_verified: false,
             scoped_git_signing: false,
             signing_broker_endpoint: None,
+            scrub_agent_credentials: false,
         }
     }
 
@@ -2337,6 +2338,7 @@ mod tests {
                 slirp4netns_verified: false,
                 scoped_git_signing: false,
                 signing_broker_endpoint: None,
+                scrub_agent_credentials: false,
             };
             let err = wrap_command("/bin/sh", &[], &spec).unwrap_err();
             assert!(err.contains("never nest"));
@@ -4159,6 +4161,56 @@ print("PROXIED_ALLOWED_OK")
         std::fs::write(repo.join(".git/commondir"), "/elsewhere\n").unwrap();
         let refused = wrap_command("/bin/true", &[], &spec).unwrap_err();
         assert!(refused.contains("planted"), "{refused}");
+    }
+
+    /// The switch that hides `.env` files, through the real sandbox: off, the
+    /// file is read as it always was.
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[test]
+    fn a_real_session_reads_a_dotenv_file_until_it_is_hidden() {
+        #[cfg(target_os = "linux")]
+        {
+            let probe = probe_linux_containment();
+            if !probe.bwrap_usable {
+                not_checked(probe.bwrap_reason.as_deref().unwrap_or("missing"));
+                return;
+            }
+        }
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().canonicalize().unwrap();
+        let (repo, home) = (root.join("repo"), root.join("home"));
+        std::fs::create_dir_all(repo.join("api")).unwrap();
+        std::fs::create_dir_all(&home).unwrap();
+        crate::test_support::git_in(&repo, &["init", "-q"]);
+        std::fs::write(repo.join("api/.env"), "MARK=seen\n").unwrap();
+        std::fs::write(repo.join("plain"), "PLAIN\n").unwrap();
+        for hide in [false, true] {
+            let policy = crate::isolation::policy::IsolationPolicy {
+                posture: crate::isolation::policy::IsolationPosture::Contained,
+                protect_repo_env: hide,
+                ..Default::default()
+            };
+            let spec = crate::isolation::provider_sandbox::resolve_contained_strategy(
+                Some("sh"),
+                None,
+                &repo,
+                Some(&repo.join(".git")),
+                &policy,
+                Some(&home),
+            )
+            .unwrap()
+            .spawn_spec;
+            let script = "cat \"$C/api/.env\"; cat \"$C/plain\"".to_owned();
+            let wrapped = wrap_command("/bin/sh", &["-c".to_owned(), script], &spec).unwrap();
+            let output = std::process::Command::new(&wrapped.program)
+                .args(&wrapped.args)
+                .env("C", &repo)
+                .output_locked()
+                .unwrap();
+            let said = String::from_utf8_lossy(&output.stdout);
+            assert!(said.contains("PLAIN"), "hide={hide}: {said}");
+            assert_eq!(said.contains("MARK=seen"), !hide, "hide={hide}: {said}");
+        }
     }
 
     /// What bwrap is asked for, checked where it cannot run.

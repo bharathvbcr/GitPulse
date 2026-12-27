@@ -16,6 +16,7 @@
   import Check from "@lucide/svelte/icons/check";
   import Clipboard from "@lucide/svelte/icons/clipboard";
   import RefreshCw from "@lucide/svelte/icons/refresh-cw";
+  import { untrack } from "svelte";
   import { describeFailure } from "../ui/copy/describeFailure";
   import { askConfirm } from "../stores/modalStore";
   import { copyText } from "../desktop/clipboard";
@@ -29,9 +30,11 @@
     canConnect,
     connectConfirmText,
     connectSummary,
+    cursorPluginNeedsUpdate,
     getAgentConnectPlan,
     getPluginBundlePlan,
     hasInstalledPlugins,
+    hostGuardWord,
     pluginBundleConfirmText,
     pluginBundleSummary,
     type ConnectOptions,
@@ -41,7 +44,14 @@
     type PluginStepResult,
   } from "../tools/agentConnect";
 
-  let { active = true }: { active?: boolean } = $props();
+  let {
+    active = true,
+    revision = 0,
+  }: {
+    active?: boolean;
+    /** Counted up by the page when it changed a setting this panel shows. */
+    revision?: number;
+  } = $props();
 
   let plan = $state<ConnectPlan | null>(null);
   let results = $state<ConnectResult[]>([]);
@@ -66,8 +76,15 @@
     return copy.detail ? `${copy.headline} ${copy.detail}` : copy.headline;
   }
 
+  let seenRevision = 0;
+  let readAgain = false;
+
   async function refresh() {
-    if (loading) return;
+    if (loading) {
+      readAgain = true;
+      return;
+    }
+    readAgain = false;
     loading = true;
     try {
       const [connectOutcome, pluginOutcome] = await Promise.allSettled([
@@ -92,6 +109,7 @@
       loading = false;
       loaded = true;
     }
+    if (readAgain) await refresh();
   }
 
   async function apply() {
@@ -161,6 +179,29 @@
     }
   }
 
+  /** Writes only Cursor's plugin again, after the same preview and confirmation. */
+  async function updateCursorPlugin() {
+    if (pluginApplying) return;
+    pluginApplying = true;
+    try {
+      const target = await getPluginBundlePlan({ operation: "install", agents: ["cursor"] });
+      if (!canApplyPluginBundle(target)) return;
+      const ok = await askConfirm({
+        title: "Update the Cursor plugin?",
+        message: pluginBundleConfirmText(target),
+        confirmLabel: "Update",
+      });
+      if (!ok) return;
+      const outcome = await applyPluginBundle({ operation: "install", agents: ["cursor"] });
+      pluginResults = outcome.results;
+      await refresh();
+    } catch (cause) {
+      pluginError = failure("update", "the Cursor plugin", cause);
+    } finally {
+      pluginApplying = false;
+    }
+  }
+
   async function copyPrompt() {
     if (!plan) return;
     copyNote = (await copyText(buildSetupPrompt(plan)))
@@ -184,7 +225,13 @@
   }
 
   $effect(() => {
-    if (active && !loaded) void refresh();
+    if (active && !loaded) untrack(() => void refresh());
+  });
+
+  $effect(() => {
+    if (revision === seenRevision) return;
+    seenRevision = revision;
+    untrack(() => void refresh());
   });
 </script>
 
@@ -295,6 +342,37 @@
       <p class="text-textMuted text-micro" role="status">{copyNote}</p>
     {/if}
   </div>
+
+  {#if plan?.host_guards?.length}
+    <div class="space-y-2 pt-2" data-testid="host-guards">
+      <h4 class="text-textPrimary text-meta font-medium">Command check</h4>
+      <p class="text-textMuted text-micro leading-snug">
+        Which agents ask Waylode before they run a shell command, as their files on this machine say.
+      </p>
+      <ul class="space-y-1.5">
+        {#each plan.host_guards as guard (guard.agent)}
+          <li class="rounded-xl bg-background/60 p-2 text-micro leading-snug" data-testid="host-guard">
+            <span class="flex items-center justify-between gap-2">
+              <span class="text-textPrimary text-meta font-medium">{guard.label}</span>
+              <span class="text-textMuted shrink-0">{hostGuardWord(guard.state)}</span>
+            </span>
+            <span class="text-textMuted block break-words">{guard.reason}</span>
+            {#if guard.agent === "cursor" && cursorPluginNeedsUpdate(plan, pluginPlan)}
+              <button
+                type="button"
+                class="gp-btn mt-1"
+                data-size="sm"
+                disabled={pluginApplying || loading}
+                onclick={() => void updateCursorPlugin()}
+              >
+                Update the plugin
+              </button>
+            {/if}
+          </li>
+        {/each}
+      </ul>
+    </div>
+  {/if}
 
   <div class="space-y-2 pt-2" data-testid="plugin-bundles">
     <h4 class="text-textPrimary text-meta font-medium">Offline plugin bundles</h4>

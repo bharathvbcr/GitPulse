@@ -15,6 +15,8 @@ pub mod avatars;
 pub mod ci_watch_playbook;
 pub mod forge;
 pub mod inbox_sync;
+#[cfg(feature = "gui")]
+pub mod manvi_review;
 pub mod orchestrate;
 pub mod outcome;
 pub mod pr_coordinator;

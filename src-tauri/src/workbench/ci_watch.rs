@@ -21,6 +21,11 @@
 //!   GitHub says it ran on. Never by commit: an attempt's recorded commit is
 //!   where it started, so CI on it is the base branch's own. A signal's branch
 //!   is the run's, and a record that would name any other is refused.
+//! - **Mavi threads, when asked for.** With `ci_watch.mavi_branches` on (off by
+//!   default), the `refs/heads/mavi/…` branch of a local thread that is live, or
+//!   was busy within the same window, is watched too. No task exists for it, so
+//!   its result is a notification and never a signal, and it is followed with no
+//!   task profile open.
 //! - **One decision.** What counts as a finish is `github::outcome`: the same
 //!   classifier and the same baseline the Remote panel reads. A run already
 //!   settled when first seen is history, and `cancelled` is its own kind.
@@ -53,9 +58,10 @@ use crate::github::GitHubRunsReport;
 use dc_store::Store;
 use serde::Serialize;
 use serde_json::{json, Value};
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 /// A run that ended this long ago is no longer waited on.
@@ -81,6 +87,50 @@ const MAX_ATTEMPTS: u8 = 3;
 const MAX_PAGES: usize = 3;
 const SWEEP_PERIOD: Duration = Duration::from_secs(5);
 const ATTEMPT_PREFIX: &str = "refs/heads/gitpulse/";
+/// The branch of a Mavi thread's own worktree, without `refs/heads/`.
+const MAVI_PREFIX: &str = "mavi/";
+/// Results of Mavi branches remembered, so one is told once.
+const MAX_MAVI_SEEN: usize = 512;
+
+/// Who is told of a finished run.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum CandidateSource {
+    /// The task: its log and the inbox.
+    Workbench,
+    /// The person, by a notification for this Mavi session.
+    Mavi {
+        session_id: String,
+        worktree: String,
+    },
+}
+
+/// The branch a local Mavi thread works on.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct MaviBranch {
+    pub session_id: String,
+    /// The repository's main checkout, which outlives the thread's worktree.
+    pub checkout: String,
+    pub worktree: String,
+    /// Without `refs/heads/`.
+    pub branch: String,
+    pub live: bool,
+    pub last_activity_secs: i64,
+}
+
+/// The Mavi threads, as the watcher needs them. The app's own; a build without
+/// a window has none.
+pub(crate) trait MaviThreads: Send + Sync {
+    /// The branch of each local thread, live ones first. Read from Git's files:
+    /// no process per thread.
+    fn branches(&self) -> Vec<MaviBranch>;
+    fn tell(
+        &self,
+        session_id: &str,
+        worktree: &str,
+        branch: &str,
+        run: &crate::github::WorkflowRunInfo,
+    );
+}
 
 /// A run the watcher is following: where it works and what CI should say about it.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -94,6 +144,7 @@ pub(crate) struct Candidate {
     pub attempt: bool,
     /// The repository's main checkout, which outlives the attempt's worktree.
     pub checkout: String,
+    pub source: CandidateSource,
 }
 
 /// Whether a run still deserves watching, and what it is, from a `runs.list` item.
@@ -134,6 +185,27 @@ pub(crate) fn candidate_of(run: &Value, now: i64) -> Option<Candidate> {
         attempt: head_ref.is_some_and(|name| name.starts_with(ATTEMPT_PREFIX)),
         branch,
         checkout,
+        source: CandidateSource::Workbench,
+    })
+}
+
+/// A Mavi thread's branch worth watching: one Waylode cut for it, of a thread
+/// that is live or was busy within [`FINISHED_WINDOW_SECS`].
+pub(crate) fn mavi_candidate_of(thread: MaviBranch, now: i64) -> Option<Candidate> {
+    let recent = now.saturating_sub(thread.last_activity_secs) <= FINISHED_WINDOW_SECS;
+    if !(thread.live || recent) || !thread.branch.starts_with(MAVI_PREFIX) {
+        return None;
+    }
+    Some(Candidate {
+        run_id: thread.session_id.clone(),
+        task_id: String::new(),
+        branch: Some(thread.branch),
+        attempt: true,
+        checkout: thread.checkout,
+        source: CandidateSource::Mavi {
+            session_id: thread.session_id,
+            worktree: thread.worktree,
+        },
     })
 }
 
@@ -207,6 +279,21 @@ pub(crate) trait Backend {
     fn now(&self) -> Instant;
     fn unix_now(&self) -> i64;
     fn cancelled(&self) -> bool;
+    /// Whether the person asked for CI news about Mavi threads' branches.
+    fn mavi_on(&self) -> bool {
+        false
+    }
+    fn mavi_branches(&self) -> Vec<MaviBranch> {
+        Vec::new()
+    }
+    fn tell_mavi(
+        &self,
+        _session_id: &str,
+        _worktree: &str,
+        _branch: &str,
+        _run: &crate::github::WorkflowRunInfo,
+    ) {
+    }
 }
 
 /// Why a repository is in the state it is in.
@@ -280,6 +367,8 @@ struct Pending {
 /// busy repository's ask ([`ACTIVE_POLL`]) while finishes are acted on every sweep.
 struct WatchSet {
     read_at: Instant,
+    /// Whether a task profile was open, so its runs are among the candidates.
+    with_store: bool,
     candidates: Vec<Candidate>,
     capped: bool,
 }
@@ -299,6 +388,10 @@ pub(crate) struct Watcher {
     /// health that has not changed is not re-recorded on every wake: each
     /// `note_degraded` logs an error and counts one more failure.
     reported: Option<Option<String>>,
+    /// Whether Mavi branches were watched as of the last sweep.
+    mavi: bool,
+    /// The (run, conclusion) pairs told about Mavi branches.
+    mavi_seen: HashSet<(u64, String)>,
 }
 
 /// The subsystem name Diagnostics lists while CI cannot be read.
@@ -360,7 +453,8 @@ impl Watcher {
     }
 
     /// One wake of the loop, without the sleep: a sweep when the watcher is on
-    /// and a profile is open, and a health report either way. Reporting only
+    /// and there is somebody to tell (a profile is open, or Mavi threads are
+    /// followed), and a health report either way. Reporting only
     /// beside an open profile left "turned off" listed in Diagnostics after
     /// the watcher was turned back on while no profile could be opened.
     pub(crate) fn tick(
@@ -369,7 +463,10 @@ impl Watcher {
         store: Option<&Store>,
         backend: &dyn Backend,
     ) -> Option<Report> {
-        let report = store.and_then(|open| self.sweep_if_enabled(enabled, open, backend));
+        let report = match store {
+            Some(open) => self.sweep_if_enabled(enabled, open, backend),
+            None => (enabled && backend.mavi_on()).then(|| self.sweep_with(None, backend)),
+        };
         self.report_health(enabled);
         report
     }
@@ -389,19 +486,46 @@ impl Watcher {
     /// on what finished. Never panics on a bad run: each result's failure is
     /// that result's only.
     pub(crate) fn sweep(&mut self, store: &Store, backend: &dyn Backend) -> Report {
+        self.sweep_with(Some(store), backend)
+    }
+
+    /// [`Self::sweep`], with no task profile when only Mavi threads are followed.
+    fn sweep_with(&mut self, store: Option<&Store>, backend: &dyn Backend) -> Report {
         let mut report = Report::default();
         if backend.cancelled() {
             return report;
         }
         let now = backend.now();
+        let mavi = backend.mavi_on();
+        if mavi != self.mavi {
+            // Turned off, nothing is asked for a thread any more, at once.
+            self.mavi = mavi;
+            self.watch = None;
+        }
         let set = match self.watch.take() {
-            Some(set) if now.saturating_duration_since(set.read_at) < ACTIVE_POLL => set,
-            _ => match watch_set(store, backend.unix_now()) {
-                Ok((candidates, capped)) => WatchSet {
-                    read_at: now,
-                    candidates,
-                    capped,
-                },
+            Some(set)
+                if set.with_store == store.is_some()
+                    && now.saturating_duration_since(set.read_at) < ACTIVE_POLL =>
+            {
+                set
+            }
+            _ => match store.map_or_else(
+                || Ok((Vec::new(), false)),
+                |store| watch_set(store, backend.unix_now()),
+            ) {
+                Ok((mut candidates, capped)) => {
+                    if mavi {
+                        let now = backend.unix_now();
+                        let threads = backend.mavi_branches().into_iter();
+                        candidates.extend(threads.filter_map(|t| mavi_candidate_of(t, now)));
+                    }
+                    WatchSet {
+                        read_at: now,
+                        with_store: store.is_some(),
+                        candidates,
+                        capped,
+                    }
+                }
                 Err(error) => {
                     log::warn!(target: "workbench", "ci watch could not list runs: {}", error.message);
                     return report;
@@ -618,7 +742,7 @@ impl Watcher {
     /// Record what finished and attribute it to the attempt it belongs to.
     fn act(
         &mut self,
-        store: &Store,
+        store: Option<&Store>,
         backend: &dyn Backend,
         candidates: &[Candidate],
         report: &mut Report,
@@ -659,10 +783,45 @@ impl Watcher {
                 .cloned()
                 .collect();
             let Some(candidate) = matching(&in_repository, &item.finished.run) else {
-                report.unmatched += 1;
+                // With no profile open nobody can say whose attempt it is, so an
+                // attempt's result waits for one to open.
+                if store.is_none()
+                    && is_attempt_branch(&item.finished.run.head_branch)
+                    && self.retry.len() < MAX_RETRY
+                {
+                    self.retry.push_back(item);
+                } else {
+                    report.unmatched += 1;
+                }
                 continue;
             };
-            match record(store, candidate, &item.finished.run) {
+            if let CandidateSource::Mavi {
+                session_id,
+                worktree,
+            } = &candidate.source
+            {
+                let run = &item.finished.run;
+                let told = (run.id, run.conclusion.clone());
+                if self.mavi_seen.contains(&told) {
+                    report.already_recorded += 1;
+                    continue;
+                }
+                if self.mavi_seen.len() >= MAX_MAVI_SEEN {
+                    self.mavi_seen.clear();
+                }
+                self.mavi_seen.insert(told);
+                backend.tell_mavi(session_id, worktree, &run.head_branch, run);
+                report.recorded += 1;
+                continue;
+            }
+            let written = match store {
+                Some(store) => record(store, candidate, &item.finished.run),
+                None => Err(WorkbenchError::new(
+                    "store_error",
+                    "The task profile is not open.",
+                )),
+            };
+            match written {
                 Ok(Recorded::New) => {
                     report.recorded += 1;
                     woke = true;
@@ -687,6 +846,13 @@ impl Watcher {
             backend.wake();
         }
     }
+}
+
+/// Whether `branch`, as GitHub names it, is one an attempt works on.
+fn is_attempt_branch(branch: &str) -> bool {
+    ATTEMPT_PREFIX
+        .strip_prefix("refs/heads/")
+        .is_some_and(|prefix| branch.starts_with(prefix))
 }
 
 fn group_by_checkout(candidates: &[Candidate]) -> HashMap<String, Vec<Candidate>> {
@@ -975,7 +1141,7 @@ fn leave_block(store: &Store, task_id: &str, block: &str) -> Result<(), Workbenc
 
 /// The live backend: GitHub through the existing loader, trust through the
 /// repository trust gate, the clock, and the host's notification coordinator.
-pub(crate) struct HostBackend(pub WorkbenchState);
+pub(crate) struct HostBackend(pub WorkbenchState, pub Arc<dyn MaviThreads>);
 
 impl Backend for HostBackend {
     fn trusted(&self, checkout: &str) -> Result<bool, String> {
@@ -1013,6 +1179,21 @@ impl Backend for HostBackend {
     }
     fn cancelled(&self) -> bool {
         self.0.check_open().is_err()
+    }
+    fn mavi_on(&self) -> bool {
+        crate::tool_config::ci_watch_mavi_branches()
+    }
+    fn mavi_branches(&self) -> Vec<MaviBranch> {
+        self.1.branches()
+    }
+    fn tell_mavi(
+        &self,
+        session_id: &str,
+        worktree: &str,
+        branch: &str,
+        run: &crate::github::WorkflowRunInfo,
+    ) {
+        self.1.tell(session_id, worktree, branch, run);
     }
 }
 
@@ -1056,9 +1237,9 @@ pub(crate) fn watcher_store<'a>(
 
 /// Start the watcher thread. A thread that fails to start costs automatic CI
 /// news only: the Remote panel still shows runs.
-pub(crate) fn install(host: WorkbenchState) {
+pub(crate) fn install(host: WorkbenchState, mavi: Arc<dyn MaviThreads>) {
     if let Err(error) = crate::supervisor::spawn_service("workbench-ci-watch", move || {
-        let backend = HostBackend(host.clone());
+        let backend = HostBackend(host.clone(), mavi.clone());
         let mut watcher = Watcher::default();
         // Its own connection, like the verification driver's: a sweep waits on
         // `gh`, and the board's reads must not queue behind that.

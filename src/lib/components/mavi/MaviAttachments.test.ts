@@ -327,10 +327,10 @@ describe("MaviNewThread Codex and ACP agents", () => {
     expect(newThreadSource).toContain("...(chosen.launcherId ? { launcherId: chosen.launcherId } : {}),");
   });
 
-  it("holds Codex and ACP to what the host accepts: local, text only, and no Mavi mode for ACP", () => {
+  it("holds the others to what the host accepts: local, text only, and no Mavi mode for ACP", () => {
     expect(newThreadSource).toContain('let supportsSsh = $derived(agent === "claude");');
     expect(newThreadSource).toContain('let supportsAttachments = $derived(agent === "claude" || agent === "agy");');
-    expect(newThreadSource).toContain('let hasModes = $derived(agent === "claude" || agent === "codex");');
+    expect(newThreadSource).toContain('let hasModes = $derived(agent === "claude" || agent === "codex" || agent === "manvi");');
     expect(newThreadSource).toContain('if (nextAgent !== "claude") where = "local";');
     expect(newThreadSource).toContain("disabled={!supportsSsh}");
     expect(newThreadSource).toContain("disabled={!supportsAttachments}");

@@ -7,6 +7,7 @@ import { invoke, type IpcOptions } from "../ipc/invoke";
 import { createWorkbenchChanges, type WorkbenchSubscriber } from "./changes";
 import { bindForegroundChanges, readBackgroundDocument } from "../runtime/foreground";
 import { decideCadence, readEventLoopDelay } from "../runtime/loadCadence";
+import { toastStore } from "../stores/toastStore";
 import { selectionWire, type ModelSelection } from "./taskModel";
 import type { ProposalMethod } from "./proposals";
 import { isSessionId } from "../terminal/tabs";
@@ -663,8 +664,12 @@ export async function getRepository(id: string): Promise<Repository> {
 }
 export async function prepareTaskRun(input: RunPreparation): Promise<TaskRun> {
   const { kind = "external_terminal", ...body } = input;
-  const run = record(await request(kind === "managed" ? "runs.prepare_managed" : "runs.prepare_terminal", body), taskRun);
+  const response = await request(kind === "managed" ? "runs.prepare_managed" : "runs.prepare_terminal", body);
+  const run = record(response, taskRun);
   if (run.kind !== kind || run.id !== input.id || run.task_id !== input.task_id || run.source_revision !== input.source_revision || run.repository_id !== input.repository_id || run.provider !== input.provider || run.permission_mode !== input.permission_mode || run.state !== "prepared") return invalid();
+  // The run starts without the spend caps having been checked, and why.
+  const notice = object(response).spend_notice;
+  if (typeof notice === "string") toastStore.warning(notice);
   return run;
 }
 export const MAX_MANAGED_CONTINUATIONS = 8;

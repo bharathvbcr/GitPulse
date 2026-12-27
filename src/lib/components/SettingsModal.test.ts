@@ -592,9 +592,11 @@ describe("SettingsModal diff and code panel", () => {
     expect(diff).toContain(
       'aria-label="Open repositories with whitespace-only changes ignored"',
     );
-    // Wrap off, syntax on, whitespace off — one switch checked of the three.
+    expect(diff).toContain('aria-label="Color code in Markdown"');
+    expect(diff).toContain('aria-label="Typeset math in Markdown"');
+    // Wrap off, syntax on, whitespace off, both Markdown ones off — one switch checked of the five.
     const switches = diff.match(/role="switch"[^>]*aria-checked="(true|false)"/g) ?? [];
-    expect(switches).toHaveLength(3);
+    expect(switches).toHaveLength(5);
     expect(switches.filter((s) => s.includes('"true"'))).toHaveLength(1);
   });
 
@@ -1007,7 +1009,7 @@ describe("SettingsModal group pills and rail tooltips", () => {
     const tag = tab.slice(0, tab.indexOf(">"));
     expect(tag).toContain(
       asRendered(
-        "Commit graph\nGraph: Graph width, Refs drawn, Branch & remote cap, Collapse linear runs\nAuthors: Author avatars, GitHub profile pictures",
+        "Commit graph\nGraph: Graph width, Refs drawn, Commit order, Branch columns, Branch & remote cap, Collapse linear runs\nAuthors: Author avatars, GitHub profile pictures",
       ),
     );
   });

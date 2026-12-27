@@ -32,6 +32,7 @@ import {
   mergeActionEntries,
   type AgentActionEntry,
 } from "../agents/activity";
+import type { AiReview, ReviewTarget } from "../diff/aiReview";
 
 /**
  * A policy decision from the MANVI harness.
@@ -1408,6 +1409,34 @@ export function createHarnessStore(deps: HarnessStoreDeps = {}) {
           model: preferred?.model ?? null,
         }),
       );
+    },
+
+    /**
+     * Reviews one diff, which the backend reads itself. `confirmedModel` is the
+     * cloud model the person agreed to, or null for a local one; the backend
+     * refuses to send the diff off this computer to any other.
+     */
+    reviewChanges: async (
+      repoPath: string,
+      target: ReviewTarget,
+      confirmedModel: string | null,
+    ): Promise<AiReview> => {
+      try {
+        return await withEndpointConsent((preferred) =>
+          invokeFn<AiReview>("cmd_ai_review", {
+            repoPath,
+            target,
+            confirmedModel,
+            baseUrl: preferred?.base_url ?? null,
+            model: preferred?.model ?? null,
+          }),
+        );
+      } catch (err: unknown) {
+        // The refusal may be that the model changed since it was last asked
+        // about; ask again, so the next question names the right one.
+        void probeAi(++probeToken);
+        throw err;
+      }
     },
   };
 

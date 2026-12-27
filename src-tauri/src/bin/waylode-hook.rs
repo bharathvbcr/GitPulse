@@ -2493,6 +2493,7 @@ mod tests {
             claude_profiles: vec![Some(prof_a.clone()), Some(prof_b.clone())],
             include_plugins: false,
             plugin_operation: None,
+            guards: Default::default(),
         };
         let plan = build_plan(&env);
         assert_eq!(

@@ -73,11 +73,13 @@ export const MAX_RENDER_BYTES = 128 * 1024;
  * repository and embedded; without one (a commit message) nothing is read.
  * `githubText` is for what people wrote on GitHub: its hidden comments and fold
  * tags are taken out rather than shown.
+ * `typesetMath` asks for formulas as MathML; otherwise they are LaTeX source.
  */
 export async function renderMarkDevMarkdown(
   markdown: string,
   location: MarkdownLocation | null = null,
   githubText = false,
+  typesetMath = false,
 ): Promise<RenderedMarkdown> {
   if (!markdown) return EMPTY_RENDER;
   return invoke<RenderedMarkdown>("cmd_markdown_render", {
@@ -85,6 +87,7 @@ export async function renderMarkDevMarkdown(
     repoPath: location?.repoPath ?? null,
     filePath: location?.filePath ?? null,
     ...(githubText ? { githubText } : {}),
+    ...(typesetMath ? { typesetMath } : {}),
   });
 }
 

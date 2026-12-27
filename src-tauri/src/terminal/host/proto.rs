@@ -934,6 +934,7 @@ mod tests {
                 slirp4netns_verified: false,
                 scoped_git_signing: false,
                 signing_broker_endpoint: None,
+                scrub_agent_credentials: false,
             }),
         };
         let wire_iso = serde_json::to_string(&Envelope {

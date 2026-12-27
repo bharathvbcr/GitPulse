@@ -44,6 +44,7 @@ export interface MaviPrefs {
   showThinking: boolean;
   expandTools: boolean;
   showTurnMeta: boolean;
+  showMcpStatus: boolean;
   sendKey: MaviSendKey;
   messageStyle: MaviMessageStyle;
   defaultAgent: MaviDefaultAgent;
@@ -63,6 +64,7 @@ export const MAVI_PREF_DEFAULTS: Readonly<MaviPrefs> = {
   showThinking: true,
   expandTools: false,
   showTurnMeta: true,
+  showMcpStatus: false,
   sendKey: "enter",
   messageStyle: "bubbles",
   defaultAgent: "claude",
@@ -174,6 +176,7 @@ export function parseMaviPrefs(raw: unknown): MaviPrefs {
     showThinking: parseBool(obj.showThinking, MAVI_PREF_DEFAULTS.showThinking),
     expandTools: parseBool(obj.expandTools, MAVI_PREF_DEFAULTS.expandTools),
     showTurnMeta: parseBool(obj.showTurnMeta, MAVI_PREF_DEFAULTS.showTurnMeta),
+    showMcpStatus: parseBool(obj.showMcpStatus, MAVI_PREF_DEFAULTS.showMcpStatus),
     sendKey: isSendKey(obj.sendKey) ? obj.sendKey : MAVI_PREF_DEFAULTS.sendKey,
     messageStyle: isMessageStyle(obj.messageStyle) ? obj.messageStyle : MAVI_PREF_DEFAULTS.messageStyle,
     defaultAgent: isDefaultAgent(obj.defaultAgent) ? obj.defaultAgent : MAVI_PREF_DEFAULTS.defaultAgent,
@@ -291,6 +294,14 @@ export class MaviPrefsStore {
   }
   set showTurnMeta(value: boolean) {
     this.#state.showTurnMeta = Boolean(value);
+    this.#persist();
+  }
+
+  get showMcpStatus(): boolean {
+    return this.#state.showMcpStatus;
+  }
+  set showMcpStatus(value: boolean) {
+    this.#state.showMcpStatus = Boolean(value);
     this.#persist();
   }
 

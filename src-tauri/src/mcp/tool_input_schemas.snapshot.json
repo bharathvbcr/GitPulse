@@ -2449,6 +2449,18 @@
         "minLength": 1,
         "type": "string"
       },
+      "caller_session_id": {
+        "description": "Optional caller terminal session id for spawn; defaults to WAYLODE_TERMINAL_SESSION from the environment",
+        "maxLength": 64,
+        "minLength": 1,
+        "type": "string"
+      },
+      "caller_token": {
+        "description": "Optional capability token of caller_session_id; defaults to WAYLODE_SESSION_TOKEN from the environment",
+        "maxLength": 128,
+        "minLength": 1,
+        "type": "string"
+      },
       "claimed_files": {
         "description": "Pre-edit file paths reserved for this worker lane (each item at most 512 bytes, UTF-8)",
         "items": {
@@ -2488,7 +2500,7 @@
         "type": "boolean"
       },
       "permission_mode": {
-        "description": "Permission mode for managed kickoff ('edit', 'auto_review', 'preapproved', 'ask', or 'inspect'; default 'edit')",
+        "description": "Permission mode for managed kickoff ('edit', 'auto_review', 'preapproved', 'ask', or 'inspect'; default 'edit'). While the person holds agents to the one that starts them, a mode above the caller's is refused, and leaving it out takes the most allowed up to 'edit'",
         "enum": [
           "edit",
           "auto_review",

@@ -146,14 +146,14 @@ pub struct KeychainTokens {
 
 impl TokenSource for KeychainTokens {
     fn load(&self, account: Option<&str>) -> Result<Option<Token>, CommandError> {
-        match Keychain::system()?.load_setup_token(account)? {
+        match Keychain::system_for_setup_tokens()?.load_setup_token(account)? {
             Some(raw) => Token::new(&raw).map(Some),
             None => Ok(None),
         }
     }
 
     fn present(&self, account: Option<&str>) -> Result<bool, CommandError> {
-        Keychain::system()?.setup_token_present(account)
+        Keychain::system_for_setup_tokens()?.setup_token_present(account)
     }
 
     fn accounts(&self) -> Result<Vec<String>, CommandError> {
@@ -189,8 +189,13 @@ fn index_path() -> Result<PathBuf, CommandError> {
 pub fn save(account: Option<&str>, raw: &str) -> Result<(), CommandError> {
     let account = account.map(validate_signin_account).transpose()?;
     match account {
-        Some(name) => save_named(&Keychain::system()?, &index_path()?, name, raw),
-        None => Keychain::system()?.save_setup_token(None, raw),
+        Some(name) => save_named(
+            &Keychain::system_for_setup_tokens()?,
+            &index_path()?,
+            name,
+            raw,
+        ),
+        None => Keychain::system_for_setup_tokens()?.save_setup_token(None, raw),
     }
 }
 
@@ -240,11 +245,11 @@ fn save_named(keychain: &Keychain, path: &Path, name: &str, raw: &str) -> Result
 pub fn remove(account: Option<&str>) -> Result<(), CommandError> {
     let account = account.map(validate_signin_account).transpose()?;
     let Some(name) = account else {
-        return Keychain::system()?.delete_setup_token(None);
+        return Keychain::system_for_setup_tokens()?.delete_setup_token(None);
     };
     let path = index_path()?;
     let _lock = lock_index(&path)?;
-    Keychain::system()?.delete_setup_token(Some(name))?;
+    Keychain::system_for_setup_tokens()?.delete_setup_token(Some(name))?;
     remove_from_index(&path, name)
 }
 

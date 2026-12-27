@@ -47,6 +47,9 @@
 //!   is asked again once the head can be read. A sidecar that is down stays
 //!   terminal.
 //! - A host that is shutting down stops the sweep without writing.
+//! - While the person limits what agents start (`agent_starts.limits`, off by
+//!   default), a card gets only so many automatic checks for as long as the app
+//!   runs. The next claim is recorded as `could_not_run`; Verify is not limited.
 
 use super::intake::{self, HELD_MARKER};
 use super::store_probe::FileId;
@@ -267,6 +270,9 @@ pub(crate) struct Driver {
     attempts: HashMap<(String, String), Attempt>,
     /// Cards whose landed-commit pass the gate held, and when to ask again.
     landed_held: HashMap<(String, String), Instant>,
+    /// Checks started for each card while they are limited. Kept when a card
+    /// leaves review: the loop to stop is one that keeps coming back.
+    checks: HashMap<String, u32>,
 }
 
 /// What a sweep did, for the log line and for tests.
@@ -423,8 +429,24 @@ impl Driver {
                 if self.attempts.len() >= MAX_ACTIVE {
                     return;
                 }
+                let limit = crate::tool_config::agent_starts().check_limit();
+                let checked = self.checks.get(id).copied().unwrap_or(0);
+                if limit.is_some_and(|limit| checked >= limit) {
+                    let ran = if checked == 1 {
+                        "1 automatic check has".to_owned()
+                    } else {
+                        format!("{checked} automatic checks have")
+                    };
+                    let why =
+                        format!("{ran} run on this card. Use Verify on the card to run another.");
+                    self.could_not_run(store, card, id, target, &why, report);
+                    return;
+                }
                 match start(store, backend, card, id, target) {
                     Ok(()) => {
+                        if limit.is_some() {
+                            *self.checks.entry(id.to_owned()).or_insert(0) += 1;
+                        }
                         self.attempts.insert(
                             key.clone(),
                             Attempt {

@@ -6,7 +6,7 @@ import { anyScopeOn, cloneBudgetOf, privateBytesTotal, scopeLabel, scopesOf } fr
 
 describe("reclaim config helpers", () => {
   it("reads a missing scopes and clone_budget as the backend defaults", () => {
-    expect(scopesOf({})).toEqual({ worktree_caches: true, per_tree_vetoes: false, prune_worktrees: false, worktree_idle_days: 7, agent_scratch_builds: true, agent_scratch_days: 7 });
+    expect(scopesOf({})).toEqual({ worktree_caches: true, per_tree_vetoes: false, prune_worktrees: false, worktree_idle_days: 7, dirty_worktree_caches: false, worktree_cache_idle_days: 7, agent_scratch_builds: true, agent_scratch_days: 7 });
     expect(cloneBudgetOf({})).toEqual({ max_target_clones: 0, max_private_bytes: 50 * 1024 ** 3 });
   });
   it("keeps what is present and fills only what is missing", () => {
@@ -25,6 +25,13 @@ describe("reclaim config helpers", () => {
     const wire = { worktree_caches: false, per_tree_vetoes: false, prune_worktrees: false, worktree_idle_days: 7 };
     expect(scopesOf({ scopes: wire }).agent_scratch_builds).toBe(true);
     expect(scopesOf({ scopes: { ...wire, agent_scratch_builds: false } }).agent_scratch_builds).toBe(false);
+  });
+  it("reads an omitted dirty_worktree_caches as off, and it widens nothing on its own", () => {
+    const wire = { worktree_caches: true, per_tree_vetoes: false, prune_worktrees: false, worktree_idle_days: 30 };
+    expect(scopesOf({ scopes: wire })).toMatchObject({ dirty_worktree_caches: false, worktree_cache_idle_days: 7 });
+    expect(scopesOf({ scopes: { ...wire, dirty_worktree_caches: true, worktree_cache_idle_days: 3 } })).toMatchObject({ dirty_worktree_caches: true, worktree_cache_idle_days: 3 });
+    const parentOff = { ...scopesOf({}), worktree_caches: false, agent_scratch_builds: false, dirty_worktree_caches: true, worktree_cache_idle_days: 1 };
+    expect(anyScopeOn(parentOff)).toBe(false);
   });
   it("anyScopeOn ignores the idle-days setting", () => {
     // Retired by owner decision: the defaults are no longer all off, so the

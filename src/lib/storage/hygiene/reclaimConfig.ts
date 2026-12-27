@@ -10,6 +10,8 @@ export const DEFAULT_SCOPES: ResolvedScopes = Object.freeze({
   per_tree_vetoes: false,
   prune_worktrees: false,
   worktree_idle_days: 7,
+  dirty_worktree_caches: false,
+  worktree_cache_idle_days: 7,
   agent_scratch_builds: true,
   agent_scratch_days: 7,
 });
@@ -22,7 +24,7 @@ export function scopesOf(config: Pick<CleanerConfig, "scopes">): ResolvedScopes 
 export function cloneBudgetOf(config: Pick<CleanerConfig, "clone_budget">): CloneBudget {
   return { ...DEFAULT_CLONE_BUDGET, ...(config.clone_budget ?? {}) };
 }
-/** Whether any scope that widens what the cleaner may delete is on. */
+/** Whether any scope that widens what the cleaner may delete is on. `dirty_worktree_caches` only widens `worktree_caches`, so it counts through it. */
 export function anyScopeOn(scopes: ReclaimScopes): boolean {
   return scopes.worktree_caches || scopes.per_tree_vetoes || scopes.prune_worktrees || scopes.agent_scratch_builds === true;
 }

@@ -271,6 +271,27 @@ pub async fn cmd_github_pr_diff(
     off_thread(move || crate::github::fetch_pull_request_diff(&repo_path, number)).await
 }
 
+/// Has Manvi review a pull request. Sends its changes, title and description
+/// to the model in `confirmed`, so it refuses without `consent`, while the
+/// setting is off, and for any other model.
+#[tauri::command(async)]
+pub async fn cmd_github_manvi_review(
+    repo_path: String,
+    number: u64,
+    head_oid: String,
+    consent: bool,
+    confirmed: crate::github::manvi_review::ManviReviewTarget,
+    workbench: State<'_, crate::workbench::WorkbenchState>,
+) -> Result<crate::github::manvi_review::ManviReview, IpcError> {
+    let workbench = workbench.inner().clone();
+    off_thread(move || {
+        crate::github::manvi_review::review_pull_request(
+            &workbench, &repo_path, number, &head_oid, consent, &confirmed,
+        )
+    })
+    .await
+}
+
 /// One page of a pull request's changed files, for a diff too large to load
 /// whole. Read-only and ungated, like [`cmd_github_pr_diff`].
 #[tauri::command(async)]

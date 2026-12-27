@@ -173,6 +173,7 @@
           return c ? { kind: "git_hub", host: c.host, owner: c.owner, name: c.repo, full_path: `${c.owner}/${c.repo}` } : null;
         },
         cmd_get_status: () => [],
+        cmd_tool_config_get: () => ({ config: { version: 1, devmap: {}, manvi: {}, onboarding: { skipped_tools: [], dismissed: true } }, path: "/fixture/tools.json", stale: [] }),
         cmd_list_tags: () => ({ tags: [], truncated: false }),
         cmd_repo_operation: () => null,
         cmd_stash_list: () => ({ entries: [], truncated: false }),

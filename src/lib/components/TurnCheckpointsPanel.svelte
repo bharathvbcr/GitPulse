@@ -12,8 +12,7 @@
   import { createAsyncGuard, type AsyncGuard } from "../async/guard";
   import { describeError } from "../ui/copy/describeFailure";
   import { shortHash } from "../format";
-  import { hostPlatform } from "../stores/platformStore";
-  import { turnCheckpointCaptureAvailability } from "../ui/platformCopy";
+  import { TURN_CHECKPOINT_AVAILABILITY, TURN_CHECKPOINT_DIRECT_NOTE } from "../ui/platformCopy";
   import UnifiedPatchView from "./UnifiedPatchView.svelte";
   import {
     diffTurnCheckpoint,
@@ -483,8 +482,9 @@
             <span>
               {#if checkpointSettings.supported}
                 Enable capture to snapshot the working tree under <code>refs/gitpulse/turns/</code> at agent turn boundaries.
+                {#if checkpointSettings.direct}{TURN_CHECKPOINT_DIRECT_NOTE}{/if}
               {:else}
-                {turnCheckpointCaptureAvailability($hostPlatform.os)} Existing checkpoints still appear here when present.
+                {TURN_CHECKPOINT_AVAILABILITY} Existing checkpoints still appear here when present.
               {/if}
             </span>
             <div class="flex flex-wrap items-center justify-center gap-1.5 pt-1">

@@ -177,6 +177,8 @@ export interface TerminalTab {
   childAlias?: string;
   /** Explicit permission mode forwarded from unattended agent kickoff. */
   permissionMode?: import("./agentDefaults").PermissionMode;
+  /** The kickoff this tab was opened for (`kickoff_id` of `cmd_terminal_spawn`), for the limits on what agents start. */
+  kickoffId?: string;
   /**
    * A browser tab's address: the one it was opened on, then whatever its page
    * last loaded (`setTabUrl`). What an agent's or a link's request for the
@@ -909,6 +911,12 @@ export function setTabPermissionMode(
 ): TabState {
   if (!state.tabs.some((tab) => tab.id === id)) return state;
   return { ...state, tabs: state.tabs.map((tab) => (tab.id === id ? { ...tab, permissionMode } : tab)) };
+}
+
+/** Records the kickoff a newly opened tab is for. */
+export function setTabKickoffId(state: TabState, id: string, kickoffId: string): TabState {
+  if (!state.tabs.some((tab) => tab.id === id)) return state;
+  return { ...state, tabs: state.tabs.map((tab) => (tab.id === id ? { ...tab, kickoffId } : tab)) };
 }
 
 /** Sets typed resume metadata (and optional display name) on a newly opened tab. */

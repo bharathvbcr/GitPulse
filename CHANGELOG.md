@@ -13,6 +13,31 @@ released version needs a heading of the form `## [x.y.z] - YYYY-MM-DD` (or
 
 ### Added
 
+- **Stop agents at your spend caps.** The spend circuit breakers only turned an
+  indicator red. **Settings → Agents → Stop agents at these caps**, off by default,
+  now refuses new agent runs and follow-ups, and an agent's commands and file edits,
+  once a cap is reached. Bypass mode does not waive it. A Mavi
+  thread takes no further turn then, and says why. Costs are estimates from the
+  usage read so far. While it is on, Waylode reads the usage once a minute, also with
+  its window hidden. The caps can also be changed with no repository open. While it
+  is on, Manvi is also given the caps for its own Claude calls.
+- **Agents that start agents.** Waylode tells you when an agent starts another one,
+  by kickoff or in a terminal, that may do more than it can. **Settings → Agents →
+  Hold agents that agents start to the same permissions**, off by default, refuses it.
+- **Limits on agents that agents start.** **Settings → Agents → Limit how many agents
+  agents can start**, off by default, limits kickoffs to 6 a minute, 8 for one task and
+  2 levels deep, and automatic verification to 3 checks for one card.
+- **Reopen a split after a restart.** When a restart ends the terminals of a split,
+  the split layouts menu offers to reopen it, for 14 days. Agents start fresh and
+  nothing opens by itself, unless you choose **Reopen shells** in **Settings →
+  Terminal → Splits after a restart**, for splits made only of shells and files.
+- **Command check in Cursor.** **Settings → Agents → Check Cursor's shell commands**,
+  off by default, lets Waylode's Cursor plugin judge each shell command and refuse it
+  or ask you. Update the plugin from **Connect your agent** after you turn it on.
+  The same page now lists which agents have the command check, as their files say.
+- **CI news for Mavi threads.** **Settings → Agents → Tell me when CI finishes on a
+  Mavi thread's branch**, off by default, notifies you when a GitHub Actions run
+  settles on a recent thread's `mavi/` branch. It asks GitHub through `gh`.
 - **A Mavi thread can hand work to other Mavi threads.** Once you allow it, its agent
   starts them with `waylode_thread_delegate`, each in a worktree of its own and with
   no more permission than its parent, or has one review what another finished. Results come back to the parent as messages, and only you answer a

@@ -293,15 +293,38 @@ pub(crate) fn ownership_refusal(
 }
 
 #[cfg(unix)]
-pub(super) fn ownership_refusal_here(folder: &Path) -> Option<String> {
+pub(crate) fn ownership_refusal_here(folder: &Path) -> Option<String> {
     // SAFETY: `geteuid` takes no arguments and cannot fail.
     let euid = unsafe { libc::geteuid() };
     ownership_refusal(folder, euid, &crate::fs_entry::user_private_group)
 }
 
 #[cfg(not(unix))]
-pub(super) fn ownership_refusal_here(_folder: &Path) -> Option<String> {
+pub(crate) fn ownership_refusal_here(_folder: &Path) -> Option<String> {
     None
+}
+
+/// Why `folder` (canonical) is no place to be given write access either: the
+/// places and the ownership rule of a trusted folder. It grants nothing and
+/// reads no stored approval.
+pub(crate) fn write_refusal(folder: &Path, places: &Places) -> Option<String> {
+    refusal(folder, places).or_else(|| ownership_refusal_here(folder))
+}
+
+/// One directory as it was when it was read, for an approval that must not
+/// follow its path to another directory. Kept in memory only.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct PinnedFolder(DirectoryIdentity);
+
+impl PinnedFolder {
+    pub(crate) fn read(path: &Path) -> Result<Self, CommandError> {
+        directory(path).map(Self)
+    }
+
+    /// The canonical path it was read at.
+    pub(crate) fn path(&self) -> &Path {
+        &self.0.path
+    }
 }
 
 /// The folder above `common_dir`'s repository, when a person could be offered to

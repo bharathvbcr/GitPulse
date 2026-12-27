@@ -1692,8 +1692,18 @@ tool_args! {
             256,
         ),
         permission_mode: Option<String> = Spec::one_of(
-            "Permission mode for managed kickoff ('edit', 'auto_review', 'preapproved', 'ask', or 'inspect'; default 'edit')",
+            "Permission mode for managed kickoff ('edit', 'auto_review', 'preapproved', 'ask', or 'inspect'; default 'edit'). While the person holds agents to the one that starts them, a mode above the caller's is refused, and leaving it out takes the most allowed up to 'edit'",
             KICKOFF_PERMISSION_MODES,
+        ),
+        caller_session_id: Option<String> = Spec::bytes(
+            "Optional caller terminal session id for spawn; defaults to WAYLODE_TERMINAL_SESSION from the environment",
+            1,
+            64,
+        ),
+        caller_token: Option<String> = Spec::bytes(
+            "Optional capability token of caller_session_id; defaults to WAYLODE_SESSION_TOKEN from the environment",
+            1,
+            128,
         ),
         isolate_worktree: Option<bool> = Spec::flag(
             "Provision or reuse an isolated worktree for the target branch before registering the lane and spawning (default true)",
@@ -4454,6 +4464,7 @@ fn build_tools() -> Vec<Value> {
                     "provider_session_id": { "type": ["string", "null"] },
                     "load_warning": { "type": ["string", "null"] },
                     "shared_cwd_warning": { "type": ["string", "null"] },
+                    "warnings": { "type": "array", "items": { "type": "string" } },
                     "refused": { "type": "boolean" },
                     "code": { "type": "string" },
                     "reason": { "type": "string" },
@@ -8265,6 +8276,39 @@ pub(crate) fn handle_tool_call(requested: &str, arguments: &Value) -> Result<Val
                 .branch
                 .clone()
                 .unwrap_or_else(|| format!("feat/{}", ft::slugify(&a.task_id)));
+            // Asked first too: the app decides whether this agent may start that one.
+            let mut spawn_caller = a2a::DeliverCaller::default();
+            if let Some(surface) = a.spawn.as_deref() {
+                spawn_caller = a2a::kickoff_caller(
+                    &a.repo_path,
+                    a.caller_session_id.take(),
+                    a.caller_token.take(),
+                )?;
+                match a2a::check_kickoff_spawn(
+                    &a.repo_path,
+                    surface,
+                    provider,
+                    &a.task_id,
+                    a.permission_mode.as_deref(),
+                    &spawn_caller,
+                ) {
+                    a2a::KickoffCheck::NotChecked | a2a::KickoffCheck::Allowed { mode: None } => {}
+                    a2a::KickoffCheck::Allowed { mode } => a.permission_mode = mode,
+                    a2a::KickoffCheck::Refused(why) => {
+                        return Ok(json!({
+                            "ok": false,
+                            "refused": true,
+                            "code": why.split(':').next().unwrap_or_default(),
+                            "reason": why,
+                            "task_id": a.task_id,
+                            "to_agent": a.to_agent,
+                            "branch": branch,
+                            "worktree_created": false,
+                            "task_updated": false,
+                        }));
+                    }
+                }
+            }
             let mut slug = ft::slugify(&a.task_id);
             if slug.len() > 64 {
                 slug.truncate(64);
@@ -8487,6 +8531,7 @@ pub(crate) fn handle_tool_call(requested: &str, arguments: &Value) -> Result<Val
             )
             .map_err(CommandError::into_message)?;
 
+            let mut warnings = kickoff.warnings;
             let (spawn_outcome, run_id) = if let Some(ref mode) = a.spawn {
                 let kickoff_prompt = format!(
                     "Delegated task {} on branch {}: {}",
@@ -8506,7 +8551,9 @@ pub(crate) fn handle_tool_call(requested: &str, arguments: &Value) -> Result<Val
                     &a.task_id,
                     &msg_id,
                     a.permission_mode.as_deref(),
+                    &spawn_caller,
                 )?;
+                warnings.extend(outcome.warnings);
                 if worktree_path.is_none() {
                     worktree_path = outcome.worktree_path;
                 }
@@ -8540,8 +8587,8 @@ pub(crate) fn handle_tool_call(requested: &str, arguments: &Value) -> Result<Val
             if let Some(warning) = spawn.warning {
                 result["warning"] = json!(warning);
             }
-            if !kickoff.warnings.is_empty() {
-                result["warnings"] = json!(kickoff.warnings);
+            if !warnings.is_empty() {
+                result["warnings"] = json!(warnings);
             }
             Ok(result)
         }

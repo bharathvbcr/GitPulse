@@ -244,6 +244,17 @@ window was reloading is not kept, so the new tab starts empty; a full-screen
 program such as Claude Code is made to repaint, and a shell shows its next
 prompt.
 
+If the terminals of a split ended with the app or the computer, the dock opens
+one fresh shell and the split is offered instead: a dot on the split layouts
+button, and **Reopen last split** at the top of its menu, with **Forget** beside
+it. Reopening starts new sessions. Agents start fresh, nothing is typed into
+them, and pages, snippets and working folders do not come back. It opens every
+pane or, when there is no room for all of them, none. Waylode keeps the kinds of
+session, the names you typed and the file paths, on this computer, for 14 days.
+**Settings → Terminal → Splits after a restart** can reopen splits made only of
+shells and files by itself; a split with an agent or a saved launcher always
+waits for you.
+
 | Shortcut | Action |
 | --- | --- |
 | Ctrl+Shift+T / Ctrl+Shift+W | New shell / close current session |

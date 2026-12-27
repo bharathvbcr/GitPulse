@@ -3,6 +3,7 @@
 
 <script lang="ts">
   import { untrack } from "svelte";
+  import { listen } from "@tauri-apps/api/event";
   import AlertTriangle from "@lucide/svelte/icons/alert-triangle";
   import Coins from "@lucide/svelte/icons/coins";
   import {
@@ -11,9 +12,11 @@
     formatCompactTokens,
     formatUsd,
     SPEND_BREAKERS_UPDATED_EVENT,
+    SPEND_USAGE_READ_EVENT,
     type SpendSummary,
   } from "../insights/spendHud";
   import type { TokenTotals } from "../ledger/runTimeline";
+  import { createListenerTracker } from "../dom/listenerTracker";
   import { maviSummary } from "../mavi/summaryFacade.svelte";
   import { isTauri } from "../platform";
   import { isMainReady } from "../boot/bootReady";
@@ -78,6 +81,19 @@
       cancelIdle();
       window.removeEventListener(SPEND_BREAKERS_UPDATED_EVENT, onBreakersUpdated);
     };
+  });
+
+  // The app reads usage by itself while the caps stop agents, and says when.
+  $effect(() => {
+    const repo = repoPath;
+    if (!repo || !isTauri()) return;
+    const listeners = createListenerTracker();
+    void listen(SPEND_USAGE_READ_EVENT, () => {
+      void refreshSpend(repo);
+    })
+      .then((unlisten) => listeners.track(unlisten))
+      .catch(() => {});
+    return () => listeners.dispose();
   });
 
   const maviSummaries = $derived(maviSummary.summaries());

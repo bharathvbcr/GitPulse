@@ -288,6 +288,7 @@
   import PanelLeftOpen from "@lucide/svelte/icons/panel-left-open";
   import PictureInPicture2 from "@lucide/svelte/icons/picture-in-picture-2";
   import Send from "@lucide/svelte/icons/send";
+  import Sparkles from "@lucide/svelte/icons/sparkles";
   import Trash2 from "@lucide/svelte/icons/trash-2";
   import WrapText from "@lucide/svelte/icons/wrap-text";
   import { openPopoutOrReport } from "../windowing/popout";
@@ -408,6 +409,9 @@
   import type { CodeintelRung, CodeintelRungHistogram } from "../codeintel/types";
   import BlastRadiusPanel from "./BlastRadiusPanel.svelte";
   import RungFilterControl from "./RungFilterControl.svelte";
+  import AiReviewPanel from "./AiReviewPanel.svelte";
+  import type { AiReviewFinding } from "../diff/aiReview";
+  import { aiReadiness, describeAiTarget } from "../stores/harnessStore";
   import { loadAgentCommitMenu } from "./lazyLoaders";
   import { copyText } from "../desktop/clipboard";
   import { openInPreferredEditor, reportEditorFailure } from "../desktop/openInEditor";
@@ -1271,6 +1275,30 @@
     const lineNumber = side === "old" ? (line.oldNo ?? line.newNo ?? 0) : (line.newNo ?? line.oldNo ?? 0);
     if (lineNumber <= 0) return null;
     return { filePath, lineNumber, side, snippet: line.content };
+  }
+
+  /** Counts the clicks on "Review with AI"; 0 while no review is open. */
+  let aiReviewRun = $state(0);
+  /** The diff on screen is of uncommitted work, so the whole of that can be reviewed. */
+  const reviewsWorkingTree = $derived(selectionKind === "file" && currentCommitId === null && repoStatuses.length > 0);
+  // Leaving the working tree closes the review: coming back to it is not a click.
+  $effect(() => {
+    if (!reviewsWorkingTree) aiReviewRun = 0;
+  });
+
+  /** Shows a finding: its line when this file is on screen, otherwise its file. */
+  function jumpToFinding(finding: AiReviewFinding): void {
+    const index = lines.findIndex((_, i) => {
+      const at = lineAnchorInfo(i);
+      return (
+        at !== null &&
+        at.filePath === finding.file_path &&
+        at.lineNumber === finding.start_line &&
+        (at.side === "old") === (finding.side === "old")
+      );
+    });
+    if (index >= 0) scrollToLine(index);
+    else if (finding.file_path !== currentFilePath) void repoStore.selectFileDiff(finding.file_path);
   }
 
   async function openCommentForAnchor(next: DiffCommentAnchor): Promise<void> {
@@ -3272,6 +3300,24 @@
           <span class="hidden md:inline">Editor</span>
         </button>
 
+        {#if reviewsWorkingTree}
+          <button
+            type="button"
+            onclick={() => (aiReviewRun += 1)}
+            disabled={!$aiReadiness.ready}
+            title={$aiReadiness.ready
+              ? `Review all uncommitted changes with ${describeAiTarget($aiReadiness)}`
+              : ($aiReadiness.reason || "No model is available to review these changes.")}
+            class="gp-btn text-textMuted"
+            data-size="sm"
+            data-testid="diff-ai-review"
+            aria-label="Review uncommitted changes with AI"
+          >
+            <Sparkles size={13} />
+            <span class="hidden md:inline">Review with AI</span>
+          </button>
+        {/if}
+
         {#if reviewComments.length > 0}
           <button
             type="button"
@@ -3471,6 +3517,22 @@
         {/if}
       </span>
     </div>
+  {/if}
+
+  {#if reviewsWorkingTree && aiReviewRun > 0}
+    <!-- Keyed by the click: pressing the button again asks again. -->
+    {#key aiReviewRun}
+      <div class="mx-3 mt-2 max-h-80 shrink-0 overflow-y-auto font-sans" data-testid="diff-ai-review-panel">
+        <AiReviewPanel
+          repoPath={$currentRepoPath}
+          target={{ kind: "working_tree" }}
+          subject="your uncommitted changes"
+          autostart
+          onJump={jumpToFinding}
+          onClose={() => (aiReviewRun = 0)}
+        />
+      </div>
+    {/key}
   {/if}
 
   {#if rail.entries.length > 0}

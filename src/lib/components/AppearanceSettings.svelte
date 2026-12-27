@@ -14,6 +14,7 @@
   import {
     CORNER_STYLES,
     FLOAT_BLUR_MAX,
+    appearanceHeldChrome,
     appearanceMaterialFloor,
     appearanceNotes,
     resolveAccent,
@@ -574,7 +575,7 @@
   <section
     class="gp-card p-4 flex flex-col gap-3"
     hidden={nativeMaterial
-      ? !any(["material-intensity", "float-blur", "background-field", "transparency", "native-glass"])
+      ? !any(["material-intensity", "chrome-contrast", "float-blur", "background-field", "transparency", "native-glass"])
       : filtering}
     data-group="material"
   >
@@ -606,6 +607,21 @@
         {/if}
         Reduce Transparency in the system or below always wins.
       </p>
+    </div>
+
+    <div data-setting="chrome-contrast" hidden={!shown("chrome-contrast")} class="flex flex-col gap-1.5">
+      <SettingToggle
+        label="Hold title and status bar contrast"
+        description="Puts a backing behind the title, view and status bars and thickens thin glass so text stays readable over any desktop. The bars let much less of the desktop through."
+        ariaLabel="Hold title and status bar contrast"
+        checked={prefs.holdChromeContrast}
+        onchange={(next) => interfaceStore.setHoldChromeContrast(next)}
+      />
+      {#if $appearanceHeldChrome !== null}
+        <p class="text-micro text-textMuted" data-chrome-contrast-held>
+          Bars held at {Math.round($appearanceHeldChrome * 100)}% in {theme} mode.
+        </p>
+      {/if}
     </div>
 
     <div data-setting="float-blur" hidden={!shown("float-blur")} class="flex flex-col gap-1.5">

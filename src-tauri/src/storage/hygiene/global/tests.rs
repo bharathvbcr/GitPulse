@@ -2660,6 +2660,252 @@ fn the_worktree_scope_vetoes_on_the_worktree_not_the_main_checkout() {
     );
 }
 
+/// A linked worktree with uncommitted work, an aged `target/` and an aged
+/// `.next/`, beside folders the cleaner must never offer: installed
+/// dependencies, a cache with a tracked file, and one no ignore rule covers.
+#[cfg(unix)]
+fn dirty_worktree_with_caches(root: &std::path::Path) -> (std::path::PathBuf, std::path::PathBuf) {
+    let (r, wt) = worktree_with_cargo_target(root);
+    fs::write(
+        r.join(".git/info/exclude"),
+        ".next/\n.vite/\nnode_modules/\n.devcouncil/\n",
+    )
+    .unwrap();
+    fs::write(wt.join("Cargo.toml"), "edited in the worktree").unwrap();
+    fs::write(wt.join("package.json"), "{}").unwrap();
+    for dir in [".next", ".vite", ".turbo", "node_modules"] {
+        fs::create_dir(wt.join(dir)).unwrap();
+        fs::write(wt.join(dir).join("blob.js"), "generated").unwrap();
+        set_old(&wt.join(dir).join("blob.js"));
+        set_old(&wt.join(dir));
+    }
+    crate::engine::git_cli::git_text(&wt, &["add", "-f", ".vite/blob.js"]).unwrap();
+    (r, wt)
+}
+
+#[cfg(unix)]
+fn worktree_cache_paths(inventory: &super::CleanerInventory) -> Vec<&str> {
+    let mut paths: Vec<&str> = inventory
+        .candidates
+        .iter()
+        .filter(|c| c.scope == super::SCOPE_WORKTREE_CACHE)
+        .map(|c| c.path.as_str())
+        .collect();
+    paths.sort_unstable();
+    paths
+}
+
+/// Caches in a worktree with uncommitted work are cleaned only with their own
+/// scope on and previewed; the narrower scope's automatic run never reaches
+/// them. Edits, dependencies, tracked files and unignored folders stay.
+#[cfg(unix)]
+#[test]
+fn dirty_worktree_caches_are_cleaned_only_by_their_own_previewed_scope() {
+    let _serial = crate::storage::hygiene::tests::serial();
+    let (temp, _old, root) = fixture();
+    let mut service = Cleaner::new(
+        crate::engine::process::canonicalize_plain(temp.path())
+            .unwrap()
+            .join("dirty-cache-state"),
+    );
+    service.activity_override = Some(|_| Ok(()));
+    let cleaner = Arc::new(service);
+    let (_repo, wt) = dirty_worktree_with_caches(&root);
+
+    // Today's scope, previewed: `.next` is not offered and `target` is held by
+    // the uncommitted work.
+    let narrow = super::ReclaimScopes {
+        worktree_caches: true,
+        ..super::ReclaimScopes::none()
+    };
+    scoped(&cleaner, &root, narrow);
+    let preview = cleaner.inventory().unwrap();
+    assert_eq!(worktree_cache_paths(&preview), ["target"], "{preview:?}");
+    let saved = cleaner.state().unwrap().config;
+    let run = run_now(&cleaner, &saved, "narrow-run");
+    assert!(wt.join("target/debug/blob.bin").is_file(), "{run:?}");
+
+    // The wider scope on, but its set never previewed: a run stays narrow.
+    let saved = scoped(
+        &cleaner,
+        &root,
+        super::ReclaimScopes {
+            dirty_worktree_caches: true,
+            ..narrow
+        },
+    );
+    let run = run_now(&cleaner, &saved, "unpreviewed-wide-run");
+    assert!(wt.join("target/debug/blob.bin").is_file(), "{run:?}");
+    assert!(wt.join(".next/blob.js").is_file(), "{run:?}");
+    assert!(
+        run.issues
+            .iter()
+            .any(|i| i.contains("have not been previewed")),
+        "{:?}",
+        run.issues
+    );
+
+    let preview = cleaner.inventory().unwrap();
+    assert_eq!(
+        worktree_cache_paths(&preview),
+        [".next", "target"],
+        "{preview:?}"
+    );
+    let saved = cleaner.state().unwrap().config;
+    let run = run_now(&cleaner, &saved, "previewed-wide-run");
+    assert!(!wt.join("target").exists(), "{run:?}");
+    assert!(!wt.join(".next").exists(), "{run:?}");
+    for kept in [".vite", ".turbo", "node_modules"] {
+        assert!(wt.join(kept).join("blob.js").is_file(), "{kept}: {run:?}");
+    }
+    assert_eq!(
+        fs::read_to_string(wt.join("Cargo.toml")).unwrap(),
+        "edited in the worktree"
+    );
+    assert!(wt.join("package.json").is_file());
+}
+
+/// The wider scope waits its own idle period, and a task lease still holds a
+/// cache.
+#[cfg(unix)]
+#[test]
+fn the_dirty_worktree_scope_keeps_recent_caches_and_leased_worktrees() {
+    let _serial = crate::storage::hygiene::tests::serial();
+    let (temp, _old, root) = fixture();
+    let mut service = Cleaner::new(
+        crate::engine::process::canonicalize_plain(temp.path())
+            .unwrap()
+            .join("recent-cache-state"),
+    );
+    service.activity_override = Some(|_| Ok(()));
+    let cleaner = Arc::new(service);
+    let (repo, wt) = dirty_worktree_with_caches(&root);
+    let yesterday = std::time::SystemTime::now() - std::time::Duration::from_secs(86_400);
+    for p in [wt.join(".next/blob.js"), wt.join(".next")] {
+        crate::test_support::set_modified(&p, yesterday).unwrap();
+    }
+    scoped(
+        &cleaner,
+        &root,
+        super::ReclaimScopes {
+            worktree_caches: true,
+            dirty_worktree_caches: true,
+            worktree_cache_idle_days: 3,
+            ..super::ReclaimScopes::none()
+        },
+    );
+    cleaner.inventory().unwrap();
+    let saved = cleaner.state().unwrap().config;
+    let run = run_now(&cleaner, &saved, "recent-cache-run");
+    assert!(
+        !wt.join("target").exists(),
+        "100 days old, wait of 3: {run:?}"
+    );
+    assert!(
+        wt.join(".next/blob.js").is_file(),
+        "1 day old, wait of 3: {run:?}"
+    );
+
+    let path = wt.to_str().unwrap();
+    super::quiet_worktree_cache(path, Some("agent-x"))
+        .expect("uncommitted work alone does not refuse a cache");
+    assert!(super::quiet_worktree(path, Some("agent-x")).is_err());
+    let db = crate::tasks::store_path(repo.to_str().unwrap());
+    fs::create_dir_all(db.parent().unwrap()).unwrap();
+    drop(dc_store::Store::open(&db).unwrap());
+    rusqlite::Connection::open(&db)
+        .unwrap()
+        .execute(
+            "INSERT INTO task_leases (id, task_id, owner, lease_token, status, branch, created_at, expires_at)
+             VALUES ('held', 'held', 'agent', 'token', 'active', 'agent-x', '2026-01-01T00:00:00Z', '2999-01-01T00:00:00Z')",
+            [],
+        )
+        .unwrap();
+    let refused = super::quiet_worktree_cache(path, Some("agent-x"))
+        .expect_err("the main checkout leases this branch");
+    assert!(
+        refused.message().contains("active task leases"),
+        "{}",
+        refused.message()
+    );
+}
+
+/// The wider worktree-cache scope reads off from any state that omits it, is
+/// written only once chosen, never runs unpreviewed, and does nothing without
+/// its parent scope.
+#[test]
+fn the_dirty_worktree_scope_is_off_until_chosen_and_previewed() {
+    let defaults = super::ReclaimScopes::default();
+    assert!(!defaults.dirty_worktree_caches);
+    assert_eq!(defaults.worktree_cache_idle_days, 7);
+    let omitted: super::ReclaimScopes = serde_json::from_str(
+        r#"{"worktree_caches":true,"per_tree_vetoes":false,"prune_worktrees":false,"worktree_idle_days":30}"#,
+    )
+    .unwrap();
+    assert!(!omitted.dirty_worktree_caches);
+    assert_eq!(omitted.worktree_cache_idle_days, 7);
+    assert_eq!(
+        omitted.cache_idle_days(),
+        30,
+        "the narrow scope's wait is unchanged"
+    );
+    let wire = serde_json::to_string(&omitted).unwrap();
+    assert!(
+        !wire.contains("dirty_worktree_caches") && !wire.contains("worktree_cache_idle_days"),
+        "{wire}"
+    );
+
+    let wide = super::ReclaimScopes {
+        dirty_worktree_caches: true,
+        worktree_cache_idle_days: 2,
+        ..omitted
+    };
+    let back: super::ReclaimScopes =
+        serde_json::from_str(&serde_json::to_string(&wide).unwrap()).unwrap();
+    assert_eq!(back, wide);
+    let now = 1_000_000_000;
+    for preview in [None, Some(omitted), Some(defaults)] {
+        let used = wide.effective(preview, now, now);
+        assert!(used.worktree_caches && !used.dirty_worktree_caches);
+        assert_eq!(used.cache_idle_days(), 30);
+        assert_eq!(used.worktree_cache_idle_days, 2);
+    }
+    let used = wide.effective(Some(wide), now, now);
+    assert!(used.wide_worktree_caches());
+    assert_eq!(used.cache_idle_days(), 2);
+    let orphan = super::ReclaimScopes {
+        dirty_worktree_caches: true,
+        ..super::ReclaimScopes::none()
+    };
+    assert!(!orphan.any() && !orphan.wide_worktree_caches());
+
+    let mut config = CleanerConfig::default();
+    for (days, ok) in [(0, false), (1, true), (3650, true), (3651, false)] {
+        config.scopes.worktree_cache_idle_days = days;
+        assert_eq!(config.validate().is_ok(), ok, "{days}");
+    }
+
+    // A prune refusal (uncommitted work) must not answer for the wide cache
+    // veto of the same worktree.
+    let candidate = |scope: &str, repo_path: &str, path: &str| CleanerCandidate {
+        repo_path: repo_path.into(),
+        path: path.into(),
+        provider: "fixture".into(),
+        bytes: 1,
+        scope: scope.into(),
+        private_bytes: None,
+        branch: None,
+        evidence: Vec::new(),
+    };
+    let cache = candidate(super::SCOPE_WORKTREE_CACHE, "/r/lane", "target");
+    let prune = candidate(super::SCOPE_PRUNE_WORKTREE, "/r", "/r/lane");
+    assert_eq!(
+        super::veto_key(&cache, omitted),
+        super::veto_key(&prune, omitted)
+    );
+    assert_ne!(super::veto_key(&cache, wide), super::veto_key(&prune, wide));
+}
+
 /// `per_tree_vetoes` refuses output only for uncommitted work in the project
 /// that produced it; off, any uncommitted work in the repository refuses.
 #[cfg(unix)]
@@ -2943,16 +3189,20 @@ fn a_process_naming_a_worktree_refuses_the_worktree_veto() {
         crate::sysload::procscan::processes_using(&worktree).is_ok_and(|pids| !pids.is_empty())
     });
     let verdict = super::quiet_worktree(worktree.to_str().unwrap(), None);
+    // The wider cache veto drops the clean-tree rule and nothing else.
+    let cache_verdict = super::quiet_worktree_cache(worktree.to_str().unwrap(), None);
     drop(child.stdin.take());
     let _ = child.kill();
     let _ = child.wait();
     assert!(seen, "the fixture process was never visible to the scan");
-    let refused = verdict.expect_err("a process names the worktree");
-    assert!(
-        refused.message().contains("process(es) use this worktree"),
-        "{}",
-        refused.message()
-    );
+    for verdict in [verdict, cache_verdict] {
+        let refused = verdict.expect_err("a process names the worktree");
+        assert!(
+            refused.message().contains("process(es) use this worktree"),
+            "{}",
+            refused.message()
+        );
+    }
 }
 
 /// A task store that cannot be read refuses the worktree-cache scope with a

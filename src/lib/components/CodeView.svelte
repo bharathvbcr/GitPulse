@@ -30,7 +30,8 @@
     loadMap: ViewLoader;
   } = $props();
 
-  const section = $derived(activeSectionFor("code", $repoStore.viewSections));
+  // With no repository a plain folder is on screen: no section tab names this panel, and only Explorer reads one.
+  const section = $derived($repoStore.currentPath ? activeSectionFor("code", $repoStore.viewSections) : null);
 </script>
 
 <div class="flex-1 flex flex-col min-h-0">

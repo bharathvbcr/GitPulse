@@ -44,6 +44,7 @@
   import Skeleton from "./Skeleton.svelte";
   import LanguageLogo from "./LanguageLogo.svelte";
   import MarkdownBody from "./MarkdownBody.svelte";
+  import AiReviewPanel from "./AiReviewPanel.svelte";
   import { commitPullRequest, unlistedPullRequestTitle } from "../github/commitPullRequest";
   import { currentPullRequests } from "../github/currentPullRequests";
   import { openPullRequest } from "../github/openPullRequest";
@@ -726,6 +727,17 @@
                   <span>{warning}</span>
                 </div>
               {/each}
+            </div>
+          {/if}
+          {#if currentCommitId}
+            {@const commitId = currentCommitId}
+            <div class="mt-1.5">
+              <AiReviewPanel
+                repoPath={$currentRepoPath}
+                target={{ kind: "commit", commit_id: commitId }}
+                subject="this commit"
+                onJump={(finding) => repoStore.selectCommitFileDiff(commitId, finding.file_path)}
+              />
             </div>
           {/if}
         </div>

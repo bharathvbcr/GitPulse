@@ -6,6 +6,7 @@
   import type { TaskRun } from "../workbench/client";
   import { describeFailure } from "../ui/copy/describeFailure";
   import Toggle from "./Toggle.svelte";
+  import AttemptAiReview from "./AttemptAiReview.svelte";
   import { readAttemptReview, recordAttemptReview, reviewSummary, setReviewGate, type AttemptReview, type ReviewDecision } from "../workbench/attemptReview";
   import { attemptDirtyFiles, mergeAttemptWorktree, openAttemptDiff, reviewAttemptUncommitted, type AttemptDiffOpening } from "../workbench/attemptWorktree";
   import { plural } from "../format";
@@ -95,6 +96,7 @@
     {#each notices as notice}<div class="gp-notice" data-tone="warn" role="alert" data-testid="attempt-diff-notice">{notice}</div>{/each}
     <Toggle checked={view.gate_on === true} disabled={busy || view.gate_on === null} label="Require a review before agent runs are merged in this repository" onchange={(next) => void toggle(next)} />
     {#if view.gate_error}<div class="gp-notice" data-tone="unknown" role="alert">Couldn't check whether reviews are required, so merges of agent runs are refused. {view.gate_error}</div>{/if}
+    <AttemptAiReview {run} range={view} onjump={viewDiff} />
     {#if undecided}
       <textarea class="gp-field gp-field-multi w-full" rows="2" aria-label="Review note" placeholder="Note (required to merge without review)" bind:value={note}></textarea>
       <div class="actions flex flex-wrap items-center gap-2">

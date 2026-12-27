@@ -332,10 +332,30 @@ mod unix_client {
             waylode_ptyd: &str,
             take_over: bool,
         ) -> Result<Self, RunnerRefusal> {
+            Self::connect_over(env, alias, waylode_ptyd, take_over, ssh::stream_argv)
+        }
+
+        /// [`Self::connect`] over the connection a sign-in left open
+        /// ([`ssh::shared_stream_argv`]).
+        pub fn connect_shared(
+            env: &SshEnv,
+            alias: &str,
+            waylode_ptyd: &str,
+            take_over: bool,
+        ) -> Result<Self, RunnerRefusal> {
+            Self::connect_over(env, alias, waylode_ptyd, take_over, ssh::shared_stream_argv)
+        }
+
+        fn connect_over(
+            env: &SshEnv,
+            alias: &str,
+            waylode_ptyd: &str,
+            take_over: bool,
+            argv: fn(&SshEnv, &str, &str) -> Result<Vec<String>, RunnerRefusal>,
+        ) -> Result<Self, RunnerRefusal> {
             check_not_taken_over(alias, waylode_ptyd)?;
             let remote = ssh::ptyd_connect_command(waylode_ptyd, take_over)?;
-            let argv = ssh::stream_argv(env, alias, &remote)?;
-            let child = ssh::spawn_stream(env, &argv)?;
+            let child = ssh::spawn_stream(env, &argv(env, alias, &remote)?)?;
             Self::from_child(child, alias, waylode_ptyd, HELLO_TIMEOUT)
         }
 
@@ -1680,6 +1700,15 @@ mod non_unix_client {
                 Code::PlatformUnsupported,
                 "waylode-ptyd remote transport is only supported on Unix.",
             ))
+        }
+
+        pub fn connect_shared(
+            env: &SshEnv,
+            alias: &str,
+            waylode_ptyd: &str,
+            take_over: bool,
+        ) -> Result<Self, RunnerRefusal> {
+            Self::connect(env, alias, waylode_ptyd, take_over)
         }
 
         pub fn connect_transport(

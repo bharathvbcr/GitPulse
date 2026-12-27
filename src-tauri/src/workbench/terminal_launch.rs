@@ -487,6 +487,16 @@ fn prepare_kind(
     if let Some(prepared) = own_prepared(state, &input, kind)? {
         return Ok(prepared);
     }
+    // Before anything is built or stored for a run the spend caps refuse.
+    let spend_notice = crate::insights::spend::gate_app_start_fresh(&input.repo_path, "")?;
+    let finish = |prepared| {
+        finish_declared(state, &input, prepared).map(|mut answer| {
+            if let Some(why) = &spend_notice {
+                answer["spend_notice"] = json!(why);
+            }
+            answer
+        })
+    };
     check_task_readiness(state, &input.task_id, input.require_subtasks_done)?;
     if kind == "managed" {
         managed_adapter_gate(state, &input.provider)?;
@@ -517,7 +527,7 @@ fn prepare_kind(
         })
     };
     if !input.worktree && kind != "managed" {
-        return finish_declared(state, &input, in_place());
+        return finish(in_place());
     }
     let (_, root, inside) = checkout_info;
     if kind == "managed" {
@@ -533,7 +543,7 @@ fn prepare_kind(
             ));
         }
         if !input.worktree {
-            return finish_declared(state, &input, in_place());
+            return finish(in_place());
         }
     }
     // Nothing prepared under this id (`own_prepared` answered every other
@@ -570,7 +580,7 @@ fn prepare_kind(
                 ),
             })
         }
-        ok => finish_declared(state, &input, ok),
+        ok => finish(ok),
     }
 }
 
@@ -1195,6 +1205,61 @@ mod tests {
     const SEED_DESCRIPTION: &str = "Exact saved instructions for `preserve_e42`";
 
     #[test]
+    fn a_reached_spend_cap_refuses_a_run_before_anything_is_made_for_it() {
+        let serial = crate::test_support::env::env_serial();
+        let dir = tempfile::tempdir().unwrap();
+        let _env = crate::test_support::env::bind_env(&serial)
+            .set(
+                crate::tool_config::TOOL_CONFIG_ENV,
+                dir.path().join("tools.json"),
+            )
+            .invalidating(crate::tool_config::invalidate_cache);
+        let root = dir.path().join("repo");
+        init(&root);
+        commit(&root);
+        let state = host(&dir.path().join("profile.sqlite"));
+        seed(&state, &root);
+        crate::ledger::append(crate::ledger::Draft {
+            repo_path: root.canonicalize().unwrap().to_string_lossy().into_owned(),
+            action: "session.usage".into(),
+            actor_kind: Some(crate::ledger::ActorKind::Agent),
+            actor_id: Some("claude".into()),
+            session_id: Some("s".into()),
+            outcome: Some(crate::ledger::Outcome::Ok),
+            detail_json: Some(
+                json!({"model": "claude-sonnet-4-6", "usage": {"output": 1_000_000}}).to_string(),
+            ),
+            ..Default::default()
+        })
+        .unwrap();
+        let caps = |enforce: bool| {
+            let caps = crate::insights::spend::SpendBreakerConfig {
+                daily_cap_usd: Some(1.0),
+                enforce,
+                ..Default::default()
+            };
+            crate::insights::spend::save_breaker_config_in_dir(dir.path(), &caps).unwrap();
+        };
+
+        caps(true);
+        let asked = with_worktree(&root, "f00dcafe-1").to_string();
+        let refused = state
+            .request_from_app("runs.prepare_terminal", &asked)
+            .unwrap_err();
+        assert_eq!(refused.code, "spend_breaker_tripped", "{}", refused.message);
+        assert_eq!(state.request("runs.list", "{}").unwrap()["total"], 0);
+        assert!(!root.join(".gitpulse/worktrees").exists());
+
+        // The same spend starts a run while the caps only colour the indicator.
+        caps(false);
+        let run = state
+            .request_from_app("runs.prepare_terminal", &prepare(&root).to_string())
+            .unwrap();
+        assert_eq!(run["item"]["state"], "prepared");
+        assert!(run.get("spend_notice").is_none());
+    }
+
+    #[test]
     fn preparing_a_run_records_declared_claims_for_planned_files() {
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path().join("repo");
@@ -1745,7 +1810,7 @@ mod tests {
             None,
             None,
             Some("task"),
-            None,
+            &crate::desktop::KickoffStart::default(),
         )
         .unwrap_err();
 
