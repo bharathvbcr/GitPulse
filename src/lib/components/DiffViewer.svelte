@@ -1890,10 +1890,18 @@
   });
 
   const DIFF_OWNED_ACTIONS = new Set([
+    "diff.find",
+    "diff.find_next",
+    "diff.find_prev",
+    "diff.open_in_editor",
+    "diff.toggle_history",
+    "diff.toggle_turns",
     "diff.next_file",
     "diff.prev_file",
     "diff.next_hunk",
     "diff.prev_hunk",
+    "diff.rail_next_file",
+    "diff.rail_prev_file",
     "diff.stage_line",
     "diff.unstage_line",
     "git.stage_file",
@@ -1912,6 +1920,30 @@
 
   function runDiffKeyAction(action: string): boolean {
     switch (action) {
+      case "diff.find":
+        if (searchScope) return false;
+        if (showingImage) {
+          if (!isTextSvgDiff) return false;
+          svgDiffView = "code";
+        }
+        openSearch();
+        return true;
+      case "diff.find_next":
+        stepSearch(1);
+        return true;
+      case "diff.find_prev":
+        stepSearch(-1);
+        return true;
+      case "diff.open_in_editor":
+        void openActiveInPreferredEditor();
+        return true;
+      case "diff.toggle_history":
+        toggleHistory();
+        return true;
+      case "diff.toggle_turns":
+        if ($repoStore.currentPath === null) return false;
+        toggleTurns();
+        return true;
       case "diff.next_file":
         stepUnviewed(1);
         return true;
@@ -1923,6 +1955,14 @@
         return true;
       case "diff.prev_hunk":
         stepChange(-1);
+        return true;
+      case "diff.rail_next_file":
+        if (!nextFile) return false;
+        openRailEntry(nextFile);
+        return true;
+      case "diff.rail_prev_file":
+        if (!prevFile) return false;
+        openRailEntry(prevFile);
         return true;
       case "diff.stage_line":
         if (!isWorkingTreeFile || isStaged || stagingBlocked) return false;
@@ -2005,15 +2045,18 @@
     const onControl =
       target?.closest?.('button, a, input, textarea, select, [role="button"], [contenteditable="true"]') != null;
 
-    // As a page's pane, ⌘F is the view bar field's (App routes it there).
-    if (!searchScope && (event.metaKey || event.ctrlKey) && !event.altKey && event.key.toLowerCase() === "f") {
-      if (showingImage) {
-        if (!isTextSvgDiff) return;
-        svgDiffView = "code";
+    // Diff search and match-stepping actions (allowed while typing when focused in diff).
+    const diffInputHit = keymapStore.resolve(event, "diff", macos);
+    if (
+      diffInputHit?.kind === "action" &&
+      (diffInputHit.action === "diff.find" ||
+        diffInputHit.action === "diff.find_next" ||
+        diffInputHit.action === "diff.find_prev")
+    ) {
+      if (runDiffKeyAction(diffInputHit.action)) {
+        event.preventDefault();
+        return;
       }
-      event.preventDefault();
-      openSearch();
-      return;
     }
     if (event.key === "Escape" && searchOpen && !searchScope && (nothingFocused || inPane)) {
       event.preventDefault();
@@ -2028,7 +2071,7 @@
       event.key === "Enter" &&
       !onControl &&
       (nothingFocused || (target instanceof Node && bodyEl?.contains(target) === true));
-    if (event.key === "F3" || enterInDiff) {
+    if (enterInDiff) {
       event.preventDefault();
       stepSearch(event.shiftKey ? -1 : 1);
       return;
@@ -2146,53 +2189,24 @@
         return;
       }
       bracketPrefix = null;
-      if (lower === "o") {
-        event.preventDefault();
-        void openActiveInPreferredEditor();
-        return;
-      }
-      if (lower === "s" && isWorkingTreeFile && !isStaged && !stagingBlocked) {
-        event.preventDefault();
-        if (selectedLines.size > 0) void stageSelected(true);
-        else if (currentHunk) void stageHunk(currentHunk.index);
-        return;
-      }
-      if (lower === "u" && isWorkingTreeFile && isStaged && !stagingBlocked) {
-        event.preventDefault();
-        if (selectedLines.size > 0) void stageSelected(false);
-        else if (currentHunk) void stageHunk(currentHunk.index);
-        return;
-      }
     } else if (!event.altKey) {
       bracketPrefix = null;
     }
-    if (!event.altKey || event.ctrlKey || event.metaKey) return;
-    // ⌥H: the rail's History tab, and back. By physical key: on macOS Option+H
-    // types "˙", so `event.key` never reads "h".
-    if (event.code === "KeyH" && !event.shiftKey) {
-      if (typing) return;
-      event.preventDefault();
-      toggleHistory();
-      return;
+    // Non-typing diff-scoped chords with modifiers (e.g. Alt+H/T/PgUp/PgDn/Arrows
+    // or custom rebinds) when focus is anywhere in the diff pane.
+    if (!typing && (event.altKey || event.metaKey || event.ctrlKey)) {
+      const modHit = keymapStore.resolve(event, "diff", macos);
+      if (modHit?.kind === "unbound") {
+        event.preventDefault();
+        return;
+      }
+      if (modHit?.kind === "action" && DIFF_OWNED_ACTIONS.has(modHit.action)) {
+        if (runDiffKeyAction(modHit.action)) {
+          event.preventDefault();
+          return;
+        }
+      }
     }
-    if (event.code === "KeyT" && !event.shiftKey && $repoStore.currentPath !== null) {
-      if (typing) return;
-      event.preventDefault();
-      toggleTurns();
-      return;
-    }
-    if (event.key === "PageDown" || event.key === "PageUp") {
-      if (typing) return;
-      event.preventDefault();
-      stepChange(event.key === "PageDown" ? 1 : -1);
-      return;
-    }
-    if (event.key !== "ArrowUp" && event.key !== "ArrowDown") return;
-    if (typing) return;
-    const entry = event.key === "ArrowDown" ? nextFile : prevFile;
-    if (!entry) return;
-    event.preventDefault();
-    openRailEntry(entry);
   }
 
   /**

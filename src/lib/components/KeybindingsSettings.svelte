@@ -383,6 +383,18 @@
                   Unbind
                 </button>
               {/if}
+              {#if keymapStore.isActionOverridden(entry.id, $hostPlatform.os)}
+                <button
+                  type="button"
+                  class="gp-btn text-textMuted"
+                  data-variant="ghost"
+                  data-size="sm"
+                  data-testid="keybindings-reset-{entry.id}"
+                  onclick={() => keymapStore.resetActionToDefault(entry.id)}
+                >
+                  Reset
+                </button>
+              {/if}
             </div>
           </div>
         {/each}

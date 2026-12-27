@@ -65,6 +65,8 @@ export const MENU_LIMITS = {
   agentRequests: 8,
   /** Maximum UTF-8 bytes for an agent request id (`MAX_AGENT_REQUEST_ID_BYTES`). */
   agentRequestIdBytes: 256,
+  /** Maximum native menu accelerator overrides (`accelerators.len() > 64`). */
+  accelerators: 64,
 } as const;
 
 export const MENU_TONES = ["neutral", "warning", "busy", "changed", "clean"] as const;
@@ -256,7 +258,7 @@ export function menuStateProblem(state: MenuState): string | null {
     requestIds.add(req.id);
   }
   const accelerators = Object.entries(state.accelerators ?? {});
-  if (accelerators.length > 64) {
+  if (accelerators.length > MENU_LIMITS.accelerators) {
     return "Native menu overrides exceed their entry limit";
   }
   for (const [id, accel] of accelerators) {
@@ -452,7 +454,7 @@ export function sendableMenuState(state: MenuState): { state: MenuState; problem
     accelerators: Object.fromEntries(
       Object.entries(state.accelerators ?? {})
         .filter(([id, accel]) => isKnownAction(id) && typeof accel === "string" && accel.length > 0)
-        .slice(0, 64)
+        .slice(0, MENU_LIMITS.accelerators)
         .map(([id, accel]) => [id, clampText(accel.replace(/[\u0000-\u001f\u007f-\u009f]/g, "") || "Cmd+K", 64)]),
     ),
     status: {
