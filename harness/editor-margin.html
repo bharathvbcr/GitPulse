@@ -151,6 +151,12 @@ const numberTop = (line, from = editor()) => {
   return cells.filter(el => el.textContent.trim() === String(line)).at(-1).getBoundingClientRect().top;
 };
 const inCard = label => all("button", card()).find(el => el.textContent.trim().startsWith(label));
+// For what a key or a click brings about: a slow machine gets there later than any fixed wait.
+const appears = async (name, test, detail) => {
+  const there = () => { try { return test(); } catch { return false; } };
+  for (const end = Date.now() + 8000; !there() && Date.now() < end;) await wait(30);
+  check(name, test, detail);
+};
 const near = (a, b, by = 1.5) => Math.abs(a - b) <= by;
 const guardPanel = (n = 0) => editor(n).querySelector('[data-testid="language-guards"]');
 const scrollerOf = from => all(".gp-scroll, textarea", from).filter(el => el.scrollHeight > el.clientHeight + 1).sort((a, b) => b.scrollHeight - a.scrollHeight)[0];
@@ -179,15 +185,15 @@ const typeAt = async (el, at, text) => { el.focus(); el.setSelectionRange(at, at
   const viewer = () => editor().querySelector('[aria-label="Code viewer"]');
   viewer().focus(); press(viewer(), "F5", { altKey: true }); await wait(80);
   press(viewer(), "F5", { altKey: true }); await wait(80);
-  check("Alt+F5 steps through the changes and says where it is", () => /Ln 13,/.test(editor().textContent) && /Change 2 of \d/.test(editor().textContent));
+  await appears("Alt+F5 steps through the changes and says where it is", () => /Ln 13,/.test(editor().textContent) && /Change 2 of \d/.test(editor().textContent));
   press(viewer(), "F5", { altKey: true, shiftKey: true }); await wait(80);
-  check("Alt+Shift+F5 steps back", () => /Ln 4,/.test(editor().textContent));
+  await appears("Alt+Shift+F5 steps back", () => /Ln 4,/.test(editor().textContent));
   // `click()` is a click without a pointer, as Enter makes it, so the card takes the keyboard.
   mark("2 lines deleted").click(); await until(card, "the card of the third change"); await wait(60);
-  check("a mark opened from the keyboard puts the keyboard in its card", () => card().contains(document.activeElement));
+  await appears("a mark opened from the keyboard puts the keyboard in its card", () => card().contains(document.activeElement));
   inCard("Next change").click(); await wait(120);
-  check("Next change on a card goes on from its own change, wherever the caret is", () => /Change 4 of 4/.test(editor().textContent), () => /Change \d of \d/.exec(editor().textContent)?.[0]);
-  check("and the keyboard is back in the code, not lost with the card", () => document.activeElement === viewer());
+  await appears("Next change on a card goes on from its own change, wherever the caret is", () => /Change 4 of 4/.test(editor().textContent), () => /Change \d of \d/.exec(editor().textContent)?.[0]);
+  await appears("and the keyboard is back in the code, not lost with the card", () => document.activeElement === viewer());
   // Steps until the second change is in view: only marks near the view are drawn.
   const toSecond = async () => {
     for (let i = 0; i < 4 && !mark("Added lines 13"); i++) { press(viewer(), "F5", { altKey: true }); await wait(100); }
@@ -195,10 +201,10 @@ const typeAt = async (el, at, text) => { el.focus(); el.setSelectionRange(at, at
   };
   (await toSecond()).click(); await until(card, "the card of the second change"); await wait(60);
   press(document.activeElement, "F5", { altKey: true }); await wait(120);
-  check("Alt+F5 works inside a card too", () => !card() && /Change 3 of 4/.test(editor().textContent), () => /Change \d of \d/.exec(editor().textContent)?.[0]);
+  await appears("Alt+F5 works inside a card too", () => !card() && /Change 3 of 4/.test(editor().textContent), () => /Change \d of \d/.exec(editor().textContent)?.[0]);
   (await toSecond()).click(); await until(card, "the card again"); await wait(60);
   inCard("Next change").focus(); press(document.activeElement, "Tab"); await wait(120);
-  check("Tab past the card's last button closes it and goes back to its mark", () => !card() && document.activeElement === mark("Added lines 13"));
+  await appears("Tab past the card's last button closes it and goes back to its mark", () => !card() && document.activeElement === mark("Added lines 13"));
 
   all('[data-testid="code-fold"]', editor())[0].click(); await wait(100);
   check("a change inside folded lines is marked on the line that folds them", () => names().includes("Changed line 4, inside folded lines"), names);

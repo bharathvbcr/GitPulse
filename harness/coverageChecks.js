@@ -587,7 +587,10 @@ export async function runCoverageChecks(ctx) {
     button("Rescan coverage artifacts").click();
     await until(() => header().includes("50.0%") && idle());
     const listScroller = () => [...region().querySelectorAll(".gp-scroll")].find(node => node.querySelector('button[aria-label$="missed lines"]'));
-    listScroller().scrollTop = 600; await wait(); await wait();
+    // The panel learns of it from the scroll event, which a slow machine can deliver late.
+    let told = false;
+    listScroller().addEventListener("scroll", () => { told = true; }, { once: true });
+    listScroller().scrollTop = 600; await until(() => told); await wait(); await wait();
     ok("scrolling the file list is not undone by the panel", () => listScroller().scrollTop > 300, () => listScroller().scrollTop);
     const query = document.querySelector('input[aria-label="Search coverage files"]');
     query.value = "f1"; query.dispatchEvent(new Event("input", { bubbles: true })); await wait(); await wait();
