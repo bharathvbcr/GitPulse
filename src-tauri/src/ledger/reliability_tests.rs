@@ -584,8 +584,8 @@ fn a_state_file_that_never_settles_is_an_error() {
 }
 
 /// A file that stays unreadable is refused with what it said, never taken for
-/// absent. Windows looks again first, within the same bound, because a denial
-/// there can be a deletion under way.
+/// absent. Windows looks again first, for two seconds, because a denial there can be
+/// a deletion under way.
 #[test]
 fn a_state_file_that_stays_unreadable_is_refused() {
     let (_dir, repo) = repo_dir();
@@ -595,14 +595,21 @@ fn a_state_file_that_stays_unreadable_is_refused() {
     // ERROR_ACCESS_DENIED on Windows, EACCES elsewhere.
     let denial = if cfg!(windows) { 5 } else { 13 };
     let mut looks = 0;
+    let started = std::time::Instant::now();
     let found = checked_state_file_metadata_with(&shm, Some(Path::new(&repo)), |_| {
         looks += 1;
         Err(std::io::Error::from_raw_os_error(denial))
     });
+    let took = started.elapsed();
     let error = found.unwrap_err();
     assert_eq!(error.code, "state_path_unreadable", "{error:?}");
     assert!(error.message.starts_with("resolve "), "{error:?}");
-    assert_eq!(looks, if cfg!(windows) { 64 } else { 1 });
+    if cfg!(windows) {
+        assert!(looks > 64, "{looks}");
+        assert!(took >= std::time::Duration::from_secs(2), "{took:?}");
+    } else {
+        assert_eq!(looks, 1);
+    }
 }
 
 /// While its deletion is under way Windows denies access to a file. It is looked
@@ -624,6 +631,47 @@ fn a_state_file_whose_deletion_is_not_over_is_looked_at_again() {
     });
     assert!(found.unwrap().is_none());
     assert_eq!(looks, 3);
+}
+
+/// The deletion ends when whoever has the file open lets go of it, which can take far
+/// longer than a number of looks in a row.
+#[cfg(windows)]
+#[test]
+fn a_deletion_that_takes_a_while_is_waited_for() {
+    let (_dir, repo) = repo_dir();
+    drop(open(&ledger_path(&repo)).unwrap());
+    let shm = ledger_path(&repo).with_extension("sqlite-shm");
+    std::fs::write(&shm, b"").unwrap();
+    let started = std::time::Instant::now();
+    let found = checked_state_file_metadata_with(&shm, Some(Path::new(&repo)), |path| {
+        if started.elapsed() >= std::time::Duration::from_millis(1_500) {
+            std::fs::remove_file(path).unwrap();
+        }
+        Err(std::io::Error::from_raw_os_error(5))
+    });
+    assert!(found.unwrap().is_none());
+}
+
+/// A machine that stands still between two looks has not looked for long.
+#[cfg(windows)]
+#[test]
+fn a_stall_does_not_use_up_the_looks_at_a_deletion() {
+    let (_dir, repo) = repo_dir();
+    drop(open(&ledger_path(&repo)).unwrap());
+    let shm = ledger_path(&repo).with_extension("sqlite-shm");
+    std::fs::write(&shm, b"").unwrap();
+    let mut looks = 0;
+    let found = checked_state_file_metadata_with(&shm, Some(Path::new(&repo)), |path| {
+        looks += 1;
+        match looks {
+            2 => std::thread::sleep(std::time::Duration::from_millis(2_100)),
+            4 => std::fs::remove_file(path).unwrap(),
+            _ => {}
+        }
+        Err(std::io::Error::from_raw_os_error(5))
+    });
+    assert!(found.unwrap().is_none());
+    assert_eq!(looks, 4);
 }
 
 /// Windows answers with a name of its own for a file that is deleted while its path

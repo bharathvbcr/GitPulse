@@ -1745,29 +1745,45 @@ fn checked_state_file_metadata_with(
     // again from the start: gone is absent, and whatever took its place gets
     // the same validation. The bound is for a file that never settles. After the
     // first looks each one waits a moment, so that they do not all fall into one
-    // burst of short-lived files. A denial that may be a deletion under way
-    // (`may_be_deleting`) is looked at again in the same way; one that lasts
-    // through the looks is refused with its own error.
+    // burst of short-lived files.
     const LOOKS: usize = 64;
     const AT_ONCE: usize = 8;
     const BETWEEN_LOOKS: std::time::Duration = std::time::Duration::from_millis(1);
-    let mut denied = None;
-    for look in 0..LOOKS {
-        if look >= AT_ONCE {
-            std::thread::sleep(BETWEEN_LOOKS);
-        }
+    // A denial that may be a deletion under way (`may_be_deleting`) does not count
+    // as a look. It lasts until whoever has the file open lets go or gets to run
+    // again, which is up to the machine, so it is given time instead: this much in
+    // all, however often it comes back, and as many looks as well, because a machine
+    // that stalls can use the time up between two of them. One that is still there
+    // then is refused with its own error. Callers hold their locks meanwhile.
+    const DENIED_FOR: std::time::Duration = std::time::Duration::from_secs(2);
+    const BETWEEN_DENIALS: std::time::Duration = std::time::Duration::from_millis(5);
+    let mut first_denied = None;
+    let (mut looks, mut tries) = (0, 0);
+    while looks < LOOKS {
         match look_at_state_file(path, allowed_root, &mut resolve)? {
             StateFileLook::Seen(metadata) => return Ok(metadata),
-            StateFileLook::Vanished => denied = None,
-            StateFileLook::Denied(refusal) => denied = Some(refusal),
+            StateFileLook::Vanished => {
+                looks += 1;
+                if looks >= AT_ONCE {
+                    std::thread::sleep(BETWEEN_LOOKS);
+                }
+            }
+            StateFileLook::Denied(refusal) => {
+                let since = first_denied.get_or_insert_with(std::time::Instant::now);
+                tries += 1;
+                if tries > LOOKS && since.elapsed() >= DENIED_FOR {
+                    return Err(refusal);
+                }
+                if tries >= AT_ONCE {
+                    std::thread::sleep(BETWEEN_DENIALS);
+                }
+            }
         }
     }
-    Err(denied.unwrap_or_else(|| {
-        LedgerError::new(
-            "state_path_changed",
-            format!("state file keeps disappearing: {}", path.display()),
-        )
-    }))
+    Err(LedgerError::new(
+        "state_path_changed",
+        format!("state file keeps disappearing: {}", path.display()),
+    ))
 }
 
 enum StateFileLook {
