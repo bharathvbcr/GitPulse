@@ -61,7 +61,7 @@
   import ChevronUp from "@lucide/svelte/icons/chevron-up";
   import Search from "@lucide/svelte/icons/search";
   import X from "@lucide/svelte/icons/x";
-  import type { MaviHistoryStatus, ThreadState, ThreadWorkSummary, TurnEndItem } from "../../mavi/types";
+  import type { MaviApprovalDecision, MaviHistoryStatus, ThreadState, ThreadWorkSummary, TurnEndItem } from "../../mavi/types";
 
   let {
     thread,
@@ -102,7 +102,7 @@
     workSummary?: ThreadWorkSummary | null;
     summarizing?: boolean;
     summaryError?: string | null;
-    onAnswer: (requestId: string, decision: "allow" | "deny", message?: string) => Promise<void>;
+    onAnswer: (requestId: string, decision: MaviApprovalDecision, message?: string) => Promise<void>;
     onShowTurn: (turn: number) => void;
     onOpenFile: (path: string) => void;
     onOpenAttachment?: (relPath: string) => void;

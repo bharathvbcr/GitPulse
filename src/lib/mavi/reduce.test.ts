@@ -739,3 +739,113 @@ describe("an SSH connection that drops and comes back", () => {
     expect(state.items.flatMap((i) => (i.kind === "assistant" ? [i.text] : []))).toEqual(["Working", "Back"]);
   });
 });
+
+describe("session allowlist rules and previews", () => {
+  const apply = (state: ThreadState, value: unknown) => applyLine(state, JSON.stringify(value));
+
+  it("attaches host-derived rulePreview on open requests and ignores it on hidden input or questions", () => {
+    const state = emptyThread();
+    apply(state, {
+      type: "control_request",
+      request_id: "r1",
+      mavi_ask: 1,
+      mavi_rule_preview: {
+        tool: "Bash",
+        kind: "bash_prefix",
+        pattern: "cargo test",
+        label: "Allow Bash commands starting with `cargo test`",
+      },
+      request: { subtype: "can_use_tool", tool_name: "Bash", tool_use_id: "t1", input: { command: "cargo test" } },
+    });
+    expect(openApprovals(state)[0]!.approval!.rulePreview).toEqual({
+      tool: "Bash",
+      kind: "bash_prefix",
+      pattern: "cargo test",
+      label: "Allow Bash commands starting with `cargo test`",
+    });
+
+    apply(state, {
+      type: "control_request",
+      request_id: "r2",
+      mavi_ask: 2,
+      mavi_rule_preview: {
+        tool: "Bash",
+        kind: "bash_prefix",
+        pattern: "cargo test",
+        label: "Allow Bash commands starting with `cargo test`",
+      },
+      request: {
+        subtype: "can_use_tool",
+        tool_name: "Bash",
+        tool_use_id: "t2",
+        input: { mavi_input_hidden: "too_large", bytes: 500_000 },
+      },
+    });
+    expect(openApprovals(state)[1]!.approval!.rulePreview).toBeUndefined();
+
+    apply(state, {
+      type: "control_request",
+      request_id: "r3",
+      mavi_ask: 3,
+      mavi_rule_preview: {
+        tool: "AskUserQuestion",
+        kind: "bash_prefix",
+        pattern: "x",
+        label: "x",
+      },
+      request: { subtype: "can_use_tool", tool_name: "AskUserQuestion", tool_use_id: "t3", input: { questions: [] } },
+    });
+    expect(openApprovals(state)[2]!.approval!.rulePreview).toBeUndefined();
+  });
+
+  it("records audited notice on session_rule auto-approval and updates active sessionRules on add, revoke, and exit", () => {
+    const state = emptyThread();
+    const rule = {
+      id: "rule-1",
+      tool: "Edit",
+      kind: "path_prefix",
+      pattern: "src/lib/mavi/",
+      label: "Allow Edit under src/lib/mavi/",
+    };
+    apply(state, { type: "mavi_rules", rules: [rule] });
+    expect(state.sessionRules).toEqual([rule]);
+
+    apply(state, {
+      type: "control_request",
+      request_id: "r2",
+      mavi_ask: 2,
+      request: { subtype: "can_use_tool", tool_name: "Edit", tool_use_id: "t2", input: { file_path: "src/lib/mavi/reduce.ts" } },
+    });
+    apply(state, {
+      type: "mavi_answered",
+      request_id: "r2",
+      ask: 2,
+      decision: "allow",
+      source: "session_rule",
+      rule_id: "rule-1",
+      rule_label: rule.label,
+    });
+    expect(openApprovals(state)).toHaveLength(0);
+    expect(tools(state)[0]!.approval).toMatchObject({
+      state: "allowed",
+      source: "session_rule",
+      ruleId: "rule-1",
+      ruleLabel: rule.label,
+    });
+    expect(state.items.at(-1)).toMatchObject({
+      kind: "notice",
+      tone: "info",
+      text: "Auto-allowed by session rule (Allow Edit under src/lib/mavi/).",
+    });
+
+    // Revoking removes it from active session rules.
+    apply(state, { type: "mavi_rules", rules: [] });
+    expect(state.sessionRules).toEqual([]);
+
+    // Re-adding and exiting clears sessionRules.
+    apply(state, { type: "mavi_rules", rules: [rule] });
+    expect(state.sessionRules).toHaveLength(1);
+    apply(state, { type: "mavi_exit", exit: "exited with code 0", ok: true, stderr: [] });
+    expect(state.sessionRules).toEqual([]);
+  });
+});
