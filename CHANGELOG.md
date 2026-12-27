@@ -509,8 +509,6 @@ released version needs a heading of the form `## [x.y.z] - YYYY-MM-DD` (or
 
 ### Fixed
 
-- **`install.sh` no longer names a winget package that does not exist.** On Windows it
-  points to `distribution/install.ps1` alone.
 - **The phone and the desktop speak the same protocol.** The phone's own types had
   drifted from the desktop's, so an inbox snapshot failed, terminal output came
   through empty and answered approvals stayed listed. Both now read one shared set
@@ -874,6 +872,8 @@ released version needs a heading of the form `## [x.y.z] - YYYY-MM-DD` (or
   and **Save as new file**. Saving never replaces a file that exists.
 - **A JSON Lines file with broken comments no longer freezes the window.** The
   preview stops after 1,000 lines it cannot read and says so.
+- **`install.sh` no longer names a winget package that does not exist.** On Windows it
+  points to `distribution/install.ps1` alone.
 - **Unsent review comments past the storage limit are not dropped silently.**
   Waylode says how many there are, and saves them again once there is room.
 - **A worktree that was moved gets better advice**: `git worktree repair` first,

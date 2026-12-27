@@ -327,8 +327,8 @@ function lockedVersions(lockText: string, name: string): string[] {
 function hidesAnUpdate(lockText: string, id: string): boolean {
   const fixed = FIXED_IN[id];
   if (fixed === undefined) return false;
-  const major = `${fixed.split(".")[0]}.0.0`;
-  return lockedVersions(lockText, IGNORED_ADVISORY_PACKAGE[id]).some((v) => atLeast(v, major) && !atLeast(v, fixed));
+  const olderMajor = (v: string) => Number.parseInt(v, 10) < Number.parseInt(fixed, 10);
+  return lockedVersions(lockText, IGNORED_ADVISORY_PACKAGE[id]).some((v) => !olderMajor(v) && !atLeast(v, fixed));
 }
 
 function repoFiles(...globs: string[]): string[] {
@@ -413,6 +413,10 @@ describe("Scorecard's OSV ignores match the reasoned exceptions and the lockfile
     expect(hidesAnUpdate(lock("5.19.0", "6.8.0"), zbus)).toBe(true);
     expect(hidesAnUpdate(lock("5.19.0", "6.9.0"), zbus)).toBe(false);
     expect(hidesAnUpdate(lock("5.19.0", "6.10.1"), zbus)).toBe(false);
+    // atLeast reads plain x.y.z only, so a prerelease never counts as fixed.
+    expect(hidesAnUpdate(lock("5.19.0", "6.8.0-rc.1"), zbus)).toBe(true);
+    expect(hidesAnUpdate(lock("5.19.0", "6.9.0-rc.1"), zbus)).toBe(true);
+    expect(hidesAnUpdate(lock("5.20.0-rc.1"), zbus)).toBe(false);
     expect(hidesAnUpdate(lock("6.6.0"), "RUSTSEC-2026-0370"), "an advisory without a fixed release").toBe(false);
   });
 
@@ -452,5 +456,37 @@ describe("Scorecard's OSV ignores match the reasoned exceptions and the lockfile
       const pkg = IGNORED_ADVISORY_PACKAGE[id];
       expect(pkg !== undefined && lockHasPackage(lockText, lockPath, pkg), `${config} ignores ${id}, but ${pkg} left ${lockPath}`).toBe(true);
     }
+  });
+});
+
+/**
+ * RUSTSEC-2026-0724 is a real flaw that is accepted, not a notice, so the
+ * exception must not outlive its reasons quietly. It was accepted for the two
+ * plugins that need zbus 5, and until a date by which someone looks again.
+ */
+describe("the accepted zbus 5 flaw (RUSTSEC-2026-0724)", () => {
+  const REVISIT_BY = "2027-03-27";
+  /** The whole of the review date counts, in UTC. */
+  const insideReview = (now: Date) => now.toISOString().slice(0, 10) <= REVISIT_BY;
+
+  it("covers only the two Tauri plugins it was accepted for", () => {
+    const zbus5 = lockedVersions(LOCK, "zbus").filter((v) => v.startsWith("5."));
+    expect(zbus5, "one zbus 5 in src-tauri/Cargo.lock; if it is gone, remove the exception").toHaveLength(1);
+    const dependents = LOCK.split("[[package]]\n")
+      .filter((block) => /^ "zbus(?: 5\.[^"]*)?",$/m.test(block))
+      .map((block) => /^name = "([^"]+)"/m.exec(block)?.[1]);
+    expect(dependents.sort(), "another crate that needs zbus 5 needs its own decision").toEqual([
+      "tauri-plugin-opener",
+      "tauri-plugin-single-instance",
+    ]);
+  });
+
+  it("is inside its review date", () => {
+    expect(insideReview(new Date("2027-03-27T23:59:59.999Z"))).toBe(true);
+    expect(insideReview(new Date("2027-03-28T00:00:00.000Z"))).toBe(false);
+    expect(
+      insideReview(new Date()),
+      `the review date ${REVISIT_BY} has passed: remove the exception if both plugins accept zbus 6.9, or decide again and move the date (docs/SECURITY.md, section 3)`,
+    ).toBe(true);
   });
 });
