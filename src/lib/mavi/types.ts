@@ -9,10 +9,10 @@
 /** Where a thread's agent runs (`Target` in src-tauri/src/mavi/session.rs). */
 export type MaviTarget =
   | { readonly kind: "local"; readonly root: string }
-  | { readonly kind: "ssh"; readonly host: string; readonly dir: string };
+  | { readonly kind: "ssh"; readonly host: string; readonly dir: string; readonly runner_id?: string | null };
 
 /** Backend agent runtime powering a Mavi thread (`MaviBackend` in session.rs). */
-export type MaviBackend = "claude" | "codex" | "acp";
+export type MaviBackend = "claude" | "codex" | "acp" | "manvi";
 
 /** The host's phase for a thread (`Phase` in session.rs). */
 export type MaviPhase = "ready" | "idle" | "working" | "approval" | "ended";
@@ -66,6 +66,19 @@ export interface MaviFileDiff {
   readonly truncated: boolean;
 }
 
+/** `MaviRemoteFileList` in ssh.rs (`cmd_mavi_list_remote_files`). */
+export interface MaviRemoteFileList {
+  readonly files: string[];
+  readonly truncated: boolean;
+}
+
+/** `MaviRemoteFilePreview` in ssh.rs (`cmd_mavi_read_remote_file`). */
+export interface MaviRemoteFilePreview {
+  readonly path: string;
+  readonly content: string;
+  readonly truncated: boolean;
+}
+
 /** `MaviProbeKind` in src-tauri/src/mavi/ssh.rs. */
 export type MaviProbeKind =
   | "ok"
@@ -115,6 +128,7 @@ export interface MaviHistoryRequest {
   readonly repoPath?: string;
   readonly host?: string;
   readonly dir?: string;
+  readonly runnerId?: string;
 }
 
 /** `MaviHistory` in mavi/mod.rs (`cmd_mavi_history`). */

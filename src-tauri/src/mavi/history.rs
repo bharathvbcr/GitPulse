@@ -239,13 +239,19 @@ const REMOTE_READ_DEADLINE: std::time::Duration = std::time::Duration::from_secs
 /// `host`: one ssh read to find it, one to read its tail (at most
 /// [`MAX_READ_BYTES`], as a local read). An error is a reason to show; the
 /// resume itself goes on.
-pub(crate) fn load_remote(host: &str, dir: &str, conversation: &str) -> Result<RemoteLoad, String> {
+pub(crate) fn load_remote(
+    host: &str,
+    runner_id: Option<&str>,
+    dir: &str,
+    conversation: &str,
+) -> Result<RemoteLoad, String> {
     use super::ssh;
     if !ssh::is_uuid(conversation) {
         return Err("A conversation id is a UUID.".into());
     }
     let (ok, bytes, _) = ssh::run_remote(
         host,
+        runner_id,
         &ssh::in_sh(&ssh::remote_transcript_find_script(dir, conversation)),
         REMOTE_READ_DEADLINE,
         64 * 1024,
@@ -260,6 +266,7 @@ pub(crate) fn load_remote(host: &str, dir: &str, conversation: &str) -> Result<R
     };
     let (ok, bytes, over) = ssh::run_remote(
         host,
+        runner_id,
         &ssh::in_sh(&ssh::remote_tail_script(&path, MAX_READ_BYTES)),
         REMOTE_READ_DEADLINE,
         MAX_READ_BYTES as usize + 64,

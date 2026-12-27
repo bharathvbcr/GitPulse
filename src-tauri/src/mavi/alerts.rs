@@ -385,6 +385,7 @@ mod tests {
             target: MaviTarget::Ssh {
                 host: "build-box".into(),
                 dir: "/srv/repo".into(),
+                runner_id: None,
             },
             ..status.clone()
         };

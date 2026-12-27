@@ -59,6 +59,9 @@ pub struct AcpLaunchConfig {
     pub program: String,
     pub args: Vec<String>,
     pub cwd: PathBuf,
+    /// Optional local directory to spawn `program` in (e.g. for SSH transport),
+    /// while `cwd` remains the logical working directory for ACP sessions.
+    pub spawn_cwd: Option<PathBuf>,
     pub env: BTreeMap<String, String>,
     /// Inherited variables the agent is not given.
     pub env_remove: Vec<String>,
@@ -75,6 +78,7 @@ impl AcpLaunchConfig {
             program: program.into(),
             args: Vec::new(),
             cwd: cwd.into(),
+            spawn_cwd: None,
             env: BTreeMap::new(),
             env_remove: Vec::new(),
             rpc_timeout: DEFAULT_RPC_TIMEOUT,
@@ -476,7 +480,7 @@ impl AcpClient {
         let mut cmd = crate::engine::process::build_capture_command_in(
             &config.program,
             &arg_refs,
-            Some(&config.cwd),
+            Some(config.spawn_cwd.as_deref().unwrap_or(&config.cwd)),
             &extra_env,
             path_var.as_deref(),
             home.as_deref(),

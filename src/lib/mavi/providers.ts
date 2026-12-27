@@ -49,6 +49,7 @@ export function providerLabel(
 ): string {
   if (backend === "claude") return "Claude Code";
   if (backend === "codex") return "Codex";
+  if (backend === "manvi") return "Manvi";
   // The profile may have been renamed or removed since; its id still says which.
   return launchers.find((l) => l.id === launcherId)?.label || launcherId || "ACP agent";
 }
@@ -93,6 +94,8 @@ export function conversationKeptBy(record: Pick<ThreadRecord, "backend" | "conve
       );
     case "codex":
       return "Codex keeps its own record of the conversation" + (record.conversationId ? ` under the id ${record.conversationId}.` : ".");
+    case "manvi":
+      return "Manvi keeps its session record on the machine where it ran.";
     default:
       return "This agent keeps no conversation to come back to.";
   }

@@ -21,6 +21,8 @@ import type {
   MaviHistoryRequest,
   MaviProbe,
   MaviProjectCommand,
+  MaviRemoteFileList,
+  MaviRemoteFilePreview,
   MaviReplay,
   MaviSummary,
   MaviWorkSummary,
@@ -62,6 +64,10 @@ export interface StartRequest {
   repoPath?: string;
   host?: string;
   dir?: string;
+  /** Optional RunnerService runner id linked to this SSH target. */
+  runnerId?: string;
+  /** Optional Mac sign-in account label for `runner/mac_signin.rs` token delivery. */
+  signinAccount?: string;
   mode: MaviModeId;
   acknowledged?: boolean;
   model?: string;
@@ -102,7 +108,26 @@ export const maviClient = {
   history: (request: MaviHistoryRequest) => invoke<MaviHistory>("cmd_mavi_history", { request }),
   fileDiff: (id: string, path: string) => invoke<MaviFileDiff>("cmd_mavi_file_diff", { id, path }),
   sshHosts: () => invoke<string[]>("cmd_mavi_ssh_hosts"),
-  sshProbe: (host: string, dir: string) => invoke<MaviProbe>("cmd_mavi_ssh_probe", { host, dir }),
+  sshProbe: (host: string, dir: string, runnerId?: string | null, backend?: MaviBackend | null) =>
+    invoke<MaviProbe>("cmd_mavi_ssh_probe", {
+      host,
+      dir,
+      ...(runnerId ? { runnerId } : {}),
+      ...(backend ? { backend } : {}),
+    }),
+  listRemoteFiles: (host: string, dir: string, runnerId?: string | null) =>
+    invoke<MaviRemoteFileList>("cmd_mavi_list_remote_files", {
+      host,
+      dir,
+      runnerId: runnerId ?? null,
+    }),
+  readRemoteFile: (host: string, dir: string, path: string, runnerId?: string | null) =>
+    invoke<MaviRemoteFilePreview>("cmd_mavi_read_remote_file", {
+      host,
+      dir,
+      path,
+      runnerId: runnerId ?? null,
+    }),
   conversationCheck: (repoPath: string, conversationId: string) =>
     invoke<MaviConversationCheck>("cmd_mavi_conversation_check", { repoPath, conversationId }),
   listCommands: (repoPath: string) => invoke<MaviProjectCommand[]>("cmd_mavi_list_commands", { repoPath }),

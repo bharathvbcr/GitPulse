@@ -151,8 +151,10 @@ function newKey(): string {
 
 /** Starting an agent in a new thread, without sending it anything yet. */
 export interface StartThreadOptions {
-  target: { kind: "local"; repoPath: string } | { kind: "ssh"; host: string; dir: string };
-  /** The agent runtime; Claude Code when absent. Codex and ACP run locally only. */
+  target:
+    | { kind: "local"; repoPath: string }
+    | { kind: "ssh"; host: string; dir: string; runnerId?: string | null; signinAccount?: string | null };
+  /** The agent runtime; Claude Code when absent. */
   backend?: MaviBackend;
   /** The custom launcher an `acp` thread runs. */
   launcherId?: string | null;
@@ -915,7 +917,12 @@ class MaviStore {
     const request: MaviHistoryRequest =
       record.target.kind === "local"
         ? { conversationId: record.conversationId, repoPath: record.target.root }
-        : { conversationId: record.conversationId, host: record.target.host, dir: record.target.dir };
+        : {
+            conversationId: record.conversationId,
+            host: record.target.host,
+            dir: record.target.dir,
+            ...(record.target.runner_id ? { runnerId: record.target.runner_id } : {}),
+          };
     try {
       const history = await maviClient.history(request);
       // Forgotten or resumed while the transcript was on its way: the session's replay fills it.
@@ -985,7 +992,13 @@ class MaviStore {
     const request: StartRequest =
       options.target.kind === "local"
         ? { repoPath: options.target.repoPath, mode: options.mode }
-        : { host: options.target.host, dir: options.target.dir, mode: options.mode };
+        : {
+            host: options.target.host,
+            dir: options.target.dir,
+            mode: options.mode,
+            ...(options.target.runnerId ? { runnerId: options.target.runnerId } : {}),
+            ...(options.target.signinAccount ? { signinAccount: options.target.signinAccount } : {}),
+          };
     if (options.acknowledged) request.acknowledged = true;
     if (options.model) request.model = options.model;
     if (options.effort) request.effort = options.effort;
@@ -1055,7 +1068,12 @@ class MaviStore {
     const base: StartRequest =
       record.target.kind === "local"
         ? { repoPath: record.target.root, mode: record.mode as MaviModeId }
-        : { host: record.target.host, dir: record.target.dir, mode: record.mode as MaviModeId };
+        : {
+            host: record.target.host,
+            dir: record.target.dir,
+            mode: record.mode as MaviModeId,
+            ...(record.target.runner_id ? { runnerId: record.target.runner_id } : {}),
+          };
     const backend = backendOf(record);
     if (backend !== "claude") base.backend = backend;
     if (backend === "acp" && record.launcherId) base.launcherId = record.launcherId;

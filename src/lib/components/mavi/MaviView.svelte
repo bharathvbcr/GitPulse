@@ -40,6 +40,7 @@
   import MaviDelegateForm, { type DelegateFormRequest } from "./MaviDelegateForm.svelte";
   import MaviContinueDialog from "./MaviContinueDialog.svelte";
   import { canResumeConversation } from "../../mavi/providers";
+  import type { RemoteFileTarget } from "../../mavi/composerTriggers";
   import { backendOf } from "../../mavi/threads";
   import { acpLaunchers } from "../../mavi/launchers.svelte";
 
@@ -275,6 +276,11 @@
   let record = $derived(maviStore.openKey ? maviStore.record(maviStore.openKey) : undefined);
   let thread = $derived(record ? maviStore.timelines[record.key] : undefined);
   let root = $derived(record?.target.kind === "local" ? record.target.root : null);
+  let remoteTarget = $derived<RemoteFileTarget | null>(
+    record?.target.kind === "ssh"
+      ? { host: record.target.host, dir: record.target.dir, runnerId: record.target.runner_id ?? null }
+      : null,
+  );
   let hasChanges = $derived(thread ? hasAnyChange(thread) : false);
   let endRecord = $derived(endDialogTarget ? maviStore.record(endDialogTarget.key) : undefined);
   let focusedComposing = $derived(!!composingPanes[maviStore.focusedPaneId]);
@@ -467,6 +473,7 @@
         <MaviChanges
           {thread}
           {root}
+          remoteTarget={remoteTarget}
           threadKey={record.key}
           sessionId={record.sessionId}
           bind:focus={focusPath}

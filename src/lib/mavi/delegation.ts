@@ -33,8 +33,8 @@ export type DelegationRole = "implementation" | "research" | "review" | "test" |
 
 export type DelegationVerdict = "passed" | "failed" | "inconclusive";
 
-/** The host's name for {@link import("./types").MaviBackend} here; the same three. */
-export type DelegateBackend = "claude" | "codex" | "acp";
+/** The host's name for {@link import("./types").MaviBackend} here; the same four. */
+export type DelegateBackend = "claude" | "codex" | "acp" | "manvi";
 
 export type DelegationRecordState = "recorded" | "not_recorded";
 

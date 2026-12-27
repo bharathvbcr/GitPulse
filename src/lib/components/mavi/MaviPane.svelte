@@ -62,7 +62,7 @@
   import { backendOf, STATUS_LABEL, statusTone, targetLabel } from "../../mavi/threads";
   import { attachmentsNote, canResumeConversation, noResumeNote, providerLabel, takesAttachments } from "../../mavi/providers";
   import { acpLaunchers } from "../../mavi/launchers.svelte";
-  import type { AgentModelOption, MaviAgentKind } from "../../mavi/composerTriggers";
+  import type { AgentModelOption, MaviAgentKind, RemoteFileTarget } from "../../mavi/composerTriggers";
   import { reachesReader } from "../../mavi/onScreen";
   import { maviPrefs } from "../../mavi/prefs.svelte";
   import { hostPlatform } from "../../stores/platformStore";
@@ -515,6 +515,11 @@
   let summary = $derived(record ? maviStore.summaryOf(record) : null);
   let thread = $derived(record ? maviStore.timelines[record.key] : undefined);
   let root = $derived(record?.target.kind === "local" ? record.target.root : null);
+  let remoteTarget = $derived<RemoteFileTarget | null>(
+    record?.target.kind === "ssh"
+      ? { host: record.target.host, dir: record.target.dir, runnerId: record.target.runner_id ?? null }
+      : null,
+  );
   let backend = $derived(record ? backendOf(record) : "claude");
   let agentName = $derived(providerLabel(backend, record?.launcherId, acpLaunchers.profiles));
   /** Why this thread's agent takes no files, or null when it does. */
@@ -993,7 +998,8 @@
             onChangeModel={record.backend ? undefined : (next) => maviStore.setModel(record.key, next)}
             sendKey={maviPrefs.sendKey}
             textSize={maviPrefs.textSize}
-            repoPath={root ?? $currentRepoPath}
+            repoPath={root}
+            remoteTarget={remoteTarget}
             commandRoot={runsClaude ? root : null}
             listedCommands={runsClaude ? (thread ?? null) : null}
             touchedFiles={summary?.touched ?? []}

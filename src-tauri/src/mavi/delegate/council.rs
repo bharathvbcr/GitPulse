@@ -834,6 +834,7 @@ impl DevCouncil {
         let provider = match d.backend {
             DelegateBackend::Claude => "claude",
             DelegateBackend::Codex => "codex",
+            DelegateBackend::Manvi => "manvi",
             DelegateBackend::Acp => {
                 return Err("The Work board does not record custom ACP agents.".to_owned())
             }

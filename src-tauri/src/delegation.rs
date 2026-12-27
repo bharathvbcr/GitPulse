@@ -57,6 +57,7 @@ pub enum DelegateBackend {
     Claude,
     Codex,
     Acp,
+    Manvi,
 }
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
@@ -332,9 +333,10 @@ impl DelegateRequest {
             (DelegateBackend::Acp, None) => {
                 return Err("Name the custom ACP agent to use (launcher_id).".into())
             }
-            (DelegateBackend::Claude | DelegateBackend::Codex, Some(_)) => {
-                return Err("launcher_id is only for a custom ACP agent.".into())
-            }
+            (
+                DelegateBackend::Claude | DelegateBackend::Codex | DelegateBackend::Manvi,
+                Some(_),
+            ) => return Err("launcher_id is only for a custom ACP agent.".into()),
             _ => {}
         }
         let launcher_id = launcher_id
@@ -622,10 +624,16 @@ fn reach(backend: DelegateBackend, mode: &str) -> Option<Reach> {
         (DelegateBackend::Acp, _) => return None,
         (_, "inspect") => Reach::READS,
         (_, "bypass") => everything,
-        (DelegateBackend::Claude, "preapproved") => Reach::new(false, true, C::None, O::Refuses),
-        (DelegateBackend::Claude, "ask") => Reach::new(false, true, C::None, O::AsksPerson),
-        (DelegateBackend::Claude, "edit") => Reach::new(true, true, C::InFolder, O::AsksPerson),
-        (DelegateBackend::Claude, "auto_review") => {
+        (DelegateBackend::Claude | DelegateBackend::Manvi, "preapproved") => {
+            Reach::new(false, true, C::None, O::Refuses)
+        }
+        (DelegateBackend::Claude | DelegateBackend::Manvi, "ask") => {
+            Reach::new(false, true, C::None, O::AsksPerson)
+        }
+        (DelegateBackend::Claude | DelegateBackend::Manvi, "edit") => {
+            Reach::new(true, true, C::InFolder, O::AsksPerson)
+        }
+        (DelegateBackend::Claude | DelegateBackend::Manvi, "auto_review") => {
             Reach::new(true, true, C::Classified, O::ClassifierDecides)
         }
         // Its sandbox is read-only: what runs unasked changes nothing.
@@ -844,6 +852,7 @@ fn advice_for_agent(parent: Agent, review: bool) -> String {
         DelegateBackend::Claude => "Delegate to Claude Code",
         DelegateBackend::Codex => "Delegate to Codex",
         DelegateBackend::Acp => "Delegate to the custom agent this thread runs on",
+        DelegateBackend::Manvi => "Delegate to Manvi",
     };
     if own_works {
         format!(" {own}, or ask the person to start another agent from the delegation form.")

@@ -48,12 +48,24 @@
     filterRepoFiles,
     filterSlashCommands,
     formatAgentCatalogError,
+    remoteFileTargetKey,
     triggerOptionId,
     type AgentModelOption,
     type MaviAgentKind,
+    type RemoteFileTarget,
     type SlashCommandItem,
     type TriggerKind,
   } from "../../mavi/composerTriggers";
+  import {
+    addRunner,
+    listRunnerApprovals,
+    listRunners,
+    probeRunner,
+    routeAddRunnerHostKey,
+    startSigninChoices,
+    type ApprovalList,
+    type RunnerView,
+  } from "../../runners/client";
   import { acpLaunchers } from "../../mavi/launchers.svelte";
   import { attachmentsNote, newThreadProviders, providerLabel } from "../../mavi/providers";
   import { isTauri } from "../../platform";
@@ -136,8 +148,8 @@
     }
   }
   function seededModelFor(kind: MaviAgentKind): string {
-    // A custom launcher's own configuration names its model.
-    if (kind === "acp") return "";
+    // A custom launcher or Manvi uses its own configured model.
+    if (kind === "acp" || kind === "manvi") return "";
     try {
       return modelChoiceOf(agentDefaults().defaults, kind).model ?? "";
     } catch {
@@ -167,9 +179,9 @@
   let agentChosen = Boolean(untrack(() => initialAgent) || heldProvider || initialDraft?.agent);
   let agent = $state<MaviAgentKind>(firstAgent);
   let launcherId = $state<string | null>(untrack(() => initialLauncherId ?? heldProvider?.launcherId ?? null));
-  // Codex and ACP threads run only in a local worktree and take text alone;
-  // an ACP launcher also brings its own model and its own permission prompts.
-  let supportsSsh = $derived(agent === "claude");
+  // All Mavi backends (Claude Code, Codex, ACP, Manvi) run locally or over SSH;
+  // Antigravity sessions run locally in the terminal dock.
+  let supportsSsh = $derived(agent !== "agy");
   let supportsAttachments = $derived(agent === "claude" || agent === "agy");
   let hasModes = $derived(agent === "claude" || agent === "codex");
   let selectedAcpLauncher = $derived(
@@ -179,19 +191,30 @@
     const pref = maviPrefs.defaultAgent;
     if (!initialAgent && !agentChosen) {
       agent = pref;
-      if (pref !== "claude" && untrack(() => where) === "ssh") where = "local";
+      if (pref === "agy" && untrack(() => where) === "ssh") where = "local";
     }
   });
 
   let where = $state<"local" | "ssh">(
-    // Only Claude Code runs over ssh, whatever target the kept draft had.
-    firstAgent === "claude" ? (initialDraft?.where ?? "local") : "local",
+    firstAgent !== "agy" ? (initialDraft?.where ?? "local") : "local",
   );
   let host = $state(initialDraft?.host ?? "");
   let dir = $state(initialDraft?.dir ?? "~/");
   let hosts = $state<string[]>([]);
+  let runners = $state<RunnerView[]>([]);
+  let approvals = $state<ApprovalList | null>(null);
+  let selectedRunnerId = $state<string | null>(null);
+  let signinAccount = $state("");
+  let hostPublicKey = $state("");
+  let pinningHostKey = $state(false);
   let probe = $state<Probe | null>(null);
   let probing = $state(false);
+  let matchedRunner = $derived(
+    runners.find((r) => (selectedRunnerId ? r.id === selectedRunnerId : r.alias === host.trim())) ?? null,
+  );
+  let signinChoices = $derived(
+    matchedRunner ? startSigninChoices(approvals, matchedRunner.id, agent) : [],
+  );
   let mode = $state<MaviModeId>(initialDraft?.mode ?? seededMode());
   let acknowledged = $state(false);
   // A remote thread offers only the remote modes (spec 004 T-06): moving to
@@ -270,9 +293,33 @@
   let repoFilesLoading = $state(false);
   let repoFilesError = $state<string | null>(null);
 
+  const remoteFilesCache = new Map<string, readonly string[]>();
+  let activeRemoteTarget = $derived<RemoteFileTarget | null>(
+    where === "ssh" && supportsSsh && host.trim() && dir.trim()
+      ? { host: host.trim(), dir: dir.trim(), runnerId: matchedRunner?.id ?? selectedRunnerId ?? null }
+      : null,
+  );
+  let fileRepoKey = $derived(
+    activeRemoteTarget ? remoteFileTargetKey(activeRemoteTarget) : $currentRepoPath,
+  );
+
   const repoFileLoader = createRepoFileTriggerLoader({
-    list: listRepoFiles,
-    peek: peekRepoListing,
+    list: async (key) => {
+      const target = activeRemoteTarget;
+      if (target && remoteFileTargetKey(target) === key) {
+        const res = await maviClient.listRemoteFiles(target.host, target.dir, target.runnerId ?? null);
+        remoteFilesCache.set(key, res.files);
+        return res.files;
+      }
+      return listRepoFiles(key);
+    },
+    peek: (key) => {
+      const target = activeRemoteTarget;
+      if (target && remoteFileTargetKey(target) === key) {
+        return remoteFilesCache.get(key) ?? null;
+      }
+      return peekRepoListing(key);
+    },
     describeError: (err) => describeError(err, "files"),
     onChange: (state) => {
       repoFiles = state.files;
@@ -293,11 +340,11 @@
   });
 
   function ensureRepoFiles() {
-    repoFileLoader.ensure($currentRepoPath);
+    repoFileLoader.ensure(fileRepoKey);
   }
 
   function retryRepoFiles() {
-    repoFileLoader.retry($currentRepoPath);
+    repoFileLoader.retry(fileRepoKey);
   }
 
   let requestedCatalogs = false;
@@ -365,7 +412,7 @@
   );
 
   function refreshActiveCatalog() {
-    if (agent !== "acp") void loadAgentModels(agent, true);
+    if (agent !== "acp" && agent !== "manvi") void loadAgentModels(agent, true);
   }
 
   let rawTrigger = $derived(detectTrigger(message, caret));
@@ -380,7 +427,7 @@
 
   let activeTrigger = $derived(triggerSuppressed ? null : rawTrigger);
   $effect(() => {
-    repoFileLoader.syncRepo($currentRepoPath);
+    repoFileLoader.syncRepo(fileRepoKey);
     if (!activeTrigger) return;
     if (activeTrigger.kind === "@") ensureRepoFiles();
     else if (activeTrigger.kind === "&") ensureAgentCatalogs();
@@ -542,7 +589,7 @@
         mode,
         attachments: [...attachments],
       });
-      if (agent === "codex" || agent === "acp") newThreadProviders.set(key, { backend: agent, launcherId, model });
+      if (agent === "codex" || agent === "acp" || agent === "manvi") newThreadProviders.set(key, { backend: agent, launcherId, model });
       else newThreadProviders.delete(key);
     } else if (composerDraftStore.has(key)) {
       composerDraftStore.delete(key);
@@ -579,6 +626,8 @@
 
   onMount(() => {
     void maviClient.sshHosts().then((list) => (hosts = list)).catch(() => (hosts = []));
+    void listRunners().then((list) => (runners = list)).catch(() => (runners = []));
+    void listRunnerApprovals().then((list) => (approvals = list)).catch(() => (approvals = null));
     void acpLaunchers.load();
     if (message) fit();
     // A joined draft says this under its message.
@@ -679,7 +728,7 @@
     agent = opt.agent;
     launcherId = opt.launcherId ?? null;
     model = opt.model ?? defaultModelOf(opt.agent);
-    if (opt.agent !== "claude") {
+    if (opt.agent === "agy") {
       where = "local";
       acknowledged = false;
     }
@@ -718,8 +767,7 @@
     agent = nextAgent;
     launcherId = nextAgent === "acp" ? nextLauncher : null;
     model = defaultModelOf(nextAgent);
-    // Only Claude Code runs over ssh.
-    if (nextAgent !== "claude") where = "local";
+    if (nextAgent === "agy") where = "local";
     acknowledged = false;
   }
 
@@ -727,14 +775,39 @@
     probing = true;
     error = null;
     try {
+      const runnerId = matchedRunner?.id ?? selectedRunnerId ?? null;
+      const backend = agent !== "agy" ? agent : null;
       const answer = await checkRemote(
         () => ({ host: host.trim(), dir: dir.trim() }),
-        (h, d) => maviClient.sshProbe(h, d),
+        (h, d) => maviClient.sshProbe(h, d, runnerId, backend),
       );
       if (answer && "probe" in answer) probe = answer.probe;
       else if (answer) error = answer.error;
     } finally {
       probing = false;
+    }
+  }
+
+  async function pinHostKeyAndProbe() {
+    const h = host.trim();
+    const rawKey = hostPublicKey.trim();
+    if (!h || pinningHostKey) return;
+    pinningHostKey = true;
+    error = null;
+    try {
+      const { hostPublicKey: key, hostCaLine } = rawKey
+        ? routeAddRunnerHostKey(rawKey)
+        : { hostPublicKey: undefined, hostCaLine: undefined };
+      const added = await addRunner(h, undefined, key, hostCaLine);
+      selectedRunnerId = added.id;
+      runners = [...runners.filter((r) => r.id !== added.id), added];
+      await probeRunner(added.id);
+      hostPublicKey = "";
+      await check();
+    } catch (e) {
+      error = e instanceof Error ? e.message : String(e);
+    } finally {
+      pinningHostKey = false;
     }
   }
 
@@ -916,9 +989,11 @@
       local: where === "local" || !supportsSsh,
       host: host.trim(),
       dir: dir.trim(),
+      runnerId: matchedRunner?.id ?? selectedRunnerId ?? undefined,
+      signinAccount: signinAccount.trim() || undefined,
       mode: startMode,
       acknowledged: startMode === "bypass" ? acknowledged : false,
-      model: agent === "acp" ? undefined : model.trim() || undefined,
+      model: agent === "acp" || agent === "manvi" ? undefined : model.trim() || undefined,
       effort: agent === "claude" && effort ? effort : undefined,
       newWorktree,
       keepAgyModel: agyModelDiffersFromDefault && applyAgyModelAsDefault,
@@ -961,7 +1036,13 @@
       const key = await maviStore.create({
         target: chosen.local
           ? { kind: "local", repoPath: repoPath! }
-          : { kind: "ssh", host: chosen.host, dir: chosen.dir },
+          : {
+              kind: "ssh",
+              host: chosen.host,
+              dir: chosen.dir,
+              ...(chosen.runnerId ? { runnerId: chosen.runnerId } : {}),
+              ...(chosen.signinAccount ? { signinAccount: chosen.signinAccount } : {}),
+            },
         backend: chosen.agent,
         ...(chosen.launcherId ? { launcherId: chosen.launcherId } : {}),
         mode: chosen.mode,
@@ -1238,6 +1319,7 @@
                 <div class="flex flex-col gap-0.5" role="group" aria-label="Agent">
                   {@render agentChoice("claude", null, "Claude Code")}
                   {@render agentChoice("codex", null, "Codex")}
+                  {@render agentChoice("manvi", null, "Manvi")}
                   {@render agentChoice("agy", null, "Antigravity")}
                   {#each acpLaunchers.profiles as profile (profile.id)}
                     {@render agentChoice("acp", profile.id, profile.label, profile.binary)}
@@ -1248,7 +1330,7 @@
                 </div>
 
 
-                {#if agent !== "acp"}
+                {#if agent !== "acp" && agent !== "manvi"}
                   <div class="flex items-center justify-between gap-2 px-1">
                     <span class="gp-label">Models</span>
                     <button
@@ -1363,7 +1445,7 @@
             data-testid="mavi-start-target-pill"
             onclick={() => togglePopover("target")}
           >
-            {#if where === "ssh" && agent === "claude"}
+            {#if where === "ssh" && supportsSsh}
               <Server size={12} class="text-textMuted" aria-hidden="true" />
               <span class="text-textPrimary truncate max-w-36">{host.trim() || "SSH host"}</span>
             {:else}
@@ -1391,9 +1473,6 @@
               aria-label="Where the agent runs"
             >
               <div class="p-2.5 flex flex-col gap-2.5">
-                {#if agent === "codex" || agent === "acp"}
-                  <p class="text-micro text-textMuted px-1">{agentName} threads run on this computer. Only Claude Code runs on an SSH host.</p>
-                {/if}
                 <div class="gp-segmented w-full" data-size="sm" role="group" aria-label="Target environment">
                   <button
                     type="button"
@@ -1538,7 +1617,7 @@
     <p class="gp-notice gp-notice-error text-meta w-full mx-0" role="alert">{error}</p>
   {/if}
 
-  {#if where === "ssh" && agent === "claude"}
+  {#if where === "ssh" && supportsSsh}
     <div class="mavi-ssh w-full flex flex-col gap-2.5 px-1">
       {#if attachments.some((a) => a.kind === "directory")}
         <p class="gp-notice text-meta w-full mx-0" data-tone="warn" role="status">
@@ -1550,6 +1629,27 @@
           Attached files are copied to a private temporary directory on the host and removed when the thread ends.
         </p>
       {/if}
+      {#if runners.length > 0}
+        <label class="grid gap-1 min-w-0">
+          <span class="gp-label">Registered runner</span>
+          <select
+            class="gp-select text-meta w-full"
+            data-testid="mavi-ssh-runner-select"
+            value={matchedRunner?.id ?? ""}
+            onchange={(e) => {
+              const id = (e.currentTarget as HTMLSelectElement).value;
+              selectedRunnerId = id || null;
+              const picked = runners.find((r) => r.id === id);
+              if (picked) host = picked.alias;
+            }}
+          >
+            <option value="">Custom SSH host</option>
+            {#each runners as r (r.id)}
+              <option value={r.id}>{r.label} ({r.alias})</option>
+            {/each}
+          </select>
+        </label>
+      {/if}
       <div class="mavi-ssh-fields grid gap-2.5">
         <label class="grid gap-1 min-w-0">
           <span class="gp-label">Host</span>
@@ -1557,6 +1657,10 @@
             class="gp-field w-full"
             list="mavi-ssh-hosts"
             bind:value={host}
+            oninput={() => {
+              const found = runners.find((r) => r.alias === host.trim());
+              selectedRunnerId = found?.id ?? null;
+            }}
             placeholder="devbox or me@devbox.lan"
             autocomplete="off"
             spellcheck="false"
@@ -1570,6 +1674,21 @@
           <input class="gp-field font-mono w-full" bind:value={dir} placeholder="~/code/app" spellcheck="false" />
         </label>
       </div>
+      {#if signinChoices.length > 0}
+        <label class="grid gap-1 min-w-0">
+          <span class="gp-label">Mac sign-in account</span>
+          <select
+            class="gp-select text-meta w-full"
+            data-testid="mavi-ssh-signin-account"
+            bind:value={signinAccount}
+          >
+            <option value="">Default Mac sign-in</option>
+            {#each signinChoices as account (account)}
+              <option value={account}>{account}</option>
+            {/each}
+          </select>
+        </label>
+      {/if}
       <div class="flex flex-wrap items-center gap-2.5">
         <button type="button" class="gp-btn" disabled={!host.trim() || probing} onclick={check}>
           {#if probing}<LoaderCircle size={12} class="animate-spin" aria-hidden="true" />{/if} Check connection
@@ -1582,8 +1701,35 @@
           </span>
         {/if}
       </div>
+      {#if probe?.kind === "host_key" || (host.trim() && !matchedRunner)}
+        <div class="rounded-lg border border-border bg-surface/60 p-2.5 flex flex-col gap-2" data-testid="mavi-ssh-hostkey-recovery">
+          <p class="text-micro text-textMuted">
+            Scan and confirm this host's <code>SHA256:</code> fingerprint via RunnerService, or paste a public key / <code>@cert-authority</code> line to pin it without TOFU.
+          </p>
+          <div class="flex items-center gap-2">
+            <input
+              class="gp-field font-mono flex-1 min-w-0"
+              data-size="sm"
+              bind:value={hostPublicKey}
+              placeholder="Optional: ssh-ed25519 AAAA… or @cert-authority host …"
+              aria-label="Host public key"
+              spellcheck="false"
+            />
+            <button
+              type="button"
+              class="gp-btn shrink-0"
+              data-size="sm"
+              disabled={!host.trim() || pinningHostKey}
+              onclick={pinHostKeyAndProbe}
+            >
+              {#if pinningHostKey}<LoaderCircle size={11} class="animate-spin" aria-hidden="true" />{/if}
+              {hostPublicKey.trim() ? "Pin host key & probe" : "Trust & register runner"}
+            </button>
+          </div>
+        </div>
+      {/if}
       <p class="text-micro text-textMuted leading-relaxed">
-        Uses your ssh config, keys and known hosts. The agent runs on the host for as long as this connection lasts; if it drops, resume the thread to continue the conversation.
+        Uses RunnerService pinned host keys, ssh config, and keys. The agent runs on the host for as long as this connection lasts; if it drops, resume the thread to continue the conversation.
       </p>
     </div>
   {/if}

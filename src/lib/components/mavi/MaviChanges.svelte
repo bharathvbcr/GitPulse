@@ -25,9 +25,11 @@
   import ExternalLink from "@lucide/svelte/icons/external-link";
   import GitCompareArrows from "@lucide/svelte/icons/git-compare-arrows";
   import Pencil from "@lucide/svelte/icons/pencil";
+  import Eye from "@lucide/svelte/icons/eye";
   import PanelRightClose from "@lucide/svelte/icons/panel-right-close";
   import { changedTurns, collectChanges, describeCode, parsePatch, type ChangeScope, type FileChange } from "../../mavi/changes";
   import { maviClient } from "../../mavi/client";
+  import type { RemoteFileTarget } from "../../mavi/composerTriggers";
   import { maviStore } from "../../mavi/store.svelte";
   import type { MaviHunk, ThreadState } from "../../mavi/types";
   import MaviHunks from "./MaviHunks.svelte";
@@ -38,6 +40,7 @@
   let {
     thread,
     root,
+    remoteTarget = null,
     threadKey = null,
     sessionId,
     focus = $bindable(null),
@@ -46,6 +49,8 @@
   }: {
     thread: ThreadState;
     root: string | null;
+    /** SSH host/dir target when the thread runs remotely, enabling remote preview and diff. */
+    remoteTarget?: RemoteFileTarget | null;
     /** The thread shown, so review comments made in Diff can come back to it. */
     threadKey?: string | null;
     sessionId: string | null;
@@ -73,6 +78,9 @@
    * the last turn that moved the file, so a later turn reads it again.
    */
   let fetched = $state<Record<string, { hunks: MaviHunk[]; binary: boolean; truncated: boolean } | { error: string } | "loading">>({});
+  let remotePreviews = $state<Record<string, { content: string; truncated: boolean } | { error: string } | "loading">>({});
+  let openRemotePreviews = $state<Record<string, boolean>>({});
+  let openRemoteDiffs = $state<Record<string, boolean>>({});
 
   $effect(() => {
     // A new focus from the timeline opens that file and the turn it is in.
@@ -119,6 +127,36 @@
   }
 
   let canOpen = $derived(Boolean(root));
+  let canInspectRemote = $derived(!root && Boolean(remoteTarget));
+
+  async function toggleRemotePreview(change: FileChange) {
+    if (!remoteTarget) return;
+    const key = patchKey(change);
+    const nextOpen = !openRemotePreviews[key];
+    openRemotePreviews[key] = nextOpen;
+    if (!nextOpen || remotePreviews[key] !== undefined) return;
+    remotePreviews[key] = "loading";
+    try {
+      const res = await maviClient.readRemoteFile(
+        remoteTarget.host,
+        remoteTarget.dir,
+        change.path,
+        remoteTarget.runnerId,
+      );
+      remotePreviews[key] = { content: res.content, truncated: res.truncated };
+    } catch (e) {
+      remotePreviews[key] = { error: e instanceof Error ? e.message : String(e) };
+    }
+  }
+
+  async function toggleRemoteDiff(change: FileChange) {
+    const key = patchKey(change);
+    const nextOpen = !openRemoteDiffs[key];
+    openRemoteDiffs[key] = nextOpen;
+    if (nextOpen) {
+      await loadPatch(change);
+    }
+  }
 
   function firstChangedLine(change: FileChange): number | undefined {
     const editHunk = change.edits.flatMap((e) => (e.fromInput ? [] : e.hunks))[0];
@@ -321,6 +359,65 @@
                     <Pencil size={11} aria-hidden="true" /> Open in editor
                   </button>
                 </div>
+              {:else if canInspectRemote}
+                {@const key = patchKey(change)}
+                {@const preview = remotePreviews[key]}
+                {@const remotePatch = fetched[key]}
+                <div class="mt-2.5 flex flex-wrap items-center gap-1.5">
+                  <button
+                    type="button"
+                    class="gp-btn"
+                    data-variant="ghost"
+                    data-size="sm"
+                    data-testid="mavi-change-preview-remote"
+                    onclick={() => void toggleRemotePreview(change)}
+                  >
+                    <Eye size={11} aria-hidden="true" /> {openRemotePreviews[key] ? "Hide preview" : "Preview file"}
+                  </button>
+                  <button
+                    type="button"
+                    class="gp-btn"
+                    data-variant="ghost"
+                    data-size="sm"
+                    data-testid="mavi-change-diff-remote"
+                    disabled={!sessionId}
+                    onclick={() => void toggleRemoteDiff(change)}
+                  >
+                    <GitCompareArrows size={11} aria-hidden="true" /> {openRemoteDiffs[key] ? "Hide diff" : "View diff"}
+                  </button>
+                </div>
+                {#if openRemotePreviews[key]}
+                  <div class="mt-2 rounded-lg bg-background/60 p-2" data-testid="mavi-remote-preview-drawer">
+                    {#if preview === "loading" || preview === undefined}
+                      <p class="text-meta text-textMuted">Reading remote file…</p>
+                    {:else if "error" in preview}
+                      <p class="text-meta text-danger" role="alert">{preview.error}</p>
+                    {:else}
+                      <pre class="text-micro font-mono text-textPrimary overflow-x-auto max-h-64 whitespace-pre">{preview.content}</pre>
+                      {#if preview.truncated}
+                        <p class="text-micro text-textMuted mt-1">Preview truncated at 256 KiB.</p>
+                      {/if}
+                    {/if}
+                  </div>
+                {/if}
+                {#if openRemoteDiffs[key] && change.attributed}
+                  <div class="mt-2" data-testid="mavi-remote-diff-drawer">
+                    {#if remotePatch === "loading" || remotePatch === undefined}
+                      <p class="text-meta text-textMuted">Reading remote diff…</p>
+                    {:else if "error" in remotePatch}
+                      <p class="text-meta text-danger" role="alert">{remotePatch.error}</p>
+                    {:else if remotePatch.binary}
+                      <p class="text-meta text-textMuted">A binary file changed.</p>
+                    {:else if remotePatch.hunks.length === 0}
+                      <p class="text-meta text-textMuted">No textual difference against HEAD.</p>
+                    {:else}
+                      <MaviHunks hunks={remotePatch.hunks} maxLines={400} />
+                      {#if remotePatch.truncated}
+                        <p class="text-micro text-textMuted mt-1.5">The patch was cut at 256 KiB.</p>
+                      {/if}
+                    {/if}
+                  </div>
+                {/if}
               {/if}
             </div>
           {/if}

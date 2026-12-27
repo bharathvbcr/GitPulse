@@ -130,6 +130,9 @@ pub struct CodexLaunchConfig {
     pub program: PathBuf,
     pub args: Vec<String>,
     pub cwd: PathBuf,
+    /// Optional local directory to spawn `program` in (e.g. for SSH transport),
+    /// while `cwd` remains the logical working directory sent to `thread/start`.
+    pub spawn_cwd: Option<PathBuf>,
     pub approval_policy: CodexApprovalPolicy,
     pub sandbox_mode: CodexSandboxMode,
     pub rpc_timeout: Duration,
@@ -150,6 +153,7 @@ impl CodexLaunchConfig {
             program: PathBuf::from("codex"),
             args: vec!["app-server".to_string()],
             cwd: cwd.into(),
+            spawn_cwd: None,
             approval_policy: CodexApprovalPolicy::OnRequest,
             sandbox_mode: CodexSandboxMode::WorkspaceWrite,
             rpc_timeout: Duration::from_secs(15),
@@ -363,7 +367,7 @@ impl CodexAppServerClient {
     pub(super) fn launch_command(config: &CodexLaunchConfig) -> Command {
         let mut cmd = Command::new(&config.program);
         cmd.args(&config.args)
-            .current_dir(&config.cwd)
+            .current_dir(config.spawn_cwd.as_deref().unwrap_or(&config.cwd))
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::null());
