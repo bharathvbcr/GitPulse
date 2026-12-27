@@ -1,13 +1,23 @@
 // SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
+import fs from "node:fs";
+import path from "node:path";
 import { describe, expect, it } from "vitest";
 import {
+  MAX_MAVI_ENTRIES_KEPT,
   ControlPlaneClient,
   type ControlPlaneTransport,
   type EncryptedTunnelSocket,
 } from "../src/client/ControlPlaneClient";
-import type { MaviThreadSummary, MaviWireEntry, SignedApprovalDecision } from "../src/protocol/types";
+import { TunnelFrameLostError } from "../src/client/noiseRelayTransport";
+import type {
+  ApprovalTicket,
+  MaviThreadSummary,
+  MaviWireEntry,
+  SignedApprovalDecision,
+} from "../src/protocol/types";
+import { answeredRequests, maviPermissionTicket, parseMaviLine } from "../src/state/maviTranscript";
 
 const BASE_NOW = 1_770_000_000_000;
 
@@ -51,6 +61,24 @@ function makeValidSignedDecision(
   };
 }
 
+function makeTicket(overrides: Partial<ApprovalTicket> = {}): ApprovalTicket {
+  return {
+    ticket_id: "perm-1",
+    host_id: "host-1",
+    session_id: "s",
+    dedup_key: "s:a",
+    harness: "claude",
+    channel: "presence_gated_hook",
+    tool_name: "Bash",
+    tool_input: { command: "ls" },
+    cwd: "/workspace/repo",
+    input_sha256: "a".repeat(64),
+    issued_at: Math.floor(BASE_NOW / 1000),
+    expires_at: Math.floor(BASE_NOW / 1000) + 600,
+    ...overrides,
+  };
+}
+
 function createHarness() {
   const sent: Record<string, unknown>[] = [];
   const sockets: EncryptedTunnelSocket[] = [];
@@ -85,7 +113,8 @@ function createHarness() {
     clearTimer: () => {},
   });
 
-  const openAndSnapshot = (epoch = 1, seq = 1) => {
+  // `chat` is the host's switch, which is off unless its snapshot says so.
+  const openAndSnapshot = (epoch = 1, seq = 1, chat = true, tickets: unknown[] = []) => {
     currentSocket?.onopen?.();
     currentSocket?.onmessage?.({
       data: JSON.stringify({
@@ -94,13 +123,16 @@ function createHarness() {
         host_epoch: epoch,
         seq,
         sessions: [],
-        open_approvals: [],
+        open_approvals: tickets,
+        ...(chat ? { mavi_chat_enabled: true } : {}),
         generated_at_ms: clock,
       }),
       seq,
       hostEpoch: epoch,
     });
   };
+
+  const emitError = (error: unknown) => currentSocket?.onerror?.(error);
 
   const emitFromHost = (event: Record<string, unknown>, seq?: number) => {
     currentSocket?.onmessage?.({
@@ -116,6 +148,7 @@ function createHarness() {
     sockets,
     openAndSnapshot,
     emitFromHost,
+    emitError,
     advanceClock: (ms: number) => {
       clock += ms;
     },
@@ -215,7 +248,7 @@ describe("ControlPlaneClient Mavi chat bridge", () => {
     expect(await interruptPromise).toMatchObject({ ok: true });
   });
 
-  it("enforces Opus P0-4 hardware P-256 validation on answerMaviPermission", async () => {
+  it("refuses an answer that carries more than a signed decision", async () => {
     const h = createHarness();
     h.client.connect();
     h.openAndSnapshot();
@@ -343,5 +376,214 @@ describe("ControlPlaneClient Mavi chat bridge", () => {
     expect(transcript).toHaveLength(20);
     expect(transcript.map((e) => e.seq)).toEqual(allEntries.map((e) => e.seq));
     expect(h.client.getState().maviCursors["mavi-1"]).toBe(20);
+  });
+
+  it("asks for nothing and keeps nothing while the host has chats off", async () => {
+    const h = createHarness();
+    h.client.connect();
+    h.openAndSnapshot(1, 1, false);
+    const before = h.sent.length;
+    const c = h.client;
+    for (const attempt of [
+      () => c.listMaviThreads(),
+      () => c.startMaviThread({ repo_path: "/r", mode: "ask" }),
+      () => c.replayMaviEvents("mavi-1"),
+      () => c.sendMaviTurn("mavi-1", "hi"),
+      () => c.interruptMaviTurn("mavi-1"),
+      () => c.answerMaviPermission("mavi-1", "perm-1", makeValidSignedDecision()),
+      () => c.fetchMaviFileDiff("mavi-1", "a"),
+    ]) {
+      await expect(attempt()).rejects.toThrow(/turned off on the desktop/);
+    }
+    expect(h.sent).toHaveLength(before);
+    const line = { seq: 1, line: "{}", at_ms: 1 };
+    h.emitFromHost({ type: "mavi_event_batch", thread_id: "mavi-1", entries: [line] });
+    h.emitFromHost({ type: "mavi_status_update", summary: makeThreadSummary() });
+    expect(c.getState()).toMatchObject({ maviThreads: [], maviTranscripts: {} });
+  });
+
+  it("forgets chats when the host turns them off or restarts", () => {
+    const h = createHarness();
+    h.client.connect();
+    const fill = () =>
+      h.emitFromHost({
+        type: "mavi_event_batch",
+        thread_id: "mavi-1",
+        entries: [{ seq: 1, line: "{}", at_ms: 1 }],
+      });
+    h.openAndSnapshot(1, 1);
+    fill();
+    h.openAndSnapshot(1, 2, false);
+    expect(h.client.getState().maviTranscripts).toEqual({});
+    h.openAndSnapshot(1, 3);
+    fill();
+    expect(Object.keys(h.client.getState().maviTranscripts)).toEqual(["mavi-1"]);
+    // Entry numbers start over with the host's epoch.
+    h.openAndSnapshot(2, 1);
+    expect(h.client.getState()).toMatchObject({ maviTranscripts: {}, maviCursors: {} });
+  });
+
+  it("does not take the first live entries of a thread for its beginning", () => {
+    const h = createHarness();
+    h.client.connect();
+    h.openAndSnapshot();
+    h.emitFromHost({
+      type: "mavi_event_batch",
+      thread_id: "mavi-1",
+      entries: [{ seq: 50, line: "{}", at_ms: 1 }],
+    });
+    void h.client.replayMaviEvents("mavi-1").catch(() => {});
+    expect(h.sent.filter((m) => m.type === "mavi_events_req").map((m) => m.after_seq)).toEqual([0]);
+  });
+
+  it("reads from before the hole when frames were lost", () => {
+    const h = createHarness();
+    h.client.connect();
+    h.openAndSnapshot();
+    const batch = (...seqs: number[]) =>
+      h.emitFromHost({
+        type: "mavi_event_batch",
+        thread_id: "mavi-1",
+        entries: seqs.map((seq) => ({ seq, line: "{}", at_ms: 1 })),
+      });
+    void h.client.replayMaviEvents("mavi-1").catch(() => {});
+    const first = h.sent.find((m) => m.type === "mavi_events_req")!;
+    h.emitFromHost({
+      type: "mavi_events_resp",
+      request_id: first.request_id,
+      thread_id: "mavi-1",
+      entries: [{ seq: 1, line: "{}", at_ms: 1 }],
+      next_seq: 1,
+    });
+    // 2 and 3 are lost, 4 arrives, and only then is the loss noticed.
+    batch(4);
+    h.emitError(new TunnelFrameLostError("lost"));
+    batch(5);
+    expect(h.client.getState().maviCursors["mavi-1"]).toBe(1);
+    return Promise.resolve()
+      .then(() => Promise.resolve())
+      .then(() => new Promise((done) => setTimeout(done, 0)))
+      .then(() => {
+        h.openAndSnapshot(1, 9);
+        const asked = h.sent.filter((m) => m.type === "mavi_events_req");
+        expect(asked.at(-1)!.after_seq).toBe(1);
+        expect(asked).toHaveLength(2);
+      });
+  });
+
+  it("sends no answer signed for another request, host or input", async () => {
+    const h = createHarness();
+    h.client.connect();
+    h.openAndSnapshot(1, 1, true, [makeTicket()]);
+    for (const other of [
+      { ticket_id: "perm-2" },
+      { host_id: "host-2" },
+      { input_sha256: "b".repeat(64) },
+    ]) {
+      await expect(
+        h.client.answerMaviPermission("mavi-1", "perm-1", makeValidSignedDecision(other)),
+      ).rejects.toThrow(/another request/);
+    }
+    expect(h.sent.some((m) => m.type === "mavi_answer_req")).toBe(false);
+  });
+
+  it("refuses a diff of absurdly many parts and one that changed midway", async () => {
+    const h = createHarness();
+    h.client.connect();
+    h.openAndSnapshot();
+    const answer = (index: number, total: number) =>
+      h.emitFromHost({
+        type: "mavi_file_diff_resp",
+        request_id: h.sent.filter((m) => m.type === "mavi_file_diff_req").at(-1)!.request_id,
+        thread_id: "mavi-1",
+        path: "a",
+        patch: "+x",
+        chunk_index: index,
+        total_chunks: total,
+        truncated: false,
+      });
+    const huge = h.client.fetchMaviFileDiff("mavi-1", "a");
+    answer(0, 1_000_000_000);
+    await expect(huge).rejects.toThrow(/cannot show/);
+
+    const changed = h.client.fetchMaviFileDiff("mavi-1", "a");
+    answer(0, 2);
+    await new Promise((done) => setTimeout(done, 0));
+    answer(1, 3);
+    await expect(changed).rejects.toThrow(/changed/);
+  });
+
+  it("keeps a bounded transcript", () => {
+    const h = createHarness();
+    h.client.connect();
+    h.openAndSnapshot();
+    h.emitFromHost({
+      type: "mavi_event_batch",
+      thread_id: "mavi-1",
+      entries: Array.from({ length: MAX_MAVI_ENTRIES_KEPT + 5 }, (_, i) => ({
+        seq: i + 1,
+        line: "{}",
+        at_ms: 1,
+      })),
+    });
+    const kept = h.client.getState().maviTranscripts["mavi-1"]!;
+    expect(kept).toHaveLength(MAX_MAVI_ENTRIES_KEPT);
+    expect(kept.at(-1)!.seq).toBe(MAX_MAVI_ENTRIES_KEPT + 5);
+  });
+});
+
+describe("ControlPlaneContext", () => {
+  // The provider needs React Native to run, so this reads its source.
+  it("does not renew the chat functions when the state changes", () => {
+    const src = fs.readFileSync(
+      path.resolve(__dirname, "../src/state/ControlPlaneContext.tsx"),
+      "utf8",
+    );
+    // The chat screen replays from an effect that depends on these functions.
+    expect(src).toContain("const mavi = useMemo(() => maviActions(client), [client]);");
+    expect(src.slice(src.indexOf("const value = useMemo"))).not.toMatch(/Mavi\w*: \(/);
+  });
+});
+
+describe("Mavi transcript lines", () => {
+  // What the desktop records from a real Claude Code session.
+  const fixture = fs
+    .readFileSync(
+      path.resolve(__dirname, "../../../src/lib/mavi/__fixtures__/allow-edit.jsonl"),
+      "utf8",
+    )
+    .trim()
+    .split("\n")
+    .map((line, i): MaviWireEntry => ({ seq: i + 1, line, at_ms: 1 }));
+
+  it("reads the desktop's own lines", () => {
+    const lines = fixture.flatMap((e) => parseMaviLine(e) ?? []);
+    expect(lines[0]).toMatchObject({ kind: "user", body: expect.stringContaining("Edit tool") });
+    expect(lines).toContainEqual({
+      kind: "assistant",
+      title: "Mavi",
+      body: "Done. I added a line `world` to the end of `a.txt`, after the existing `hello` line.",
+    });
+    expect(lines.some((l) => l.kind === "tool" && l.title === "Edit")).toBe(true);
+    // Bookkeeping lines are not shown as raw JSON.
+    expect(lines.filter((l) => l.body.includes("session_id"))).toEqual([]);
+  });
+
+  it("offers an answer only for the host's own open ticket", () => {
+    const request = fixture.map((e) => parseMaviLine(e)).find((l) => l?.kind === "permission")!;
+    const id = request.permissionRequestId!;
+    expect(request.title).toContain("Edit");
+    expect(answeredRequests(fixture).has(id)).toBe(true);
+    const ticket = makeTicket({ ticket_id: id });
+    expect(maviPermissionTicket(request, [ticket], "host-1")).toBe(ticket);
+    expect(maviPermissionTicket(request, [ticket], "host-2")).toBeUndefined();
+    expect(maviPermissionTicket(request, [ticket], null)).toBeUndefined();
+    expect(maviPermissionTicket(request, [makeTicket()], "host-1")).toBeUndefined();
+  });
+
+  it("shows a line it does not know without guessing a request from it", () => {
+    const odd = parseMaviLine({ seq: 1, line: '{"type":"permission_request","tool":"Bash"}', at_ms: 1 });
+    expect(odd?.permissionRequestId).toBeUndefined();
+    expect(parseMaviLine({ seq: 1, line: "plain text", at_ms: 1 })?.body).toBe("plain text");
   });
 });

@@ -39,6 +39,32 @@ export const KEEPALIVE_INTERVAL_MS = 20_000;
 export const LINK_DEAD_AFTER_MS = 50_000;
 /** How long the host has to answer a steering request. */
 export const STEERING_REPLY_TIMEOUT_MS = 20_000;
+/** Transcript entries kept per Mavi thread; older ones stay on the desktop. */
+export const MAX_MAVI_ENTRIES_KEPT = 2_000;
+/** Far more than the host's own cap on a diff needs. */
+export const MAX_MAVI_DIFF_CHUNKS = 64;
+const MAX_MAVI_REPLAY_PAGES = 64;
+/** Mavi state of a phone that has heard nothing about chats, or may not. */
+const NO_MAVI = { maviThreads: [], maviTranscripts: {}, maviCursors: {} } as const;
+
+type ReplyKind =
+  | "preview"
+  | "confirm"
+  | "mavi_list"
+  | "mavi_start"
+  | "mavi_events"
+  | "mavi_send"
+  | "mavi_interrupt"
+  | "mavi_answer"
+  | "mavi_file_diff";
+/** Requests that may have taken effect although no answer came back. */
+const ACTING_REPLIES: ReadonlySet<string> = new Set([
+  "confirm",
+  "mavi_start",
+  "mavi_send",
+  "mavi_interrupt",
+  "mavi_answer",
+]);
 /** Close code for a tunnel this client gives up on (the app range, 4000 to 4999). */
 const CLOSE_LINK_LOST = 4000;
 
@@ -86,6 +112,8 @@ export interface ControlPlaneState {
   readonly banners: readonly BannerAlert[];
   /** Tickets with a signed decision the host has not settled yet. */
   readonly undeliveredDecisions: readonly string[];
+  /** Whether the host's last snapshot said a phone may use Mavi chat. */
+  readonly maviChatEnabled: boolean;
   /** Mavi chat threads known on the host, sorted newest-first. */
   readonly maviThreads: readonly MaviThreadSummary[];
   /** Monotonic per-thread Mavi transcript entries keyed by thread id. */
@@ -222,9 +250,8 @@ const INITIAL_STATE: ControlPlaneState = {
   pairedDevices: [],
   banners: [],
   undeliveredDecisions: [],
-  maviThreads: [],
-  maviTranscripts: {},
-  maviCursors: {},
+  maviChatEnabled: false,
+  ...NO_MAVI,
 };
 
 /**
@@ -264,6 +291,13 @@ export class ControlPlaneClient {
   private closedByUser = false;
   private bannerCounter = 0;
   private requestCounter = 0;
+  /** The epoch the Mavi state belongs to: a restarted host reuses numbers. */
+  private maviEpoch = 0;
+  /** Per Mavi thread, the last entry a replay answer reached without a hole. */
+  private maviConfirmed = new Map<string, number>();
+  private maviReplays = new Map<string, Promise<MaviWireEntry[]>>();
+  /** Frames were lost: live entries move no cursor until a replay has run. */
+  private maviHole = false;
 
   private readonly now: () => number;
   private readonly random: () => number;
@@ -366,6 +400,10 @@ export class ControlPlaneClient {
       // A frame that did not decrypt is a hole in the event stream. Anything
       // else either closes the socket (onclose handles it) or was refused.
       if (!(error instanceof TunnelFrameLostError)) return;
+      // What was lost may have been chat entries, and later ones may already
+      // have moved a cursor past them. The next replay starts before the hole.
+      this.maviHole = true;
+      this.setState({ maviCursors: Object.fromEntries(this.maviConfirmed) });
       if (this.state.resyncing) {
         // The snapshot on its way may be older than what was lost, or may
         // itself be what is late, so it cannot be the last word.
@@ -548,7 +586,7 @@ export class ControlPlaneClient {
   /** Lists all Mavi threads known to the host (`cmd_mavi_list`). */
   async listMaviThreads(): Promise<MaviThreadSummary[]> {
     const requestId = this.nextRequestId("mavi-list");
-    const resp = await this.request<{
+    const resp = await this.requestMavi<{
       threads: MaviThreadSummary[];
       error?: string;
     }>("mavi_list", requestId, {
@@ -564,7 +602,7 @@ export class ControlPlaneClient {
   /** Starts a Mavi thread in a trusted local repository (`cmd_mavi_start`). */
   async startMaviThread(params: MaviStartParams): Promise<MaviThreadSummary> {
     const requestId = this.nextRequestId("mavi-start");
-    const resp = await this.request<{
+    const resp = await this.requestMavi<{
       thread?: MaviThreadSummary;
       error?: string;
     }>("mavi_start", requestId, {
@@ -585,20 +623,28 @@ export class ControlPlaneClient {
   }
 
   /**
-   * Replays kept Mavi transcript entries after `afterSeq` (`cmd_mavi_events`),
-   * looping across `< 64 KiB` chunks while `has_more` is true and advancing the
-   * per-thread monotonic cursor.
+   * Reads the kept transcript entries after `afterSeq` (`cmd_mavi_events`),
+   * page by page. One replay runs per thread; a second caller gets the same one.
    */
-  async replayMaviEvents(threadId: string, afterSeq?: number): Promise<MaviWireEntry[]> {
+  replayMaviEvents(threadId: string, afterSeq?: number): Promise<MaviWireEntry[]> {
+    const running = this.maviReplays.get(threadId);
+    if (running) return running;
+    const replay = this.readMaviPages(threadId, afterSeq).finally(() => {
+      if (this.maviReplays.get(threadId) === replay) this.maviReplays.delete(threadId);
+    });
+    this.maviReplays.set(threadId, replay);
+    return replay;
+  }
+
+  private async readMaviPages(threadId: string, afterSeq?: number): Promise<MaviWireEntry[]> {
     let cursor = afterSeq ?? this.state.maviCursors[threadId] ?? 0;
     const collected: MaviWireEntry[] = [];
-    for (let page = 0; page < 64; page += 1) {
+    for (let page = 0; page < MAX_MAVI_REPLAY_PAGES; page += 1) {
       const requestId = this.nextRequestId("mavi-events");
-      const resp = await this.request<{
+      const resp = await this.requestMavi<{
         entries: MaviWireEntry[];
         next_seq: number;
         has_more: boolean;
-        summary?: MaviThreadSummary;
         error?: string;
       }>("mavi_events", requestId, {
         type: "mavi_events_req",
@@ -610,13 +656,13 @@ export class ControlPlaneClient {
         throw new Error(resp.error);
       }
       collected.push(...resp.entries);
-      const nextCursor = Math.max(cursor, resp.next_seq);
-      if (!resp.has_more || nextCursor === cursor) {
-        break;
+      if (!resp.has_more) return collected;
+      if (resp.next_seq <= cursor) {
+        throw new Error("The desktop did not send the rest of this chat. Sync again.");
       }
-      cursor = nextCursor;
+      cursor = resp.next_seq;
     }
-    return collected;
+    throw new Error("This chat is too long to read at once. Sync again for the rest.");
   }
 
   /** Sends a user prompt turn to a running Mavi thread (`cmd_mavi_send`). */
@@ -625,7 +671,7 @@ export class ControlPlaneClient {
     text: string,
   ): Promise<{ ok: boolean; seq?: number; error?: string }> {
     const requestId = this.nextRequestId("mavi-send");
-    const resp = await this.request<{
+    const resp = await this.requestMavi<{
       ok: boolean;
       seq?: number;
       error?: string;
@@ -644,7 +690,7 @@ export class ControlPlaneClient {
   /** Interrupts the currently running turn of a Mavi thread (`cmd_mavi_interrupt`). */
   async interruptMaviTurn(threadId: string): Promise<{ ok: boolean; error?: string }> {
     const requestId = this.nextRequestId("mavi-interrupt");
-    const resp = await this.request<{ ok: boolean; error?: string }>(
+    const resp = await this.requestMavi<{ ok: boolean; error?: string }>(
       "mavi_interrupt",
       requestId,
       {
@@ -661,8 +707,8 @@ export class ControlPlaneClient {
 
   /**
    * Answers an inline Mavi permission request (`cmd_mavi_answer`) with a
-   * hardware P-256 signed `SignedApprovalDecision`. Enforces Opus P0-4
-   * (forbids `updatedInput` and `updatedPermissions`) before transmission.
+   * hardware P-256 signed `SignedApprovalDecision`, which cannot carry
+   * `updatedInput` or `updatedPermissions`. The host verifies it again.
    */
   async answerMaviPermission(
     threadId: string,
@@ -674,8 +720,16 @@ export class ControlPlaneClient {
     if (signedDecision.expires_at * 1000 <= this.now()) {
       throw new Error("The signed Mavi permission decision has already expired.");
     }
+    const ticket = this.state.openTickets.find((t) => t.ticket_id === permissionRequestId);
+    if (
+      signedDecision.ticket_id !== permissionRequestId ||
+      signedDecision.host_id !== this.state.hostId ||
+      (ticket && ticket.input_sha256 !== signedDecision.input_sha256)
+    ) {
+      throw new Error("The signed decision is for another request, so it was not sent.");
+    }
     const requestId = this.nextRequestId("mavi-answer");
-    const resp = await this.request<{ ok: boolean; error?: string }>(
+    const resp = await this.requestMavi<{ ok: boolean; error?: string }>(
       "mavi_answer",
       requestId,
       {
@@ -700,7 +754,7 @@ export class ControlPlaneClient {
   async fetchMaviFileDiff(threadId: string, path: string): Promise<MaviFileDiffResult> {
     const fetchChunk = async (chunkIndex: number) => {
       const requestId = this.nextRequestId("mavi-diff");
-      const resp = await this.request<{
+      const resp = await this.requestMavi<{
         path: string;
         patch: string;
         chunk_index: number;
@@ -721,11 +775,18 @@ export class ControlPlaneClient {
     };
 
     const first = await fetchChunk(0);
-    const total = Math.max(1, first.total_chunks);
+    const total = first.total_chunks;
+    if (!Number.isSafeInteger(total) || total < 1 || total > MAX_MAVI_DIFF_CHUNKS) {
+      throw new Error("The desktop sent a diff this phone cannot show. Open it on the desktop.");
+    }
     const parts: string[] = [first.patch];
     let truncated = first.truncated;
     for (let idx = 1; idx < total; idx += 1) {
       const chunk = await fetchChunk(idx);
+      // Each part is read afresh, so an edit in between can change the diff.
+      if (chunk.chunk_index !== idx || chunk.total_chunks !== total) {
+        throw new Error("The file changed while its diff was being read. Open it again.");
+      }
       parts.push(chunk.patch);
       truncated = truncated || chunk.truncated;
     }
@@ -738,6 +799,8 @@ export class ControlPlaneClient {
 
   /** Applies one decoded event. Exposed for tests; the tunnel decodes first. */
   applyEvent(event: ControlPlaneEvent): void {
+    // Chats are not kept while the host has them off, whatever arrives.
+    if (event.type.startsWith("mavi_") && !this.state.maviChatEnabled) return;
     switch (event.type) {
       case "inbox_snapshot": {
         const ptyGrants = (event.pty_grants ?? []).filter(
@@ -764,15 +827,13 @@ export class ControlPlaneClient {
           ),
           pairedDevices: event.paired_devices ?? [],
         });
+        this.applyMaviSnapshot(event.mavi_chat_enabled === true, event.host_epoch);
         this.settleHeldDecisions();
         if (this.resyncAgain) {
           this.resyncAgain = false;
           this.requestInboxSnapshot();
         }
-        // Resume monotonic replay for any Mavi threads tracked before reconnect.
-        for (const [threadId, cursor] of Object.entries(this.state.maviCursors)) {
-          void this.replayMaviEvents(threadId, cursor).catch(() => {});
-        }
+        this.resumeMaviReplays();
         break;
       }
 
@@ -961,6 +1022,10 @@ export class ControlPlaneClient {
         }
         if (event.entries.length > 0 || event.next_seq > 0) {
           this.mergeMaviEntries(event.thread_id, event.entries, event.next_seq);
+          this.maviConfirmed.set(
+            event.thread_id,
+            Math.max(this.maviConfirmed.get(event.thread_id) ?? 0, event.next_seq),
+          );
         }
         this.settleReply("mavi_events", event.request_id, event);
         break;
@@ -1067,51 +1132,86 @@ export class ControlPlaneClient {
     this.setState({ maviThreads: next });
   }
 
+  private applyMaviSnapshot(enabled: boolean, epoch: number): void {
+    if (!enabled || epoch !== this.maviEpoch) {
+      this.maviConfirmed.clear();
+      this.maviReplays.clear();
+      this.setState({ ...NO_MAVI });
+    }
+    this.maviEpoch = epoch;
+    this.maviHole = false;
+    this.setState({ maviChatEnabled: enabled });
+  }
+
+  /** After a snapshot: reads what the threads already open here have missed. */
+  private resumeMaviReplays(): void {
+    if (!this.state.maviChatEnabled) return;
+    const tunnel = this.tunnelId;
+    for (const threadId of Object.keys(this.state.maviTranscripts)) {
+      this.replayMaviEvents(threadId).catch((error: unknown) => {
+        // Entries that came in meanwhile lie after what is still missing.
+        this.setState({ maviCursors: Object.fromEntries(this.maviConfirmed) });
+        // A lost link starts over with the next snapshot.
+        if (!this.isOpen() || tunnel !== this.tunnelId) return;
+        this.pushBanner({
+          severity: "warning",
+          kind: "mavi_incomplete",
+          title: "Chat May Be Incomplete",
+          message: `The phone could not read what a chat missed: ${error instanceof Error ? error.message : String(error)}`,
+        });
+      });
+    }
+  }
+
+  /**
+   * Adds entries to a transcript. `replayedTo` is where a replay answer ends.
+   * Live entries move the cursor only on from where it is: the first ones of a
+   * thread not read yet would otherwise hide everything before them.
+   */
   private mergeMaviEntries(
     threadId: string,
     incoming: readonly MaviWireEntry[],
-    explicitCursor?: number,
+    replayedTo?: number,
   ): void {
-    const existing = this.state.maviTranscripts[threadId] ?? [];
     const bySeq = new Map<number, MaviWireEntry>();
-    for (const item of existing) {
-      bySeq.set(item.seq, item);
-    }
-    let maxSeq = this.state.maviCursors[threadId] ?? 0;
-    if (explicitCursor !== undefined && explicitCursor > maxSeq) {
-      maxSeq = explicitCursor;
-    }
-    for (const item of incoming) {
-      bySeq.set(item.seq, item);
-      if (item.seq > maxSeq) {
-        maxSeq = item.seq;
-      }
-    }
+    for (const item of this.state.maviTranscripts[threadId] ?? []) bySeq.set(item.seq, item);
+    for (const item of incoming) bySeq.set(item.seq, item);
     const merged = [...bySeq.values()].sort((a, b) => a.seq - b.seq);
+
+    const known = this.state.maviCursors[threadId];
+    let cursor = known;
+    if (replayedTo !== undefined) {
+      cursor = Math.max(known ?? 0, replayedTo);
+    } else if (!this.maviHole && (known !== undefined || incoming.some((e) => e.seq === 1))) {
+      cursor = incoming.reduce((max, e) => Math.max(max, e.seq), known ?? 0);
+    }
     this.setState({
       maviTranscripts: {
         ...this.state.maviTranscripts,
-        [threadId]: merged,
+        [threadId]: merged.slice(-MAX_MAVI_ENTRIES_KEPT),
       },
-      maviCursors: {
-        ...this.state.maviCursors,
-        [threadId]: maxSeq,
-      },
+      ...(cursor !== undefined
+        ? { maviCursors: { ...this.state.maviCursors, [threadId]: cursor } }
+        : {}),
     });
+  }
+
+  private requestMavi<T>(
+    kind: ReplyKind,
+    requestId: string,
+    payload: Record<string, unknown>,
+  ): Promise<T> {
+    if (this.isOpen() && !this.state.maviChatEnabled) {
+      return Promise.reject(
+        new Error("Mavi chat from the phone is turned off on the desktop. Nothing was sent."),
+      );
+    }
+    return this.request<T>(kind, requestId, payload);
   }
 
   /** Sends a request and settles with the host's own answer, or says it is unknown. */
   private request<T>(
-    kind:
-      | "preview"
-      | "confirm"
-      | "mavi_list"
-      | "mavi_start"
-      | "mavi_events"
-      | "mavi_send"
-      | "mavi_interrupt"
-      | "mavi_answer"
-      | "mavi_file_diff",
+    kind: ReplyKind,
     requestId: string,
     payload: Record<string, unknown>,
   ): Promise<T> {
@@ -1143,16 +1243,7 @@ export class ControlPlaneClient {
   }
 
   private settleReply(
-    kind:
-      | "preview"
-      | "confirm"
-      | "mavi_list"
-      | "mavi_start"
-      | "mavi_events"
-      | "mavi_send"
-      | "mavi_interrupt"
-      | "mavi_answer"
-      | "mavi_file_diff",
+    kind: ReplyKind,
     requestId: string,
     value: unknown,
   ): void {
@@ -1171,7 +1262,7 @@ export class ControlPlaneClient {
     this.clearTimer(pending.timer);
     pending.reject(
       new Error(
-        key.startsWith("confirm:")
+        ACTING_REPLIES.has(key.slice(0, key.indexOf(":")))
           ? `${why} The message may or may not have been delivered; check the session before sending it again.`
           : why,
       ),
@@ -1290,9 +1381,8 @@ export class ControlPlaneClient {
       ptyGrants: {},
       ptyGrantSeenAtMs: {},
       undeliveredDecisions: [],
-      maviThreads: [],
-      maviTranscripts: {},
-      maviCursors: {},
+      maviChatEnabled: false,
+      ...NO_MAVI,
     });
     this.afterLinkEnded(false);
     socket?.close(1000, "revoked");

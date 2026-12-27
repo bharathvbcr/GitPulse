@@ -16,78 +16,10 @@ import {
 import { useLocalSearchParams } from "expo-router";
 import { WaylodeCrypto } from "@waylode/crypto";
 import { type MaviFileDiffResult } from "@/client/ControlPlaneClient";
-import { type MaviWireEntry } from "@/protocol/types";
+import { type ApprovalTicket } from "@/protocol/types";
 import { useControlPlane } from "@/state/ControlPlaneContext";
+import { answeredRequests, maviPermissionTicket, parseMaviLine } from "@/state/maviTranscript";
 import { colors, radii, spacing } from "@/theme/tokens";
-
-interface ParsedMaviLine {
-  readonly kind: "user" | "assistant" | "tool" | "permission" | "system";
-  readonly title: string;
-  readonly body: string;
-  readonly permissionRequestId?: string;
-  readonly toolName?: string;
-  readonly inputSha256?: string;
-  readonly toolInputJson?: string;
-}
-
-function parseMaviLine(entry: MaviWireEntry): ParsedMaviLine {
-  try {
-    const obj = JSON.parse(entry.line) as Record<string, unknown>;
-    const type = typeof obj.type === "string" ? obj.type : "system";
-    if (type === "user") {
-      return {
-        kind: "user",
-        title: "You",
-        body: typeof obj.text === "string" ? obj.text : entry.line,
-      };
-    }
-    if (type === "assistant" || type === "delta" || type === "text") {
-      const text =
-        typeof obj.text === "string"
-          ? obj.text
-          : typeof obj.content === "string"
-            ? obj.content
-            : JSON.stringify(obj);
-      return { kind: "assistant", title: "Mavi", body: text };
-    }
-    if (type === "permission" || type === "permission_request") {
-      const requestId =
-        typeof obj.request_id === "string"
-          ? obj.request_id
-          : typeof obj.id === "string"
-            ? obj.id
-            : `perm-${entry.seq}`;
-      const toolName =
-        typeof obj.tool === "string"
-          ? obj.tool
-          : typeof obj.tool_name === "string"
-            ? obj.tool_name
-            : "Tool";
-      const input = obj.input ?? obj.tool_input ?? {};
-      const toolInputJson = typeof input === "string" ? input : JSON.stringify(input, null, 2);
-      return {
-        kind: "permission",
-        title: `Permission Required: ${toolName}`,
-        body: toolInputJson,
-        permissionRequestId: requestId,
-        toolName,
-        inputSha256: typeof obj.input_sha256 === "string" ? obj.input_sha256 : "",
-        toolInputJson,
-      };
-    }
-    if (type === "tool_use" || type === "tool_result") {
-      const name = typeof obj.name === "string" ? obj.name : type;
-      return {
-        kind: "tool",
-        title: name,
-        body: typeof obj.summary === "string" ? obj.summary : JSON.stringify(obj),
-      };
-    }
-    return { kind: "system", title: type, body: entry.line };
-  } catch {
-    return { kind: "system", title: "event", body: entry.line };
-  }
-}
 
 export default function MaviChatScreen() {
   const { threadId } = useLocalSearchParams<{ threadId: string }>();
@@ -112,6 +44,15 @@ export default function MaviChatScreen() {
     () => state.maviTranscripts[decodedThreadId] ?? [],
     [state.maviTranscripts, decodedThreadId],
   );
+  const lines = useMemo(
+    () =>
+      entries.flatMap((entry) => {
+        const line = parseMaviLine(entry);
+        return line ? [{ seq: entry.seq, line }] : [];
+      }),
+    [entries],
+  );
+  const answered = useMemo(() => answeredRequests(entries), [entries]);
 
   const syncTranscript = useCallback(async () => {
     if (!decodedThreadId) return;
@@ -124,10 +65,10 @@ export default function MaviChatScreen() {
   }, [decodedThreadId, replayMaviEvents]);
 
   useEffect(() => {
-    if (state.connectionState === "connected" && decodedThreadId) {
+    if (state.connectionState === "connected" && state.maviChatEnabled && decodedThreadId) {
       void syncTranscript();
     }
-  }, [state.connectionState, decodedThreadId, syncTranscript]);
+  }, [state.connectionState, state.maviChatEnabled, decodedThreadId, syncTranscript]);
 
   const handleSend = async () => {
     const trimmed = draft.trim();
@@ -154,32 +95,29 @@ export default function MaviChatScreen() {
     }
   };
 
-  const handleAnswerPermission = async (parsed: ParsedMaviLine) => {
-    if (!decodedThreadId || !parsed.permissionRequestId) return;
-    const hostId = state.hostId;
-    if (!hostId) {
-      setStatusError("Host identity not established yet.");
-      return;
-    }
+  // Signs what the host's own ticket says, never the transcript's copy: that
+  // one is redacted and shortened, so it is not what the tool would run.
+  const handleAnswerPermission = async (ticket: ApprovalTicket) => {
     setStatusError(null);
     try {
       const outcome = await WaylodeCrypto.presentApprovalSheet({
-        host_id: hostId,
-        ticket_id: parsed.permissionRequestId,
-        tool_name: parsed.toolName ?? "Tool",
-        tool_input_json: parsed.toolInputJson ?? "{}",
-        cwd: thread?.target.kind === "local" ? thread.target.root : "",
-        expected_input_sha256: parsed.inputSha256 ?? "",
-        repo_label: thread?.target.kind === "local" ? thread.target.root : decodedThreadId,
-        harness_label: thread?.backend ?? "mavi",
-        expires_at: Math.floor(Date.now() / 1000) + 120,
+        host_id: ticket.host_id,
+        ticket_id: ticket.ticket_id,
+        tool_name: ticket.tool_name,
+        tool_input_json:
+          typeof ticket.tool_input === "string"
+            ? ticket.tool_input
+            : JSON.stringify(ticket.tool_input),
+        cwd: ticket.cwd,
+        expected_input_sha256: ticket.input_sha256,
+        repo_label: ticket.repo_label ?? ticket.cwd,
+        harness_label: ticket.harness,
+        expires_at: ticket.expires_at,
       });
       if (outcome.status === "signed" && outcome.signed_decision) {
-        await answerMaviPermission(
-          decodedThreadId,
-          parsed.permissionRequestId,
-          outcome.signed_decision,
-        );
+        await answerMaviPermission(decodedThreadId, ticket.ticket_id, outcome.signed_decision);
+      } else if (outcome.error_message) {
+        setStatusError(outcome.error_message);
       }
     } catch (error) {
       setStatusError(error instanceof Error ? error.message : String(error));
@@ -199,6 +137,17 @@ export default function MaviChatScreen() {
       setLoadingDiffPath(null);
     }
   };
+
+  if (!state.maviChatEnabled) {
+    return (
+      <View style={[styles.screen, styles.content]}>
+        <Text style={styles.emptyText}>
+          Mavi chat from the phone is turned off on the desktop, or the desktop has not been heard
+          from yet.
+        </Text>
+      </View>
+    );
+  }
 
   const isWorking = thread?.phase === "working" || thread?.phase === "approval";
 
@@ -267,35 +216,40 @@ export default function MaviChatScreen() {
         )}
 
         <View style={styles.section}>
-          <Text style={styles.sectionTitle}>Transcript ({entries.length})</Text>
-          {entries.length === 0 ? (
+          <Text style={styles.sectionTitle}>Transcript ({lines.length})</Text>
+          {lines.length === 0 ? (
             <Text style={styles.emptyText}>No transcript entries yet.</Text>
           ) : (
-            entries.map((entry) => {
-              const parsed = parseMaviLine(entry);
+            lines.map(({ seq, line }) => {
+              const open =
+                line.permissionRequestId !== undefined && !answered.has(line.permissionRequestId);
+              const ticket = open
+                ? maviPermissionTicket(line, state.openTickets, state.hostId)
+                : undefined;
               return (
                 <View
-                  key={entry.seq}
+                  key={seq}
                   style={[
                     styles.entryCard,
-                    parsed.kind === "user" && styles.userCard,
-                    parsed.kind === "permission" && styles.permissionCard,
+                    line.kind === "user" && styles.userCard,
+                    open && styles.permissionCard,
                   ]}
                 >
                   <View style={styles.rowBetween}>
-                    <Text style={styles.entryTitle}>{parsed.title}</Text>
-                    <Text style={styles.seqTag}>#{entry.seq}</Text>
+                    <Text style={styles.entryTitle}>{line.title}</Text>
+                    <Text style={styles.seqTag}>#{seq}</Text>
                   </View>
-                  <Text style={styles.entryBody}>{parsed.body}</Text>
-                  {parsed.kind === "permission" && parsed.permissionRequestId && (
+                  <Text style={styles.entryBody}>{line.body}</Text>
+                  {ticket && (
                     <Pressable
                       style={styles.approveBtn}
-                      onPress={() => void handleAnswerPermission(parsed)}
+                      onPress={() => void handleAnswerPermission(ticket)}
                     >
-                      <Text style={styles.approveBtnText}>
-                        Sign Permission Decision (Hardware P-256)
-                      </Text>
+                      <Text style={styles.approveBtnText}>Review and Answer</Text>
                     </Pressable>
+                  )}
+                  {open && !ticket && (
+                    <Text style={styles.emptyText}>Answer this one on the desktop.</Text>
                   )}
                 </View>
               );

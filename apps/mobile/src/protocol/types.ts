@@ -131,6 +131,7 @@ export interface BannerAlert {
     | "pty_locked"
     | "decision_queued"
     | "decision_unsent"
+    | "mavi_incomplete"
     | "protocol_error";
   readonly title: string;
   readonly message: string;
