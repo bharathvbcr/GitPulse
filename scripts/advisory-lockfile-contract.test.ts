@@ -302,6 +302,8 @@ const IGNORED_ADVISORY_PACKAGE: Record<string, string> = {
   "RUSTSEC-2026-0372": "zvariant_derive",
   "RUSTSEC-2025-0141": "bincode",
   "RUSTSEC-2026-0543": "chrono",
+  "RUSTSEC-2024-0436": "paste",
+  "RUSTSEC-2026-0192": "ttf-parser",
 };
 
 function repoFiles(...globs: string[]): string[] {

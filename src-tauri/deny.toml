@@ -41,6 +41,13 @@ ignore = [
   # network input. syntect is trimmed to default-syntaxes + regex-fancy, which
   # already drops yaml-rust. Revisit when syntect ships a release off bincode 1.
   { id = "RUSTSEC-2025-0141", reason = "bincode reached only via syntect's built-in syntax dump, decoded from bytes compiled into the binary; no external input" },
+  # paste and ttf-parser are unmaintained notices with no patched release and no
+  # vulnerability. Neither is in the src-tauri graph; they are excepted for the
+  # three crates/waylode-gpui-* lockfiles, whose osv-scanner.toml files name the
+  # chain (scripts/advisory-lockfile-contract.test.ts requires both places).
+  # Revisit when gpui ships a release after 0.3.0.
+  { id = "RUSTSEC-2024-0436", reason = "paste is unmaintained; in the gpui prototype lockfiles through rav1e 0.8.1, which image's weak ravif feature records and no crate enables" },
+  { id = "RUSTSEC-2026-0192", reason = "ttf-parser is unmaintained; gpui 0.3.0 depends on it directly" },
 ]
 
 [licenses]
