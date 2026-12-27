@@ -365,3 +365,28 @@ fn mcp_output_failure_interrupts_an_idle_input_reader() {
     drop(input);
     drop(held_reader);
 }
+
+/// `wl policy install` is run with sudo, so it opens no log: a file written
+/// then could belong to root. A file that is not there stops it before it looks
+/// for a place to install to, whoever runs the test.
+#[test]
+fn policy_install_opens_no_log() {
+    let logs = tempfile::tempdir().unwrap();
+    let run = |args: &[&str]| {
+        Command::new(env!("CARGO_BIN_EXE_wl"))
+            .args(args)
+            .env(waylode_lib::logging::LOG_DIR_ENV, logs.path())
+            .output_locked()
+            .unwrap()
+    };
+    let written = || fs::read_dir(logs.path()).unwrap().count();
+
+    let refused = run(&["policy", "install", "no-such-policy.json"]);
+    assert_eq!(refused.status.code(), Some(1));
+    assert!(!refused.stderr.is_empty());
+    assert_eq!(written(), 0, "policy install wrote a log");
+
+    // Any other command does write one, so an empty folder means something.
+    run(&["policy", "check", "no-such-policy.json"]);
+    assert_ne!(written(), 0, "the probe cannot see a log");
+}

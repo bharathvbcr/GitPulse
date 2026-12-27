@@ -83,8 +83,11 @@ fn main() {
     waylode_lib::engine::process::run_process_with_shared_spawn_budget();
     let args: Vec<OsString> = std::env::args_os().skip(1).collect();
     let command = args.first().and_then(|arg| arg.to_str());
+    // `policy install` is run with sudo, which can keep the person's home: a log
+    // opened then would leave files of root's there.
+    let policy_install = command == Some("policy") && args.iter().any(|arg| arg == "install");
     // Printing a usage or version line needs no log file.
-    if !matches!(command, None | Some("--help" | "-h" | "--version" | "-V")) {
+    if !policy_install && !matches!(command, None | Some("--help" | "-h" | "--version" | "-V")) {
         waylode_lib::logging::init();
         if command != Some("daemon") {
             // A one-shot caller reads stderr beside the answer. Warnings and
