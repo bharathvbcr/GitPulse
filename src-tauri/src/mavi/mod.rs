@@ -37,6 +37,7 @@ pub mod codex;
 pub mod commands;
 pub(crate) mod delegate;
 pub mod history;
+pub mod mcp;
 pub mod session;
 pub mod ssh;
 pub mod summary;
@@ -1898,8 +1899,9 @@ pub async fn cmd_mavi_conversation_check(
     .await
 }
 
-/// The Claude Code commands and skills kept in the checkout at `repo_path`,
-/// for the composer's `/` menu.
+/// The Claude Code commands and skills kept in the checkout at `repo_path`
+/// plus user-level and installed plugin skill directories matching Manvi's
+/// `DiscoverUserSkillDirs()`, for the composer's `/` menu.
 ///
 /// Not gated on repository trust, as [`cmd_mavi_history`] is not: it runs
 /// nothing in the repository and only reads the names and descriptions.
@@ -1907,7 +1909,61 @@ pub async fn cmd_mavi_conversation_check(
 pub async fn cmd_mavi_list_commands(
     repo_path: String,
 ) -> Result<Vec<commands::MaviProjectCommand>, IpcError> {
-    off_thread(move || Ok(commands::list(&worktree_root(&repo_path)?))).await
+    off_thread(move || Ok(commands::list_all(&worktree_root(&repo_path)?))).await
+}
+
+/// Triggers an MCP recovery action (`reconnect` or `reload_plugins`) on a
+/// running Mavi Claude Code session over its control channel.
+#[tauri::command(async)]
+pub async fn cmd_mavi_mcp_action(
+    state: State<'_, MaviState>,
+    id: String,
+    action: String,
+    server_name: Option<String>,
+) -> Result<session::MaviMcpActionResult, IpcError> {
+    let state = state.inner().clone();
+    off_thread(move || {
+        let parsed = session::McpAction::parse(&action).map_err(CommandError::plain)?;
+        let session = state.get(&id)?;
+        session
+            .mcp_action(parsed, server_name)
+            .map_err(CommandError::plain)
+    })
+    .await
+}
+
+/// Read-only inspection of workspace `.mcp.json` declarations, `mcp-trust.json`
+/// authorization entries, and `--strict-mcp-config` policy state for a local
+/// thread. Remote SSH threads return an empty local workspace list.
+#[tauri::command(async)]
+pub async fn cmd_mavi_mcp_context(
+    state: State<'_, MaviState>,
+    id: Option<String>,
+    repo_path: Option<String>,
+) -> Result<mcp::MaviMcpContext, IpcError> {
+    let state = state.inner().clone();
+    off_thread(move || {
+        let session = id.as_deref().and_then(|sid| state.get(sid).ok());
+        let is_remote = session
+            .as_ref()
+            .is_some_and(|s| matches!(s.summary().target, MaviTarget::Ssh { .. }));
+        if is_remote {
+            return Ok(mcp::MaviMcpContext::default());
+        }
+        let resolved_root = match repo_path
+            .as_deref()
+            .map(str::trim)
+            .filter(|p| !p.is_empty())
+        {
+            Some(path) => Some(worktree_root(path)?),
+            None => session.as_ref().and_then(|s| match s.summary().target {
+                MaviTarget::Local { root } => Some(PathBuf::from(root)),
+                MaviTarget::Ssh { .. } => None,
+            }),
+        };
+        Ok(mcp::inspect_context(resolved_root.as_deref(), false))
+    })
+    .await
 }
 
 /// The concrete hosts in `~/.ssh/config`.
@@ -2964,5 +3020,59 @@ mod tests {
             .iter()
             .any(|line| line.contains("\"type\":\"mavi_user\"")));
         assert!(history.truncated && history.turns == 1);
+    }
+
+    #[test]
+    fn mcp_action_parser_rejects_unknown_actions_and_accepts_reconnect_and_reload() {
+        assert_eq!(
+            session::McpAction::parse("reconnect"),
+            Ok(session::McpAction::Reconnect)
+        );
+        assert_eq!(
+            session::McpAction::parse("reload_plugins"),
+            Ok(session::McpAction::ReloadPlugins)
+        );
+        assert!(session::McpAction::parse("auto_trust").is_err());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn skill_discovery_precedence_and_symlink_rejection_work_via_mavi_commands() {
+        use std::os::unix::fs::symlink;
+        let repo = tempfile::tempdir().unwrap();
+        let home = tempfile::tempdir().unwrap();
+        let outside = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(repo.path().join(".agents/skills/alpha")).unwrap();
+        std::fs::write(
+            repo.path().join(".agents/skills/alpha/SKILL.md"),
+            "---\ndescription: Repo skill\n---\n",
+        )
+        .unwrap();
+        std::fs::create_dir_all(home.path().join(".claude/skills/alpha")).unwrap();
+        std::fs::write(
+            home.path().join(".claude/skills/alpha/SKILL.md"),
+            "---\ndescription: User shadowed\n---\n",
+        )
+        .unwrap();
+        std::fs::create_dir_all(home.path().join(".claude/plugins/p1/skills/beta")).unwrap();
+        std::fs::write(
+            home.path().join(".claude/plugins/p1/skills/beta/SKILL.md"),
+            "---\ndescription: Plugin beta\n---\n",
+        )
+        .unwrap();
+        std::fs::create_dir_all(outside.path().join("evil")).unwrap();
+        std::fs::write(outside.path().join("evil/SKILL.md"), "nope").unwrap();
+        symlink(
+            outside.path().join("evil"),
+            repo.path().join(".agents/skills/evil"),
+        )
+        .unwrap();
+
+        let listed = commands::list_with_home(repo.path(), Some(home.path()));
+        assert_eq!(listed.len(), 2);
+        assert_eq!(listed[0].name, "alpha");
+        assert_eq!(listed[0].source, "repo");
+        assert_eq!(listed[1].name, "beta");
+        assert_eq!(listed[1].source, "plugin");
     }
 }

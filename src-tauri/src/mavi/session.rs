@@ -244,13 +244,66 @@ impl PendingSwitch {
     }
 }
 
+/// Action requested against a running session's MCP servers or plugins.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum McpAction {
+    Reconnect,
+    ReloadPlugins,
+}
+
+impl McpAction {
+    pub fn parse(raw: &str) -> Result<Self, String> {
+        match raw.trim() {
+            "reconnect" => Ok(Self::Reconnect),
+            "reload_plugins" => Ok(Self::ReloadPlugins),
+            other => Err(format!("Unsupported MCP action: {other}")),
+        }
+    }
+
+    fn label(self) -> &'static str {
+        match self {
+            Self::Reconnect => "MCP reconnect",
+            Self::ReloadPlugins => "plugin reload",
+        }
+    }
+}
+
+/// Outcome returned by `cmd_mavi_mcp_action`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MaviMcpActionResult {
+    pub ok: bool,
+    /// True when the agent rejected or does not support live recovery and a
+    /// clean `--resume` restart is recommended.
+    pub requires_restart: bool,
+    pub message: String,
+}
+
+type McpReply = mpsc::SyncSender<Result<MaviMcpActionResult, String>>;
+
+struct PendingMcp {
+    request_id: String,
+    action: McpAction,
+    tx: McpReply,
+}
+
+impl PendingMcp {
+    fn agent_ended(self) {
+        let what = self.action.label();
+        let _ = self.tx.send(Err(format!(
+            "The agent ended before confirming the {what}."
+        )));
+    }
+}
+
 struct LineOutcome {
     entry: MaviEntry,
-    /// The `mavi_mode` or `mavi_model` entry of a change this line confirmed.
+    /// The `mavi_mode`, `mavi_model`, or `mavi_mcp_update` entry produced by this line.
     switch_entry: Option<MaviEntry>,
     dirty: bool,
     turn_ended: Option<(Option<Fingerprint>, u32)>,
     switch_reply: Option<(SummaryReply, Result<MaviSummary, String>)>,
+    mcp_reply: Option<(McpReply, Result<MaviMcpActionResult, String>)>,
     gate: Option<GateJob>,
 }
 
@@ -307,6 +360,10 @@ struct Core {
     interrupts: u64,
     switch_requests: u64,
     pending_switch: Option<PendingSwitch>,
+    pending_mcp: Option<PendingMcp>,
+    /// `(seq, canonical catalog JSON)` of the last full `system/init` catalog
+    /// stored in the replay ring, used to strip unchanged repeats.
+    last_init_catalog: Option<(u64, String)>,
     /// A model change that timed out, by its request id: a late confirmation
     /// still counts.
     late_model: Option<(String, Option<String>)>,
@@ -1193,6 +1250,8 @@ impl Session {
                 interrupts: 0,
                 switch_requests: 0,
                 pending_switch: None,
+                pending_mcp: None,
+                last_init_catalog: None,
                 late_model: None,
                 late_modes: Vec::new(),
                 chosen_mode: None,
@@ -1366,6 +1425,8 @@ impl Session {
                 interrupts: 0,
                 switch_requests: 0,
                 pending_switch: None,
+                pending_mcp: None,
+                last_init_catalog: None,
                 late_model: None,
                 late_modes: Vec::new(),
                 chosen_mode: None,
@@ -2421,6 +2482,108 @@ impl Session {
         self.switch(Change::Model(model), timeout)
     }
 
+    /// Sends a host-initiated MCP recovery `control_request` (`reload_plugins`
+    /// or `mcp_reconnect`) to a running Claude Code session and waits for its
+    /// `control_response`.
+    pub(crate) fn mcp_action(
+        &self,
+        action: McpAction,
+        server_name: Option<String>,
+    ) -> Result<MaviMcpActionResult, String> {
+        self.mcp_action_with_timeout(action, server_name, CONTROL_TIMEOUT)
+    }
+
+    pub(super) fn mcp_action_with_timeout(
+        &self,
+        action: McpAction,
+        server_name: Option<String>,
+        timeout: Duration,
+    ) -> Result<MaviMcpActionResult, String> {
+        if self.has_backend_ctrl() {
+            return Ok(MaviMcpActionResult {
+                ok: false,
+                requires_restart: true,
+                message: "This backend does not support live MCP recovery; restart the thread with --resume."
+                    .into(),
+            });
+        }
+        let target_server = match action {
+            McpAction::Reconnect => {
+                let name = server_name
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty() && s.len() <= 160)
+                    .ok_or_else(|| "MCP reconnect requires a valid server name.".to_owned())?;
+                Some(name.to_owned())
+            }
+            McpAction::ReloadPlugins => None,
+        };
+        let what = action.label();
+        let (request_id, line, rx) = {
+            let mut core = self.core.lock().unwrap_or_else(|p| p.into_inner());
+            if core.phase == MaviPhase::Ended {
+                return Ok(MaviMcpActionResult {
+                    ok: false,
+                    requires_restart: true,
+                    message: "The agent has ended. Resume the thread to reconnect MCP servers."
+                        .into(),
+                });
+            }
+            if core.reconnecting {
+                return Err(RECONNECTING.into());
+            }
+            if core.pending_mcp.is_some() {
+                return Err("An MCP recovery action is already in progress.".into());
+            }
+            core.switch_requests += 1;
+            let request_id = format!("mavi-mcp-{}", core.switch_requests);
+            let line = match action {
+                McpAction::ReloadPlugins => wire::reload_plugins(&request_id),
+                McpAction::Reconnect => {
+                    wire::mcp_reconnect(&request_id, target_server.as_deref().unwrap_or_default())
+                }
+            };
+            let (tx, rx) = mpsc::sync_channel(1);
+            core.pending_mcp = Some(PendingMcp {
+                request_id: request_id.clone(),
+                action,
+                tx,
+            });
+            (request_id, line, rx)
+        };
+        let clear_if_matching = || {
+            let mut core = self.core.lock().unwrap_or_else(|p| p.into_inner());
+            if core
+                .pending_mcp
+                .as_ref()
+                .is_some_and(|pending| pending.request_id == request_id)
+            {
+                core.pending_mcp.take();
+            }
+        };
+        if let Err(e) = self.write(line) {
+            clear_if_matching();
+            return Err(e);
+        }
+        match rx.recv_timeout(timeout) {
+            Ok(outcome) => outcome,
+            Err(RecvTimeoutError::Timeout) => {
+                clear_if_matching();
+                Ok(MaviMcpActionResult {
+                    ok: false,
+                    requires_restart: true,
+                    message: format!(
+                        "The agent did not answer the {what} request in time. Restart with --resume to reinitialize MCP servers."
+                    ),
+                })
+            }
+            Err(RecvTimeoutError::Disconnected) => {
+                clear_if_matching();
+                Err(format!("The agent ended before confirming the {what}."))
+            }
+        }
+    }
+
     /// Asks the agent for `change` and waits for the processor thread to apply
     /// its reply. One change is in flight at a time.
     fn switch(&self, change: Change, timeout: Duration) -> Result<MaviSummary, String> {
@@ -2839,8 +3002,9 @@ impl Session {
                 Some(Msg::Line(line)) => {
                     let outcome = self.take_line(line);
                     batch.push(outcome.entry);
-                    let flush_now =
-                        outcome.switch_entry.is_some() || outcome.switch_reply.is_some();
+                    let flush_now = outcome.switch_entry.is_some()
+                        || outcome.switch_reply.is_some()
+                        || outcome.mcp_reply.is_some();
                     if let Some(switch_entry) = outcome.switch_entry {
                         batch.push(switch_entry);
                     }
@@ -2856,6 +3020,9 @@ impl Session {
                         window_opened = None;
                     }
                     if let Some((tx, reply)) = outcome.switch_reply {
+                        let _ = tx.send(reply);
+                    }
+                    if let Some((tx, reply)) = outcome.mcp_reply {
                         let _ = tx.send(reply);
                     }
                 }
@@ -2905,6 +3072,12 @@ impl Session {
                             let _ = pending.tx.send(Err(format!(
                                 "The connection dropped before the {} change was confirmed.",
                                 pending.change.short()
+                            )));
+                        }
+                        if let Some(pending) = core.pending_mcp.take() {
+                            let _ = pending.tx.send(Err(format!(
+                                "The connection dropped before the {} was confirmed.",
+                                pending.action.label()
                             )));
                         }
                         Self::drop_turn(&mut core)
@@ -2994,6 +3167,9 @@ impl Session {
                         if let Some(pending) = core.pending_switch.take() {
                             pending.agent_ended();
                         }
+                        if let Some(pending) = core.pending_mcp.take() {
+                            pending.agent_ended();
+                        }
                         core.exit = Some(exit.clone());
                         core.exit_ok = success || core.stopped;
                         let ok = core.exit_ok;
@@ -3060,6 +3236,9 @@ impl Session {
         {
             let mut core = self.core.lock().unwrap_or_else(|p| p.into_inner());
             if let Some(pending) = core.pending_switch.take() {
+                pending.agent_ended();
+            }
+            if let Some(pending) = core.pending_mcp.take() {
                 pending.agent_ended();
             }
         }
@@ -3166,6 +3345,10 @@ impl Session {
         let mut chosen_mode: Option<String> = None;
         let mut pending_reply: Option<(SummaryReply, Result<(), String>)> = None;
         let mut switch_reply = None;
+        let mut mcp_reply: Option<(McpReply, Result<MaviMcpActionResult, String>)> = None;
+        let mut mcp_update_entry: Option<MaviEntry> = None;
+        let mut init_catalog_digest: Option<String> = None;
+        let mut dedup_init_catalog = false;
         let mut gate = None;
         let mut ask = None;
         match &prepared.signal {
@@ -3238,6 +3421,20 @@ impl Session {
                     core.conversation_id = Some(session_id.clone());
                     dirty = true;
                 }
+                if let Some(digest) = prepared.value.as_ref().and_then(wire::init_catalog_digest) {
+                    let ring_still_holds_prev =
+                        core.last_init_catalog
+                            .as_ref()
+                            .is_some_and(|(prev_seq, prev_digest)| {
+                                prev_digest == &digest
+                                    && core.ring.front().is_some_and(|e| e.seq <= *prev_seq)
+                            });
+                    if ring_still_holds_prev {
+                        dedup_init_catalog = true;
+                    } else {
+                        init_catalog_digest = Some(digest);
+                    }
+                }
             }
             Signal::ControlResponse {
                 request_id,
@@ -3264,7 +3461,67 @@ impl Session {
                     .iter()
                     .position(|(id, _)| id == request_id)
                     .map(|at| core.late_modes.remove(at).1);
-                if *ok {
+                let mcp_waiter = if core
+                    .pending_mcp
+                    .as_ref()
+                    .is_some_and(|pending| pending.request_id == *request_id)
+                {
+                    core.pending_mcp.take()
+                } else {
+                    None
+                };
+                if let Some(pending) = mcp_waiter {
+                    if *ok {
+                        if let Some(payload) = prepared
+                            .value
+                            .as_ref()
+                            .and_then(|v| v.pointer("/response/response"))
+                        {
+                            if let Some(mut fields) = wire::project_mcp_update(payload) {
+                                fields.insert("at".into(), json!(now_ms()));
+                                mcp_update_entry = Some(Self::push(
+                                    &mut core,
+                                    wire::synthetic("mavi_mcp_update", Value::Object(fields)),
+                                    true,
+                                ));
+                                core.last_init_catalog = None;
+                            }
+                        }
+                        let msg = match pending.action {
+                            McpAction::Reconnect => "MCP server reconnected.".to_owned(),
+                            McpAction::ReloadPlugins => "Plugins reloaded.".to_owned(),
+                        };
+                        mcp_reply = Some((
+                            pending.tx,
+                            Ok(MaviMcpActionResult {
+                                ok: true,
+                                requires_restart: false,
+                                message: msg,
+                            }),
+                        ));
+                    } else {
+                        let reason = error
+                            .clone()
+                            .filter(|e| !e.trim().is_empty())
+                            .unwrap_or_else(|| {
+                                format!("Claude refused the {}.", pending.action.label())
+                            });
+                        let lower = reason.to_ascii_lowercase();
+                        let requires_restart = lower.contains("unknown")
+                            || lower.contains("unsupported")
+                            || lower.contains("not supported")
+                            || lower.contains("restart")
+                            || lower.contains("busy");
+                        mcp_reply = Some((
+                            pending.tx,
+                            Ok(MaviMcpActionResult {
+                                ok: false,
+                                requires_restart,
+                                message: reason,
+                            }),
+                        ));
+                    }
+                } else if *ok {
                     match waiter {
                         Some(PendingSwitch {
                             change: Change::Mode { requested, wire },
@@ -3365,16 +3622,27 @@ impl Session {
             .is_some_and(|kind| kind == "control_request");
         let text = if request {
             wire::numbered(prepared.text, ask)
+        } else if dedup_init_catalog {
+            if let Some(mut slimmed) = prepared.value.clone() {
+                wire::strip_init_catalog(&mut slimmed);
+                slimmed.to_string()
+            } else {
+                prepared.text
+            }
         } else {
             prepared.text
         };
         let entry = Self::push(&mut core, text, prepared.keep);
+        if let Some(digest) = init_catalog_digest {
+            core.last_init_catalog = Some((entry.seq, digest));
+        }
         let switch_entry = confirmed_mode
             .as_deref()
             .and_then(|mode| Self::apply_confirmed_mode(&mut core, mode))
             .or_else(|| {
                 confirmed_model.and_then(|model| Self::apply_confirmed_model(&mut core, model))
-            });
+            })
+            .or(mcp_update_entry);
         if switch_entry.is_some() {
             dirty = true;
         }
@@ -3394,6 +3662,7 @@ impl Session {
             dirty,
             turn_ended,
             switch_reply,
+            mcp_reply,
             gate,
         }
     }
@@ -7124,5 +7393,100 @@ mod thread_isolation_tests {
             "{:?}",
             entries.iter().map(|entry| &entry.line).collect::<Vec<_>>()
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn repeated_unchanged_system_init_catalogs_are_deduplicated_and_mcp_control_updates_state() {
+        let dir = tempfile::tempdir().unwrap();
+        let script = r#"
+sid="0d235a3d-03cf-44a9-ad04-effb59321456"
+init1='{"type":"system","subtype":"init","session_id":"0d235a3d-03cf-44a9-ad04-effb59321456","model":"claude-opus-5-5","skills":["deep-research"],"slash_commands":["deep-research"],"terminal_slash_commands":["doctor"],"plugins":[{"name":"gitlab","source":"gitlab@synced","version":"1.0.0"}],"mcp_servers":[{"name":"plugin:gitlab:gitlab","status":"failed","source":"plugin"}]}'
+printf '%s\n' "$init1"
+printf '%s\n' "$init1"
+while IFS= read -r line; do
+  case "$line" in
+    *'"subtype":"mcp_reconnect"'*)
+      req_id=$(printf '%s' "$line" | sed -n 's/.*"request_id":"\([^"]*\)".*/\1/p')
+      printf '{"type":"control_response","response":{"subtype":"success","request_id":"%s","response":{"mcp_servers":[{"name":"plugin:gitlab:gitlab","status":"connected","source":"plugin"}]}}}\n' "$req_id"
+      ;;
+    *'"subtype":"reload_plugins"'*)
+      req_id=$(printf '%s' "$line" | sed -n 's/.*"request_id":"\([^"]*\)".*/\1/p')
+      printf '{"type":"control_response","response":{"subtype":"success","request_id":"%s","response":{"plugins":[{"name":"gitlab","source":"gitlab@synced","version":"1.0.1"}]}}}\n' "$req_id"
+      ;;
+  esac
+done
+"#;
+        let mut cmd = Command::new("sh");
+        cmd.arg("-c").arg(script);
+        let session = Session::spawn(
+            "mcp-test".into(),
+            MaviTarget::Local {
+                root: dir.path().to_string_lossy().into_owned(),
+            },
+            "ask".into(),
+            None,
+            cmd,
+            Arc::new(|_, _| {}),
+            super::super::history::History::default(),
+        )
+        .unwrap();
+
+        // Wait for both init lines to be processed.
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        loop {
+            let (entries, _) = session.replay(0);
+            if entries.len() >= 2 {
+                let first: Value = serde_json::from_str(&entries[0].line).unwrap();
+                let second: Value = serde_json::from_str(&entries[1].line).unwrap();
+                assert!(
+                    first.get("mcp_servers").is_some(),
+                    "first init keeps catalog"
+                );
+                assert!(
+                    second.get("mcp_servers").is_none(),
+                    "second identical init strips unchanged catalog"
+                );
+                assert!(second.get("skills").is_none());
+                assert!(entries[1].line.len() < entries[0].line.len());
+                break;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "timed out waiting for init lines"
+            );
+            std::thread::sleep(Duration::from_millis(20));
+        }
+
+        let reconn = session
+            .mcp_action_with_timeout(
+                McpAction::Reconnect,
+                Some("plugin:gitlab:gitlab".into()),
+                Duration::from_secs(5),
+            )
+            .unwrap();
+        assert!(reconn.ok, "{reconn:?}");
+        assert!(!reconn.requires_restart);
+
+        let reload = session
+            .mcp_action_with_timeout(McpAction::ReloadPlugins, None, Duration::from_secs(5))
+            .unwrap();
+        assert!(reload.ok, "{reload:?}");
+
+        let (entries, _) = session.replay(0);
+        let updates: Vec<Value> = entries
+            .iter()
+            .filter_map(|e| serde_json::from_str::<Value>(&e.line).ok())
+            .filter(|v| v.get("type").and_then(Value::as_str) == Some("mavi_mcp_update"))
+            .collect();
+        assert_eq!(
+            updates.len(),
+            2,
+            "expected 2 mavi_mcp_update events: {updates:?}"
+        );
+        assert_eq!(updates[0]["mcp_servers"][0]["status"], "connected");
+        assert_eq!(updates[1]["plugins"][0]["version"], "1.0.1");
+
+        session.stop();
     }
 }

@@ -36,41 +36,153 @@ pub struct MaviProjectCommand {
     /// The file's own words; empty when it has none.
     pub description: String,
     pub skill: bool,
+    /// Origin of the entry: `"repo"`, `"user"`, or `"plugin"`.
+    pub source: String,
 }
 
-/// What `root` keeps, skills first, each name once. Claude Code runs a skill
-/// before a command of the same name.
+/// What `root` keeps (`.agents/skills`, `.claude/skills`, `.claude/commands`),
+/// skills first, each name once.
+#[cfg(test)]
 pub(crate) fn list(root: &Path) -> Vec<MaviProjectCommand> {
+    list_with_home(root, None)
+}
+
+fn current_home_dir() -> Option<std::path::PathBuf> {
+    std::env::var_os("HOME")
+        .or_else(|| std::env::var_os("USERPROFILE"))
+        .filter(|v| !v.is_empty())
+        .map(std::path::PathBuf::from)
+}
+
+/// Repository commands and skills plus user-level and installed plugin skills
+/// matching `Manvi`'s `DiscoverUserSkillDirs()` precedence.
+pub(crate) fn list_all(root: &Path) -> Vec<MaviProjectCommand> {
+    let home = current_home_dir();
+    list_with_home(root, home.as_deref())
+}
+
+/// Hermetic implementation used by [`list`], [`list_all`], and unit tests.
+///
+/// Precedence (earlier wins when the same name appears in multiple roots):
+/// 1. Repository `.agents/skills/<name>/SKILL.md` (`source = "repo"`)
+/// 2. Repository `.claude/skills/<name>/SKILL.md` (`source = "repo"`)
+/// 3. Repository `.claude/commands/**/*.md` (`source = "repo"`)
+/// 4. User `~/.agents/skills`, `~/.claude/skills`, `~/.gemini/config/skills` (`source = "user"`)
+/// 5. User `~/.claude/commands/**/*.md` (`source = "user"`)
+/// 6. Installed plugin `~/.claude/plugins/*/skills`, `~/.gemini/config/plugins/*/skills` (`source = "plugin"`)
+pub(crate) fn list_with_home(root: &Path, home: Option<&Path>) -> Vec<MaviProjectCommand> {
     let mut found = Vec::new();
     let mut seen = HashSet::new();
-    let Ok(root) = std::fs::canonicalize(root) else {
-        return found;
-    };
-    let claude = root.join(".claude");
     let mut left = MAX_ENTRIES;
-    for (name, dir) in entries(&root, &claude.join("skills"), &mut left) {
-        let Some(file) = inside(&root, &dir.join("SKILL.md")) else {
-            continue;
-        };
-        add(&mut found, &mut seen, name, &file, true);
+
+    if let Ok(repo_root) = std::fs::canonicalize(root) {
+        let agents_skills = repo_root.join(".agents").join("skills");
+        scan_skill_dir(
+            &repo_root,
+            &agents_skills,
+            "repo",
+            &mut left,
+            &mut found,
+            &mut seen,
+        );
+        let claude = repo_root.join(".claude");
+        scan_skill_dir(
+            &repo_root,
+            &claude.join("skills"),
+            "repo",
+            &mut left,
+            &mut found,
+            &mut seen,
+        );
+        commands_in(
+            &repo_root,
+            &claude.join("commands"),
+            "",
+            MAX_DEPTH,
+            "repo",
+            &mut left,
+            &mut found,
+            &mut seen,
+        );
     }
-    commands_in(
-        &root,
-        &claude.join("commands"),
-        "",
-        MAX_DEPTH,
-        &mut left,
-        &mut found,
-        &mut seen,
-    );
+
+    if let Some(home_dir) = home {
+        if let Ok(home_root) = std::fs::canonicalize(home_dir) {
+            let user_skill_roots = [
+                home_root.join(".agents").join("skills"),
+                home_root.join(".claude").join("skills"),
+                home_root.join(".gemini").join("config").join("skills"),
+            ];
+            for dir in &user_skill_roots {
+                if let Some(canon_dir) = inside(&home_root, dir) {
+                    scan_skill_dir(
+                        &canon_dir, &canon_dir, "user", &mut left, &mut found, &mut seen,
+                    );
+                }
+            }
+            if let Some(user_cmds) = inside(&home_root, &home_root.join(".claude").join("commands"))
+            {
+                commands_in(
+                    &user_cmds, &user_cmds, "", MAX_DEPTH, "user", &mut left, &mut found, &mut seen,
+                );
+            }
+            let plugin_parents = [
+                home_root.join(".claude").join("plugins"),
+                home_root.join(".gemini").join("config").join("plugins"),
+            ];
+            for plugins_root in &plugin_parents {
+                let Some(canon_plugins) = inside(&home_root, plugins_root) else {
+                    continue;
+                };
+                for (_plugin_name, plugin_dir) in entries(&canon_plugins, &canon_plugins, &mut left)
+                {
+                    if found.len() >= MAX_LISTED || left == 0 {
+                        break;
+                    }
+                    if let Some(skills_dir) = inside(&plugin_dir, &plugin_dir.join("skills")) {
+                        scan_skill_dir(
+                            &skills_dir,
+                            &skills_dir,
+                            "plugin",
+                            &mut left,
+                            &mut found,
+                            &mut seen,
+                        );
+                    }
+                }
+            }
+        }
+    }
+
     found
 }
 
+fn scan_skill_dir(
+    boundary: &Path,
+    skills_dir: &Path,
+    source: &str,
+    left: &mut usize,
+    found: &mut Vec<MaviProjectCommand>,
+    seen: &mut HashSet<String>,
+) {
+    for (name, dir) in entries(boundary, skills_dir, left) {
+        if found.len() >= MAX_LISTED {
+            return;
+        }
+        let Some(file) = inside(boundary, &dir.join("SKILL.md")) else {
+            continue;
+        };
+        add(found, seen, name, &file, true, source);
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
 fn commands_in(
     root: &Path,
     dir: &Path,
     prefix: &str,
     depth: usize,
+    source: &str,
     left: &mut usize,
     found: &mut Vec<MaviProjectCommand>,
     seen: &mut HashSet<String>,
@@ -86,13 +198,14 @@ fn commands_in(
                     &path,
                     &format!("{prefix}{entry}:"),
                     depth - 1,
+                    source,
                     left,
                     found,
                     seen,
                 );
             }
         } else if let Some(stem) = entry.strip_suffix(".md") {
-            add(found, seen, format!("{prefix}{stem}"), &path, false);
+            add(found, seen, format!("{prefix}{stem}"), &path, false, source);
         }
     }
 }
@@ -103,6 +216,7 @@ fn add(
     name: String,
     file: &Path,
     skill: bool,
+    source: &str,
 ) {
     if found.len() >= MAX_LISTED || !valid_name(&name) || !file.is_file() {
         return;
@@ -118,6 +232,7 @@ fn add(
         name,
         description: about.description,
         skill,
+        source: source.to_owned(),
     });
 }
 
@@ -310,16 +425,19 @@ mod tests {
                     name: "deploy".into(),
                     description: "Ship to \"staging\"".into(),
                     skill: true,
+                    source: "repo".into(),
                 },
                 MaviProjectCommand {
                     name: "ops:rollback".into(),
                     description: "Roll back the release".into(),
                     skill: false,
+                    source: "repo".into(),
                 },
                 MaviProjectCommand {
                     name: "plain".into(),
                     description: "Check the tree".into(),
                     skill: false,
+                    source: "repo".into(),
                 },
             ]
         );
@@ -397,6 +515,7 @@ mod tests {
             &commands,
             "",
             MAX_DEPTH,
+            "repo",
             &mut left,
             &mut Vec::new(),
             &mut HashSet::new(),
@@ -431,5 +550,114 @@ mod tests {
         )
         .unwrap();
         assert_eq!(names(root), ["shared"]);
+    }
+
+    #[test]
+    fn discovers_repo_user_and_plugin_skills_in_manvi_precedence_order() {
+        let repo_dir = tempfile::tempdir().unwrap();
+        let home_dir = tempfile::tempdir().unwrap();
+        let repo = repo_dir.path();
+        let home = home_dir.path();
+
+        // Repo .agents/skills beats .claude/skills, which beats user, which beats plugin.
+        write(
+            repo,
+            ".agents/skills/shared-skill/SKILL.md",
+            "---\ndescription: From repo agents\n---\n",
+        );
+        write(
+            repo,
+            ".claude/skills/shared-skill/SKILL.md",
+            "---\ndescription: From repo claude\n---\n",
+        );
+        write(
+            repo,
+            ".claude/skills/repo-only/SKILL.md",
+            "---\ndescription: Repo claude skill\n---\n",
+        );
+        write(
+            home,
+            ".agents/skills/shared-skill/SKILL.md",
+            "---\ndescription: From user agents\n---\n",
+        );
+        write(
+            home,
+            ".agents/skills/user-skill/SKILL.md",
+            "---\ndescription: From user agents\n---\n",
+        );
+        write(
+            home,
+            ".claude/skills/user-skill/SKILL.md",
+            "---\ndescription: From user claude\n---\n",
+        );
+        write(
+            home,
+            ".gemini/config/skills/gemini-skill/SKILL.md",
+            "---\ndescription: From gemini user\n---\n",
+        );
+        write(
+            home,
+            ".claude/plugins/alpha/skills/plugin-skill/SKILL.md",
+            "---\ndescription: From claude plugin\n---\n",
+        );
+        write(
+            home,
+            ".claude/plugins/alpha/skills/user-skill/SKILL.md",
+            "---\ndescription: Shadowed by user\n---\n",
+        );
+
+        let found = list_with_home(repo, Some(home));
+        assert_eq!(
+            found,
+            vec![
+                MaviProjectCommand {
+                    name: "shared-skill".into(),
+                    description: "From repo agents".into(),
+                    skill: true,
+                    source: "repo".into(),
+                },
+                MaviProjectCommand {
+                    name: "repo-only".into(),
+                    description: "Repo claude skill".into(),
+                    skill: true,
+                    source: "repo".into(),
+                },
+                MaviProjectCommand {
+                    name: "user-skill".into(),
+                    description: "From user agents".into(),
+                    skill: true,
+                    source: "user".into(),
+                },
+                MaviProjectCommand {
+                    name: "gemini-skill".into(),
+                    description: "From gemini user".into(),
+                    skill: true,
+                    source: "user".into(),
+                },
+                MaviProjectCommand {
+                    name: "plugin-skill".into(),
+                    description: "From claude plugin".into(),
+                    skill: true,
+                    source: "plugin".into(),
+                },
+            ]
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn user_and_plugin_symlinks_escaping_root_are_rejected() {
+        use std::os::unix::fs::symlink;
+        let repo_dir = tempfile::tempdir().unwrap();
+        let home_dir = tempfile::tempdir().unwrap();
+        let outside = tempfile::tempdir().unwrap();
+        write(outside.path(), "escape/SKILL.md", "escaped");
+        std::fs::create_dir_all(home_dir.path().join(".claude/skills")).unwrap();
+        symlink(
+            outside.path().join("escape"),
+            home_dir.path().join(".claude/skills/escape"),
+        )
+        .unwrap();
+        assert!(list_with_home(repo_dir.path(), Some(home_dir.path())).is_empty());
     }
 }

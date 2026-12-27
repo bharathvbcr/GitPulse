@@ -522,7 +522,10 @@ describe("annotated but unregistered commands", { timeout: 30_000 }, () => {
     // 614 with cmd_mavi_delegate_options (what the delegation form may offer).
     // 615 with cmd_github_write_target (where a write from this checkout goes).
     // 614 without cmd_github_pr_conversation: the timeline read serves the tab.
-    expect(found.size).toBe(614);
+    // 616 with cmd_mavi_mcp_action and cmd_mavi_mcp_context (Mavi MCP drawer controls & context).
+    expect(found.size).toBe(616);
+    expect(found.has("cmd_mavi_mcp_action")).toBe(true);
+    expect(found.has("cmd_mavi_mcp_context")).toBe(true);
     expect(found.has("cmd_set_task_planned_symbols")).toBe(true);
     expect(found.has("cmd_list_conflict_proposals")).toBe(true);
     expect(found.has("cmd_worktree_merge_queue_plan")).toBe(true);

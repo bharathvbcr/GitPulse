@@ -305,9 +305,9 @@ describe("rows", () => {
     expect(group.editedFiles).toEqual(["a.ts"]);
   });
 
-  it("names unknown tools without their MCP prefix", () => {
+  it("names unknown MCP tools as server:tool", () => {
     const tool = { name: "mcp__github__create_issue", input: {} } as unknown as ToolItem;
-    expect(summarize([tool])).toBe("Used create_issue");
+    expect(summarize([tool])).toBe("Used github:create_issue");
   });
 });
 
@@ -713,5 +713,65 @@ describe("an SSH connection that drops and comes back", () => {
     apply(state, { type: "stream_event", event: { type: "content_block_delta", index: 0, delta: { type: "text_delta", text: " late" } } });
     apply(state, { type: "assistant", message: { id: "m2", content: [{ type: "text", text: "Back" }] } });
     expect(state.items.flatMap((i) => (i.kind === "assistant" ? [i.text] : []))).toEqual(["Working", "Back"]);
+  });
+});
+
+describe("system/init extensibility catalog and mavi_mcp_update", () => {
+  const apply = (state: ThreadState, value: unknown) => applyLine(state, JSON.stringify(value));
+
+  it("populates all 5 extensibility fields from system/init and preserves them across deduplicated repeats", () => {
+    const state = emptyThread();
+    apply(state, {
+      type: "system",
+      subtype: "init",
+      session_id: "sess-1",
+      model: "claude-sonnet-4-6",
+      slash_commands: ["compact", "review"],
+      terminal_slash_commands: ["mcp", "plugin"],
+      skills: ["simplify", "playwright:browse"],
+      plugins: [{ name: "playwright", source: "plugin", version: "1.0.0" }],
+      mcp_servers: [
+        { name: "github", status: "connected", source: "user" },
+        { name: "linear", status: "needs-auth", source: "plugin" },
+      ],
+    });
+
+    expect(state.slashCommands).toEqual(["compact", "review"]);
+    expect(state.terminalSlashCommands).toEqual(["mcp", "plugin"]);
+    expect(state.skills).toEqual(["simplify", "playwright:browse"]);
+    expect(state.plugins).toEqual([{ name: "playwright", source: "plugin", version: "1.0.0" }]);
+    expect(state.mcpServers).toEqual([
+      { name: "github", status: "connected", source: "user" },
+      { name: "linear", status: "needs-auth", source: "plugin" },
+    ]);
+
+    // Deduplicated repeat init omits the unchanged catalog keys; existing state must stay intact.
+    apply(state, {
+      type: "system",
+      subtype: "init",
+      session_id: "sess-1",
+      model: "claude-opus-4-6",
+    });
+    expect(state.model).toBe("claude-opus-4-6");
+    expect(state.skills).toEqual(["simplify", "playwright:browse"]);
+    expect(state.mcpServers).toHaveLength(2);
+  });
+
+  it("updates mcpServers and skills live on mavi_mcp_update without restarting", () => {
+    const state = emptyThread();
+    apply(state, {
+      type: "system",
+      subtype: "init",
+      mcp_servers: [{ name: "github", status: "failed", error: "connection refused" }],
+    });
+    expect(state.mcpServers[0]?.status).toBe("failed");
+
+    apply(state, {
+      type: "mavi_mcp_update",
+      mcp_servers: [{ name: "github", status: "connected", source: "workspace" }],
+      skills: ["new-skill"],
+    });
+    expect(state.mcpServers).toEqual([{ name: "github", status: "connected", source: "workspace" }]);
+    expect(state.skills).toEqual(["new-skill"]);
   });
 });
