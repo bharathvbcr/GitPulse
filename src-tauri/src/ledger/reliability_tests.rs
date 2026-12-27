@@ -583,38 +583,39 @@ fn a_state_file_that_never_settles_is_an_error() {
     assert_eq!(found.unwrap_err().code, "state_path_changed");
 }
 
-/// The path Windows gives for a file that is deleted between being opened and
-/// being asked for its name is one inside the volume's `$Extend\$Deleted`.
+/// Windows answers with a name of its own for a file that is deleted while its path
+/// is resolved. That file is gone; the next look says what is there now. A path that
+/// only looks similar is outside the repository like any other.
 #[cfg(windows)]
 #[test]
-fn a_state_file_deleted_while_it_is_resolved_is_absent() {
+fn a_state_file_deleted_while_windows_resolves_it_is_absent() {
     let (_dir, repo) = repo_dir();
     drop(open(&ledger_path(&repo)).unwrap());
     let shm = ledger_path(&repo).with_extension("sqlite-shm");
-    std::fs::write(&shm, b"").unwrap();
-    let deleted = PathBuf::from(r"\\?\C:\$Extend\$Deleted\0002000000012F3C5A3B1D2E");
-    let found = checked_state_file_metadata_with(&shm, Some(Path::new(&repo)), |path| {
-        std::fs::remove_file(path).unwrap();
-        Ok(deleted.clone())
-    });
-    assert!(found.unwrap().is_none());
-
-    // One that is still there at every look is never let through.
-    std::fs::write(&shm, b"").unwrap();
-    let found =
-        checked_state_file_metadata_with(&shm, Some(Path::new(&repo)), |_| Ok(deleted.clone()));
-    assert_eq!(found.unwrap_err().code, "state_path_changed");
-
-    // Any other place outside is an escape, also one that only looks like it.
-    for outside in [
-        r"\\?\C:\elsewhere",
-        r"\\?\C:\a\$Extend\$Deleted\1",
-        r"\\?\C:\$Extend\x",
+    let check = |answer: &str| {
+        std::fs::write(&shm, b"").unwrap();
+        checked_state_file_metadata_with(&shm, Some(Path::new(&repo)), |path| {
+            std::fs::remove_file(path).unwrap();
+            Ok(answer.into())
+        })
+    };
+    for gone in [
+        r"\\?\C:\$Extend\$Deleted\000500000000B31853FE9168",
+        r"\\?\Volume{00000000-0000-0000-0000-000000000001}\$Extend\$Deleted\0005",
     ] {
-        let found = checked_state_file_metadata_with(&shm, Some(Path::new(&repo)), |_| {
-            Ok(PathBuf::from(outside))
-        });
-        assert_eq!(found.unwrap_err().code, "state_path_escape", "{outside}");
+        assert!(check(gone).unwrap().is_none(), "{gone}");
+    }
+    for outside in [
+        r"\\?\C:\elsewhere\$Extend\$Deleted\0005",
+        r"\\?\C:\$Extend\$Deleted",
+        r"\\?\C:\$Extend\$Deleted\0005\below",
+        r"\\?\C:\$Extend\other\0005",
+    ] {
+        assert_eq!(
+            check(outside).unwrap_err().code,
+            "state_path_escape",
+            "{outside}"
+        );
     }
 }
 

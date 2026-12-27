@@ -15,6 +15,8 @@ use std::fs;
 use std::io::Write;
 #[cfg(unix)]
 use std::path::Path;
+#[cfg(unix)]
+use std::time::{Duration, Instant};
 
 use waylode_lib::insights::claims::{
     append_claim, read_store, ClaimSource, FileClaim, DEFAULT_CAP, DEFAULT_TTL_MS,
@@ -79,21 +81,62 @@ fn fill_to_threshold(store: &Path) -> usize {
     rows
 }
 
+/// How long the appends of one child may ask again for a busy lock, all of them
+/// together. Stretched for a loaded host, it still ends before the test does.
+#[cfg(unix)]
+const ASK_AGAIN_FOR: Duration = Duration::from_secs(90);
+
+/// The appends of one child. An append waits 20 ms for the claim lock and then
+/// says it was busy, with nothing written: a hook reports that and goes on, and
+/// on a loaded host it happens. What must never happen is a claim that is
+/// missing after its append returned `Ok`, so a busy lock is asked for again
+/// here, and any other error is still a failure.
+#[cfg(unix)]
+struct Appends {
+    until: Instant,
+    /// How often the lock was busy.
+    busy: usize,
+}
+
+#[cfg(unix)]
+impl Appends {
+    fn once_unlocked(
+        &mut self,
+        mut append: impl FnMut() -> Result<(), String>,
+    ) -> Result<(), String> {
+        let left = self.until.saturating_duration_since(Instant::now());
+        let mut said = Ok(());
+        common::env::wait_until(left, || {
+            said = append();
+            let busy = said
+                .as_ref()
+                .is_err_and(|why| why.starts_with("timed out waiting for claim lock"));
+            self.busy += usize::from(busy);
+            !busy
+        });
+        said
+    }
+}
+
 #[cfg(unix)]
 fn child_main(store: &Path) {
     let id: usize = std::env::var("W9R4_CHILD_ID").unwrap().parse().unwrap();
     let pad: usize = std::env::var("W9R4_PAD").unwrap().parse().unwrap();
     let torn = std::env::var("W9R4_TORN").is_ok();
     let mut failed = 0;
+    let mut appends = Appends {
+        until: Instant::now() + ASK_AGAIN_FOR,
+        busy: 0,
+    };
     for k in 0..APPENDS {
         let ts = T0 + 1_000_000 + (id * 10_000 + k) as u64;
         if k == BATCH_AT {
             let batch: Vec<FileClaim> = (0..BATCH_ROWS)
                 .map(|j| declared(id, k, j, pad, ts))
                 .collect();
-            if let Err(error) =
+            if let Err(error) = appends.once_unlocked(|| {
                 append_claims_repairing(store, &batch, DEFAULT_CAP, DEFAULT_TTL_MS, ts)
-            {
+            }) {
                 failed += BATCH_ROWS;
                 println!("W9R4_ERR=batch of {BATCH_ROWS}: {error}");
             }
@@ -105,11 +148,14 @@ fn child_main(store: &Path) {
             file.write_all(TORN_FRAGMENT).unwrap();
         }
         let claim = observed(&format!("c{id}"), k, ts);
-        if let Err(error) = append_claim(store, &claim, DEFAULT_CAP, DEFAULT_TTL_MS, ts) {
+        if let Err(error) =
+            appends.once_unlocked(|| append_claim(store, &claim, DEFAULT_CAP, DEFAULT_TTL_MS, ts))
+        {
             failed += 1;
             println!("W9R4_ERR=append {k}: {error}");
         }
     }
+    println!("W9R4_BUSY={}", appends.busy);
     println!("W9R4_FAILED={failed}");
 }
 
@@ -149,6 +195,7 @@ fn scenario(name: &str, pad: usize, torn: bool) {
         })
         .collect();
     let mut failed = 0usize;
+    let mut busy = Vec::new();
     for child in children {
         let out = child.wait_with_output().unwrap();
         let text = String::from_utf8_lossy(&out.stdout).into_owned();
@@ -158,14 +205,15 @@ fn scenario(name: &str, pad: usize, torn: bool) {
         {
             eprintln!("{name}: child append error: {line}");
         }
-        let at = text
-            .find("W9R4_FAILED=")
-            .unwrap_or_else(|| panic!("a child printed no count: {text}"));
-        let digits: String = text[at + 12..]
-            .chars()
-            .take_while(char::is_ascii_digit)
-            .collect();
-        failed += digits.parse::<usize>().unwrap();
+        let count = |name: &str| {
+            let (_, after) = text
+                .split_once(name)
+                .unwrap_or_else(|| panic!("a child printed no count: {text}"));
+            let digits: String = after.chars().take_while(char::is_ascii_digit).collect();
+            digits.parse::<usize>().unwrap()
+        };
+        busy.push(count("W9R4_BUSY="));
+        failed += count("W9R4_FAILED=");
     }
     let read = read_store(&store, T0 + 2_000_000, DEFAULT_TTL_MS, DEFAULT_CAP).unwrap();
     let present: std::collections::HashSet<&str> =
@@ -190,8 +238,8 @@ fn scenario(name: &str, pad: usize, torn: bool) {
     }
     let fragments = if torn { CHILDREN * 3 } else { 0 };
     eprintln!(
-        "{name}: fill {filled}, append errors {failed}, rows {}, skipped {}, dropped {}, \
-         missing {} (allowed {fragments}), size {} B",
+        "{name}: fill {filled}, append errors {failed}, lock busy per child {busy:?}, \
+         rows {}, skipped {}, dropped {}, missing {} (allowed {fragments}), size {} B",
         read.rows.len(),
         read.skipped,
         read.dropped,

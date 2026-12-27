@@ -537,6 +537,9 @@ fn a_folder_that_takes_anothers_place_is_judged_anew() {
     std::fs::rename(disk.at("project"), disk.at("tools")).unwrap();
     let found = find(&disk.at("project"), &dirs);
     assert_found(&found, &outside, std::slice::from_ref(&outside));
+    // Asked from where it is now, it is inside on every system.
+    let found = find(&disk.at("tools"), &dirs);
+    assert_found(&found, &outside, std::slice::from_ref(&outside));
 }
 
 /// On Windows also where the times do not tell the two apart, and however the root is
@@ -940,12 +943,15 @@ fn a_child_gets_the_repositorys_folders_only_where_it_is_meant_to() {
 }
 
 /// A `.cmd` that starts a program by name, in a repository that has one of that name in its
-/// top folder. A person's own command and a local CI step mean the one that is there.
+/// top folder. A person's own command and a local CI step mean the one that is there. The
+/// script runs in that repository, so it is made with `git init` and then approved, both
+/// by `git_in`.
 #[cfg(windows)]
 #[test]
 fn a_script_does_not_look_in_the_current_folder_first() {
     let disk = Disk::new();
-    main_checkout(&disk.at("repo"));
+    std::fs::create_dir_all(disk.at("repo")).unwrap();
+    crate::test_support::git_in(&disk.at("repo"), &["init", "-b", "main"]);
     write(&disk.at("usr/bin/shim.cmd"), "@echo off\r\ncall helper\r\n");
     write(&disk.at("usr/bin/helper.cmd"), "@echo outside\r\n");
     write(&disk.at("repo/helper.cmd"), "@echo inside\r\n");

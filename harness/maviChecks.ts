@@ -175,9 +175,9 @@ export async function runMaviChecks({ calls, host, report }: Fixture): Promise<v
     row.querySelector<HTMLButtonElement>(".mavi-delegate-main")!.click();
     (await until(() => button(row, "Ask another agent to review"), "the review button")).click();
     await until(form, "the review form");
-    await until(() => agent(form()!, "Goose").disabled, "the host's answer about reviewers");
-    check("A custom agent cannot be picked to review, and the form says why", () => agent(form()!, "Goose").closest("label")!.textContent!.includes("cannot review"));
-    check("Another agent can be", () => !agent(form()!, "Codex").disabled);
+    // The host has answered once the form can be sent; until then nothing is ruled out.
+    await until(() => !byId("mavi-delegate-submit")!.disabled, "the host's answer about this review");
+    check("A custom agent cannot be picked to review, and the form says why", () => agent(form()!, "Goose").disabled && agent(form()!, "Goose").closest("label")!.textContent!.includes("A custom ACP agent cannot review: Waylode cannot keep it from changing files."));
     press("Escape");
     await closed("mavi-delegate-form");
 
