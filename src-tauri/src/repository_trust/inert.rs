@@ -745,6 +745,11 @@ pub(crate) fn allowed(
         ("gc", None) if key == "auto" => Ok(()),
         ("lfs", None) if key == "repositoryformatversion" => Ok(()),
         ("feature", None) if key == "manyfiles" => Ok(()),
+        ("waylode", None)
+            if matches!(key.as_str(), "provenancetrailers" | "provenancenotessync") =>
+        {
+            Ok(())
+        }
         ("remote", Some(nick)) if !plain_nick(nick) => no(format!(
             "remote.{nick}.{key}: the remote's name is not a plain name"
         )),

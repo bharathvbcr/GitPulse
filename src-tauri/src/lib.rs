@@ -451,6 +451,9 @@ fn install_lease_links() {
     if let Err(error) = sysload::lease::ensure_links(&config, &hook) {
         log::warn!(target: "leases", "build lease links not installed: {error}");
     }
+    if let Err(error) = hooks::git_wrapper::ensure_link(&config, &hook) {
+        log::warn!(target: "provenance", "git wrapper link not installed: {error}");
+    }
 }
 
 /// Brings the GitPulse profile over before anything opens the Waylode one, asks

@@ -48,6 +48,8 @@ use std::time::{Duration, Instant};
 
 pub const VERIFICATION_NOTES_REF: &str = "refs/notes/gitpulse/verification";
 pub const SESSION_NOTES_REF: &str = "refs/notes/gitpulse/sessions";
+/// All Waylode provenance Git notes refs synced with remotes.
+pub const PROVENANCE_NOTES_REFS: [&str; 2] = [SESSION_NOTES_REF, VERIFICATION_NOTES_REF];
 /// [`SessionEpisodeNote::attribution`] of a session Waylode itself tied to the commit.
 pub(crate) const ATTRIBUTION_RECORDED: &str = "recorded";
 /// [`SessionEpisodeNote::attribution`] of a session only the commit message
@@ -334,16 +336,36 @@ fn read_note<T: DeserializeOwned>(
 
 /// A note's bytes as this app's JSON. One owner for `notes show` and for a
 /// blob read in a batch, so the two can never disagree about a note.
+///
+/// When `git notes merge -s cat_sort_uniq` merges two distinct notes on the
+/// same commit, each note occupies its own line. If whole-payload JSON parsing
+/// fails, fall back to the last non-empty JSON line that decodes cleanly.
 fn decode_note<T: DeserializeOwned>(
     notes_ref: &str,
     commit_sha: &str,
     bytes: &[u8],
 ) -> Result<Option<T>, CommandError> {
     let text = String::from_utf8_lossy(bytes);
-    serde_json::from_str::<T>(text.trim())
-        .map(Some)
-        .map_err(|e| format!("the note on {notes_ref} for {commit_sha} did not decode: {e}"))
-        .map_err(CommandError::from)
+    let trimmed = text.trim();
+    match serde_json::from_str::<T>(trimmed) {
+        Ok(note) => Ok(Some(note)),
+        Err(first_err) => {
+            if trimmed.contains('\n') {
+                for line in trimmed.lines().rev() {
+                    let candidate = line.trim();
+                    if candidate.is_empty() {
+                        continue;
+                    }
+                    if let Ok(note) = serde_json::from_str::<T>(candidate) {
+                        return Ok(Some(note));
+                    }
+                }
+            }
+            Err(CommandError::from(format!(
+                "the note on {notes_ref} for {commit_sha} did not decode: {first_err}"
+            )))
+        }
+    }
 }
 
 /// What [`read_note_blobs`] expects at each id it is asked for.
