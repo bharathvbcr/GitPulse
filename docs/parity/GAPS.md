@@ -15,12 +15,15 @@ Where the [matrix](MATRIX.md) of 2026-12-25 shows Waylode behind, or the code sh
 - **Done for the pages:** the download links in `docs/README.md`, `docs/INSTALLATION.md` and `wiki/Installation.md` now come from the release record that `README.md` already used, so they change when that record does. `bun run check:docs` fails if one of those pages links to the unpublished release, and a test in `scripts/gen-docs.test.mjs` proves it for each page without the network.
 - **Done when:** the installers can be downloaded. Only then do the `platform.windows` and `platform.linux` cells change.
 
-### P2. Import reads seven tools
+### P2. Import reads seven tools by default
 
 - **Done:** several found repositories open in one action, each source's groups become tab groups and saved workspaces, and a missing folder is skipped and named. The import grants no trust: a repository you have not approved opens as a tab that asks, and a group is saved once all its members are approved.
-- **Evidence:** `src-tauri/src/workspace/importers.rs` reads VS Code, Cursor, GitKraken, GitHub Desktop, Sublime Merge, Claude Code and Codex. Tower, Fork, Conductor, T3 Code and Orca are not sources. No settings or sessions are imported.
+- **Evidence:** `src-tauri/src/workspace/importers.rs` reads VS Code, Cursor, GitKraken, GitHub Desktop, Sublime Merge, Claude Code and Codex. It also reads Tower, Fork, Conductor and T3 Code, only when one of them is picked. No settings or sessions are imported. MCP definitions the person selects are stored in Waylode's own `tools.json`; nothing starts them and no agent gets them.
 - **GitHub Desktop:** it has no export, so `chromium_idb.rs` reads the database it keeps its list in. Chromium has a second, SQLite format for such databases that is off by default; if GitHub Desktop moves to it, this source needs a second reader.
 - **Sublime Merge:** its session file has no published format. This source follows what build 2136 wrote on Linux. The macOS and Windows folders are from its documentation and have not been tried. The file is written when Sublime Merge quits, so repositories opened since then are not in it.
+- **T3 Code:** its projects are in the `projection_projects` table of `~/.t3/userdata/statev2.sqlite`, as `docs/user/updating.md` and the migrations in pingdotgg/t3code have it. Only that table is read. Changes the running app has not written back yet are missing, and the preview says so.
+- **Tower, Fork and Conductor:** the folders, file names and fields are not from a published format and have not been tried on real files. The import window says so.
+- **Orca:** not a source. It keeps its list in one of several versioned forms under its profiles folder, and none is read here.
 - **Spec:** add sources one per change, each from a file format the vendor documents or that a user supplies, read-only and size-bounded like the existing ones.
 - **Done when:** each source on that list is read, or the reason it is not is recorded here.
 

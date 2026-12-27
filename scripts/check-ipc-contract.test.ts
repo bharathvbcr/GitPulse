@@ -537,9 +537,11 @@ describe("annotated but unregistered commands", { timeout: 30_000 }, () => {
     // 638 with cmd_settings_folder_* (settings kept in step through a folder).
     // 640 with cmd_mavi_revoke_rule and cmd_mavi_clear_rules (a thread's session rules).
     // 642 with cmd_mavi_mcp_action and cmd_mavi_mcp_context (the MCP panel of a Mavi thread).
+    // 635 with cmd_workspace_import_apply (batch repository validation and MCP import).
     expect(found.size).toBe(642);
     expect(found.has("cmd_mavi_mcp_action")).toBe(true);
     expect(found.has("cmd_mavi_mcp_context")).toBe(true);
+    expect(found.has("cmd_workspace_import_apply")).toBe(true);
     expect(found.has("cmd_set_task_planned_symbols")).toBe(true);
     expect(found.has("cmd_list_conflict_proposals")).toBe(true);
     expect(found.has("cmd_worktree_merge_queue_plan")).toBe(true);
