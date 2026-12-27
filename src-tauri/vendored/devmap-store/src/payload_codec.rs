@@ -60,8 +60,16 @@ use crate::db::refusal;
 ///
 /// Level 1 is as small as level 3 on this data and the cheapest to write. The
 /// next ratio gain, level 9's two points, costs six times the write for a store
-/// whose biggest column is already 11x smaller.
+/// whose biggest column is already 11x smaller. Measured again at schema 47 on
+/// 588 of 3,550 documents: level 8 takes 7.9 G instructions to level 1's 2.1 G
+/// for 14% less, and levels 2 to 4 are no smaller than level 1.
 pub(crate) const ZSTD_LEVEL: i32 = 1;
+
+/// zstd level for the edge and summary snapshots, one large frame each per
+/// generation. Unlike the documents these shrink at level 3: 4.92 to 4.35 MB
+/// and 1.26 to 1.15 MB on this repository for 0.14 G instructions, against
+/// 2.1 G more for level 8's further 1.0 MB.
+pub(crate) const SNAPSHOT_ZSTD_LEVEL: i32 = 3;
 
 /// The most a stored document may decompress to, and so the most a writer will
 /// store and a reader will allocate for one.

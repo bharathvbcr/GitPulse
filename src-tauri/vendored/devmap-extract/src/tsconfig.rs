@@ -34,10 +34,11 @@
 //! canonical target outside the root (a linked ancestor directory included).
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::path::Path;
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+
+use crate::safe_fs::RepoReader;
 
 /// A config larger than this is not a hand-written project config.
 pub const MAX_CONFIG_BYTES: u64 = 1 << 20;
@@ -299,7 +300,7 @@ pub struct TsConfigs {
 
 /// Reads configs by repo-relative path, bounded and memoised.
 struct Reader<'a> {
-    root: &'a Path,
+    repo: &'a RepoReader,
     cache: BTreeMap<String, Option<RawConfig>>,
     examined: BTreeSet<String>,
     unreadable: BTreeMap<String, String>,
@@ -310,7 +311,7 @@ impl Reader<'_> {
         if let Some(cached) = self.cache.get(rel_path) {
             return cached.clone();
         }
-        let source = match crate::gomod::read_manifest(self.root, rel_path, MAX_CONFIG_BYTES) {
+        let source = match crate::gomod::read_manifest(self.repo, rel_path, MAX_CONFIG_BYTES) {
             crate::gomod::ManifestRead::Read(source) => {
                 self.examined.insert(rel_path.to_string());
                 Some(source)
@@ -381,7 +382,7 @@ impl Reader<'_> {
         // itself keeps it a candidate, and `read` records why it could not be
         // read.
         candidates.into_iter().find(|candidate| {
-            let path = self.root.join(candidate);
+            let path = self.repo.root().join(candidate);
             match std::fs::metadata(&path) {
                 Ok(meta) => meta.is_file(),
                 Err(error) if is_absent(&error) => std::fs::symlink_metadata(&path).is_ok(),
@@ -483,9 +484,9 @@ impl Reader<'_> {
 /// under `root` as needed, within the same bounds — which is how this pass
 /// comes to read configs discovery never sees, under `node_modules/` above
 /// all, and why it reports the ones it could not read itself.
-pub fn build_ts_projects(root: &Path, found: &[String]) -> TsConfigs {
+pub fn build_ts_projects(repo: &RepoReader, found: &[String]) -> TsConfigs {
     let mut reader = Reader {
-        root,
+        repo,
         cache: BTreeMap::new(),
         examined: BTreeSet::new(),
         unreadable: BTreeMap::new(),

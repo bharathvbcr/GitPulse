@@ -959,6 +959,28 @@ impl RustFileScope {
             .collect()
     }
 
+    /// Whether any scope enclosing `at` (up to its module) has an in-file
+    /// `use super::*` glob reaching an outer module in the same file.
+    pub(super) fn has_in_file_super_glob(&self, at: usize) -> bool {
+        let mut level = at;
+        loop {
+            if self
+                .globs
+                .iter()
+                .any(|g| g.scope == level && g.in_file_supers.is_some())
+            {
+                return true;
+            }
+            if self.scopes[level].module {
+                return false;
+            }
+            match self.scopes[level].parent {
+                Some(parent) => level = parent,
+                None => return false,
+            }
+        }
+    }
+
     /// The innermost scope whose body contains `pos`; 0 is the file itself.
     pub(super) fn scope_at(&self, pos: usize) -> usize {
         if self.scopes.len() <= 1 {
@@ -1700,9 +1722,87 @@ impl Resolver {
                 .is_some_and(|decl| self.rust_decl_is_visible_to(file, target_file, &decl.vis))
     }
 
+    /// Whether any in-repo glob import visible at `site` in `file` resolves to
+    /// `target_file` (directly, via an in-file `use super::*` when
+    /// `target_file == file`, or transitively through `rust_module_globs` /
+    /// same-crate `rust_scope_globs`).
+    fn rust_glob_in_scope_reaches(&self, file: &str, target_file: &str, site: Site) -> bool {
+        let Some(scope) = self.rust_site_scope.get(file).filter(|s| s.is_known()) else {
+            return false;
+        };
+        let at = scope.scope_at(site.pos);
+        if target_file == file && scope.has_in_file_super_glob(at) {
+            return true;
+        }
+        let mut queue: std::collections::VecDeque<String> = std::collections::VecDeque::new();
+        let mut visited: BTreeSet<String> = BTreeSet::new();
+        for spec in scope.visible_globs(at) {
+            if let Some(resolved) = self
+                .resolve_import_path(file, "rust", spec)
+                .map(ResolvedImportTarget::into_path)
+            {
+                if resolved == target_file {
+                    return true;
+                }
+                if visited.insert(resolved.clone()) {
+                    queue.push_back(resolved);
+                }
+            } else {
+                // Uniform-path `#[path = "..."] mod m; use m::*;` globs may not
+                // match `resolve_import_path`'s filesystem fallback; ask the
+                // module graph directly.
+                let parts: Vec<&str> = spec.split("::").filter(|s| !s.is_empty()).collect();
+                if !parts.is_empty() {
+                    for (resolved, inline) in
+                        self.rust_module_graph.resolve_rel_path(file, 0, &parts)
+                    {
+                        if inline.is_empty() {
+                            if resolved == target_file {
+                                return true;
+                            }
+                            if visited.insert(resolved.clone()) {
+                                queue.push_back(resolved);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        let mut hops = 0usize;
+        while let Some(current) = queue.pop_front() {
+            hops += 1;
+            if hops > 32 {
+                break;
+            }
+            for next in self.rust_module_globs.get(&current).into_iter().flatten() {
+                if next == target_file {
+                    return true;
+                }
+                if visited.insert(next.clone()) {
+                    queue.push_back(next.clone());
+                }
+            }
+            if self
+                .rust_module_graph
+                .shares_crate_or_unowned(file, &current)
+            {
+                for next in self.rust_scope_globs.get(&current).into_iter().flatten() {
+                    if next == target_file {
+                        return true;
+                    }
+                    if visited.insert(next.clone()) {
+                        queue.push_back(next.clone());
+                    }
+                }
+            }
+        }
+        false
+    }
+
     /// Whether the corpus-unique rung must not bind a bare Rust reference to a
     /// declaration of `target_file`: the origin of the name is `Absent` (proven
-    /// not in scope) or `Unknown` here (unknown macro in scope, missing
+    /// not in scope), `Glob` with no in-repo glob import in scope resolving to
+    /// `target_file`, or `Unknown` here (unknown macro in scope, missing
     /// `rust_scope_facts`, or unprovable block glob), so a `>= 0.9`
     /// `UniqueGlobal` guess must abstain unless the origin is `Unknown` and
     /// `target_file` itself is directly glob-imported in an unmacroed sole
@@ -1720,6 +1820,7 @@ impl Resolver {
         }
         match self.rust_origin_at(file, name, site) {
             Some(RustOrigin::Absent) => true,
+            Some(RustOrigin::Glob) => !self.rust_glob_in_scope_reaches(file, target_file, site),
             Some(RustOrigin::Unknown) => {
                 !self.rust_sole_block_glob_provides(file, name, target_file, site)
             }
@@ -1728,9 +1829,10 @@ impl Resolver {
     }
 
     /// Whether the corpus-unique rung must not bind a bare Rust call to a
-    /// declaration of `target_file`: declines `Unknown` (subject to the
-    /// `rs.s35c` sole-block-glob exception) while keeping `Absent` available for
-    /// call-site visibility and `include!`-style unowned callees.
+    /// declaration of `target_file`: declines `Absent` (proven not in scope,
+    /// except when the caller file is an unowned `include!` fragment), `Glob`
+    /// with no in-repo glob import in scope resolving to `target_file`, and
+    /// `Unknown` (subject to the `rs.s35c` sole-block-glob exception).
     pub(super) fn rust_call_unique_rung_declines(
         &self,
         family: super::LangFamily,
@@ -1742,10 +1844,17 @@ impl Resolver {
         if family != super::LangFamily::Rust {
             return false;
         }
-        if self.rust_origin_at(file, name, site) != Some(RustOrigin::Unknown) {
-            return false;
+        match self.rust_origin_at(file, name, site) {
+            Some(RustOrigin::Absent) => {
+                !(self.rust_module_graph.is_unowned(file)
+                    || self.rust_module_graph.is_unowned(target_file))
+            }
+            Some(RustOrigin::Glob) => !self.rust_glob_in_scope_reaches(file, target_file, site),
+            Some(RustOrigin::Unknown) => {
+                !self.rust_sole_block_glob_provides(file, name, target_file, site)
+            }
+            _ => false,
         }
-        !self.rust_sole_block_glob_provides(file, name, target_file, site)
     }
 
     /// Whether the corpus-unique rung must not bind a bare Rust type or
@@ -2527,6 +2636,109 @@ impl Resolver {
             }
             RustOriginOutcome::Abstain(_) => false,
         }
+    }
+
+    /// Whether a blanket impl declared in `target_file` belongs to the caller's
+    /// own Cargo crate or a declared Cargo dependency of the caller's crate.
+    ///
+    /// When neither file is governed by a `Cargo.toml` manifest (e.g. standalone
+    /// single-crate extractions without manifests), falls back to
+    /// `rust_module_graph.shares_crate_or_unowned`.
+    pub(super) fn rust_blanket_target_in_crate_scope(
+        &self,
+        caller_file: &str,
+        target_file: &str,
+    ) -> bool {
+        if caller_file == target_file {
+            return true;
+        }
+        let caller_manifest =
+            devmap_extract::gomod::owning_rust_crate(&self.rust_manifest_crates, caller_file);
+        let target_manifest =
+            devmap_extract::gomod::owning_rust_crate(&self.rust_manifest_crates, target_file);
+        match (caller_manifest, target_manifest) {
+            (Some(caller), Some(target)) => {
+                if caller.dir == target.dir {
+                    return true;
+                }
+                caller.dependencies.iter().any(|dep| {
+                    if dep.unresolved_inherited {
+                        return false;
+                    }
+                    if let Some(dep_path) = &dep.path {
+                        return Self::normalize_rel(&dep_path.base, &dep_path.path).as_deref()
+                            == Some(target.dir.as_str());
+                    }
+                    dep.package_name()
+                        .is_some_and(|pkg| target.names.iter().any(|n| n == pkg))
+                })
+            }
+            (None, None) => self
+                .rust_module_graph
+                .shares_crate_or_unowned(caller_file, target_file),
+            _ => false,
+        }
+    }
+
+    /// Whether the trait of a Rust blanket impl method `(target_file,
+    /// target_symbol)` is provably in scope at the call site in `caller_file`.
+    pub(super) fn rust_blanket_trait_in_scope(
+        &self,
+        caller_file: &str,
+        site_pos: Option<usize>,
+        scope: Option<&str>,
+        target_file: &str,
+        target_symbol: &str,
+        method: &str,
+    ) -> bool {
+        if self.rust_interim_files.contains_key(caller_file) {
+            return false;
+        }
+        let Some(site_scope) = self
+            .rust_site_scope
+            .get(caller_file)
+            .filter(|s| s.is_known())
+        else {
+            return false;
+        };
+        let site_scope_id = if let Some(pos) = site_pos {
+            site_scope.scope_at(pos)
+        } else {
+            let module_path = scope
+                .and_then(|s| s.rsplit_once("::").map(|(m, _)| m))
+                .unwrap_or("");
+            site_scope
+                .module_scope_for_path_str(module_path)
+                .unwrap_or(0)
+        };
+        let Some(local) = target_symbol.strip_prefix(&format!("{target_file}::")) else {
+            return false;
+        };
+        let Some((owner, _)) = local.rsplit_once('.') else {
+            return false;
+        };
+        let owner_tail = owner.rsplit(['.', ':']).next().unwrap_or(owner);
+        let Some(records) = self.rust_method_impls.get(&(
+            target_file.to_string(),
+            owner_tail.to_string(),
+            method.to_string(),
+        )) else {
+            return false;
+        };
+        records
+            .iter()
+            .filter(|record| record.symbol == target_symbol)
+            .any(|record| match &record.kind {
+                devmap_extract::model::RustImplKind::TraitImpl { trait_path } => self
+                    .rust_trait_in_scope(
+                        caller_file,
+                        site_scope_id,
+                        target_file,
+                        trait_path,
+                        &record.module,
+                    ),
+                _ => false,
+            })
     }
 
     fn rust_external_import_module(&self, file: &str, name: &str) -> Option<&str> {
@@ -3735,6 +3947,10 @@ impl RustModuleGraph {
         }
 
         graph
+    }
+
+    pub(super) fn is_unowned(&self, file: &str) -> bool {
+        self.crate_set_of.get(file).is_none()
     }
 
     pub(super) fn crate_view_key(&self, file: &str) -> String {

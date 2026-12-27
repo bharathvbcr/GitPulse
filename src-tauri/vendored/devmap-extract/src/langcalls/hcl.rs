@@ -10,7 +10,7 @@
 //!   with a static `source` path. Interpolated `source` paths (`"${...}"` or
 //!   `"%{...}"`) are skipped so no synthetic edges are emitted.
 
-use tree_sitter::Node;
+use crate::syntax::Node;
 
 use crate::model::{ExtractedCall, ExtractedReference, ReferenceKind};
 use crate::treesitter::{get_node_text, hcl_block_address, is_callee_identity, node_span};
@@ -69,6 +69,8 @@ fn extract_function_call(
         callee_name: callee_name.to_string(),
         receiver_expr: None,
         receiver_chain: None,
+        receiver_kind: None,
+        receiver_dom_type: None,
         span: node_span(node),
     });
 }
@@ -133,6 +135,8 @@ fn extract_module_invocation(
             callee_name,
             receiver_expr: None,
             receiver_chain: None,
+            receiver_kind: None,
+            receiver_dom_type: None,
             span: node_span(attribute),
         });
     }

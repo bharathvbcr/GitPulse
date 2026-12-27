@@ -544,6 +544,11 @@ pub enum DiscoverySkipReason {
     EscapesRoot {
         target: String,
     },
+    /// A symlink to one of the repository's secret files, under a name that does
+    /// not say so. What may be kept or shown is decided by the name, so nothing
+    /// is read through it. The file has rows under its own name, unless that is
+    /// ignored.
+    LinksToSecret,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
@@ -578,6 +583,12 @@ impl std::fmt::Display for DiscoverySkipReason {
                 f,
                 "a symlink the repository does not contain ({target}), which discovery refuses"
             ),
+            DiscoverySkipReason::LinksToSecret => {
+                write!(
+                    f,
+                    "a symlink to a secret file, which is not indexed under this name"
+                )
+            }
         }
     }
 }
@@ -622,6 +633,9 @@ impl DiscoverySkipReason {
             // path was a source this indexer was pointed at and declined to
             // read, which is the definition on this side of the line.
             DiscoverySkipReason::EscapesRoot { .. } => true,
+            // The file may be ignored under its own name, and then nothing says
+            // what it calls.
+            DiscoverySkipReason::LinksToSecret => true,
         }
     }
 
@@ -675,9 +689,13 @@ impl DiscoverySkipReason {
     /// to somebody else's directory — and a `devmap build` writes no rows for
     /// it, so a drain that kept them would leave the graph claiming symbols the
     /// build path had already stopped claiming, which is the disagreement
-    /// between the two walks that this rule exists to end.
+    /// between the two walks that this rule exists to end. `LinksToSecret` is
+    /// about the path as well.
     pub fn is_containment_refusal(&self) -> bool {
-        matches!(self, DiscoverySkipReason::EscapesRoot { .. })
+        matches!(
+            self,
+            DiscoverySkipReason::EscapesRoot { .. } | DiscoverySkipReason::LinksToSecret
+        )
     }
 }
 
@@ -1008,6 +1026,10 @@ pub const SWIFT_PROPERTY_REQUIREMENT: &str = "property requirement";
 /// synthesis are not flagged as dead.
 pub const RUST_DERIVED_FIELD: &str = "rust derived field";
 /// See [`RUST_DERIVED_FIELD`].
+pub const RUST_REPR_C_FIELD: &str = "rust repr(C) field";
+/// See [`RUST_DERIVED_FIELD`].
+pub const RUST_SERDE_FIELD: &str = "rust serde field";
+/// See [`RUST_DERIVED_FIELD`].
 pub const GO_TAGGED_FIELD: &str = "go tagged field";
 /// See [`RUST_DERIVED_FIELD`].
 pub const GO_EMBEDDED_FIELD: &str = "go embedded field";
@@ -1221,6 +1243,10 @@ fn deserialize_swift_type_aliases<'de, D>(deserializer: D) -> Result<Vec<SwiftTy
 where
     D: serde::Deserializer<'de>,
 {
+    if !deserializer.is_human_readable() {
+        return Vec::<SwiftTypeAlias>::deserialize(deserializer);
+    }
+
     #[derive(Deserialize)]
     #[serde(untagged)]
     enum Entry {
@@ -1348,6 +1374,84 @@ impl ReceiverChain {
     }
 }
 
+/// Structural kind of a call's receiver expression, recorded directly from the
+/// syntax tree before structural receiver reduction strips call parentheses.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+pub enum ReceiverKind {
+    /// String or template literal (`"a"`, `'b'`, `` `c` ``).
+    StringLiteral,
+    /// Regular expression literal (`/foo/gi`).
+    RegexLiteral,
+    /// Array literal (`[1, 2]`, `[...items]`).
+    ArrayLiteral,
+    /// Pure identifier or dotted property-access path with no intermediate call
+    /// (`process`, `process.env`, `process.env.PWD`, `window.location`).
+    PropertyPath,
+    /// Receiver rooted in or passing through a call or constructor expression
+    /// (`document.querySelector(...)`, `JSON.stringify(x)`, `getEl().style`).
+    CallResult,
+}
+
+/// Lightweight DOM type hint propagated from unshadowed `document` query or
+/// creation APIs and DOM property/method chains in JS, TS, Svelte, and HTML.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+pub enum DomType {
+    Element,
+    HTMLElement,
+    NodeList,
+    DOMTokenList,
+    CSSStyleDeclaration,
+    DOMStringMap,
+    HTMLCollection,
+    DocumentFragment,
+    DOMRect,
+    ShadowRoot,
+}
+
+impl DomType {
+    /// Canonical Web IDL type name matching `JS_PRELUDE_VALUE_TYPES`.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Element => "Element",
+            Self::HTMLElement => "HTMLElement",
+            Self::NodeList => "NodeList",
+            Self::DOMTokenList => "DOMTokenList",
+            Self::CSSStyleDeclaration => "CSSStyleDeclaration",
+            Self::DOMStringMap => "DOMStringMap",
+            Self::HTMLCollection => "HTMLCollection",
+            Self::DocumentFragment => "DocumentFragment",
+            Self::DOMRect => "DOMRect",
+            Self::ShadowRoot => "ShadowRoot",
+        }
+    }
+
+    /// Whether this DOM type supports element-level query/style/classList APIs.
+    pub const fn is_element_like(self) -> bool {
+        matches!(
+            self,
+            Self::Element | Self::HTMLElement | Self::DocumentFragment | Self::ShadowRoot
+        )
+    }
+
+    /// Map an explicit TypeScript/DOM type name to a lightweight [`DomType`].
+    pub fn from_type_name(name: &str) -> Option<Self> {
+        match name {
+            "Element" | "SVGElement" | "SVGSVGElement" => Some(Self::Element),
+            "HTMLElement" => Some(Self::HTMLElement),
+            s if s.starts_with("HTML") && s.ends_with("Element") => Some(Self::HTMLElement),
+            "NodeList" | "NodeListOf" => Some(Self::NodeList),
+            "DOMTokenList" => Some(Self::DOMTokenList),
+            "CSSStyleDeclaration" => Some(Self::CSSStyleDeclaration),
+            "DOMStringMap" => Some(Self::DOMStringMap),
+            "HTMLCollection" => Some(Self::HTMLCollection),
+            "DocumentFragment" => Some(Self::DocumentFragment),
+            "DOMRect" => Some(Self::DOMRect),
+            "ShadowRoot" => Some(Self::ShadowRoot),
+            _ => None,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ExtractedCall {
     pub caller_symbol: Option<String>,
@@ -1355,6 +1459,16 @@ pub struct ExtractedCall {
     pub receiver_expr: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub receiver_chain: Option<ReceiverChain>,
+    /// Structural kind of `receiver_expr`, populated from the AST for JS/TS
+    /// (including embedded Svelte and HTML scripts) so the resolver can
+    /// distinguish literal receivers, pure property paths, and call-result
+    /// chains without text-parsing reduced receiver strings.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub receiver_kind: Option<ReceiverKind>,
+    /// Lightweight DOM type hint for direct DOM call or property-chain
+    /// receivers (e.g. `document.querySelector(...).click()`, `el.classList.add(...)`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub receiver_dom_type: Option<DomType>,
     pub span: Span,
 }
 
@@ -1484,9 +1598,14 @@ pub const JS_LITERAL_SLOT: &str = ".<js_literal>";
 /// and indexed elements resolve to `T`.
 pub const JS_ELEMENT_SLOT: &str = ".<js_element>";
 
+/// The receiver-typing slot a Python `self.<field>: T` files its written type
+/// under: `self.<field>.<py_field_type>`. The names inside `T` have references
+/// of their own.
+pub const PYTHON_FIELD_TYPE_SLOT: &str = ".<py_field_type>";
+
 /// Whether a reference is one of the receiver-typing slots filed for
 /// receiver typing (`RUST_HELD_BY`, `RUST_UPGRADE_SLOT`, `JS_BUILTIN_SLOT`,
-/// `JS_LITERAL_SLOT`, `JS_ELEMENT_SLOT`) rather than a use of a type. Such a
+/// `JS_LITERAL_SLOT`, `JS_ELEMENT_SLOT`, `PYTHON_FIELD_TYPE_SLOT`) rather than a use of a type. Such a
 /// reference is a fact the resolver indexes for typing receivers: a reader
 /// counting uses must skip the slot.
 pub fn is_receiver_slot(reference: &ExtractedReference) -> bool {
@@ -1498,6 +1617,7 @@ pub fn is_receiver_slot(reference: &ExtractedReference) -> bool {
                 || slot.ends_with(JS_BUILTIN_SLOT)
                 || slot.ends_with(JS_LITERAL_SLOT)
                 || slot.ends_with(JS_ELEMENT_SLOT)
+                || slot.ends_with(PYTHON_FIELD_TYPE_SLOT)
         })
 }
 
@@ -1591,19 +1711,14 @@ impl ExtractedReference {
     /// is a `scoped_identifier` whose receiver lives on the mirrored
     /// `ExtractedCall` — so the call whose span contains this reference is
     /// consulted for it.
-    pub fn initializer_shape(&self, calls: &[ExtractedCall]) -> Option<String> {
+    pub fn initializer_shape(&self, calls: &CallIndex<'_>) -> Option<String> {
         match self.kind {
             ReferenceKind::Constructor => Some(format!("{}{{..}}", self.name)),
             ReferenceKind::Call => {
-                let receiver = self.receiver_expr.as_deref().or_else(|| {
-                    calls.iter().find_map(|call| {
-                        (call.callee_name == self.name
-                            && call.span.start_byte <= self.span.start_byte
-                            && call.span.end_byte >= self.span.end_byte)
-                            .then_some(call.receiver_expr.as_deref())
-                            .flatten()
-                    })
-                });
+                let receiver = self
+                    .receiver_expr
+                    .as_deref()
+                    .or_else(|| calls.receiver_of(self));
                 Some(match receiver {
                     // The module keyword, stored with a trailing `::` so it is
                     // not the value `self`. `self::new` stays a path, not
@@ -1616,6 +1731,166 @@ impl ExtractedReference {
             }
             _ => None,
         }
+    }
+}
+
+/// One file's calls, found by callee and position.
+///
+/// An initializer's reference is asked which call it begins. Looking through
+/// the file's calls for each one costs the square of a long run of
+/// `self.x = X()`, so they are sorted once, when the first is asked for.
+pub struct CallIndex<'a> {
+    calls: &'a [ExtractedCall],
+    by_callee: std::cell::OnceCell<std::collections::HashMap<&'a str, Vec<CallSlot>>>,
+}
+
+/// One call among those of its callee, which are in order of their starts.
+struct CallSlot {
+    start: usize,
+    end: usize,
+    /// Its place in the file's calls.
+    call: usize,
+    /// The nearest slot before this one that ends after it.
+    outer: Option<usize>,
+}
+
+impl<'a> CallIndex<'a> {
+    pub fn new(calls: &'a [ExtractedCall]) -> Self {
+        Self {
+            calls,
+            by_callee: std::cell::OnceCell::new(),
+        }
+    }
+
+    fn slots(&self, callee: &str) -> &[CallSlot] {
+        let by_callee = self.by_callee.get_or_init(|| {
+            let mut found = std::collections::HashMap::<&str, Vec<CallSlot>>::new();
+            for (at, call) in self.calls.iter().enumerate() {
+                found.entry(&call.callee_name).or_default().push(CallSlot {
+                    start: call.span.start_byte,
+                    end: call.span.end_byte,
+                    call: at,
+                    outer: None,
+                });
+            }
+            for slots in found.values_mut() {
+                slots.sort_by_key(|slot| slot.start);
+                for at in 1..slots.len() {
+                    let mut outer = Some(at - 1);
+                    while let Some(before) = outer.filter(|&o| slots[o].end <= slots[at].end) {
+                        outer = slots[before].outer;
+                    }
+                    slots[at].outer = outer;
+                }
+            }
+            found
+        });
+        by_callee.get(callee).map_or(&[], Vec::as_slice)
+    }
+
+    /// The calls to what `reference` names whose span holds it, in no order.
+    fn around(&self, reference: &ExtractedReference) -> impl Iterator<Item = usize> + '_ {
+        let slots = self.slots(&reference.name);
+        let (start, end) = (reference.span.start_byte, reference.span.end_byte);
+        let mut next = slots
+            .partition_point(|slot| slot.start <= start)
+            .checked_sub(1);
+        std::iter::from_fn(move || loop {
+            let at = next?;
+            let slot = &slots[at];
+            if slot.end >= end {
+                next = at.checked_sub(1);
+                return Some(slot.call);
+            }
+            // Nothing between the two ends later than this one does.
+            next = slot.outer;
+        })
+    }
+
+    /// The receiver written on the call `reference` names, from the first call
+    /// in the file's order that has one.
+    fn receiver_of(&self, reference: &ExtractedReference) -> Option<&'a str> {
+        self.around(reference)
+            .filter(|&at| self.calls[at].receiver_expr.is_some())
+            .min()
+            .and_then(|at| self.calls[at].receiver_expr.as_deref())
+    }
+
+    /// Where the innermost call `reference` names ends.
+    pub fn end_of(&self, reference: &ExtractedReference) -> Option<usize> {
+        self.around(reference)
+            .map(|at| self.calls[at].span.end_byte)
+            .min()
+    }
+}
+
+#[cfg(test)]
+mod call_index_tests {
+    use super::*;
+
+    /// The index answers what a look through every call does, for spans that
+    /// nest, repeat, touch and cross.
+    #[test]
+    fn a_call_index_finds_what_a_look_through_every_call_finds() {
+        let mut state = 0x9e37_79b9_7f4a_7c15_u64;
+        let mut below = |limit: usize| {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            (state % limit as u64) as usize
+        };
+        let mut answered = [0usize; 2];
+        for round in 0..400 {
+            let calls: Vec<ExtractedCall> = (0..below(30))
+                .map(|at| {
+                    let start_byte = below(40);
+                    ExtractedCall {
+                        caller_symbol: None,
+                        callee_name: ["f", "g"][below(2)].to_string(),
+                        receiver_expr: (below(3) > 0).then(|| format!("r{at}")),
+                        receiver_chain: None,
+                        receiver_kind: None,
+                        receiver_dom_type: None,
+                        span: Span {
+                            start_byte,
+                            end_byte: start_byte + below(25),
+                        },
+                    }
+                })
+                .collect();
+            let index = CallIndex::new(&calls);
+            for asked in 0..40 {
+                let start_byte = below(45);
+                let reference = ExtractedReference {
+                    name: ["f", "g", "h"][below(3)].to_string(),
+                    kind: ReferenceKind::Call,
+                    span: Span {
+                        start_byte,
+                        end_byte: start_byte + below(6),
+                    },
+                    enclosing_symbol: None,
+                    assigned_to: None,
+                    receiver_expr: None,
+                    access_mode: None,
+                };
+                let around = || {
+                    calls.iter().filter(|call| {
+                        call.callee_name == reference.name
+                            && call.span.start_byte <= reference.span.start_byte
+                            && call.span.end_byte >= reference.span.end_byte
+                    })
+                };
+                let receiver = around().find_map(|call| call.receiver_expr.as_deref());
+                let end = around().map(|call| call.span.end_byte).min();
+                assert_eq!(
+                    (index.receiver_of(&reference), index.end_of(&reference)),
+                    (receiver, end),
+                    "round {round}, question {asked}: {reference:?} in {calls:?}"
+                );
+                answered[usize::from(end.is_some())] += 1;
+            }
+        }
+        assert!(answered.iter().all(|&count| count > 1_000), "{answered:?}");
     }
 }
 
@@ -2239,6 +2514,9 @@ pub const RUST_MACRO_FACTS_VERSION: u32 = 3;
 /// a visibility prefix cannot turn a module into something else.
 pub fn rust_mod_declaration_name(raw_import: &str) -> Option<&str> {
     let mut rest = raw_import.trim_start();
+    if let Some(after_cfg) = rest.strip_prefix("#[cfg(test)]") {
+        rest = after_cfg.trim_start();
+    }
     if let Some(after_pub) = rest.strip_prefix("pub") {
         let after_pub_trimmed = after_pub.trim_start();
         rest = if after_pub_trimmed.starts_with('(') {
@@ -3614,6 +3892,10 @@ pub struct LocalBinding {
     /// parameter typed by the callee's function-type parameter (`kg.Z2`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub lambda_param_of: Option<(String, usize)>,
+    /// JS/TS/Svelte/HTML: lightweight DOM type propagated from an unshadowed
+    /// `document` query/creation API or DOM property accessor.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dom_type: Option<DomType>,
 }
 
 impl Extraction {
@@ -3960,7 +4242,7 @@ impl Extraction {
         // payload — passes through here, so a secret file's values are
         // withheld at rest even when this extraction came from a cache row
         // older than the rule.
-        crate::secret::withhold_secret_values(&mut durable);
+        crate::secret::withhold_secret_values(&mut durable, None);
         durable
     }
 
@@ -3970,13 +4252,13 @@ impl Extraction {
     /// allocations immediately.
     pub fn into_liveness_projection(self) -> Self {
         let is_go = self.language == "go";
+        let is_rust = self.language == "rust";
         let is_c_family = matches!(self.language.as_str(), "c" | "cpp" | "objc" | "cuda");
         let symbols = self
             .symbols
             .into_iter()
             .map(|mut sym| {
                 sym.docstring = None;
-                sym.body_signature = None;
                 sym.declaration_hash = None;
                 sym.return_type = None;
                 sym.php_namespace = None;
@@ -3987,12 +4269,17 @@ impl Extraction {
             .imports
             .into_iter()
             .map(|mut imp| {
-                imp.raw_import = String::new();
+                if !(is_rust
+                    && (imp.raw_import.starts_with("#[cfg(test)] ")
+                        || imp.raw_import.contains("mod ")))
+                {
+                    imp.raw_import = String::new();
+                }
                 imp.path_load = None;
                 imp
             })
             .collect();
-        let exports = if is_c_family {
+        let exports = if is_c_family || is_rust {
             self.exports
         } else {
             Vec::new()
@@ -4073,6 +4360,29 @@ impl Extraction {
             embedded_assets: Vec::new(),
             http_client_calls: Vec::new(),
         }
+    }
+
+    /// Strip heavy payload fields not read by `Resolver::index_extractions`
+    /// (`source_code`, `literals`, `diagnostics`, `routes`, `clone_blocks`,
+    /// seam-only fields, and symbol docstrings/declaration hashes) after the
+    /// full `Extraction` has been staged to SQLite and ingested into
+    /// `SeamIndexState`. Body signatures stay: they are stored inline, so
+    /// clearing them frees nothing, and the store reads symbol sizes from them.
+    pub fn into_index_projection(mut self) -> Self {
+        self.source_code = None;
+        self.literals = Vec::new();
+        self.diagnostics = Vec::new();
+        self.routes = Vec::new();
+        self.clone_blocks = Vec::new();
+        self.process_invocations = Vec::new();
+        self.go_binary_hints = Vec::new();
+        self.embedded_assets = Vec::new();
+        self.http_client_calls = Vec::new();
+        for sym in &mut self.symbols {
+            sym.docstring = None;
+            sym.declaration_hash = None;
+        }
+        self
     }
 }
 
@@ -4746,6 +5056,8 @@ mod go_interface_exemption_tests {
             callee_name: "beta".to_string(),
             receiver_expr: None,
             receiver_chain: None,
+            receiver_kind: None,
+            receiver_dom_type: None,
             span: Span {
                 start_byte: 0,
                 end_byte: 4,
@@ -4808,7 +5120,8 @@ mod go_interface_exemption_tests {
         assert_eq!(projected.symbols.len(), 1);
         assert_eq!(projected.symbols[0].qualified_name, "main.go::alpha");
         assert!(projected.symbols[0].docstring.is_none());
-        assert!(projected.symbols[0].body_signature.is_none());
+        // The store reads symbol sizes from the projection.
+        assert!(projected.symbols[0].body_signature.is_some());
         assert!(projected.symbols[0].declaration_hash.is_none());
         assert!(projected.symbols[0].signature.is_some());
         assert_eq!(projected.references.len(), 1);

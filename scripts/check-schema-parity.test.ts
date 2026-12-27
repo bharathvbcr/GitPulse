@@ -25,6 +25,7 @@ import {
   parseArgs,
   pinReading,
   pinnedContractRow,
+  pinnedContractRows,
   protocolManifestReading,
   readSchemas,
   rustConstant,
@@ -806,6 +807,24 @@ describe("v1.json full format vector and --source-only mode", () => {
     if (!("error" in parsed)) {
       expect(parsed.sourceOnly).toBe(true);
       expect(parsed.json).toBe(true);
+    }
+  });
+});
+
+describe("the pinned serve contract", () => {
+  it("is read where this repository keeps its copy, and the copy is the pinned one", () => {
+    const repo = path.join(path.dirname(fileURLToPath(import.meta.url)), "..");
+    const owner = mkdtempSync(path.join(tmpdir(), "waylode-serve-owner-"));
+    try {
+      mkdirSync(path.join(owner, "contracts"));
+      writeFileSync(
+        path.join(owner, "contracts", "serve.ops.schema.json"),
+        readFileSync(path.join(repo, "packages", "shared-contracts", "serve.ops.schema.json")),
+      );
+      const [row] = pinnedContractRows({ gitpulseRoot: repo, devcouncilRoot: null, manviRoot: owner });
+      expect(row.verdict, row.detail).toBe("match");
+    } finally {
+      rmSync(owner, { recursive: true, force: true });
     }
   });
 });

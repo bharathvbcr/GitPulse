@@ -272,6 +272,8 @@ impl<'a> Collector<'a> {
             callee_name: callee.to_string(),
             receiver_expr: None,
             receiver_chain: None,
+            receiver_kind: None,
+            receiver_dom_type: None,
             span,
         });
     }
@@ -1191,11 +1193,11 @@ pub fn selector_references(
 #[cfg(feature = "parse")]
 pub(crate) fn scan_template_tree(
     file_path: &str,
-    root: tree_sitter::Node,
+    root: crate::syntax::Node,
     source: &str,
 ) -> MarkupScan {
     use crate::embedded::{child_of_kind, span_of, text_slice};
-    use tree_sitter::Node;
+    use crate::syntax::Node;
 
     /// Deepest markup nesting the walk descends.
     ///
@@ -1259,10 +1261,10 @@ pub(crate) fn scan_template_tree(
 /// read: its value is an expression in the component's own language, and the
 /// identifiers in it are not class names.
 #[cfg(feature = "parse")]
-fn read_tree_attributes(tag: tree_sitter::Node, source: &str, collector: &mut Collector) {
+fn read_tree_attributes(tag: crate::syntax::Node, source: &str, collector: &mut Collector) {
     use crate::embedded::{child_of_kind, span_of, text_slice};
     let mut cursor = tag.walk();
-    let children: Vec<tree_sitter::Node> = tag.children(&mut cursor).collect();
+    let children: Vec<crate::syntax::Node> = tag.children(&mut cursor).collect();
     for attribute in children {
         if attribute.kind() != "attribute" {
             continue;
@@ -1335,7 +1337,7 @@ pub(crate) fn has_markup_half(grammar: &str) -> bool {
 #[cfg(feature = "parse")]
 pub(crate) fn merge_markup(
     extraction: &mut crate::model::Extraction,
-    root: tree_sitter::Node,
+    root: crate::syntax::Node,
     source: &str,
     grammar: &str,
 ) {

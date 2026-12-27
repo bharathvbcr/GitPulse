@@ -524,7 +524,7 @@ static STREAM_TMP_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU
 type ZstdFileEncoder = zstd::stream::Encoder<'static, std::io::BufWriter<std::fs::File>>;
 
 fn create_temp_zst_encoder(path: &Path) -> Result<ZstdFileEncoder, String> {
-    let file = std::fs::File::create(path)
+    let file = crate::db::create_private_temp(path)
         .map_err(|e| format!("create temp sidecar {}: {e}", path.display()))?;
     let buf = std::io::BufWriter::with_capacity(64 * 1024, file);
     let mut encoder = zstd::stream::Encoder::new(buf, SIDECAR_ZSTD_LEVEL)
@@ -577,30 +577,292 @@ fn finish_framed_zst_encoder(mut encoder: ZstdFileEncoder, path: &Path) -> Resul
 
 fn read_framed_zst_chunks<T, F>(path: &Path, mut on_chunk: F) -> Result<(), String>
 where
-    T: serde::de::DeserializeOwned,
+    T: serde::de::DeserializeOwned + Send,
     F: FnMut(T),
 {
+    read_framed_zst_chunks_fallible(path, |chunk| {
+        on_chunk(chunk);
+        Ok(())
+    })
+}
+
+fn read_framed_zst_chunks_fallible<T, F>(path: &Path, mut on_chunk: F) -> Result<(), String>
+where
+    T: serde::de::DeserializeOwned + Send,
+    F: FnMut(T) -> Result<(), String>,
+{
     use std::io::Read;
-    let mut decoder = open_sidecar_zst_reader(path)?;
-    let mut len_buf = [0u8; 4];
-    let mut payload = Vec::new();
-    loop {
-        decoder
-            .read_exact(&mut len_buf)
-            .map_err(|e| format!("read frame length from {}: {e}", path.display()))?;
-        let len = u32::from_le_bytes(len_buf) as usize;
-        if len == 0 {
-            break;
+    let decoder = open_sidecar_zst_reader(path)?;
+    let (tx, rx) = std::sync::mpsc::sync_channel::<Result<T, String>>(0);
+    let res = std::thread::scope(|scope| {
+        scope.spawn(move || {
+            let mut decoder = decoder;
+            let mut len_buf = [0u8; 4];
+            let mut payload = Vec::new();
+            loop {
+                if let Err(e) = decoder.read_exact(&mut len_buf) {
+                    let _ = tx.send(Err(format!(
+                        "read frame length from {}: {e}",
+                        path.display()
+                    )));
+                    return;
+                }
+                let len = u32::from_le_bytes(len_buf) as usize;
+                if len == 0 {
+                    return;
+                }
+                payload.resize(len, 0);
+                if let Err(e) = decoder.read_exact(&mut payload) {
+                    let _ = tx.send(Err(format!(
+                        "read frame payload from {}: {e}",
+                        path.display()
+                    )));
+                    return;
+                }
+                match devmap_resolve::resolver::bincodec::from_bytes::<T>(&payload) {
+                    Ok(decoded) => {
+                        if tx.send(Ok(decoded)).is_err() {
+                            return;
+                        }
+                    }
+                    Err(e) => {
+                        let _ = tx.send(Err(format!("decode frame from {}: {e}", path.display())));
+                        return;
+                    }
+                }
+            }
+        });
+        for (chunk_idx, item) in rx.into_iter().enumerate() {
+            let decoded = item?;
+            on_chunk(decoded)?;
+            if (chunk_idx + 1).is_multiple_of(8) {
+                crate::db::release_freed_heap_pages();
+            }
         }
-        payload.resize(len, 0);
-        decoder
-            .read_exact(&mut payload)
-            .map_err(|e| format!("read frame payload from {}: {e}", path.display()))?;
-        let decoded: T = devmap_resolve::resolver::bincodec::from_bytes(&payload)
-            .map_err(|e| format!("decode frame from {}: {e}", path.display()))?;
-        on_chunk(decoded);
+        Ok(())
+    });
+    crate::db::release_freed_heap_pages();
+    res
+}
+
+/// RAII temporary zstd sidecar holding Stage 2 unresolved references in
+/// canonical sorted order alongside the precomputed
+/// [`devmap_resolve::UnresolvedAnalysisSummary`].
+///
+/// Unlinks the backing file automatically on [`Drop`].
+#[derive(Debug)]
+pub struct StreamedUnresolvedSidecar {
+    path: Option<PathBuf>,
+    total_unresolved: usize,
+    analysis_summary: devmap_resolve::UnresolvedAnalysisSummary,
+}
+
+impl StreamedUnresolvedSidecar {
+    pub fn total_unresolved(&self) -> usize {
+        self.total_unresolved
     }
-    Ok(())
+
+    pub fn analysis_summary(&self) -> &devmap_resolve::UnresolvedAnalysisSummary {
+        &self.analysis_summary
+    }
+
+    pub fn path(&self) -> Option<&Path> {
+        self.path.as_deref()
+    }
+
+    /// Stream chunks of [`UnresolvedReference`] from the temporary zstd sidecar
+    /// without materializing the full corpus vector in memory.
+    pub fn for_each_chunk<F>(&self, mut on_chunk: F) -> Result<(), String>
+    where
+        F: FnMut(Vec<UnresolvedReference>) -> Result<(), String>,
+    {
+        let Some(path) = self.path.as_deref() else {
+            return Ok(());
+        };
+        read_framed_zst_chunks_fallible(path, &mut on_chunk)
+    }
+}
+
+impl Drop for StreamedUnresolvedSidecar {
+    fn drop(&mut self) {
+        if let Some(path) = self.path.take() {
+            let _ = std::fs::remove_file(&path);
+        }
+    }
+}
+
+/// Stage 2 sidecar writer paired with
+/// [`devmap_resolve::interned::InterningResolutionChunkSink::with_sidecar`].
+///
+/// Streams each Stage 2 chunk's canonically sorted `unresolved` references into
+/// a temporary checksummed zstd sidecar (accumulating
+/// [`devmap_resolve::UnresolvedAnalysisSummary`] online) and, when
+/// `write_delta_file_state` is enabled, pre-encodes per-file
+/// `(file_path, deps_blob, unresolved_blob)` chunks in parallel into a second
+/// temporary sidecar for Stage 4 `delta_file_state`.
+///
+/// All temporary files live beside the store and are unlinked on [`Drop`] if
+/// dropped before [`Self::finish`]. A build killed first leaves them behind, and
+/// the next [`Self::new`] over that directory removes them.
+pub struct Stage2SidecarWriter {
+    write_delta_file_state: bool,
+    unresolved_path: Option<PathBuf>,
+    delta_state_path: Option<PathBuf>,
+    unresolved_enc: Option<ZstdFileEncoder>,
+    delta_state_enc: Option<ZstdFileEncoder>,
+    scratch: Vec<u8>,
+    total_unresolved: usize,
+    unresolved_summary: devmap_resolve::UnresolvedAnalysisAccumulator,
+    bucket_counts: std::collections::HashMap<u64, u32>,
+}
+
+impl Stage2SidecarWriter {
+    /// Stream into `dir`, the directory the store itself is written to.
+    pub fn new(dir: &Path, write_delta_file_state: bool) -> Result<Self, String> {
+        crate::db::sweep_orphaned_build_temps(dir);
+        let unresolved_path =
+            crate::db::unique_temp_path(dir, crate::db::STAGE2_UNRESOLVED_TEMP_PREFIX);
+        let delta_state_path = write_delta_file_state
+            .then(|| crate::db::unique_temp_path(dir, crate::db::STAGE2_DELTA_STATE_TEMP_PREFIX));
+        let mut writer = Self {
+            write_delta_file_state,
+            unresolved_path: Some(unresolved_path),
+            delta_state_path,
+            unresolved_enc: None,
+            delta_state_enc: None,
+            scratch: Vec::with_capacity(256 * 1024),
+            total_unresolved: 0,
+            unresolved_summary: devmap_resolve::UnresolvedAnalysisAccumulator::default(),
+            bucket_counts: std::collections::HashMap::new(),
+        };
+        writer.open_encoders()?;
+        Ok(writer)
+    }
+
+    fn open_encoders(&mut self) -> Result<(), String> {
+        self.unresolved_enc = None;
+        self.delta_state_enc = None;
+        let unresolved_path = self
+            .unresolved_path
+            .as_ref()
+            .ok_or_else(|| "temp unresolved path missing".to_string())?;
+        self.unresolved_enc = Some(create_temp_zst_encoder(unresolved_path)?);
+        if let Some(delta_state_path) = self.delta_state_path.as_ref() {
+            self.delta_state_enc = Some(create_temp_zst_encoder(delta_state_path)?);
+        }
+        Ok(())
+    }
+
+    /// Flush and close temporary zstd streams, transferring ownership of the
+    /// RAII temp files to [`StreamedUnresolvedSidecar`] and optional
+    /// [`crate::db::StreamedDeltaFileState`].
+    pub fn finish(
+        mut self,
+    ) -> Result<
+        (
+            StreamedUnresolvedSidecar,
+            Option<crate::db::StreamedDeltaFileState>,
+        ),
+        String,
+    > {
+        if let (Some(enc), Some(path)) = (self.unresolved_enc.take(), self.unresolved_path.as_ref())
+        {
+            finish_framed_zst_encoder(enc, path)?;
+        }
+        if let (Some(enc), Some(path)) =
+            (self.delta_state_enc.take(), self.delta_state_path.as_ref())
+        {
+            finish_framed_zst_encoder(enc, path)?;
+        }
+        let summary = std::mem::take(&mut self.unresolved_summary).finish();
+        let unresolved_sidecar = StreamedUnresolvedSidecar {
+            path: self.unresolved_path.take(),
+            total_unresolved: self.total_unresolved,
+            analysis_summary: summary,
+        };
+        let bucket_counts = std::mem::take(&mut self.bucket_counts);
+        let delta_state = self
+            .delta_state_path
+            .take()
+            .map(|path| crate::db::StreamedDeltaFileState::new(path, bucket_counts));
+        Ok((unresolved_sidecar, delta_state))
+    }
+}
+
+impl devmap_resolve::interned::ResolutionSidecarWriter for Stage2SidecarWriter {
+    fn reset_for_retry(&mut self) -> Result<(), String> {
+        self.total_unresolved = 0;
+        self.unresolved_summary.clear();
+        self.bucket_counts.clear();
+        self.open_encoders()
+    }
+
+    fn accept_chunk(
+        &mut self,
+        chunk: &mut [devmap_resolve::resolver::ChunkFileOutput<'_>],
+    ) -> Result<(), String> {
+        for file in chunk.iter_mut() {
+            devmap_resolve::resolver::sort_file_unresolved(&mut file.unresolved);
+        }
+
+        if self.write_delta_file_state {
+            type DeltaStateChunkRow = (String, Vec<u8>, Vec<u8>);
+            let delta_rows: Result<Vec<DeltaStateChunkRow>, String> = chunk
+                .par_iter()
+                .map(|file| {
+                    let bucket_ids: Vec<u64> = file.index_deps.iter().map(|(b, _)| *b).collect();
+                    let deps_blob = crate::db::encode_raw_deps_blob(&bucket_ids);
+                    let unresolved_blob = crate::db::encode_zst_bincode(&file.unresolved)?;
+                    Ok((file.file_path.to_string(), deps_blob, unresolved_blob))
+                })
+                .collect();
+            let delta_rows = delta_rows?;
+            for file in chunk.iter() {
+                for (bucket, _) in &file.index_deps {
+                    let count = self.bucket_counts.entry(*bucket).or_insert(0);
+                    *count = count.saturating_add(1);
+                }
+            }
+            if !delta_rows.is_empty() {
+                let enc = self
+                    .delta_state_enc
+                    .as_mut()
+                    .ok_or_else(|| "temp delta_state encoder not open".to_string())?;
+                write_framed_chunk(enc, &mut self.scratch, &delta_rows)?;
+            }
+        }
+
+        let extra_unresolved: usize = chunk.iter().map(|f| f.unresolved.len()).sum();
+        let mut chunk_unresolved: Vec<UnresolvedReference> = Vec::with_capacity(extra_unresolved);
+        for file in chunk.iter_mut() {
+            self.total_unresolved = self.total_unresolved.saturating_add(file.unresolved.len());
+            for row in &file.unresolved {
+                self.unresolved_summary.record(row);
+            }
+            chunk_unresolved.extend(std::mem::take(&mut file.unresolved));
+        }
+
+        if !chunk_unresolved.is_empty() {
+            let enc = self
+                .unresolved_enc
+                .as_mut()
+                .ok_or_else(|| "temp unresolved encoder not open".to_string())?;
+            write_framed_chunk(enc, &mut self.scratch, &chunk_unresolved)?;
+        }
+        Ok(())
+    }
+}
+
+impl Drop for Stage2SidecarWriter {
+    fn drop(&mut self) {
+        self.unresolved_enc = None;
+        self.delta_state_enc = None;
+        for slot in [&mut self.unresolved_path, &mut self.delta_state_path] {
+            if let Some(path) = slot.take() {
+                let _ = std::fs::remove_file(&path);
+            }
+        }
+    }
 }
 
 /// Metadata captured during chunked streaming resolution so `build.rs` can
@@ -776,13 +1038,11 @@ impl DiskResolutionChunkSink {
             .unresolved_path
             .as_ref()
             .ok_or_else(|| "temp unresolved path missing".to_string())?;
-        let deps_path = self
-            .deps_path
-            .as_ref()
-            .ok_or_else(|| "temp deps path missing".to_string())?;
         self.edges_enc = Some(create_temp_zst_encoder(edges_path)?);
         self.unresolved_enc = Some(create_temp_zst_encoder(unresolved_path)?);
-        self.deps_enc = Some(create_temp_zst_encoder(deps_path)?);
+        if let Some(deps_path) = self.deps_path.as_ref() {
+            self.deps_enc = Some(create_temp_zst_encoder(deps_path)?);
+        }
         Ok(())
     }
 
@@ -820,7 +1080,14 @@ impl ResolutionChunkSink for DiskResolutionChunkSink {
         self.open_encoders()
     }
 
-    fn accept_chunk(&mut self, chunk: Vec<ChunkFileOutput<'_>>) -> Result<(), String> {
+    fn accept_chunk(&mut self, mut chunk: Vec<ChunkFileOutput<'_>>) -> Result<(), String> {
+        // Stably sort each file's unresolved references in canonical ledger
+        // order so streamed unresolved chunks match `sort_unresolved` without
+        // ever loading the full corpus into RAM.
+        for file in &mut chunk {
+            devmap_resolve::resolver::sort_file_unresolved(&mut file.unresolved);
+        }
+
         if self.write_reuse_blobs && self.reuse_meta.reuse_blob_error.is_none() {
             let rdir = &self.reuse_dir;
             let write_outcomes: Vec<(&str, Result<String, String>)> = chunk
@@ -859,11 +1126,17 @@ impl ResolutionChunkSink for DiskResolutionChunkSink {
 
         let mut chunk_edges: Vec<ResolvedEdge> = Vec::new();
         let mut chunk_unresolved: Vec<UnresolvedReference> = Vec::new();
-        let mut chunk_deps: Vec<(String, Vec<u64>)> = Vec::with_capacity(chunk.len());
+        let mut chunk_deps: Vec<(String, Vec<u64>)> = if self.deps_enc.is_some() {
+            Vec::with_capacity(chunk.len())
+        } else {
+            Vec::new()
+        };
 
         for file in chunk {
-            let bucket_ids: Vec<u64> = file.index_deps.iter().map(|(b, _)| *b).collect();
-            chunk_deps.push((file.file_path.to_string(), bucket_ids));
+            if self.deps_enc.is_some() {
+                let bucket_ids: Vec<u64> = file.index_deps.iter().map(|(b, _)| *b).collect();
+                chunk_deps.push((file.file_path.to_string(), bucket_ids));
+            }
             if !file.reused {
                 self.reuse_meta
                     .produced_paths
@@ -941,9 +1214,14 @@ pub fn load_resolver_snapshot_from_store(
     store.load_delta_resolver(manifests)
 }
 
-/// Load the lightweight [`ResolutionMetaSnapshot`] from SQLite `store`.
-pub fn load_resolution_meta_from_store(store: &Store) -> Result<ResolutionMetaSnapshot, String> {
-    store.load_delta_resolution_meta()
+/// Load the lightweight [`ResolutionMetaSnapshot`] and invalidated file paths
+/// for `mutated_buckets` from SQLite `store` using the dependencies in `delta_file_state`.
+pub fn load_resolution_meta_from_store(
+    store: &Store,
+    mutated_buckets: &BTreeSet<u64>,
+    changed_or_deleted: &BTreeSet<String>,
+) -> Result<(ResolutionMetaSnapshot, Vec<String>), String> {
+    store.load_delta_resolution_meta(mutated_buckets, changed_or_deleted)
 }
 
 /// Load [`ResolutionEdgesSnapshot`] and `WiredTo` edges from SQLite `store`.
@@ -951,6 +1229,15 @@ pub fn load_resolution_edges_from_store(
     store: &Store,
 ) -> Result<(ResolutionEdgesSnapshot, Vec<ResolvedEdge>), String> {
     store.load_delta_resolution_edges()
+}
+
+/// Load [`ResolutionEdgesSnapshot`] only for `paths` plus all `WiredTo` edges
+/// from SQLite `store`, avoiding decoding unaffected rows in `delta_file_state`.
+pub fn load_resolution_edges_for_paths_from_store(
+    store: &Store,
+    paths: &BTreeSet<String>,
+) -> Result<(ResolutionEdgesSnapshot, Vec<ResolvedEdge>), String> {
+    store.load_delta_resolution_edges_for_paths(paths)
 }
 
 /// Load the latest generation's extractions from SQLite `store` for analysis.
@@ -1342,7 +1629,10 @@ pub fn lsp_reuse_dir(repo: &Path) -> PathBuf {
 }
 
 fn lsp_reuse_dir_name() -> String {
-    format!("lsp-reuse-{RESOLUTION_REUSE_EPOCH}-zst1")
+    format!(
+        "lsp-reuse-{RESOLUTION_REUSE_EPOCH}-ext{}-zst1",
+        devmap_extract::cache::EXTRACTION_SCHEMA_VERSION
+    )
 }
 
 fn sha256_hex(bytes: &[u8]) -> String {
@@ -2916,6 +3206,38 @@ mod tests {
             e.resolution.as_deref(),
             Some(Resolution::LanguageServer { .. })
         )));
+
+        // Answers an older extraction left behind are never read, even when the
+        // store has become current without a language server since.
+        let state_dir = devmap_extract::paths::state_dir(&repo);
+        let current = lsp_reuse_dir(&repo);
+        for older in [
+            "lsp-reuse-47-zst1".to_string(),
+            format!("lsp-reuse-{RESOLUTION_REUSE_EPOCH}-zst1"),
+            format!("lsp-reuse-{RESOLUTION_REUSE_EPOCH}-ext156-zst1"),
+        ] {
+            let older = state_dir.join(older);
+            std::fs::rename(&current, &older).unwrap();
+            let left = load_resolution_reuse_with_path(
+                &repo,
+                &store,
+                &resolver,
+                &exts,
+                Some(&state),
+                false,
+                true,
+                Some(bin_dir.as_os_str()),
+                false,
+                &limits,
+            )
+            .unwrap();
+            assert!(left.lsp_files.is_empty(), "{}", older.display());
+            assert!(
+                !left.files.contains_key("src/caller.py"),
+                "the language server must see this file again"
+            );
+            std::fs::rename(&older, &current).unwrap();
+        }
 
         // Modifying the server binary invalidates the cached LSP blob and
         // forces syntax + LSP re-resolution for src/caller.py.

@@ -3635,4 +3635,74 @@ mod tests {
         assert!((unreach_detailed[0]["confidence"].as_f64().unwrap() - 0.4).abs() < 1e-5);
         assert_eq!(unreach_detailed[0]["cluster_id"], json!(3));
     }
+
+    #[test]
+    fn code_graph_emits_sorted_synthetic_contract_nodes_with_no_orphan_endpoints() {
+        use devmap_resolve::model::Resolution;
+        use std::sync::Arc;
+
+        let extractions = vec![
+            extract_file("backend/go_orchestrator/dc/devmap/a.go", "package devmap\n"),
+            extract_file("rust/devmap-cli/src/main.rs", "fn main() {}\n"),
+        ];
+        let contract = "contract:protocols/example/wire.v1.json";
+        let edges = vec![
+            ResolvedEdge::resolved(
+                contract.to_string(),
+                contract.to_string(),
+                contract.to_string(),
+                contract.to_string(),
+                EdgeKind::Defines,
+                Arc::new(Resolution::Structural {
+                    target_symbol: contract.to_string(),
+                    target_file: contract.to_string(),
+                }),
+                None,
+            ),
+            ResolvedEdge::resolved(
+                "backend/go_orchestrator/dc/devmap/a.go".to_string(),
+                contract.to_string(),
+                "backend/go_orchestrator/dc/devmap/a.go".to_string(),
+                contract.to_string(),
+                EdgeKind::DependsOn,
+                Arc::new(Resolution::Structural {
+                    target_symbol: contract.to_string(),
+                    target_file: contract.to_string(),
+                }),
+                None,
+            ),
+            ResolvedEdge::resolved(
+                "rust/devmap-cli/src/main.rs".to_string(),
+                contract.to_string(),
+                "rust/devmap-cli/src/main.rs".to_string(),
+                contract.to_string(),
+                EdgeKind::DependsOn,
+                Arc::new(Resolution::Structural {
+                    target_symbol: contract.to_string(),
+                    target_file: contract.to_string(),
+                }),
+                None,
+            ),
+        ];
+
+        let value = graph(&extractions, &analysis(Vec::new(), Vec::new()), &edges);
+        let node_ids: Vec<&str> = value["nodes"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|n| n["id"].as_str().unwrap())
+            .collect();
+        let mut sorted = node_ids.clone();
+        sorted.sort_unstable();
+        assert_eq!(node_ids, sorted, "nodes must remain sorted by id");
+        assert!(
+            node_ids.contains(&contract),
+            "contract node must be emitted in code_graph.json: {node_ids:?}"
+        );
+        assert_eq!(value["meta"]["devmap_rust"]["contract_nodes"], json!(1));
+        assert_eq!(
+            value["meta"]["devmap_rust"]["edge_endpoints_without_node"],
+            json!(0)
+        );
+    }
 }

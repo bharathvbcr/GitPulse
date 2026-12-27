@@ -730,7 +730,7 @@ enum RustCfgKind {
 /// `#[cfg_attr(..)]` does not poison `cfg_spans` for `R-cfg`.
 fn rust_item_cfg_kind(node: Node, source: &str) -> Option<RustCfgKind> {
     let mut has_cfg_attr = false;
-    let mut previous = crate::parent_index::prev_sibling_of(node);
+    let mut previous = node.prev_sibling();
     while let Some(sibling) = previous {
         match sibling.kind() {
             "attribute_item" => {
@@ -750,7 +750,7 @@ fn rust_item_cfg_kind(node: Node, source: &str) -> Option<RustCfgKind> {
             "line_comment" | "block_comment" => {}
             _ => break,
         }
-        previous = crate::parent_index::prev_sibling_of(sibling);
+        previous = sibling.prev_sibling();
     }
     has_cfg_attr.then_some(RustCfgKind::CfgAttr)
 }
@@ -811,7 +811,7 @@ fn cfg_predicate_requires_test_inner(expr: &str, depth: usize) -> bool {
 ///
 /// `#[cfg_attr(test, ...)]` does not gate the item's compilation and returns
 /// `false`.
-fn rust_attribute_is_cfg_test(attr_text: &str) -> bool {
+pub(crate) fn rust_attribute_is_cfg_test(attr_text: &str) -> bool {
     let body = rust_attribute_body(attr_text);
     let name_end = body
         .find(|ch: char| !(ch.is_alphanumeric() || ch == '_'))
@@ -829,32 +829,54 @@ fn rust_attribute_is_cfg_test(attr_text: &str) -> bool {
     cfg_predicate_requires_test(args)
 }
 
-fn rust_item_has_cfg_test_attr(node: Node, source: &str) -> bool {
-    let mut previous = crate::parent_index::prev_sibling_of(node);
+/// Whether an attribute above `node` satisfies `wanted`.
+fn rust_item_has_attr(node: Node, source: &str, wanted: fn(&str) -> bool) -> bool {
+    let mut previous = node.prev_sibling();
     while let Some(sibling) = previous {
         match sibling.kind() {
             "attribute_item" => {
                 let text = get_node_text(sibling, source);
-                if rust_attribute_is_cfg_test(&text) {
+                if wanted(&text) {
                     return true;
                 }
             }
             "line_comment" | "block_comment" => {}
             _ => break,
         }
-        previous = crate::parent_index::prev_sibling_of(sibling);
+        previous = sibling.prev_sibling();
     }
     false
+}
+
+/// Whether `text` is `#[cfg_attr(not(test), allow(dead_code))]` (or `expect(dead_code)`):
+/// Rust's standard idiom for a test helper defined outside a `#[cfg(test)]` block.
+///
+/// It only silences a lint. The item still ships, so it is exempt from the dead
+/// list and is not test code: what it calls is used by production.
+fn rust_attribute_is_cfg_not_test_dead_code(text: &str) -> bool {
+    let compact: String = text.chars().filter(|c| !c.is_whitespace()).collect();
+    let Some(inner) = compact
+        .strip_prefix("#[cfg_attr(")
+        .and_then(|s| s.strip_suffix(")]"))
+    else {
+        return false;
+    };
+    inner.starts_with("not(test),")
+        && (inner.contains("allow(dead_code)") || inner.contains("expect(dead_code)"))
 }
 
 /// Collect byte spans of every Rust item/module gated by `#[cfg(test)]` (or
 /// `#[cfg(all(test, ...))]`), plus whether the entire file has `#![cfg(test)]`.
 ///
+/// The third value is the spans whose author allowed dead code outside tests.
+///
 /// Returns `None` if the walk deadline passes.
+#[allow(clippy::type_complexity)]
 pub(super) fn collect_rust_cfg_test_spans(
     root: Node,
     source: &str,
-) -> Option<(Vec<(usize, usize)>, bool)> {
+) -> Option<(Vec<(usize, usize)>, bool, Vec<(usize, usize)>)> {
+    let mut allowed_dead: Vec<(usize, usize)> = Vec::new();
     let mut spans: Vec<(usize, usize)> = Vec::new();
     let mut file_is_cfg_test = false;
     let mut stack = vec![root];
@@ -894,10 +916,14 @@ pub(super) fn collect_rust_cfg_test_spans(
             | "extern_crate_declaration"
             | "associated_type"
             | "function_signature_item"
-            | "field_declaration"
-                if rust_item_has_cfg_test_attr(node, source) =>
-            {
-                spans.push((node.start_byte(), node.end_byte()));
+            | "field_declaration" => {
+                let span = (node.start_byte(), node.end_byte());
+                if rust_item_has_attr(node, source, rust_attribute_is_cfg_test) {
+                    spans.push(span);
+                } else if rust_item_has_attr(node, source, rust_attribute_is_cfg_not_test_dead_code)
+                {
+                    allowed_dead.push(span);
+                }
             }
             _ => {}
         }
@@ -905,7 +931,28 @@ pub(super) fn collect_rust_cfg_test_spans(
     }
     spans.sort_unstable();
     spans.dedup();
-    Some((spans, file_is_cfg_test))
+    Some((spans, file_is_cfg_test, allowed_dead))
+}
+
+/// Exempt the symbols inside `spans` from the dead list, and claim nothing else
+/// about them. See [`rust_attribute_is_cfg_not_test_dead_code`].
+pub(super) fn exempt_allowed_dead_code(extraction: &mut Extraction, spans: &[(usize, usize)]) {
+    let exempt: Vec<WiringAnnotation> = extraction
+        .symbols
+        .iter()
+        .filter(|sym| {
+            sym.kind != SymbolKind::File
+                && spans
+                    .iter()
+                    .any(|&(s, e)| s <= sym.span.start_byte && sym.span.end_byte <= e)
+        })
+        .map(|sym| WiringAnnotation {
+            kind: WiringKind::StructuralExempt,
+            target_symbol: sym.qualified_name.clone(),
+            details: "Rust item whose author allows dead code outside tests".to_string(),
+        })
+        .collect();
+    extraction.wiring.extend(exempt);
 }
 
 /// Tag every symbol in `extraction` that lives inside a test scope:
@@ -986,7 +1033,7 @@ const STD_DERIVES: &[&str] = &[
 /// The attributes written directly above `item`, comments between them skipped.
 fn rust_item_attribute_leaves(item: Node, source: &str) -> Vec<AttributeLeaf> {
     let mut leaves = Vec::new();
-    let mut previous = crate::parent_index::prev_sibling_of(item);
+    let mut previous = item.prev_sibling();
     while let Some(sibling) = previous {
         match sibling.kind() {
             "attribute_item" => {
@@ -996,7 +1043,7 @@ fn rust_item_attribute_leaves(item: Node, source: &str) -> Vec<AttributeLeaf> {
             "line_comment" | "block_comment" => {}
             _ => break,
         }
-        previous = crate::parent_index::prev_sibling_of(sibling);
+        previous = sibling.prev_sibling();
     }
     leaves
 }

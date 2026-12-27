@@ -7,6 +7,7 @@ use std::path::{Path, PathBuf};
 use serde::{Deserialize, Serialize};
 
 use crate::model::DiscoverySkipReason;
+use crate::safe_fs::RepoReader;
 
 /// One `go.mod` in the indexed tree.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
@@ -123,16 +124,16 @@ pub(crate) enum ManifestRead {
 /// *ancestor* included, which a final-component check cannot see), the open
 /// does not follow links and does not block on a FIFO, a non-regular file is
 /// refused, and the size is bounded.
-pub(crate) fn read_manifest(root: &Path, rel_path: &str, byte_limit: u64) -> ManifestRead {
-    // A directory, a FIFO, a socket — or a link to one: not a file a config
-    // could be read from, and stepped over exactly as discovery steps over the
-    // same shape (`CandidateKind::Other`). A lookup that fails falls through,
-    // so a dangling link or one in a loop is refused below rather than passed.
-    if fs::metadata(root.join(rel_path)).is_ok_and(|meta| !meta.is_file()) {
-        return ManifestRead::Skipped;
-    }
-    match crate::safe_fs::read_repo_source(Some(root), rel_path, byte_limit) {
+pub(crate) fn read_manifest(repo: &RepoReader, rel_path: &str, byte_limit: u64) -> ManifestRead {
+    match repo.read(rel_path, byte_limit) {
         Ok(source) => ManifestRead::Read(source),
+        // A directory, a FIFO, a socket — or a link to one: not a file a config
+        // could be read from, and stepped over exactly as discovery steps over
+        // the same shape (`CandidateKind::Other`). A lookup that fails falls
+        // through, so a dangling link or one in a loop is refused below.
+        Err(_) if fs::metadata(repo.root().join(rel_path)).is_ok_and(|meta| !meta.is_file()) => {
+            ManifestRead::Skipped
+        }
         Err(error) if crate::tsconfig::is_absent(&error) => ManifestRead::Absent,
         Err(error) if error.kind() == std::io::ErrorKind::FileTooLarge => ManifestRead::Skipped,
         Err(error) => ManifestRead::Refused(error.to_string()),
@@ -427,6 +428,17 @@ fn cargo_target_path(dir: &str, key: &str, value: &toml::Value) -> Result<String
         .ok_or_else(|| format!("`{key}` names the manifest's own directory, not a file"))
 }
 
+/// Why `source` is not TOML and on which line. The error's own rendering prints
+/// that line, and with it whatever value the line holds.
+pub(crate) fn toml_refusal(source: &str, error: &toml::de::Error) -> String {
+    let line = error
+        .span()
+        .and_then(|span| source.get(..span.start))
+        .map(|before| 1 + before.matches('\n').count());
+    let at = line.map_or_else(String::new, |line| format!(" at line {line}"));
+    format!("could not be parsed as TOML{at}: {}", error.message())
+}
+
 /// Read one `Cargo.toml` at repo-relative `dir`.
 ///
 /// `Err` is a manifest that does not say what its crate is: TOML that does
@@ -438,7 +450,7 @@ fn cargo_target_path(dir: &str, key: &str, value: &toml::Value) -> Result<String
 pub fn parse_cargo_manifest(dir: &str, source: &str) -> Result<CargoManifest, String> {
     let manifest: toml::Table = source
         .parse()
-        .map_err(|error| format!("could not be parsed as TOML: {error}"))?;
+        .map_err(|error| toml_refusal(source, &error))?;
     let workspace_members = match manifest.get("workspace") {
         None => Vec::new(),
         Some(workspace) => {
@@ -670,6 +682,7 @@ pub fn is_resolution_input_name(file_name: &str) -> bool {
         || file_name == "Cargo.toml"
         || file_name == "composer.json"
         || file_name == "package.json"
+        || file_name == crate::workspaces::PNPM_WORKSPACE
         || file_name == "pyproject.toml"
         || file_name == "setup.cfg"
         || crate::swifttargets::is_swift_manifest_name(file_name)
@@ -681,10 +694,11 @@ pub fn is_resolution_input_name(file_name: &str) -> bool {
 /// One walked entry: a manifest is collected, read or refused; anything else
 /// is passed over.
 pub(crate) fn visit_manifest_entry(
-    root: &Path,
+    repo: &RepoReader,
     entry: &ignore::DirEntry,
     found: &std::sync::Mutex<Found>,
 ) {
+    let root = repo.root();
     let path = entry.path();
     // The name first: it costs nothing, and it rules out all but a handful of
     // the entries. Asking `path.is_file()` first was a `stat` of every file in
@@ -726,7 +740,7 @@ pub(crate) fn visit_manifest_entry(
         return;
     }
     if is_contract && !is_manifest {
-        let read = read_manifest(root, &rel_str, crate::MAX_SOURCE_BYTES);
+        let read = read_manifest(repo, &rel_str, crate::MAX_SOURCE_BYTES);
         let mut found = crate::recover_lock(found);
         found.examined.insert(rel_str.clone());
         match read {
@@ -744,11 +758,11 @@ pub(crate) fn visit_manifest_entry(
         return;
     }
     if is_python_manifest {
-        visit_python_manifest(root, &rel_str, found);
+        visit_python_manifest(repo, &rel_str, found);
         return;
     }
     if is_csproj {
-        let read = read_manifest(root, &rel_str, crate::MAX_SOURCE_BYTES);
+        let read = read_manifest(repo, &rel_str, crate::MAX_SOURCE_BYTES);
         let mut found = crate::recover_lock(found);
         found.examined.insert(rel_str.clone());
         match read {
@@ -781,7 +795,7 @@ pub(crate) fn visit_manifest_entry(
         return;
     }
     if is_swift_manifest {
-        let read = read_manifest(root, &rel_str, crate::MAX_SOURCE_BYTES);
+        let read = read_manifest(repo, &rel_str, crate::MAX_SOURCE_BYTES);
         let mut found = crate::recover_lock(found);
         found.examined.insert(rel_str.clone());
         match read {
@@ -804,7 +818,7 @@ pub(crate) fn visit_manifest_entry(
         return;
     }
     if is_cargo_toml {
-        let read = read_manifest(root, &rel_str, crate::MAX_SOURCE_BYTES);
+        let read = read_manifest(repo, &rel_str, crate::MAX_SOURCE_BYTES);
         let mut found = crate::recover_lock(found);
         found.examined.insert(rel_str.clone());
         match read {
@@ -861,7 +875,7 @@ pub(crate) fn visit_manifest_entry(
         return;
     }
     if is_composer_json {
-        let read = read_manifest(root, &rel_str, crate::tsconfig::MAX_CONFIG_BYTES);
+        let read = read_manifest(repo, &rel_str, crate::tsconfig::MAX_CONFIG_BYTES);
         let mut found = crate::recover_lock(found);
         found.examined.insert(rel_str.clone());
         match read {
@@ -892,14 +906,14 @@ pub(crate) fn visit_manifest_entry(
         return;
     }
     if is_package_json {
-        let read = read_manifest(root, &rel_str, crate::tsconfig::MAX_CONFIG_BYTES);
+        let read = read_manifest(repo, &rel_str, crate::tsconfig::MAX_CONFIG_BYTES);
         let mut found = crate::recover_lock(found);
         found.examined.insert(rel_str.clone());
         match read {
             ManifestRead::Read(source) => {
                 found
                     .asset_bundles
-                    .extend(collect_package_json_asset_bundles(root, &rel_str, &source));
+                    .extend(collect_package_json_asset_bundles(repo, &rel_str, &source));
                 match crate::workspaces::parse_package_json(&source) {
                     Ok(manifest) => found.package_manifests.push((rel_str, manifest)),
                     Err(reason) => found
@@ -914,8 +928,34 @@ pub(crate) fn visit_manifest_entry(
         }
         return;
     }
+    if file_name == crate::workspaces::PNPM_WORKSPACE {
+        let read = read_manifest(repo, &rel_str, crate::tsconfig::MAX_CONFIG_BYTES);
+        let mut found = crate::recover_lock(found);
+        found.examined.insert(rel_str.clone());
+        match read {
+            ManifestRead::Read(source) => match crate::workspaces::parse_pnpm_workspace(&source) {
+                // A nameless workspace root: it links members as a
+                // `package.json` with `workspaces` does, and is never one.
+                Ok(patterns) => found.package_manifests.push((
+                    rel_str,
+                    crate::workspaces::PackageManifest {
+                        workspaces: patterns.unwrap_or_default(),
+                        ..Default::default()
+                    },
+                )),
+                Err(reason) => found
+                    .refusals
+                    .push((rel_str, DiscoverySkipReason::Unreadable { reason })),
+            },
+            ManifestRead::Absent | ManifestRead::Skipped => {}
+            ManifestRead::Refused(reason) => found
+                .refusals
+                .push((rel_str, DiscoverySkipReason::Unreadable { reason })),
+        }
+        return;
+    }
     if is_gradle_settings {
-        let read = read_manifest(root, &rel_str, crate::MAX_SOURCE_BYTES);
+        let read = read_manifest(repo, &rel_str, crate::MAX_SOURCE_BYTES);
         let mut found = crate::recover_lock(found);
         found.examined.insert(rel_str.clone());
         match read {
@@ -959,7 +999,7 @@ pub(crate) fn visit_manifest_entry(
         return;
     }
     // Read outside the lock: this is the part worth running in parallel.
-    let read = read_manifest(root, &rel_str, crate::MAX_SOURCE_BYTES);
+    let read = read_manifest(repo, &rel_str, crate::MAX_SOURCE_BYTES);
     let mut found = crate::recover_lock(found);
     found.examined.insert(rel_str.clone());
     match read {
@@ -992,8 +1032,9 @@ pub(crate) fn visit_manifest_entry(
 /// one that is not a directory, is a refusal row — the same record a `go.mod`
 /// gets — so "this project declares no roots" and "this project's roots could
 /// not be read" are different answers downstream.
-fn visit_python_manifest(root: &Path, rel_str: &str, found: &std::sync::Mutex<Found>) {
-    let read = read_manifest(root, rel_str, crate::MAX_SOURCE_BYTES);
+fn visit_python_manifest(repo: &RepoReader, rel_str: &str, found: &std::sync::Mutex<Found>) {
+    let root = repo.root();
+    let read = read_manifest(repo, rel_str, crate::MAX_SOURCE_BYTES);
     let dir = rel_str
         .rsplit_once('/')
         .map(|(dir, _)| dir.to_string())
@@ -1049,7 +1090,8 @@ fn visit_python_manifest(root: &Path, rel_str: &str, found: &std::sync::Mutex<Fo
 /// One walk for every manifest kind, so a build pays for the tree once: this
 /// is already the second walk of it on the build path.
 pub fn collect_project_manifests(root: &Path) -> anyhow::Result<ProjectManifests> {
-    collect_project_manifests_with(root, None)
+    let policy = crate::PathPolicy::for_root(root);
+    collect_project_manifests_with(root, policy, None)
 }
 
 /// [`collect_project_manifests`] that stops between directory entries when
@@ -1058,25 +1100,51 @@ pub fn collect_project_manifests_cancellable(
     root: &Path,
     cancel: &std::sync::atomic::AtomicBool,
 ) -> anyhow::Result<ProjectManifests> {
-    collect_project_manifests_with(root, Some(cancel))
+    let policy = crate::PathPolicy::for_root(root);
+    collect_project_manifests_with(root, policy, Some(cancel))
+}
+
+/// [`collect_project_manifests`] under a policy the caller has already built,
+/// so a pass that decided its sources with one does not list the git index a
+/// second time — and cannot decide its manifests by a different answer.
+pub fn collect_project_manifests_with_policy(
+    root: &Path,
+    policy: &crate::PathPolicy,
+) -> anyhow::Result<ProjectManifests> {
+    collect_project_manifests_with(root, policy.clone(), None)
 }
 
 fn collect_project_manifests_with(
     root: &Path,
+    policy: crate::PathPolicy,
     cancel: Option<&std::sync::atomic::AtomicBool>,
 ) -> anyhow::Result<ProjectManifests> {
+    let policy = std::sync::Arc::new(policy);
+    let policy_filter = std::sync::Arc::clone(&policy);
     let walk_root = root.to_path_buf();
     let marker_errors = std::sync::Arc::new(std::sync::Mutex::new(std::collections::BTreeMap::<
         String,
         String,
     >::new()));
     let marker_error_writer = std::sync::Arc::clone(&marker_errors);
-    // The same rule sources as discovery, from the same owner: a manifest the
-    // cold walk skips must not be read by this one, or a `.ignore`d `go.mod`
-    // would map modules for sources the graph never holds.
+    // The same rule sources and the same `PathPolicy` as discovery, from the
+    // same owners: a manifest the cold walk skips must not be read by this one,
+    // or a `.ignore`d `go.mod`, or a fixture package under `testdata/`, would
+    // map modules for sources the graph never holds. Nothing is recorded here
+    // for a pruned directory; the discovery report already names it.
     let walker = crate::walk_builder_with_filter(root, None, move |entry| {
         if entry.path() == walk_root || !entry.file_type().is_some_and(|kind| kind.is_dir()) {
             return true;
+        }
+        let excluded = entry
+            .path()
+            .strip_prefix(&walk_root)
+            .ok()
+            .and_then(Path::to_str)
+            .and_then(|relative| crate::repo_relative_key(relative).ok())
+            .is_some_and(|key| policy_filter.evaluate_dir(&key).is_some());
+        if excluded {
+            return false;
         }
         match crate::is_cache_directory(entry.path()) {
             Ok(tagged) => !tagged,
@@ -1110,6 +1178,7 @@ fn collect_project_manifests_with(
     // leaves this function.
     .build_parallel();
     let found = std::sync::Mutex::new(Found::default());
+    let repo = RepoReader::new(root);
     walker.run(|| {
         Box::new(|result| {
             if cancel.is_some_and(|flag| flag.load(std::sync::atomic::Ordering::Relaxed)) {
@@ -1143,7 +1212,7 @@ fn collect_project_manifests_with(
                     return ignore::WalkState::Continue;
                 }
             };
-            visit_manifest_entry(root, &entry, &found);
+            visit_manifest_entry(&repo, &entry, &found);
             ignore::WalkState::Continue
         })
     });
@@ -1154,11 +1223,12 @@ fn collect_project_manifests_with(
         .into_inner()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
     let marker_errors = std::mem::take(&mut *crate::recover_lock(&marker_errors));
-    finalize_project_manifests(root, found, marker_errors)
+    finalize_project_manifests(&repo, &policy, found, marker_errors)
 }
 
 pub(crate) fn finalize_project_manifests(
-    root: &Path,
+    repo: &RepoReader,
+    policy: &crate::PathPolicy,
     found: Found,
     marker_errors: std::collections::BTreeMap<String, String>,
 ) -> anyhow::Result<ProjectManifests> {
@@ -1200,7 +1270,22 @@ pub(crate) fn finalize_project_manifests(
     rust_crates.sort_by(|left, right| left.dir.cmp(&right.dir));
     resolve_inherited_dependencies(&mut rust_crates, &rust_workspace_dependencies);
     package_manifests.sort_by(|left, right| left.0.cmp(&right.0));
-    let workspaces = crate::workspaces::link_workspaces(&package_manifests);
+    // A workspace may list a directory the policy excludes. The walk never
+    // looked there, so "names no package.json" would be a false gap; the
+    // exclusion itself is already in the discovery report.
+    let excluded = |dir: &str| policy.evaluate_dir(dir).is_some() && repo.root().join(dir).is_dir();
+    let excluded_members = read_ignored_members(
+        repo,
+        excluded,
+        &mut package_manifests,
+        &mut examined,
+        &mut refusals,
+    );
+    let workspaces = crate::workspaces::link_workspaces_excluding(
+        &package_manifests,
+        excluded,
+        &excluded_members,
+    );
     refusals.extend(
         workspaces
             .gaps
@@ -1224,7 +1309,7 @@ pub(crate) fn finalize_project_manifests(
     composer_manifests.sort_by(|left, right| left.dir.cmp(&right.dir));
     contracts.sort();
     contracts.dedup();
-    let ts = crate::tsconfig::build_ts_projects(root, &ts_configs);
+    let ts = crate::tsconfig::build_ts_projects(repo, &ts_configs);
     examined.extend(ts.examined);
     refusals.extend(
         ts.unreadable
@@ -1232,7 +1317,7 @@ pub(crate) fn finalize_project_manifests(
             .map(|(path, reason)| (path, DiscoverySkipReason::Unreadable { reason })),
     );
     refusals.sort_by(|left, right| left.0.cmp(&right.0));
-    workspace_binaries.extend(collect_go_cmd_binaries(root, &modules));
+    workspace_binaries.extend(collect_go_cmd_binaries(repo, &modules));
     workspace_binaries.sort();
     workspace_binaries.dedup();
     asset_bundles.sort();
@@ -1253,6 +1338,69 @@ pub(crate) fn finalize_project_manifests(
         workspace_binaries,
         asset_bundles,
     })
+}
+
+/// Read the `package.json` of each workspace member the walk entered but whose
+/// manifest an ignore rule hid.
+///
+/// A package that generates stub manifests ignores `**/package.json` and
+/// commits its own past the rule (zod does). npm and pnpm resolve members from
+/// the disk and never ask the ignore rules, so the workspace pattern is the
+/// evidence that the file counts. A member directory that is itself ignored
+/// stays out, and so does one inside a directory `excluded` names: the graph
+/// holds none of its sources. A `**` pattern is not
+/// expanded here, only matched against the manifests already read.
+///
+/// Returns the member directories left out because `excluded` names them, so a
+/// pattern that selects only those is not reported as selecting nothing.
+fn read_ignored_members(
+    repo: &RepoReader,
+    excluded: impl Fn(&str) -> bool,
+    manifests: &mut Vec<(String, crate::workspaces::PackageManifest)>,
+    examined: &mut BTreeSet<String>,
+    refusals: &mut Vec<(String, DiscoverySkipReason)>,
+) -> BTreeSet<String> {
+    let root = repo.root();
+    let mut excluded_members = BTreeSet::new();
+    let mut candidates = BTreeSet::new();
+    for (path, manifest) in manifests.iter() {
+        let base = path.rsplit_once('/').map_or("", |(dir, _)| dir);
+        for pattern in &manifest.workspaces {
+            candidates.extend(crate::workspaces::member_dirs(root, base, pattern));
+        }
+    }
+    for dir in candidates {
+        let path = join_rel(&dir, "package.json");
+        if examined.contains(&path) || !root.join(&path).is_file() {
+            continue;
+        }
+        if excluded(&dir) {
+            excluded_members.insert(dir);
+            continue;
+        }
+        let mut refuse = |reason: String| {
+            refusals.push((path.clone(), DiscoverySkipReason::Unreadable { reason }))
+        };
+        match crate::is_gitignored(root, &root.join(&dir), true) {
+            Ok(false) => {}
+            Ok(true) => continue,
+            Err(error) => {
+                refuse(error.to_string());
+                continue;
+            }
+        }
+        match read_manifest(repo, &path, crate::tsconfig::MAX_CONFIG_BYTES) {
+            ManifestRead::Read(source) => match crate::workspaces::parse_package_json(&source) {
+                Ok(manifest) => manifests.push((path.clone(), manifest)),
+                Err(reason) => refuse(reason),
+            },
+            ManifestRead::Absent | ManifestRead::Skipped => {}
+            ManifestRead::Refused(reason) => refuse(reason),
+        }
+        examined.insert(path);
+    }
+    manifests.sort_by(|left, right| left.0.cmp(&right.0));
+    excluded_members
 }
 
 fn join_rel(dir: &str, rel: &str) -> String {
@@ -1396,7 +1544,8 @@ fn collect_cargo_workspace_binaries(root: &Path, dir: &str, source: &str) -> Vec
 }
 
 /// Index Go `cmd/<bin>` entry packages for every collected `go.mod`.
-fn collect_go_cmd_binaries(root: &Path, modules: &[GoModule]) -> Vec<WorkspaceBinary> {
+fn collect_go_cmd_binaries(repo: &RepoReader, modules: &[GoModule]) -> Vec<WorkspaceBinary> {
+    let root = repo.root();
     let mut out = Vec::new();
     for module in modules {
         let cmd_rel = join_rel(&module.dir, "cmd");
@@ -1441,7 +1590,7 @@ fn collect_go_cmd_binaries(root: &Path, modules: &[GoModule]) -> Vec<WorkspaceBi
                 for go_file in go_files {
                     let rel = format!("{pkg_rel}/{go_file}");
                     if let ManifestRead::Read(text) =
-                        read_manifest(root, &rel, crate::MAX_SOURCE_BYTES)
+                        read_manifest(repo, &rel, crate::MAX_SOURCE_BYTES)
                     {
                         if text.lines().any(|line| line.trim() == "package main") {
                             out.push(WorkspaceBinary {
@@ -1462,10 +1611,11 @@ fn collect_go_cmd_binaries(root: &Path, modules: &[GoModule]) -> Vec<WorkspaceBi
 /// Extract deterministic asset-bundle output -> source-entry mappings from a
 /// `package.json`'s `"scripts"` entries and any local build scripts they invoke.
 fn collect_package_json_asset_bundles(
-    root: &Path,
+    repo: &RepoReader,
     rel_path: &str,
     source: &str,
 ) -> Vec<AssetBundleMapping> {
+    let root = repo.root();
     let Ok(json) = serde_json::from_str::<serde_json::Value>(source) else {
         return Vec::new();
     };
@@ -1506,7 +1656,7 @@ fn collect_package_json_asset_bundles(
                     if let Ok(Some(script_rel)) = crate::pyproject::anchor(pkg_dir, candidate) {
                         if visited_scripts.insert(script_rel.clone()) {
                             if let ManifestRead::Read(script_src) =
-                                read_manifest(root, &script_rel, crate::MAX_SOURCE_BYTES)
+                                read_manifest(repo, &script_rel, crate::MAX_SOURCE_BYTES)
                             {
                                 out.extend(parse_bundle_script_constants(
                                     root,
@@ -1692,6 +1842,7 @@ mod tests {
             "Cargo.toml",
             "composer.json",
             "package.json",
+            "pnpm-workspace.yaml",
             "pyproject.toml",
             "setup.cfg",
             "project.yml",

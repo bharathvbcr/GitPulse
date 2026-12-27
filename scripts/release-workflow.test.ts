@@ -300,7 +300,7 @@ describe("release workflow contracts", () => {
     expect(buildManvi).toContain(
       'cargo build --manifest-path _suite_deps/Manvi/native/Cargo.toml --locked --release --target "$TARGET" -p manvi-desktop --bin manvi-desktop',
     );
-    expect(buildManvi).toContain(
+    expect(suiteSteps.find((step) => step.includes("- name: Build Go Programs"))).toContain(
       'CGO_ENABLED=0 go build -o "${RUNNER_TEMP}/manvi-proxy-bridge" ./cmd/manvi-proxy-bridge',
     );
     expect(stageSuite).toContain(
@@ -655,17 +655,28 @@ it("gives every build matrix leg its own limit, and each macOS compile one that 
     expect(Number.isInteger(limit) && limit > 0, `matrix leg ${platform} has no limit`).toBe(true);
     limits.set(platform, limit);
   }
-  // The slowest of these four legs took 57m30s cold in run 47635513607 (57 minutes in 47562712800).
-  const slowestOtherLegMinutes = 57.5;
+  // The slowest of these four legs took 57m30s cold in run 47635513607 (57 minutes in
+  // 47562712800); ci.yml's ARM bundle on Windows took 71 minutes in run 52030182307.
+  const slowestOtherLegMinutes = 71;
   for (const [platform, limit] of limits) {
     expect(limit, `${platform} limit leaves under 25% over the slowest leg measured`).toBeGreaterThanOrEqual(Math.ceil(slowestOtherLegMinutes * 1.25));
     expect(limit, `${platform} limit exceeds the 360-minute hosted-job ceiling`).toBeLessThanOrEqual(360);
   }
+  // Ceilings for builds nobody has timed as they are now: each Linux leg builds the
+  // bundle and then the headless programs, and the Windows ones grew since.
+  for (const [platform, least] of [["ubuntu-22.04", 300], ["ubuntu-22.04-arm", 300], ["windows-latest", 180], ["windows-11-arm", 180]] as const) {
+    expect(limits.get(platform), platform).toBeGreaterThanOrEqual(least);
+  }
+  for (const name of ["headless-cli", "headless-suite"]) {
+    expect(Number(/^ {4}timeout-minutes: (\d+)$/m.exec(job(name))?.[1]), name).toBeGreaterThanOrEqual(300);
+    expect(job(name), name).toContain("sysctl vm.swapusage");
+  }
+  expect(buildJob("macos-arch")).toContain("sysctl vm.swapusage");
   // One architecture per job. Two probe runs (2026-12-06, macos-latest, Apple M1 (Virtual),
   // cold): the compile jobs took 116.6 and 98.2 minutes in 47675613703, and 88.9 and 94.8
   // in 47702893706.
   const archLimit = Number(/^ {4}timeout-minutes: (\d+)$/m.exec(buildJob("macos-arch"))?.[1]);
-  expect(archLimit).toBeGreaterThanOrEqual(Math.ceil(116.6 * 1.25));
+  expect(archLimit).toBeGreaterThanOrEqual(300);
   expect(archLimit).toBeLessThanOrEqual(360);
   for (const name of ["macos-frontend", "macos-bundle"]) {
     const limit = Number(/^ {4}timeout-minutes: (\d+)$/m.exec(buildJob(name))?.[1]);
@@ -1063,4 +1074,33 @@ describe("the public keys for signed helper downloads", () => {
     expect(refused.status).toBe(1);
     expect(refused.stdout).not.toContain("went on");
   });
+});
+
+// In bash's double quotes `\$` is a dollar sign and nothing more, so `\${ASSET}`
+// reached PowerShell unexpanded and the zip landed beside the folder.
+it.skipIf(process.platform === "win32")("writes every zip inside the folder that is uploaded", () => {
+  const dir = new URL("../.github/workflows/", import.meta.url);
+  const lines = readdirSync(dir)
+    .filter((name) => name.endsWith(".yml"))
+    .flatMap((name) => readFileSync(new URL(name, dir), "utf8").split("\n"))
+    .filter((line) => !/^\s*#/.test(line) && line.includes("Compress-Archive"));
+  expect(lines.length).toBeGreaterThanOrEqual(2);
+  for (const line of lines) {
+    const ran = spawnSync("bash", ["-c", `powershell() { printf '%s' "$3"; }\n${line.trim()}`], {
+      encoding: "utf8",
+      env: { PATH: process.env.PATH, STAGE_DIR: "S", OUT_DIR: "O", ASSET: "a.zip" },
+    });
+    expect(ran.stdout, line.trim()).toBe("Compress-Archive -Path 'S\\*' -DestinationPath 'O\\a.zip' -Force");
+  }
+});
+
+it("builds the suite's Go programs before any of its Rust builds", () => {
+  const suite = job("headless-suite");
+  const firstRust = suite.indexOf("cargo build");
+  for (const program of ["./cmd/devcouncil", "./cmd/manvi", "./cmd/anthropic-account", "./cmd/manvi-proxy-bridge"]) {
+    const at = suite.indexOf(`go build -o`, suite.indexOf("- name: Build Go Programs"));
+    expect(at, program).toBeGreaterThan(0);
+    expect(suite.indexOf(`${program})`), program).toBeGreaterThan(0);
+    expect(suite.indexOf(`${program})`), program).toBeLessThan(firstRust);
+  }
 });

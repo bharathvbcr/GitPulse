@@ -13338,7 +13338,6 @@ mod tests {
         ("waylode_landed", "one landing record, no list"),
         ("waylode_pr_review", "one review receipt, no list"),
         ("devmap_status", "one status envelope, no list"),
-        ("devmap_preview", "one preview verdict, no list"),
     ];
 
     /// Tools whose array-bearing payload exists only on macOS (currently none:
@@ -15043,6 +15042,13 @@ mod tests {
             .iter()
             .filter_map(|tool| {
                 let name = tool["name"].as_str().expect("name");
+                // Only whether the answer holds a list depends on the installed
+                // `devmap`, so this tool is not asked to be probed. What its
+                // schema declares does not depend on it, and stays checked.
+                if name == "devmap_preview" {
+                    return schema_declares_array(&tool["outputSchema"])
+                        .then(|| format!("{name} declares a list: probe it like the others"));
+                }
                 let in_list =
                     |list: &[(&str, &str)]| list.iter().any(|(exempt, _)| *exempt == name);
                 let has_array = schema_declares_array(&tool["outputSchema"]);

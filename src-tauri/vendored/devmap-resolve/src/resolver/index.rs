@@ -10,6 +10,22 @@ pub(super) struct Pass2Universe {
 
 impl Resolver {
     pub fn index_extractions(&mut self, extractions: &[Extraction]) {
+        let _ = self.index_extractions_inner::<std::convert::Infallible, _>(
+            extractions,
+            extractions.len().max(1),
+            None::<fn(std::ops::Range<usize>) -> Result<Vec<Extraction>, std::convert::Infallible>>,
+        );
+    }
+
+    fn index_extractions_inner<E, F>(
+        &mut self,
+        extractions: &[Extraction],
+        chunk_size: usize,
+        mut load_chunk: Option<F>,
+    ) -> Result<(), E>
+    where
+        F: FnMut(std::ops::Range<usize>) -> Result<Vec<Extraction>, E>,
+    {
         // The resolver indexes a complete snapshot. Resetting prevents stale
         // candidates and duplicate bindings when a caller reuses the object
         // for a rebuild.
@@ -210,8 +226,18 @@ impl Resolver {
         // Pass one establishes the complete file/symbol universe. Import
         // binding resolution must not depend on whether the importer happens
         // to precede its target in the input slice.
-        for ext in extractions {
-            self.index_file_pass1(ext, &mut rust_slice_impl_types);
+        if let Some(ref mut loader) = load_chunk {
+            for start in (0..extractions.len()).step_by(chunk_size) {
+                let end = (start + chunk_size).min(extractions.len());
+                let chunk = loader(start..end)?;
+                for ext in &chunk {
+                    self.index_file_pass1(ext, &mut rust_slice_impl_types);
+                }
+            }
+        } else {
+            for ext in extractions {
+                self.index_file_pass1(ext, &mut rust_slice_impl_types);
+            }
         }
         self.drop_kotlin_aliases_shadowing_a_declaration();
 
@@ -473,103 +499,140 @@ impl Resolver {
 
         // Pass two resolves aliases and receiver hints against the complete
         // universe built above.
-        for ext in extractions {
-            self.index_file_pass2(ext, &pass2_universe, &mut rust_slice_impl_types);
-        }
-        // Swift static-property initializer (`private let m = Mgr.shared`):
-        // resolved after all files' `scoped_receiver_types` and `declared_types`
-        // are indexed so cross-file singletons type their target member (`sw.T4`).
-        for ext in extractions {
-            if LangFamily::from_lang(&ext.language) != LangFamily::Swift {
-                continue;
-            }
-            for reference in &ext.references {
-                if reference.kind != ReferenceKind::Name {
-                    continue;
-                }
-                let Some(local) = reference
-                    .assigned_to
-                    .as_deref()
-                    .filter(|name| !name.is_empty())
-                else {
-                    continue;
-                };
-                let Some(recv) = reference.receiver_expr.as_deref().filter(|r| {
-                    !Self::receiver_is_self(r)
-                        && Self::is_plain_ident(r)
-                        && r.starts_with(|c: char| c.is_ascii_uppercase())
-                }) else {
-                    continue;
-                };
-                let Some(scope) = reference.enclosing_symbol.as_deref() else {
-                    continue;
-                };
-                let Some(type_hits) = self.symbol_index.get(recv) else {
-                    continue;
-                };
-                let mut owner_files: Vec<&str> = type_hits
-                    .iter()
-                    .filter(|(path, kind, family, identity)| {
-                        *family == LangFamily::Swift
-                            && matches!(
-                                kind,
-                                SymbolKind::Class
-                                    | SymbolKind::Struct
-                                    | SymbolKind::Enum
-                                    | SymbolKind::Interface
-                            )
-                            && self.candidate_is_visible_from(
-                                LangFamily::Swift,
-                                &ext.file_path,
-                                path,
-                                identity,
-                            )
-                    })
-                    .map(|(path, _, _, _)| path.as_str())
-                    .collect();
-                owner_files.sort_unstable();
-                owner_files.dedup();
-                if owner_files.len() != 1 {
-                    continue;
-                }
-                let owner_file = owner_files[0];
-                let prop = reference.name.as_str();
-                let prop_type = [
-                    format!("{owner_file}:{owner_file}::{recv}:{prop}"),
-                    format!("{owner_file}:{recv}:{prop}"),
-                ]
-                .into_iter()
-                .find_map(|key| self.scoped_receiver_types.get(&key).cloned())
-                .or_else(|| {
-                    [
-                        format!("{owner_file}:{owner_file}::{recv}:{prop}@type"),
-                        format!("{owner_file}:{recv}:{prop}@type"),
-                    ]
-                    .into_iter()
-                    .find_map(|key| self.declared_types.get(&key))
-                    .and_then(|t| Self::admissible_nominal_type(t))
-                });
-                if let Some(prop_type) = prop_type {
-                    Self::bind_receiver(
-                        &mut self.scoped_receiver_types,
-                        &mut self.poisoned_receiver_keys,
-                        format!("{}:{}:{}", ext.file_path, scope, local),
-                        &prop_type,
-                    );
+        if let Some(ref mut loader) = load_chunk {
+            let has_swift = extractions
+                .iter()
+                .any(|ext| LangFamily::from_lang(&ext.language) == LangFamily::Swift);
+            for start in (0..extractions.len()).step_by(chunk_size) {
+                let end = (start + chunk_size).min(extractions.len());
+                let chunk = loader(start..end)?;
+                for ext in &chunk {
+                    self.index_file_pass2(ext, &pass2_universe, &mut rust_slice_impl_types);
+                    self.index_rust_local_bindings_for_file(ext);
+                    let digest = Self::compute_file_surface_digest(ext);
+                    self.file_surface_digests
+                        .insert(ext.file_path.clone(), digest);
                 }
             }
-        }
-        for ext in extractions {
-            self.index_rust_local_bindings_for_file(ext);
+            if has_swift {
+                for start in (0..extractions.len()).step_by(chunk_size) {
+                    let end = (start + chunk_size).min(extractions.len());
+                    if !extractions[start..end]
+                        .iter()
+                        .any(|ext| LangFamily::from_lang(&ext.language) == LangFamily::Swift)
+                    {
+                        continue;
+                    }
+                    let chunk = loader(start..end)?;
+                    for ext in &chunk {
+                        self.index_swift_static_properties_for_file(ext);
+                    }
+                }
+            }
+        } else {
+            for ext in extractions {
+                self.index_file_pass2(ext, &pass2_universe, &mut rust_slice_impl_types);
+            }
+            // Swift static-property initializer (`private let m = Mgr.shared`):
+            // resolved after all files' `scoped_receiver_types` and `declared_types`
+            // are indexed so cross-file singletons type their target member (`sw.T4`).
+            for ext in extractions {
+                self.index_swift_static_properties_for_file(ext);
+            }
+            for ext in extractions {
+                self.index_rust_local_bindings_for_file(ext);
+            }
+            for ext in extractions {
+                let digest = Self::compute_file_surface_digest(ext);
+                self.file_surface_digests
+                    .insert(ext.file_path.clone(), digest);
+            }
         }
         self.rust_slice_impl_types.set(rust_slice_impl_types);
         self.build_structural_types(extractions);
-        for ext in extractions {
-            let digest = Self::compute_file_surface_digest(ext);
-            self.file_surface_digests
-                .insert(ext.file_path.clone(), digest);
-        }
         self.refresh_bucket_fingerprints();
+        Ok(())
+    }
+
+    fn index_swift_static_properties_for_file(&mut self, ext: &Extraction) {
+        if LangFamily::from_lang(&ext.language) != LangFamily::Swift {
+            return;
+        }
+        for reference in &ext.references {
+            if reference.kind != ReferenceKind::Name {
+                continue;
+            }
+            let Some(local) = reference
+                .assigned_to
+                .as_deref()
+                .filter(|name| !name.is_empty())
+            else {
+                continue;
+            };
+            let Some(recv) = reference.receiver_expr.as_deref().filter(|r| {
+                !Self::receiver_is_self(r)
+                    && Self::is_plain_ident(r)
+                    && r.starts_with(|c: char| c.is_ascii_uppercase())
+            }) else {
+                continue;
+            };
+            let Some(scope) = reference.enclosing_symbol.as_deref() else {
+                continue;
+            };
+            let Some(type_hits) = self.symbol_index.get(recv) else {
+                continue;
+            };
+            let mut owner_files: Vec<&str> = type_hits
+                .iter()
+                .filter(|(path, kind, family, identity)| {
+                    *family == LangFamily::Swift
+                        && matches!(
+                            kind,
+                            SymbolKind::Class
+                                | SymbolKind::Struct
+                                | SymbolKind::Enum
+                                | SymbolKind::Interface
+                        )
+                        && self.candidate_is_visible_from(
+                            LangFamily::Swift,
+                            &ext.file_path,
+                            path,
+                            identity,
+                        )
+                })
+                .map(|(path, _, _, _)| path.as_str())
+                .collect();
+            owner_files.sort_unstable();
+            owner_files.dedup();
+            if owner_files.len() != 1 {
+                continue;
+            }
+            let owner_file = owner_files[0];
+            let prop = reference.name.as_str();
+            let prop_type = [
+                format!("{owner_file}:{owner_file}::{recv}:{prop}"),
+                format!("{owner_file}:{recv}:{prop}"),
+            ]
+            .into_iter()
+            .find_map(|key| self.scoped_receiver_types.get(&key).cloned())
+            .or_else(|| {
+                [
+                    format!("{owner_file}:{owner_file}::{recv}:{prop}@type"),
+                    format!("{owner_file}:{recv}:{prop}@type"),
+                ]
+                .into_iter()
+                .find_map(|key| self.declared_types.get(&key))
+                .and_then(|t| Self::admissible_nominal_type(t))
+            });
+            if let Some(prop_type) = prop_type {
+                Self::bind_receiver(
+                    &mut self.scoped_receiver_types,
+                    &mut self.poisoned_receiver_keys,
+                    format!("{}:{}:{}", ext.file_path, scope, local),
+                    &prop_type,
+                );
+            }
+        }
     }
 
     pub(super) fn build_pass2_universe(&self) -> Pass2Universe {
@@ -2126,6 +2189,7 @@ impl Resolver {
         let mut explicit_jsts_annotations: std::collections::HashSet<String> =
             std::collections::HashSet::new();
         let mut jsts_call_assigned_keys: Vec<String> = Vec::new();
+        let calls = CallIndex::new(&ext.calls);
         for reference in &ext.references {
             let Some(raw_receiver) = &reference.assigned_to else {
                 continue;
@@ -2198,13 +2262,16 @@ impl Resolver {
             // initializer for that field, read by `field_initializer_type`.
             if family == LangFamily::Python {
                 if let Some(field) = receiver.strip_prefix("self.") {
-                    self.record_python_field_initializer(ext, reference, field);
+                    match field.strip_suffix(devmap_extract::model::PYTHON_FIELD_TYPE_SLOT) {
+                        Some(field) => self.record_python_field_annotation(ext, reference, field),
+                        None => self.record_python_field_initializer(ext, &calls, reference, field),
+                    }
                     continue;
                 }
             }
             if family == LangFamily::JsTs {
                 if let Some(field) = receiver.strip_prefix("this.") {
-                    self.record_jsts_field_initializer(ext, reference, field);
+                    self.record_jsts_field_initializer(ext, &calls, reference, field);
                     let scope = reference.enclosing_symbol.as_deref();
                     let owner_scope = scope
                         .and_then(|s| self.jsts_enclosing_or_self_class(&ext.file_path, s))
@@ -2299,7 +2366,7 @@ impl Resolver {
             {
                 if let (Some(scope), Some(shape)) = (
                     reference.enclosing_symbol.as_deref(),
-                    reference.initializer_shape(&ext.calls),
+                    reference.initializer_shape(&calls),
                 ) {
                     self.field_initializers
                         .entry(format!("{}:{}:{}", ext.file_path, scope, receiver))
@@ -2475,7 +2542,7 @@ impl Resolver {
                     .receiver_expr
                     .clone()
                     .or_else(|| {
-                        reference.initializer_shape(&ext.calls).and_then(|shape| {
+                        reference.initializer_shape(&calls).and_then(|shape| {
                             shape
                                 .rsplit_once('.')
                                 .map(|(qualifier, _)| qualifier.to_string())

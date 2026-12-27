@@ -666,13 +666,26 @@ pub fn run(graph: &Value, query: &str, default_limit: usize) -> Value {
             }
             total += 1;
             if rows.len() < limit {
-                rows.push(json!({
+                let mut row = json!({
                     "a_id": text(a, "id"), "a_name": text(a, "name"),
                     "a_path": text(a, "path"), "a_kind": text(a, "kind"),
                     "rel": text(edge, "kind"),
                     "b_id": text(b, "id"), "b_name": text(b, "name"),
                     "b_path": text(b, "path"), "b_kind": text(b, "kind"),
-                }));
+                });
+                // What the edge rests on, when the graph value says. A graph
+                // built by `code_graph::graph_core` always does; a hand-built
+                // one that does not gets no key, never an invented value.
+                for (row_key, edge_key) in [
+                    ("confidence", "confidence"),
+                    ("resolution_kind", "resolution"),
+                    ("resolution_source", "resolution_source"),
+                ] {
+                    if let Some(value) = edge.get(edge_key).and_then(Value::as_str) {
+                        row[row_key] = json!(value);
+                    }
+                }
+                rows.push(row);
             }
         }
     }
@@ -692,7 +705,14 @@ pub fn run(graph: &Value, query: &str, default_limit: usize) -> Value {
     // `EXTENDS` can see the answer came from `inherits`.
     result.insert("relationships".into(), json!(pattern.relationships));
     result.insert("rows".into(), json!(rows));
-    Value::Object(result)
+    let mut value = Value::Object(result);
+    attach_cypher_honesty(
+        &mut value,
+        crate::honesty::HonestyEnvelope::unverified(
+            "in-memory graph value has no store handle to verify working-tree freshness",
+        ),
+    );
+    value
 }
 
 struct CypherNode {
@@ -797,7 +817,9 @@ where
                 (left.0, left.1, left.2, left.3) == (right.0, right.1, right.2, right.3)
             });
 
-            for (idx, (source, target, kind, _, _, _)) in edge_keys.into_iter().enumerate() {
+            for (idx, (source, target, kind, confidence, resolution_kind, resolution_source)) in
+                edge_keys.into_iter().enumerate()
+            {
                 cancel.check_every(idx + 1)?;
                 let (Some(a), Some(b)) = (by_id.get(source), by_id.get(target)) else {
                     continue;
@@ -820,6 +842,9 @@ where
                         "rel": kind,
                         "b_id": b.id, "b_name": b.name,
                         "b_path": b.path, "b_kind": b.kind,
+                        "confidence": confidence,
+                        "resolution_kind": resolution_kind,
+                        "resolution_source": resolution_source,
                     }));
                 }
             }
@@ -827,20 +852,7 @@ where
     }
 
     cancel.check()?;
-    let mut result = Map::new();
-    result.insert("ok".into(), json!(true));
-    result.insert("shown".into(), json!(rows.len()));
-    result.insert("total".into(), json!(total));
-    result.insert("truncated".into(), json!(rows.len() < total));
-    result.insert("limit_requested".into(), json!(pattern.limit_requested));
-    result.insert("limit_applied".into(), json!(limit));
-    result.insert(
-        "limit_capped".into(),
-        json!(limit != pattern.limit_requested),
-    );
-    result.insert("relationships".into(), json!(pattern.relationships));
-    result.insert("rows".into(), json!(rows));
-    Ok(Value::Object(result))
+    Ok(format_cypher_result(&pattern, limit, rows, total))
 }
 
 fn relationship_label_to_persisted_edge_kind(label: &str) -> Option<&'static str> {
@@ -906,6 +918,47 @@ fn format_cypher_result(pattern: &Pattern, limit: usize, rows: Vec<Value>, total
     Value::Object(result)
 }
 
+/// Stamp `source_freshness`, `walk_incomplete`, and structured `honesty` onto a
+/// Cypher result object, recording `limit_capped` when the server ceiling
+/// clamped the caller's `LIMIT`.
+fn attach_cypher_honesty(value: &mut Value, mut envelope: crate::honesty::HonestyEnvelope) {
+    let Some(map) = value.as_object_mut() else {
+        return;
+    };
+    if map.get("limit_capped").and_then(Value::as_bool) == Some(true) {
+        let applied = map
+            .get("limit_applied")
+            .and_then(Value::as_u64)
+            .and_then(|v| usize::try_from(v).ok())
+            .unwrap_or(MAX_ROW_LIMIT);
+        let requested = map
+            .get("limit_requested")
+            .and_then(Value::as_u64)
+            .unwrap_or(applied as u64);
+        envelope.push_caveat(crate::honesty::HonestyCaveat::WalkCap {
+            category: crate::honesty::HonestyCategory::NodeLimit,
+            count: Some(applied),
+            message: format!(
+                "Cypher LIMIT {requested} exceeded the server ceiling of {MAX_ROW_LIMIT} and \
+                 was capped to {applied}; rows are a lower bound"
+            ),
+        });
+    }
+    envelope.apply_to_json(map);
+}
+
+fn store_cypher_envelope(
+    store: &devmap_store::Store,
+    has_relationships: bool,
+) -> crate::honesty::HonestyEnvelope {
+    let envelope = crate::honesty::HonestyEnvelope::from_store(store);
+    if has_relationships {
+        envelope.with_store_analysis_coverage(store)
+    } else {
+        envelope.with_store_analysis_status(store)
+    }
+}
+
 /// Run a Cypher query directly against indexed SQLite tables (`payload_nodes`,
 /// `payload_routes`, `edge_rows`, `file_rows`, `paths`) without decoding
 /// `file_payloads`, reading source files from disk, or materializing a full
@@ -925,6 +978,7 @@ pub fn run_from_store(
         Ok(pattern) => pattern,
         Err(error) => return Ok(error),
     };
+    let has_relationships = !pattern.relationships.is_empty();
 
     let can_pushdown_ascii = pattern
         .where_clause
@@ -956,7 +1010,9 @@ pub fn run_from_store(
                     })
                 })
                 .collect();
-            return Ok(format_cypher_result(&pattern, limit, rows, total));
+            let mut out = format_cypher_result(&pattern, limit, rows, total);
+            attach_cypher_honesty(&mut out, store_cypher_envelope(store, false));
+            return Ok(out);
         }
 
         let mut edge_kinds: Vec<&'static str> = Vec::with_capacity(pattern.relationships.len());
@@ -991,10 +1047,15 @@ pub fn run_from_store(
                     "b_name": row.b.name,
                     "b_path": row.b.path,
                     "b_kind": crate::code_graph::node_kind_label_from_str(&row.b.kind),
+                    "confidence": row.confidence,
+                    "resolution_kind": row.resolution_kind,
+                    "resolution_source": row.resolution_source,
                 })
             })
             .collect();
-        return Ok(format_cypher_result(&pattern, limit, rows, total));
+        let mut out = format_cypher_result(&pattern, limit, rows, total);
+        attach_cypher_honesty(&mut out, store_cypher_envelope(store, true));
+        return Ok(out);
     }
 
     let raw_nodes = store
@@ -1065,7 +1126,10 @@ pub fn run_from_store(
     drop(raw_nodes);
     drop(raw_routes);
 
-    execute_cypher_over_nodes(pattern, nodes, || Ok(store.generation_edges()?), cancel)
+    let mut out =
+        execute_cypher_over_nodes(pattern, nodes, || Ok(store.generation_edges()?), cancel)?;
+    attach_cypher_honesty(&mut out, store_cypher_envelope(store, has_relationships));
+    Ok(out)
 }
 
 /// Run a Cypher query against a stacked zero-copy worktree, merging the
@@ -1080,7 +1144,13 @@ pub fn run_from_stacked(
     cancel: &crate::cancel::Cancel,
 ) -> anyhow::Result<Value> {
     if !stacked.has_delta_changes() {
-        return run_from_store(stacked.base_store(), query, default_limit, cancel);
+        let mut out = run_from_store(stacked.base_store(), query, default_limit, cancel)?;
+        if let Some(map) = out.as_object_mut() {
+            if let Ok(freshness) = serde_json::to_value(stacked.delta_source_freshness()) {
+                map.insert("source_freshness".to_string(), freshness);
+            }
+        }
+        return Ok(out);
     }
 
     cancel.check()?;
@@ -1092,6 +1162,7 @@ pub fn run_from_stacked(
         Ok(pattern) => pattern,
         Err(error) => return Ok(error),
     };
+    let has_relationships = !pattern.relationships.is_empty();
 
     let raw_nodes = base
         .latest_graph_nodes_until(&mut || cancel.check().is_err())?
@@ -1257,7 +1328,7 @@ pub fn run_from_stacked(
     drop(raw_nodes);
     drop(raw_routes);
 
-    execute_cypher_over_nodes(
+    let mut out = execute_cypher_over_nodes(
         pattern,
         nodes,
         || {
@@ -1266,7 +1337,15 @@ pub fn run_from_stacked(
                 .map(|(_, idx)| idx))
         },
         cancel,
-    )
+    )?;
+    let envelope = crate::honesty::HonestyEnvelope::from_stacked(stacked);
+    let envelope = if has_relationships {
+        envelope.with_store_analysis_coverage(base)
+    } else {
+        envelope.with_store_analysis_status(base)
+    };
+    attach_cypher_honesty(&mut out, envelope);
+    Ok(out)
 }
 
 #[cfg(test)]

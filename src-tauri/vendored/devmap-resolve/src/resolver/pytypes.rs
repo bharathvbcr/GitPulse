@@ -247,7 +247,7 @@ impl Resolver {
     }
 
     /// The bare type name `type_methods` and `supertypes` key a class by.
-    fn python_type_key(identity: &str) -> &str {
+    pub(super) fn python_type_key(identity: &str) -> &str {
         identity.rsplit("::").next().unwrap_or(identity)
     }
 

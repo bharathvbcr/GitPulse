@@ -17,9 +17,9 @@
 //! multi-nominal unions (`A | B`), and conflicting factory payloads abstain.
 
 use crate::model::{SvelteStorePayload, SvelteStorePayloadKind};
+use crate::syntax::Node;
 use crate::treesitter::{is_module_level, push_named_children, walk_deadline_passed};
 use std::collections::{BTreeMap, HashMap};
-use tree_sitter::Node;
 
 const DEADLINE_STRIDE: usize = 4096;
 

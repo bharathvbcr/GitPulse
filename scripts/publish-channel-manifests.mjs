@@ -44,6 +44,8 @@
  */
 import { spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
+import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { CHANNELS_WRITTEN, channelOf, compareReleaseVersions, parseLabsTag, parseNightlyTag, parseReleaseVersion, parseTag, tagForVersion } from "./check-release-version.mjs";
@@ -644,6 +646,11 @@ function channelFloor(gh, repo, existing, channel, sleep) {
  * update", not an error). A stray staging asset from a failed earlier run is
  * removed first, and a rerun heals an interruption at any point.
  *
+ * The upload's body goes to `gh` as a file, never over stdin: the upload host
+ * answers a piped body, which has no Content-Length, with `400 Bad
+ * Content-Length` (see `upload` in release-state.mjs). The file sits alone in a
+ * directory only this user can read and is removed on every exit path.
+ *
  * @param {{ gh: Gh, repo: string, rolling: { id: number, upload_url: string }, name: string, body: string, sleep: (ms: number) => void }} input
  */
 function writeAsset({ gh, repo, rolling, name, body, sleep }) {
@@ -653,7 +660,15 @@ function writeAsset({ gh, repo, rolling, name, body, sleep }) {
   for (const stray of listAssets(gh, repo, rolling.id, sleep).filter((asset) => asset.name === staging)) {
     withRetry(() => gh("DELETE", `repos/${repo}/releases/assets/${stray.id}`), { what: `delete stray ${staging}`, ok: [204], sleep });
   }
-  const upload = withRetry(() => gh("POST", `${prefix}?name=${encodeURIComponent(staging)}`, { headers: ["Content-Type: application/json"], input: body }), { what: `upload ${staging}`, sleep });
+  const bodyDir = mkdtempSync(path.join(tmpdir(), "waylode-channel-upload-"));
+  let upload;
+  try {
+    const bodyFile = path.join(bodyDir, "body");
+    writeFileSync(bodyFile, body, { encoding: "utf8", mode: 0o600 });
+    upload = withRetry(() => gh("POST", `${prefix}?name=${encodeURIComponent(staging)}`, { headers: ["Content-Type: application/json"], inputFile: bodyFile }), { what: `upload ${staging}`, sleep });
+  } finally {
+    rmSync(bodyDir, { recursive: true, force: true });
+  }
   const staged = /** @type {Asset} */ (JSON.parse(upload.body));
   for (const old of listAssets(gh, repo, rolling.id, sleep).filter((asset) => asset.name === name)) {
     withRetry(() => gh("DELETE", `repos/${repo}/releases/assets/${old.id}`), { what: `delete old ${name}`, ok: [204], sleep });

@@ -121,6 +121,9 @@ pub fn tokenize_for_fts(text: &str, max_tokens: Option<usize>) -> String {
 ///
 /// Clamps out-of-range or mid-codepoint offsets safely so callers never panic
 /// on stale or synthetic spans.
+///
+/// The body is raw source, so a credential in it is redacted here, by the rule
+/// a stored literal follows, before it is split into words.
 pub fn extract_symbol_body_tokens(source: &str, span_start: usize, span_end: usize) -> String {
     if source.is_empty() || span_start >= span_end {
         return String::new();
@@ -136,7 +139,9 @@ pub fn extract_symbol_body_tokens(source: &str, span_start: usize, span_end: usi
     if start >= end {
         return String::new();
     }
-    tokenize_for_fts(&source[start..end], Some(MAX_ASK_FTS_BODY_TOKENS))
+    // The callers leave out the files whose path makes every literal secret.
+    let body = devmap_extract::secret::literal_value_for("", &source[start..end]);
+    tokenize_for_fts(&body, Some(MAX_ASK_FTS_BODY_TOKENS))
 }
 
 /// Build an FTS5 `MATCH` expression that matches any of `terms` (OR-ed quoted

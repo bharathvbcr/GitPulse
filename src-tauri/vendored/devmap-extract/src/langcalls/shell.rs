@@ -38,7 +38,7 @@
 //! the argument still reaches the graph as a `Name` reference from the generic
 //! identifier walk.
 
-use tree_sitter::Node;
+use crate::syntax::Node;
 
 use crate::model::{ExtractedCall, ExtractedReference, ReferenceKind};
 use crate::treesitter::{node_span, split_call_target};
@@ -94,6 +94,8 @@ pub fn extract_shell_call(
         // with member access, which this is not.
         receiver_expr,
         receiver_chain: None,
+        receiver_kind: None,
+        receiver_dom_type: None,
         span: node_span(node),
     });
 }

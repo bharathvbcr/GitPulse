@@ -15,11 +15,11 @@ use super::process::{
 #[cfg(all(test, target_os = "macos"))]
 use super::process::{developer_dirs, past_xcrun_git_shim, REAL_GIT_DIRS};
 use super::process::{
-    extended_child_path, git_outside, grant_post_action_credit_now, look_on_path_alone,
-    note_process_failure, pin_git_environment, run_bounded, run_bounded_capped, run_observed,
-    run_read_shared, text_from_bytes, with_spawn_source, with_working_folder, BoundedRun,
-    Incomplete, KeepDeadlinePrefix, ProcessObserver, RepositoryFolders, DEFAULT_TIMEOUT,
-    MAX_OUTPUT_BYTES, NETWORK_TIMEOUT, TIMEOUT_MARKER,
+    extended_child_path, git_outside, grant_post_action_credit_now, known_repositories,
+    look_on_path_alone, note_process_failure, pin_git_environment, run_bounded, run_bounded_capped,
+    run_observed, run_read_shared, text_from_bytes, with_spawn_source, with_working_folder,
+    BoundedRun, Incomplete, KeepDeadlinePrefix, ProcessObserver, RepositoryFolders,
+    DEFAULT_TIMEOUT, MAX_OUTPUT_BYTES, NETWORK_TIMEOUT, TIMEOUT_MARKER,
 };
 #[cfg(all(test, unix))]
 use super::process::{
@@ -1098,6 +1098,7 @@ fn with_plain_folders(args: &[&str], spell: impl Fn(&str) -> String) -> Vec<Stri
 
 /// The folders a git command is about: `repo`, those its global options name, and the one
 /// this process works in. The program must not come from the repository of any of them.
+/// Without a `repo`, as for a clone, it must not come from any that is open either.
 fn folders_of(repo: Option<&Path>, args: &[&str]) -> Vec<PathBuf> {
     let global = &args[..subcommand_index(args).unwrap_or(args.len())];
     // Git goes into one `-C` after the other and reads the other two from where it ends up,
@@ -1121,6 +1122,9 @@ fn folders_of(repo: Option<&Path>, args: &[&str]) -> Vec<PathBuf> {
     folders.extend(named.into_iter().map(|folder| from.join(folder)));
     if !from.as_os_str().is_empty() {
         folders.push(from);
+    }
+    if repo.is_none() {
+        folders.extend(known_repositories());
     }
     with_working_folder(folders)
 }

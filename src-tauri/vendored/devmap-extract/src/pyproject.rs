@@ -106,7 +106,7 @@ fn finish(dir: &str, declared: Vec<String>) -> Result<PythonSourceRoots, String>
 pub fn parse_pyproject_roots(dir: &str, source: &str) -> Result<PythonSourceRoots, String> {
     let manifest: toml::Table = source
         .parse()
-        .map_err(|error| format!("could not be parsed as TOML: {error}"))?;
+        .map_err(|error| crate::gomod::toml_refusal(source, &error))?;
     let mut declared: Vec<String> = Vec::new();
     for path in [
         &["tool", "pytest", "ini_options", "pythonpath"][..],

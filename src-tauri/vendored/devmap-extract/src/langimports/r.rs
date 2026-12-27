@@ -6,7 +6,7 @@
 //! a file in the repository, and emitting it would produce a specifier that can
 //! only ever fail to resolve while inflating the import count.
 
-use tree_sitter::Node;
+use crate::syntax::Node;
 
 use super::{file_import, first_string_literal};
 use crate::model::ExtractedImport;

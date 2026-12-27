@@ -1,9 +1,13 @@
+#[cfg(test)]
+include!("../../testsupport/scratch.rs");
+
 pub mod architecture;
 pub mod ask_fts;
 pub mod coverage;
 pub mod csr;
 pub mod db;
 pub mod delta;
+pub mod disk_space;
 pub mod edge_index;
 pub mod index_state;
 // The extraction and resolution-reuse caches belong to the *build* path: they
@@ -11,19 +15,28 @@ pub mod index_state;
 // never touches them.
 #[cfg(feature = "parse")]
 pub mod extract_cache;
+pub mod full_text;
 pub(crate) mod payload_codec;
 #[cfg(feature = "parse")]
+pub mod payload_stage;
+#[cfg(feature = "parse")]
 pub mod reuse_cache;
+pub(crate) mod route_site_rows;
 pub mod schema;
 pub mod scoped_attribution;
 pub mod seed;
+pub mod source_identities;
+pub mod strip;
 pub mod summary_snapshot;
+#[cfg(test)]
+#[path = "../tests/support/v45_shape.rs"]
+mod v45_shape;
 
 pub use payload_codec::{compress_json_frame, inflate_json_frame};
 
 pub use architecture::{
-    derive_generation_architecture, StoredArchitecture, StoredFileSubsystem, StoredLayer,
-    StoredSubsystem, StoredSubsystemEdge,
+    derive_generation_architecture, derive_generation_architecture_view, StoredArchitecture,
+    StoredFileSubsystem, StoredLayer, StoredSubsystem, StoredSubsystemEdge,
 };
 pub use delta::{
     DeltaArchitectureOverrides, DeltaBatchOp, DeltaBusy, DeltaDamaged, DeltaEdgeRecord,
@@ -43,27 +56,31 @@ pub use csr::{
     CsrHashMatches, CsrHeader, CsrNodeRecord, CsrUnsupportedVersion, FastBitSet,
     IncrementalDigestEngine, CSR_FLAG_HASH_INDICES, DC_GRAPH_MAGIC, DC_GRAPH_VERSION,
 };
+pub use db::EXPORTS_ON_REQUEST;
 pub use db::{
-    checked_min_confidence, current_git_head, resolve_base_branch_head_shas, AskFtsCandidate,
-    AskFtsOptions, AskFtsPage, BuildHistoryRow, CallersPage, CypherEdgeRow, CypherNodeRow,
-    DeadFilter, DeadPage, DeltaGenerationPersist, FileEdges, FileSymbolsPage, GenerationKindStats,
+    checked_min_confidence, current_git_head, resolve_base_branch_head_shas,
+    resolver_snapshot_sidecar_path, AskFtsCandidate, AskFtsOptions, AskFtsPage, BuildHistoryRow,
+    CallersPage, CypherEdgeRow, CypherNodeRow, DeadFilter, DeadPage, DeltaGenerationPersist,
+    DeltaResolverPatchPersist, FileEdges, FileSymbolsPage, GenerationKindStats, GenerationSidecars,
     GenerationWriteOpts, KeywordNarrowing, LiteralPage, MissingDeclaredIndexes,
-    MultiFileSymbolsPage, PageSizeConversion, PendingClaim, PendingEnqueueReport, PendingReconcile,
-    PendingSupersede, PendingWatermark, PersistFastPathStats, PrecomputedIntelMeta,
-    QuerySourceFreshness, ReaderMemory, ResolverStamp, SearchNarrowing, SearchPage,
-    SourceTreeDelta, Store, StoreHealthSummary, StoreStatus, StoredEdge, StoredFile,
+    MultiFileSymbolsPage, NoRoomForUpgrade, PageSizeConversion, PendingClaim, PendingEnqueueReport,
+    PendingReconcile, PendingSupersede, PendingWatermark, PersistFastPathStats,
+    PrecomputedIntelMeta, QuerySourceFreshness, ReaderMemory, ResolverStamp, SearchNarrowing,
+    SearchPage, SourceTreeDelta, Store, StoreHealthSummary, StoreStatus, StoredEdge, StoredFile,
     StoredGraphNode, StoredGraphRoute, StoredLiteral, StoredRouteSite, StoredRouteSiteScan,
     StoredSnapshotFile, StoredSnapshotSymbol, StoredSymbol, StoredSymbolDefinition,
-    UnresolvedSiteRow, UnresolvedSitesByName, UnsupportedSchema, VacuumAction, VacuumOutcome,
-    WalCheckpointMode, WalCheckpointResult, WriteBreakdown, WriterLock, WriterLockHeld,
-    WriterLockWait, MAX_PENDING_ATTEMPTS, RESOLVER_NEWER_REASON, UNAVAILABLE_HEAD,
+    StreamedDeltaFileState, TempBlobFile, UnresolvedSiteRow, UnresolvedSitesByName,
+    UnsupportedSchema, VacuumAction, VacuumOutcome, WalCheckpointMode, WalCheckpointResult,
+    WriteBreakdown, WriterLock, WriterLockHeld, WriterLockWait,
+    DELTA_RESOLVER_PATCH_COMPACT_THRESHOLD, MAX_PENDING_ATTEMPTS, RESOLVER_NEWER_REASON,
+    RESOLVER_SNAPSHOT_SIDECAR_NAME, UNAVAILABLE_HEAD,
 };
 #[cfg(any(test, feature = "test-hooks"))]
-pub use db::{count_query_reads, QueryReadCounts};
+pub use db::{count_query_reads, interruption, QueryReadCounts};
 #[cfg(feature = "parse")]
 pub use db::{
-    encode_resolver_snapshot_zst, encode_seam_state_zst, serialize_delta_limits_json,
-    serialize_delta_usage_json,
+    encode_resolver_snapshot_zst, encode_resolver_snapshot_zst_to_temp_file, encode_seam_state_zst,
+    serialize_delta_limits_json, serialize_delta_usage_json, store_names_its_resolver_snapshot,
 };
 pub use devmap_analyze::ResolutionRate;
 pub use edge_index::{
@@ -80,10 +97,13 @@ pub use extract_cache::{
 pub use index_state::{IndexError, IndexState, RecoveryAction};
 pub use schema::*;
 pub use scoped_attribution::{
-    build_scoped_attribution_buckets, AttributionScopeKind, ScopedAttributionBucket,
-    ScopedAttributionIndex, ScopedAttributionSite, ScopedBucketKey,
+    build_scoped_attribution_buckets, build_scoped_attribution_buckets_view, AttributionScopeKind,
+    ScopedAttributionBucket, ScopedAttributionIndex, ScopedAttributionSite,
+    ScopedAttributionStreamBuilder, ScopedBucketKey,
 };
+pub use seed::{snapshot_files, STORE_FILE_NAME};
 pub use summary_snapshot::{
-    GenerationSummarySnapshot, SummaryFileInput, SummaryFileMeta, SummaryUnattributedSite,
-    SummaryUnresolvedInput, SUMMARY_SNAPSHOT_FORMAT_VERSION, SUMMARY_UNATTRIBUTED_SITES_PER_KEY,
+    GenerationSummarySnapshot, GenerationSummarySnapshotBuilder, SummaryFileInput, SummaryFileMeta,
+    SummaryUnattributedSite, SummaryUnresolvedInput, SUMMARY_SNAPSHOT_FORMAT_VERSION,
+    SUMMARY_UNATTRIBUTED_SITES_PER_KEY,
 };

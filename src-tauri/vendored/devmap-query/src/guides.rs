@@ -789,8 +789,10 @@ Check `unwired_candidates` before creating a new module — wire what you create
 Read `dead_clusters_incomplete` and `unwired_incomplete` before treating an absent list as empty. \
 Neither list can ever name prose, data, a lockfile, an environment file, a Terraform file, a \
 package marker, a fixture tree, a shebang script or a tool config; how many were left out, and \
-why, is in `unwired_excluded`, so an empty list means nothing is unwired rather than that the \
-filter swallowed the repository."
+why, is in `unwired_excluded`. That count also holds code files the scan never examined \
+(`excluded_coverage_loss` for files whose imports were not extracted, `excluded_import_blind` \
+for languages with no import extractor), so an empty list means no candidate among the files \
+examined; read those two counts before taking it as nothing unwired."
             .to_string(),
         format!(
             "8. Prefer DevMap MCP tools ({recommended_mcp}) \
@@ -1019,24 +1021,18 @@ fn is_marker_line(line: &str, marker: &str) -> bool {
     cols <= 3 && rest.trim_end() == marker
 }
 
-/// Find the marker lines in `existing` that are not code.
+/// Call `visit(start, end, line)` for every line of `existing` that is prose:
+/// not inside a fenced code block or a raw HTML block, and not a fence or HTML
+/// block opening line. `line` keeps its line terminator; `start..end` is its
+/// byte range. Returns whether the text ends inside a code fence or HTML block
+/// it never closes.
 ///
-/// Code follows CommonMark closely enough that a guide quoting the markers in
-/// an example is never taken over: a fenced block runs from an opening fence
-/// to a closing one of the same character and at least the same length (so a
-/// four-backtick fence can quote a three-backtick example), or to the end of
-/// the file when it is never closed; a line indented four columns or more is
-/// never a marker. The whole-file marker counts only on such a line too — a
-/// guide that quotes it inside a fence is not thereby wholly ours.
-///
-/// Block markers win over the whole-file marker: a file that has both is a
-/// hand-written file with a block in it (the block body never carries the
-/// whole-file marker, so only a person put it there), and the narrower claim
-/// is the one that cannot delete their text.
-fn ownership(existing: &str) -> Ownership<'_> {
-    let mut begins = Vec::new();
-    let mut ends = Vec::new();
-    let mut whole_file_marked = false;
+/// This is the one place that decides which lines can carry a marker, so the
+/// guide ownership check and the reference ownership check cannot disagree.
+fn for_each_prose_line<'a>(
+    existing: &'a str,
+    mut visit: impl FnMut(usize, usize, &'a str),
+) -> bool {
     let mut fence: Option<Fence> = None;
     let mut html: Option<&'static str> = None;
     let mut offset = 0;
@@ -1064,6 +1060,43 @@ fn ownership(existing: &str) -> Ownership<'_> {
             html = Some(close);
             continue;
         }
+        visit(start, offset, line);
+    }
+    fence.is_some() || html.is_some()
+}
+
+/// Whether `existing` carries any of `markers` on a prose line of its own (see
+/// [`for_each_prose_line`]). A marker quoted in a code fence, an indented code
+/// line or an HTML example does not count.
+fn has_active_marker(existing: &str, markers: &[&str]) -> bool {
+    let mut found = false;
+    for_each_prose_line(existing, |_, _, line| {
+        let bare = line.trim_end_matches(['\n', '\r']);
+        found = found || markers.iter().any(|marker| is_marker_line(bare, marker));
+    });
+    found
+}
+
+/// Find the marker lines in `existing` that are not code.
+///
+/// Code follows CommonMark closely enough that a guide quoting the markers in
+/// an example is never taken over: a fenced block runs from an opening fence
+/// to a closing one of the same character and at least the same length (so a
+/// four-backtick fence can quote a three-backtick example), or to the end of
+/// the file when it is never closed; a line indented four columns or more is
+/// never a marker. The whole-file marker counts only on such a line too — a
+/// guide that quotes it inside a fence is not thereby wholly ours.
+///
+/// Block markers win over the whole-file marker: a file that has both is a
+/// hand-written file with a block in it (the block body never carries the
+/// whole-file marker, so only a person put it there), and the narrower claim
+/// is the one that cannot delete their text.
+fn ownership(existing: &str) -> Ownership<'_> {
+    let mut begins = Vec::new();
+    let mut ends = Vec::new();
+    let mut whole_file_marked = false;
+    let ends_in_code = for_each_prose_line(existing, |start, offset, line| {
+        let bare = line.trim_end_matches(['\n', '\r']);
         if is_marker_line(bare, AGENT_GUIDE_BLOCK_BEGIN) {
             // A byte-order mark before the begin line belongs to the file, not
             // the block, and is kept.
@@ -1075,12 +1108,10 @@ fn ownership(existing: &str) -> Ownership<'_> {
         {
             whole_file_marked = true;
         }
-    }
+    });
     match (begins.as_slice(), ends.as_slice()) {
         ([], []) if whole_file_marked => Ownership::WholeFile,
-        ([], []) => Ownership::HandWritten {
-            ends_in_code: fence.is_some() || html.is_some(),
-        },
+        ([], []) => Ownership::HandWritten { ends_in_code },
         ([begin], [(end_start, end, terminator)]) if begin < end_start => Ownership::Block {
             start: *begin,
             end: *end,
@@ -1518,9 +1549,17 @@ pub fn refresh_existing_agent_guides(
             pass,
             &reference_text,
             |existing| {
-                let is_marked = existing.contains(AGENT_REFERENCE_MARKER)
-                    || existing.contains(AGENT_GUIDE_MARKER)
-                    || existing.contains(LEGACY_AGENT_GUIDE_MARKER);
+                // Only a marker on a prose line of its own claims the file: a
+                // hand-written reference that quotes one in a code fence or an
+                // HTML example is not ours to replace.
+                let is_marked = has_active_marker(
+                    existing,
+                    &[
+                        AGENT_REFERENCE_MARKER,
+                        AGENT_GUIDE_MARKER,
+                        LEGACY_AGENT_GUIDE_MARKER,
+                    ],
+                );
                 if is_marked {
                     Decision::compare(existing, reference_text.clone(), false)
                 } else {
@@ -1550,6 +1589,29 @@ mod tests {
             ],
             "important_files": ["src/main.rs"]
         })
+    }
+
+    /// `unwired_excluded` also counts code files the scan never examined
+    /// (lost import coverage, a language with no import extractor), so the
+    /// guide may not read an empty `unwired_candidates` as "nothing is
+    /// unwired" without pointing at them.
+    #[test]
+    fn the_unwired_step_limits_an_empty_list_to_the_files_examined() {
+        let text = agent_reference_text(&computed_map(), "m.json", "g.json", "s.sqlite");
+        let step = text
+            .lines()
+            .find(|line| line.starts_with("7. For dead code"))
+            .expect("step 7 in the reference");
+        assert!(
+            !step.contains("an empty list means nothing is unwired"),
+            "{step}"
+        );
+        for field in ["excluded_coverage_loss", "excluded_import_blind"] {
+            assert!(
+                step.contains(field),
+                "step 7 does not name `{field}`: {step}"
+            );
+        }
     }
 
     /// A subsystem named by a hostile directory: newlines, a heading, a fence,
@@ -3205,5 +3267,86 @@ mod tests {
         assert!(aux_section.contains("`benchmarks/agenttokens/`"));
         assert!(aux_section.contains("### Category: hidden_config"));
         assert!(aux_section.contains("`.github/actions/setup/`"));
+    }
+
+    /// A hand-written `agent_reference.md` that only quotes an ownership
+    /// marker in an example (a fence of either kind, an indented code line,
+    /// an HTML comment or `pre` block) is not generator-owned: the background
+    /// refresh leaves every byte of it alone. A reference whose marker is on a
+    /// line of its own is still refreshed.
+    #[test]
+    fn a_reference_that_only_quotes_a_marker_is_not_replaced_by_the_refresh() {
+        let dir = scratch("quoted-reference-marker");
+        std::fs::create_dir_all(dir.join(".devmap")).unwrap();
+        let reference = dir.join(".devmap/agent_reference.md");
+        let refresh = || {
+            refresh_existing_agent_guides(
+                &dir,
+                &computed_map(),
+                ".devmap/repo_map.json",
+                ".devmap/code_graph.json",
+                ".devmap/devmap.sqlite",
+                GuidePass::Write,
+            )
+            .unwrap()
+        };
+        for marker in [
+            AGENT_REFERENCE_MARKER,
+            AGENT_GUIDE_MARKER,
+            LEGACY_AGENT_GUIDE_MARKER,
+        ] {
+            for quoted in [
+                format!("```markdown\n{marker}\n```\n"),
+                format!("~~~~\n{marker}\n~~~~\n"),
+                format!("    {marker}\n"),
+                format!("<!--\n{marker}\n-->\n"),
+                format!("<pre>\n{marker}\n</pre>\n"),
+            ] {
+                let hand_written = format!(
+                    "# Team notes\n\nThe generated file starts with:\n\n{quoted}\nKeep this.\n"
+                );
+                std::fs::write(&reference, &hand_written).unwrap();
+                let outcomes = refresh();
+                let outcome = outcomes
+                    .iter()
+                    .find(|o| o.path == reference)
+                    .expect("agent_reference.md outcome");
+                assert_eq!(
+                    outcome.disposition,
+                    GuideDisposition::NotOurs,
+                    "{hand_written}"
+                );
+                assert_eq!(
+                    std::fs::read_to_string(&reference).unwrap(),
+                    hand_written,
+                    "the hand-written reference was rewritten"
+                );
+            }
+        }
+
+        // A generated reference, stale or carrying either guide marker on a
+        // line of its own, is still ours to refresh.
+        let fresh = agent_reference_text(
+            &computed_map(),
+            ".devmap/repo_map.json",
+            ".devmap/code_graph.json",
+            ".devmap/devmap.sqlite",
+        );
+        for marker in [
+            AGENT_REFERENCE_MARKER,
+            AGENT_GUIDE_MARKER,
+            LEGACY_AGENT_GUIDE_MARKER,
+        ] {
+            std::fs::write(&reference, format!("{marker}\n\nold body\n")).unwrap();
+            let outcomes = refresh();
+            let outcome = outcomes
+                .iter()
+                .find(|o| o.path == reference)
+                .expect("agent_reference.md outcome");
+            assert_eq!(outcome.disposition, GuideDisposition::Updated, "{marker}");
+            assert_eq!(std::fs::read_to_string(&reference).unwrap(), fresh);
+        }
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

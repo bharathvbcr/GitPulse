@@ -15,6 +15,7 @@
 use crate::model::*;
 use devmap_extract::model::*;
 use devmap_extract::{PackageBoundary, PackageManifestSet};
+use devmap_resolve::interned::ResolutionView;
 use devmap_resolve::model::*;
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -97,6 +98,15 @@ pub fn detect_communities_with_packages(
     resolution: &ResolutionResult,
     packages: Option<&PackageManifestSet>,
 ) -> CommunityDetection {
+    detect_communities_with_packages_view(extractions, resolution, packages)
+}
+
+/// [`detect_communities_with_packages`] generalized over any [`ResolutionView`].
+pub fn detect_communities_with_packages_view<R: ResolutionView>(
+    extractions: &[Extraction],
+    resolution: &R,
+    packages: Option<&PackageManifestSet>,
+) -> CommunityDetection {
     // Sorted node index; ordering is the determinism anchor for everything below.
     let mut names: BTreeSet<String> = BTreeSet::new();
     for ext in extractions {
@@ -104,15 +114,15 @@ pub fn detect_communities_with_packages(
             names.insert(ext.file_path.clone());
         }
     }
-    for edge in &resolution.edges {
-        if devmap_extract::languages::is_test_path(&edge.source_file)
-            || devmap_extract::languages::is_test_path(&edge.target_file)
-            || (edge.source_file == edge.target_file && is_contract_node(&edge.source_file))
+    for edge in resolution.edges_iter() {
+        if devmap_extract::languages::is_test_path(edge.source_file)
+            || devmap_extract::languages::is_test_path(edge.target_file)
+            || (edge.source_file == edge.target_file && is_contract_node(edge.source_file))
         {
             continue;
         }
-        names.insert(edge.source_file.clone());
-        names.insert(edge.target_file.clone());
+        names.insert(edge.source_file.to_string());
+        names.insert(edge.target_file.to_string());
     }
     let names: Vec<String> = names.into_iter().collect();
     if names.is_empty() {
@@ -134,11 +144,9 @@ pub fn detect_communities_with_packages(
     // cross-community boundary hubs independently of alphabetical member order.
     let mut weights: BTreeMap<(usize, usize), f64> = BTreeMap::new();
     let mut inbound_callers: Vec<BTreeSet<usize>> = vec![BTreeSet::new(); names.len()];
-    for edge in &resolution.edges {
-        let (Some(&s), Some(&t)) = (
-            index.get(edge.source_file.as_str()),
-            index.get(edge.target_file.as_str()),
-        ) else {
+    for edge in resolution.edges_iter() {
+        let (Some(&s), Some(&t)) = (index.get(edge.source_file), index.get(edge.target_file))
+        else {
             continue;
         };
         if s == t {
@@ -146,7 +154,7 @@ pub fn detect_communities_with_packages(
         }
         inbound_callers[t].insert(s);
         let key = if s < t { (s, t) } else { (t, s) };
-        if is_contract_node(&edge.source_file) || is_contract_node(&edge.target_file) {
+        if is_contract_node(edge.source_file) || is_contract_node(edge.target_file) {
             let entry = weights.entry(key).or_insert(0.0);
             *entry = (*entry + CONTRACT_EDGE_WEIGHT).min(CONTRACT_EDGE_WEIGHT);
         } else {

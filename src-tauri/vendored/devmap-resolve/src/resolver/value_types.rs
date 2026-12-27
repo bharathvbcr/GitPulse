@@ -135,6 +135,7 @@ impl Resolver {
                 }
             }
         }
+        let calls = CallIndex::new(&ext.calls);
         for (name, spans) in declarations {
             // Two module-level declarations of one name: the type is whichever
             // ran last, which is not a fact the extraction holds.
@@ -193,14 +194,12 @@ impl Resolver {
                 }
                 if reference.kind == ReferenceKind::Call
                     && family == LangFamily::JsTs
-                    && reference
-                        .initializer_shape(&ext.calls)
-                        .is_some_and(|shape| {
-                            matches!(
-                                shape.as_str(),
-                                "$state" | "$state.raw" | "$derived" | "untrack"
-                            )
-                        })
+                    && reference.initializer_shape(&calls).is_some_and(|shape| {
+                        matches!(
+                            shape.as_str(),
+                            "$state" | "$state.raw" | "$derived" | "untrack"
+                        )
+                    })
                 {
                     continue;
                 }
@@ -226,7 +225,7 @@ impl Resolver {
             } else if initializer.kind == ReferenceKind::Call {
                 // A factory. Its declaration may sit in a file not yet indexed,
                 // so the shape is kept and resolved when it is read.
-                if let Some(shape) = initializer.initializer_shape(&ext.calls) {
+                if let Some(shape) = initializer.initializer_shape(&calls) {
                     self.module_value_factories.insert(key, (family, shape));
                 }
             }
@@ -255,8 +254,31 @@ impl Resolver {
             return Some(found.clone());
         }
         let (family, shape) = self.module_value_factories.get(&key)?;
+        // The factory's receiver may be another module value, whose own factory
+        // is asked in turn. `x = x.go()`, or two values built from each other,
+        // come back to the first question, which has no answer.
+        thread_local! {
+            static ASKED: std::cell::RefCell<Vec<(String, String)>> =
+                const { std::cell::RefCell::new(Vec::new()) };
+        }
+        struct Asked;
+        impl Drop for Asked {
+            fn drop(&mut self) {
+                ASKED.with_borrow_mut(|asked| asked.pop());
+            }
+        }
+        let _asked = ASKED.with_borrow_mut(|asked| {
+            (asked.len() < Self::MODULE_VALUE_MAX_DEPTH && !asked.contains(&key)).then(|| {
+                asked.push(key);
+                Asked
+            })
+        })?;
         self.factory_return_type(*family, file, None, shape)
     }
+
+    /// How many module values, each built by a call on the next, are followed.
+    /// The walk recurses, so its depth is bounded; a value past it has no type.
+    const MODULE_VALUE_MAX_DEPTH: usize = 32;
 
     /// A Go package-level value declared in another file of `file`'s package.
     ///

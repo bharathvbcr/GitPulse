@@ -21,10 +21,10 @@ permissions:
 env:
   # The DevCouncil commit `devmap` is built from, as in ci.yml. A copy that
   # drifts from the vendored crates fails `check:vendor-schema` below.
-  DEVMAP_REV: 5fd773d26878ca71e8493432c83a47a1442cd144
+  DEVMAP_REV: d984bb6b19f68ceacaae624fe85e2aece1fd2418
   # The Manvi commit the MANVI gate tests run against (see the manvi steps).
   # Its own scripts/module-pins.txt pins the DevCouncil and gusset it builds with.
-  MANVI_REV: c6741bf443d3006a2109d697c9448183a3b979a1
+  MANVI_REV: b829d42b096a5ab1b94f112518a093f0d36f33c8
 
 jobs:
   coverage:
@@ -253,7 +253,11 @@ jobs:
           # many. Listing the tests builds only the library's; `--no-clean`
           # below keeps that build, so the old artifacts are cleaned here.
           (cd src-tauri && cargo llvm-cov clean --workspace)
-          bash scripts/ci-linux-rust-build.sh cargo llvm-cov --no-report --branch --manifest-path src-tauri/Cargo.toml --workspace --locked --lib -- --list > /dev/null
+          # The dependencies and the library come first, with every core; then the
+          # unit tests with one compile job, which also limits rustc to one code
+          # generation thread. That build peaked at 15.3 GB plus 4 GB of swap.
+          bash scripts/ci-linux-rust-build.sh cargo llvm-cov --no-report --branch --manifest-path src-tauri/Cargo.toml --workspace --locked --test acl_contract -- --list > /dev/null
+          CARGO_BUILD_JOBS=1 bash scripts/ci-linux-rust-build.sh cargo llvm-cov --no-report --branch --manifest-path src-tauri/Cargo.toml --workspace --locked --lib -- --list > /dev/null
           tests=0
           xvfb-run -a dbus-run-session -- cargo llvm-cov --no-clean --branch --manifest-path src-tauri/Cargo.toml --workspace --locked --no-fail-fast --lcov --output-path lcov.info -- --test-threads=1 || tests=$?
           test -f lcov.info || xvfb-run -a dbus-run-session -- cargo llvm-cov --branch --manifest-path src-tauri/Cargo.toml --workspace --locked --lcov --output-path lcov.info --no-run

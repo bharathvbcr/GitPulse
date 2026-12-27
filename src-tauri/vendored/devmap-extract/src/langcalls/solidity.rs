@@ -41,7 +41,7 @@
 //!   error have no body to reach; see `langdecl::solidity` for the whole
 //!   reasoning.
 
-use tree_sitter::Node;
+use crate::syntax::Node;
 
 use crate::model::{ExtractedCall, ExtractedReference, ReferenceKind};
 use crate::treesitter::{get_node_text, node_span, split_call_target};
@@ -85,6 +85,8 @@ pub fn extract_solidity_call(
         callee_name,
         receiver_expr: site.receiver.or(inner_receiver),
         receiver_chain: None,
+        receiver_kind: None,
+        receiver_dom_type: None,
         span: node_span(node),
     });
 }

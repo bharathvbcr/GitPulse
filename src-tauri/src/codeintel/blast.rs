@@ -920,6 +920,8 @@ pub(crate) mod tests {
         }
 
         // caller -> callee (edge 1) and test_caller -> caller (edge 2).
+        conn.execute_batch(include_str!("../../tests/fixtures/devmap_edge_rows.sql"))
+            .unwrap();
         conn.execute(
             "INSERT INTO edge_rows
                (edge_id, source_file_id, target_file_id,
@@ -1361,6 +1363,8 @@ pub(crate) mod tests {
 
         // call_alpha -> alpha, call_beta -> beta, test_alpha -> call_alpha,
         // test_beta -> call_beta, call_doomed -> doomed
+        conn.execute_batch(include_str!("../../tests/fixtures/devmap_edge_rows.sql"))
+            .unwrap();
         conn.execute(
             "INSERT INTO edge_rows
                (edge_id, source_file_id, target_file_id,

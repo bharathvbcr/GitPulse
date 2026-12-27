@@ -297,6 +297,9 @@ site | src/ledger/bindings/adversarial_tests.rs | settle | 0 | mtime-gap
 # src/ledger/bindings/authority_tests.rs
 site | src/ledger/bindings/authority_tests.rs | settle | 0 | mtime-gap
 
+# src/ledger/reliability_tests.rs
+site | src/ledger/reliability_tests.rs | a_wal_deleted_while_it_is_checked_counts_as_absent | 0 | spacing
+
 # src/ledger/schema_bump_adv_tests.rs
 site | src/ledger/schema_bump_adv_tests.rs | two_processes_opening_one_old_ledger_migrate_it_once_and_both_succeed | 0 | race-widen
 

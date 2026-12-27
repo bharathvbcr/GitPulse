@@ -344,10 +344,10 @@ impl PythonFileFacts {
 ///
 /// A node id is an address a later tree reuses, so the key is that id together
 /// with the source address and length. The cache used to be a
-/// `RefCell<Option<((usize, usize, usize), Rc<...>)>>`, which the pinned
+/// `RefCell<Option<((u64, usize, usize), Rc<...>)>>`, which the pinned
 /// toolchain rejects as too complex a type on the static itself.
 pub(super) struct CachedPythonFileFacts {
-    key: (usize, usize, usize),
+    key: (u64, usize, usize),
     facts: std::rc::Rc<PythonFileFacts>,
 }
 

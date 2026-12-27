@@ -64,6 +64,7 @@ use serde::{Deserialize, Serialize};
 use crate::artifacts::write_atomic;
 use crate::cas::{blake3_hash, CAS_TOMBSTONE};
 use crate::engine::traversal::node_id_of;
+use crate::overlay::CAS_REFUSED_PREFIX;
 use crate::overlay::{OverlayEdge, RoaringBitmap, WorktreeOverlay};
 
 /// `(generation, repository root, [(path, language)])`: the file list a scope resolves against.
@@ -377,11 +378,22 @@ impl StackLease {
         self.base_dir().join(BASE_SQLITE)
     }
 
-    /// Resolve `base.sqlite` relative to `worktree_root` instead of the
-    /// persisted absolute `self.worktree_root`, so a migrated worktree opens
-    /// its own local copy after a mount-path change.
+    /// Resolve `base.sqlite` for the live `worktree_root` instead of the
+    /// persisted absolute `self.worktree_root`, so a migrated worktree finds its
+    /// base after a mount-path change. As [`open_lane_base`] does, a Format-3
+    /// blob is looked up under the git dir the worktree is registered with, never
+    /// under the path the lease records.
     pub fn base_sqlite_path_for_root(&self, worktree_root: &Path) -> PathBuf {
-        stack_dir(worktree_root).join(BASE_SQLITE)
+        let shared = self
+            .base_blob_sha256
+            .as_deref()
+            .filter(|sha| self.format_version == STACK_FORMAT_VERSION && is_sha256_hex(sha))
+            .and_then(|sha| {
+                registered_common_git_dir(worktree_root).map(|common| base_blob_dir(&common, sha))
+            });
+        shared
+            .unwrap_or_else(|| stack_dir(worktree_root))
+            .join(BASE_SQLITE)
     }
 
     /// Verify that `base_sqlite` matches this lease's recorded byte length and
@@ -671,6 +683,9 @@ pub struct StackedStatus {
 pub struct StackedSyncReport {
     pub synced_files: usize,
     pub deleted_files: usize,
+    /// Changed paths the sync was refused; see [`CAS_REFUSED_PREFIX`].
+    #[serde(default)]
+    pub refused_files: usize,
     pub cleaned_files: usize,
     pub rebased_to_standalone: Option<PathBuf>,
 }
@@ -759,6 +774,31 @@ fn ordered_lock(
 fn lock_delta_writer_at(worktree_root: &Path, wait: std::time::Duration) -> Result<OrderedLock> {
     let delta_path = stack_delta_path(worktree_root);
     ordered_lock(LockRank::Delta, || Store::lock_writer_at(&delta_path, wait))
+}
+
+/// Whether another extractor wrote the delta at `path`. One that is locked is an
+/// error. One that cannot be read otherwise is left as it is: reads refuse it and
+/// say why, and the sync that repairs it empties it if it is outdated.
+fn delta_is_outdated(path: &Path) -> Result<bool> {
+    let written_by = DeltaStore::open_read_only(path).and_then(|delta| {
+        delta
+            .map(|delta| delta.extraction_schema_version())
+            .transpose()
+    });
+    match written_by {
+        Ok(None) => Ok(false),
+        Ok(Some(version)) => {
+            Ok(version.as_deref() != Some(devmap_extract::cache::EXTRACTION_SCHEMA_VERSION))
+        }
+        Err(error)
+            if error
+                .downcast_ref::<devmap_store::delta::DeltaBusy>()
+                .is_some() =>
+        {
+            Err(error)
+        }
+        Err(_) => Ok(false),
+    }
 }
 
 /// The writer lock on the lane's `devmap.sqlite` path.
@@ -978,6 +1018,22 @@ fn publish_base_snapshot_with(source_root: &Path, reuse: bool) -> Result<(PathBu
     let key = {
         let store = Store::open_read_only(&source_db)
             .with_context(|| format!("cannot read donor store {}", source_db.display()))?;
+        if store.may_hold_older_text()? {
+            bail!(
+                "donor store {} may hold text an earlier version stored and this one withholds; \
+                 run `devmap build` in {} first",
+                source_db.display(),
+                source_canon.display()
+            );
+        }
+        if store.latest_generation_was_stripped()? {
+            bail!(
+                "donor store {} was unpacked from an archive without literals; run `devmap build` \
+                 in {} first",
+                source_db.display(),
+                source_canon.display()
+            );
+        }
         let generation_id = store.latest_generation_id()?.ok_or_else(|| {
             anyhow::anyhow!(
                 "donor store {} has no indexed generation",
@@ -1076,10 +1132,13 @@ fn publish_base_snapshot_with(source_root: &Path, reuse: bool) -> Result<(PathBu
     let final_dir = base_blob_dir(&common_git_dir, &manifest.base_sqlite_sha256);
     if fs::symlink_metadata(&final_dir).is_ok() {
         if reuse {
-            if let Ok(existing) = verify_base_dir(&final_dir, &key) {
-                let _ = remove_readonly_tree(&stage_dir);
-                let _ = write_donor_blob_pointer(&common_git_dir, &key, &final_dir, &existing);
-                return Ok((final_dir, existing));
+            match verify_base_dir(&final_dir, &key) {
+                Ok(existing) => {
+                    let _ = remove_readonly_tree(&stage_dir);
+                    let _ = write_donor_blob_pointer(&common_git_dir, &key, &final_dir, &existing);
+                    return Ok((final_dir, existing));
+                }
+                Err(why) => note_replaced_base(&why),
             }
         }
         remove_readonly_tree(&final_dir)
@@ -1170,19 +1229,31 @@ fn file_record(file: &File, sha256: String) -> Result<FileRecord> {
 }
 
 /// Refuse `file` unless it matches the admitted file: fast-path on identical
-/// `(len, mtime_ns, ctime_ns, ino, dev, ino_hi)`. When host device or inode
-/// changed (such as after a filesystem copy, archive unpack, or VM rebuild),
-/// verify byte length and `sha256` content digest before admitting. Same-inode
-/// metadata changes (such as an in-place rename swap) and any length or
-/// content mismatch fail closed.
+/// `(len, mtime_ns, ctime_ns, ino, dev, ino_hi)`. When the device, the inode or
+/// the modification time changed (such as after a filesystem copy, archive
+/// unpack, or VM rebuild), verify byte length and `sha256` content digest before
+/// admitting. The inode alone does not tell a new file from the admitted one: a
+/// filesystem may give a replacement the number of a file deleted before it. A
+/// changed `ctime` with nothing else (a rename swap, a mode change) and any
+/// length or content mismatch fail closed, as does a file that changes while it
+/// is being hashed. This protects against accidents, not against intent: the
+/// lease it compares against is plain JSON, and whoever can rewrite it and the
+/// file can present a store of their choosing.
 fn check_identity(file: &File, record: &FileRecord, what: &str, lease_path: &Path) -> Result<()> {
     let now = file_record(file, record.sha256.clone())?;
     if now == *record {
         return Ok(());
     }
     let same_inode = now.dev == record.dev && now.ino == record.ino && now.ino_hi == record.ino_hi;
-    if !same_inode && now.len == record.len {
-        let actual_sha = sha256_of_open_file(file)?;
+    let rewritten = !same_inode || now.mtime_ns != record.mtime_ns;
+    if rewritten && now.len == record.len {
+        let Some(actual_sha) = sha256_while_unchanged(file, &now)? else {
+            bail!(
+                "the lane's {what} was replaced or modified after it was admitted \
+                 (it changed while it was being hashed); {}",
+                restack_hint(lease_path)
+            );
+        };
         if actual_sha == record.sha256 {
             return Ok(());
         }
@@ -1462,6 +1533,41 @@ fn check_store_holds_key(store: &Store, key: &BaseKey, what: &str) -> Result<()>
     Ok(())
 }
 
+/// The notice for a base whose numbers are not this build's, or `None`. A
+/// check that could not run is a notice too.
+fn base_numbers_notice(base: &Store, lease: &StackLease, worktree_root: &Path) -> Option<String> {
+    use devmap_store::ResolverStamp;
+    let checked = base
+        .latest_generation_extraction_is_current()
+        .and_then(|extraction| Ok((extraction, base.latest_generation_resolver_stamp()?)));
+    let (what, newer) = match checked {
+        Ok((true, ResolverStamp::Current)) => return None,
+        Ok((extraction, resolver)) => {
+            let mut what = Vec::new();
+            if !extraction {
+                what.push("its files were extracted by another version");
+            }
+            if resolver != ResolverStamp::Current {
+                what.push(resolver.reason());
+            }
+            (what.join("; "), resolver == ResolverStamp::Newer)
+        }
+        Err(err) => (format!("they could not be read: {err:#}"), false),
+    };
+    let advice = if newer {
+        "answer this lane with the devmap that built the base, or a newer one".to_string()
+    } else {
+        format!(
+            "run `devmap build --manifest` in {}; {}",
+            lease_text(&lease.source_repo_root),
+            restack_hint(&stack_lease_path(worktree_root))
+        )
+    };
+    Some(format!(
+        "the lane's base has different extraction or resolver numbers than this build ({what}), so this answer mixes old and new results; {advice}"
+    ))
+}
+
 /// Refuse a lease whose claims about its base disagree with the base's own
 /// latest generation row: `generation_id`, `head_sha` and `source_repo_root`.
 /// `check_identity` pins the file's stat tuple to the lease, but the lease is
@@ -1473,18 +1579,20 @@ fn check_store_holds_key(store: &Store, key: &BaseKey, what: &str) -> Result<()>
 ///
 /// What is and is not verified about the base's sha256 (read from the code, not
 /// assumed): it is computed at publish (`publish_base_snapshot`), re-checked
-/// when a cache entry is reused (`verify_base_dir`) and again on the lane's own
-/// clone at admission (`admit_published_base`), before the lease is written.
-/// After that the lane's file is held to the lease only by its stat tuple
-/// (`check_identity`), at open and at `materialize_seeded_store`, which
-/// re-hashes the CSR sidecar (`verify_csr_content`) but not the base. Ruling
-/// ft-3abcc3b9 (c), 2026-11-10: the stat identity pins the base bytes;
-/// `base.sha256` is recorded at admission and advisory after it, so open does
-/// not recompute it (it cannot inside the hook's 400 ms budget). Drop the field
-/// at the next STACK_FORMAT_VERSION bump; do not bump for it alone. Agreement
-/// between lease and store is consistency, not authentication: whoever can
-/// rewrite both the lease and a sealed store can still present a store of
-/// their choosing.
+/// when a cache entry is reused (`verify_base_dir`), and recomputed at admission
+/// (`admit_shared_blob`), which holds the blob to its key (generation, HEAD,
+/// root, epoch) and to that sha256.
+/// After that the lane's file is held to the lease by its stat tuple
+/// (`check_identity`), at open and at `materialize_seeded_store`, which also
+/// re-hashes the CSR sidecar (`verify_csr_content`). Those two hash a file again
+/// only when its length is unchanged and its inode, device or modification time
+/// is not (a copy, an archive unpack, a VM rebuild), and then admit it only if
+/// it still has the recorded sha256. A file with the admitted stat tuple is not
+/// read, which is what the hook's 400 ms budget needs (ruling ft-3abcc3b9 (c),
+/// 2026-11-10: the stat identity pins the base bytes). Only provisioning always
+/// hashes. Agreement between lease and store is consistency, not
+/// authentication: whoever can rewrite both the lease and a sealed store can
+/// still present a store of their choosing.
 ///
 /// The root is compared by [`same_root`], which does not need the donor's path
 /// to exist: the lane's base is its own clone and must open after the donor is
@@ -1594,7 +1702,8 @@ fn read_lease_bytes(lease_path: &Path) -> Result<Vec<u8>> {
     Ok(raw)
 }
 
-/// A base admitted into a lane: the files are the lane's own clones.
+/// The files of a shared base whose bytes had the published sha256.
+#[derive(Debug, PartialEq, Eq)]
 struct AdmittedBase {
     sqlite: FileRecord,
     csr: Option<FileRecord>,
@@ -1608,19 +1717,107 @@ fn require_child_absent(dir: &PinnedDir, name: &str, what: &str) -> Result<()> {
     }
 }
 
+/// The record of `file`, once its bytes hash to `expected`. Hash and identity
+/// are read from one descriptor, and the identity must be the same before and
+/// after: bytes changed during the read would leave a record of a file nobody
+/// hashed.
+///
+/// `hashed` is an earlier answer of this function. While `file` still has that
+/// sha256 and identity it is not read again; anything else is hashed here.
+fn verified_record(
+    file: &File,
+    expected: &str,
+    hashed: Option<&FileRecord>,
+    name: &str,
+    what: &str,
+) -> Result<FileRecord> {
+    let before = file_record(file, expected.to_string())?;
+    if hashed == Some(&before) {
+        return Ok(before);
+    }
+    let Some(actual) = sha256_while_unchanged(file, &before)
+        .with_context(|| format!("while hashing {name} of {what}"))?
+    else {
+        bail!("{name} of {what} changed while it was being hashed");
+    };
+    if actual != expected {
+        bail!(
+            "{name} of {what} fails its sha256 check: published as {expected} but it hashes to {actual}"
+        );
+    }
+    Ok(before)
+}
+
+/// The sha256 of `file`'s bytes, or `None` when its identity is no longer
+/// `before` once they have been read: bytes changed during the read would give
+/// a sha256 of a file that never existed, or of one no longer there.
+fn sha256_while_unchanged(file: &File, before: &FileRecord) -> Result<Option<String>> {
+    let actual = sha256_of_open_file(file)?;
+    let after = file_record(file, before.sha256.clone())?;
+    Ok((after == *before).then_some(actual))
+}
+
+/// The records the donor's pointer names, and the blob they are in; nothing here
+/// is verified. `None` when there is no readable pointer.
+fn pointed_base(common_git_dir: &Path, source_repo_root: &str) -> Option<(PathBuf, AdmittedBase)> {
+    let raw = fs::read(donor_pointer_path(common_git_dir, source_repo_root)).ok()?;
+    let ptr: DonorBlobPointer = serde_json::from_slice(&raw).ok()?;
+    if ptr.format_version != STACK_FORMAT_VERSION || !is_sha256_hex(&ptr.blob_sha256) {
+        return None;
+    }
+    let files = AdmittedBase {
+        sqlite: ptr.base,
+        csr: ptr.csr,
+    };
+    Some((base_blob_dir(common_git_dir, &ptr.blob_sha256), files))
+}
+
+/// Hash the base the donor's pointer names, for [`admit_shared_blob`].
+///
+/// Called without the bases lock: hashing reads the whole base, and lanes set up
+/// together would otherwise do that one after another, each waiting for the
+/// lock. It decides nothing. Without the lock the blob can be replaced or
+/// collected at any time, so admission holds these records to the file it opens;
+/// `None` (no pointer, unreadable, wrong bytes) leaves the hashing, and the
+/// error, to admission.
+fn hash_pointed_base(common_git_dir: &Path, source_repo_root: &str) -> Option<AdmittedBase> {
+    let (blob, files) = pointed_base(common_git_dir, source_repo_root)?;
+    let dir = PinnedDir::open(&blob, false).ok()?;
+    let hash = |name: &str, sha256: &str| {
+        let file = open_sealed_child(&dir, name, &format!("published {name}"), None).ok()?;
+        verified_record(&file, sha256, None, name, "the pointed base").ok()
+    };
+    Some(AdmittedBase {
+        sqlite: hash(BASE_SQLITE, &files.sqlite.sha256)?,
+        csr: match &files.csr {
+            Some(csr) => Some(hash(BASE_CSR, &csr.sha256)?),
+            None => None,
+        },
+    })
+}
+
 /// Admit one content-addressed shared blob in place (Format 3) with zero file
 /// copies into the lane directory.
 ///
 /// The blob directory is pinned with `O_DIRECTORY|O_NOFOLLOW`, checked for
 /// absent SQLite sidecars, each file is opened relative to it and verified
 /// sealed (`0444`), and the open SQLite handle is checked against `key`
-/// (generation, `HEAD`, donor root, epoch). The resulting [`FileRecord`]s pin
-/// the exact inode/device/size/timestamps of the shared immutable blob so every
-/// subsequent query open validates descriptor identity in O(1) without rehashing.
+/// (generation, `HEAD`, donor root, epoch). Then each file is hashed through that
+/// same descriptor and must have the sha256 the publisher computed
+/// ([`verified_record`]), so a file swapped in after publish is refused even
+/// when it carries the donor's own key. That reads the whole base once per
+/// provision; `hashed` carries that reading when it was done before the bases lock
+/// was taken ([`hash_pointed_base`]). The resulting [`FileRecord`]s pin the exact
+/// inode/device/size/timestamps of the shared immutable blob, so a later open of
+/// an unchanged blob validates descriptor identity in O(1) without rehashing
+/// (see [`check_identity`] for a changed one). Like that check, this protects
+/// against accidents, not against intent: whoever can rewrite what it compares
+/// against can present a store of their choosing.
 fn admit_shared_blob(
     entry: &Path,
     key: &BaseKey,
     published: &BaseManifest,
+    hashed: Option<&AdmittedBase>,
 ) -> Result<AdmittedBase> {
     let dir = PinnedDir::open(entry, false)
         .with_context(|| format!("cannot pin published base blob {}", entry.display()))?;
@@ -1637,12 +1834,21 @@ fn admit_shared_blob(
         check_store_holds_key(&admitted, key, &what)
             .context("the shared base blob changed while it was being admitted")?;
     }
-    let sqlite_record = file_record(&sqlite_file, published.base_sqlite_sha256.clone())?;
+    let sqlite_record = verified_record(
+        &sqlite_file,
+        &published.base_sqlite_sha256,
+        hashed.map(|base| &base.sqlite),
+        BASE_SQLITE,
+        &what,
+    )?;
 
     let csr_record = match &published.csr_sha256 {
         Some(expected) => {
             let csr_file = open_entry(BASE_CSR)?;
-            Some(file_record(&csr_file, expected.clone())?)
+            let hashed = hashed.and_then(|base| base.csr.as_ref());
+            Some(verified_record(
+                &csr_file, expected, hashed, BASE_CSR, &what,
+            )?)
         }
         None => {
             require_child_absent(&dir, BASE_CSR, &what)?;
@@ -1967,7 +2173,23 @@ pub fn provision_stacked_worktree_with_gc(
     } else {
         None
     };
-    let _bases_lock = lock_bases(&common_git_dir, BASES_LOCK_WAIT)?;
+    // One that another extractor wrote may hold text this one withholds, and
+    // the next sync makes it again from the files.
+    let delta_is_outdated = delta_is_outdated(&stack_delta_path(&wt_canon))?;
+    let donor = source_canon.to_string_lossy();
+    let mut hashed = hash_pointed_base(&common_git_dir, &donor);
+    let bases_lock = lock_bases(&common_git_dir, BASES_LOCK_WAIT)?;
+    // Another lane may have published the base while this one waited. Hash that
+    // one without the lock too, once; after that admission hashes what differs.
+    let published_meanwhile = pointed_base(&common_git_dir, &donor)
+        .is_some_and(|(_, files)| hashed.as_ref() != Some(&files));
+    let _bases_lock = if published_meanwhile {
+        drop(bases_lock);
+        hashed = hash_pointed_base(&common_git_dir, &donor);
+        lock_bases(&common_git_dir, BASES_LOCK_WAIT)?
+    } else {
+        bases_lock
+    };
     let (published, manifest) = publish_base_snapshot_with(&source_canon, true)?;
     let key = BaseKey::of_manifest(&manifest)?;
 
@@ -1977,19 +2199,24 @@ pub fn provision_stacked_worktree_with_gc(
     // Everything that can fail comes before the lease: a failed provision must
     // not leave a leased lane behind a non-zero exit. `delta.sqlite` is not
     // created here either; only a sync or a build creates it.
-    let (manifest, key, admitted) = match admit_shared_blob(&published, &key, &manifest) {
-        Ok(admitted) => (manifest, key, admitted),
-        Err(first) => {
-            // The cached blob failed admission (corrupt or stale): replace it
-            // once under the bases lock and admit the fresh blob.
-            let (entry, verified) = publish_base_snapshot_with(&source_canon, false)?;
-            let fresh_key = BaseKey::of_manifest(&verified)?;
-            let admitted = admit_shared_blob(&entry, &fresh_key, &verified).with_context(|| {
-                format!("the replacement cache blob was refused too (first refusal: {first:#})")
-            })?;
-            (verified, fresh_key, admitted)
-        }
-    };
+    let (manifest, key, admitted) =
+        match admit_shared_blob(&published, &key, &manifest, hashed.as_ref()) {
+            Ok(admitted) => (manifest, key, admitted),
+            Err(first) => {
+                // The cached blob failed admission (corrupt or stale): replace it
+                // once under the bases lock and admit the fresh blob.
+                note_replaced_base(&first);
+                let (entry, verified) = publish_base_snapshot_with(&source_canon, false)?;
+                let fresh_key = BaseKey::of_manifest(&verified)?;
+                let admitted = admit_shared_blob(&entry, &fresh_key, &verified, None)
+                    .with_context(|| {
+                        format!(
+                            "the replacement cache blob was refused too (first refusal: {first:#})"
+                        )
+                    })?;
+                (verified, fresh_key, admitted)
+            }
+        };
     seed_derived_artifacts_and_reuse_caches(&source_canon, &wt_canon)?;
 
     let leased_at_unix_ms = now_unix_ms();
@@ -2042,6 +2269,9 @@ pub fn provision_stacked_worktree_with_gc(
     if let Err(err) = placed {
         return Err(err.context(restack_hint(&lease_path)));
     }
+    if delta_is_outdated {
+        discard_staged(&stack_delta_path(&wt_canon));
+    }
     let gc = gc_policy.map(|policy| {
         let policy = GcBasesPolicy {
             protected_key: Some(key.clone()),
@@ -2059,6 +2289,7 @@ pub fn seed_derived_artifacts_and_reuse_caches(
     source_root: &Path,
     worktree_root: &Path,
 ) -> Result<()> {
+    crate::artifacts::remove_own_exports(worktree_root)?;
     let _ = seed_artifact(&repo_map_path(source_root), &repo_map_path(worktree_root))?;
     let _ = seed_artifact(
         &code_graph_path(source_root),
@@ -2915,6 +3146,15 @@ fn open_lane_base(wt_canon: &Path, repo_root_override: Option<String>) -> Result
                 )
             })?;
     check_lease_matches_base(&base, &lease, &lease_path, wt_canon)?;
+    // A sealed file cannot be cleaned; the lane needs one made after the donor
+    // was. The old one goes when no lane leases it.
+    if base.may_hold_older_text()? {
+        bail!(
+            "the lane's base snapshot {} was made from an index that may hold text an earlier \
+             version stored and this one withholds; {hint}",
+            base_sqlite_path.display()
+        );
+    }
     Ok(LaneBase {
         lease,
         lease_path,
@@ -3158,6 +3398,8 @@ pub struct StackedStore {
     delta: Option<DeltaStore>,
     delta_writable: bool,
     delta_extraction_schema_version: Option<String>,
+    /// [`Self::base_numbers_notice`], once read. The base is immutable.
+    base_numbers: std::sync::OnceLock<Option<String>>,
     overlay: WorktreeOverlay,
     /// The base edge index merged with the delta's edges, built on first use and
     /// dropped whenever the overlay is rebuilt. Unused while the delta is empty.
@@ -3249,6 +3491,7 @@ impl StackedStore {
             delta,
             delta_writable: false,
             delta_extraction_schema_version,
+            base_numbers: std::sync::OnceLock::new(),
             overlay,
             merged_edges: Mutex::new(None),
             merged_dead_analysis: Mutex::new(None),
@@ -3326,6 +3569,32 @@ impl StackedStore {
             .transpose()
     }
 
+    /// Whether a panic unwound through one of this lane's mutexes: the base or
+    /// delta connection, or either derived cache (`merged_edges` is held across
+    /// the whole edge merge, `merged_dead_analysis` across a whole-corpus
+    /// resolve). A poisoned lane fails every later call that needs that lock,
+    /// so a cache holding one must drop it and reopen.
+    pub fn is_poisoned(&self) -> bool {
+        self.base.is_poisoned()
+            || self.delta.as_ref().is_some_and(DeltaStore::is_poisoned)
+            || self.merged_edges.is_poisoned()
+            || self.merged_dead_analysis.is_poisoned()
+    }
+
+    /// Poison the merged-edge cache as a panic during an edge merge would.
+    /// A seam for cache-recovery tests in dependent crates; nothing else calls it.
+    #[doc(hidden)]
+    pub fn poison_merged_edges_for_test(&self) {
+        let _ = std::thread::scope(|scope| {
+            scope
+                .spawn(|| {
+                    let _guard = self.merged_edges.lock();
+                    std::panic::resume_unwind(Box::new("poison_merged_edges_for_test"));
+                })
+                .join()
+        });
+    }
+
     /// The writable delta, created on first use. Only write paths call this.
     fn writable_delta(&mut self) -> Result<&DeltaStore> {
         if !self.delta_writable || self.delta.is_none() {
@@ -3355,7 +3624,7 @@ impl StackedStore {
             "answered over immutable base generation {} merged with {} uncommitted stacked delta file(s) ({} deleted)",
             self.lease.generation_id,
             self.overlay.modified_files.len(),
-            self.overlay.tombstoned_files.len()
+            self.overlay.deleted_count()
         ))
     }
 
@@ -3379,8 +3648,50 @@ impl StackedStore {
         if st.dirty_files > 0 || st.tombstoned_files > 0 {
             reasons.push(format!(
                 "stacked worktree delta has {} dirty and {} deleted file(s) ({} delta edges): this answer comes from the immutable base plus whatever the delta covers; run `devmap build --manifest` for full cross-file resolution",
-                st.dirty_files, st.tombstoned_files, st.delta_edges
+                st.dirty_files, self.overlay.deleted_count(), st.delta_edges
             ));
+        }
+        let refused: BTreeMap<&str, &str> = self.overlay.refusals().collect();
+        if !refused.is_empty() {
+            let shown: Vec<String> = refused
+                .iter()
+                .take(5)
+                .map(|(path, reason)| format!("{path}: {reason}"))
+                .collect();
+            reasons.push(format!(
+                "{} refused path(s) are left out of this lane, not deleted ({}{})",
+                refused.len(),
+                shown.join(", "),
+                if refused.len() > shown.len() {
+                    ", ..."
+                } else {
+                    ""
+                }
+            ));
+        }
+        match self.tied_go_imports() {
+            Ok(tied) if !tied.is_empty() => {
+                let shown: Vec<String> = tied
+                    .iter()
+                    .take(5)
+                    .map(|(file, specs)| {
+                        let specs: Vec<&str> = specs.iter().copied().collect();
+                        format!("{file}: {}", specs.join(", "))
+                    })
+                    .collect();
+                reasons.push(format!(
+                    "Go imports are left unresolved where several import paths tie on their last segment ({}{})",
+                    shown.join("; "),
+                    if tied.len() > shown.len() { "; ..." } else { "" }
+                ));
+            }
+            Ok(_) => {}
+            Err(err) => reasons.push(format!(
+                "cannot tell which Go imports of the delta are unresolved ({err})"
+            )),
+        }
+        if let Some(reason) = self.base_numbers_notice() {
+            reasons.push(reason.to_string());
         }
         if !self.delta_present() {
             reasons.push(
@@ -3404,6 +3715,44 @@ impl StackedStore {
             )),
         }
         Ok((!reasons.is_empty()).then(|| reasons.join("; ")))
+    }
+
+    /// The dirty Go files with an import path the merge leaves unresolved
+    /// because it ties with another for a directory the base resolved.
+    fn tied_go_imports(&self) -> Result<BTreeMap<&str, BTreeSet<&str>>> {
+        let mut out = BTreeMap::new();
+        for (path, ext) in &self.overlay.added_extractions {
+            if ext.language != "go" {
+                continue;
+            }
+            let hints = go_base_import_hints_for(path, ext, &self.overlay, &self.base)?;
+            let specs: BTreeSet<&str> = ext
+                .imports
+                .iter()
+                .map(|imp| go_import_spec(&imp.module_specifier))
+                .filter(|spec| {
+                    hints.tied.contains(*spec)
+                        && !hints.prefixes.iter().any(|(prefix, _)| {
+                            spec.strip_prefix(prefix.as_str())
+                                .is_some_and(|rest| rest.starts_with('/'))
+                        })
+                })
+                .collect();
+            if !specs.is_empty() {
+                out.insert(path.as_str(), specs);
+            }
+        }
+        Ok(out)
+    }
+
+    /// Set when the base was written with other extraction or resolver numbers
+    /// than this build's: its rows and the ones computed here then answer
+    /// together. Read once per open, on the first answer that asks, never on
+    /// the open path.
+    fn base_numbers_notice(&self) -> Option<&str> {
+        self.base_numbers
+            .get_or_init(|| base_numbers_notice(&self.base, &self.lease, &self.worktree_root))
+            .as_deref()
     }
 
     /// Put [`Self::incompleteness_reason`] on a lane answer's JSON, appended to
@@ -3495,9 +3844,15 @@ impl StackedStore {
 
     /// [`Self::record_deleted_file`] for a caller that holds the delta writer lock.
     fn record_deleted_file_locked(&mut self, rel_path: &str) -> Result<()> {
+        self.record_tombstone_locked(rel_path, CAS_TOMBSTONE)
+    }
+
+    /// Mask the base rows of `rel_path` under `marker`: [`CAS_TOMBSTONE`] for a
+    /// deletion, [`CAS_REFUSED_PREFIX`] and the reason for a refusal.
+    fn record_tombstone_locked(&mut self, rel_path: &str, marker: &str) -> Result<()> {
         let normalized = normalize_rel_path(rel_path)?;
         self.writable_delta()?
-            .tombstone_file(&normalized, CAS_TOMBSTONE, now_unix_ms())?;
+            .tombstone_file(&normalized, marker, now_unix_ms())?;
         if self.delta_extraction_schema_version.is_none() {
             if let Some(delta) = &self.delta {
                 self.delta_extraction_schema_version = delta.extraction_schema_version()?;
@@ -3508,7 +3863,7 @@ impl StackedStore {
             .latest_qualified_names_for_paths(std::slice::from_ref(&normalized))?;
         self.overlay.patch_tombstoned_file(
             &normalized,
-            CAS_TOMBSTONE.to_string(),
+            marker.to_string(),
             base_syms.get(&normalized),
         );
         self.overlay.rebuild_delta_edges();
@@ -3561,8 +3916,10 @@ impl StackedStore {
         if policy.is_excluded(&normalized) || !policy.evaluate(&normalized).is_indexable() {
             return Ok(None);
         }
-        let full = self.worktree_root.join(&normalized);
-        let bytes = fs::read(&full).with_context(|| format!("cannot read {}", full.display()))?;
+        let bytes = devmap_extract::read_listed_with(&self.worktree_root, &normalized, |full| {
+            fs::read(full)
+        })
+        .with_context(|| format!("cannot read {normalized}"))?;
         let Ok(source_str) = std::str::from_utf8(&bytes) else {
             return Ok(None);
         };
@@ -3613,18 +3970,27 @@ impl StackedStore {
         if policy.is_excluded(&normalized) {
             return Ok(());
         }
-        let full = self.worktree_root.join(&normalized);
-        if !classify_worktree_file(&self.worktree_root, &full)? {
-            return if self.base.latest_path_is_indexed(&normalized)? {
-                self.record_deleted_file_locked(&normalized)
-            } else {
-                self.clear_reverted_file_locked(&normalized)
-            };
+        match classify_worktree_file(&self.worktree_root, policy, &normalized)? {
+            WorktreeSource::File => {}
+            WorktreeSource::Refused(reason) => {
+                let marker = format!("{CAS_REFUSED_PREFIX}{reason}");
+                return self.record_tombstone_locked(&normalized, &marker);
+            }
+            WorktreeSource::Gone => {
+                return if self.base.latest_path_is_indexed(&normalized)? {
+                    self.record_deleted_file_locked(&normalized)
+                } else {
+                    self.clear_reverted_file_locked(&normalized)
+                };
+            }
         }
         if !policy.evaluate(&normalized).is_indexable() {
             return Ok(());
         }
-        let bytes = fs::read(&full).with_context(|| format!("cannot read {}", full.display()))?;
+        let bytes = devmap_extract::read_listed_with(&self.worktree_root, &normalized, |full| {
+            fs::read(full)
+        })
+        .with_context(|| format!("cannot read {normalized}"))?;
         let Ok(source_str) = std::str::from_utf8(&bytes) else {
             return Ok(());
         };
@@ -3658,6 +4024,7 @@ impl StackedStore {
 
         let mut synced_files = 0usize;
         let mut deleted_files = 0usize;
+        let mut refused_files = 0usize;
         let mut cleaned_files = 0usize;
         let mut ops: Vec<DeltaBatchOp> = Vec::new();
         let now_ms = now_unix_ms();
@@ -3666,27 +4033,39 @@ impl StackedStore {
             if policy.is_excluded(rel_path) {
                 continue;
             }
-            let full = self.worktree_root.join(rel_path);
-            if classify_worktree_file(&self.worktree_root, &full)? {
-                if !policy.evaluate(rel_path).is_indexable() {
-                    continue;
+            match classify_worktree_file(&self.worktree_root, &policy, rel_path)? {
+                WorktreeSource::File => {
+                    if !policy.evaluate(rel_path).is_indexable() {
+                        continue;
+                    }
+                    if let Some(op) = self.prepare_disk_sync_op(rel_path, &policy, now_ms)? {
+                        ops.push(op);
+                    }
+                    synced_files += 1;
                 }
-                if let Some(op) = self.prepare_disk_sync_op(rel_path, &policy, now_ms)? {
-                    ops.push(op);
+                WorktreeSource::Refused(reason) => {
+                    ops.push(DeltaBatchOp::Tombstone {
+                        rel_path: normalize_rel_path(rel_path)?,
+                        tombstone_marker: format!("{CAS_REFUSED_PREFIX}{reason}"),
+                        updated_at_ms: now_ms,
+                    });
+                    refused_files += 1;
                 }
-                synced_files += 1;
-            } else if self.base.latest_path_is_indexed(rel_path)? {
-                ops.push(DeltaBatchOp::Tombstone {
-                    rel_path: normalize_rel_path(rel_path)?,
-                    tombstone_marker: CAS_TOMBSTONE.to_string(),
-                    updated_at_ms: now_ms,
-                });
-                deleted_files += 1;
-            } else if existing_delta.contains(rel_path) {
-                ops.push(DeltaBatchOp::Remove {
-                    rel_path: normalize_rel_path(rel_path)?,
-                });
-                cleaned_files += 1;
+                WorktreeSource::Gone if self.base.latest_path_is_indexed(rel_path)? => {
+                    ops.push(DeltaBatchOp::Tombstone {
+                        rel_path: normalize_rel_path(rel_path)?,
+                        tombstone_marker: CAS_TOMBSTONE.to_string(),
+                        updated_at_ms: now_ms,
+                    });
+                    deleted_files += 1;
+                }
+                WorktreeSource::Gone if existing_delta.contains(rel_path) => {
+                    ops.push(DeltaBatchOp::Remove {
+                        rel_path: normalize_rel_path(rel_path)?,
+                    });
+                    cleaned_files += 1;
+                }
+                WorktreeSource::Gone => {}
             }
         }
 
@@ -3788,6 +4167,7 @@ impl StackedStore {
         Ok(StackedSyncReport {
             synced_files,
             deleted_files,
+            refused_files,
             cleaned_files,
             rebased_to_standalone,
         })
@@ -3809,7 +4189,9 @@ impl StackedStore {
         let mut pending: BTreeSet<String> = changed
             .iter()
             .filter(|p| {
-                !is_tool_state_path(p) && policy.evaluate(p).is_indexable() && !self.delta_covers(p)
+                !is_tool_state_path(p)
+                    && policy.evaluate(p).is_indexable()
+                    && !self.delta_covers_under(&policy, p)
             })
             .cloned()
             .collect();
@@ -3831,7 +4213,14 @@ impl StackedStore {
     /// Whether the delta row for `rel_path` is the file as it is now: a
     /// tombstone for a path that is gone, or the hash of the bytes on disk.
     /// Identity by content, not by path: a second edit of a synced path differs.
+    #[cfg(all(test, feature = "parse"))]
     fn delta_covers(&self, rel_path: &str) -> bool {
+        let policy = devmap_extract::PathPolicy::for_root(&self.worktree_root);
+        self.delta_covers_under(&policy, rel_path)
+    }
+
+    /// [`Self::delta_covers`] under a policy the caller already built.
+    fn delta_covers_under(&self, policy: &devmap_extract::PathPolicy, rel_path: &str) -> bool {
         if self.delta_extraction_schema_version.as_deref()
             != Some(devmap_extract::cache::EXTRACTION_SCHEMA_VERSION)
         {
@@ -3839,14 +4228,21 @@ impl StackedStore {
         }
         let path = Path::new(rel_path);
         let full = self.worktree_root.join(rel_path);
-        let is_in_repo_file = matches!(
-            devmap_extract::candidate_kind(&self.worktree_root, &full),
-            devmap_extract::CandidateKind::File { .. }
-        );
+        let now = classify_worktree_file(&self.worktree_root, policy, rel_path);
         if self.overlay.is_file_tombstoned(path) {
-            return !is_in_repo_file;
+            // The row must say what the path is now: deleted, or refused.
+            let refused = self
+                .overlay
+                .modified_files
+                .get(path)
+                .is_some_and(|marker| marker.starts_with(CAS_REFUSED_PREFIX));
+            return match now {
+                Ok(WorktreeSource::Gone) => !refused,
+                Ok(WorktreeSource::Refused(_)) => refused,
+                Ok(WorktreeSource::File) | Err(_) => false,
+            };
         }
-        if !is_in_repo_file {
+        if !matches!(now, Ok(WorktreeSource::File)) {
             return false;
         }
         match self.overlay.modified_files.get(path) {
@@ -4201,8 +4597,10 @@ impl StackedStore {
     }
 
     /// A unified `GenerationEdges` adjacency: the base's edges that the delta did
-    /// not mask, plus the delta files' own `Contains`, `Calls` and `Imports` edges,
-    /// so every `StoreQueryEngine` traversal (`impact`, `trace`, `neighbors`,
+    /// not mask, plus the edges of the delta files and of the unmodified files that
+    /// import them: `Contains`, `Calls` and `Imports`, and the cross-file
+    /// `References`, `Extends` and `Implements` a bounded neighbourhood resolves
+    /// (see `resolve_neighborhood_edges`), so every `StoreQueryEngine` traversal (`impact`, `trace`, `neighbors`,
     /// `explore`, `affected_tests`, `dependencies`, `ask`) sees worktree edits and
     /// deletions. The merged index is cached until the overlay is rebuilt.
     ///
@@ -4228,6 +4626,7 @@ impl StackedStore {
             return Ok(None);
         };
         let built = Arc::new(merge_generation_edges(
+            &self.worktree_root,
             &base_index,
             &self.overlay,
             &self.base,
@@ -4254,18 +4653,24 @@ impl StackedStore {
         let Some((generation, index)) = self.generation_edges_with_id(cancel)? else {
             return Ok(None);
         };
-        let mut edges = Vec::new();
-        let mut inbound_edges = 0usize;
-        for id in 0..index.len() as u32 {
-            if !index.admits(id, min_confidence) {
-                continue;
-            }
-            if index.source_file(id) == file.path {
-                edges.push(index.stored_edge(id));
-            } else if index.target_file(id) == file.path {
-                inbound_edges += 1;
-            }
-        }
+        // The per-file runs hold exactly this file's edge ids, ascending, so a
+        // dirty lane answers without visiting every edge in the generation.
+        let run = |reverse: bool| -> &[u32] {
+            index
+                .files(reverse)
+                .find(|(candidate, _)| *candidate == file.path)
+                .map_or(&[], |(_, ids)| ids)
+        };
+        let mut edges: Vec<_> = run(false)
+            .iter()
+            .filter(|&&id| index.admits(id, min_confidence))
+            .map(|&id| index.stored_edge(id))
+            .collect();
+        // An intra-file edge sits in both runs; it is already in `edges`.
+        let inbound_edges = run(true)
+            .iter()
+            .filter(|&&id| index.admits(id, min_confidence) && index.source_file(id) != file.path)
+            .count();
         edges.sort_by(|a, b| {
             b.confidence
                 .total_cmp(&a.confidence)
@@ -4636,7 +5041,7 @@ impl StackedStore {
                     .as_deref()
                     .filter(|s| !s.is_empty())
                     .map(str::to_string)
-                    .or_else(|| std::fs::read_to_string(self.worktree_root.join(path)).ok())
+                    .or_else(|| devmap_extract::read_listed_source(&self.worktree_root, path).ok())
             };
 
             let has_non_file_symbols = ext
@@ -4826,6 +5231,52 @@ impl StackedStore {
         Ok(symbols)
     }
 
+    /// What the base build's walk left unread that the lane still has not read.
+    ///
+    /// A sync reads only the files the lane changed; it does not walk the tree
+    /// again. So a path the base's discovery refused, or skipped for size, is
+    /// still a place a caller can hide — unless the overlay now supplies an
+    /// extraction for that path or records it deleted. Those are dropped; the
+    /// rest is charged exactly as the base generation charged it, plus the
+    /// paths the lane's own syncs were refused.
+    ///
+    /// A base whose build never measured discovery stays unmeasured
+    /// ([`devmap_analyze::DiscoveryCoverage::none`]): reporting zero refusals
+    /// for a tree nobody walked would claim it was seen in full.
+    fn merged_discovery_coverage(&self) -> Result<devmap_analyze::DiscoveryCoverage> {
+        let measured = self
+            .base
+            .latest_analysis()?
+            .is_some_and(|summary| summary.discovery_refused_files.is_some());
+        if !measured {
+            return Ok(devmap_analyze::DiscoveryCoverage::none());
+        }
+        let mut inventory = self.base.latest_discovery_inventory()?;
+        let resolved_by_overlay = |path: &str| {
+            self.overlay.added_extractions.contains_key(path)
+                || self.overlay.is_file_tombstoned(Path::new(path))
+        };
+        inventory
+            .refusals
+            .retain(|row| !resolved_by_overlay(&row.path));
+        inventory
+            .over_limit
+            .retain(|row| !resolved_by_overlay(&row.path));
+        // What the lane itself was refused, after the base's row for the same
+        // path was dropped above.
+        inventory
+            .refusals
+            .extend(
+                self.overlay
+                    .refusals()
+                    .map(|(path, reason)| devmap_store::DiscoveryRefusal {
+                        path: path.to_string(),
+                        reason: reason.to_string(),
+                    }),
+            );
+        Ok(inventory.coverage())
+    }
+
     /// Recompute whole-graph liveness and abandoned-cycle clusters over the
     /// merged base + delta extractions, caching the result until the overlay is
     /// rebuilt.
@@ -4852,17 +5303,17 @@ impl StackedStore {
         extractions.sort_by(|a, b| a.file_path.cmp(&b.file_path));
         cancel.check()?;
 
-        let mut resolver = devmap_resolve::Resolver::new();
+        let mut resolver = resolver_with_manifests(&self.worktree_root, cancel)?;
         resolver.index_extractions(&extractions);
+        mark_unvouched_go_dirs(&mut resolver, &self.worktree_root, &extractions);
         cancel.check()?;
         let resolution = resolver.resolve_all(&extractions)?;
         cancel.check()?;
 
-        let liveness = devmap_analyze::analyze_liveness_with_coverage(
-            &extractions,
-            &resolution,
-            devmap_analyze::DiscoveryCoverage::none(),
-        );
+        let discovery = self.merged_discovery_coverage()?;
+        let discovery_refused = discovery.refused_files();
+        let liveness =
+            devmap_analyze::analyze_liveness_with_coverage(&extractions, &resolution, discovery);
         cancel.check()?;
 
         let mut dead_clusters = devmap_analyze::dead_clusters::dead_clusters_with(
@@ -4958,7 +5409,7 @@ impl StackedStore {
             call_blind: liveness.coverage.call_blind_files,
             over_limit: liveness.coverage.over_limit_files,
             partial_charged: liveness.coverage.partial_parse_files,
-            discovery_refused: None,
+            discovery_refused,
             corpus_wide,
         });
         let rate = devmap_analyze::resolution_rate(&extractions, &resolution);
@@ -4992,6 +5443,24 @@ impl StackedStore {
         });
         *guard = Some(Arc::clone(&built));
         Ok(Some(built))
+    }
+
+    /// The analysis status of what this lane answers from.
+    ///
+    /// With no delta changes that is the base generation's own. On a dirty lane
+    /// it is the status recomputed over the merged base and delta extractions,
+    /// the one [`Self::dead_page`] reports, so a parse gap in a dirty file
+    /// shows and a base gap the lane repaired does not linger.
+    pub fn merged_analysis_disclosure(
+        &self,
+        cancel: &crate::cancel::Cancel,
+    ) -> Result<Option<devmap_analyze::model::AnalysisDisclosure>> {
+        if !self.has_delta_changes() {
+            return Ok(self.base.latest_analysis_disclosure()?);
+        }
+        Ok(self
+            .recompute_dead_analysis(cancel)?
+            .and_then(|cached| cached.analysis.clone()))
     }
 
     pub fn dead_page(
@@ -5565,42 +6034,74 @@ impl StackedStore {
     }
 }
 
-/// Whether `full` names a valid in-repository regular file (or in-repository
-/// symlink to a regular file) under `worktree_root`, matching cold discovery
+/// What a changed path is to the lane.
+#[cfg_attr(not(feature = "parse"), allow(dead_code))]
+enum WorktreeSource {
+    /// A regular file, or an in-repository symlink to one, under its own name.
+    File,
+    /// No source under this name, so whatever the base had there is deleted.
+    Gone,
+    /// A link the repository does not contain, with the reason discovery
+    /// records: a hole in what the lane has read, not a deletion.
+    Refused(String),
+}
+
+/// What `rel_path` is under `worktree_root`, matching cold discovery
 /// (`devmap_extract::candidate_kind`).
 ///
-/// Returns `Ok(true)` for a regular file or an in-repo symlink to one,
-/// `Ok(false)` when absent (including `ENOTDIR` when an ancestor became a
-/// regular file), a directory/linked-directory, a special file, or a dangling /
-/// root-escaping symlink, and `Err` when stat/canonicalization could not decide
+/// `Gone` covers an absent path (including `ENOTDIR` when an ancestor became a
+/// regular file), a directory or linked directory, a special file, and a path
+/// reached through a linked directory, which discovery never descends and whose
+/// bytes can lie outside the repository. A dangling or root-escaping link is
+/// `Refused` where the cold walk charges it: under a source name, or when it
+/// names a directory. `Err` when stat or canonicalization could not decide
 /// (e.g. `EACCES`, symlink loop, I/O error).
-#[cfg(feature = "parse")]
-fn classify_worktree_file(worktree_root: &Path, full: &Path) -> Result<bool> {
-    match fs::symlink_metadata(full) {
+fn classify_worktree_file(
+    worktree_root: &Path,
+    policy: &devmap_extract::PathPolicy,
+    rel_path: &str,
+) -> Result<WorktreeSource> {
+    let full = worktree_root.join(rel_path);
+    for ancestor in Path::new(rel_path).ancestors().skip(1) {
+        let linked = !ancestor.as_os_str().is_empty()
+            && fs::symlink_metadata(worktree_root.join(ancestor))
+                .is_ok_and(|meta| meta.file_type().is_symlink());
+        if linked {
+            return Ok(WorktreeSource::Gone);
+        }
+    }
+    match fs::symlink_metadata(&full) {
         Err(err)
             if matches!(
                 err.kind(),
                 std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
             ) =>
         {
-            return Ok(false);
+            return Ok(WorktreeSource::Gone);
         }
         Err(err) => {
             return Err(err).with_context(|| format!("cannot stat {}", full.display()));
         }
         Ok(_) => {}
     }
-    match devmap_extract::candidate_kind(worktree_root, full) {
-        devmap_extract::CandidateKind::File { .. } => Ok(true),
-        devmap_extract::CandidateKind::Absent
+    Ok(match devmap_extract::candidate_kind(worktree_root, &full) {
+        devmap_extract::CandidateKind::File { .. } => WorktreeSource::File,
+        devmap_extract::CandidateKind::Refused(reason)
+            if policy.evaluate(rel_path).is_indexable()
+                || fs::metadata(&full).is_ok_and(|target| target.is_dir()) =>
+        {
+            WorktreeSource::Refused(reason.to_string())
+        }
+        devmap_extract::CandidateKind::Refused(_)
+        | devmap_extract::CandidateKind::Absent
         | devmap_extract::CandidateKind::Directory
         | devmap_extract::CandidateKind::LinkedDirectory
-        | devmap_extract::CandidateKind::Other
-        | devmap_extract::CandidateKind::Refused(_) => Ok(false),
+        | devmap_extract::CandidateKind::NotUnderThisName
+        | devmap_extract::CandidateKind::Other => WorktreeSource::Gone,
         devmap_extract::CandidateKind::Undecidable(reason) => {
             bail!("cannot stat {}: {reason}", full.display())
         }
-    }
+    })
 }
 
 /// Whether `c` is a combining diacritical mark stripped inside tokens by
@@ -6593,6 +7094,413 @@ fn go_specifier_matches_file(specifier: &str, candidate_path: &str) -> bool {
     spec == cand_dir || spec.ends_with(&format!("/{cand_dir}"))
 }
 
+/// Whether `path` is a `.go` file an importer of its package sees: `_test.go`
+/// files belong to the package's own test binary only.
+fn is_importable_go_file(path: &str) -> bool {
+    path.ends_with(".go") && !path.ends_with("_test.go")
+}
+
+/// What one stacked merge has learned about Go imports, so that neither the
+/// live directory map nor a base read is repeated per dirty file.
+#[derive(Default)]
+struct GoLaneImports {
+    /// Live importable Go files grouped by directory, built on first use.
+    dirs: Option<BTreeMap<String, Vec<String>>>,
+    /// Clean file -> the `package:` node its base `MemberOf` edge names.
+    base_package_nodes: BTreeMap<String, Option<String>>,
+}
+
+impl GoLaneImports {
+    fn dirs(&mut self, live_files: &HashSet<&str>) -> &BTreeMap<String, Vec<String>> {
+        self.dirs.get_or_insert_with(|| {
+            let mut dirs: BTreeMap<String, Vec<String>> = BTreeMap::new();
+            for &path in live_files {
+                if is_importable_go_file(path) {
+                    dirs.entry(parent_dir_str(path).to_string())
+                        .or_default()
+                        .push(path.to_string());
+                }
+            }
+            for files in dirs.values_mut() {
+                files.sort_unstable();
+            }
+            dirs
+        })
+    }
+
+    fn base_package_node(&mut self, file: &str, base: &Store) -> Result<Option<String>> {
+        if let Some(node) = self.base_package_nodes.get(file) {
+            return Ok(node.clone());
+        }
+        let node = base
+            .latest_edges_for_file(file, 0.0)?
+            .into_iter()
+            .find(|edge| {
+                edge.edge_kind == "MemberOf"
+                    && edge.source_file == file
+                    && edge.target_file.starts_with("package:")
+            })
+            .map(|edge| edge.target_file);
+        self.base_package_nodes
+            .insert(file.to_string(), node.clone());
+        Ok(node)
+    }
+}
+
+/// The directory a Go `Imports` edge target stands for: the directory part of
+/// a `package:<dir>/<pkg>` node, or the parent of a `main` package's file.
+fn go_import_target_dir(target: &str) -> Option<&str> {
+    let dir = match target.strip_prefix("package:") {
+        Some(node) => parent_dir_str(node),
+        None if target.ends_with(".go") => parent_dir_str(target),
+        None => return None,
+    };
+    (!dir.is_empty() && dir != ".").then_some(dir)
+}
+
+/// The package directories `rel_path`'s Go imports resolved to in the base
+/// generation. Empty for a file the base does not index.
+fn base_go_import_dirs(rel_path: &str, base: &Store) -> Result<BTreeSet<String>> {
+    let mut dirs = BTreeSet::new();
+    for edge in base.latest_edges_for_file(rel_path, 0.0)? {
+        if edge.edge_kind == "Imports" && edge.source_file == rel_path {
+            if let Some(dir) = go_import_target_dir(&edge.target_file) {
+                if dir != parent_dir_str(rel_path) {
+                    dirs.insert(dir.to_string());
+                }
+            }
+        }
+    }
+    Ok(dirs)
+}
+
+/// How many trailing path segments `spec` and `dir` share.
+fn shared_trailing_segments(spec: &str, dir: &str) -> usize {
+    spec.rsplit('/')
+        .zip(dir.rsplit('/'))
+        .take_while(|(left, right)| !left.is_empty() && left == right)
+        .count()
+}
+
+/// Whether `prefix` can be a Go module path that is not the standard library:
+/// at least two segments, the first one a domain. The resolver's
+/// `is_domain_qualified_go_prefix` rule.
+fn is_domain_qualified_go_prefix(prefix: &str) -> bool {
+    let mut count = 0usize;
+    for (idx, seg) in prefix.split('/').enumerate() {
+        if seg.is_empty() || seg == "." || seg == ".." || seg.chars().any(char::is_whitespace) {
+            return false;
+        }
+        if idx == 0 && (!seg.contains('.') || seg.starts_with('.') || seg.ends_with('.')) {
+            return false;
+        }
+        count += 1;
+    }
+    count >= 2
+}
+
+/// What the base generation's resolved imports of one file say about how its
+/// import paths map to directories.
+///
+/// A full build resolves a Go import through `go.mod` (or a module prefix it
+/// infers from the whole corpus) before anything else, and the lane carries
+/// neither. The base generation's edges are that resolution's result, so they
+/// stand in for it: `exact` pairs an import path the base file spelled with
+/// the directory it resolved to, and `prefixes` generalizes each pair by one
+/// segment (`example.com/app/store` -> `store` gives `example.com/app` -> the
+/// root) so an import the lane adds beside it resolves too.
+#[derive(Default)]
+struct GoBaseImportHints {
+    exact: BTreeMap<String, String>,
+    /// `(import path prefix, directory)`; an empty directory is the root.
+    prefixes: Vec<(String, String)>,
+    /// Import paths that tie for a directory the base resolved and that no
+    /// other rule of [`resolve_go_import_dir`] links to it: left unresolved.
+    tied: BTreeSet<String>,
+    /// For an unmodified file, the directories its imports reached in the base.
+    kept: BTreeSet<String>,
+}
+
+/// `spec` without its last segment, when that is a domain-qualified prefix.
+fn go_domain_prefix(spec: &str) -> Option<&str> {
+    spec.rsplit_once('/')
+        .map(|(prefix, _)| prefix)
+        .filter(|prefix| is_domain_qualified_go_prefix(prefix))
+}
+
+/// Pair the import paths a file spelled in the base generation (`base_specs`)
+/// with the directories its `Imports` edges reached there (`base_dirs`).
+///
+/// The edges do not record which path produced them, so a directory goes to
+/// the path sharing the most trailing segments with it, unless that path has a
+/// closer directory of its own. When several tie, the ones under a
+/// domain-qualified prefix win: `text/util` does not claim what
+/// `example.com/app/util` resolved to. Paths that still tie, and a path tied
+/// between two directories, are paired with nothing: a guess is a false edge.
+/// A module prefix another pair proves still decides between them, in
+/// [`resolve_go_import_dir`].
+fn go_base_import_hints(base_specs: &[&str], base_dirs: &BTreeSet<String>) -> GoBaseImportHints {
+    let mut hints = GoBaseImportHints::default();
+    let closest = |spec: &str| {
+        base_dirs
+            .iter()
+            .map(|dir| shared_trailing_segments(spec, dir))
+            .max()
+            .unwrap_or(0)
+    };
+    let specs: BTreeMap<&str, usize> = base_specs
+        .iter()
+        .filter(|spec| spec.contains('/'))
+        .map(|&spec| (spec, closest(spec)))
+        .collect();
+    // `(directory, the paths that tie for it)`.
+    let mut ties: Vec<(&str, Vec<&str>)> = Vec::new();
+    let mut claims: BTreeMap<&str, Vec<&str>> = BTreeMap::new();
+    for dir in base_dirs {
+        let best = specs
+            .keys()
+            .map(|spec| shared_trailing_segments(spec, dir))
+            .max()
+            .unwrap_or(0);
+        if best == 0 {
+            continue;
+        }
+        let mut claimants: Vec<&str> = specs
+            .iter()
+            .filter(|&(spec, &own)| own == best && shared_trailing_segments(spec, dir) == best)
+            .map(|(&spec, _)| spec)
+            .collect();
+        if claimants
+            .iter()
+            .any(|spec| go_domain_prefix(spec).is_some())
+        {
+            claimants.retain(|spec| go_domain_prefix(spec).is_some());
+        }
+        match claimants.as_slice() {
+            [only] => claims.entry(only).or_default().push(dir),
+            [] => {}
+            _ => ties.push((dir, claimants)),
+        }
+    }
+    for (spec, dirs) in claims {
+        let [dir] = dirs.as_slice() else {
+            ties.extend(dirs.into_iter().map(|dir| (dir, vec![spec])));
+            continue;
+        };
+        hints.exact.insert(spec.to_string(), dir.to_string());
+        if let Some(prefix) = go_domain_prefix(spec) {
+            let pair = (prefix.to_string(), parent_dir_str(dir).to_string());
+            if !hints.prefixes.contains(&pair) {
+                hints.prefixes.push(pair);
+            }
+        }
+    }
+    // Longest prefix first, as the resolver picks the longest module prefix.
+    hints.prefixes.sort_by(|left, right| {
+        right
+            .0
+            .len()
+            .cmp(&left.0.len())
+            .then_with(|| left.cmp(right))
+    });
+    for (dir, claimants) in ties {
+        // A module prefix that maps one of them exactly here decides the tie:
+        // the others name something else.
+        let proven: Vec<&str> = claimants
+            .iter()
+            .copied()
+            .filter(|spec| {
+                hints.prefixes.iter().any(|(prefix, module_dir)| {
+                    spec.strip_prefix(prefix.as_str())
+                        .and_then(|rest| rest.strip_prefix('/'))
+                        .is_some_and(|rel| {
+                            if module_dir.is_empty() {
+                                dir == rel
+                            } else {
+                                dir == format!("{module_dir}/{rel}")
+                            }
+                        })
+                })
+            })
+            .collect();
+        if !proven.is_empty() {
+            // Exact, so the suffix rule does not answer for it first: a full
+            // build asks the module prefix before any suffix.
+            for spec in proven {
+                hints.exact.insert(spec.to_string(), dir.to_string());
+            }
+            continue;
+        }
+        // A directory of two or more segments that ends the path is linked by
+        // the suffix rule, in a full build as in the lane: not unresolved.
+        hints.tied.extend(
+            claimants
+                .into_iter()
+                .filter(|spec| !(dir.contains('/') && spec.ends_with(&format!("/{dir}"))))
+                .map(str::to_string),
+        );
+    }
+    hints
+}
+
+/// The hints for one dirty or affected file. An affected file is unmodified,
+/// so its extraction is the base one; a dirty file's base extraction is read
+/// only when the base resolved an import of it.
+fn go_base_import_hints_for(
+    rel_path: &str,
+    ext: &Extraction,
+    overlay: &WorktreeOverlay,
+    base: &Store,
+) -> Result<GoBaseImportHints> {
+    let base_dirs = base_go_import_dirs(rel_path, base)?;
+    if base_dirs.is_empty() {
+        return Ok(GoBaseImportHints::default());
+    }
+    let base_ext = if overlay.added_extractions.contains_key(rel_path) {
+        base.latest_extraction_for_path(rel_path)?
+    } else {
+        None
+    };
+    let specs: Vec<&str> = base_ext
+        .as_ref()
+        .unwrap_or(ext)
+        .imports
+        .iter()
+        .map(|imp| go_import_spec(&imp.module_specifier))
+        .collect();
+    let mut hints = go_base_import_hints(&specs, &base_dirs);
+    // An unmodified file's imports are the base's: what they reached there they
+    // still reach, whichever path reached it.
+    if !overlay.added_extractions.contains_key(rel_path) {
+        hints.kept = base_dirs;
+    }
+    Ok(hints)
+}
+
+/// The live package directory a Go import names, or `None`.
+///
+/// In a full build's order where the lane can follow it: the directory the
+/// base generation resolved this very import path to; the `vendor/` tree; the
+/// unique longest directory suffix of the import path; and last a module
+/// prefix learned from the file's other base imports. An import a full build
+/// resolves only through a `go.mod` module prefix or `replace` directive that
+/// no base import of this file witnesses yields nothing here.
+fn resolve_go_import_dir<'a>(
+    spec: &str,
+    go_dirs: &'a BTreeMap<String, Vec<String>>,
+    hints: &GoBaseImportHints,
+) -> Option<&'a str> {
+    let live = |dir: &str| go_dirs.get_key_value(dir).map(|(dir, _)| dir.as_str());
+    if let Some(dir) = hints.exact.get(spec).and_then(|dir| live(dir)) {
+        return Some(dir);
+    }
+    if let Some(dir) = live(&format!("vendor/{spec}")) {
+        return Some(dir);
+    }
+    if !spec.contains('/') {
+        return None;
+    }
+    let mut matches: Vec<&str> = go_dirs
+        .keys()
+        .map(String::as_str)
+        .filter(|dir| {
+            dir.split('/').filter(|part| !part.is_empty()).count() >= 2
+                && (spec == *dir || spec.ends_with(&format!("/{dir}")))
+        })
+        .collect();
+    matches.sort_by(|left, right| right.len().cmp(&left.len()).then_with(|| left.cmp(right)));
+    match matches.as_slice() {
+        [best, rest @ ..] if rest.iter().all(|other| other.len() < best.len()) => {
+            return Some(*best);
+        }
+        [] => {}
+        _ => return None,
+    }
+    hints.prefixes.iter().find_map(|(prefix, module_dir)| {
+        let rel = spec.strip_prefix(prefix.as_str())?.strip_prefix('/')?;
+        if module_dir.is_empty() {
+            live(rel)
+        } else {
+            live(&format!("{module_dir}/{rel}"))
+        }
+    })
+}
+
+/// The `Imports` edge targets a Go import resolves to over the live files.
+///
+/// A full build points a Go import at `package:<dir>/<pkg>`, the package node,
+/// where `<pkg>` is the name the package's files declare (which need not be the
+/// directory's name), or at the file itself for a `main` package. This reads
+/// the same shape off the stacked view: the directory comes from
+/// [`resolve_go_import_dir`], and the declared name from the overlay
+/// extraction of a dirty file or the base generation's `MemberOf` edge for a
+/// clean one.
+#[allow(clippy::too_many_arguments)]
+fn resolve_go_import_targets(
+    from_path: &str,
+    specifier: &str,
+    hints: &GoBaseImportHints,
+    go: &mut GoLaneImports,
+    live_files: &HashSet<&str>,
+    overlay: &WorktreeOverlay,
+    affected_extractions: &BTreeMap<String, Extraction>,
+    base: &Store,
+) -> Result<BTreeSet<String>> {
+    let spec = go_import_spec(specifier);
+    if spec.is_empty() || spec == "C" {
+        return Ok(BTreeSet::new());
+    }
+    let Some(dir) = resolve_go_import_dir(spec, go.dirs(live_files), hints) else {
+        return Ok(BTreeSet::new());
+    };
+    let dir = dir.to_string();
+    go_dir_targets(
+        from_path,
+        &dir,
+        go,
+        live_files,
+        overlay,
+        affected_extractions,
+        base,
+    )
+}
+
+/// The `Imports` edge targets of the live package directory `dir`.
+fn go_dir_targets(
+    from_path: &str,
+    dir: &str,
+    go: &mut GoLaneImports,
+    live_files: &HashSet<&str>,
+    overlay: &WorktreeOverlay,
+    affected_extractions: &BTreeMap<String, Extraction>,
+    base: &Store,
+) -> Result<BTreeSet<String>> {
+    let mut targets = BTreeSet::new();
+    let files = go.dirs(live_files).get(dir).cloned().unwrap_or_default();
+    for file in files {
+        let dirty_ext = overlay
+            .added_extractions
+            .get(&file)
+            .or_else(|| affected_extractions.get(&file));
+        let package_node = match dirty_ext {
+            Some(ext) => devmap_resolve::resolver::go_package_name_of(ext)
+                .filter(|pkg| pkg != "main")
+                .map(|pkg| format!("package:{dir}/{pkg}")),
+            None => go.base_package_node(&file, base)?,
+        };
+        let target = package_node.unwrap_or(file);
+        if target != from_path {
+            targets.insert(target);
+        }
+    }
+    Ok(targets)
+}
+
+/// A Go import path as the resolver reads it: unquoted and trimmed.
+fn go_import_spec(specifier: &str) -> &str {
+    specifier.trim().trim_matches('"').trim()
+}
+
 fn resolve_module_specifier_to_live_file(
     from_path: &str,
     language: &str,
@@ -6864,6 +7772,481 @@ fn collect_candidates_for_name(
     Ok((candidates, base_exhaustive))
 }
 
+/// Default number of neighbour files one dirty or affected file may pull into
+/// the neighbourhood resolver.
+const DEFAULT_NEIGHBORHOOD_CAP: usize = 64;
+
+/// How many per-file caps one merge may load in total. The neighbourhood
+/// resolver indexes the union of every file's neighbours once, so this bounds
+/// the extraction decodes a merge adds on top of the affected set.
+const NEIGHBORHOOD_MERGE_BUDGET_FACTOR: usize = 32;
+
+#[cfg(test)]
+thread_local! {
+    /// Paths of base extractions decoded as resolver neighbours during
+    /// `resolve_neighborhood_edges`, recorded so tests can verify each one is
+    /// decoded once per merge.
+    static STACKED_NEIGHBORHOOD_DECODES: std::cell::RefCell<Vec<String>> =
+        const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// Cross-file `References`, `Extends` and `Implements` edges of the dirty and
+/// affected files, keyed by source file. See [`resolve_neighborhood_edges`].
+#[derive(Default)]
+struct NeighborhoodEdges {
+    by_source: HashMap<String, Vec<StoredEdge>>,
+}
+
+/// Whether a file of `other` can declare what a reference in a `caller` file
+/// names. Mirrors the resolver: a family admits itself, and Kotlin and Java
+/// bridge through qualified members.
+fn neighborhood_family_compatible(caller: LangFamily, other: LangFamily) -> bool {
+    caller.admits(other)
+        || matches!(
+            (caller, other),
+            (LangFamily::Kotlin, LangFamily::Java) | (LangFamily::Java, LangFamily::Kotlin)
+        )
+}
+
+/// Whether `reference` can produce a `References`, `Extends` or `Implements`
+/// edge, or type a receiver that one hangs off.
+fn reference_names_code(reference: &devmap_extract::model::ExtractedReference) -> bool {
+    use devmap_extract::model::{is_receiver_slot, ReferenceKind, OPAQUE_BASE};
+    !(is_receiver_slot(reference)
+        || matches!(
+            reference.kind,
+            ReferenceKind::Selector | ReferenceKind::EntryName
+        )
+        || (reference.kind == ReferenceKind::Heritage && reference.name == OPAQUE_BASE))
+}
+
+/// The keys [`specifier_matches_path`] can match `path` under: its extensionless
+/// last segment, plus the parent directory name of a `mod`, `index` or
+/// `__init__` file.
+fn path_import_keys(path: &str) -> Vec<&str> {
+    let no_ext = path.rsplit_once('.').map_or(path, |(stem, _)| stem);
+    let (dir, stem) = no_ext.rsplit_once('/').unwrap_or(("", no_ext));
+    let mut keys = vec![stem];
+    if matches!(stem, "mod" | "index" | "__init__") {
+        let dir_name = dir.rsplit('/').next().unwrap_or(dir);
+        if !dir_name.is_empty() {
+            keys.push(dir_name);
+        }
+    }
+    keys
+}
+
+/// The keys under which a file matching `specifier` is filed by
+/// [`path_import_keys`]: the last segment of each spelling
+/// [`specifier_matches_path`] normalises it to.
+fn specifier_import_keys(specifier: &str) -> Vec<&str> {
+    let s = specifier.trim().trim_matches('/');
+    let mut keys = Vec::with_capacity(2);
+    let slash_tail = s.rsplit("::").next().unwrap_or(s);
+    let slash_tail = slash_tail.rsplit('/').next().unwrap_or(slash_tail);
+    if !slash_tail.is_empty() {
+        keys.push(slash_tail);
+    }
+    if s.contains('.') && !s.contains('/') && !s.contains("::") {
+        let dot_tail = s.rsplit('.').next().unwrap_or(s);
+        if !dot_tail.is_empty() && !keys.contains(&dot_tail) {
+            keys.push(dot_tail);
+        }
+    }
+    keys
+}
+
+/// Every live file that declares a symbol whose bare name is `name` in a
+/// family `caller_family` can reference, or `None` when the base lookup hit its
+/// ceiling and the set cannot be enumerated.
+fn live_definers_of(
+    name: &str,
+    caller_family: LangFamily,
+    dirty_definers: &HashMap<&str, BTreeSet<&str>>,
+    overlay: &WorktreeOverlay,
+    base: &Store,
+    lookups: &mut BTreeMap<String, (Vec<StoredSymbol>, bool)>,
+    cancel: &crate::cancel::Cancel,
+) -> Result<Option<BTreeSet<String>>> {
+    let family_of = |path: &str| {
+        LangFamily::from_lang(devmap_extract::languages::detect_language(Path::new(path)))
+    };
+    let mut definers: BTreeSet<String> = BTreeSet::new();
+    if let Some(paths) = dirty_definers.get(name) {
+        for &path in paths {
+            if neighborhood_family_compatible(caller_family, family_of(path)) {
+                definers.insert(path.to_string());
+            }
+        }
+    }
+    if !lookups.contains_key(name) {
+        cancel.check()?;
+        lookups.insert(name.to_string(), base_symbols_for_callee(base, name)?);
+    }
+    let (base_rows, base_exhaustive) = &lookups[name];
+    if !*base_exhaustive {
+        return Ok(None);
+    }
+    for sym in base_rows {
+        let p = Path::new(&sym.path);
+        if overlay.is_file_tombstoned(p)
+            || overlay.modified_files.contains_key(p)
+            || overlay.added_extractions.contains_key(&sym.path)
+            || overlay.is_symbol_tombstoned(&sym.qualified_name)
+            || !neighborhood_family_compatible(caller_family, family_of(&sym.path))
+        {
+            continue;
+        }
+        if sym.name == name || bare_tail(&sym.qualified_name) == Some(name) {
+            definers.insert(sym.path.clone());
+        }
+    }
+    Ok(Some(definers))
+}
+
+/// Cross-file `References`, `Extends` and `Implements` edges for `targets` (the
+/// merge's dirty files and affected base importers), resolved by the real
+/// `devmap_resolve::Resolver` over a bounded neighbourhood.
+///
+/// The per-file lane in [`resolve_delta_stored_edges_with_affected`] indexes one
+/// file at a time, so it can only see intra-file uses; `Calls` and `Imports`
+/// cross files there through their own heuristics and stay owned by that lane.
+/// This pass covers the remaining kinds. Each target picks at most
+/// `neighborhood_cap` neighbours, the union is decoded once and indexed into a
+/// single resolver, and only the targets that chose a neighbour are resolved
+/// against it. That second resolve of a target is the cost of the pass; the
+/// union is capped at `NEIGHBORHOOD_MERGE_BUDGET_FACTOR` caps per merge, and
+/// targets past the budget abstain.
+///
+/// Neighbours are picked in a fixed order:
+/// 1. live files an import specifier of the target matches (so barrels and
+///    package `__init__` files are present);
+/// 2. for each name the target references, every live file declaring it. A
+///    name whose declaring files do not all fit under the cap is skipped whole:
+///    a partial set could only produce edges the filter below rejects.
+///
+/// A resolver over part of the corpus can mistake a name for unique or an
+/// import for unambiguous, so an edge is kept only when every live file
+/// declaring the target's name, and every live file declaring a type that
+/// qualifies it, was indexed. Anything else abstains, which is what the merged
+/// index did for every such edge before this pass. The check reads the edge's
+/// endpoints, not the inference behind it: a receiver typed through a call
+/// whose callee has a namesake outside the neighbourhood is not caught.
+///
+/// Project manifests (`tsconfig.json` paths, `go.mod` module roots) are not
+/// indexed here, so uses reached only through a path alias or a module-mapped
+/// import abstain rather than resolve.
+#[allow(clippy::too_many_arguments)]
+fn resolve_neighborhood_edges(
+    targets: &[(&str, &Extraction)],
+    overlay: &WorktreeOverlay,
+    affected_extractions: &BTreeMap<String, Extraction>,
+    base: &Store,
+    live_files: &HashSet<&str>,
+    lookups: &mut BTreeMap<String, (Vec<StoredSymbol>, bool)>,
+    neighborhood_cap: usize,
+    cancel: &crate::cancel::Cancel,
+) -> Result<NeighborhoodEdges> {
+    cancel.check()?;
+    let mut result = NeighborhoodEdges::default();
+    if neighborhood_cap == 0 {
+        return Ok(result);
+    }
+    let family_of = |path: &str| {
+        LangFamily::from_lang(devmap_extract::languages::detect_language(Path::new(path)))
+    };
+    // Only files that name something outside themselves can gain an edge here.
+    let targets: Vec<(&str, &Extraction, LangFamily)> = targets
+        .iter()
+        .filter_map(|&(path, ext)| {
+            let family = family_of(path);
+            (family.admits(family) && ext.references.iter().any(reference_names_code))
+                .then_some((path, ext, family))
+        })
+        .collect();
+    if targets.is_empty() {
+        return Ok(result);
+    }
+
+    // Bare name -> dirty files declaring it, built once for the merge.
+    let mut dirty_definers: HashMap<&str, BTreeSet<&str>> = HashMap::new();
+    for (path, ext) in &overlay.added_extractions {
+        for s in &ext.symbols {
+            if s.kind == SymbolKind::File {
+                continue;
+            }
+            if !s.name.is_empty() {
+                dirty_definers
+                    .entry(s.name.as_str())
+                    .or_default()
+                    .insert(path.as_str());
+            }
+            if let Some(tail) = bare_tail(&s.qualified_name) {
+                dirty_definers
+                    .entry(tail)
+                    .or_default()
+                    .insert(path.as_str());
+            }
+        }
+    }
+    // Import key -> live files, built once so a specifier is matched against a
+    // handful of candidates instead of every path in the base.
+    let mut files_by_import_key: HashMap<&str, Vec<&str>> = HashMap::new();
+    if targets.iter().any(|(_, ext, _)| !ext.imports.is_empty()) {
+        for (idx, &path) in live_files.iter().enumerate() {
+            cancel.check_every(idx)?;
+            for key in path_import_keys(path) {
+                files_by_import_key.entry(key).or_default().push(path);
+            }
+        }
+        for paths in files_by_import_key.values_mut() {
+            paths.sort_unstable();
+        }
+    }
+
+    // The files each target chose, in the order it chose them.
+    let mut picks: Vec<Vec<String>> = Vec::with_capacity(targets.len());
+    let mut definers_memo: HashMap<(LangFamily, String), Option<BTreeSet<String>>> = HashMap::new();
+
+    for &(rel_path, ext, family) in &targets {
+        cancel.check()?;
+        // Files this target chose, whether or not another target chose them first.
+        let mut chosen: HashSet<&str> = HashSet::new();
+
+        let mut specs: BTreeSet<String> = BTreeSet::new();
+        for imp in &ext.imports {
+            let spec = imp.module_specifier.trim();
+            if spec.is_empty() {
+                continue;
+            }
+            specs.insert(spec.to_string());
+            for (_, imported) in imp.binding_pairs() {
+                let imported = imported.trim();
+                if !imported.is_empty() {
+                    specs.insert(format!("{spec}::{imported}"));
+                    specs.insert(format!("{spec}/{imported}"));
+                }
+            }
+        }
+        'specs: for spec in &specs {
+            for key in specifier_import_keys(spec) {
+                let Some(paths) = files_by_import_key.get(key) else {
+                    continue;
+                };
+                for &path in paths {
+                    if path == rel_path
+                        || chosen.contains(path)
+                        || !specifier_matches_path(spec, path)
+                    {
+                        continue;
+                    }
+                    if chosen.len() >= neighborhood_cap {
+                        break 'specs;
+                    }
+                    chosen.insert(path);
+                }
+            }
+        }
+
+        let mut names: BTreeSet<&str> = BTreeSet::new();
+        for reference in ext.references.iter().filter(|r| reference_names_code(r)) {
+            for text in [
+                Some(reference.name.as_str()),
+                reference.receiver_expr.as_deref(),
+            ]
+            .into_iter()
+            .flatten()
+            {
+                let text = text.trim();
+                if text.is_empty() || matches!(text, "self" | "this" | "Self" | "super" | "cls") {
+                    continue;
+                }
+                names.insert(text);
+                if let Some(tail) = bare_tail(text) {
+                    names.insert(tail);
+                }
+            }
+        }
+        // Chosen files must outlive `definers_memo` borrows, so collect owned
+        // paths for the name pass and merge them afterwards.
+        let mut chosen_by_name: BTreeSet<String> = BTreeSet::new();
+        for (name_idx, name) in names.into_iter().enumerate() {
+            cancel.check_every(name_idx)?;
+            let memo_key = (family, name.to_string());
+            if !definers_memo.contains_key(&memo_key) {
+                let definers = live_definers_of(
+                    name,
+                    family,
+                    &dirty_definers,
+                    overlay,
+                    base,
+                    lookups,
+                    cancel,
+                )?;
+                definers_memo.insert(memo_key.clone(), definers);
+            }
+            let Some(definers) = &definers_memo[&memo_key] else {
+                continue;
+            };
+            let fresh: Vec<&String> = definers
+                .iter()
+                .filter(|p| {
+                    p.as_str() != rel_path
+                        && !chosen.contains(p.as_str())
+                        && !chosen_by_name.contains(p.as_str())
+                })
+                .collect();
+            if chosen.len() + chosen_by_name.len() + fresh.len() > neighborhood_cap {
+                continue;
+            }
+            chosen_by_name.extend(fresh.into_iter().cloned());
+        }
+
+        let mut picked: Vec<String> = chosen.into_iter().map(str::to_string).collect();
+        picked.sort_unstable();
+        picked.extend(chosen_by_name);
+        picks.push(picked);
+    }
+
+    // A target that chose nothing has nowhere to cross to, so only the others
+    // are resolved. They go first: the resolver is asked for exactly that prefix.
+    let active: Vec<(&str, &Extraction)> = targets
+        .iter()
+        .zip(&picks)
+        .filter(|(_, picked)| !picked.is_empty())
+        .map(|(&(path, ext, _), _)| (path, ext))
+        .collect();
+    if active.is_empty() {
+        return Ok(result);
+    }
+    let mut indexed: HashSet<String> = active.iter().map(|(path, _)| (*path).to_string()).collect();
+    let merge_budget = neighborhood_cap.saturating_mul(NEIGHBORHOOD_MERGE_BUDGET_FACTOR);
+    let mut wanted: Vec<String> = Vec::new();
+    let mut wanted_set: HashSet<&str> = HashSet::new();
+    'picks: for picked in &picks {
+        for path in picked {
+            if indexed.contains(path) || wanted_set.contains(path.as_str()) {
+                continue;
+            }
+            if wanted.len() >= merge_budget {
+                break 'picks;
+            }
+            wanted_set.insert(path.as_str());
+            wanted.push(path.clone());
+        }
+    }
+
+    let mut corpus: Vec<Extraction> = Vec::with_capacity(active.len() + wanted.len());
+    for &(_, ext) in &active {
+        corpus.push(ext.clone());
+    }
+    for (idx, path) in wanted.into_iter().enumerate() {
+        cancel.check_every(idx)?;
+        if let Some(ext) = overlay
+            .added_extractions
+            .get(&path)
+            .or_else(|| affected_extractions.get(&path))
+        {
+            corpus.push(ext.clone());
+            indexed.insert(path);
+            continue;
+        }
+        if !live_files.contains(path.as_str()) {
+            continue;
+        }
+        cancel.check()?;
+        #[cfg(test)]
+        STACKED_NEIGHBORHOOD_DECODES.with(|d| d.borrow_mut().push(path.clone()));
+        if let Some(ext) = base.latest_extraction_for_path(&path)? {
+            corpus.push(ext);
+            indexed.insert(path);
+        }
+    }
+
+    cancel.check()?;
+    let mut resolver = devmap_resolve::Resolver::new();
+    resolver.index_extractions(&corpus);
+    cancel.check()?;
+    // A tripped resolution budget abstains: these edges are additive, and the
+    // per-file lane still reports everything it did before.
+    let active_paths: HashSet<&str> = active.iter().map(|(path, _)| *path).collect();
+    let Ok(resolved) = resolver.resolve_all(&corpus[..active.len()]) else {
+        return Ok(result);
+    };
+    cancel.check()?;
+
+    for (edge_idx, edge) in resolved.edges.iter().enumerate() {
+        cancel.check_every(edge_idx)?;
+        if !matches!(
+            edge.edge_kind,
+            EdgeKind::References | EdgeKind::Extends | EdgeKind::Implements
+        ) || edge.source_file == edge.target_file
+            || !active_paths.contains(edge.source_file.as_str())
+            || !indexed.contains(&edge.target_file)
+            || overlay.is_file_tombstoned(Path::new(&edge.target_file))
+            || overlay.is_symbol_tombstoned(&edge.target_symbol)
+        {
+            continue;
+        }
+        // The member itself and every type it hangs off: `Thing.area` is only
+        // as trustworthy as the choice of `Thing`.
+        let family = family_of(&edge.source_file);
+        let segments: Vec<&str> = qual_tail(&edge.target_symbol)
+            .split('.')
+            .map(|segment| segment.trim().trim_start_matches(['-', '+']))
+            .filter(|segment| !segment.is_empty())
+            .collect();
+        let Some((&member, owners)) = segments.split_last() else {
+            continue;
+        };
+        let mut covered = true;
+        for (segment, is_member) in owners
+            .iter()
+            .map(|&owner| (owner, false))
+            .chain(std::iter::once((member, true)))
+        {
+            let memo_key = (family, segment.to_string());
+            if !definers_memo.contains_key(&memo_key) {
+                let definers = live_definers_of(
+                    segment,
+                    family,
+                    &dirty_definers,
+                    overlay,
+                    base,
+                    lookups,
+                    cancel,
+                )?;
+                definers_memo.insert(memo_key.clone(), definers);
+            }
+            covered = definers_memo[&memo_key].as_ref().is_some_and(|definers| {
+                definers.iter().all(|p| indexed.contains(p))
+                    && (!is_member || definers.contains(&edge.target_file))
+            });
+            if !covered {
+                break;
+            }
+        }
+        if !covered {
+            continue;
+        }
+        let res_kind = edge.resolution.as_ref().map(|res| res.kind());
+        result
+            .by_source
+            .entry(edge.source_file.clone())
+            .or_default()
+            .push(StoredEdge {
+                source_file: edge.source_file.clone(),
+                target_file: edge.target_file.clone(),
+                source_symbol: edge.source_symbol.clone(),
+                target_symbol: edge.target_symbol.clone(),
+                edge_kind: format!("{:?}", edge.edge_kind),
+                confidence: edge.confidence.persist_real() as f32,
+                resolution: res_kind.map(|kind| kind.label().to_string()),
+            });
+    }
+    Ok(result)
+}
+
 /// The edges one dirty file contributes to the merged index (standalone helper
 /// with no affected base extractions).
 #[cfg(all(test, feature = "parse"))]
@@ -6891,6 +8274,16 @@ fn resolve_delta_stored_edges(
             live_files.insert(bp.as_str());
         }
     }
+    let neighborhood = resolve_neighborhood_edges(
+        &[(rel_path, ext)],
+        overlay,
+        &empty_affected,
+        base,
+        &live_files,
+        lookups,
+        DEFAULT_NEIGHBORHOOD_CAP,
+        cancel,
+    )?;
     resolve_delta_stored_edges_with_affected(
         rel_path,
         ext,
@@ -6900,6 +8293,8 @@ fn resolve_delta_stored_edges(
         &live_files,
         base_scope_paths,
         lookups,
+        &mut GoLaneImports::default(),
+        &neighborhood,
         cancel,
     )
 }
@@ -6908,6 +8303,10 @@ fn resolve_delta_stored_edges(
 ///
 /// `base_scope_paths` is every path the base indexes, read once per merge by the
 /// caller. `lookups` memoises [`base_symbols_for_callee`] across the merge.
+/// `go` memoises the Go package lookups the same way. `neighborhood` holds the
+/// cross-file `References`, `Extends` and `Implements` edges
+/// [`resolve_neighborhood_edges`] resolved for the merge; this file's are
+/// appended after its own.
 #[allow(clippy::too_many_arguments)]
 fn resolve_delta_stored_edges_with_affected(
     rel_path: &str,
@@ -6918,6 +8317,8 @@ fn resolve_delta_stored_edges_with_affected(
     live_files: &HashSet<&str>,
     base_scope_paths: &[String],
     lookups: &mut BTreeMap<String, (Vec<StoredSymbol>, bool)>,
+    go: &mut GoLaneImports,
+    neighborhood: &NeighborhoodEdges,
     cancel: &crate::cancel::Cancel,
 ) -> Result<Vec<StoredEdge>> {
     cancel.check()?;
@@ -7272,7 +8673,10 @@ fn resolve_delta_stored_edges_with_affected(
             let imported: Vec<&(String, String)> = candidates
                 .iter()
                 .filter(|(cand_file, _)| {
-                    Path::new(cand_file).parent() == Path::new(rel_path).parent()
+                    // A sibling file is not in scope of a bare Rust call: only an
+                    // import, a path or a macro brings its items in.
+                    (Path::new(cand_file).parent() == Path::new(rel_path).parent()
+                        && !(ext.language == "rust" && recv.is_none()))
                         || explicit_specs.iter().any(|spec| {
                             specifier_matches_path(spec, cand_file)
                                 || (caller_family == LangFamily::Go
@@ -7323,6 +8727,9 @@ fn resolve_delta_stored_edges_with_affected(
         }
     }
 
+    // Built on the first Go import: what this file's base imports resolved to.
+    let mut go_hints: Option<GoBaseImportHints> = None;
+    let mut go_linked: BTreeSet<String> = BTreeSet::new();
     for (imp_idx, imp) in ext.imports.iter().enumerate() {
         cancel.check_every(imp_idx)?;
         let spec = imp.module_specifier.trim();
@@ -7348,7 +8755,35 @@ fn resolve_delta_stored_edges_with_affected(
             });
             continue;
         }
-        if matches!(ext.language.as_str(), "rust" | "go")
+        if ext.language == "go" {
+            if go_hints.is_none() {
+                go_hints = Some(go_base_import_hints_for(rel_path, ext, overlay, base)?);
+            }
+            let hints = go_hints.as_ref().expect("set above");
+            for target in resolve_go_import_targets(
+                rel_path,
+                spec,
+                hints,
+                go,
+                live_files,
+                overlay,
+                affected_extractions,
+                base,
+            )? {
+                go_linked.insert(target.clone());
+                out.push(StoredEdge {
+                    source_file: rel_path.to_string(),
+                    target_file: target.clone(),
+                    source_symbol: rel_path.to_string(),
+                    target_symbol: target,
+                    edge_kind: "Imports".to_string(),
+                    confidence: 1.0,
+                    resolution: Some("ImportScoped".to_string()),
+                });
+            }
+            continue;
+        }
+        if ext.language == "rust"
             || (LangFamily::from_lang(&ext.language) == LangFamily::JsTs
                 && (spec.starts_with("./") || spec.starts_with("../") || spec.starts_with('@')))
         {
@@ -7397,13 +8832,82 @@ fn resolve_delta_stored_edges_with_affected(
         }
     }
 
+    if let Some(hints) = &go_hints {
+        for dir in &hints.kept {
+            for target in go_dir_targets(
+                rel_path,
+                dir,
+                go,
+                live_files,
+                overlay,
+                affected_extractions,
+                base,
+            )? {
+                if go_linked.insert(target.clone()) {
+                    out.push(StoredEdge {
+                        source_file: rel_path.to_string(),
+                        target_file: target.clone(),
+                        source_symbol: rel_path.to_string(),
+                        target_symbol: target,
+                        edge_kind: "Imports".to_string(),
+                        confidence: 1.0,
+                        resolution: Some("ImportScoped".to_string()),
+                    });
+                }
+            }
+        }
+    }
+
+    // 4. Cross-file `References`, `Extends` and `Implements`, resolved once per
+    //    merge over this file's bounded neighbourhood.
+    if let Some(edges) = neighborhood.by_source.get(rel_path) {
+        out.extend(edges.iter().cloned());
+    }
+
     Ok(out)
+}
+
+/// A resolver that knows the worktree's manifests, as a build's does. Without
+/// them a call by package name (a Rust integration test's `my_crate::api::f()`),
+/// a tsconfig path or a Go module path binds to nothing.
+fn resolver_with_manifests(
+    root: &Path,
+    cancel: &crate::cancel::Cancel,
+) -> Result<devmap_resolve::Resolver> {
+    let mut resolver = devmap_resolve::Resolver::new();
+    let manifests =
+        devmap_extract::gomod::collect_project_manifests_cancellable(root, cancel.flag());
+    // A walk stopped by the flag reports it as the query's own cancellation.
+    cancel.check()?;
+    resolver.index_project_manifests(&manifests?);
+    Ok(resolver)
+}
+
+/// Tell a whole-corpus resolver which Go package directories of the worktree
+/// hold a `.go` file the merged corpus does not, as `devmap build` and the
+/// daemon do. Go compiles every `.go` file in a directory, so a gitignored
+/// `*.pb.go` there can declare the second method that makes an
+/// unexported-selector answer ambiguous; the resolver abstains in a marked
+/// directory rather than vouch for a package it only partly read.
+///
+/// Must follow `index_extractions`, which resets the set this extends. Costs
+/// one `read_dir` per Go package directory.
+fn mark_unvouched_go_dirs(
+    resolver: &mut devmap_resolve::Resolver,
+    root: &Path,
+    extractions: &[Extraction],
+) {
+    resolver.mark_go_dirs_incomplete(devmap_extract::go_dirs_with_unindexed_files(
+        root,
+        extractions.iter().map(|ext| ext.file_path.as_str()),
+    ));
 }
 
 /// Full merged resolution fallback via `devmap_resolve::Resolver`, used when the
 /// affected file set reaches half of the corpus (matching `affected_closure` in
 /// `devmap-cli`).
 fn resolve_full_merged_edges(
+    root: &Path,
     base_index: &GenerationEdges,
     overlay: &WorktreeOverlay,
     base: &Store,
@@ -7441,8 +8945,9 @@ fn resolve_full_merged_edges(
     extractions.sort_by(|a, b| a.file_path.cmp(&b.file_path));
 
     cancel.check()?;
-    let mut resolver = devmap_resolve::Resolver::new();
+    let mut resolver = resolver_with_manifests(root, cancel)?;
     resolver.index_extractions(&extractions);
+    mark_unvouched_go_dirs(&mut resolver, root, &extractions);
     cancel.check()?;
     let res = resolver.resolve_all(&extractions)?;
     cancel.check()?;
@@ -7476,10 +8981,15 @@ fn resolve_full_merged_edges(
         }
     }
 
-    Ok(
-        GenerationEdges::build(Arc::new(merged), base_index.analysis().cloned())?
-            .with_generation(generation),
-    )
+    // Base edges carry the label the store recorded and lane edges the tier
+    // the resolver just gave them, so the merged index reads those back rather
+    // than reconstructing every tier from file equality: a lane must not report
+    // an import-scoped edge as a guessed `UniqueGlobal`.
+    Ok(GenerationEdges::build_with_stored_evidence(
+        Arc::new(merged),
+        base_index.analysis().cloned(),
+    )?
+    .with_generation(generation))
 }
 
 /// The base edge index with the delta applied: base edges whose file or symbol
@@ -7493,10 +9003,32 @@ fn resolve_full_merged_edges(
 /// This walks every base edge and materialises the survivors, so its cost grows
 /// with the base. `StackedStore::generation_edges_with_id` caches the result.
 fn merge_generation_edges(
+    root: &Path,
     base_index: &GenerationEdges,
     overlay: &WorktreeOverlay,
     base: &Store,
     generation: u32,
+    cancel: &crate::cancel::Cancel,
+) -> Result<GenerationEdges> {
+    merge_generation_edges_with_cap(
+        root,
+        base_index,
+        overlay,
+        base,
+        generation,
+        DEFAULT_NEIGHBORHOOD_CAP,
+        cancel,
+    )
+}
+
+/// [`merge_generation_edges`] with an explicit per-file neighbour cap.
+fn merge_generation_edges_with_cap(
+    root: &Path,
+    base_index: &GenerationEdges,
+    overlay: &WorktreeOverlay,
+    base: &Store,
+    generation: u32,
+    neighborhood_cap: usize,
     cancel: &crate::cancel::Cancel,
 ) -> Result<GenerationEdges> {
     cancel.check()?;
@@ -7645,7 +9177,7 @@ fn merge_generation_edges(
     // Requirement 6: fall back to full merged resolution when the affected set
     // reaches half of the corpus (or when an unresolved ledger query was capped).
     if (force_full_fallback && can_full_fallback) || exceeds_threshold(affected_base_files.len()) {
-        return resolve_full_merged_edges(base_index, overlay, base, generation, cancel);
+        return resolve_full_merged_edges(root, base_index, overlay, base, generation, cancel);
     }
 
     // Requirement 1 (transitive re-export chains) + Requirement 4: decode stored
@@ -7654,7 +9186,7 @@ fn merge_generation_edges(
     let mut affected_extractions: BTreeMap<String, Extraction> = BTreeMap::new();
     while !pending_decode.is_empty() {
         if exceeds_threshold(affected_base_files.len()) {
-            return resolve_full_merged_edges(base_index, overlay, base, generation, cancel);
+            return resolve_full_merged_edges(root, base_index, overlay, base, generation, cancel);
         }
         let wave = std::mem::take(&mut pending_decode);
         for path in wave {
@@ -7806,6 +9338,27 @@ fn merge_generation_edges(
     }
 
     let mut lookups = BTreeMap::new();
+    let mut go_imports = GoLaneImports::default();
+    let mut neighborhood_targets: Vec<(&str, &Extraction)> =
+        Vec::with_capacity(dirty_keys.len() + affected_extractions.len());
+    for rel_path in &dirty_keys {
+        if let Some(ext) = overlay.added_extractions.get(*rel_path) {
+            neighborhood_targets.push((rel_path.as_str(), ext));
+        }
+    }
+    for (rel_path, ext) in &affected_extractions {
+        neighborhood_targets.push((rel_path.as_str(), ext));
+    }
+    let neighborhood = resolve_neighborhood_edges(
+        &neighborhood_targets,
+        overlay,
+        &affected_extractions,
+        base,
+        &live_files,
+        &mut lookups,
+        neighborhood_cap,
+        cancel,
+    )?;
     for rel_path in dirty_keys {
         cancel.check()?;
         let Some(ext) = overlay.added_extractions.get(rel_path) else {
@@ -7820,6 +9373,8 @@ fn merge_generation_edges(
             &live_files,
             &base_scope_paths,
             &mut lookups,
+            &mut go_imports,
+            &neighborhood,
             cancel,
         )? {
             if seen.insert(key_of(&edge)) {
@@ -7838,6 +9393,8 @@ fn merge_generation_edges(
             &live_files,
             &base_scope_paths,
             &mut lookups,
+            &mut go_imports,
+            &neighborhood,
             cancel,
         )? {
             if seen.insert(key_of(&edge)) {
@@ -7846,10 +9403,15 @@ fn merge_generation_edges(
         }
     }
 
-    Ok(
-        GenerationEdges::build(Arc::new(merged), base_index.analysis().cloned())?
-            .with_generation(generation),
-    )
+    // Base edges carry the label the store recorded and lane edges the tier
+    // the resolver just gave them, so the merged index reads those back rather
+    // than reconstructing every tier from file equality: a lane must not report
+    // an import-scoped edge as a guessed `UniqueGlobal`.
+    Ok(GenerationEdges::build_with_stored_evidence(
+        Arc::new(merged),
+        base_index.analysis().cloned(),
+    )?
+    .with_generation(generation))
 }
 
 fn delta_edges_to_overlay(edges: &[DeltaEdgeRecord]) -> Vec<OverlayEdge> {
@@ -8086,6 +9648,16 @@ fn retire_stale_lease(worktree_root: &Path) -> Result<bool> {
     Ok(true)
 }
 
+/// A cached base blob was refused and another is being put in its place: the
+/// disk or something on it damaged it, which someone should hear of. On stderr,
+/// never stdout, where a protocol may run.
+fn note_replaced_base(why: &anyhow::Error) {
+    let notice = format!("replacing a cached base blob that was refused: {why:#}");
+    eprintln!("devmap: {notice}");
+    #[cfg(test)]
+    REPLACED_BASES.with(|said| said.borrow_mut().push(notice));
+}
+
 /// A materialize placed `target_db` but `retired` failed. The lane is still
 /// consistent, a store beside a stale lease that the next
 /// `open_if_leased_for_sync` retires, so this is reported and not returned.
@@ -8129,6 +9701,18 @@ fn remove_lease_and_base(lease_path: &Path, stack: &Path) -> Result<()> {
     tolerate(fs::remove_dir_all(stack), stack)
 }
 
+#[cfg(test)]
+thread_local! {
+    /// Bytes this thread hashed (while holding the bases lock, without it).
+    static HASHED_BYTES: std::cell::Cell<(u64, u64)> = const { std::cell::Cell::new((0, 0)) };
+    /// Run once by this thread's next hash, after the bytes are read.
+    static AFTER_READ_FOR_HASH: std::cell::RefCell<Option<Box<dyn FnOnce()>>> =
+        const { std::cell::RefCell::new(None) };
+    /// The cached base blobs this thread said it was replacing.
+    static REPLACED_BASES: std::cell::RefCell<Vec<String>> =
+        const { std::cell::RefCell::new(Vec::new()) };
+}
+
 /// Streaming sha256 of an open file, 64 KiB at a time, from offset 0.
 fn sha256_of_open_file(file: &File) -> Result<String> {
     use sha2::{Digest, Sha256};
@@ -8142,6 +9726,20 @@ fn sha256_of_open_file(file: &File) -> Result<String> {
         }
         hasher.update(&buf[..n]);
         offset += n as u64;
+    }
+    #[cfg(test)]
+    HASHED_BYTES.with(|hashed| {
+        let (locked, free) = hashed.get();
+        let under_lock = HELD_LOCK_RANKS.with(|held| held.borrow().contains(&LockRank::Bases));
+        hashed.set(if under_lock {
+            (locked + offset, free)
+        } else {
+            (locked, free + offset)
+        });
+    });
+    #[cfg(test)]
+    if let Some(hook) = AFTER_READ_FOR_HASH.with(std::cell::RefCell::take) {
+        hook();
     }
     Ok(crate::digest::hex(&hasher.finalize()))
 }
@@ -8410,16 +10008,27 @@ pub(crate) struct TargetDirtyCollection {
     pub(crate) truncated: bool,
 }
 
+/// The nodes of the base graph `target` dirties relative to its merge base
+/// with `base_ref`, and the symbols and edges it adds.
+///
+/// Runs up to four git processes per changed file, for as many as
+/// [`MAX_CONFLICT_DELTA_FILES`] files. `cancel` is checked before the
+/// merge-base and file-listing calls, at the top of every per-file iteration
+/// and before the per-file diff, so a caller that stopped waiting stops the
+/// loop at the next file instead of leaving it to spawn git to the end.
 pub(crate) fn collect_target_dirty_nodes(
     repo_root: &Path,
     store: &Store,
     lookup: &crate::overlay::CsrDigestLookup,
     base_ref: &str,
     target: &str,
+    cancel: &crate::cancel::Cancel,
 ) -> Result<TargetDirtyCollection> {
     let target_path = Path::new(target);
     let is_worktree = target_path.is_dir();
     let git_dir = if is_worktree { target_path } else { repo_root };
+
+    cancel.check()?;
 
     let (commit_sha, merge_base_sha) = if is_worktree {
         let mb_bytes =
@@ -8454,6 +10063,7 @@ pub(crate) fn collect_target_dirty_nodes(
     };
 
     let mut delta_map: HashMap<String, ConflictDeltaKind> = HashMap::new();
+    cancel.check()?;
     if is_worktree {
         let diff_out = run_git_checked(
             git_dir,
@@ -8505,6 +10115,9 @@ pub(crate) fn collect_target_dirty_nodes(
         deltas.iter().map(|(p, _)| p.clone()).collect();
 
     for (rel_path, kind) in deltas {
+        // Several git processes per file: a caller that stopped waiting stops
+        // the loop before the next one starts.
+        cancel.check()?;
         if kind == ConflictDeltaKind::Added {
             delta.added_files.insert(rel_path.clone());
             #[cfg(feature = "parse")]
@@ -8535,15 +10148,17 @@ pub(crate) fn collect_target_dirty_nodes(
         }
 
         let spec = format!("{merge_base_sha}:{rel_path}");
-        let base_source_opt = run_git_checked(git_dir, &["show", &spec])
-            .ok()
-            .and_then(|bytes| {
-                if bytes.contains(&0) {
-                    None
-                } else {
-                    String::from_utf8(bytes).ok()
-                }
-            });
+        let base_blob = run_git_checked(git_dir, &["show", &spec]).ok();
+        let base_identity = base_blob
+            .as_deref()
+            .map(devmap_extract::source_identity_bytes);
+        let base_source_opt = base_blob.and_then(|bytes| {
+            if bytes.contains(&0) {
+                None
+            } else {
+                String::from_utf8(bytes).ok()
+            }
+        });
 
         #[cfg(feature = "parse")]
         let target_source_opt = read_target_file_text(git_dir, is_worktree, target, &rel_path);
@@ -8593,6 +10208,55 @@ pub(crate) fn collect_target_dirty_nodes(
             continue;
         };
 
+        // The spans in `rows` are byte offsets into the content the index
+        // read. The hunks are measured on the merge-base text, and where that
+        // is other bytes (the target branched from a commit older than the
+        // indexed one, or the index was built over an uncommitted edit) the
+        // stored spans name the wrong lines. The merge-base text's own
+        // extraction places the symbols there; without one, the file is
+        // marked whole.
+        let base_is_indexed_content = rows.first().map(|row| row.content_hash) == base_identity;
+        #[cfg(feature = "parse")]
+        let respanned = if base_is_indexed_content {
+            None
+        } else {
+            let on_base = parsed_pair.as_ref().and_then(|(base_ext, _)| {
+                crate::overlay::respan_stored_symbols_on_base(&rows, base_ext)
+            });
+            let Some(on_base) = on_base else {
+                insert_file_wide_nodes(
+                    lookup,
+                    &rel_path,
+                    &rows,
+                    &mut dirty,
+                    &mut declaration_changed,
+                    &mut node_symbols,
+                );
+                continue;
+            };
+            Some(on_base)
+        };
+        #[cfg(feature = "parse")]
+        let span_rows = respanned
+            .as_ref()
+            .map_or(&rows[..], |on_base| &on_base.placed[..]);
+        #[cfg(not(feature = "parse"))]
+        let span_rows = {
+            if !base_is_indexed_content {
+                insert_file_wide_nodes(
+                    lookup,
+                    &rel_path,
+                    &rows,
+                    &mut dirty,
+                    &mut declaration_changed,
+                    &mut node_symbols,
+                );
+                continue;
+            }
+            &rows[..]
+        };
+
+        cancel.check()?;
         let diff_bytes = if is_worktree {
             run_git_checked(
                 git_dir,
@@ -8647,8 +10311,32 @@ pub(crate) fn collect_target_dirty_nodes(
             continue;
         }
 
+        // A hunk on a merge-base symbol the index has no namesake for (the
+        // indexed commit renamed, moved or deleted it) has no row to land on.
+        // Dropping it would report two lanes that edit the same function as
+        // clean, so the file is marked whole instead.
+        #[cfg(feature = "parse")]
+        if let Some(on_base) = respanned.as_ref().filter(|r| !r.unplaced.is_empty()) {
+            let on_unplaced = crate::overlay::resolve_hunk_touched_symbols_detailed(
+                base_source,
+                &on_base.unplaced,
+                &hunks,
+            );
+            if !on_unplaced.matched.is_empty() {
+                insert_file_wide_nodes(
+                    lookup,
+                    &rel_path,
+                    &rows,
+                    &mut dirty,
+                    &mut declaration_changed,
+                    &mut node_symbols,
+                );
+                continue;
+            }
+        }
+
         let hunk_res =
-            crate::overlay::resolve_hunk_touched_symbols_detailed(base_source, &rows, &hunks);
+            crate::overlay::resolve_hunk_touched_symbols_detailed(base_source, span_rows, &hunks);
         if hunk_res.has_unparsed {
             insert_file_wide_nodes(
                 lookup,
@@ -8692,7 +10380,7 @@ pub(crate) fn collect_target_dirty_nodes(
                     target_source,
                     base_ext,
                     target_ext,
-                    &rows,
+                    span_rows,
                     &hunk_res.matched,
                 )
             } else {
@@ -8821,6 +10509,10 @@ pub(crate) fn verify_store_matches_base_sha(
 /// spans, parses added and modified files on-demand into delta symbols and call edges, and
 /// checks direct overlaps (including path-level add/add collisions) plus 1-hop caller/callee
 /// adjacency.
+///
+/// Answers under a flag nobody trips. A caller that can give up builds the
+/// engine itself: `StoreQueryEngine::new(store).with_cancel(cancel)
+/// .semantic_conflicts(..)` stops the per-file git loop when `cancel` trips.
 pub fn query_semantic_conflicts(
     repo_root: &Path,
     store: &Store,
@@ -8842,6 +10534,10 @@ pub(crate) fn query_semantic_conflicts_inner(
     limit: usize,
 ) -> Result<crate::overlay::SemanticConflictsReport> {
     let store = engine.store();
+    // The engine's own flag: the IPC dispatcher builds the engine with the
+    // request's `Cancel`, which the request timeout trips.
+    let cancel = engine.cancel();
+    cancel.check()?;
     let explicit_base = base_ref
         .map(str::trim)
         .filter(|s| !s.is_empty())
@@ -8945,8 +10641,8 @@ pub(crate) fn query_semantic_conflicts_inner(
     }
 
     let lookup = crate::overlay::CsrDigestLookup::from_reader(&csr_reader);
-    let col_a = collect_target_dirty_nodes(repo_root, store, &lookup, &base_sha, target_a)?;
-    let col_b = collect_target_dirty_nodes(repo_root, store, &lookup, &base_sha, target_b)?;
+    let col_a = collect_target_dirty_nodes(repo_root, store, &lookup, &base_sha, target_a, cancel)?;
+    let col_b = collect_target_dirty_nodes(repo_root, store, &lookup, &base_sha, target_b, cancel)?;
 
     #[cfg(feature = "parse")]
     let diagnostic_note: Option<String> = None;
@@ -8982,8 +10678,6 @@ mod tests {
     use super::*;
     #[cfg(feature = "parse")]
     use std::process::Command;
-    #[cfg(feature = "parse")]
-    use std::sync::atomic::{AtomicU64, Ordering};
     #[cfg(unix)]
     use std::sync::Arc;
 
@@ -9019,17 +10713,7 @@ mod tests {
     #[cfg(feature = "parse")]
     fn temp_repo_dir(tag: &str) -> PathBuf {
         hold_git_path_shared();
-        static NEXT: AtomicU64 = AtomicU64::new(1);
-        let id = NEXT.fetch_add(1, Ordering::Relaxed);
-        let dir = std::env::temp_dir().join(format!(
-            "devmap-stacked-test-{}-{}-{}",
-            tag,
-            std::process::id(),
-            id
-        ));
-        let _ = remove_readonly_tree(&dir);
-        fs::create_dir_all(&dir).unwrap();
-        dir
+        crate::testdir::create(&format!("stacked-{tag}"))
     }
 
     #[cfg(feature = "parse")]
@@ -9095,6 +10779,27 @@ mod tests {
     /// `"unknown"`, which a stacked base now refuses.
     #[cfg(feature = "parse")]
     fn index_tree(anchor: &Path, rels: &[&str]) {
+        index_tree_with_go_modules(anchor, rels, &[]);
+    }
+
+    #[cfg(feature = "parse")]
+    fn index_tree_with_go_modules(
+        anchor: &Path,
+        rels: &[&str],
+        go_modules: &[devmap_extract::GoModule],
+    ) {
+        index_tree_as(anchor, rels, go_modules, None);
+    }
+
+    /// [`index_tree_with_go_modules`] with the walk's refused-file count as
+    /// `devmap build` records it; `None` leaves discovery unmeasured.
+    #[cfg(feature = "parse")]
+    fn index_tree_as(
+        anchor: &Path,
+        rels: &[&str],
+        go_modules: &[devmap_extract::GoModule],
+        refused: Option<usize>,
+    ) {
         let db_path = store_path(anchor);
         fs::create_dir_all(db_path.parent().unwrap()).unwrap();
         let store = Store::open(&db_path).unwrap();
@@ -9107,15 +10812,25 @@ mod tests {
             })
             .collect();
         let mut resolver = devmap_resolve::Resolver::new();
+        resolver.index_go_modules(go_modules);
         resolver.index_extractions(&exts);
         let res = resolver.resolve_all(&exts).unwrap();
-        let analysis = devmap_analyze::analyze(&exts, &res);
+        let mut analysis = devmap_analyze::analyze(&exts, &res);
+        analysis.discovery_refused_files = refused;
+        // The stored inventory and the analysis's count are one measurement.
+        let discovery_refusals = refused.map(|count| {
+            assert_eq!(count, 0, "this fixture walks a tree with nothing to refuse");
+            Vec::new()
+        });
         store
             .save_generation_with_metadata(
                 &exts,
                 &res,
                 &analysis,
-                devmap_store::GenerationWriteOpts::default(),
+                devmap_store::GenerationWriteOpts {
+                    discovery_refusals,
+                    ..Default::default()
+                },
                 &git_head(anchor),
             )
             .unwrap();
@@ -9178,6 +10893,23 @@ mod tests {
         stacked.sync_worktree().unwrap();
         assert!(stacked.has_delta_changes());
         (root, stacked)
+    }
+
+    /// Seeding a lane that has changes of its own goes past the delta check and
+    /// takes each lock once: with one of them taken twice it would wait for
+    /// itself. The changes stay.
+    #[cfg(feature = "parse")]
+    #[test]
+    fn a_lane_with_changes_is_seeded_again() {
+        let (root, stacked) = dirty_stacked_lane("seed-again");
+        drop(stacked);
+        let (anchor, lane) = (root.join("anchor"), root.join("lane-1"));
+        assert!(stack_delta_path(lane.canonicalize().unwrap()).exists());
+        provision_stacked_worktree(&anchor, &lane).unwrap();
+        let mut stacked = StackedStore::open(&lane).unwrap();
+        stacked.sync_worktree().unwrap();
+        assert!(stacked.has_delta_changes());
+        let _ = remove_readonly_tree(&root);
     }
 
     /// The keyword page over a stacked store paired two independent
@@ -9635,6 +11367,43 @@ mod tests {
         let round: FileRecord =
             serde_json::from_str(&serde_json::to_string(&wide).unwrap()).unwrap();
         assert_eq!(round, wide);
+    }
+
+    /// A replaced base can get the inode number of one deleted before it, so the
+    /// lane sees its old inode with new times. Its bytes decide, as they do for
+    /// another inode. Writing the file in place makes that state on purpose.
+    #[cfg(all(feature = "parse", unix))]
+    #[test]
+    fn a_base_rewritten_under_its_inode_is_judged_by_its_bytes() {
+        let root = temp_repo_dir("same-inode");
+        let anchor = root.join("anchor");
+        seed_indexed_git_repo(&anchor);
+        let lane = add_lane(&anchor, &root, "lane");
+        let lease = provision_stacked_worktree(&anchor, &lane).unwrap();
+        let base = lease.base_sqlite_path();
+        let honest = fs::read(&base).unwrap();
+        let rewrite = |bytes: &[u8]| {
+            set_file_writable(&base).unwrap();
+            fs::write(&base, bytes).unwrap();
+            set_file_readonly(&base).unwrap();
+            let now = file_record(&File::open(&base).unwrap(), lease.base.sha256.clone()).unwrap();
+            assert_eq!((now.ino, now.dev), (lease.base.ino, lease.base.dev));
+            assert_ne!(now.mtime_ns, lease.base.mtime_ns);
+        };
+        rewrite(&honest);
+        StackedStore::open(&lane).expect("the admitted bytes open under a reused inode");
+
+        let mut changed = honest.clone();
+        *changed.last_mut().unwrap() ^= 0xff;
+        rewrite(&changed);
+        let err = StackedStore::open(&lane)
+            .map(|_| ())
+            .expect_err("changed bytes were opened");
+        assert!(
+            format!("{err:#}").contains("replaced or modified"),
+            "{err:#}"
+        );
+        let _ = remove_readonly_tree(&root);
     }
 
     #[cfg(feature = "parse")]
@@ -11069,7 +12838,7 @@ mod tests {
         fs::copy(store_path(&other), imp_dir.join("base.sqlite")).unwrap();
         set_file_readonly(&imp_dir.join("base.sqlite")).unwrap();
         // Same CSR as the donor's, so the impostor differs only in its graph and
-        // admission reaches the sha and key checks rather than a missing file.
+        // admission reaches the key check rather than a missing file.
         fs::copy(entry.join(BASE_CSR), imp_dir.join(BASE_CSR)).unwrap();
         set_file_readonly(&imp_dir.join(BASE_CSR)).unwrap();
         let mut forged = manifest.clone();
@@ -11080,18 +12849,20 @@ mod tests {
         )
         .unwrap();
         set_dir_mode(&imp_dir, 0o555).unwrap();
-        // The swap lands after publish returned `entry` and before admission.
+        // The swap lands after publish returned `entry` and before admission. The
+        // key is checked first and refuses it; an impostor with the donor's own key
+        // is `admission_refuses_changed_bytes_under_the_donors_own_key`.
         assert!(a2_swap(&entry, &imp_dir));
         // Held to the key publish computed (the entry's own manifest is never
         // read), the impostor's graph is refused.
-        let err = match admit_shared_blob(&entry, &key, &manifest) {
+        let err = match admit_shared_blob(&entry, &key, &manifest, None) {
             Ok(_) => panic!("an impostor swapped in after publish was admitted"),
             Err(err) => format!("{err:#}"),
         };
         assert!(err.contains("generation"), "unexpected refusal: {err}");
         // Even when the sha is the impostor's own, its generation, HEAD and root
         // are not the donor's.
-        let err = match admit_shared_blob(&entry, &key, &forged) {
+        let err = match admit_shared_blob(&entry, &key, &forged, None) {
             Ok(_) => panic!("an impostor with a self-consistent sha was admitted"),
             Err(err) => format!("{err:#}"),
         };
@@ -11109,7 +12880,7 @@ mod tests {
         set_file_readonly(&imp_dir.join(BASE_CSR)).unwrap();
         set_dir_mode(&imp_dir, 0o555).unwrap();
         assert!(a2_swap(&entry, &imp_dir));
-        let err = match admit_shared_blob(&entry, &key, &manifest) {
+        let err = match admit_shared_blob(&entry, &key, &manifest, None) {
             Ok(_) => {
                 panic!("an entry whose manifest still describes the honest bytes was admitted")
             }
@@ -11932,6 +13703,135 @@ mod tests {
         let _ = remove_readonly_tree(&root);
     }
 
+    /// The key says which build a store came from, not that its bytes are the
+    /// published ones: a store changed after publish keeps generation, `HEAD`,
+    /// root and epoch. Only the sha256 tells them apart, for the CSR as well.
+    #[cfg(all(feature = "parse", unix))]
+    #[test]
+    fn admission_refuses_changed_bytes_under_the_donors_own_key() {
+        let root = temp_repo_dir("admit-same-key");
+        let anchor = root.join("anchor");
+        seed_indexed_git_repo(&anchor);
+        let (entry, manifest) = publish_base_snapshot(&anchor).unwrap();
+        let key = BaseKey::of_manifest(&manifest).unwrap();
+        let admit = || {
+            admit_shared_blob(&entry, &key, &manifest, None)
+                .map(|_| ())
+                .map_err(|e| format!("{e:#}"))
+        };
+        admit().expect("an honest entry is admitted");
+
+        let sqlite = entry.join(BASE_SQLITE);
+        let honest = fs::read(&sqlite).unwrap();
+        make_tree_writable(&entry);
+        set_file_writable(&sqlite).unwrap();
+        {
+            let conn = rusqlite::Connection::open(&sqlite).unwrap();
+            conn.execute_batch("CREATE TABLE planted (x);").unwrap();
+        }
+        set_file_readonly(&sqlite).unwrap();
+        // The changed store still answers for the donor's key.
+        let store = Store::open_immutable_snapshot(&sqlite, None).unwrap();
+        check_store_holds_key(&store, &key, "the changed store").expect("the key still matches");
+        drop(store);
+        let err = admit().expect_err("changed bytes under the donor's key were admitted");
+        assert!(
+            err.contains("base.sqlite of") && err.contains("sha256 check"),
+            "{err}"
+        );
+
+        set_file_writable(&sqlite).unwrap();
+        fs::write(&sqlite, &honest).unwrap();
+        set_file_readonly(&sqlite).unwrap();
+        let csr = entry.join(BASE_CSR);
+        set_file_readonly(&csr).unwrap();
+        admit().expect("the published bytes are admitted again");
+
+        assert!(manifest.csr_sha256.is_some(), "the fixture publishes a CSR");
+        let mut bytes = fs::read(&csr).unwrap();
+        *bytes.last_mut().unwrap() ^= 1;
+        set_file_writable(&csr).unwrap();
+        fs::write(&csr, &bytes).unwrap();
+        set_file_readonly(&csr).unwrap();
+        let err = admit().expect_err("a changed CSR was admitted");
+        assert!(
+            err.contains("base.sqlite.csr of") && err.contains("sha256 check"),
+            "{err}"
+        );
+        let _ = remove_readonly_tree(&root);
+    }
+
+    /// Hashing reads the whole base, so a lane does it before it takes the bases
+    /// lock: under the lock, lanes set up together would hash one after another
+    /// and the last ones would run out of [`BASES_LOCK_WAIT`].
+    #[cfg(all(feature = "parse", unix))]
+    #[test]
+    fn a_lane_hashes_a_published_base_without_holding_the_bases_lock() {
+        let root = temp_repo_dir("hash-unlocked");
+        let anchor = root.join("anchor");
+        seed_indexed_git_repo(&anchor);
+        let first = add_lane(&anchor, &root, "lane-1");
+        let second = add_lane(&anchor, &root, "lane-2");
+        let lease = provision_stacked_worktree(&anchor, &first).unwrap();
+
+        HASHED_BYTES.with(|hashed| hashed.set((0, 0)));
+        let again = provision_stacked_worktree(&anchor, &second).unwrap();
+        let (locked, free) = HASHED_BYTES.with(std::cell::Cell::get);
+        assert_eq!(again.base, lease.base, "both lanes stand on one base");
+        let csr = again.csr.as_ref().expect("the fixture publishes a CSR");
+        assert_eq!(free, again.base.len + csr.len, "each file is hashed once");
+        assert_eq!(locked, 0, "bytes were hashed under the bases lock");
+        let _ = remove_readonly_tree(&root);
+    }
+
+    /// A hash made without the lock speaks for the file it read, not for the one
+    /// admission finds: the same bytes in place are not read again, changed bytes
+    /// of the same length are.
+    #[cfg(all(feature = "parse", unix))]
+    #[test]
+    fn an_earlier_hash_does_not_admit_bytes_changed_after_it() {
+        let root = temp_repo_dir("hash-stale");
+        let anchor = root.join("anchor");
+        seed_indexed_git_repo(&anchor);
+        let (entry, manifest) = publish_base_snapshot(&anchor).unwrap();
+        let key = BaseKey::of_manifest(&manifest).unwrap();
+        let common = registered_common_git_dir(&anchor.canonicalize().unwrap()).unwrap();
+        let hashed = hash_pointed_base(&common, &key.source_repo_root).expect("the base is hashed");
+        let admit = |hashed: &AdmittedBase| {
+            HASHED_BYTES.with(|bytes| bytes.set((0, 0)));
+            let admitted = admit_shared_blob(&entry, &key, &manifest, Some(hashed));
+            let (locked, free) = HASHED_BYTES.with(std::cell::Cell::get);
+            (admitted.map_err(|e| format!("{e:#}")), locked + free)
+        };
+        let (admitted, read) = admit(&hashed);
+        assert_eq!(admitted.unwrap(), hashed);
+        assert_eq!(read, 0, "an unchanged base was hashed twice");
+
+        // Byte 80 of a SQLite header is reserved: the changed store still opens.
+        for name in [BASE_CSR, BASE_SQLITE] {
+            let path = entry.join(name);
+            let mut bytes = fs::read(&path).unwrap();
+            bytes[80] ^= 1;
+            make_tree_writable(&entry);
+            set_file_writable(&path).unwrap();
+            fs::write(&path, &bytes).unwrap();
+            for sealed in [BASE_SQLITE, BASE_CSR] {
+                set_file_readonly(&entry.join(sealed)).unwrap();
+            }
+            let (admitted, _) = admit(&hashed);
+            let err = admitted.expect_err("changed bytes were admitted on an earlier hash");
+            assert!(
+                err.contains(&format!("{name} of")) && err.contains("sha256 check"),
+                "{name}: {err}"
+            );
+            assert!(
+                hash_pointed_base(&common, &key.source_repo_root).is_none(),
+                "{name}: wrong bytes were given a record"
+            );
+        }
+        let _ = remove_readonly_tree(&root);
+    }
+
     /// Admission is through descriptors: an entry that is writable, carries a
     /// SQLite sidecar, or has a CSR its manifest does not record is refused.
     #[cfg(all(feature = "parse", unix))]
@@ -11943,7 +13843,7 @@ mod tests {
         let (entry, manifest) = publish_base_snapshot(&anchor).unwrap();
         let key = BaseKey::of_manifest(&manifest).unwrap();
         let admit = || {
-            admit_shared_blob(&entry, &key, &manifest)
+            admit_shared_blob(&entry, &key, &manifest, None)
                 .map(|_| ())
                 .map_err(|e| format!("{e:#}"))
         };
@@ -13324,6 +15224,10 @@ mod tests {
             "full-engine-surfaces",
             &[
                 (
+                    "Cargo.toml",
+                    "[package]\nname = \"surfaces\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+                ),
+                (
                     "src/db.rs",
                     "pub fn run_query() -> i32 { 42 }\npub fn legacy_literal_holder() -> &'static str { \"OLD_SECRET_TAG\" }\n",
                 ),
@@ -13348,17 +15252,17 @@ mod tests {
 
         fs::write(
             lane.join("src/db.rs"),
-            "// header comment shifting spans\npub fn run_query() -> i32 { 99 }\npub fn stream_rows() -> i32 {\n    let _tag = \"LIVE_DELTA_LITERAL\";\n    run_query() + soon_called()\n}\n",
+            "// header comment shifting spans\npub fn run_query() -> i32 { 99 }\npub fn stream_rows() -> i32 {\n    let _tag = \"LIVE_DELTA_LITERAL\";\n    run_query() + crate::dead_mod::soon_called()\n}\n",
         )
         .unwrap();
         fs::write(
             lane.join("src/api.rs"),
-            "use crate::db;\npub fn serve_stream() -> i32 {\n    stream_rows()\n}\n",
+            "use crate::db;\npub fn serve_stream() -> i32 {\n    db::stream_rows()\n}\n",
         )
         .unwrap();
         fs::write(
             lane.join("tests/smoke.rs"),
-            "#[test]\nfn test_handle_req() {\n    let _ = handle_req();\n}\n\n#[test]\nfn test_stream_pipeline() {\n    let _ = serve_stream();\n}\n",
+            "#[test]\nfn test_handle_req() {\n    let _ = handle_req();\n}\n\n#[test]\nfn test_stream_pipeline() {\n    let _ = surfaces::api::serve_stream();\n}\n",
         )
         .unwrap();
         fs::remove_file(lane.join("src/obsolete.rs")).unwrap();
@@ -13970,6 +15874,149 @@ mod tests {
         let _ = remove_readonly_tree(&root);
     }
 
+    /// A discovery refusal the base build recorded still limits the dirty
+    /// lane's dead-code analysis after an edit to an unrelated file, stops
+    /// being charged once the lane deletes the refused path, and a base that
+    /// never measured discovery is not reported as measured.
+    #[cfg(all(feature = "parse", unix))]
+    #[test]
+    fn dead_over_a_dirty_lane_keeps_the_base_discovery_refusals() {
+        let ring_v2 = "fn helper() -> i32 { 2 }\npub fn entry() -> i32 { helper() }\n";
+        for measured in [true, false] {
+            let root = temp_repo_dir("dead-keeps-discovery");
+            let anchor = root.join("anchor");
+            fs::create_dir_all(anchor.join("src")).unwrap();
+            let ring = "fn helper() -> i32 { 1 }\npub fn entry() -> i32 { helper() }\n";
+            fs::write(anchor.join("src/ring.rs"), ring).unwrap();
+            fs::write(
+                anchor.join("src/user.rs"),
+                "fn caller() -> i32 { entry() }\n",
+            )
+            .unwrap();
+            // A source path whose bytes live outside the repository: discovery
+            // refuses it, so no extraction ever covers it. The unmeasured base
+            // has no such path: a donor whose stored inventory disagrees with
+            // its tree is refused before a lane exists.
+            if measured {
+                fs::write(root.join("outside.rs"), "fn hidden() -> i32 { 0 }\n").unwrap();
+                std::os::unix::fs::symlink(root.join("outside.rs"), anchor.join("src/escape.rs"))
+                    .unwrap();
+            }
+            commit_all(&anchor);
+
+            // Index as a build that walked the tree and refused one file, or
+            // (unmeasured) as a caller that supplied its own corpus.
+            let scanned = devmap_extract::scan_tree_hashes(&anchor).unwrap();
+            let manifests = devmap_extract::collect_project_manifests(&anchor).unwrap();
+            let inventory = devmap_store::DiscoveryInventory::of(&scanned.report, &manifests);
+            assert_eq!(
+                inventory.refusals.len(),
+                usize::from(measured),
+                "{inventory:?}"
+            );
+            if measured {
+                assert_eq!(inventory.refusals[0].path, "src/escape.rs");
+            }
+            let db_path = store_path(&anchor);
+            fs::create_dir_all(db_path.parent().unwrap()).unwrap();
+            {
+                let store = Store::open(&db_path).unwrap();
+                store
+                    .bind_repo_root(&anchor.canonicalize().unwrap())
+                    .unwrap();
+                let exts: Vec<_> = ["src/ring.rs", "src/user.rs"]
+                    .iter()
+                    .map(|rel| {
+                        devmap_extract::extract_file(
+                            rel,
+                            &fs::read_to_string(anchor.join(rel)).unwrap(),
+                        )
+                    })
+                    .collect();
+                let mut resolver = devmap_resolve::Resolver::new();
+                resolver.index_extractions(&exts);
+                let res = resolver.resolve_all(&exts).unwrap();
+                let (analysis, opts) = if measured {
+                    (
+                        devmap_analyze::analyze_with_discovery(&exts, &res, inventory.coverage()),
+                        devmap_store::GenerationWriteOpts {
+                            discovery_refusals: Some(inventory.refusals.clone()),
+                            over_limit: Some(inventory.over_limit.clone()),
+                            ..Default::default()
+                        },
+                    )
+                } else {
+                    (
+                        devmap_analyze::analyze(&exts, &res),
+                        devmap_store::GenerationWriteOpts::default(),
+                    )
+                };
+                store
+                    .save_generation_with_metadata(&exts, &res, &analysis, opts, &git_head(&anchor))
+                    .unwrap();
+                let _ = store.write_latest_csr_sidecar().unwrap();
+                assert_eq!(
+                    store.latest_discovery_inventory().unwrap().refusals.len(),
+                    usize::from(measured)
+                );
+            }
+            let lane = add_lane(&anchor, &root, "lane");
+            provision_stacked_worktree(&anchor, &lane).unwrap();
+
+            fs::write(lane.join("src/ring.rs"), ring_v2).unwrap();
+            a3_sync(&lane);
+
+            let dirty = StackedStore::open(&lane).unwrap();
+            assert!(dirty.has_delta_changes());
+            let coverage = dirty.merged_discovery_coverage().unwrap();
+            let page = dirty
+                .dead_page(10, &crate::Cancel::new())
+                .unwrap()
+                .expect("dirty dead page");
+            let analysis = page.analysis.expect("dirty analysis disclosure");
+            if measured {
+                assert_eq!(coverage.refused_files(), Some(1));
+                assert!(
+                    matches!(
+                        analysis.status,
+                        devmap_analyze::model::AnalysisStatus::Partial { .. }
+                    ),
+                    "the base's discovery refusal must keep the analysis partial: {:?}",
+                    analysis.status
+                );
+                assert_eq!(
+                    analysis.partial_causes.and_then(|c| c.discovery_refused),
+                    Some(1)
+                );
+            } else {
+                assert_eq!(
+                    coverage.refused_files(),
+                    None,
+                    "a base that never walked must not read as measured"
+                );
+                assert_eq!(
+                    analysis.partial_causes.and_then(|c| c.discovery_refused),
+                    None
+                );
+            }
+            drop(dirty);
+
+            // A refused path the lane deletes is no longer a hole in the corpus.
+            if measured {
+                let mut writer = StackedStore::open(&lane).unwrap();
+                writer.record_deleted_file("src/escape.rs").unwrap();
+                assert_eq!(
+                    writer.merged_discovery_coverage().unwrap().refused_files(),
+                    Some(0),
+                    "measured, and nothing left refused"
+                );
+                drop(writer);
+            }
+
+            let _ = remove_readonly_tree(&root);
+        }
+    }
+
     #[cfg(all(feature = "parse", unix))]
     #[test]
     fn clones_over_a_dirty_lane_matches_cold_unsigned_and_groups_after_edits_and_deletions() {
@@ -14047,6 +16094,136 @@ mod tests {
             stacked_report.groups.items.len(),
             cold_report.groups.items.len()
         );
+        let _ = remove_readonly_tree(&root);
+    }
+
+    #[cfg(all(feature = "parse", unix))]
+    const API_IMPACT_SERVER: &str = "const express = require('express');\nconst app = express();\nfunction listItems(req, res) {\n  res.json({ items: [] });\n}\napp.get('/api/items', listItems);\n";
+
+    /// An unclosed type literal: the file parses with an error region.
+    #[cfg(all(feature = "parse", unix))]
+    const API_IMPACT_PARSE_GAP: &str = "type R<T> = { a: T;\nexport function AuthProvider() { return null; }\nexport function useAuth() { return 1; }\n";
+
+    #[cfg(all(feature = "parse", unix))]
+    fn lane_api_impact(lane: &Path) -> serde_json::Value {
+        let stacked = StackedStore::open(lane).unwrap();
+        let graph = crate::graph_core_for_stacked(&stacked).unwrap();
+        crate::api_routes::api_impact_from_stacked(
+            stacked.worktree_root(),
+            &stacked,
+            &graph,
+            &crate::api_routes::ScanBudget::default(),
+            "/api/items",
+        )
+    }
+
+    /// A lane bands a route nothing calls on its own coverage, not only the
+    /// base's: a dirty file with a parse gap, or an edit the delta has not
+    /// ingested, withholds `none_observed`; a cleanly parsed dirty file does not.
+    #[cfg(all(feature = "parse", unix))]
+    #[test]
+    fn api_impact_on_a_lane_bands_on_the_lanes_own_parse_gaps_and_unsynced_edits() {
+        let (root, _anchor, lane) = lane_over(
+            "api-impact-lane-gap",
+            &[
+                ("server.js", API_IMPACT_SERVER),
+                ("client.js", "function render() { return 1; }\n"),
+            ],
+        );
+
+        let clean = lane_api_impact(&lane);
+        assert_eq!(clean["found"], true, "{clean}");
+        assert_eq!(clean["risk"], "none_observed", "{clean}");
+
+        // On disk, not in the delta: the graph is behind the tree.
+        fs::write(
+            lane.join("extra.ts"),
+            "export function extra() { return 2; }\n",
+        )
+        .unwrap();
+        let unsynced = lane_api_impact(&lane);
+        assert_eq!(unsynced["risk"], "unknown", "{unsynced}");
+        assert!(
+            unsynced["risk_reason"]
+                .as_str()
+                .is_some_and(|r| r.contains("1 edited file(s) are not in the stacked delta yet")),
+            "{unsynced}"
+        );
+
+        // Synced and cleanly parsed: the scan and the corpus are both complete.
+        a3_sync(&lane);
+        let synced = lane_api_impact(&lane);
+        assert_eq!(synced["risk"], "none_observed", "{synced}");
+
+        fs::write(lane.join("Auth.tsx"), API_IMPACT_PARSE_GAP).unwrap();
+        a3_sync(&lane);
+        let gapped = lane_api_impact(&lane);
+        assert_eq!(gapped["scan"]["complete"], true, "{gapped}");
+        assert_eq!(gapped["risk"], "unknown", "{gapped}");
+        assert!(
+            gapped["risk_reason"]
+                .as_str()
+                .is_some_and(|r| r.contains("the analysis is partial")),
+            "{gapped}"
+        );
+        assert!(
+            gapped["walk_incomplete"]
+                .as_str()
+                .is_some_and(|r| r.contains("the analysis is partial")),
+            "{gapped}"
+        );
+        assert!(
+            gapped["honesty"]["caveats"]
+                .as_array()
+                .is_some_and(|caveats| caveats.iter().any(|c| c["category"] == "parse_failure")),
+            "{gapped}"
+        );
+
+        // Repaired in the lane: the gap does not linger.
+        fs::write(
+            lane.join("Auth.tsx"),
+            "export function useAuth() { return 1; }\n",
+        )
+        .unwrap();
+        a3_sync(&lane);
+        let repaired = lane_api_impact(&lane);
+        assert_eq!(repaired["risk"], "none_observed", "{repaired}");
+
+        let _ = remove_readonly_tree(&root);
+    }
+
+    /// A lane over a partially analysed base carries the base's caveat, with
+    /// and without a delta of its own.
+    #[cfg(all(feature = "parse", unix))]
+    #[test]
+    fn api_impact_on_a_lane_over_a_partial_base_is_unknown() {
+        let (root, _anchor, lane) = lane_over(
+            "api-impact-partial-base",
+            &[
+                ("server.js", API_IMPACT_SERVER),
+                ("Auth.tsx", API_IMPACT_PARSE_GAP),
+            ],
+        );
+        let assert_partial = |impact: &serde_json::Value| {
+            assert_eq!(impact["risk"], "unknown", "{impact}");
+            assert!(
+                impact["risk_reason"]
+                    .as_str()
+                    .is_some_and(|r| r.contains("the analysis is partial")),
+                "{impact}"
+            );
+            assert!(impact["walk_incomplete"].is_string(), "{impact}");
+        };
+        assert_partial(&lane_api_impact(&lane));
+
+        fs::write(
+            lane.join("extra.ts"),
+            "export function extra() { return 2; }\n",
+        )
+        .unwrap();
+        a3_sync(&lane);
+        assert_partial(&lane_api_impact(&lane));
+
         let _ = remove_readonly_tree(&root);
     }
 
@@ -14249,6 +16426,7 @@ mod tests {
         for _ in 0..RUNS {
             let started = std::time::Instant::now();
             let merged = merge_generation_edges(
+                Path::new(env!("CARGO_MANIFEST_DIR")),
                 &base_index,
                 &overlay,
                 &base,
@@ -15215,6 +17393,90 @@ mod tests {
 
     #[cfg(feature = "parse")]
     #[test]
+    fn file_edges_uses_adjacency_runs_without_counting_self_edges_as_inbound() {
+        let root = temp_repo_dir("file-edges-adjacency");
+        let anchor = root.join("anchor");
+        fs::create_dir_all(anchor.join("src")).unwrap();
+        fs::write(
+            anchor.join("src/callee.rs"),
+            "pub fn target_helper() -> i32 { 7 }\n",
+        )
+        .unwrap();
+        fs::write(
+            anchor.join("src/caller.rs"),
+            "use crate::callee::target_helper;\npub fn entry() -> i32 { target_helper() }\n",
+        )
+        .unwrap();
+        run_git_ok(&anchor, &["init", "-b", "main"]);
+        run_git_ok(&anchor, &["add", "."]);
+        run_git_ok(&anchor, &["commit", "-m", "init"]);
+        index_tree(&anchor, &["src/callee.rs", "src/caller.rs"]);
+
+        let lane = add_lane(&anchor, &root, "lane");
+        provision_stacked_worktree(&anchor, &lane).unwrap();
+        fs::write(
+            lane.join("src/caller.rs"),
+            concat!(
+                "use crate::callee::target_helper;\n",
+                "fn local_step() -> i32 { 1 }\n",
+                "pub fn entry() -> i32 { local_step() + target_helper() }\n",
+            ),
+        )
+        .unwrap();
+        let mut stacked = StackedStore::open(&lane).unwrap();
+        stacked.sync_worktree().unwrap();
+        assert!(stacked.has_delta_changes());
+        let cancel = crate::cancel::Cancel::new();
+
+        let caller = stacked
+            .file_edges("src/caller.rs", 0.0, &cancel)
+            .unwrap()
+            .expect("caller file edges");
+        assert!(
+            caller
+                .edges
+                .iter()
+                .any(|e| e.target_file == "src/caller.rs" && e.edge_kind == "Calls"),
+            "the fixture must hold an intra-file edge, reported outbound: {:#?}",
+            caller.edges
+        );
+        assert_eq!(
+            caller.inbound_edges, 0,
+            "intra-file edges must not be counted as inbound"
+        );
+        let callee = stacked
+            .file_edges("src/callee.rs", 0.0, &cancel)
+            .unwrap()
+            .expect("callee file edges");
+        assert!(
+            callee.inbound_edges >= 1,
+            "callee.rs must count the call from caller.rs"
+        );
+
+        // The runs must select exactly what a scan of every edge selects.
+        let (_, index) = stacked.generation_edges_with_id(&cancel).unwrap().unwrap();
+        for path in ["src/caller.rs", "src/callee.rs"] {
+            for min_confidence in [0.0, 0.9, 1.0] {
+                let answer = stacked
+                    .file_edges(path, min_confidence, &cancel)
+                    .unwrap()
+                    .unwrap();
+                let admitted =
+                    || (0..index.len() as u32).filter(|&id| index.admits(id, min_confidence));
+                let outbound = admitted().filter(|&id| index.source_file(id) == path);
+                let inbound = admitted()
+                    .filter(|&id| index.source_file(id) != path && index.target_file(id) == path);
+                assert_eq!(answer.edges.len(), outbound.count(), "{path}");
+                assert!(answer.edges.iter().all(|e| e.source_file == path));
+                assert_eq!(answer.inbound_edges, inbound.count(), "{path}");
+            }
+        }
+
+        let _ = remove_readonly_tree(&root);
+    }
+
+    #[cfg(feature = "parse")]
+    #[test]
     fn single_file_unique_global_is_dropped_when_base_declares_namesake() {
         let root = temp_repo_dir("unique-global-shadow");
         let anchor = root.join("anchor");
@@ -15572,6 +17834,568 @@ mod tests {
 
         stacked.clear_reverted_file("src/limits.rs").unwrap();
         assert_overlay_matches_fresh(&lane, &stacked, "step 6: single-file clear");
+
+        let _ = remove_readonly_tree(&root);
+    }
+
+    /// The merged edges of `stacked` under an explicit neighbour cap.
+    #[cfg(feature = "parse")]
+    fn merged_edges_with_cap(stacked: &StackedStore, cap: usize) -> Vec<StoredEdge> {
+        let (generation, base_index) = stacked
+            .base_store()
+            .generation_edges_with_id()
+            .unwrap()
+            .unwrap();
+        merge_generation_edges_with_cap(
+            &stacked.worktree_root,
+            &base_index,
+            stacked.overlay(),
+            stacked.base_store(),
+            generation,
+            cap,
+            &crate::cancel::Cancel::new(),
+        )
+        .unwrap()
+        .stored_edges()
+    }
+
+    /// `(target file, source symbol, target symbol, kind)` of the cross-file
+    /// `References`, `Extends` and `Implements` edges leaving `file`.
+    #[cfg(feature = "parse")]
+    fn cross_file_use_edges(
+        edges: &[StoredEdge],
+        file: &str,
+    ) -> BTreeSet<(String, String, String, String)> {
+        edges
+            .iter()
+            .filter(|e| {
+                e.source_file == file
+                    && e.target_file != file
+                    && matches!(
+                        e.edge_kind.as_str(),
+                        "References" | "Extends" | "Implements"
+                    )
+            })
+            .map(|e| {
+                (
+                    e.target_file.clone(),
+                    e.source_symbol.clone(),
+                    e.target_symbol.clone(),
+                    e.edge_kind.clone(),
+                )
+            })
+            .collect()
+    }
+
+    #[cfg(feature = "parse")]
+    #[test]
+    fn dirty_file_neighborhood_references_match_cold_resolver_parity() {
+        let root = temp_repo_dir("neighborhood-ref-parity");
+        let anchor = root.join("anchor");
+        fs::create_dir_all(anchor.join("pkg")).unwrap();
+        fs::create_dir_all(anchor.join("src")).unwrap();
+
+        let py_models = concat!(
+            "class GatesConfig:\n",
+            "    @property\n",
+            "    def enabled(self) -> bool:\n",
+            "        return True\n",
+        );
+        let py_cmd = "def baseline():\n    return 1\n";
+        let py_use_v1 = "def run():\n    return 0\n";
+        let rs_models = concat!(
+            "pub struct Item;\n",
+            "impl Item {\n",
+            "    pub fn score(&self) -> i32 { 42 }\n",
+            "}\n",
+        );
+        let rs_use_v1 = "pub fn run_rs() -> i32 { 0 }\n";
+
+        fs::write(anchor.join("pkg/models.py"), py_models).unwrap();
+        fs::write(anchor.join("pkg/cmd.py"), py_cmd).unwrap();
+        fs::write(anchor.join("pkg/use.py"), py_use_v1).unwrap();
+        fs::write(anchor.join("src/models.rs"), rs_models).unwrap();
+        fs::write(anchor.join("src/use_item.rs"), rs_use_v1).unwrap();
+
+        run_git_ok(&anchor, &["init", "-b", "main"]);
+        run_git_ok(&anchor, &["add", "."]);
+        run_git_ok(&anchor, &["commit", "-m", "init"]);
+        index_tree(
+            &anchor,
+            &[
+                "pkg/models.py",
+                "pkg/cmd.py",
+                "pkg/use.py",
+                "src/models.rs",
+                "src/use_item.rs",
+            ],
+        );
+
+        let lane = add_lane(&anchor, &root, "lane");
+        provision_stacked_worktree(&anchor, &lane).unwrap();
+
+        let py_use_v2 = concat!(
+            "from pkg.models import GatesConfig\n",
+            "from pkg import cmd\n",
+            "\n",
+            "def run():\n",
+            "    cfg = GatesConfig()\n",
+            "    flag = cfg.enabled\n",
+            "    fn_ref = cmd.baseline\n",
+            "    return (flag, fn_ref)\n",
+        );
+        let rs_use_v2 = concat!(
+            "use crate::models::Item;\n",
+            "\n",
+            "pub fn run_rs(items: Vec<Item>) -> Vec<i32> {\n",
+            "    items.iter().map(Item::score).collect()\n",
+            "}\n",
+        );
+        fs::write(lane.join("pkg/use.py"), py_use_v2).unwrap();
+        fs::write(lane.join("src/use_item.rs"), rs_use_v2).unwrap();
+
+        let mut stacked = StackedStore::open(&lane).unwrap();
+        stacked.sync_worktree().unwrap();
+
+        STACKED_MERGE_FULL_FALLBACKS.with(|c| c.set(0));
+        let (_, merged) = stacked
+            .generation_edges_with_id(&crate::cancel::Cancel::new())
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            STACKED_MERGE_FULL_FALLBACKS.with(|c| c.get()),
+            0,
+            "the delta lane, not the full fallback, must answer"
+        );
+        let stacked_refs_for = |file: &str| -> BTreeSet<(String, String, String, String)> {
+            merged
+                .stored_edges()
+                .into_iter()
+                .filter(|e| e.source_file == file && e.edge_kind == "References")
+                .map(|e| {
+                    (
+                        e.source_file,
+                        e.target_file,
+                        e.source_symbol,
+                        e.target_symbol,
+                    )
+                })
+                .collect()
+        };
+
+        // Cold `devmap_resolve::Resolver` run over the exact same post-edit files.
+        let cold_extractions = vec![
+            devmap_extract::extract_file("pkg/models.py", py_models),
+            devmap_extract::extract_file("pkg/cmd.py", py_cmd),
+            devmap_extract::extract_file("pkg/use.py", py_use_v2),
+            devmap_extract::extract_file("src/models.rs", rs_models),
+            devmap_extract::extract_file("src/use_item.rs", rs_use_v2),
+        ];
+        let mut cold_resolver = devmap_resolve::Resolver::new();
+        cold_resolver.index_extractions(&cold_extractions);
+        let cold_res = cold_resolver.resolve_all(&cold_extractions).unwrap();
+        let cold_refs_for = |file: &str| -> BTreeSet<(String, String, String, String)> {
+            cold_res
+                .edges
+                .iter()
+                .filter(|e| e.source_file == file && e.edge_kind == EdgeKind::References)
+                .map(|e| {
+                    (
+                        e.source_file.clone(),
+                        e.target_file.clone(),
+                        e.source_symbol.clone(),
+                        e.target_symbol.clone(),
+                    )
+                })
+                .collect()
+        };
+
+        for file in ["pkg/use.py", "src/use_item.rs"] {
+            let cold = cold_refs_for(file);
+            assert!(
+                cold.iter()
+                    .any(|(_, target_file, _, _)| target_file != file),
+                "cold build should emit cross-file References from {file}: {cold:#?}"
+            );
+            assert_eq!(
+                stacked_refs_for(file),
+                cold,
+                "stacked References from {file} must match the cold resolver"
+            );
+        }
+
+        let _ = remove_readonly_tree(&root);
+    }
+
+    #[cfg(feature = "parse")]
+    #[test]
+    fn two_dirty_files_refactor_and_tombstone_safety() {
+        let root = temp_repo_dir("two-dirty-refactor");
+        let anchor = root.join("anchor");
+        fs::create_dir_all(anchor.join("src")).unwrap();
+
+        fs::write(
+            anchor.join("src/models.rs"),
+            "pub struct OldModel;\nimpl OldModel { pub fn old_score(&self) -> i32 { 1 } }\n",
+        )
+        .unwrap();
+        fs::write(
+            anchor.join("src/removed.rs"),
+            "pub struct Gone;\nimpl Gone { pub fn ping(&self) -> i32 { 2 } }\n",
+        )
+        .unwrap();
+        fs::write(
+            anchor.join("src/consumer.rs"),
+            "use crate::models::OldModel;\nuse crate::removed::Gone;\npub fn f(m: Vec<OldModel>, g: Vec<Gone>) { let _ = m.iter().map(OldModel::old_score); let _ = g.iter().map(Gone::ping); }\n",
+        )
+        .unwrap();
+
+        run_git_ok(&anchor, &["init", "-b", "main"]);
+        run_git_ok(&anchor, &["add", "."]);
+        run_git_ok(&anchor, &["commit", "-m", "init"]);
+        index_tree(
+            &anchor,
+            &["src/models.rs", "src/removed.rs", "src/consumer.rs"],
+        );
+
+        let lane = add_lane(&anchor, &root, "lane");
+        provision_stacked_worktree(&anchor, &lane).unwrap();
+
+        // Refactor across two dirty files + tombstone `src/removed.rs`.
+        fs::write(
+            lane.join("src/models.rs"),
+            "pub struct NewModel;\nimpl NewModel { pub fn new_score(&self) -> i32 { 9 } }\n",
+        )
+        .unwrap();
+        fs::remove_file(lane.join("src/removed.rs")).unwrap();
+        fs::write(
+            lane.join("src/consumer.rs"),
+            "use crate::models::NewModel;\npub fn f(m: Vec<NewModel>) -> Vec<i32> { m.iter().map(NewModel::new_score).collect() }\n",
+        )
+        .unwrap();
+
+        let mut stacked = StackedStore::open(&lane).unwrap();
+        stacked.sync_worktree().unwrap();
+
+        // Through the delta lane directly: three files with two dirty would
+        // otherwise be free to take the full-resolver fallback.
+        let edges = merged_edges_with_cap(&stacked, DEFAULT_NEIGHBORHOOD_CAP);
+        assert!(
+            edges.iter().any(|e| e.source_file == "src/consumer.rs"
+                && e.target_file == "src/models.rs"
+                && e.edge_kind == "References"
+                && e.target_symbol.contains("new_score")),
+            "dirty consumer must resolve updated dirty neighbor symbol: {edges:#?}"
+        );
+        assert!(
+            !edges.iter().any(|e| e.target_file == "src/removed.rs"
+                || e.target_symbol.contains("OldModel")
+                || e.target_symbol.contains("Gone")),
+            "tombstoned file and replaced base symbols must never leak: {edges:#?}"
+        );
+
+        let _ = remove_readonly_tree(&root);
+    }
+
+    #[cfg(all(feature = "parse", unix))]
+    #[test]
+    fn unmodified_importer_of_dirty_file_keeps_cross_file_use_edges() {
+        let (root, _anchor, lane) = lane_over(
+            "neighborhood-importer",
+            &[
+                (
+                    "src/base.ts",
+                    "export class Base { ping(): number { return 1; } }\nexport interface Shape { area(): number; }\n",
+                ),
+                (
+                    "src/dep.ts",
+                    "export function helper(): number { return 1; }\n",
+                ),
+                (
+                    "src/importer.ts",
+                    concat!(
+                        "import { helper } from './dep';\n",
+                        "import { Base, Shape } from './base';\n",
+                        "export class Impl extends Base implements Shape {\n",
+                        "  area(): number { return helper(); }\n",
+                        "}\n",
+                        "export function measure(s: Shape): number { return s.area(); }\n",
+                    ),
+                ),
+                ("src/f1.ts", "export function f1(): number { return 1; }\n"),
+                ("src/f2.ts", "export function f2(): number { return 2; }\n"),
+                ("src/f3.ts", "export function f3(): number { return 3; }\n"),
+                ("src/f4.ts", "export function f4(): number { return 4; }\n"),
+            ],
+        );
+        fs::write(
+            lane.join("src/dep.ts"),
+            "export function helper(): number { return 2; }\n",
+        )
+        .unwrap();
+        let mut stacked = StackedStore::open(&lane).unwrap();
+        stacked.sync_worktree().unwrap();
+
+        let base_edges = stacked
+            .base_store()
+            .generation_edges_with_id()
+            .unwrap()
+            .unwrap()
+            .1
+            .stored_edges();
+        let want = cross_file_use_edges(&base_edges, "src/importer.ts");
+        for kind in ["References", "Extends", "Implements"] {
+            assert!(
+                want.iter().any(|(_, _, _, k)| k == kind),
+                "base index should hold a cross-file {kind} edge from the importer: {want:#?}"
+            );
+        }
+
+        STACKED_MERGE_AFFECTED_DECODES.with(|d| d.borrow_mut().clear());
+        STACKED_MERGE_FULL_FALLBACKS.with(|c| c.set(0));
+        let merged = merged_edges_with_cap(&stacked, DEFAULT_NEIGHBORHOOD_CAP);
+        assert_eq!(STACKED_MERGE_FULL_FALLBACKS.with(|c| c.get()), 0);
+        assert!(
+            STACKED_MERGE_AFFECTED_DECODES
+                .with(|d| d.borrow().iter().any(|p| p == "src/importer.ts")),
+            "the importer must be re-resolved as an affected base file"
+        );
+        assert_eq!(
+            cross_file_use_edges(&merged, "src/importer.ts"),
+            want,
+            "an unmodified importer must keep its cross-file use edges"
+        );
+
+        // With the neighbourhood disabled the same merge loses them, which is
+        // the gap this pass closes.
+        let without = merged_edges_with_cap(&stacked, 0);
+        assert!(
+            cross_file_use_edges(&without, "src/importer.ts").is_empty(),
+            "a zero cap must leave the per-file lane alone"
+        );
+
+        let _ = remove_readonly_tree(&root);
+    }
+
+    #[cfg(all(feature = "parse", unix))]
+    #[test]
+    fn shared_base_neighbor_is_decoded_once_per_merge() {
+        let (root, _anchor, lane) = lane_over(
+            "neighborhood-shared",
+            &[
+                ("src/shared.ts", "export interface Shared { id: number; }\n"),
+                (
+                    "src/one.ts",
+                    "export function one(): number { return 1; }\n",
+                ),
+                (
+                    "src/two.ts",
+                    "export function two(): number { return 2; }\n",
+                ),
+                ("src/f1.ts", "export function f1(): number { return 1; }\n"),
+                ("src/f2.ts", "export function f2(): number { return 2; }\n"),
+            ],
+        );
+        fs::write(
+            lane.join("src/one.ts"),
+            "import { Shared } from './shared';\nexport function one(s: Shared): number { return s.id; }\n",
+        )
+        .unwrap();
+        fs::write(
+            lane.join("src/two.ts"),
+            "import { Shared } from './shared';\nexport function two(s: Shared): number { return s.id + 1; }\n",
+        )
+        .unwrap();
+        let mut stacked = StackedStore::open(&lane).unwrap();
+        stacked.sync_worktree().unwrap();
+
+        STACKED_NEIGHBORHOOD_DECODES.with(|d| d.borrow_mut().clear());
+        let merged = merged_edges_with_cap(&stacked, DEFAULT_NEIGHBORHOOD_CAP);
+        let decodes = STACKED_NEIGHBORHOOD_DECODES.with(|d| d.borrow().clone());
+        assert_eq!(
+            decodes,
+            vec!["src/shared.ts".to_string()],
+            "two dirty files sharing a base neighbour must decode it once"
+        );
+        for file in ["src/one.ts", "src/two.ts"] {
+            assert!(
+                merged.iter().any(|e| e.source_file == file
+                    && e.target_file == "src/shared.ts"
+                    && e.edge_kind == "References"
+                    && e.target_symbol == "src/shared.ts::Shared"),
+                "{file} must reference the shared base type: {merged:#?}"
+            );
+        }
+
+        let _ = remove_readonly_tree(&root);
+    }
+
+    #[cfg(all(feature = "parse", unix))]
+    #[test]
+    fn neighborhood_abstains_when_cap_hides_a_namesake() {
+        let (root, _anchor, lane) = lane_over(
+            "neighborhood-truncated",
+            &[
+                ("src/a.ts", "export interface Thing { a: number; }\n"),
+                ("lib/b.ts", "export interface Thing { b: number; }\n"),
+                (
+                    "src/use.ts",
+                    "export function use(): number { return 0; }\n",
+                ),
+                ("src/f1.ts", "export function f1(): number { return 1; }\n"),
+            ],
+        );
+        fs::write(
+            lane.join("src/use.ts"),
+            "import { Thing } from './a';\nexport function use(t: Thing): number { return t.a; }\n",
+        )
+        .unwrap();
+        let mut stacked = StackedStore::open(&lane).unwrap();
+        stacked.sync_worktree().unwrap();
+
+        // Both declaring files fit: the import picks `src/a.ts`.
+        let full = merged_edges_with_cap(&stacked, DEFAULT_NEIGHBORHOOD_CAP);
+        let targets: BTreeSet<String> = cross_file_use_edges(&full, "src/use.ts")
+            .into_iter()
+            .map(|(_, _, target, _)| target)
+            .collect();
+        assert_eq!(
+            targets,
+            BTreeSet::from([
+                "src/a.ts::Thing".to_string(),
+                "src/a.ts::Thing.a".to_string()
+            ]),
+            "the imported declaration must win over its namesake"
+        );
+
+        // One neighbour: only `src/a.ts` is indexed, so `Thing` looks unique to
+        // the resolver. `lib/b.ts` also declares it and was never seen, so
+        // neither the type edge nor the member edge hanging off it is trusted.
+        STACKED_NEIGHBORHOOD_DECODES.with(|d| d.borrow_mut().clear());
+        let capped = merged_edges_with_cap(&stacked, 1);
+        assert_eq!(
+            STACKED_NEIGHBORHOOD_DECODES.with(|d| d.borrow().clone()),
+            vec!["src/a.ts".to_string()]
+        );
+        assert!(
+            cross_file_use_edges(&capped, "src/use.ts").is_empty(),
+            "a name with an unindexed namesake must abstain: {capped:#?}"
+        );
+
+        let _ = remove_readonly_tree(&root);
+    }
+
+    #[cfg(feature = "parse")]
+    #[test]
+    fn neighborhood_cap_bounds_base_decodes_and_honors_cancel() {
+        let root = temp_repo_dir("neighborhood-cap");
+        let anchor = root.join("anchor");
+        fs::create_dir_all(anchor.join("src")).unwrap();
+
+        let mut base_paths = Vec::new();
+        for i in 0..24 {
+            let rel = format!("src/mod_{i:02}.rs");
+            fs::write(
+                anchor.join(&rel),
+                format!("pub struct T{i:02};\nimpl T{i:02} {{ pub fn f{i:02}(&self) -> i32 {{ {i} }} }}\n"),
+            )
+            .unwrap();
+            base_paths.push(rel);
+        }
+        fs::write(anchor.join("src/fanout.rs"), "pub fn run() {}\n").unwrap();
+        base_paths.push("src/fanout.rs".to_string());
+
+        run_git_ok(&anchor, &["init", "-b", "main"]);
+        run_git_ok(&anchor, &["add", "."]);
+        run_git_ok(&anchor, &["commit", "-m", "init"]);
+        let path_refs: Vec<&str> = base_paths.iter().map(String::as_str).collect();
+        index_tree(&anchor, &path_refs);
+
+        let lane = add_lane(&anchor, &root, "lane");
+        provision_stacked_worktree(&anchor, &lane).unwrap();
+
+        let mut fanout_src = String::new();
+        for i in 0..24 {
+            fanout_src.push_str(&format!("use crate::mod_{i:02}::T{i:02};\n"));
+        }
+        fanout_src.push_str("pub fn run(");
+        for i in 0..24 {
+            fanout_src.push_str(&format!("v{i:02}: T{i:02}, "));
+        }
+        fanout_src.push_str(") -> i32 {\n    let mut s = 0;\n");
+        for i in 0..24 {
+            fanout_src.push_str(&format!("    s += v{i:02}.f{i:02}();\n"));
+        }
+        fanout_src.push_str("    s\n}\n");
+        fs::write(lane.join("src/fanout.rs"), &fanout_src).unwrap();
+
+        let mut stacked = StackedStore::open(&lane).unwrap();
+        stacked.sync_worktree().unwrap();
+
+        let referenced_modules = |edges: &[StoredEdge]| -> BTreeSet<String> {
+            cross_file_use_edges(edges, "src/fanout.rs")
+                .into_iter()
+                .map(|(target_file, _, _, _)| target_file)
+                .collect()
+        };
+
+        // Uncapped in practice: every module is a neighbour, each decoded once.
+        STACKED_NEIGHBORHOOD_DECODES.with(|d| d.borrow_mut().clear());
+        let full = merged_edges_with_cap(&stacked, DEFAULT_NEIGHBORHOOD_CAP);
+        let mut decodes = STACKED_NEIGHBORHOOD_DECODES.with(|d| d.borrow().clone());
+        decodes.sort();
+        assert_eq!(decodes, base_paths[..24].to_vec());
+        assert_eq!(referenced_modules(&full).len(), 24);
+
+        // A cap of four decodes four base files, and only those gain edges.
+        STACKED_NEIGHBORHOOD_DECODES.with(|d| d.borrow_mut().clear());
+        let capped = merged_edges_with_cap(&stacked, 4);
+        let decodes: BTreeSet<String> =
+            STACKED_NEIGHBORHOOD_DECODES.with(|d| d.borrow().iter().cloned().collect());
+        assert_eq!(decodes.len(), 4, "cap of 4 must bound the neighbourhood");
+        let capped_modules = referenced_modules(&capped);
+        assert!(!capped_modules.is_empty());
+        assert!(
+            capped_modules.is_subset(&decodes),
+            "edges may only reach indexed neighbours: {capped_modules:?} vs {decodes:?}"
+        );
+
+        // A cancelled token aborts the merge instead of returning a partial index.
+        let (generation, base_index) = stacked
+            .base_store()
+            .generation_edges_with_id()
+            .unwrap()
+            .unwrap();
+        let aborted = crate::cancel::Cancel::new();
+        aborted.cancel();
+        assert!(merge_generation_edges_with_cap(
+            &stacked.worktree_root,
+            &base_index,
+            stacked.overlay(),
+            stacked.base_store(),
+            generation,
+            4,
+            &aborted,
+        )
+        .is_err());
+        let mut lookups = BTreeMap::new();
+        let ext = stacked
+            .overlay()
+            .added_extractions
+            .get("src/fanout.rs")
+            .unwrap();
+        let live: HashSet<&str> = base_paths.iter().map(String::as_str).collect();
+        assert!(resolve_neighborhood_edges(
+            &[("src/fanout.rs", ext)],
+            stacked.overlay(),
+            &BTreeMap::new(),
+            stacked.base_store(),
+            &live,
+            &mut lookups,
+            4,
+            &aborted,
+        )
+        .is_err());
 
         let _ = remove_readonly_tree(&root);
     }
@@ -16075,6 +18899,109 @@ mod tests {
         let _ = remove_readonly_tree(&root);
     }
 
+    /// A Go package directory of the lane holding a `.go` file the index never
+    /// read (a gitignored `*.pb.go`) is one the whole-corpus resolvers must not
+    /// vouch for, exactly as `devmap build` does not: the unexported-selector
+    /// rung abstains there. Without the extra file the edge stays.
+    ///
+    /// This pins the whole-corpus paths only. The affected-closure merge
+    /// resolves a dirty file against a neighbourhood and does not consult the
+    /// directory listing, so a small edit can still be answered with the edge.
+    #[cfg(all(feature = "parse", unix))]
+    #[test]
+    fn full_merged_resolve_abstains_in_a_go_dir_holding_an_unindexed_file() {
+        const YOLO: &str = "package api\n\ntype YoloJob struct {\n\treplayBuffer []int\n}\n\n\
+            func (j *YoloJob) recordReplayEvent(e int) {\n\tj.replayBuffer = append(j.replayBuffer, e)\n}\n";
+        const HANDLER: &str = "package api\n\nfunc WisDevJobCancelHandler(id string) {\n\
+            \tif job, ok := lookupJob(id); ok {\n\t\tjob.recordReplayEvent(7)\n\t}\n}\n";
+        let files: &[(&str, &str)] = &[("api/yolo.go", YOLO), ("api/handler.go", HANDLER)];
+        let handler_v2 = format!("{HANDLER}\nfunc Extra() {{}}\n");
+        let reaches_method = |edges: Vec<StoredEdge>| -> bool {
+            edges.iter().any(|e| {
+                e.edge_kind == "Calls"
+                    && e.source_symbol == "api/handler.go::WisDevJobCancelHandler"
+                    && e.target_symbol == "api/yolo.go::YoloJob.recordReplayEvent"
+            })
+        };
+
+        for (tag, stray, expect_edge) in [
+            ("go-unvouched-control", false, true),
+            ("go-unvouched-stray", true, false),
+        ] {
+            let (root, _anchor, lane) = lane_over(tag, files);
+            fs::write(lane.join(".gitignore"), ".devmap/\n.devcouncil/\n*.pb.go\n").unwrap();
+            fs::write(lane.join("api/handler.go"), &handler_v2).unwrap();
+            if stray {
+                fs::write(
+                    lane.join("api/zz_generated.pb.go"),
+                    "package api\n\ntype other struct{}\n\nfunc (o *other) recordReplayEvent(e int) {}\n",
+                )
+                .unwrap();
+            }
+            let mut stacked = StackedStore::open(&lane).unwrap();
+            stacked.sync_worktree().unwrap();
+            assert!(stacked.has_delta_changes());
+            assert!(
+                !stacked
+                    .overlay
+                    .added_extractions
+                    .contains_key("api/zz_generated.pb.go"),
+                "the ignored file must stay out of the lane's index"
+            );
+
+            let cancel = crate::cancel::Cancel::new();
+            let (generation, base_index) =
+                stacked.base.generation_edges_with_id().unwrap().unwrap();
+            STACKED_MERGE_FULL_FALLBACKS.with(|c| c.set(0));
+            let full = resolve_full_merged_edges(
+                &stacked.worktree_root,
+                &base_index,
+                &stacked.overlay,
+                &stacked.base,
+                generation,
+                &cancel,
+            )
+            .unwrap();
+            assert_eq!(STACKED_MERGE_FULL_FALLBACKS.with(|c| c.get()), 1);
+            assert_eq!(
+                reaches_method(full.stored_edges()),
+                expect_edge,
+                "{tag}: full merged resolve"
+            );
+
+            // What `devmap build` resolves over the same tree.
+            let cold_exts: Vec<Extraction> = ["api/handler.go", "api/yolo.go"]
+                .iter()
+                .map(|rel| {
+                    devmap_extract::extract_file(rel, &fs::read_to_string(lane.join(rel)).unwrap())
+                })
+                .collect();
+            let mut cold = devmap_resolve::Resolver::new();
+            cold.index_extractions(&cold_exts);
+            cold.mark_go_dirs_incomplete(devmap_extract::go_dirs_with_unindexed_files(
+                &lane,
+                cold_exts.iter().map(|ext| ext.file_path.as_str()),
+            ));
+            let cold_has = cold.resolve_all(&cold_exts).unwrap().edges.iter().any(|e| {
+                e.edge_kind == EdgeKind::Calls
+                    && e.source_symbol == "api/handler.go::WisDevJobCancelHandler"
+                    && e.target_symbol == "api/yolo.go::YoloJob.recordReplayEvent"
+            });
+            assert_eq!(cold_has, expect_edge, "{tag}: cold build");
+
+            // The dirty-lane dead analysis runs the same whole-corpus resolve:
+            // the method is called only through that edge.
+            let analysis = stacked.recompute_dead_analysis(&cancel).unwrap().unwrap();
+            let method_dead = analysis
+                .non_exempt_rows
+                .iter()
+                .any(|row| row.symbol_name.contains("recordReplayEvent"));
+            assert_eq!(method_dead, !expect_edge, "{tag}: dirty-lane dead analysis");
+
+            let _ = remove_readonly_tree(&root);
+        }
+    }
+
     #[cfg(feature = "parse")]
     #[test]
     fn stacked_architecture_merges_live_worktree_edits_and_deletions() {
@@ -16262,6 +19189,697 @@ mod tests {
             .collect();
         sig.sort();
         sig
+    }
+
+    /// A dirty Go file's package import becomes the
+    /// same `package:<dir>/<pkg>` edge a full build writes, named after the
+    /// package the files declare and not after the directory.
+    #[cfg(feature = "parse")]
+    #[test]
+    fn stacked_go_package_import_uses_the_declared_package_name() {
+        const DB_SRC: &str = "package storage\n\nfunc FetchRow() int { return 42 }\n";
+        // A blank import: only the package edge is under test, not call binding.
+        const HANDLER_SRC: &str = "package api\n\nimport (\n\t\"encoding/json\"\n\t_ \"example.com/app/internal/store\"\n)\n\nfunc Handle() int {\n\t_, _ = json.Marshal(1)\n\treturn 0\n}\n";
+        const PACKAGE_SAMPLE: &str = "api/handler.go -> package:internal/store/storage";
+        let files = ["internal/store/db.go", "api/handler.go"];
+
+        let root = temp_repo_dir("arch-go-package-name");
+        let anchor = root.join("anchor");
+        fs::create_dir_all(anchor.join("api")).unwrap();
+        fs::create_dir_all(anchor.join("internal/store")).unwrap();
+        fs::write(anchor.join("internal/store/db.go"), DB_SRC).unwrap();
+        fs::write(
+            anchor.join("api/handler.go"),
+            "package api\n\nfunc Handle() int { return 0 }\n",
+        )
+        .unwrap();
+        run_git_ok(&anchor, &["init", "-b", "main"]);
+        run_git_ok(&anchor, &["add", "."]);
+        run_git_ok(&anchor, &["commit", "-m", "init"]);
+        index_tree(&anchor, &files);
+
+        let lane = add_lane(&anchor, &root, "lane-go-pkg");
+        provision_stacked_worktree(&anchor, &lane).unwrap();
+        // 1. Only the importer is dirty: the package name is read from the
+        //    base generation.
+        fs::write(lane.join("api/handler.go"), HANDLER_SRC).unwrap();
+        let live = live_go_package_edges(&lane);
+        let full = full_build_go_package_edges(&lane, &files, &[]);
+        assert_eq!(live, full);
+        assert_eq!(live, [PACKAGE_SAMPLE]);
+
+        // 2. The imported package's file is dirty too: the name is read from
+        //    its overlay extraction.
+        fs::write(
+            lane.join("internal/store/db.go"),
+            format!("{DB_SRC}\nfunc Count() int {{ return 1 }}\n"),
+        )
+        .unwrap();
+        let live = live_go_package_edges(&lane);
+        let full = full_build_go_package_edges(&lane, &files, &[]);
+        assert_eq!(live, full);
+        assert_eq!(live, [PACKAGE_SAMPLE]);
+        let _ = remove_readonly_tree(&root);
+    }
+
+    /// `<importer> -> package:<dir>/<name>` for every Go package import, sorted.
+    #[cfg(feature = "parse")]
+    fn go_package_edges<'a>(edges: impl Iterator<Item = (&'a str, &'a str)>) -> Vec<String> {
+        let mut out: Vec<String> = edges
+            .filter(|(_, target)| target.starts_with("package:"))
+            .map(|(source, target)| format!("{source} -> {target}"))
+            .collect();
+        out.sort();
+        out
+    }
+
+    #[cfg(feature = "parse")]
+    fn live_go_package_edges(lane: &Path) -> Vec<String> {
+        let mut stacked = StackedStore::open(lane).unwrap();
+        stacked.sync_worktree().unwrap();
+        let (_, edges) = stacked
+            .generation_edges_with_id(&crate::cancel::Cancel::new())
+            .unwrap()
+            .unwrap();
+        go_package_edges(
+            (0..edges.len() as u32)
+                .filter(|&i| edges.kind(i) == EdgeKind::Imports)
+                .map(|i| (edges.source_file(i), edges.target_file(i))),
+        )
+    }
+
+    #[cfg(feature = "parse")]
+    fn full_build_go_package_edges(
+        worktree_root: &Path,
+        rel_paths: &[&str],
+        go_modules: &[devmap_extract::GoModule],
+    ) -> Vec<String> {
+        let extractions: Vec<Extraction> = rel_paths
+            .iter()
+            .map(|rel| {
+                let src = fs::read_to_string(worktree_root.join(rel)).unwrap();
+                devmap_extract::extract_file(rel, &src)
+            })
+            .collect();
+        let mut resolver = devmap_resolve::Resolver::new();
+        resolver.index_go_modules(go_modules);
+        resolver.index_extractions(&extractions);
+        let resolution = resolver.resolve_all(&extractions).unwrap();
+        go_package_edges(
+            resolution
+                .edges
+                .iter()
+                .filter(|e| e.edge_kind == EdgeKind::Imports)
+                .map(|e| (e.source_file.as_str(), e.target_file.as_str())),
+        )
+    }
+
+    /// Top-level Go packages have a one-segment directory, which a full build
+    /// reaches only through the module prefix (here one it infers, there being
+    /// no `go.mod`). Editing an importer in a lane must not drop those edges.
+    #[cfg(feature = "parse")]
+    #[test]
+    fn stacked_go_imports_of_top_level_packages_match_a_full_build() {
+        const HANDLER_SRC: &str = "package api\n\nimport (\n\t_ \"example.com/app/store\"\n\t_ \"example.com/app/util\"\n)\n\nfunc Handle() int { return 0 }\n";
+        let files = [
+            "store/db.go",
+            "util/u.go",
+            "cfg/cfg.go",
+            "api/handler.go",
+            "web2/w.go",
+        ];
+
+        let root = temp_repo_dir("arch-go-top-level");
+        let anchor = root.join("anchor");
+        for dir in ["store", "util", "cfg", "api", "web2"] {
+            fs::create_dir_all(anchor.join(dir)).unwrap();
+        }
+        fs::write(
+            anchor.join("store/db.go"),
+            "package store\n\nfunc Get() int { return 1 }\n",
+        )
+        .unwrap();
+        fs::write(
+            anchor.join("util/u.go"),
+            "package util\n\nfunc U() int { return 2 }\n",
+        )
+        .unwrap();
+        fs::write(
+            anchor.join("cfg/cfg.go"),
+            "package cfg\n\nfunc C() int { return 3 }\n",
+        )
+        .unwrap();
+        fs::write(anchor.join("api/handler.go"), HANDLER_SRC).unwrap();
+        fs::write(
+            anchor.join("web2/w.go"),
+            "package web2\n\nimport _ \"example.com/app/store\"\n\nfunc W() int { return 0 }\n",
+        )
+        .unwrap();
+        run_git_ok(&anchor, &["init", "-b", "main"]);
+        run_git_ok(&anchor, &["add", "."]);
+        run_git_ok(&anchor, &["commit", "-m", "init"]);
+        index_tree(&anchor, &files);
+
+        let lane = add_lane(&anchor, &root, "lane-go-top-level");
+        provision_stacked_worktree(&anchor, &lane).unwrap();
+        let expected = [
+            "api/handler.go -> package:store/store",
+            "api/handler.go -> package:util/util",
+            "web2/w.go -> package:store/store",
+        ];
+
+        // 1. A comment-only edit keeps every import the base had resolved.
+        fs::write(
+            lane.join("api/handler.go"),
+            format!("{HANDLER_SRC}// touched\n"),
+        )
+        .unwrap();
+        let live = live_go_package_edges(&lane);
+        let full = full_build_go_package_edges(&lane, &files, &[]);
+        assert_eq!(full, expected);
+        assert_eq!(live, full);
+
+        // 2. An import the lane adds under the same module prefix resolves,
+        //    and one it removes goes away. A standard-library import whose
+        //    last segment names a local directory resolves to nothing.
+        fs::write(
+            lane.join("api/handler.go"),
+            "package api\n\nimport (\n\t_ \"example.com/app/cfg\"\n\t_ \"example.com/app/store\"\n\t_ \"text/util\"\n)\n\nfunc Handle() int { return 0 }\n",
+        )
+        .unwrap();
+        let live = live_go_package_edges(&lane);
+        let full = full_build_go_package_edges(&lane, &files, &[]);
+        assert_eq!(
+            full,
+            [
+                "api/handler.go -> package:cfg/cfg",
+                "api/handler.go -> package:store/store",
+                "web2/w.go -> package:store/store",
+            ]
+        );
+        assert_eq!(live, full);
+        let _ = remove_readonly_tree(&root);
+    }
+
+    /// A nested `go.mod` maps its module path to a directory that is not a
+    /// suffix of the import path. The lane reads no `go.mod`; the base
+    /// generation's resolved import stands in for it.
+    #[cfg(feature = "parse")]
+    #[test]
+    fn stacked_go_imports_through_a_nested_module_match_a_full_build() {
+        const GO_MOD: &str = "module example.com/svc\n\ngo 1.22\n";
+        const HANDLER_SRC: &str =
+            "package api\n\nimport _ \"example.com/svc/store\"\n\nfunc Handle() int { return 0 }\n";
+        let files = [
+            "services/svc/store/db.go",
+            "services/svc/queue/q.go",
+            "services/svc/api/handler.go",
+        ];
+        // Handed to both builds directly: the test index covers only `files`,
+        // so a `go.mod` on disk would read as an unindexed change.
+        let go_modules = [devmap_extract::parse_go_mod("services/svc/go.mod", GO_MOD).unwrap()];
+
+        let root = temp_repo_dir("arch-go-nested-module");
+        let anchor = root.join("anchor");
+        for dir in ["store", "queue", "api"] {
+            fs::create_dir_all(anchor.join("services/svc").join(dir)).unwrap();
+        }
+        fs::write(
+            anchor.join("services/svc/store/db.go"),
+            "package store\n\nfunc Get() int { return 1 }\n",
+        )
+        .unwrap();
+        fs::write(
+            anchor.join("services/svc/queue/q.go"),
+            "package queue\n\nfunc Push() int { return 2 }\n",
+        )
+        .unwrap();
+        fs::write(anchor.join("services/svc/api/handler.go"), HANDLER_SRC).unwrap();
+        run_git_ok(&anchor, &["init", "-b", "main"]);
+        run_git_ok(&anchor, &["add", "."]);
+        run_git_ok(&anchor, &["commit", "-m", "init"]);
+        index_tree_with_go_modules(&anchor, &files, &go_modules);
+
+        let lane = add_lane(&anchor, &root, "lane-go-nested-module");
+        provision_stacked_worktree(&anchor, &lane).unwrap();
+
+        // 1. A comment-only edit keeps the import the base had resolved.
+        fs::write(
+            lane.join("services/svc/api/handler.go"),
+            format!("{HANDLER_SRC}// touched\n"),
+        )
+        .unwrap();
+        let live = live_go_package_edges(&lane);
+        let full = full_build_go_package_edges(&lane, &files, &go_modules);
+        assert_eq!(
+            full,
+            ["services/svc/api/handler.go -> package:services/svc/store/store"]
+        );
+        assert_eq!(live, full);
+
+        // 2. A sibling package the lane starts importing resolves through the
+        //    prefix the surviving import witnesses.
+        fs::write(
+            lane.join("services/svc/api/handler.go"),
+            "package api\n\nimport (\n\t_ \"example.com/svc/queue\"\n\t_ \"example.com/svc/store\"\n)\n\nfunc Handle() int { return 0 }\n",
+        )
+        .unwrap();
+        let live = live_go_package_edges(&lane);
+        let full = full_build_go_package_edges(&lane, &files, &go_modules);
+        assert_eq!(full.len(), 2, "{full:?}");
+        assert_eq!(live, full);
+        let _ = remove_readonly_tree(&root);
+    }
+
+    /// A changed file is judged by what it holds while it is hashed: another
+    /// length, a truncation and a rewrite under the hash are all refused.
+    #[cfg(all(feature = "parse", unix))]
+    #[test]
+    fn a_base_that_changes_length_or_under_its_hash_is_refused() {
+        let root = temp_repo_dir("changing-base");
+        let anchor = root.join("anchor");
+        seed_indexed_git_repo(&anchor);
+        let lane = add_lane(&anchor, &root, "lane");
+        let lease = provision_stacked_worktree(&anchor, &lane).unwrap();
+        let base = lease.base_sqlite_path();
+        let lease_path = stack_lease_path(lane.canonicalize().unwrap());
+        let honest = fs::read(&base).unwrap();
+        // The new modification time is set, not waited for.
+        fn rewrite(base: &Path, bytes: &[u8], mtime_s: u64) {
+            set_file_writable(base).unwrap();
+            fs::write(base, bytes).unwrap();
+            File::options()
+                .write(true)
+                .open(base)
+                .unwrap()
+                .set_modified(UNIX_EPOCH + Duration::from_secs(mtime_s))
+                .unwrap();
+            set_file_readonly(base).unwrap();
+        }
+        let check = || {
+            check_identity(
+                &File::open(&base).unwrap(),
+                &lease.base,
+                "base snapshot",
+                &lease_path,
+            )
+            .map_err(|e| format!("{e:#}"))
+        };
+        rewrite(&base, &honest, 1_000);
+        check().expect("the admitted bytes under a new modification time");
+
+        let longer = [honest.as_slice(), b"x"].concat();
+        for (what, bytes) in [
+            ("longer", longer.as_slice()),
+            ("truncated", &honest[..honest.len() / 2]),
+            ("empty", &honest[..0]),
+        ] {
+            rewrite(&base, bytes, 2_000);
+            let err = check().expect_err(what);
+            assert!(err.contains("replaced or modified"), "{what}: {err}");
+        }
+
+        // The bytes read are the admitted ones, and by the time they are hashed
+        // the file holds others.
+        rewrite(&base, &honest, 3_000);
+        let mut changed = honest.clone();
+        *changed.last_mut().unwrap() ^= 0xff;
+        let target = base.clone();
+        AFTER_READ_FOR_HASH.with(|hook| {
+            *hook.borrow_mut() = Some(Box::new(move || rewrite(&target, &changed, 4_000)));
+        });
+        let err = check().expect_err("a base rewritten while it was hashed was admitted");
+        assert!(err.contains("changed while it was being hashed"), "{err}");
+        let _ = remove_readonly_tree(&root);
+    }
+
+    /// A damaged cache entry is replaced, and the replacement is said aloud.
+    #[cfg(all(feature = "parse", unix))]
+    #[test]
+    fn replacing_a_damaged_cache_entry_is_said() {
+        let root = temp_repo_dir("replaced-base");
+        let anchor = root.join("anchor");
+        seed_indexed_git_repo(&anchor);
+        let first = add_lane(&anchor, &root, "lane-1");
+        let second = add_lane(&anchor, &root, "lane-2");
+        let lease = provision_stacked_worktree(&anchor, &first).unwrap();
+        assert!(REPLACED_BASES.with(|said| said.borrow().is_empty()));
+
+        let base = lease.base_sqlite_path();
+        let mut bytes = fs::read(&base).unwrap();
+        *bytes.last_mut().unwrap() ^= 0xff;
+        make_tree_writable(base.parent().unwrap());
+        set_file_writable(&base).unwrap();
+        fs::write(&base, &bytes).unwrap();
+        set_file_readonly(&base).unwrap();
+        provision_stacked_worktree(&anchor, &second).unwrap();
+        let said = REPLACED_BASES.with(std::cell::RefCell::take);
+        assert!(
+            said.len() == 1 && said[0].contains("replacing a cached base blob"),
+            "{said:?}"
+        );
+        let _ = remove_readonly_tree(&root);
+    }
+
+    /// Import paths that tie on their last segment do not say which of them the
+    /// base resolved: none of them is given its directory, so a path the lane
+    /// keeps or adds is linked only when the rest of the file proves it.
+    #[cfg(feature = "parse")]
+    #[test]
+    fn stacked_tied_go_import_paths_are_given_no_directory() {
+        fn hints(specs: &[&str], dirs: &[&str]) -> (Vec<String>, Vec<String>) {
+            let dirs: BTreeSet<String> = dirs.iter().map(|d| d.to_string()).collect();
+            let found = go_base_import_hints(specs, &dirs);
+            (
+                found
+                    .exact
+                    .iter()
+                    .map(|(s, d)| format!("{s} -> {d}"))
+                    .collect(),
+                found
+                    .prefixes
+                    .iter()
+                    .map(|(p, d)| format!("{p} -> {d}"))
+                    .collect(),
+            )
+        }
+        let none = (Vec::new(), Vec::new());
+        assert_eq!(
+            hints(
+                &["example.com/app/util", "github.com/other/util"],
+                &["util"]
+            ),
+            none
+        );
+        // One path per directory, but nothing says which goes with which.
+        assert_eq!(
+            hints(&["a.com/x/util", "b.com/y/util"], &["p/util", "q/util"]),
+            none
+        );
+        // A path with a longer match elsewhere claims nothing here.
+        assert_eq!(
+            hints(
+                &["example.com/app/util", "example.com/app/x/util"],
+                &["util", "x/util"]
+            ),
+            (
+                vec![
+                    "example.com/app/util -> util".to_string(),
+                    "example.com/app/x/util -> x/util".to_string(),
+                ],
+                vec![
+                    "example.com/app/x -> x".to_string(),
+                    "example.com/app -> ".to_string(),
+                ]
+            )
+        );
+
+        const BOTH: &str = "package api\n\nimport (\n\t_ \"example.com/app/store\"\n\t_ \"example.com/app/util\"\n\t_ \"github.com/other/util\"\n)\n";
+        const BARE: &str =
+            "package api\n\nimport (\n\t_ \"example.com/app/util\"\n\t_ \"github.com/other/util\"\n)\n";
+        let files = [
+            "store/db.go",
+            "util/u.go",
+            "cfg/cfg.go",
+            "api/handler.go",
+            "api/bare.go",
+            "web2/w.go",
+        ];
+        let root = temp_repo_dir("go-tied-paths");
+        let anchor = root.join("anchor");
+        for dir in ["store", "util", "cfg", "api", "web2"] {
+            fs::create_dir_all(anchor.join(dir)).unwrap();
+        }
+        for (rel, src) in [
+            ("store/db.go", "package store\n"),
+            ("util/u.go", "package util\n"),
+            ("cfg/cfg.go", "package cfg\n"),
+            ("api/handler.go", BOTH),
+            ("api/bare.go", BARE),
+            (
+                "web2/w.go",
+                "package web2\n\nimport (\n\t_ \"example.com/app/store\"\n\t_ \"example.com/app/util\"\n)\n",
+            ),
+        ] {
+            fs::write(anchor.join(rel), src).unwrap();
+        }
+        run_git_ok(&anchor, &["init", "-b", "main"]);
+        run_git_ok(&anchor, &["add", "."]);
+        run_git_ok(&anchor, &["commit", "-m", "init"]);
+        index_tree(&anchor, &files);
+        let lane = add_lane(&anchor, &root, "lane-go-tied");
+        provision_stacked_worktree(&anchor, &lane).unwrap();
+
+        // A witnessed module prefix settles the tie, for the path under it.
+        assert_eq!(
+            hints(
+                &[
+                    "example.com/app/store",
+                    "example.com/app/util",
+                    "github.com/other/util"
+                ],
+                &["store", "util"]
+            ),
+            (
+                vec![
+                    "example.com/app/store -> store".to_string(),
+                    "example.com/app/util -> util".to_string(),
+                ],
+                vec!["example.com/app -> ".to_string()]
+            )
+        );
+
+        // An importer the lane did not edit keeps what its imports reached,
+        // tie or not.
+        fs::write(lane.join("util/u.go"), "package util\n\nfunc U() {}\n").unwrap();
+        let live = live_go_package_edges(&lane);
+        assert_eq!(live, full_build_go_package_edges(&lane, &files, &[]));
+        assert!(
+            live.contains(&"api/bare.go -> package:util/util".to_string()),
+            "{live:?}"
+        );
+
+        // The lane drops the path under this module, keeps the foreign one and
+        // adds another foreign path whose tail is a live directory.
+        fs::write(
+            lane.join("api/handler.go"),
+            "package api\n\nimport (\n\t_ \"example.com/app/store\"\n\t_ \"github.com/other/cfg\"\n\t_ \"github.com/other/util\"\n)\n",
+        )
+        .unwrap();
+        let live = live_go_package_edges(&lane);
+        let full = full_build_go_package_edges(&lane, &files, &[]);
+        let handler = |edges: &[String]| -> Vec<String> {
+            edges
+                .iter()
+                .filter(|e| e.starts_with("api/handler.go "))
+                .cloned()
+                .collect()
+        };
+        assert_eq!(handler(&full), ["api/handler.go -> package:store/store"]);
+        assert_eq!(handler(&live), handler(&full));
+
+        // Nothing else in this file proves a module prefix, so the tie stays
+        // unresolved, and the answer says which paths were not linked. A fresh
+        // open says it before any merge has run.
+        fs::write(lane.join("api/bare.go"), format!("{BARE}// touched\n")).unwrap();
+        StackedStore::open(&lane).unwrap().sync_worktree().unwrap();
+        let said = StackedStore::open(&lane)
+            .unwrap()
+            .incompleteness_reason()
+            .unwrap()
+            .unwrap();
+        assert!(
+            said.contains("api/bare.go: example.com/app/util, github.com/other/util"),
+            "{said}"
+        );
+        assert!(!said.contains("api/handler.go:"), "{said}");
+        let live = live_go_package_edges(&lane);
+        assert!(
+            !live.iter().any(|e| e.starts_with("api/bare.go ")),
+            "{live:?}"
+        );
+        let _ = remove_readonly_tree(&root);
+    }
+
+    /// A source replaced by a symlink the repository does not contain is a file
+    /// the lane was refused, not a deleted one: its rows go, the refusal is
+    /// recorded, and coverage counts it as a full build would.
+    #[cfg(all(feature = "parse", unix))]
+    #[test]
+    fn stacked_refused_symlinks_are_refusals_not_deletions() {
+        use std::os::unix::fs::symlink;
+        let root = temp_repo_dir("refused-links");
+        let anchor = root.join("anchor");
+        let outside = root.join("outside");
+        fs::create_dir_all(anchor.join("src")).unwrap();
+        fs::create_dir_all(anchor.join("pkg")).unwrap();
+        fs::create_dir_all(&outside).unwrap();
+        fs::write(outside.join("p.go"), "package pkg\n\nfunc Outsider() {}\n").unwrap();
+        let files = ["src/svc.go", "src/gone.go", "src/late.go", "pkg/p.go"];
+        fs::write(anchor.join(files[0]), "package src\n\nfunc Svc() {}\n").unwrap();
+        fs::write(anchor.join(files[1]), "package src\n\nfunc Gone() {}\n").unwrap();
+        fs::write(anchor.join(files[2]), "package src\n\nfunc Late() {}\n").unwrap();
+        fs::write(anchor.join(files[3]), "package pkg\n\nfunc Inside() {}\n").unwrap();
+        run_git_ok(&anchor, &["init", "-b", "main"]);
+        run_git_ok(&anchor, &["add", "."]);
+        run_git_ok(&anchor, &["commit", "-m", "init"]);
+        index_tree_as(&anchor, &files, &[], Some(0));
+        let lane = add_lane(&anchor, &root, "lane-refused");
+        provision_stacked_worktree(&anchor, &lane).unwrap();
+
+        let refused = |stacked: &StackedStore| {
+            let cached = stacked
+                .recompute_dead_analysis(&crate::cancel::Cancel::new())
+                .unwrap()
+                .unwrap();
+            cached
+                .analysis
+                .as_ref()
+                .unwrap()
+                .partial_causes
+                .as_ref()
+                .and_then(|c| c.discovery_refused)
+                .unwrap_or(0)
+        };
+
+        // A tracked file, an untracked one and a directory become links out of
+        // the repository; two files are really deleted.
+        fs::remove_file(lane.join("src/svc.go")).unwrap();
+        symlink(outside.join("p.go"), lane.join("src/svc.go")).unwrap();
+        symlink(outside.join("absent.go"), lane.join("src/new.go")).unwrap();
+        fs::remove_file(lane.join("src/gone.go")).unwrap();
+        fs::remove_file(lane.join("src/late.go")).unwrap();
+        fs::remove_dir_all(lane.join("pkg")).unwrap();
+        symlink(&outside, lane.join("pkg")).unwrap();
+
+        let report = StackedStore::open(&lane).unwrap().sync_worktree().unwrap();
+        assert_eq!(
+            report.deleted_files, 3,
+            "gone.go, late.go, pkg/p.go: {report:?}"
+        );
+        let stacked = StackedStore::open(&lane).unwrap();
+        assert!(
+            stacked.symbols_for_file("pkg/p.go").unwrap().is_empty(),
+            "bytes outside the repository were indexed"
+        );
+        assert!(stacked.symbols_for_file("src/svc.go").unwrap().is_empty());
+        assert_eq!(refused(&stacked), 3, "src/svc.go, src/new.go, pkg");
+        let said = stacked.incompleteness_reason().unwrap().unwrap();
+        assert!(said.contains("3 deleted file(s)"), "{said}");
+        assert!(said.contains("3 refused path(s)"), "{said}");
+        for path in ["src/svc.go", "src/new.go", "pkg"] {
+            assert!(said.contains(path), "{said}");
+        }
+        assert!(stacked.unsynced_paths().unwrap().is_empty());
+        drop(stacked);
+
+        // A deleted file that comes back as a refused link is not covered by
+        // its deletion row, and the single-file sync records the refusal too.
+        symlink(outside.join("p.go"), lane.join("src/late.go")).unwrap();
+        let mut stacked = StackedStore::open(&lane).unwrap();
+        assert!(stacked.unsynced_paths().unwrap().contains("src/late.go"));
+        stacked.sync_file_from_disk("src/late.go").unwrap();
+        assert!(!stacked.unsynced_paths().unwrap().contains("src/late.go"));
+        assert_eq!(refused(&stacked), 4);
+
+        // Putting the files back clears their refusals.
+        for rel in ["src/svc.go", "src/late.go", "src/new.go"] {
+            fs::remove_file(lane.join(rel)).unwrap();
+        }
+        run_git_ok(&lane, &["checkout", "--", "src/svc.go", "src/late.go"]);
+        stacked.sync_worktree().unwrap();
+        let stacked = StackedStore::open(&lane).unwrap();
+        assert_eq!(refused(&stacked), 1, "only pkg is left");
+        let _ = remove_readonly_tree(&root);
+    }
+
+    /// A lane over a base written with other extraction or resolver numbers
+    /// mixes old and new results, and says so; a base with this build's numbers
+    /// gets no such notice.
+    #[cfg(all(feature = "parse", unix))]
+    #[test]
+    fn stacked_base_with_other_numbers_is_named_in_the_answer() {
+        const NOTICE: &str = "different extraction or resolver numbers";
+        let said = |lane: &Path| {
+            StackedStore::open(lane)
+                .unwrap()
+                .incompleteness_reason()
+                .unwrap()
+                .unwrap_or_default()
+        };
+
+        // The resolver number: publish does not ask it, so an old donor gives
+        // an old base.
+        for (epoch, advice) in [(Some("1"), "devmap seed --stacked"), (None, "")] {
+            let root = temp_repo_dir("other-resolver");
+            let anchor = root.join("anchor");
+            seed_indexed_git_repo(&anchor);
+            if let Some(epoch) = epoch {
+                let conn = rusqlite::Connection::open(store_path(&anchor)).unwrap();
+                conn.execute(
+                    "UPDATE generations
+                        SET analysis_json = json_set(analysis_json, '$.resolver_epoch', ?1)",
+                    [epoch],
+                )
+                .unwrap();
+                conn.execute(
+                    "UPDATE generation_analysis_meta SET resolver_epoch = ?1",
+                    [epoch],
+                )
+                .unwrap();
+            }
+            let lane = add_lane(&anchor, &root, "lane");
+            provision_stacked_worktree(&anchor, &lane).unwrap();
+            let text = said(&lane);
+            assert_eq!(text.contains(NOTICE), epoch.is_some(), "{text}");
+            assert!(text.contains(advice), "{text}");
+            let _ = remove_readonly_tree(&root);
+        }
+
+        // The extraction number: publish refuses an old donor, and a base from
+        // before texts were withheld is refused outright. So the lane's base is
+        // rewritten as a newer binary would have left it.
+        let root = temp_repo_dir("other-extraction");
+        let anchor = root.join("anchor");
+        seed_indexed_git_repo(&anchor);
+        let lane = add_lane(&anchor, &root, "lane");
+        let mut lease = provision_stacked_worktree(&anchor, &lane).unwrap();
+        let base = lease.base_sqlite_path();
+        make_tree_writable(base.parent().unwrap());
+        set_file_writable(&base).unwrap();
+        {
+            let conn = rusqlite::Connection::open(&base).unwrap();
+            let _: String = conn
+                .query_row("PRAGMA journal_mode=DELETE", [], |r| r.get(0))
+                .unwrap();
+            let changed = conn
+                .execute(
+                    "UPDATE file_payloads SET analyzer_version = analyzer_version || '0'",
+                    [],
+                )
+                .unwrap();
+            assert!(changed > 0);
+        }
+        set_file_readonly(&base).unwrap();
+        // Sealing the directory again touched both files: record them anew.
+        if let Some(csr) = lease.csr.as_mut() {
+            let path = base.with_file_name(BASE_CSR);
+            set_file_readonly(&path).unwrap();
+            *csr = file_record(&File::open(&path).unwrap(), csr.sha256.clone()).unwrap();
+        }
+        lease.base =
+            file_record(&File::open(&base).unwrap(), sha256_file_hex(&base).unwrap()).unwrap();
+        fs::write(
+            stack_lease_path(lane.canonicalize().unwrap().as_path()),
+            serde_json::to_vec_pretty(&lease).unwrap(),
+        )
+        .unwrap();
+        let text = said(&lane);
+        assert!(
+            text.contains(NOTICE) && text.contains("devmap seed --stacked"),
+            "{text}"
+        );
+        let _ = remove_readonly_tree(&root);
     }
 
     #[cfg(feature = "parse")]
@@ -16969,8 +20587,15 @@ pub fn beta(value: i32) -> i32 {
             .unwrap()
             .expect("csr sidecar");
         let lookup = crate::overlay::CsrDigestLookup::from_reader(&csr);
-        let col_a =
-            collect_target_dirty_nodes(&anchor, &store, &lookup, "main", "branch-a").unwrap();
+        let col_a = collect_target_dirty_nodes(
+            &anchor,
+            &store,
+            &lookup,
+            "main",
+            "branch-a",
+            &crate::cancel::Cancel::new(),
+        )
+        .unwrap();
 
         let dirty_names_a: Vec<&str> = col_a
             .node_symbols
@@ -17051,8 +20676,15 @@ pub fn beta(value: i32) -> i32 {
             .unwrap()
             .expect("csr sidecar");
         let lookup = crate::overlay::CsrDigestLookup::from_reader(&csr);
-        let col =
-            collect_target_dirty_nodes(&anchor, &store, &lookup, "main", "branch-broken").unwrap();
+        let col = collect_target_dirty_nodes(
+            &anchor,
+            &store,
+            &lookup,
+            "main",
+            "branch-broken",
+            &crate::cancel::Cancel::new(),
+        )
+        .unwrap();
 
         let dirty_names: Vec<&str> = col
             .node_symbols
@@ -17209,8 +20841,15 @@ pub fn beta(value: i32) -> i32 {
         let csr = CsrGraphReader::from_bytes(writer.build().unwrap()).unwrap();
         let lookup = crate::overlay::CsrDigestLookup::from_reader(&csr);
 
-        let col =
-            collect_target_dirty_nodes(&anchor, &store, &lookup, "main", "branch-top").unwrap();
+        let col = collect_target_dirty_nodes(
+            &anchor,
+            &store,
+            &lookup,
+            "main",
+            "branch-top",
+            &crate::cancel::Cancel::new(),
+        )
+        .unwrap();
         assert!(
             col.dirty.contains(0) && col.dirty.contains(1),
             "without parse feature, top-level edit must fail closed to file-wide marking: dirty={:?}",
@@ -18268,9 +21907,15 @@ pub fn beta(y: i32) -> i32 {
 
         git(&["checkout", "main"]);
 
-        let col1 =
-            collect_target_dirty_nodes(&root, &store, &lookup, &base_sha, "add-import-and-sibling")
-                .unwrap();
+        let col1 = collect_target_dirty_nodes(
+            &root,
+            &store,
+            &lookup,
+            &base_sha,
+            "add-import-and-sibling",
+            &crate::cancel::Cancel::new(),
+        )
+        .unwrap();
         assert!(
             col1.dirty.is_empty(),
             "adding import + new sibling fn must not mark untouched CSR symbols dirty: {:?}",
@@ -18278,17 +21923,30 @@ pub fn beta(y: i32) -> i32 {
         );
         assert!(col1.declaration_changed.is_empty());
 
-        let col2 =
-            collect_target_dirty_nodes(&root, &store, &lookup, &base_sha, "add-other-sibling")
-                .unwrap();
+        let col2 = collect_target_dirty_nodes(
+            &root,
+            &store,
+            &lookup,
+            &base_sha,
+            "add-other-sibling",
+            &crate::cancel::Cancel::new(),
+        )
+        .unwrap();
         assert!(
             col2.dirty.is_empty(),
             "second branch adding import + new sibling fn must not mark untouched CSR symbols dirty: {:?}",
             col2.node_symbols
         );
 
-        let col_broken =
-            collect_target_dirty_nodes(&root, &store, &lookup, &base_sha, "syntax-error").unwrap();
+        let col_broken = collect_target_dirty_nodes(
+            &root,
+            &store,
+            &lookup,
+            &base_sha,
+            "syntax-error",
+            &crate::cancel::Cancel::new(),
+        )
+        .unwrap();
         assert!(
             !col_broken.dirty.is_empty(),
             "syntax error with outside-span hunk must fail closed to file-wide dirty marking"
@@ -18298,8 +21956,15 @@ pub fn beta(y: i32) -> i32 {
             "fail-closed file-wide fallback must mark all dirty nodes in declaration_changed"
         );
 
-        let col_removed_import =
-            collect_target_dirty_nodes(&root, &store, &lookup, &base_sha, "remove-import").unwrap();
+        let col_removed_import = collect_target_dirty_nodes(
+            &root,
+            &store,
+            &lookup,
+            &base_sha,
+            "remove-import",
+            &crate::cancel::Cancel::new(),
+        )
+        .unwrap();
         assert!(
             !col_removed_import.dirty.is_empty(),
             "removing a file-scope import must fail closed to file-wide dirty marking"
@@ -18409,8 +22074,15 @@ pub fn beta(y: i32) -> i32 {
         let csr = CsrGraphReader::from_bytes(writer.build().unwrap()).unwrap();
         let lookup = crate::overlay::CsrDigestLookup::from_reader(&csr);
 
-        let col =
-            collect_target_dirty_nodes(&root, &store, &lookup, &base_sha, "add-import").unwrap();
+        let col = collect_target_dirty_nodes(
+            &root,
+            &store,
+            &lookup,
+            &base_sha,
+            "add-import",
+            &crate::cancel::Cancel::new(),
+        )
+        .unwrap();
         assert!(
             col.dirty.contains(0),
             "--no-default-features must fail closed to file-wide dirty marking on outside-span hunks"
@@ -18423,5 +22095,372 @@ pub fn beta(y: i32) -> i32 {
         drop(csr);
         drop(store);
         let _ = fs::remove_dir_all(&root);
+    }
+
+    /// A caller that stops waiting stops the per-file git loop: the query
+    /// returns `QueryCancelled` at the check that saw the cancel, instead of
+    /// starting git for every remaining changed file. The merge-queue planner
+    /// runs the same collection and stops the same way, rather than reporting
+    /// the abandoned plan as a degraded one.
+    #[cfg(all(feature = "parse", unix))]
+    #[test]
+    fn semantic_conflicts_stop_collecting_when_the_caller_cancels() {
+        let root = temp_repo_dir("sem-cancel");
+        let anchor = root.join("anchor");
+        fs::create_dir_all(anchor.join("src")).unwrap();
+        let rels: Vec<String> = (0..20).map(|i| format!("src/f{i:02}.rs")).collect();
+        for (i, rel) in rels.iter().enumerate() {
+            fs::write(
+                anchor.join(rel),
+                format!("pub fn f{i:02}() -> i32 {{\n    {i}\n}}\n"),
+            )
+            .unwrap();
+        }
+        run_git_ok(&anchor, &["init", "-b", "main"]);
+        run_git_ok(&anchor, &["add", "."]);
+        run_git_ok(&anchor, &["commit", "-m", "init"]);
+        let rel_refs: Vec<&str> = rels.iter().map(String::as_str).collect();
+        index_tree(&anchor, &rel_refs);
+
+        run_git_ok(&anchor, &["checkout", "-b", "branch-a"]);
+        for (i, rel) in rels.iter().enumerate() {
+            fs::write(
+                anchor.join(rel),
+                format!("pub fn f{i:02}() -> i32 {{\n    {}\n}}\n", i + 100),
+            )
+            .unwrap();
+        }
+        run_git_ok(&anchor, &["commit", "-am", "edit all"]);
+        run_git_ok(&anchor, &["checkout", "main"]);
+        run_git_ok(&anchor, &["checkout", "-b", "branch-b"]);
+        fs::write(
+            anchor.join("src/f00.rs"),
+            "pub fn f00() -> i32 {\n    7\n}\n",
+        )
+        .unwrap();
+        run_git_ok(&anchor, &["commit", "-am", "edit f00"]);
+        run_git_ok(&anchor, &["checkout", "main"]);
+
+        let store = Store::open(store_path(&anchor)).unwrap();
+
+        // Uncancelled, the whole of branch-a costs far more consultations than
+        // the cancelled run is allowed: the premise that the loop is long.
+        let (free, free_checks) = counting_cancel(None);
+        let report = crate::StoreQueryEngine::new(&store)
+            .with_cancel(free)
+            .semantic_conflicts(&anchor, "branch-a", "branch-b", Some("main"), 16)
+            .unwrap();
+        assert!(report.direct_dirty_node_overlap >= 1, "{report:?}");
+        let full = free_checks.load(std::sync::atomic::Ordering::SeqCst);
+        assert!(
+            full >= 2 * rels.len(),
+            "expected two checks per changed file, saw {full}"
+        );
+
+        let (cancel, checks) = counting_cancel(Some(7));
+        let err = crate::StoreQueryEngine::new(&store)
+            .with_cancel(cancel)
+            .semantic_conflicts(&anchor, "branch-a", "branch-b", Some("main"), 16)
+            .expect_err("a cancelled conflict query must fail");
+        assert!(
+            err.downcast_ref::<crate::cancel::QueryCancelled>()
+                .is_some(),
+            "expected QueryCancelled, got: {err:#}"
+        );
+        assert_eq!(
+            checks.load(std::sync::atomic::Ordering::SeqCst),
+            7,
+            "the loop must stop at the check that saw the cancel"
+        );
+
+        let (cancel, checks) = counting_cancel(Some(7));
+        let targets = ["branch-a".to_string(), "branch-b".to_string()];
+        let opts = crate::merge_queue::MergeQueuePlanOptions {
+            base_ref: Some("main".to_string()),
+            include_merge_tree: false,
+            ..Default::default()
+        };
+        let err = crate::StoreQueryEngine::new(&store)
+            .with_cancel(cancel)
+            .merge_queue_plan(&anchor, &targets, &opts)
+            .expect_err("a cancelled plan is not a degraded plan");
+        assert!(
+            err.downcast_ref::<crate::cancel::QueryCancelled>()
+                .is_some(),
+            "expected QueryCancelled, got: {err:#}"
+        );
+        assert_eq!(checks.load(std::sync::atomic::Ordering::SeqCst), 7);
+
+        let _ = remove_readonly_tree(&root);
+    }
+
+    /// Both lanes edit `alpha` on a merge base older than the index, and the
+    /// indexed commit no longer declares `alpha` in that file: it renamed the
+    /// function in one file and moved it to another file in the second. The
+    /// merge-base text places `alpha`, but no stored row carries that name, so
+    /// the hunks have nothing to land on. The file is marked whole rather than
+    /// the two lanes being reported clean.
+    #[cfg(all(feature = "parse", unix))]
+    #[test]
+    fn semantic_conflicts_base_symbol_gone_from_the_index_marks_the_file_whole() {
+        let root = temp_repo_dir("sem-stale-base-renamed");
+        let anchor = root.join("anchor");
+        fs::create_dir_all(anchor.join("src")).unwrap();
+        let old_src = "\
+pub fn alpha() -> i32 {
+    let a = 1;
+    let b = 2;
+    a + b
+}
+
+pub fn beta() -> i32 {
+    let y = 2;
+    y + 2
+}
+";
+        let moved_tail = "\
+pub fn beta() -> i32 {
+    let y = 2;
+    y + 2
+}
+";
+        let moved_alpha = "\
+pub fn alpha() -> i32 {
+    let a = 1;
+    let b = 2;
+    a + b
+}
+";
+        fs::write(anchor.join("src/renamed.rs"), old_src).unwrap();
+        fs::write(anchor.join("src/moved.rs"), old_src).unwrap();
+        // A control: nothing is renamed here, and the lanes edit different
+        // functions, so the file must stay precise.
+        fs::write(anchor.join("src/steady.rs"), old_src).unwrap();
+        run_git_ok(&anchor, &["init", "-b", "main"]);
+        run_git_ok(&anchor, &["add", "."]);
+        run_git_ok(&anchor, &["commit", "-m", "c1"]);
+        let c1 = git_head(&anchor);
+
+        run_git_ok(&anchor, &["checkout", "-b", "branch-a"]);
+        for rel in ["src/renamed.rs", "src/moved.rs", "src/steady.rs"] {
+            fs::write(
+                anchor.join(rel),
+                old_src.replace("let a = 1;", "let a = 10;"),
+            )
+            .unwrap();
+        }
+        run_git_ok(&anchor, &["commit", "-am", "edit alpha a"]);
+        run_git_ok(&anchor, &["checkout", "main"]);
+        run_git_ok(&anchor, &["checkout", "-b", "branch-b"]);
+        for rel in ["src/renamed.rs", "src/moved.rs"] {
+            fs::write(
+                anchor.join(rel),
+                old_src.replace("let b = 2;", "let b = 20;"),
+            )
+            .unwrap();
+        }
+        fs::write(
+            anchor.join("src/steady.rs"),
+            old_src.replace("let y = 2;", "let y = 20;"),
+        )
+        .unwrap();
+        run_git_ok(&anchor, &["commit", "-am", "edit alpha b"]);
+        run_git_ok(&anchor, &["checkout", "main"]);
+
+        // C2: `alpha` is renamed in renamed.rs and moved out of moved.rs. A
+        // leading comment makes steady.rs other bytes than the fork point's.
+        fs::write(
+            anchor.join("src/renamed.rs"),
+            old_src.replace("fn alpha", "fn alpha_renamed"),
+        )
+        .unwrap();
+        fs::write(anchor.join("src/moved.rs"), moved_tail).unwrap();
+        fs::write(anchor.join("src/moved_to.rs"), moved_alpha).unwrap();
+        fs::write(
+            anchor.join("src/steady.rs"),
+            format!("// reviewed\n{old_src}"),
+        )
+        .unwrap();
+        run_git_ok(&anchor, &["add", "."]);
+        run_git_ok(&anchor, &["commit", "-m", "c2"]);
+        index_tree(
+            &anchor,
+            &[
+                "src/moved.rs",
+                "src/moved_to.rs",
+                "src/renamed.rs",
+                "src/steady.rs",
+            ],
+        );
+
+        let store = Store::open(store_path(&anchor)).unwrap();
+        let report =
+            query_semantic_conflicts(&anchor, &store, "branch-a", "branch-b", Some("main"), 16)
+                .unwrap();
+
+        assert!(report.csr_graph_available);
+        assert_eq!(
+            report.merge_base_a.as_deref(),
+            Some(c1.as_str()),
+            "premise: the lanes' merge base is older than the indexed commit: {report:?}"
+        );
+        let direct_in = |file: &str| -> BTreeSet<&str> {
+            report
+                .direct_symbols
+                .iter()
+                .filter(|s| s.file_path == file)
+                .map(|s| {
+                    s.qualified_name
+                        .rsplit("::")
+                        .next()
+                        .unwrap_or(&s.qualified_name)
+                })
+                .collect()
+        };
+        let renamed = direct_in("src/renamed.rs");
+        assert!(
+            renamed.contains("alpha_renamed"),
+            "both lanes edit the function the index knows as alpha_renamed: {report:?}"
+        );
+        assert!(
+            !direct_in("src/moved.rs").is_empty(),
+            "both lanes edit a function the index moved out of moved.rs: {report:?}"
+        );
+        assert_eq!(
+            direct_in("src/steady.rs"),
+            BTreeSet::new(),
+            "disjoint edits in a file whose symbols all kept their names stay disjoint: {report:?}"
+        );
+
+        let _ = remove_readonly_tree(&root);
+    }
+
+    /// Both lanes branched from a commit older than the indexed one, and the
+    /// indexed commit inserted `gamma` above `alpha`. The stored spans are
+    /// byte offsets into the indexed text, so on the lanes' merge-base text
+    /// they landed the `alpha` hunks on `gamma`. The symbols are placed by the
+    /// merge-base text's own extraction instead; where that text does not
+    /// parse, the file is marked whole.
+    #[cfg(all(feature = "parse", unix))]
+    #[test]
+    fn semantic_conflicts_base_older_than_the_index_does_not_misplace_hunks() {
+        let root = temp_repo_dir("sem-stale-base");
+        let anchor = root.join("anchor");
+        fs::create_dir_all(anchor.join("src")).unwrap();
+        let old_src = "\
+pub fn alpha() -> i32 {
+    let a = 1;
+    let b = 2;
+    a + b
+}
+
+pub fn beta() -> i32 {
+    let y = 2;
+    y + 2
+}
+";
+        // Does not parse at the fork point: an unclosed brace after `second`.
+        let broken_src = "\
+pub fn first() -> i32 {
+    let p = 1;
+    p
+}
+
+pub fn second() -> i32 {
+    let q = 2;
+    q
+}
+
+pub fn third() -> i32 {
+";
+        fs::write(anchor.join("src/shared.rs"), old_src).unwrap();
+        fs::write(anchor.join("src/broken.rs"), broken_src).unwrap();
+        run_git_ok(&anchor, &["init", "-b", "main"]);
+        run_git_ok(&anchor, &["add", "."]);
+        run_git_ok(&anchor, &["commit", "-m", "c1"]);
+        let c1 = git_head(&anchor);
+
+        // Both lanes branch from C1. In shared.rs both edit alpha; in
+        // broken.rs they edit different functions.
+        run_git_ok(&anchor, &["checkout", "-b", "branch-a"]);
+        fs::write(
+            anchor.join("src/shared.rs"),
+            old_src.replace("let a = 1;", "let a = 10;"),
+        )
+        .unwrap();
+        fs::write(
+            anchor.join("src/broken.rs"),
+            broken_src.replace("let p = 1;", "let p = 10;"),
+        )
+        .unwrap();
+        run_git_ok(&anchor, &["commit", "-am", "edit alpha a"]);
+        run_git_ok(&anchor, &["checkout", "main"]);
+        run_git_ok(&anchor, &["checkout", "-b", "branch-b"]);
+        fs::write(
+            anchor.join("src/shared.rs"),
+            old_src.replace("let b = 2;", "let b = 20;"),
+        )
+        .unwrap();
+        fs::write(
+            anchor.join("src/broken.rs"),
+            broken_src.replace("let q = 2;", "let q = 20;"),
+        )
+        .unwrap();
+        run_git_ok(&anchor, &["commit", "-am", "edit alpha b"]);
+        run_git_ok(&anchor, &["checkout", "main"]);
+
+        // C2 inserts a long function above alpha and repairs broken.rs, and
+        // the index is built there.
+        let new_src = format!(
+            "pub fn gamma() -> i32 {{\n    let g1 = 1;\n    let g2 = 2;\n    let g3 = 3;\n    \
+             let g4 = 4;\n    let g5 = 5;\n    let g6 = 6;\n    g1 + g2 + g3 + g4 + g5 + g6\n}}\n\n{old_src}"
+        );
+        fs::write(anchor.join("src/shared.rs"), new_src).unwrap();
+        fs::write(
+            anchor.join("src/broken.rs"),
+            format!("{broken_src}    3\n}}\n"),
+        )
+        .unwrap();
+        run_git_ok(&anchor, &["commit", "-am", "c2"]);
+        index_tree(&anchor, &["src/broken.rs", "src/shared.rs"]);
+
+        let store = Store::open(store_path(&anchor)).unwrap();
+        let report =
+            query_semantic_conflicts(&anchor, &store, "branch-a", "branch-b", Some("main"), 16)
+                .unwrap();
+
+        assert!(report.csr_graph_available);
+        assert_eq!(
+            report.merge_base_a.as_deref(),
+            Some(c1.as_str()),
+            "premise: the lanes' merge base is older than the indexed commit: {report:?}"
+        );
+        let direct_in = |file: &str| -> BTreeSet<&str> {
+            report
+                .direct_symbols
+                .iter()
+                .filter(|s| s.file_path == file)
+                .map(|s| {
+                    s.qualified_name
+                        .rsplit("::")
+                        .next()
+                        .unwrap_or(&s.qualified_name)
+                })
+                .collect()
+        };
+        assert_eq!(
+            direct_in("src/shared.rs"),
+            BTreeSet::from(["alpha"]),
+            "both lanes edit alpha and nothing else in shared.rs: {report:?}"
+        );
+        // The fork-point text of broken.rs cannot place its symbols, so the
+        // lanes' disjoint edits there are reported, not silently dropped.
+        let broken = direct_in("src/broken.rs");
+        assert!(
+            broken.contains("first") && broken.contains("second") && broken.contains("third"),
+            "an unplaceable base text marks the file whole: {report:?}"
+        );
+
+        let _ = remove_readonly_tree(&root);
     }
 }
