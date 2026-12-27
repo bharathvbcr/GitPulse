@@ -31,6 +31,13 @@ describe("mergeContext", () => {
     expect(merged.warnings).toEqual(["w"]);
   });
 
+  it("keeps where the held list ends, so the next page still follows it", () => {
+    const paged = context({ ...held, prs_total_count: 80, prs_end_cursor: "c1" });
+    const merged = mergeContext(paged, context({ prs_error: "HTTP 502", prs_end_cursor: undefined, prs_total_count: undefined }));
+    expect(merged.prs_end_cursor).toBe("c1");
+    expect(merged.prs_total_count).toBe(80);
+  });
+
   it("keeps it through a second failure in a row", () => {
     const once = mergeContext(held, context({ prs_error: "first" }));
     const twice = mergeContext(once, context({ prs_error: "second" }));
