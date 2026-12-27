@@ -4884,6 +4884,8 @@ const TOOL_FAMILIES: &[(&str, &[McpFamily])] = &[
     ("waylode_merge_tasks", &[Tasks]),
     ("waylode_task_view", &[Tasks]),
     ("waylode_insights", &[Insights]),
+    ("waylode_launch_preflight", &[Insights]),
+    ("waylode_plan_wave_batch", &[Insights]),
     ("waylode_active_changes", &[Insights]),
     ("waylode_collision_risk", &[Insights]),
     ("waylode_merge_conflicts", &[Insights]),

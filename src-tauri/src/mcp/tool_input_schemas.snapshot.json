@@ -16,8 +16,8 @@
       },
       "min_confidence": {
         "description": "Minimum edge confidence in [0,1] (default 0.0)",
-        "maximum": 1.0,
-        "minimum": 0.0,
+        "maximum": 1,
+        "minimum": 0,
         "type": "number"
       },
       "repo_path": {
@@ -64,8 +64,8 @@
       },
       "min_confidence": {
         "description": "Minimum edge confidence in [0,1] (default 0.0)",
-        "maximum": 1.0,
-        "minimum": 0.0,
+        "maximum": 1,
+        "minimum": 0,
         "type": "number"
       },
       "paths": {
@@ -204,8 +204,8 @@
       },
       "min_confidence": {
         "description": "Minimum edge confidence in [0,1] (default 0.0)",
-        "maximum": 1.0,
-        "minimum": 0.0,
+        "maximum": 1,
+        "minimum": 0,
         "type": "number"
       },
       "min_rung": {
@@ -286,8 +286,8 @@
       },
       "min_confidence": {
         "description": "Minimum edge confidence in [0,1] (default 0.0)",
-        "maximum": 1.0,
-        "minimum": 0.0,
+        "maximum": 1,
+        "minimum": 0,
         "type": "number"
       },
       "path": {
@@ -341,8 +341,8 @@
       },
       "min_confidence": {
         "description": "Minimum edge confidence in [0,1] (default 0.0)",
-        "maximum": 1.0,
-        "minimum": 0.0,
+        "maximum": 1,
+        "minimum": 0,
         "type": "number"
       },
       "min_rung": {
@@ -387,8 +387,8 @@
       },
       "min_confidence": {
         "description": "Minimum edge confidence in [0,1] (default 0.0)",
-        "maximum": 1.0,
-        "minimum": 0.0,
+        "maximum": 1,
+        "minimum": 0,
         "type": "number"
       },
       "repo_path": {
@@ -560,8 +560,8 @@
       },
       "min_confidence": {
         "description": "Minimum edge confidence in [0,1] (default 0.0)",
-        "maximum": 1.0,
-        "minimum": 0.0,
+        "maximum": 1,
+        "minimum": 0,
         "type": "number"
       },
       "min_rung": {
@@ -2751,6 +2751,67 @@
     ],
     "type": "object"
   },
+  "waylode_launch_preflight": {
+    "additionalProperties": false,
+    "properties": {
+      "candidate_files": {
+        "description": "Optional repo-relative files or directories the planned launch will touch (each item at most 512 characters)",
+        "items": {
+          "maxLength": 512,
+          "type": "string"
+        },
+        "maxItems": 256,
+        "type": "array"
+      },
+      "candidate_symbols": {
+        "description": "Optional symbol names the planned launch will touch (each item at most 256 characters)",
+        "items": {
+          "maxLength": 256,
+          "type": "string"
+        },
+        "maxItems": 256,
+        "type": "array"
+      },
+      "checkout_path": {
+        "description": "Optional checkout or worktree path to evaluate against (defaults to repo_path) (at most 4096 characters)",
+        "maxLength": 4096,
+        "minLength": 1,
+        "type": "string"
+      },
+      "isolate_worktree": {
+        "description": "Whether the planned launch will create an isolated worktree (default false)",
+        "type": "boolean"
+      },
+      "prompt_text": {
+        "description": "Optional task prompt or description used for deterministic local scope inference (at most 8192 characters)",
+        "maxLength": 8192,
+        "minLength": 1,
+        "type": "string"
+      },
+      "repo_path": {
+        "description": "Absolute path to a git repository (at most 4096 characters)",
+        "maxLength": 4096,
+        "minLength": 1,
+        "type": "string"
+      },
+      "target_branch": {
+        "description": "Optional target branch name for branch divergence and ODB merge-tree checks (at most 4096 characters)",
+        "maxLength": 4096,
+        "minLength": 1,
+        "type": "string"
+      },
+      "task_id": {
+        "description": "Optional task ID used for deterministic local scope inference (at most 128 characters)",
+        "maxLength": 128,
+        "minLength": 1,
+        "type": "string"
+      }
+    },
+    "required": [
+      "repo_path"
+    ],
+    "type": "object"
+  },
   "waylode_ledger_events": {
     "additionalProperties": false,
     "properties": {
@@ -2768,7 +2829,7 @@
       },
       "cursor": {
         "description": "Where to continue. Oldest first (the default): return events with an id greater than this; 0 (the default) starts at the beginning of history. With order \"desc\": return events with an id less than this; omit it to start at the newest event.",
-        "maximum": 9223372036854775807,
+        "maximum": 9223372036854776000,
         "minimum": 0,
         "type": "integer"
       },
@@ -3044,6 +3105,80 @@
       "into_task_id",
       "sources",
       "reason"
+    ],
+    "type": "object"
+  },
+  "waylode_plan_wave_batch": {
+    "additionalProperties": false,
+    "properties": {
+      "candidates": {
+        "description": "Queued candidate tasks to partition into conflict-free waves (up to 20)",
+        "items": {
+          "additionalProperties": false,
+          "properties": {
+            "files": {
+              "description": "Optional repo-relative files or directories touched by this candidate (each item at most 512 characters)",
+              "items": {
+                "maxLength": 512,
+                "type": "string"
+              },
+              "maxItems": 256,
+              "type": "array"
+            },
+            "id": {
+              "description": "Unique candidate task identifier (at most 256 characters)",
+              "maxLength": 256,
+              "minLength": 1,
+              "type": "string"
+            },
+            "rank": {
+              "description": "Priority rank (lower numbers are scheduled earlier)",
+              "maximum": 1000000,
+              "minimum": 0,
+              "type": "integer"
+            },
+            "symbols": {
+              "description": "Optional symbol names touched by this candidate (each item at most 256 characters)",
+              "items": {
+                "maxLength": 256,
+                "type": "string"
+              },
+              "maxItems": 256,
+              "type": "array"
+            },
+            "title": {
+              "description": "Candidate task title (at most 512 characters)",
+              "maxLength": 512,
+              "minLength": 1,
+              "type": "string"
+            }
+          },
+          "required": [
+            "id",
+            "title",
+            "rank"
+          ],
+          "type": "object"
+        },
+        "maxItems": 20,
+        "type": "array"
+      },
+      "max_batch_size": {
+        "description": "Maximum candidates per wave (defaults to 4, clamped to 1..=20)",
+        "maximum": 20,
+        "minimum": 1,
+        "type": "integer"
+      },
+      "repo_path": {
+        "description": "Absolute path to a git repository (at most 4096 characters)",
+        "maxLength": 4096,
+        "minLength": 1,
+        "type": "string"
+      }
+    },
+    "required": [
+      "repo_path",
+      "candidates"
     ],
     "type": "object"
   },
@@ -4917,11 +5052,33 @@
         "minLength": 1,
         "type": "string"
       },
+      "candidate_files": {
+        "description": "Optional repo-relative files or directories this worktree will touch (used by LaunchCoordinator preflight; falls back to sparse_paths when omitted) (each item at most 512 characters)",
+        "items": {
+          "maxLength": 512,
+          "type": "string"
+        },
+        "maxItems": 256,
+        "type": "array"
+      },
+      "candidate_symbols": {
+        "description": "Optional symbol names this worktree will touch (used by LaunchCoordinator preflight) (each item at most 256 characters)",
+        "items": {
+          "maxLength": 256,
+          "type": "string"
+        },
+        "maxItems": 256,
+        "type": "array"
+      },
       "execute_command": {
         "description": "Optional command to execute in worktree upon completion (at most 1024 characters)",
         "maxLength": 1024,
         "minLength": 1,
         "type": "string"
+      },
+      "force": {
+        "description": "Override a fail-closed LaunchCoordinator preflight refusal (recorded in the override audit log)",
+        "type": "boolean"
       },
       "layout": {
         "description": "Worktree path layout: 'lane' (default, <repo>/.gitpulse/worktrees/<slug>) or 'sibling' (../<Repo>.<slug>)",
@@ -4930,6 +5087,12 @@
           "sibling"
         ],
         "maxLength": 32,
+        "type": "string"
+      },
+      "override_reason": {
+        "description": "Optional human-readable justification recorded when force=true overrides a preflight refusal (at most 512 characters)",
+        "maxLength": 512,
+        "minLength": 1,
         "type": "string"
       },
       "repo_path": {
@@ -4950,6 +5113,12 @@
         },
         "maxItems": 64,
         "type": "array"
+      },
+      "task_id": {
+        "description": "Optional task ID used for deterministic local scope inference during preflight (at most 128 characters)",
+        "maxLength": 128,
+        "minLength": 1,
+        "type": "string"
       },
       "zero_copy": {
         "description": "Use zero-copy shared base DevMap graph pointer instead of cloning devmap.sqlite",
@@ -5319,13 +5488,47 @@
         "minLength": 1,
         "type": "string"
       },
+      "candidate_files": {
+        "description": "Optional repo-relative files or directories this worktree will touch when create_if_missing is true (each item at most 512 characters)",
+        "items": {
+          "maxLength": 512,
+          "type": "string"
+        },
+        "maxItems": 256,
+        "type": "array"
+      },
+      "candidate_symbols": {
+        "description": "Optional symbol names this worktree will touch when create_if_missing is true (each item at most 256 characters)",
+        "items": {
+          "maxLength": 256,
+          "type": "string"
+        },
+        "maxItems": 256,
+        "type": "array"
+      },
       "create_if_missing": {
         "description": "Create worktree and branch if they do not exist",
         "type": "boolean"
       },
+      "force": {
+        "description": "Override a fail-closed LaunchCoordinator preflight refusal when create_if_missing is true (recorded in the override audit log)",
+        "type": "boolean"
+      },
+      "override_reason": {
+        "description": "Optional human-readable justification recorded when force=true overrides a preflight refusal (at most 512 characters)",
+        "maxLength": 512,
+        "minLength": 1,
+        "type": "string"
+      },
       "repo_path": {
         "description": "Absolute path to a git repository (at most 4096 characters)",
         "maxLength": 4096,
+        "minLength": 1,
+        "type": "string"
+      },
+      "task_id": {
+        "description": "Optional task ID used for deterministic local scope inference when create_if_missing is true (at most 128 characters)",
+        "maxLength": 128,
         "minLength": 1,
         "type": "string"
       }
