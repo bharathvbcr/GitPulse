@@ -21,7 +21,8 @@
 //! the root of the disk or holds the home folder.
 //!
 //! All of it is read from files. Git is never started to find out, because Git is one of
-//! the programs being looked for. This file needs nothing but the standard library.
+//! the programs being looked for. This file needs nothing but the standard library, and on
+//! Windows the ID of a file, which that library does not give.
 
 use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
 use std::ffi::{OsStr, OsString};
@@ -76,6 +77,25 @@ pub(super) mod disk {
     pub(super) fn symlink_metadata(path: &Path) -> io::Result<Metadata> {
         count();
         std::fs::symlink_metadata(path)
+    }
+
+    /// The ID of what is at `path` itself, a link not followed. It asks for attributes
+    /// only and shares everything, so it is in nobody's way.
+    #[cfg(windows)]
+    pub(super) fn entry_id(path: &Path) -> io::Result<(u64, [u8; 16])> {
+        use std::os::windows::fs::OpenOptionsExt;
+        const READ_ATTRIBUTES: u32 = 0x80;
+        const SHARE_ALL: u32 = 1 | 2 | 4;
+        /// `FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_BACKUP_SEMANTICS`; the second is what
+        /// lets a folder be opened.
+        const AS_ITSELF: u32 = 0x0020_0000 | 0x0200_0000;
+        count();
+        let entry = std::fs::OpenOptions::new()
+            .access_mode(READ_ATTRIBUTES)
+            .share_mode(SHARE_ALL)
+            .custom_flags(AS_ITSELF)
+            .open(path)?;
+        crate::fs_entry::windows_file_identity(&entry)
     }
 
     pub(super) fn read_link(path: &Path) -> io::Result<PathBuf> {
@@ -294,30 +314,45 @@ struct Watched {
     seen: Option<Seen>,
 }
 
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Debug)]
 struct Seen {
     #[cfg(unix)]
     id: FileId,
+    /// Volume and file ID, or `None` where the file system has none. The time a folder was
+    /// made does not tell two apart: NTFS gives a folder that takes a name the time of the
+    /// one that had it a few seconds before.
     #[cfg(windows)]
-    created: Option<SystemTime>,
+    id: Option<(u64, [u8; 16])>,
     changed: Option<(Option<SystemTime>, u64)>,
 }
 
 impl Seen {
-    fn of(meta: &std::fs::Metadata, timed: bool) -> Self {
+    /// What is at `path`, which `meta` describes.
+    #[cfg_attr(unix, allow(unused_variables))]
+    fn of(path: &Path, meta: &std::fs::Metadata, timed: bool) -> Self {
         Self {
             #[cfg(unix)]
             id: id_of(meta),
             #[cfg(windows)]
-            created: meta.created().ok(),
+            id: disk::entry_id(path).ok(),
             changed: (timed || !meta.is_dir()).then(|| (meta.modified().ok(), meta.len())),
         }
+    }
+
+    /// Whether nothing took the place of what was seen, and it did not change. Without an
+    /// ID that cannot be said, so it is read again.
+    fn still(&self, before: &Self) -> bool {
+        #[cfg(windows)]
+        if self.id.is_none() {
+            return false;
+        }
+        self.id == before.id && self.changed == before.changed
     }
 }
 
 fn seen(path: &Path, timed: bool) -> Option<Seen> {
     let meta = disk::symlink_metadata(path).ok()?;
-    Some(Seen::of(&meta, timed))
+    Some(Seen::of(path, &meta, timed))
 }
 
 /// Where a path is, seen from the repositories in question.
@@ -475,16 +510,20 @@ impl Boundary {
     }
 
     fn unchanged(&self) -> bool {
-        self.watched
-            .iter()
-            .all(|watched| seen(&watched.path, watched.timed) == watched.seen)
+        self.watched.iter().all(|watched| {
+            match (seen(&watched.path, watched.timed), &watched.seen) {
+                (Some(now), Some(before)) => now.still(before),
+                (None, None) => true,
+                _ => false,
+            }
+        })
     }
 
     /// Whether `dir`, which `meta` describes, is one of the tops or a checkout of the same
     /// repository. What it lies in is not asked: a walk has been there before.
     fn inside(&mut self, dir: &Path, meta: &std::fs::Metadata) -> io::Result<bool> {
-        let now = Seen::of(meta, true);
-        if self.judged.get(dir) == Some(&now) {
+        let now = Seen::of(dir, meta, true);
+        if (self.judged.get(dir)).is_some_and(|before| now.still(before)) {
             return Ok(false);
         }
         #[cfg(unix)]
