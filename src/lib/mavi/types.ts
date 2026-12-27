@@ -150,12 +150,43 @@ export interface MaviMessageSearch {
   readonly partial: boolean;
 }
 
-/** `MaviProjectCommand` in mavi/commands.rs: a command or skill the repository keeps for Claude Code. */
+/** `MaviProjectCommand` in mavi/commands.rs: a command or skill discovered from repo, user, or plugin directories. */
 export interface MaviProjectCommand {
   /** What is typed after the slash. */
   readonly name: string;
   readonly description: string;
   readonly skill: boolean;
+  /** Origin of the entry: repo, user, or plugin. Defaults to "repo" when absent. */
+  readonly source?: "repo" | "user" | "plugin";
+}
+
+/** One installed plugin reported by Claude Code on `system/init`. */
+export interface MaviPluginInfo {
+  readonly name: string;
+  readonly source: string | null;
+  readonly version: string | null;
+}
+
+/** One workspace MCP server declared in `.mcp.json` or `mcp.json` (`mavi/mcp.rs`). */
+export interface MaviMcpWorkspaceServer {
+  readonly name: string;
+  readonly configFile: string;
+  readonly transport: string;
+  readonly authorized: boolean;
+}
+
+/** Read-only workspace MCP and policy snapshot (`cmd_mavi_mcp_context`). */
+export interface MaviMcpContext {
+  readonly strictMcpConfig: boolean;
+  readonly workspaceServers: readonly MaviMcpWorkspaceServer[];
+  readonly trustFilePresent: boolean;
+}
+
+/** Outcome of `cmd_mavi_mcp_action`. */
+export interface MaviMcpActionResult {
+  readonly ok: boolean;
+  readonly requiresRestart: boolean;
+  readonly message: string;
 }
 
 /** `MaviHistoryStatus` in mavi/mod.rs: whether a stopped thread's transcript could be read. */
@@ -232,10 +263,15 @@ export interface MaviAttachmentDraft {
   readonly warning?: string | null;
 }
 
+/** One MCP server Claude Code reported on `system/init` or in a `mavi_mcp_update`. */
 export interface MaviMcpServer {
   readonly name: string;
-  /** The agent's own word: `connected`, `failed`, `needs-auth`, `pending`. */
+  /** The agent's own word: `connected`, `failed`, `needs-auth`, `pending`, `disabled`. */
   readonly status: string;
+  /** Where its definition came from, when the agent said. */
+  readonly source?: string;
+  /** Why it failed, redacted by the host. */
+  readonly error?: string;
 }
 
 export interface UserItem {
@@ -407,7 +443,9 @@ export interface ThreadState {
   agentVersion: string | null;
   /** Names Claude Code listed at its last turn, without the slash; the skills can be in both. */
   slashCommands: string[];
+  terminalSlashCommands: string[];
   skills: string[];
+  plugins: MaviPluginInfo[];
   /** The MCP servers Claude Code listed at its last turn. */
   mcpServers: MaviMcpServer[];
   /** The agent's one-line account of what it is doing now. */

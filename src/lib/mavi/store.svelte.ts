@@ -57,6 +57,7 @@ import type {
   MaviEntry,
   MaviHistoryRequest,
   MaviHistoryStatus,
+  MaviMcpActionResult,
   MaviSummary,
   MaviSummaryEngine,
   MaviTarget,
@@ -1386,6 +1387,30 @@ class MaviStore {
     const record = this.record(key);
     if (!record?.sessionId) return;
     await maviClient.answer(record.sessionId, requestId, decision, message);
+  }
+
+  /** Dispatches a live MCP control action (`reload_plugins` or `reconnect`) to a running session. */
+  async mcpAction(
+    key: string,
+    action: "reload_plugins" | "reconnect",
+    serverName?: string,
+  ): Promise<MaviMcpActionResult> {
+    const record = this.record(key);
+    if (!record?.sessionId) {
+      return { ok: false, requiresRestart: true, message: "This thread's agent is not running." };
+    }
+    return await maviClient.mcpAction(record.sessionId, action, serverName);
+  }
+
+  /** Stops a running session and immediately resumes it (`--resume`) to apply MCP/plugin reloads. */
+  async restartForMcp(key: string, acknowledged = false): Promise<void> {
+    const record = this.record(key);
+    if (!record) return;
+    const summary = this.summaryOf(record);
+    if (record.sessionId && summary && summary.phase !== "ended") {
+      await this.stop(key);
+    }
+    await this.resume(key, acknowledged);
   }
 
   async setMode(key: string, mode: MaviModeId, acknowledged = false): Promise<void> {

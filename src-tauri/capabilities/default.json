@@ -381,6 +381,8 @@
     "allow-cmd-mavi-list",
     "allow-cmd-mavi-manvi-status",
     "allow-cmd-mavi-list-commands",
+    "allow-cmd-mavi-mcp-action",
+    "allow-cmd-mavi-mcp-context",
     "allow-cmd-mavi-pick-files",
     "allow-cmd-mavi-send",
     "allow-cmd-mavi-set-mode",

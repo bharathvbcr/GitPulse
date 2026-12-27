@@ -34,6 +34,7 @@
   import PanelRightOpen from "@lucide/svelte/icons/panel-right-open";
   import Paperclip from "@lucide/svelte/icons/paperclip";
   import Play from "@lucide/svelte/icons/play";
+  import Plug from "@lucide/svelte/icons/plug";
   import RotateCcw from "@lucide/svelte/icons/rotate-ccw";
   import Server from "@lucide/svelte/icons/server";
   import Shuffle from "@lucide/svelte/icons/shuffle";
@@ -94,6 +95,7 @@
     showRailToggle = false,
     railOpen = true,
     changesOpen = false,
+    mcpOpen = false,
     headerExtra,
     onFocus,
     onToggleRail,
@@ -101,6 +103,8 @@
     onClose,
     onShowChanges,
     onToggleChanges,
+    onOpenMcp,
+    onToggleMcp,
     onShowFile,
     onShowTurn,
     onOpenCustomize,
@@ -118,6 +122,7 @@
     showRailToggle?: boolean;
     railOpen?: boolean;
     changesOpen?: boolean;
+    mcpOpen?: boolean;
     /** Header controls the page renders once, in the rightmost pane (the customize popover). */
     headerExtra?: Snippet;
     onFocus: () => void;
@@ -126,6 +131,8 @@
     onClose: () => void;
     onShowChanges: () => void;
     onToggleChanges: () => void;
+    onOpenMcp?: () => void;
+    onToggleMcp?: () => void;
     onShowFile: (path: string) => void;
     onShowTurn: (turn: number) => void;
     onOpenCustomize: () => void;
@@ -311,6 +318,9 @@
         break;
       case "changes":
         onToggleChanges();
+        break;
+      case "mcp":
+        onOpenMcp?.();
         break;
       case "terminal":
         void shellHere();
@@ -537,6 +547,28 @@
   let replayError = $derived(record ? (maviStore.replayErrors[record.key] ?? null) : null);
   let hasChanges = $derived(thread ? hasAnyChange(thread) : false);
   let changedFileCount = $derived(thread ? collectChanges(thread, root, { kind: "thread" }).length : 0);
+  let mcpServers = $derived(thread?.mcpServers ?? []);
+  let mcpFailedCount = $derived(
+    mcpServers.filter((s) => {
+      const st = s.status.toLowerCase();
+      return st === "failed" || st === "error" || st === "disconnected";
+    }).length,
+  );
+  let mcpNeedsAuthCount = $derived(
+    mcpServers.filter((s) => {
+      const st = s.status.toLowerCase();
+      return st === "needs-auth" || st === "needs_auth";
+    }).length,
+  );
+  let mcpTone = $derived<"danger" | "warn" | "ok" | "neutral">(
+    mcpFailedCount > 0 ? "danger" : mcpNeedsAuthCount > 0 ? "warn" : mcpServers.length > 0 ? "ok" : "neutral",
+  );
+  let mcpTitle = $derived.by(() => {
+    if (mcpFailedCount > 0) return `MCP servers (${mcpFailedCount} failed) — click to inspect or reconnect`;
+    if (mcpNeedsAuthCount > 0) return `MCP servers (${mcpNeedsAuthCount} need auth) — click to inspect`;
+    if (mcpServers.length > 0) return `MCP servers (${mcpServers.length} connected) — click to inspect`;
+    return "MCP servers — click to inspect status & workspace trust";
+  });
   let canSummarizeEnded = $derived(
     !!record &&
       !record.workSummary &&
@@ -824,6 +856,27 @@
         <div class="flex-1 text-xs font-medium text-textPrimary">Mavi</div>
       {/if}
       <div class="flex items-center gap-1.5 shrink-0">
+        {#if record && !showNew && (runsClaude || mcpServers.length > 0)}
+          <button
+            type="button"
+            class="gp-btn"
+            data-variant="ghost"
+            data-size="sm"
+            aria-label={`MCP servers (${mcpServers.length})`}
+            aria-pressed={focused && mcpOpen}
+            title={mcpTitle}
+            data-testid="mavi-mcp-pill"
+            data-mcp-tone={mcpTone}
+            onclick={() => {
+              onFocus();
+              onToggleMcp?.();
+            }}
+          >
+            <Plug size={12} aria-hidden="true" />
+            <span class="mavi-head-label">MCP</span>
+            <span class="gp-chip" data-kind="count" data-tone={mcpTone}>{mcpServers.length}</span>
+          </button>
+        {/if}
         {#if focused && !changesOpen && record && !showNew}
           {#if changedFileCount > 0}
             <button
