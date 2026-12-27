@@ -2707,6 +2707,7 @@ fn a_person_in_the_app_may_ignore_guessed_dependencies() {
 fn every_sync_command_is_in_memory_work_on_an_explicit_list() {
     const SYNC_ALLOWED: &[(&str, &str, &str)] = &[
         ("commands/app.rs", "cmd_external_tool_install_cancel", "sets an atomic cancel flag"),
+        ("commands/app.rs", "cmd_runtime_dep_install_cancel", "sets an atomic cancel flag"),
         ("commands/app.rs", "cmd_tool_capability_refresh", "clears two in-memory caches; neither holds its lock across a probe"),
         ("commands/conflict.rs", "cmd_preview_conflict", "renders an in-memory document"),
         ("commands/inspect.rs", "cmd_cancel_read", "signals an in-memory cancel token"),

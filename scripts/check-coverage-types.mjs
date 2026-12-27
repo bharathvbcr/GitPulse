@@ -16,8 +16,8 @@
  *   (c) a shared field whose normalized wire type or backend-required
  *       presence no longer agrees.
  *
- * SCOPE: see CONTRACTS below for exactly what is checked — 235 contracts over
- * 646 structs, spanning both wire surfaces: command returns and event payloads.
+ * SCOPE: see CONTRACTS below for exactly what is checked — 236 contracts over
+ * 650 structs, spanning both wire surfaces: command returns and event payloads.
  * Enums are still skipped here and covered separately, by
  * scripts/enum-variant-contract.test.ts. That is most, not all, of the named types crossing the IPC
  * boundary: the ones still missing declare their TypeScript interface inside a
@@ -375,6 +375,7 @@ export const CONTRACTS = Object.freeze([
   // index from git status" into a claim nothing backs.
   { label: "devcouncil-init", rustPath: rust("devmap", "init.rs"), tsPath: ts("codeintel", "types.ts"), structs: ["InitReport"] },
   { label: "devcouncil-components", rustPath: rust("tool_install", "components.rs"), tsPath: ts("codeintel", "types.ts"), structs: ["ComponentStatus", "PresetStatus", "SuiteStatus", "SuiteReport"] },
+  { label: "runtime-catalog", rustPath: rust("tool_install", "runtime_catalog.rs"), tsPath: ts("tools", "onboardingPreflight.ts"), structs: ["RuntimeDepPlan", "RuntimeDepStatus", "RuntimeDepsPreflightReport", "RuntimeDepInstallOutcome"] },
   { label: "devmap-doctor", rustPath: rust("devmap", "cli.rs"), tsPath: ts("codeintel", "types.ts"), structs: ["DoctorReport"] },
   { label: "devmap-integrate", rustPath: rust("devmap", "integrate.rs"), tsPath: ts("codeintel", "types.ts"), structs: ["IntegrationEntry", "IntegrationPlan"] },
   // The live gate's own facts. Unguarded until a `daemon_pending` field was

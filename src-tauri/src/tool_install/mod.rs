@@ -15,6 +15,7 @@ pub mod companion;
 pub mod compat;
 pub mod components;
 pub mod release;
+pub mod runtime_catalog;
 
 use crate::engine::git_cli;
 use crate::engine::process::{self, BoundedRun};
@@ -336,8 +337,10 @@ fn cancel_flag() -> &'static AtomicBool {
     FLAG.get_or_init(|| AtomicBool::new(false))
 }
 
-fn install_guard() -> &'static Mutex<Option<ExternalTool>> {
-    static GUARD: OnceLock<Mutex<Option<ExternalTool>>> = OnceLock::new();
+/// What is being installed, when something is. One install runs at a time,
+/// whether of a companion tool or of a [`runtime_catalog`] program.
+fn install_guard() -> &'static Mutex<Option<&'static str>> {
+    static GUARD: OnceLock<Mutex<Option<&'static str>>> = OnceLock::new();
     GUARD.get_or_init(|| Mutex::new(None))
 }
 
@@ -402,8 +405,12 @@ pub fn set_app_handle(handle: tauri::AppHandle) {
     let _ = APP.set(handle);
 }
 
-#[cfg(feature = "gui")]
 fn emit_progress(tool: ExternalTool, line: &str, rung: Option<InstallRung>) {
+    emit_progress_for(tool.as_str(), line, rung);
+}
+
+#[cfg(feature = "gui")]
+fn emit_progress_for(name: &str, line: &str, rung: Option<InstallRung>) {
     let trimmed = line.trim();
     if trimmed.is_empty() {
         return;
@@ -424,7 +431,7 @@ fn emit_progress(tool: ExternalTool, line: &str, rung: Option<InstallRung>) {
         let _ = app.emit(
             "tool-install-progress",
             ToolInstallProgress {
-                tool: tool.as_str().into(),
+                tool: name.into(),
                 line: trimmed.chars().take(400).collect(),
                 rung: rung.map(|r| format!("{r:?}").to_ascii_lowercase()),
             },
@@ -434,7 +441,7 @@ fn emit_progress(tool: ExternalTool, line: &str, rung: Option<InstallRung>) {
 
 /// No window to tell without the desktop shell.
 #[cfg(not(feature = "gui"))]
-fn emit_progress(_tool: ExternalTool, _line: &str, _rung: Option<InstallRung>) {}
+fn emit_progress_for(_name: &str, _line: &str, _rung: Option<InstallRung>) {}
 
 pub fn request_cancel() {
     cancel_flag().store(true, Ordering::SeqCst);
@@ -1149,14 +1156,15 @@ enum InstallRun {
 }
 
 struct InstallProgress {
-    tool: ExternalTool,
+    name: &'static str,
     rung: Option<InstallRung>,
+    cancelled: fn() -> bool,
     lines: [Vec<u8>; 2],
 }
 
 impl process::ProcessObserver for InstallProgress {
     fn cancelled(&self) -> bool {
-        cancelled()
+        (self.cancelled)()
     }
 
     fn output(&mut self, stream: process::OutputStream, bytes: &[u8]) {
@@ -1167,7 +1175,7 @@ impl process::ProcessObserver for InstallProgress {
         let line = &mut self.lines[index];
         for &byte in bytes {
             if byte == b'\n' {
-                emit_progress(self.tool, &String::from_utf8_lossy(line), self.rung);
+                emit_progress_for(self.name, &String::from_utf8_lossy(line), self.rung);
                 line.clear();
             } else if byte != b'\r' && line.len() < 500 {
                 line.push(byte);
@@ -1182,22 +1190,36 @@ fn run_cancellable_install(
     tool: ExternalTool,
     rung: Option<InstallRung>,
 ) -> InstallRun {
+    run_install_process(cmd, label, tool.as_str(), rung, INSTALL_DEADLINE, cancelled)
+}
+
+/// Runs one installer to its end, its deadline or `is_cancelled`, and streams
+/// its lines to the window under `name`.
+fn run_install_process(
+    cmd: &mut Command,
+    label: &str,
+    name: &'static str,
+    rung: Option<InstallRung>,
+    deadline: Duration,
+    is_cancelled: fn() -> bool,
+) -> InstallRun {
     let mut progress = InstallProgress {
-        tool,
+        name,
         rung,
+        cancelled: is_cancelled,
         lines: [Vec::new(), Vec::new()],
     };
     let result = process::run_observed(
         cmd,
         label,
-        INSTALL_DEADLINE,
+        deadline,
         None,
         INSTALL_STDOUT_CAP,
         &mut progress,
     );
     for line in &progress.lines {
         if !line.is_empty() {
-            emit_progress(tool, &String::from_utf8_lossy(line), rung);
+            emit_progress_for(name, &String::from_utf8_lossy(line), rung);
         }
     }
     match result {
@@ -1206,7 +1228,7 @@ fn run_cancellable_install(
             stderr: bytes_to_string(run.stderr),
         },
         Ok(run) => InstallRun::Finished(run),
-        Err(_) if cancelled() => InstallRun::Cancelled {
+        Err(_) if is_cancelled() => InstallRun::Cancelled {
             stdout: String::new(),
             stderr: format!("{label} cancelled before completion"),
         },
@@ -1271,7 +1293,7 @@ pub fn install_with_options(
                 reason_kind: None,
             };
         }
-        *guard = Some(tool);
+        *guard = Some(tool.as_str());
     }
 
     let outcome = install_inner(tool, preferred, preset);
@@ -2137,6 +2159,26 @@ fn find_windows_cl_via_vswhere() -> Option<String> {
     Path::new(&path).is_file().then_some(path)
 }
 
+/// The C compiler on this machine. Windows has MSVC's `cl.exe` as well, which is
+/// on `PATH` only in a developer prompt, so the Visual Studio Installer is asked.
+fn find_c_compiler(
+    is_windows: bool,
+    find_tool: &mut dyn FnMut(&str) -> Option<String>,
+    find_vswhere_cl: &mut dyn FnMut() -> Option<String>,
+) -> Option<String> {
+    for name in ["cc", "clang", "gcc"] {
+        if let Some(path) = find_tool(name) {
+            return Some(path);
+        }
+    }
+    if !is_windows {
+        return None;
+    }
+    find_tool("cl.exe")
+        .or_else(|| find_tool("cl"))
+        .or_else(find_vswhere_cl)
+}
+
 fn preflight_with<F, V>(
     tool: ExternalTool,
     is_windows: bool,
@@ -2170,18 +2212,7 @@ where
                     .is_none()
                     .then(|| "needed for cargo install / --git".into()),
             });
-            let cc = find_tool("cc")
-                .or_else(|| find_tool("clang"))
-                .or_else(|| find_tool("gcc"))
-                .or_else(|| {
-                    if is_windows {
-                        find_tool("cl.exe")
-                            .or_else(|| find_tool("cl"))
-                            .or_else(&mut find_vswhere_cl)
-                    } else {
-                        None
-                    }
-                });
+            let cc = find_c_compiler(is_windows, &mut find_tool, &mut find_vswhere_cl);
             requirements.push(PreflightRequirement {
                 name: "c_compiler".into(),
                 found: cc.is_some(),

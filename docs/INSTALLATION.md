@@ -396,6 +396,12 @@ Open **Help → Set Up Optional Tools** (or **Settings → Agents → Setup**) t
 
 Waylode resolves `devmap` and `manvi` from `WAYLODE_DEVMAP_BIN` / `WAYLODE_MANVI_BIN` (and legacy `GITPULSE_*_BIN`), saved tool configuration, `~/.local/bin`, `~/.cargo/bin`, `~/go/bin`, and `PATH`. Tool installation is separate from GitHub authentication and provider setup.
 
+The wizard's **Check** step also has a closed list, **Other tools Waylode can use**: Git, the GitHub CLI,
+Rust, a C compiler, Go, Bubblewrap (Linux), Claude Code and Codex. Opening it looks for each one and shows
+the command that installs it. **Install** is offered only for `brew install`, `npm install -g` and Apple's
+`xcode-select --install`, and a system dialog shows the exact command first. Commands that need administrator
+rights, `winget`, or a script piped into a shell are there to copy, and Waylode never runs them.
+
 Setup can also install a ready-made `devmap` or `manvi`, if this version pins one or
 could check its signature. When it has no key for that, Setup, Settings and
 `waylode doctor` say that it cannot check signed downloads, and it does not offer them.

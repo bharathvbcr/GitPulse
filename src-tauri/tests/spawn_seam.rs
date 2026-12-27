@@ -117,6 +117,13 @@ const ALLOWED: &[(&str, &str)] = &[
          permit for a multi-minute `cargo install` would starve every git call",
     ),
     (
+        "src/tool_install/runtime_catalog.rs",
+        "package-manager installs and version probes for the setup wizard. Not \
+         git: every `Command` goes to `process::run_observed` or \
+         `process::run_bounded_capped` with a deadline and an output cap, and \
+         runs in `std::env::temp_dir()`",
+    ),
+    (
         "src/tool_install/release.rs",
         "release-asset discovery for the same ladder; `Command`s are probes \
          handed to `run_bounded_capped`, not ungated spawns",

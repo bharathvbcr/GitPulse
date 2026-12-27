@@ -894,6 +894,34 @@ pub async fn cmd_tool_preflight(
     off_thread(move || Ok(crate::tool_install::preflight(tool))).await
 }
 
+/// Looks for the ordinary programs Waylode works with, and how to install each.
+#[tauri::command(async)]
+pub async fn cmd_runtime_deps_preflight(
+) -> Result<crate::tool_install::runtime_catalog::RuntimeDepsPreflightReport, IpcError> {
+    off_thread(|| Ok(crate::tool_install::runtime_catalog::preflight())).await
+}
+
+/// Installs one of them, once the person has said Yes to the exact command in a
+/// dialog the system draws. The page chooses which program, and nothing else.
+#[tauri::command(async)]
+pub async fn cmd_runtime_dep_install_run(
+    dep: crate::tool_install::runtime_catalog::RuntimeDepId,
+) -> Result<crate::tool_install::runtime_catalog::RuntimeDepInstallOutcome, IpcError> {
+    off_thread(move || {
+        Ok(crate::tool_install::runtime_catalog::run_install(
+            dep,
+            &crate::desktop::confirm::native,
+        ))
+    })
+    .await
+}
+
+/// Cancel an in-flight [`cmd_runtime_dep_install_run`]. Best-effort.
+#[tauri::command]
+pub fn cmd_runtime_dep_install_cancel() {
+    crate::tool_install::runtime_catalog::request_cancel();
+}
+
 #[tauri::command(async)]
 pub async fn cmd_tool_verify(
     tool: crate::tool_install::ExternalTool,

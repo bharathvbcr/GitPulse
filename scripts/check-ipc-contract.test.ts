@@ -524,7 +524,8 @@ describe("annotated but unregistered commands", { timeout: 30_000 }, () => {
     // 614 without cmd_github_pr_conversation: the timeline read serves the tab.
     // 615 with cmd_spend_breakers_get (the spend caps, with no repository or ledger).
     // 616 with cmd_runner_signin (a terminal tab to sign in to a runner's host).
-    expect(found.size).toBe(616);
+    // 619 with the setup wizard's other tools: look, install, cancel.
+      expect(found.size).toBe(619);
     expect(found.has("cmd_set_task_planned_symbols")).toBe(true);
     expect(found.has("cmd_list_conflict_proposals")).toBe(true);
     expect(found.has("cmd_worktree_merge_queue_plan")).toBe(true);

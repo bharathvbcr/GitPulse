@@ -23,6 +23,12 @@ describe("SetupWizard DevCouncil and Manvi install", () => {
     expect(source).not.toContain("uv tool");
   });
 
+  it("lists other tools below the requirements of the Check step, and nowhere else", () => {
+    expect(source.match(/<OtherTools \/>/g)).toHaveLength(1);
+    const check = source.slice(source.indexOf('$wizard.step === "preflight"}'), source.indexOf('$wizard.step === "install"}'));
+    expect(check.indexOf("<OtherTools />")).toBeGreaterThan(check.indexOf("$preflight.requirements"));
+  });
+
   it("selects OS-aware prerequisite remediation in preflight instead of macOS-only PREREQ_REMEDIATION", () => {
     expect(source).toContain("prereqRemediationFor($hostPlatform.os)");
     expect(source).toContain("prereqRemediation[req.name]");

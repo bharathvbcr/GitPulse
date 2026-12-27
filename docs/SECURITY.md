@@ -1155,6 +1155,17 @@ opening it, so a preview cannot reach outside the repository or the opened folde
   parseable host epoch is refused; org policy bundles are verified with strict
   Ed25519.
 
+### Installing Other Tools From Setup
+- The setup wizard can install a program it did not find (`tool_install/runtime_catalog.rs`). The page sends
+  only which one. The command is a constant of the app, run without a shell, from a temporary folder, for at
+  most 10 minutes, and one install runs at a time.
+- Before anything starts, a system dialog shows the exact command with the program's full path and says whether
+  it downloads from Homebrew, npm or Apple. The page cannot answer that dialog.
+- Only `brew install`, `npm install -g` and `xcode-select --install` can be started. Waylode never runs `sudo`,
+  `winget` or the `rustup` script: it shows those commands to be copied.
+- Like the same command in a terminal, `brew` and `npm` run the package's own install code with the user's
+  permissions.
+
 ### Webview Content Security Policy (CSP)
 The webview operates under a strict CSP configured in `src-tauri/tauri.conf.json`:
 - `default-src 'self'`
