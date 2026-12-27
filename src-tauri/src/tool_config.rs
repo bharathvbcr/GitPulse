@@ -1848,12 +1848,19 @@ where
 ///
 /// Off unless turned on: a checkpoint hashes the worktree's files, so it is
 /// the person's choice, never a default. A block this cannot read is read as
-/// off, and says so in the log. No UI sets it yet; write the key by hand:
-/// `{ "turn_checkpoints": { "enabled": true } }`.
+/// off, and says so in the log.
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
 pub struct TurnCheckpointSettings {
     #[serde(default)]
     pub enabled: bool,
+    /// Off macOS, whether the agent's hook process may write the checkpoint
+    /// itself, there being no app to ask. Its own consent, so that `enabled` in
+    /// a file shared with a Mac, or in a policy, starts nothing here.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub hook_writes: bool,
+    /// Whether local Mavi threads are captured too, at each turn's two ends.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub mavi: bool,
     /// Unknown keys from newer builds, preserved across round-trips.
     #[serde(flatten, default)]
     pub extra: serde_json::Map<String, serde_json::Value>,
@@ -1862,6 +1869,16 @@ pub struct TurnCheckpointSettings {
 impl TurnCheckpointSettings {
     pub fn is_default(&self) -> bool {
         *self == Self::default()
+    }
+
+    /// Whether agent turns are captured on this system.
+    pub fn captures(&self) -> bool {
+        self.enabled && (cfg!(target_os = "macos") || self.hook_writes)
+    }
+
+    /// Whether the turns of local Mavi threads are.
+    pub fn captures_mavi(&self) -> bool {
+        self.captures() && self.mavi
     }
 }
 
@@ -5422,6 +5439,10 @@ pub fn save_confirmed_from(
             // Without the person's file, a value a policy enforced when `base`
             // was read cannot be told from their own.
             let own = own.as_ref().map_err(Clone::clone)?;
+            // An old copy must not start captures that were turned off since.
+            if next.turn_checkpoints == base.turn_checkpoints {
+                next.turn_checkpoints = own.turn_checkpoints.clone();
+            }
             policy_locks::ActiveLocks::keep_unedited(next, base, own);
         }
         next.ai_review_ended_runs = own
@@ -6349,10 +6370,22 @@ pub fn turn_checkpoint_settings_in(dir: &Path) -> TurnCheckpointSettings {
 
 /// Turns turn checkpoints on or off. Only the switch changes: keys a newer
 /// build stored beside it ([`TurnCheckpointSettings::extra`]) are kept, which
-/// replacing the whole block would drop on every save.
+/// replacing the whole block would drop on every save. Off macOS the switch
+/// says that the hook writes them, so that is stored with it.
 pub fn set_turn_checkpoints_enabled(enabled: bool) -> Result<(), String> {
     update(|cfg| {
         cfg.turn_checkpoints.enabled = enabled;
+        if !cfg!(target_os = "macos") {
+            cfg.turn_checkpoints.hook_writes = enabled;
+        }
+        Ok(())
+    })
+}
+
+/// Turns the capture of local Mavi threads on or off, and nothing else.
+pub fn set_turn_checkpoints_mavi(enabled: bool) -> Result<(), String> {
+    update(|cfg| {
+        cfg.turn_checkpoints.mavi = enabled;
         Ok(())
     })
 }

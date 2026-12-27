@@ -20,6 +20,9 @@ use super::wire::{self, Signal};
 use super::worktree::{self, Fingerprint};
 use crate::campaigns::runner::ReplyCollector;
 use crate::delegation::{allows_more, bounded, DelegateBackend, MAX_RESULT_BYTES};
+use crate::engine::turn_checkpoint::{
+    capture_and_record_turn_checkpoint, CaptureConfig, CaptureRequest, TurnEvent,
+};
 use crate::hooks::ApprovalVerdict;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -55,6 +58,12 @@ const WAIT_POLL: Duration = Duration::from_millis(50);
 const SUBSYSTEM: &str = "mavi";
 /// The longest a new turn waits for the previous turn's closing fingerprint.
 const FINISH_WAIT: Duration = Duration::from_secs(25);
+/// How long a turn waits for the checkpoint of the files it starts from, and how
+/// long the next one may be held up by the checkpoint of the files this one left.
+/// Only while the person has Mavi threads captured. A test is about what is
+/// captured, not about how fast the machine that runs it is.
+const START_CHECKPOINT_WAIT: Duration = Duration::from_secs(if cfg!(test) { 60 } else { 3 });
+const END_CHECKPOINT_WAIT: Duration = Duration::from_secs(if cfg!(test) { 60 } else { 10 });
 /// How long the exit waits for the output pipes to drain after the process
 /// has been reaped.
 const READER_DRAIN: Duration = Duration::from_millis(1500);
@@ -2075,6 +2084,8 @@ impl Session {
             std::thread::sleep(Duration::from_millis(50));
         }
         let (baseline, baseline_note) = turn_baseline(take_fingerprint(&self.target));
+        let next = self.core.lock().unwrap_or_else(|p| p.into_inner()).turns + 1;
+        self.checkpoint_turn(TurnEvent::TurnStart, next, START_CHECKPOINT_WAIT);
         let turn = self.begin_turn(baseline, baseline_note, host.as_ref())?;
         let mut note = json!({
             "text": text.trim_end(),
@@ -3599,8 +3610,66 @@ impl Session {
                     );
                 }
             }
+            me.checkpoint_turn(TurnEvent::TurnEnd, turn, END_CHECKPOINT_WAIT);
             me.core.lock().unwrap_or_else(|p| p.into_inner()).finishing = false;
         });
+    }
+
+    /// Takes a turn checkpoint of a local thread's worktree when the person asked
+    /// for that ([`crate::tool_config::TurnCheckpointSettings::captures_mavi`]).
+    /// Waits for `limit` at most, and a capture that takes longer leaves nothing
+    /// in the list: by then the agent may be editing. Whatever comes of it, the
+    /// turn goes on.
+    fn checkpoint_turn(&self, event: TurnEvent, turn: u32, limit: Duration) {
+        let MaviTarget::Local { root } = &self.target else {
+            return;
+        };
+        if !crate::tool_config::turn_checkpoint_settings().captures_mavi() {
+            return;
+        }
+        let root = root.clone();
+        let conversation = self
+            .core
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .conversation_id
+            .clone()
+            .or_else(|| self.resumed.clone())
+            .unwrap_or_else(|| self.id.clone());
+        let commit_by = std::time::Instant::now() + limit;
+        let (done, taken) = mpsc::channel();
+        let spawned =
+            crate::supervisor::spawn_one_of_many("mavi-turn-checkpoint", SUBSYSTEM, move || {
+                if crate::repository_trust::require(std::path::Path::new(&root)).is_err() {
+                    return;
+                }
+                let result = capture_and_record_turn_checkpoint(
+                    &root,
+                    &CaptureRequest {
+                        event,
+                        session_id: Some(&conversation),
+                        label: Some(&format!("Mavi turn {turn}")),
+                    },
+                    &CaptureConfig {
+                        commit_by: Some(commit_by),
+                        ..CaptureConfig::production()
+                    },
+                );
+                log::debug!(
+                    target: "mavi",
+                    "turn checkpoint ({}): {} {:?}",
+                    event.as_str(),
+                    result.outcome.as_str(),
+                    result.reason
+                );
+                let _ = done.send(());
+            });
+        match spawned {
+            Ok(_) => {
+                let _ = taken.recv_timeout(limit);
+            }
+            Err(error) => log::warn!(target: "mavi", "no turn checkpoint was taken: {error}"),
+        }
     }
 }
 
@@ -6982,6 +7051,117 @@ done
             Duration::from_secs(5),
             || { session.summary().phase == MaviPhase::Ended }
         ));
+    }
+
+    /// One turn that edits a file, in a thread whose settings file holds
+    /// `block`. Returns the events of the checkpoints it left.
+    fn checkpoints_of_a_turn(block: &str) -> Vec<String> {
+        use crate::test_support::git_in;
+        let serial = crate::test_support::env::env_serial();
+        let home = tempfile::tempdir().unwrap();
+        let config = home.path().join("tools.json");
+        std::fs::write(
+            &config,
+            format!(r#"{{"version":1,"turn_checkpoints":{block}}}"#),
+        )
+        .unwrap();
+        let _env = crate::test_support::env::bind_env(&serial)
+            .set("HOME", home.path())
+            .set("XDG_CONFIG_HOME", home.path().join(".config"))
+            .set(crate::tool_config::TOOL_CONFIG_ENV, &config)
+            .invalidating(crate::tool_config::invalidate_cache);
+        let dir = tempfile::tempdir().unwrap();
+        let root = std::fs::canonicalize(dir.path()).unwrap();
+        git_in(&root, &["init", "-q", "-b", "main"]);
+        std::fs::write(root.join("app.rs"), "one\n").unwrap();
+        git_in(&root, &["add", "app.rs"]);
+        git_in(&root, &["commit", "-q", "-m", "init"]);
+        let script = home.path().join("mock-codex.sh");
+        std::fs::write(
+            &script,
+            format!(
+                r#"#!/bin/sh
+while IFS= read -r line; do
+  case "$line" in
+    *'"method":"initialize"'*)
+      printf '{{"jsonrpc":"2.0","id":1,"result":{{"serverInfo":{{"name":"mock-codex"}}}}}}\n'
+      ;;
+    *'"method":"thread/start"'*)
+      printf '{{"jsonrpc":"2.0","id":2,"result":{{"threadId":"thr-checkpoints"}}}}\n'
+      ;;
+    *'"method":"turn/start"'*)
+      printf '{{"jsonrpc":"2.0","id":3,"result":{{"turnId":"turn-1"}}}}\n'
+      printf '{{"jsonrpc":"2.0","method":"turn/started","params":{{"turnId":"turn-1"}}}}\n'
+      printf 'two\n' > "{}/app.rs"
+      printf '{{"jsonrpc":"2.0","method":"turn/completed","params":{{"status":"completed"}}}}\n'
+      ;;
+  esac
+done
+"#,
+                root.display()
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let cfg = CodexLaunchConfig {
+            program: script,
+            args: vec![],
+            cwd: root.clone(),
+            approval_policy: CodexApprovalPolicy::Never,
+            sandbox_mode: CodexSandboxMode::WorkspaceWrite,
+            rpc_timeout: Duration::from_secs(5),
+            ..CodexLaunchConfig::default_for_repo(&root)
+        };
+        let (emit, _seen) = collector();
+        let session = Session::spawn_codex(
+            "mavi-checkpoints".into(),
+            MaviTarget::Local {
+                root: root.to_string_lossy().into_owned(),
+            },
+            "ask".into(),
+            None,
+            cfg,
+            emit,
+            None,
+            ThreadTies::default(),
+        )
+        .unwrap();
+        let limit = Duration::from_secs(60);
+        assert!(crate::test_support::wait_until(limit, || {
+            session.summary().conversation_id.is_some()
+        }));
+        session.send("Edit app.rs").unwrap();
+        assert!(crate::test_support::wait_until(limit, || {
+            session.summary().phase == MaviPhase::Idle
+                && !session
+                    .core
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .finishing
+        }));
+        session.stop();
+        assert!(crate::test_support::wait_until(limit, || {
+            session.summary().phase == MaviPhase::Ended
+        }));
+        let taken =
+            crate::engine::turn_checkpoint::list_turn_checkpoints(root.to_str().unwrap(), 10)
+                .unwrap()
+                .entries;
+        assert!(taken
+            .iter()
+            .all(|c| c.session_id.as_deref() == Some("thr-checkpoints")));
+        taken.into_iter().filter_map(|c| c.event).collect()
+    }
+
+    #[test]
+    fn a_local_turn_is_captured_at_both_ends_only_when_the_person_asked_for_mavi() {
+        let without = r#"{"enabled":true,"hook_writes":true}"#;
+        assert!(checkpoints_of_a_turn(without).is_empty());
+        let mavi_alone = r#"{"mavi":true}"#;
+        assert!(checkpoints_of_a_turn(mavi_alone).is_empty());
+        let mut both = checkpoints_of_a_turn(r#"{"enabled":true,"hook_writes":true,"mavi":true}"#);
+        both.sort();
+        assert_eq!(both, ["turn_end", "turn_start"]);
     }
 }
 

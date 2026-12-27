@@ -133,6 +133,9 @@ exits). Paths whose state moved are the turn's changes. A fingerprint is
 read-only and kept in memory: no commit, no ref, no file contents. This is
 deliberately not a turn checkpoint (`engine::turn_checkpoint`), which writes
 file contents under a hidden ref and is off unless the person turns it on.
+**Settings → Agents → Also capture Mavi threads** takes one at the start and end
+of each turn of a local thread: the turn waits for it for up to 3 seconds, and a
+slower one is not kept.
 
 Limits: two edits within one filesystem timestamp tick that leave the size
 unchanged read as one state (git's own racy-clean caveat); a worktree with more

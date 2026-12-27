@@ -586,20 +586,32 @@ pub async fn cmd_idle_memory_settings_save(
 
 /// Turn checkpoint settings payload exposed to Settings and TurnCheckpointsPanel.
 ///
-/// `supported` reports whether automatic hook-driven turn checkpoint capture is
-/// available on this host (`cfg!(target_os = "macos")`) so non-macOS builds can
-/// explain why the toggle is disabled without hiding the preference.
+/// `enabled` is whether turns are captured on this system, which off macOS
+/// needs more than the stored `enabled`
+/// ([`crate::tool_config::TurnCheckpointSettings::captures`]). `supported`
+/// reports whether hook-driven capture is built for this system, so that other
+/// builds can explain why the toggle is disabled without hiding the preference.
+/// `direct` is whether the agent's hook writes the checkpoint itself.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TurnCheckpointSettingsView {
     pub enabled: bool,
     pub supported: bool,
+    pub direct: bool,
+    /// Whether local Mavi threads are captured too, while `enabled`.
+    pub mavi: bool,
 }
 
 impl TurnCheckpointSettingsView {
     fn from_stored(stored: crate::tool_config::TurnCheckpointSettings) -> Self {
         Self {
-            enabled: stored.enabled,
-            supported: cfg!(target_os = "macos"),
+            enabled: stored.captures(),
+            supported: cfg!(any(
+                target_os = "macos",
+                target_os = "linux",
+                target_os = "windows"
+            )),
+            direct: !cfg!(target_os = "macos"),
+            mavi: stored.mavi,
         }
     }
 }
@@ -622,6 +634,20 @@ pub async fn cmd_turn_checkpoint_settings_save(
 ) -> Result<TurnCheckpointSettingsView, IpcError> {
     off_thread(move || {
         crate::tool_config::set_turn_checkpoints_enabled(enabled).map_err(CommandError::from)?;
+        Ok(TurnCheckpointSettingsView::from_stored(
+            crate::tool_config::turn_checkpoint_settings(),
+        ))
+    })
+    .await
+}
+
+/// Persists `turn_checkpoints.mavi` in `tools.json`.
+#[tauri::command(async)]
+pub async fn cmd_turn_checkpoint_mavi_save(
+    enabled: bool,
+) -> Result<TurnCheckpointSettingsView, IpcError> {
+    off_thread(move || {
+        crate::tool_config::set_turn_checkpoints_mavi(enabled).map_err(CommandError::from)?;
         Ok(TurnCheckpointSettingsView::from_stored(
             crate::tool_config::turn_checkpoint_settings(),
         ))
@@ -1137,13 +1163,14 @@ mod tests {
         with_temp_tool_config(|path| {
             let initial = tauri::async_runtime::block_on(cmd_turn_checkpoint_settings())
                 .expect("initial read");
-            assert!(!initial.enabled);
-            assert_eq!(initial.supported, cfg!(target_os = "macos"));
+            assert!(!initial.enabled && !initial.mavi);
+            assert!(initial.supported);
+            assert_eq!(initial.direct, !cfg!(target_os = "macos"));
 
             let enabled = tauri::async_runtime::block_on(cmd_turn_checkpoint_settings_save(true))
                 .expect("save enabled=true");
             assert!(enabled.enabled);
-            assert_eq!(enabled.supported, cfg!(target_os = "macos"));
+            assert!(!enabled.mavi, "Mavi threads are a choice of their own");
 
             let reread = tauri::async_runtime::block_on(cmd_turn_checkpoint_settings())
                 .expect("reread enabled=true");
@@ -1153,6 +1180,13 @@ mod tests {
                 serde_json::from_str(&std::fs::read_to_string(path).expect("read tools.json"))
                     .expect("parse tools.json");
             assert_eq!(disk_enabled["turn_checkpoints"]["enabled"], true);
+
+            let mavi = tauri::async_runtime::block_on(cmd_turn_checkpoint_mavi_save(true))
+                .expect("save mavi=true");
+            assert!(mavi.enabled && mavi.mavi);
+            let mavi = tauri::async_runtime::block_on(cmd_turn_checkpoint_mavi_save(false))
+                .expect("save mavi=false");
+            assert!(mavi.enabled && !mavi.mavi);
 
             let disabled = tauri::async_runtime::block_on(cmd_turn_checkpoint_settings_save(false))
                 .expect("save enabled=false");

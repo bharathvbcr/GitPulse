@@ -1475,6 +1475,7 @@ pub fn run_with_extension<E: core_extension::DesktopExtensionHook>(extension: &E
             cmd_tool_config_save,
             cmd_turn_checkpoint_settings,
             cmd_turn_checkpoint_settings_save,
+            cmd_turn_checkpoint_mavi_save,
             cmd_claim_guard_settings,
             cmd_claim_guard_settings_save,
             cmd_compiler_cache_status,

@@ -22,6 +22,7 @@ import {
   listTurnCheckpoints,
   restoreTurnCheckpoint,
   saveClaimGuardSettings,
+  saveTurnCheckpointMavi,
   saveTurnCheckpointSettings,
   totalOmittedFiles,
   type Omissions,
@@ -97,6 +98,7 @@ describe("turnCheckpoints IPC wrappers", () => {
     invoke.mockClear();
     await getTurnCheckpointSettings();
     await saveTurnCheckpointSettings(true);
+    await saveTurnCheckpointMavi(true);
     await getClaimGuardSettings();
     const base = { shared_checkout_guard: "ask", cross_worktree_claim_guard: "off" } as const;
     await saveClaimGuardSettings({ ...base, shared_checkout_guard: "enforce" }, base);
@@ -104,6 +106,7 @@ describe("turnCheckpoints IPC wrappers", () => {
     expect(invoke.mock.calls).toEqual([
       ["cmd_turn_checkpoint_settings"],
       ["cmd_turn_checkpoint_settings_save", { enabled: true }],
+      ["cmd_turn_checkpoint_mavi_save", { enabled: true }],
       ["cmd_claim_guard_settings"],
       [
         "cmd_claim_guard_settings_save",

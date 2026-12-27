@@ -544,6 +544,7 @@
     "allow-cmd-tuning-apply",
     "allow-cmd-tuning-apply-cancel",
     "allow-cmd-tuning-plan",
+    "allow-cmd-turn-checkpoint-mavi-save",
     "allow-cmd-turn-checkpoint-settings",
     "allow-cmd-turn-checkpoint-settings-save",
     "allow-cmd-unbind-worktree-task",

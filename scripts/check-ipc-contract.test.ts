@@ -529,7 +529,8 @@ describe("annotated but unregistered commands", { timeout: 30_000 }, () => {
     // 622 with cmd_ai_review (Review with AI on one diff).
     // 625 with cmd_attempt_ai_review and its _start and _settings_save (AI review of agent runs).
     // 626 with cmd_github_manvi_review (a pull request review by Manvi).
-      expect(found.size).toBe(626);
+    // 627 with cmd_turn_checkpoint_mavi_save (turn checkpoints of local Mavi threads).
+      expect(found.size).toBe(627);
     expect(found.has("cmd_set_task_planned_symbols")).toBe(true);
     expect(found.has("cmd_list_conflict_proposals")).toBe(true);
     expect(found.has("cmd_worktree_merge_queue_plan")).toBe(true);

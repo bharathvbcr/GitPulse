@@ -97,7 +97,7 @@ export const SETTINGS_CATALOG: readonly SettingEntry[] = [
     id: "turn-checkpoints",
     section: "agents",
     label: "Capture agent turn checkpoints",
-    keywords: "turn checkpoints snapshot snapshots restore rollback undo refs gitpulse turns history agent safety macos",
+    keywords: "turn checkpoints snapshot snapshots restore rollback undo refs gitpulse turns history agent safety also capture mavi threads",
   },
   {
     id: "claim-guards",
