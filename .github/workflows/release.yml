@@ -552,6 +552,10 @@ jobs:
         env:
           TARGET: ${{ matrix.target }}
           WAYLODE_SIDECAR_VERIFYING_KEYS: ${{ vars.WAYLODE_SIDECAR_VERIFYING_KEYS }}
+          # Windows servers need not have the Visual C++ runtime, so the programs
+          # carry their own. Cargo reads these for those two targets only.
+          CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_RUSTFLAGS: "-C target-feature=+crt-static"
+          CARGO_TARGET_AARCH64_PC_WINDOWS_MSVC_RUSTFLAGS: "-C target-feature=+crt-static"
         run: |
           set -euo pipefail
           if [[ "$TARGET" == "x86_64-unknown-linux-musl" ]]; then
@@ -760,6 +764,10 @@ jobs:
         env:
           TARGET: ${{ matrix.target }}
           WAYLODE_SIDECAR_VERIFYING_KEYS: ${{ vars.WAYLODE_SIDECAR_VERIFYING_KEYS }}
+          # Windows servers need not have the Visual C++ runtime, so the programs
+          # carry their own. Cargo reads these for those two targets only.
+          CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_RUSTFLAGS: "-C target-feature=+crt-static"
+          CARGO_TARGET_AARCH64_PC_WINDOWS_MSVC_RUSTFLAGS: "-C target-feature=+crt-static"
         run: |
           set -euo pipefail
           if [[ "$TARGET" == *-linux-musl ]]; then
@@ -771,6 +779,10 @@ jobs:
         shell: bash
         env:
           TARGET: ${{ matrix.target }}
+          # Windows servers need not have the Visual C++ runtime, so the programs
+          # carry their own. Cargo reads these for those two targets only.
+          CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_RUSTFLAGS: "-C target-feature=+crt-static"
+          CARGO_TARGET_AARCH64_PC_WINDOWS_MSVC_RUSTFLAGS: "-C target-feature=+crt-static"
         run: |
           set -euo pipefail
           if [[ "$TARGET" == *-linux-musl ]]; then
@@ -788,6 +800,10 @@ jobs:
         shell: bash
         env:
           TARGET: ${{ matrix.target }}
+          # Windows servers need not have the Visual C++ runtime, so the programs
+          # carry their own. Cargo reads these for those two targets only.
+          CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_RUSTFLAGS: "-C target-feature=+crt-static"
+          CARGO_TARGET_AARCH64_PC_WINDOWS_MSVC_RUSTFLAGS: "-C target-feature=+crt-static"
         run: |
           set -euo pipefail
           if [[ "$TARGET" == *-linux-musl ]]; then
