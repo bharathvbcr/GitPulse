@@ -11,7 +11,11 @@ This notice explains both what Waylode **never transmits** off your machine and 
 - **No analytics or phone-home SDKs:** no PostHog, Sentry, Google Analytics, Mixpanel, OpenTelemetry collector, or ad/tracking SDK is declared in `src-tauri/Cargo.toml`, `package.json` or `apps/mobile/package.json`, which cover Waylode Desktop, its CLI helpers (`waylode-mcp`, `waylode-hook`, `waylode-ptyd`, `waylode-worktree`) and Mobile. The full network audit that would confirm no other path sends data is still pending.
 - **No hidden CDN requests:** The desktop webview Content Security Policy (`default-src 'self'`; `script-src 'self'`) prohibits remote scripts and third-party trackers.
 - **No Waylode collection server:** Waylode operates no server that receives hardware IDs, MAC addresses, repository names, file paths, or code metrics. Git remotes, GitHub and the providers you configure receive what those tools send, under their own policies.
-- **On by default, and not telemetry:** when a repository opens, Waylode asks GitHub for its security alerts, and the commit graph loads authors' profile pictures from GitHub. Neither goes to Waylode. The pictures can be turned off in Settings → Graph. What each sends is in [PRIVACY.md](PRIVACY.md).
+- **On by default, and not telemetry:** four things can use the network without being asked. None of them sends anything to Waylode, and each can be turned off. What each sends is in [PRIVACY.md](PRIVACY.md).
+  - When a repository opens, Waylode asks GitHub for its security alerts (Settings → Analysis → Check GitHub alerts on launch).
+  - The commit graph loads authors' profile pictures from GitHub (Settings → Commit graph → GitHub profile pictures).
+  - While a task's agent works on its own branch, Waylode asks GitHub how CI went there (Settings → Features → CI watch).
+  - If Manvi has a cloud model to use, it is sent memory, processor and disk figures while the machine is under load and an agent is active (Settings → Agents → Manvi system steward).
 
 ---
 
