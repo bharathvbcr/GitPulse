@@ -493,6 +493,11 @@ jobs:
           toolchain: '1.100.0'
           targets: ${{ matrix.target }}
 
+      # The app's library, as in the installers: see build-installers.yml.
+      - name: Make Room in Memory for the Release Build (Linux)
+        if: runner.os == 'Linux'
+        run: bash scripts/ci-linux-rust-build.sh
+
       - name: Build Headless CLI Binaries
         shell: bash
         env:
@@ -667,6 +672,11 @@ jobs:
         with:
           go-version-file: _suite_deps/Manvi/manvi/go.mod
           cache: false
+
+      # The app's library, as in the installers: see build-installers.yml.
+      - name: Make Room in Memory for the Release Build (Linux)
+        if: runner.os == 'Linux'
+        run: bash scripts/ci-linux-rust-build.sh
 
       - name: Build Waylode Headless Binaries
         shell: bash

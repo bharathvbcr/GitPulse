@@ -1659,6 +1659,11 @@ jobs:
           echo "Extra tauri build args for $PLATFORM: ${args:-(none)}"
           echo "args=$args" >> "$GITHUB_OUTPUT"
 
+      # As the release build: see build-installers.yml.
+      - name: Make Room in Memory for the Release Build (Linux)
+        if: runner.os == 'Linux'
+        run: bash scripts/ci-linux-rust-build.sh
+
       # No release inputs: tauri-action builds and bundles without uploading.
       - name: Build Tauri Bundles
         id: tauri

@@ -129,6 +129,12 @@ jobs:
           echo "Extra tauri build args for $PLATFORM: ${args:-(none)}"
           echo "args=$args" >> "$GITHUB_OUTPUT"
 
+      # The app is one very large rustc in release mode. From 2026-12-24 on the
+      # ARM runner was mostly lost in the middle of it. The script adds swap.
+      - name: Make Room in Memory for the Release Build (Linux)
+        if: runner.os == 'Linux'
+        run: bash scripts/ci-linux-rust-build.sh
+
       # Compile/bundle matrix runs read-only with no GitHub release token or
       # releaseId; installers are staged as workflow artifacts and uploaded
       # solely by the downstream publish job.

@@ -556,6 +556,59 @@ describe("Linux builds of src-tauri's tests", () => {
   });
 });
 
+/**
+ * The release build of the app is one very large rustc as well, and a Linux
+ * runner that is lost in it leaves a release without its installers. So a Linux
+ * job adds the swap before any step that makes that build.
+ */
+export function linuxReleaseBuilds(workflows: Record<string, string>): { builds: string[]; problems: string[] } {
+  const builds: string[] = [];
+  const problems: string[] = [];
+  for (const [file, yaml] of Object.entries(workflows)) {
+    const jobs = field(parseWorkflowYaml(yaml), "jobs");
+    if (!(jobs instanceof Map)) continue;
+    for (const [id, job] of jobs as Map<string, unknown>) {
+      const runsOn = text(field(job, "runs-on"));
+      const steps = field(job, "steps");
+      if (!runsOn.includes("ubuntu") && !(runsOn.includes("matrix.") && /\bubuntu-/.test(jobText(yaml, id)))) continue;
+      if (!Array.isArray(steps)) continue;
+      let room = false;
+      for (const step of steps) {
+        const run = text(field(step, "run")).replace(/\\\n\s*/g, " ");
+        if (["", "runner.os == 'Linux'"].includes(text(field(step, "if")).trim()) && run.includes(BUILD_SCRIPT)) room = true;
+        const makesIt =
+          text(field(step, "uses")).startsWith("tauri-apps/tauri-action@") ||
+          run.split("\n").some((line) => /\b(?:bun|bunx|npx|cargo) tauri build\b/.test(line) || (/\bcargo build\b/.test(line) && /\s--release\b/.test(line) && /[ /]src-tauri\/Cargo\.toml\b/.test(line)));
+        if (!makesIt) continue;
+        builds.push(`${file} ${id}`);
+        if (!room) problems.push(`${file} ${id}, step "${text(field(step, "name"))}": makes the release build on Linux without ${BUILD_SCRIPT} before it`);
+      }
+    }
+  }
+  return { builds, problems };
+}
+
+describe("the release build on Linux runners", () => {
+  const dir = fileURLToPath(new URL("../.github/workflows/", import.meta.url));
+  const workflows = Object.fromEntries(readdirSync(dir).filter((name) => name.endsWith(".yml")).map((name) => [name, readFileSync(dir + name, "utf8")]));
+  it("has swap added before it in every job that makes it", () => {
+    const { builds, problems } = linuxReleaseBuilds(workflows);
+    expect(problems).toEqual([]);
+    expect(builds).toEqual(expect.arrayContaining(["build-installers.yml build", "ci.yml arm-bundle", "release.yml headless-cli", "release.yml headless-suite"]));
+  });
+  it("rejects each of them without it", () => {
+    for (const name of ["build-installers.yml", "ci.yml", "release.yml"]) {
+      const without = workflows[name].replaceAll(/\n      - name: Make Room in Memory for the Release Build \(Linux\)\n        if: [^\n]*\n        run: [^\n]*\n/g, "\n");
+      expect(without, name).not.toBe(workflows[name]);
+      expect(linuxReleaseBuilds({ [name]: without }).problems.join("\n"), name).toContain("makes the release build on Linux without");
+    }
+  });
+  it("rejects a preparing step that is switched off", () => {
+    const off = workflows["build-installers.yml"].replace("if: runner.os == 'Linux'", "if: ${{ false }}");
+    expect(linuxReleaseBuilds({ "build-installers.yml": off }).problems.join("\n")).toContain("makes the release build on Linux without");
+  });
+});
+
 const BUILD_SCRIPT_FILE = fileURLToPath(new URL("./ci-linux-rust-build.sh", import.meta.url));
 const made: string[] = [];
 afterEach(() => made.splice(0).forEach((dir) => rmSync(dir, { recursive: true, force: true })));
