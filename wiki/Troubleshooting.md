@@ -62,7 +62,7 @@ The dock is toggled with `Ctrl+\``. Hiding it or switching views or **repositori
 
 ## Terminal shows non-GPU rendering or text glitching
 
-If WebGL acceleration experiences repeated context losses (surpassing the 3-recovery budget) or a GPU reset occurs, Waylode falls back to DOM rendering (`data-renderer="dom"`) to prevent pane blanking or driver crashes. A footer indicator informs you when drawing without WebGL. If hardware text distortion occurs, disable GPU rendering globally in **Settings → Appearance → GPU terminal rendering**.
+If WebGL acceleration experiences repeated context losses (surpassing the 3-recovery budget) or a GPU reset occurs, Waylode falls back to DOM rendering (`data-renderer="dom"`) to prevent pane blanking or driver crashes. A footer indicator informs you when drawing without WebGL. If hardware text distortion occurs, disable GPU rendering globally in **Settings → Terminal → GPU terminal rendering**.
 
 ## Settings shows "N hook reports in the last 7 days got no reply from Waylode in time"
 

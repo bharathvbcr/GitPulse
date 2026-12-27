@@ -113,7 +113,7 @@ prints keeps your place; the view does not return to the bottom until you press
 **Latest output** or type. A mouse-wheel notch glides over about 150 ms instead of
 jumping several rows at once, and with a wheel or a trackpad the text moves by
 pixels rather than whole rows, coming to rest on a whole row (**Settings →
-Appearance → Smooth mouse-wheel scrolling in terminals** turns off both; on by
+Terminal → Smooth mouse-wheel scrolling in terminals** turns off both; on by
 default; a system "reduce motion" setting turns them off too). A trackpad scrolls
 directly, without the glide. Full-screen programs, and programs that have turned on
 mouse reporting, keep the wheel and are never shifted. **Clear scrollback** retains the
@@ -270,7 +270,7 @@ waits for you.
 
 ## Copy, Select-to-Copy, and multi-shell execution
 
-- **Select-to-Copy (`terminalCopyOnSelect`):** Enabled by default (`true`), copying non-whitespace selections on pointer release (or double/triple-click / Select All) without spamming the clipboard mid-drag. Toggleable in Settings -> Appearance -> Terminal, tab options, and the viewport context menu.
+- **Select-to-Copy (`terminalCopyOnSelect`):** Enabled by default (`true`), copying non-whitespace selections on pointer release (or double/triple-click / Select All) without spamming the clipboard mid-drag. Toggleable in Settings -> Terminal, tab options, and the viewport context menu.
 - **Normalized copy & empty-selection guard:** Trailing padding before newlines and at selection end is stripped; `Copy` with no selection preserves the existing clipboard instead of overwriting it with empty text.
 - **OSC 52 (write-only):** Programs running inside the PTY can write UTF-8 text to the clipboard via `OSC 52` (capped at ~1 MiB UTF-8); clipboard read queries (`?`) are ignored.
 - **Command blocks & viewport context menu:** Right-click on the terminal canvas (or hold `Shift`/`Alt` in mouse-tracking TUI apps) opens Copy, Copy as Markdown, Paste, Last Command / Output, Insert into New Split Shell (one line, which you read and send with Enter), and Send to Agent actions. Completed `OSC 133` command blocks also show inline `Copy` (`Shift+Click` includes `$ command`) and `↻ Shell` buttons in the gutter badge, and successful copies flash briefly in the fixed-height status row.
@@ -440,7 +440,7 @@ Waylode took it for:
 
 ## Scrollback
 
-**Settings → Appearance → Terminal scrollback** sets how many rows of history a
+**Settings → Terminal → Terminal scrollback** sets how many rows of history a
 terminal keeps, separately for shells (default 5,000) and for agent CLIs and
 task runs (default 1,000). The value is read when a terminal starts, and changing
 it applies to terminals already open: lowering it trims their oldest rows at
@@ -461,7 +461,7 @@ glyph, and Option-click still selects text in a program that has mouse reporting
 on. The cost is that a layout which types a character with Option (for example
 `@` on a German keyboard) cannot type it inside a terminal.
 
-**Settings → Appearance → Option as Meta in terminals** turns it off, for that
+**Settings → Terminal → Option as Meta in terminals** turns it off, for that
 trade-off. The change applies to terminals already open. The setting is not
 shown, and does nothing, off macOS.
 
@@ -478,7 +478,7 @@ last terminal. The page forwards keys, pointer and output
 (`rustTerminal.ts`) and mirrors what the rest of the app reads. xterm.js is the
 standard engine, and the one a terminal gets when
 
-- **Settings → Appearance → Rust terminal engine** is off (it applies to
+- **Settings → Terminal → Rust terminal engine** is off (it applies to
   terminals opened afterwards);
 - the screen-reader tree is on, or GPU terminal rendering is off. Both also move
   terminals that are already open;
@@ -611,7 +611,7 @@ on the display. Numbers are in [PERFORMANCE.md](PERFORMANCE.md).
 ### Looking at it by hand
 
 What the automated checks cannot judge is how it feels. In the app, with
-**Settings → Appearance → Rust terminal engine** open once to see that the
+**Settings → Terminal → Rust terminal engine** open once to see that the
 terminals are "on the Rust engine":
 
 1. `seq 1 20000`, then scroll with the trackpad: slowly, fast, and letting it
@@ -658,7 +658,7 @@ displays), Waylode invokes `clearAtlas()` to regenerate crisp glyphs and avoid a
 corruption. When drawing without WebGL acceleration, the terminal footer displays an
 unobtrusive indicator.
 
-**Settings → Appearance → GPU terminal rendering** turns WebGL off for every
+**Settings → Terminal → GPU terminal rendering** turns WebGL off for every
 session at once, for hardware that draws terminal text wrongly. It is on by
 default. Whether the renderer ships at all is decided by the TUI-redraw A/B in
 `docs/PERFORMANCE.md`.
@@ -709,7 +709,7 @@ it: always in this format, without a Return, and without text the file could cho
 
 ## Screen reader support
 
-**Settings → Appearance → Terminal screen reader support** builds xterm's
+**Settings → Terminal → Terminal screen reader support** builds xterm's
 accessible row tree and announces new output. It is off by default because the
 tree is rebuilt as output arrives, which costs time on a session that prints
 continuously; turning it on applies to sessions already running.

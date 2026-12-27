@@ -2349,7 +2349,7 @@ Not measured: a repository where auto-maintenance keeps the graph fresh (this re
 A/B ran.** The owner approved `@xterm/addon-webgl` "if it's better", and the
 win rule below decides "better"; that run is still owed. Until it meets the
 rule, the renderer ships unmeasured, on by default, with Settings ›
-Appearance › GPU terminal rendering as the way off. If a run misses the
+Terminal › GPU terminal rendering as the way off. If a run misses the
 rule, the renderer and the dependency are removed.
 
 ### What the branch carries
@@ -2378,7 +2378,7 @@ rule, the renderer and the dependency are removed.
   * The session is then marked `lost` (`data-renderer="lost"` on its
     container) and is never attached again. A context that cannot be created
     (no WebGL2) is final in the same way.
-* Settings › Appearance › **GPU terminal rendering**, on by default. It is
+* Settings › Terminal › **GPU terminal rendering**, on by default. It is
   the escape hatch for a driver that draws wrongly, and it is how the A/B
   switches arms on one build.
 
@@ -2676,7 +2676,7 @@ The glide is on only while the current gesture is a wheel notch, so xterm's own 
 
 - `isWheelNotch` judges one event: `deltaMode` lines, or `wheelDeltaY` a non-zero multiple of 120 (xterm divides it by 120); sub-pixel deltas (under 1 px) are never a notch; with no `wheelDeltaY` (Gecko) a whole-number `deltaY`. A gesture is the events within 250 ms of each other; the first decides its class and any later non-notch event ends the notch class for the rest of it (`createGestureClassifier`). The duration is written only when the class changes, at the first event of a gesture or on a switch of device, not per event.
 - The guard fires only for a notch, so a trackpad's resting jitter (`deltaY` -0.1) never moves a row.
-- **Settings → Appearance → Smooth mouse-wheel scrolling in terminals** (`terminalSmoothWheel`, on by default, applies to open terminals at once). The system's `prefers-reduced-motion: reduce` turns the glide off whatever the setting says, follows changes live, and its listener is removed when the terminal is torn down.
+- **Settings → Terminal → Smooth mouse-wheel scrolling in terminals** (`terminalSmoothWheel`, on by default, applies to open terminals at once). The system's `prefers-reduced-motion: reduce` turns the glide off whatever the setting says, follows changes live, and its listener is removed when the terminal is torn down.
 - **Diagnostic, opt-in:** `localStorage.setItem("gitpulse.debug.wheel", "1")`, then open a terminal. The last 50 wheel events (`deltaY`, `wheelDeltaY`, `deltaMode`, the event's verdict and the gesture's) are readable as `__gitpulseWheelLog()` in the Web Inspector console and each is written to `console.debug("[gitpulse-terminal]", "wheel", ...)` (Verbose level). See docs/TERMINAL.md for how to read it. This is the 2-minute check for whether a real mouse and trackpad are classified as the table assumes.
 
 ### Before and after (N = 5 rounds per cell)
