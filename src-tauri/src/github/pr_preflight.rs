@@ -1397,6 +1397,8 @@ mod tests {
     /// other symbol is in `src/callee.rs`.
     fn link(db: &Path, calls: impl IntoIterator<Item = (String, String)>) {
         let conn = rusqlite::Connection::open(db).unwrap();
+        conn.execute_batch(include_str!("../../tests/fixtures/devmap_edge_rows.sql"))
+            .unwrap();
         for (id, (source, target)) in (1i64..).zip(calls) {
             conn.execute(
                 "INSERT INTO edge_rows
