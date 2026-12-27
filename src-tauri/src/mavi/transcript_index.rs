@@ -32,7 +32,7 @@ use std::collections::HashMap;
 use std::io::{BufRead, BufReader, Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Mutex, TryLockError};
+use std::sync::{Mutex, RwLock, TryLockError};
 use std::time::{Duration, Instant, UNIX_EPOCH};
 
 /// Maximum number of transcript files scanned in one sync pass.
@@ -659,6 +659,9 @@ fn make_private(path: &Path) -> Result<(), String> {
 static SYNC: Mutex<()> = Mutex::new(());
 /// Counts the deletions: a pass that sees it change stops.
 static STOPS: AtomicU64 = AtomicU64::new(0);
+/// Read while a question has the index open, and written by [`delete_at`], after
+/// [`SYNC`]: Windows does not delete a file that is open.
+static OPEN: RwLock<()> = RwLock::new(());
 
 fn index_path() -> Option<PathBuf> {
     Some(crate::path_layout::state_dir()?.join(INDEX_FILE))
@@ -698,6 +701,19 @@ fn refresh(db_path: &Path, scope: &ScanScope) -> Result<bool, String> {
     Ok(stats.partial)
 }
 
+/// Asks the index at `db_path`, which is not deleted meanwhile. The empty answer
+/// when there is none.
+fn ask_index<T: Default>(
+    db_path: &Path,
+    question: impl FnOnce(&TranscriptIndex) -> Result<T, String>,
+) -> Result<T, String> {
+    let _open = OPEN.read().unwrap_or_else(|p| p.into_inner());
+    match TranscriptIndex::open_existing(db_path)? {
+        Some(index) => question(&index),
+        None => Ok(T::default()),
+    }
+}
+
 /// Top-level helper for `cmd_mavi_discover_sessions` (runs inside `off_thread`).
 pub(crate) fn discover_sessions(
     req: MaviDiscoverSessionsRequest,
@@ -705,10 +721,9 @@ pub(crate) fn discover_sessions(
     let db_path = allowed()?;
     let root = checkout(&req.repo_path)?;
     let partial = req.refresh && refresh(&db_path, &ScanScope::from_env(root.clone()))?;
-    let sessions = match TranscriptIndex::open_existing(&db_path)? {
-        Some(index) => index.discover(&root, req.backend, req.limit)?,
-        None => Vec::new(),
-    };
+    let sessions = ask_index(&db_path, |index| {
+        index.discover(&root, req.backend, req.limit)
+    })?;
     Ok(MaviDiscoveredSessions { sessions, partial })
 }
 
@@ -721,10 +736,9 @@ pub(crate) fn search_sessions(
         return Err(format!("Search for at most {MAX_QUERY_CHARS} characters."));
     }
     let root = checkout(&req.repo_path)?;
-    match TranscriptIndex::open_existing(&db_path)? {
-        Some(index) => index.search(&req.query, &root, req.backend, req.limit),
-        None => Ok(Vec::new()),
-    }
+    ask_index(&db_path, |index| {
+        index.search(&req.query, &root, req.backend, req.limit)
+    })
 }
 
 /// Deletes the index, whether or not it is on. Whether there was one.
@@ -735,6 +749,7 @@ pub(crate) fn delete_index() -> Result<bool, String> {
 fn delete_at(db_path: &Path) -> Result<bool, String> {
     STOPS.fetch_add(1, Ordering::AcqRel);
     let _one = SYNC.lock().unwrap_or_else(|p| p.into_inner());
+    let _closed = OPEN.write().unwrap_or_else(|p| p.into_inner());
     let mut deleted = false;
     for file in index_files(db_path) {
         match std::fs::remove_file(&file) {
@@ -1814,6 +1829,31 @@ mod tests {
             assert!(index_files(db).iter().all(|file| !file.exists()));
             assert!(!delete_index().unwrap());
             assert!(look_for(repo, "leak").unwrap().is_empty());
+        });
+    }
+
+    #[test]
+    fn a_deletion_waits_for_a_question_that_has_the_index_open() {
+        with_setting(true, |repo, db| {
+            ask(repo, true).unwrap();
+            let (done, deleted) = std::sync::mpsc::channel();
+            std::thread::scope(|threads| {
+                ask_index(db, |_| {
+                    threads.spawn(move || done.send(delete_at(db)).unwrap());
+                    assert!(
+                        deleted.recv_timeout(Duration::from_millis(300)).is_err(),
+                        "deleted while it was open"
+                    );
+                    assert!(db.exists());
+                    Ok(())
+                })
+                .unwrap();
+                assert!(deleted
+                    .recv_timeout(Duration::from_secs(30))
+                    .unwrap()
+                    .unwrap());
+            });
+            assert!(!db.exists());
         });
     }
 
