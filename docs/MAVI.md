@@ -106,6 +106,15 @@ When Codex asks to run a command or change a file, you answer in the thread. Mav
 does not show any other kind of request from it: a thread waiting on one stays at
 Working until you stop it.
 
+**Settings → Agents → Check races, campaigns and Codex threads against other
+agents' work** is off by default. With it on, a Codex thread tells you when an edit
+it asks about is claimed by another agent, or could not be checked, and its pushes
+pass the check a Codex terminal's pass. Codex asks only about edits its sandbox does
+not allow by itself, so most edits in the worktree are not announced this way. The
+agents of races and campaigns are checked before they start, and what nobody can
+answer for them is refused. Agents of the same race or campaign do not count against
+each other.
+
 An ACP agent applies its own rules for when to ask. Waylode runs its process at
 your isolation level, and refuses to start it if it cannot.
 

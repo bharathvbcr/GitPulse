@@ -34,6 +34,11 @@ released version needs a heading of the form `## [x.y.z] - YYYY-MM-DD` (or
   Creating a worktree makes the same check for the files, symbols or task it is given
   and reports the finding. It refuses on a finding only when asked to, with
   `require_preflight` or `--require-preflight`.
+- **Check races, campaigns and Codex threads.** **Settings → Agents → Check races,
+  campaigns and Codex threads against other agents' work**, off by default, holds
+  them to the checks a Claude thread has. A race or campaign agent does not start
+  while someone else holds the files its prompt names, and its conflicting edits are
+  refused. A Codex thread in Mavi says when an edit it asks about is claimed.
 - **Agents that start agents.** Waylode tells you when an agent starts another one,
   by kickoff or in a terminal, that may do more than it can. **Settings → Agents →
   Hold agents that agents start to the same permissions**, off by default, refuses it.

@@ -166,6 +166,8 @@ export interface ToolConfigView {
     ci_watch?: { mavi_branches?: boolean };
     /** Whether Waylode's Cursor plugin judges shell commands; absent is off. */
     cursor_command_gate?: boolean;
+    /** Whether races, campaigns and Codex threads are checked against other agents' work; absent is off. */
+    launch_guard?: boolean;
     /** What agents may start on their own; absent is off. Read with `agentStarts`. */
     agent_starts?: AgentStartsBlock;
     /** Whether pull requests offer a review by Manvi; absent is off. */

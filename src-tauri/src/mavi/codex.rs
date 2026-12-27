@@ -559,6 +559,140 @@ pub fn translate_codex_notification(
 /// Translates a `CodexApprovalRequest` into Mavi's `control_request` (`can_use_tool`)
 /// wire format so `wire::Pending` and the Mavi UI handle it uniformly.
 pub fn translate_codex_approval(req: &CodexApprovalRequest) -> String {
+    translate_codex_approval_with_warning(req, None)
+}
+
+/// The check of the edits a Codex thread asks to make against other agents'
+/// claims. A thread that is not checked has none.
+#[derive(Debug, Clone)]
+pub(crate) struct ClaimCheck {
+    /// The thread's own worktree.
+    pub repo_root: std::path::PathBuf,
+    /// Nobody answers, so an edit that is held, or not checked, is refused.
+    pub unattended: bool,
+    /// The race or campaign the thread is one of: what the rest of it claims
+    /// does not count.
+    pub run: Option<crate::engine::agent_bus::run_siblings::RunSiblings>,
+}
+
+/// Whether the request asks to change files.
+fn asks_to_edit(req: &CodexApprovalRequest) -> bool {
+    matches!(
+        req.method.as_str(),
+        "item/fileChange/requestApproval" | "applyPatchApproval"
+    )
+}
+
+/// Extracts file paths from a Codex `item/fileChange/requestApproval` or
+/// `applyPatchApproval` approval request.
+fn extract_approval_file_paths(req: &CodexApprovalRequest) -> Vec<String> {
+    let parsed = serde_json::from_str::<Value>(&req.canonical_bytes).unwrap_or(Value::Null);
+    let mut paths = extract_file_change_paths(&parsed);
+    if let Some(obj) = parsed
+        .get("fileChanges")
+        .or_else(|| parsed.get("changes"))
+        .and_then(Value::as_object)
+    {
+        for key in obj.keys() {
+            if !key.is_empty() && !paths.contains(key) {
+                paths.push(key.clone());
+            }
+        }
+    }
+    if let Some(arr) = parsed.get("fileChanges").and_then(Value::as_array) {
+        for entry in arr {
+            if let Some(p) = entry
+                .get("path")
+                .or_else(|| entry.get("file_path"))
+                .or_else(|| entry.get("filePath"))
+                .and_then(Value::as_str)
+            {
+                if !p.is_empty() && !paths.contains(&p.to_string()) {
+                    paths.push(p.to_string());
+                }
+            }
+        }
+    }
+    paths
+}
+
+impl ClaimCheck {
+    /// What to say about the edit `req` asks for: who else claims one of its
+    /// files, or why that could not be told. `None` when nobody does, or when it
+    /// asks for something else than an edit.
+    pub(crate) fn objection(&self, req: &CodexApprovalRequest) -> Option<String> {
+        if !asks_to_edit(req) {
+            return None;
+        }
+        match self.holders(req) {
+            Ok(None) => None,
+            Ok(Some((path, holders))) => Some(format!(
+                "Another agent claims {path}: {}.",
+                holders.join(", ")
+            )),
+            Err(why) => Some(format!(
+                "This edit was not checked against other agents' work: {why}."
+            )),
+        }
+    }
+
+    /// The first file of the request that another agent claims, and who does.
+    fn holders(&self, req: &CodexApprovalRequest) -> Result<Option<(String, Vec<String>)>, String> {
+        use crate::insights::{claims, same_path};
+
+        let paths = extract_approval_file_paths(req);
+        if paths.is_empty() {
+            return Err("Codex did not name the files".to_owned());
+        }
+        let read = claims::read_unified(&self.repo_root, claims::now_ms())?;
+        if read.untrusted {
+            return Err("the repository is not trusted".to_owned());
+        }
+        if let Some(why) = read.degraded() {
+            log::warn!(target: "mavi", "claims of {}: {why}", self.repo_root.display());
+        }
+        for path in paths {
+            let relative = std::path::Path::new(&path)
+                .strip_prefix(&self.repo_root)
+                .ok()
+                .and_then(|rest| rest.to_str())
+                .unwrap_or(&path);
+            let wanted = claims::normalize_rel(relative).unwrap_or_else(|_| relative.to_owned());
+            let mut holders: Vec<String> = Vec::new();
+            for claim in &read.rows {
+                // The thread's own earlier edits are claims of this worktree.
+                let own = same_path(&claim.worktree, &self.repo_root)
+                    || claim.session_id.as_deref() == Some(req.thread_id.as_str())
+                    || self
+                        .run
+                        .as_ref()
+                        .is_some_and(|run| run.holds(&claim.worktree, None));
+                if own || claim.path != wanted {
+                    continue;
+                }
+                let holder = match (&claim.run_id, &claim.session_id) {
+                    (Some(run), _) => format!("run {run}"),
+                    (None, Some(session)) => format!("session {session}"),
+                    (None, None) => claim.worktree.clone(),
+                };
+                if !holders.contains(&holder) {
+                    holders.push(holder);
+                }
+            }
+            if !holders.is_empty() {
+                return Ok(Some((wanted, holders)));
+            }
+        }
+        Ok(None)
+    }
+}
+
+/// Translates a `CodexApprovalRequest` into Mavi's `control_request` (`can_use_tool`)
+/// wire format, optionally attaching a pre-edit collision warning.
+pub fn translate_codex_approval_with_warning(
+    req: &CodexApprovalRequest,
+    collision_warning: Option<&str>,
+) -> String {
     let tool_name = match req.method.as_str() {
         "item/fileChange/requestApproval" | "applyPatchApproval" => "Edit",
         _ => "Bash",
@@ -585,6 +719,9 @@ pub fn translate_codex_approval(req: &CodexApprovalRequest) -> String {
         .or_else(|| parsed_params.get("fileChanges"))
     {
         input["changes"] = changes.clone();
+    }
+    if let Some(warning) = collision_warning {
+        input["collision_warning"] = Value::String(warning.to_owned());
     }
 
     json!({
@@ -824,6 +961,7 @@ pub(crate) fn spawn_codex_driver(
     config: CodexLaunchConfig,
     model: Option<String>,
     resume_thread_id: Option<String>,
+    claims: Option<ClaimCheck>,
     msg_tx: std::sync::mpsc::Sender<super::session::Msg>,
     mut ctrl_rx: tokio::sync::mpsc::UnboundedReceiver<BackendControl>,
 ) -> Result<(), String> {
@@ -916,7 +1054,51 @@ pub(crate) fn spawn_codex_driver(
             let appr_tx = msg_tx.clone();
             let appr_task = tokio::spawn(async move {
                 while let Some(req) = appr_client.next_approval_request().await {
-                    let line = translate_codex_approval(&req);
+                    let objection = match claims.clone() {
+                        None => None,
+                        Some(check) => {
+                            let asked = req.clone();
+                            tokio::task::spawn_blocking(move || check.objection(&asked))
+                                .await
+                                .unwrap_or_else(|_| {
+                                    Some("The check against other agents' work failed.".to_owned())
+                                })
+                        }
+                    };
+                    if let Some(why) = &objection {
+                        let refused = claims.as_ref().is_some_and(|check| check.unattended);
+                        let text = if refused {
+                            format!("Waylode refused an edit, as nobody is here to answer: {why}")
+                        } else {
+                            why.clone()
+                        };
+                        let notice = super::wire::synthetic(
+                            "mavi_notice",
+                            json!({
+                                "code": crate::launch_guard::COLLISION_BLOCKED_CODE,
+                                "text": text,
+                            }),
+                        );
+                        if refused {
+                            if let Err(err) = appr_client
+                                .resolve_approval(
+                                    &req.item_id,
+                                    req.serial,
+                                    ApprovalDecisionKind::Deny,
+                                )
+                                .await
+                            {
+                                log::warn!(target: "mavi", "an edit was not refused: {err}");
+                            }
+                        }
+                        if appr_tx.send(super::session::Msg::Line(notice)).is_err() {
+                            return;
+                        }
+                        if refused {
+                            continue;
+                        }
+                    }
+                    let line = translate_codex_approval_with_warning(&req, objection.as_deref());
                     if appr_tx.send(super::session::Msg::Line(line)).is_err() {
                         return;
                     }
@@ -1760,5 +1942,98 @@ mod tests {
         assert_eq!(lines("starting up"), ["starting up"]);
         // A request only printed would replace the card of a real one.
         assert!(lines(r#"{"type":"control_request","request_id":"tc-9"}"#).is_empty());
+    }
+
+    #[test]
+    fn an_edit_is_checked_against_everybody_but_the_thread_and_its_run() {
+        use crate::engine::agent_bus::run_siblings::RunSiblings;
+        use crate::insights::claims::{self, ClaimSource, FileClaim};
+        let tmp = tempfile::tempdir().unwrap();
+        let repo = tmp.path().canonicalize().unwrap();
+        crate::test_support::git_in(&repo, &["init", "-q"]);
+        let claim = |session: &str, path: &str, worktree: std::path::PathBuf| {
+            std::fs::create_dir_all(&worktree).unwrap();
+            let now = claims::now_ms();
+            let claim = FileClaim {
+                source: ClaimSource::Observed,
+                session_id: Some(session.to_string()),
+                run_id: None,
+                path: path.to_string(),
+                worktree: worktree.to_string_lossy().into_owned(),
+                ts_ms: now,
+                cwd: None,
+                claimed_symbols: vec![],
+                file_symbols: std::collections::BTreeMap::new(),
+            };
+            claims::append_claim(
+                &claims::store_path(&repo.join(".git")),
+                &claim,
+                claims::DEFAULT_CAP,
+                claims::DEFAULT_TTL_MS,
+                now,
+            )
+            .unwrap();
+        };
+        let races = repo.join(".gitpulse").join("races");
+        claim("sess-other", "src/held.rs", repo.join("wt-other"));
+        claim("sess-own", "src/mine.rs", repo.clone());
+        claim("thr-self", "src/moved.rs", repo.join("wt-before"));
+        claim(
+            "sess-rival",
+            "src/raced.rs",
+            races.join("race-1-0").join("cand-2"),
+        );
+
+        let edit = |params: Value| CodexApprovalRequest {
+            rpc_id: json!(7),
+            item_id: "fc-1".into(),
+            thread_id: "thr-self".into(),
+            turn_id: "turn-1".into(),
+            method: "item/fileChange/requestApproval".into(),
+            summary: "Edit".into(),
+            canonical_bytes: params.to_string(),
+            input_sha256: "abc123".into(),
+            serial: 1,
+        };
+        let of = |path: &str| edit(json!({ "changes": [{ "path": repo.join(path) }] }));
+        let check = ClaimCheck {
+            repo_root: repo.clone(),
+            unattended: false,
+            run: Some(RunSiblings::Race("race-1-0".into())),
+        };
+        let approval = of("src/held.rs");
+        let objection = check.objection(&approval).expect("another agent holds it");
+        assert!(objection.contains("src/held.rs"), "{objection}");
+        assert!(objection.contains("sess-other"), "{objection}");
+        for free in ["src/mine.rs", "src/moved.rs", "src/raced.rs", "src/free.rs"] {
+            assert_eq!(check.objection(&of(free)), None, "{free}");
+        }
+        let alone = ClaimCheck {
+            run: None,
+            ..check.clone()
+        };
+        assert!(alone.objection(&of("src/raced.rs")).is_some());
+
+        // Not checked is said, and is not the same as free.
+        let unnamed = check.objection(&edit(json!({ "reason": "outside" })));
+        assert!(unnamed.unwrap().contains("was not checked"));
+        let mut command = approval.clone();
+        command.method = "item/commandExecution/requestApproval".into();
+        assert_eq!(check.objection(&command), None);
+
+        // Interactive approval translation attaches `collision_warning` without breaking signal.
+        let line = translate_codex_approval_with_warning(&approval, Some(&objection));
+        let prep = wire::prepare(line.clone());
+        assert_eq!(
+            prep.signal,
+            Signal::PermissionRequest {
+                request_id: "fc-1".into()
+            }
+        );
+        let parsed: Value = serde_json::from_str(&line).unwrap();
+        assert_eq!(
+            parsed["request"]["input"]["collision_warning"].as_str(),
+            Some(objection.as_str())
+        );
     }
 }

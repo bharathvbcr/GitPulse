@@ -54,6 +54,7 @@ use std::time::Duration;
 use serde::Serialize;
 use serde_json::{json, Value};
 
+use crate::engine::agent_bus::run_siblings::RunSiblings;
 use crate::engine::agent_session_slug;
 use crate::engine::git_cli::find_git_root;
 use crate::harness::{self, PolicyStatus, ScopedVerdict};
@@ -251,6 +252,8 @@ pub fn read_for(
         let mut input = read_input(reader)?;
         input.chat_thread = argument == Some(CHAT_THREAD);
         input.cursor_plugin = subcommand == "command-gate" && argument == Some(CURSOR_PLUGIN);
+        input.unattended = std::env::var(COLLISION_GUARD_UNATTENDED_ENV).is_ok_and(|v| v == "1");
+        input.run = RunSiblings::from_env();
         return Ok(input);
     }
     if !notify_wants_input(argument) {
@@ -396,6 +399,12 @@ pub struct HookInput {
     /// plugin. Set from the hook's own argument ([`CURSOR_PLUGIN`]), never
     /// from the payload.
     pub cursor_plugin: bool,
+    /// Whether nobody can answer a question of this agent. Set from
+    /// [`COLLISION_GUARD_UNATTENDED_ENV`], never from the payload.
+    pub unattended: bool,
+    /// The race or campaign the agent is one of. Set from the hook's
+    /// environment, never from the payload.
+    pub run: Option<RunSiblings>,
     /// `Stop`'s `stop_hook_active`: Claude is already continuing because of a
     /// stop hook (<https://code.claude.com/docs/en/hooks.md>). It is parsed so
     /// the payload is read faithfully, but no hook acts on it: [`deliver`]
@@ -547,6 +556,8 @@ impl HookInput {
             tool_use_id,
             chat_thread: false,
             cursor_plugin: false,
+            unattended: false,
+            run: None,
             // Claude spells it `permission_mode`; Grok, whose `--permission-mode`
             // takes the same values, writes camelCase payload fields.
             permission_mode: Some(string_at(Some(value), "permission_mode"))
@@ -2131,14 +2142,20 @@ pub const CHAT_THREAD: &str = "chat-thread";
 /// plugin, whose entry has no argument and does not follow Cursor's setting.
 pub const CURSOR_PLUGIN: &str = "cursor-plugin";
 
+/// Set to `1` by [`crate::launch_guard`] for an agent of a race or campaign,
+/// where nobody answers a question: `collision-guard` refuses where it would ask,
+/// whatever the permission mode.
+pub const COLLISION_GUARD_UNATTENDED_ENV: &str = "WAYLODE_COLLISION_GUARD_UNATTENDED";
+
 /// The permission modes, as Claude Code sends them, in which a person approves
 /// steps and so can answer a question. A list of these and not of the others:
 /// a mode this build does not know is taken for one nobody is watching.
 pub(crate) const WATCHED_MODES: [&str; 4] = ["default", "manual", "acceptEdits", "plan"];
 
 /// Turns a collision question into a refusal in a chat thread whose mode lets
-/// the agent act without approval: a question there would wait for nobody, or
-/// under bypass be waived, and the edit would land on another agent's work.
+/// the agent act without approval (or in any unattended run marked via
+/// [`COLLISION_GUARD_UNATTENDED_ENV`]): a question there would wait for nobody,
+/// or under bypass be waived, and the edit would land on another agent's work.
 ///
 /// The refusal joins the enforced half, so [`under_bypass`] does not waive it.
 /// Terminal sessions, where a person sees the prompt, are not changed, and
@@ -2151,9 +2168,10 @@ fn refuse_unwatched(
     let asks = |specific: &HookSpecificOutput| {
         specific.permission_decision == Some(PermissionDecision::Ask)
     };
-    if !input.chat_thread
+    let unwatched_chat =
+        input.chat_thread && !WATCHED_MODES.contains(&input.permission_mode.as_str());
+    if !(input.unattended || unwatched_chat)
         || enforced.is_some()
-        || WATCHED_MODES.contains(&input.permission_mode.as_str())
         || !waivable.hook_specific_output.as_ref().is_some_and(asks)
     {
         return (waivable, enforced);
@@ -2400,10 +2418,17 @@ fn lookup_branch_for_cross_worktree(
         .and_then(|party| party.branch.clone())
 }
 
+#[cfg(test)]
+fn claim_notices(root: &Path, risk: &CollisionRisk, target: &str, session: &str) -> ClaimNotices {
+    claim_notices_beside(None, root, risk, target, session)
+}
+
 /// Reads the unified claim stores (`file-claims.jsonl` + live `lanes/claims.json`)
 /// for this edit. The collision scan's memo does not carry claims, and a failed
 /// read stays on `store_error` so the decision cannot look complete.
-fn claim_notices(
+/// What the other worktrees of `run`, if any, claim is left out.
+fn claim_notices_beside(
+    run: Option<&RunSiblings>,
     root: &Path,
     risk: &CollisionRisk,
     target: &str,
@@ -2426,7 +2451,10 @@ fn claim_notices(
         return ClaimNotices::default();
     }
     let store_degraded = read.degraded().unwrap_or_default();
-    let rows = read.rows;
+    let mut rows = read.rows;
+    if let Some(run) = run {
+        rows.retain(|claim| same_path(&claim.worktree, root) || !run.holds(&claim.worktree, None));
+    }
     let wanted = claims::normalize_rel(target).unwrap_or_else(|_| target.to_string());
     let shared_wt = risk
         .shared_worktrees
@@ -2897,6 +2925,13 @@ fn collision_guard_evaluated(
     let mut facts = collision_facts(&risk, &here, &target, &|path| {
         agent_session_slug(path).unwrap_or_default()
     });
+    // The rest of the race or campaign this agent is one of holds the same files
+    // on purpose.
+    if let Some(run) = &input.run {
+        facts
+            .others
+            .retain(|other| !run.holds(&other.worktree, Some(&other.branch)));
+    }
     if let (Some(incoming), false) = (input.incoming.clone(), facts.others.is_empty()) {
         facts.entity = Some(classify_incoming_edit(
             &root_arg,
@@ -2918,7 +2953,13 @@ fn collision_guard_evaluated(
     // family's store (and skips its own claims); an unrelated repository's
     // claims are in that repository's store.
     let claims_root = if other == Some(false) { &root } else { &here };
-    let mut notices = claim_notices(claims_root, &risk, &target, &input.session_id);
+    let mut notices = claim_notices_beside(
+        input.run.as_ref(),
+        claims_root,
+        &risk,
+        &target,
+        &input.session_id,
+    );
 
     // Bounded committed-divergence check: catches sibling worktrees that
     // already committed edits to `target` (which `git status` no longer sees).
@@ -2954,6 +2995,12 @@ fn collision_guard_evaluated(
         notices.committed_others = committed
             .diverged
             .into_iter()
+            .filter(|d| {
+                !input
+                    .run
+                    .as_ref()
+                    .is_some_and(|run| run.holds(&d.worktree, Some(&d.branch)))
+            })
             .map(|d| CommittedConflict {
                 session: agent_session_slug(&d.worktree).unwrap_or_default(),
                 worktree: d.worktree,
@@ -11742,6 +11789,40 @@ done
         assert_eq!(decided(&free).0, None);
     }
 
+    /// A race's candidates all change the same files. Only what somebody else
+    /// holds stops one of them, or the first edit would end the race.
+    #[cfg(unix)]
+    #[test]
+    fn a_race_candidate_is_refused_for_outside_work_and_not_for_a_rivals() {
+        let farm = farm_bound(false, false, 2);
+        let rival = &farm.sibling_dirs[0];
+        crate::test_support::git_in(rival, &["checkout", "-q", "-b", "race/race-1-0/cand-2"]);
+        std::fs::write(rival.join("seed.txt"), "rival").unwrap();
+        let edit = HookInput {
+            chat_thread: true,
+            unattended: true,
+            run: Some(RunSiblings::Race("race-1-0".into())),
+            ..in_mode(
+                edit_call(&farm.repo, &format!("{}/seed.txt", farm.repo)),
+                "dontAsk",
+            )
+        };
+        let decision = |output: &HookOutput| {
+            output
+                .hook_specific_output
+                .as_ref()
+                .and_then(|specific| specific.permission_decision)
+        };
+        let beside = guard_here(&edit);
+        assert_eq!(decision(&beside), None, "{}", said(&beside));
+
+        std::fs::write(farm.sibling_dirs[1].join("seed.txt"), "outsider").unwrap();
+        let held = guard_here(&edit);
+        assert_eq!(decision(&held), Some(PermissionDecision::Deny));
+        assert!(said(&held).contains("sibling-1"), "{}", said(&held));
+        assert!(!said(&held).contains("sibling-0"), "{}", said(&held));
+    }
+
     /// Bypass waives a refusal on task scope. That must not let the edit past
     /// the agent that holds the file.
     #[cfg(unix)]
@@ -19747,5 +19828,62 @@ mod unified_guard_parity_tests {
                 .is_some_and(|m| m.contains("src/shared.rs")),
             "{cursor_rendered}"
         );
+    }
+}
+
+#[cfg(test)]
+mod unattended_collision_policy_tests {
+    use super::*;
+    use crate::engine::agent_bus::run_siblings::RUN_SIBLINGS_ENV;
+
+    #[test]
+    fn an_unattended_agent_is_refused_where_a_watched_one_is_asked() {
+        let ask = || HookOutput {
+            hook_specific_output: Some(HookSpecificOutput {
+                hook_event_name: PRE_TOOL_USE.to_string(),
+                permission_decision: Some(PermissionDecision::Ask),
+                permission_decision_reason: Some("Another agent owns src/lib.rs".to_string()),
+                additional_context: None,
+            }),
+            system_message: None,
+        };
+        let input = |unattended: bool| HookInput {
+            permission_mode: "default".to_string(),
+            unattended,
+            ..Default::default()
+        };
+
+        let (rest, enforced) = refuse_unwatched(&input(false), ask(), None);
+        assert_eq!((rest, enforced), (ask(), None));
+
+        let (rest, enforced) = refuse_unwatched(&input(true), ask(), None);
+        assert!(rest.hook_specific_output.is_none());
+        // In the enforced half, which bypass mode does not waive.
+        let specific = enforced.unwrap().hook_specific_output.unwrap();
+        assert_eq!(specific.permission_decision, Some(PermissionDecision::Deny));
+        assert!(specific
+            .permission_decision_reason
+            .unwrap_or_default()
+            .contains("Waylode refused this edit"));
+    }
+
+    #[test]
+    fn only_the_environment_says_that_an_agent_is_unattended_or_in_a_run() {
+        let serial = crate::test_support::env::env_serial();
+        let read = || {
+            let payload = r#"{"tool_name":"Edit","unattended":true,"run":"race/race-1-0"}"#;
+            let input = read_for("collision-guard", None, payload.as_bytes()).unwrap();
+            (input.unattended, input.run)
+        };
+        {
+            let _env = crate::test_support::env::bind_env(&serial)
+                .remove(COLLISION_GUARD_UNATTENDED_ENV)
+                .remove(RUN_SIBLINGS_ENV);
+            assert_eq!(read(), (false, None));
+        }
+        let _env = crate::test_support::env::bind_env(&serial)
+            .set(COLLISION_GUARD_UNATTENDED_ENV, "1")
+            .set(RUN_SIBLINGS_ENV, "race/race-1-0");
+        assert_eq!(read(), (true, Some(RunSiblings::Race("race-1-0".into()))));
     }
 }

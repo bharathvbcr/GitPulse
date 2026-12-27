@@ -1300,6 +1300,8 @@ impl Session {
     }
 
     /// Starts a Mavi session backed by `CodexAppServerClient` (`MaviBackend::Codex`).
+    ///
+    /// `permit` is the proof that this start passed [`crate::launch_guard`].
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn spawn_codex(
         id: String,
@@ -1307,6 +1309,7 @@ impl Session {
         mode: String,
         model: Option<String>,
         config: crate::remote::codex_app_server::CodexLaunchConfig,
+        permit: &crate::launch_guard::LaunchPermit,
         emit: Emit,
         resumed: Option<String>,
         ties: ThreadTies,
@@ -1324,12 +1327,20 @@ impl Session {
             ctrl_tx,
             ties,
         )?;
-        super::codex::spawn_codex_driver(config, model, resumed, msg_tx, ctrl_rx)?;
+        super::codex::spawn_codex_driver(
+            config,
+            model,
+            resumed,
+            permit.codex_claim_check(),
+            msg_tx,
+            ctrl_rx,
+        )?;
         Ok(session)
     }
 
     /// Starts a Mavi session backed by `AcpClient` (`MaviBackend::Acp`).
-    /// `guidance` goes with the first turn.
+    /// `guidance` goes with the first turn, and `_permit` is the proof that this
+    /// start passed [`crate::launch_guard`].
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn spawn_acp(
         id: String,
@@ -1337,6 +1348,7 @@ impl Session {
         mode: String,
         model: Option<String>,
         config: crate::acp::AcpLaunchConfig,
+        _permit: &crate::launch_guard::LaunchPermit,
         cwd: String,
         guidance: Option<String>,
         emit: Emit,
@@ -7556,6 +7568,7 @@ done
             rpc_timeout: Duration::from_secs(5),
             ..CodexLaunchConfig::default_for_repo(&root)
         };
+        let permit = unchecked_permit(&root);
         let (emit, seen) = collector();
         let session = Session::spawn_codex(
             "mavi-codex-test".into(),
@@ -7565,6 +7578,7 @@ done
             "ask".into(),
             Some("gpt-5-codex".into()),
             cfg,
+            &permit,
             emit,
             None,
             ThreadTies::default(),
@@ -7623,6 +7637,25 @@ done
             Duration::from_secs(5),
             || { session.summary().phase == MaviPhase::Ended }
         ));
+    }
+
+    /// A permit for an agent that is not checked, as a Codex thread's is by
+    /// default. The machine's own load does not decide.
+    fn unchecked_permit(root: &std::path::Path) -> crate::launch_guard::LaunchPermit {
+        use crate::launch_guard::{prepare, CollisionPolicy, LaunchGuardRequest};
+        use crate::sysload::{inject_governor, GovernorInput, Level, Site};
+        let _calm = inject_governor(GovernorInput::test_pressure(Level::Normal));
+        prepare(LaunchGuardRequest {
+            trusted_repo: crate::repository_trust::TrustedRepoRoot::require(root).unwrap(),
+            provider: "codex",
+            preflight: None,
+            collision_policy: CollisionPolicy::Disabled,
+            run: None,
+            hook: None,
+        })
+        .unwrap()
+        .admit(Site::AgentSpawn, &root.to_string_lossy())
+        .unwrap()
     }
 
     /// One turn that edits a file, in a thread whose settings file holds
@@ -7684,6 +7717,7 @@ done
             rpc_timeout: Duration::from_secs(5),
             ..CodexLaunchConfig::default_for_repo(&root)
         };
+        let permit = unchecked_permit(&root);
         let (emit, _seen) = collector();
         let session = Session::spawn_codex(
             "mavi-checkpoints".into(),
@@ -7693,6 +7727,7 @@ done
             "ask".into(),
             None,
             cfg,
+            &permit,
             emit,
             None,
             ThreadTies::default(),

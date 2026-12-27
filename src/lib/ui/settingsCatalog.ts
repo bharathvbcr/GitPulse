@@ -105,6 +105,7 @@ export const SETTINGS_CATALOG: readonly SettingEntry[] = [
     label: "Claim guards (shared & cross-worktree)",
     keywords: "claim guard collision guard shared worktree cross worktree concurrent edits stomp off ask enforce safety",
   },
+  { id: "launch-guard", section: "agents", label: "Check races, campaigns and Codex threads against other agents' work", keywords: "race best of n campaign codex mavi thread launch guard preflight collision claim conflict unattended edit push refuse opt in" },
   { id: "agent-live-runs", section: "agents", label: "Agents running at once", keywords: "concurrent parallel simultaneous many multiple agents sessions tasks attempts at once limit capacity managed manvi worktree" },
   { id: "terminal-sessions", section: "agents", label: "Terminal sessions open at once", keywords: "terminal sessions shells tabs pty open at once concurrent parallel many limit capacity maximum console agent tabs task terminals" },
   { id: "keep-terminals", section: "agents", label: "Keep managed agent runs running when Waylode quits", keywords: "terminal host ptyd keep running survive quit crash restart detach reattach background sessions agents persist outlive managed manvi codex claude runs adopt" },

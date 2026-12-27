@@ -43,6 +43,7 @@ use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 pub(crate) mod restack_hold;
+pub(crate) mod run_siblings;
 pub mod split_groups;
 
 pub const MAX_ACTIVE_LANES: usize = 128;
@@ -9323,8 +9324,7 @@ fn overlays_beyond_launch(
 pub fn evaluate_launch_preflight(
     req: &LaunchPreflightRequest,
 ) -> Result<LaunchPreflightVerdict, CommandError> {
-    let scan = scan_parallel_agent_radar_internal(&req.repo_path, &[])?;
-    judge_launch(req, scan)
+    run_siblings::evaluate_launch_preflight_beside(req, None)
 }
 
 /// What a finished radar scan means for the launch `req`.
