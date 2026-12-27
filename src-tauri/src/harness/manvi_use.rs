@@ -238,12 +238,16 @@ pub(crate) fn present(status: &UseStatus) -> ManviStatus {
     }
 }
 
+/// Whether nothing chose the mode: it is Manvi's built-in default. Holds for a
+/// status [`promote_default_cloud`] made usable, which is still nobody's choice.
+pub(crate) fn is_mode_unchosen(status: &ManviStatus) -> bool {
+    status.provider_from == PROVIDER_FROM_DEFAULT
+}
+
 /// Whether `status` represents Manvi's built-in default cloud mode
 /// (`provider_from == "default"`, `mode == "cloud"`).
 pub(crate) fn is_default_cloud(status: &ManviStatus) -> bool {
-    status.state == "not_chosen"
-        && status.mode == "cloud"
-        && status.provider_from == PROVIDER_FROM_DEFAULT
+    status.state == "not_chosen" && status.mode == "cloud" && is_mode_unchosen(status)
 }
 
 /// Promotes Manvi's built-in default cloud status into a `ready` Claude

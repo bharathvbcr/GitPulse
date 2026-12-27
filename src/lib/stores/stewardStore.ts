@@ -19,6 +19,7 @@ export const DEFAULT_MANVI_STEWARD_SETTINGS: ManviStewardSettings = {
   slow_critical: false,
   clean_critical: false,
   clean_retention_days: 3,
+  claude_allowed: false,
   repositories: {},
 };
 
@@ -71,6 +72,7 @@ export const EMPTY_MANVI_STEWARD_STATUS: ManviStewardStatus = {
   manvi_mode: "",
   manvi_model: "",
   manvi_detail: "",
+  claude_by_default: false,
   running: false,
   critical_throttle_active: false,
   throttled_count: 0,
@@ -132,6 +134,11 @@ export interface StewardStoreOptions {
   preserveRepoContext?: boolean;
 }
 
+export interface StewardSaveOptions extends StewardStoreOptions {
+  /** The person's answer about Claude. `settings.claude_allowed` alone changes nothing. */
+  claudeAnswer?: boolean;
+}
+
 export async function refreshManviSteward(
   repoPath: string | null = null,
   options?: StewardStoreOptions,
@@ -151,7 +158,7 @@ export async function refreshManviSteward(
 export async function saveManviStewardSettings(
   settings: ManviStewardSettings,
   repoPath: string | null = null,
-  options?: StewardStoreOptions,
+  options?: StewardSaveOptions,
 ): Promise<ManviStewardStatus> {
   const preserve = options?.preserveRepoContext ?? repoPath === null;
   const fallbackUpdate = (): ManviStewardStatus => {
@@ -161,7 +168,7 @@ export async function saveManviStewardSettings(
       nextStatus = {
         ...prev,
         repo_common_dir: repoCommonDir,
-        settings,
+        settings: { ...settings, claude_allowed: options?.claudeAnswer ?? prev.settings.claude_allowed },
         effective: resolveEffectiveStewardPolicy(settings, repoCommonDir, prev.env_forced),
       };
       return nextStatus;
@@ -174,6 +181,7 @@ export async function saveManviStewardSettings(
   ensureSubscribed();
   const status = await invoke<ManviStewardStatus>("cmd_manvi_steward_save", {
     settings,
+    claudeAnswer: options?.claudeAnswer ?? null,
     repoPath,
   });
   if (!status || typeof status !== "object" || !status.settings) {

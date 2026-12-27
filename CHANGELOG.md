@@ -332,6 +332,11 @@ released version needs a heading of the form `## [x.y.z] - YYYY-MM-DD` (or
 
 ### Changed
 
+- **The Manvi system steward asks before it uses Claude.** A Claude account or key on
+  this machine used to be enough for it to send memory, processor and disk figures to
+  Claude while the machine was under load. Now it sends nothing until you press
+  **Allow Claude** in **Settings → Agents → Manvi system steward**, and your agents get
+  its built-in message instead. If you chose Claude for Manvi yourself, nothing changes.
 - **Searching files in the palette no longer stalls typing in large repositories.**
   Files are ranked in native code on another thread instead of in the window, and the
   list is prepared before you open the palette. Text typed with no prefix now
@@ -543,8 +548,8 @@ released version needs a heading of the form `## [x.y.z] - YYYY-MM-DD` (or
   open; CI watch; the check of a task an agent reports done, which sends part of the
   diff to Manvi's model; the automatic wording suggestions for a saved task, once a
   model has been chosen; and the Manvi system steward, which sends memory, processor
-  and disk figures to Claude while the machine is under load, if Manvi has a Claude
-  account or key to use. `PRIVACY.md` and `TELEMETRY.md` now say what each sends and
+  and disk figures to Claude while the machine is under load, once you allow it or
+  have chosen Claude for Manvi. `PRIVACY.md` and `TELEMETRY.md` now say what each sends and
   where to turn it off. The Work view's reads and the check of a done task have no
   setting for that, and the notice says so.
 - **The phone and the desktop speak the same protocol.** The phone's own types had

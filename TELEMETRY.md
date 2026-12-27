@@ -19,7 +19,7 @@ This notice explains both what Waylode **never transmits** off your machine and 
   - While a task's agent works on its own branch, Waylode asks GitHub how CI went there (Settings → Features → CI watch).
   - When an agent reports a task done, Manvi's model is sent the task's title and acceptance criteria, the changed paths and part of the diff, to check the work.
   - When a task's title or description is saved and a model has been chosen, the task is sent to that model for a clearer wording (Tasks → Auto → Stop automatic suggestions).
-  - If Manvi has a cloud model to use, it is sent memory, processor and disk figures while the machine is under load and an agent is active (Settings → Agents → Manvi system steward).
+  - If you allow the steward to use Claude, or choose Claude for Manvi yourself, Claude is sent memory, processor and disk figures while the machine is under load and an agent is active (Settings → Agents → Manvi system steward).
 
 ---
 

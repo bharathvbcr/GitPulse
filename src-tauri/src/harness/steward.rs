@@ -10,6 +10,10 @@
 //! the GitPulse app process checks host load and disk headroom every few
 //! minutes (and wakes early when the governor enters [`Tier::Severe`]):
 //!
+//! On Manvi's built-in default nobody chose Claude, so no model is asked until
+//! the person allows it ([`may_ask_model`]). Until then the steward does all of
+//! the below with its own fixed text and age limits.
+//!
 //! 1. **Synthesize guidance via Manvi (`work.assist.complete`)** on whatever
 //!    model Manvi is configured to use (Claude API or loopback local server),
 //!    caching the last verified `manvi use` selection across severe-load spawn
@@ -59,7 +63,6 @@ use crate::ai::ManviError;
 use crate::engine::agent_bus::{self, MessageOrigin};
 use crate::engine::git_cli::{find_git_root, resolve_git_common_dir};
 use crate::harness::manvi_use::{self, ManviStatus};
-use crate::harness::sidecar::ModelSelection;
 use crate::ipc_error::IpcErrorKind;
 use crate::sysload::procscan::AgentThrottleCandidate;
 use crate::sysload::{Binding, HostLoadPulse, HostLoadStatus, PressureInput, SensorState, Tier};
@@ -110,6 +113,11 @@ const MAX_STEWARD_AGENT_SCRATCH_BYTES: u64 = 64 * 1024 * 1024 * 1024;
 const LOOP_POLL: Duration = Duration::from_secs(15);
 /// Maximum size accepted when reading `steward/active.json`.
 const MAX_ACTIVE_RECORD_BYTES: u64 = 8 * 1024;
+
+/// The mode a check records when it used the steward's own text and no model.
+const BUILT_IN_MODE: &str = "built_in";
+/// Why a call to Claude was not made.
+const CLAUDE_NOT_ALLOWED: &str = "you have not allowed the steward to use Claude";
 
 static SEQUENCE: AtomicU64 = AtomicU64::new(0);
 static SERVICE: OnceLock<Arc<StewardRuntime>> = OnceLock::new();
@@ -169,7 +177,7 @@ pub struct StewardTickRecord {
     /// `"clear"` | `"elevated"` | `"severe"` | `"unknown"`
     pub tier: String,
     pub binding: String,
-    /// `"cloud"` | `"local"` | `"unconfigured"` | `"unavailable"`
+    /// `"cloud"` | `"local"` | `"built_in"` | `"unconfigured"` | `"unavailable"`
     pub manvi_mode: String,
     pub manvi_model: String,
     /// True only when Manvi's `work.assist.complete` produced the directive;
@@ -201,10 +209,14 @@ pub struct ManviStewardStatus {
     pub env_forced: Option<bool>,
     /// `"ready"` | `"not_chosen"` | `"not_installed"` | `"needs_update"` | `"failed"` | `"deferred"` | `"unsupported"`
     /// | `"rejected"` (Anthropic refused the key on the last model call)
+    /// | `"needs_consent"` (Claude is available, and the person has not allowed it)
     pub manvi_state: String,
     pub manvi_mode: String,
     pub manvi_model: String,
     pub manvi_detail: String,
+    /// Claude would be used only because it is Manvi's built-in default, so
+    /// `settings.claude_allowed` decides whether it is.
+    pub claude_by_default: bool,
     pub running: bool,
     pub critical_throttle_active: bool,
     pub throttled_count: u32,
@@ -710,6 +722,25 @@ fn is_manvi_ready(manvi: &ManviStatus) -> bool {
     manvi.state == "ready" && manvi.typed.is_some() && manvi.unsupported.is_empty()
 }
 
+/// Whether Claude is the model only because it is Manvi's built-in default. A
+/// saved, exported or typed choice names its own layer in `provider_from`.
+fn is_claude_by_default(manvi: &ManviStatus) -> bool {
+    is_manvi_ready(manvi) && manvi_use::is_mode_unchosen(manvi)
+}
+
+/// Whether the steward may send anything to the model Manvi would run. A model
+/// the person chose is their answer; one that is only Manvi's default needs
+/// `claude_allowed`. Every model call asks this, with the settings as they are
+/// at that moment.
+pub(crate) fn may_ask_model(settings: &ManviStewardSettings, manvi: &ManviStatus) -> bool {
+    !is_claude_by_default(manvi) || settings.claude_allowed
+}
+
+/// Whether a cloud model may choose what a cleanup removes.
+fn may_choose_cleanup(settings: &ManviStewardSettings, manvi: &ManviStatus) -> bool {
+    manvi.mode == "cloud" && manvi.typed.is_some() && may_ask_model(settings, manvi)
+}
+
 /// True when the last `manvi use` answer this GitPulse cached names a usable
 /// model. Spawns nothing (terminal launch asks it), so it is false until the
 /// steward's first read after startup.
@@ -803,7 +834,13 @@ pub fn note_claude_credential_changed() {
     rt.wake_cv.notify_one();
     let settings = crate::tool_config::manvi_steward_settings();
     let manvi = resolve_manvi_cached_or_probe(rt, &settings, None, false);
-    let out = build_status(rt, settings, &manvi, None);
+    // The probe can take seconds, and the person may have saved something since.
+    let out = build_status(
+        rt,
+        crate::tool_config::manvi_steward_settings(),
+        &manvi,
+        None,
+    );
     emit_status(rt, &out);
 }
 
@@ -1222,6 +1259,8 @@ pub fn status(repo_path: Option<&str>) -> ManviStewardStatus {
     let rt = runtime();
     let settings = crate::tool_config::manvi_steward_settings();
     let manvi = resolve_manvi_cached_or_probe(rt, &settings, repo_path, repo_path.is_none());
+    // The probe can take seconds, and the person may have saved something since.
+    let settings = crate::tool_config::manvi_steward_settings();
     build_status(rt, settings, &manvi, repo_path)
 }
 
@@ -1240,11 +1279,12 @@ pub fn run_now(
 /// Saves global steward settings and reconciles any live OS/hook throttles
 /// immediately rather than waiting for the next scheduled check.
 pub fn save_settings(
-    mut next: ManviStewardSettings,
+    next: ManviStewardSettings,
+    claude_answer: Option<bool>,
     repo_path: Option<&str>,
 ) -> Result<ManviStewardStatus, String> {
-    crate::tool_config::set_manvi_steward_settings(next)?;
-    next = crate::tool_config::manvi_steward_settings();
+    crate::tool_config::set_manvi_steward_settings(next, claude_answer)?;
+    let next = crate::tool_config::manvi_steward_settings();
     let rt = runtime();
     bump_settings_and_reconcile_live_throttles(rt, &next);
     rt.wake_cv.notify_one();
@@ -1460,6 +1500,12 @@ pub(crate) fn build_status_with_env(
         manvi_state,
         manvi_detail,
     );
+    let claude_by_default = is_claude_by_default(manvi);
+    let manvi_state = if may_ask_model(&settings, manvi) {
+        manvi_state
+    } else {
+        "needs_consent".to_string()
+    };
     ManviStewardStatus {
         settings,
         effective,
@@ -1470,6 +1516,7 @@ pub(crate) fn build_status_with_env(
         manvi_mode,
         manvi_model,
         manvi_detail,
+        claude_by_default,
         running: rt.running_tick.load(Ordering::Relaxed),
         critical_throttle_active: guard.critical_throttle_active,
         throttled_count: u32::try_from(guard.throttled.len()).unwrap_or(u32::MAX),
@@ -1900,7 +1947,7 @@ pub(crate) trait StewardDeps {
     fn has_active_peers(&self, repo_root: &str) -> Result<bool, String>;
     fn manvi_complete(
         &self,
-        selection: &ModelSelection,
+        manvi: &ManviStatus,
         system: &str,
         user: &str,
         max_tokens: i64,
@@ -1940,14 +1987,23 @@ struct LiveDeps<'a> {
 }
 
 impl LiveDeps<'_> {
+    /// The one place the steward calls a model, so the one that must not without
+    /// the person's yes. It reads the settings itself: they may have changed
+    /// since the check began.
     fn call_manvi_assist_checked(
         &self,
-        selection: &ModelSelection,
+        manvi: &ManviStatus,
         system: &str,
         user: &str,
         max_tokens: i64,
         reject_truncated: bool,
     ) -> Result<String, ModelCallError> {
+        if !may_ask_model(&self.settings(), manvi) {
+            return Err(CLAUDE_NOT_ALLOWED.into());
+        }
+        let Some(selection) = manvi.typed.as_ref() else {
+            return Err("Manvi has no usable model".into());
+        };
         match self.workbench.assist_served(selection) {
             Ok(true) => {}
             Ok(false) => return Err(crate::ai::OLD_MANVI_MESSAGE.into()),
@@ -2083,12 +2139,12 @@ impl StewardDeps for LiveDeps<'_> {
 
     fn manvi_complete(
         &self,
-        selection: &ModelSelection,
+        manvi: &ManviStatus,
         system: &str,
         user: &str,
         max_tokens: i64,
     ) -> Result<String, ModelCallError> {
-        let raw = self.call_manvi_assist_checked(selection, system, user, max_tokens, false)?;
+        let raw = self.call_manvi_assist_checked(manvi, system, user, max_tokens, false)?;
         let text = sanitize_directive(&raw);
         if text.is_empty() {
             return Err("Manvi returned an empty steward directive".into());
@@ -2154,12 +2210,9 @@ impl StewardDeps for LiveDeps<'_> {
             }
             Ok(())
         };
-        let cloud_selection = (req.manvi.mode == "cloud")
-            .then_some(req.manvi.typed.as_ref())
-            .flatten();
-        if let Some(sel) = cloud_selection {
+        if may_choose_cleanup(&self.settings(), req.manvi) {
             let eval = cleanup_evaluator(&req.manvi.model, |system, user, max_tokens| {
-                self.call_manvi_assist_checked(sel, system, user, max_tokens, true)
+                self.call_manvi_assist_checked(req.manvi, system, user, max_tokens, true)
             });
             run_critical_hygiene_pass_impl(
                 req.trusted_cleanable_repos,
@@ -4124,7 +4177,9 @@ pub(crate) fn evaluate_tick_with(
     };
 
     let manvi_ready = is_manvi_ready(&manvi);
-    let manvi_mode_label = if manvi_ready {
+    let manvi_mode_label = if manvi_ready && !may_ask_model(&settings, &manvi) {
+        BUILT_IN_MODE.to_string()
+    } else if manvi_ready {
         manvi.mode.clone()
     } else if manvi.state == "not_chosen" || manvi.state == "not_installed" {
         "unconfigured".to_string()
@@ -4640,7 +4695,6 @@ pub(crate) fn evaluate_tick_with(
 
     // 3. Synthesize directive with Manvi (`work.assist.complete`), protecting
     //    severe RAM crises from local-model weight loading.
-    let selection = manvi.typed.as_ref().expect("checked manvi_ready above");
     let severe_memory = load.pressure == PressureInput::Critical
         || (critical
             && matches!(
@@ -4666,7 +4720,14 @@ pub(crate) fn evaluate_tick_with(
         && !message_targets
             .values()
             .any(|repo_root| deps.has_active_peers(repo_root).unwrap_or(false));
-    let (directive, model_generated) = if cloud_call_pointless {
+    // Read again: the person may have changed their mind while the steps above ran.
+    let may_ask = may_ask_model(&deps.settings(), &manvi);
+    let (author_model, author_mode) = if may_ask {
+        (manvi.model.as_str(), manvi.mode.as_str())
+    } else {
+        ("none", BUILT_IN_MODE)
+    };
+    let (directive, model_generated) = if cloud_call_pointless || !may_ask {
         (
             deterministic_directive(
                 tier,
@@ -4696,8 +4757,7 @@ pub(crate) fn evaluate_tick_with(
         )
     } else {
         let digest = telemetry_digest(&load, disk_remedy, throttled_now, reclaimed_bytes);
-        let answer =
-            deps.manvi_complete(selection, STEWARD_SYSTEM_PROMPT, &digest, MAX_OUTPUT_TOKENS);
+        let answer = deps.manvi_complete(&manvi, STEWARD_SYSTEM_PROMPT, &digest, MAX_OUTPUT_TOKENS);
         // Only a cloud call says anything about the Claude key: success clears
         // a rejection, Anthropic's refusal of the key sets it, and any other
         // failure (or a local model's answer) leaves it as it was.
@@ -4761,8 +4821,8 @@ pub(crate) fn evaluate_tick_with(
         match deps.deliver_repo_directive(
             repo_root,
             &msg_id,
-            &manvi.model,
-            &manvi.mode,
+            author_model,
+            author_mode,
             t_name,
             b_key,
             &directive,
@@ -4797,8 +4857,8 @@ pub(crate) fn evaluate_tick_with(
         outcome: "acted".into(),
         tier: t_name.to_string(),
         binding: b_key.to_string(),
-        manvi_mode: manvi.mode.clone(),
-        manvi_model: manvi.model,
+        manvi_mode: author_mode.to_string(),
+        manvi_model: author_model.to_string(),
         model_generated,
         summary,
         directive,
@@ -4828,6 +4888,7 @@ mod live_key_tests;
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::harness::sidecar::ModelSelection;
     use crate::sysload::{
         derive_profile, AgentKind, Clock, GovernorReport, GovernorVerdict, HostSample, Level,
         Platform, ProfileChoice, Reading, Reason, Role, SensorReport, Shed, Snapshot, TickStats,
@@ -5027,7 +5088,7 @@ mod tests {
         }
         fn manvi_complete(
             &self,
-            _selection: &ModelSelection,
+            _manvi: &ManviStatus,
             _system: &str,
             _user: &str,
             _max_tokens: i64,
@@ -6662,6 +6723,10 @@ mod tests {
             })
         );
         assert!(
+            !may_ask_model(&ManviStewardSettings::default(), &via_key),
+            "a saved key alone must not let the steward use Claude"
+        );
+        assert!(
             via_key.detail.contains("Keychain key"),
             "the detail does not say the Keychain key was used"
         );
@@ -6748,6 +6813,7 @@ mod tests {
                 model: "claude-sonnet-5-5".into(),
             })
         );
+        assert!(!may_ask_model(&ManviStewardSettings::default(), &via_acct));
         assert!(
             via_acct.detail.contains("account `main`"),
             "the detail does not name the chosen account entry"
@@ -7984,6 +8050,167 @@ Trailing note {done}."#;
         let local = evaluate_tick_with(&rt, "scheduled", None, &deps);
         assert!(local.model_generated);
         assert_eq!(*deps.llm_calls.borrow(), 3);
+    }
+
+    /// Claude as [`manvi_use::promote_default_cloud`] hands it over: usable,
+    /// and chosen by nobody.
+    fn unchosen_claude() -> ManviStatus {
+        ManviStatus {
+            provider_from: "default".into(),
+            ..cloud_manvi()
+        }
+    }
+
+    #[test]
+    fn claude_is_not_asked_until_the_person_allows_it() {
+        let tmp = tempfile::tempdir().unwrap();
+        let rt = StewardRuntime::default();
+        let mut deps = base_deps(tmp.path());
+        deps.manvi = ManviProbe::Answered(Box::new(unchosen_claude()));
+        deps.load = make_load(
+            SensorState::Fresh,
+            Tier::Severe,
+            Some(Binding::LowDisk),
+            false,
+        );
+        deps.disk_remedy = true;
+        // Forcing the steward on is not a yes to Claude.
+        deps.env_var = Some("1".into());
+
+        // Agents are still told, in the steward's own words, whoever started the check.
+        for trigger in ["scheduled", "critical_wake", "manual"] {
+            deps.now_ms += 3_600_000;
+            let before = deps.delivered.borrow().len();
+            let rec = evaluate_tick_with(&rt, trigger, None, &deps);
+            assert_eq!(rec.outcome, "acted", "{trigger}");
+            assert!(!rec.model_generated, "{trigger}");
+            assert_eq!(
+                (rec.manvi_mode.as_str(), rec.manvi_model.as_str()),
+                (BUILT_IN_MODE, "none"),
+                "{trigger}: a message Claude did not write must not carry its name"
+            );
+            assert!(!rec.directive.trim().is_empty(), "{trigger}");
+            assert!(deps.delivered.borrow().len() > before, "{trigger}");
+        }
+        assert_eq!(*deps.llm_calls.borrow(), 0);
+
+        deps.settings.borrow_mut().claude_allowed = true;
+        deps.now_ms += 3_600_000;
+        let allowed = evaluate_tick_with(&rt, "scheduled", None, &deps);
+        assert!(allowed.model_generated);
+        assert_eq!(allowed.manvi_mode, "cloud");
+        assert_eq!(*deps.llm_calls.borrow(), 1);
+    }
+
+    #[test]
+    fn taking_the_yes_back_during_a_check_stops_its_model_call() {
+        let tmp = tempfile::tempdir().unwrap();
+        let rt = StewardRuntime::default();
+        let mut deps = base_deps(tmp.path());
+        deps.settings.borrow_mut().claude_allowed = true;
+        deps.manvi = ManviProbe::Answered(Box::new(unchosen_claude()));
+        deps.load = critical_memory();
+        deps.candidates = vec![agent_worker(4100)];
+        deps.on_throttle_scan = Some(Box::new(|settings| {
+            settings.borrow_mut().claude_allowed = false;
+        }));
+        let rec = evaluate_tick_with(&rt, "critical_wake", None, &deps);
+        assert_eq!(rec.outcome, "acted");
+        assert!(!rec.model_generated);
+        assert_eq!(*deps.llm_calls.borrow(), 0);
+    }
+
+    /// The real call both the message and the cleanup's choice go through, with
+    /// the settings as saved. No Manvi is bound here, so a call that gets past
+    /// the check fails too, for another reason.
+    #[test]
+    fn the_live_model_call_refuses_claude_without_a_saved_yes() {
+        let serial = crate::test_support::env::env_serial();
+        let dir = tempfile::tempdir().unwrap();
+        let _env = crate::test_support::env::bind_env(&serial)
+            .set(
+                crate::tool_config::TOOL_CONFIG_ENV,
+                dir.path().join("tools.json"),
+            )
+            .invalidating(crate::tool_config::invalidate_cache);
+        let host = WorkbenchState::for_profile(&dir.path().join("profile.sqlite"));
+        let deps = LiveDeps {
+            workbench: &host,
+            watched_roots: Vec::new(),
+        };
+        assert!(!deps.settings().claude_allowed);
+        for reject_truncated in [false, true] {
+            let refused = deps
+                .call_manvi_assist_checked(&unchosen_claude(), "s", "u", 16, reject_truncated)
+                .unwrap_err();
+            assert_eq!(refused.message, CLAUDE_NOT_ALLOWED);
+        }
+        let refused = deps
+            .manvi_complete(&unchosen_claude(), "s", "u", 16)
+            .unwrap_err();
+        assert_eq!(refused.message, CLAUDE_NOT_ALLOWED);
+    }
+
+    #[test]
+    fn only_a_model_nobody_chose_needs_a_yes() {
+        let unasked = ManviStewardSettings::default();
+        let allowed = ManviStewardSettings {
+            claude_allowed: true,
+            ..ManviStewardSettings::default()
+        };
+        for (what, manvi, before_yes) in [
+            ("Manvi's default", unchosen_claude(), false),
+            ("`manvi use cloud`", cloud_manvi(), true),
+            ("a local model", local_manvi(), true),
+        ] {
+            assert_eq!(may_ask_model(&unasked, &manvi), before_yes, "{what}");
+            assert!(may_ask_model(&allowed, &manvi), "{what}");
+            // The cleanup's choice is a second call, with folder paths in it.
+            let cloud = manvi.mode == "cloud";
+            assert_eq!(
+                may_choose_cleanup(&unasked, &manvi),
+                cloud && before_yes,
+                "{what}"
+            );
+            assert_eq!(may_choose_cleanup(&allowed, &manvi), cloud, "{what}");
+        }
+    }
+
+    #[test]
+    fn the_status_asks_until_there_is_an_answer_and_keeps_its_schedule() {
+        let rt = StewardRuntime::default();
+        let shown = |settings: ManviStewardSettings, manvi: &ManviStatus| {
+            let status = build_status_with_env(&rt, settings, manvi, None, None);
+            assert!(status.next_check_ms.is_some(), "checks go on either way");
+            (status.manvi_state, status.claude_by_default)
+        };
+        let allowed = ManviStewardSettings {
+            claude_allowed: true,
+            ..ManviStewardSettings::default()
+        };
+        assert_eq!(
+            shown(ManviStewardSettings::default(), &unchosen_claude()),
+            ("needs_consent".to_string(), true)
+        );
+        assert_eq!(
+            shown(allowed, &unchosen_claude()),
+            ("ready".to_string(), true)
+        );
+        assert_eq!(
+            shown(ManviStewardSettings::default(), &cloud_manvi()),
+            ("ready".to_string(), false)
+        );
+        // No account or key: there is nothing to ask about yet.
+        let absent = ManviStatus {
+            state: "not_chosen".into(),
+            provider_from: "default".into(),
+            mode: "cloud".into(),
+            ..ManviStatus::default()
+        };
+        let status =
+            build_status_with_env(&rt, ManviStewardSettings::default(), &absent, None, None);
+        assert_eq!(status.manvi_state, "not_chosen");
+        assert!(!status.claude_by_default);
     }
 
     #[test]
