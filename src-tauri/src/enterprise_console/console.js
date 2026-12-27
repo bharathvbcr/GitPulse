@@ -304,13 +304,16 @@ const quoted = (path) => `'${path.replaceAll("'", "'\\''")}'`;
 
 /** For PowerShell. Accounts are SIDs because their names are translated: 544 is
  *  Administrators, 545 Users and S-1-5-18 SYSTEM. Any user can add folders to
- *  ProgramData, so a link there is refused and nothing is changed recursively. */
+ *  ProgramData, so a link there is refused and nothing is changed recursively.
+ *  The installed policy is replaced last, by a copy that is already complete and
+ *  has its access set, so a step that fails leaves it in force. */
 function windowsInstall(path) {
   const literal = (text) => `'${text.replaceAll("'", "''")}'`;
   const folder = path.slice(0, path.lastIndexOf("\\"));
   const parent = folder.slice(0, folder.lastIndexOf("\\"));
   return `& {
   $ErrorActionPreference = 'Stop'
+  $source = Convert-Path -LiteralPath ${literal(fileName)}
   function Set-Access { icacls @args | Out-Null; if ($LASTEXITCODE) { throw "icacls failed: $args" } }
   foreach ($dir in ${literal(parent)}, ${literal(folder)}) {
     New-Item -ItemType Directory -Force $dir | Out-Null
@@ -319,10 +322,12 @@ function windowsInstall(path) {
     Set-Access $dir /inheritance:r /grant:r '*S-1-5-32-544:(OI)(CI)F' '*S-1-5-18:(OI)(CI)F' '*S-1-5-32-545:(OI)(CI)RX'
   }
   $file = ${literal(path)}
-  if (Test-Path $file) { Remove-Item -Force $file }
-  Copy-Item ${fileName} $file
-  Set-Access $file /setowner '*S-1-5-32-544'
-  Set-Access $file /reset
+  if (Test-Path $file -PathType Container) { throw "$file is a folder" }
+  $new = "$file.$([guid]::NewGuid())"
+  Copy-Item -LiteralPath $source $new
+  Set-Access $new /setowner '*S-1-5-32-544'
+  Set-Access $new /reset
+  Move-Item -Force $new $file
 }
 wl policy status`;
 }

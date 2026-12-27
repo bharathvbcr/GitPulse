@@ -121,7 +121,9 @@ refused until it is fixed.
   entry that is not in force, and the isolation floor.
 - `wl policy status` prints the same; `--json` is for your management tool. It
   exits 0 when there is no policy or all of it is in force, and 1 when the policy
-  is rejected, part of it is not in force, or the floor cannot be verified.
+  is rejected, part of it is not in force, or the floor cannot be verified. On
+  Windows it also exits 1 when either file is ignored because it does not belong to
+  an administrator.
 - `wl policy check <file>` validates a file before you roll it out. It does not
   check ownership, because the file is not installed yet.
 
