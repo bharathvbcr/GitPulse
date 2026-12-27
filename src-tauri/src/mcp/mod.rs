@@ -22063,6 +22063,83 @@ mod tests {
         assert!(!err, "{again}");
         assert_eq!(thread_rows(&repo, &thread).len(), before, "{again}");
     }
+
+    #[test]
+    fn a_required_preflight_refuses_a_claimed_file_without_creating_worktree_or_branch() {
+        let dir = tempfile::tempdir().unwrap();
+        let repo = dir.path().join("repo");
+        std::fs::create_dir_all(repo.join("src")).unwrap();
+        std::fs::write(repo.join("src/lib.rs"), "pub fn alpha() {}\n").unwrap();
+        let git = |args: &[&str]| {
+            let out = std::process::Command::new("git")
+                .args(args)
+                .current_dir(&repo)
+                .output_locked()
+                .unwrap();
+            assert!(
+                out.status.success(),
+                "git {:?} failed: {}",
+                args,
+                String::from_utf8_lossy(&out.stderr)
+            );
+        };
+        git(&["init", "-q", "-b", "main"]);
+        git(&["add", "."]);
+        git(&[
+            "-c",
+            "user.name=Test",
+            "-c",
+            "user.email=test@example.com",
+            "commit",
+            "-q",
+            "-m",
+            "init",
+        ]);
+        crate::test_support::trust_repo(&repo);
+        let repo_str = repo.to_string_lossy().into_owned();
+
+        // Another lane claims `src/lib.rs`.
+        crate::engine::agent_bus::register_or_update_lane(
+            &repo_str,
+            "agent-other",
+            "feat/other-lane",
+            None,
+            &[],
+            &["src/lib.rs".to_string()],
+            &[],
+        )
+        .expect("register competing claim");
+
+        let branch = "feat/colliding-mcp-lane";
+        let (is_err, out) = tool_json(
+            "waylode_worktree_create",
+            json!({
+                "repo_path": repo_str,
+                "branch": branch,
+                "sparse_paths": ["src/lib.rs"],
+                "require_preflight": true,
+                "share_cache": false
+            }),
+        );
+        assert!(
+            !is_err,
+            "structured refusal should not be protocol error: {out}"
+        );
+        assert_eq!(out["ok"], false, "{out}");
+        assert_eq!(out["refused"], true, "{out}");
+        assert_eq!(out["code"], "preflight_conflict", "{out}");
+
+        // Verify no branch or worktree was created.
+        let branches = std::process::Command::new("git")
+            .args(["branch", "--list", branch])
+            .current_dir(&repo)
+            .output_locked()
+            .unwrap();
+        assert!(
+            String::from_utf8_lossy(&branches.stdout).trim().is_empty(),
+            "refused waylode_worktree_create must not create branch {branch}"
+        );
+    }
 }
 
 #[cfg(test)]
@@ -24364,83 +24441,6 @@ done
         assert_eq!(payload["defer_background"], true, "{payload}");
         assert_eq!(payload["recommended_max_workers"], 0, "{payload}");
         assert_eq!(payload["sensor_state"], "fresh", "{payload}");
-    }
-
-    #[test]
-    fn a_required_preflight_refuses_a_claimed_file_without_creating_worktree_or_branch() {
-        let dir = tempfile::tempdir().unwrap();
-        let repo = dir.path().join("repo");
-        std::fs::create_dir_all(repo.join("src")).unwrap();
-        std::fs::write(repo.join("src/lib.rs"), "pub fn alpha() {}\n").unwrap();
-        let git = |args: &[&str]| {
-            let out = std::process::Command::new("git")
-                .args(args)
-                .current_dir(&repo)
-                .output()
-                .unwrap();
-            assert!(
-                out.status.success(),
-                "git {:?} failed: {}",
-                args,
-                String::from_utf8_lossy(&out.stderr)
-            );
-        };
-        git(&["init", "-q", "-b", "main"]);
-        git(&["add", "."]);
-        git(&[
-            "-c",
-            "user.name=Test",
-            "-c",
-            "user.email=test@example.com",
-            "commit",
-            "-q",
-            "-m",
-            "init",
-        ]);
-        crate::test_support::trust_repo(&repo);
-        let repo_str = repo.to_string_lossy().into_owned();
-
-        // Another lane claims `src/lib.rs`.
-        crate::engine::agent_bus::register_or_update_lane(
-            &repo_str,
-            "agent-other",
-            "feat/other-lane",
-            None,
-            &[],
-            &["src/lib.rs".to_string()],
-            &[],
-        )
-        .expect("register competing claim");
-
-        let branch = "feat/colliding-mcp-lane";
-        let (is_err, out) = tool_json(
-            "waylode_worktree_create",
-            json!({
-                "repo_path": repo_str,
-                "branch": branch,
-                "sparse_paths": ["src/lib.rs"],
-                "require_preflight": true,
-                "share_cache": false
-            }),
-        );
-        assert!(
-            !is_err,
-            "structured refusal should not be protocol error: {out}"
-        );
-        assert_eq!(out["ok"], false, "{out}");
-        assert_eq!(out["refused"], true, "{out}");
-        assert_eq!(out["code"], "preflight_conflict", "{out}");
-
-        // Verify no branch or worktree was created.
-        let branches = std::process::Command::new("git")
-            .args(["branch", "--list", branch])
-            .current_dir(&repo)
-            .output()
-            .unwrap();
-        assert!(
-            String::from_utf8_lossy(&branches.stdout).trim().is_empty(),
-            "refused waylode_worktree_create must not create branch {branch}"
-        );
     }
 }
 
