@@ -35,7 +35,7 @@
     planPathAttachments,
     readBrowserFiles,
   } from "../../mavi/attachments";
-  import type { MaviAttachmentDraft, MaviProjectCommand } from "../../mavi/types";
+  import type { MaviAttachmentDraft, MaviManviStatus, MaviProjectCommand } from "../../mavi/types";
   import {
     agentSlashCommands,
     applyTriggerReplacement,
@@ -55,6 +55,7 @@
     type TriggerKind,
   } from "../../mavi/composerTriggers";
   import { acpLaunchers } from "../../mavi/launchers.svelte";
+  import { MANVI_MODE_NOTE, confirmManviStart, describeManviTarget, isManviMode } from "../../mavi/manviThread";
   import { attachmentsNote, newThreadProviders, providerLabel } from "../../mavi/providers";
   import { isTauri } from "../../platform";
   import { terminalDropZones } from "../../terminal/dropZoneRegistry";
@@ -137,7 +138,8 @@
   }
   function seededModelFor(kind: MaviAgentKind): string {
     // A custom launcher's own configuration names its model.
-    if (kind === "acp") return "";
+    // Manvi's own setting does.
+    if (kind === "acp" || kind === "manvi") return "";
     try {
       return modelChoiceOf(agentDefaults().defaults, kind).model ?? "";
     } catch {
@@ -171,7 +173,9 @@
   // an ACP launcher also brings its own model and its own permission prompts.
   let supportsSsh = $derived(agent === "claude");
   let supportsAttachments = $derived(agent === "claude" || agent === "agy");
-  let hasModes = $derived(agent === "claude" || agent === "codex");
+  let hasModes = $derived(agent === "claude" || agent === "codex" || agent === "manvi");
+  /** Whether Manvi can run a thread; read when the agent menu opens. */
+  let manvi = $state<MaviManviStatus | null>(null);
   let selectedAcpLauncher = $derived(
     agent === "acp" ? (acpLaunchers.profiles.find((profile) => profile.id === launcherId) ?? null) : null,
   );
@@ -365,7 +369,7 @@
   );
 
   function refreshActiveCatalog() {
-    if (agent !== "acp") void loadAgentModels(agent, true);
+    if (agent !== "acp" && agent !== "manvi") void loadAgentModels(agent, true);
   }
 
   let rawTrigger = $derived(detectTrigger(message, caret));
@@ -610,6 +614,7 @@
         : (!hasModes || mode !== "bypass" || acknowledged) &&
           (supportsAttachments || attachments.length === 0) &&
           (agent !== "acp" || !!selectedAcpLauncher) &&
+          (agent !== "manvi" || !!manvi?.ready) &&
           (where === "local" || !supportsSsh
             ? !!$currentRepoPath
             : host.trim().length > 0 && dir.trim().length > 0 && probeOk)),
@@ -721,6 +726,14 @@
     // Only Claude Code runs over ssh.
     if (nextAgent !== "claude") where = "local";
     acknowledged = false;
+    if (nextAgent === "manvi" && !isManviMode(mode)) mode = "ask";
+  }
+
+  function readManviStatus() {
+    maviClient.manviStatus().then(
+      (read) => (manvi = read),
+      () => (manvi = null),
+    );
   }
 
   async function check() {
@@ -953,12 +966,16 @@
         return;
       }
 
+      // Before anything is made: what Manvi runs on may bill the person.
+      const manviTarget = chosen.agent === "manvi" ? await confirmManviStart() : null;
+      if (chosen.agent === "manvi" && !manviTarget) return;
       let repoPath = startedRepo;
       if (chosen.local && chosen.newWorktree && repoPath) {
         repoPath = await createWorktree(repoPath, branchFrom, startedTarget);
         if (!repoPath) return;
       }
       const key = await maviStore.create({
+        ...(manviTarget ? { manviTarget } : {}),
         target: chosen.local
           ? { kind: "local", repoPath: repoPath! }
           : { kind: "ssh", host: chosen.host, dir: chosen.dir },
@@ -1083,19 +1100,20 @@
   }
 </script>
 
-{#snippet agentChoice(kind: MaviAgentKind, launcher: string | null, label: string, detail?: string)}
+{#snippet agentChoice(kind: MaviAgentKind, launcher: string | null, label: string, detail?: string, unavailable?: boolean)}
   {@const picked = agent === kind && launcherId === launcher}
   <button
     type="button"
     class="gp-menu-item"
     class:bg-surfaceHover={picked}
     aria-pressed={picked}
+    disabled={unavailable}
     data-agent={kind}
     data-testid={`mavi-start-agent-${kind}`}
     onclick={() => {
       switchAgent(kind, launcher);
-      if (kind !== "acp") return;
-      // Its launcher sets the model, so there is nothing more to choose.
+      if (kind !== "acp" && kind !== "manvi") return;
+      // Its launcher, or Manvi, sets the model, so there is nothing more to choose.
       openPopover = null;
       restoreFocusTo(agentTriggerEl);
     }}
@@ -1209,11 +1227,16 @@
             aria-expanded={openPopover === "agent"}
             aria-haspopup="dialog"
             data-testid="mavi-start-agent-pill"
-            onclick={() => togglePopover("agent")}
+            onclick={() => {
+              readManviStatus();
+              togglePopover("agent");
+            }}
           >
             <MaviProviderIcon backend={agent} size={13} />
             <span class="font-medium text-textPrimary truncate max-w-36">{agentName}</span>
-            {#if agent !== "acp"}
+            {#if agent === "manvi"}
+              <span class="text-textMuted font-mono truncate">{manvi?.target?.model ?? ""}</span>
+            {:else if agent !== "acp"}
               <span class="text-textMuted font-mono truncate">{model.trim() || "Default"}</span>
             {/if}
             {#if agent === "claude" && effort}
@@ -1242,13 +1265,19 @@
                   {#each acpLaunchers.profiles as profile (profile.id)}
                     {@render agentChoice("acp", profile.id, profile.label, profile.binary)}
                   {/each}
+                  {#if manvi?.enabled}
+                    {@render agentChoice("manvi", null, "Manvi (experimental)", manvi.target?.model, !manvi.ready)}
+                    {#if !manvi.ready}
+                      <p class="px-2.5 py-1 text-micro text-warn leading-snug" role="status">{manvi.reason}</p>
+                    {/if}
+                  {/if}
                   {#if acpLaunchers.error}
                     <p class="px-2.5 py-1 text-micro text-warn leading-snug" role="status">Couldn't read your custom launchers: {acpLaunchers.error}</p>
                   {/if}
                 </div>
 
 
-                {#if agent !== "acp"}
+                {#if agent !== "acp" && agent !== "manvi"}
                   <div class="flex items-center justify-between gap-2 px-1">
                     <span class="gp-label">Models</span>
                     <button
@@ -1391,7 +1420,7 @@
               aria-label="Where the agent runs"
             >
               <div class="p-2.5 flex flex-col gap-2.5">
-                {#if agent === "codex" || agent === "acp"}
+                {#if agent === "codex" || agent === "acp" || agent === "manvi"}
                   <p class="text-micro text-textMuted px-1">{agentName} threads run on this computer. Only Claude Code runs on an SSH host.</p>
                 {/if}
                 <div class="gp-segmented w-full" data-size="sm" role="group" aria-label="Target environment">
@@ -1455,6 +1484,7 @@
             place="below"
             requireBypassAck={false}
             remote={where === "ssh"}
+            limitNote={agent === "manvi" ? MANVI_MODE_NOTE : undefined}
             testId="mavi-start-mode-pill"
             onSelect={(next) => {
               openPopover = null;
@@ -1630,6 +1660,12 @@
     <p class="text-meta text-textMuted text-center w-full">
       Runs {selectedAcpLauncher ? `${selectedAcpLauncher.label}${selectedAcpLauncher.binary ? ` (${selectedAcpLauncher.binary})` : ""}` : "a custom launcher"} over ACP in this repository.
       It asks through its own permission requests, Mavi's modes do not apply, and it starts anew when resumed.
+    </p>
+  {/if}
+
+  {#if agent === "manvi" && manvi?.target}
+    <p class="text-meta text-textMuted text-center w-full">
+      Experimental. Manvi runs this thread on {describeManviTarget(manvi.target)}, the model it is set to use, and starts anew when resumed.
     </p>
   {/if}
 

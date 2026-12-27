@@ -172,6 +172,8 @@ export interface ToolConfigView {
     manvi_pr_review?: boolean;
     /** Whether a Mavi thread continues by itself after a usage limit; absent is off. */
     continue_after_usage_limit?: boolean;
+    /** Whether Mavi offers threads that Manvi runs; absent is off. */
+    mavi_manvi_threads?: boolean;
     /** Which tool families agents are given; the page changes only `delegation`. */
     mcp?: { delegation?: boolean; [family: string]: boolean | undefined };
     land_queue?: {

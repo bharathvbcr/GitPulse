@@ -60,6 +60,7 @@
   import { openApprovals } from "../../mavi/reduce";
   import { collectChanges, hasAnyChange } from "../../mavi/changes";
   import { backendOf, STATUS_LABEL, statusTone, targetLabel } from "../../mavi/threads";
+  import { MANVI_MODE_NOTE } from "../../mavi/manviThread";
   import { attachmentsNote, canResumeConversation, noResumeNote, providerLabel, takesAttachments } from "../../mavi/providers";
   import { acpLaunchers } from "../../mavi/launchers.svelte";
   import type { AgentModelOption, MaviAgentKind } from "../../mavi/composerTriggers";
@@ -978,12 +979,14 @@
         <MaviProgress {thread} />
       {/if}
       <MaviChildTabs threadKey={record.key} onAsk={(text) => maviStore.send(record.key, text)} />
-      <MaviDelegates
-        threadKey={record.key}
-        {running}
-        onOpen={onOpenChild}
-        onReview={(id) => onDelegate({ parentKey: record.key, task: "", reviewOf: id })}
-      />
+      {#if backend !== "manvi"}
+        <MaviDelegates
+          threadKey={record.key}
+          {running}
+          onOpen={onOpenChild}
+          onReview={(id) => onDelegate({ parentKey: record.key, task: "", reviewOf: id })}
+        />
+      {/if}
       {#if running}
         {#if summary?.limit_resets_at_ms}
           {#key summary.limit_resets_at_ms}
@@ -1051,6 +1054,7 @@
                   place="above"
                   requireBypassAck={false}
                   remote={record.target.kind === "ssh"}
+                  limitNote={backend === "manvi" ? MANVI_MODE_NOTE : undefined}
                   disabled={moving || resuming}
                   testId="mavi-moved-mode-pill"
                   onSelect={(next) => {
@@ -1099,6 +1103,7 @@
                   place="above"
                   requireBypassAck={false}
                   remote={record.target.kind === "ssh"}
+                  limitNote={backend === "manvi" ? MANVI_MODE_NOTE : undefined}
                   disabled={moving || resuming}
                   testId="mavi-resume-mode-pill"
                   onSelect={(next) => {

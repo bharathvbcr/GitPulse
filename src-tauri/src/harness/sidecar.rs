@@ -80,8 +80,8 @@ pub const PR_REVIEW_TIMEOUT: Duration = MAX_ADVERTISED_TIMEOUT;
 /// not pick its own, so no op can be given less than its provider needs.
 pub(crate) fn op_deadline(op: &str) -> Duration {
     match op {
-        "work.runs.managed.prepare" => MANAGED_PREPARE_TIMEOUT,
-        "work.runs.managed.stop" => MANAGED_STOP_TIMEOUT,
+        "work.runs.managed.prepare" | OP_MAVI_START => MANAGED_PREPARE_TIMEOUT,
+        "work.runs.managed.stop" | OP_MAVI_STOP => MANAGED_STOP_TIMEOUT,
         "work.runs.managed.continue" => MANAGED_CONTINUE_TIMEOUT,
         "work.enhancements.refine" => REFINE_TIMEOUT,
         "work.assist.complete" => ASSIST_TIMEOUT,
@@ -760,10 +760,14 @@ impl Sidecar {
     /// The longest a managed op may legitimately take on this child: its own
     /// advertised deadline or, without one, the table's. A child that has been
     /// quiet for longer than this has outlasted every call it could be busy
-    /// with.
+    /// with. Mavi threads count only on a child that serves them.
     fn longest_managed_deadline(&self) -> Duration {
+        let mavi = [OP_MAVI_START, OP_MAVI_STOP]
+            .into_iter()
+            .filter(|op| serves(&self.hello, op));
         MANAGED_OPS
-            .iter()
+            .into_iter()
+            .chain(mavi)
             .map(|op| advertised_timeout(&self.hello, op).unwrap_or_else(|| op_deadline(op)))
             .max()
             .unwrap_or(DEFAULT_CALL_TIMEOUT)
@@ -791,6 +795,40 @@ impl Sidecar {
                 hosted.remove(run);
             }
             _ => {}
+        }
+    }
+
+    /// [`Self::note_managed`] for a Mavi thread, kept as [`mavi_key`]. An
+    /// answered poll can also say that it is over.
+    fn note_mavi(
+        &self,
+        op: &str,
+        params: Option<&Value>,
+        outcome: Option<&Result<Value, HarnessError>>,
+    ) {
+        if !op.starts_with("work.mavi.") {
+            return;
+        }
+        let Some(session) = params
+            .and_then(|p| p.get("session_id"))
+            .and_then(Value::as_str)
+        else {
+            return;
+        };
+        let says =
+            |answer: &Value, field: &str| answer.get(field).and_then(Value::as_bool) == Some(true);
+        let over = match (op, outcome) {
+            (OP_MAVI_START, None) => {
+                relock(&self.hosted).insert(mavi_key(session));
+                return;
+            }
+            (OP_MAVI_START | OP_MAVI_STOP, Some(Err(HarnessError::Refused(_)))) => true,
+            (OP_MAVI_STOP, Some(Ok(answer))) => says(answer, "ok"),
+            (OP_MAVI_POLL, Some(Ok(answer))) => says(answer, "ended"),
+            _ => false,
+        };
+        if over {
+            relock(&self.hosted).remove(&mavi_key(session));
         }
     }
 
@@ -878,10 +916,12 @@ impl Sidecar {
             id: id.clone(),
         };
         self.note_managed(op, params.as_ref(), None);
+        self.note_mavi(op, params.as_ref(), None);
         let outcome = self
             .write_request_line(&line, op)
             .and_then(|()| self.await_answer(op, &id, timeout));
         self.note_managed(op, params.as_ref(), Some(&outcome));
+        self.note_mavi(op, params.as_ref(), Some(&outcome));
         if matches!(&outcome, Ok(_) | Err(HarnessError::Refused(_))) {
             self.note_answered();
         }
@@ -3399,6 +3439,11 @@ pub fn call(op: &str, params: Option<Value>, timeout: Duration) -> Result<Value,
     call_in_slot(slot(), op, params, Budget::Fixed(timeout), None)
 }
 
+/// How a Mavi thread is named among what a child hosts, apart from every run id.
+fn mavi_key(session: &str) -> String {
+    format!("mavi:{session}")
+}
+
 /// What to tell a person when the running Manvi does not advertise `op`: the
 /// feature the op belongs to, so a missing `work.tasks.suggest` does not read
 /// as a task-enhancement problem.
@@ -3414,6 +3459,7 @@ fn missing_op_message(op: &str) -> String {
         "work.runs.managed.continue" => "follow-ups to a managed run",
         "work.assist.complete" => "GitPulse's AI features through Manvi",
         "work.review.pr" => "pull request reviews",
+        op if op.starts_with("work.mavi.") => "Manvi threads in Mavi",
         _ => "task enhancements",
     };
     format!("This Manvi binary does not advertise {op}. Update Manvi to use {feature}.")
@@ -3715,6 +3761,7 @@ impl ProfileConnection {
                 | "work.tasks.suggest"
                 | "work.tasks.organize"
                 | "work.review.pr"
+                | "work.mavi.start"
         ) {
             return Err(HarnessError::Protocol(
                 "unsupported profile worker operation".into(),
@@ -3726,6 +3773,47 @@ impl ProfileConnection {
             ));
         }
         call_in_slot(&self.slot, op, Some(params), budget, Some(&self.closing))
+    }
+
+    /// Calls `op` for the Mavi thread `session` on the very Manvi that started
+    /// it. One that was replaced took the thread with it, so this never starts
+    /// or reaches another.
+    #[cfg(any(feature = "gui", test))]
+    pub(crate) fn call_mavi(
+        &self,
+        op: &str,
+        session: &str,
+        params: Value,
+    ) -> Result<Value, HarnessError> {
+        let live = acquire_slot_for(&self.slot, Instant::now() + DEFAULT_CALL_TIMEOUT)
+            .ok_or_else(|| {
+                HarnessError::Busy("the profile worker was busy for the whole budget".into())
+            })?
+            .sidecar
+            .clone();
+        let hosting = live.filter(|live| relock(&live.hosted).contains(mavi_key(session).as_str()));
+        let Some(sidecar) = hosting else {
+            return Err(HarnessError::Unavailable(
+                "the Manvi that ran this thread is gone".into(),
+            ));
+        };
+        let timeout = advertised_timeout(&sidecar.hello, op).unwrap_or_else(|| op_deadline(op));
+        let issued = Instant::now();
+        let outcome = sidecar.call(op, Some(params), timeout);
+        if let Err(e) = &outcome {
+            if retriable_transport_fault(e) {
+                record_fault(&self.slot, &sidecar, e, issued);
+            }
+        }
+        outcome
+    }
+
+    /// Whether what this worker starts keeps running when the app quits.
+    /// `None` when it was too busy to say.
+    #[cfg(feature = "gui")]
+    pub(crate) fn outlives_app(&self) -> Option<bool> {
+        acquire_slot_for(&self.slot, Instant::now() + DEFAULT_CALL_TIMEOUT)
+            .map(|guard| guard.hosting.is_some())
     }
 
     /// What this worker's sidecar declared at handshake, spawning it if it has

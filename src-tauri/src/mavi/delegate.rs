@@ -975,16 +975,20 @@ fn live_parent(state: &MaviState, key: &str) -> Result<MaviSummary, String> {
         .summary_for_thread(key)
         .filter(|s| s.phase != MaviPhase::Ended)
         .ok_or("That Mavi thread's agent is not running. Start or resume the thread first.")?;
+    if parent.backend == MaviBackend::Manvi {
+        return Err("A Manvi thread cannot delegate.".into());
+    }
     if !matches!(parent.target, MaviTarget::Local { .. }) {
         return Err("A thread on another machine cannot delegate: its delegated threads would run here, without its files.".into());
     }
     Ok(parent)
 }
 
-/// What a session is now, as far as what it may do goes.
+/// What a session is now, as far as what it may do goes. An agent delegation
+/// does not know is taken for a custom one nobody set up, which may do nothing.
 fn agent_of(summary: &MaviSummary) -> Agent<'_> {
     Agent {
-        backend: summary.backend.into(),
+        backend: DelegateBackend::try_from(summary.backend).unwrap_or(DelegateBackend::Acp),
         launcher_id: summary.launcher_id.as_deref(),
         mode: &summary.mode,
     }
@@ -1690,7 +1694,7 @@ fn hold_to(state: &MaviState, session: &str, parent: Agent) -> bool {
     let lower = child_mode(
         parent,
         Wanted {
-            backend: found.backend.into(),
+            backend: agent_of(&found).backend,
             launcher_id: found.launcher_id.as_deref(),
             asked: None,
             had: Some(&found.mode),

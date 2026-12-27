@@ -7,7 +7,8 @@ requests answered in place and a live view of what each turn changed. It runs on
 this computer or, for Claude Code, on another machine over SSH. An agent can also
 hand work to other agents, each in a worktree of its own.
 
-Mavi is not Manvi. Manvi is the policy tool; Mavi is a view.
+Mavi is not Manvi. Manvi is the policy tool; Mavi is a view. Mavi can show a
+thread that Manvi runs ([experimental](#manvi-threads-experimental), off by default).
 
 ## Using it
 
@@ -200,6 +201,28 @@ tab holding the conversation.
   your next message.
 - Your unsent draft moves too. Attachments move only to Claude Code.
 - Both threads stay in the list and link to each other.
+
+### Manvi threads (experimental)
+
+**Settings → Agents → Run Manvi threads in Mavi** adds Manvi to the agents a new
+thread can run. It is off by default, and off means that no Manvi is started or
+asked for Mavi. It follows Manvi's published contract (`work.mavi.*`) and has not
+been tested against a real Manvi.
+
+- Manvi runs the agent on the model it is set to use (`manvi use`). A cloud model
+  bills your account, so every start shows the provider and model and asks. If
+  that changed in between, or Manvi reports another model, nothing runs.
+- A Manvi that does not offer these operations is listed but can't be chosen. A
+  start it refuses shows its reason, and is not tried another way.
+- Only in a trusted worktree on this computer, as **Plan only**, **Ask first** or
+  **Edit files**, and not when your isolation level asks for a sandbox: Waylode
+  can't put one around what Manvi runs. Nor while agents are kept running after
+  Waylode quits.
+- It takes text only and its conversation can't be resumed. It neither delegates
+  nor is delegated to, and races and campaigns don't use it.
+- What it asks for is checked as for Codex, then shown to you. Stopping the
+  thread or quitting stops its agent. If its Manvi ends, the thread ends with the
+  reason and nothing starts it again.
 
 ### After a usage limit
 

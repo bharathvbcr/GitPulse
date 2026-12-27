@@ -6,13 +6,26 @@
  * format (Claude Code stream-json) stays inside `reduce.ts`.
  */
 
+import type { ManviReviewTarget } from "../github/manviReview";
+
 /** Where a thread's agent runs (`Target` in src-tauri/src/mavi/session.rs). */
 export type MaviTarget =
   | { readonly kind: "local"; readonly root: string }
   | { readonly kind: "ssh"; readonly host: string; readonly dir: string };
 
 /** Backend agent runtime powering a Mavi thread (`MaviBackend` in session.rs). */
-export type MaviBackend = "claude" | "codex" | "acp";
+export type MaviBackend = "claude" | "codex" | "acp" | "manvi";
+
+/** `MaviManviStatus` in mavi/manvi.rs: whether a Manvi thread can be started. */
+export interface MaviManviStatus {
+  /** Off in Settings: nothing was looked at. */
+  readonly enabled: boolean;
+  readonly ready: boolean;
+  /** Why it is not ready. */
+  readonly reason: string | null;
+  /** Where its model runs and which it is. */
+  readonly target: ManviReviewTarget | null;
+}
 
 /** The host's phase for a thread (`Phase` in session.rs). */
 export type MaviPhase = "ready" | "idle" | "working" | "approval" | "ended";

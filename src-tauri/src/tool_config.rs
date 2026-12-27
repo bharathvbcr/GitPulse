@@ -2867,6 +2867,14 @@ pub struct ToolConfig {
         skip_serializing_if = "std::ops::Not::not"
     )]
     pub continue_after_usage_limit: bool,
+    /// Whether Mavi offers threads that Manvi runs, on the model it is set to
+    /// use. Off by default; only a real `true` turns it on.
+    #[serde(
+        default,
+        deserialize_with = "lenient_opt_in",
+        skip_serializing_if = "std::ops::Not::not"
+    )]
+    pub mavi_manvi_threads: bool,
     /// Whether an agent attempt's merge needs a recorded review.
     #[serde(
         default,
@@ -3170,6 +3178,7 @@ impl Default for ToolConfig {
             agent_starts: AgentStartSettings::default(),
             manvi_pr_review: false,
             continue_after_usage_limit: false,
+            mavi_manvi_threads: false,
             review_gate: ReviewGateSettings::default(),
             ai_review_ended_runs: std::collections::BTreeMap::new(),
             features: FeatureSettings::default(),
@@ -5455,6 +5464,9 @@ pub fn save_confirmed_from(
             if next.continue_after_usage_limit == base.continue_after_usage_limit {
                 next.continue_after_usage_limit = own.continue_after_usage_limit;
             }
+            if next.mavi_manvi_threads == base.mavi_manvi_threads {
+                next.mavi_manvi_threads = own.mavi_manvi_threads;
+            }
             policy_locks::ActiveLocks::keep_unedited(next, base, own);
         }
         next.ai_review_ended_runs = own
@@ -5996,6 +6008,12 @@ pub fn manvi_pr_review() -> bool {
 /// that cannot be read is "no".
 pub fn continue_after_usage_limit() -> bool {
     load().is_ok_and(|cfg| cfg.continue_after_usage_limit)
+}
+
+/// Whether Mavi offers threads that Manvi runs. A file that cannot be read is
+/// "no".
+pub fn mavi_manvi_threads() -> bool {
+    load().is_ok_and(|cfg| cfg.mavi_manvi_threads)
 }
 
 /// Whether the agent-output review gate applies to the repository whose
@@ -7328,6 +7346,29 @@ mod tests {
             next.continue_after_usage_limit = true;
             save_confirmed_from(&next, Some(&base), &|_, _| true).unwrap();
             assert!(continue_after_usage_limit());
+        });
+    }
+
+    #[test]
+    fn mavi_offers_manvi_threads_only_for_a_real_true() {
+        with_temp_config(|path| {
+            assert!(!mavi_manvi_threads());
+            for (raw, on) in [
+                (r#"{"version":1,"mavi_manvi_threads":true}"#, true),
+                (r#"{"version":1,"mavi_manvi_threads":1}"#, false),
+                (r#"{"version":1,"mavi_manvi_threads":true"#, false),
+            ] {
+                write_raw(path, raw);
+                assert_eq!(mavi_manvi_threads(), on, "{raw}");
+            }
+            // Another setting saved from a page read while this was on.
+            write_raw(path, r#"{"version":1,"mavi_manvi_threads":true}"#);
+            let base = load().unwrap();
+            write_raw(path, r#"{"version":1}"#);
+            let mut next = base.clone();
+            next.cursor_command_gate = true;
+            save_confirmed_from(&next, Some(&base), &|_, _| true).unwrap();
+            assert!(!mavi_manvi_threads(), "an old copy turned it on");
         });
     }
 

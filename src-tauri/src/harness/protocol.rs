@@ -32,6 +32,14 @@ pub const OP_CHAT_FORGET: &str = "chat.forget";
 pub const OP_SERVE_STATUS: &str = "serve.status";
 /// Ends every run a hosted server holds, waiting a bounded time (`wait_ms`).
 pub const OP_SERVE_STOP_ALL: &str = "serve.stop_all";
+/// A Mavi thread that Manvi runs. Off unless the person turned it on.
+pub const OP_MAVI_START: &str = "work.mavi.start";
+pub const OP_MAVI_SEND: &str = "work.mavi.send";
+/// Its events since a sequence number, waiting a bounded time (`wait_ms`).
+pub const OP_MAVI_POLL: &str = "work.mavi.poll";
+pub const OP_MAVI_ANSWER: &str = "work.mavi.answer";
+pub const OP_MAVI_INTERRUPT: &str = "work.mavi.interrupt";
+pub const OP_MAVI_STOP: &str = "work.mavi.stop";
 
 #[derive(Debug, Clone, Serialize)]
 pub struct Request {
@@ -616,4 +624,134 @@ pub struct ScanResult {
     /// Whether per-model capabilities were asked for at all.
     #[serde(default)]
     pub capabilities: bool,
+}
+
+/// Go sends an empty list as `null`.
+fn null_is_empty<'de, D, T>(deserializer: D) -> Result<Vec<T>, D::Error>
+where
+    T: Deserialize<'de>,
+    D: serde::Deserializer<'de>,
+{
+    Ok(Option::<Vec<T>>::deserialize(deserializer)?.unwrap_or_default())
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct MaviStartParams {
+    pub session_id: String,
+    pub provider: String,
+    pub cwd: String,
+    pub mode: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Deserialize)]
+pub struct MaviStartResult {
+    pub session_id: String,
+    #[serde(default)]
+    pub model: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct MaviSendParams {
+    pub session_id: String,
+    pub message: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct MaviPollParams {
+    pub session_id: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub wait_ms: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub after_seq: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub max_events: Option<u32>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Deserialize)]
+pub struct MaviTool {
+    pub id: String,
+    #[serde(default)]
+    pub name: String,
+    #[serde(default)]
+    pub status: String,
+    #[serde(default)]
+    pub input: String,
+    #[serde(default)]
+    pub output: String,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Deserialize)]
+pub struct MaviApprovalRequest {
+    pub id: String,
+    #[serde(default)]
+    pub kind: String,
+    #[serde(default)]
+    pub payload: String,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Deserialize)]
+pub struct MaviEvent {
+    #[serde(default)]
+    pub text: String,
+    #[serde(default)]
+    pub status: String,
+    #[serde(default)]
+    pub resolved_id: String,
+    #[serde(default)]
+    pub cancelled_id: String,
+    #[serde(default, deserialize_with = "null_is_empty")]
+    pub tools: Vec<MaviTool>,
+    #[serde(default)]
+    pub request: Option<MaviApprovalRequest>,
+    #[serde(default)]
+    pub cost_usd: f64,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Deserialize)]
+pub struct MaviPollResult {
+    #[serde(default, deserialize_with = "null_is_empty")]
+    pub events: Vec<MaviEvent>,
+    #[serde(default, deserialize_with = "null_is_empty")]
+    pub pending: Vec<MaviApprovalRequest>,
+    #[serde(default)]
+    pub ended: bool,
+    #[serde(default)]
+    pub exit_error: String,
+    #[serde(default)]
+    pub next_seq: u64,
+    #[serde(default)]
+    pub has_more: bool,
+    #[serde(default)]
+    pub dropped_events: i64,
+    #[serde(default)]
+    pub stalled: bool,
+    #[serde(default)]
+    pub repeated: bool,
+    #[serde(default)]
+    pub truncated_by_steps: bool,
+    #[serde(default)]
+    pub cost_usd: f64,
+    #[serde(default)]
+    pub budget_exceeded: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct MaviAnswerParams {
+    pub session_id: String,
+    pub request_id: String,
+    pub decision: String,
+}
+
+/// What interrupts and what stops a session.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct MaviControlParams {
+    pub session_id: String,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Deserialize)]
+pub struct MaviOkResult {
+    #[serde(default)]
+    pub ok: bool,
 }

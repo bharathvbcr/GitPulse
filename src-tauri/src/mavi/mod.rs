@@ -37,6 +37,7 @@ pub mod codex;
 pub mod commands;
 pub(crate) mod delegate;
 pub mod history;
+pub mod manvi;
 pub mod message_search;
 pub mod session;
 mod spend_gate;
@@ -411,12 +412,18 @@ pub struct StartRequest {
     /// it becomes the agent's orchestrate owner key.
     #[serde(default)]
     thread_key: Option<String>,
-    /// Backend runtime (`claude` default, `codex`, or `acp`).
+    /// Backend runtime (`claude` default, `codex`, `acp` or `manvi`).
     #[serde(default)]
     backend: MaviBackend,
     /// Custom BYO ACP launcher profile id in `tools.json` when `backend == Acp`.
     #[serde(default)]
     launcher_id: Option<String>,
+    /// The model a Manvi thread runs on, as the person was shown it.
+    #[serde(default)]
+    manvi_target: Option<crate::github::manvi_review::ManviReviewTarget>,
+    /// Manvi, for the one start that may use it: the person's own.
+    #[serde(skip)]
+    manvi: Option<manvi::ManviHost>,
     /// Adds [`WORKTREE_EDIT_ARGS`]. Set only by the constructors that take
     /// proof of a person's consent; the page cannot send it.
     #[serde(skip)]
@@ -475,6 +482,8 @@ impl StartRequest {
             worktree_edits,
             one_of_many: true,
             parent_key: None,
+            manvi_target: None,
+            manvi: None,
         }
     }
 
@@ -507,6 +516,8 @@ impl StartRequest {
             worktree_edits,
             one_of_many: true,
             parent_key: None,
+            manvi_target: None,
+            manvi: None,
         }
     }
 }
@@ -544,6 +555,8 @@ impl StartRequest {
             worktree_edits: false,
             one_of_many: false,
             parent_key: Some(start.parent_key),
+            manvi_target: None,
+            manvi: None,
         }
     }
 
@@ -986,6 +999,9 @@ fn start_inner(
     program_override: Option<String>,
     policy_override: Option<&crate::isolation::policy::IsolationPolicy>,
 ) -> Result<MaviSummary, CommandError> {
+    if request.backend == MaviBackend::Manvi {
+        manvi::check(&request)?;
+    }
     if request.backend != MaviBackend::Claude && request.host.is_some() {
         return Err(CommandError::plain(
             "Codex and ACP Mavi threads currently run only in a local worktree.",
@@ -1040,6 +1056,9 @@ fn start_inner(
         None => crate::isolation::effective::effective_isolation_policy().ok(),
     };
     let posture = policy.as_ref().map(|policy| policy.posture);
+    if request.backend == MaviBackend::Manvi {
+        manvi::require_native(posture)?;
+    }
     // Marks every agent this thread starts on a host.
     let remote_owner = ssh::new_uuid()?;
     let (target, claude_command) = match (&request.repo_path, &request.host) {
@@ -1411,6 +1430,16 @@ fn start_inner(
                 ties,
             )?
         }
+        MaviBackend::Manvi => {
+            let MaviTarget::Local { root } = target else {
+                return Err(CommandError::plain("Manvi requires a local worktree."));
+            };
+            let (Some(host), Some(confirmed)) = (request.manvi, request.manvi_target) else {
+                return Err(CommandError::plain("The model was not confirmed."));
+            };
+            let rpc = host.open(&confirmed)?;
+            manvi::spawn(id.clone(), root, mode, confirmed, rpc, emit, ties)?
+        }
     };
     session.set_posture(posture);
     if unchecked_commands {
@@ -1504,12 +1533,27 @@ fn tauri_emit(app: tauri::AppHandle, state: &MaviState) -> session::Emit {
 pub async fn cmd_mavi_start(
     app: tauri::AppHandle,
     state: tauri::State<'_, MaviState>,
+    workbench: tauri::State<'_, crate::workbench::WorkbenchState>,
     request: StartRequest,
 ) -> Result<MaviSummary, IpcError> {
     let state = state.inner().clone();
+    let mut request = request;
+    if request.backend == MaviBackend::Manvi {
+        request.manvi = Some(manvi::ManviHost::of(workbench.inner().clone()));
+    }
     delegate::attach(&app, &state);
     let emit = tauri_emit(app, &state);
     off_thread(move || person_starts(&state, request, emit, None, None)).await
+}
+
+/// Whether the new-thread form can offer Manvi, and the model it would run on.
+/// With the setting off it looks at nothing and starts nothing.
+#[tauri::command(async)]
+pub async fn cmd_mavi_manvi_status(
+    workbench: tauri::State<'_, crate::workbench::WorkbenchState>,
+) -> Result<manvi::MaviManviStatus, IpcError> {
+    let workbench = workbench.inner().clone();
+    off_thread(move || Ok(manvi::status(&workbench))).await
 }
 
 /// Sends one user turn; returns the sequence number of its timeline line.
@@ -2061,6 +2105,8 @@ mod tests {
             worktree_edits: false,
             one_of_many: false,
             parent_key: None,
+            manvi_target: None,
+            manvi: None,
         }
     }
 

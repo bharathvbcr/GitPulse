@@ -36,7 +36,8 @@ const LOOPBACK: &str = "loopback";
 const MAX_FINDINGS: usize = 100;
 const MAX_FILES_LISTED: usize = 200;
 
-/// The model a review goes to, as the person was shown it.
+/// The model a review goes to, or a Manvi thread runs on, as the person was shown
+/// it.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ManviReviewTarget {
     /// Manvi's name for where the model runs: `anthropic_api` or `loopback`.
@@ -45,7 +46,7 @@ pub struct ManviReviewTarget {
 }
 
 impl ManviReviewTarget {
-    fn of(selection: &ModelSelection) -> Self {
+    pub(crate) fn of(selection: &ModelSelection) -> Self {
         let (provider, model) = match selection {
             ModelSelection::Claude { model } => ("anthropic_api", model),
             ModelSelection::Local { model, .. } => (LOOPBACK, model),

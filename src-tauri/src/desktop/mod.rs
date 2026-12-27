@@ -1230,6 +1230,7 @@ pub(crate) fn thread_caller<R: Runtime>(
         MaviBackend::Claude => "claude".to_owned(),
         MaviBackend::Codex => "codex".to_owned(),
         MaviBackend::Acp => thread.launcher_id.clone().unwrap_or_else(|| "acp".into()),
+        MaviBackend::Manvi => "manvi".to_owned(),
     };
     Some(crate::agent_start::Caller::thread(agent, &thread.mode))
 }

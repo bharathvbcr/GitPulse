@@ -184,6 +184,7 @@
   import KeepTerminalsSetting from "./KeepTerminalsSetting.svelte";
   import AgentShellReadsSetting from "./AgentShellReadsSetting.svelte";
   import AgentDelegationSetting from "./AgentDelegationSetting.svelte";
+  import MaviManviSetting from "./MaviManviSetting.svelte";
   import UsageLimitResumeSetting from "./UsageLimitResumeSetting.svelte";
   import AgentStartSettings from "./AgentStartSettings.svelte";
   import CursorCommandGateSetting from "./CursorCommandGateSetting.svelte";
@@ -2211,6 +2212,9 @@
                   </div>
                   <div data-setting="agent-delegation" hidden={!shown("agent-delegation")}>
                     <AgentDelegationSetting active={isOpen && activeSection === "agents"} />
+                  </div>
+                  <div data-setting="mavi-manvi-threads" hidden={!shown("mavi-manvi-threads")}>
+                    <MaviManviSetting active={isOpen && activeSection === "agents"} />
                   </div>
                   <div data-setting="usage-limit-resume" hidden={!shown("usage-limit-resume")}>
                     <UsageLimitResumeSetting active={isOpen && activeSection === "agents"} />

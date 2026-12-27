@@ -96,14 +96,19 @@ pub enum MaviBackend {
     Claude,
     Codex,
     Acp,
+    Manvi,
 }
 
-impl From<MaviBackend> for DelegateBackend {
-    fn from(backend: MaviBackend) -> Self {
+/// Fails for Manvi, whose threads neither delegate nor are delegated to.
+impl TryFrom<MaviBackend> for DelegateBackend {
+    type Error = ();
+
+    fn try_from(backend: MaviBackend) -> Result<Self, ()> {
         match backend {
-            MaviBackend::Claude => Self::Claude,
-            MaviBackend::Codex => Self::Codex,
-            MaviBackend::Acp => Self::Acp,
+            MaviBackend::Claude => Ok(Self::Claude),
+            MaviBackend::Codex => Ok(Self::Codex),
+            MaviBackend::Acp => Ok(Self::Acp),
+            MaviBackend::Manvi => Err(()),
         }
     }
 }
@@ -1355,7 +1360,7 @@ impl Session {
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn new_backend_session(
+    pub(super) fn new_backend_session(
         id: String,
         backend: MaviBackend,
         target: MaviTarget,
@@ -2254,7 +2259,7 @@ impl Session {
     /// another thread delegated: that one decides. Not one on an SSH host: what
     /// it spends isn't recorded here, so nothing could hold it to the caps.
     fn may_continue_itself(&self) -> bool {
-        self.backend != MaviBackend::Acp
+        matches!(self.backend, MaviBackend::Claude | MaviBackend::Codex)
             && self.ties.parent_key.is_none()
             && matches!(self.target, MaviTarget::Local { .. })
     }
@@ -2805,7 +2810,10 @@ impl Session {
         if core.chosen_mode.is_none() {
             core.chosen_mode = Some(core.widest_mode.clone());
         }
-        if allows_more(self.backend.into(), widest, &core.widest_mode) {
+        // Nothing is delegated from an agent delegation does not know.
+        if DelegateBackend::try_from(self.backend)
+            .is_ok_and(|backend| allows_more(backend, widest, &core.widest_mode))
+        {
             core.widest_mode = widest.to_owned();
         }
     }
@@ -2823,7 +2831,7 @@ impl Session {
         let mut core = self.core.lock().unwrap_or_else(|p| p.into_inner());
         let mut now = core.chosen_mode.take()?;
         // The agent was let out of it meanwhile.
-        let backend = self.backend.into();
+        let backend = DelegateBackend::try_from(self.backend).ok()?;
         if allows_more(backend, &core.mode, &now) {
             now.clone_from(&core.mode);
         }
@@ -3416,8 +3424,8 @@ impl Session {
         Some(Self::push(core, line, true))
     }
 
-    /// Opens the check of a request just recorded. Only a local Codex or ACP
-    /// thread has one: a local Claude agent's own hook has already judged what
+    /// Opens the check of a request just recorded. Only a local thread of
+    /// another agent than Claude Code has one: a local Claude agent's own hook has already judged what
     /// it asks about, and a remote agent's paths mean nothing here.
     fn gate_request(&self, core: &mut Core, request_id: &str) -> Option<GateJob> {
         if self.backend == MaviBackend::Claude {
@@ -3747,6 +3755,18 @@ impl Session {
             Some("user") if core.phase == MaviPhase::Approval && core.pending.len() == 0 => {
                 core.phase = MaviPhase::Working;
                 dirty = true;
+            }
+            // Manvi took back a request; its bridge writes the line.
+            Some("control_cancel_request") if self.backend == MaviBackend::Manvi => {
+                if let Some(id) = value.get("request_id").and_then(Value::as_str) {
+                    core.pending.take(id);
+                    core.gates.remove(id);
+                    self.gated.notify_all();
+                    if core.pending.len() == 0 && core.phase == MaviPhase::Approval {
+                        core.phase = MaviPhase::Working;
+                    }
+                    dirty = true;
+                }
             }
             Some("mavi_codex_diff") => {
                 for path in value
