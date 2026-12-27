@@ -1070,11 +1070,12 @@
     },
     "a11y.screen_reader": {
       "status": "partial",
-      "note": "A screen reader mode exists for the terminal only, is off by default, and does not expose the shell's input line; no named screen reader is documented as supported for the rest of the app.",
+      "note": "Screen reader mode turns on by itself while VoiceOver runs. It gives terminals a readable row tree and plain shells an editable command field, and staging, committing and resolving a conflict are announced. The app has not been walked by hand with VoiceOver, and no other named screen reader is documented as supported.",
       "sources": [
         "termsess",
         "termdoc"
-      ]
+      ],
+      "unreleased": true
     },
     "a11y.palette": {
       "status": "yes",

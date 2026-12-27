@@ -5,6 +5,7 @@ import { listen } from "@tauri-apps/api/event";
 import { invoke } from "../ipc/invoke";
 import { isGpuiShell, listenBridgeEvent } from "../ipc/gpuiEvents";
 import { isTauri } from "../platform";
+import { setOsScreenReaderState, type ScreenReaderState } from "./screenReaderState";
 
 /**
  * The system's Reduce Transparency setting, stamped on `<html>`.
@@ -34,6 +35,8 @@ export type Transparency = "reduced" | "standard" | "unknown";
 /** `AccessibilityDisplay` in src-tauri/src/desktop/accessibility.rs. */
 export interface AccessibilityDisplay {
   reduceTransparency: Transparency;
+  /** Whether a native OS screen reader (e.g., macOS VoiceOver) is active. */
+  screenReader?: ScreenReaderState;
   /** Why the answer is unknown, or why later changes will not arrive. */
   reason: string | null;
   /** Orders reads: a larger number is a later read. */
@@ -157,6 +160,13 @@ export async function installTransparencyPreference(
     if (payload.seq < applied) return;
     applied = payload.seq;
     applyTransparency(payload.reduceTransparency, source.target);
+    if (
+      payload.screenReader === "active" ||
+      payload.screenReader === "inactive" ||
+      payload.screenReader === "unknown"
+    ) {
+      setOsScreenReaderState(payload.screenReader);
+    }
     if (payload.reason) source.report?.(`Reduce Transparency: ${payload.reason}`);
   };
   const recheck = () => {

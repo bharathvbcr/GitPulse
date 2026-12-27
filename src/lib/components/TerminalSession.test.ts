@@ -488,11 +488,22 @@ describe("TerminalSession prompt box", () => {
 });
 
 describe("TerminalSession accessibility", () => {
-  it("takes screen reader mode from the preference and applies it live", () => {
-    expect(source).toContain("screenReaderMode: get(interfaceStore).terminalScreenReader");
+  it("takes screen reader mode from the app-wide setting and OS detection, applies it live, and mounts the accessible command bar", () => {
+    expect(source).toContain("screenReaderMode: resolveScreenReaderActive(");
     // Someone enabling it has assistive technology running now; making them
     // restart every shell to be read is not an answer.
     expect(source).toContain("term.options.screenReaderMode = on");
+    expect(source).toContain("<AccessibleTerminalInput");
+  });
+
+  it("gives the command bar to plain shells only, and holds it while an agent inside the shell is asking", () => {
+    expect(source).toContain("{:else if screenReaderSetting && plainShell}");
+    expect(source).not.toContain("{:else if screenReaderSetting}");
+    const start = source.indexOf("export function submitAccessibleCommand(");
+    expect(source.slice(start, source.indexOf("const payload", start))).toContain(
+      "if (disposed || exited || !plainShell || commandHoldReason !== null) return false;",
+    );
+    expect(source).toContain("hold={commandHoldReason}");
   });
 });
 

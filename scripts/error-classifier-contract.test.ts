@@ -61,7 +61,7 @@ const NOT_A_CLASSIFIER: readonly Entry[] = [
   { file: "lib/repos/gitPreflight.ts", line: "if (e.length > 320 || /[\\s<>\\u0000-\\u001f\\u007f]/.test(e) || at <= 0 || at === e.length - 1) {", why: "validates an email address the user typed (`e` is the email)" },
   { file: "lib/repos/paths.ts", line: "if (/Mac|Macintosh|Win/i.test(platform) || /Mac OS X|Windows/i.test(ua)) {", why: "reads the browser's platform and user agent, not an error" },
   { file: "lib/stores/mutationScan.ts", line: "if (isRange(inner) && !templateType.test(String((inner as { type?: unknown }).type))) {", why: "tests a syntax-tree node's type name in a source scan" },
-  { file: "lib/stores/repoStore.ts", line: "runMutating(\"commit\", message.split(\"\\n\")[0].slice(0, 80), (path) =>", why: "takes the first line of the commit message the user typed, for the quick-commit activity label" },
+  { file: "lib/stores/repoStore.ts", line: "const label = message.split(\"\\n\")[0].slice(0, 80);", why: "takes the first line of the commit message the user typed, for the quick-commit activity label" },
   { file: "lib/stores/repoStore.ts", line: "? message.split(\"\\n\")[0].slice(0, 80)", why: "takes the first line of the commit message the user typed, for the commit activity label" },
   { file: "lib/stores/sourceScan.ts", line: "const next = rest.search(/\\n  (?:async )?function \\w+\\(|\\n<\\/script>/);", why: "searches source text for the next function, in a source scan" },
   { file: "lib/diff/reviewComments.ts", line: "if (message.includes(text.trim())) record();", why: "`message` is the prompt the user sent to Mavi; checks that it still holds the review comments handed over, not an error" },

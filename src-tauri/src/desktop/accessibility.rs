@@ -47,11 +47,25 @@ pub enum Transparency {
     Unknown,
 }
 
+/// What the system says about whether an assistive screen reader is running.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ScreenReaderState {
+    /// A native OS screen reader (e.g., macOS VoiceOver) is active.
+    Active,
+    /// No native OS screen reader is active, or the platform does not report one.
+    Inactive,
+    /// The read could not run. Not a statement about the preference.
+    Unknown,
+}
+
 /// The payload of both the command and the event.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct AccessibilityDisplay {
     pub reduce_transparency: Transparency,
+    /// Whether a native OS screen reader (such as VoiceOver on macOS) is active.
+    pub screen_reader: ScreenReaderState,
     /// Why the answer is `unknown`, or why changes are not being observed.
     pub reason: Option<String>,
     /// Orders reads: a larger number is a later read.
@@ -69,34 +83,71 @@ pub fn describe(
     observed: &Result<(), String>,
     seq: u64,
 ) -> AccessibilityDisplay {
-    match read {
-        Ok(reduced) => AccessibilityDisplay {
-            reduce_transparency: if reduced {
+    describe_with_screen_reader(read, Ok(false), observed, seq)
+}
+
+/// Pure mapping combining Reduce Transparency and native screen reader reads.
+pub fn describe_with_screen_reader(
+    reduce_read: Result<bool, String>,
+    screen_reader_read: Result<bool, String>,
+    observed: &Result<(), String>,
+    seq: u64,
+) -> AccessibilityDisplay {
+    let (reduce_transparency, reduce_err) = match reduce_read {
+        Ok(reduced) => (
+            if reduced {
                 Transparency::Reduced
             } else {
                 Transparency::Standard
             },
-            reason: observed
-                .as_ref()
-                .err()
-                .map(|why| format!("changes to Reduce Transparency are not observed: {why}")),
-            seq,
-        },
-        Err(why) => AccessibilityDisplay {
-            reduce_transparency: Transparency::Unknown,
-            reason: Some(why),
-            seq,
-        },
+            None,
+        ),
+        Err(why) => (Transparency::Unknown, Some(why)),
+    };
+    let (screen_reader, sr_err) = match screen_reader_read {
+        Ok(active) => (
+            if active {
+                ScreenReaderState::Active
+            } else {
+                ScreenReaderState::Inactive
+            },
+            None,
+        ),
+        Err(why) => (ScreenReaderState::Unknown, Some(why)),
+    };
+    let reason = reduce_err.or(sr_err).or_else(|| {
+        observed
+            .as_ref()
+            .err()
+            .map(|why| format!("changes to Reduce Transparency are not observed: {why}"))
+    });
+    AccessibilityDisplay {
+        reduce_transparency,
+        screen_reader,
+        reason,
+        seq,
     }
 }
 
 fn read_now(observed: &Result<(), String>) -> AccessibilityDisplay {
     let seq = SEQUENCE.fetch_add(1, Ordering::SeqCst);
-    let display = describe(platform::reduce_transparency(), observed, seq);
+    let display = describe_with_screen_reader(
+        platform::reduce_transparency(),
+        platform::screen_reader(),
+        observed,
+        seq,
+    );
     if display.reduce_transparency == Transparency::Unknown {
         log::warn!(
             target: "desktop",
             "Reduce Transparency could not be read: {}",
+            display.reason.as_deref().unwrap_or("no reason given")
+        );
+    }
+    if display.screen_reader == ScreenReaderState::Unknown {
+        log::warn!(
+            target: "desktop",
+            "Screen reader state could not be read: {}",
             display.reason.as_deref().unwrap_or("no reason given")
         );
     }
@@ -172,6 +223,22 @@ mod platform {
         }
     }
 
+    /// `NSWorkspace.shared.isVoiceOverEnabled` (macOS 10.13+).
+    pub(super) fn screen_reader() -> Result<bool, String> {
+        let workspace = workspace()?;
+        // SAFETY: `respondsToSelector:` is NSObject's; `isVoiceOverEnabled`
+        // takes no arguments and returns BOOL (NSWorkspace.h, macOS 10.13).
+        unsafe {
+            let responds: Bool =
+                msg_send![&*workspace, respondsToSelector: sel!(isVoiceOverEnabled)];
+            if !responds.as_bool() {
+                return Err("NSWorkspace does not answer isVoiceOverEnabled".into());
+            }
+            let enabled: Bool = msg_send![&*workspace, isVoiceOverEnabled];
+            Ok(enabled.as_bool())
+        }
+    }
+
     fn install<R: Runtime>(app: &AppHandle<R>) -> Result<(), String> {
         let workspace = workspace()?;
         // SAFETY: `notificationCenter` is a readonly property returning an
@@ -236,6 +303,11 @@ mod platform {
         Ok(false)
     }
 
+    /// Off macOS there is no native AppKit VoiceOver query; default to inactive.
+    pub(super) fn screen_reader() -> Result<bool, String> {
+        Ok(false)
+    }
+
     /// Nothing can change, so there is nothing to observe.
     pub(super) fn observe<R: Runtime>(_app: &AppHandle<R>) -> Result<(), String> {
         Ok(())
@@ -277,13 +349,40 @@ mod tests {
 
     #[test]
     fn the_wire_shape_is_what_the_frontend_reads() {
-        let value = serde_json::to_value(describe(Ok(true), &Ok(()), 7)).expect("serializes");
+        let value =
+            serde_json::to_value(describe_with_screen_reader(Ok(true), Ok(true), &Ok(()), 7))
+                .expect("serializes");
         assert_eq!(
             value,
-            serde_json::json!({ "reduceTransparency": "reduced", "reason": null, "seq": 7 })
+            serde_json::json!({
+                "reduceTransparency": "reduced",
+                "screenReader": "active",
+                "reason": null,
+                "seq": 7
+            })
         );
-        let unknown = serde_json::to_value(describe(Err("x".into()), &Ok(()), 8)).unwrap();
+        let unknown = serde_json::to_value(describe_with_screen_reader(
+            Err("x".into()),
+            Err("y".into()),
+            &Ok(()),
+            8,
+        ))
+        .unwrap();
         assert_eq!(unknown["reduceTransparency"], "unknown");
+        assert_eq!(unknown["screenReader"], "unknown");
+    }
+
+    #[test]
+    fn screen_reader_state_maps_active_inactive_and_unknown() {
+        let on = describe_with_screen_reader(Ok(false), Ok(true), &Ok(()), 1);
+        assert_eq!(on.screen_reader, ScreenReaderState::Active);
+        assert_eq!(on.reason, None);
+        let off = describe_with_screen_reader(Ok(false), Ok(false), &Ok(()), 2);
+        assert_eq!(off.screen_reader, ScreenReaderState::Inactive);
+        assert_eq!(off.reason, None);
+        let err = describe_with_screen_reader(Ok(false), Err("no selector".into()), &Ok(()), 3);
+        assert_eq!(err.screen_reader, ScreenReaderState::Unknown);
+        assert_eq!(err.reason.as_deref(), Some("no selector"));
     }
 
     #[test]

@@ -153,9 +153,9 @@ Where the [matrix](MATRIX.md) of 2026-12-25 shows Waylode behind, or the code sh
 
 ## Accessibility
 
-### X1. Screen reader support covers the terminal only
+### X1. Screen reader support has not been walked by hand
 
-- **Evidence:** the mode is off by default, does not expose the shell's input line, and no named screen reader is documented. T3 Code, Warp and GitHub Desktop document support.
+- **Evidence:** screen reader mode follows VoiceOver, gives plain shells an editable command field and announces Git changes, but it was checked in a headless browser only, and support for a named screen reader is not documented as complete. T3 Code, Warp and GitHub Desktop document support.
 - **Owner:** no loop owns accessibility; the parity loop holds this until one does.
 - **Spec:** walk stage, commit, resolve a conflict, read the graph and answer an approval with VoiceOver, record what fails, and fix in that order.
 - **Done when:** the walk passes with VoiceOver by hand and its checks run in the browser tests.

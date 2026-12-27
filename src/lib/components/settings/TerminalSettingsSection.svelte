@@ -2,12 +2,13 @@
 <!-- SPDX-License-Identifier: MIT OR Apache-2.0 -->
 
 <script lang="ts">
-  import { interfaceStore, type TerminalDockPosition, type TerminalReopenSplits } from "../../stores/interfaceStore";
+  import { interfaceStore, type ScreenReaderMode, type TerminalDockPosition, type TerminalReopenSplits } from "../../stores/interfaceStore";
   import { describeTerminalEngines, terminalEngineStatus } from "../../terminal/engineStatus";
   import { SESSION_TYPES } from "../../terminal/tabs";
   import { TERMINAL_FONT_MAX, TERMINAL_FONT_MIN, TERMINAL_SCROLLBACK_MAX } from "../../terminal/viewControls";
   import { hostPlatform } from "../../stores/platformStore";
   import { shortcutTextLabel } from "../../ui/platformCopy";
+  import { osScreenReaderState, screenReaderActive } from "../../ui/screenReader";
   import SettingSegment from "../SettingSegment.svelte";
   import SettingToggle from "../SettingToggle.svelte";
 
@@ -26,6 +27,12 @@
   const REOPEN_SPLITS: readonly { value: TerminalReopenSplits; label: string; title: string }[] = [
     { value: "ask", label: "Offer to reopen", title: "Nothing opens until you choose it in the split layouts menu" },
     { value: "shells", label: "Reopen shells", title: "Splits made only of shells and files open by themselves" },
+  ];
+
+  const SCREEN_READER_OPTIONS: readonly { value: ScreenReaderMode; label: string; title: string }[] = [
+    { value: "auto", label: "Auto", title: "Follow the system's screen reader (VoiceOver)" },
+    { value: "on", label: "On", title: "Always build the accessible terminal tree and show the command input bar under plain shells" },
+    { value: "off", label: "Off", title: "Keep screen reader mode off, even while a screen reader is running" },
   ];
 
   const SCROLLBACK_PRESETS = [500, 1000, 2000, 4000, 5000, 10000, 20000, TERMINAL_SCROLLBACK_MAX];
@@ -236,18 +243,29 @@
       {#if enginesNow}<p class="text-micro text-textMuted" role="status" data-terminal-engines>{enginesNow}</p>{/if}
     </div>
 
-    <div>
-      <SettingToggle
-        label="Terminal screen reader support"
-        description="Builds an accessible row-by-row tree of the terminal grid and announces new output. Without it the terminal is a picture of text to assistive technology."
-        ariaLabel="Terminal screen reader support"
-        checked={$interfaceStore.terminalScreenReader}
-        onchange={(next) => interfaceStore.setTerminalScreenReader(next)}
+    <div class="flex flex-col gap-1.5">
+      <div class="flex items-center justify-between gap-2">
+        <div class="text-xs font-medium text-textPrimary">Screen reader mode</div>
+        <span class="text-micro text-textMuted" data-testid="screen-reader-effective-status">
+          {#if $screenReaderActive}
+            Active{$interfaceStore.screenReaderMode === "auto" && $osScreenReaderState === "active" ? " (OS detected)" : ""}
+          {:else}
+            Inactive
+          {/if}
+        </span>
+      </div>
+      <SettingSegment
+        ariaLabel="Screen reader mode"
+        options={SCREEN_READER_OPTIONS}
+        value={$interfaceStore.screenReaderMode}
+        onselect={(mode) => interfaceStore.setScreenReaderMode(mode)}
       />
       <p class="text-micro text-textMuted">
-        Off by default because the tree is rebuilt as output arrives, which costs time on a session that prints
-        continuously. It does not make the shell's input line an editable field: text-expansion tools that rewrite
-        the focused field still cannot act inside a terminal.
+        Builds an accessible row-by-row tree of the terminal grid and announces new output. Without it the terminal
+        is a picture of text to assistive technology. Plain shells also get a command input bar under the terminal,
+        with direct input for full-screen programs. Agent sessions have their own field: the prompt box above. Auto
+        turns this on when VoiceOver is running. The tree is rebuilt as output arrives, which costs time on a
+        session that prints continuously.
       </p>
     </div>
   </section>
