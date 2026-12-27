@@ -1474,8 +1474,9 @@ or free text. The request is `gh api`; Waylode never reads, stores or logs the t
 
 Without a model chosen in Manvi, Waylode sends a finished task to Claude to be checked only
 after you allow it, and only the app's window records that answer: no MCP tool, workbench
-method or config import does. A process running as you can still edit `tools.json` or
-Manvi's own configuration outside the app.
+method or config import does. The command gate refuses an agent's `manvi use cloud`,
+`local` or `bedrock` and its writes to `tools.json` and Manvi's user config. A process that
+does not pass through that gate can still change either file.
 
 ## macOS Keep Awake & Lid-Closed Power Boundary
 

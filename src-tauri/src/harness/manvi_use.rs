@@ -833,4 +833,34 @@ mod manvi_use_tests {
         assert!(!person_allows(&default, false));
         assert!(person_allows(&default, true));
     }
+
+    /// The Manvi pane's change is the app's own process, not an agent's shell
+    /// command: the gate that refuses an agent's `manvi use` is not on its way.
+    #[cfg(unix)]
+    #[test]
+    fn the_apps_own_change_of_model_is_not_judged_as_an_agents_command() {
+        use std::os::unix::fs::PermissionsExt;
+        let serial = crate::test_support::env::env_serial();
+        let dir = tempfile::TempDir::new().unwrap();
+        let script = dir.path().join("manvi");
+        let asked = dir.path().join("asked");
+        std::fs::write(
+            &script,
+            format!(
+                "#!/bin/sh\necho \"$*\" >> '{}'\ncat <<'EOF'\n{CLOUD}\nEOF\n",
+                asked.display()
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let _env = crate::test_support::env::bind_env(&serial).set("WAYLODE_MANVI_BIN", &script);
+        assert_eq!(
+            write("cloud", None, None).map(|s| s.mode),
+            Ok("cloud".into())
+        );
+        assert_eq!(
+            std::fs::read_to_string(asked).unwrap(),
+            "use cloud --json\n"
+        );
+    }
 }

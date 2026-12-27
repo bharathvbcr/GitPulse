@@ -327,7 +327,7 @@ fn command_in_scope(
     if let Some(found) = command_protected_write_target(repo_path, command) {
         // A file that was found says more than that not all could be checked.
         let kind = match command_write_target(repo_path, command, &OWN_SETTINGS) {
-            Some(Found::File(_)) => WAYLODE_SETTINGS,
+            Some(Found::File(_, label)) => label,
             _ => found.kind(),
         };
         return ScopedVerdict {
@@ -2170,6 +2170,74 @@ fn attached_target_dir(arg: &str) -> Option<Option<&str>> {
 /// What a refused write to Waylode's own settings is called.
 const WAYLODE_SETTINGS: &str = "Waylode's own settings";
 
+/// What a refused change to Manvi's user config, or to the model in it, is called.
+const MANVI_SETTINGS: &str = "Manvi's own settings";
+
+/// The folders Manvi's `manvi/config.yaml` stands in, as a path or a command
+/// line spells them.
+const MANVI_FOLDER_PARENTS: [&str; 7] = [
+    "application support",
+    ".config",
+    "roaming",
+    "$appdata",
+    "%appdata%",
+    "$xdg_config_home",
+    "${xdg_config_home}",
+];
+
+/// The variable that moves Manvi's user config.
+const MANVI_USER_CONFIG_ENV: &str = "MANVI_USER_CONFIG";
+
+/// Whether `parts` name Manvi's user config, which holds the person's choice of
+/// model: by its usual places, by the variable that moves it, or by where this
+/// process's environment puts it.
+fn manvi_settings_target(parts: &[String], is: NameMatch) -> Option<&'static str> {
+    let last = parts.last()?;
+    let named = last.eq_ignore_ascii_case(&format!("${MANVI_USER_CONFIG_ENV}"))
+        || last.eq_ignore_ascii_case(&format!("${{{MANVI_USER_CONFIG_ENV}}}"))
+        || std::env::var_os(MANVI_USER_CONFIG_ENV).is_some_and(|path| {
+            spellings_of(Path::new(&path))
+                .iter()
+                .any(|file| file.len() == parts.len() && starts_with_ignoring_case(parts, file))
+        });
+    let usual = matches!(parts, [.., parent, manvi, file]
+        if is(file, "config.yaml")
+            && is(manvi, "manvi")
+            && MANVI_FOLDER_PARENTS.iter().any(|name| parent.eq_ignore_ascii_case(name)));
+    (named || usual).then_some(MANVI_SETTINGS)
+}
+
+/// Whether the clause runs `manvi use` with a model to use (`manvi global` is
+/// the same command). Showing the choice, `manvi use` or `manvi use --json`, is
+/// not a change.
+fn changes_manvi_model(tokens: &[ShellToken<'_>]) -> bool {
+    let is_manvi = |tok: &ShellToken<'_>| {
+        let name = tok.text.rsplit(['/', '\\']).next().unwrap_or_default();
+        let name = name.to_ascii_lowercase();
+        name.strip_suffix(".exe").unwrap_or(&name) == "manvi"
+    };
+    let start = command_position(tokens);
+    let Some(first) = tokens.get(start) else {
+        return false;
+    };
+    // After a wrapper, whose options take words of their own, the program is the
+    // first later word that is Manvi.
+    let at = if is_manvi(first) {
+        start
+    } else if is_command_wrapper(first) {
+        match tokens[start + 1..].iter().position(is_manvi) {
+            Some(found) => start + 1 + found,
+            None => return false,
+        }
+    } else {
+        return false;
+    };
+    let words = words_of(&tokens[at + 1..]);
+    let mut words = words.iter().skip_while(|word| word.starts_with('-'));
+    matches!(words.next(), Some(&("use" | "global")))
+        && words.any(|word| matches!(*word, "cloud" | "local" | "bedrock"))
+}
+
 /// Files in Waylode's data folders that say what an agent may do or spend, or
 /// where its work runs: `tools.json` (tool families, custom launchers, agent
 /// permissions), isolation, spend limits, task sources and runners. `policy.json`
@@ -2366,8 +2434,9 @@ fn starts_with_ignoring_case(parts: &[String], prefix: &[String]) -> bool {
 /// The refusal of a write to Waylode's own settings by a file tool, wherever the
 /// file is: they lie outside every checkout, where nothing else looks.
 pub(crate) fn waylode_settings_write(cwd: &str, file_path: &str) -> Option<PolicyVerdict> {
-    (protected_target_by(cwd, file_path, own_settings_target) == Some(WAYLODE_SETTINGS))
-        .then(|| protected_agent_write_verdict(file_path, WAYLODE_SETTINGS))
+    protected_target_by(cwd, file_path, own_settings_target)
+        .filter(|label| [WAYLODE_SETTINGS, MANVI_SETTINGS].contains(label))
+        .map(|label| protected_agent_write_verdict(file_path, label))
 }
 
 /// [`waylode_settings_write`] for a command line: whether any file it writes is
@@ -2375,7 +2444,7 @@ pub(crate) fn waylode_settings_write(cwd: &str, file_path: &str) -> Option<Polic
 /// refused.
 pub(crate) fn waylode_settings_command(cwd: &str, command: &str) -> Option<PolicyVerdict> {
     let kind = match command_write_target(cwd, command, &OWN_SETTINGS)? {
-        Found::File(_) => WAYLODE_SETTINGS,
+        Found::File(_, label) => label,
         Found::Unchecked(why) => why,
     };
     Some(protected_agent_write_verdict(command, kind))
@@ -2383,8 +2452,9 @@ pub(crate) fn waylode_settings_command(cwd: &str, command: &str) -> Option<Polic
 
 /// Why a command line is refused.
 enum Found {
-    /// It writes this protected file, or takes it away.
-    File(String),
+    /// It writes this protected file, or takes it away, and what that file is
+    /// protected as.
+    File(String, &'static str),
     /// It is past a bound on the check.
     Unchecked(&'static str),
 }
@@ -2392,7 +2462,7 @@ enum Found {
 impl Found {
     fn kind(&self) -> &str {
         match self {
-            Self::File(word) => word,
+            Self::File(word, _) => word,
             Self::Unchecked(why) => why,
         }
     }
@@ -2435,13 +2505,14 @@ impl Protected {
     fn find(repo_path: &str, word: &str, judge: Judge) -> Option<Found> {
         Some(match protected_target_by(repo_path, word, judge)? {
             why @ PROTECTED_KIND_UNCHECKABLE_BRACES => Found::Unchecked(why),
-            _ => Found::File(word.to_string()),
+            label => Found::File(word.to_string(), label),
         })
     }
 }
 
 fn own_settings_target(parts: &[String], _repo_relative: bool) -> Option<&'static str> {
-    waylode_settings_target(parts, |part, name| part.eq_ignore_ascii_case(name))
+    let is: NameMatch = |part, name| part.eq_ignore_ascii_case(name);
+    waylode_settings_target(parts, is).or_else(|| manvi_settings_target(parts, is))
 }
 
 /// [`own_settings_target`] for `parts` with `*`, `?` or `[` in them.
@@ -2449,7 +2520,10 @@ fn own_settings_pattern(parts: &[String]) -> Option<&'static str> {
     parts
         .iter()
         .any(|part| part.contains(['*', '?', '[']))
-        .then(|| waylode_settings_target(parts, shell_pattern_matches))
+        .then(|| {
+            waylode_settings_target(parts, shell_pattern_matches)
+                .or_else(|| manvi_settings_target(parts, shell_pattern_matches))
+        })
         .flatten()
 }
 
@@ -2845,10 +2919,14 @@ fn protected_path_by(repo_path: &str, written: &str, judge: Judge) -> Option<&'s
 }
 
 fn protected_agent_write_verdict(target: &str, kind: &str) -> PolicyVerdict {
-    let who = if kind == WAYLODE_SETTINGS {
-        ". A person changes them, in Settings > Agents or by editing the file themselves"
-    } else {
-        ""
+    let who = match kind {
+        WAYLODE_SETTINGS => {
+            ". A person changes them, in Settings > Agents or by editing the file themselves"
+        }
+        MANVI_SETTINGS => {
+            ". A person changes them, in Waylode's Manvi pane or with `manvi use` in their own terminal"
+        }
+        _ => "",
     };
     let instead = match kind {
         PROTECTED_KIND_UNCHECKABLE_BRACES => Some("Write the names out"),
@@ -2954,6 +3032,11 @@ fn clause_protected_write_target(
             }
         }
         idx = past(&tokens, idx);
+    }
+
+    // Changing the model Manvi uses writes its user config without naming it.
+    if changes_manvi_model(&tokens) {
+        return Some(Found::File(clause.trim().to_string(), MANVI_SETTINGS));
     }
 
     // 2. File-mutating commands in command position (past assignments & COMMAND_WRAPPERS).
@@ -6299,6 +6382,63 @@ mod security_hardening_tests {
             .set(crate::tool_config::TOOL_CONFIG_ENV, &elsewhere);
         let elsewhere = elsewhere.to_str().unwrap();
         assert!(waylode_settings_write(cwd, elsewhere).is_some());
+    }
+
+    /// The model Manvi uses is the person's choice: an agent may read it and not
+    /// change it, by the command or by the file.
+    #[test]
+    fn an_agent_cannot_change_the_model_manvi_uses() {
+        let serial = crate::test_support::env::env_serial();
+        let _env = crate::test_support::env::bind_env(&serial).remove("MANVI_USER_CONFIG");
+        let dir = tempfile::tempdir().unwrap();
+        let cwd = dir.path().to_str().unwrap();
+        let refused = |command: &str| {
+            [
+                waylode_settings_command(cwd, command),
+                Some(check_command_in_scope(Lane::Shared, cwd, command).verdict),
+            ]
+            .into_iter()
+            .all(|verdict| verdict.is_some_and(|v| v.blocks() && v.reason.contains("Manvi pane")))
+        };
+        for command in [
+            "manvi use cloud",
+            "manvi use local --model qwen3 --json",
+            "manvi use bedrock",
+            "manvi use --json cloud",
+            "manvi global local",
+            "/usr/local/bin/manvi use cloud",
+            "MANVI_MODEL=x manvi use cloud",
+            "env FOO=1 manvi use cloud",
+            "sudo -u someone manvi use cloud",
+            "git status && manvi use cloud",
+            "true; manvi use local",
+            "sh -c 'manvi use cloud'",
+            "bash -lc \"sh -c 'manvi use local'\"",
+            "echo x > ~/.config/manvi/config.yaml",
+            "cp new.yaml \"$HOME/Library/Application Support/manvi/config.yaml\"",
+            "sed -i s/local/anthropic/ $XDG_CONFIG_HOME/manvi/config.yaml",
+            "rm -f ~/.config/man*/config.yaml",
+            "echo x > $MANVI_USER_CONFIG",
+        ] {
+            assert!(refused(command), "{command}");
+        }
+        for command in [
+            "manvi use",
+            "manvi use --json",
+            "manvi use --help",
+            "manvi doctor",
+            "echo manvi use cloud",
+            "git commit -m 'manvi use cloud'",
+            "cat ~/.config/manvi/config.yaml",
+            "echo x > .devcouncil/config.yaml",
+            "echo x > manvi/config.yaml",
+        ] {
+            assert!(
+                waylode_settings_command(cwd, command).is_none(),
+                "{command}"
+            );
+        }
+        assert!(waylode_settings_write(cwd, "/home/a/.config/manvi/config.yaml").is_some());
     }
 
     /// Every file a command writes is looked at, in and outside a repository.
