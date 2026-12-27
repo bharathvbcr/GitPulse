@@ -354,26 +354,99 @@ function secretProblems(files: Readonly<Record<string, string>>): string[] {
   return problems;
 }
 
+/** `defaults.run.shell`, which would replace the shell a refusal step fails in. */
+function defaultShellProblems(root: Yaml): string[] {
+  const jobs = field(root, "jobs");
+  return [["the workflow", root] as const, ...(jobs instanceof Map ? jobs : [])]
+    .filter(([, node]) => field(field(field(node, "defaults"), "run"), "shell") !== undefined)
+    .map(([id]) => `${id} sets defaults.run.shell`);
+}
+
+/** A condition that lets a job start after one it needs has failed. */
+const bypasses = (block: Yaml) => /\b(always|cancelled|failure)\s*\(/i.test(value(field(block, "if")) ?? "");
+
+/** The job ids `needs:` names. */
+function neededBy(block: Yaml): string[] {
+  const needs = field(block, "needs");
+  if (!needs || needs instanceof Map || Array.isArray(needs)) return [];
+  const text = needs.kind === "scalar" ? needs.value : needs.text.slice(1, -1);
+  return text.split(",").map((id) => id.trim()).filter(Boolean);
+}
+
+/** Every way a job's refusal step could be skipped, ignored or fed something else. */
+function refusalStepProblems(block: Yaml | undefined, name: string): string[] {
+  const problems: string[] = [];
+  const steps = field(block, "steps");
+  const first = Array.isArray(steps) ? steps[0] : undefined;
+  if (value(field(first, "name")) !== name) problems.push("another ref is not refused first");
+  const env = field(first, "env");
+  if (!(env instanceof Map) || env.size !== 1 || value(env.get("REF"))?.trim() !== "${{ github.ref }}") problems.push("the refusal does not read github.ref alone");
+  for (const key of ["if", "continue-on-error", "shell"]) {
+    if (field(first, key) !== undefined) problems.push(`the refusal has ${key}`);
+  }
+  if (field(block, "continue-on-error") !== undefined) problems.push("the refusing job has continue-on-error");
+  return problems;
+}
+
+const RELEASE_REFUSAL = "Refuse A Run That Is Not On The Tag";
+const ON_THE_TAG = "github.ref == format('refs/tags/{0}', inputs.tag || github.ref_name)";
+
+/** Whether a `permissions:` value can write. What cannot be read counts as writing. */
+function canWrite(permissions: Yaml | undefined): boolean {
+  if (permissions === undefined) return false;
+  if (permissions instanceof Map) return [...permissions.values()].some((scope) => !["read", "none"].includes(value(scope) ?? ""));
+  if (Array.isArray(permissions)) return true;
+  return permissions.kind === "scalar" ? permissions.value !== "read-all" : permissions.text !== "{}";
+}
+
+/** Every way release.yml could write or sign from a ref other than the tag it releases. */
+function releaseRefProblems(yaml: string): string[] {
+  const root = parseWorkflowYaml(yaml);
+  const jobs = field(root, "jobs");
+  if (!(jobs instanceof Map)) return ["no jobs"];
+  const preflight = jobs.get("preflight");
+  const problems = [...defaultShellProblems(root), ...refusalStepProblems(preflight, RELEASE_REFUSAL)];
+  // The refusal compares with this, so it has to be the tag the conditions name.
+  if (value(field(field(root, "env"), "RELEASE_TAG")) !== "${{ inputs.tag || github.ref_name }}" || field(preflight, "env") !== undefined) {
+    problems.push("preflight compares with something other than the released tag");
+  }
+  if (field(preflight, "if") !== undefined || neededBy(preflight ?? root).length > 0) problems.push("preflight can be skipped");
+  for (const [id, block] of jobs) {
+    if (id === "preflight") continue;
+    if (!neededBy(block).includes("preflight")) problems.push(`${id} does not wait for preflight`);
+    const guarded =
+      field(block, "environment") !== undefined ||
+      value(field(block, "uses")) === "./.github/workflows/sign-installers.yml" ||
+      canWrite(field(block, "permissions") ?? field(root, "permissions"));
+    const condition = value(field(block, "if"));
+    const allowed = id === "verify" ? `always() && ${ON_THE_TAG}` : ON_THE_TAG;
+    if (guarded && condition !== allowed) problems.push(`${id} can write or sign without being on the tag`);
+    if (!guarded && bypasses(block)) problems.push(`${id} runs after a failed preflight`);
+  }
+  return problems;
+}
+
 /** Every way nightly.yml could sign from a ref other than main. */
 function nightlyRefProblems(yaml: string): string[] {
   const problems: string[] = [];
   const jobs = field(parseWorkflowYaml(yaml), "jobs");
   if (!(jobs instanceof Map)) return ["no jobs"];
   const condition = "${{ github.ref == 'refs/heads/main' }}";
+  problems.push(...defaultShellProblems(parseWorkflowYaml(yaml)));
+  // tag writes, build compiles what gets signed: neither may start past a failed or skipped plan.
+  const tag = jobs.get("tag");
+  if (value(field(tag, "if")) !== "${{ needs.plan.outputs.skip == 'false' }}" || !neededBy(tag ?? jobs).includes("plan")) problems.push("tag can start without the plan's go-ahead");
+  const build = jobs.get("build");
+  if (field(build, "if") !== undefined || !neededBy(build ?? jobs).includes("tag")) problems.push("build can start without tag");
   for (const [id, block] of jobs) {
+    // cleanup runs after failures, and only for a run whose plan said to cut.
+    if (id !== "cleanup" && bypasses(block)) problems.push(`${id} runs after a failure`);
     const signs = value(field(block, "uses")) === "./.github/workflows/sign-installers.yml" || field(block, "environment") !== undefined;
     if (signs && value(field(block, "if")) !== condition) problems.push(`${id} can sign without being on main`);
   }
   if (!jobs.has("sign")) problems.push("no sign job");
   const plan = jobs.get("plan");
-  const steps = field(plan, "steps");
-  const first = Array.isArray(steps) ? steps[0] : undefined;
-  if (value(field(first, "name")) !== "Refuse Every Ref But main") problems.push("plan does not refuse another ref first");
-  if (value(field(field(first, "env"), "REF"))?.trim() !== "${{ github.ref }}") problems.push("the refusal does not read github.ref");
-  for (const key of ["if", "continue-on-error", "shell"]) {
-    if (field(first, key) !== undefined) problems.push(`the refusal has ${key}`);
-  }
-  if (field(plan, "continue-on-error") !== undefined) problems.push("plan has continue-on-error");
+  problems.push(...refusalStepProblems(plan, "Refuse Every Ref But main"));
   return problems;
 }
 
@@ -670,6 +743,68 @@ describe("release.yml", () => {
   });
 });
 
+describe("release.yml runs only on the tag it releases", () => {
+  it("refuses any other ref in preflight, and each job that writes or signs carries the condition itself", () => {
+    expect(releaseRefProblems(release)).toEqual([]);
+  });
+
+  const inJob = (id: string, edit: (text: string) => string) => (y: string) => {
+    const before = job(y, id);
+    return y.replace(before, () => edit(before));
+  };
+  const condition = `    if: ${ON_THE_TAG}\n`;
+  const first = `      - name: ${RELEASE_REFUSAL}\n`;
+  const refusals: [string, (yaml: string) => string][] = [
+    ...["prepare", "sign", "publish", "attest", "sign-manifests"].flatMap((id): typeof refusals => [
+      [`${id} has no condition`, inJob(id, (j) => j.replace(condition, ""))],
+      [`${id} accepts any tag`, inJob(id, (j) => j.replace(condition, "    if: startsWith(github.ref, 'refs/tags/')\n"))],
+      [`${id} runs whatever failed`, inJob(id, (j) => j.replace(condition, `    if: always() || ${ON_THE_TAG}\n`))],
+    ]),
+    ["verify drops the tag", inJob("verify", (j) => j.replace(`always() && ${ON_THE_TAG}`, "always()"))],
+    ["a build job gets a write token", inJob("headless-cli", (j) => j.replace("      contents: read\n", "      contents: write\n"))],
+    ["a build job gets an environment", inJob("headless-suite", (j) => j.replace("    permissions:\n", "    environment: release-signing\n    permissions:\n"))],
+    ["a build job runs whatever failed", inJob("headless-cli", (j) => j.replace("    needs: [preflight]\n", "    needs: [preflight]\n    if: ${{ !cancelled() }}\n"))],
+    ["a build job runs whatever failed, in capitals", inJob("headless-cli", (j) => j.replace("    needs: [preflight]\n", "    needs: [preflight]\n    if: ${{ ALWAYS() }}\n"))],
+    ["a build job does not wait", inJob("release", (j) => j.replace("    needs: [preflight]\n", ""))],
+    ["the workflow can write", (y) => y.replace("permissions:\n  contents: read\n", "permissions: write-all\n").replace("    permissions:\n      contents: read\n    uses:", "    uses:")],
+    ["the refusal is gone", (y) => y.replace(first, "      - name: Something Else\n")],
+    ["the refusal may fail and go on", (y) => y.replace(first, `${first}        continue-on-error: true\n`)],
+    ["the refusal is conditional", (y) => y.replace(first, `${first}        if: github.event_name == 'push'\n`)],
+    ["the refusal picks its own shell", (y) => y.replace(first, `${first}        shell: bash {0} || true\n`)],
+    ["the refusal is told the ref", (y) => y.replace("          REF: ${{ github.ref }}\n", "          REF: ${{ github.ref }}\n          RELEASE_TAG: ${{ github.ref_name }}\n")],
+    ["the released tag is the run's own", (y) => y.replace("  RELEASE_TAG: ${{ inputs.tag || github.ref_name }}\n", "  RELEASE_TAG: ${{ github.ref_name }}\n")],
+    ["preflight renames the released tag", inJob("preflight", (j) => j.replace("    runs-on:", "    env:\n      RELEASE_TAG: ${{ github.ref_name }}\n    runs-on:"))],
+    ["preflight may fail and go on", inJob("preflight", (j) => j.replace("    runs-on:", "    continue-on-error: true\n    runs-on:"))],
+    ["preflight is conditional", inJob("preflight", (j) => j.replace("    runs-on:", "    if: github.event_name == 'push'\n    runs-on:"))],
+    ["the workflow picks a shell", (y) => y.replace("\njobs:\n", "\ndefaults:\n  run:\n    shell: bash {0} || true\n\njobs:\n")],
+    ["a job picks a shell", inJob("preflight", (j) => j.replace("    runs-on:", "    defaults:\n      run:\n        shell: sh\n    runs-on:"))],
+  ];
+  it.each(refusals)("refuses a copy where %s", (_name, mutate) => {
+    const changed = mutate(release);
+    expect(changed, "the mutation changed nothing").not.toBe(release);
+    expect(releaseRefProblems(changed)).not.toEqual([]);
+  });
+
+  // Git Bash is not promised on Windows.
+  it.skipIf(process.platform === "win32").each([
+    ["refs/tags/v0.2.0-beta.2", "v0.2.0-beta.2", 0],
+    ["refs/heads/main", "v0.2.0-beta.2", 1],
+    ["refs/heads/v0.2.0-beta.2", "v0.2.0-beta.2", 1],
+    ["refs/tags/v0.2.0-beta.1", "v0.2.0-beta.2", 1],
+    ["refs/tags/v0.2.0-beta.2", "V0.2.0-beta.2", 1],
+    ["refs/tags/v0.2.0-beta.2", "*", 1],
+    ["refs/tags/v0.2.0-beta.2", "", 1],
+  ] as const)("the refusal step, on %j releasing %j, exits %i", (ref, tag, status) => {
+    const steps = field(field(field(parseWorkflowYaml(release), "jobs"), "preflight"), "steps");
+    const script = value(field(Array.isArray(steps) ? steps[0] : undefined, "run")) ?? "";
+    const result = spawnSync("bash", ["--noprofile", "--norc", "-eo", "pipefail", "-c", script], {
+      encoding: "utf8", timeout: 30_000, env: { ...process.env, REF: ref, RELEASE_TAG: tag },
+    });
+    expect(result.status, result.stderr).toBe(status);
+    if (status !== 0) expect(result.stdout).toContain("::error::");
+  });
+});
+
 describe("channel-manifests.yml", () => {
   it("runs on a published release, is callable, and can be re-dispatched for one tag", () => {
     expect(manifests).toMatch(/release:\n\s+types: \[published\]/);
@@ -859,6 +994,20 @@ describe("nightly.yml", () => {
     });
     expect(result.status, result.stderr).toBe(status);
     if (status !== 0) expect(result.stdout).toContain("::error::");
+  });
+
+  it.each<[string, (yaml: string) => string]>([
+    ["tag runs whatever failed", (y) => y.replace("    if: ${{ needs.plan.outputs.skip == 'false' }}\n", "    if: ${{ always() }}\n")],
+    ["tag does not wait for the plan", (y) => y.replace("    needs: [plan]\n", "    needs: []\n")],
+    ["build runs whatever failed", (y) => y.replace("    needs: [plan, tag]\n", "    needs: [plan, tag]\n    if: ${{ !cancelled() }}\n")],
+    ["build does not wait for tag", (y) => y.replace("    needs: [plan, tag]\n", "    needs: [plan]\n")],
+    ["publish runs after a failure", (y) => y.replace("    needs: [plan, tag, build, sign]\n", "    needs: [plan, tag, build, sign]\n    if: failure()\n")],
+    ["the workflow picks a shell", (y) => y.replace("\njobs:\n", "\ndefaults:\n  run:\n    shell: bash {0} || true\n\njobs:\n")],
+    ["a job picks a shell", (y) => y.replace("    name: Plan\n", "    name: Plan\n    defaults:\n      run:\n        shell: bash {0} || true\n")],
+  ])("refuses a copy where %s", (_name, mutate) => {
+    const changed = mutate(nightly);
+    expect(changed, "the mutation changed nothing").not.toBe(nightly);
+    expect(nightlyRefProblems(changed)).not.toEqual([]);
   });
 
   it("runs only in the owner's repository, never a fork", () => {
