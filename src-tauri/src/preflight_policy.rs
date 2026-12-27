@@ -304,6 +304,72 @@ pub struct LaunchGateOutcome {
     pub verdict: Option<LaunchPreflightVerdict>,
 }
 
+/// A new worktree to check before it is created
+/// ([`LaunchCoordinator::check_new_worktree`]).
+#[derive(Debug, Clone, Default)]
+pub struct NewWorktreeCheck {
+    pub repo_path: String,
+    pub branch: String,
+    /// Files, symbols and task the caller named as what the lane will touch.
+    pub files: Vec<String>,
+    pub symbols: Vec<String>,
+    pub task_id: Option<String>,
+    /// Paths of a sparse checkout. They stand in for `files` when the check
+    /// runs, and do not ask for it by themselves.
+    pub sparse_paths: Vec<String>,
+    /// The caller itself: claims it already holds are not a collision.
+    pub agent_id: Option<String>,
+    pub session_id: Option<String>,
+    /// Refuse the creation on a finding. Off unless the caller asks: what the
+    /// check finds is then reported beside the new worktree.
+    pub required: bool,
+    pub force: bool,
+    pub override_reason: Option<String>,
+    pub caller: String,
+}
+
+/// Whether a worktree was checked before it was created, and what that found.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum NewWorktreeCheckState {
+    /// Nothing was named to check, so nothing is known about collisions.
+    NotChecked,
+    /// Checked, with no finding.
+    Clear,
+    /// Checked, with a finding; the worktree was created all the same.
+    Warning,
+    /// The check was required and its finding was overridden.
+    Overridden,
+}
+
+/// The preflight part of the answer to a worktree creation that went ahead.
+/// Kept flat and short: the full verdict is `waylode_launch_preflight`'s.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct NewWorktreePreflight {
+    pub state: NewWorktreeCheckState,
+    pub code: Option<String>,
+    pub reason: Option<String>,
+    pub offending_paths: Vec<String>,
+    pub holding_lanes: Vec<String>,
+}
+
+impl NewWorktreePreflight {
+    fn new(
+        state: NewWorktreeCheckState,
+        code: Option<String>,
+        reason: Option<String>,
+        verdict: Option<&LaunchPreflightVerdict>,
+    ) -> Self {
+        Self {
+            state,
+            code,
+            reason,
+            offending_paths: verdict.map_or_else(Vec::new, |v| v.offending_paths.clone()),
+            holding_lanes: verdict.map_or_else(Vec::new, |v| v.holding_lanes.clone()),
+        }
+    }
+}
+
 /// Structured refusal returned when [`LaunchCoordinator`] blocks a launch.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct LaunchGateRefusal {
@@ -573,6 +639,8 @@ impl LaunchCoordinator {
         &self,
         mut req: LaunchGateRequest,
     ) -> Result<LaunchPreflightVerdict, CommandError> {
+        // Before the scope is inferred: that reads the repository too.
+        crate::engine::git_cli::validate_repo_git_safe(&req.preflight.repo_path)?;
         let scope = self.infer_scope(&req);
         req.preflight.candidate_files = scope.files.clone();
         req.preflight.candidate_symbols = scope.symbols.clone();
@@ -666,6 +734,91 @@ impl LaunchCoordinator {
         }
 
         res
+    }
+
+    /// Checks a worktree that is about to be created against the other lanes.
+    ///
+    /// Advisory unless `check.required`: a finding, or a check that could not
+    /// finish, is returned for the answer and the creation goes ahead. A caller
+    /// that named nothing and did not require the check is told it was not
+    /// made. Only a required check refuses, and only it can be overridden.
+    pub fn check_new_worktree(
+        &self,
+        trusted_repo: &TrustedRepoRoot,
+        check: NewWorktreeCheck,
+    ) -> Result<NewWorktreePreflight, Box<LaunchGateRefusal>> {
+        let named = !check.files.is_empty() || !check.symbols.is_empty() || check.task_id.is_some();
+        if !named && !check.required {
+            return Ok(NewWorktreePreflight::new(
+                NewWorktreeCheckState::NotChecked,
+                None,
+                Some(
+                    "No files, symbols or task were named, so collisions with other lanes were not checked."
+                        .to_string(),
+                ),
+                None,
+            ));
+        }
+        let required = check.required;
+        let candidate_files = if check.files.is_empty() {
+            check.sparse_paths
+        } else {
+            check.files
+        };
+        let gate = self.enforce_launch_gate(
+            trusted_repo,
+            LaunchGateRequest {
+                preflight: LaunchPreflightRequest {
+                    checkout_path: Some(check.repo_path.clone()),
+                    repo_path: check.repo_path,
+                    target_branch: Some(check.branch.clone()),
+                    candidate_files,
+                    candidate_symbols: check.symbols,
+                    exclude_agent_id: check.agent_id,
+                    exclude_session_id: check.session_id,
+                    isolate_worktree: true,
+                    ..LaunchPreflightRequest::default()
+                },
+                task_id: check.task_id,
+                // Without `required` there is no refusal to override, so none
+                // is recorded.
+                override_conflicts: required && check.force,
+                override_reason: check.override_reason,
+                caller: check.caller,
+                target_label: check.branch,
+                ..LaunchGateRequest::default()
+            },
+        );
+        match gate {
+            Ok(outcome) if outcome.policy.overridden => Ok(NewWorktreePreflight::new(
+                NewWorktreeCheckState::Overridden,
+                None,
+                outcome.policy.reason,
+                outcome.verdict.as_ref(),
+            )),
+            Ok(outcome) => Ok(NewWorktreePreflight::new(
+                NewWorktreeCheckState::Clear,
+                None,
+                None,
+                outcome.verdict.as_ref(),
+            )),
+            Err(refusal) if required => Err(refusal),
+            Err(refusal) => {
+                // The refusal's own text says how to get past a refusal, and
+                // there was none: the findings alone are the warning.
+                let reason = if refusal.policy.blockers.is_empty() {
+                    refusal.reason
+                } else {
+                    refusal.policy.blockers.join(" ")
+                };
+                Ok(NewWorktreePreflight::new(
+                    NewWorktreeCheckState::Warning,
+                    Some(refusal.code),
+                    Some(reason),
+                    refusal.verdict.as_ref(),
+                ))
+            }
+        }
     }
 
     /// Returns recorded override justifications for this repository.

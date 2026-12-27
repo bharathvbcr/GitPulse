@@ -27,6 +27,13 @@ released version needs a heading of the form `## [x.y.z] - YYYY-MM-DD` (or
   usage read so far. While it is on, Waylode reads the usage once a minute, also with
   its window hidden. The caps can also be changed with no repository open. While it
   is on, Manvi is also given the caps for its own Claude calls.
+- **Plan parallel lanes before starting them.** Two read-only agent tools,
+  `waylode_launch_preflight` and `waylode_plan_wave_batch` (`preflight` and
+  `plan-wave` in the `waylode-worktree` command), check a planned launch against the
+  other lanes and sort up to 20 tasks into waves that do not touch the same files.
+  Creating a worktree makes the same check for the files, symbols or task it is given
+  and reports the finding. It refuses on a finding only when asked to, with
+  `require_preflight` or `--require-preflight`.
 - **Agents that start agents.** Waylode tells you when an agent starts another one,
   by kickoff or in a terminal, that may do more than it can. **Settings → Agents →
   Hold agents that agents start to the same permissions**, off by default, refuses it.
@@ -562,6 +569,9 @@ released version needs a heading of the form `## [x.y.z] - YYYY-MM-DD` (or
   its log folder, it made one that belonged to root, and the app could not write
   there. Run as root among another user's files, Waylode now keeps no log file and
   no crash record.
+- **Deleted worktree folders no longer block a launch.** A worktree whose folder was
+  deleted, and that is not locked, no longer counts as one the launch check and the
+  collision radar could not read.
 - **A Mavi agent you stopped could be shown as failed.** If it ended while the
   stop was still under way, its exit was not yet known to be yours.
 - **`install.sh` no longer names a winget package that does not exist.** On Windows it

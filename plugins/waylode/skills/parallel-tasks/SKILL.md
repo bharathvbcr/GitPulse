@@ -24,7 +24,7 @@ Run multiple coding agents in parallel across isolated worktrees without file co
 
 Before every wave:
 
-1. Call `waylode_insights`, `waylode_sessions`, and `waylode_worktree_radar`. Check every facet's `ok` / `truncated` / `unscanned_worktrees` field — an unscanned facet is unknown, never clean.
+1. Call `waylode_insights`, `waylode_sessions`, `waylode_worktree_radar`, and `waylode_launch_preflight` (read-only). Check every facet's `ok` / `truncated` / `unscanned_worktrees` field — an unscanned facet is unknown, never clean.
 2. Call `waylode_host_load` (`repo_path`):
    - Inspect `tier` (`clear` | `elevated` | `severe`), `binding`, `defer_background`, `recommended_max_workers`, and `disk_free_bytes`.
    - Cap wave concurrency at `min(recommended_max_workers, MAX_CHILDREN_PER_PARENT)` (`MAX_CHILDREN_PER_PARENT = 8`; typical cap is 2–4 workers on `clear`, 1–2 on `elevated`, and **0 new spawns** when `tier == "severe"` or `defer_background == true`). Follow `waylode:load`.
@@ -37,6 +37,7 @@ Before every wave:
 3. Exclude cards that are `done`, archived, already `in_progress` under another live session, blocked on an owner decision, or colliding with dirty/claimed files in `waylode_collision_risk` / `waylode_worktree_radar`.
 4. Order by priority (`0` urgent first), severity, then dependencies.
 5. Partition each wave by file ownership AND blast radius:
+   - Call `waylode_plan_wave_batch` (read-only, up to 20 candidates) to compute deterministic conflict-free wave batches from the files and symbols each candidate declares and DevMap 1-hop call-graph links (without DevMap, from files and symbols alone, and `degraded` says so). It does not look at claims or uncommitted work: check each lane with `waylode_launch_preflight`.
    - Run `devmap_impact` and `devmap_affected_tests` on each candidate's planned files/symbols.
    - Put tasks with overlapping files or tight call-graph coupling into **sequential waves**, never the same wave.
 
@@ -45,7 +46,7 @@ Before every wave:
 Each parallel worker gets its own branch and worktree (see `waylode:worktrees`):
 
 1. Create the lane with `waylode_worktree_create`:
-   - Pass `branch` (e.g., `task/<slug>`), `share_cache: true` (CoW dependency/build caches), `zero_copy: true` (fast DevMap base pointer + delta overlay), optional `sparse_paths` for monorepo cones, and `layout` (`"nested"` or `"sibling"` — `waylode_terminal_spawn` accepts `cwd` in any registered git worktree of the same repository).
+   - Pass `branch` (e.g., `task/<slug>`), `candidate_files` and optional `candidate_symbols` / `task_id` so the lane is checked against the others before it is created. Read `preflight.state` in the answer: `warning` means the worktree exists and its scope collides or could not be fully checked. Pass `require_preflight: true` to have nothing created in that case (`force: true` with `override_reason` then overrides it and is recorded). Also pass `share_cache: true` (CoW dependency/build caches), `zero_copy: true` (fast DevMap base pointer + delta overlay), optional `sparse_paths` for monorepo cones, and `layout` (`"nested"` or `"sibling"` — `waylode_terminal_spawn` accepts `cwd` in any registered git worktree of the same repository).
    - If the worktree already exists and its DevMap overlay lags, refresh with `waylode_worktree_overlay_sync`.
 2. Record the lane's planned file/symbol scope with `waylode_worktree_claim` (`claimed_files`, `claimed_symbols`) so `waylode_worktree_radar` and `waylode_collision_risk` warn other sessions immediately.
 
