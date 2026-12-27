@@ -12,20 +12,11 @@ RustSec advisory is ignored or filtered out.
 
 ## Code scanning
 
-`.github/codeql/codeql-config.yml` excludes `src-tauri/framework/**`. Attach it
-to CodeQL default setup with the `github-codeql-config-file` repository
-property (or the CodeQL configuration UI). The custom-properties API 404s on
-this personal repository, so the file is in-tree and the attachment is a GitHub
-Settings step; until it is attached, the framework alerts are dismissed as
-false positives / used-in-tests so they do not return on an unchanged tree.
-
-**Manual, GitHub Settings only (BLOCKED for an agent):** default setup also
-analyses `python`, which this repository does not contain (run 37875237672).
-Under Settings > Code security > CodeQL analysis, deselect Python so the
-languages are `actions`, `javascript-typescript` and `rust`, and attach the
-config file above. Neither can be done from a commit: a CodeQL advanced-setup
-workflow would conflict with default setup, and the repository properties API
-404s here. Until a person does it, treat the config as unattached.
+CodeQL runs from `.github/workflows/codeql.yml`. [CODEQL_SETUP.md](CODEQL_SETUP.md)
+says what it covers and how to switch from GitHub's default setup, which ran
+before it. The framework ports stay in the scan, because they ship. An earlier
+version of `.github/codeql/codeql-config.yml` excluded them, but default setup
+never read that file.
 
 `vendor:check` (the upstream-drift half of `scripts/vendor-crates.mjs`) is not
 a CI gate: no upstream checkout exists on a runner, and drift is a refresh
@@ -35,10 +26,10 @@ half, `check:vendor-edits`, runs in `ci.yml` on every push.
 | Alert | Resolution |
 | --- | --- |
 | [js/incomplete-sanitization](https://github.com/bharathvbcr/GitPulse/security/code-scanning/26) in `ignoreRule` | The gitignore sanitizer now escapes `\` as well as `!*?[]# ` (CodeQL: "This does not escape backslash characters in the input."). Copy-ignore still refuses paths that contain `\` as an ambiguous shape. |
-| 40× [rust/access-invalid-pointer](https://github.com/bharathvbcr/GitPulse/security/code-scanning/27) in `libappindicator-sys` | Bindgen `#[test]` offsetof probes (`&(*null).field`) built a reference from a null pointer. Fixed in the port: the layout tests use `::std::mem::offset_of!` (recorded in `changes.patch` and `PATCHES.json`), so the alerts no longer depend on the unattached CodeQL config. |
-| 3× [rust/insecure-cookie](https://github.com/bharathvbcr/GitPulse/security/code-scanning/67) in WRY | Cookie builders copy `is_secure()` / `IsSecure` / `isSecure()` from the webview. Forcing `Secure=true` would break HTTP localhost cookies. Excluded with the local framework ports. |
+| 40× [rust/access-invalid-pointer](https://github.com/bharathvbcr/GitPulse/security/code-scanning/27) in `libappindicator-sys` | Bindgen `#[test]` offsetof probes (`&(*null).field`) built a reference from a null pointer. Fixed in the port: the layout tests use `::std::mem::offset_of!` (recorded in `changes.patch` and `PATCHES.json`), so the alerts do not depend on any CodeQL config. |
+| 3× [rust/insecure-cookie](https://github.com/bharathvbcr/GitPulse/security/code-scanning/67) in WRY | Cookie builders copy `is_secure()` / `IsSecure` / `isSecure()` from the webview. Forcing `Secure=true` would break HTTP localhost cookies. Dismissed as false positives. |
 
-`src-tauri/src` and `src-tauri/vendored` stay in the scan.
+`src-tauri/src`, `src-tauri/vendored` and `src-tauri/framework` are all scanned.
 
 ## npm toolchain
 
@@ -325,9 +316,8 @@ one GLib (0.22.9) and one GTK (0.19.0), and neither `proc-macro-error` crate.
 
 ### CodeQL configuration
 
-Not attachable from here: the custom-property endpoint still returns 404 for
-this personal repository. Default setup is `configured` (weekly, last updated
-2026-09-22) and had **0** open alerts on 2026-10-08. A person must attach
-`.github/codeql/codeql-config.yml` in Settings → Code security, or record that
-they decline to.
+Default setup was `configured` (weekly, last updated 2026-09-22) and had **0**
+open alerts on 2026-10-08. The config file could not be attached to it, because
+the custom-property endpoint returns 404 for this personal repository. The
+committed workflow described in [CODEQL_SETUP.md](CODEQL_SETUP.md) replaces it.
 

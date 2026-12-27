@@ -163,12 +163,6 @@ describe("advisory-sensitive lockfiles stay on the fixed parents", () => {
     }
   });
 
-  it("excludes local framework ports from CodeQL default setup", () => {
-    const config = readFileSync(join(REPO, ".github", "codeql", "codeql-config.yml"), "utf8");
-    expect(config).toMatch(/^paths-ignore:\s*$/m);
-    expect(config).toMatch(/^[ \t]+- src-tauri\/framework\/\*\*\s*$/m);
-  });
-
   it("measures libappindicator-sys layout with offset_of!, never a null dereference", () => {
     // CodeQL rust/access-invalid-pointer flagged 40 bindgen probes of the form
     // `&(*ptr::null::<T>()).field as *const _ as usize`: a reference built from a
