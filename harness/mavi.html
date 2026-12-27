@@ -257,6 +257,11 @@
         return scenario === "restarted" ? { ...delegations, delegations: [] } : { ...delegations, delegations: scenario === "delegations" ? delegations.delegations : [] };
       case "cmd_mavi_delegate_options":
         return delegations.agents.map((a) => {
+          if (args.review) {
+            return a.backend === "acp"
+              ? { backend: a.backend, launcher_id: a.launcher_id, modes: [], inherited: null, reason: "A custom ACP agent cannot review: Waylode cannot keep it from changing files. Choose Claude Code or Codex." }
+              : { backend: a.backend, launcher_id: a.launcher_id, modes: ["inspect"], inherited: "inspect", reason: null };
+          }
           const modes = a.backend === "acp" ? ["edit"] : ["inspect", "ask", "edit"];
           return { backend: a.backend, launcher_id: a.launcher_id, modes, inherited: "edit", reason: null };
         });
