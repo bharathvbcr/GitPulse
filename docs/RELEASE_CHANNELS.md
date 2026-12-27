@@ -114,9 +114,13 @@ The key is **environment-only**, and exactly two jobs read it: `sign` in
 release's updater manifest (see [RELEASE_SIGNING.md](RELEASE_SIGNING.md)). Each
 declares `environment: release-signing`, holds only `contents: read`, and reads
 `secrets.TAURI_SIGNING_PRIVATE_KEY` and `secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD`
-itself, in one step. `sign-installers.yml` has no `secrets:` input and neither
-`release.yml` nor `nightly.yml` passes one, and a test
-(`scripts/channel-workflows.test.ts`) fails if `TAURI_SIGNING_*` appears in any
+itself, in one step. GitHub gives a called workflow an environment's secret only
+when its caller passes that name, and an unpassed one is empty without an error. So
+`release.yml` and `nightly.yml` pass `sign-installers.yml` each signing secret by
+name, never with `secrets: inherit`. The calling job runs in no environment; the
+value comes from the environment of the called job. A test
+(`scripts/channel-workflows.test.ts`) fails if a name is missing or extra on either
+side, if any other job passes secrets, or if `TAURI_SIGNING_*` appears in any
 other job or step. The password is optional: GitHub refuses to store an empty secret,
 so an unencrypted key has no password secret, and tauri-cli assumes an empty
 password when it is unset and stdin is not a terminal.
@@ -142,9 +146,10 @@ this payload.
    signing job on a workflow of their choosing.
 5. Keep the Apple secrets in the environment: the Developer ID certificate, and an App Store Connect API key for notarization (see [Release signing](RELEASE_SIGNING.md)). `WINDOWS_AUTHENTICODE=unsigned` declares that the Windows installers ship without a signature.
 
-*Unverified:* that an environment secret reaches a job in a *called* reusable
-workflow. The job declares the environment itself, which is the documented
-pattern, but it has not been exercised here; check the first real run.
+*Unverified:* the signing jobs have not run with real secrets yet. GitHub
+[documents](https://docs.github.com/en/actions/how-tos/reuse-automations/reuse-workflows#passing-inputs-and-secrets-to-a-reusable-workflow)
+that a secret passed by name takes its value from the called job's environment; check
+the first real run.
 
 ### Homebrew cask
 
