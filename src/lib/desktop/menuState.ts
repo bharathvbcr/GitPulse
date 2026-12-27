@@ -754,9 +754,17 @@ export function buildMenuState(
   // (a bare key, a reserved chord, a conflict) never becomes an accelerator.
   if (globalKeys) {
     const overrides: Record<string, string> = {};
+    const boundNativeActions = new Set<string>();
+    const unboundChords = new Set<string>();
     for (const [chord, actionId] of Object.entries(globalKeys)) {
+      if (actionId === "unbind") {
+        const parsedUnbound = parseChord(chord, os);
+        if (parsedUnbound) unboundChords.add(canonicalChordKey(parsedUnbound));
+        continue;
+      }
       const spec = findActionSpec(actionId);
       if (!spec || !spec.nativeMenuId) continue;
+      boundNativeActions.add(spec.id);
       const defaultParsed = parseChord(os === "macos" ? spec.defaultMac : spec.defaultOther, os);
       const boundParsed = parseChord(chord, os);
       if (!boundParsed) continue;
@@ -765,9 +773,17 @@ export function buildMenuState(
       }
     }
     for (const binding of resolveKeymap(overrides, os)) {
-      if (!binding.nativeMenuId || !binding.overridden) continue;
-      const accel = chordToTauriAccelerator(binding.chord, os);
-      if (accel) accelerators[binding.nativeMenuId] = accel;
+      if (!binding.nativeMenuId) continue;
+      if (Object.keys(accelerators).length >= MENU_LIMITS.accelerators) break;
+      if (binding.overridden) {
+        const accel = chordToTauriAccelerator(binding.chord, os);
+        if (accel) accelerators[binding.nativeMenuId] = accel;
+      } else if (unboundChords.size > 0 && !boundNativeActions.has(binding.id) && !(binding.legacyId && boundNativeActions.has(binding.legacyId))) {
+        const defaultParsed = parseChord(os === "macos" ? binding.defaultMac : binding.defaultOther, os);
+        if (defaultParsed && unboundChords.has(canonicalChordKey(defaultParsed))) {
+          accelerators[binding.nativeMenuId] = "unbind";
+        }
+      }
     }
   }
   return {

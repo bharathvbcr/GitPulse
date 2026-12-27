@@ -1078,6 +1078,39 @@
         case "zen.toggle":
           interfaceStore.toggleZenMode();
           return true;
+        case "appearance.toggle_theme":
+          if (runMenuItem({ id: "toggle-theme", repo_path: get(repoStore).currentPath })) {
+            return true;
+          }
+          themeStore.toggle();
+          return true;
+        case "repo.open":
+          if (runMenuItem({ id: "open", repo_path: get(repoStore).currentPath })) {
+            return true;
+          }
+          void repoStore.pickAndOpenRepo();
+          return true;
+        case "repo.clone":
+          if (runMenuItem({ id: "clone", repo_path: get(repoStore).currentPath })) {
+            return true;
+          }
+          openCloneDialog();
+          return true;
+        case "repo.reopen_tab":
+          if (runMenuItem({ id: "reopen-repo-tab", repo_path: get(repoStore).currentPath })) {
+            return true;
+          }
+          void repoStore.reopenLastClosed();
+          return true;
+        case "git.refresh":
+          if (runMenuItem({ id: "refresh", repo_path: get(repoStore).currentPath })) {
+            return true;
+          }
+          if ($repoStore.currentPath) {
+            void repoStore.refresh();
+            return true;
+          }
+          return fromLeader;
         case "zoom.in":
           interfaceStore.zoomIn();
           return true;

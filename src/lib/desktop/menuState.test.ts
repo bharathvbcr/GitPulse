@@ -852,4 +852,38 @@ describe("native menu accelerators from unified keymapStore", () => {
     expect(menu.accelerators?.["palette"]).toBe("Super+J");
     expect(menu.accelerators?.["push"]).toBe("Alt+Super+G");
   });
+
+  it("projects newly catalogued File, View, and Repository menu overrides and explicit unbinds", () => {
+    const menu = buildMenuState(
+      loaded(),
+      prefs(),
+      "system",
+      {},
+      false,
+      undefined,
+      undefined,
+      0,
+      0,
+      undefined,
+      [],
+      "macos",
+      {
+        "CmdOrCtrl+Alt+O": "repo.open",
+        "CmdOrCtrl+Alt+C": "repo.clone",
+        "CmdOrCtrl+Alt+T": "appearance.toggle_theme",
+        "CmdOrCtrl+Alt+9": "repo.tab_3",
+        "CmdOrCtrl+Shift+W": "unbind",
+        "CmdOrCtrl+R": "unbind",
+      },
+    );
+    expect(menu.accelerators?.["open"]).toBe("Alt+Super+O");
+    expect(menu.accelerators?.["clone"]).toBe("Alt+Super+C");
+    expect(menu.accelerators?.["toggle-theme"]).toBe("Alt+Super+T");
+    expect(menu.accelerators?.["repo-tab-3"]).toBe("Alt+Super+9");
+    expect(menu.accelerators?.["close-tab"]).toBe("unbind");
+    expect(menu.accelerators?.["refresh"]).toBe("unbind");
+    expect(Object.keys(menu.accelerators ?? {}).length).toBeLessThanOrEqual(
+      MENU_LIMITS.accelerators,
+    );
+  });
 });

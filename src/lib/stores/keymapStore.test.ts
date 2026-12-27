@@ -309,7 +309,7 @@ describe("keymapStore (Primary, decoupled)", () => {
       {
         "palette.open": "⌘J",
         "dock.toggle": "⌃⇧`",
-        "surface.fleet": "⌘⇧O",
+        "surface.fleet": "⌘⇧L",
         "surface.agents": "⌘⇧E",
         "zen.toggle": "A", // invalid bare letter -> ignored
       },
@@ -319,7 +319,7 @@ describe("keymapStore (Primary, decoupled)", () => {
     expect(migrated).toBe(4);
     expect(keymapStore.chordForAction("palette.open")).toBe("CmdOrCtrl+J");
     expect(keymapStore.chordForAction("terminal.dock")).toBe("Ctrl+Shift+`");
-    expect(keymapStore.chordForAction("fleet.open")).toBe("CmdOrCtrl+Shift+O");
+    expect(keymapStore.chordForAction("fleet.open")).toBe("CmdOrCtrl+Shift+L");
     expect(keymapStore.chordForAction("agents.open")).toBe("CmdOrCtrl+Shift+E");
   });
 

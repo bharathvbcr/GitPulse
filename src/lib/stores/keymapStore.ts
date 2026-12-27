@@ -300,6 +300,23 @@ const ALIAS_MAP: Readonly<Record<string, string>> = {
   "zoom-out": "zoom.out",
   "reset-zoom": "zoom.reset",
   refresh: "git.refresh",
+  open: "repo.open",
+  clone: "repo.clone",
+  "close-tab": "repo.close_tab",
+  "reopen-repo-tab": "repo.reopen_tab",
+  "next-repo-tab": "repo.next_tab",
+  "prev-repo-tab": "repo.prev_tab",
+  "repo-tab-1": "repo.tab_1",
+  "repo-tab-2": "repo.tab_2",
+  "repo-tab-3": "repo.tab_3",
+  "repo-tab-4": "repo.tab_4",
+  "repo-tab-5": "repo.tab_5",
+  "repo-tab-6": "repo.tab_6",
+  "repo-tab-7": "repo.tab_7",
+  "repo-tab-8": "repo.tab_8",
+  "repo-tab-9": "repo.tab_9",
+  "toggle-theme": "appearance.toggle_theme",
+  "focus-filter": "search.find",
   quick_commit: "git.quick_commit",
   fetch: "git.fetch",
   pull: "git.pull",
@@ -334,6 +351,12 @@ function normKey(raw: string): string {
   if (l === "bracketleft") return "[";
   if (l === "bracketright") return "]";
   if (l === "backquote" || l === "grave") return "`";
+  if (l === "←") return "arrowleft";
+  if (l === "→") return "arrowright";
+  if (l === "↑") return "arrowup";
+  if (l === "↓") return "arrowdown";
+  if (l === "pgup") return "pageup";
+  if (l === "pgdn") return "pagedown";
   return l;
 }
 
