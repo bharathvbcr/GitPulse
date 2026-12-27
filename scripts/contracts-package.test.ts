@@ -243,8 +243,12 @@ describe("a contracts cache that lost files", () => {
     const { cacheRoot, extractRoot, good } = extracted();
     removeFiles(extractRoot);
     const moduleUrl = pathToFileURL(path.join(REPO, "scripts", "contracts-package.mjs")).href;
-    const script = `import(${JSON.stringify(moduleUrl)}).then((m) => process.stdout.write(m.loadContractText(${JSON.stringify(PKG)}, ${JSON.stringify(FILE)}, ${JSON.stringify(REPO)}, { cacheRoot: ${JSON.stringify(cacheRoot)} })))`;
-    const run = () => promisify(execFile)(process.execPath, ["-e", script], { maxBuffer: 8 * 1024 * 1024, timeout: 60_000 });
+    // Under `node -e`, the arguments after the script start at `process.argv[1]`.
+    const script =
+      "const [moduleUrl, pkg, file, repo, cacheRoot] = process.argv.slice(1); " +
+      "import(moduleUrl).then((m) => process.stdout.write(m.loadContractText(pkg, file, repo, { cacheRoot })))";
+    const args = ["-e", script, moduleUrl, PKG, FILE, REPO, cacheRoot];
+    const run = () => promisify(execFile)(process.execPath, args, { maxBuffer: 8 * 1024 * 1024, timeout: 60_000 });
     const results = await Promise.all(Array.from({ length: 6 }, run));
     for (const { stdout } of results) expect(stdout).toBe(good);
     expect(readdirSync(cacheRoot)).toEqual([path.basename(extractRoot)]);
