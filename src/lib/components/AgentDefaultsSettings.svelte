@@ -29,11 +29,6 @@
     withCommandDenyRules,
     type PermissionMode,
   } from "../terminal/agentDefaults";
-  import {
-    PROVIDER_GUARD_COVERAGE,
-    guardCoverageTooltip,
-    type GuardStatus,
-  } from "../terminal/dockAgents";
   import { launcherLabel, type LauncherKind } from "../terminal/tabs";
   import { formatError } from "../ui/formatError";
 
@@ -124,18 +119,6 @@
     } finally {
       busy = false;
     }
-  }
-
-  function guardTone(status: GuardStatus): "ok" | "warn" | "neutral" {
-    if (status === "active") return "ok";
-    if (status === "fallback") return "warn";
-    return "neutral";
-  }
-
-  function guardShortLabel(status: GuardStatus, fallbackLabel = "Fallback"): string {
-    if (status === "active") return "Active";
-    if (status === "fallback") return fallbackLabel;
-    return "None";
   }
 </script>
 
@@ -255,34 +238,5 @@
         No custom command deny rules configured.
       </p>
     {/if}
-  </div>
-
-  <div class="mt-4" data-testid="agent-guard-coverage">
-    <h4 class="gp-label mb-1">Per-agent guard status</h4>
-    <p class="text-textMuted text-micro leading-snug mb-2">
-      Shows which safety guards are active for each agent provider.
-    </p>
-    <div class="space-y-1">
-      {#each PROVIDER_GUARD_COVERAGE as item (item.provider)}
-        <div
-          class="flex flex-wrap items-center justify-between gap-2 rounded bg-surface/50 px-2 py-1 text-micro"
-          data-testid="agent-guard-row-{item.provider}"
-          title={guardCoverageTooltip(item)}
-        >
-          <span class="font-medium text-textPrimary">{item.label}</span>
-          <span class="flex flex-wrap items-center gap-1">
-            <span class="gp-chip" data-tone={guardTone(item.loadAdmission)} data-kind="label">
-              Load: {guardShortLabel(item.loadAdmission)}
-            </span>
-            <span class="gp-chip" data-tone={guardTone(item.commandGate)} data-kind="label">
-              Gate: {guardShortLabel(item.commandGate)}
-            </span>
-            <span class="gp-chip" data-tone={guardTone(item.preEditCollision)} data-kind="label">
-              Collision: {guardShortLabel(item.preEditCollision, "Tab + Pre-push")}
-            </span>
-          </span>
-        </div>
-      {/each}
-    </div>
   </div>
 </div>

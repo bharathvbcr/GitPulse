@@ -9,7 +9,6 @@ import {
   filterDockAgentsByStatus,
   gatePostureBadge,
   groupDockAgentsByRepo,
-  guardCoverageTooltip,
   isDockAgentRunning,
   isolationReducedBadge,
   ISOLATION_REDUCED_LABEL,
@@ -17,8 +16,6 @@ import {
   oscAttentionLabel,
   NO_GATE_LABEL,
   oscStatusBadge,
-  PROVIDER_GUARD_COVERAGE,
-  providerGuardCoverage,
   providerLacksPreEditHook,
   sessionGatePosture,
   sortDockTriageRows,
@@ -385,30 +382,22 @@ describe("tab overlap warnings for providers lacking pre-edit hooks (A2)", () =>
     expect(tabOverlapWarningBadge("codex", claimedCollision)).toBeNull();
     expect(tabOverlapWarningBadge("shell", claimedCollision, "Cursor")).toBeNull();
   });
-});
 
-describe("per-agent guard coverage status (S5 / A2)", () => {
-  it("reports accurate guard status for every supported provider", () => {
-    const providers = PROVIDER_GUARD_COVERAGE.map((c) => c.provider);
-    expect(providers).toEqual(
-      expect.arrayContaining(["claude", "mavi_claude", "codex", "cursor", "agy", "gemini", "opencode"]),
-    );
+  it("does not warn a tab about its own claims, or about a lane's that cannot be told from them", () => {
+    const claims = (...file_claims: NonNullable<CollisionRisk["file_claims"]>): CollisionRisk => ({
+      ...emptyCollision,
+      file_claims,
+    });
+    const at = { path: "src/a.rs", worktree: "/repo", ts_ms: 1 };
+    const run = claims({ ...at, source: "declared", run_id: "run-1" });
+    expect(tabOverlapWarningBadge("agy", run, null, { runId: "run-1" })).toBeNull();
+    expect(tabOverlapWarningBadge("agy", run, null, { runId: "run-2" })?.label).toBe("1 file overlap");
 
-    for (const activeProvider of ["claude", "mavi_claude", "codex", "cursor"]) {
-      const coverage = providerGuardCoverage(activeProvider);
-      expect(coverage?.loadAdmission).toBe("active");
-      expect(coverage?.commandGate).toBe("active");
-      expect(coverage?.preEditCollision).toBe("active");
-      expect(guardCoverageTooltip(coverage!)).toContain("Command gate: Active");
-    }
+    const session = claims({ ...at, source: "observed", session_id: "s-1" });
+    expect(tabOverlapWarningBadge("agy", session, null, { sessionIds: [undefined, "s-1"] })).toBeNull();
+    expect(tabOverlapWarningBadge("agy", session, null, { sessionIds: ["s-2"] })?.label).toBe("1 file overlap");
 
-    for (const fallbackProvider of ["agy", "gemini", "opencode"]) {
-      const coverage = providerGuardCoverage(fallbackProvider);
-      expect(coverage?.loadAdmission).toBe("active");
-      expect(coverage?.commandGate).toBe("unavailable");
-      expect(coverage?.preEditCollision).toBe("fallback");
-      expect(coverage?.prePushGate).toBe("active");
-      expect(guardCoverageTooltip(coverage!)).toContain("Tab warning + pre-push gate");
-    }
+    const lane = claims({ ...at, source: "declared", run_id: "lane:agy-1", session_id: "s-9" });
+    expect(tabOverlapWarningBadge("agy", lane)).toBeNull();
   });
 });

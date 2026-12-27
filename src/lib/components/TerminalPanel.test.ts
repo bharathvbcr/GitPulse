@@ -1027,8 +1027,9 @@ describe("gate posture on the tab strip (spec 004 T-05)", () => {
   });
 
   it("surfaces live file-overlap warnings on tabs for providers lacking pre-edit hooks", () => {
-    expect(source).toContain('import { tabOverlapWarningBadge } from "../terminal/dockAgents";');
-    expect(source).toContain("{@const overlap = tabOverlapWarningBadge(tab.launcher, collisionSummary, tab.customLauncher?.label)}");
+    expect(source).toContain("tabOverlapWarningBadge(tab.launcher, collisionSummary, tab.customLauncher?.label, {");
+    expect(source).toContain("runId: tab.taskRunId ?? tab.resume?.runId,");
+    expect(source).toContain("{@const overlap = overlapBadgeFor(tab)}");
     expect(source).toContain('data-testid="terminal-tab-overlap-warning" title={overlap.title}> · {overlap.label}</span>');
   });
 });
