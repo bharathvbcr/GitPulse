@@ -89,6 +89,11 @@
   import type { PullRequestTab } from "../../github/pullRequestFocus";
   import { handlePullRequestLink } from "../../github/pullRequestLink";
   import { associationLabel, hiddenLabel } from "../../github/reviewThread";
+  import {
+    applySuggestionToLocalFile,
+    type ApplyLocalSuggestionOutcome,
+    type ApplySuggestionRequest,
+  } from "../../github/suggestions";
   import { visiblePath } from "../../files/preview/archiveModel";
   import { parseTimestamp } from "../../github/prVelocity";
   import { openWebAddress, webAddress } from "../../github/webAddress";
@@ -1050,6 +1055,16 @@
     );
   }
 
+  async function applySuggestion(request: ApplySuggestionRequest): Promise<ApplyLocalSuggestionOutcome> {
+    const outcome = await applySuggestionToLocalFile(repoPath, request);
+    if (outcome.ok) {
+      toastStore.success(outcome.message);
+    } else {
+      toastStore.error(outcome.message);
+    }
+    return outcome;
+  }
+
   async function loadDiff(force = false) {
     const key = `${repoPath}:${number}:${detail?.head_oid ?? ""}`;
     if (!force && loadedDiffKey === key && (diff !== null || prFiles !== null)) return;
@@ -1227,6 +1242,7 @@
     if (tab !== "conversation") return;
     conversationOpened = true;
     void loadTimeline();
+    void loadThreads();
   }
 
   function onTabKeydown(event: KeyboardEvent) {
@@ -1619,6 +1635,40 @@
             <button type="button" class="gp-btn shrink-0" data-size="sm" onclick={() => void loadTimeline(lastTimelineLoad)}>Try again</button>
           </div>
         {/if}
+        {#if threadsError}
+          <div class="gp-notice flex items-center justify-between gap-2" data-tone="danger" role="alert">
+            <span>{threadsError}</span>
+            <button type="button" class="gp-btn shrink-0" data-size="sm" onclick={() => void loadThreads(true)}>Try again</button>
+          </div>
+        {/if}
+        {#if threads && threads.threads.length > 0}
+          <section class="space-y-2" aria-label="Review threads" data-testid="pr-conversation-threads">
+            <div class="flex flex-wrap items-center justify-between gap-2 text-micro text-textMuted">
+              <span>
+                Review threads ({openThreads.length} unresolved / {threads.threads.length} total)
+              </span>
+              {#if threads.truncated}
+                <span class="text-warn">Showing {threads.threads.length} of {threads.total_count} threads; the rest are on GitHub.</span>
+              {/if}
+            </div>
+            <div class="overflow-hidden rounded border border-border bg-background py-1">
+              {#each threads.threads as thread (thread.id)}
+                <ReviewThreadCard
+                  {thread}
+                  showLocation
+                  busy={busy || locked}
+                  draftKey={prReplyDraftKey(repoPath, number, thread.id)}
+                  onReply={replyToThread}
+                  onResolve={resolveThread}
+                  onApplySuggestion={applySuggestion}
+                  onSend={sendThreadToAgent}
+                  sending={sendingThread}
+                  {repoPath}
+                />
+              {/each}
+            </div>
+          </section>
+        {/if}
         {#if timelineLoaded && timelineItems.length === 0}
           <div class="text-meta text-textMuted italic">No comments or reviews yet.</div>
         {:else if timelineItems.length > 0}
@@ -1777,6 +1827,7 @@
                 draftKey={prReplyDraftKey(repoPath, number, thread.id)}
                 onReply={replyToThread}
                 onResolve={resolveThread}
+                onApplySuggestion={applySuggestion}
                 onSend={sendThreadToAgent}
                 sending={sendingThread}
                 {repoPath}
@@ -1989,6 +2040,7 @@
           threadDraftKey={(threadId) => prReplyDraftKey(repoPath, number, threadId)}
           onReplyThread={replyToThread}
           onResolveThread={resolveThread}
+          onApplySuggestion={applySuggestion}
           viewedPaths={viewedFiles?.viewed}
           changedSinceViewed={viewedFiles?.changed}
           onToggleViewed={(path, viewed) => viewedSync?.toggle(path, viewed)}

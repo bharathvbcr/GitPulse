@@ -25,10 +25,17 @@
   } from "../../stores/composerDraftStore";
   import { authorName } from "../../github/prPresentation";
   import { hunkTail } from "../../github/reviewThread";
+  import {
+    extractOriginalLinesFromHunk,
+    parseSuggestionBlocks,
+    type ApplyLocalSuggestionOutcome,
+    type ApplySuggestionRequest,
+  } from "../../github/suggestions";
   import { visiblePath } from "../../files/preview/archiveModel";
   import { openWebAddress, webAddress } from "../../github/webAddress";
   import PullRequestBody from "./PullRequestBody.svelte";
   import PullRequestByline from "./PullRequestByline.svelte";
+  import SuggestionBlock from "./SuggestionBlock.svelte";
 
   interface Props {
     thread: PullRequestReviewThread;
@@ -39,6 +46,8 @@
     draftKey?: string;
     onReply?: (threadId: string, body: string) => Promise<boolean>;
     onResolve?: (threadId: string, resolved: boolean) => Promise<boolean>;
+    /** Applies a fenced suggestion block to the local checkout file. */
+    onApplySuggestion?: (request: ApplySuggestionRequest) => Promise<ApplyLocalSuggestionOutcome>;
     /** Places the thread in an agent's prompt; it sends nothing by itself. */
     onSend?: (thread: PullRequestReviewThread) => void;
     sending?: boolean;
@@ -46,7 +55,7 @@
     repoPath?: string;
   }
 
-  let { thread, showLocation = false, busy = false, draftKey, onReply, onResolve, onSend, sending = false, repoPath = "" }: Props = $props();
+  let { thread, showLocation = false, busy = false, draftKey, onReply, onResolve, onApplySuggestion, onSend, sending = false, repoPath = "" }: Props = $props();
 
   // The card is keyed by thread, so its draft is read once.
   let replyBody = $state(
@@ -77,6 +86,32 @@
       ? `${path}:${thread.start_line}-${line}`
       : `${path}:${line}`;
   });
+  const suggestionEndLine = $derived(thread.line);
+  const suggestionStartLine = $derived(
+    suggestionEndLine !== null && thread.start_line !== null && thread.start_line <= suggestionEndLine
+      ? thread.start_line
+      : suggestionEndLine,
+  );
+  const suggestionOriginalLines = $derived(
+    extractOriginalLinesFromHunk(thread.diff_hunk, suggestionStartLine, suggestionEndLine, thread.diff_side),
+  );
+  const suggestionLineLabel = $derived(
+    suggestionStartLine !== null && suggestionEndLine !== null
+      ? suggestionStartLine < suggestionEndLine
+        ? `lines ${suggestionStartLine}–${suggestionEndLine}`
+        : `line ${suggestionEndLine}`
+      : "",
+  );
+  const canApplySuggestion = $derived(
+    Boolean(
+      onApplySuggestion &&
+        !thread.is_outdated &&
+        thread.diff_side === "RIGHT" &&
+        suggestionStartLine !== null &&
+        suggestionEndLine !== null &&
+        suggestionOriginalLines !== null,
+    ),
+  );
 
   async function submitReply() {
     const body = replyBody.trim();
@@ -174,9 +209,42 @@
             >{/each}</pre>
       {/if}
       {#each thread.comments as comment (comment.id)}
+        {@const segments = parseSuggestionBlocks(comment.body)}
+        {@const hasSuggestion = segments.some((s) => s.kind === "suggestion")}
         <div class="space-y-1 rounded-md bg-background/60 p-2">
           <PullRequestByline author={authorName(comment.author) || "ghost"} at={comment.created_at} url={comment.url} what="comment" />
-          <PullRequestBody source={comment.body} truncated={comment.body_truncated} {repoPath} what="comment" />
+          {#if hasSuggestion}
+            <div class="space-y-2">
+              {#each segments as segment, segIdx (segIdx)}
+                {#if segment.kind === "markdown"}
+                  <PullRequestBody source={segment.text} truncated={false} {repoPath} what="comment" />
+                {:else}
+                  <SuggestionBlock
+                    originalLines={suggestionOriginalLines}
+                    replacementLines={segment.lines}
+                    lineLabel={suggestionLineLabel}
+                    canApply={canApplySuggestion}
+                    disabled={busy}
+                    onApply={onApplySuggestion && suggestionStartLine !== null && suggestionEndLine !== null
+                      ? () =>
+                          onApplySuggestion({
+                            filePath: thread.path,
+                            startLine: suggestionStartLine,
+                            endLine: suggestionEndLine,
+                            expectedOriginalLines: suggestionOriginalLines,
+                            replacementLines: segment.lines,
+                          })
+                      : undefined}
+                  />
+                {/if}
+              {/each}
+              {#if comment.body_truncated}
+                <div class="text-meta text-warn">The comment is longer than shown here; open it on GitHub for the rest.</div>
+              {/if}
+            </div>
+          {:else}
+            <PullRequestBody source={comment.body} truncated={comment.body_truncated} {repoPath} what="comment" />
+          {/if}
         </div>
       {/each}
       {#if thread.comments_truncated}

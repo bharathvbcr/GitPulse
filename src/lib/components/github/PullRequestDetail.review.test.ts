@@ -318,4 +318,61 @@ describe("review threads sent to an agent", () => {
     // A file path in the conversation is spelled out as the thread card spells it.
     expect(source).toContain("{visiblePath(rc.path)}");
   });
+
+  it("renders Overview, Conversation, and Files tabs with zero labsUnlocked gates and interactive Conversation threads", () => {
+    const source = readFileSync(new URL("./PullRequestDetail.svelte", import.meta.url), "utf8");
+    expect(source).not.toContain("labsUnlocked");
+    expect(source).toContain('const TABS: readonly PullRequestTab[] = ["overview", "conversation", "files"]');
+    expect(source).toContain('data-testid="pr-conversation-threads"');
+    expect(source).toContain("onApplySuggestion={applySuggestion}");
+  });
+
+  it("keeps threads past the 2,000-line rendered cap in unified-unplaced-threads", () => {
+    const huge = [
+      "diff --git a/src/auth.ts b/src/auth.ts",
+      "--- a/src/auth.ts",
+      "+++ b/src/auth.ts",
+      "@@ -0,0 +1,2050 @@",
+      ...Array.from({ length: 2050 }, (_, i) => `+const row_${i + 1} = ${i + 1};`),
+    ].join("\n");
+    const body = unhighlight(
+      render(UnifiedPatchView, {
+        props: {
+          patch: huge,
+          reviewThreads: [
+            {
+              id: "PRRT_DEEP",
+              path: "src/auth.ts",
+              line: 2025,
+              original_line: 2025,
+              start_line: null,
+              diff_side: "RIGHT",
+              is_resolved: false,
+              is_outdated: false,
+              resolved_by: "",
+              diff_hunk: "",
+              comments_truncated: false,
+              comments: [
+                {
+                  id: "c-deep",
+                  author: "alice",
+                  body: "Deep line comment past 2000.",
+                  body_truncated: false,
+                  path: "src/auth.ts",
+                  line: 2025,
+                  created_at: "2026-01-02T03:04:05Z",
+                  url: "https://github.com/acme/repo/pull/42#discussion_r2025",
+                },
+              ],
+            },
+          ],
+          onReplyThread: async () => true,
+          onResolveThread: async () => true,
+        },
+      }).body,
+    );
+    expect(body).toContain('data-testid="unified-unplaced-threads"');
+    expect(body).toContain("Deep line comment past 2000.");
+    expect(body).toContain("src/auth.ts:2025");
+  });
 });
