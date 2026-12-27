@@ -120,17 +120,17 @@ describe("TerminalSession PTY contracts", () => {
     expect(source.match(/new XTerm\(/g)?.length).toBe(1);
   });
 
-  it("switches xterm to the Unicode 11 width table where it builds the terminal, before anything is written", () => {
+  it("activates Unicode 15+ grapheme clustering and Mode 2027 where it builds the terminal, before anything is written", () => {
     const buildBody = source.slice(source.indexOf("function buildXterm"), source.indexOf("function ensureTerm"));
-    expect(source.match(/new Unicode11Addon\(\)/g)?.length).toBe(1);
-    expect(source.match(/unicode\.activeVersion = "11"/g)?.length).toBe(1);
-    const load = buildBody.indexOf("created.loadAddon(new Unicode11Addon());");
-    const activate = buildBody.indexOf('created.unicode.activeVersion = "11";');
-    expect(load).toBeGreaterThan(-1);
-    expect(activate).toBeGreaterThan(load);
-    // Nothing is written, resized or opened before the table is active.
+    expect(source.match(/installUnicodeGraphemesAndMode2027\(/g)?.length).toBe(1);
+    const install = buildBody.indexOf("installUnicodeGraphemesAndMode2027(");
+    expect(install).toBeGreaterThan(-1);
+    expect(buildBody).toContain("Unicode11Addon");
+    expect(buildBody).toContain("UnicodeGraphemesAddon");
+    expect(buildBody).toContain("LigaturesAddon");
+    // Nothing is written, resized or opened before the grapheme table is active.
     const firstUse = buildBody.search(/created\.(write|input|open|resize)\(/);
-    expect(firstUse === -1 || firstUse > activate).toBe(true);
+    expect(firstUse === -1 || firstUse > install).toBe(true);
   });
 
   it("builds its xterm options from the shared owners, not literals", () => {

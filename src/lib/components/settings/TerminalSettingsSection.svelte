@@ -185,6 +185,20 @@
 
     <div>
       <SettingToggle
+        label="Programming font ligatures"
+        description="Joins character pairs such as -> and != into one shape, if your terminal font has ligatures."
+        ariaLabel="Programming font ligatures"
+        checked={$interfaceStore.terminalLigatures}
+        onchange={(next) => interfaceStore.setTerminalLigatures(next)}
+      />
+      <p class="text-micro text-textMuted">
+        Off by default. Works in terminals on the standard engine, and applies to those at once. The Rust terminal
+        engine does not use it.
+      </p>
+    </div>
+
+    <div>
+      <SettingToggle
         label="GPU terminal rendering"
         description="Draws the terminals you can see with WebGL instead of page elements, which keeps a continuously redrawing agent off the interface's main thread."
         ariaLabel="GPU terminal rendering"

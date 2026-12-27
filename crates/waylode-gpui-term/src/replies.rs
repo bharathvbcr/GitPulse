@@ -179,6 +179,8 @@ pub struct QueryContext {
     pub bg_rgb: (u8, u8, u8),
     /// Cursor RGB (8-bit per channel) for OSC 12 `?`.
     pub cursor_rgb: (u8, u8, u8),
+    /// Whether DEC Private Mode 2027 (Unicode grapheme clustering) is currently active.
+    pub mode_2027: bool,
 }
 
 impl Default for QueryContext {
@@ -193,6 +195,7 @@ impl Default for QueryContext {
             fg_rgb: (0xe6, 0xed, 0xf3),
             bg_rgb: (0x0d, 0x11, 0x17),
             cursor_rgb: (0x58, 0xa6, 0xff),
+            mode_2027: true,
         }
     }
 }
@@ -218,6 +221,8 @@ pub enum TerminalQuery {
     TextAreaCells,
     /// `OSC 7700 ; <payload> BEL/ST` -> Waylode frame-pacing probe command.
     FrameProbe(String),
+    /// `CSI ? <mode> $ p` -> `DECRPM` private mode report (`CSI ? <mode> ; <state> $ y`).
+    DecrqmPrivateMode(u16),
 }
 
 impl TerminalQuery {
@@ -256,6 +261,14 @@ impl TerminalQuery {
                 Some(format!("\x1b[8;{};{}t", ctx.rows, ctx.cols).into_bytes())
             }
             TerminalQuery::FrameProbe(payload) => probe.handle_command(payload),
+            TerminalQuery::DecrqmPrivateMode(mode) => {
+                if *mode == waylode_vt::MODE_GRAPHEME_CLUSTERING {
+                    let state = if ctx.mode_2027 { 1 } else { 2 };
+                    Some(format!("\x1b[?{mode};{state}$y").into_bytes())
+                } else {
+                    Some(format!("\x1b[?{mode};0$y").into_bytes())
+                }
+            }
         }
     }
 }
@@ -407,6 +420,18 @@ fn parse_csi_query(params: &[u8], final_byte: u8) -> Option<TerminalQuery> {
             b"18" => Some(TerminalQuery::TextAreaCells),
             _ => None,
         },
+        b'p' => {
+            if let Some(rest) = params.strip_prefix(b"?").and_then(|s| s.strip_suffix(b"$")) {
+                if let Ok(mode_str) = std::str::from_utf8(rest) {
+                    if let Ok(mode) = mode_str.parse::<u16>() {
+                        if mode == waylode_vt::MODE_GRAPHEME_CLUSTERING {
+                            return Some(TerminalQuery::DecrqmPrivateMode(mode));
+                        }
+                    }
+                }
+            }
+            None
+        }
         _ => None,
     }
 }
