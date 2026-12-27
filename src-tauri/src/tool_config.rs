@@ -133,10 +133,10 @@ pub struct AgentDefaults {
     /// at runtime. Absent means the launcher's `models` entry, unchanged.
     #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
     pub commit_models: std::collections::BTreeMap<String, ModelChoice>,
-    /// User-defined command deny rules evaluated by `waylode-hook command-gate`
-    /// and Mavi's approval gate ahead of Manvi's posture/allowlist demotion.
-    /// Each rule blocks matching commands in every posture, even when no task
-    /// scope is bound. Supports exact/prefix commands and `*` wildcards.
+    /// The person's own command deny rules, checked by `waylode-hook
+    /// command-gate` (in Cursor once [`cursor_command_gate`] is on) and Mavi's
+    /// approval gate ahead of Manvi's answer. A match on the command's text:
+    /// the same command, a prefix that ends at a word, or `*` wildcards.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub command_deny_rules: Vec<String>,
     /// Unknown keys from newer builds, preserved across round-trips.
@@ -221,6 +221,26 @@ pub fn canonical_command_deny_rules(rules: &[String]) -> Result<Vec<String>, Str
         }
     }
     Ok(out)
+}
+
+/// The stored deny rules this build can apply, without duplicates, and the
+/// entries it cannot: not a rule, or past the count it checks.
+fn split_deny_rules(stored: Vec<serde_json::Value>) -> (Vec<String>, Vec<serde_json::Value>) {
+    let mut rules: Vec<String> = Vec::new();
+    let mut unread = Vec::new();
+    for entry in stored {
+        let one = entry
+            .as_str()
+            .map(str::to_owned)
+            .and_then(|text| canonical_command_deny_rules(&[text]).ok())
+            .and_then(|mut rule| rule.pop());
+        match one {
+            Some(rule) if rules.contains(&rule) => {}
+            Some(rule) if rules.len() < MAX_COMMAND_DENY_RULES => rules.push(rule),
+            _ => unread.push(entry),
+        }
+    }
+    (rules, unread)
 }
 
 /// Terminal sessions open at once when nothing is stored.
@@ -434,8 +454,10 @@ pub struct StoredAgentLaunch {
     pub models: std::collections::BTreeMap<String, ModelChoice>,
     #[serde(skip_serializing_if = "std::collections::BTreeMap::is_empty")]
     pub commit_models: std::collections::BTreeMap<String, ModelChoice>,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub command_deny_rules: Vec<String>,
+    /// Kept as stored, entries this build cannot read included, so that they
+    /// are reported ([`command_deny_rules`]) and a later save does not drop them.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub command_deny_rules: Vec<serde_json::Value>,
 }
 
 /// A model map (`agent_launch.models` or `agent_launch.commit_models`, named
@@ -515,7 +537,11 @@ impl<'de> Deserialize<'de> for StoredAgentLaunch {
             allow_agent_shell_reads: field(&fields, "allow_agent_shell_reads"),
             models: lenient_models("models", fields.get("models")),
             commit_models: lenient_models("commit_models", fields.get("commit_models")),
-            command_deny_rules: field(&fields, "command_deny_rules").unwrap_or_default(),
+            command_deny_rules: match fields.get("command_deny_rules") {
+                None | Some(serde_json::Value::Null) => Vec::new(),
+                Some(serde_json::Value::Array(rules)) => rules.clone(),
+                Some(other) => vec![other.clone()],
+            },
         })
     }
 }
@@ -4809,6 +4835,10 @@ fn while_policy_unknown(own: ToolConfig) -> ToolConfig {
         turn_checkpoints: own.turn_checkpoints,
         cursor_command_gate: own.cursor_command_gate,
         agent_starts: own.agent_starts,
+        agent_launch: StoredAgentLaunch {
+            command_deny_rules: own.agent_launch.command_deny_rules,
+            ..StoredAgentLaunch::default()
+        },
         ..ToolConfig::default()
     };
     cfg.mcp.devmap &= own.mcp.devmap;
@@ -5895,27 +5925,7 @@ pub fn agent_defaults() -> AgentDefaults {
         allow_agent_shell_reads: cfg.agent_launch.allow_agent_shell_reads,
         models: cfg.agent_launch.models,
         commit_models: cfg.agent_launch.commit_models,
-        command_deny_rules: cfg
-            .agent_launch
-            .command_deny_rules
-            .into_iter()
-            .filter_map(|raw| {
-                let trimmed = raw.trim();
-                if trimmed.is_empty()
-                    || trimmed.len() > MAX_COMMAND_DENY_RULE_LEN
-                    || trimmed.chars().any(|c| c.is_control())
-                {
-                    log::warn!(
-                        target: "tool_config",
-                        "ignoring invalid stored command_deny_rule"
-                    );
-                    None
-                } else {
-                    Some(trimmed.to_owned())
-                }
-            })
-            .take(MAX_COMMAND_DENY_RULES)
-            .collect(),
+        command_deny_rules: split_deny_rules(cfg.agent_launch.command_deny_rules).0,
         extra: cfg.agent_defaults.extra,
     };
     retain_valid_models("models", &mut defaults.models);
@@ -6009,6 +6019,10 @@ pub fn set_agent_defaults(next: AgentDefaults) -> Result<(), String> {
         } else {
             next.extra
         };
+        // Entries this build could not read were never shown to the caller, so
+        // it cannot mean to remove them.
+        let (_, unread) =
+            split_deny_rules(std::mem::take(&mut cfg.agent_launch.command_deny_rules));
         cfg.agent_defaults = StoredAgentPermissions {
             permission: next.permission,
             extra: preserved_extra,
@@ -6021,15 +6035,43 @@ pub fn set_agent_defaults(next: AgentDefaults) -> Result<(), String> {
             allow_agent_shell_reads: next.allow_agent_shell_reads,
             models: replace_models(&cfg.agent_launch.models, next.models),
             commit_models: replace_models(&cfg.agent_launch.commit_models, next.commit_models),
-            command_deny_rules,
+            command_deny_rules: command_deny_rules
+                .into_iter()
+                .map(serde_json::Value::String)
+                .chain(unread)
+                .collect(),
         };
         Ok(())
     })
 }
 
-/// Returns the user-configured command deny rules from `tools.json`.
-pub fn command_deny_rules() -> Vec<String> {
-    agent_defaults().command_deny_rules
+/// The command deny rules to check, and what keeps the list from being whole.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct CommandDenyRules {
+    pub rules: Vec<String>,
+    /// Why some or all of the stored rules are not in `rules`. A caller must
+    /// say it: an unread rule is not a rule that did not match.
+    pub problem: Option<String>,
+}
+
+/// The person's command deny rules. Those that can be read are returned also
+/// while the rest of the settings, or the organization policy, cannot be
+/// applied.
+pub fn command_deny_rules() -> CommandDenyRules {
+    let (cfg, failed) = match load() {
+        Ok(cfg) => (cfg, None),
+        Err(why) => (load_or_default(), Some(why)),
+    };
+    let (rules, unread) = split_deny_rules(cfg.agent_launch.command_deny_rules);
+    let problem = failed.or_else(|| {
+        (!unread.is_empty()).then(|| {
+            format!(
+                "{} of the entries in agent_launch.command_deny_rules of tools.json cannot be used",
+                unread.len()
+            )
+        })
+    });
+    CommandDenyRules { rules, problem }
 }
 
 pub fn set_session_alerts(next: SessionAlertSettings) -> Result<(), String> {
@@ -9602,6 +9644,43 @@ mod model_setting_tests {
             .unwrap();
             assert!(read_json(path)["agent_launch"].get("models").is_none());
         });
+    }
+
+    #[test]
+    fn unreadable_deny_rules_are_reported_and_outlive_a_save() {
+        with_temp_config(|path| {
+            assert_eq!(command_deny_rules(), CommandDenyRules::default());
+            write_raw(
+                path,
+                r#"{"version":1,"agent_launch":{"command_deny_rules":[" rm -rf / ",42,"rm -rf /"]}}"#,
+            );
+            let read = command_deny_rules();
+            assert_eq!(read.rules, ["rm -rf /"]);
+            assert!(read.problem.is_some_and(|why| why.starts_with("1 of")));
+
+            let mut next = agent_defaults();
+            next.command_deny_rules.push("git push --force".into());
+            set_agent_defaults(next).unwrap();
+            assert_eq!(
+                read_json(path)["agent_launch"]["command_deny_rules"],
+                serde_json::json!(["rm -rf /", "git push --force", 42])
+            );
+
+            write_raw(path, r#"{"version":1,"agent_launch":"#);
+            let read = command_deny_rules();
+            assert!(read.rules.is_empty());
+            assert!(read.problem.is_some());
+        });
+    }
+
+    #[test]
+    fn the_deny_rules_hold_while_the_policy_cannot_be_applied() {
+        let mut own = ToolConfig::default();
+        own.agent_launch.command_deny_rules = vec![serde_json::json!("rm -rf /")];
+        own.agent_launch.max_live_runs = Some(3);
+        let held = while_policy_unknown(own).agent_launch;
+        assert_eq!(held.command_deny_rules, [serde_json::json!("rm -rf /")]);
+        assert_eq!(held.max_live_runs, None);
     }
 
     /// An empty choice is "the CLI's own model", which is no entry at all.

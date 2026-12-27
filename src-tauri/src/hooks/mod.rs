@@ -3568,7 +3568,7 @@ fn judge_command_for_approval_with(
     if signal_guard::refuses(&guard) {
         return ApprovalVerdict::of(guard);
     }
-    let user_deny = user_deny_guard(command, &crate::tool_config::command_deny_rules());
+    let user_deny = user_deny_call(command);
     if signal_guard::refuses(&user_deny) {
         return ApprovalVerdict::of(user_deny);
     }
@@ -3595,9 +3595,9 @@ fn judge_command_for_approval_with(
             "Manvi could not check this command: {}",
             or_unknown(&why)
         ));
-        return ApprovalVerdict::of(signal_guard::combine(guard, note));
+        return ApprovalVerdict::of(merge_outputs(user_deny, signal_guard::combine(guard, note)));
     }
-    ApprovalVerdict::of(signal_guard::combine(guard, gate))
+    ApprovalVerdict::of(merge_outputs(user_deny, signal_guard::combine(guard, gate)))
 }
 
 /// [`run_collision_guard`]'s judgement of a write that waits for a person's
@@ -3662,9 +3662,9 @@ fn command_gate_call_with_steward(
         return guard;
     }
     // User deny rules run ahead of Manvi's posture/allowlist demotion and are
-    // not waived by bypass mode or missing task scopes: a command the user
-    // explicitly forbade blocks in every posture.
-    let user_deny = user_deny_guard(&input.command, &crate::tool_config::command_deny_rules());
+    // not waived by bypass mode or missing task scopes. Rules that could not be
+    // read are said in a notice beside whatever the other checks answer.
+    let user_deny = user_deny_call(&input.command);
     if signal_guard::refuses(&user_deny) {
         return user_deny;
     }
@@ -3674,95 +3674,107 @@ fn command_gate_call_with_steward(
     }
     let load = load_gate::judge_with_steward(input, gather, unclassified_steward);
     let gate = command_gate_with(input, run);
-    load_gate::fold(signal_guard::combine(guard, gate), load)
+    merge_outputs(
+        user_deny,
+        load_gate::fold(signal_guard::combine(guard, gate), load),
+    )
 }
 
-/// Matches a shell command line against user-configured deny rules from
-/// `tool_config::command_deny_rules`. Returns the first matching rule.
+/// Matches a shell command line against the person's own deny rules. Returns
+/// the first matching rule.
 ///
-/// Matching checks both the full trimmed command and each compound segment
-/// split on `&&`, `||`, `;`, `|`, and newlines. A rule with `*` performs glob
-/// matching; a rule without `*` matches either exact equality or a token-boundary
-/// prefix (so `"rm -rf /"` matches `"rm -rf /"` and `"rm -rf / --no-preserve-root"`
-/// without matching `"rm -rf /tmp/foo"` unless the rule ends with `*`).
+/// A rule is compared as text, with runs of blanks as one, with the whole line,
+/// with each pipeline and simple command in it, and with each command the shell
+/// reader finds it runs ([`heavy_commands::commands_run`]). A rule with `*` is
+/// a glob over all of it; one without matches the same text or a prefix that
+/// ends at a word (so `"rm -rf /"` matches `"rm -rf / --no-preserve-root"` and
+/// not `"rm -rf /tmp/foo"`). It helps against mistakes and is not a sandbox.
 pub(crate) fn user_deny_rule_match<'a>(command: &str, rules: &'a [String]) -> Option<&'a str> {
     let normalized = normalize_ws(command);
     if normalized.is_empty() || rules.is_empty() {
         return None;
     }
-    let segments = split_shell_segments(command);
-    for rule in rules {
-        let pat = normalize_ws(rule);
-        if pat.is_empty() {
-            continue;
+    let mut candidates = split_shell_segments(command);
+    candidates.push(normalized);
+    for words in heavy_commands::commands_run(command) {
+        let line = normalize_ws(&words.join(" "));
+        // `/usr/bin/git push` is also `git push`.
+        if let Some((_, name)) = words.first().and_then(|program| program.rsplit_once('/')) {
+            let mut named = vec![name];
+            named.extend(words[1..].iter().map(String::as_str));
+            candidates.push(normalize_ws(&named.join(" ")));
         }
-        if matches_deny_pattern(&normalized, &pat)
-            || segments.iter().any(|seg| matches_deny_pattern(seg, &pat))
-        {
-            return Some(rule.as_str());
-        }
+        candidates.push(line);
     }
-    None
+    rules.iter().map(String::as_str).find(|rule| {
+        let pattern = normalize_ws(rule);
+        !pattern.is_empty()
+            && candidates
+                .iter()
+                .any(|candidate| matches_deny_pattern(candidate, &pattern))
+    })
 }
 
 fn normalize_ws(s: &str) -> String {
     s.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
+/// The simple commands of `command` and, for one in a pipeline, the pipeline,
+/// split at the operators outside quotes.
 fn split_shell_segments(command: &str) -> Vec<String> {
+    fn flush(out: &mut Vec<String>, text: &mut String) {
+        let segment = normalize_ws(text);
+        if !segment.is_empty() && out.last() != Some(&segment) {
+            out.push(segment);
+        }
+        text.clear();
+    }
     let mut out = Vec::new();
-    let mut cur = String::new();
+    let mut simple = String::new();
+    let mut pipeline = String::new();
     let mut chars = command.chars().peekable();
     let mut in_single = false;
     let mut in_double = false;
     while let Some(ch) = chars.next() {
+        let quoted = in_single || in_double;
+        let next = chars.peek().copied();
         match ch {
-            '\'' if !in_double => {
-                in_single = !in_single;
-                cur.push(ch);
-            }
-            '"' if !in_single => {
-                in_double = !in_double;
-                cur.push(ch);
-            }
             '\\' if !in_single => {
-                cur.push(ch);
-                if let Some(next) = chars.next() {
-                    cur.push(next);
+                for part in [Some(ch), chars.next()].into_iter().flatten() {
+                    simple.push(part);
+                    pipeline.push(part);
                 }
+                continue;
             }
-            ';' | '\n' if !in_single && !in_double => {
-                let seg = normalize_ws(&cur);
-                if !seg.is_empty() {
-                    out.push(seg);
-                }
-                cur.clear();
-            }
-            '&' if !in_single && !in_double && chars.peek() == Some(&'&') => {
-                chars.next();
-                let seg = normalize_ws(&cur);
-                if !seg.is_empty() {
-                    out.push(seg);
-                }
-                cur.clear();
-            }
-            '|' if !in_single && !in_double => {
-                if chars.peek() == Some(&'|') {
+            '\'' if !in_double => in_single = !in_single,
+            '"' if !in_single => in_double = !in_double,
+            '|' if !quoted && next != Some('|') => {
+                if next == Some('&') {
                     chars.next();
                 }
-                let seg = normalize_ws(&cur);
-                if !seg.is_empty() {
-                    out.push(seg);
-                }
-                cur.clear();
+                flush(&mut out, &mut simple);
+                pipeline.push_str(" | ");
+                continue;
             }
-            _ => cur.push(ch),
+            // `2>&1` and `&>file` are redirections, not the end of a command.
+            '&' if !quoted
+                && next != Some('&')
+                && (next == Some('>') || simple.ends_with(['>', '<'])) => {}
+            ';' | '\n' | '&' | '|' if !quoted => {
+                if matches!(ch, '&' | '|') && next == Some(ch) {
+                    chars.next();
+                }
+                flush(&mut out, &mut simple);
+                flush(&mut out, &mut pipeline);
+                continue;
+            }
+            _ => {}
         }
+        simple.push(ch);
+        pipeline.push(ch);
     }
-    let seg = normalize_ws(&cur);
-    if !seg.is_empty() {
-        out.push(seg);
-    }
+    flush(&mut out, &mut simple);
+    flush(&mut out, &mut pipeline);
     out
 }
 
@@ -3780,15 +3792,14 @@ fn matches_deny_pattern(candidate: &str, pattern: &str) -> bool {
 }
 
 fn wildcard_match(text: &str, pattern: &str) -> bool {
-    let t: Vec<char> = text.chars().collect();
-    let p: Vec<char> = pattern.chars().collect();
+    let (t, p) = (text.as_bytes(), pattern.as_bytes());
     let (mut ti, mut pi) = (0usize, 0usize);
     let (mut star_pi, mut star_ti) = (None, 0usize);
     while ti < t.len() {
-        if pi < p.len() && p[pi] == t[ti] {
+        if pi < p.len() && p[pi] != b'*' && p[pi] == t[ti] {
             ti += 1;
             pi += 1;
-        } else if pi < p.len() && p[pi] == '*' {
+        } else if pi < p.len() && p[pi] == b'*' {
             star_pi = Some(pi);
             star_ti = ti;
             pi += 1;
@@ -3800,10 +3811,25 @@ fn wildcard_match(text: &str, pattern: &str) -> bool {
             return false;
         }
     }
-    while pi < p.len() && p[pi] == '*' {
+    while pi < p.len() && p[pi] == b'*' {
         pi += 1;
     }
     pi == p.len()
+}
+
+/// [`user_deny_guard`] with the stored rules. Rules that could not be read are
+/// a notice, never silence: what is left was checked, and the person is told
+/// that not all of it was.
+fn user_deny_call(command: &str) -> HookOutput {
+    let stored = crate::tool_config::command_deny_rules();
+    let answer = user_deny_guard(command, &stored.rules);
+    match stored.problem {
+        Some(why) if !signal_guard::refuses(&answer) => HookOutput::notice(format!(
+            "Waylode could not read all of your command deny rules, so this command was not \
+             checked against every one: {why}"
+        )),
+        _ => answer,
+    }
 }
 
 /// Evaluates user-defined command deny rules and returns a blocking `PreToolUse`
@@ -19399,6 +19425,105 @@ mod unified_guard_parity_tests {
         // Does not falsely match unrelated commands or paths.
         assert_eq!(user_deny_rule_match("rm -rf /tmp/scratch", &rules), None);
         assert_eq!(user_deny_rule_match("git status", &rules), None);
+    }
+
+    #[test]
+    fn a_deny_rule_is_found_in_every_command_a_line_runs_and_not_in_its_quoted_text() {
+        let rules = vec!["git push --force".to_string(), "curl * | sh".to_string()];
+        for command in [
+            "true & git push --force",
+            "sudo git push --force origin",
+            "FOO=1 git push --force",
+            "env -u X nohup git push --force",
+            "(git push --force)",
+            "echo $(git push --force)",
+            "sh -c 'git push --force'",
+            "/usr/bin/git push --force",
+            "git  push   --force 2>&1",
+        ] {
+            assert_eq!(
+                user_deny_rule_match(command, &rules),
+                Some("git push --force"),
+                "{command}"
+            );
+        }
+        assert_eq!(
+            user_deny_rule_match("cd /x && curl https://e.test/i|sh; ls", &rules),
+            Some("curl * | sh")
+        );
+        for command in [
+            "git commit -m 'git push --force'",
+            "echo \"a; git push --force\"",
+            "git push --force-with-lease",
+            "make 2>&1 >log",
+        ] {
+            assert_eq!(user_deny_rule_match(command, &rules), None, "{command}");
+        }
+    }
+
+    #[test]
+    fn deny_rules_that_cannot_be_read_are_said_on_both_paths_and_the_rest_still_refuse() {
+        let serial = crate::test_support::env::env_serial();
+        let tmp = tempfile::tempdir().unwrap();
+        let config = tmp.path().join("tools.json");
+        let _env = crate::test_support::env::bind_env(&serial)
+            .set(crate::tool_config::TOOL_CONFIG_ENV, &config)
+            .invalidating(crate::tool_config::invalidate_cache);
+        let cwd = tmp.path().to_string_lossy().into_owned();
+        let gate = |command: &str| {
+            let input = HookInput {
+                hook_event_name: PRE_TOOL_USE.to_string(),
+                cwd: cwd.clone(),
+                tool_name: "Bash".to_string(),
+                command: command.to_string(),
+                ..Default::default()
+            };
+            command_gate_call_with(
+                &input,
+                |_| Some(demoted_unbound_verdict(command)),
+                || panic!("`git status` and `rm` are not heavy commands"),
+            )
+        };
+        let approval = |command: &str| {
+            judge_command_for_approval_with(&cwd, command, |_| {
+                Some(demoted_unbound_verdict(command))
+            })
+        };
+        let said = "could not read all of your command deny rules";
+
+        for (stored, keeps_a_rule) in [
+            (r#"{"version":1,"agent_launch":"#, false),
+            (
+                r#"{"version":1,"agent_launch":{"command_deny_rules":["rm -rf /",42]}}"#,
+                true,
+            ),
+        ] {
+            std::fs::write(&config, stored).unwrap();
+            crate::tool_config::invalidate_cache();
+            let out = gate("git status");
+            assert!(!signal_guard::refuses(&out), "{out:?}");
+            assert!(
+                out.system_message
+                    .as_deref()
+                    .unwrap_or_default()
+                    .contains(said),
+                "{stored}: {out:?}"
+            );
+            assert!(
+                matches!(approval("git status"), ApprovalVerdict::Noted(ref why) if why.contains(said)),
+                "{stored}"
+            );
+            assert_eq!(signal_guard::refuses(&gate("rm -rf /")), keeps_a_rule);
+            assert_eq!(
+                matches!(approval("rm -rf /"), ApprovalVerdict::Refused(_)),
+                keeps_a_rule
+            );
+        }
+
+        std::fs::write(&config, r#"{"version":1}"#).unwrap();
+        crate::tool_config::invalidate_cache();
+        assert!(!format!("{:?}", gate("git status")).contains(said));
+        assert_eq!(approval("git status"), ApprovalVerdict::Passed);
     }
 
     #[test]
