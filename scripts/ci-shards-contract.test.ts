@@ -7,7 +7,7 @@ import { tmpdir } from "node:os";
 import nodePath from "node:path";
 import { fileURLToPath } from "node:url";
 import { afterEach, describe, expect, it } from "vitest";
-import { parseWorkflowYaml } from "./check-workflows.mjs";
+import { buildsOnly, parseWorkflowYaml } from "./check-workflows.mjs";
 import { REQUIRED_WORKFLOW_JOBS } from "./release-state.mjs";
 
 /**
@@ -42,6 +42,34 @@ const BUILD_SCRIPT = "bash scripts/ci-linux-rust-build.sh";
 type Node = { kind: string; value?: string } | Map<string, unknown> | unknown[] | undefined;
 const field = (node: unknown, key: string): Node => (node instanceof Map ? (node.get(key) as Node) : undefined);
 const text = (node: Node): string => (node && !Array.isArray(node) && !(node instanceof Map) ? (node.value ?? "") : "");
+/** A folder as a workflow spells it, when it is src-tauri itself. */
+const SRC_TAURI = /^(\.\/|\$\{\{ github\.workspace \}\}\/|\$GITHUB_WORKSPACE\/)?src-tauri\/?$/;
+const workingDirectory = (node: unknown): string => text(field(node, "working-directory"));
+
+/**
+ * A step's commands, one at a time, each with whether it runs from src-tauri:
+ * by `working-directory`, or after a `cd` there on its line or an earlier one.
+ * A `cd` inside a parenthesis ends with its line. Leaving again is not followed,
+ * so the rule can only ask for more than a step needs.
+ */
+function stepCommands(script: string, startsThere: boolean): { command: string; inSrcTauri: boolean }[] {
+  const commands: { command: string; inSrcTauri: boolean }[] = [];
+  let there = startsThere;
+  for (const line of script.replace(/\\\n\s*/g, " ").split("\n")) {
+    const code = line.replace(/(^|\s)#.*$/, "");
+    let onLine = there;
+    for (const command of code.split(/&&|\|\||;|\|/)) {
+      const to = /(?:^|\(|\bthen\s|\bdo\s)\s*(?:cd|pushd)\s+["']?([^"'\s)]+)/.exec(command)?.[1];
+      if (to && SRC_TAURI.test(to)) {
+        onLine = true;
+        if (!code.trim().startsWith("(")) there = true;
+      }
+      commands.push({ command, inSrcTauri: onLine });
+    }
+  }
+  return commands;
+}
+
 const envOf = (node: unknown): Map<string, string> => {
   const env = field(node, "env");
   return new Map(env instanceof Map ? [...env].map(([key, value]) => [key, text(value as Node)]) : []);
@@ -52,10 +80,15 @@ const envOf = (node: unknown): Map<string, string> => {
  * alone ("lib"), more test programs than that ("suite"), or neither. A build of
  * one named test, example, binary or bench, and a doctest run, are neither: none
  * of them compiles the library's test harness beside the library.
+ * `inSrcTauri` says the command runs from that folder, where cargo needs no
+ * `--manifest-path` to mean that package.
  */
-function testBuild(command: string): "lib" | "suite" | null {
-  const cargo = /\bcargo (test|nextest (?:run|list|archive)|llvm-cov)\b(.*)$/.exec(command);
-  if (!cargo || !/--manifest-path[ =]src-tauri\/Cargo\.toml\b/.test(cargo[2])) return null;
+function testBuild(command: string, inSrcTauri: boolean): "lib" | "suite" | null {
+  const cargo = /\bcargo (?:\+\S+ )?(test|nextest (?:run|list|archive)|llvm-cov)\b(.*)$/.exec(command);
+  if (!cargo) return null;
+  const manifest = /--manifest-path[ =](\S+)/.exec(cargo[2])?.[1];
+  if (manifest ? !/^(\.\/)?src-tauri\/Cargo\.toml$/.test(manifest) && !(inSrcTauri && manifest === "Cargo.toml") : !inSrcTauri) return null;
+  if (cargo[1] === "llvm-cov" && /^\s+(clean|report|show-env)\b/.test(cargo[2])) return null;
   const args = cargo[2].split(" -- ")[0];
   if (/--archive-file\b/.test(args) && cargo[1] === "nextest run") return null;
   if (/--(doc|test|example|bin|bench)\b/.test(args)) return null;
@@ -88,11 +121,12 @@ export function linuxBuildProblems(workflows: Record<string, string>): string[] 
         // A preparing step counts only when nothing can switch it off on Linux.
         const always = ["", "${{ !cancelled() }}", "${{ !cancelled() && runner.os == 'Linux' }}"].includes(condition);
         const env = envOf(step);
-        for (const line of text(field(step, "run")).replace(/\\\n\s*/g, " ").split("\n")) {
-          if (line.trim().startsWith("#")) continue;
-          const scripted = line.includes(BUILD_SCRIPT);
+        const directory =
+          workingDirectory(step) || workingDirectory(field(field(job, "defaults"), "run")) || workingDirectory(field(field(root, "defaults"), "run"));
+        for (const { command, inSrcTauri } of stepCommands(text(field(step, "run")), SRC_TAURI.test(directory))) {
+          const scripted = command.includes(BUILD_SCRIPT);
           if (scripted && always) room = true;
-          const build = testBuild(line);
+          const build = testBuild(command, inSrcTauri);
           if (!build) continue;
           if (!room) problems.push(`${where}: builds src-tauri's tests on Linux without ${BUILD_SCRIPT} before it`);
           if (build === "lib") {
@@ -175,8 +209,8 @@ export function shardProblems(ci: string, nextest: string): string[] {
   // The completeness job never skips on its own: a skipped job reads as a pass to release-state.mjs.
   if (/^    if:/m.test(complete)) problems.push("rust-test-complete has a job-level `if`, which can skip it and leave the run green");
 
-  // A `--no-run` line only builds, so it has no test threads to bound.
-  for (const line of ci.split("\n").filter((l) => /\bcargo test --manifest-path src-tauri\/Cargo\.toml --locked/.test(l) && !/--no-run\b/.test(l))) {
+  // A line that only builds has no test threads to bound.
+  for (const line of ci.split("\n").filter((l) => /\bcargo test --manifest-path src-tauri\/Cargo\.toml --locked/.test(l) && !buildsOnly(l))) {
     if (!line.includes("--test-threads=1")) problems.push("a `cargo test` gate line lost `--test-threads=1`");
   }
 
@@ -483,6 +517,28 @@ describe("Linux builds of src-tauri's tests", () => {
     }
     has(added("cargo test --manifest-path src-tauri/Cargo.toml --lib"), "without bash scripts/ci-linux-rust-build.sh");
     expect(added("cargo test --manifest-path src-tauri/Cargo.toml --locked --test gtk_runtime")).toEqual([]);
+  });
+  it("sees a build run from inside src-tauri, and each command of a line", () => {
+    const job = (step: string, top = "") =>
+      linuxBuildProblems({ "new.yml": `jobs:\n  fresh:\n    runs-on: ubuntu-latest\n${top}    steps:\n      - name: Test\n${step}\n` });
+    const unprepared = "without bash scripts/ci-linux-rust-build.sh";
+    has(job("        run: cd src-tauri && cargo test --locked"), unprepared);
+    has(job("        run: (cd ./src-tauri && cargo nextest run)"), unprepared);
+    has(job("        run: |\n          cd src-tauri\n          cargo test"), unprepared);
+    has(job("        working-directory: src-tauri\n        run: cargo test"), unprepared);
+    has(job("        run: cargo test", "    defaults:\n      run:\n        working-directory: src-tauri\n"), unprepared);
+    has(job("        run: cd src-tauri && cargo +nightly test --manifest-path Cargo.toml"), unprepared);
+    // A second command does not hide behind a narrower first one, nor behind a comment.
+    has(job("        run: cargo test --manifest-path src-tauri/Cargo.toml --test one && cargo test --manifest-path src-tauri/Cargo.toml"), unprepared);
+    has(job("        run: cargo test --manifest-path src-tauri/Cargo.toml # --test one"), unprepared);
+    for (const other of [
+      "        run: cd src-tauri/crates && cargo test",
+      "        working-directory: src-tauri/crates/waylode-protocol\n        run: cargo test",
+      "        run: |\n          (cd src-tauri && cargo llvm-cov clean --workspace)\n          cargo test --manifest-path crates/waylode-term/Cargo.toml",
+      "        run: |\n          (cd src-tauri && true)\n          cargo test",
+    ]) {
+      expect(job(other), other).toEqual([]);
+    }
   });
   it("rejects a unit test build in another environment than the run", () => {
     has(

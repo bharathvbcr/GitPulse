@@ -40,9 +40,11 @@ jobs:
     # lib suite is now ~11,300 tests (51 min on the 3bfb3b8b0 run, after a
     # ~13 min cold build); src-tauri's integration tests add ~14 min, the
     # waylode-worktree crate ~5 min, and the 3 GB Rust cache save in the post
-    # step ~2.4 min, all inside this limit. 150 leaves ~60 min over the slowest
-    # green run; the runner maximum is 360.
-    timeout-minutes: 150
+    # step ~2.4 min.
+    # By 2026-12-26 green runs took 87-115 min and a red one that ran to its end
+    # 132 (run 52009531006), too close to the 150 this limit was. 210 leaves
+    # ~95 min over the slowest green run; the runner maximum is 360.
+    timeout-minutes: 210
     steps:
       - name: Checkout Repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7

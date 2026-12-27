@@ -50,6 +50,16 @@ export const INSTALL_HINT =
   "https://github.com/rhysd/actionlint/blob/main/docs/install.md";
 
 /**
+ * Whether a workflow line runs `cargo test` only to build: one command, ending
+ * in `--no-run`. A second command or a comment on the line could hide a run.
+ *
+ * @param {string} line
+ */
+export function buildsOnly(line) {
+  return /^\s*(?:run: )?(?:bash scripts\/ci-linux-rust-build\.sh )?cargo test [^&|;#]* --no-run\s*$/.test(line);
+}
+
+/**
  * Workflow files actionlint is expected to cover, so an empty directory is
  * reported as a failure rather than silently passing with nothing checked.
  *
