@@ -1816,8 +1816,10 @@ fn may_use_shims(repo_path: &Path) -> bool {
 }
 
 fn settle_and_log(trusted: &TrustedRepoRoot) -> Result<(), HooksProblem> {
-    let hook = crate::workbench::claude_hook::for_collision_guard("codex");
-    match settle_hooks_folder(trusted, hook.binary()) {
+    let hook = claude_hook::identified_binary()
+        .inspect_err(|why| log::warn!(target: "hooks", "no waylode-hook to name: {why}"))
+        .ok();
+    match settle_hooks_folder(trusted, hook.as_deref()) {
         Ok(None) => Ok(()),
         Ok(Some(done)) => {
             log::info!(target: "hooks", "{done}");
@@ -3419,6 +3421,11 @@ mod tests {
         let env = crate::test_support::env::bind_env(&serial).set("WAYLODE_HOOK_PATH", &slow);
         let problem = settle_hooks_folder(&trusted, None).unwrap_err();
         assert!(matches!(problem, HooksProblem::NotNow(_)), "{problem:?}");
+        // Nor are the files written to name it before it has said what it is.
+        let before = std::fs::read(folder.join("pre-commit")).unwrap();
+        let problem = settle_and_log(&trusted).unwrap_err();
+        assert!(matches!(problem, HooksProblem::NotNow(_)), "{problem:?}");
+        assert_eq!(std::fs::read(folder.join("pre-commit")).unwrap(), before);
         drop(env);
     }
 

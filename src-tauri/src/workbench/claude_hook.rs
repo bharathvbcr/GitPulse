@@ -274,6 +274,24 @@ fn identified(path: &Path) -> Result<(), String> {
     }
 }
 
+/// [`identified`] for an agent's terminal: a program that could not be asked, as
+/// on a busy machine, is used all the same. It is the one at the place Waylode
+/// names, and without it the agent would run unchecked until it ends.
+fn not_another_program(path: &Path) -> Result<(), String> {
+    match ask(path) {
+        Asked::Hook { .. } => Ok(()),
+        Asked::NotTheHook(why) => Err(why.to_owned()),
+        Asked::NoAnswer(why) => {
+            log::warn!(
+                target: "workbench",
+                "{} did not say what it is ({why}); an agent's terminal uses it all the same",
+                path.display()
+            );
+            Ok(())
+        }
+    }
+}
+
 /// Why the file at `path` cannot be the hook, `identify` having the last word.
 fn unusable(path: &Path, identify: impl Fn(&Path) -> Result<(), String>) -> Option<String> {
     if !path.is_absolute() {
@@ -288,17 +306,10 @@ fn unusable(path: &Path, identify: impl Fn(&Path) -> Result<(), String>) -> Opti
 /// The hook binary: `WAYLODE_HOOK_PATH` (or legacy `GITPULSE_HOOK_PATH`), else
 /// the one beside this executable (the app bundle's `Contents/MacOS`, or
 /// `target/<profile>` in development) — the way the app finds `waylode-mcp`.
-/// It counts only at an absolute path and once it has identified itself.
+/// It counts only at an absolute path and once `identify` accepts it.
 /// An explicit path that does not ends the search rather than falling through to
 /// a different binary than the one asked for.
-pub(crate) fn resolve_binary(
-    explicit: Option<&Path>,
-    exe: Option<&Path>,
-) -> Result<PathBuf, String> {
-    resolve_binary_by(explicit, exe, identified)
-}
-
-fn resolve_binary_by(
+fn resolve_binary(
     explicit: Option<&Path>,
     exe: Option<&Path>,
     identify: impl Fn(&Path) -> Result<(), String>,
@@ -328,6 +339,17 @@ fn resolve_binary_by(
         None => Ok(path),
         Some(why) => Err(format!("{HOOK_NAME} at {} {why}", path.display())),
     }
+}
+
+/// The hook binary, once it has said what it is.
+pub(crate) fn identified_binary() -> Result<PathBuf, String> {
+    binary_by(identified)
+}
+
+fn binary_by(identify: impl Fn(&Path) -> Result<(), String>) -> Result<PathBuf, String> {
+    let explicit = explicit_binary();
+    let exe = std::env::current_exe().ok();
+    resolve_binary(explicit.as_deref(), exe.as_deref(), identify)
 }
 
 /// Whether there is a program where the hook is looked for that may yet be it:
@@ -386,16 +408,18 @@ pub(crate) fn collision_guard_transport(provider: &str) -> Option<CollisionGuard
     }
 }
 
-/// Resolves the `waylode-hook` binary for any provider supported by
-/// [`collision_guard_transport`] (Claude Code, Cursor, Antigravity, Codex,
-/// Gemini CLI, and OpenCode).
+/// Resolves the `waylode-hook` binary for the terminal of any provider supported
+/// by [`collision_guard_transport`] (Claude Code, Cursor, Antigravity, Codex,
+/// Gemini CLI, and OpenCode). A program that gave no answer is used
+/// ([`not_another_program`]).
+///
+/// A missing binary is logged here, once per launch, because nothing else
+/// will say so: the launch proceeds and the agent runs ungated.
 pub(crate) fn for_collision_guard(provider: &str) -> HookInjection {
     if collision_guard_transport(provider).is_none() {
         return HookInjection::NotApplicable;
     }
-    let explicit = explicit_binary();
-    let exe = std::env::current_exe().ok();
-    let decision = decide(resolve_binary(explicit.as_deref(), exe.as_deref()));
+    let decision = decide(binary_by(not_another_program));
     if let HookInjection::BinaryMissing(reason) = &decision {
         log::warn!(
             target: "workbench",
@@ -405,25 +429,24 @@ pub(crate) fn for_collision_guard(provider: &str) -> HookInjection {
     decision
 }
 
-/// What `provider`'s launch does about the Claude `--settings` hook. Only
-/// Claude Code accepts inline `--settings` hooks on the CLI; other providers
-/// use [`for_collision_guard`].
-///
-/// A missing binary is logged here, once per launch, because nothing else
-/// will say so: the launch proceeds and the agent runs ungated.
+/// What `provider`'s chat thread does about the Claude `--settings` hook. Only
+/// Claude Code accepts inline `--settings` hooks on the CLI. The binary has to
+/// have said what it is: without it a thread starts only where a person approves
+/// the agent's steps, and it says so.
+#[cfg(any(feature = "gui", test))]
 pub(crate) fn for_launch(provider: &str) -> HookInjection {
     if provider != "claude" {
         return HookInjection::NotApplicable;
     }
-    for_collision_guard(provider)
+    decide(identified_binary())
 }
 
-/// [`for_launch`] for a start that has already looked for the collision guard's
-/// binary, so that a program slow to answer is asked once.
+/// The Claude `--settings` hook for a terminal whose start has already looked for
+/// the collision guard's binary, so that a program slow to answer is asked once.
 pub(crate) fn launch_from(provider: &str, found: &HookInjection) -> HookInjection {
     match found {
         _ if provider != "claude" => HookInjection::NotApplicable,
-        HookInjection::NotApplicable => for_launch(provider),
+        HookInjection::NotApplicable => for_collision_guard(provider),
         found => found.clone(),
     }
 }
@@ -1182,9 +1205,8 @@ mod tests {
     fn the_binary_is_found_beside_the_app_and_a_missing_one_says_where_it_looked() {
         let dir = temp("binary");
         // Where it is looked for; what it has to say is tested on its own.
-        let found = |explicit: Option<&Path>, exe: Option<&Path>| {
-            resolve_binary_by(explicit, exe, |_| Ok(()))
-        };
+        let found =
+            |explicit: Option<&Path>, exe: Option<&Path>| resolve_binary(explicit, exe, |_| Ok(()));
         let exe = dir.join("waylode");
         let hook_path = dir.join(if cfg!(windows) {
             "waylode-hook.exe"
@@ -1227,7 +1249,10 @@ mod tests {
         };
         let hook = dir.join("waylode-hook");
         crate::test_support::write_hook_stand_in(&hook);
-        assert_eq!(resolve_binary(Some(&hook), None), Ok(hook.clone()));
+        assert_eq!(
+            resolve_binary(Some(&hook), None, identified),
+            Ok(hook.clone())
+        );
         assert!(names_this_hook(crate::hooks::identity().as_bytes()));
 
         for (name, body) in [
@@ -1237,10 +1262,10 @@ mod tests {
             ("broken", "#!/nonexistent/interpreter\n"),
         ] {
             let path = named(name, body);
-            let why = resolve_binary(Some(&path), None).expect_err(name);
+            let why = resolve_binary(Some(&path), None, identified).expect_err(name);
             assert!(why.contains("WAYLODE_HOOK_PATH"), "{name}: {why}");
         }
-        let why = resolve_binary(Some(Path::new("waylode-hook")), None).unwrap_err();
+        let why = resolve_binary(Some(Path::new("waylode-hook")), None, identified).unwrap_err();
         assert!(why.contains("not an absolute path"), "{why}");
 
         // A run that gave no answer is asked again, the file unchanged.
@@ -1262,7 +1287,36 @@ mod tests {
 
         // Replaced, so asked again.
         std::fs::write(&hook, "#!/bin/sh\n").unwrap();
-        assert!(resolve_binary(Some(&hook), None).is_err());
+        assert!(resolve_binary(Some(&hook), None, identified).is_err());
+    }
+
+    /// A busy machine does not take the checks from an agent's terminal. A chat
+    /// thread says that it has none instead.
+    #[cfg(unix)]
+    #[test]
+    fn a_terminal_keeps_the_hook_when_the_program_gives_no_answer() {
+        let dir = temp("no-answer");
+        let at = |name: &str, body: &str| {
+            crate::test_support::write_path_stub(&dir, name, body, "");
+            dir.join(name)
+        };
+        let killed = at("killed", "#!/bin/sh\nkill -9 $$\n");
+        let other = at("other", "#!/bin/sh\necho 'other-tool 1.0'\n");
+        let serial = crate::test_support::env::env_serial();
+        let mut env = crate::test_support::env::bind_env(&serial)
+            .remove("GITPULSE_HOOK_PATH")
+            .set("WAYLODE_HOOK_PATH", &killed);
+        let found = for_collision_guard("claude");
+        assert_eq!(found, HookInjection::Inject(killed.clone()));
+        assert_eq!(launch_from("claude", &found), found);
+        assert_eq!(for_collision_guard("codex"), found);
+        assert!(for_launch("claude").binary().is_none());
+        assert!(identified_binary().is_err());
+
+        // One that answers as something else is not used.
+        env = env.set("WAYLODE_HOOK_PATH", &other);
+        assert!(for_collision_guard("claude").binary().is_none());
+        drop(env);
     }
 
     #[test]

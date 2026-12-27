@@ -583,6 +583,42 @@ fn a_state_file_that_never_settles_is_an_error() {
     assert_eq!(found.unwrap_err().code, "state_path_changed");
 }
 
+/// Windows answers with a name of its own for a file that is deleted while its path
+/// is resolved. That file is gone; the next look says what is there now. A path that
+/// only looks similar is outside the repository like any other.
+#[cfg(windows)]
+#[test]
+fn a_state_file_deleted_while_windows_resolves_it_is_absent() {
+    let (_dir, repo) = repo_dir();
+    drop(open(&ledger_path(&repo)).unwrap());
+    let shm = ledger_path(&repo).with_extension("sqlite-shm");
+    let check = |answer: &str| {
+        std::fs::write(&shm, b"").unwrap();
+        checked_state_file_metadata_with(&shm, Some(Path::new(&repo)), |path| {
+            std::fs::remove_file(path).unwrap();
+            Ok(answer.into())
+        })
+    };
+    for gone in [
+        r"\\?\C:\$Extend\$Deleted\000500000000B31853FE9168",
+        r"\\?\Volume{00000000-0000-0000-0000-000000000001}\$Extend\$Deleted\0005",
+    ] {
+        assert!(check(gone).unwrap().is_none(), "{gone}");
+    }
+    for outside in [
+        r"\\?\C:\elsewhere\$Extend\$Deleted\0005",
+        r"\\?\C:\$Extend\$Deleted",
+        r"\\?\C:\$Extend\$Deleted\0005\below",
+        r"\\?\C:\$Extend\other\0005",
+    ] {
+        assert_eq!(
+            check(outside).unwrap_err().code,
+            "state_path_escape",
+            "{outside}"
+        );
+    }
+}
+
 /// Several writers meeting a ledger that does not exist yet all open it. The
 /// journal-mode switch to WAL can answer `database is locked` at once, without
 /// consulting the busy handler, when another connection is switching the same

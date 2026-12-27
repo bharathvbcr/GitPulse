@@ -122,6 +122,9 @@ jobs:
     # 66m18s. 120 minutes left 17% headroom over the slower run; 180 leaves 80%.
     # The limit is a ceiling, not a target.
     timeout-minutes: 180
+    # No debug info, as in ci.yml: less memory and disk for the same tests.
+    env:
+      CARGO_PROFILE_DEV_DEBUG: "0"
     steps:
       # Checked out by tag name, exactly as these steps were when they were part
       # of preflight, and then compared with the commit preflight identified, so
@@ -330,6 +333,21 @@ jobs:
 
       - name: Terminal State Crate Tests
         run: cargo test --manifest-path src-tauri/crates/waylode-vt/Cargo.toml --locked --no-fail-fast -- --test-threads=1
+
+      # One after the other, each with its own step and time stamps: built in
+      # one go, rustc compiled the library and its test harness side by side and
+      # runners were lost mid-build. See scripts/ci-linux-rust-build.sh.
+      - name: Build the library's unit tests first
+        shell: bash
+        env:
+          WAYLODE_SIDECAR_VERIFYING_KEYS: ${{ vars.WAYLODE_SIDECAR_VERIFYING_KEYS }}
+        run: bash scripts/ci-linux-rust-build.sh cargo test --manifest-path src-tauri/Cargo.toml --locked --lib --no-run
+
+      - name: Build the rest of the test suite
+        shell: bash
+        env:
+          WAYLODE_SIDECAR_VERIFYING_KEYS: ${{ vars.WAYLODE_SIDECAR_VERIFYING_KEYS }}
+        run: bash scripts/ci-linux-rust-build.sh cargo test --manifest-path src-tauri/Cargo.toml --locked --no-run
 
       - name: Rust Unit & Integration Tests
         # Match ci.yml: --locked refuses a lockfile the tree would rewrite,
