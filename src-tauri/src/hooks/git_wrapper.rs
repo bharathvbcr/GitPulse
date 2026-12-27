@@ -189,11 +189,12 @@ pub fn parse_commit_invocation(args: &[OsString]) -> Option<Vec<OsString>> {
 mod unix_impl {
     use super::*;
     use crate::engine::provenance::{SessionEpisodeNote, SESSION_NOTES_REF};
+    use crate::procguard::LockedSpawn;
     use std::ffi::CString;
     use std::io::Write;
     use std::os::unix::ffi::{OsStrExt, OsStringExt};
     use std::os::unix::process::ExitStatusExt;
-    use std::process::{Command, Stdio};
+    use std::process::Command;
 
     /// Runs the PATH `git` wrapper if this process was invoked as `git` or
     /// `waylode-hook git-wrapper`. Returns `None` for normal hook invocations.
@@ -262,10 +263,7 @@ mod unix_impl {
         let status = Command::new(&real)
             .args(args)
             .env(ACTIVE_ENV, "1")
-            .stdin(Stdio::inherit())
-            .stdout(Stdio::inherit())
-            .stderr(Stdio::inherit())
-            .status();
+            .status_locked();
 
         let status = match status {
             Ok(status) => status,
@@ -309,10 +307,7 @@ mod unix_impl {
             .args(repo_global_args)
             .args(args)
             .env(ACTIVE_ENV, "1")
-            .stdin(Stdio::null())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::null())
-            .output()
+            .output_locked()
             .ok()?;
         if !output.status.success() {
             return None;
@@ -378,10 +373,7 @@ mod unix_impl {
             .args(repo_global_args)
             .args(["notes", &ref_arg, "add", "-f", "-m", &payload, commit_sha])
             .env(ACTIVE_ENV, "1")
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::piped())
-            .output();
+            .output_locked();
 
         let needs_identity_retry = match out {
             Ok(ref o) if o.status.success() => return,
@@ -411,10 +403,7 @@ mod unix_impl {
                     commit_sha,
                 ])
                 .env(ACTIVE_ENV, "1")
-                .stdin(Stdio::null())
-                .stdout(Stdio::null())
-                .stderr(Stdio::null())
-                .status();
+                .output_locked();
         }
     }
 
