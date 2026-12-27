@@ -935,6 +935,63 @@ fn a_command_is_judged_once() {
     assert_eq!(std::env::split_paths(&child).next(), Some(bin));
 }
 
+/// So does one whose environment was cut down to what is allowed, npm's for example. The
+/// inherited `PATH` is allowed as well, and the one that was judged takes its place.
+#[test]
+fn a_restricted_command_is_judged_once() {
+    let disk = Disk::new();
+    main_checkout(&disk.at("repo"));
+    let (repo, home, bin) = (disk.at("repo"), disk.at("home"), disk.at("usr/bin"));
+    let tools = disk.at("repo/tools");
+    tool_in(&tools);
+    tool_in(&bin);
+    let path = std::env::join_paths([&tools, &bin]).unwrap();
+    let home = Some(home.as_os_str());
+    for name in ["Path", "PATH"] {
+        let source = PathSource::Inherited;
+        let mut cmd =
+            build_capture_command_in(TOOL, &[], Some(&repo), &[], Some(&path), home, source);
+        super::env::restrict_env_to_allowlist(&mut cmd, [(name.into(), path.clone())], home);
+        let (again, ()) = disk::counted(Path::new(""), || {
+            default_child_path_with_env(&mut cmd, Some(&path), home)
+        });
+        assert_eq!(again, 0, "{name}");
+        let child = cmd.get_envs().find(|(name, _)| *name == "PATH");
+        let child = child.and_then(|(_, value)| value).expect("a PATH");
+        let folders: Vec<PathBuf> = std::env::split_paths(child).collect();
+        assert!(folders.contains(&bin), "{folders:?}");
+        assert!(!folders.contains(&tools), "{folders:?}");
+    }
+}
+
+/// An inherited `PATH` with no judged one beside it does not pass for one, however this
+/// process has it spelled.
+#[cfg(windows)]
+#[test]
+fn an_inherited_path_is_still_judged() {
+    let disk = Disk::new();
+    main_checkout(&disk.at("repo"));
+    let (tools, bin) = (disk.at("repo/tools"), disk.at("usr/bin"));
+    tool_in(&tools);
+    tool_in(&bin);
+    let path = std::env::join_paths([&tools, &bin]).unwrap();
+    let home = disk.at("home");
+    for name in ["Path", "PATH", "path"] {
+        let mut cmd = std::process::Command::new(bin.join(tool_file()));
+        cmd.current_dir(disk.at("repo"));
+        let inherited = [(name.into(), path.clone())];
+        super::env::restrict_env_to_allowlist(&mut cmd, inherited, Some(home.as_os_str()));
+        default_child_path_with_env(&mut cmd, Some(&path), Some(home.as_os_str()));
+        let mut paths = cmd
+            .get_envs()
+            .filter(|(name, _)| name.eq_ignore_ascii_case("PATH"));
+        let child = paths.next().and_then(|(_, value)| value).expect("a PATH");
+        let folders: Vec<PathBuf> = std::env::split_paths(child).collect();
+        assert_eq!(folders, std::slice::from_ref(&bin), "{name}");
+        assert_eq!(paths.count(), 0, "{name}");
+    }
+}
+
 /// Once a folder was judged, every later question opens it one time to see that it is
 /// still the same. That is what a longer `PATH` adds to each start.
 #[test]

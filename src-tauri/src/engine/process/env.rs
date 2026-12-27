@@ -1632,6 +1632,14 @@ pub(super) fn restrict_env_to_allowlist_plus<I>(
             scrubbed_env_allows(name) || also_allowed.iter().any(|n| n == name)
         });
         if allowed && !removed.contains(&key) {
+            // An inherited `PATH` is one that nobody has judged. The runner knows a judged
+            // one by the name in capitals, so on Windows this one keeps the system's.
+            let raw_path = cfg!(windows) && key.eq_ignore_ascii_case("PATH");
+            let key = if raw_path {
+                OsString::from("Path")
+            } else {
+                key
+            };
             cmd.env(key, value);
         }
     }
@@ -1639,6 +1647,9 @@ pub(super) fn restrict_env_to_allowlist_plus<I>(
         cmd.env(HOME_ENV_VAR, home);
     }
     for (key, value) in explicit {
+        // Windows knows a variable in any case and keeps the name it was first set by:
+        // without this, the builder's `PATH` would be stored as the inherited `Path`.
+        cmd.env_remove(&key);
         cmd.env(key, value);
     }
 }
