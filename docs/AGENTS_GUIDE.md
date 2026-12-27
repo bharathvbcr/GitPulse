@@ -217,6 +217,15 @@ Two agents editing one file in different worktrees is the case Waylode warns abo
    `waylode_worktree_release` when done. A card's planned files are claimed when its run starts. In a shared
    checkout another live session's claim from the last 5 minutes asks by default; `enforce` denies even in `bypassPermissions` and `off` is advisory (Claude Code collision hook only; on `main`, not in beta.1).
    `waylode_kickoff_agent` registers a subtask's file claims before any edit and posts a handoff thread for a `claude`, `agy` or `codex` lane; with its `spawn` argument it also starts the lane in a Waylode terminal, and without `spawn` it starts no agent.
+
+   An agent can start another one, this way or with `waylode_terminal_spawn`, that may do more than it can. Waylode then
+   tells you, and names both permission modes. **Settings → Agents → Hold agents that agents start to the same
+   permissions** (`"agent_starts": {"hold_to_caller": true}` in `tools.json`, off by default) refuses it instead, before a
+   worktree or a claim is made, with a reason that starts with `kickoff_permission_denied` and names the most the agent
+   may ask for. A start that names no mode then gets the most it may have, up to its usual default. An agent Waylode
+   cannot identify, or whose mode it did not record, counts as `ask`: a session outside Waylode's terminals, a managed
+   run, a task attempt, and a child terminal after Waylode restarts. The mode compared is the one the agent was started
+   in, not one changed later inside it.
 4. **Guard (Claude Code only).** The `collision-guard` hook asks the user when another worktree holds uncommitted changes to the
    file an agent is about to write, unless DevMap shows the edits touch different symbols or the index is stale (then it only informs), and refuses writes outside the bound task scope. In a Mavi thread whose mode acts without approval, bypass included, it refuses instead of asking and tells the agent why ([Mavi](MAVI.md#safety)).
 5. **Message.** The agent that finds the overlap messages the other through the peer inbox instead of

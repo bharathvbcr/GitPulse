@@ -1942,6 +1942,80 @@ where
     )
 }
 
+/// What an agent may start on its own, by a kickoff or in a child terminal
+/// (`agent_starts` in `tools.json`). Off unless turned on.
+///
+/// A file without the block, or one that cannot be read at all, is off. A block
+/// that is there and cannot be read counts as on: a person who wrote it meant to
+/// restrict something. Like [`ReviewGateSettings`] it is then written back as it
+/// was.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct AgentStartSettings {
+    /// Refuse an agent that starts one which may do more than it can.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub hold_to_caller: bool,
+    /// Unknown keys from newer builds, preserved across round-trips.
+    #[serde(flatten, default)]
+    pub extra: serde_json::Map<String, serde_json::Value>,
+    #[serde(skip)]
+    pub unreadable: bool,
+    #[serde(skip)]
+    pub raw: Option<serde_json::Value>,
+}
+
+impl AgentStartSettings {
+    pub fn is_default(&self) -> bool {
+        *self == Self::default()
+    }
+
+    pub fn holds_to_caller(&self) -> bool {
+        self.unreadable || self.hold_to_caller
+    }
+
+    /// This block with what it amounts to spelled out, so that one key of a
+    /// block nobody could read can be set without loosening the others.
+    pub(crate) fn readable(&self) -> Self {
+        if !self.unreadable {
+            return self.clone();
+        }
+        Self {
+            hold_to_caller: true,
+            ..Self::default()
+        }
+    }
+}
+
+fn write_agent_starts<S>(settings: &AgentStartSettings, serializer: S) -> Result<S::Ok, S::Error>
+where
+    S: serde::Serializer,
+{
+    match (&settings.raw, settings.unreadable) {
+        (Some(raw), true) => raw.serialize(serializer),
+        _ => settings.serialize(serializer),
+    }
+}
+
+fn lenient_agent_starts<'de, D>(deserializer: D) -> Result<AgentStartSettings, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let raw = serde_json::Value::deserialize(deserializer)?;
+    if raw.is_null() {
+        return Ok(AgentStartSettings::default());
+    }
+    Ok(serde_json::from_value(raw.clone()).unwrap_or_else(|error| {
+        log::warn!(
+            target: "tool_config",
+            "unreadable agent_starts block; its restrictions count as on until it is fixed: {error}"
+        );
+        AgentStartSettings {
+            unreadable: true,
+            raw: Some(raw),
+            ..AgentStartSettings::default()
+        }
+    }))
+}
+
 /// Background work the person can turn off from Settings → Features, by id.
 /// Mirrored by the frontend's background catalog (a parity test pins both).
 pub const KNOWN_BACKGROUND_FEATURES: &[&str] = &["bg:ci-watch", "bg:devmap-live-refresh"];
@@ -2670,6 +2744,14 @@ pub struct ToolConfig {
         skip_serializing_if = "std::ops::Not::not"
     )]
     pub cursor_command_gate: bool,
+    /// What an agent may start on its own. Off by default.
+    #[serde(
+        default,
+        deserialize_with = "lenient_agent_starts",
+        serialize_with = "write_agent_starts",
+        skip_serializing_if = "AgentStartSettings::is_default"
+    )]
+    pub agent_starts: AgentStartSettings,
     /// Whether an agent attempt's merge needs a recorded review.
     #[serde(
         default,
@@ -2963,6 +3045,7 @@ impl Default for ToolConfig {
             commit_trailers: CommitTrailerSettings::default(),
             ci_watch: CiWatchSettings::default(),
             cursor_command_gate: false,
+            agent_starts: AgentStartSettings::default(),
             review_gate: ReviewGateSettings::default(),
             features: FeatureSettings::default(),
             verify_status: VerifyStatusSettings::default(),
@@ -4538,6 +4621,7 @@ fn while_policy_unknown(own: ToolConfig) -> ToolConfig {
         features: own.features,
         turn_checkpoints: own.turn_checkpoints,
         cursor_command_gate: own.cursor_command_gate,
+        agent_starts: own.agent_starts,
         ..ToolConfig::default()
     };
     cfg.mcp.devmap &= own.mcp.devmap;
@@ -5746,6 +5830,13 @@ pub fn ci_watch_mavi_branches() -> bool {
 /// organization policy locks holds either way.
 pub fn cursor_command_gate() -> bool {
     load_or_default().cursor_command_gate
+}
+
+/// What agents may start on their own. A `tools.json` that is missing or cannot
+/// be read restricts nothing; a value the organization policy locks holds either
+/// way.
+pub fn agent_starts() -> AgentStartSettings {
+    load_or_default().agent_starts
 }
 
 /// [`cursor_command_gate`] to be shown: `None` when it is off only because
@@ -7247,6 +7338,40 @@ mod tests {
         }
         let plain = serde_json::to_value(ToolConfig::default()).unwrap();
         assert!(plain.get("cursor_command_gate").is_none());
+    }
+
+    #[test]
+    fn agent_starts_are_held_only_when_the_block_says_so_or_cannot_be_read() {
+        for (field, held) in [
+            ("", false),
+            (r#","agent_starts":null"#, false),
+            (r#","agent_starts":{}"#, false),
+            (r#","agent_starts":{"hold_to_caller":false}"#, false),
+            (r#","agent_starts":{"hold_to_caller":true}"#, true),
+            // There, and not readable: the person meant to restrict something.
+            (r#","agent_starts":{"hold_to_caller":"yes"}"#, true),
+            (r#","agent_starts":true"#, true),
+        ] {
+            let cfg = parse_config(&format!(r#"{{"version":1{field}}}"#)).unwrap();
+            assert_eq!(cfg.agent_starts.holds_to_caller(), held, "{field}");
+        }
+        let plain = serde_json::to_value(ToolConfig::default()).unwrap();
+        assert!(plain.get("agent_starts").is_none());
+        with_temp_config(|path| {
+            assert!(!agent_starts().holds_to_caller(), "no file");
+            write_raw(path, "{ not json");
+            assert!(!agent_starts().holds_to_caller(), "a file nobody can read");
+            // An unrelated save leaves a block nobody could read as it was.
+            write_raw(
+                path,
+                r#"{"version":1,"agent_starts":{"hold_to_caller":"yes"}}"#,
+            );
+            assert!(agent_starts().holds_to_caller());
+            set_turn_checkpoints_enabled(true).unwrap();
+            let stored: serde_json::Value =
+                serde_json::from_str(&std::fs::read_to_string(path).unwrap()).unwrap();
+            assert_eq!(stored["agent_starts"]["hold_to_caller"], "yes");
+        });
     }
 
     #[test]

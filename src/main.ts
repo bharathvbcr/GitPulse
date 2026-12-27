@@ -6,7 +6,7 @@ import App from "./App.svelte";
 import { mount } from "svelte";
 import { applyPlatformClass, isTauri } from "./lib/platform";
 import { installBrowseRequests } from "./lib/browser/browseRequests";
-import { installAgentKickoffRequests } from "./lib/terminal/launchRequests";
+import { installAgentKickoffRequests, installAgentStartNotices } from "./lib/terminal/launchRequests";
 import { installChildSpawnListener } from "./lib/terminal/agentEvents";
 import { installNativeRendering } from "./lib/desktop/nativeRendering";
 import { installPageDragBridge } from "./lib/desktop/pageDrag";
@@ -148,11 +148,18 @@ if (isTauri() && !stage1Bench && !isPopoutMode) {
     console.warn("[terminal] child spawn boot listener is not active:", error);
     return null;
   });
-  registerBootListenersPromise(Promise.all([stopBrowseRequests, stopKickoffRequests, stopChildSpawnListener]));
+  const stopStartNotices = installAgentStartNotices().catch((error: unknown) => {
+    console.warn("[terminal] notices about what agents start are not being heard:", error);
+    return null;
+  });
+  registerBootListenersPromise(
+    Promise.all([stopBrowseRequests, stopKickoffRequests, stopChildSpawnListener, stopStartNotices]),
+  );
   import.meta.hot?.dispose(() => {
     void stopBrowseRequests.then((stop) => stop?.());
     void stopKickoffRequests.then((stop) => stop?.());
     void stopChildSpawnListener.then((stop) => stop?.());
+    void stopStartNotices.then((stop) => stop?.());
   });
 }
 

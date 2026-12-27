@@ -814,6 +814,8 @@ pub fn serve_agent_deliver<R: tauri::Runtime>(
         prompt,
         task_id,
         caller_token,
+        caller_session_id,
+        caller_thread,
         ..
     } = request
     else {
@@ -821,13 +823,45 @@ pub fn serve_agent_deliver<R: tauri::Runtime>(
     };
     crate::repository_trust::require(Path::new(repo)).map_err(|e| e.message().to_string())?;
 
-    if let Some(mode) = spawn.as_deref() {
-        let permission_mode = peer_id.strip_prefix("kickoff:").filter(|m| {
-            matches!(
-                *m,
-                "edit" | "auto_review" | "preapproved" | "ask" | "inspect"
-            )
+    let asked_by = || KickoffAsker {
+        repo,
+        session_id: caller_session_id.as_deref(),
+        token: caller_token.as_deref(),
+        thread: caller_thread.as_deref(),
+    };
+    if let (None, Some(wanted)) = (spawn, peer_id.strip_prefix("kickoff-check:")) {
+        let (surface, mode) = wanted.split_once(':').unwrap_or((wanted, ""));
+        let decided = decide_kickoff(
+            app,
+            &asked_by(),
+            surface,
+            provider.as_deref().unwrap_or("claude"),
+            kickoff_mode(mode),
+        );
+        // `effective_mode` is what tells this answer from an older app's, which
+        // takes the check for a message to an unknown peer.
+        return Ok(match decided {
+            Ok(start) => serde_json::json!({
+                "ok": true,
+                "effective_mode": start.mode.as_deref().unwrap_or("edit"),
+                "held": start.held,
+            }),
+            Err(why) => serde_json::json!({
+                "ok": true,
+                "effective_mode": null,
+                "refusal": why,
+            }),
         });
+    }
+
+    if let Some(mode) = spawn.as_deref() {
+        let start = decide_kickoff(
+            app,
+            &asked_by(),
+            mode,
+            provider.as_deref().unwrap_or("claude"),
+            peer_id.strip_prefix("kickoff:").and_then(kickoff_mode),
+        )?;
         return serve_kickoff_spawn(
             app,
             repo,
@@ -837,7 +871,7 @@ pub fn serve_agent_deliver<R: tauri::Runtime>(
             branch.as_deref(),
             prompt.as_deref(),
             task_id.as_deref(),
-            permission_mode,
+            &start,
         );
     }
 
@@ -1113,6 +1147,157 @@ pub fn serve_agent_deliver<R: tauri::Runtime>(
     }))
 }
 
+/// Who a kickoff says asked for it.
+struct KickoffAsker<'a> {
+    repo: &'a str,
+    session_id: Option<&'a str>,
+    token: Option<&'a str>,
+    thread: Option<&'a str>,
+}
+
+/// How a kickoff starts, once it was compared with who asked for it.
+#[derive(Debug, Default)]
+pub(crate) struct KickoffStart {
+    /// The permission mode asked for, or, with `held`, the one decided on.
+    mode: Option<String>,
+    /// The person holds agents to their caller, so the tab starts in `mode`
+    /// rather than in the person's own default for that agent.
+    held: bool,
+    /// The new agent may do more than its caller.
+    beyond: Option<crate::agent_start::Beyond>,
+}
+
+fn kickoff_mode(mode: &str) -> Option<&str> {
+    matches!(
+        mode,
+        "edit" | "auto_review" | "preapproved" | "ask" | "inspect"
+    )
+    .then_some(mode)
+}
+
+/// The live Mavi thread `key` of `repo`, as someone who starts an agent. The key
+/// is whatever the asker says it is, so it is trusted no further than
+/// [`crate::agent_start::Caller::thread`] goes.
+pub(crate) fn thread_caller<R: Runtime>(
+    app: &AppHandle<R>,
+    repo: &str,
+    key: &str,
+) -> Option<crate::agent_start::Caller> {
+    use crate::mavi::session::{MaviBackend, MaviPhase, MaviTarget};
+    let thread = app
+        .try_state::<crate::mavi::MaviState>()?
+        .summary_for_thread(key)
+        .filter(|thread| thread.phase != MaviPhase::Ended)?;
+    let MaviTarget::Local { root } = &thread.target else {
+        return None;
+    };
+    if !crate::terminal::orchestrate::same_repo_family(repo, root) {
+        return None;
+    }
+    let agent = match thread.backend {
+        MaviBackend::Claude => "claude".to_owned(),
+        MaviBackend::Codex => "codex".to_owned(),
+        MaviBackend::Acp => thread.launcher_id.clone().unwrap_or_else(|| "acp".into()),
+    };
+    Some(crate::agent_start::Caller::thread(agent, &thread.mode))
+}
+
+/// Tells the person that an agent started one that may do more than it can.
+pub(crate) fn announce_beyond_caller<R: Runtime>(
+    app: &AppHandle<R>,
+    start: &crate::agent_start::Beyond,
+) {
+    if let Err(error) = deliver_to_main(
+        app,
+        crate::agent_start::BEYOND_CALLER_EVENT,
+        start.clone(),
+        false,
+    ) {
+        log::warn!(target: "desktop", "could not announce an agent start: {error}");
+    }
+}
+
+/// Decides the mode a kickoff on `surface` starts `provider` in, or refuses it.
+/// Nothing is made or taken here, so it answers a check as well as a start.
+fn decide_kickoff<R: Runtime>(
+    app: &AppHandle<R>,
+    asker: &KickoffAsker,
+    surface: &str,
+    provider: &str,
+    requested: Option<&str>,
+) -> Result<KickoffStart, String> {
+    use crate::agent_start::{self, Caller};
+    // What a kickoff that names no mode asks for.
+    const KICKOFF_DEFAULT: &str = "edit";
+    let hold = crate::tool_config::agent_starts().holds_to_caller();
+    let caller = if asker.session_id.is_some() || asker.token.is_some() {
+        let proven = app
+            .try_state::<crate::terminal::TerminalSessions>()
+            .ok_or_else(|| "terminal sessions state is unavailable".to_owned())
+            .and_then(|terminals| {
+                crate::terminal::orchestrate::kickoff_caller(
+                    terminals.inner(),
+                    asker.repo,
+                    asker.session_id,
+                    asker.token,
+                )
+            });
+        match proven {
+            Ok(caller) => caller,
+            Err(why) if hold => return Err(format!("{}: {why}", agent_start::DENIED)),
+            // A tab closed since, or one in another repository, could always
+            // start a kickoff; only a held one must show who it is.
+            Err(_) => Caller::default(),
+        }
+    } else {
+        asker
+            .thread
+            .and_then(|key| thread_caller(app, asker.repo, key))
+            .unwrap_or_default()
+    };
+    agent_start::refuse_thread_without_delegation(&caller, hold)?;
+    // A tab starts in the person's own default for that agent, whatever mode the
+    // kickoff names; a managed run starts in the mode named.
+    let own_default = (surface == "terminal").then(|| {
+        crate::tool_config::agent_defaults()
+            .permission
+            .get(provider)
+            .cloned()
+    });
+    if !hold {
+        let starts_in = match &own_default {
+            Some(own) => own.as_deref(),
+            None => Some(requested.unwrap_or(KICKOFF_DEFAULT)),
+        };
+        return Ok(KickoffStart {
+            mode: requested.map(str::to_owned),
+            held: false,
+            beyond: starts_in.and_then(|mode| agent_start::compare(&caller, provider, mode)),
+        });
+    }
+    let decided = agent_start::resolve(requested, KICKOFF_DEFAULT, provider, &caller, true)?.mode;
+    // Being held never starts a tab in more than the person's own default. The
+    // two are compared by the order Settings shows them in: Claude Code's
+    // pre-approved mode refuses edits, and next to it an edit the caller may ask
+    // for would otherwise come down to a plan-only tab.
+    let mode = match own_default {
+        Some(own) => agent_start::largest_within(
+            provider,
+            &[
+                (Some(provider), decided.as_str()),
+                (None, own.as_deref().unwrap_or("ask")),
+            ],
+        )
+        .to_owned(),
+        None => decided,
+    };
+    Ok(KickoffStart {
+        mode: Some(mode),
+        held: true,
+        beyond: None,
+    })
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn serve_kickoff_spawn<R: tauri::Runtime>(
     app: &tauri::AppHandle<R>,
@@ -1123,7 +1308,40 @@ pub(crate) fn serve_kickoff_spawn<R: tauri::Runtime>(
     branch: Option<&str>,
     prompt: Option<&str>,
     task_id: Option<&str>,
+    start: &KickoffStart,
+) -> Result<serde_json::Value, String> {
+    let permission_mode = start.mode.as_deref();
+    let mut answer = kickoff_on_surface(
+        app,
+        repo,
+        request_id,
+        mode,
+        provider,
+        branch,
+        prompt,
+        task_id,
+        permission_mode,
+        start.held,
+    )?;
+    if let Some(beyond) = &start.beyond {
+        announce_beyond_caller(app, beyond);
+        answer["warnings"] = serde_json::json!([beyond.warning()]);
+    }
+    Ok(answer)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn kickoff_on_surface<R: tauri::Runtime>(
+    app: &tauri::AppHandle<R>,
+    repo: &str,
+    request_id: &str,
+    mode: &str,
+    provider: Option<&str>,
+    branch: Option<&str>,
+    prompt: Option<&str>,
+    task_id: Option<&str>,
     permission_mode: Option<&str>,
+    held: bool,
 ) -> Result<serde_json::Value, String> {
     let chosen_provider = provider.unwrap_or("claude");
     if !matches!(chosen_provider, "claude" | "agy" | "codex") {
@@ -1139,7 +1357,7 @@ pub(crate) fn serve_kickoff_spawn<R: tauri::Runtime>(
             // in `runs.prepare_managed`.
             let spend_notice = crate::insights::spend::gate_app_start(repo, "")
                 .map_err(|refusal| refusal.to_string())?;
-            let payload = serde_json::json!({
+            let mut payload = serde_json::json!({
                 "repo": repo,
                 "worktree_path": repo,
                 "provider": chosen_provider,
@@ -1148,6 +1366,9 @@ pub(crate) fn serve_kickoff_spawn<R: tauri::Runtime>(
                 "permission_mode": permission_mode,
                 "auto_wake": true,
             });
+            if held {
+                payload["hold_mode"] = serde_json::json!(true);
+            }
             let main_was_live = !should_queue_for_main(app);
             let outcome = if main_was_live {
                 app.emit(AGENT_KICKOFF_EVENT, payload)
@@ -2663,6 +2884,8 @@ mod tests {
                 prompt: None,
                 task_id: None,
                 caller_token: None,
+                caller_session_id: None,
+                caller_thread: None,
             };
             let ans = serve_agent_deliver(app.handle(), &req).expect("serve_agent_deliver");
             assert_eq!(
@@ -2735,6 +2958,244 @@ mod tests {
         assert_eq!(delivered.load(std::sync::atomic::Ordering::SeqCst), 1);
     }
 
+    /// What an app with these settings answers when the terminal session `caller`,
+    /// or nobody, asks for `claude` in `mode`: to the check, then to the start.
+    #[cfg(unix)]
+    struct KickoffBench {
+        app: tauri::App<tauri::test::MockRuntime>,
+        repo: String,
+        session: &'static str,
+        token: String,
+        _repo_dir: tempfile::TempDir,
+        settings: std::path::PathBuf,
+        _env: crate::test_support::env::EnvBinding<'static>,
+        _settings_dir: tempfile::TempDir,
+    }
+
+    #[cfg(unix)]
+    impl KickoffBench {
+        /// The caller runs in plan mode.
+        fn new() -> Self {
+            let settings_dir = tempfile::tempdir().unwrap();
+            let settings = settings_dir.path().join("tools.json");
+            let env =
+                crate::test_support::env::bind_env_owned(crate::test_support::env::env_serial())
+                    .set(crate::tool_config::TOOL_CONFIG_ENV, &settings)
+                    .invalidating(crate::tool_config::invalidate_cache);
+            crate::tool_config::invalidate_cache();
+            let repo_dir = crate::codeintel::tests::repo_with_one_generation();
+            crate::test_support::trust_repo(repo_dir.path());
+            let terminals = crate::terminal::TerminalSessions::default();
+            let session = "term-90005-1";
+            let token = terminals
+                .orchestration()
+                .register_test_parent(session, repo_dir.path());
+            terminals
+                .orchestration()
+                .set_session_launch_mode(session, Some("inspect".into()));
+            let app = tauri::test::mock_builder()
+                .manage(DesktopState::default())
+                .manage(terminals)
+                .build(crate::context())
+                .unwrap();
+            app.state::<DesktopState>()
+                .hibernation
+                .set_lifecycle(hibernate::MainWindowLifecycle::Hibernated);
+            Self {
+                app,
+                repo: repo_dir.path().to_str().unwrap().to_owned(),
+                session,
+                token,
+                _repo_dir: repo_dir,
+                settings,
+                _env: env,
+                _settings_dir: settings_dir,
+            }
+        }
+
+        fn set(&self, settings: &str) {
+            std::fs::write(&self.settings, settings).unwrap();
+            crate::tool_config::invalidate_cache();
+        }
+
+        fn ask(
+            &self,
+            spawn: Option<&str>,
+            peer_id: &str,
+            caller: Option<(&str, &str)>,
+        ) -> Result<serde_json::Value, String> {
+            serve_agent_deliver(
+                self.app.handle(),
+                &instance::Request::AgentDeliver {
+                    id: "agtdlv-1".into(),
+                    repo: self.repo.clone(),
+                    peer_id: peer_id.into(),
+                    msg_id: "msg-1".into(),
+                    spawn: spawn.map(str::to_string),
+                    provider: Some("claude".into()),
+                    branch: Some("main".into()),
+                    prompt: Some("go".into()),
+                    task_id: None,
+                    caller_token: caller.map(|(_, token)| token.to_string()),
+                    caller_session_id: caller.map(|(session, _)| session.to_string()),
+                    caller_thread: None,
+                },
+            )
+        }
+
+        fn caller(&self) -> Option<(&str, &str)> {
+            Some((self.session, &self.token))
+        }
+
+        /// What waits for the window: the kickoffs, and what the person is told.
+        fn drained(&self) -> (Vec<serde_json::Value>, Vec<serde_json::Value>) {
+            let (mut kickoffs, mut told) = (Vec::new(), Vec::new());
+            for event in self.app.state::<DesktopState>().hibernation.drain_pending() {
+                match event {
+                    hibernate::PendingMainEvent::AgentKickoff(payload) => kickoffs.push(payload),
+                    hibernate::PendingMainEvent::Emit { event, payload }
+                        if event == crate::agent_start::BEYOND_CALLER_EVENT =>
+                    {
+                        told.push(payload);
+                    }
+                    _ => {}
+                }
+            }
+            (kickoffs, told)
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn by_default_a_kickoff_starts_as_before_and_the_person_is_told_when_it_is_more() {
+        let bench = KickoffBench::new();
+        // A tab starts in the person's own default for the agent.
+        bench.set(r#"{"version":1,"agent_defaults":{"permission":{"claude":"preapproved"}}}"#);
+        let checked = bench
+            .ask(None, "kickoff-check:terminal:edit", bench.caller())
+            .unwrap();
+        assert_eq!(checked["effective_mode"], "edit", "{checked}");
+        assert_eq!(checked["held"], false, "{checked}");
+        let nothing = bench.drained();
+        assert!(nothing.0.is_empty() && nothing.1.is_empty(), "only asked");
+
+        let started = bench
+            .ask(Some("terminal"), "kickoff:edit", bench.caller())
+            .unwrap();
+        assert_eq!(started["delivery_outcome"], "queued_for_main_wake");
+        assert!(started["warnings"][0].as_str().is_some(), "{started}");
+        let (kickoffs, told) = bench.drained();
+        assert_eq!(kickoffs.len(), 1);
+        assert_eq!(kickoffs[0]["permission_mode"], "edit");
+        assert!(kickoffs[0].get("hold_mode").is_none(), "{}", kickoffs[0]);
+        assert_eq!(told.len(), 1);
+        assert_eq!(told[0]["caller_mode"], "inspect");
+        assert_eq!(told[0]["mode"], "preapproved");
+
+        // A caller nobody can vouch for starts it too, and nobody is told.
+        let wrong = "0".repeat(bench.token.len());
+        for caller in [None, Some((bench.session, wrong.as_str()))] {
+            let started = bench.ask(Some("terminal"), "kickoff:edit", caller).unwrap();
+            assert!(started.get("warnings").is_none(), "{started}");
+            let (kickoffs, told) = bench.drained();
+            assert_eq!((kickoffs.len(), told.len()), (1, 0));
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_held_kickoff_never_starts_more_than_its_caller() {
+        let bench = KickoffBench::new();
+        bench.set(r#"{"version":1,"agent_starts":{"hold_to_caller":true}}"#);
+        let checked = bench
+            .ask(None, "kickoff-check:managed:preapproved", bench.caller())
+            .unwrap();
+        assert!(
+            checked["refusal"]
+                .as_str()
+                .is_some_and(|why| why.starts_with(crate::agent_start::DENIED)
+                    && why.contains("'inspect' at most")),
+            "{checked}"
+        );
+        assert!(checked["effective_mode"].is_null(), "{checked}");
+        for surface in ["terminal", "managed"] {
+            let refused = bench
+                .ask(Some(surface), "kickoff:preapproved", bench.caller())
+                .unwrap_err();
+            assert!(refused.contains("'inspect' at most"), "{refused}");
+        }
+
+        let checked = bench
+            .ask(None, "kickoff-check:terminal:", bench.caller())
+            .unwrap();
+        assert_eq!(checked["effective_mode"], "inspect", "{checked}");
+        assert_eq!(checked["held"], true, "{checked}");
+        bench
+            .ask(Some("terminal"), "kickoff:inspect", bench.caller())
+            .unwrap();
+        let (kickoffs, told) = bench.drained();
+        assert_eq!((kickoffs.len(), told.len()), (1, 0));
+        assert_eq!(kickoffs[0]["permission_mode"], "inspect");
+        assert_eq!(kickoffs[0]["hold_mode"], true);
+
+        // Nobody it can name counts as ask, and a credential has to be right.
+        let refused = bench
+            .ask(Some("terminal"), "kickoff:edit", None)
+            .unwrap_err();
+        assert!(refused.contains("'ask' at most"), "{refused}");
+        let wrong = "0".repeat(bench.token.len());
+        let refused = bench
+            .ask(
+                Some("terminal"),
+                "kickoff:inspect",
+                Some((bench.session, &wrong)),
+            )
+            .unwrap_err();
+        assert!(refused.starts_with(crate::agent_start::DENIED));
+        bench
+            .app
+            .state::<crate::terminal::TerminalSessions>()
+            .orchestration()
+            .mark_ended(bench.session, Some(0));
+        assert!(bench
+            .ask(Some("terminal"), "kickoff:inspect", bench.caller())
+            .is_err());
+        assert!(bench.drained().0.is_empty());
+    }
+
+    /// The person's own default may be smaller than what the caller may start:
+    /// holding agents never makes a tab start in more than it would have.
+    #[cfg(unix)]
+    #[test]
+    fn holding_a_kickoff_never_widens_the_persons_own_default() {
+        let bench = KickoffBench::new();
+        bench
+            .app
+            .state::<crate::terminal::TerminalSessions>()
+            .orchestration()
+            .set_session_launch_mode(bench.session, Some("edit".into()));
+        for (own, starts_in) in [
+            (
+                r#","agent_defaults":{"permission":{"claude":"inspect"}}"#,
+                "inspect",
+            ),
+            (
+                r#","agent_defaults":{"permission":{"claude":"preapproved"}}"#,
+                "edit",
+            ),
+            ("", "ask"),
+        ] {
+            bench.set(&format!(
+                r#"{{"version":1,"agent_starts":{{"hold_to_caller":true}}{own}}}"#
+            ));
+            bench
+                .ask(Some("terminal"), "kickoff:edit", bench.caller())
+                .unwrap();
+            let (kickoffs, _) = bench.drained();
+            assert_eq!(kickoffs[0]["permission_mode"], starts_in, "{own}");
+        }
+    }
+
     #[cfg(unix)]
     #[test]
     fn serve_kickoff_spawn_queues_terminal_when_main_is_hibernated() {
@@ -2758,7 +3219,7 @@ mod tests {
             Some("main"),
             Some("inspect"),
             None,
-            None,
+            &KickoffStart::default(),
         )
         .expect("serve_kickoff_spawn");
         assert_eq!(ans["delivery_outcome"], "queued_for_main_wake");
@@ -2812,7 +3273,7 @@ mod tests {
             None,
             Some("inspect"),
             None,
-            None,
+            &KickoffStart::default(),
         )
         .unwrap_err();
         assert!(refused.starts_with("spend_breaker_unreadable"), "{refused}");
@@ -2946,7 +3407,7 @@ mod tests {
             Some("main"),
             Some("inspect"),
             None,
-            None,
+            &KickoffStart::default(),
         )
         .expect("serve_kickoff_spawn");
         assert_eq!(
@@ -3041,6 +3502,8 @@ mod tests {
             prompt: None,
             task_id: None,
             caller_token: None,
+            caller_session_id: None,
+            caller_thread: None,
         };
         let ans = serve_agent_deliver(app.handle(), &req).expect("serve_agent_deliver");
         assert_eq!(ans["delivery_outcome"], "awaiting_banner_confirm", "{ans}");

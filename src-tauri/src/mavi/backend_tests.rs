@@ -240,6 +240,48 @@ impl Drop for Bench {
     }
 }
 
+/// A thread names itself by an id, so it is known in its own repository while it
+/// runs, and is taken for no more than edit whatever it was started in.
+#[test]
+fn a_live_thread_of_the_repository_is_known_as_a_caller_and_counts_as_edit_at_most() {
+    use crate::agent_start::Caller;
+    let bench = Bench::new(&codex_script(":", ":"));
+    let app = tauri::test::mock_builder()
+        .manage(bench.state.clone())
+        .build(crate::context())
+        .unwrap();
+    let repo = bench.repo.to_string_lossy().into_owned();
+    let known = |repo: &str, key: &str| crate::desktop::thread_caller(app.handle(), repo, key);
+    assert_eq!(known(&repo, KEY), None, "no thread runs yet");
+    let id = bench
+        .start(bench.page_request("codex", json!({ "mode": "auto_review" })))
+        .unwrap()
+        .id;
+    bench.wait(&id, |s| s.conversation_id.is_some());
+    assert_eq!(known(&repo, KEY), Some(Caller::thread("codex", "edit")));
+    assert_eq!(known(&repo, "another-key"), None);
+    let elsewhere = bench.repo.with_file_name("elsewhere");
+    std::fs::create_dir(&elsewhere).unwrap();
+    git_in(&elsewhere, &["init", "-q"]);
+    assert_eq!(known(&elsewhere.to_string_lossy(), KEY), None);
+
+    let thread = known(&repo, KEY).unwrap();
+    let refused = crate::agent_start::refuse_thread_without_delegation(&thread, true).unwrap_err();
+    assert!(refused.starts_with(crate::agent_start::DENIED), "{refused}");
+    crate::agent_start::refuse_thread_without_delegation(&thread, false).expect("off is as before");
+    std::fs::write(
+        std::env::var_os(crate::tool_config::TOOL_CONFIG_ENV).unwrap(),
+        r#"{"version":1,"mcp":{"delegation":true}}"#,
+    )
+    .unwrap();
+    crate::tool_config::invalidate_cache();
+    crate::agent_start::refuse_thread_without_delegation(&thread, true).expect("it may delegate");
+
+    bench.state.stop_session(&id);
+    bench.wait(&id, |s| s.phase == MaviPhase::Ended);
+    assert_eq!(known(&repo, KEY), None, "it ended");
+}
+
 fn text(reply: Option<LastReply>) -> String {
     reply.expect("the agent said something").text
 }

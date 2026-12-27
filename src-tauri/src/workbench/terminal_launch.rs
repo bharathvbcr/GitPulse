@@ -1810,7 +1810,7 @@ mod tests {
             None,
             None,
             Some("task"),
-            None,
+            &crate::desktop::KickoffStart::default(),
         )
         .unwrap_err();
 

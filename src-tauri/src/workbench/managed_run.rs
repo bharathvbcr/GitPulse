@@ -1938,6 +1938,8 @@ mod tests {
                 prompt: None,
                 task_id: Some("run".into()),
                 caller_token: None,
+                caller_session_id: None,
+                caller_thread: None,
             };
             let error = crate::desktop::serve_agent_deliver(app.handle(), &request).unwrap_err();
             assert!(error.starts_with(expected), "{repo:?}: {error}");

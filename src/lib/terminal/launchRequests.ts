@@ -2,8 +2,8 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
 import { writable } from "svelte/store";
-import { isResumableSessionRef, isSessionId, normalizePaneFilePath, type CustomLauncherRef, type LauncherKind, type ResumeLaunch, type SessionKind, type TabKind } from "./tabs";
-import { PERMISSION_MODES, type PermissionMode } from "./agentDefaults";
+import { isResumableSessionRef, isSessionId, launcherLabel, normalizePaneFilePath, type CustomLauncherRef, type LauncherKind, type ResumeLaunch, type SessionKind, type TabKind } from "./tabs";
+import { PERMISSION_LABELS, PERMISSION_MODES, type PermissionMode } from "./agentDefaults";
 import type { TerminalSpawned } from "./runResult";
 import { rememberRunnerSession } from "./runnerSessions";
 import { listen, type UnlistenFn } from "@tauri-apps/api/event";
@@ -114,7 +114,7 @@ interface LaunchRequest {
   name?: string;
   /** What the launch is for; selects the model it starts on and nothing else. */
   purpose?: LaunchPurpose;
-  /** Explicit permission mode from unattended kickoff requests (`waylode_kickoff_agent`). */
+  /** The permission mode the tab starts in instead of the person's own default for its agent. */
   permissionMode?: PermissionMode;
   /** The saved launcher a `shell` launch runs instead of the login shell. */
   customLauncher?: CustomLauncherRef;
@@ -213,7 +213,7 @@ export function createTerminalLaunchRequests(deps: LaunchRequestDeps = {}) {
       launcher: SessionKind,
       prompt?: string,
       signal?: AbortSignal,
-      options?: { autoWake?: boolean; resume?: ResumeLaunch; name?: string; purpose?: LaunchPurpose; permissionMode?: PermissionMode; customLauncher?: CustomLauncherRef },
+      options?: { autoWake?: boolean; resume?: ResumeLaunch; name?: string; purpose?: LaunchPurpose; permissionMode?: PermissionMode; holdMode?: boolean; customLauncher?: CustomLauncherRef },
     ): Promise<void> {
       // Validates here, at the boundary, so a bad prompt is refused before a
       // panel is asked to open a tab for it. A promptless launch returns null
@@ -264,6 +264,9 @@ export function createTerminalLaunchRequests(deps: LaunchRequestDeps = {}) {
           ...(options?.resume ? { resume: { ...options.resume } } : {}),
           ...(trimmedName ? { name: trimmedName } : {}),
           ...(options?.purpose ? { purpose: options.purpose } : {}),
+          // A kickoff's mode decides nothing unless the app decided on it: the
+          // tab otherwise starts in the person's own default.
+          ...(options?.holdMode && options.permissionMode ? { permissionMode: options.permissionMode } : {}),
           ...(options?.customLauncher ? { customLauncher: { ...options.customLauncher } } : {}),
         },
         signal,
@@ -496,6 +499,8 @@ export interface AgentKickoffRequest {
   branch?: string;
   worktreePath?: string;
   permissionMode?: PermissionMode;
+  /** Agents are held to their caller, so the tab starts in `permissionMode`. */
+  holdMode?: boolean;
 }
 
 export function parseAgentKickoffRequest(payload: unknown): AgentKickoffRequest | null {
@@ -527,6 +532,8 @@ export function parseAgentKickoffRequest(payload: unknown): AgentKickoffRequest 
     typeof raw.permission_mode === "string"
       ? PERMISSION_MODES.find((mode) => mode === raw.permission_mode)
       : undefined;
+  // Held to a mode this page doesn't know: starting it in another would not hold it.
+  if (raw.hold_mode === true && !permissionMode) return null;
   return {
     repo: raw.repo,
     provider: raw.provider,
@@ -535,7 +542,26 @@ export function parseAgentKickoffRequest(payload: unknown): AgentKickoffRequest 
     ...(branch ? { branch } : {}),
     ...(worktreePath ? { worktreePath } : {}),
     ...(permissionMode ? { permissionMode } : {}),
+    ...(raw.hold_mode === true ? { holdMode: true } : {}),
   };
+}
+
+export const AGENT_START_BEYOND_EVENT = "agent-start-beyond-caller";
+
+/** Says when an agent started one that may do more than it can (`agent_start::Beyond`). */
+export async function installAgentStartNotices(): Promise<UnlistenFn> {
+  const { toastStore } = await import("../stores/toastStore");
+  return listen(AGENT_START_BEYOND_EVENT, (event) => {
+    const start = event.payload as { caller_mode?: unknown; agent?: unknown; mode?: unknown } | null;
+    const label = (value: unknown) => {
+      const mode = PERMISSION_MODES.find((known) => known === value);
+      return mode && PERMISSION_LABELS[mode].label;
+    };
+    const from = label(start?.caller_mode);
+    const to = label(start?.mode);
+    if (!from || !to || !isPromptLauncher(start?.agent)) return;
+    toastStore.warning(`An agent in ${from} started ${launcherLabel(start.agent)} in ${to}, which can do more.`);
+  });
 }
 
 /** Listens for unattended `waylode_kickoff_agent` (`spawn: "terminal"`) requests. */
@@ -571,6 +597,7 @@ export async function installAgentKickoffRequests(): Promise<UnlistenFn> {
             autoWake: next.autoWake,
             ...(next.branch ? { name: next.branch } : {}),
             ...(next.permissionMode ? { permissionMode: next.permissionMode } : {}),
+            ...(next.holdMode ? { holdMode: true } : {}),
           });
         } catch (cause) {
           toastStore.error(`An agent kickoff session did not open: ${formatError(cause)}`);

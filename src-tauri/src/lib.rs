@@ -19,6 +19,7 @@ mod adv_w4b_tests;
 pub mod agent_connect;
 pub mod agent_env;
 mod agent_mailbox;
+pub mod agent_start;
 pub mod ai;
 pub mod alerts;
 pub mod analyzer;

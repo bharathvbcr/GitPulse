@@ -91,6 +91,23 @@ fn every_lockable_setting_is_enforced_and_never_saved() {
     }
 }
 
+/// A block nobody could read counts as on. A policy may turn it off, and the
+/// person's own block is as it was once the policy is gone.
+#[test]
+fn a_lock_leaves_an_unreadable_agent_starts_block_as_it_was() {
+    let file = r#"{"version":1,"agent_starts":{"hold_to_caller":"yes"}}"#;
+    let lock = policy(json!({ "agent_starts": { "hold_to_caller": false } }));
+    with_file(file, |path| {
+        assert!(config::agent_starts().holds_to_caller());
+        with_policy(&lock, || {
+            assert!(!config::agent_starts().holds_to_caller());
+            config::set_disabled(crate::tool_install::ExternalTool::Devmap, true).unwrap();
+        });
+        assert_eq!(stored(path)["agent_starts"]["hold_to_caller"], json!("yes"));
+        assert!(config::agent_starts().holds_to_caller());
+    });
+}
+
 #[test]
 fn changing_a_locked_setting_is_refused_and_writes_nothing() {
     let lock = policy(json!({

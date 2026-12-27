@@ -21,6 +21,9 @@ released version needs a heading of the form `## [x.y.z] - YYYY-MM-DD` (or
   usage read so far. While it is on, Waylode reads the usage once a minute, also with
   its window hidden. The caps can also be changed with no repository open. While it
   is on, Manvi is also given the caps for its own Claude calls.
+- **Agents that start agents.** Waylode tells you when an agent starts another one,
+  by kickoff or in a terminal, that may do more than it can. **Settings → Agents →
+  Hold agents that agents start to the same permissions**, off by default, refuses it.
 - **Command check in Cursor.** **Settings → Agents → Check Cursor's shell commands**,
   off by default, lets Waylode's Cursor plugin judge each shell command and refuse it
   or ask you. Update the plugin from **Connect your agent** after you turn it on.

@@ -233,6 +233,26 @@ pub static LOCKABLE: &[Lockable] = &[
         is_bool,
         cursor_command_gate
     ),
+    Lockable {
+        path: "agent_starts.hold_to_caller",
+        label: "Agents held to the permissions of the agent that starts them",
+        validate: is_bool,
+        apply: |cfg, value| {
+            let mut starts = cfg.agent_starts.readable();
+            starts.hold_to_caller = value.as_bool().unwrap_or(true);
+            cfg.agent_starts = starts;
+        },
+        unchanged: |current, next| {
+            current.agent_starts.holds_to_caller() == next.agent_starts.holds_to_caller()
+        },
+        restore: |next, own, _| {
+            if own.agent_starts.unreadable {
+                next.agent_starts = own.agent_starts.clone();
+            } else {
+                next.agent_starts.hold_to_caller = own.agent_starts.hold_to_caller;
+            }
+        },
+    },
     field!(
         "commit_trailers.assisted_by",
         "Assisted-by commit trailers",

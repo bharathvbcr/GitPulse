@@ -207,6 +207,8 @@ fn windows_named_pipe_round_trips_agent_deliver_teardown_and_terminal_orchestrat
         prompt: Some("run checks".into()),
         task_id: None,
         caller_token: None,
+        caller_session_id: None,
+        caller_thread: None,
     };
     let reply = client
         .agent_deliver(&deliver_req, Duration::from_secs(2))
@@ -226,6 +228,8 @@ fn windows_named_pipe_round_trips_agent_deliver_teardown_and_terminal_orchestrat
         prompt: None,
         task_id: None,
         caller_token: Some(format!("gpst_{}", "a".repeat(64))),
+        caller_session_id: None,
+        caller_thread: None,
     };
     let td_reply = client
         .agent_deliver(&teardown_req, Duration::from_secs(2))

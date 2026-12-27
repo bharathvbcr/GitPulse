@@ -697,7 +697,7 @@ describe("detached popout windows are not the main window", () => {
     expect(mainSource).toContain("parsePopoutQuery(window.location.search) !== null");
     const gate = mainSource.indexOf("if (isTauri() && !stage1Bench && !isPopoutMode)");
     expect(gate).toBeGreaterThan(-1);
-    for (const install of ["installBrowseRequests()", "installAgentKickoffRequests()", "installChildSpawnListener()"]) {
+    for (const install of ["installBrowseRequests()", "installAgentKickoffRequests()", "installChildSpawnListener()", "installAgentStartNotices()"]) {
       expect(mainSource.indexOf(install), install).toBeGreaterThan(gate);
     }
   });

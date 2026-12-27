@@ -68,6 +68,7 @@ belong to an administrator is ignored, so a user cannot refuse the policy for ev
 | `browser.local_only` | `true` limits Browser sessions to this machine's addresses |
 | `shared_checkout_guard`, `cross_worktree_claim_guard` | `"off"`, `"ask"` or `"enforce"` |
 | `cursor_command_gate` | `true` or `false`: whether Waylode's Cursor plugin judges shell commands. The plugin has to be updated once from **Connect your agent** after this turns on |
+| `agent_starts.hold_to_caller` | `true` or `false`: whether an agent is refused when it starts one that may do more than it can |
 | `commit_trailers.assisted_by` | `true` or `false` |
 | `lappi.ask_on_ambiguous_commit_type`, `lappi.ask_on_pr_triage` | `true` or `false` |
 | `lappi.record_caller_data` | `false` only: `LAPPI_COLLECT=0` can stop recording even when the setting is on |

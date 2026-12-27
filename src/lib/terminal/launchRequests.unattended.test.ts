@@ -7,11 +7,11 @@ import { listen } from "@tauri-apps/api/event";
 import { repoStore } from "../stores/repoStore";
 import { toastStore } from "../stores/toastStore";
 import { PERMISSION_MODES } from "./agentDefaults";
-import { installAgentKickoffRequests, terminalLaunchRequests } from "./launchRequests";
+import { createTerminalLaunchRequests, installAgentKickoffRequests, installAgentStartNotices, terminalLaunchRequests } from "./launchRequests";
 
 vi.mock("@tauri-apps/api/event", () => ({ listen: vi.fn() }));
 vi.mock("../stores/repoStore", () => ({ repoStore: { openRepo: vi.fn(), setTerminalOpen: vi.fn() } }));
-vi.mock("../stores/toastStore", () => ({ toastStore: { error: vi.fn() } }));
+vi.mock("../stores/toastStore", () => ({ toastStore: { error: vi.fn(), warning: vi.fn() } }));
 
 let emit: (payload: unknown) => void;
 const unlisten = vi.fn();
@@ -64,6 +64,17 @@ describe("installAgentKickoffRequests", () => {
     ]);
   });
 
+  it("holds the tab to the mode the app decided on, and opens none in a mode it does not know", async () => {
+    const request = vi.spyOn(terminalLaunchRequests, "request").mockResolvedValue(undefined as never);
+    await installAgentKickoffRequests();
+    emit(payload({ permission_mode: "inspect", hold_mode: true }));
+    emit(payload({ permission_mode: "sudo", hold_mode: true }));
+    await settle();
+    expect(request.mock.calls).toEqual([
+      ["/repo-canonical", "claude", "fix it", undefined, { autoWake: false, permissionMode: "inspect", holdMode: true }],
+    ]);
+  });
+
   it("says so when the checkout cannot be opened and carries on with the next request", async () => {
     const request = vi.spyOn(terminalLaunchRequests, "request").mockResolvedValue(undefined as never);
     vi.mocked(repoStore.openRepo).mockResolvedValueOnce(false);
@@ -95,5 +106,37 @@ describe("installAgentKickoffRequests", () => {
     expect(toastStore.error).not.toHaveBeenCalled();
     emit(payload());
     expect(toastStore.error).toHaveBeenCalledWith(expect.stringContaining("8 requests are already waiting"));
+  });
+});
+
+describe("a kickoff's permission mode", () => {
+  it("replaces the person's own default only when the app holds the tab to it", async () => {
+    for (const [holdMode, expected] of [[undefined, undefined], [true, "inspect"]] as const) {
+      const requests = createTerminalLaunchRequests();
+      let mode: unknown = "never asked";
+      const stop = requests.subscribe((request) => {
+        if (!request) return;
+        mode = request.permissionMode;
+        request.complete();
+      });
+      await requests.request("/repo", "claude", "fix it", undefined, { permissionMode: "inspect", holdMode });
+      expect(mode).toBe(expected);
+      stop();
+    }
+  });
+});
+
+describe("installAgentStartNotices", () => {
+  it("names both modes, and says nothing about what it cannot name", async () => {
+    await expect(installAgentStartNotices()).resolves.toBe(unlisten);
+    expect(listen).toHaveBeenCalledWith("agent-start-beyond-caller", expect.any(Function));
+    emit({ caller_mode: "inspect", agent: "claude", mode: "preapproved" });
+    expect(toastStore.warning).toHaveBeenCalledWith(
+      "An agent in Plan only started Claude in Pre-approved, which can do more.",
+    );
+    for (const bad of [null, {}, { caller_mode: "x", agent: "claude", mode: "edit" }, { caller_mode: "ask", agent: "rm", mode: "edit" }]) {
+      emit(bad);
+    }
+    expect(toastStore.warning).toHaveBeenCalledTimes(1);
   });
 });

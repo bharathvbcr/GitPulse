@@ -93,6 +93,30 @@ export interface InstallOutcome {
 export type SharedCheckoutGuardMode = "off" | "ask" | "enforce";
 export type PostLandRestackMode = "off" | "suggest" | "auto";
 
+/** `agent_starts` in `tools.json`. */
+export interface AgentStartsBlock {
+  hold_to_caller?: boolean;
+}
+
+/**
+ * What `agent_starts` amounts to, read as the backend reads it
+ * (`tool_config::AgentStartSettings`): a block that is there and has a value of
+ * the wrong type counts as on. `block` is what to change and save.
+ */
+export function agentStarts(config: ToolConfigView["config"] | undefined): {
+  holdToCaller: boolean;
+  unreadable: boolean;
+  block: AgentStartsBlock;
+} {
+  const raw: unknown = config?.agent_starts;
+  if (raw === undefined || raw === null) return { holdToCaller: false, unreadable: false, block: {} };
+  const hold = typeof raw === "object" && !Array.isArray(raw) ? (raw as AgentStartsBlock).hold_to_caller : null;
+  if (hold !== undefined && typeof hold !== "boolean") {
+    return { holdToCaller: true, unreadable: true, block: { hold_to_caller: true } };
+  }
+  return { holdToCaller: hold === true, unreadable: false, block: raw as AgentStartsBlock };
+}
+
 export interface ToolConfigView {
   config: {
     version: number;
@@ -110,6 +134,8 @@ export interface ToolConfigView {
     ci_watch?: { mavi_branches?: boolean };
     /** Whether Waylode's Cursor plugin judges shell commands; absent is off. */
     cursor_command_gate?: boolean;
+    /** What agents may start on their own; absent is off. Read with `agentStarts`. */
+    agent_starts?: AgentStartsBlock;
     /** Which tool families agents are given; the page changes only `delegation`. */
     mcp?: { delegation?: boolean; [family: string]: boolean | undefined };
     land_queue?: {

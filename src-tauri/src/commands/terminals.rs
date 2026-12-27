@@ -241,6 +241,7 @@ pub async fn cmd_terminal_spawn(
             crate::terminal::session_ledger::SpawnHints {
                 native_id,
                 mode: permission_mode,
+                launch_mode: None,
                 reopen_row_id: reopen_row_id.clone(),
                 resumes,
                 // The launcher the tab strip asked for, by name. A program that
