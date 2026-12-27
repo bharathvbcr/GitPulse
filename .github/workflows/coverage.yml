@@ -231,13 +231,7 @@ jobs:
       # The library's test build is one rustc of 14.7 GB on a 16 GB runner that
       # comes with 3 GB of swap: measured 2026-12-24, 1.4 GB was left over.
       - name: Make Room in Memory for the Library's Test Build
-        run: |
-          set -euo pipefail
-          sudo fallocate -l 10G /swap-coverage
-          sudo chmod 600 /swap-coverage
-          sudo mkswap /swap-coverage
-          sudo swapon /swap-coverage
-          free -m
+        run: bash scripts/ci-linux-rust-build.sh
 
       - name: Generate Rust Coverage (LCOV + summary)
         env:
@@ -257,7 +251,7 @@ jobs:
           # many. Listing the tests builds only the library's; `--no-clean`
           # below keeps that build, so the old artifacts are cleaned here.
           (cd src-tauri && cargo llvm-cov clean --workspace)
-          cargo llvm-cov --no-report --branch --manifest-path src-tauri/Cargo.toml --workspace --locked --lib -- --list > /dev/null
+          bash scripts/ci-linux-rust-build.sh cargo llvm-cov --no-report --branch --manifest-path src-tauri/Cargo.toml --workspace --locked --lib -- --list > /dev/null
           tests=0
           xvfb-run -a dbus-run-session -- cargo llvm-cov --no-clean --branch --manifest-path src-tauri/Cargo.toml --workspace --locked --no-fail-fast --lcov --output-path lcov.info -- --test-threads=1 || tests=$?
           test -f lcov.info || xvfb-run -a dbus-run-session -- cargo llvm-cov --branch --manifest-path src-tauri/Cargo.toml --workspace --locked --lcov --output-path lcov.info --no-run

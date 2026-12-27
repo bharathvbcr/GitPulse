@@ -727,7 +727,8 @@ describe("check:workflows", () => {
     // The gate stays serial: the previous test asserts every ci.yml line does.
     expect(read("ci.yml")).toContain("--test-threads=1");
     const parallel = read("test-parallel.yml");
-    const lines = parallel.split("\n").filter((line) => line.includes("cargo test --manifest-path"));
+    // A `--no-run` line only builds, so it has no test threads to set.
+    const lines = parallel.split("\n").filter((line) => line.includes("cargo test --manifest-path") && !/--no-run\b/.test(line));
     expect(lines.length).toBeGreaterThan(0);
     for (const line of lines) {
       expect(line).toContain("--test-threads=8");
