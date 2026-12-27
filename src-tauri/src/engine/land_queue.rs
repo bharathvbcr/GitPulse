@@ -16844,6 +16844,7 @@ qa = "require_full_suite"
         assert!(unverified.batch_indices.is_empty());
 
         // What the `devmap` program, which has the parser, says of this plan.
+        report.status = "conflicts".to_string();
         report.verified = true;
         report.degraded_reason = None;
 
