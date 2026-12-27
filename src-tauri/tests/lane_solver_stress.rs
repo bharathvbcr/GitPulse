@@ -468,10 +468,10 @@ fn generate_wide_merge_history(
     let mut branch_heads: Vec<usize> = vec![0; concurrent_branches];
 
     // Seed initial branches off the root so all `concurrent_branches` are live early.
-    for b in 0..concurrent_branches {
+    for head in branch_heads.iter_mut() {
         let idx = oldest_first.len();
         oldest_first.push(make_commit(id_of(idx), vec![id_of(0)]));
-        branch_heads[b] = idx;
+        *head = idx;
     }
 
     // Reserve the final `concurrent_branches + 2` slots so every branch has a
@@ -545,14 +545,14 @@ fn generate_wide_merge_history(
     }
 
     // Finalize all branch tips + mainline tip at the top of the history.
-    for b in 0..concurrent_branches {
+    for head in branch_heads.iter_mut() {
         if oldest_first.len() >= total_commits - 1 {
             break;
         }
         let idx = oldest_first.len();
-        let p = branch_heads[b];
+        let p = *head;
         oldest_first.push(make_commit(id_of(idx), vec![id_of(p)]));
-        branch_heads[b] = idx;
+        *head = idx;
     }
     while oldest_first.len() < total_commits {
         let idx = oldest_first.len();

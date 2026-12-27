@@ -4868,12 +4868,12 @@ mod tests {
         let window_end: usize = 30;
         let mut segments: Vec<Segment> = Vec::new();
         let mut placed_cols: Vec<Vec<usize>> = vec![Vec::new(); width];
-        for col in 0..width {
+        for (col, col_segs) in placed_cols.iter_mut().enumerate() {
             let idx = segments.len();
             let mut seg = Segment::new(0, col % 5, 25);
             seg.column = col as u32;
             segments.push(seg);
-            placed_cols[col].push(idx);
+            col_segs.push(idx);
         }
 
         // Cap at 2 entries: rows beyond the cap must not grow cache len and must

@@ -468,10 +468,10 @@ fn generate_wide_worktree_graph(
     let mut shared_base = 0usize;
     let mut branch_heads: Vec<usize> = vec![0; worktrees];
 
-    for b in 0..worktrees {
+    for head in branch_heads.iter_mut() {
         let idx = oldest_first.len();
         oldest_first.push(make_commit(&id_of(idx), vec![&id_of(0)]));
-        branch_heads[b] = idx;
+        *head = idx;
     }
 
     let body_limit = total_commits - (worktrees + 2);
@@ -522,11 +522,11 @@ fn generate_wide_worktree_graph(
         }
     }
 
-    for b in 0..worktrees {
+    for head in branch_heads.iter_mut() {
         let idx = oldest_first.len();
-        let p = branch_heads[b];
+        let p = *head;
         oldest_first.push(make_commit(&id_of(idx), vec![&id_of(p)]));
-        branch_heads[b] = idx;
+        *head = idx;
     }
     while oldest_first.len() < total_commits {
         let idx = oldest_first.len();
