@@ -253,12 +253,8 @@ impl TranscriptIndex {
             std::fs::create_dir_all(parent)
                 .map_err(|e| format!("create transcript index dir: {e}"))?;
         }
-        // SQLite gives `-wal` and `-shm` the mode of the database.
-        for file in index_files(db_path) {
-            if file == db_path || file.exists() {
-                make_private(&file)?;
-            }
-        }
+        make_private(db_path)?;
+        narrow_existing(db_path)?;
         let conn =
             Connection::open(db_path).map_err(|e| format!("open transcript index db: {e}"))?;
         Self::init(conn, true)
@@ -270,6 +266,7 @@ impl TranscriptIndex {
         if !db_path.exists() {
             return Ok(None);
         }
+        narrow_existing(db_path)?;
         let conn = Connection::open_with_flags(
             db_path,
             OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NO_MUTEX,
@@ -629,6 +626,17 @@ fn index_files(db_path: &Path) -> [PathBuf; 3] {
         PathBuf::from(name)
     };
     [db_path.to_path_buf(), beside("-wal"), beside("-shm")]
+}
+
+/// Makes those of [`index_files`] that are there private. SQLite gives `-wal`
+/// and `-shm` the mode of the database, so new ones follow it.
+fn narrow_existing(db_path: &Path) -> Result<(), String> {
+    for file in index_files(db_path) {
+        if file.exists() {
+            make_private(&file)?;
+        }
+    }
+    Ok(())
 }
 
 /// Leaves a file that is private already unopened: closing a descriptor of it
@@ -1824,7 +1832,11 @@ mod tests {
         }
         // One left wider is narrowed.
         std::fs::set_permissions(&db, std::fs::Permissions::from_mode(0o644)).unwrap();
-        let _index = TranscriptIndex::open(&db).unwrap();
+        drop(TranscriptIndex::open(&db).unwrap());
+        assert_eq!(mode(&db), 0o600);
+        // A question narrows it too, not only a refresh.
+        std::fs::set_permissions(&db, std::fs::Permissions::from_mode(0o644)).unwrap();
+        let _index = TranscriptIndex::open_existing(&db).unwrap().unwrap();
         assert_eq!(mode(&db), 0o600);
     }
 
