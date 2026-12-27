@@ -1070,13 +1070,15 @@ pub(crate) fn set_model(request_id: &str, model: Option<&str>) -> String {
     .to_string()
 }
 
-/// How the person answered a permission request.
+/// The answer an agent is sent to one permission request.
 ///
-/// There is no "allow for the rest of the session": the rules Claude Code
-/// suggests with a request can be a `setMode` (for an Edit, `acceptEdits`),
-/// which would raise the session's permission mode behind the mode chip and
-/// around the policy table (`apply_permission_mode`). A wider mode is chosen
-/// when the thread starts, where the person can see it.
+/// It never says "for the rest of the session": the rules Claude Code suggests
+/// with a request can be a `setMode` (for an Edit, `acceptEdits`), which would
+/// raise the session's permission mode behind the mode chip and around the
+/// policy table (`apply_permission_mode`). A wider mode is chosen when the
+/// thread starts, where the person can see it. The person's own answer is
+/// [`super::session::AnswerDecision`]; its `allow_session` saves a rule on the
+/// host ([`super::allowlist`]) and still sends the agent one [`Decision::Allow`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Decision {
     Allow,

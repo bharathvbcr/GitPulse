@@ -281,10 +281,8 @@ pub(crate) enum AnswerDecision {
 impl AnswerDecision {
     pub(crate) fn parse(text: &str) -> Option<Self> {
         match text {
-            "allow" => Some(Self::Allow),
             "allow_session" => Some(Self::AllowSession),
-            "deny" => Some(Self::Deny),
-            _ => None,
+            other => wire::Decision::parse(other).map(Self::from),
         }
     }
 
@@ -4365,6 +4363,24 @@ mod signing_tests {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_answer_is_a_wire_decision_or_allow_for_the_session() {
+        for (text, decision) in [
+            ("allow", Some(AnswerDecision::Allow)),
+            ("allow_session", Some(AnswerDecision::AllowSession)),
+            ("deny", Some(AnswerDecision::Deny)),
+            ("", None),
+            ("Allow", None),
+            ("allow ", None),
+        ] {
+            assert_eq!(AnswerDecision::parse(text), decision, "{text:?}");
+        }
+        assert_eq!(
+            AnswerDecision::AllowSession.wire_decision(),
+            wire::Decision::Allow
+        );
+    }
 
     #[test]
     fn a_turn_outside_git_has_no_baseline_and_no_warning() {
