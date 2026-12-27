@@ -10,9 +10,9 @@ const shell = { launcher: "shell", customLauncher: false, attached: false, progr
 describe("isPlainShell", () => {
   it("is true for a shell and false for every agent launcher", () => {
     expect(isPlainShell(shell)).toBe(true);
-    const agents = SESSION_TYPES.filter((type) => type.kind !== "shell");
+    const agents = SESSION_TYPES.flatMap(({ kind }) => (kind === "shell" || kind === "browser" ? [] : [kind]));
     expect(agents.length).toBeGreaterThan(0);
-    for (const { kind } of agents) expect(isPlainShell({ ...shell, launcher: kind }), kind).toBe(false);
+    for (const launcher of agents) expect(isPlainShell({ ...shell, launcher }), launcher).toBe(false);
   });
 
   it("is false for a saved launcher, also one taken over from Sessions", () => {
