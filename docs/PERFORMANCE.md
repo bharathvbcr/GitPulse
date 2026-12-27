@@ -3610,3 +3610,36 @@ Every new line also raises xterm's scroll event, for the longer range or for fol
 Now against before: 5.5 ms less in the median round, less in 13 of 13.
 
 **Not measured:** a release build, this engine with the setting off, which is the default, a display at 60 Hz, a real trackpad or keyboard (the events are made by the bench), programs that send the answer to a key in several pieces (the first is then drawn alone; zsh, bash and vim were seen to send one), and any system but macOS.
+
+## 2026-12-27: what the nightly benches found on `main`
+
+Benches run [52105169632](https://github.com/bharathvbcr/GitPulse/actions/runs/52105169632)
+at `0430734b` was the first scheduled run to reach the comparison with the
+`linux-x86_64` baseline, mostly seeded at `1e09a65e`. It failed on 14 lines.
+
+**Two were delays in the app, and are fixed. Their baselines stay.**
+
+| row | baseline | run | cause |
+| --- | --- | --- | --- |
+| `commit_graph_history` / history_page_deep 5k graph-on, graph+bloom | 7.74 ms, 7.85 ms | 17.57 ms, 17.74 ms | git's pipes close just before it can be reaped. A poll in that gap had no pipe left to wake it and slept a whole 15 ms step. The wait is older than both runs and comes and goes. These two values are older than the rest of the file: `be4d773e` kept them from a slower run at `20ffb148`, because the run at `1e09a65e` already showed the wait. |
+| `mcp_protocol` / tools/call rejected argument | 48.4 us | 826.3 us | `9e9f1be4` moved the call inspector to a shared SQLite file and opened and closed it on every call, with a checkpoint and a sync at each close. |
+
+**Counters that moved for a reason, taken into the baseline.** Landing a branch
+now scans it for secrets (`cd3b9029`, one scan per batch since `e930fdcf`), and a
+push scan reads commit messages too (`8f95df33`).
+
+| bench / row | counter | before | after |
+| --- | --- | --- | --- |
+| `worktree_teardown` / both merge_and_teardown rows | git_processes | 36 | **40** |
+| `fleet_coordination` / waylode 10, 50, 100 branches | git_processes | 122, 477, 917 | **126, 481, 924** |
+| `leak_scan` / push range 20 commits, and its null pair | lines, bytes | 1,000, 91,895 | **1,060, 92,066** |
+| `leak_scan` / push range 500 commits | lines, bytes | 25,000, 2,327,945 | **26,500, 2,332,837** |
+
+- **Processes:** a clean scan of N text commits starts 1 + 3 x ceil(N / 64): one
+  `rev-list`, then a patch, a raw and a message `git log` for each 64 commits.
+  That is 4 for up to 64 commits and 7 for 100.
+- **Lines and bytes:** each fixture message, `change N`, counts as three lines (the
+  text, git's own newline and the empty tail) and as its own length in bytes.
+
+`macos-latest` and `dedicated-macos-aarch64` are not changed: neither has run
+since, and their counts are taken from their own runs.
