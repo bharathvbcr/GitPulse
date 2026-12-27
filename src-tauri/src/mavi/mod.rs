@@ -1006,6 +1006,9 @@ fn inherited_identity() -> impl Iterator<Item = &'static str> {
         crate::alerts::bridge::LEGACY_SESSION_ENV,
         crate::terminal::orchestrate::ORCHESTRATE_CALLER_ENV,
         crate::terminal::orchestrate::LEGACY_ORCHESTRATE_CALLER_ENV,
+        // Nor is it one of the race or campaign whose agent started this Waylode.
+        crate::hooks::COLLISION_GUARD_UNATTENDED_ENV,
+        crate::engine::agent_bus::run_siblings::RUN_SIBLINGS_ENV,
     ])
 }
 
