@@ -662,11 +662,21 @@ it("gives every build matrix leg its own limit, and each macOS compile one that 
     expect(limit, `${platform} limit leaves under 25% over the slowest leg measured`).toBeGreaterThanOrEqual(Math.ceil(slowestOtherLegMinutes * 1.25));
     expect(limit, `${platform} limit exceeds the 360-minute hosted-job ceiling`).toBeLessThanOrEqual(360);
   }
+  // Ceilings for builds nobody has timed as they are now: each Linux leg builds the
+  // bundle and then the headless programs, and the Windows ones grew since.
+  for (const [platform, least] of [["ubuntu-22.04", 300], ["ubuntu-22.04-arm", 300], ["windows-latest", 180], ["windows-11-arm", 180]] as const) {
+    expect(limits.get(platform), platform).toBeGreaterThanOrEqual(least);
+  }
+  for (const name of ["headless-cli", "headless-suite"]) {
+    expect(Number(/^ {4}timeout-minutes: (\d+)$/m.exec(job(name))?.[1]), name).toBeGreaterThanOrEqual(300);
+    expect(job(name), name).toContain("sysctl vm.swapusage");
+  }
+  expect(buildJob("macos-arch")).toContain("sysctl vm.swapusage");
   // One architecture per job. Two probe runs (2026-12-06, macos-latest, Apple M1 (Virtual),
   // cold): the compile jobs took 116.6 and 98.2 minutes in 47675613703, and 88.9 and 94.8
   // in 47702893706.
   const archLimit = Number(/^ {4}timeout-minutes: (\d+)$/m.exec(buildJob("macos-arch"))?.[1]);
-  expect(archLimit).toBeGreaterThanOrEqual(Math.ceil(116.6 * 1.25));
+  expect(archLimit).toBeGreaterThanOrEqual(300);
   expect(archLimit).toBeLessThanOrEqual(360);
   for (const name of ["macos-frontend", "macos-bundle"]) {
     const limit = Number(/^ {4}timeout-minutes: (\d+)$/m.exec(buildJob(name))?.[1]);

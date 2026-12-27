@@ -44,19 +44,19 @@ jobs:
           # The aarch64 leg keeps the same floor on GitHub's native ARM image.
           - platform: 'ubuntu-22.04'
             args: ''
-            limit: 150
+            limit: 300
           - platform: 'ubuntu-22.04-arm'
             args: ''
-            limit: 150
+            limit: 300
           - platform: 'windows-latest'
             args: ''
-            limit: 150
+            limit: 180
           # Native arm64 runner, not a cross build: libsqlite3-sys's bundled
           # C build does not cross-compile to MSVC from another host. The
           # ci.yml arm-bundle job proves both ARM legs on demand.
           - platform: 'windows-11-arm'
             args: ''
-            limit: 150
+            limit: 180
 
     runs-on: ${{ matrix.platform }}
     # Each leg has its own limit (matrix.limit). Release builds run cold: a tag
@@ -327,8 +327,8 @@ jobs:
     runs-on: macos-latest
     # Cold, with the release profile's single codegen unit. The slowest of the
     # four compile jobs in the two probe runs took 116.6 minutes on 2026-12-06,
-    # and the code has grown since; 240 is twice that. A ceiling, not a target.
-    timeout-minutes: 240
+    # and the code has grown since; 300 is two and a half times that. A ceiling, not a target.
+    timeout-minutes: 300
     steps:
       - name: Checkout Release Tag
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
@@ -459,6 +459,12 @@ jobs:
           path: ${{ runner.temp }}/bins/bins.tar
           if-no-files-found: error
           retention-days: ${{ inputs.retention-days }}
+
+      - name: Report Swap and Disk (macOS)
+        if: always()
+        run: |
+          sysctl vm.swapusage
+          df -h /
 
   macos-bundle:
     name: Build (macos-latest)
