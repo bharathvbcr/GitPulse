@@ -1069,12 +1069,13 @@
       "status": "unverified"
     },
     "a11y.screen_reader": {
-      "status": "yes",
-      "note": "App-wide screen reader mode (Auto/On/Off) detects macOS VoiceOver automatically via AppKit, pairs xterm's accessible row tree with an editable shell command input bar (with direct-input bypass for full-screen TUIs), exposes valid ARIA structure across staging, commit, conflict resolution, commit graph, and agent approvals, and announces discrete Git and agent turn transitions through shared polite/assertive live regions.",
+      "status": "partial",
+      "note": "Screen reader mode turns on by itself while VoiceOver runs. It gives terminals a readable row tree and plain shells an editable command field, and staging, committing and resolving a conflict are announced. The app has not been walked by hand with VoiceOver, and no other named screen reader is documented as supported.",
       "sources": [
         "termsess",
         "termdoc"
-      ]
+      ],
+      "unreleased": true
     },
     "a11y.palette": {
       "status": "yes",

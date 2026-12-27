@@ -13,6 +13,12 @@ released version needs a heading of the form `## [x.y.z] - YYYY-MM-DD` (or
 
 ### Added
 
+- **Screen reader mode.** **Settings → Terminal → Screen reader mode** is Auto, On or
+  Off, and replaces **Terminal screen reader support**. Auto, the default, turns the
+  accessible terminal tree on while VoiceOver runs. Plain shells then also get a
+  command field that a screen reader can review and edit. Staging, committing and
+  saving a conflict resolution are announced. See
+  [Terminal](docs/TERMINAL.md#screen-reader-support).
 - **Stop agents at your spend caps.** The spend circuit breakers only turned an
   indicator red. **Settings → Agents → Stop agents at these caps**, off by default,
   now refuses new agent runs and follow-ups, and an agent's commands and file edits,

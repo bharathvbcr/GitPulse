@@ -712,8 +712,9 @@ it: always in this format, without a Return, and without text the file could cho
 **Settings → Terminal → Screen reader mode** offers three settings: **Auto**
 (default), **On**, and **Off**. In **Auto**, Waylode queries macOS AppKit
 (`NSWorkspace.isVoiceOverEnabled`) and activates app-wide screen reader mode
-automatically when VoiceOver is running, re-checking on window focus and
-accessibility display notifications. **On** forces screen reader mode on any
+automatically when VoiceOver is running. A change to VoiceOver is picked up when
+the window next gets focus. The GPUI shell does not report VoiceOver, so choose
+**On** there. **On** forces screen reader mode on any
 platform, and **Off** keeps it disabled even when an OS screen reader is active.
 
 When screen reader mode is active:
@@ -722,22 +723,29 @@ When screen reader mode is active:
   with `screenReaderMode: true`, building `xterm.js`'s accessible row tree and
   announcing new terminal output. Turning the mode on applies to sessions
   already running.
-* Shell sessions display an **accessible command input bar** (`Shell command
+* Plain shell sessions display an **accessible command input bar** (`Shell command
   input`) paired with the `xterm.js` output viewport. Because `xterm.js`'s own
   helper textarea stays empty by design, this real `<input>` control lets
   VoiceOver cursor navigation and text-expansion utilities review, edit, and
   submit shell commands (with `Up`/`Down` command history and `Enter` to send
-  to the PTY).
+  to the PTY). While an agent started inside that shell is waiting for an
+  answer, the bar keeps the text and does not send it.
+* Agent sessions and saved launchers do not get the command bar. For an agent,
+  turn on **Prompt box under agent terminals** in the same card: that field also
+  waits while the agent is asking a question.
+* Type passwords with **Direct input**, not in the command bar. The bar shows
+  what you type and remembers it for `Up`, in memory, for as long as the pane
+  is open. A line that starts with a space is not remembered.
 * Full-screen interactive PTY programs (such as `vim`, `less`, `htop`, or
   interactive prompts) remain usable via the **Direct input** toggle or by
   pressing `Escape` inside the command input bar, which hands focus directly to
   `xterm.js` so raw keystrokes go straight to the PTY. Full-screen TUI cell
   grids still depend on `xterm.js`'s row tree rather than native form controls.
-* Core Git workflows (staging, unstaging, committing, conflict resolution, and
-  commit history) and Mavi agent turn transitions (working, permission approval
-  requested, finished) announce discrete state changes through Waylode's shared
-  polite and assertive live regions without narrating high-frequency terminal
-  output or token streaming.
+
+With the mode on or off, staging, unstaging, committing and saving a conflict
+resolution are announced through the app's shared live regions, and a Mavi
+thread announces its own changes of state (working, waiting for your answer,
+finished). Neither narrates terminal output or streamed tokens.
 
 ## Frontend verification
 
