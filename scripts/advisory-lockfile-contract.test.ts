@@ -420,8 +420,8 @@ describe("Scorecard's OSV ignores match the reasoned exceptions and the lockfile
  * to be found by name, and with it every update of a lockfile that reaches it.
  */
 describe("Dependabot can load every manifest", () => {
-  const withLinks = (manifest: string) => /^links\s*=/m.test(manifest);
-  const namesBuildScript = (manifest: string) => /^build\s*=\s*"[^"]+"/m.test(manifest);
+  const withLinks = (manifest: string) => /^\s*links\s*=/m.test(manifest);
+  const namesBuildScript = (manifest: string) => /^\s*build\s*=\s*["'][^"']+["']/m.test(manifest);
 
   it("names the build script wherever a manifest has links", () => {
     const linked = repoFiles("*Cargo.toml").filter((p) => withLinks(readFileSync(join(REPO, p), "utf8")));
