@@ -518,6 +518,9 @@ site | tests/adv_w5b_signal_guard.rs | shape_case | 0 | bounded-poll
 site | tests/agent_notify_socket.rs | exchange | 0 | fixture-delay
 site | tests/agent_notify_socket.rs | exchange | 1 | bounded-poll
 
+# tests/claims_store_loss.rs
+site | tests/claims_store_loss.rs | once_unlocked | 0 | bounded-poll
+
 # tests/cli_io_process.rs
 site | tests/cli_io_process.rs | wait | 0 | bounded-poll
 
