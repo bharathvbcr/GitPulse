@@ -877,7 +877,8 @@ fn a_child_gets_the_repositorys_folders_only_where_it_is_meant_to() {
 
 /// A `.cmd` that starts a program by name, in a repository that has one of that name in its
 /// top folder. A person's own command and a local CI step mean the one that is there. The
-/// repository is a whole one that a person approved, since the script runs in it.
+/// script runs in that repository, so it is made with `git init` and then approved, both
+/// by `git_in`.
 #[cfg(windows)]
 #[test]
 fn a_script_does_not_look_in_the_current_folder_first() {
