@@ -334,7 +334,7 @@ function windowsInstall(path) {
       }
     }
     $other = (Get-Acl -LiteralPath $dir).Sddl -replace '\\(A;OICI;(FA;;;(BA|SY)|0x1200a9;;;BU)\\)'
-    if ($other -notmatch '^O:(BA|SY)(G:[^:]*)?D:P(AI|AR)*$') { throw "$dir has other permissions than these commands set. Look at what is in it, delete it and run this again" }
+    if ($other -notmatch '^O:(BA|SY)(G:[^:]*)?D:P(AI|AR)*$') { throw "$dir has other permissions than these commands set ($other). Look at what is in it, delete it and run this again" }
     if ((Get-Item -Force -LiteralPath $dir).Attributes.HasFlag([IO.FileAttributes]::ReparsePoint)) { throw "$dir is a link" }
   }
   $file = ${literal(path)}

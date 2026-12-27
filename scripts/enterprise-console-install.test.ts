@@ -102,6 +102,11 @@ function Get-Acl { [pscustomobject]@{ Sddl = '${sddl}' } }\n`;
     return run(shell, script, downloads);
   }
 
+  /** Fails with what PowerShell said, which the exit code alone does not show. */
+  function succeeds(result: ReturnType<typeof install>) {
+    expect(result, `${result.stderr}\n${result.stdout}`).toMatchObject({ status: 0 });
+  }
+
   /** The files and folders whose access was set, by name. */
   const changed = () => {
     const log = join(root, "icacls.log");
@@ -116,10 +121,10 @@ function Get-Acl { [pscustomobject]@{ Sddl = '${sddl}' } }\n`;
 
   it("installs, and replaces an installed policy", { timeout: TIMEOUT }, () => {
     download();
-    expect(install()).toMatchObject({ status: 0 });
+    succeeds(install());
     expect(readFileSync(installed, "utf8")).toBe("new");
     writeFileSync(installed, "old");
-    expect(install()).toMatchObject({ status: 0 });
+    succeeds(install());
     expect(readFileSync(installed, "utf8")).toBe("new");
     expect(readdirSync(managed)).toEqual(["policy.json"]);
   });
@@ -132,12 +137,12 @@ function Get-Acl { [pscustomobject]@{ Sddl = '${sddl}' } }\n`;
     use(join(root, "Data[corp]"));
     mkdirSync(base);
     download();
-    expect(install()).toMatchObject({ status: 0 });
+    succeeds(install());
     writeFileSync(installed, "old");
     expect(install({ failOn: "/reset" }).status).not.toBe(0);
     expect(readFileSync(installed, "utf8")).toBe("old");
     expect(readdirSync(managed)).toEqual(["policy.json"]);
-    expect(install()).toMatchObject({ status: 0 });
+    succeeds(install());
     expect(readFileSync(installed, "utf8")).toBe("new");
     expect(readdirSync(managed)).toEqual(["policy.json"]);
     expect(readFileSync(decoy, "utf8")).toBe("decoy");
@@ -172,7 +177,7 @@ function Get-Acl { [pscustomobject]@{ Sddl = '${sddl}' } }\n`;
   it("sets access only on what it made itself", { timeout: TIMEOUT }, () => {
     old();
     download();
-    expect(install()).toMatchObject({ status: 0 });
+    succeeds(install());
     expect(changed()).toHaveLength(2);
     for (const path of changed()) expect(path).toMatch(/policy\.json\.[0-9a-f-]{36}$/);
   });
@@ -233,7 +238,7 @@ foreach ($path in ${[join(root, "Waylode"), managed, installed].map(quoted).join
   }
 }`;
     const result = install({ real: true, after: report });
-    expect(result).toMatchObject({ status: 0 });
+    succeeds(result);
     const lines = result.stdout.split(/\r?\n/).filter(Boolean);
     const expected = [
       "owner S-1-5-32-544",
@@ -247,7 +252,7 @@ foreach ($path in ${[join(root, "Waylode"), managed, installed].map(quoted).join
 
     // Its own folders pass the check on the next install.
     writeFileSync(join(downloads, SOURCE), "newer");
-    expect(install({ real: true })).toMatchObject({ status: 0 });
+    succeeds(install({ real: true }));
     expect(readFileSync(installed, "utf8")).toBe("newer");
 
     // Not once Authenticated Users may write there.
