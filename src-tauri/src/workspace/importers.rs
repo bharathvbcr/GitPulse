@@ -1266,8 +1266,10 @@ mod tests {
     #[test]
     fn github_desktop_repositories_are_found_and_damage_is_said() {
         let home = tempfile::tempdir().unwrap();
-        let app_data = home.path().join(".config/GitHub Desktop");
-        let list = app_data.join("IndexedDB/file__0.indexeddb.leveldb");
+        // Joined a folder at a time, as the scan does: Windows keeps a `/` it is
+        // given, and the paths are compared as text.
+        let app_data = home.path().join(".config").join("GitHub Desktop");
+        let list = app_data.join("IndexedDB").join("file__0.indexeddb.leveldb");
         super::chromium_idb::tests::unpack("unflushed", &list);
         let preview = |custom: Option<&Path>| {
             preview_workspace_imports_with_roots(
