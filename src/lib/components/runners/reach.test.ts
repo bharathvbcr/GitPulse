@@ -6,7 +6,7 @@ import { render } from "svelte/server";
 import { IpcError } from "../../ipc/invoke";
 import { isValidHostPublicKeyFormat, type RunnerProbe } from "../../runners/client";
 import RunnerReach from "./RunnerReach.svelte";
-import { checkedAgo, pinInputError, reachFailure, reachLabel, runLimited, runnerErrorCode, settledRunners, suggestedHosts } from "./reach";
+import { checkedAgo, offersSignin, pinInputError, reachFailure, reachLabel, runLimited, runnerErrorCode, settledRunners, suggestedHosts } from "./reach";
 
 const refusal = (code: string) => new IpcError("unclassified", `[${code}] The host said no.`);
 const probe = (at: string): RunnerProbe => ({ at, ready: true, checks: [], os: null, arch: null, free_bytes: null });
@@ -22,6 +22,18 @@ describe("a runner's reachability", () => {
   it("names the failures a person can act on and falls back to a generic one", () => {
     expect(["runner_unreachable", "ssh_auth_failed", "host_key_changed", "remote_failed", null].map(reachLabel))
       .toEqual(["Unreachable", "Sign-in failed", "Host key changed", "Check failed", "Check failed"]);
+  });
+
+  it("offers a sign-in when the login was turned down or nothing was checked yet, and not for other failures", () => {
+    const checked = { last_probe: probe(new Date().toISOString()) };
+    const unchecked = { last_probe: null };
+    expect(offersSignin(checked, undefined)).toBe(false);
+    expect(offersSignin(unchecked, undefined)).toBe(true);
+    for (const runner of [checked, unchecked]) {
+      expect(offersSignin(runner, reachFailure(refusal("ssh_auth_failed")))).toBe(true);
+      expect(offersSignin(runner, reachFailure(refusal("host_key_changed")))).toBe(false);
+      expect(offersSignin(runner, reachFailure(refusal("runner_unreachable")))).toBe(false);
+    }
   });
 
   it("shows a failed check in place of Ready, with the reason and the last good check", () => {

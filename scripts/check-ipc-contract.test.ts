@@ -523,7 +523,8 @@ describe("annotated but unregistered commands", { timeout: 30_000 }, () => {
     // 615 with cmd_github_write_target (where a write from this checkout goes).
     // 614 without cmd_github_pr_conversation: the timeline read serves the tab.
     // 615 with cmd_spend_breakers_get (the spend caps, with no repository or ledger).
-    expect(found.size).toBe(615);
+    // 616 with cmd_runner_signin (a terminal tab to sign in to a runner's host).
+    expect(found.size).toBe(616);
     expect(found.has("cmd_set_task_planned_symbols")).toBe(true);
     expect(found.has("cmd_list_conflict_proposals")).toBe(true);
     expect(found.has("cmd_worktree_merge_queue_plan")).toBe(true);

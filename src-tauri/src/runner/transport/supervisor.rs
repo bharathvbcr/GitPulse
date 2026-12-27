@@ -2,8 +2,7 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
 //! Per-machine SSH reconnect supervisor with anti-fail2ban auth backoff,
-//! silent-line heartbeat byte watchdog, and interactive `ControlMaster`
-//! sign-in helper command builder.
+//! and silent-line heartbeat byte watchdog.
 //!
 //! Only the auth backoff ladder ([`auth_backoff_delay`]) is used, by the
 //! runner tick. The rest is not wired into any production path (spec 004 T-13).
@@ -21,18 +20,17 @@
 //!   transitions a silent line to dead after `silence_timeout_ms` (default 60s).
 //! - **ControlMaster separation:** background probe/reconnect lines explicitly
 //!   force `ControlMaster=no` + `BatchMode=yes` so background reconnect loops
-//!   NEVER create lingering `ControlMaster` sockets. Interactive sign-in uses
-//!   [`build_interactive_signin_command`] (`BatchMode=no`, `ControlMaster=yes`,
-//!   `ControlPersist=600` on a verified `0700` private socket directory).
+//!   NEVER create lingering `ControlMaster` sockets. The sign-in a person asks
+//!   for is `runner::ssh::signin_argv`.
 
 use super::{
-    format_known_hosts_option, scrubbed_env_names_from, valid_ssh_destination, RemotePosture,
-    HARD_SSH_OPTIONS, KEEPALIVE_SSH_OPTIONS,
+    format_known_hosts_option, valid_ssh_destination, RemotePosture, HARD_SSH_OPTIONS,
+    KEEPALIVE_SSH_OPTIONS,
 };
 use crate::runner::error::{Code, RunnerRefusal};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::time::Duration;
 
 /// Initial exponential backoff after the one immediate fast retry is spent.
@@ -53,9 +51,6 @@ pub const DEFAULT_HEARTBEAT_PROBE_MS: u64 = 15_000;
 
 /// Default silent-line deadline (60s, matching `ServerAliveInterval=15 * 4`).
 pub const DEFAULT_SILENCE_TIMEOUT_MS: u64 = 60_000;
-
-/// ControlPersist duration (in seconds) for interactive sign-in helper sessions.
-pub const INTERACTIVE_CONTROL_PERSIST_SECS: u32 = 600;
 
 /// Per-machine connection lifecycle state.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -430,80 +425,8 @@ impl MachineSupervisorRegistry {
 }
 
 // ---------------------------------------------------------------------------
-// Interactive ControlMaster sign-in vs non-master background lines
+// Background lines, which are never a ControlMaster
 // ---------------------------------------------------------------------------
-
-/// Specification for an interactive user sign-in SSH command that establishes
-/// a `ControlMaster` on a private `0700` control socket (`ControlPersist=600`).
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct InteractiveSignInSpec {
-    pub ssh_program: PathBuf,
-    pub argv: Vec<String>,
-    pub control_path_pattern: String,
-    pub scrubbed_env: Vec<String>,
-}
-
-/// Builds the interactive `ControlMaster` sign-in helper command (`BatchMode=no`,
-/// `ControlMaster=yes`, `ControlPersist=600`) after verifying that
-/// `control_dir_base` yields a private `0700` directory short enough for
-/// `sun_path`.
-///
-/// Only intended for explicit interactive sign-in tabs/prompts — NEVER call
-/// this for background reconnect loops!
-pub fn build_interactive_signin_command(
-    ssh_program: &Path,
-    destination: &str,
-    control_dir_base: &Path,
-    config_file: Option<&Path>,
-    known_hosts_file: Option<&Path>,
-) -> Result<InteractiveSignInSpec, RunnerRefusal> {
-    if !valid_ssh_destination(destination) {
-        return Err(RunnerRefusal::new(
-            Code::InvalidConfig,
-            "Invalid SSH destination for interactive sign-in.",
-        ));
-    }
-    let verified_dir = crate::runner::ssh::control_dir_in(control_dir_base)
-        .map_err(|why| RunnerRefusal::new(Code::InvalidConfig, why))?;
-    let control_path_pattern = format!("{}/%C", verified_dir.display());
-
-    let mut argv: Vec<String> = Vec::new();
-    if let Some(cfg) = config_file {
-        argv.push("-F".into());
-        argv.push(cfg.to_string_lossy().into_owned());
-    }
-    if let Some(kh) = known_hosts_file {
-        argv.push("-o".into());
-        argv.push(format_known_hosts_option(kh)?);
-    }
-    for opt in HARD_SSH_OPTIONS {
-        argv.push("-o".into());
-        argv.push(opt.into());
-    }
-    for opt in KEEPALIVE_SSH_OPTIONS {
-        argv.push("-o".into());
-        argv.push(opt.into());
-    }
-    for opt in [
-        "BatchMode=no".to_string(),
-        "ControlMaster=yes".to_string(),
-        format!("ControlPath={control_path_pattern}"),
-        format!("ControlPersist={INTERACTIVE_CONTROL_PERSIST_SECS}"),
-    ] {
-        argv.push("-o".into());
-        argv.push(opt);
-    }
-    argv.push("-N".into());
-    argv.push("--".into());
-    argv.push(destination.to_string());
-
-    Ok(InteractiveSignInSpec {
-        ssh_program: ssh_program.to_path_buf(),
-        argv,
-        control_path_pattern,
-        scrubbed_env: scrubbed_env_names_from(std::env::vars_os().map(|(k, _)| k)),
-    })
-}
 
 /// Builds a background supervisor probe/reconnect argv that explicitly forces
 /// `BatchMode=yes` and `ControlMaster=no` so background lines NEVER create a
@@ -652,33 +575,12 @@ mod tests {
         assert!(dec.fast_retry);
     }
 
-    // Windows: the sharing socket lives in a `/tmp` folder, and connection
-    // sharing is not available off Unix (`control_dir_in`'s `not(unix)` arm).
-    #[cfg(unix)]
     #[test]
-    fn interactive_signin_uses_0700_control_master_while_background_never_does() {
-        let base = tempfile::Builder::new()
-            .prefix("gp")
-            .tempdir_in("/tmp")
-            .unwrap();
-        let spec = build_interactive_signin_command(
-            Path::new("/usr/bin/ssh"),
-            "devbox",
-            base.path(),
-            None,
-            None,
-        )
-        .unwrap();
+    fn a_background_line_is_never_a_control_master() {
         let has_opt =
             |argv: &[String], opt: &str| argv.windows(2).any(|w| w[0] == "-o" && w[1] == opt);
-        assert!(has_opt(&spec.argv, "BatchMode=no"));
-        assert!(has_opt(&spec.argv, "ControlMaster=yes"));
-        assert!(has_opt(&spec.argv, "ControlPersist=600"));
-        assert!(has_opt(&spec.argv, "StrictHostKeyChecking=yes"));
-        assert!(spec.argv.contains(&"-N".to_string()));
-
-        let bg =
-            build_background_line_argv("devbox", "'true'", Some(base.path()), None, None).unwrap();
+        let sockets = Path::new("sockets");
+        let bg = build_background_line_argv("devbox", "'true'", Some(sockets), None, None).unwrap();
         assert!(has_opt(&bg, "BatchMode=yes"));
         assert!(has_opt(&bg, "ControlMaster=no"));
         assert!(!has_opt(&bg, "ControlMaster=yes"));
