@@ -3032,7 +3032,7 @@ impl RowOccupancyFenwick {
         }
         // Linear-time Fenwick tree construction from leaf occupancy counts.
         for i in 1..=width {
-            let parent = i + (i & i.wrapping_neg());
+            let parent = i + i.isolate_lowest_one();
             if parent <= width {
                 tree[parent] += tree[i];
             }
@@ -3046,7 +3046,7 @@ impl RowOccupancyFenwick {
         let mut i = col + 1;
         while i <= self.width {
             self.tree[i] += delta;
-            i += i & i.wrapping_neg();
+            i += i.isolate_lowest_one();
         }
     }
 
