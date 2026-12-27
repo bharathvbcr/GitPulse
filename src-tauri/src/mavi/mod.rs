@@ -1055,6 +1055,12 @@ fn start_inner(
                     policy.as_ref(),
                 )
                 .map_err(CommandError::plain)?;
+                // Said only when something the person turned on is not whole.
+                notices.extend(
+                    isolation_spec
+                        .as_ref()
+                        .and_then(|spec| spec.degraded_reason.clone()),
+                );
                 let isolated_args = without_bypass_switch(
                     isolated_args,
                     isolation_spec.is_some() || unchecked_commands,
@@ -1320,6 +1326,9 @@ fn start_inner(
             cfg.sandbox_mode = sandbox_mode;
             cfg.developer_instructions = Some(request.guidance());
             cfg.env_remove = inherited_identity().map(str::to_owned).collect();
+            // Removed before `cfg.env` is set, so what the launch sets stays.
+            cfg.env_remove
+                .extend(session::withheld_env(isolation_spec.as_ref()));
             if let Some(path) = path {
                 cfg.env.push(("PATH".into(), path));
             }
@@ -1367,8 +1376,10 @@ fn start_inner(
                     owner,
                 );
             }
-            session::apply_acp_isolation(&mut cfg, &mode, policy.as_ref())
-                .map_err(CommandError::plain)?;
+            notices.extend(
+                session::apply_acp_isolation(&mut cfg, &mode, policy.as_ref())
+                    .map_err(CommandError::plain)?,
+            );
             // After isolation, which sets the list. A name set above stays.
             cfg.env_remove
                 .extend(inherited_identity().map(str::to_owned));

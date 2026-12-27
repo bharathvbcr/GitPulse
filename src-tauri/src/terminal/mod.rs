@@ -1374,10 +1374,23 @@ fn scrub_inherited_credential_env(
     cmd: &mut CommandBuilder,
     caller_env: Option<&HashMap<String, String>>,
 ) {
+    scrub_inherited_env(
+        cmd,
+        caller_env,
+        crate::engine::process::is_credential_env_name,
+    );
+}
+
+/// Drops the variables `withheld` names, except those the caller granted.
+fn scrub_inherited_env(
+    cmd: &mut CommandBuilder,
+    caller_env: Option<&HashMap<String, String>>,
+    withheld: impl Fn(&str) -> bool,
+) {
     let inherited: Vec<String> = cmd
         .iter_full_env_as_str()
         .map(|(key, _)| key)
-        .filter(|key| crate::engine::process::is_credential_env_name(key))
+        .filter(|key| withheld(key))
         .filter(|key| !caller_env.is_some_and(|granted| granted.contains_key(*key)))
         .map(str::to_owned)
         .collect();
@@ -7086,7 +7099,11 @@ fn start_session_with<O: SessionObserver + ?Sized + 'static>(
             }
             cli_pty.cmd
         } else {
-            inner_pty.cmd
+            let mut provider_cmd = inner_pty.cmd;
+            scrub_inherited_env(&mut provider_cmd, env.as_ref(), |name| {
+                spec.withholds_env(name)
+            });
+            provider_cmd
         }
     } else {
         inner_pty.cmd
@@ -10989,6 +11006,7 @@ mod tests {
             slirp4netns_verified: false,
             scoped_git_signing: false,
             signing_broker_endpoint: None,
+            scrub_agent_credentials: false,
         }
     }
 
@@ -17420,6 +17438,7 @@ mod tests {
                 slirp4netns_verified: false,
                 scoped_git_signing: false,
                 signing_broker_endpoint: None,
+                scrub_agent_credentials: false,
             };
 
             let proxy_override =
@@ -17543,6 +17562,7 @@ mod tests {
             slirp4netns_verified: false,
             scoped_git_signing: false,
             signing_broker_endpoint: None,
+            scrub_agent_credentials: false,
         };
         let cmd = super::prepare_os_sandbox_pty_command(
             "/bin/sh",
@@ -17594,6 +17614,29 @@ mod tests {
             Some("/usr/bin")
         );
         assert_eq!(cmd.get_env("TERM").and_then(|v| v.to_str()), Some("xterm"));
+    }
+
+    /// Claude in its own sandbox: its sign-in and what the launch set stay.
+    #[test]
+    fn a_provider_session_loses_inherited_credentials_only_when_asked() {
+        for on in [false, true] {
+            let spec: crate::isolation::policy::IsolationSpawnSpec =
+                serde_json::from_value(serde_json::json!({
+                    "posture": "contained",
+                    "owner": "provider_claude",
+                    "scrub_agent_credentials": on,
+                }))
+                .unwrap();
+            let mut cmd = CommandBuilder::new("/bin/sh");
+            for key in ["GH_TOKEN", "GRANTED_API_KEY", "ANTHROPIC_API_KEY"] {
+                cmd.env(key, "a");
+            }
+            let granted = HashMap::from([("GRANTED_API_KEY".to_owned(), "a".to_owned())]);
+            scrub_inherited_env(&mut cmd, Some(&granted), |name| spec.withholds_env(name));
+            assert_eq!(cmd.get_env("GH_TOKEN").is_none(), on);
+            assert!(cmd.get_env("GRANTED_API_KEY").is_some());
+            assert!(cmd.get_env("ANTHROPIC_API_KEY").is_some());
+        }
     }
 
     #[test]
@@ -17720,6 +17763,7 @@ mod tests {
             slirp4netns_verified: false,
             scoped_git_signing: false,
             signing_broker_endpoint: None,
+            scrub_agent_credentials: false,
         };
         let started = super::engine_start_session(
             &super::Engine::default(),
@@ -17953,6 +17997,7 @@ mod tests {
             slirp4netns_verified: false,
             scoped_git_signing: false,
             signing_broker_endpoint: None,
+            scrub_agent_credentials: false,
         };
 
         let mut pipes = BwrapSlirpPipes::new().unwrap();

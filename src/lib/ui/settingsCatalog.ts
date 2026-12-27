@@ -658,7 +658,7 @@ export const SETTINGS_CATALOG: readonly SettingEntry[] = [
     id: "agent-isolation",
     section: "agents",
     label: "Runtime isolation level",
-    keywords: "isolation sandbox posture native contained container seatbelt bwrap docker podman orbstack apple microvm devcontainer enterprise floor egress commit signing sign gpg openpgp ssh key",
+    keywords: "isolation sandbox posture native contained container seatbelt bwrap docker podman orbstack apple microvm devcontainer enterprise floor egress commit signing sign gpg openpgp ssh key hide .env dotenv secrets tokens credentials environment",
   },
   {
     id: "trusted-folders",

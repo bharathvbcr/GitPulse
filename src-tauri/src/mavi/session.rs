@@ -897,6 +897,20 @@ pub(crate) fn require_provider_sandbox(
     }
 }
 
+/// The variables Waylode has that an agent in its provider's own sandbox must
+/// not inherit, as in a terminal. Empty unless the person turned that on.
+pub(crate) fn withheld_env(
+    spec: Option<&crate::isolation::policy::IsolationSpawnSpec>,
+) -> Vec<String> {
+    let Some(spec) = spec else {
+        return Vec::new();
+    };
+    std::env::vars_os()
+        .filter_map(|(name, _)| name.into_string().ok())
+        .filter(|name| spec.withholds_env(name))
+        .collect()
+}
+
 /// A thread's process inside Waylode's OS sandbox.
 struct SandboxedStart {
     program: String,
@@ -958,8 +972,15 @@ pub(crate) fn apply_command_isolation(
     spec: Option<&crate::isolation::policy::IsolationSpawnSpec>,
     mut command: Command,
 ) -> Result<Command, String> {
+    let withheld = withheld_env(spec);
     let spec = match thread_isolation(spec)? {
         ThreadIsolation::AsAsked => {
+            for name in withheld {
+                // What the launch itself set is its own grant.
+                if !command.get_envs().any(|(set, _)| set == name.as_str()) {
+                    command.env_remove(name);
+                }
+            }
             command.args(args).current_dir(cwd);
             return Ok(command);
         }
@@ -988,12 +1009,12 @@ pub(crate) fn apply_command_isolation(
 /// Applies the isolation in force to a custom ACP agent's launch. `Native`
 /// leaves it as it is. Under `Contained` it runs in Waylode's OS sandbox, as a
 /// program with no sandbox of its own does in a terminal. What Waylode cannot
-/// apply to it is refused.
+/// apply to it is refused, and what it applies only in part is returned, to say.
 pub(crate) fn apply_acp_isolation(
     config: &mut crate::acp::AcpLaunchConfig,
     mode: &str,
     policy_override: Option<&crate::isolation::policy::IsolationPolicy>,
-) -> Result<(), String> {
+) -> Result<Option<String>, String> {
     use crate::isolation::policy::IsolationPosture;
 
     let policy = match policy_override {
@@ -1001,7 +1022,7 @@ pub(crate) fn apply_acp_isolation(
         None => crate::isolation::effective::effective_isolation_policy()?,
     };
     if policy.posture == IsolationPosture::Native {
-        return Ok(());
+        return Ok(None);
     }
     let sandbox_here = cfg!(any(target_os = "macos", target_os = "linux"));
     let refusal = || {
@@ -1048,6 +1069,7 @@ pub(crate) fn apply_acp_isolation(
         return Err(why);
     }
     let granted: Vec<&std::ffi::OsStr> = config.env.keys().map(std::ffi::OsStr::new).collect();
+    let incomplete = spec.degraded_reason.clone();
     let start = sandboxed_thread_start(&agent, &config.args, &granted, spec)?;
     config.program = start.program;
     config.args = start.args;
@@ -1056,7 +1078,7 @@ pub(crate) fn apply_acp_isolation(
         .retain(|name, _| !start.env_remove.contains(name));
     config.env.extend(start.env);
     config.env_remove = start.env_remove;
-    Ok(())
+    Ok(incomplete)
 }
 
 /// Signing for a thread in Waylode's sandbox, judged as a terminal's is. A
@@ -7053,6 +7075,35 @@ mod thread_isolation_tests {
         }
         let refusal = start(Some(&spec("container", "oci_container"))).unwrap_err();
         assert!(refusal.contains("'container'"), "{refusal}");
+    }
+
+    #[test]
+    fn a_claude_thread_loses_inherited_credentials_only_when_asked() {
+        let serial = crate::test_support::env::env_serial();
+        let _env = crate::test_support::env::bind_env(&serial)
+            .set("WAYLODE_TEST_API_KEY", "inherited")
+            .set("WAYLODE_TEST_GRANTED_API_KEY", "inherited");
+        for on in [false, true] {
+            let mut wanted = spec("contained", "provider_claude");
+            wanted.scrub_agent_credentials = on;
+            let mut command = Command::new("claude");
+            command.env("WAYLODE_TEST_GRANTED_API_KEY", "set");
+            let command = apply_command_isolation(
+                "claude",
+                &[],
+                std::path::Path::new("/"),
+                Some(&wanted),
+                command,
+            )
+            .unwrap();
+            let removed = |name: &str| {
+                command
+                    .get_envs()
+                    .any(|(key, value)| key == name && value.is_none())
+            };
+            assert_eq!(removed("WAYLODE_TEST_API_KEY"), on);
+            assert!(!removed("WAYLODE_TEST_GRANTED_API_KEY"));
+        }
     }
 
     #[test]

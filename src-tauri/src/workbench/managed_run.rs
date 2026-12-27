@@ -418,7 +418,10 @@ fn launch_with_policy_and_caps(
     })?;
     let delegated_isolation = (isolation_policy.posture
         != crate::isolation::policy::IsolationPosture::Native)
-        .then_some(&isolation_policy);
+        .then(|| {
+            let cwd = row["item"]["cwd"].as_str().unwrap_or_default();
+            crate::isolation::repo_env::for_manvi(&isolation_policy, std::path::Path::new(cwd))
+        });
     let collision_env = apply_managed_collision_gate(&row["item"]);
     let git_hooks_path = supports_git_hooks_path
         .then(|| collision_hooks_path(&collision_env))
@@ -427,7 +430,12 @@ fn launch_with_policy_and_caps(
     // consumed claim; only the owning live Manvi session can recover this call.
     let prepared = match call(
         "work.runs.managed.prepare",
-        prepare_params(&id, max_continuations, delegated_isolation, git_hooks_path),
+        prepare_params(
+            &id,
+            max_continuations,
+            delegated_isolation.as_ref(),
+            git_hooks_path,
+        ),
     ) {
         Ok(prepared) => prepared,
         Err(error) => return Err(release_unclaimed(state, &id, error)),

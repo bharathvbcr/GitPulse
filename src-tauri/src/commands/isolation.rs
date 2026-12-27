@@ -157,6 +157,9 @@ pub(crate) fn describe_policy_weakenings(
         break_glass_devcontainer,
         scoped_git_signing,
         host_signing_profile,
+        protect_repo_env,
+        repo_env_readable,
+        scrub_agent_credentials,
     } = next;
     let EgressPolicy {
         mode,
@@ -249,6 +252,19 @@ pub(crate) fn describe_policy_weakenings(
     }
     if host_signing_profile.is_some() && current.host_signing_profile != *host_signing_profile {
         reasons.push(SIGNING_PROFILE_CHANGED.to_owned());
+    }
+    if current.protect_repo_env && !*protect_repo_env {
+        reasons.push("let Contained sessions read .env files".to_owned());
+    }
+    let added_readable = added_entries(&current.repo_env_readable, repo_env_readable);
+    if !added_readable.is_empty() {
+        reasons.push(format!(
+            "let Contained sessions read .env files in {}",
+            named_entries(added_readable.into_iter())
+        ));
+    }
+    if current.scrub_agent_credentials && !*scrub_agent_credentials {
+        reasons.push("pass your tokens to Claude, Codex and Antigravity".to_owned());
     }
     for (name, was, now) in [
         ("memory_mib", current.limits.memory_mib, *memory_mib),
