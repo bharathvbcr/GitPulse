@@ -570,10 +570,54 @@ fn map_format_mismatch(repo: &Path) -> Option<MapFormatMismatch> {
 enum OwnMap {
     /// Readable, this checkout's, and holding this generation.
     Indexed(u32),
-    /// Nothing to lose: no file, no generation, an older format, or damage.
+    /// Nothing of this checkout's to lose: no file, no generation, an older
+    /// format, damage, or a map built for another folder.
     Replaceable,
     /// Stays as it is, for this reason.
     Kept(String),
+}
+
+/// Why nothing is to be written at `path` for `repo`, or `None` when it stays
+/// inside `repo`. Links are followed on the nearest part of `path` that exists.
+fn leads_outside(repo: &Path, path: &Path) -> Option<String> {
+    let unread = |why: std::io::Error| {
+        Some(format!(
+            "this worktree's code map could not be read, so it was left in place: {why}"
+        ))
+    };
+    let root = match std::fs::canonicalize(repo) {
+        Ok(root) => root,
+        Err(error) => return unread(error),
+    };
+    for part in path.ancestors() {
+        match std::fs::symlink_metadata(part) {
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(error) => return unread(error),
+            Ok(_) => {}
+        }
+        return match std::fs::canonicalize(part) {
+            Ok(real) if real.starts_with(&root) => None,
+            Ok(_) => Some("this worktree's code map folder leads outside the worktree".to_string()),
+            Err(error) => unread(error),
+        };
+    }
+    unread(std::io::ErrorKind::NotFound.into())
+}
+
+/// Whether the map was read to be another folder's: its newest generation names
+/// a root that is not `repo`, there or gone. `false` when that cannot be told.
+fn built_for_another_folder(store: &Store, repo: &Path) -> bool {
+    let Ok(Some(root)) = store.stored_latest_generation_repo_root() else {
+        return false;
+    };
+    let root = Path::new(&root);
+    if !root.is_absolute() {
+        return false;
+    }
+    match std::fs::canonicalize(root) {
+        Ok(real) => std::fs::canonicalize(repo).is_ok_and(|repo| real != repo),
+        Err(error) => error.kind() == std::io::ErrorKind::NotFound,
+    }
 }
 
 /// Reads without write access and converts nothing. A map is replaceable only
@@ -581,6 +625,9 @@ enum OwnMap {
 /// and so does a format newer than this build, whatever else is true of it.
 fn classify_own_map(repo: &Path) -> OwnMap {
     let db_path = map_path(repo);
+    if let Some(reason) = leads_outside(repo, &db_path) {
+        return OwnMap::Kept(reason);
+    }
     let newer = |found: i32| {
         OwnMap::Kept(format!(
             "this worktree's code map was written by a newer DevMap (schema {found}); \
@@ -606,6 +653,7 @@ fn classify_own_map(repo: &Path) -> OwnMap {
         Ok(store) => match store.latest_generation_id() {
             Ok(Some(generation)) => match store.validate_repo_root(repo) {
                 Ok(()) => OwnMap::Indexed(generation),
+                Err(_) if built_for_another_folder(&store, repo) => OwnMap::Replaceable,
                 Err(error) => OwnMap::Kept(format!(
                     "this worktree's code map was left in place: {error}"
                 )),

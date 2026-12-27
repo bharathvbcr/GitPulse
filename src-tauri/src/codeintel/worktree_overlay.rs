@@ -458,6 +458,17 @@ pub fn provision_worktree_devmap(
         anchor_state_name
     };
 
+    // Ahead of every write below: a linked folder would take them into another
+    // checkout's index.
+    for path in [
+        worktree.join(target_state_name).join("codeintel"),
+        devmap_query::paths::store_path(&worktree),
+    ] {
+        if let Some(reason) = super::leads_outside(&worktree, &path) {
+            return Ok(DevmapWorktreeProvision::skipped(reason, start));
+        }
+    }
+
     let exclude = ensure_dir_excluded(&worktree, target_state_name, DEVMAP_EXCLUDE_MARKER);
     if !exclude.is_clean() {
         return Err(CommandError::from(format!(
@@ -3351,24 +3362,80 @@ mod tests {
         }
     }
 
-    #[test]
-    fn a_lane_map_bound_to_a_checkout_that_is_there_is_left() {
-        let (anchor_dir, _wt_parent, wt) = anchor_and_seeded_lane();
-        let db = devmap_query::paths::store_path(&wt);
-        let owner = crate::engine::process::canonicalize_plain(anchor_dir.path()).unwrap();
+    /// Records `root` as the folder the store was built for, as a build does.
+    fn bind_store_to(db: &Path, root: &Path) {
+        let root = root.display();
         alter_store(
-            &db,
+            db,
             &format!(
-                "UPDATE pending_state SET repo_root = '{}' WHERE singleton = 1;",
-                owner.display()
+                "UPDATE pending_state SET repo_root = '{root}' WHERE singleton = 1;
+                 UPDATE generations SET repo_root = '{root}';"
             ),
         );
-        let before = fs::read(&db).unwrap();
+    }
 
-        let report = provision_worktree_devmap(anchor_dir.path(), &wt).expect("provision");
+    #[test]
+    fn a_lane_map_built_for_another_folder_is_replaced() {
+        for moved_away in [false, true] {
+            let (anchor_dir, wt_parent, wt) = anchor_and_seeded_lane();
+            let anchor = crate::engine::process::canonicalize_plain(anchor_dir.path()).unwrap();
+            let anchor_db = devmap_query::paths::store_path(&anchor);
+            let db = devmap_query::paths::store_path(&wt);
+            if moved_away {
+                bind_store_to(&db, &wt_parent.path().join("lane-before-it-moved"));
+            } else {
+                // A folder copied with `cp -R` brings the other checkout's map.
+                fs::copy(&anchor_db, &db).unwrap();
+                bind_store_to(&db, &anchor);
+            }
+            let anchor_before = fs::read(&anchor_db).unwrap();
 
-        assert!(!report.seeded, "{report:?}");
-        assert!(fs::read(&db).unwrap() == before, "the store changed");
+            let report = provision_worktree_devmap(&anchor, &wt).expect("provision");
+
+            assert!(report.seeded, "moved_away={moved_away}: {report:?}");
+            let lane = Store::open_read_only(&db).unwrap();
+            lane.validate_repo_root(&wt).unwrap();
+            assert_eq!(lane.latest_generation_id().unwrap(), Some(1));
+            assert!(
+                fs::read(&anchor_db).unwrap() == anchor_before,
+                "the other checkout's store changed"
+            );
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_lane_map_folder_linked_to_another_checkout_is_left() {
+        use std::os::unix::fs::symlink;
+        // The state folder itself, then only the folder the store is in.
+        for linked in [None, Some("codeintel")] {
+            let (anchor_dir, _wt_parent, wt) = anchor_and_seeded_lane();
+            let anchor = crate::engine::process::canonicalize_plain(anchor_dir.path()).unwrap();
+            let anchor_db = devmap_query::paths::store_path(&anchor);
+            bind_store_to(&anchor_db, &anchor);
+            let mut ours = devmap_query::paths::state_dir(&wt);
+            let mut theirs = devmap_query::paths::state_dir(&anchor);
+            if let Some(part) = linked {
+                ours.push(part);
+                theirs.push(part);
+            }
+            fs::remove_dir_all(&ours).unwrap();
+            symlink(&theirs, &ours).unwrap();
+            let before = fs::read(&anchor_db).unwrap();
+
+            let report = provision_worktree_devmap(&anchor, &wt).expect("provision");
+
+            assert!(!report.seeded, "linked={linked:?}: {report:?}");
+            assert_eq!(
+                report.reason.as_deref(),
+                Some("this worktree's code map folder leads outside the worktree"),
+                "linked={linked:?}"
+            );
+            assert!(
+                fs::read(&anchor_db).unwrap() == before,
+                "the other checkout's store changed: linked={linked:?}"
+            );
+        }
     }
 
     #[cfg(unix)]
