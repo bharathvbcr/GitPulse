@@ -1332,17 +1332,15 @@
           check("a search for one Terminal card shows only that card", !panel("terminal").hidden
             && [...panel("terminal").querySelectorAll("[data-setting]")].filter((el) => !el.hidden).map((el) => el.dataset.setting).join() === "terminal-input");
           await typeSearch("");
-          tab("appearance").click();
-          await wait(80);
           {
-            const srRow = panel("appearance").querySelector('[data-setting="terminal-screen-reader"]');
+            const srRow = panel("terminal").querySelector('[data-setting="terminal-input"]');
             const srGroup = srRow?.querySelector('[aria-label="Screen reader mode"]');
             const srBtn = (label) => [...(srGroup?.querySelectorAll("button") ?? [])].find((b) => b.textContent?.trim() === label);
             const srAuto = srBtn("Auto");
             const srOn = srBtn("On");
             const srOff = srBtn("Off");
             const srStatus = () => srRow?.querySelector('[data-testid="screen-reader-effective-status"]')?.textContent?.trim() ?? "";
-            check("Appearance exposes Screen reader mode with Auto, On, and Off options", Boolean(srGroup && srAuto && srOn && srOff));
+            check("Terminal exposes Screen reader mode with Auto, On, and Off options", Boolean(srGroup && srAuto && srOn && srOff));
             srOn?.click();
             await wait(60);
             check("selecting Screen reader mode On updates interfaceStore and shows Active status", get(interfaceStore).screenReaderMode === "on" && srOn?.getAttribute("aria-pressed") === "true" && srStatus() === "Active", srStatus());
@@ -1352,19 +1350,6 @@
             srAuto?.click();
             await wait(60);
             check("selecting Screen reader mode Auto restores automatic OS detection", get(interfaceStore).screenReaderMode === "auto" && srAuto?.getAttribute("aria-pressed") === "true");
-            tab("terminal").click();
-            await wait(80);
-            const srSelect = panel("terminal").querySelector('select[aria-label="Screen reader mode"]') ?? [...panel("terminal").querySelectorAll("select")].find((s) => [...s.options].some((o) => o.value === "auto" && o.textContent?.includes("OS")));
-            check("Terminal settings mirrors the app-wide screen reader mode", srSelect?.value === "auto");
-            if (srSelect) {
-              srSelect.value = "on";
-              srSelect.dispatchEvent(new Event("change", { bubbles: true }));
-              await wait(60);
-              check("changing Terminal screen reader mode updates the shared store", get(interfaceStore).screenReaderMode === "on");
-              srSelect.value = "auto";
-              srSelect.dispatchEvent(new Event("change", { bubbles: true }));
-              await wait(60);
-            }
           }
           tab("profiles").click();
           await wait(400);
