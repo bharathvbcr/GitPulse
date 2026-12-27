@@ -214,7 +214,7 @@
   import { openExternal } from "./lib/desktop/openExternal";
   import { dispatchNativeMenu, type NativeEvent } from "./lib/desktop/nativeActions";
   import { shellOwnsKey } from "./lib/keyboard/terminalFocus";
-  import { offMacMenuChord, shouldSkipWebviewShortcut } from "./lib/ui/webviewShortcuts";
+  import { menuItemOrDirect, offMacMenuChord, offMacMenuKey, shouldSkipWebviewShortcut } from "./lib/ui/webviewShortcuts";
   import { applyUiScale, nativeZoomSetter } from "./lib/ui/uiScale";
   import { applyAccent } from "./lib/ui/accents";
   import { applyTabWidth } from "./lib/ui/codeDisplay";
@@ -969,6 +969,9 @@
       }
     };
 
+    const menuOrDirect = (id: string, direct: () => boolean): boolean =>
+      menuItemOrDirect(() => runMenuItem({ id, repo_path: get(repoStore).currentPath }), isTauri(), direct);
+
     const dispatchKeyAction = (action: string, fromLeader = false): boolean => {
       const gitHandled = dispatchGitShortcutAction(action, fromLeader, { openCommandPalette });
       if (gitHandled !== null) return gitHandled;
@@ -1079,38 +1082,31 @@
           interfaceStore.toggleZenMode();
           return true;
         case "appearance.toggle_theme":
-          if (runMenuItem({ id: "toggle-theme", repo_path: get(repoStore).currentPath })) {
+          return menuOrDirect("toggle-theme", () => {
+            themeStore.toggle();
             return true;
-          }
-          themeStore.toggle();
-          return true;
+          });
         case "repo.open":
-          if (runMenuItem({ id: "open", repo_path: get(repoStore).currentPath })) {
+          return menuOrDirect("open", () => {
+            void repoStore.pickAndOpenRepo();
             return true;
-          }
-          void repoStore.pickAndOpenRepo();
-          return true;
+          });
         case "repo.clone":
-          if (runMenuItem({ id: "clone", repo_path: get(repoStore).currentPath })) {
+          return menuOrDirect("clone", () => {
+            openCloneDialog();
             return true;
-          }
-          openCloneDialog();
-          return true;
+          });
         case "repo.reopen_tab":
-          if (runMenuItem({ id: "reopen-repo-tab", repo_path: get(repoStore).currentPath })) {
+          return menuOrDirect("reopen-repo-tab", () => {
+            void repoStore.reopenLastClosed();
             return true;
-          }
-          void repoStore.reopenLastClosed();
-          return true;
+          });
         case "git.refresh":
-          if (runMenuItem({ id: "refresh", repo_path: get(repoStore).currentPath })) {
-            return true;
-          }
-          if ($repoStore.currentPath) {
+          return menuOrDirect("refresh", () => {
+            if (!$repoStore.currentPath) return fromLeader;
             void repoStore.refresh();
             return true;
-          }
-          return fromLeader;
+          });
         case "zoom.in":
           interfaceStore.zoomIn();
           return true;
@@ -1143,8 +1139,13 @@
     let runMenuItem: (event: NativeEvent) => boolean = () => false;
 
     const handleGlobalKeydown = (e: KeyboardEvent) => {
-      if (shouldSkipWebviewShortcut(e, isTauri())) return;
-      const menuChord = isTauri() ? offMacMenuChord(e, macos) : null;
+      // Set for these keys whatever they are bound to now: WebView2 acts on them itself.
+      const menuChord = isTauri() ? offMacMenuKey(e, macos) : null;
+      if (shouldSkipWebviewShortcut(e, isTauri())) {
+        // The menu runs the item, and while that item is off nothing takes the key.
+        if (menuChord) e.preventDefault();
+        return;
+      }
       if (menuChord && shellOwnsKey(e)) {
         // The terminal has had the key; this only stops WebView2 from also
         // reloading the page or opening its own find bar.
@@ -1262,7 +1263,8 @@
       if (menuChord && !e.defaultPrevented) {
         // Prevented even when the item is off: WebView2 would act on the key.
         e.preventDefault();
-        if (isImeComposition(e)) return;
+        // Rebound or unbound in Settings: the old chord runs nothing.
+        if (isImeComposition(e) || !offMacMenuChord(e, macos)) return;
         if (menuChord === "focus-filter") {
           // An F was the field's above; this one is typed on a layout without it.
           if ($repoStore.currentPath) focusPageSearch();

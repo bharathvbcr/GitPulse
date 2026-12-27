@@ -418,6 +418,7 @@ mod tests {
                                     sessions: 1,
                                     encrypts_saved_output: true,
                                     reports_prompts: false,
+                                    withholds_env: false,
                                 };
                                 let _ = proto::write_frame(
                                     &mut stream,

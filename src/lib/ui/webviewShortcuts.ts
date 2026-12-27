@@ -1,10 +1,10 @@
 // SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
-import { NATIVE_UNBOUND, nativeAccelerators } from "../keyboard/nativeAccelerators";
+import { nativeChordOverrides } from "../keyboard/nativeAccelerators";
 import { isMacOS, type HostOS } from "../platform";
-import { findActionSpec } from "../keyboard/keymap";
-import { keymapStore } from "../stores/keymapStore";
+import { canonicalChordKey, findActionSpec, parseChord } from "../keyboard/keymap";
+import { eventToChord, keymapStore } from "../stores/keymapStore";
 
 /**
  * Native shortcut ownership shared by App and RepoTabBar.
@@ -177,25 +177,64 @@ const OFF_MAC_DEFAULT_MENU_CHORDS: ReadonlyMap<
   ["r", { menuId: "refresh", actionId: "git.refresh" }],
 ]);
 
+function offMacDefaultMenuEntry(e: ShortcutKeyState, macOS: boolean) {
+  if (macOS || !e.ctrlKey || e.metaKey || e.altKey || e.shiftKey) return undefined;
+  const typed = e.key.toLowerCase();
+  const letter = typed.length === 1 && typed > "\x7f" ? e.code.replace(/^Key/, "").toLowerCase() : typed;
+  return OFF_MAC_DEFAULT_MENU_CHORDS.get(letter);
+}
+
 /**
- * The menu item a plain Ctrl+O, Ctrl+F or Ctrl+R stands for where the native
- * menu does not bind it (`macos_only_accel` in menu.rs), or null.
+ * The menu item a plain Ctrl+O, Ctrl+F or Ctrl+R stands for by default where the
+ * native menu does not bind it (`macos_only_accel` in menu.rs), or null.
  *
- * Consults `keymapStore` so rebinding or unbinding `repo.open`, `search.find`,
- * or `git.refresh` retires the old default chord. Read by letter, or by key
- * position when the layout types no Latin letter there.
+ * Whatever the keymap says now: WebView2 acts on these keys itself (Ctrl+R
+ * reloads the page), so its default stays suppressed after a rebind or an unbind.
+ * Read by letter, or by key position when the layout types no Latin letter there.
+ */
+export function offMacMenuKey(e: ShortcutKeyState, macOS = isMacOS()): "open" | "focus-filter" | "refresh" | null {
+  return offMacDefaultMenuEntry(e, macOS)?.menuId ?? null;
+}
+
+/**
+ * `offMacMenuKey` while the item still has its default chord. Consults
+ * `keymapStore` so rebinding or unbinding `repo.open`, `search.find`, or
+ * `git.refresh` retires the old default chord.
  */
 export function offMacMenuChord(
   e: ShortcutKeyState,
   macOS = isMacOS(),
 ): "open" | "focus-filter" | "refresh" | null {
-  if (macOS || !e.ctrlKey || e.metaKey || e.altKey || e.shiftKey) return null;
-  const typed = e.key.toLowerCase();
-  const letter = typed.length === 1 && typed > "\x7f" ? e.code.replace(/^Key/, "").toLowerCase() : typed;
-  const entry = OFF_MAC_DEFAULT_MENU_CHORDS.get(letter);
-  if (!entry) return null;
-  if (!isActionAtDefault(entry.actionId, "linux")) return null;
-  return entry.menuId;
+  const entry = offMacDefaultMenuEntry(e, macOS);
+  return entry && isActionAtDefault(entry.actionId, "linux") ? entry.menuId : null;
+}
+
+/**
+ * Runs a shortcut through its native menu item, or directly where there is no
+ * native menu. Under Tauri a refusal is final: the item is off, or a prompt is
+ * open, and doing the work directly would step around that gate. True when the
+ * key is spent.
+ */
+export function menuItemOrDirect(runMenuItem: () => boolean, nativeMenu: boolean, direct: () => boolean): boolean {
+  return runMenuItem() || nativeMenu || direct();
+}
+
+/** The chord the native menu holds for a catalogued action now, or null when it holds none. */
+function nativeChordForAction(actionId: string, os: HostOS): string | null {
+  const spec = findActionSpec(actionId);
+  if (!spec) return null;
+  const defaultChord = os === "macos" ? spec.defaultMac : spec.defaultOther;
+  // Help -> Keyboard Shortcuts keeps its fixed default CmdOrCtrl+/ on the native menu.
+  if (actionId === "shortcuts.open") return defaultChord;
+  if (!spec.nativeMenuId) return null;
+  const override = nativeChordOverrides(keymapStore.getState().keys.global, os).get(spec.nativeMenuId);
+  if (override !== undefined) return override;
+  if (NO_DEFAULT_NATIVE_ACTIONS.has(actionId)) return null;
+  if (MACOS_ONLY_NATIVE_ACTIONS.has(actionId)) {
+    // Push's macOS native default is Cmd+Shift+U, not its webview catalog default Cmd+Shift+G.
+    return os === "macos" && actionId !== "git.push" ? defaultChord : null;
+  }
+  return defaultChord;
 }
 
 /**
@@ -203,7 +242,8 @@ export function offMacMenuChord(
  * native Tauri menu accelerator already performs the action.
  *
  * Tracks live overrides and unbinds in `keymapStore` so custom native bindings
- * stand down in the webview and never double-fire.
+ * stand down in the webview and never double-fire. A menu item holds one chord;
+ * any other chord of the same action is the webview's to answer.
  */
 export function shouldSkipWebviewShortcut(
   event: ShortcutKeyState,
@@ -215,26 +255,9 @@ export function shouldSkipWebviewShortcut(
   const hit = keymapStore.resolve(event, "global", macOS, os);
   if (hit?.kind === "unbound") return false;
   if (hit?.kind === "action") {
-    const actionId = hit.action;
-    if (actionId === "shortcuts.open") {
-      // Help -> Keyboard Shortcuts keeps its fixed default CmdOrCtrl+/ on the native menu.
-      return isActionAtDefault("shortcuts.open", os);
-    }
-    const spec = findActionSpec(actionId);
-    if (!spec?.nativeMenuId) return false;
-    const overridden = keymapStore.isActionOverridden(actionId, os);
-    if (overridden) {
-      // The native menu owns the custom chord only if menuState.ts could send it one.
-      const sent = nativeAccelerators(keymapStore.getState().keys.global, os)[spec.nativeMenuId];
-      return sent !== undefined && sent !== NATIVE_UNBOUND;
-    }
-    if (NO_DEFAULT_NATIVE_ACTIONS.has(actionId)) return false;
-    if (MACOS_ONLY_NATIVE_ACTIONS.has(actionId)) {
-      // Push's macOS native default is Cmd+Shift+U, not its webview catalog default Cmd+Shift+G.
-      if (actionId === "git.push") return false;
-      return macOS;
-    }
-    return true;
+    const held = parseChord(nativeChordForAction(hit.action, os) ?? "", os);
+    const pressed = parseChord(eventToChord(event), os);
+    return held !== null && pressed !== null && canonicalChordKey(held) === canonicalChordKey(pressed);
   }
 
   // Fallback for digit-row layouts where `event.code` is Digit1..9 on default repo.tab_* bindings.

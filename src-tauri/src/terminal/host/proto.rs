@@ -229,6 +229,11 @@ pub struct Hello {
     /// are given. A host from before they did does not say.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub reports_prompts: bool,
+    /// The host keeps credential variables from a session whose isolation says
+    /// `scrub_agent_credentials`. A host from before it did drops that field
+    /// unread and passes them on, so it does not say.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub withholds_env: bool,
 }
 
 /// Answer to [`Request::Retire`]. Frozen.
@@ -601,6 +606,7 @@ mod tests {
                     sessions: 2,
                     encrypts_saved_output: false,
                     reports_prompts: false,
+                    withholds_env: false,
                 })
                 .unwrap(),
             ),
@@ -638,10 +644,12 @@ mod tests {
             sessions: 2,
             encrypts_saved_output: true,
             reports_prompts: true,
+            withholds_env: true,
         };
         let sent = serde_json::to_string(&hello).unwrap();
         assert!(sent.contains("\"encrypts_saved_output\":true"), "{sent}");
         assert!(sent.contains("\"reports_prompts\":true"), "{sent}");
+        assert!(sent.contains("\"withholds_env\":true"), "{sent}");
         assert_eq!(
             serde_json::from_str::<Before>(&sent).unwrap(),
             Before {
@@ -656,6 +664,7 @@ mod tests {
         let older: Hello = serde_json::from_str(older).unwrap();
         assert!(!older.encrypts_saved_output);
         assert!(!older.reports_prompts);
+        assert!(!older.withholds_env);
     }
 
     /// The transcript read is new in protocol 3, so a host and an app of

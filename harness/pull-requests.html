@@ -213,6 +213,11 @@
             if (args.number === 13) throw new Error("gh: HTTP 502 from api.github.com");
             if (args.number === 10) throw new Error("HTTP 406: Sorry, the diff exceeded the maximum number of files (300).");
             if (args.number === 9) return { number: args.number, patch: filePatch("src/first.ts", "first file"), truncated: true, total_bytes: 900 * 1024, head_oid: HEAD };
+            // #15: two hunks with unchanged lines between them, and a size only a cut diff should name.
+            if (args.number === 15) return {
+              number: 15, truncated: false, total_bytes: 900 * 1024, head_oid: HEAD,
+              patch: "diff --git a/src/two.ts b/src/two.ts\n--- a/src/two.ts\n+++ b/src/two.ts\n@@ -3,2 +3,3 @@\n line 3\n+line 4\n line 5\n@@ -20 +21,2 @@\n line 21\n+line 22\n",
+            };
             // #12: a push landed after its detail was read.
             if (args.number === 12) heads[12] = PUSHED;
             diffReads[args.number] = (diffReads[args.number] ?? 0) + 1;
@@ -239,11 +244,20 @@
             threadReads[args.number] = (threadReads[args.number] ?? 0) + 1;
             if (args.number >= 11 && args.number !== 13) return { number: args.number, threads: [], total_count: 0, truncated: false, head_oid: "c".repeat(40) };
             return { number: args.number, threads: structuredClone(reviewThreads), total_count: reviewThreads.length, truncated: false, head_oid: threadsHeadOid };
+          case "cmd_github_pr_file_content": {
+            const content = Array.from({ length: 30 }, (_, i) => `line ${i + 1}\n`).join("");
+            return { path: args.filePath, ref_name: args.refName, sha: "", content, size: content.length, truncated: false, is_binary: false };
+          }
           case "cmd_github_pr_commits":
+            if (args.number === 15) return { number: 15, truncated: false, commits: ["1", "2"].map(digit => (
+              { sha: digit.repeat(40), short_sha: digit.repeat(7), message_subject: `Step ${digit}`, author_name: "Ada", author_login: "ada", authored_at: "2026-12-13T10:00:00Z", parents: ["0".repeat(40)] })) };
             return { number: args.number, truncated: false, commits: [
               { sha: "a".repeat(40), short_sha: "aaaaaaa", message_subject: "First step", author_name: "Ada", author_login: "ada", authored_at: "2026-12-13T10:00:00Z", parents: ["0".repeat(40)] },
             ] };
           case "cmd_github_pr_compare":
+            // #15's first commit is cut, and its second one refused.
+            if (args.head === "2".repeat(40)) throw new Error("gh: HTTP 404 from api.github.com");
+            if (args.head === "1".repeat(40)) return { base_sha: args.base, head_sha: args.head, total_commits: 1, ahead_by: 1, behind_by: 0, truncated: true, files: [fileEntry("src/two.ts", "@@ -0,0 +3 @@\n+as first written")] };
             return { base_sha: args.base, head_sha: args.head, total_commits: 1, ahead_by: 1, behind_by: 0, truncated: false, files: [fileEntry("src/search.ts", "@@ -0,0 +7 @@\n+in that commit")] };
           case "cmd_github_pr_viewed_files":
             if (viewedOffline) throw new Error("error connecting to api.github.com");
@@ -369,6 +383,9 @@
           default: throw new Error(`Unimplemented fixture: ${cmd}`);
         }
       }, { shouldMockEvents: true });
+
+      // A file marked viewed in #15 by a build that kept the marks per head commit.
+      localStorage.setItem("waylode.diff.viewed-files.v1", JSON.stringify({ [`pr:/fixture/GitPulse:15:${HEAD}`]: ["src/two.ts"] }));
 
       const { mount, tick, unmount } = await import("svelte");
       const { get } = await import("svelte/store");
@@ -613,6 +630,60 @@
           button(panel(pane(11)), "Show more").click(); await tick();
           check("a long description opens in full, with no box that scrolls", () =>
             body().clientHeight > collapsed && body().clientHeight === body().scrollHeight);
+
+          // --- only lines of the patch take a comment -------------------------------
+          host.pin({ number: 15, listHeadOid: HEAD });
+          await until(() => pane(15)?.textContent.includes("by ada"));
+          tabs(pane(15))[2].click();
+          const in15 = id => pane(15).querySelector(`[data-testid="${id}"]`);
+          const all15 = id => [...pane(15).querySelectorAll(`[data-testid="${id}"]`)];
+          const composer15 = () => in15("pr-diff-comment-composer");
+          const row15 = number => pane(15).querySelector(`[data-testid="pr-diff-row"][data-line-new="${number}"]`);
+          const plus15 = number => row15(number).querySelector('[data-testid="pr-diff-line-comment-btn"]');
+          await until(() => all15("pr-diff-line-comment-btn").length === 5);
+          check("a file marked viewed before the marks outlived a push is still viewed", () =>
+            in15("pr-diff-viewed-count").textContent.includes("1/1"));
+          in15("pr-diff-expand-below").click();
+          await until(() => !!row15(20));
+          check("a line revealed around a hunk offers no comment", () =>
+            row15(6).textContent.includes("line 6") && !plus15(6) && !plus15(20) && all15("pr-diff-line-comment-btn").length === 5);
+          check("and keeps its text in line with the lines that do", () => {
+            const left = number => row15(number).lastElementChild.getBoundingClientRect().left;
+            return Math.abs(left(6) - left(5)) < 1;
+          });
+          const drag15 = async (from, ...over) => {
+            from.dispatchEvent(new PointerEvent("pointerdown", { bubbles: true, button: 0 })); await tick();
+            for (const node of over) { node.dispatchEvent(new PointerEvent("pointerenter")); await tick(); }
+            window.dispatchEvent(new PointerEvent("pointerup")); await tick(); await wait();
+          };
+          await drag15(plus15(4), row15(5), row15(6), row15(21));
+          check("a drag stops at the last line of its hunk", () => composer15()?.textContent.includes("src/two.ts:4-5 "));
+          plus15(22).dispatchEvent(new MouseEvent("click", { bubbles: true, shiftKey: true })); await tick();
+          check("and Shift-click in another hunk leaves the range as it was", () => composer15()?.textContent.includes("src/two.ts:4-5 "));
+          in15("pr-diff-mode-split").click();
+          await until(() => all15("pr-diff-split-comment-right").length > 0);
+          const cell15 = number => pane(15).querySelector(`[data-testid="pr-diff-split-row"][data-line-new="${number}"]`);
+          check("the split layout offers none on a revealed line either", () =>
+            all15("pr-diff-split-comment-right").length === 5 && !!cell15(6) && !cell15(6).querySelector("button"));
+          cell15(21).querySelector('[data-testid="pr-diff-split-comment-right"]').dispatchEvent(new MouseEvent("click", { bubbles: true, shiftKey: true })); await tick();
+          check("nor a range across hunks", () => composer15()?.textContent.includes("src/two.ts:4-5 "));
+          in15("pr-diff-mode-unified").click();
+          await until(() => !!row15(4));
+
+          // --- a commit range takes no comment ---------------------------------------
+          await set(composer15().querySelector("textarea"), "Kept for the full diff");
+          await set(in15("pr-diff-commit-filter"), "1".repeat(40), "change");
+          await until(() => pane(15).textContent.includes("as first written"));
+          check("a note being written is put away while a commit range is shown", () => !composer15() && !pane(15).querySelector('[data-selected-range="true"]'));
+          check("a cut range says so without the size of the whole diff", () =>
+            pane(15).textContent.includes("GitHub lists only the first files of this range.") && !pane(15).textContent.includes("900 KB"));
+          await set(in15("pr-diff-commit-filter"), "2".repeat(40), "change");
+          await until(() => pane(15).textContent.includes("HTTP 404"));
+          check("a range that cannot be compared leaves the whole pull request, named as such, and the reason", () =>
+            !in15("pr-diff-active-range") && in15("pr-diff-commit-filter").value === "all" && !!row15(4) &&
+            [...pane(15).querySelectorAll('[role="alert"]')].some(node => node.textContent.includes("HTTP 404")));
+          check("and the note is back with it", () =>
+            composer15()?.textContent.includes("src/two.ts:4-5 ") && composer15().querySelector("textarea").value === "Kept for the full diff");
 
           // --- merge when preflight has no answer ------------------------------------
           failPreflight = true;

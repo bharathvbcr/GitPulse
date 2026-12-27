@@ -377,7 +377,7 @@
   import { CONTEXT_READ_MS, terminalDeadline } from "../terminal/inputQueue";
   import { foregroundName, isProvablyIdle, isShellProgram, parseTerminalContext, readSessionContext, type ContextRead } from "../terminal/sessionContext";
   import { isEditingElsewhere, isTypingBesideTerminal } from "../keyboard/terminalFocus";
-  import { offMacMenuChord } from "../ui/webviewShortcuts";
+  import { offMacMenuKey } from "../ui/webviewShortcuts";
   import { planInsert, planPaste } from "../terminal/pasteGuard";
   import { adaptBroadcastInput } from "../terminal/broadcastPanes";
   import { composerHold, submitComposedPrompt, type ComposerOutcome } from "../terminal/agentComposer";
@@ -1994,7 +1994,7 @@
       if (created.options.screenReaderMode !== true) return;
       domEvent.stopPropagation();
       if (domEvent.key === "Tab") domEvent.preventDefault();
-      if (offMacMenuChord(domEvent)) domEvent.preventDefault();
+      if (offMacMenuKey(domEvent)) domEvent.preventDefault();
     });
     created.onSelectionChange(() => {
       hasActiveSelection = created.hasSelection();

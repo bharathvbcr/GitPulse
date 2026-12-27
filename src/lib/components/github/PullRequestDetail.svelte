@@ -1021,6 +1021,8 @@
     // Scope local marks per PR (not per head_oid) so blob-SHA reconciliation keeps
     // unchanged files viewed across pushes and invalidates modified ones.
     const [repo, pr, scope, shown] = [repoPath, number, `pr:${repoPath}:${number}`, detail?.repository ?? ""];
+    // Marks used to be kept per head commit; those made on this one still hold.
+    if (detail?.head_oid) viewedFilesStore.adoptScope(scope, `${scope}:${detail.head_oid}`);
     viewedSync = createViewedSync({
       read: () => invoke<PullRequestViewedFiles>("cmd_github_pr_viewed_files", { repoPath: repo, number: pr }),
       write: (id, path, viewed) => setPullRequestFileViewed(repo, shown, pr, id, path, viewed),
@@ -1080,6 +1082,8 @@
     } catch (error) {
       if (guard.isLive()) {
         rangeError = failure("compare", `${base.slice(0, 7)}...${head.slice(0, 7)}`, error);
+        // The files on screen are the whole pull request's again, so nothing may name the range.
+        activeRange = { mode: "all" };
         rangeFiles = null;
         rangeFileStates = {};
       }
@@ -1439,7 +1443,9 @@
 
   // Reconcile persisted viewed-file blob SHAs whenever the loaded file list changes.
   $effect(() => {
-    const sourceFiles = rangeFiles ?? prFiles ?? (diff?.patch ? splitUnifiedPatch(diff.patch) : null);
+    // An older commit's content is not what was marked: wait for the full diff.
+    if (rangeFiles) return;
+    const sourceFiles = prFiles ?? (diff?.patch ? splitUnifiedPatch(diff.patch) : null);
     if (!sourceFiles || !viewedSync) return;
     const shas = new Map<string, string>();
     for (const file of sourceFiles) {
@@ -2154,7 +2160,7 @@
         {#if rangeError}
           <div class="gp-notice flex items-center justify-between gap-2" data-tone="danger" role="alert">
             <span>{rangeError}</span>
-            <button type="button" class="gp-btn shrink-0" data-size="sm" onclick={() => void selectCommitRange({ mode: "all" })}>Show full PR</button>
+            <button type="button" class="gp-btn shrink-0" data-size="sm" onclick={() => (rangeError = null)}>Dismiss</button>
           </div>
         {/if}
         <PullRequestDiffViewer
@@ -2164,7 +2170,7 @@
           onLoadFile={rangeFiles ? undefined : (path) => void loadPrFile(path)}
           onLoadFileContent={loadPrFileContent}
           truncated={rangeFiles ? rangeTruncated : !prFiles && diff?.truncated}
-          totalBytes={diff?.total_bytes}
+          totalBytes={rangeFiles ? undefined : diff?.total_bytes}
           emptyMessage="No textual file changes in this pull request."
           draftScopeKey={reviewScopeKey}
           comments={prComments}

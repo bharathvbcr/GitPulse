@@ -182,6 +182,16 @@ function createViewedFilesStore() {
       });
       if (changed) commit({ ...state, [scopeKey]: next });
     },
+    /** Moves the marks kept under `oldKey` to `scopeKey`, unless that has marks of its own. */
+    adoptScope(scopeKey: string, oldKey: string): void {
+      if (scopeKey === oldKey || state[scopeKey]?.length || !state[oldKey]?.length) return;
+      const next = { ...state };
+      delete next[oldKey];
+      // An empty entry would keep its old place in the retention order.
+      delete next[scopeKey];
+      next[scopeKey] = state[oldKey];
+      commit(next);
+    },
     clearScope(scopeKey: string): void {
       if (!(scopeKey in state)) return;
       const next = { ...state };
