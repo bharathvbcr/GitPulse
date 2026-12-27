@@ -777,10 +777,14 @@ mod tests {
             "/repository/a.rs",
             "/rep\u{e9}/a.rs",
             "src/../../x",
-            "src/a\\b",
         ] {
             assert_eq!(offered("Edit", json!({"file_path": path})), None, "{path}");
         }
+        // A separator on Windows; elsewhere part of a name, which is not read.
+        assert_eq!(
+            offered("Edit", json!({"file_path": "src/a\\b"})).as_deref(),
+            cfg!(windows).then_some("src/a/")
+        );
         assert_eq!(
             offered(
                 "Edit",
