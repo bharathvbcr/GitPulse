@@ -1394,9 +1394,7 @@ jobs:
   rust-test-macos-extras:
     name: Rust Tests (macOS, doctests and one-off checks)
     runs-on: macos-latest
-    # 80 to 98 minutes when it passes. A slow machine was stopped at 120 while it
-    # was still compiling (run 52086346226).
-    timeout-minutes: 180
+    timeout-minutes: 120
     steps:
       - name: Checkout Repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
