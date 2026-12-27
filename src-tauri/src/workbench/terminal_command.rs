@@ -636,7 +636,10 @@ pub(crate) struct ProviderCollisionLaunchPlan {
 /// - `claude`: injects inline `--settings '{"hooks": ...}'` (existing behavior).
 /// - `cursor`: relies on plugin `preToolUse` hooks plus local `pre-push`
 ///   enforcement and `WAYLODE_HOOK_PATH` environment wiring.
-/// - `agy` / `codex` / `gemini` / `opencode`: attaches a deterministic local
+/// - `codex`: relies on Codex plugin `PreToolUse` hooks (`hooks/hooks.json`)
+///   plus local `pre-push` enforcement and `WAYLODE_HOOK_PATH` wiring, without
+///   passing unsupported `--settings` CLI flags.
+/// - `agy` / `gemini` / `opencode`: attaches a deterministic local
 ///   git `pre-push` collision gate without passing unsupported CLI flags.
 pub(crate) fn launch_collision_plan(
     provider: &str,
@@ -676,6 +679,20 @@ pub(crate) fn launch_collision_plan(
                     (
                         "WAYLODE_COLLISION_GUARD_MODE".to_owned(),
                         "cursor-pre-tool-use".to_owned(),
+                    ),
+                ],
+                install_pre_push_gate: true,
+            }
+        }
+        claude_hook::CollisionGuardTransport::CodexPluginAndPrePush => {
+            ProviderCollisionLaunchPlan {
+                transport,
+                cli_flags: Vec::new(),
+                env_overrides: vec![
+                    ("WAYLODE_HOOK_PATH".to_owned(), bin_str),
+                    (
+                        "WAYLODE_COLLISION_GUARD_MODE".to_owned(),
+                        "codex-pre-tool-use".to_owned(),
                     ),
                 ],
                 install_pre_push_gate: true,
@@ -4333,7 +4350,25 @@ mod hook_launch_tests {
             agy.env_overrides
         );
 
-        for provider in ["codex", "gemini", "gemini-cli", "opencode"] {
+        let codex = super::launch_collision_plan("codex", &with_hook(false))
+            .unwrap()
+            .expect("codex plan");
+        assert_eq!(
+            codex.transport,
+            CollisionGuardTransport::CodexPluginAndPrePush
+        );
+        assert!(codex.cli_flags.is_empty());
+        assert!(codex.install_pre_push_gate);
+        assert!(
+            codex
+                .env_overrides
+                .iter()
+                .any(|(k, v)| k == "WAYLODE_COLLISION_GUARD_MODE" && v == "codex-pre-tool-use"),
+            "codex: {:?}",
+            codex.env_overrides
+        );
+
+        for provider in ["gemini", "gemini-cli", "opencode"] {
             let plan = super::launch_collision_plan(provider, &with_hook(false))
                 .unwrap()
                 .unwrap_or_else(|| panic!("{provider} must get a collision plan"));

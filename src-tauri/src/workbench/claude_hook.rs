@@ -389,10 +389,14 @@ pub(crate) enum CollisionGuardTransport {
     ClaudeSettings,
     /// Cursor `preToolUse` plugin hook (`cursor-hooks.json`) + local `pre-push` gate.
     CursorPluginAndPrePush,
-    /// Providers without active `PreToolUse` hook gating (`agy` / `antigravity`
-    /// while IDE `<= 2.32.1` / CLI `1.x` canary stays disabled, plus `codex`,
-    /// `gemini`, and `opencode`): enforced deterministically via an installable
-    /// local git `pre-push` collision gate.
+    /// Codex `PreToolUse` plugin hook (`plugins/waylode/.codex-plugin/plugin.json`
+    /// -> `hooks/hooks.json`, plus Mavi's approval gate) + local `pre-push` gate.
+    /// Does not pass unsupported `--settings` CLI flags to `codex`.
+    CodexPluginAndPrePush,
+    /// Providers without active blocking `PreToolUse` hook gating (`agy` / `antigravity`
+    /// while IDE `<= 2.32.1` / CLI `1.x` canary stays disabled, plus `gemini` and
+    /// `opencode`): enforced deterministically via an installable local git `pre-push`
+    /// collision gate and live tab-level overlap warnings in the Waylode UI.
     LocalPrePushGate,
 }
 
@@ -401,7 +405,8 @@ pub(crate) fn collision_guard_transport(provider: &str) -> Option<CollisionGuard
     match provider.trim().to_ascii_lowercase().as_str() {
         "claude" => Some(CollisionGuardTransport::ClaudeSettings),
         "cursor" | "cursor-agent" => Some(CollisionGuardTransport::CursorPluginAndPrePush),
-        "agy" | "antigravity" | "codex" | "gemini" | "gemini-cli" | "opencode" => {
+        "codex" => Some(CollisionGuardTransport::CodexPluginAndPrePush),
+        "agy" | "antigravity" | "gemini" | "gemini-cli" | "opencode" => {
             Some(CollisionGuardTransport::LocalPrePushGate)
         }
         _ => None,

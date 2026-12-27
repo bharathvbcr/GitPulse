@@ -1245,8 +1245,12 @@ fn start_inner(
     // The same gate a terminal agent's PTY waits at, once the start is known to
     // be allowed otherwise. An agent on an ssh host does not load this machine.
     if let MaviTarget::Local { root } = &target {
-        crate::sysload::admit(crate::sysload::Site::AgentSpawn, root)
-            .map_err(|refused| CommandError::plain(refused.message()))?;
+        crate::sysload::admit(crate::sysload::Site::AgentSpawn, root).map_err(|refused| {
+            CommandError::typed(
+                crate::ipc_error::IpcErrorKind::HostPressure,
+                refused.message(),
+            )
+        })?;
     }
     let id = format!(
         "mavi-{}-{}",
@@ -2892,6 +2896,11 @@ mod tests {
             crate::sysload::inject_governor(GovernorInput::test_pressure(Level::Critical));
         for backend in [MaviBackend::Claude, MaviBackend::Codex] {
             let refusal = start(backend).unwrap_err();
+            assert_eq!(
+                refusal.kind(),
+                crate::ipc_error::IpcErrorKind::HostPressure,
+                "new {backend:?} start must carry typed host_pressure: {refusal:?}"
+            );
             assert!(
                 refusal
                     .message()
@@ -2899,6 +2908,29 @@ mod tests {
                 "{refusal:?}"
             );
         }
+        // Resumed local Mavi threads are refused under the same critical pressure.
+        let mut resume_req = request("ask", false);
+        resume_req.repo_path = Some(repo.to_string_lossy().into_owned());
+        resume_req.resume = Some("0d235a3d-03cf-44a9-ad04-effb59321456".into());
+        let resume_refusal = state
+            .start_with_options(
+                resume_req,
+                Arc::new(|_, _| {}),
+                Some(program.to_string_lossy().into_owned()),
+                Some(&crate::isolation::policy::IsolationPolicy::default()),
+            )
+            .unwrap_err();
+        assert_eq!(
+            resume_refusal.kind(),
+            crate::ipc_error::IpcErrorKind::HostPressure,
+            "resumed thread must carry typed host_pressure: {resume_refusal:?}"
+        );
+        assert!(
+            resume_refusal
+                .message()
+                .contains("Agent launch refused (agent_spawn)"),
+            "{resume_refusal:?}"
+        );
         assert!(state.sessions.lock().unwrap().is_empty());
         assert!(state.starting.lock().unwrap().is_empty());
         assert!(!ran.exists(), "a refused agent ran");
@@ -2906,11 +2938,59 @@ mod tests {
 
         // Refused, not spent: the same thread starts once the pressure clears.
         let _calm = crate::sysload::inject_governor(GovernorInput::test_pressure(Level::Normal));
-        let summary = start(MaviBackend::Claude).expect("start");
+        let sleep_program = root.join("running-agent");
+        std::fs::write(
+            &sleep_program,
+            format!("#!/bin/sh\ntouch '{}'\nsleep 30\n", ran.display()),
+        )
+        .unwrap();
+        std::fs::set_permissions(&sleep_program, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let mut running_req = request("ask", false);
+        running_req.repo_path = Some(repo.to_string_lossy().into_owned());
+        let summary = state
+            .start_with_options(
+                running_req,
+                Arc::new(|_, _| {}),
+                Some(sleep_program.to_string_lossy().into_owned()),
+                Some(&crate::isolation::policy::IsolationPolicy::default()),
+            )
+            .expect("start");
         assert!(crate::test_support::wait_until(
             Duration::from_secs(20),
             || ran.exists()
         ));
+
+        // Critical pressure returning does NOT disturb an already-running Mavi
+        // thread, while still refusing another local start in a sibling repo,
+        // and stop remains ungated.
+        let repo2 = root.join("repo2");
+        std::fs::create_dir_all(&repo2).unwrap();
+        crate::test_support::git_in(&repo2, &["init", "-q"]);
+        crate::test_support::trust_repo(&repo2);
+        let _pressed_again =
+            crate::sysload::inject_governor(GovernorInput::test_pressure(Level::Critical));
+        assert!(
+            state.get(&summary.id).unwrap().is_live(),
+            "running Mavi thread must continue unaffected under critical pressure"
+        );
+        let mut second_req = request("ask", false);
+        second_req.repo_path = Some(repo2.to_string_lossy().into_owned());
+        let second_refusal = state
+            .start_with_options(
+                second_req,
+                Arc::new(|_, _| {}),
+                Some(program.to_string_lossy().into_owned()),
+                Some(&crate::isolation::policy::IsolationPolicy::default()),
+            )
+            .unwrap_err();
+        assert_eq!(
+            second_refusal.kind(),
+            crate::ipc_error::IpcErrorKind::HostPressure
+        );
+        assert!(
+            state.get(&summary.id).unwrap().is_live(),
+            "refusing a new launch must leave the running thread alive"
+        );
         state.stop_session(&summary.id);
     }
 

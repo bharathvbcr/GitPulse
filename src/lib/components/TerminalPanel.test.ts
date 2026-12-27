@@ -1025,6 +1025,12 @@ describe("gate posture on the tab strip (spec 004 T-05)", () => {
     expect(source).toContain('data-testid="terminal-tab-isolation-reduced" title={reduced.title}> · {reduced.label}</span>');
     expect(source).toContain("const { [id]: _isolation, ...isolations } = tabIsolation;");
   });
+
+  it("surfaces live file-overlap warnings on tabs for providers lacking pre-edit hooks", () => {
+    expect(source).toContain('import { tabOverlapWarningBadge } from "../terminal/dockAgents";');
+    expect(source).toContain("{@const overlap = tabOverlapWarningBadge(tab.launcher, collisionSummary, tab.customLauncher?.label)}");
+    expect(source).toContain('data-testid="terminal-tab-overlap-warning" title={overlap.title}> · {overlap.label}</span>');
+  });
 });
 
 describe("TerminalPanel split-peer polling visibility gate", () => {

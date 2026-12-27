@@ -20,7 +20,9 @@ import {
   keepsTerminalsRunning,
   requiresAcknowledgement,
   canonicalSettingSources,
+  canonicalCommandDenyRules,
   modelChoiceOf,
+  withCommandDenyRules,
   withModelChoice,
   sanitizeAgentDefaults,
   settingSources,
@@ -298,5 +300,26 @@ describe("commit models", () => {
     expect(sanitized.models).toEqual({ claude: { model: "opus" } });
     expect(sanitized.commit_models).toEqual({ claude: { model: "sonnet" } });
     expect("commit_models" in sanitizeAgentDefaults({ permission: {}, commit_models: [1] })).toBe(false);
+  });
+});
+
+describe("command_deny_rules", () => {
+  it("trims, deduplicates, drops control characters, and stores empty lists as absence", () => {
+    expect(
+      canonicalCommandDenyRules(["  rm -rf *  ", "rm -rf *", "", "bad\nrule", "git push --force"]),
+    ).toEqual(["rm -rf *", "git push --force"]);
+    expect(canonicalCommandDenyRules(["  ", "\n"])).toBeUndefined();
+
+    const withRules = withCommandDenyRules({ permission: {} }, ["rm -rf *", "curl *"]);
+    expect(withRules.command_deny_rules).toEqual(["rm -rf *", "curl *"]);
+
+    const cleared = withCommandDenyRules(withRules, []);
+    expect("command_deny_rules" in cleared).toBe(false);
+
+    const sanitized = sanitizeAgentDefaults({
+      permission: {},
+      command_deny_rules: [" rm -rf / ", "rm -rf /", 42, "ok\0bad"],
+    });
+    expect(sanitized.command_deny_rules).toEqual(["rm -rf /"]);
   });
 });

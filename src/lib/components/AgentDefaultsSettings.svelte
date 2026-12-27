@@ -26,8 +26,14 @@
     BYPASS_MODE,
     PERMISSION_LABELS,
     isPermissionMode,
+    withCommandDenyRules,
     type PermissionMode,
   } from "../terminal/agentDefaults";
+  import {
+    PROVIDER_GUARD_COVERAGE,
+    guardCoverageTooltip,
+    type GuardStatus,
+  } from "../terminal/dockAgents";
   import { launcherLabel, type LauncherKind } from "../terminal/tabs";
   import { formatError } from "../ui/formatError";
 
@@ -36,6 +42,7 @@
   let busy = $state(false);
   let error = $state("");
   let loaded = false;
+  let newDenyRule = $state("");
 
   const view = $derived($agentDefaultsStore);
 
@@ -87,6 +94,49 @@
   const bypassing = $derived(
     view.launchers.filter((launcher) => view.defaults.permission[launcher] === BYPASS_MODE),
   );
+
+  const denyRules = $derived(view.defaults.command_deny_rules ?? []);
+
+  async function addDenyRule() {
+    const trimmed = newDenyRule.trim();
+    if (!trimmed) return;
+    const next = [...denyRules, trimmed];
+    busy = true;
+    error = "";
+    try {
+      await saveAgentDefaults(withCommandDenyRules(view.defaults, next));
+      newDenyRule = "";
+    } catch (err) {
+      error = formatError(err);
+    } finally {
+      busy = false;
+    }
+  }
+
+  async function removeDenyRule(rule: string) {
+    const next = denyRules.filter((item) => item !== rule);
+    busy = true;
+    error = "";
+    try {
+      await saveAgentDefaults(withCommandDenyRules(view.defaults, next));
+    } catch (err) {
+      error = formatError(err);
+    } finally {
+      busy = false;
+    }
+  }
+
+  function guardTone(status: GuardStatus): "ok" | "warn" | "neutral" {
+    if (status === "active") return "ok";
+    if (status === "fallback") return "warn";
+    return "neutral";
+  }
+
+  function guardShortLabel(status: GuardStatus, fallbackLabel = "Fallback"): string {
+    if (status === "active") return "Active";
+    if (status === "fallback") return fallbackLabel;
+    return "None";
+  }
 </script>
 
 <div data-setting="agent-defaults">
@@ -147,4 +197,92 @@
       </span>
     </div>
   {/if}
+
+  <div class="mt-4" data-testid="command-deny-rules">
+    <h4 class="gp-label mb-1">Command deny rules</h4>
+    <p class="text-textMuted text-micro leading-snug mb-2">
+      Commands matching these rules are blocked across Claude Code, Mavi Claude, Cursor, and Codex
+      in every mode, even when no task scope is bound. Supports exact prefixes or <code>*</code>
+      wildcards.
+    </p>
+    <div class="flex items-center gap-1.5 mb-2">
+      <input
+        type="text"
+        class="gp-field text-meta flex-1 min-w-0 font-mono"
+        data-size="sm"
+        data-testid="command-deny-rule-input"
+        placeholder="e.g. rm -rf * or git push --force"
+        disabled={busy}
+        bind:value={newDenyRule}
+        onkeydown={(event) => {
+          if (event.key === "Enter") {
+            event.preventDefault();
+            void addDenyRule();
+          }
+        }}
+      />
+      <button
+        type="button"
+        class="gp-btn shrink-0"
+        data-size="sm"
+        data-testid="command-deny-rule-add"
+        disabled={busy || !newDenyRule.trim()}
+        onclick={() => void addDenyRule()}
+      >
+        Add rule
+      </button>
+    </div>
+    {#if denyRules.length > 0}
+      <ul class="space-y-1" data-testid="command-deny-rule-list">
+        {#each denyRules as rule (rule)}
+          <li class="flex items-center justify-between gap-2 rounded bg-surface/60 px-2 py-1 text-micro">
+            <code class="font-mono text-textPrimary truncate">{rule}</code>
+            <button
+              type="button"
+              class="gp-btn shrink-0"
+              data-size="sm"
+              data-testid="command-deny-rule-remove"
+              disabled={busy}
+              onclick={() => void removeDenyRule(rule)}
+            >
+              Remove
+            </button>
+          </li>
+        {/each}
+      </ul>
+    {:else}
+      <p class="text-textMuted text-micro" data-testid="command-deny-rule-empty">
+        No custom command deny rules configured.
+      </p>
+    {/if}
+  </div>
+
+  <div class="mt-4" data-testid="agent-guard-coverage">
+    <h4 class="gp-label mb-1">Per-agent guard status</h4>
+    <p class="text-textMuted text-micro leading-snug mb-2">
+      Shows which safety guards are active for each agent provider.
+    </p>
+    <div class="space-y-1">
+      {#each PROVIDER_GUARD_COVERAGE as item (item.provider)}
+        <div
+          class="flex flex-wrap items-center justify-between gap-2 rounded bg-surface/50 px-2 py-1 text-micro"
+          data-testid="agent-guard-row-{item.provider}"
+          title={guardCoverageTooltip(item)}
+        >
+          <span class="font-medium text-textPrimary">{item.label}</span>
+          <span class="flex flex-wrap items-center gap-1">
+            <span class="gp-chip" data-tone={guardTone(item.loadAdmission)} data-kind="label">
+              Load: {guardShortLabel(item.loadAdmission)}
+            </span>
+            <span class="gp-chip" data-tone={guardTone(item.commandGate)} data-kind="label">
+              Gate: {guardShortLabel(item.commandGate)}
+            </span>
+            <span class="gp-chip" data-tone={guardTone(item.preEditCollision)} data-kind="label">
+              Collision: {guardShortLabel(item.preEditCollision, "Tab + Pre-push")}
+            </span>
+          </span>
+        </div>
+      {/each}
+    </div>
+  </div>
 </div>

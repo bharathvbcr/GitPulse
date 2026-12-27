@@ -486,6 +486,7 @@ impl HookInput {
             string_at(tool_args, "Path"),
             string_at(tool_args, "TargetFile"),
             string_at(tool_args, "file_path"),
+            codex_apply_patch_target(tool_input),
         ]);
         let cwd = first_non_empty([string_at(Some(value), "cwd"), first_workspace_root(value)]);
         let hook_event_name = first_non_empty([
@@ -505,6 +506,7 @@ impl HookInput {
         ]);
         let command = first_non_empty([
             string_at(tool_input, "command"),
+            string_at(tool_input, "cmd"),
             string_at(tool_args, "CommandLine"),
             string_at(tool_args, "command"),
         ]);
@@ -742,6 +744,32 @@ fn tool_summary(value: &Value) -> String {
         None => name,
     };
     line.chars().take(TOOL_SUMMARY_CHARS).collect()
+}
+
+/// Extracts the first target file path from a Codex `apply_patch` payload
+/// (`*** Update File: <path>`, `*** Add File: <path>`, `*** Delete File: <path>`).
+fn codex_apply_patch_target(tool_input: Option<&Value>) -> String {
+    let raw = first_non_empty([
+        string_at(tool_input, "input"),
+        string_at(tool_input, "patch"),
+    ]);
+    for line in raw.lines() {
+        let trimmed = line.trim();
+        for prefix in [
+            "*** Update File:",
+            "*** Add File:",
+            "*** Delete File:",
+            "*** Move to:",
+        ] {
+            if let Some(rest) = trimmed.strip_prefix(prefix) {
+                let path = rest.trim();
+                if !path.is_empty() {
+                    return path.to_owned();
+                }
+            }
+        }
+    }
+    String::new()
 }
 
 /// Cursor native payloads name `cursor_version`. Event-name casing is not a
@@ -3568,6 +3596,10 @@ fn judge_command_for_approval_with(
     if signal_guard::refuses(&guard) {
         return ApprovalVerdict::of(guard);
     }
+    let user_deny = user_deny_guard(command, &crate::tool_config::command_deny_rules());
+    if signal_guard::refuses(&user_deny) {
+        return ApprovalVerdict::of(user_deny);
+    }
     let report = report_guard(command);
     if signal_guard::refuses(&report) {
         return ApprovalVerdict::of(report);
@@ -3657,6 +3689,13 @@ fn command_gate_call_with_steward(
     if signal_guard::refuses(&guard) {
         return guard;
     }
+    // User deny rules run ahead of Manvi's posture/allowlist demotion and are
+    // not waived by bypass mode or missing task scopes: a command the user
+    // explicitly forbade blocks in every posture.
+    let user_deny = user_deny_guard(&input.command, &crate::tool_config::command_deny_rules());
+    if signal_guard::refuses(&user_deny) {
+        return user_deny;
+    }
     let report = under_bypass(input, report_guard(&input.command));
     if signal_guard::refuses(&report) {
         return report;
@@ -3664,6 +3703,155 @@ fn command_gate_call_with_steward(
     let load = load_gate::judge_with_steward(input, gather, unclassified_steward);
     let gate = command_gate_with(input, run);
     load_gate::fold(signal_guard::combine(guard, gate), load)
+}
+
+/// Matches a shell command line against user-configured deny rules from
+/// `tool_config::command_deny_rules`. Returns the first matching rule.
+///
+/// Matching checks both the full trimmed command and each compound segment
+/// split on `&&`, `||`, `;`, `|`, and newlines. A rule with `*` performs glob
+/// matching; a rule without `*` matches either exact equality or a token-boundary
+/// prefix (so `"rm -rf /"` matches `"rm -rf /"` and `"rm -rf / --no-preserve-root"`
+/// without matching `"rm -rf /tmp/foo"` unless the rule ends with `*`).
+pub(crate) fn user_deny_rule_match<'a>(command: &str, rules: &'a [String]) -> Option<&'a str> {
+    let normalized = normalize_ws(command);
+    if normalized.is_empty() || rules.is_empty() {
+        return None;
+    }
+    let segments = split_shell_segments(command);
+    for rule in rules {
+        let pat = normalize_ws(rule);
+        if pat.is_empty() {
+            continue;
+        }
+        if matches_deny_pattern(&normalized, &pat)
+            || segments.iter().any(|seg| matches_deny_pattern(seg, &pat))
+        {
+            return Some(rule.as_str());
+        }
+    }
+    None
+}
+
+fn normalize_ws(s: &str) -> String {
+    s.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+fn split_shell_segments(command: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut cur = String::new();
+    let mut chars = command.chars().peekable();
+    let mut in_single = false;
+    let mut in_double = false;
+    while let Some(ch) = chars.next() {
+        match ch {
+            '\'' if !in_double => {
+                in_single = !in_single;
+                cur.push(ch);
+            }
+            '"' if !in_single => {
+                in_double = !in_double;
+                cur.push(ch);
+            }
+            '\\' if !in_single => {
+                cur.push(ch);
+                if let Some(next) = chars.next() {
+                    cur.push(next);
+                }
+            }
+            ';' | '\n' if !in_single && !in_double => {
+                let seg = normalize_ws(&cur);
+                if !seg.is_empty() {
+                    out.push(seg);
+                }
+                cur.clear();
+            }
+            '&' if !in_single && !in_double && chars.peek() == Some(&'&') => {
+                chars.next();
+                let seg = normalize_ws(&cur);
+                if !seg.is_empty() {
+                    out.push(seg);
+                }
+                cur.clear();
+            }
+            '|' if !in_single && !in_double => {
+                if chars.peek() == Some(&'|') {
+                    chars.next();
+                }
+                let seg = normalize_ws(&cur);
+                if !seg.is_empty() {
+                    out.push(seg);
+                }
+                cur.clear();
+            }
+            _ => cur.push(ch),
+        }
+    }
+    let seg = normalize_ws(&cur);
+    if !seg.is_empty() {
+        out.push(seg);
+    }
+    out
+}
+
+fn matches_deny_pattern(candidate: &str, pattern: &str) -> bool {
+    if pattern.contains('*') {
+        return wildcard_match(candidate, pattern);
+    }
+    if candidate == pattern {
+        return true;
+    }
+    if let Some(rest) = candidate.strip_prefix(pattern) {
+        return rest.starts_with(' ');
+    }
+    false
+}
+
+fn wildcard_match(text: &str, pattern: &str) -> bool {
+    let t: Vec<char> = text.chars().collect();
+    let p: Vec<char> = pattern.chars().collect();
+    let (mut ti, mut pi) = (0usize, 0usize);
+    let (mut star_pi, mut star_ti) = (None, 0usize);
+    while ti < t.len() {
+        if pi < p.len() && p[pi] == t[ti] {
+            ti += 1;
+            pi += 1;
+        } else if pi < p.len() && p[pi] == '*' {
+            star_pi = Some(pi);
+            star_ti = ti;
+            pi += 1;
+        } else if let Some(sp) = star_pi {
+            pi = sp + 1;
+            star_ti += 1;
+            ti = star_ti;
+        } else {
+            return false;
+        }
+    }
+    while pi < p.len() && p[pi] == '*' {
+        pi += 1;
+    }
+    pi == p.len()
+}
+
+/// Evaluates user-defined command deny rules and returns a blocking `PreToolUse`
+/// decision naming the matched rule when a rule fires.
+pub(crate) fn user_deny_guard(command: &str, rules: &[String]) -> HookOutput {
+    let Some(rule) = user_deny_rule_match(command, rules) else {
+        return HookOutput::silent();
+    };
+    let reason = format!(
+        "Command blocked by user deny rule [{rule}]: {}",
+        command.trim()
+    );
+    HookOutput {
+        hook_specific_output: Some(decision(
+            PRE_TOOL_USE,
+            PermissionDecision::Deny,
+            reason.clone(),
+        )),
+        system_message: Some(reason),
+    }
 }
 
 /// `waylode-hook notify` is for a terminal's own hooks and is not run as a
@@ -19181,5 +19369,301 @@ mod spend_gate_tests {
         )
         .unwrap();
         assert!(spend_gate(&call(&repo, "busy")).is_silent());
+    }
+}
+
+#[cfg(test)]
+mod unified_guard_parity_tests {
+    use super::*;
+
+    fn demoted_unbound_verdict(command: &str) -> ScopedVerdict {
+        ScopedVerdict {
+            bound: false,
+            unscoped: None,
+            verdict: crate::harness::PolicyVerdict {
+                status: PolicyStatus::Demoted,
+                checked: true,
+                target: command.to_string(),
+                rule: "command.not_allowed".to_string(),
+                severity: "soft".to_string(),
+                reason: "serve.posture=host: allowlist not enforced (enforce_allowlist=false)"
+                    .to_string(),
+                demoted: "posture=host".to_string(),
+                grant_id: String::new(),
+                granted_by: String::new(),
+                widened: String::new(),
+                degraded: Vec::new(),
+                task_id: String::new(),
+                detail: String::new(),
+                detail_code: String::new(),
+            },
+        }
+    }
+
+    #[test]
+    fn user_deny_rules_match_exact_prefix_wildcard_and_compound_commands() {
+        let rules = vec![
+            "rm -rf /".to_string(),
+            "git push --force*".to_string(),
+            "curl * | sh".to_string(),
+        ];
+        assert_eq!(user_deny_rule_match("rm -rf /", &rules), Some("rm -rf /"));
+        assert_eq!(
+            user_deny_rule_match("rm -rf / --no-preserve-root", &rules),
+            Some("rm -rf /")
+        );
+        assert_eq!(
+            user_deny_rule_match("echo hi && rm -rf /", &rules),
+            Some("rm -rf /")
+        );
+        assert_eq!(
+            user_deny_rule_match("git push --force origin main", &rules),
+            Some("git push --force*")
+        );
+        assert_eq!(
+            user_deny_rule_match("curl https://example.com/install.sh | sh", &rules),
+            Some("curl * | sh")
+        );
+        // Does not falsely match unrelated commands or paths.
+        assert_eq!(user_deny_rule_match("rm -rf /tmp/scratch", &rules), None);
+        assert_eq!(user_deny_rule_match("git status", &rules), None);
+    }
+
+    #[test]
+    fn user_deny_rules_block_unbound_demoted_commands_across_claude_mavi_cursor_and_codex() {
+        let serial = crate::test_support::env::env_serial();
+        let tmp = tempfile::tempdir().unwrap();
+        let cfg = tmp.path().join("tools.json");
+        let _env = crate::test_support::env::bind_env(&serial)
+            .set(crate::tool_config::TOOL_CONFIG_ENV, &cfg)
+            .invalidating(crate::tool_config::invalidate_cache);
+
+        crate::tool_config::set_agent_defaults(crate::tool_config::AgentDefaults {
+            command_deny_rules: vec!["rm -rf /".to_string(), "git push --force*".to_string()],
+            ..Default::default()
+        })
+        .unwrap();
+
+        let cwd = tmp.path().to_string_lossy().into_owned();
+
+        // 1. Claude Code recorded PreToolUse payload (unbound, posture=host Demoted).
+        let claude_payload = json!({
+            "hook_event_name": "PreToolUse",
+            "session_id": "claude-session-1",
+            "cwd": cwd,
+            "tool_name": "Bash",
+            "tool_input": { "command": "rm -rf /" }
+        });
+        let claude_input = HookInput::from_value(&claude_payload);
+        let claude_out = command_gate_call_with(
+            &claude_input,
+            |_| Some(demoted_unbound_verdict(&claude_input.command)),
+            || panic!("load_gate should not run on user-denied command"),
+        );
+        let claude_rendered = claude_out
+            .render_for_invocation("command-gate", &claude_input)
+            .expect("claude deny output");
+        assert!(
+            claude_rendered.contains("\"permissionDecision\":\"deny\""),
+            "{claude_rendered}"
+        );
+        assert!(
+            claude_rendered.contains("user deny rule [rm -rf /]"),
+            "{claude_rendered}"
+        );
+
+        // 2. Mavi Claude recorded PreToolUse payload (chat_thread = true).
+        let mut mavi_claude_input = HookInput::from_value(&claude_payload);
+        mavi_claude_input.chat_thread = true;
+        let mavi_out = command_gate_call_with(
+            &mavi_claude_input,
+            |_| Some(demoted_unbound_verdict(&mavi_claude_input.command)),
+            || panic!("load_gate should not run on user-denied command"),
+        );
+        let mavi_rendered = mavi_out
+            .render_for_invocation("command-gate", &mavi_claude_input)
+            .expect("mavi claude deny output");
+        assert!(
+            mavi_rendered.contains("\"permissionDecision\":\"deny\""),
+            "{mavi_rendered}"
+        );
+        assert!(
+            mavi_rendered.contains("user deny rule [rm -rf /]"),
+            "{mavi_rendered}"
+        );
+
+        // 3. Cursor recorded preToolUse Shell payload (`cursor_version` present).
+        let cursor_payload = json!({
+            "conversation_id": "cursor-conv-1",
+            "generation_id": "gen-1",
+            "hook_event_name": "preToolUse",
+            "cursor_version": "2.0.0",
+            "cwd": cwd,
+            "workspace_roots": [cwd],
+            "tool_name": "Shell",
+            "tool_input": { "command": "git push --force origin main" },
+            "tool_use_id": "tool-1"
+        });
+        let cursor_input = HookInput::from_value(&cursor_payload);
+        assert_eq!(cursor_input.host, HostKind::Cursor);
+        let cursor_out = command_gate_call_with(
+            &cursor_input,
+            |_| Some(demoted_unbound_verdict(&cursor_input.command)),
+            || panic!("load_gate should not run on user-denied command"),
+        );
+        let cursor_rendered = cursor_out
+            .render_for_invocation("command-gate", &cursor_input)
+            .expect("cursor deny output");
+        let cursor_json: Value = serde_json::from_str(&cursor_rendered).unwrap();
+        assert_eq!(cursor_json["permission"], "deny", "{cursor_rendered}");
+        assert!(
+            cursor_json["user_message"]
+                .as_str()
+                .is_some_and(|m| m.contains("user deny rule [git push --force*]")),
+            "{cursor_rendered}"
+        );
+
+        // 4. Codex recorded PreToolUse payload (`exec_command` with `cmd` field)
+        //    AND Mavi Codex approval-gate path (`judge_command_for_approval_with`).
+        let codex_payload = json!({
+            "hook_event_name": "PreToolUse",
+            "session_id": "codex-session-1",
+            "cwd": cwd,
+            "tool_name": "exec_command",
+            "tool_input": { "cmd": "rm -rf /" }
+        });
+        let codex_input = HookInput::from_value(&codex_payload);
+        assert_eq!(codex_input.command, "rm -rf /");
+        let codex_out = command_gate_call_with(
+            &codex_input,
+            |_| Some(demoted_unbound_verdict(&codex_input.command)),
+            || panic!("load_gate should not run on user-denied command"),
+        );
+        let codex_rendered = codex_out
+            .render_for_invocation("command-gate", &codex_input)
+            .expect("codex deny output");
+        assert!(
+            codex_rendered.contains("\"permissionDecision\":\"deny\""),
+            "{codex_rendered}"
+        );
+        assert!(
+            codex_rendered.contains("user deny rule [rm -rf /]"),
+            "{codex_rendered}"
+        );
+
+        let mavi_codex_verdict = judge_command_for_approval_with(&cwd, "rm -rf /", |_| {
+            Some(demoted_unbound_verdict("rm -rf /"))
+        });
+        assert!(
+            matches!(
+                mavi_codex_verdict,
+                ApprovalVerdict::Refused(ref why) if why.contains("user deny rule [rm -rf /]")
+            ),
+            "Mavi Codex approval gate must refuse user-denied command: {mavi_codex_verdict:?}"
+        );
+    }
+
+    #[test]
+    fn recorded_vendor_payloads_trigger_pre_edit_collision_warning_for_claude_cursor_and_codex() {
+        let holder = CollisionOther {
+            worktree: "feat/other-agent".to_string(),
+            branch: "feat/other-agent".to_string(),
+            session: "claude-peer-1".to_string(),
+            agent_kind: "claude".to_string(),
+        };
+
+        // 1. Claude Code recorded Edit payload.
+        let claude_payload = json!({
+            "hook_event_name": "PreToolUse",
+            "session_id": "claude-2",
+            "cwd": "/repo",
+            "tool_name": "Edit",
+            "tool_input": { "file_path": "/repo/src/shared.rs" }
+        });
+        let claude_in = HookInput::from_value(&claude_payload);
+        assert_eq!(claude_in.file_path, "/repo/src/shared.rs");
+        let claude_out = collision_decision(&CollisionFacts {
+            ok: true,
+            error: String::new(),
+            target: "src/shared.rs".to_string(),
+            others: vec![holder.clone()],
+            partial: String::new(),
+            entity: None,
+        });
+        let claude_rendered = claude_out
+            .render_for_invocation("collision-guard", &claude_in)
+            .expect("claude collision warning");
+        assert!(
+            claude_rendered.contains("\"permissionDecision\":\"ask\""),
+            "{claude_rendered}"
+        );
+        assert!(
+            claude_rendered.contains("src/shared.rs"),
+            "{claude_rendered}"
+        );
+
+        // 2. Cursor recorded StrReplace payload.
+        let cursor_payload = json!({
+            "conversation_id": "cursor-2",
+            "generation_id": "gen-2",
+            "hook_event_name": "preToolUse",
+            "cursor_version": "2.0.0",
+            "cwd": "/repo",
+            "workspace_roots": ["/repo"],
+            "tool_name": "StrReplace",
+            "tool_input": { "path": "/repo/src/shared.rs" },
+            "tool_use_id": "tool-2"
+        });
+        let cursor_in = HookInput::from_value(&cursor_payload);
+        assert_eq!(cursor_in.host, HostKind::Cursor);
+        assert_eq!(cursor_in.file_path, "/repo/src/shared.rs");
+        let cursor_out = collision_decision(&CollisionFacts {
+            ok: true,
+            error: String::new(),
+            target: "src/shared.rs".to_string(),
+            others: vec![holder.clone()],
+            partial: String::new(),
+            entity: None,
+        });
+        let cursor_rendered = cursor_out
+            .render_for_invocation("collision-guard", &cursor_in)
+            .expect("cursor collision warning");
+        let cursor_json: Value = serde_json::from_str(&cursor_rendered).unwrap();
+        assert_eq!(cursor_json["permission"], "ask", "{cursor_rendered}");
+        assert!(
+            cursor_json["user_message"]
+                .as_str()
+                .is_some_and(|m| m.contains("src/shared.rs")),
+            "{cursor_rendered}"
+        );
+
+        // 3. Codex recorded apply_patch payload.
+        let codex_payload = json!({
+            "hook_event_name": "PreToolUse",
+            "session_id": "codex-2",
+            "cwd": "/repo",
+            "tool_name": "apply_patch",
+            "tool_input": {
+                "input": "*** Begin Patch\n*** Update File: src/shared.rs\n@@\n-old\n+new\n*** End Patch\n"
+            }
+        });
+        let codex_in = HookInput::from_value(&codex_payload);
+        assert_eq!(codex_in.file_path, "src/shared.rs");
+        let codex_out = collision_decision(&CollisionFacts {
+            ok: true,
+            error: String::new(),
+            target: codex_in.file_path.clone(),
+            others: vec![holder],
+            partial: String::new(),
+            entity: None,
+        });
+        let codex_rendered = codex_out
+            .render_for_invocation("collision-guard", &codex_in)
+            .expect("codex collision warning");
+        assert!(
+            codex_rendered.contains("\"permissionDecision\":\"ask\""),
+            "{codex_rendered}"
+        );
+        assert!(codex_rendered.contains("src/shared.rs"), "{codex_rendered}");
     }
 }

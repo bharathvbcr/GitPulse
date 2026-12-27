@@ -4,6 +4,7 @@
 import { displayName, identityKey, isCaseInsensitiveFs, type PathIdentityOptions } from "../repos/paths";
 import { launcherLabel, type TabKind } from "./tabs";
 import type { EffectiveIsolation } from "../isolation/types";
+import type { CollisionRisk } from "../insights/types";
 import type { AgentOscStatus } from "./commandBlocks";
 
 export interface DockAgentStatus {
@@ -381,4 +382,173 @@ export function isolationReducedBadge(isolation: EffectiveIsolation | null | und
     label: ISOLATION_REDUCED_LABEL,
     title: `This session runs with less isolation than your settings ask for. ${reason}`,
   };
+}
+
+function normalizeProviderKey(provider: string, customLauncherLabel?: string | null): string {
+  const raw = (provider === "shell" && customLauncherLabel ? customLauncherLabel : provider)
+    .trim()
+    .toLowerCase();
+  if (raw === "antigravity" || raw === "agy") return "agy";
+  if (raw === "gemini" || raw === "gemini-cli" || raw === "gemini cli") return "gemini";
+  if (raw === "opencode" || raw === "open code" || raw === "open-code") return "opencode";
+  if (raw === "cursor") return "cursor";
+  if (raw === "codex" || raw === "mavi_codex" || raw === "mavi-codex") return "codex";
+  if (raw === "mavi_claude" || raw === "mavi-claude" || raw === "mavi claude") return "mavi_claude";
+  if (raw === "claude" || raw === "claude-code" || raw === "claude code") return "claude";
+  return raw;
+}
+
+/**
+ * Providers that lack a blocking pre-edit hook and therefore rely on Waylode's
+ * local pre-push gate plus live tab-level file-overlap warnings.
+ */
+export function providerLacksPreEditHook(
+  launcher: TabKind | string,
+  customLauncherLabel?: string | null,
+): boolean {
+  const key = normalizeProviderKey(launcher, customLauncherLabel);
+  return key === "agy" || key === "gemini" || key === "opencode";
+}
+
+/**
+ * Live file-overlap warning badge for providers without blocking pre-edit hooks
+ * (Antigravity, Gemini CLI, OpenCode). Returns null when no other agent claims
+ * or edits overlapping files, or when the provider runs a native pre-edit hook.
+ */
+export function tabOverlapWarningBadge(
+  launcher: TabKind | string,
+  collision: CollisionRisk | null | undefined,
+  customLauncherLabel?: string | null,
+): GatePostureBadge | null {
+  if (!collision || !providerLacksPreEditHook(launcher, customLauncherLabel)) return null;
+  const paths: string[] = [];
+  const pushUnique = (path: string) => {
+    const trimmed = path.trim();
+    if (trimmed && !paths.includes(trimmed)) paths.push(trimmed);
+  };
+  for (const item of collision.items ?? []) pushUnique(item.path);
+  for (const shared of collision.shared_worktrees ?? []) {
+    for (const file of shared.files ?? []) pushUnique(file);
+  }
+  for (const claim of collision.file_claims ?? []) pushUnique(claim.path);
+
+  const count = Math.max(
+    paths.length,
+    collision.overlapping_files ?? 0,
+    collision.shared_worktree_files ?? 0,
+  );
+  if (count <= 0) return null;
+
+  const label = count === 1 ? "1 file overlap" : `${count} file overlaps`;
+  const preview = paths.slice(0, 5).join(", ");
+  const more = paths.length > 5 ? ` (+${paths.length - 5} more)` : "";
+  const detail = preview ? ` Overlapping/claimed files: ${preview}${more}.` : "";
+  return {
+    label,
+    title: `Another agent is editing or claiming files in this repository.${detail} This provider lacks a blocking pre-edit hook; Waylode's local pre-push gate remains active.`,
+  };
+}
+
+export type GuardStatus = "active" | "fallback" | "unavailable";
+
+export interface ProviderGuardCoverage {
+  provider: string;
+  label: string;
+  loadAdmission: GuardStatus;
+  commandGate: GuardStatus;
+  preEditCollision: GuardStatus;
+  prePushGate: GuardStatus;
+  summary: string;
+}
+
+/**
+ * Authoritative per-provider guard coverage matrix exposed in settings and
+ * agent lists so operators can see which guards are active for each agent.
+ */
+export const PROVIDER_GUARD_COVERAGE: readonly ProviderGuardCoverage[] = [
+  {
+    provider: "claude",
+    label: "Claude Code",
+    loadAdmission: "active",
+    commandGate: "active",
+    preEditCollision: "active",
+    prePushGate: "active",
+    summary: "Load admission, pre-tool command gate, and pre-edit collision warnings active.",
+  },
+  {
+    provider: "mavi_claude",
+    label: "Mavi Claude",
+    loadAdmission: "active",
+    commandGate: "active",
+    preEditCollision: "active",
+    prePushGate: "active",
+    summary: "Load admission (with host pressure override), command gate, and pre-edit collision warnings active.",
+  },
+  {
+    provider: "codex",
+    label: "Codex",
+    loadAdmission: "active",
+    commandGate: "active",
+    preEditCollision: "active",
+    prePushGate: "active",
+    summary: "Load admission, Codex pre-tool command gate, pre-edit collision warnings, and pre-push gate active.",
+  },
+  {
+    provider: "cursor",
+    label: "Cursor",
+    loadAdmission: "active",
+    commandGate: "active",
+    preEditCollision: "active",
+    prePushGate: "active",
+    summary: "Load admission, Cursor preToolUse command gate, pre-edit collision warnings, and pre-push gate active.",
+  },
+  {
+    provider: "agy",
+    label: "Antigravity",
+    loadAdmission: "active",
+    commandGate: "unavailable",
+    preEditCollision: "fallback",
+    prePushGate: "active",
+    summary: "Load admission active; no blocking pre-tool hook — live tab overlap warnings and pre-push gate active.",
+  },
+  {
+    provider: "gemini",
+    label: "Gemini CLI",
+    loadAdmission: "active",
+    commandGate: "unavailable",
+    preEditCollision: "fallback",
+    prePushGate: "active",
+    summary: "Load admission active; no blocking pre-tool hook — live tab overlap warnings and pre-push gate active.",
+  },
+  {
+    provider: "opencode",
+    label: "OpenCode",
+    loadAdmission: "active",
+    commandGate: "unavailable",
+    preEditCollision: "fallback",
+    prePushGate: "active",
+    summary: "Load admission active; no blocking pre-tool hook — live tab overlap warnings and pre-push gate active.",
+  },
+];
+
+export function providerGuardCoverage(
+  provider: TabKind | string,
+  customLauncherLabel?: string | null,
+): ProviderGuardCoverage | null {
+  const key = normalizeProviderKey(provider, customLauncherLabel);
+  return PROVIDER_GUARD_COVERAGE.find((entry) => entry.provider === key) ?? null;
+}
+
+function guardStatusLabel(status: GuardStatus, fallbackLabel: string): string {
+  if (status === "active") return "Active";
+  if (status === "fallback") return fallbackLabel;
+  return "Unavailable";
+}
+
+export function guardCoverageTooltip(coverage: ProviderGuardCoverage): string {
+  return [
+    `Load admission: ${guardStatusLabel(coverage.loadAdmission, "Active")}`,
+    `Command gate: ${guardStatusLabel(coverage.commandGate, "Fallback")}`,
+    `Pre-edit collision: ${guardStatusLabel(coverage.preEditCollision, "Tab warning + pre-push gate")}`,
+  ].join(" · ");
 }

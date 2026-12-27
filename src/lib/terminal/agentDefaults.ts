@@ -138,6 +138,12 @@ export interface AgentDefaults {
    * launch (fields are never merged); absent means `models`, unchanged.
    */
   commit_models?: Partial<Record<LauncherKind, ModelChoice>>;
+  /**
+   * User-defined command deny rules evaluated before `PolicyStatus::Demoted`
+   * across every command-gated provider (Claude Code, Mavi Claude, Cursor,
+   * Codex) even when no task scope is bound.
+   */
+  command_deny_rules?: string[];
 }
 
 /** Which stored model map a choice lives in: the main one, or the commit launch's. */
@@ -170,6 +176,42 @@ export type EffortLevel = (typeof EFFORT_LEVELS)[number];
 export const MAX_FALLBACK_MODELS = 4;
 /** Mirrors `terminal_command::MAX_MODEL_ID_LEN`. */
 export const MAX_MODEL_ID_LEN = 160;
+/** Mirrors `tool_config::MAX_COMMAND_DENY_RULES`. */
+export const MAX_COMMAND_DENY_RULES = 128;
+/** Mirrors `tool_config::MAX_COMMAND_DENY_RULE_LEN`. */
+export const MAX_COMMAND_DENY_RULE_LEN = 512;
+
+/**
+ * Normalizes a list of user command deny rules: trims whitespace, drops empty
+ * or control-character/overlong entries, deduplicates preserving order, and
+ * caps at `MAX_COMMAND_DENY_RULES`. Returns `undefined` when none remain.
+ */
+export function canonicalCommandDenyRules(value: unknown): string[] | undefined {
+  if (!Array.isArray(value)) return undefined;
+  const out: string[] = [];
+  for (const item of value) {
+    if (typeof item !== "string") continue;
+    const trimmed = item.trim();
+    if (!trimmed || trimmed.length > MAX_COMMAND_DENY_RULE_LEN) continue;
+    if (/[\0\r\n]/.test(trimmed)) continue;
+    if (!out.includes(trimmed)) {
+      out.push(trimmed);
+      if (out.length >= MAX_COMMAND_DENY_RULES) break;
+    }
+  }
+  return out.length > 0 ? out : undefined;
+}
+
+/**
+ * Returns `defaults` with `command_deny_rules` updated so an empty list is
+ * stored as absence.
+ */
+export function withCommandDenyRules(defaults: AgentDefaults, rules: readonly string[]): AgentDefaults {
+  const canonical = canonicalCommandDenyRules(rules);
+  const rest: AgentDefaults = { ...defaults };
+  delete rest.command_deny_rules;
+  return canonical ? { ...rest, command_deny_rules: canonical } : rest;
+}
 
 /**
  * The fields each launcher takes, used before the backend answers and in a
@@ -345,6 +387,8 @@ export function sanitizeAgentDefaults(
   if (typeof raw.allow_agent_shell_reads === "boolean") sanitized.allow_agent_shell_reads = raw.allow_agent_shell_reads;
   const sources = canonicalSettingSources(raw.claude_setting_sources);
   if (sources) sanitized.claude_setting_sources = sources;
+  const denyRules = canonicalCommandDenyRules(raw.command_deny_rules);
+  if (denyRules) sanitized.command_deny_rules = denyRules;
   for (const slot of ["models", "commit_models"] as const) {
     const stored = raw[slot];
     if (!stored || typeof stored !== "object" || Array.isArray(stored)) continue;
