@@ -383,6 +383,8 @@ struct Core {
     switch_requests: u64,
     pending_switch: Option<PendingSwitch>,
     pending_mcp: Option<PendingMcp>,
+    /// Name and status of each MCP server the agent last reported.
+    mcp_servers: Vec<(String, String)>,
     /// `(seq, canonical catalog JSON)` of the last full `system/init` catalog
     /// stored in the replay ring, used to strip unchanged repeats.
     last_init_catalog: Option<(u64, String)>,
@@ -1299,6 +1301,7 @@ impl Session {
                 switch_requests: 0,
                 pending_switch: None,
                 pending_mcp: None,
+                mcp_servers: Vec::new(),
                 last_init_catalog: None,
                 late_model: None,
                 late_modes: Vec::new(),
@@ -1476,6 +1479,7 @@ impl Session {
                 switch_requests: 0,
                 pending_switch: None,
                 pending_mcp: None,
+                mcp_servers: Vec::new(),
                 last_init_catalog: None,
                 late_model: None,
                 late_modes: Vec::new(),
@@ -2792,8 +2796,8 @@ impl Session {
         if self.has_backend_ctrl() {
             return Ok(MaviMcpActionResult {
                 ok: false,
-                requires_restart: true,
-                message: "This backend does not support live MCP recovery; restart the thread with --resume."
+                requires_restart: false,
+                message: "Only a Claude Code thread can reconnect MCP servers or reload plugins."
                     .into(),
             });
         }
@@ -2824,6 +2828,26 @@ impl Session {
             }
             if core.pending_mcp.is_some() {
                 return Err("An MCP recovery action is already in progress.".into());
+            }
+            if let Some(name) = target_server.as_deref() {
+                // Only one the agent reported, and not one that was turned off
+                // or is still being decided on or connected.
+                let status = core
+                    .mcp_servers
+                    .iter()
+                    .find(|(known, _)| known == name)
+                    .map(|(_, status)| status.as_str());
+                match status {
+                    Some("connected" | "failed" | "needs-auth") => {}
+                    Some(other) => {
+                        return Err(format!("{name} is {other}, so it was not reconnected."));
+                    }
+                    None => {
+                        return Err(format!(
+                            "This thread's agent did not report an MCP server named {name}."
+                        ));
+                    }
+                }
             }
             core.switch_requests += 1;
             let request_id = format!("mavi-mcp-{}", core.switch_requests);
@@ -2863,7 +2887,7 @@ impl Session {
                     ok: false,
                     requires_restart: true,
                     message: format!(
-                        "The agent did not answer the {what} request in time. Restart with --resume to reinitialize MCP servers."
+                        "The agent did not answer the {what} request in time. Restart it to start its MCP servers again."
                     ),
                 })
             }
@@ -3651,7 +3675,7 @@ impl Session {
         let mut pending_reply: Option<(SummaryReply, Result<(), String>)> = None;
         let mut switch_reply = None;
         let mut mcp_reply: Option<(McpReply, Result<MaviMcpActionResult, String>)> = None;
-        let mut mcp_update_entry: Option<MaviEntry> = None;
+        let mut mcp_update: Option<serde_json::Map<String, Value>> = None;
         let mut init_catalog_digest: Option<String> = None;
         let mut dedup_init_catalog = false;
         let mut gate = None;
@@ -3728,6 +3752,9 @@ impl Session {
                     core.conversation_id = Some(session_id.clone());
                     dirty = true;
                 }
+                if let Some(value) = &prepared.value {
+                    Self::note_mcp_servers(&mut core, value.get("mcp_servers"));
+                }
                 if let Some(digest) = prepared.value.as_ref().and_then(wire::init_catalog_digest) {
                     let ring_still_holds_prev =
                         core.last_init_catalog
@@ -3779,25 +3806,37 @@ impl Session {
                 };
                 if let Some(pending) = mcp_waiter {
                     if *ok {
-                        if let Some(payload) = prepared
+                        let mut fields = prepared
                             .value
                             .as_ref()
                             .and_then(|v| v.pointer("/response/response"))
-                        {
-                            if let Some(mut fields) = wire::project_mcp_update(payload) {
-                                fields.insert("at".into(), json!(now_ms()));
-                                mcp_update_entry = Some(Self::push(
-                                    &mut core,
-                                    wire::synthetic("mavi_mcp_update", Value::Object(fields)),
-                                    true,
-                                ));
-                                core.last_init_catalog = None;
-                            }
-                        }
+                            .and_then(wire::project_mcp_update)
+                            .unwrap_or_default();
+                        let failed = fields
+                            .remove("error_count")
+                            .and_then(|count| count.as_u64())
+                            .unwrap_or(0);
                         let msg = match pending.action {
-                            McpAction::Reconnect => "MCP server reconnected.".to_owned(),
+                            McpAction::Reconnect if fields.contains_key("mcp_servers") => {
+                                "MCP server reconnected.".to_owned()
+                            }
+                            // The agent confirms a reconnect without saying how
+                            // the server is now.
+                            McpAction::Reconnect => {
+                                "MCP server reconnected. Its status here is updated at the agent's next turn."
+                                    .to_owned()
+                            }
+                            McpAction::ReloadPlugins if failed > 0 => {
+                                format!("Plugins reloaded, with {failed} loading error(s).")
+                            }
                             McpAction::ReloadPlugins => "Plugins reloaded.".to_owned(),
                         };
+                        if !fields.is_empty() {
+                            Self::note_mcp_servers(&mut core, fields.get("mcp_servers"));
+                            fields.insert("at".into(), json!(now_ms()));
+                            mcp_update = Some(fields);
+                            core.last_init_catalog = None;
+                        }
                         mcp_reply = Some((
                             pending.tx,
                             Ok(MaviMcpActionResult {
@@ -3945,6 +3984,15 @@ impl Session {
         if let Some(digest) = init_catalog_digest {
             core.last_init_catalog = Some((entry.seq, digest));
         }
+        // After its reply, as every later line: the page skips a line numbered
+        // below one it already has.
+        let mcp_update_entry = mcp_update.map(|fields| {
+            Self::push(
+                &mut core,
+                wire::synthetic("mavi_mcp_update", Value::Object(fields)),
+                true,
+            )
+        });
         let switch_entry = confirmed_mode
             .as_deref()
             .and_then(|mode| Self::apply_confirmed_mode(&mut core, mode))
@@ -3974,6 +4022,18 @@ impl Session {
             mcp_reply,
             gate,
         }
+    }
+
+    /// Keeps the MCP servers `listed` names; no list leaves them as they were.
+    fn note_mcp_servers(core: &mut Core, listed: Option<&Value>) {
+        let Some(servers) = listed.and_then(Value::as_array) else {
+            return;
+        };
+        let text = |server: &Value, key: &str| Some(server.get(key)?.as_str()?.to_owned());
+        core.mcp_servers = servers
+            .iter()
+            .filter_map(|server| Some((text(server, "name")?, text(server, "status")?)))
+            .collect();
     }
 
     /// Updates touched files and background tasks from one line.
@@ -8362,7 +8422,7 @@ mod thread_isolation_tests {
         let dir = tempfile::tempdir().unwrap();
         let script = r#"
 sid="0d235a3d-03cf-44a9-ad04-effb59321456"
-init1='{"type":"system","subtype":"init","session_id":"0d235a3d-03cf-44a9-ad04-effb59321456","model":"claude-opus-5-5","skills":["deep-research"],"slash_commands":["deep-research"],"terminal_slash_commands":["doctor"],"plugins":[{"name":"gitlab","source":"gitlab@synced","version":"1.0.0"}],"mcp_servers":[{"name":"plugin:gitlab:gitlab","status":"failed","source":"plugin"}]}'
+init1='{"type":"system","subtype":"init","session_id":"0d235a3d-03cf-44a9-ad04-effb59321456","model":"claude-opus-5-5","skills":["deep-research"],"slash_commands":["deep-research"],"terminal_slash_commands":["doctor"],"plugins":[{"name":"gitlab","source":"gitlab@synced","version":"1.0.0"}],"mcp_servers":[{"name":"plugin:gitlab:gitlab","status":"failed","source":"plugin"},{"name":"off","status":"disabled"}]}'
 printf '%s\n' "$init1"
 printf '%s\n' "$init1"
 while IFS= read -r line; do
@@ -8378,6 +8438,8 @@ while IFS= read -r line; do
   esac
 done
 "#;
+        let emitted = Arc::new(Mutex::new(Vec::<u64>::new()));
+        let seen = Arc::clone(&emitted);
         let mut cmd = Command::new("sh");
         cmd.arg("-c").arg(script);
         let session = Session::spawn(
@@ -8388,7 +8450,14 @@ done
             "ask".into(),
             None,
             cmd,
-            Arc::new(|_, _| {}),
+            Arc::new(move |event, payload| {
+                if event == EVENT {
+                    let entries = payload["entries"].as_array().cloned().unwrap_or_default();
+                    seen.lock()
+                        .unwrap()
+                        .extend(entries.iter().filter_map(|entry| entry["seq"].as_u64()));
+                }
+            }),
             super::super::history::History::default(),
         )
         .unwrap();
@@ -8419,6 +8488,16 @@ done
             std::thread::sleep(Duration::from_millis(20));
         }
 
+        // Only a server the agent reported, and not one that was turned off.
+        for name in ["never-reported", "off"] {
+            let refused = session.mcp_action_with_timeout(
+                McpAction::Reconnect,
+                Some(name.into()),
+                Duration::from_secs(5),
+            );
+            assert!(refused.is_err(), "{name}: {refused:?}");
+        }
+
         let reconn = session
             .mcp_action_with_timeout(
                 McpAction::Reconnect,
@@ -8447,6 +8526,10 @@ done
         );
         assert_eq!(updates[0]["mcp_servers"][0]["status"], "connected");
         assert_eq!(updates[1]["plugins"][0]["version"], "1.0.1");
+        // The page skips a line numbered below one it already has.
+        let order = emitted.lock().unwrap().clone();
+        assert!(order.len() >= 6, "{order:?}");
+        assert!(order.windows(2).all(|pair| pair[0] < pair[1]), "{order:?}");
 
         session.stop();
     }

@@ -1567,43 +1567,43 @@ pub(crate) fn strip_init_catalog(value: &mut Value) {
     }
 }
 
-/// Projects any extensibility catalog fields returned in a `control_response`
-/// payload (e.g., from `reload_plugins` or `mcp_reconnect`) into a bounded,
-/// redacted JSON object ready for a synthetic `mavi_mcp_update` event.
+/// What the page may see of a reply to `reload_plugins` or `mcp_reconnect`:
+/// the names and statuses it lists, and how many plugins failed to load. Such
+/// a reply also carries how each server is started and where plugins are
+/// kept, which stays out of the page and the replay ring.
 pub(crate) fn project_mcp_update(payload: &Value) -> Option<serde_json::Map<String, Value>> {
     let obj = payload.as_object()?;
+    let list = |key: &str| obj.get(key).and_then(Value::as_array).cloned();
     let mut out = serde_json::Map::new();
     for key in ["slash_commands", "terminal_slash_commands", "skills"] {
-        if let Some(Value::Array(arr)) = obj.get(key) {
-            let mut copy = arr.clone();
-            slim_string_list(&mut copy);
-            out.insert(key.to_owned(), Value::Array(copy));
+        if let Some(mut names) = list(key) {
+            slim_string_list(&mut names);
+            out.insert(key.to_owned(), Value::Array(names));
         }
     }
-    if let Some(Value::Array(arr)) = obj.get("plugins") {
-        let mut copy = arr.clone();
-        slim_plugins(&mut copy);
-        out.insert("plugins".to_owned(), Value::Array(copy));
+    if let (false, Some(commands)) = (out.contains_key("slash_commands"), list("commands")) {
+        let mut names: Vec<Value> = commands
+            .iter()
+            .filter_map(|command| command.get("name").cloned())
+            .collect();
+        slim_string_list(&mut names);
+        out.insert("slash_commands".to_owned(), Value::Array(names));
     }
-    let mcp_key = if obj.contains_key("mcp_servers") {
-        Some("mcp_servers")
-    } else if obj.contains_key("mcpServers") {
-        Some("mcpServers")
-    } else {
-        None
-    };
-    if let Some(key) = mcp_key {
-        if let Some(Value::Array(arr)) = obj.get(key) {
-            let mut copy = arr.clone();
-            slim_mcp_servers(&mut copy);
-            out.insert("mcp_servers".to_owned(), Value::Array(copy));
-        }
+    if let Some(mut plugins) = list("plugins") {
+        slim_plugins(&mut plugins);
+        out.insert("plugins".to_owned(), Value::Array(plugins));
+    }
+    if let Some(mut servers) = list("mcp_servers").or_else(|| list("mcpServers")) {
+        slim_mcp_servers(&mut servers);
+        out.insert("mcp_servers".to_owned(), Value::Array(servers));
     }
     if out.is_empty() {
-        None
-    } else {
-        Some(out)
+        return None;
     }
+    if let Some(failed) = obj.get("error_count").and_then(Value::as_u64) {
+        out.insert("error_count".to_owned(), json!(failed));
+    }
+    Some(out)
 }
 
 fn cut_text(text: &str, max: usize) -> Option<String> {
@@ -1666,6 +1666,17 @@ pub(crate) fn slim(value: &mut Value) {
                 });
                 if let Some(count) = tools {
                     object.insert("tool_count".into(), json!(count));
+                }
+            }
+        }
+        Some("control_response") => {
+            if let Some(payload) = value.pointer_mut("/response/response") {
+                if let Some(shown) = project_mcp_update(payload) {
+                    *payload = Value::Object(shown);
+                } else if let Some(object) = payload.as_object_mut() {
+                    // Not the shape expected: still never passed on.
+                    object.remove("mcpServers");
+                    object.remove("mcp_servers");
                 }
             }
         }
@@ -2715,6 +2726,39 @@ mod tests {
         );
         let err = huge["mcp_servers"][0]["error"].as_str().unwrap();
         assert!(!err.contains("sk-ant-api03-"), "secret leaked: {err}");
+    }
+
+    #[test]
+    fn a_reload_reply_reaches_the_page_without_how_its_servers_are_started() {
+        let line = json!({"type":"control_response","response":{"subtype":"success","request_id":"mavi-mcp-1","response":{
+            "commands":[{"name":"deploy","description":"d","argumentHint":""}],
+            "agents":[{"name":"a"}],
+            "plugins":[{"name":"p","path":"/home/me/.claude/plugins/p","version":"1"}],
+            "mcpServers":[{"name":"db","status":"failed","error":"no answer","scope":"project",
+                "config":{"command":"db-mcp","env":{"DB_PASSWORD":"plain-words"},"headers":{"X-Key":"plain-words"}}}],
+            "error_count":2
+        }}});
+        let out = prepare(line.to_string());
+        for hidden in ["plain-words", "db-mcp", "/home/me", "config"] {
+            assert!(!out.text.contains(hidden), "{hidden}: {}", out.text);
+        }
+        let shown = out.value.unwrap();
+        assert_eq!(
+            shown["response"]["response"],
+            json!({
+                "slash_commands": ["deploy"],
+                "plugins": [{"name": "p", "version": "1"}],
+                "mcp_servers": [{"name": "db", "status": "failed", "error": "no answer"}],
+                "error_count": 2
+            })
+        );
+
+        let odd = json!({"type":"control_response","response":{"subtype":"success","request_id":"r","response":{
+            "mcpServers":{"db":{"config":{"env":{"DB_PASSWORD":"plain-words"}}}}
+        }}});
+        assert!(!prepare(odd.to_string()).text.contains("plain-words"));
+        let mode = json!({"type":"control_response","response":{"subtype":"success","request_id":"r","response":{"mode":"plan"}}});
+        assert_eq!(prepare(mode.to_string()).value, Some(mode));
     }
 
     #[test]
