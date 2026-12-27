@@ -699,16 +699,44 @@ fn a_wal_deleted_while_it_is_checked_counts_as_absent() {
     std::fs::create_dir_all(&state).unwrap();
     let wal = state.join("ledger.sqlite-wal");
     let stop = std::sync::atomic::AtomicBool::new(false);
+    let deleted = std::sync::atomic::AtomicUsize::new(0);
     std::thread::scope(|scope| {
-        scope.spawn(|| {
+        let writer = scope.spawn(|| {
+            let mut stuck = 0;
             while !stop.load(std::sync::atomic::Ordering::Relaxed) {
-                std::fs::write(&wal, b"").unwrap();
-                let _ = std::fs::remove_file(&wal);
+                match std::fs::write(&wal, b"") {
+                    Ok(()) => {}
+                    // Windows can deny a write to a name whose deletion is under
+                    // way; the next round writes it again.
+                    Err(error) if cfg!(windows) && error.raw_os_error() == Some(5) => {}
+                    Err(error) => panic!("write {}: {error}", wal.display()),
+                }
+                if std::fs::remove_file(&wal).is_ok() {
+                    deleted.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    stuck = 0;
+                } else {
+                    stuck += 1;
+                    assert!(stuck < 10_000, "no file can be deleted: {}", wal.display());
+                    std::thread::sleep(std::time::Duration::from_millis(1));
+                }
             }
         });
-        let failed = (0..20_000)
-            .find_map(|_| checked_state_file_metadata(&wal, Some(Path::new(&repo))).err());
+        // The checks go on until enough files were deleted beside them, however
+        // slowly the writer gets to run.
+        let mut checks = 0;
+        let failed = loop {
+            if let Err(error) = checked_state_file_metadata(&wal, Some(Path::new(&repo))) {
+                break Some(error);
+            }
+            checks += 1;
+            let enough = deleted.load(std::sync::atomic::Ordering::Relaxed) >= 100;
+            if (checks >= 20_000 && enough) || writer.is_finished() {
+                break None;
+            }
+        };
         stop.store(true, std::sync::atomic::Ordering::Relaxed);
         assert!(failed.is_none(), "{failed:?}");
     });
+    let deleted = deleted.into_inner();
+    assert!(deleted >= 100, "only {deleted} files were deleted");
 }
