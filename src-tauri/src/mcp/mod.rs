@@ -1049,23 +1049,26 @@ tool_args! {
         ),
         execute_command: Option<String> = Spec::chars("Optional command to execute in worktree upon completion", 1, 1024),
         candidate_files: Option<Vec<String>> = Spec::chars_array(
-            "Optional repo-relative files or directories this worktree will touch (used by LaunchCoordinator preflight; falls back to sparse_paths when omitted)",
+            "Optional repo-relative files or directories this worktree will touch, checked against the other lanes before it is created",
             256,
             512,
         ),
         candidate_symbols: Option<Vec<String>> = Spec::chars_array(
-            "Optional symbol names this worktree will touch (used by LaunchCoordinator preflight)",
+            "Optional symbol names this worktree will touch, checked against the other lanes before it is created",
             256,
             256,
         ),
         task_id: Option<String> = task_ref_spec(
-            "Optional task ID used for deterministic local scope inference during preflight",
+            "Optional task ID whose declared files and symbols are checked against the other lanes before the worktree is created",
+        ),
+        require_preflight: Option<bool> = Spec::flag(
+            "Refuse to create the worktree when the launch preflight finds a collision, cannot finish, or has no scope to check (default false: the finding is reported in `preflight` and the worktree is created)",
         ),
         force: Option<bool> = Spec::flag(
-            "Override a fail-closed LaunchCoordinator preflight refusal (recorded in the override audit log)",
+            "With require_preflight: create the worktree in spite of the finding (recorded in the override audit log)",
         ),
         override_reason: Option<String> = Spec::chars(
-            "Optional human-readable justification recorded when force=true overrides a preflight refusal",
+            "Optional reason recorded when force overrides a required preflight",
             1,
             512,
         ),
@@ -1089,13 +1092,16 @@ tool_args! {
             256,
         ),
         task_id: Option<String> = task_ref_spec(
-            "Optional task ID used for deterministic local scope inference when create_if_missing is true",
+            "Optional task ID whose declared files and symbols are checked when create_if_missing is true",
+        ),
+        require_preflight: Option<bool> = Spec::flag(
+            "With create_if_missing: refuse to create the worktree when the launch preflight finds a collision, cannot finish, or has no scope to check (default false: the finding is reported in `preflight` and the worktree is created)",
         ),
         force: Option<bool> = Spec::flag(
-            "Override a fail-closed LaunchCoordinator preflight refusal when create_if_missing is true (recorded in the override audit log)",
+            "With require_preflight: create the worktree in spite of the finding (recorded in the override audit log)",
         ),
         override_reason: Option<String> = Spec::chars(
-            "Optional human-readable justification recorded when force=true overrides a preflight refusal",
+            "Optional reason recorded when force overrides a required preflight",
             1,
             512,
         ),
@@ -4302,7 +4308,7 @@ fn build_tools() -> Vec<Value> {
         open_world(mutating_tool(
             "waylode_worktree_create",
             "Create worktree",
-            "Create a new git branch and linked worktree under <repo>/.gitpulse/worktrees/<slug> by default (or ../<Repo>.<slug> with `layout: \"sibling\"`), with fail-closed LaunchCoordinator preflight gating (`candidate_files` or `sparse_paths`, `candidate_symbols`, `task_id`, and audited `force`/`override_reason`), optional DevMap-guided sparse cone checkout, zero-copy shared base graph, parallel CoW build-cache sharing, and policy-gated lifecycle command execution. Refusals return `ok: false, refused: true` before mutating Git state; on creation, `cache_shared`, `devmap_outcome` and `problems` name every part that failed, and a failing `execute_command` still returns the worktree it ran in (`ok: false`, `command_exit_code`)",
+            "Create a new git branch and linked worktree under <repo>/.gitpulse/worktrees/<slug> by default (or ../<Repo>.<slug> with `layout: \"sibling\"`), with optional DevMap-guided sparse cone checkout, zero-copy shared base graph, parallel CoW build-cache sharing, and policy-gated lifecycle command execution. Name what the lane will touch (`candidate_files`, `candidate_symbols` or `task_id`) and it is checked against the other lanes first; the finding is advice in `preflight` and does not change `ok`, unless `require_preflight` is true, which answers `ok: false, refused: true` and creates nothing. The result reports what happened, not what was asked: `cache_shared`, `devmap_outcome` and `problems` name every part that failed, and a failing `execute_command` still returns the worktree it ran in (`ok: false`, `command_exit_code`)",
             WorktreeCreateArgs::properties(),
             &WorktreeCreateArgs::required(),
             json!({
@@ -4315,7 +4321,10 @@ fn build_tools() -> Vec<Value> {
                     "repo_path": { "type": "string" },
                     "policy": { "type": "object" },
                     "inferred_scope": { "type": "object" },
-                    "preflight": { "type": ["object", "null"] },
+                    "preflight": {
+                        "type": ["object", "null"],
+                        "description": "On a worktree that was created, `state` (`not_checked`, `clear`, `warning` or `overridden`) with `code`, `reason`, `offending_paths` and `holding_lanes`. On a refusal, the full launch preflight verdict"
+                    },
                     "branch": { "type": "string" },
                     "worktree_path": { "type": "string" },
                     "cache_shared": { "type": "boolean" },
@@ -4337,7 +4346,7 @@ fn build_tools() -> Vec<Value> {
         mutating_tool(
             "waylode_worktree_switch",
             "Switch worktree",
-            "Switch to an existing worktree by branch name, or with create_if_missing enforce fail-closed LaunchCoordinator preflight gating (`candidate_files`, `candidate_symbols`, `task_id`, `force`, `override_reason`) before creating a new branch and worktree with parallel CoW cache + DevMap seeding. Creating fails when the branch already exists without a worktree; not idempotent because it can create",
+            "Switch to an existing worktree by branch name, or with create_if_missing create a new branch and worktree with parallel CoW cache + DevMap seeding. Named `candidate_files`, `candidate_symbols` or `task_id` are checked against the other lanes first; the finding is advice in `preflight`, unless `require_preflight` is true, which refuses and creates nothing. Creating fails when the branch already exists without a worktree; not idempotent because it can create",
             WorktreeSwitchArgs::properties(),
             &WorktreeSwitchArgs::required(),
             json!({
@@ -4350,7 +4359,10 @@ fn build_tools() -> Vec<Value> {
                     "repo_path": { "type": "string" },
                     "policy": { "type": "object" },
                     "inferred_scope": { "type": "object" },
-                    "preflight": { "type": ["object", "null"] },
+                    "preflight": {
+                        "type": ["object", "null"],
+                        "description": "On a worktree that was created, `state` (`not_checked`, `clear`, `warning` or `overridden`) with `code`, `reason`, `offending_paths` and `holding_lanes`. On a refusal, the full launch preflight verdict"
+                    },
                     "branch": { "type": "string" },
                     "worktree_path": { "type": "string" },
                     "created": { "type": "boolean" },
@@ -5440,7 +5452,7 @@ fn build_tools() -> Vec<Value> {
         ),
         tool(
             "waylode_launch_preflight",
-            "Evaluate fail-closed launch preflight",
+            "Check a planned launch",
             "Run deterministic local scope inference and the unified 3-layer pre-execution conflict gate (lane claims, dirty worktrees, 1-hop DevMap CSR neighbors, and ODB merge-tree / branch divergence) through LaunchCoordinator without mutating Git or task state. Falls back cleanly to Git and claim/file/symbol checks when no DevMap store or CSR sidecar exists.",
             LaunchPreflightArgs::properties(),
             &LaunchPreflightArgs::required(),
@@ -6552,7 +6564,7 @@ fn discover_result(modern: bool) -> Value {
             json!({
                 "supportedVersions": [PROTOCOL_VERSION],
                 "capabilities": capabilities(),
-                "instructions": "Waylode control plane (107 canonical tools listed by default: 94 waylode_* + 13 devmap_*, and five waylode_thread_* once delegation is on; set WAYLODE_MCP_NO_DEVMAP=1 when standalone `devmap mcp` is loaded). Read tools (readOnlyHint: true) never mutate git or task state: waylode_insights, waylode_sessions, waylode_status, waylode_active_changes, waylode_collision_risk, waylode_merge_conflicts, waylode_merge_queue_plan, waylode_change_context, waylode_ledger_events, waylode_turn_checkpoints, waylode_task_view, waylode_list_tasks, waylode_get_task, waylode_terminal_list, waylode_terminal_wait, waylode_terminal_read, waylode_thread_status, waylode_thread_wait, waylode_worktree_inbox, waylode_inbox_read, waylode_agent_peers, waylode_agent_peek, waylode_agent_status, waylode_launch_preflight, waylode_plan_wave_batch, waylode_worktree_radar, waylode_campaign_audit, waylode_host_load, waylode_awake_status, waylode_stack_info, waylode_stack_restack (a proposal; the person restacks), waylode_codeintel_*, waylode_provenance, waylode_landed, waylode_pr_list, waylode_pr_view, waylode_pr_checks, waylode_pr_preflight, waylode_pr_order, waylode_pr_triage, waylode_pr_list_refs, waylode_pr_cluster, waylode_pr_plan_dry_run, waylode_best_of_n_list, waylode_best_of_n_compare (a person starts and decides races in Waylode), and devmap_*. Writes are policy-gated (repository trust + harness::guard_command; worktree creation also enforces LaunchCoordinator fail-closed preflight with optional audited force + override_reason) across: task board (waylode_add_task, waylode_import_tasks, waylode_set_task_symbols, waylode_complete_task, waylode_delete_task, waylode_merge_tasks), worktrees & landing/stacks/checkpoints (waylode_worktree_create, waylode_worktree_switch, waylode_worktree_isolate, waylode_worktree_prune, waylode_worktree_merge, waylode_worktree_merge_batch, waylode_worktree_commit, waylode_worktree_claim, waylode_worktree_release, waylode_worktree_send_message, waylode_worktree_overlay_sync, waylode_land_proposals, waylode_checkpoint_restore), pull requests (waylode_pr_create, waylode_pr_review, waylode_pr_merge, waylode_pr_sync, waylode_pr_execute_plan), inbox/A2A/handoffs/claims/kickoff (waylode_inbox_post, waylode_inbox_withdraw, waylode_inbox_answer, waylode_kickoff_agent, waylode_agent_register, waylode_agent_deregister, waylode_agent_send, waylode_agent_inbox, waylode_agent_wait, waylode_agent_handoff, waylode_agent_result, waylode_claim_transfer), and desktop terminal/browser/teardown (waylode_browser_open, waylode_terminal_spawn, waylode_terminal_exec, waylode_terminal_open_file, waylode_terminal_send, waylode_terminal_close, waylode_session_teardown), and work a Mavi thread hands to other Mavi threads (waylode_thread_delegate, waylode_thread_message, waylode_thread_stop; from a Mavi thread only, and results arrive on their own, so do not poll; the waylode_thread_* tools are listed and accepted only once the person turns on the delegation tool family (\"mcp\": {\"delegation\": true} in tools.json), which starts off). Host Keep Awake on macOS (waylode_awake_session) is a host-wide write with no repository-trust gate: it reaches only the running app's own session over its mailbox, and it is refused until the person turns on the awake tool family (\"mcp\": {\"awake\": true} in tools.json), which starts off. Start with waylode_insights, waylode_host_load, waylode_plan_wave_batch, and waylode_launch_preflight before fanning out parallel lanes; use waylode_change_context, waylode_collision_risk, waylode_merge_queue_plan, waylode_worktree_claim, waylode_worktree_radar, and waylode_agent_* / waylode_claim_transfer for multi-agent coordination; land cleanly with waylode_worktree_commit, waylode_worktree_merge_batch, waylode_land_proposals, waylode_stack_restack, waylode_pr_preflight, waylode_pr_order, waylode_pr_sync, waylode_pr_cluster, waylode_pr_plan_dry_run, waylode_pr_execute_plan, and waylode_pr_merge; wrap up with waylode_agent_deregister, waylode_worktree_release, waylode_session_teardown, and waylode_complete_task. Views are also addressable as waylode://<facet>{+repo_path} resources; waylode://server/manifest describes the full catalog. Pass absolute repo_path on every repository-scoped call.",
+                "instructions": "Waylode control plane (107 canonical tools listed by default: 94 waylode_* + 13 devmap_*, and five waylode_thread_* once delegation is on; set WAYLODE_MCP_NO_DEVMAP=1 when standalone `devmap mcp` is loaded). Read tools (readOnlyHint: true) never mutate git or task state: waylode_insights, waylode_sessions, waylode_status, waylode_active_changes, waylode_collision_risk, waylode_merge_conflicts, waylode_merge_queue_plan, waylode_change_context, waylode_ledger_events, waylode_turn_checkpoints, waylode_task_view, waylode_list_tasks, waylode_get_task, waylode_terminal_list, waylode_terminal_wait, waylode_terminal_read, waylode_thread_status, waylode_thread_wait, waylode_worktree_inbox, waylode_inbox_read, waylode_agent_peers, waylode_agent_peek, waylode_agent_status, waylode_launch_preflight, waylode_plan_wave_batch, waylode_worktree_radar, waylode_campaign_audit, waylode_host_load, waylode_awake_status, waylode_stack_info, waylode_stack_restack (a proposal; the person restacks), waylode_codeintel_*, waylode_provenance, waylode_landed, waylode_pr_list, waylode_pr_view, waylode_pr_checks, waylode_pr_preflight, waylode_pr_order, waylode_pr_triage, waylode_pr_list_refs, waylode_pr_cluster, waylode_pr_plan_dry_run, waylode_best_of_n_list, waylode_best_of_n_compare (a person starts and decides races in Waylode), and devmap_*. Writes are policy-gated (repository trust + harness::guard_command; worktree creation reports a launch preflight for the files, symbols or task it is given, and refuses on it only with require_preflight) across: task board (waylode_add_task, waylode_import_tasks, waylode_set_task_symbols, waylode_complete_task, waylode_delete_task, waylode_merge_tasks), worktrees & landing/stacks/checkpoints (waylode_worktree_create, waylode_worktree_switch, waylode_worktree_isolate, waylode_worktree_prune, waylode_worktree_merge, waylode_worktree_merge_batch, waylode_worktree_commit, waylode_worktree_claim, waylode_worktree_release, waylode_worktree_send_message, waylode_worktree_overlay_sync, waylode_land_proposals, waylode_checkpoint_restore), pull requests (waylode_pr_create, waylode_pr_review, waylode_pr_merge, waylode_pr_sync, waylode_pr_execute_plan), inbox/A2A/handoffs/claims/kickoff (waylode_inbox_post, waylode_inbox_withdraw, waylode_inbox_answer, waylode_kickoff_agent, waylode_agent_register, waylode_agent_deregister, waylode_agent_send, waylode_agent_inbox, waylode_agent_wait, waylode_agent_handoff, waylode_agent_result, waylode_claim_transfer), and desktop terminal/browser/teardown (waylode_browser_open, waylode_terminal_spawn, waylode_terminal_exec, waylode_terminal_open_file, waylode_terminal_send, waylode_terminal_close, waylode_session_teardown), and work a Mavi thread hands to other Mavi threads (waylode_thread_delegate, waylode_thread_message, waylode_thread_stop; from a Mavi thread only, and results arrive on their own, so do not poll; the waylode_thread_* tools are listed and accepted only once the person turns on the delegation tool family (\"mcp\": {\"delegation\": true} in tools.json), which starts off). Host Keep Awake on macOS (waylode_awake_session) is a host-wide write with no repository-trust gate: it reaches only the running app's own session over its mailbox, and it is refused until the person turns on the awake tool family (\"mcp\": {\"awake\": true} in tools.json), which starts off. Start with waylode_insights, waylode_host_load, waylode_plan_wave_batch, and waylode_launch_preflight before fanning out parallel lanes; use waylode_change_context, waylode_collision_risk, waylode_merge_queue_plan, waylode_worktree_claim, waylode_worktree_radar, and waylode_agent_* / waylode_claim_transfer for multi-agent coordination; land cleanly with waylode_worktree_commit, waylode_worktree_merge_batch, waylode_land_proposals, waylode_stack_restack, waylode_pr_preflight, waylode_pr_order, waylode_pr_sync, waylode_pr_cluster, waylode_pr_plan_dry_run, waylode_pr_execute_plan, and waylode_pr_merge; wrap up with waylode_agent_deregister, waylode_worktree_release, waylode_session_teardown, and waylode_complete_task. Views are also addressable as waylode://<facet>{+repo_path} resources; waylode://server/manifest describes the full catalog. Pass absolute repo_path on every repository-scoped call.",
             }),
         ),
         DISCOVER_TTL_MS,
@@ -6863,6 +6875,33 @@ fn resolve_orchestrate_context(
         caller_session_id,
         caller_token,
     )
+}
+
+/// The session a worktree is being created from, when its environment names one:
+/// what that session already claimed is not a collision with itself.
+fn worktree_caller_session(repo_path: &str) -> Option<String> {
+    resolve_orchestrate_context(repo_path, None, None)
+        .ok()
+        .and_then(|(_, session_id, _, _)| session_id)
+}
+
+/// The answer to a worktree creation that a required preflight refused.
+fn worktree_preflight_refusal(
+    repo_path: &str,
+    branch: &str,
+    refusal: crate::preflight_policy::LaunchGateRefusal,
+) -> Value {
+    json!({
+        "ok": false,
+        "refused": true,
+        "code": refusal.code,
+        "reason": refusal.reason,
+        "repo_path": repo_path,
+        "branch": branch,
+        "policy": refusal.policy,
+        "inferred_scope": refusal.inferred_scope,
+        "preflight": refusal.verdict,
+    })
 }
 
 /// [`resolve_orchestrate_context`] for the three terminal reads (`list`, `read`,
@@ -7448,51 +7487,35 @@ pub(crate) fn handle_tool_call(requested: &str, arguments: &Value) -> Result<Val
                 authorize_mcp_host_command("waylode_worktree_create.execute_command")?;
                 crate::harness::guard_command(&a.repo_path, argv)?;
             }
-            // Enforce fail-closed LaunchCoordinator preflight BEFORE mutating
-            // Git state or running execute_command.
-            let candidate_files = a
-                .candidate_files
-                .clone()
-                .filter(|files| !files.is_empty())
-                .or_else(|| a.sparse_paths.clone().filter(|paths| !paths.is_empty()))
-                .unwrap_or_default();
-            let coordinator = crate::preflight_policy::LaunchCoordinator::for_repo(&a.repo_path);
-            let gate_req = crate::preflight_policy::LaunchGateRequest {
-                preflight: crate::engine::agent_bus::LaunchPreflightRequest {
-                    repo_path: a.repo_path.clone(),
-                    checkout_path: Some(a.repo_path.clone()),
-                    target_branch: Some(a.branch.clone()),
-                    candidate_files,
-                    candidate_symbols: a.candidate_symbols.clone().unwrap_or_default(),
-                    candidate_file_symbols: std::collections::BTreeMap::new(),
-                    scope_source: crate::preflight_policy::PreflightScopeSource::default(),
-                    exclude_agent_id: None,
-                    exclude_session_id: None,
-                    exclude_run_id: None,
-                    isolate_worktree: true,
-                },
-                task_id: a.task_id.clone(),
-                task_title: None,
-                task_description: None,
-                extra_text: Vec::new(),
-                override_conflicts: a.force.unwrap_or(false),
-                override_reason: a.override_reason.clone(),
-                caller: "mcp.waylode_worktree_create".to_string(),
-                target_label: a.branch.clone(),
+            // Before anything exists, so a required check that refuses leaves no
+            // worktree and no branch behind.
+            let preflight = match crate::preflight_policy::LaunchCoordinator::for_repo(&a.repo_path)
+                .check_new_worktree(
+                    &trusted,
+                    crate::preflight_policy::NewWorktreeCheck {
+                        repo_path: a.repo_path.clone(),
+                        branch: a.branch.clone(),
+                        files: a.candidate_files.clone().unwrap_or_default(),
+                        symbols: a.candidate_symbols.clone().unwrap_or_default(),
+                        task_id: a.task_id.clone(),
+                        sparse_paths: a.sparse_paths.clone().unwrap_or_default(),
+                        agent_id: None,
+                        session_id: worktree_caller_session(&a.repo_path),
+                        required: a.require_preflight.unwrap_or(false),
+                        force: a.force.unwrap_or(false),
+                        override_reason: a.override_reason.clone(),
+                        caller: "mcp.waylode_worktree_create".to_string(),
+                    },
+                ) {
+                Ok(preflight) => preflight,
+                Err(refusal) => {
+                    return Ok(worktree_preflight_refusal(
+                        &a.repo_path,
+                        &a.branch,
+                        *refusal,
+                    ))
+                }
             };
-            if let Err(refusal) = coordinator.enforce_launch_gate(&trusted, gate_req) {
-                return Ok(json!({
-                    "ok": false,
-                    "refused": true,
-                    "code": refusal.code,
-                    "reason": refusal.reason,
-                    "repo_path": a.repo_path,
-                    "branch": a.branch,
-                    "policy": refusal.policy,
-                    "inferred_scope": refusal.inferred_scope,
-                    "preflight": refusal.verdict,
-                }));
-            }
             if layout == crate::engine::worktree::WorktreeLayout::Lane {
                 crate::engine::worktree::ensure_gitpulse_lane_excluded(std::path::Path::new(
                     &a.repo_path,
@@ -7658,6 +7681,7 @@ pub(crate) fn handle_tool_call(requested: &str, arguments: &Value) -> Result<Val
                 "command_output": command_output,
                 "command_exit_code": command_exit_code,
                 "command_error": command_error,
+                "preflight": preflight,
                 "problems": problems
             }))
         }
@@ -7710,44 +7734,34 @@ pub(crate) fn handle_tool_call(requested: &str, arguments: &Value) -> Result<Val
                 );
                 HostRoute::tool(McpTool::WorktreeSwitch, false)
                     .guard(&a.repo_path, &argv.line())?;
-                let coordinator =
-                    crate::preflight_policy::LaunchCoordinator::for_repo(&a.repo_path);
-                let gate_req = crate::preflight_policy::LaunchGateRequest {
-                    preflight: crate::engine::agent_bus::LaunchPreflightRequest {
-                        repo_path: a.repo_path.clone(),
-                        checkout_path: Some(a.repo_path.clone()),
-                        target_branch: Some(a.branch.clone()),
-                        candidate_files: a.candidate_files.clone().unwrap_or_default(),
-                        candidate_symbols: a.candidate_symbols.clone().unwrap_or_default(),
-                        candidate_file_symbols: std::collections::BTreeMap::new(),
-                        scope_source: crate::preflight_policy::PreflightScopeSource::default(),
-                        exclude_agent_id: None,
-                        exclude_session_id: None,
-                        exclude_run_id: None,
-                        isolate_worktree: true,
-                    },
-                    task_id: a.task_id.clone(),
-                    task_title: None,
-                    task_description: None,
-                    extra_text: Vec::new(),
-                    override_conflicts: a.force.unwrap_or(false),
-                    override_reason: a.override_reason.clone(),
-                    caller: "mcp.waylode_worktree_switch".to_string(),
-                    target_label: a.branch.clone(),
-                };
-                if let Err(refusal) = coordinator.enforce_launch_gate(&trusted, gate_req) {
-                    return Ok(json!({
-                        "ok": false,
-                        "refused": true,
-                        "code": refusal.code,
-                        "reason": refusal.reason,
-                        "repo_path": a.repo_path,
-                        "branch": a.branch,
-                        "policy": refusal.policy,
-                        "inferred_scope": refusal.inferred_scope,
-                        "preflight": refusal.verdict,
-                    }));
-                }
+                let preflight =
+                    match crate::preflight_policy::LaunchCoordinator::for_repo(&a.repo_path)
+                        .check_new_worktree(
+                            &trusted,
+                            crate::preflight_policy::NewWorktreeCheck {
+                                repo_path: a.repo_path.clone(),
+                                branch: a.branch.clone(),
+                                files: a.candidate_files.clone().unwrap_or_default(),
+                                symbols: a.candidate_symbols.clone().unwrap_or_default(),
+                                task_id: a.task_id.clone(),
+                                sparse_paths: Vec::new(),
+                                agent_id: None,
+                                session_id: worktree_caller_session(&a.repo_path),
+                                required: a.require_preflight.unwrap_or(false),
+                                force: a.force.unwrap_or(false),
+                                override_reason: a.override_reason.clone(),
+                                caller: "mcp.waylode_worktree_switch".to_string(),
+                            },
+                        ) {
+                        Ok(preflight) => preflight,
+                        Err(refusal) => {
+                            return Ok(worktree_preflight_refusal(
+                                &a.repo_path,
+                                &a.branch,
+                                *refusal,
+                            ))
+                        }
+                    };
                 crate::engine::worktree::ensure_gitpulse_lane_excluded(std::path::Path::new(
                     &a.repo_path,
                 ))
@@ -7793,6 +7807,7 @@ pub(crate) fn handle_tool_call(requested: &str, arguments: &Value) -> Result<Val
                     "devmap_outcome": created.devmap,
                     "cache_error": created.cache_error,
                     "hook_error": created.hook_error,
+                    "preflight": preflight,
                     "problem": (!problems.is_empty()).then(|| problems.join("; "))
                 }));
             }
@@ -14426,7 +14441,6 @@ mod tests {
             json!({
                 "repo_path": wt_repo,
                 "branch": "feat/schema-merge",
-                "candidate_files": ["feature.txt"],
                 "share_cache": false
             }),
             &mut validated,
@@ -15091,7 +15105,6 @@ mod tests {
             json!({
                 "repo_path": wt_repo,
                 "branch": "feat/schema-batch",
-                "candidate_files": ["batch.txt"],
                 "share_cache": false
             }),
             &mut validated,
@@ -15144,7 +15157,6 @@ mod tests {
             json!({
                 "repo_path": wt_repo,
                 "branch": "feat/schema-stack",
-                "candidate_files": ["stack.txt"],
                 "share_cache": false
             }),
             &mut validated,
@@ -15194,7 +15206,6 @@ mod tests {
                 "repo_path": wt_repo,
                 "branch": "feat/schema-prune",
                 "sparse_paths": ["src"],
-                "candidate_files": ["prune.txt"],
                 "share_cache": false
             }),
             &mut validated,
@@ -20776,7 +20787,7 @@ mod tests {
     fn create_lane(repo: &str, branch: &str) -> String {
         let (err, created) = tool_json(
             "waylode_worktree_create",
-            json!({ "repo_path": repo, "branch": branch, "candidate_files": ["a.txt"], "share_cache": false }),
+            json!({ "repo_path": repo, "branch": branch, "share_cache": false }),
         );
         assert!(!err, "create {branch}: {created}");
         created["worktree_path"].as_str().expect("path").to_string()
@@ -21392,7 +21403,6 @@ mod tests {
             json!({
                 "repo_path": repo,
                 "branch": "feat/cmd-fails",
-                "candidate_files": ["a.txt"],
                 "share_cache": false,
                 // The command runs under `sh -c` on Unix and `cmd /C` on Windows.
                 "execute_command": if cfg!(windows) {
@@ -21446,7 +21456,7 @@ mod tests {
             "printf ran"
         };
         let create = |branch: &str, with_command: bool| {
-            let mut args = json!({ "repo_path": repo, "branch": branch, "candidate_files": ["a.txt"], "share_cache": false });
+            let mut args = json!({ "repo_path": repo, "branch": branch, "share_cache": false });
             if with_command {
                 args["execute_command"] = json!(command);
             }
@@ -21510,7 +21520,7 @@ mod tests {
     fn create_refuses_a_branch_or_base_that_is_not_a_ref_name_before_touching_git() {
         let (_sandbox, repo) = honesty_repo();
         for (branch, base) in [("-evil", None), ("ok/branch", Some("--upload-pack=x"))] {
-            let mut args = json!({ "repo_path": repo, "branch": branch, "candidate_files": ["a.txt"], "share_cache": false });
+            let mut args = json!({ "repo_path": repo, "branch": branch, "share_cache": false });
             if let Some(base) = base {
                 args["base"] = json!(base);
             }
@@ -21532,7 +21542,6 @@ mod tests {
             json!({
                 "repo_path": repo,
                 "branch": "feat/auth-lane",
-                "candidate_files": ["a.txt"],
                 "share_cache": false
             }),
         );
@@ -21575,7 +21584,6 @@ mod tests {
             json!({
                 "repo_path": actual.to_str().unwrap(),
                 "branch": "feat/from-lane",
-                "candidate_files": ["a.txt"],
                 "share_cache": false
             }),
         );
@@ -21635,7 +21643,6 @@ mod tests {
                 "repo_path": repo,
                 "branch": "feat/sibling-opt",
                 "layout": "sibling",
-                "candidate_files": ["a.txt"],
                 "share_cache": false
             }),
         );
@@ -21659,7 +21666,6 @@ mod tests {
                 "repo_path": repo,
                 "branch": "feat/invalid-layout",
                 "layout": "elsewhere",
-                "candidate_files": ["a.txt"],
                 "share_cache": false
             }),
         );
@@ -21682,7 +21688,6 @@ mod tests {
             json!({
                 "repo_path": repo,
                 "branch": "feat/gate-lane",
-                "candidate_files": ["gate_probe.txt"],
                 "share_cache": false
             }),
         );
@@ -21696,7 +21701,6 @@ mod tests {
                 "repo_path": repo,
                 "branch": "feat/gate-sibling",
                 "layout": "sibling",
-                "candidate_files": ["gate_probe.txt"],
                 "share_cache": false
             }),
         );
@@ -24363,7 +24367,7 @@ done
     }
 
     #[test]
-    fn mcp_worktree_create_refuses_claimed_file_without_creating_worktree_or_branch() {
+    fn a_required_preflight_refuses_a_claimed_file_without_creating_worktree_or_branch() {
         let dir = tempfile::tempdir().unwrap();
         let repo = dir.path().join("repo");
         std::fs::create_dir_all(repo.join("src")).unwrap();
@@ -24415,6 +24419,7 @@ done
                 "repo_path": repo_str,
                 "branch": branch,
                 "sparse_paths": ["src/lib.rs"],
+                "require_preflight": true,
                 "share_cache": false
             }),
         );

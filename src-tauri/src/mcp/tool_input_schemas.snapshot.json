@@ -5053,7 +5053,7 @@
         "type": "string"
       },
       "candidate_files": {
-        "description": "Optional repo-relative files or directories this worktree will touch (used by LaunchCoordinator preflight; falls back to sparse_paths when omitted) (each item at most 512 characters)",
+        "description": "Optional repo-relative files or directories this worktree will touch, checked against the other lanes before it is created (each item at most 512 characters)",
         "items": {
           "maxLength": 512,
           "type": "string"
@@ -5062,7 +5062,7 @@
         "type": "array"
       },
       "candidate_symbols": {
-        "description": "Optional symbol names this worktree will touch (used by LaunchCoordinator preflight) (each item at most 256 characters)",
+        "description": "Optional symbol names this worktree will touch, checked against the other lanes before it is created (each item at most 256 characters)",
         "items": {
           "maxLength": 256,
           "type": "string"
@@ -5077,7 +5077,7 @@
         "type": "string"
       },
       "force": {
-        "description": "Override a fail-closed LaunchCoordinator preflight refusal (recorded in the override audit log)",
+        "description": "With require_preflight: create the worktree in spite of the finding (recorded in the override audit log)",
         "type": "boolean"
       },
       "layout": {
@@ -5090,7 +5090,7 @@
         "type": "string"
       },
       "override_reason": {
-        "description": "Optional human-readable justification recorded when force=true overrides a preflight refusal (at most 512 characters)",
+        "description": "Optional reason recorded when force overrides a required preflight (at most 512 characters)",
         "maxLength": 512,
         "minLength": 1,
         "type": "string"
@@ -5100,6 +5100,10 @@
         "maxLength": 4096,
         "minLength": 1,
         "type": "string"
+      },
+      "require_preflight": {
+        "description": "Refuse to create the worktree when the launch preflight finds a collision, cannot finish, or has no scope to check (default false: the finding is reported in `preflight` and the worktree is created)",
+        "type": "boolean"
       },
       "share_cache": {
         "description": "Enable CoW reflink cache sharing for target/ and node_modules/",
@@ -5115,7 +5119,7 @@
         "type": "array"
       },
       "task_id": {
-        "description": "Optional task ID used for deterministic local scope inference during preflight (at most 128 characters)",
+        "description": "Optional task ID whose declared files and symbols are checked against the other lanes before the worktree is created (at most 128 characters)",
         "maxLength": 128,
         "minLength": 1,
         "type": "string"
@@ -5511,11 +5515,11 @@
         "type": "boolean"
       },
       "force": {
-        "description": "Override a fail-closed LaunchCoordinator preflight refusal when create_if_missing is true (recorded in the override audit log)",
+        "description": "With require_preflight: create the worktree in spite of the finding (recorded in the override audit log)",
         "type": "boolean"
       },
       "override_reason": {
-        "description": "Optional human-readable justification recorded when force=true overrides a preflight refusal (at most 512 characters)",
+        "description": "Optional reason recorded when force overrides a required preflight (at most 512 characters)",
         "maxLength": 512,
         "minLength": 1,
         "type": "string"
@@ -5526,8 +5530,12 @@
         "minLength": 1,
         "type": "string"
       },
+      "require_preflight": {
+        "description": "With create_if_missing: refuse to create the worktree when the launch preflight finds a collision, cannot finish, or has no scope to check (default false: the finding is reported in `preflight` and the worktree is created)",
+        "type": "boolean"
+      },
       "task_id": {
-        "description": "Optional task ID used for deterministic local scope inference when create_if_missing is true (at most 128 characters)",
+        "description": "Optional task ID whose declared files and symbols are checked when create_if_missing is true (at most 128 characters)",
         "maxLength": 128,
         "minLength": 1,
         "type": "string"

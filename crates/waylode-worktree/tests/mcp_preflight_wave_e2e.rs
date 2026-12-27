@@ -1,5 +1,5 @@
 //! End-to-end integration tests for MCP launch preflight, wave batch planning,
-//! fail-closed worktree creation/switching, and schema snapshot parity.
+//! the worktree preflight (advice by default, refusal on request), and schema snapshot parity.
 //!
 //! Runs directly against `waylode_lib::mcp` (no desktop/GTK dependency required)
 //! so every MCP contract can be verified locally in headless Linux environments.
@@ -278,16 +278,17 @@ fn mcp_launch_preflight_and_plan_wave_batch_parity_and_read_only() {
 }
 
 #[test]
-fn mcp_worktree_create_and_switch_enforce_preflight_and_audit_overrides() {
+fn mcp_required_preflight_refuses_create_and_switch_and_audits_overrides() {
     let (_dir, repo) = init_trusted_repo();
     let repo_str = repo.to_string_lossy().into_owned();
 
-    // 1. Unscoped create (no sibling claims yet) is refused as preflight_degraded before mutating Git.
+    // 1. Unscoped create with the preflight required (no sibling claims yet) is refused as preflight_degraded before mutating Git.
     let (err, unscoped) = call_mcp_tool(
         "waylode_worktree_create",
         json!({
             "repo_path": repo_str,
             "branch": "feat/unscoped",
+            "require_preflight": true,
             "share_cache": false
         }),
     );
@@ -319,6 +320,7 @@ fn mcp_worktree_create_and_switch_enforce_preflight_and_audit_overrides() {
         json!({
             "repo_path": repo_str,
             "branch": "feat/conflict",
+            "require_preflight": true,
             "candidate_files": ["base.txt"],
             "share_cache": false,
             "execute_command": format!("touch {}", marker.display())
@@ -340,6 +342,7 @@ fn mcp_worktree_create_and_switch_enforce_preflight_and_audit_overrides() {
         json!({
             "repo_path": repo_str,
             "branch": "feat/switch-conflict",
+            "require_preflight": true,
             "create_if_missing": true,
             "candidate_files": ["base.txt"]
         }),
@@ -357,11 +360,13 @@ fn mcp_worktree_create_and_switch_enforce_preflight_and_audit_overrides() {
             "repo_path": repo_str,
             "branch": "feat/sparse-ok",
             "sparse_paths": ["src/b.rs"],
+            "require_preflight": true,
             "share_cache": false
         }),
     );
     assert!(!err, "{sparse_ok}");
     assert_eq!(sparse_ok["ok"], true, "{sparse_ok}");
+    assert_eq!(sparse_ok["preflight"]["state"], "clear", "{sparse_ok}");
     assert!(!git(&repo, &["branch", "--list", "feat/sparse-ok"]).is_empty());
 
     // 5. Explicit `force: true` + `override_reason` succeeds and records override audit.
@@ -371,6 +376,7 @@ fn mcp_worktree_create_and_switch_enforce_preflight_and_audit_overrides() {
             "repo_path": repo_str,
             "branch": "feat/forced-mcp",
             "candidate_files": ["base.txt"],
+            "require_preflight": true,
             "force": true,
             "override_reason": "verified non-overlapping hunk in base.txt",
             "share_cache": false
@@ -378,6 +384,7 @@ fn mcp_worktree_create_and_switch_enforce_preflight_and_audit_overrides() {
     );
     assert!(!err, "{forced}");
     assert_eq!(forced["ok"], true, "{forced}");
+    assert_eq!(forced["preflight"]["state"], "overridden", "{forced}");
     assert!(!git(&repo, &["branch", "--list", "feat/forced-mcp"]).is_empty());
 
     let entries = LaunchCoordinator::for_repo(&repo_str).override_audit_records();
@@ -387,5 +394,78 @@ fn mcp_worktree_create_and_switch_enforce_preflight_and_audit_overrides() {
                 && e.reason.as_deref() == Some("verified non-overlapping hunk in base.txt")
         }),
         "override audit must record caller and reason: {entries:?}"
+    );
+}
+
+/// A caller that does not require the preflight gets its worktree whatever the
+/// check finds, with the finding beside it.
+#[test]
+fn mcp_worktree_create_and_switch_are_only_advised_by_default() {
+    let (_dir, repo) = init_trusted_repo();
+    let repo_str = repo.to_string_lossy().into_owned();
+    register_or_update_lane(
+        &repo_str,
+        "agent-other",
+        "feat/other",
+        None,
+        &[],
+        &["base.txt".to_string()],
+        &[],
+    )
+    .expect("register claim");
+
+    for (tool, branch, extra, state) in [
+        (
+            "waylode_worktree_create",
+            "feat/plain",
+            json!({ "share_cache": false }),
+            "not_checked",
+        ),
+        (
+            "waylode_worktree_create",
+            "feat/warned",
+            json!({ "share_cache": false, "candidate_files": ["base.txt"] }),
+            "warning",
+        ),
+        (
+            "waylode_worktree_switch",
+            "feat/plain-switch",
+            json!({ "create_if_missing": true }),
+            "not_checked",
+        ),
+        (
+            "waylode_worktree_switch",
+            "feat/warned-switch",
+            json!({ "create_if_missing": true, "candidate_files": ["base.txt"] }),
+            "warning",
+        ),
+    ] {
+        let mut arguments = json!({ "repo_path": repo_str, "branch": branch });
+        for (key, value) in extra.as_object().unwrap() {
+            arguments[key.as_str()] = value.clone();
+        }
+        let (err, out) = call_mcp_tool(tool, arguments);
+        assert!(!err, "{branch}: {out}");
+        assert_eq!(out["ok"], true, "{branch}: {out}");
+        assert!(out["refused"].is_null(), "{branch}: {out}");
+        assert_eq!(out["preflight"]["state"], state, "{branch}: {out}");
+        assert!(
+            !git(&repo, &["branch", "--list", branch]).is_empty(),
+            "{branch} was not created: {out}"
+        );
+        if state == "warning" {
+            assert_eq!(out["preflight"]["code"], "preflight_conflict", "{out}");
+            assert_eq!(
+                out["preflight"]["offending_paths"],
+                json!(["base.txt"]),
+                "{out}"
+            );
+        }
+    }
+    assert!(
+        LaunchCoordinator::for_repo(&repo_str)
+            .override_audit_records()
+            .is_empty(),
+        "advice overrides nothing"
     );
 }

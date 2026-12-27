@@ -466,8 +466,6 @@ fn cli_create_seeds_the_worktree_store_and_builds_it_in_place() {
             anchor.to_str().unwrap(),
             "--branch",
             "agent/seeded",
-            "--files",
-            "packages/a/src/lib.rs",
         ],
     );
     assert_eq!(created["devmap_seeded"], true, "{created}");
@@ -569,8 +567,6 @@ fn cli_create_builds_the_seeded_store_even_when_the_git_spawn_budget_is_spent() 
             anchor.to_str().unwrap(),
             "--branch",
             "agent/spent-budget",
-            "--files",
-            "packages/a/src/lib.rs",
             "--json",
         ],
     );
@@ -594,8 +590,6 @@ fn cli_switch_create_builds_the_seeded_store_even_when_the_git_spawn_budget_is_s
             "--branch",
             "agent/spent-switch",
             "--create",
-            "--files",
-            "packages/a/src/lib.rs",
             "--json",
         ],
     );
@@ -678,8 +672,6 @@ fn cli_create_reports_a_failed_seeded_refresh_and_exits_three() {
             anchor.to_str().unwrap(),
             "--branch",
             "agent/failed-refresh",
-            "--files",
-            "packages/a/src/lib.rs",
             "--json",
         ],
     );
@@ -737,8 +729,6 @@ fn cli_create_that_fails_to_add_the_worktree_still_exits_one() {
             anchor.to_str().unwrap(),
             "--branch",
             "agent/taken",
-            "--files",
-            "packages/a/src/lib.rs",
             "--json",
         ],
     );
@@ -839,8 +829,6 @@ fn cli_zero_copy_lane_from_a_donor_indexed_by_a_real_devmap_build() {
             "--zero-copy",
             "--agent",
             "claude-real",
-            "--files",
-            "src/lib.rs",
         ],
     );
     assert_eq!(created["ok"], true, "{created}");
@@ -1606,8 +1594,6 @@ fn cli_cross_process_concurrent_claims_messages_and_auto_release_on_merge() {
             "agent/merge-worker",
             "--agent",
             "merge-worker",
-            "--files",
-            "worker.rs",
         ],
     );
     fs::write(wt_target.join("worker.rs"), "pub fn worker() {}\n").unwrap();
@@ -1884,7 +1870,7 @@ fn create_and_switch_make_a_worktree_in_waylodes_own_place_under_manvi() {
     let f = Fixture::new();
     let gate = refusing_gate(f.home.path());
     let create = |branch: &str, more: &[&str]| {
-        let mut args = vec!["create", "--branch", branch, "--files", "base.txt"];
+        let mut args = vec!["create", "--branch", branch];
         args.extend_from_slice(more);
         let (code, answer) = f.run(&gate, &args);
         assert_eq!(code, 0, "{branch}: {answer}");
@@ -1906,8 +1892,6 @@ fn create_and_switch_make_a_worktree_in_waylodes_own_place_under_manvi() {
         "--branch",
         "feat/switched",
         "--create",
-        "--files",
-        "base.txt",
         "--devmap-mode",
         "none",
     ];
@@ -1927,8 +1911,6 @@ fn a_chosen_target_works_when_allowed_and_leaves_nothing_when_refused() {
         "create",
         "--branch",
         "feat/chosen",
-        "--files",
-        "base.txt",
         "--devmap-mode",
         "none",
         "--target",
@@ -1952,11 +1934,8 @@ fn a_switched_off_worktree_family_is_named_and_leaves_nothing() {
     fs::write(&tools, r#"{"version":1,"mcp":{"worktrees":false}}"#).unwrap();
     let gate = refusing_gate(f.home.path());
     for args in [
-        ["create", "--branch", "feat/off", "--files", "base.txt"].as_slice(),
-        [
-            "switch", "--branch", "feat/off", "--create", "--files", "base.txt",
-        ]
-        .as_slice(),
+        ["create", "--branch", "feat/off"].as_slice(),
+        ["switch", "--branch", "feat/off", "--create"].as_slice(),
     ] {
         let mut all = vec!["--json", args[0], "--repo", f.repo()];
         all.extend_from_slice(&args[1..]);
@@ -2235,7 +2214,8 @@ fn land_batch_lands_when_allowed_and_says_what_to_do_when_refused() {
 }
 
 #[test]
-fn cli_create_refuses_claimed_file_without_creating_worktree_or_branch() {
+fn cli_create_with_a_required_preflight_refuses_a_claimed_file_without_creating_worktree_or_branch()
+{
     let f = Fixture::new();
     let gate = allowing_gate(f.home.path());
 
@@ -2254,8 +2234,8 @@ fn cli_create_refuses_claimed_file_without_creating_worktree_or_branch() {
     );
     assert_eq!(claim_code, 0, "claim failed: {claim_out}");
 
-    // Creating a worktree targeting `base.txt` must be refused by LaunchCoordinator
-    // with EXIT_COLLISION (10) and leave no branch or worktree behind.
+    // With the preflight required, a worktree for `base.txt` is refused with
+    // EXIT_COLLISION (10), and no branch or worktree is left behind.
     let branch = "feat/colliding-lane";
     let (code, answer) = f.run(
         &gate,
@@ -2265,6 +2245,7 @@ fn cli_create_refuses_claimed_file_without_creating_worktree_or_branch() {
             branch,
             "--sparse",
             "base.txt",
+            "--require-preflight",
             "--devmap-mode",
             "none",
         ],
@@ -2284,7 +2265,7 @@ fn cli_create_refuses_claimed_file_without_creating_worktree_or_branch() {
 }
 
 #[test]
-fn cli_create_and_switch_unscoped_refuse_with_exit_three_and_force_audits_override() {
+fn cli_required_preflight_without_scope_exits_three_and_force_audits_the_override() {
     let f = Fixture::new();
     let gate = allowing_gate(f.home.path());
 
@@ -2295,6 +2276,7 @@ fn cli_create_and_switch_unscoped_refuse_with_exit_three_and_force_audits_overri
             "create",
             "--branch",
             "feat/unscoped-create",
+            "--require-preflight",
             "--devmap-mode",
             "none",
         ],
@@ -2314,6 +2296,7 @@ fn cli_create_and_switch_unscoped_refuse_with_exit_three_and_force_audits_overri
             "--branch",
             "feat/unscoped-switch",
             "--create",
+            "--require-preflight",
             "--devmap-mode",
             "none",
         ],
@@ -2347,6 +2330,7 @@ fn cli_create_and_switch_unscoped_refuse_with_exit_three_and_force_audits_overri
             "--branch",
             "feat/colliding-switch",
             "--create",
+            "--require-preflight",
             "--files",
             "base.txt",
             "--devmap-mode",
@@ -2368,6 +2352,7 @@ fn cli_create_and_switch_unscoped_refuse_with_exit_three_and_force_audits_overri
             "feat/forced-lane",
             "--files",
             "base.txt",
+            "--require-preflight",
             "--force",
             "--override-reason",
             "coordinated handoff from agent-other",
@@ -2504,4 +2489,104 @@ fn cli_preflight_and_plan_wave_work_read_only_on_plain_git() {
     // Verify neither preflight nor plan-wave mutated Git refs.
     assert_eq!(git(&f.repo, &["rev-parse", "HEAD"]), head_before);
     assert_eq!(git(&f.repo, &["branch", "--list"]), branches_before);
+}
+
+/// Nothing that could create a worktree before the preflight existed is refused
+/// by it: the finding is in the answer, and the worktree is there.
+#[test]
+fn cli_create_and_switch_report_a_preflight_finding_and_create_all_the_same() {
+    let f = Fixture::new();
+    let gate = allowing_gate(f.home.path());
+    let create = |branch: &str, more: &[&str]| {
+        let mut args = vec!["create", "--branch", branch, "--devmap-mode", "none"];
+        args.extend_from_slice(more);
+        let (code, answer) = f.run(&gate, &args);
+        assert_eq!(code, 0, "{branch}: {answer}");
+        assert_eq!(answer["ok"], true, "{branch}: {answer}");
+        assert!(f.has_branch(branch), "{branch}: {answer}");
+        answer
+    };
+
+    let unnamed = create("feat/unnamed", &[]);
+    assert_eq!(unnamed["preflight"]["state"], "not_checked", "{unnamed}");
+
+    let (claimed, claim) = f.run(
+        &gate,
+        &[
+            "claim",
+            "--agent",
+            "agent-other",
+            "--branch",
+            "feat/other-lane",
+            "--files",
+            "base.txt",
+        ],
+    );
+    assert_eq!(claimed, 0, "{claim}");
+
+    let warned = create("feat/warned", &["--files", "base.txt"]);
+    assert_eq!(warned["preflight"]["state"], "warning", "{warned}");
+    assert_eq!(
+        warned["preflight"]["code"], "preflight_conflict",
+        "{warned}"
+    );
+    assert_eq!(
+        warned["preflight"]["offending_paths"],
+        serde_json::json!(["base.txt"]),
+        "{warned}"
+    );
+
+    let (code, switched) = f.run(
+        &gate,
+        &[
+            "switch",
+            "--branch",
+            "feat/warned-switch",
+            "--create",
+            "--files",
+            "base.txt",
+            "--devmap-mode",
+            "none",
+        ],
+    );
+    assert_eq!(code, 0, "{switched}");
+    assert_eq!(switched["created"], true, "{switched}");
+    assert_eq!(switched["preflight"]["state"], "warning", "{switched}");
+}
+
+/// The agent a lane is made for may already hold the files: its own claim is not
+/// another lane's.
+#[test]
+fn cli_required_preflight_passes_over_the_agents_own_claim() {
+    let f = Fixture::new();
+    let gate = allowing_gate(f.home.path());
+    let (claimed, claim) = f.run(
+        &gate,
+        &[
+            "claim", "--agent", "agent-x", "--branch", "feat/own", "--files", "base.txt",
+        ],
+    );
+    assert_eq!(claimed, 0, "{claim}");
+    let create = |agent: &str| {
+        f.run(
+            &gate,
+            &[
+                "create",
+                "--branch",
+                "feat/own",
+                "--agent",
+                agent,
+                "--files",
+                "base.txt",
+                "--require-preflight",
+                "--devmap-mode",
+                "none",
+            ],
+        )
+    };
+    let (code, other) = create("agent-y");
+    assert_eq!(code, 10, "{other}");
+    let (code, own) = create("agent-x");
+    assert_eq!(code, 0, "{own}");
+    assert_eq!(own["preflight"]["state"], "clear", "{own}");
 }

@@ -53,7 +53,7 @@ use waylode_lib::github::{
 };
 use waylode_lib::ipc_error::CommandError;
 use waylode_lib::preflight_policy::{
-    LaunchCoordinator, LaunchGateRefusal, LaunchGateRequest, PreflightScopeSource,
+    LaunchCoordinator, LaunchGateRefusal, LaunchGateRequest, NewWorktreeCheck, PreflightScopeSource,
 };
 use waylode_lib::repository_trust::TrustedRepoRoot;
 use waylode_worktree::build_cache::{
@@ -90,16 +90,19 @@ SUBCOMMANDS:
       --no-cache         Skip Copy-on-Write ignored build cache cloning
       --exec <cmd>       Guard and run a post-create command (60s timeout)
       --agent <id>       Register the lane in <git-common-dir>/gitpulse/lanes/claims.json
-      --files <f1,f2>    Comma-separated repo-relative files/dirs for LaunchCoordinator preflight
-      --symbols <s1,s2>  Comma-separated symbol names for LaunchCoordinator preflight
-      --task-id <id>     Optional task ID for deterministic local scope inference
-      --force            Override a fail-closed LaunchCoordinator preflight refusal (audited)
-      --override-reason <text> Human-readable justification recorded when --force is used
+      --files <f1,f2>    Comma-separated repo-relative files/dirs the lane will touch
+      --symbols <s1,s2>  Comma-separated symbol names the lane will touch
+      --task-id <id>     Optional task ID whose declared files and symbols count too
+      --require-preflight Refuse on a preflight finding instead of reporting it
+      --force            With --require-preflight: create in spite of the finding (audited)
+      --override-reason <text> Reason recorded when --force overrides a finding
 
-      Before creating any branch or worktree, `create` enforces LaunchCoordinator
-      fail-closed preflight (using --files, --symbols, --task-id, or --sparse as
-      scope). Refusals leave no worktree or branch behind and exit 10 on conflict
-      or 3 on degraded/unscoped preflight unless --force is supplied.
+      With --files, --symbols or --task-id the lane is checked against the other
+      lanes before it is created. The finding is advice: `preflight` in the
+      answer carries it and the worktree is created. With --require-preflight
+      (which also counts --sparse as scope) a finding refuses, leaves no worktree
+      or branch behind, and exits 10 on a conflict or 3 when the check could not
+      finish or had no scope. Claims held by --agent itself are not a conflict.
 
       A copied DevMap store is refreshed inline before create returns. The answer
       carries devmap_refresh {kind: built|fresh|deferred|cooled_down|busy|failed,
@@ -107,11 +110,12 @@ SUBCOMMANDS:
       (index possibly stale) makes the answer ok:false, names it on stderr and
       exits 3 (done but incomplete, the status waylode-mcp uses for an
       incomplete answer); the worktree still exists and its path is in the
-      answer. Exit codes: 0 success, 1 failure, 2 usage error, 3 incomplete/
-      unscoped/degraded preflight or stale index, 10 preflight conflict. Exit 1
-      means nothing was created, except when
-      the --exec command itself fails: it is judged before anything is created
-      and runs after, so read the state back (`status`) before retrying.
+      answer. Exit codes: 0 success, 1 failure, 2 usage error, 3 created but
+      the index is not current (or, with --require-preflight, refused because
+      the check was incomplete), 10 refused by --require-preflight on a
+      conflict. Exit 1 means nothing was created, except when the --exec command
+      itself fails: it is judged before anything is created and runs after, so
+      read the state back (`status`) before retrying.
       Without --target the worktree goes next to the repository. That is the
       place Waylode vouches for; with Manvi installed, --target is refused,
       and so is a --base that is an expression such as main~1.
@@ -125,17 +129,14 @@ SUBCOMMANDS:
     switch               Locate an existing branch worktree (or create with --create)
       --repo <path>      Repository checkout path (required)
       --branch <name>    Branch name (required)
-      --create           Create worktree if missing (enforces LaunchCoordinator preflight)
+      --create           Create worktree if missing
       --base <rev>       Base revision when creating
       --zero-copy        Provision stacked/zero-copy DevMap when creating
       --devmap-mode <m>  DevMap provisioning mode when creating: copy, stacked, zero-copy, or none
-      --files <f1,f2>    Comma-separated repo-relative files/dirs for preflight when --create is set
-      --symbols <s1,s2>  Comma-separated symbol names for preflight when --create is set
-      --task-id <id>     Optional task ID for local scope inference when --create is set
-      --force            Override a fail-closed LaunchCoordinator preflight refusal (audited)
-      --override-reason <text> Human-readable justification recorded when --force is used
+      --files, --symbols, --task-id, --require-preflight, --force, --override-reason
+                         With --create: the preflight options of `create`
 
-    preflight            Evaluate fail-closed 3-layer launch preflight without mutating Git state
+    preflight            Check a planned launch against the other lanes; changes nothing
       --repo <path>      Repository checkout path (required)
       --checkout <dir>   Optional checkout or worktree path (defaults to --repo)
       --branch <name>    Optional target branch name
@@ -419,6 +420,7 @@ enum Subcommand {
         files: Vec<String>,
         symbols: Vec<String>,
         task_id: Option<String>,
+        require_preflight: bool,
         force: bool,
         override_reason: Option<String>,
     },
@@ -432,6 +434,7 @@ enum Subcommand {
         files: Vec<String>,
         symbols: Vec<String>,
         task_id: Option<String>,
+        require_preflight: bool,
         force: bool,
         override_reason: Option<String>,
     },
@@ -683,6 +686,7 @@ fn parse_cli(argv: &[String]) -> Result<Invocation, (bool, String)> {
             let mut files = Vec::new();
             let mut symbols = Vec::new();
             let mut task_id = None;
+            let mut require_preflight = false;
             let mut force = false;
             let mut override_reason = None;
             let mut i = 0;
@@ -719,6 +723,7 @@ fn parse_cli(argv: &[String]) -> Result<Invocation, (bool, String)> {
                     "--task-id" => {
                         task_id = Some(take_val(rest, &mut i, "--task-id").map_err(map_err)?)
                     }
+                    "--require-preflight" => require_preflight = true,
                     "--force" => force = true,
                     "--override-reason" => {
                         override_reason =
@@ -742,6 +747,7 @@ fn parse_cli(argv: &[String]) -> Result<Invocation, (bool, String)> {
                 files,
                 symbols,
                 task_id,
+                require_preflight,
                 force,
                 override_reason,
             }
@@ -756,6 +762,7 @@ fn parse_cli(argv: &[String]) -> Result<Invocation, (bool, String)> {
             let mut files = Vec::new();
             let mut symbols = Vec::new();
             let mut task_id = None;
+            let mut require_preflight = false;
             let mut force = false;
             let mut override_reason = None;
             let mut i = 0;
@@ -783,6 +790,7 @@ fn parse_cli(argv: &[String]) -> Result<Invocation, (bool, String)> {
                     "--task-id" => {
                         task_id = Some(take_val(rest, &mut i, "--task-id").map_err(map_err)?)
                     }
+                    "--require-preflight" => require_preflight = true,
                     "--force" => force = true,
                     "--override-reason" => {
                         override_reason =
@@ -802,6 +810,7 @@ fn parse_cli(argv: &[String]) -> Result<Invocation, (bool, String)> {
                 files,
                 symbols,
                 task_id,
+                require_preflight,
                 force,
                 override_reason,
             }
@@ -1822,6 +1831,7 @@ fn execute_subcommand(cmd: Subcommand) -> Result<Value, String> {
             files,
             symbols,
             task_id,
+            require_preflight,
             force,
             override_reason,
         } => {
@@ -1836,40 +1846,29 @@ fn execute_subcommand(cmd: Subcommand) -> Result<Value, String> {
             if let Some(argv) = &exec_argv {
                 waylode_lib::harness::guard_command(&repo, argv)?;
             }
-            // Enforce fail-closed LaunchCoordinator preflight BEFORE creating any
-            // worktree or running --exec.
-            let candidate_files = if !files.is_empty() {
-                files.clone()
-            } else {
-                sparse.clone()
-            };
-            let coordinator = LaunchCoordinator::for_repo(&repo);
-            let gate_req = LaunchGateRequest {
-                preflight: LaunchPreflightRequest {
+            // Before anything exists, so a required check that refuses leaves no
+            // worktree and no branch behind.
+            let preflight = match LaunchCoordinator::for_repo(&repo).check_new_worktree(
+                &trusted,
+                NewWorktreeCheck {
                     repo_path: repo.clone(),
-                    checkout_path: Some(repo.clone()),
-                    target_branch: Some(branch.clone()),
-                    candidate_files: candidate_files.clone(),
-                    candidate_symbols: symbols.clone(),
-                    candidate_file_symbols: BTreeMap::new(),
-                    scope_source: PreflightScopeSource::default(),
-                    exclude_agent_id: None,
-                    exclude_session_id: None,
-                    exclude_run_id: None,
-                    isolate_worktree: true,
+                    branch: branch.clone(),
+                    files: files.clone(),
+                    symbols: symbols.clone(),
+                    task_id,
+                    sparse_paths: sparse.clone(),
+                    agent_id: agent.clone(),
+                    session_id: None,
+                    required: require_preflight,
+                    force,
+                    override_reason,
+                    caller: "cli.waylode_worktree.create".to_string(),
                 },
-                task_id,
-                task_title: None,
-                task_description: None,
-                extra_text: Vec::new(),
-                override_conflicts: force,
-                override_reason,
-                caller: "cli.waylode_worktree.create".to_string(),
-                target_label: branch.clone(),
+            ) {
+                Ok(preflight) => preflight,
+                Err(refusal) => return Ok(preflight_refusal_json(&repo, &branch, refusal)),
             };
-            if let Err(refusal) = coordinator.enforce_launch_gate(&trusted, gate_req) {
-                return Ok(preflight_refusal_json(&repo, &branch, refusal));
-            }
+            let claimed_files = if files.is_empty() { &sparse } else { &files };
             let asked = |contents| NewWorktree {
                 repo: &repo,
                 branch: &branch,
@@ -1982,7 +1981,7 @@ fn execute_subcommand(cmd: Subcommand) -> Result<Value, String> {
                         &branch,
                         Some(&worktree_path),
                         &cone_vec,
-                        &candidate_files,
+                        claimed_files,
                         &symbols,
                     )
                     .map_err(CommandError::into_message)?,
@@ -2037,6 +2036,7 @@ fn execute_subcommand(cmd: Subcommand) -> Result<Value, String> {
                 "zero_copy_refused": zero_copy_refused,
                 "sparse_cone": sparse_cone,
                 "lane_claim": lane_claim,
+                "preflight": preflight,
                 "command_output": cmd_out,
             })))
         }
@@ -2050,6 +2050,7 @@ fn execute_subcommand(cmd: Subcommand) -> Result<Value, String> {
             files,
             symbols,
             task_id,
+            require_preflight,
             force,
             override_reason,
         } => {
@@ -2072,33 +2073,26 @@ fn execute_subcommand(cmd: Subcommand) -> Result<Value, String> {
                 }));
             }
             if create {
-                let coordinator = LaunchCoordinator::for_repo(&repo);
-                let gate_req = LaunchGateRequest {
-                    preflight: LaunchPreflightRequest {
+                let preflight = match LaunchCoordinator::for_repo(&repo).check_new_worktree(
+                    &trusted,
+                    NewWorktreeCheck {
                         repo_path: repo.clone(),
-                        checkout_path: Some(repo.clone()),
-                        target_branch: Some(branch.clone()),
-                        candidate_files: files,
-                        candidate_symbols: symbols,
-                        candidate_file_symbols: BTreeMap::new(),
-                        scope_source: PreflightScopeSource::default(),
-                        exclude_agent_id: None,
-                        exclude_session_id: None,
-                        exclude_run_id: None,
-                        isolate_worktree: true,
+                        branch: branch.clone(),
+                        files,
+                        symbols,
+                        task_id,
+                        sparse_paths: Vec::new(),
+                        agent_id: None,
+                        session_id: None,
+                        required: require_preflight,
+                        force,
+                        override_reason,
+                        caller: "cli.waylode_worktree.switch".to_string(),
                     },
-                    task_id,
-                    task_title: None,
-                    task_description: None,
-                    extra_text: Vec::new(),
-                    override_conflicts: force,
-                    override_reason,
-                    caller: "cli.waylode_worktree.switch".to_string(),
-                    target_label: branch.clone(),
+                ) {
+                    Ok(preflight) => preflight,
+                    Err(refusal) => return Ok(preflight_refusal_json(&repo, &branch, refusal)),
                 };
-                if let Err(refusal) = coordinator.enforce_launch_gate(&trusted, gate_req) {
-                    return Ok(preflight_refusal_json(&repo, &branch, refusal));
-                }
                 let effective_mode = CliDevmapMode::resolve(zero_copy, devmap_mode);
                 let created = create_worktree(&NewWorktree {
                     repo: &repo,
@@ -2120,6 +2114,7 @@ fn execute_subcommand(cmd: Subcommand) -> Result<Value, String> {
                     "branch": branch,
                     "worktree_path": created.path,
                     "created": true,
+                    "preflight": preflight,
                     "devmap_seeded": devmap_seeded,
                     "devmap_refresh": refresh.map(|r| r.report),
                 })));
@@ -4289,6 +4284,7 @@ mod tests {
                     files: Vec::new(),
                     symbols: Vec::new(),
                     task_id: None,
+                    require_preflight: false,
                     force: false,
                     override_reason: None,
                 }
@@ -4326,6 +4322,7 @@ mod tests {
                     files: Vec::new(),
                     symbols: Vec::new(),
                     task_id: None,
+                    require_preflight: false,
                     force: false,
                     override_reason: None,
                 }
@@ -4357,6 +4354,7 @@ mod tests {
                     files: Vec::new(),
                     symbols: Vec::new(),
                     task_id: None,
+                    require_preflight: false,
                     force: false,
                     override_reason: None,
                 }
@@ -5566,9 +5564,10 @@ mod tests {
                 "printf 'PNPM=%s\\nUV=%s\\n' \"$PNPM_STORE_DIR\" \"$UV_CACHE_DIR\"".to_string(),
             ),
             agent: None,
-            files: vec!["README.md".to_string()],
+            files: Vec::new(),
             symbols: Vec::new(),
             task_id: None,
+            require_preflight: false,
             force: false,
             override_reason: None,
         })
