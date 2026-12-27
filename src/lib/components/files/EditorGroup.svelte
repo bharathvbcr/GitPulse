@@ -679,9 +679,11 @@
         </button>
 
         {#if isBrowseFolder}
+        {#if activeDoc?.readOnly ?? true}
         <span class="px-1.5 py-0.5 rounded bg-surface border border-edge text-micro text-textMuted" data-testid="file-viewer-readonly-badge">
           Read-only folder
         </span>
+        {/if}
         {:else if !showsDiff}
         <button
           type="button"
@@ -820,6 +822,7 @@
           path={activePath}
           error={activeDoc.error}
           draft={activeDraft.content}
+          canSaveAs={!isBrowseFolder}
           onSaved={(as) => actions.openFileAt(as, null)}
         />
       {:else if activeConflict && activeDraft}
@@ -837,7 +840,8 @@
         filePath={activePath}
         blob={activeBlob}
         repoPath={repoPath}
-        readOnly={isBrowseFolder}
+        readOnly={isBrowseFolder && (activeDoc?.readOnly ?? true)}
+        folderMode={isBrowseFolder}
         draftContent={activeDraft?.content ?? null}
         dirty={activeDraft !== undefined}
         {revealScope}

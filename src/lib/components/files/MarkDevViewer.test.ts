@@ -64,6 +64,8 @@ describe("MarkDevViewer", () => {
     // old `${repo}/${filePath}` literal would match the comment that explains
     // it, so the positive form is the honest check.)
     expect(source).toContain("openInDefaultApp(repo, filePath)");
+    // A plain folder has no repository to prove containment in, editable or not.
+    expect(source).toMatch(/\{#if !readOnly && !folderMode\}\s*<button\s+type="button"\s+onclick=\{openInMarkDev\}/);
     expect(source).toContain('repoStore.setError(describeError(err, "repo"))');
   });
 

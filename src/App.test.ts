@@ -764,3 +764,15 @@ describe("coverage report writes", () => {
     expect(script).toMatch(/coverageArtifactsListenReady,\n/);
   });
 });
+
+describe("a plain folder with no repository open", () => {
+  it("shows the Code page in place of Welcome, and Welcome offers it", () => {
+    const { script, template } = scriptAndTemplate(source);
+    const folder = template.indexOf("{#if !$repoStore.currentPath && $explorerBrowseFolder?.sourceRepoPath === null}");
+    const welcome = template.indexOf("{:else if !$repoStore.currentPath}");
+    expect(folder).toBeGreaterThan(-1);
+    expect(template.slice(folder, welcome)).toContain("<LazyView load={loadCodeView}");
+    expect(template.slice(welcome)).toContain("onclick={openFolder}");
+    expect(script).toContain("pickAndOpenFolder()");
+  });
+});

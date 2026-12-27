@@ -46,6 +46,7 @@ const PROTECTED: readonly (readonly [string, string])[] = [
   ["lib/components/github/PrOrchestrationPanel.svelte", 'data-testid="pr-orchestrate-approval"'],
   ["lib/components/AttemptReview.svelte", 'data-testid="attempt-review"'],
   ["lib/components/AgentInbox.svelte", 'data-testid="structured-ask-box"'],
+  ["lib/components/files/FileTreePanel.svelte", 'data-testid="explorer-browse-banner"'],
 ];
 
 function svelteFiles(dir: string): string[] {

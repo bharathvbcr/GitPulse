@@ -824,8 +824,21 @@ fn save_edited_text(
     overwrite: bool,
 ) -> Result<SavedFile, FileWriteError> {
     let dest = write_target(repo_path, file_path)?;
+    save_edited_text_at(&dest, file_path, content, expected_base, overwrite)
+}
+
+/// [`save_edited_text`] once its caller has resolved and judged the target:
+/// the encoder and the compare-before-write alone. It checks no path, so `dest`
+/// must come from a sandboxed join; `file_path` only names it in messages.
+pub(crate) fn save_edited_text_at(
+    dest: &Path,
+    file_path: &str,
+    content: &str,
+    expected_base: Option<&str>,
+    overwrite: bool,
+) -> Result<SavedFile, FileWriteError> {
     let expect = expected_base.map_or(Expect::Any, Expect::Token);
-    crate::diff::write_regular_expecting(&dest, expect, |existing| {
+    crate::diff::write_regular_expecting(dest, expect, |existing| {
         use crate::engine::text_shape::{encode_edited_text_typed, EncodeRefusal};
         match encode_edited_text_typed(file_path, existing, content) {
             Ok(bytes) => Ok(bytes),

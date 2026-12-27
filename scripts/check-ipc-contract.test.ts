@@ -525,7 +525,8 @@ describe("annotated but unregistered commands", { timeout: 30_000 }, () => {
     // 615 with cmd_spend_breakers_get (the spend caps, with no repository or ledger).
     // 616 with cmd_runner_signin (a terminal tab to sign in to a runner's host).
     // 619 with the setup wizard's other tools: look, install, cancel.
-      expect(found.size).toBe(619);
+    // 621 with cmd_allow_folder_edits and cmd_write_folder_file (saving in a plain folder).
+      expect(found.size).toBe(621);
     expect(found.has("cmd_set_task_planned_symbols")).toBe(true);
     expect(found.has("cmd_list_conflict_proposals")).toBe(true);
     expect(found.has("cmd_worktree_merge_queue_plan")).toBe(true);

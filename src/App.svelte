@@ -243,6 +243,7 @@
     unsavedEditorDrafts,
   } from "./lib/files/editorDraftRegistry";
   import { editorFileSaveQueue } from "./lib/files/serialSave";
+  import { explorerBrowseFolder } from "./lib/files/explorerFolder";
   // Loaded at startup: it restores recovered conflict drafts into the
   // unsaved-drafts registry, and registers its own quit flush.
   import "./lib/diff/conflictSession";
@@ -291,6 +292,11 @@
   let paletteInitialQuery = $state("");
 
   function openCloneDialog() { isCloneModalOpen = true; }
+  function openFolder() {
+    void import("./lib/files/openDropped")
+      .then(({ pickAndOpenFolder }) => pickAndOpenFolder())
+      .catch((error) => toastStore.error(formatError(error)));
+  }
   function openRebaseDialog() { isRebaseModalOpen = true; }
   function openBranchCleanupDialog() { isBranchCleanupOpen = true; }
 
@@ -1879,7 +1885,16 @@
 
   <!-- The repository surface. Hidden, not unmounted, while Fleet is open. -->
   <div class="flex-1 flex flex-col min-h-0" class:hidden={globalSurface !== "repository"} data-popover-page>
-  {#if !$repoStore.currentPath}
+  {#if !$repoStore.currentPath && $explorerBrowseFolder?.sourceRepoPath === null}
+    <!-- A plain folder with no repository open: the Code page alone. -->
+    <svelte:boundary failed={paneFailed} onerror={(error) => paneCrashes.report("workspace", error)}>
+      <main id={VIEW_PANE_ID} class="gp-workspace flex-1 flex flex-col min-w-0 min-h-0 bg-background gp-pane" data-waylode-view="code">
+        <div class="gp-view flex-1 flex flex-col min-w-0 min-h-0">
+          <LazyView load={loadCodeView} name="Code" props={{ loadMap: loadRepoMapPanel }} />
+        </div>
+      </main>
+    </svelte:boundary>
+  {:else if !$repoStore.currentPath}
     <!-- Welcome & Open Repository Screen -->
     <div class="gp-welcome flex-1 flex flex-col items-center justify-center p-8 bg-background select-none relative overflow-hidden">
       <!-- Ambient brand glow behind the hero card. -->
@@ -1909,6 +1924,10 @@
             <span>Clone repository</span>
           </button>
         </div>
+        <button onclick={openFolder} class="gp-btn w-full py-2.5! px-4!" title="Browse any folder, in a Git repository or not">
+          <FolderOpen size={15} />
+          <span>Open folder…</span>
+        </button>
 
         {#if $repoStore.recentRepos.length > 0}
           <div class="w-full text-left pt-4">
