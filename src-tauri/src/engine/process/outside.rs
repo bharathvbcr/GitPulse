@@ -99,22 +99,46 @@ pub(super) mod disk {
         std::fs::read_dir(path)
     }
 
-    /// The number the file system gives what is at `path`, a link itself and not where it
-    /// leads. `None` where it cannot be asked or the file system has none to give.
+    /// Opens what is at `path`, a link itself and not where it leads, only to ask about it.
     #[cfg(windows)]
-    pub(super) fn number(path: &Path) -> Option<(u64, [u8; 16])> {
+    fn open(path: &Path) -> io::Result<std::fs::File> {
         use std::os::windows::fs::OpenOptionsExt;
         count();
-        let file = std::fs::OpenOptions::new()
+        std::fs::OpenOptions::new()
             .access_mode(0x80) // FILE_READ_ATTRIBUTES
             .share_mode(1 | 2 | 4) // nobody is kept from renaming or removing it
             .custom_flags(0x0200_0000 | 0x0020_0000) // BACKUP_SEMANTICS | OPEN_REPARSE_POINT
             .open(path)
-            .ok()?;
-        let (volume, id) = crate::fs_entry::windows_file_identity(&file).ok()?;
+    }
+
+    #[cfg(windows)]
+    fn number_of(file: &std::fs::File) -> Option<super::Number> {
+        let (volume, id) = crate::fs_entry::windows_file_identity(file).ok()?;
         (id != [0; 16] && id != [0xff; 16]).then_some((volume, id))
     }
+
+    /// The number the file system gives what is at `path`, a link itself and not where it
+    /// leads. `None` where it cannot be asked or the file system has none to give.
+    #[cfg(windows)]
+    pub(super) fn number(path: &Path) -> Option<super::Number> {
+        number_of(&open(path).ok()?)
+    }
+
+    /// [`symlink_metadata`] and [`number`] of the same thing, from opening it once. The
+    /// standard library opens it the same way; for what cannot be opened it has another.
+    #[cfg(windows)]
+    pub(super) fn numbered(path: &Path) -> io::Result<(Metadata, Option<super::Number>)> {
+        match open(path) {
+            Ok(file) => Ok((file.metadata()?, number_of(&file))),
+            Err(error) if super::missing(&error) => Err(error),
+            Err(_) => Ok((symlink_metadata(path)?, None)),
+        }
+    }
 }
+
+/// What the file system calls a file on Windows: its volume and its number there.
+#[cfg(windows)]
+type Number = (u64, [u8; 16]);
 
 /// What makes two paths the same folder: device and inode, or on Windows the number the
 /// file system gives it, which it keeps when it is renamed. A file system there can have no
@@ -126,7 +150,7 @@ struct FileId(u64, u64);
 #[derive(Clone, Debug)]
 struct FileId {
     name: PathBuf,
-    number: Option<(u64, [u8; 16])>,
+    number: Option<Number>,
 }
 
 /// Either is enough: a doubt counts against a folder.
@@ -326,33 +350,50 @@ struct Watched {
     seen: Option<Seen>,
 }
 
+/// What is at a path, and on Windows its number, which `meta` does not hold there.
+struct Looked {
+    meta: std::fs::Metadata,
+    #[cfg(windows)]
+    number: Option<Number>,
+}
+
+/// Looks at `path`, a link itself and not where it leads.
+fn look(path: &Path) -> io::Result<Looked> {
+    #[cfg(unix)]
+    {
+        disk::symlink_metadata(path).map(|meta| Looked { meta })
+    }
+    #[cfg(windows)]
+    {
+        disk::numbered(path).map(|(meta, number)| Looked { meta, number })
+    }
+}
+
 #[derive(Debug, PartialEq, Eq)]
 struct Seen {
     #[cfg(unix)]
     id: FileId,
     /// The times alone do not tell two folders apart that were made in one tick.
     #[cfg(windows)]
-    id: (Option<(u64, [u8; 16])>, Option<SystemTime>),
+    id: (Option<Number>, Option<SystemTime>),
     changed: Option<(Option<SystemTime>, u64)>,
 }
 
 impl Seen {
-    /// What `meta` says about `path`.
-    #[cfg_attr(unix, allow(unused_variables))]
-    fn of(path: &Path, meta: &std::fs::Metadata, timed: bool) -> Self {
+    fn of(looked: &Looked, timed: bool) -> Self {
+        let meta = &looked.meta;
         Self {
             #[cfg(unix)]
             id: id_of(meta),
             #[cfg(windows)]
-            id: (disk::number(path), meta.created().ok()),
+            id: (looked.number, meta.created().ok()),
             changed: (timed || !meta.is_dir()).then(|| (meta.modified().ok(), meta.len())),
         }
     }
 }
 
 fn seen(path: &Path, timed: bool) -> Option<Seen> {
-    let meta = disk::symlink_metadata(path).ok()?;
-    Some(Seen::of(path, &meta, timed))
+    Some(Seen::of(&look(path).ok()?, timed))
 }
 
 /// Where a path is, seen from the repositories in question.
@@ -553,17 +594,20 @@ impl Boundary {
     #[cfg(windows)]
     fn follow(&mut self) {}
 
-    /// Whether `dir`, which `meta` describes, is one of the tops or a checkout of the same
+    /// Whether `dir`, where `looked` was found, is one of the tops or a checkout of the same
     /// repository. What it lies in is not asked: a walk has been there before.
-    fn inside(&mut self, dir: &Path, meta: &std::fs::Metadata) -> io::Result<bool> {
-        let now = Seen::of(dir, meta, true);
+    fn inside(&mut self, dir: &Path, looked: &Looked) -> io::Result<bool> {
+        let now = Seen::of(looked, true);
         if self.judged.get(dir) == Some(&now) {
             return Ok(false);
         }
         #[cfg(unix)]
-        let id = id_of(meta);
+        let id = id_of(&looked.meta);
         #[cfg(windows)]
-        let id = file_id(dir)?;
+        let id = FileId {
+            name: disk::canonicalize(dir)?,
+            number: looked.number,
+        };
         if self.tops.contains(&id) {
             return Ok(true);
         }
@@ -582,8 +626,12 @@ impl Boundary {
         if self.walked.contains(dir) {
             return Ok(false);
         }
-        let meta = disk::metadata(dir)?;
-        let inside = self.inside(dir, &meta)?;
+        let looked = Looked {
+            meta: disk::metadata(dir)?,
+            #[cfg(windows)]
+            number: disk::number(dir),
+        };
+        let inside = self.inside(dir, &looked)?;
         if !inside {
             self.walked.insert(dir.to_path_buf());
         }
@@ -622,12 +670,12 @@ impl Boundary {
                 current = next;
                 continue;
             }
-            let meta = match disk::symlink_metadata(&next) {
-                Ok(meta) => meta,
+            let looked = match look(&next) {
+                Ok(looked) => looked,
                 Err(error) if missing(&error) => return Ok(Place::Missing),
                 Err(error) => return Err(error),
             };
-            if meta.is_symlink() {
+            if looked.meta.is_symlink() {
                 hops += 1;
                 if hops > MAX_LINK_HOPS {
                     return Ok(Place::Unreadable);
@@ -647,8 +695,8 @@ impl Boundary {
                 continue;
             }
             current = next;
-            if meta.is_dir() {
-                if self.inside(&current, &meta)? {
+            if looked.meta.is_dir() {
+                if self.inside(&current, &looked)? {
                     return Ok(Place::Inside);
                 }
                 self.walked.insert(current.clone());

@@ -927,6 +927,30 @@ fn a_command_is_judged_once() {
     assert_eq!(std::env::split_paths(&child).next(), Some(bin));
 }
 
+/// Once a folder was judged, every later question opens it one time to see that it is
+/// still the same. That is what a longer `PATH` adds to each start.
+#[test]
+fn a_judged_folder_is_looked_at_once() {
+    let disk = Disk::new();
+    main_checkout(&disk.at("repo"));
+    let dirs = [disk.at("usr/bin"), disk.at("usr/lib"), disk.at("usr/sbin")];
+    tool_in(&dirs[0]);
+    for dir in &dirs[1..] {
+        std::fs::create_dir_all(dir).unwrap();
+    }
+    // The least of a few: a test beside this one can change the folder above them all, and
+    // it is judged again then.
+    let ask = |some: &[PathBuf]| {
+        let once = |_| {
+            let (asked, found) = disk::counted(|| find(&disk.at("repo"), some));
+            assert_found(&found, &dirs[0], some);
+            asked
+        };
+        (0..20).map(once).min().unwrap()
+    };
+    assert_eq!(ask(&dirs), ask(&dirs[..1]) + 2);
+}
+
 /// Windows takes a `..` out of the text of a path, and what a link in front of it means
 /// with it. Such a folder is not used, and a program in it does not count as missing.
 #[cfg(windows)]
