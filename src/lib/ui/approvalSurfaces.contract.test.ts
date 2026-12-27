@@ -47,6 +47,7 @@ const PROTECTED: readonly (readonly [string, string])[] = [
   ["lib/components/AttemptReview.svelte", 'data-testid="attempt-review"'],
   ["lib/components/AgentInbox.svelte", 'data-testid="structured-ask-box"'],
   ["lib/components/ManviStewardSettings.svelte", 'data-testid="manvi-steward-claude-consent"'],
+  ["lib/components/AutoVerifyQuestion.svelte", 'data-testid="auto-verify-consent"'],
 ];
 
 function svelteFiles(dir: string): string[] {

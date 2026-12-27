@@ -444,6 +444,8 @@
     "allow-cmd-review-gate-save",
     "allow-cmd-features",
     "allow-cmd-features-save",
+    "allow-cmd-auto-verify-status",
+    "allow-cmd-auto-verify-save",
     "allow-cmd-review-outgoing-commits",
     "allow-cmd-revoke-repository-trust",
     "allow-cmd-inspect-trusted-folder",

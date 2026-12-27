@@ -137,6 +137,46 @@ pub(crate) fn check(by: StartedBy) -> Result<(), WorkbenchError> {
     )
 }
 
+/// What the app's window shows: the stored answer and what would happen now.
+#[cfg(feature = "gui")]
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct AutoVerifyView {
+    /// The person's stored answer; `None` until they give one.
+    pub answer: Option<bool>,
+    /// `send`, `off`, `ask`, `unreadable` or `busy`.
+    pub state: String,
+    /// Whether no model is chosen, so that turning checks on is a yes to
+    /// Claude. `None` when that could not be read.
+    pub ask: Option<bool>,
+}
+
+#[cfg(feature = "gui")]
+pub(crate) fn view() -> Result<AutoVerifyView, String> {
+    let answer = crate::tool_config::auto_verify()?;
+    let manvi = if answer == Some(true) {
+        None
+    } else {
+        manvi_use::read_cached()
+    };
+    let ask = manvi.as_ref().and_then(|manvi| match unanswered(manvi) {
+        Permit::Ask => Some(true),
+        Permit::Send => Some(false),
+        _ => None,
+    });
+    let state = match decide(Ok(answer), || manvi) {
+        Permit::Send => "send",
+        Permit::Off => "off",
+        Permit::Ask => "ask",
+        Permit::Unreadable => "unreadable",
+        Permit::Busy => "busy",
+    };
+    Ok(AutoVerifyView {
+        answer,
+        state: state.to_owned(),
+        ask,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

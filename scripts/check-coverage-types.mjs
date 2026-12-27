@@ -16,8 +16,8 @@
  *   (c) a shared field whose normalized wire type or backend-required
  *       presence no longer agrees.
  *
- * SCOPE: see CONTRACTS below for exactly what is checked — 235 contracts over
- * 645 structs, spanning both wire surfaces: command returns and event payloads.
+ * SCOPE: see CONTRACTS below for exactly what is checked — 236 contracts over
+ * 646 structs, spanning both wire surfaces: command returns and event payloads.
  * Enums are still skipped here and covered separately, by
  * scripts/enum-variant-contract.test.ts. That is most, not all, of the named types crossing the IPC
  * boundary: the ones still missing declare their TypeScript interface inside a
@@ -134,6 +134,7 @@ export const CONTRACTS = Object.freeze([
   { label: "vscode-extensions", rustPath: rust("vscode_ext", "mod.rs"), tsPath: ts("vscode", "types.ts"), structs: ["ExtensionsSnapshot", "InstalledExtensionView"] },
   { label: "lfs", rustPath: rust("engine", "lfs.rs"), tsPath: ts("repos", "lfs.ts"), structs: ["LfsObjectPreview", "RepoTaskProgressEvent"] },
   { label: "attempt-review", rustPath: rust("workbench", "review.rs"), tsPath: ts("workbench", "attemptReview.ts"), structs: ["AttemptReview"] },
+  { label: "auto-verify", rustPath: rust("workbench", "auto_verify.rs"), tsPath: ts("workbench", "autoVerify.ts"), structs: ["AutoVerifyView"] },
   { label: "verify-status", rustPath: rust("workbench", "verify_status.rs"), tsPath: ts("workbench", "verifyStatus.ts"), structs: ["PostedVerifyStatus"] },
   { label: "coverage", rustPath: DEFAULT_RUST_SOURCE, tsPath: DEFAULT_TS_SOURCE, structs: CHECKED_STRUCTS },
   { label: "diff-coverage", rustPath: rust("analyzer", "diff_coverage.rs"), tsPath: DEFAULT_TS_SOURCE, structs: ["ChangedFileCoverage", "DiffCoverageSummary"] },

@@ -1502,6 +1502,8 @@ pub fn run_with_extension<E: core_extension::DesktopExtensionHook>(extension: &E
             cmd_review_gate_save,
             cmd_features,
             cmd_features_save,
+            cmd_auto_verify_status,
+            cmd_auto_verify_save,
             cmd_verify_status_enabled,
             cmd_verify_status_save,
             cmd_verify_status_post,

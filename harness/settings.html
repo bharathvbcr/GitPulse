@@ -521,6 +521,11 @@
             }
             return structuredClone(window.__gpLappi);
           }
+          if (cmd === "cmd_auto_verify_status" || cmd === "cmd_auto_verify_save") {
+            if (cmd === "cmd_auto_verify_save") window.__gpAutoVerify = args.enabled;
+            const answer = window.__gpAutoVerify ?? null;
+            return { answer, state: answer === false ? "off" : "send", ask: false };
+          }
           if (cmd === "cmd_manvi_steward_status" || cmd === "cmd_manvi_steward_save" || cmd === "cmd_manvi_steward_set_repo" || cmd === "cmd_manvi_steward_run_now") {
             if (!window.__gpSteward) {
               window.__gpSteward = {

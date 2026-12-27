@@ -19,7 +19,20 @@ export interface VerificationRecord {
   request_id: string; head: string; worktree: string;
   criteria: CriterionResult[]; degraded: string[]; critic_summary: string;
 }
+/** Why a finished task's check is not being sent; it waits instead. */
+export const WAITING = ["off", "ask", "unreadable", "other_model"] as const;
+export type Waiting = (typeof WAITING)[number];
+
+export const WAITING_LABELS: Readonly<Record<Waiting, string>> = Object.freeze({
+  off: "not verified: automatic verification is off",
+  ask: "not verified: waiting for your answer",
+  unreadable: "not verified: Waylode couldn't read which model Manvi uses",
+  other_model: "not verified: Manvi is busy on another model",
+});
+
 export interface Verification {
+  /** Set while the task's check waits; the state is then not about its current work. */
+  waiting?: Waiting;
   state: VerdictState;
   /** The verdict was reached for a commit the worktree has since moved past. */
   stale: boolean;
@@ -77,28 +90,33 @@ export function decodeVerification(response: unknown): Verification {
       critic_summary: bounded(r.critic_summary),
     };
   }
-  return { state, stale: raw.stale === true, record };
+  const waiting = WAITING.find((w) => w === raw.waiting);
+  return { state, stale: raw.stale === true, record, ...(waiting ? { waiting } : {}) };
 }
 
 export async function getVerification(id: string): Promise<Verification> {
   return decodeVerification(await request("verifications.status", { id }));
 }
 
-/** Starts a verification of the task's current work. The verdict arrives through {@link getVerification}. */
-export async function runVerification(id: string): Promise<void> {
-  const raw = await request("verifications.run", { id });
+/**
+ * Starts a verification of the task's current work. The verdict arrives through
+ * {@link getVerification}. `pressed` marks the person's own press of Verify:
+ * without it the host treats the request as automatic.
+ */
+export async function runVerification(id: string, { pressed = false }: { pressed?: boolean } = {}): Promise<void> {
+  const raw = await request("verifications.run", pressed ? { id, pressed: true } : { id });
   if (typeof raw !== "object" || raw === null) throw new WorkbenchError("protocol_error", "Task storage returned an invalid verification.");
 }
 
 /** What a board card shows: the state, and whether it is for an earlier commit. */
-export interface CardVerdict { state: Exclude<VerdictState, "none">; stale: boolean }
+export interface CardVerdict { state: VerdictState; stale: boolean; waiting?: Waiting }
 
 /** Whether two verdict reads say the same about every card; a board keeps the one it shows when they do. */
 export function sameVerdicts(a: ReadonlyMap<string, CardVerdict>, b: ReadonlyMap<string, CardVerdict>): boolean {
   if (a.size !== b.size) return false;
   for (const [id, verdict] of b) {
     const shown = a.get(id);
-    if (!shown || shown.state !== verdict.state || shown.stale !== verdict.stale) return false;
+    if (!shown || shown.state !== verdict.state || shown.stale !== verdict.stale || shown.waiting !== verdict.waiting) return false;
   }
   return true;
 }
@@ -121,7 +139,8 @@ export async function getVerdicts(ids: readonly string[]): Promise<Map<string, C
   if (typeof items !== "object" || items === null) throw new WorkbenchError("protocol_error", "Task storage returned an invalid verification.");
   for (const [id, value] of Object.entries(items)) {
     const one = decodeVerification(value);
-    if (one.state !== "none" && unique.includes(id)) verdicts.set(id, { state: one.state, stale: one.stale });
+    if ((one.state === "none" && !one.waiting) || !unique.includes(id)) continue;
+    verdicts.set(id, { state: one.state, stale: one.stale, ...(one.waiting ? { waiting: one.waiting } : {}) });
   }
   return verdicts;
 }
