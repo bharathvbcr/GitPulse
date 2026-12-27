@@ -16,14 +16,18 @@
 # nightly.yml cannot sign until the owner decides otherwise: it only runs on
 # main, and the environment admits only v* tags. main is never added as a
 # routine step. GitHub hands an environment secret to a called workflow only
-# when the caller passes it, so release.yml's and nightly.yml's `sign` jobs
-# pass each name read here, one by one and never `inherit`; see
-# docs/RELEASE_CHANNELS.md for the owner's checklist. The token is read-only:
-# the build matrix has no secret in reach and the publish jobs have a write
-# token but no key, so no one job can both sign and rewrite a release. The key
-# reaches the CLI through the environment only. Losing the updater key strands
-# every installed app, since each trusts only the public key in its own
-# config.
+# when the caller passes that name, and an unpassed one is empty, with no error.
+# So release.yml's and nightly.yml's `sign` jobs pass each name read here, one
+# by one and never `inherit`, which would hand over every repository secret as
+# well. The value comes from the environment, in the job that declares it.
+# `required: true` below only makes a caller pass the name: GitHub does not
+# check that it has a value, so the signing steps refuse a run that lacks a
+# value it cannot do without. See docs/RELEASE_CHANNELS.md for the owner's
+# checklist. The token is read-only: the build matrix has no secret in reach and
+# the publish jobs have a write token but no key, so no one job can both sign
+# and rewrite a release. The key reaches the CLI through the environment only.
+# Losing the updater key strands every installed app, since each trusts only the
+# public key in its own config.
 name: Sign Installers
 
 on:
@@ -417,7 +421,7 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 15
     # The keys live in this environment's secrets and nowhere else. The owner
-    # restricts the environment to main and the v* / nightly-* refs.
+    # restricts the environment to v* tags.
     environment: release-signing
     permissions:
       contents: read

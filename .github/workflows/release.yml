@@ -4,8 +4,8 @@ on:
   push:
     tags:
       - 'v*'
-  # Manual dispatch (GitHub UI, `gh`, or Waylode's workflow trigger) runs ON
-  # the tag it releases, and names it again:
+  # Manual dispatch (GitHub UI or `gh`) runs ON the tag it releases, and names
+  # it again:
   #   gh workflow run release.yml --ref vX.Y.Z -f tag=vX.Y.Z
   # From a branch or another tag, preflight fails and no job that writes or
   # signs starts: this file is read from the ref the run is on, and it must be
@@ -439,10 +439,11 @@ jobs:
       # the builds have to be re-run as well.
       retention-days: 7
 
-  # Signs the updater payloads in sign-installers.yml, the only workflow that
-  # reads the Tauri signing key (read-only token). The build matrix above has no
-  # secret in reach and the publish job below has a write token but no key.
-  # It reads a secret, so like every job that can write it waits for the tests.
+  # Signs the updater payloads in sign-installers.yml (read-only token); the one
+  # other reader of the Tauri signing key is sign-manifests below. The build
+  # matrix above has no secret in reach and the publish job below has a write
+  # token but no key. It reads a secret, so like every job that can write it
+  # waits for the tests.
   sign:
     name: Sign Updater Payloads
     needs: [preflight, tests, prepare, release]
@@ -1221,14 +1222,6 @@ jobs:
   # It holds `contents: read` (cannot mutate tags or drafts), disables caching
   # (`no-cache: true`), and produces signed updater metadata and detached GPG
   # checksum signatures for `verify` to validate before draft finalization.
-  #
-  # Phase 2 OS Code-Signing Readiness Hooks (deferred — see docs/RELEASE_SIGNING.md
-  # and src-tauri/tauri.conf.json:L62-L64):
-  #   - macOS Developer ID notarization: provision APPLE_CERTIFICATE,
-  #     APPLE_CERTIFICATE_PASSWORD, APPLE_SIGNING_IDENTITY, APPLE_ID,
-  #     APPLE_PASSWORD, APPLE_TEAM_ID and set bundle.macOS.signingIdentity.
-  #   - Windows Authenticode: provision WINDOWS_SIGNING_THUMBPRINT / Azure
-  #     Trusted Signing credentials and set bundle.windows.certificateThumbprint.
   sign-manifests:
     name: Sign Updater Manifest & Checksums
     needs: [preflight, tests, prepare, attest]

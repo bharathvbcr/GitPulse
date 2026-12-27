@@ -237,7 +237,9 @@ describe("release workflow contracts", () => {
     // sign passes the signing secrets by name to the workflow it calls, which reads
     // them. It holds no repository token, and it waits for the tests.
     expect(calledWorkflow(job("sign"))).toBe("sign-installers.yml");
-    expect(job("sign")).not.toMatch(/GH_TOKEN|GITHUB_TOKEN|github\.token/);
+    expect(holdsToken(job("sign"))).toBe(true);
+    // The signing secrets are all it passes: no repository token, and no write grant.
+    expect(job("sign")).not.toMatch(/GH_TOKEN|GITHUB_TOKEN|github\.token/i);
     expect(writeGrants(job("sign"))).toEqual([]);
     expect(needs("sign")).toContain("tests");
     expect(holdsToken(signWorkflow)).toBe(true);
