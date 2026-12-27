@@ -16,6 +16,7 @@
 //! The ring is memory only. It is never written to disk or logged: tool
 //! results are the agent's view of the person's files.
 
+use super::allowlist::{SessionRule, SessionRuleKind};
 use super::usage_limit::{self, MaviResume};
 use super::wire::{self, Signal};
 use super::worktree::{self, Fingerprint};
@@ -304,20 +305,10 @@ impl From<wire::Decision> for AnswerDecision {
     }
 }
 
-struct AutoApprove {
-    request_id: String,
-    serial: Option<u64>,
-    line: String,
-}
-
 struct LineOutcome {
     entry: MaviEntry,
     /// The `mavi_mode` or `mavi_model` entry of a change this line confirmed.
     switch_entry: Option<MaviEntry>,
-    /// The audited `mavi_answered` entry when a session rule auto-approved this line.
-    auto_answered: Option<MaviEntry>,
-    /// One-shot `Allow` delivery for a request matched by `SessionAllowlist`.
-    auto_approve: Option<AutoApprove>,
     dirty: bool,
     turn_ended: Option<(Option<Fingerprint>, u32)>,
     switch_reply: Option<(SummaryReply, Result<MaviSummary, String>)>,
@@ -339,6 +330,8 @@ struct Gate {
     ticket: u64,
     /// `None` while it is being judged.
     verdict: Option<ApprovalVerdict>,
+    /// The session rule that allows the request if the check passes it.
+    rule: Option<SessionRule>,
 }
 
 /// Judges a request in place of [`super::approval_gate::judge`].
@@ -541,6 +534,11 @@ impl Core {
     fn close_requests(&mut self) {
         self.pending.clear();
         self.gates.clear();
+    }
+
+    /// Whether session rules may answer now: not in a mode that only plans.
+    fn rules_apply(&self) -> bool {
+        self.phase != MaviPhase::Ended && !matches!(self.mode.as_str(), "inspect" | "plan")
     }
 }
 
@@ -1831,7 +1829,16 @@ impl Session {
 
     /// Entries after `after`, oldest first, plus the next sequence number.
     pub(crate) fn replay(&self, after: u64) -> (Vec<MaviEntry>, u64) {
-        let core = self.core.lock().unwrap_or_else(|p| p.into_inner());
+        let mut core = self.core.lock().unwrap_or_else(|p| p.into_inner());
+        // A long thread's ring drops its oldest lines. The active rules are said
+        // again then, or a page that reloads could neither show nor revoke them.
+        let rules = core.allowlist.rules();
+        if after == 0 && !rules.is_empty() {
+            let line = wire::synthetic("mavi_rules", json!({"rules": rules}));
+            if !core.ring.iter().any(|entry| entry.line == line) {
+                Self::push(&mut core, line, true);
+            }
+        }
         let entries = core
             .ring
             .iter()
@@ -2503,9 +2510,21 @@ impl Session {
         decision: impl Into<AnswerDecision>,
         message: Option<&str>,
     ) -> Result<(), String> {
-        let answer_decision = decision.into();
+        self.answer_as(request_id, ask, decision.into(), message, None)
+    }
+
+    /// [`Session::answer_asked`], by the person or, with `by_rule`, by a session
+    /// rule that is still active.
+    fn answer_as(
+        &self,
+        request_id: &str,
+        ask: u64,
+        answer_decision: AnswerDecision,
+        message: Option<&str>,
+        by_rule: Option<&SessionRule>,
+    ) -> Result<(), String> {
         let wire_decision = answer_decision.wire_decision();
-        let (line, open, gate) = {
+        let (line, open, gate, saved) = {
             let mut core = self.core.lock().unwrap_or_else(|p| p.into_inner());
             // Before the wait: an answer to another request waits for no check.
             core.pending.admits(request_id, ask)?;
@@ -2514,6 +2533,9 @@ impl Session {
             }
             // Again: the wait lets go of the lock.
             core.pending.admits(request_id, ask)?;
+            if by_rule.is_some_and(|rule| !core.rules_apply() || !core.allowlist.holds(rule)) {
+                return Err("That session rule no longer applies.".into());
+            }
             let (tool, input) = core
                 .pending
                 .peek(request_id)
@@ -2540,10 +2562,21 @@ impl Session {
             if core.pending.len() == 0 && core.phase == MaviPhase::Approval {
                 core.phase = MaviPhase::Working;
             }
-            (line, open, gate)
+            // Before the answer goes out: the agent's next request can follow
+            // it at once. The flag says whether the rule is new.
+            let saved = match (&open.candidate_rule, answer_decision) {
+                (Some(preview), AnswerDecision::AllowSession) => {
+                    let before = core.allowlist.rules().len();
+                    let rule = core.allowlist.add(preview.clone());
+                    let rules = core.allowlist.rules();
+                    let new = rules.len() > before;
+                    Some((rule, rules, new))
+                }
+                _ => None,
+            };
+            (line, open, gate, saved)
         };
         let answered = open.ask;
-        let candidate_rule = open.candidate_rule.clone();
         let deliver = if self.has_backend_ctrl() {
             self.send_backend(super::codex::BackendControl::Answer {
                 request_id: request_id.to_owned(),
@@ -2556,6 +2589,9 @@ impl Session {
         if let Err(e) = deliver {
             // Not delivered: the request is still open, and still answerable.
             let mut core = self.core.lock().unwrap_or_else(|p| p.into_inner());
+            if let Some((rule, _, true)) = &saved {
+                core.allowlist.revoke(&rule.id);
+            }
             if core.pending.restore(request_id, open) {
                 if let Some(gate) = gate {
                     core.gates.insert(request_id.to_owned(), gate);
@@ -2566,29 +2602,30 @@ impl Session {
             }
             return Err(e);
         }
-        let saved_rule = if answer_decision == AnswerDecision::AllowSession {
-            let mut core = self.core.lock().unwrap_or_else(|p| p.into_inner());
-            candidate_rule.map(|preview| {
-                let rule = core.allowlist.add(preview);
-                let rules = core.allowlist.rules();
-                (rule, rules)
-            })
-        } else {
-            None
-        };
         let decision_text = match wire_decision {
             wire::Decision::Allow => "allow",
             wire::Decision::Deny => "deny",
         };
-        if let Some((rule, rules)) = saved_rule {
-            self.note("mavi_rules", json!({"rules": rules}));
+        let source = if by_rule.is_some() {
+            "session_rule"
+        } else {
+            "allow_session"
+        };
+        let rule = match &saved {
+            Some((rule, rules, _)) => {
+                self.note("mavi_rules", json!({"rules": rules}));
+                Some(rule)
+            }
+            None => by_rule,
+        };
+        if let Some(rule) = rule {
             self.note(
                 "mavi_answered",
                 json!({
                     "request_id": request_id,
                     "ask": answered,
                     "decision": decision_text,
-                    "source": "allow_session",
+                    "source": source,
                     "rule_id": rule.id,
                     "rule_label": rule.label,
                 }),
@@ -2604,7 +2641,7 @@ impl Session {
     }
 
     /// Revokes one active session allowlist rule and notifies the timeline.
-    pub(crate) fn revoke_rule(&self, rule_id: &str) -> Vec<super::allowlist::SessionRule> {
+    pub(crate) fn revoke_rule(&self, rule_id: &str) -> Vec<SessionRule> {
         let (removed, rules) = {
             let mut core = self.core.lock().unwrap_or_else(|p| p.into_inner());
             let removed = core.allowlist.revoke(rule_id);
@@ -2617,7 +2654,7 @@ impl Session {
     }
 
     /// Clears all active session allowlist rules and notifies the timeline.
-    pub(crate) fn clear_rules(&self) -> Vec<super::allowlist::SessionRule> {
+    pub(crate) fn clear_rules(&self) -> Vec<SessionRule> {
         let (had_any, rules) = {
             let mut core = self.core.lock().unwrap_or_else(|p| p.into_inner());
             let had_any = !core.allowlist.rules().is_empty();
@@ -2631,7 +2668,7 @@ impl Session {
     }
 
     #[cfg(test)]
-    pub(crate) fn active_rules(&self) -> Vec<super::allowlist::SessionRule> {
+    pub(crate) fn active_rules(&self) -> Vec<SessionRule> {
         self.core
             .lock()
             .unwrap_or_else(|p| p.into_inner())
@@ -2714,6 +2751,14 @@ impl Session {
     /// Takes in a check's answer: shown on the request, and sent as the denial
     /// when it is a refusal. A request answered or voided meanwhile has none.
     fn settle_gate(&self, request_id: &str, ticket: u64, verdict: ApprovalVerdict) {
+        // A Claude request is only checked for a session rule. Its own hook let
+        // it reach the person, so here the check decides who answers, no more.
+        let verdict = match verdict {
+            ApprovalVerdict::Refused(text) if self.backend == MaviBackend::Claude => {
+                ApprovalVerdict::Noted(text)
+            }
+            verdict => verdict,
+        };
         let (outcome, text) = match &verdict {
             ApprovalVerdict::Passed => ("passed", None),
             ApprovalVerdict::Noted(text) => ("noted", Some(text)),
@@ -2731,14 +2776,15 @@ impl Session {
             (verdict, _) => verdict,
         };
         // The number of the request this check is of, while it is open.
-        let ask = {
+        let (ask, rule) = {
             let mut core = self.core.lock().unwrap_or_else(|p| p.into_inner());
             match core.gates.get_mut(request_id) {
                 Some(gate) if gate.ticket == ticket => {
                     gate.verdict = Some(verdict);
-                    core.pending.ask_of(request_id)
+                    let rule = gate.rule.clone();
+                    (core.pending.ask_of(request_id), rule)
                 }
-                _ => None,
+                _ => (None, None),
             }
         };
         self.gated.notify_all();
@@ -2752,7 +2798,29 @@ impl Session {
             if let Err(error) = denied {
                 log::warn!(target: "mavi", "a refused request could not be denied: {error}");
             }
+        } else if let Some(rule) = rule {
+            // A rule stands in for the person only where the check had nothing
+            // to say.
+            let allowed = outcome == "passed"
+                && self
+                    .answer_as(request_id, ask, AnswerDecision::Allow, None, Some(&rule))
+                    .is_ok();
+            if !allowed {
+                self.leave_to_person(request_id, ask);
+            }
         }
+    }
+
+    /// Puts to the person a request that a session rule did not answer.
+    fn leave_to_person(&self, request_id: &str, ask: u64) {
+        {
+            let mut core = self.core.lock().unwrap_or_else(|p| p.into_inner());
+            if core.phase == MaviPhase::Ended || core.pending.admits(request_id, ask).is_err() {
+                return;
+            }
+            core.phase = MaviPhase::Approval;
+        }
+        self.emit_status();
     }
 
     /// Asks the agent to stop the running turn. Open permission requests are
@@ -3267,30 +3335,9 @@ impl Session {
             match msg {
                 Some(Msg::Line(line)) => {
                     let outcome = self.take_line(line);
-                    if let Some(auto) = outcome.auto_approve {
-                        let delivered = if self.has_backend_ctrl() {
-                            self.send_backend(super::codex::BackendControl::Answer {
-                                request_id: auto.request_id,
-                                serial: auto.serial,
-                                decision: wire::Decision::Allow,
-                            })
-                        } else {
-                            self.write(auto.line)
-                        };
-                        if let Err(error) = delivered {
-                            log::warn!(
-                                target: "mavi",
-                                "session-rule auto-approve could not be delivered: {error}"
-                            );
-                        }
-                    }
                     batch.push(outcome.entry);
-                    let flush_now = outcome.switch_entry.is_some()
-                        || outcome.switch_reply.is_some()
-                        || outcome.auto_answered.is_some();
-                    if let Some(auto_answered) = outcome.auto_answered {
-                        batch.push(auto_answered);
-                    }
+                    let flush_now =
+                        outcome.switch_entry.is_some() || outcome.switch_reply.is_some();
                     if let Some(switch_entry) = outcome.switch_entry {
                         batch.push(switch_entry);
                     }
@@ -3576,14 +3623,29 @@ impl Session {
     /// Opens the check of a request just recorded. Only a local thread of
     /// another agent than Claude Code has one: a local Claude agent's own hook has already judged what
     /// it asks about, and a remote agent's paths mean nothing here.
-    fn gate_request(&self, core: &mut Core, request_id: &str) -> Option<GateJob> {
-        if self.backend == MaviBackend::Claude {
+    ///
+    /// One that a session `rule` matches is judged for every agent: the rule may
+    /// answer only what the checks pass.
+    fn gate_request(
+        &self,
+        core: &mut Core,
+        request_id: &str,
+        rule: Option<SessionRule>,
+    ) -> Option<GateJob> {
+        if self.backend == MaviBackend::Claude && rule.is_none() {
             return None;
         }
         let MaviTarget::Local { root } = &self.target else {
             return None;
         };
-        let (tool, input) = core.pending.peek(request_id)?;
+        let (mut tool, input) = core.pending.peek(request_id)?;
+        if rule
+            .as_ref()
+            .is_some_and(|rule| rule.kind == SessionRuleKind::PathPrefix)
+        {
+            // The check knows every editing tool by this name.
+            tool = "Edit".to_owned();
+        }
         core.gate_tickets += 1;
         let ticket = core.gate_tickets;
         core.gates.insert(
@@ -3591,6 +3653,7 @@ impl Session {
             Gate {
                 ticket,
                 verdict: None,
+                rule,
             },
         );
         Some(GateJob {
@@ -3622,8 +3685,7 @@ impl Session {
         let mut gate = None;
         let mut ask = None;
         let mut rule_preview = None;
-        let mut auto_approve = None;
-        let mut auto_answered_rule: Option<(String, u64, super::allowlist::SessionRule)> = None;
+        let mut by_rule = false;
         match &prepared.signal {
             Signal::PermissionRequest { request_id } => {
                 // The input is recorded as the agent sent it, before the page
@@ -3634,60 +3696,34 @@ impl Session {
                     .as_ref()
                     .and_then(|v| v.pointer("/request/input/mavi_input_hidden"))
                     .is_some();
-                let mut matched_auto = false;
+                // An id used again is a new request, and has none of the old
+                // one's check.
+                core.gates.remove(request_id);
+                self.gated.notify_all();
                 if let Some(value) = prepared.raw.as_ref().or(prepared.value.as_ref()) {
-                    let tool_name = value
-                        .pointer("/request/tool_name")
-                        .and_then(Value::as_str)
-                        .unwrap_or_default();
-                    let input = value
-                        .pointer("/request/input")
-                        .cloned()
-                        .unwrap_or_else(|| json!({}));
-                    if core.phase != MaviPhase::Ended {
-                        if let Some(rule) = core.allowlist.match_request(
-                            tool_name,
-                            &input,
-                            &self.target,
-                            input_hidden,
-                        ) {
-                            if let Ok(resp_line) = wire::Pending::respond(
-                                request_id,
-                                tool_name,
-                                &input,
-                                wire::Decision::Allow,
-                                None,
-                            ) {
-                                let a = core.pending.next_ask();
-                                ask = Some(a);
-                                auto_approve = Some(AutoApprove {
-                                    request_id: request_id.clone(),
-                                    serial: value.get(wire::SERIAL_FIELD).and_then(Value::as_u64),
-                                    line: resp_line,
-                                });
-                                auto_answered_rule = Some((request_id.clone(), a, rule));
-                                matched_auto = true;
-                            }
-                        }
-                    }
-                    if !matched_auto {
+                    let mut rule = None;
+                    if core.rules_apply() {
+                        rule = core.allowlist.match_line(value, &self.target, input_hidden);
                         rule_preview = super::allowlist::derive_candidate_rule(
                             value,
                             &self.target,
                             input_hidden,
                         );
-                        if core.pending.record_with_meta(
-                            request_id,
-                            value,
-                            input_hidden,
-                            rule_preview.clone(),
-                        ) {
-                            ask = core.pending.ask_of(request_id);
-                            gate = self.gate_request(&mut core, request_id);
-                        }
+                    }
+                    if core.pending.record_with_meta(
+                        request_id,
+                        value,
+                        input_hidden,
+                        rule_preview.clone(),
+                    ) {
+                        ask = core.pending.ask_of(request_id);
+                        by_rule = rule.is_some();
+                        gate = self.gate_request(&mut core, request_id, rule);
                     }
                 }
-                if !matched_auto {
+                // One a rule may answer waits for its check first, and is the
+                // person's if that has anything to say.
+                if !(by_rule && gate.is_some()) {
                     if core.phase != MaviPhase::Ended {
                         core.phase = MaviPhase::Approval;
                     }
@@ -3883,23 +3919,6 @@ impl Session {
             prepared.text
         };
         let entry = Self::push(&mut core, text, prepared.keep);
-        let auto_answered = auto_answered_rule.map(|(req_id, a, rule)| {
-            Self::push(
-                &mut core,
-                wire::synthetic(
-                    "mavi_answered",
-                    json!({
-                        "request_id": req_id,
-                        "ask": a,
-                        "decision": "allow",
-                        "source": "session_rule",
-                        "rule_id": rule.id,
-                        "rule_label": rule.label,
-                    }),
-                ),
-                true,
-            )
-        });
         let switch_entry = confirmed_mode
             .as_deref()
             .and_then(|mode| Self::apply_confirmed_mode(&mut core, mode))
@@ -3922,8 +3941,6 @@ impl Session {
         LineOutcome {
             entry,
             switch_entry,
-            auto_answered,
-            auto_approve,
             dirty,
             turn_ended,
             switch_reply,
@@ -7641,6 +7658,95 @@ echo '{{"type":"result","subtype":"success","is_error":false}}'
         session.answer("r4", AnswerDecision::Allow, None).unwrap();
         wait_for(&seen, |_| session.summary().phase == MaviPhase::Ended);
         assert!(session.active_rules().is_empty());
+    }
+
+    /// What a rule matches still goes to Waylode's checks, for every agent.
+    #[cfg(unix)]
+    #[test]
+    fn a_session_rule_allows_only_what_the_checks_pass() {
+        for backend in [MaviBackend::Codex, MaviBackend::Acp, MaviBackend::Claude] {
+            let (session, lines, mut answers, seen) =
+                backend_thread(backend, local(), |_, _, input| {
+                    match input["command"].as_str().unwrap() {
+                        "cargo test bad" => ApprovalVerdict::Refused("no".into()),
+                        "cargo test odd" => ApprovalVerdict::Noted("not checked".into()),
+                        _ => ApprovalVerdict::Passed,
+                    }
+                });
+            session.core.lock().unwrap().allowlist.add(
+                super::super::allowlist::SessionRulePreview::bash_prefix("cargo test".into()),
+            );
+            ask(&lines, "r1", "cargo test odd");
+            wait_for(&seen, |events| {
+                session.summary().phase == MaviPhase::Approval && !policy_lines(events).is_empty()
+            });
+            assert_eq!(policy_lines(&seen.lock().unwrap())[0]["outcome"], "noted");
+            assert!(answers.try_recv().is_err());
+            ask(&lines, "r2", "cargo test bad");
+            if backend == MaviBackend::Claude {
+                // Its own hook let the request through: the person decides.
+                wait_for(&seen, |events| policy_lines(events).len() == 2);
+                assert_eq!(session.summary().pending, 2);
+            } else {
+                assert_eq!(next_answer(&mut answers), ("r2".to_owned(), false));
+                ask(&lines, "r3", "cargo test good");
+                assert_eq!(next_answer(&mut answers), ("r3".to_owned(), true));
+            }
+            lines.send(Msg::Exit(("ended".into(), true))).unwrap();
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_rule_revoked_during_the_check_allows_nothing() {
+        let (release, held) = mpsc::channel::<()>();
+        let held = Mutex::new(held);
+        let (session, lines, mut answers, seen) =
+            backend_thread(MaviBackend::Codex, local(), move |_, _, _| {
+                held.lock().unwrap().recv().unwrap();
+                ApprovalVerdict::Passed
+            });
+        session.core.lock().unwrap().allowlist.add(
+            super::super::allowlist::SessionRulePreview::bash_prefix("cargo test".into()),
+        );
+        ask(&lines, "r1", "cargo test");
+        wait_for(&seen, |_| session.summary().pending == 1);
+        assert_ne!(session.summary().phase, MaviPhase::Approval);
+        assert!(session.clear_rules().is_empty());
+        release.send(()).unwrap();
+        wait_for(&seen, |_| session.summary().phase == MaviPhase::Approval);
+        assert_eq!(session.summary().pending, 1);
+        assert!(answers.try_recv().is_err());
+        lines.send(Msg::Exit(("ended".into(), true))).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_plan_only_thread_uses_no_session_rule_and_a_reload_still_lists_them() {
+        let (session, lines, mut answers, seen) =
+            backend_thread(MaviBackend::Codex, local(), |_, _, _| {
+                ApprovalVerdict::Passed
+            });
+        {
+            let mut core = session.core.lock().unwrap();
+            core.mode = "inspect".into();
+            core.allowlist
+                .add(super::super::allowlist::SessionRulePreview::bash_prefix(
+                    "cargo test".into(),
+                ));
+        }
+        let listed = |entries: Vec<MaviEntry>| {
+            entries
+                .iter()
+                .filter(|entry| entry.line.contains("mavi_rules"))
+                .count()
+        };
+        assert_eq!(listed(session.replay(0).0), 1);
+        assert_eq!(listed(session.replay(0).0), 1);
+        ask(&lines, "r1", "cargo test");
+        wait_for(&seen, |_| session.summary().phase == MaviPhase::Approval);
+        assert!(answers.try_recv().is_err());
+        lines.send(Msg::Exit(("ended".into(), true))).unwrap();
     }
 
     /// A `Bash` prefix rule for `cargo test` refuses to auto-approve compound

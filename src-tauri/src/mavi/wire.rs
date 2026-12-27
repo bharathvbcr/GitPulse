@@ -1160,18 +1160,10 @@ pub(crate) struct Pending {
 }
 
 impl Pending {
-    /// Allocates the next monotonic ask number without inserting into `open`
-    /// (used for host auto-approved requests so `mavi_ask` and `mavi_answered`
-    /// still pair cleanly).
-    pub(crate) fn next_ask(&mut self) -> u64 {
-        self.asks += 1;
-        self.asks
-    }
-
     /// Records a `can_use_tool` request. A session past [`MAX_PENDING`] open
     /// requests refuses new ones. The agent then waits, and the page still
     /// shows the request with no way to answer it, which is honest.
-    #[cfg_attr(not(test), allow(dead_code))]
+    #[cfg(test)]
     pub(crate) fn record(&mut self, request_id: &str, line: &Value) -> bool {
         self.record_with_meta(request_id, line, false, None)
     }

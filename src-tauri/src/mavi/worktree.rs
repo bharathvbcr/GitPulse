@@ -345,7 +345,7 @@ pub(crate) fn relative_text(root: &str, path: &str) -> Option<String> {
     let root = norm(root);
     let root = root.trim_end_matches('/');
     let path = norm(path);
-    if root.is_empty() || path.len() <= root.len() + 1 {
+    if root.is_empty() || path.len() <= root.len() + 1 || !path.is_char_boundary(root.len()) {
         return None;
     }
     let (head, rest) = path.split_at(root.len());
