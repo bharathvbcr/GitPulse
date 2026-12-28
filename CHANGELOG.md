@@ -636,6 +636,25 @@ released version needs a heading of the form `## [x.y.z] - YYYY-MM-DD` (or
   or not at all, and the preview says so.
 - **`portable.sh` uses programs from outside the repository.** If a program is
   only inside it, the script stops and names it.
+- **Settings an agent may give a Claude Code child.** With `waylode_terminal_spawn`,
+  `settings` for `claude` may now choose models, set a few display switches and add
+  `permissions.deny` and `permissions.ask` rules. `allow` rules and every other key are
+  refused by name; a person can allow commands in their own Claude Code settings. With a
+  lane worktree the file is read in the repository the agent named, before the worktree
+  is made, so a refused file leaves no worktree or branch behind.
+- **Worktree hooks and agents.** When an agent creates, switches to, merges or removes a
+  worktree and the isolation level is not Native, the repository's approved worktree hooks
+  no longer run, and the answer says why. Creating and merging still work. A worktree with
+  an approved `pre_remove` hook is then kept with its branch, unless its removal is forced,
+  and you can remove it in the **Worktrees** panel. This includes the `waylode-worktree`
+  command line, the sweep of expired task worktrees and the storage cleaner. What the sweep
+  kept is listed under **Work → Overview**. What you do in the app is unchanged.
+- **Source builds use only a folder you set.** An installed Waylode no longer looks for
+  DevCouncil or Manvi source in the folders above its own. If it used a checkout beside it
+  until now, clone the source in the Source step of **Set up optional tools**, or set
+  `WAYLODE_DEVCOUNCIL_ROOT` or `WAYLODE_MANVI_ROOT` to your checkout. When a saved source
+  folder has been moved or deleted, Waylode now names it. Development builds still find
+  neighbouring checkouts.
 
 ### Fixed
 
@@ -1079,6 +1098,17 @@ released version needs a heading of the form `## [x.y.z] - YYYY-MM-DD` (or
   `git worktree prune` only for one that is really gone.
 - **The Antigravity plugin says when `waylode-mcp` or `waylode-hook` is missing**
   and how to set it up again.
+- **The Manvi approval card shows the whole request.** Every other field of a command or
+  an edit, the files and changes of a Codex file change, a path the agent was held back
+  from, and the raw request when nothing can be drawn. A request that asks for more access
+  says so in words.
+- **Characters nobody can see are written out.** Agent requests, the approval card and diff
+  lines show characters that can't be seen or that change how text reads, and say so in one
+  line. What is sent to the agent does not change.
+- **The secret scan reads UTF-16 text.** The commit and push checks, the Health scan and
+  turn checkpoints now recognize a credential in a UTF-16 file, in either byte order.
+- **A Contained Claude Code session keeps the `deny` and `ask` rules it is started with.**
+  Waylode's own rules used to replace them.
 
 ### Security
 
@@ -1180,6 +1210,23 @@ released version needs a heading of the form `## [x.y.z] - YYYY-MM-DD` (or
   spend limits and runners. In Bypass, Waylode only says so.
 - **An agent's command may not write the repository's `.codex` folder**, and
   agents' settings files are not copied into a delegated worktree.
+- **Contained shells on macOS keep what they start inside the sandbox.** Opening apps,
+  files or web addresses with `open`, creating launchd jobs and controlling other apps with
+  AppleScript are refused. Sign in to a command-line tool outside the contained session, or
+  copy the address it prints.
+- **Contained sessions on Linux run without capabilities**, also when Waylode runs as root
+  on a server or in a container.
+- **The sandbox proxy sets `Host` itself.** A plain HTTP request from a contained session or
+  a container reaches its destination under the address the policy checked. Setting a
+  different `Host` by hand no longer has an effect.
+- **Git works with the repository Waylode checked.** When Waylode opens a folder without
+  asking, Git no longer goes on to a repository in a folder above it. A repository that Git
+  itself cannot open is reported as incomplete. On macOS and Linux, a repository inside a
+  folder whose path contains `:` now asks for approval.
+- **On Windows, a repository's pointer files are not followed to a network share or a
+  device.** A linked worktree, submodule or separate Git directory that is reached through a
+  `\\server\share` or `\\wsl.localhost` path no longer opens. Use a drive letter or relative
+  paths instead.
 
 ## [0.2.0-beta.2] - 2026-12-05
 

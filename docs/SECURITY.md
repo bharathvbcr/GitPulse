@@ -120,7 +120,20 @@ flowchart TD
 - Shared Git-directory discovery stays filesystem-only, and removing a worktree
   still admits the target in its own right because Git scans it internally. A
   target in the approved repository is answered by that same grant; a target in
-  a repository nobody approved is refused before Git starts.
+  a repository nobody approved is refused before Git starts. A bare folder whose
+  `HEAD` is a link is judged itself, not as part of the repository around it;
+  when the link leads to nothing, Waylode refuses the folder. On Windows, a path
+  in `.git`, `commondir` or a worktree's `gitdir` file that names a network share
+  or a device is refused by its text, before the file system is asked about it.
+  That includes `\\server\share` and `\\wsl.localhost`. A linked worktree,
+  submodule or separate Git directory that is reached through such a path does
+  not open; relative paths and drive letters work. This covers the paths written
+  in those files, not a `.git` that is itself a link.
+- **Source builds of DevCouncil and Manvi.** An installed Waylode builds these
+  tools only from a folder you chose: one named in `WAYLODE_DEVCOUNCIL_ROOT` or
+  `WAYLODE_MANVI_ROOT`, or one cloned in the Source step of **Set up optional
+  tools**. It does not search the folders above its own. Only a development
+  build does.
 - Revocation reaches the whole repository, including approvals recorded
   separately for its other working trees, so it is never partial. If the
   checkout has already been deleted it can no longer name its repository, so
@@ -168,7 +181,15 @@ flowchart TD
   runs what it names (a clean filter, say) during an ordinary `status`, so the
   outer repository being plain proves nothing about it; an index that cannot
   be read, is too large, or is split or sparse (so a gitlink could be out of
-  sight) is not inert either. Anything that cannot be read, bounded or
+  sight) is not inert either. The repository must also be one Git itself would
+  open: a valid `HEAD`, judged by its first 255 bytes as Git does, or a `HEAD`
+  that is a link into `refs/`, and `objects` and `refs` directories that can be
+  entered. This holds for every repository, approved or not, and one that fails
+  it is reported as incomplete. Git started on inert admission gets the folder
+  above the checkout as `GIT_CEILING_DIRECTORIES`, so it works with the
+  repository that was judged or with none. That setting cannot hold a path with
+  a `:`, so a repository inside a folder whose path contains one asks for an
+  approval. Anything that cannot be read, bounded or
   understood is not inert, and the refusal names the first thing that decided
   it; the trust prompt and the `waylode-mcp trust` preview show that reason,
   and say when the repository asks because it was revoked. The checkout must
@@ -600,9 +621,9 @@ opening it, so a preview cannot reach outside the repository or the opened folde
 - **Opt-In Runtime Isolation Postures (`src-tauri/src/isolation/`):** Waylode supports three monotonic postures under **Settings → Agents → Runtime isolation level**:
   - `Native`: existing Waylode trust, command, and hook gates only (not an OS sandbox).
   - `Contained`: provider-first containment — delegates to each provider's native controls without outer OS double-sandboxing where supported, and wraps sandbox-less launchers (`grok` and raw shells) in `/usr/bin/sandbox-exec` (macOS SBPL) or `/usr/bin/bwrap` (Linux), failing closed if unavailable:
-    - **Claude Code:** injects lane-scoped `--settings` JSON combining `permissions.deny` rules (`Read(//...)` / `Edit(//...)` / `WebFetch` for protected credential and `.git` admin paths), `permissions.disableBypassPermissionsMode: "disable"`, and Claude Code's built-in Bash sandbox (`sandbox.filesystem.denyRead`/`denyWrite`, `network.allowedDomains`) while leaving outer `claude` able to read macOS Keychain OAuth tokens.
+    - **Claude Code:** injects lane-scoped `--settings` JSON combining `permissions.deny` rules (`Read(//...)` / `Edit(//...)` / `WebFetch` for protected credential and `.git` admin paths), `permissions.disableBypassPermissionsMode: "disable"`, and Claude Code's built-in Bash sandbox (`sandbox.filesystem.denyRead`/`denyWrite`, `network.allowedDomains`) while leaving outer `claude` able to read macOS Keychain OAuth tokens. `deny` and `ask` rules in the settings a session is started with stay in force beside these. A Contained Claude Code session still loads the project's settings files (`.claude/settings.json` and `.claude/settings.local.json`), and hooks named there run outside the Bash sandbox. For a project you do not trust that far, turn the project and local files off under **Settings → Agents → Claude Code settings files**; the project's `CLAUDE.md`, skills and MCP servers are then not loaded either (see [Terminal](TERMINAL.md)).
     - **Codex & Antigravity (`agy`):** pass native `--sandbox` flags. Codex enforces its CLI sandbox (`workspace-write`/`read-only`); Antigravity's `--sandbox` enforces terminal command restrictions only (not filesystem/network isolation), and Waylode reports only what each CLI actually enforces rather than claiming full `deny_read` or egress allowlisting for Codex or Agy.
-    - **Grok & raw shells:** wrapped via Waylode OS sandbox (`sandbox-exec`/`bwrap`), denying reads to protected credential paths (`~/.ssh`, `~/.aws`, Waylode config, shell and REPL histories (`~/.zsh_history`, `~/.zsh_sessions`, `~/.bash_history`, fish, Python, Node, psql and MySQL histories, which routinely hold pasted secrets — so a contained shell starts without history recall), the `pass` store `~/.password-store`, and on Linux the keyring stores `~/.local/share/keyrings` and `~/.local/share/kwalletd`), denying writes to `.git/hooks`, `.git/config`, and `<git-common-dir>` admin paths, and blocking Unix domain sockets (`SSH_AUTH_SOCK`, `DOCKER_HOST`) in both `Allowlist` and `DenyAll` modes. On Linux the root is bind-mounted read-only, which does not stop `connect(2)` to a socket, so the profile also overlays an empty tmpfs on `/run/user/<uid>` (the D-Bus session bus that fronts Secret Service, gnome-keyring and KWallet, `gcr/ssh`, the gpg and keyring sockets), on `/run/dbus`, and on the folders that hold Waylode's own sockets (its runtime directory, which is under the state directory without `XDG_RUNTIME_DIR` and wherever `WAYLODE_RUNTIME_DIR` or `WAYLODE_HOME` says, and those of the terminal hosts of earlier versions), and masks `/run/docker.sock` (also reached as `/var/run/docker.sock`) with `/dev/null`. The wrapped shell's environment loses the variables that name those channels (`SSH_AUTH_SOCK`, `DOCKER_HOST`, `DBUS_SESSION_BUS_ADDRESS`, `DBUS_SYSTEM_BUS_ADDRESS`, `XDG_RUNTIME_DIR`, `GNOME_KEYRING_CONTROL`, `GPG_AGENT_INFO`, `KRB5CCNAME`, `SESSION_MANAGER`) and, on macOS and Linux alike, every inherited variable whose name says it is a credential (`GH_TOKEN`, `AWS_SECRET_ACCESS_KEY`, `NPM_TOKEN`, `*_API_KEY`, `*_TOKEN`, `*_SECRET`, ...), classified by `is_credential_env_name`. A variable the launcher passes explicitly (a provider key for the CLI being run) is kept, and a key bound to the egress proxy arrives as its placeholder. On macOS the profile also denies `mach-lookup` of `com.apple.SecurityServer` in every egress mode, so a wrapped lane cannot query any keychain: an item whose access list trusts `/usr/bin/security` would otherwise be readable by running that tool. Keychain-backed credential helpers (git's `osxkeychain`) therefore do not work inside these lanes.
+    - **Grok & raw shells:** wrapped via Waylode OS sandbox (`sandbox-exec`/`bwrap`), denying reads to protected credential paths (`~/.ssh`, `~/.aws`, Waylode config, shell and REPL histories (`~/.zsh_history`, `~/.zsh_sessions`, `~/.bash_history`, fish, Python, Node, psql and MySQL histories, which routinely hold pasted secrets — so a contained shell starts without history recall), the `pass` store `~/.password-store`, and on Linux the keyring stores `~/.local/share/keyrings` and `~/.local/share/kwalletd`), denying writes to `.git/hooks`, `.git/config`, and `<git-common-dir>` admin paths, and blocking Unix domain sockets (`SSH_AUTH_SOCK`, `DOCKER_HOST`) in both `Allowlist` and `DenyAll` modes. On Linux the root is bind-mounted read-only, which does not stop `connect(2)` to a socket, so the profile also overlays an empty tmpfs on `/run/user/<uid>` (the D-Bus session bus that fronts Secret Service, gnome-keyring and KWallet, `gcr/ssh`, the gpg and keyring sockets), on `/run/dbus`, and on the folders that hold Waylode's own sockets (its runtime directory, which is under the state directory without `XDG_RUNTIME_DIR` and wherever `WAYLODE_RUNTIME_DIR` or `WAYLODE_HOME` says, and those of the terminal hosts of earlier versions), and masks `/run/docker.sock` (also reached as `/var/run/docker.sock`) with `/dev/null`. The wrapped shell's environment loses the variables that name those channels (`SSH_AUTH_SOCK`, `DOCKER_HOST`, `DBUS_SESSION_BUS_ADDRESS`, `DBUS_SYSTEM_BUS_ADDRESS`, `XDG_RUNTIME_DIR`, `GNOME_KEYRING_CONTROL`, `GPG_AGENT_INFO`, `KRB5CCNAME`, `SESSION_MANAGER`) and, on macOS and Linux alike, every inherited variable whose name says it is a credential (`GH_TOKEN`, `AWS_SECRET_ACCESS_KEY`, `NPM_TOKEN`, `*_API_KEY`, `*_TOKEN`, `*_SECRET`, ...), classified by `is_credential_env_name`. A variable the launcher passes explicitly (a provider key for the CLI being run) is kept, and a key bound to the egress proxy arrives as its placeholder. On macOS the profile also denies `mach-lookup` of `com.apple.SecurityServer` in every egress mode, so a wrapped lane cannot query any keychain: an item whose access list trusts `/usr/bin/security` would otherwise be readable by running that tool. Keychain-backed credential helpers (git's `osxkeychain`) therefore do not work inside these lanes. The macOS profile also denies opening through LaunchServices, creating launchd jobs and sending Apple events in every egress mode, because a program started that way would not carry the profile. `open`, and AppleScript that controls another app, therefore fail there. A tool that signs in through the browser cannot open it: copy the address it prints, or sign in outside the contained session. On Linux the session holds no capabilities, also when Waylode itself runs as root.
     - **The repository's `.env` files are readable, and Waylode's tokens are inherited, until you say otherwise.** Two switches appear below the level when it is `Contained`. Both are off, and turning one off again, or excepting a repository, asks in a system dialog.
       - **Hide .env files from Contained sessions** (`protect_repo_env` in `isolation-policy.json`) adds each `.env` and `.env.*` file in the checkout, except names ending in `.example`, `.sample` or `.template`, to the paths a session may not read. For a linked worktree the main checkout is searched as well, and for a link the file it leads to is hidden too. It works for Claude Code, Grok and shells. Codex and Antigravity cannot hide a file, and a container has its own copy of the repository, so those sessions say that the switch does not cover them. One repository can be excepted (`repo_env_readable`, by its shared Git directory).
       - It is not complete. `node_modules`, `target`, `dist`, `build`, `.next`, `vendor`, `.venv` and `__pycache__` are not searched, nor `.envrc` or other secret files (name those in `deny_read`). At most 4,096 folders and 64 files per checkout are covered, and the session says when that cut the list. A hard link to the file stays readable, and so does its content in Git's history if it was ever committed. On Linux, in a Grok or shell session, a file created after it starts stays readable and so does a `.env` that is a named pipe (as some password managers make), and where only Landlock is available the session is refused.
@@ -620,13 +641,15 @@ opening it, so a preview cannot reach outside the repository or the opened folde
       - **The same holds for Git commands whose target cannot be seen beforehand:** pulling, ending or continuing a merge, rebase, pick, revert or bisect, a commit while a merge left saved changes, and any command Waylode has not classified. Fetching, pushing and showing changes are held to it only when your settings make Git go into submodules (submodules in use, `push.recurseSubmodules`, `submodule.recurse`, `diff.submodule=diff`). In a checkout without such a repository nothing changes.
       - **Trusted folders** do not cover a repository inside such a checkout unless it is on the list, unchanged.
     - **What this does not cover:**
+      - Changes you make to a protected file on Linux while a Grok or shell session runs. The protection holds for the file that was there when the session started. Before you change this repository's Git settings (`git config`, `git push -u`) or renew a login kept in a single file (`~/.netrc`, `~/.npmrc`, `~/.git-credentials`), end the Contained sessions you do not trust, and start them again afterwards.
+      - Local services on Linux that listen in a place not named above, such as Docker Desktop, Incus or libvirt. A Grok or shell session runs with your user account and can talk to those your account may use. Stop them first, or use the `Container` level.
       - Your own terminal, editor and other tools. They run Git without asking Waylode.
       - Codex and Antigravity use only their own sandboxes, so of the above only the check of nested repositories applies to them. Claude Code's own sandbox gets the settings, the files they include and the hooks folders from Waylode as paths it may not write, and nothing about new or nested repositories.
       - Files in the checkout that a build, a script or a configured Git filter runs.
       - A nested repository that neither the index nor the branch you go to lists is not reported. Outside Waylode, `git switch` or `git checkout` to a branch that lists it enters it at once.
       - `.git/info/attributes` is not protected. It cannot name a program, but it can keep a change out of a diff, so a review after a contained session should not rely on the diff alone.
       - While a session is still running, something can change between Waylode's check and the Git command that follows it. That includes the steps of a rebase, pick or revert, which Waylode checks before it continues one. Finish or stop the session first. The code map's background process, once started, reads with Git on its own and is not checked again; the Git commands it is built with do not start Git inside nested repositories, unless you set `diff.submodule=diff`.
-  - `Container`: runs lanes inside ephemeral OCI containers or Apple microVMs against an Option A 1-commit isolated shallow clone (never RW-mounting host `<git-common-dir>`), with hardened `.devcontainer.json` auditing, cgroup/microVM resource limits, orphan lane reconciliation (`waylode.managed=true` + `boot_id`), and a host loopback HTTP/`CONNECT` egress proxy. Note two explicit v1 limits: on default OCI bridge networks, proxy env vars (`HTTP_PROXY`/`ALL_PROXY`) are advisory only (`curl --noproxy '*'` bypasses them unless `--network=none` / `DenyAll` is selected, so effective egress under default-bridge `Allowlist` degrades to `Open` with `degraded_reason`); and host proxy credential injection covers `http://` (and local reverse-proxy) origins only—HTTPS `CONNECT` tunnels pass through end-to-end encrypted without MITM header injection. Provider CLIs in `Container` posture require an admitted `.devcontainer/devcontainer.json` image containing that CLI.
+  - `Container`: runs lanes inside ephemeral OCI containers or Apple microVMs against an Option A 1-commit isolated shallow clone (never RW-mounting host `<git-common-dir>`), with hardened `.devcontainer.json` auditing, cgroup/microVM resource limits, orphan lane reconciliation (`waylode.managed=true` + `boot_id`), and a host loopback HTTP/`CONNECT` egress proxy. Note two explicit v1 limits: on default OCI bridge networks, proxy env vars (`HTTP_PROXY`/`ALL_PROXY`) are advisory only (`curl --noproxy '*'` bypasses them unless `--network=none` / `DenyAll` is selected, so effective egress under default-bridge `Allowlist` degrades to `Open` with `degraded_reason`); and host proxy credential injection covers `http://` (and local reverse-proxy) origins only—HTTPS `CONNECT` tunnels pass through end-to-end encrypted without MITM header injection. Provider CLIs in `Container` posture require an admitted `.devcontainer/devcontainer.json` image containing that CLI. For a plain `http://` request the proxy sends the address it checked as `Host`, whatever the client wrote there, so a bound credential goes out only under the name it is bound to.
   - **Manvi threads** on this computer follow the level. Claude Code and Codex threads use their provider's own sandbox under `Contained` and are refused under `Container`. Codex's sandbox does not enforce a custom `deny_read` or an egress allowlist, and a Codex thread says so when it starts. A custom ACP agent runs in Waylode's OS sandbox under `Contained` (macOS and Linux), without the variables a wrapped shell loses; it is refused under `Container`, with an egress allowlist or credential bindings (a thread has no egress proxy), and when its program is named like a CLI that has its own sandbox. A refusal names the level that would start it. While the level is `Contained` or `Container`, a running thread cannot be switched into bypass, and Claude Code is started without the flag that would allow it. A thread on an SSH host runs there as that host is set up; this setting does not cover it.
   - **Commit signing from the sandbox** (**Settings → Agents → Commit signing**, off by default): the terminal sessions Waylode sandboxes itself (those whose program brings no sandbox of its own) and sessions in containers have commits and tags signed outside it, by the program and key you confirmed in a system dialog. With signing on, such a session that cannot sign says so, and a commit there that git is told to sign fails. This covers those sessions only. Sessions sandboxed by their provider (Claude Code, Codex, Antigravity), Manvi threads and Native sessions do not use this signer. Outside Waylode's own sandbox, git there follows the git settings in force there, including the repository's own, which can choose the signing program, as in any terminal. The commits Waylode makes itself do the same. In a Manvi thread that Waylode sandboxes itself (a custom ACP agent), a commit that needs a signature fails while signing is on. A repository's own `commit.gpgsign=false` gives an unsigned commit, as in plain git. What this does not protect against: a change to the signing program in the moment between its check and its start; an agent running without a sandbox, which can change Waylode's saved settings; and changes to the libraries the program loads from Homebrew's folders, so do not give any session write access to them.
   - Orchestration child spawns (`WAYLODE_SESSION_TOKEN` `Spawn`/`Exec`) carry their session `isolation_posture` and enforce monotonic containment (`can_spawn_child`) plus `can_execute_host_mutation` for unsandboxed child execution. A caller that presents no session token has no sandbox of its own to report and is held to the effective configured posture, never assumed `Native`. An agent prompt is data: it reaches a launcher only through `terminal_command::prompt_args`, behind `--` for Claude Code and Grok, as the value of `--prompt-interactive` for Antigravity, and refused when it starts with `-` for a CLI not confirmed to end options at `--` (Codex, Manvi). Managed Manvi runs (`workbench/managed_run.rs`) refuse fail-closed when `Contained` or `Container` posture is active. Manvi chat threads (`src-tauri/src/mavi/`) follow the level as described above. If a verified signed `EnterprisePostureFloor` bundle from an admin-owned system path is active, weaker local selections are clamped fail-closed; local users require zero sign-in or entitlement to choose any posture.
@@ -814,7 +837,8 @@ opening it, so a preview cannot reach outside the repository or the opened folde
   vendored `dc-redact` credential table). It reads every tracked file and every
   untracked file git does not ignore, in this process, with a per-file cap, a
   byte budget and a time limit; every input it could not read is listed and
-  makes the scan partial. It matches fewer credential shapes than Kingfisher
+  makes the scan partial. Text is read as UTF-8 and, where a line holds zero
+  bytes, as UTF-16 in either byte order. It matches fewer credential shapes than Kingfisher
   (recall is measured in `docs/PERFORMANCE.md`), so a clean result is weaker
   than a corroborated one: the green "No secrets reported" headline needs
   Kingfisher's second opinion to have run to completion as well, and a complete
@@ -895,11 +919,27 @@ opening it, so a preview cannot reach outside the repository or the opened folde
 ### Worktree Lifecycle Hooks & Trust Gating
 - `.gitpulse/hooks.toml` supports `post_create`, `pre_merge`, `post_merge` and
   `pre_remove` lifecycle commands. `pre_remove` runs in a worktree right before
-  it is removed; when it fails, the worktree is kept unless the removal is
-  forced.
+  it is removed. When it fails, or when it is approved but may not run for the
+  one who asks (see below), the worktree is kept unless the removal is forced.
 - Lifecycle commands run with the user's permissions and are strictly gated on
   explicit repository trust. Untrusted checkouts unconditionally refuse to
   execute lifecycle hooks.
+- Approval covers the text of the hooks file, not the scripts it calls, and
+  hooks run on the host. So when an agent asks for the worktree action, or a
+  cleanup runs with nobody asking, approved hooks run only at the `Native`
+  isolation level, the same rule as for `execute_command` of
+  `waylode_worktree_create`. At any other level, or when the level cannot be
+  read, no hook runs and the answer says so. A worktree is still created and a
+  merge still lands, but a worktree with an approved `pre_remove` hook is kept
+  with its branch until a person removes it in the app. A forced removal goes
+  ahead without the hook and says so. So does the undo of a worktree whose
+  creation has just failed. A hooks file nobody approved keeps no worktree.
+- This covers the MCP tools, Claude Code's worktree hooks, task and thread
+  worktrees an agent asked for, the sweep of expired task worktrees, the storage
+  cleaner, and the `waylode-worktree` command line, which cannot tell a person
+  from an agent. A person's own actions in the app run approved hooks at every
+  level. What the sweep kept, or removed without its hook, is listed in the
+  repository's agent activity under **Work → Overview**.
 - On Windows, hooks run through `cmd /C` and the command gate admits only plain
   words joined by `&`, `&&`, `|`, `||` with the redirections `>`, `>>`, `<`,
   `N>&M`. It refuses, hard, `:` (so absolute drive paths), `\`, quotes, `%`
@@ -926,8 +966,9 @@ opening it, so a preview cannot reach outside the repository or the opened folde
 
 - **What changed.** The plugin's `waylode-hook` becomes a git writer:
   `worktree-create` runs `git worktree add`, and `worktree-remove` runs
-  `git worktree remove` and `git branch -d`, from the agent's session. It also
-  runs the repository's approved `post_create` hooks there. Manvi refuses the
+  `git worktree remove` and `git branch -d`, from the agent's session. At the
+  `Native` isolation level it also runs the repository's approved `post_create`
+  and `pre_remove` hooks. Manvi refuses the
   removal today, so where Manvi is installed the worktree and its branch stay.
 - **Every write is judged and recorded.** Each of those git commands (and the
   removal and branch delete that undo a worktree whose `post_create` failed)
@@ -940,10 +981,16 @@ opening it, so a preview cannot reach outside the repository or the opened folde
   other branch or remote holds, and never sends the hook `discard_changes`.
   So the hook forces such a removal (`git worktree remove --force`, then
   `git branch -D`) and names what it discarded. A check that cannot run keeps
-  the worktree.
-- **Hook consent is unchanged.** `post_create` commands run only when the exact
-  hooks file was approved in the Worktrees panel; an unapproved or changed file
-  runs nothing, and the hook says so on stderr.
+  the worktree. A forced removal does not wait for a `pre_remove` hook that
+  failed or that the isolation level keeps from running.
+- **Consent and level.** `post_create` and `pre_remove` commands run only when
+  the exact hooks file was approved in the Worktrees panel, and only at the
+  `Native` isolation level, because Claude Code's request is an agent's.
+  Otherwise nothing runs and the hook says why on stderr. When the level kept
+  `post_create` from running, the session's start-up brief says it as well.
+  When it kept an approved `pre_remove` from running, an unforced removal keeps
+  the worktree and its branch, and a person can remove it in the Worktrees
+  panel.
 - **Untrusted repositories** (owner decision): Waylode runs nothing in them;
   `procguard` admits no child process whose working directory is in an
   untrusted repository. The binary exits 75 untouched, and the plugin's launcher
