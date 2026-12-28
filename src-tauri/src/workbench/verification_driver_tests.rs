@@ -41,8 +41,7 @@ struct Fake {
     asked: Cell<usize>,
     /// When set, `start` refuses with [`NOT_SENT`], as the gate does when the
     /// answer changes after the permit was read.
-    refuses: Cell<bool>,
-    other_model: Cell<bool>,
+    refuses: Cell<Option<&'static str>>,
     waiting: RefCell<std::collections::BTreeMap<String, &'static str>>,
 }
 
@@ -60,8 +59,7 @@ impl Fake {
             memo: Memo::new(),
             permit: Cell::new(Permit::Send),
             asked: Cell::new(0),
-            refuses: Cell::new(false),
-            other_model: Cell::new(false),
+            refuses: Cell::new(None),
             waiting: RefCell::default(),
         }
     }
@@ -76,11 +74,8 @@ impl Backend for Fake {
         self.waiting.borrow().get(id).copied()
     }
     fn start(&self, params: Value, _by: StartedBy) -> Result<Value, WorkbenchError> {
-        if self.other_model.get() {
-            return Err(WorkbenchError::new(OTHER_MODEL, "busy"));
-        }
-        if self.refuses.get() {
-            return Err(WorkbenchError::new(NOT_SENT, "not sent"));
+        if let Some(code) = self.refuses.get() {
+            return Err(WorkbenchError::new(code, "not sent"));
         }
         if self.sidecar_down.get() {
             return Err(WorkbenchError::new(
@@ -2462,7 +2457,7 @@ fn an_answer_taken_back_between_the_permit_and_the_start_writes_nothing() {
     let (_dir, store, repo, id) = setup();
     claim(&store, &repo, &id);
     let fake = Fake::new();
-    fake.refuses.set(true);
+    fake.refuses.set(Some(NOT_SENT));
     let mut driver = Driver::default();
     assert_eq!(driver.sweep(&store, &fake), Report::default());
     fake.refuses.set(false);
@@ -2491,7 +2486,7 @@ fn a_candidate_check_that_may_not_be_sent_is_refused_at_once() {
     let (_d, store, repo, id) = setup();
     let head = head_of(&repo);
     let fake = Fake::new();
-    fake.refuses.set(true);
+    fake.refuses.set(Some(NOT_SENT));
     fake.permit.set(Permit::Off);
     let (result, sleeps) = judge(&store, &fake, &repo, &id, &head);
     assert_eq!(result, Err("not sent".to_string()));
@@ -2502,18 +2497,20 @@ fn a_candidate_check_that_may_not_be_sent_is_refused_at_once() {
 
 #[test]
 fn a_candidate_check_refused_for_now_is_asked_again_while_it_may_be_sent() {
-    let (_d, store, repo, id) = setup();
-    let head = head_of(&repo);
-    let fake = Fake::new();
-    fake.refuses.set(true);
-    let mut sleeps = 0;
-    let result = judge_candidate_with(&store, &fake, &id, repo.path(), &head, &mut |wait| {
-        sleeps += 1;
-        fake.refuses.set(sleeps < 3);
-        fake.clock.set(fake.clock.get() + wait);
-    });
-    assert!(result.unwrap_err().contains("did not finish"));
-    assert_eq!(fake.starts.borrow().len(), 1);
+    for code in [NOT_SENT, OTHER_MODEL, "model_pending"] {
+        let (_d, store, repo, id) = setup();
+        let head = head_of(&repo);
+        let fake = Fake::new();
+        fake.refuses.set(Some(code));
+        let mut sleeps = 0;
+        let result = judge_candidate_with(&store, &fake, &id, repo.path(), &head, &mut |wait| {
+            sleeps += 1;
+            fake.refuses.set((sleeps < 3).then_some(code));
+            fake.clock.set(fake.clock.get() + wait);
+        });
+        assert!(result.unwrap_err().contains("did not finish"), "{code}");
+        assert_eq!(fake.starts.borrow().len(), 1, "{code}");
+    }
 }
 
 #[test]
@@ -2535,13 +2532,19 @@ fn a_card_that_was_waiting_does_not_become_could_not_run() {
 
 #[test]
 fn a_check_held_for_another_model_leaves_the_card_waiting() {
-    let (_d, store, repo, id) = setup();
-    claim(&store, &repo, &id);
-    let fake = Fake::new();
-    fake.other_model.set(true);
-    let mut driver = Driver::default();
-    let report = driver.sweep(&store, &fake);
-    assert_eq!((report.started, report.could_not_run), (0, 0));
-    assert_eq!(driver.waiting.get(&id).copied(), Some("other_model"));
-    assert!(Memo::new().latest(&store, &id).unwrap().is_none());
+    for code in [OTHER_MODEL, "model_pending"] {
+        let (_d, store, repo, id) = setup();
+        claim(&store, &repo, &id);
+        let fake = Fake::new();
+        fake.refuses.set(Some(code));
+        let mut driver = Driver::default();
+        let report = driver.sweep(&store, &fake);
+        assert_eq!((report.started, report.could_not_run), (0, 0), "{code}");
+        assert_eq!(
+            driver.waiting.get(&id).copied(),
+            Some("other_model"),
+            "{code}"
+        );
+        assert!(Memo::new().latest(&store, &id).unwrap().is_none(), "{code}");
+    }
 }
