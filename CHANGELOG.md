@@ -1224,7 +1224,8 @@ released version needs a heading of the form `## [x.y.z] - YYYY-MM-DD` (or
   on a server or in a container.
 - **The sandbox proxy sets `Host` itself.** A plain HTTP request from a contained session or
   a container reaches its destination under the address the policy checked. Setting a
-  different `Host` by hand no longer has an effect.
+  different `Host` by hand no longer has an effect. A request with a carriage return that
+  ends no line, or a header line without a colon, is answered with 400.
 - **Git works with the repository Waylode checked.** When Waylode opens a folder without
   asking, Git no longer goes on to a repository in a folder above it. A repository that Git
   itself cannot open is reported as incomplete. On macOS and Linux, a repository inside a

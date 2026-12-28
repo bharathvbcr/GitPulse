@@ -814,6 +814,26 @@ async fn read_bounded_line<S: AsyncRead + Unpin>(
     }
 }
 
+/// `line` without the one line end it was read up to. Anything more in front of it is
+/// left for [`unclear_head`] to refuse.
+fn without_line_end(line: &str) -> &str {
+    let line = line.strip_suffix('\n').unwrap_or(line);
+    line.strip_suffix('\r').unwrap_or(line)
+}
+
+/// Why a request head could be read in more than one way, if it could: a CR that ends
+/// no line, which some readers take for a line end, or a header line without a colon.
+fn unclear_head(head_lines: &[String]) -> Option<&'static str> {
+    if head_lines.iter().any(|line| line.contains('\r')) {
+        return Some("stray CR in the request head");
+    }
+    head_lines
+        .iter()
+        .skip(1)
+        .any(|line| !line.contains(':'))
+        .then_some("header line without a colon")
+}
+
 fn ct_eq(a: &[u8], b: &[u8]) -> bool {
     if a.len() != b.len() {
         return false;
@@ -1087,7 +1107,7 @@ async fn handle_client<S: AsyncRead + AsyncWrite + Unpin>(
                     if line == "\r\n" || line == "\n" {
                         return Ok(true);
                     }
-                    head_lines.push(line.trim_end_matches(&['\r', '\n'][..]).to_owned());
+                    head_lines.push(without_line_end(&line).to_owned());
                 }
             }
         }
@@ -1142,6 +1162,20 @@ async fn handle_client<S: AsyncRead + AsyncWrite + Unpin>(
             "Proxy authentication required",
         )
         .await;
+        return Ok(());
+    }
+
+    if let Some(detail) = unclear_head(&head_lines) {
+        audit.record(EgressAuditEntry {
+            timestamp_secs: now_secs(),
+            method,
+            target_host: String::new(),
+            target_origin: String::new(),
+            decision: EgressDecision::BlockedInvalidTarget,
+            credential_injected: false,
+            detail: detail.into(),
+        });
+        let _ = write_error_response(&mut client, 400, "Bad Request", detail).await;
         return Ok(());
     }
 
@@ -2000,6 +2034,103 @@ pub(crate) mod tests {
                 .unwrap();
             let reply = answer(&mut client).await;
             assert!(reply.starts_with("HTTP/1.1 400 "), "{headers:?}: {reply}");
+            proxy.shutdown();
+        }
+    }
+
+    /// Where a head ends, and what its lines are, is the same for every reader of it.
+    #[tokio::test]
+    async fn a_head_two_readers_could_disagree_on_is_refused() {
+        for lines in [
+            "\r\r\n",
+            "X-Note: a\r\r\n",
+            "X-Note: a\r\r\r\n",
+            "X-Note: a\rX-Other: b\r\n",
+            "\rX-Note: a\r\n",
+            "\r\r\nGET /second HTTP/1.1\r\nHost: other.example\r\n",
+            "no colon here\r\n",
+            " \r\n",
+            "X-Note: a\r\n continued\r\n",
+        ] {
+            for start in [
+                "GET http://127.0.0.1:{port}/ HTTP/1.1\r\n",
+                "GET http://127.0.0.1:{port}/ HTTP/1.1\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n",
+                "CONNECT 127.0.0.1:{port} HTTP/1.1\r\n",
+            ] {
+                let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+                let port = listener.local_addr().unwrap().port();
+                let start = start.replace("{port}", &port.to_string());
+                let proxy = token_proxy().await;
+                let mut client = TcpStream::connect(proxy.addr).await.unwrap();
+                client
+                    .write_all(
+                        format!("{start}Proxy-Authorization: Bearer test-marker-token\r\n{lines}\r\n")
+                            .as_bytes(),
+                    )
+                    .await
+                    .unwrap();
+                let reply = answer(&mut client).await;
+                assert!(
+                    reply.starts_with("HTTP/1.1 400 "),
+                    "{start:?} {lines:?}: {reply}"
+                );
+                let reached =
+                    tokio::time::timeout(Duration::from_millis(50), listener.accept()).await;
+                assert!(reached.is_err(), "{start:?} {lines:?} reached it");
+                proxy.shutdown();
+            }
+        }
+    }
+
+    /// A request line with a CR in it is refused as well.
+    #[tokio::test]
+    async fn a_request_line_with_a_stray_cr_is_refused() {
+        for start in [
+            "GET http://127.0.0.1:9/ HTTP/1.1\r\r\n",
+            "GET http://127.0.0.1:9/ HTTP/1.1\rX-Note: a\r\n",
+        ] {
+            let proxy = token_proxy().await;
+            let mut client = TcpStream::connect(proxy.addr).await.unwrap();
+            client
+                .write_all(
+                    format!("{start}Proxy-Authorization: Bearer test-marker-token\r\n\r\n")
+                        .as_bytes(),
+                )
+                .await
+                .unwrap();
+            let reply = answer(&mut client).await;
+            assert!(reply.starts_with("HTTP/1.1 400 "), "{start:?}: {reply}");
+            proxy.shutdown();
+        }
+    }
+
+    /// An ordinary request keeps its header lines as they were written, with either
+    /// line end.
+    #[tokio::test]
+    async fn an_ordinary_head_is_forwarded_as_it_was_written() {
+        const OK: &[u8] = b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok";
+        for end in ["\r\n", "\n"] {
+            let (port, seen) = recording_upstream(b"\r\n\r\n", OK).await;
+            let proxy = token_proxy().await;
+            let mut client = TcpStream::connect(proxy.addr).await.unwrap();
+            let request = [
+                &format!("GET http://127.0.0.1:{port}/v1?q=a HTTP/1.1"),
+                "Proxy-Authorization: Bearer test-marker-token",
+                "Accept: text/html, */*;q=0.8",
+                "X-Empty:",
+                "X-Time: 12:30:00 ",
+                "",
+                "",
+            ]
+            .join(end);
+            client.write_all(request.as_bytes()).await.unwrap();
+            let got = seen.await.unwrap();
+            assert_eq!(
+                got,
+                format!("GET /v1?q=a HTTP/1.1\r\nAccept: text/html, */*;q=0.8\r\nX-Empty:\r\nX-Time: 12:30:00 \r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\n\r\n"),
+                "{end:?}"
+            );
+            assert!(answer(&mut client).await.ends_with("ok"));
             proxy.shutdown();
         }
     }
