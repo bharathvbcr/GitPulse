@@ -658,6 +658,8 @@ released version needs a heading of the form `## [x.y.z] - YYYY-MM-DD` (or
   kept is listed under **Work → Overview**. The cleaner keeps such a worktree also when you
   start the run yourself, and lists it as skipped without using up the run's target limit.
   What you do to a worktree itself in the app is unchanged.
+  The cleaner's saved history stays within its size limit by dropping the oldest finished
+  runs, and one that is already larger opens again.
 - **Source builds use only a folder you set.** An installed Waylode builds DevCouncil and
   Manvi only from a folder you chose. To build from a checkout you already have, set
   `WAYLODE_DEVCOUNCIL_ROOT` or `WAYLODE_MANVI_ROOT` to it, or clone the source in the
@@ -1176,10 +1178,12 @@ released version needs a heading of the form `## [x.y.z] - YYYY-MM-DD` (or
   `wl best-of-n`, races can only be listed and compared.
 - **Contained sessions of Grok and raw shells protect more of `.git`.** Git's settings,
   the files they include, the hooks folder they name and the folders above them are
-  read-only. On macOS making repositories and worktrees inside the checkout is refused; on
-  Linux making worktrees is. To hold missing names on Linux, Waylode adds a few small files
-  to `.git`, which stay. `docs/SECURITY.md` lists what is protected on each platform and
+  read-only, and the checkout folder that holds them stays in place. On macOS making
+  repositories and worktrees inside the checkout is refused; on Linux making worktrees is.
+  To hold missing names on Linux, Waylode adds a few small files to `.git`, which stay. `docs/SECURITY.md` lists what is protected on each platform and
   what is not, including your own terminal.
+- **A Contained session does not start in a bare repository opened directly.** Open one of
+  its worktrees instead.
 - **Waylode notices nested repositories that a contained session left.** If the index,
   or the branch you go to, lists a new or changed one, Waylode does not run Git in that
   checkout until you trust the repository again. The prompt says how many there are and
@@ -1228,9 +1232,11 @@ released version needs a heading of the form `## [x.y.z] - YYYY-MM-DD` (or
   controlling other apps with AppleScript are refused. Other macOS services can still be
   reached; `docs/SECURITY.md` says what is not covered. Sign in to a command-line tool
   outside the contained session, or copy the address it prints.
-- **Contained sessions on Linux run without capabilities**, also when Waylode runs as root
-  on a server or in a container. Such a session cannot write files of another user unless
-  their permissions allow it, so run Waylode as the owner of the checkout.
+- **Contained sessions that Waylode wraps in bubblewrap on Linux (Grok, shells and custom
+  launchers) run without capabilities**, also when Waylode runs as root on a server or in a
+  container. Such a session cannot write files of another user unless their permissions
+  allow it, so run Waylode as the owner of the checkout. Claude Code, Codex and Antigravity
+  use their own sandboxes, and this does not apply to them.
 - **The sandbox proxy sets `Host` itself.** A plain HTTP request from a contained session or
   a container reaches its destination under the address the policy checked. A different
   `Host` set by hand has no effect. A request with a carriage return that ends no line, or
@@ -1243,6 +1249,7 @@ released version needs a heading of the form `## [x.y.z] - YYYY-MM-DD` (or
 - **A trusted folder does not cover what lies in a checkout Waylode cannot read.** When a
   checkout that had a contained session has no usable `HEAD` or `objects`, or a `.git`
   above a repository cannot be followed, the repositories below ask for their own approval.
+  For a worktree, Waylode also looks at the folders around its shared Git directory.
 - **On Windows, a repository's pointer files are not followed to a network share or a
   device.** A linked worktree, submodule or separate Git directory that is reached through a
   `\\server\share` or `\\wsl.localhost` path does not open. Use a drive letter or relative
