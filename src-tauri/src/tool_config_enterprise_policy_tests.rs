@@ -192,6 +192,14 @@ fn a_policy_may_forbid_what_needs_a_yes_and_may_not_give_it() {
         assert_eq!(auto_verify(), Ok(None));
         assert!(!manvi_steward_settings().claude_allowed);
         set_auto_verify(true).unwrap();
+        for no in [json!("false"), json!("no")] {
+            lock(
+                policy,
+                json!({ "auto_verify": no, "manvi_steward": { "claude_allowed": no } }),
+            );
+            assert_eq!(auto_verify(), Ok(Some(false)), "{no}");
+            assert!(!manvi_steward_settings().claude_allowed, "{no}");
+        }
         lock(policy, json!({ "auto_verify": false }));
         assert_eq!(auto_verify(), Ok(Some(false)));
         assert_eq!(on_disk(path).auto_verify, Some(true), "not written over");
