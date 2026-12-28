@@ -17,9 +17,9 @@
     "@bharathvbcr/devcouncil-contracts": {
       "owner": "DevCouncil",
       "version": "0.2.5",
-      "commit": "da38ade320a191bf91b9922f5f5e4ffc21dc5d15",
+      "commit": "0f40db7d9290ddb566f9099502103e0ebc7ca231",
       "tarball": "devcouncil-contracts-0.2.5.tgz",
-      "tarball_sha256": "b876f152a07b21b593d45833364451d9e981439af083de21afc8898b5f6a2687",
+      "tarball_sha256": "846540f2a525429b39e6e1a29fba74858c8435576c0825e76b2e1f98ed3e2af0",
       "checksums_sha256": "180d8b261e4992c97bf3d02881154074b756af2d6dcc7d57d2d1c3a93f7bf7a4",
       "files": {
         "contracts/README.md": {
