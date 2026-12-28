@@ -652,7 +652,10 @@ fn a_kickoff_starts_in_the_mode_the_app_decided_on_and_passes_its_warnings_on() 
     assert_eq!(result["spawn_outcome"], "spawn_requested", "{result}");
     assert_eq!(
         result["warnings"],
-        json!(["the person was told"]),
+        json!([
+            "The agent starts in 'ask', not in 'preapproved': that is the most it may have here.",
+            "the person was told"
+        ]),
         "{result}"
     );
     assert_eq!(requests.len(), 2);

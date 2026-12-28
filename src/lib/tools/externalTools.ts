@@ -169,7 +169,7 @@ export interface ToolConfigView {
     cursor_command_gate?: boolean;
     /** Whether races, campaigns and Codex threads are checked against other agents' work; absent is off. */
     launch_guard?: boolean;
-    /** What agents may start on their own; absent is off. Read with `agentStarts`. */
+    /** What agents may start on their own; absent holds them to the one that starts them, without limits. Read with `agentStarts`. */
     agent_starts?: AgentStartsBlock;
     /** Whether pull requests offer a review by Manvi; absent is off. */
     manvi_pr_review?: boolean;

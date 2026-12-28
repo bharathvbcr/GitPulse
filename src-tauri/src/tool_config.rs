@@ -5599,44 +5599,45 @@ pub fn save_confirmed(
     save_confirmed_from(config, None, confirm)
 }
 
-/// `cfg` as JSON with every block written out. The file leaves out a block that
-/// holds only defaults, and a block that is missing could not be compared field
-/// by field. A new block of settings belongs in this list.
+/// `cfg` as JSON with every block written out, each in the form it has in the
+/// file. The file leaves out a block that holds only defaults, and a block that
+/// is missing could not be compared field by field. Blocks with a writer of
+/// their own go through it: read back in another form, a value that follows the
+/// machine would become a fixed one. A new block of settings belongs in here.
 fn spelled_out(cfg: &ToolConfig) -> Result<serde_json::Map<String, serde_json::Value>, String> {
+    use serde_json::value::Serializer as ToJson;
     let failed = |e: serde_json::Error| format!("failed to compare the settings: {e}");
     let serde_json::Value::Object(mut all) = serde_json::to_value(cfg).map_err(failed)? else {
         return Err("failed to compare the settings: not an object".into());
     };
     macro_rules! blocks {
-        ($($name:ident),+ $(,)?) => {
+        ($($name:ident = $written:expr),+ $(,)?) => {
             $(if !all.contains_key(stringify!($name)) {
-                all.insert(
-                    stringify!($name).to_owned(),
-                    serde_json::to_value(&cfg.$name).map_err(failed)?,
-                );
+                all.insert(stringify!($name).to_owned(), $written.map_err(failed)?);
             })+
         };
     }
     blocks!(
-        agent_launch,
-        lappi,
-        commit_trailers,
-        ci_watch,
-        agent_starts,
-        review_gate,
-        features,
-        verify_status,
-        host_load,
-        host_load_thresholds,
-        turn_checkpoints,
-        host_load_leases,
-        host_load_idle,
-        host_load_sessions,
-        fleet_limits,
-        manvi_steward,
-        browser,
-        awake,
-        land_queue,
+        agent_launch = serde_json::to_value(&cfg.agent_launch),
+        lappi = serde_json::to_value(&cfg.lappi),
+        commit_trailers = serde_json::to_value(&cfg.commit_trailers),
+        ci_watch = serde_json::to_value(&cfg.ci_watch),
+        agent_starts = write_agent_starts(&cfg.agent_starts, ToJson),
+        review_gate = serde_json::to_value(&cfg.review_gate),
+        features = serde_json::to_value(&cfg.features),
+        verify_status = serde_json::to_value(&cfg.verify_status),
+        host_load = write_host_load(&cfg.host_load, ToJson),
+        host_load_thresholds = write_thresholds(&cfg.host_load_thresholds, ToJson),
+        host_load_disk_guard = write_disk_guard(&cfg.host_load_disk_guard, ToJson),
+        turn_checkpoints = serde_json::to_value(&cfg.turn_checkpoints),
+        host_load_leases = write_leases(&cfg.host_load_leases, ToJson),
+        host_load_idle = write_idle(&cfg.host_load_idle, ToJson),
+        host_load_sessions = serde_json::to_value(&cfg.host_load_sessions),
+        fleet_limits = write_fleet_limits(&cfg.fleet_limits, ToJson),
+        manvi_steward = serde_json::to_value(&cfg.manvi_steward),
+        browser = serde_json::to_value(&cfg.browser),
+        awake = serde_json::to_value(&cfg.awake),
+        land_queue = serde_json::to_value(&cfg.land_queue),
     );
     Ok(all)
 }
@@ -5691,11 +5692,15 @@ pub fn save_confirmed_from(
     base: Option<&ToolConfig>,
     confirm: &dyn Fn(&str, &str) -> bool,
 ) -> Result<PathBuf, String> {
-    let current = load().unwrap_or_default();
-    // Ask only about what the page changed, not about what its copy is behind on.
-    let asked = match base {
-        Some(base) => keep_unedited_values(config, base, &read_disk(&config_path()?)?)?,
-        None => config.clone(),
+    // Ask only about what the page changed: not about what its copy is behind on,
+    // nor about where an organization policy differs from the person's file.
+    let (current, asked) = match base {
+        Some(base) => {
+            let own = read_disk(&config_path()?)?;
+            let asked = keep_unedited_values(config, base, &own)?;
+            (own, asked)
+        }
+        None => (load().unwrap_or_default(), config.clone()),
     };
     confirm_executable_changes(&current, &asked, confirm)?;
     if !confirm_automatic_restack(
@@ -7755,6 +7760,44 @@ mod tests {
             assert_eq!(saved.agent_starts.per_minute, Some(3));
             assert_eq!(saved.agent_launch.max_live_runs, Some(4));
             assert_eq!(saved.agent_launch.command_deny_rules.len(), 1);
+        });
+    }
+
+    #[test]
+    fn comparing_settings_changes_none_of_them() {
+        let default = ToolConfig::default();
+        assert_eq!(
+            keep_unedited_values(&default, &default, &default).unwrap(),
+            default
+        );
+        with_temp_config(|path| {
+            write_raw(path, r#"{"version":1}"#);
+            let base = load().unwrap();
+            let mut next = base.clone();
+            next.cursor_command_gate = true;
+            save_confirmed_from(&next, Some(&base), &|_, _| true).unwrap();
+            // The disk limits still follow the machine: none was written down.
+            assert!(read_disk(path).unwrap().host_load_thresholds.disk_auto);
+            let stored: serde_json::Value =
+                serde_json::from_str(&std::fs::read_to_string(path).unwrap()).unwrap();
+            assert!(stored.get("host_load_thresholds").is_none(), "{stored}");
+        });
+    }
+
+    #[test]
+    fn a_page_that_changes_one_field_of_a_block_written_sparsely_keeps_the_others() {
+        with_temp_config(|path| {
+            write_raw(path, r#"{"version":1}"#);
+            let base = load().unwrap();
+            write_raw(path, r#"{"version":1,"host_load_leases":{"mode":"off"}}"#);
+            let own = read_disk(path).unwrap();
+            let mut next = base.clone();
+            next.host_load_leases.slots += 1;
+            save_confirmed_from(&next, Some(&base), &|_, _| true).unwrap();
+            let saved = read_disk(path).unwrap().host_load_leases;
+            assert_eq!(saved.slots, next.host_load_leases.slots);
+            assert_eq!(saved.mode, own.host_load_leases.mode);
+            assert_ne!(saved.mode, base.host_load_leases.mode, "it was turned off");
         });
     }
 

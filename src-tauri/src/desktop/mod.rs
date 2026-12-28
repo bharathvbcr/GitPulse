@@ -1284,8 +1284,8 @@ fn decide_kickoff<R: Runtime>(
                 caller
             }
             Err(why) if hold => return Err(format!("{}: {why}", agent_start::DENIED)),
-            // A tab closed since, or one in another repository, could always
-            // start a kickoff; only a held one must show who it is.
+            // A tab closed since could always start a kickoff; only a held one
+            // must show who it is.
             Err(_) => Caller::default(),
         }
     } else {
@@ -3204,6 +3204,27 @@ mod tests {
         assert_eq!((kickoffs.len(), told.len()), (1, 0));
         assert_eq!(kickoffs[0]["permission_mode"], "inspect");
         assert_eq!(kickoffs[0]["hold_mode"], true);
+
+        // A session of another repository is known all the same, and held.
+        let elsewhere = crate::codeintel::tests::repo_with_one_generation();
+        crate::test_support::trust_repo(elsewhere.path());
+        let terminals = bench.app.state::<crate::terminal::TerminalSessions>();
+        let guest = "term-90006-1";
+        let guest_token = terminals
+            .orchestration()
+            .register_test_parent(guest, elsewhere.path());
+        terminals
+            .orchestration()
+            .set_session_launch_mode(guest, Some("inspect".into()));
+        let from_there = Some((guest, guest_token.as_str()));
+        bench
+            .ask(Some("terminal"), "kickoff:inspect", from_there)
+            .unwrap();
+        assert_eq!(bench.drained().0.len(), 1);
+        let refused = bench
+            .ask(Some("terminal"), "kickoff:ask", from_there)
+            .unwrap_err();
+        assert!(refused.contains("'inspect' at most"), "{refused}");
 
         // Nobody it can name counts as ask, and a credential has to be right.
         let refused = bench

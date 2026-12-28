@@ -4100,19 +4100,28 @@ fn authorize_caller(
 }
 
 /// The terminal session a kickoff says asked for it, once its token is checked.
+/// The session may belong to another repository than the one it starts an agent
+/// in: this is about who asks and what they may do, not about access to a child.
 pub(crate) fn kickoff_caller(
     state: &TerminalSessions,
     repo_path: &str,
     caller_session_id: Option<&str>,
     caller_token: Option<&str>,
 ) -> Result<crate::agent_start::Caller, String> {
-    let repo_buf = canonical_trusted_repo(repo_path)?;
+    canonical_trusted_repo(repo_path)?;
+    let own_repo = {
+        let inner = state.orchestration.lock();
+        caller_session_id
+            .and_then(|id| inner.sessions.get(id))
+            .map(|record| record.repo_path.clone())
+            .unwrap_or_default()
+    };
     let caller = authorize_caller(
         &state.orchestration,
         caller_session_id,
         caller_token,
         None,
-        &repo_buf.to_string_lossy(),
+        &own_repo,
     )?;
     Ok(session_caller(state, caller.parent_key()))
 }
