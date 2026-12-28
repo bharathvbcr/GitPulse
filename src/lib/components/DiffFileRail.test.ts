@@ -10,6 +10,7 @@ import DiffHistoryGraph from "./DiffHistoryGraph.svelte";
 import CommitGraphRail from "./CommitGraphRail.svelte";
 import { filterStore } from "../stores/filterStore";
 import { graphStore } from "../stores/graphStore";
+import { keymapStore } from "../stores/keymapStore";
 import { buildFileRail, type RailInput } from "../diff/fileRail";
 import type { VisualCommitRow } from "../canvas/GraphRenderer";
 
@@ -243,8 +244,16 @@ describe("DiffViewer wiring", () => {
   });
 
   it("toggles the History tab with ⌥H by physical key", () => {
-    // Option+H types "˙" on macOS; matching `event.key` would never fire there.
-    expect(source).toContain('event.code === "KeyH"');
+    // Option+H types "˙" on macOS; keymapStore resolves Alt chords by physical event.code.
+    expect(source).toContain('case "diff.toggle_history":');
+    expect(source).toContain("toggleHistory();");
+    expect(
+      keymapStore.resolve(
+        { key: "˙", code: "KeyH", altKey: true, ctrlKey: false, metaKey: false, shiftKey: false },
+        "diff",
+        true,
+      ),
+    ).toEqual({ kind: "action", action: "diff.toggle_history" });
   });
 });
 
