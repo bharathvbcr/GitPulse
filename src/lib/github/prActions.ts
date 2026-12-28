@@ -102,6 +102,8 @@ export interface PrActionContext {
   /** The detail the reader looked at, for a review or merge. */
   pr?: PullRequestDetail | null;
   headBranch?: string | null;
+  /** For a create: the branch as GitHub's compare page names it, when that is known. */
+  compareHead?: string | null;
   /**
    * For a create from a branch that tracks no existing remote branch: pushes it, once
    * the person has confirmed. Resolves false when the push did not happen, which
@@ -180,7 +182,7 @@ export async function confirmAndRunPrAction(
     return result;
   } catch (error) {
     harnessStore.recordAction({ repoPath, kind: `pr-${action.kind}`, label, ok: false });
-    throw explainRefusal(error, changePage(repository, action.kind === "create" ? { ...action, head: context.headBranch } : action));
+    throw explainRefusal(error, changePage(repository, action.kind === "create" ? { ...action, head: context.compareHead } : action));
   } finally {
     // Merged, closed or created: every reader of the shared GitHub context
     // (Work, the GitHub panel, the MANVI panel) must see it, not a read taken

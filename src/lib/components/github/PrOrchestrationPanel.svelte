@@ -237,7 +237,7 @@
       if (res.refusal?.code === "manvi_refused") {
         const number = res.refusal.pr_number;
         offerPage(executeTarget && number ? changePage(executeTarget.repository, { kind: "merge", number }) : null);
-        res.refusal.message = MANVI_REFUSED;
+        res.refusal.message = `${MANVI_REFUSED}\n\n${res.refusal.message}`;
       }
       executeResult = res;
       if (res.ok) {

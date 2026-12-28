@@ -6,7 +6,7 @@ import { get } from "svelte/store";
 import { describe, expect, it } from "vitest";
 import { IpcError } from "../ipc/invoke";
 import { toastStore } from "../stores/toastStore";
-import { changePage, explainRefusal, MANVI_REFUSED } from "./manviRefusal";
+import { changePage, compareRef, explainRefusal, MANVI_REFUSED } from "./manviRefusal";
 
 const text = "Blocked by the MANVI harness [command.not_allowed/hard]: gh pr create is not allowed";
 const named = { kind: "unclassified", message: text, detail: { manvi_rule: "command.not_allowed" } };
@@ -15,7 +15,7 @@ describe("a change Manvi refuses", () => {
   it("is explained, with a button to the page", () => {
     for (const error of [named, new IpcError("unclassified", text, named.detail)]) {
       const told = explainRefusal(error, "https://github.com/o/r/pull/7") as IpcError;
-      expect([told.message, told.kind, told.detail]).toEqual([MANVI_REFUSED, "unclassified", named.detail]);
+      expect([told.message, told.kind, told.detail]).toEqual([`${MANVI_REFUSED}\n\n${text}`, "unclassified", named.detail]);
     }
     const toasts = get(toastStore);
     expect(toasts.map((t) => [t.message, t.action?.label])).toEqual([[MANVI_REFUSED, "Open on GitHub"]]);
@@ -42,11 +42,26 @@ describe("a change Manvi refuses", () => {
     expect(changePage("o/r", { kind: "create", base: "main" })).toBeNull();
   });
 
+  it("names a fork's branch with its owner, and offers no compare page where the owner is unknown", () => {
+    const remote = (name: string, owner: string, selected: boolean) => ({ name, owner, selected, host: "github.com", repo: "r" });
+    const fork = [remote("origin", "me", false), remote("upstream", "o", true)];
+    expect(changePage("o/r", { kind: "create", base: "main", head: compareRef("feat", fork) })).toBe(
+      "https://github.com/o/r/compare/main...me%3Afeat?expand=1",
+    );
+    expect(compareRef("feat", undefined)).toBe("feat");
+    const unnamed = [remote("mine", "me", false), remote("upstream", "o", true)];
+    expect(changePage("o/r", { kind: "create", base: "main", head: compareRef("feat", unnamed) })).toBeNull();
+    const read = (file: string) => readFileSync(new URL(file, import.meta.url), "utf8");
+    expect(read("../components/github/PullRequestCreate.svelte")).toContain("compareHead: compareRef(branch, remotes)");
+    expect(read("../components/CodeStackViewer.svelte")).toContain("compareRef(item.branch, stackPrRemotes)");
+    expect(read("../components/GitHubPanel.svelte")).toContain("remotes={ctx.remotes}");
+  });
+
   it("is explained wherever Waylode sends one", () => {
     const read = (file: string) => readFileSync(new URL(file, import.meta.url), "utf8");
     expect(read("./prActions.ts").match(/explainRefusal\(/g)).toHaveLength(2);
     expect(read("../stores/repoStore.ts")).toContain("explainRefusal(error, changePage(target.repository, { kind: \"issue\" }))");
     expect(read("../components/CodeStackViewer.svelte")).toContain("explainRefusal(error, ");
-    expect(read("../components/github/PrOrchestrationPanel.svelte")).toContain('res.refusal?.code === "manvi_refused"');
+    expect(read("../components/github/PrOrchestrationPanel.svelte")).toContain("res.refusal.message = `${MANVI_REFUSED}\\n\\n${res.refusal.message}`");
   });
 });

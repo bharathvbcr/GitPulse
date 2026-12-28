@@ -61,7 +61,7 @@
     upsertStackNavigationBody,
     type StackPrPlan,
   } from "../stack/submitStack";
-  import { changePage, explainRefusal } from "../github/manviRefusal";
+  import { changePage, compareRef, explainRefusal } from "../github/manviRefusal";
   import { invalidateGitHubContext, readGitHubContext } from "../ipc/githubContext";
   import type { GitHubContext, GitHubWriteTarget, PrAction, PullRequestDetail } from "../github/types";
   import { elsewhereNotice, readWriteTarget, repositoryRef } from "../github/prActions";
@@ -159,6 +159,7 @@
   let stackPrPlan = $state<StackPrPlan | null>(null);
   /** Where the plan's pull requests go; its actions go nowhere else. */
   let stackPrTarget = $state<GitHubWriteTarget | null>(null);
+  let stackPrRemotes: GitHubContext["remotes"];
   /** The pull requests this preview has opened, so that running it again after a failure doesn't open them twice. */
   let stackPrCreated = new Map<string, { number: number; url: string }>();
   let stackPrTitles = $state<Record<string, string>>({});
@@ -186,6 +187,7 @@
         // retargeted in this one.
         if (!ctx.owner || repositoryRef(ctx.host, ctx.owner, ctx.repo) !== target?.repository) target = null;
         existingPrs = ctx.pull_requests ?? [];
+        stackPrRemotes = ctx.remotes;
         submitReadNote = stackReadNote(ctx);
       } catch (error) {
         target = null;
@@ -212,7 +214,7 @@
   }
 
   /** Sends one pull-request action of a sync. The preview the person ran it from named it. */
-  async function sendPrAction(repoPath: string, repository: string, action: PrAction, label: string, head?: string): Promise<string> {
+  async function sendPrAction(repoPath: string, repository: string, action: PrAction, label: string, head?: string | null): Promise<string> {
     const kind = `pr-${action.kind}`;
     try {
       const res = await invoke<Guarded<string>>("cmd_github_pr_action", { repoPath, action, repository });
@@ -275,7 +277,7 @@
             base: item.baseBranch,
             draft: stackPrDraft,
           };
-          const output = await sendPrAction(repoPath, repository, action, `pr create ${item.branch} -> ${item.baseBranch}`, item.branch);
+          const output = await sendPrAction(repoPath, repository, action, `pr create ${item.branch} -> ${item.baseBranch}`, compareRef(item.branch, stackPrRemotes));
           const pr = createdPullRequest(output);
           if (pr) created.set(item.branch, pr);
           createdCount += 1;

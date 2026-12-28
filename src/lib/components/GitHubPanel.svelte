@@ -1847,6 +1847,7 @@
               repository={repositoryRef(ctx.host, ctx.owner, ctx.repo)}
               headBranch={currentBranch}
               unpublished={currentUnpublished}
+              remotes={ctx.remotes}
               defaultBase={$repoStore.defaultBranch ?? "main"}
               onCreated={(message) => { creatingPr = false; void reloadThenNotice(message); }}
               onCancel={() => (creatingPr = false)}
