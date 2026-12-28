@@ -2443,13 +2443,97 @@ tool_args! {
 
 const LAND_PROPOSAL_ACTIONS: &[&str] = &["list", "read", "decide", "drop", "land"];
 const LAND_PROPOSAL_ORIGINS: &[&str] = &["human", "model", "cache"];
-const LAND_PROPOSAL_CHOICES: &[&str] = &["accept_proposal", "ours", "theirs"];
+const LAND_PROPOSAL_CHOICES: &[&str] = &["accept_proposal", "ours", "theirs", "content", "chunks"];
+const LAND_PROPOSAL_CHUNK_CHOICES: &[&str] = &[
+    "accept_ours",
+    "accept_theirs",
+    "accept_both_ours_first",
+    "accept_both_theirs_first",
+    "custom",
+];
+
+tool_args! {
+    struct ResolveConflictRevisionArg {
+        file_path: String = Spec::bytes("Repo-relative conflicted file path", 1, 1024),
+        revision: String = Spec::bytes(
+            "Revision token returned by waylode_resolve_conflicts preview mode",
+            1,
+            128,
+        ),
+    }
+}
+
+tool_args! {
+    struct ResolveConflictsArgs {
+        repo_path: String = repo_spec(),
+        apply: Option<bool> = Spec::flag(
+            "When false (default), previews deterministic Tier 1 / Tier 2 resolution and returns revision tokens without modifying the working tree or index. When true, writes and stages verified marker-free resolutions only if expected_revisions match and harness policy allows every write.",
+        ),
+        file_path: Option<String> = Spec::bytes(
+            "Optional repo-relative conflicted file path to target; when omitted, evaluates all conflicted files in the worktree",
+            1,
+            1024,
+        ),
+        expected_revisions: Option<Vec<ResolveConflictRevisionArg>> = Spec::ObjArray {
+            desc: "Optimistic-concurrency revision tokens from preview mode; required for every auto-resolvable file when apply is true",
+            min_items: 0,
+            max_items: 512,
+            item: ResolveConflictRevisionArg::object_schema,
+        },
+    }
+}
+
+tool_args! {
+    struct LandProposalChunkArg {
+        choice: String = Spec::one_of(
+            "Per-chunk resolution choice: 'accept_ours', 'accept_theirs', 'accept_both_ours_first', 'accept_both_theirs_first', or 'custom'",
+            LAND_PROPOSAL_CHUNK_CHOICES,
+        ),
+        custom: Option<String> = Spec::bytes(
+            "Custom replacement text when choice is 'custom'",
+            0,
+            crate::engine::land_proposals::MAX_PROPOSAL_FILE_BYTES,
+        ),
+    }
+}
+
+tool_args! {
+    struct CommitSessionContextArg {
+        session_id: String = Spec::bytes("Agent or user session identifier", 1, 256),
+        actor_kind: Option<String> = Spec::bytes(
+            "Actor kind (e.g. 'claude', 'codex', 'cursor', 'user', 'mcp')",
+            1,
+            128,
+        ),
+        transcript_path: Option<String> = Spec::bytes(
+            "Optional local transcript file path for provenance notes",
+            1,
+            1024,
+        ),
+        summary: Option<String> = Spec::chars(
+            "Optional short summary of the session episode",
+            1,
+            1024,
+        ),
+    }
+}
+
+impl From<CommitSessionContextArg> for crate::engine::git_writer::CommitSessionContext {
+    fn from(arg: CommitSessionContextArg) -> Self {
+        Self {
+            session_id: arg.session_id,
+            actor_kind: arg.actor_kind.unwrap_or_default(),
+            transcript_path: arg.transcript_path,
+            summary: arg.summary,
+        }
+    }
+}
 
 tool_args! {
     struct LandProposalResolutionArg {
         file_path: String = Spec::bytes("Repo-relative conflicted file path", 1, 1024),
         choice: String = Spec::one_of(
-            "Resolution choice: 'accept_proposal', 'ours', or 'theirs'",
+            "Resolution choice: 'accept_proposal', 'ours', 'theirs', 'content', or 'chunks'",
             LAND_PROPOSAL_CHOICES,
         ),
         revision: Option<String> = Spec::bytes(
@@ -2457,6 +2541,17 @@ tool_args! {
             1,
             128,
         ),
+        content: Option<String> = Spec::bytes(
+            "Full merged UTF-8 file content when choice is 'content' (bounded by MAX_PROPOSAL_FILE_BYTES)",
+            0,
+            crate::engine::land_proposals::MAX_PROPOSAL_FILE_BYTES,
+        ),
+        chunks: Option<Vec<LandProposalChunkArg>> = Spec::ObjArray {
+            desc: "Ordered per-chunk resolution choices when choice is 'chunks'",
+            min_items: 1,
+            max_items: 4096,
+            item: LandProposalChunkArg::object_schema,
+        },
         hold_reason: Option<String> = Spec::bytes(
             "Optional non-empty hold reason; any held file blocks landing",
             1,
@@ -2541,6 +2636,14 @@ tool_args! {
             1,
             4096,
         ),
+        session: Option<CommitSessionContextArg> = Spec::Obj {
+            desc: "Optional originating session provenance recorded as commit trailers/notes on action 'land'",
+            schema: CommitSessionContextArg::object_schema,
+        },
+        resolver_session: Option<CommitSessionContextArg> = Spec::Obj {
+            desc: "Optional conflict-resolver session provenance recorded as commit trailers/notes on action 'land'",
+            schema: CommitSessionContextArg::object_schema,
+        },
         origin: Option<String> = Spec::one_of(
             "Resolution origin for action 'decide': 'human', 'model', or 'cache'",
             LAND_PROPOSAL_ORIGINS,
@@ -5713,6 +5816,31 @@ fn build_tools() -> Vec<Value> {
             }),
             false,
         ),
+        mutating_tool(
+            "waylode_resolve_conflicts",
+            "Preview or apply deterministic Tier 1 / Tier 2 conflict resolution",
+            "Runs 100% local-first deterministic conflict resolution (Tier 1 imports/manifests/lockfiles and Tier 2 DevMap symbol-disjoint edits) with zero LLM calls. Preview mode (apply: false, default) returns per-file verdicts, tiers, and revision tokens without modifying the working tree or index. Apply mode (apply: true) verifies every eligible file's revision token against expected_revisions and writes/stages only verified marker-free files under repository trust and harness file/command policy gating.",
+            ResolveConflictsArgs::properties(),
+            &ResolveConflictsArgs::required(),
+            json!({
+                "type": "object",
+                "properties": {
+                    "ok": { "type": "boolean" },
+                    "repo_path": { "type": "string" },
+                    "apply": { "type": "boolean" },
+                    "total_conflicted": { "type": "integer", "minimum": 0 },
+                    "resolved_count": { "type": "integer", "minimum": 0 },
+                    "applied_count": { "type": "integer", "minimum": 0 },
+                    "unresolved_count": { "type": "integer", "minimum": 0 },
+                    "stopped_on_error": { "type": ["string", "null"] },
+                    "policy": { "type": ["object", "null"] },
+                    "files": { "type": "array" },
+                    "error": { "type": ["string", "null"] }
+                },
+                "required": ["ok", "repo_path", "apply", "total_conflicted", "resolved_count", "applied_count", "unresolved_count", "files"]
+            }),
+            false,
+        ),
         tool(
             "waylode_stack_info",
             "Inspect stacked branch hierarchy and restack status",
@@ -6343,7 +6471,7 @@ fn discover_result(modern: bool) -> Value {
             json!({
                 "supportedVersions": [PROTOCOL_VERSION],
                 "capabilities": capabilities(),
-                "instructions": "Waylode control plane (105 canonical tools listed by default: 92 waylode_* + 13 devmap_*, and five waylode_thread_* once delegation is on; set WAYLODE_MCP_NO_DEVMAP=1 when standalone `devmap mcp` is loaded). Read tools (readOnlyHint: true) never mutate git or task state: waylode_insights, waylode_sessions, waylode_status, waylode_active_changes, waylode_collision_risk, waylode_merge_conflicts, waylode_merge_queue_plan, waylode_change_context, waylode_ledger_events, waylode_turn_checkpoints, waylode_task_view, waylode_list_tasks, waylode_get_task, waylode_terminal_list, waylode_terminal_wait, waylode_terminal_read, waylode_thread_status, waylode_thread_wait, waylode_worktree_inbox, waylode_inbox_read, waylode_agent_peers, waylode_agent_peek, waylode_agent_status, waylode_worktree_radar, waylode_campaign_audit, waylode_host_load, waylode_awake_status, waylode_stack_info, waylode_stack_restack (a proposal; the person restacks), waylode_codeintel_*, waylode_provenance, waylode_landed, waylode_pr_list, waylode_pr_view, waylode_pr_checks, waylode_pr_preflight, waylode_pr_order, waylode_pr_triage, waylode_pr_list_refs, waylode_pr_cluster, waylode_pr_plan_dry_run, waylode_best_of_n_list, waylode_best_of_n_compare (a person starts and decides races in Waylode), and devmap_*. Writes are policy-gated (repository trust + harness::guard_command) across: task board (waylode_add_task, waylode_import_tasks, waylode_set_task_symbols, waylode_complete_task, waylode_delete_task, waylode_merge_tasks), worktrees & landing/stacks/checkpoints (waylode_worktree_create, waylode_worktree_switch, waylode_worktree_isolate, waylode_worktree_prune, waylode_worktree_merge, waylode_worktree_merge_batch, waylode_worktree_commit, waylode_worktree_claim, waylode_worktree_release, waylode_worktree_send_message, waylode_worktree_overlay_sync, waylode_land_proposals, waylode_checkpoint_restore), pull requests (waylode_pr_create, waylode_pr_review, waylode_pr_merge, waylode_pr_sync, waylode_pr_execute_plan), inbox/A2A/handoffs/claims/kickoff (waylode_inbox_post, waylode_inbox_withdraw, waylode_inbox_answer, waylode_kickoff_agent, waylode_agent_register, waylode_agent_deregister, waylode_agent_send, waylode_agent_inbox, waylode_agent_wait, waylode_agent_handoff, waylode_agent_result, waylode_claim_transfer), and desktop terminal/browser/teardown (waylode_browser_open, waylode_terminal_spawn, waylode_terminal_exec, waylode_terminal_open_file, waylode_terminal_send, waylode_terminal_close, waylode_session_teardown), and work a Mavi thread hands to other Mavi threads (waylode_thread_delegate, waylode_thread_message, waylode_thread_stop; from a Mavi thread only, and results arrive on their own, so do not poll; the waylode_thread_* tools are listed and accepted only once the person turns on the delegation tool family (\"mcp\": {\"delegation\": true} in tools.json), which starts off). Host Keep Awake on macOS (waylode_awake_session) is a host-wide write with no repository-trust gate: it reaches only the running app's own session over its mailbox, and it is refused until the person turns on the awake tool family (\"mcp\": {\"awake\": true} in tools.json), which starts off. Start with waylode_insights and waylode_host_load before fanning out parallel lanes; use waylode_change_context, waylode_collision_risk, waylode_merge_queue_plan, waylode_worktree_claim, waylode_worktree_radar, and waylode_agent_* / waylode_claim_transfer for multi-agent coordination; land cleanly with waylode_worktree_commit, waylode_worktree_merge_batch, waylode_land_proposals, waylode_stack_restack, waylode_pr_preflight, waylode_pr_order, waylode_pr_sync, waylode_pr_cluster, waylode_pr_plan_dry_run, waylode_pr_execute_plan, and waylode_pr_merge; wrap up with waylode_agent_deregister, waylode_worktree_release, waylode_session_teardown, and waylode_complete_task. Views are also addressable as waylode://<facet>{+repo_path} resources; waylode://server/manifest describes the full catalog. Pass absolute repo_path on every repository-scoped call.",
+                "instructions": "Waylode control plane (106 canonical tools listed by default: 93 waylode_* + 13 devmap_*, and five waylode_thread_* once delegation is on; set WAYLODE_MCP_NO_DEVMAP=1 when standalone `devmap mcp` is loaded). Read tools (readOnlyHint: true) never mutate git or task state: waylode_insights, waylode_sessions, waylode_status, waylode_active_changes, waylode_collision_risk, waylode_merge_conflicts, waylode_merge_queue_plan, waylode_change_context, waylode_ledger_events, waylode_turn_checkpoints, waylode_task_view, waylode_list_tasks, waylode_get_task, waylode_terminal_list, waylode_terminal_wait, waylode_terminal_read, waylode_thread_status, waylode_thread_wait, waylode_worktree_inbox, waylode_inbox_read, waylode_agent_peers, waylode_agent_peek, waylode_agent_status, waylode_worktree_radar, waylode_campaign_audit, waylode_host_load, waylode_awake_status, waylode_stack_info, waylode_stack_restack (a proposal; the person restacks), waylode_codeintel_*, waylode_provenance, waylode_landed, waylode_pr_list, waylode_pr_view, waylode_pr_checks, waylode_pr_preflight, waylode_pr_order, waylode_pr_triage, waylode_pr_list_refs, waylode_pr_cluster, waylode_pr_plan_dry_run, waylode_best_of_n_list, waylode_best_of_n_compare (a person starts and decides races in Waylode), and devmap_*. Writes are policy-gated (repository trust + harness::guard_command) across: task board (waylode_add_task, waylode_import_tasks, waylode_set_task_symbols, waylode_complete_task, waylode_delete_task, waylode_merge_tasks), worktrees & landing/stacks/checkpoints (waylode_worktree_create, waylode_worktree_switch, waylode_worktree_isolate, waylode_worktree_prune, waylode_worktree_merge, waylode_worktree_merge_batch, waylode_worktree_commit, waylode_worktree_claim, waylode_worktree_release, waylode_worktree_send_message, waylode_worktree_overlay_sync, waylode_land_proposals, waylode_resolve_conflicts, waylode_checkpoint_restore), pull requests (waylode_pr_create, waylode_pr_review, waylode_pr_merge, waylode_pr_sync, waylode_pr_execute_plan), inbox/A2A/handoffs/claims/kickoff (waylode_inbox_post, waylode_inbox_withdraw, waylode_inbox_answer, waylode_kickoff_agent, waylode_agent_register, waylode_agent_deregister, waylode_agent_send, waylode_agent_inbox, waylode_agent_wait, waylode_agent_handoff, waylode_agent_result, waylode_claim_transfer), and desktop terminal/browser/teardown (waylode_browser_open, waylode_terminal_spawn, waylode_terminal_exec, waylode_terminal_open_file, waylode_terminal_send, waylode_terminal_close, waylode_session_teardown), and work a Mavi thread hands to other Mavi threads (waylode_thread_delegate, waylode_thread_message, waylode_thread_stop; from a Mavi thread only, and results arrive on their own, so do not poll; the waylode_thread_* tools are listed and accepted only once the person turns on the delegation tool family (\"mcp\": {\"delegation\": true} in tools.json), which starts off). Host Keep Awake on macOS (waylode_awake_session) is a host-wide write with no repository-trust gate: it reaches only the running app's own session over its mailbox, and it is refused until the person turns on the awake tool family (\"mcp\": {\"awake\": true} in tools.json), which starts off. Start with waylode_insights and waylode_host_load before fanning out parallel lanes; use waylode_change_context, waylode_collision_risk, waylode_merge_queue_plan, waylode_worktree_claim, waylode_worktree_radar, and waylode_agent_* / waylode_claim_transfer for multi-agent coordination; land cleanly with waylode_worktree_commit, waylode_worktree_merge_batch, waylode_land_proposals, waylode_resolve_conflicts, waylode_stack_restack, waylode_pr_preflight, waylode_pr_order, waylode_pr_sync, waylode_pr_cluster, waylode_pr_plan_dry_run, waylode_pr_execute_plan, and waylode_pr_merge; wrap up with waylode_agent_deregister, waylode_worktree_release, waylode_session_teardown, and waylode_complete_task. Views are also addressable as waylode://<facet>{+repo_path} resources; waylode://server/manifest describes the full catalog. Pass absolute repo_path on every repository-scoped call.",
             }),
         ),
         DISCOVER_TTL_MS,
@@ -8628,6 +8756,7 @@ pub(crate) fn handle_tool_call(requested: &str, arguments: &Value) -> Result<Val
         "waylode_worktree_merge_batch" => handle_worktree_merge_batch(parse(name, arguments)?),
         "waylode_merge_queue_plan" => handle_merge_queue_plan(parse(name, arguments)?),
         "waylode_land_proposals" => handle_land_proposals(parse(name, arguments)?),
+        "waylode_resolve_conflicts" => handle_resolve_conflicts(parse(name, arguments)?),
         "waylode_stack_info" => handle_stack_info(parse(name, arguments)?),
         "waylode_stack_restack" => handle_stack_restack(parse(name, arguments)?),
         "waylode_checkpoint_restore" => handle_checkpoint_restore(parse(name, arguments)?),
@@ -10536,8 +10665,7 @@ fn handle_land_proposals(a: LandProposalsArgs) -> Result<Value, String> {
         }
         "land" => {
             use crate::diff::conflict_session::{
-                build_proposal_tree_for_landing, BuildProposalTreeRequest, ConflictFileChoice,
-                ProposalFileResolution, ProposalResolutionChoice,
+                build_proposal_tree_for_landing, BuildProposalTreeRequest,
             };
             use crate::engine::land_queue::{
                 global_land_queue, LandError, ResolvedProposalLandRequest,
@@ -10595,23 +10723,31 @@ fn handle_land_proposals(a: LandProposalsArgs) -> Result<Value, String> {
             let mut choice_by_path: HashMap<String, (&str, Option<String>)> =
                 HashMap::with_capacity(resolution_args.len());
             for item in &resolution_args {
-                let choice = match item.choice.as_str() {
-                    "accept_proposal" => ProposalResolutionChoice::AcceptProposal,
-                    "ours" => ProposalResolutionChoice::SessionChoice(ConflictFileChoice::Ours),
-                    "theirs" => ProposalResolutionChoice::SessionChoice(ConflictFileChoice::Theirs),
-                    other => {
-                        return Err(format!("unsupported proposal resolution choice {other:?}"))
-                    }
+                let svc_input = crate::engine::conflict_service::ProposalResolutionInput {
+                    file_path: item.file_path.clone(),
+                    choice: item.choice.clone(),
+                    revision: item.revision.clone(),
+                    content: item.content.clone(),
+                    chunks: item.chunks.as_ref().map(|chunks| {
+                        chunks
+                            .iter()
+                            .map(
+                                |c| crate::engine::conflict_service::ProposalChunkChoiceInput {
+                                    choice: c.choice.clone(),
+                                    custom: c.custom.clone(),
+                                },
+                            )
+                            .collect()
+                    }),
+                    hold_reason: item.hold_reason.clone(),
                 };
+                parsed_resolutions.push(
+                    crate::engine::conflict_service::parse_proposal_resolution_input(&svc_input)?,
+                );
                 choice_by_path.insert(
                     item.file_path.clone(),
                     (item.choice.as_str(), item.hold_reason.clone()),
                 );
-                parsed_resolutions.push(ProposalFileResolution {
-                    file_path: item.file_path.clone(),
-                    revision: item.revision.clone(),
-                    choice,
-                });
             }
 
             let built = build_proposal_tree_for_landing(
@@ -10648,7 +10784,10 @@ fn handle_land_proposals(a: LandProposalsArgs) -> Result<Value, String> {
                             lp::ResolutionOrigin::Model,
                             "held for manual review",
                         )
-                    } else if matches!(entry.map(|(c, _)| *c), Some("ours" | "theirs")) {
+                    } else if matches!(
+                        entry.map(|(c, _)| *c),
+                        Some("ours" | "theirs" | "content" | "chunks")
+                    ) {
                         lp::FileResolutionVerdict::resolved_by_rule(key, None, None)
                     } else {
                         lp::FileResolutionVerdict::proposed_by_model(key, None, None)
@@ -10704,8 +10843,8 @@ fn handle_land_proposals(a: LandProposalsArgs) -> Result<Value, String> {
                 resolver,
                 requested_by,
                 commit_message: a.commit_message,
-                session: None,
-                resolver_session: None,
+                session: a.session.map(Into::into),
+                resolver_session: a.resolver_session.map(Into::into),
                 route,
                 cancel: None,
             }) {
@@ -10746,6 +10885,52 @@ fn handle_land_proposals(a: LandProposalsArgs) -> Result<Value, String> {
         }
         other => Err(format!("unsupported land_proposals action {other:?}")),
     }
+}
+
+fn handle_resolve_conflicts(a: ResolveConflictsArgs) -> Result<Value, String> {
+    use crate::engine::conflict_service::{
+        auto_resolve_conflicts_with_gate, AutoResolveAllRequest, AutoResolveBatchFileInput,
+    };
+
+    crate::repository_trust::require(std::path::Path::new(&a.repo_path))
+        .map_err(CommandError::into_message)?;
+    let apply = a.apply.unwrap_or(false);
+    let route = HostRoute::tool(McpTool::ResolveConflicts, false);
+    let req = AutoResolveAllRequest {
+        apply,
+        expected_revisions: a
+            .expected_revisions
+            .unwrap_or_default()
+            .into_iter()
+            .map(|r| AutoResolveBatchFileInput {
+                file_path: r.file_path,
+                revision: r.revision,
+            })
+            .collect(),
+    };
+    let outcome = auto_resolve_conflicts_with_gate(
+        &a.repo_path,
+        &req,
+        a.file_path.as_deref(),
+        |file, op| crate::harness::guard_file(&a.repo_path, file, op),
+        |argv| route.guard(&a.repo_path, argv),
+    )
+    .map_err(CommandError::into_message)?;
+
+    let ok = outcome.stopped_on_error.is_none();
+    Ok(json!({
+        "ok": ok,
+        "repo_path": a.repo_path,
+        "apply": outcome.apply,
+        "total_conflicted": outcome.total_conflicted,
+        "resolved_count": outcome.resolved_count,
+        "applied_count": outcome.applied_count,
+        "unresolved_count": outcome.unresolved_count,
+        "stopped_on_error": outcome.stopped_on_error,
+        "policy": outcome.policy,
+        "files": outcome.files,
+        "error": outcome.stopped_on_error,
+    }))
 }
 
 /// How many commits a stack is first read from here. What forks off further down is
@@ -19051,6 +19236,7 @@ mod tests {
             ("waylode_worktree_merge_batch", WorktreeMergeBatchArgs),
             ("waylode_merge_queue_plan", MergeQueuePlanArgs),
             ("waylode_land_proposals", LandProposalsArgs),
+            ("waylode_resolve_conflicts", ResolveConflictsArgs),
             ("waylode_stack_info", StackInfoArgs),
             ("waylode_stack_restack", StackRestackArgs),
             ("waylode_checkpoint_restore", CheckpointRestoreArgs),
@@ -19229,6 +19415,7 @@ mod tests {
                 ("waylode_worktree_merge_batch", WorktreeMergeBatchArgs),
                 ("waylode_merge_queue_plan", MergeQueuePlanArgs),
                 ("waylode_land_proposals", LandProposalsArgs),
+                ("waylode_resolve_conflicts", ResolveConflictsArgs),
                 ("waylode_stack_info", StackInfoArgs),
                 ("waylode_stack_restack", StackRestackArgs),
                 ("waylode_checkpoint_restore", CheckpointRestoreArgs),
@@ -23944,6 +24131,281 @@ done
         assert_eq!(payload["defer_background"], true, "{payload}");
         assert_eq!(payload["recommended_max_workers"], 0, "{payload}");
         assert_eq!(payload["sensor_state"], "fresh", "{payload}");
+    }
+
+    #[test]
+    fn mcp_resolve_conflicts_preview_stale_revision_and_apply() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let repo = dir.path();
+        let run_git = |args: &[&str]| {
+            use crate::procguard::LockedSpawn as _;
+            let out = std::process::Command::new("git")
+                .current_dir(repo)
+                .args(args)
+                .output_locked()
+                .expect("git");
+            assert!(
+                out.status.success(),
+                "git {:?} failed: {}",
+                args,
+                String::from_utf8_lossy(&out.stderr)
+            );
+            String::from_utf8_lossy(&out.stdout).trim().to_string()
+        };
+
+        run_git(&["init", "-b", "main"]);
+        run_git(&["config", "user.name", "Waylode Test"]);
+        run_git(&["config", "user.email", "test@waylode.local"]);
+
+        std::fs::write(
+            repo.join("src.rs"),
+            "use std::fmt;\n\nfn main() {\n    println!(\"hello\");\n}\n",
+        )
+        .expect("write base");
+        run_git(&["add", "src.rs"]);
+        run_git(&["commit", "-m", "base"]);
+
+        run_git(&["checkout", "-b", "feat/io"]);
+        std::fs::write(
+            repo.join("src.rs"),
+            "use std::fmt;\nuse std::io;\n\nfn main() {\n    println!(\"hello\");\n}\n",
+        )
+        .expect("write feat");
+        run_git(&["add", "src.rs"]);
+        run_git(&["commit", "-m", "feat: add io"]);
+
+        run_git(&["checkout", "main"]);
+        std::fs::write(
+            repo.join("src.rs"),
+            "use std::fmt;\nuse std::fs;\n\nfn main() {\n    println!(\"hello\");\n}\n",
+        )
+        .expect("write main");
+        run_git(&["add", "src.rs"]);
+        run_git(&["commit", "-m", "main: add fs"]);
+
+        // Trigger a real working-tree merge conflict
+        use crate::procguard::LockedSpawn as _;
+        let merge = std::process::Command::new("git")
+            .current_dir(repo)
+            .args(["merge", "feat/io"])
+            .output_locked()
+            .expect("git merge");
+        assert!(!merge.status.success(), "expected merge conflict");
+
+        let repo_str = repo.to_string_lossy().to_string();
+        let view = crate::repository_trust::inspect(&repo_str).expect("inspect trust");
+        crate::repository_trust::grant(&repo_str, &view.identity, false)
+            .expect("grant session trust");
+
+        // 1. Preview mode returns resolved tier + revision without writing
+        let preview = handle_tool_call(
+            "waylode_resolve_conflicts",
+            &serde_json::json!({
+                "repo_path": repo_str,
+                "apply": false,
+            }),
+        )
+        .expect("preview should succeed");
+        assert_eq!(preview["ok"], true, "{preview}");
+        assert_eq!(preview["apply"], false, "{preview}");
+        assert_eq!(preview["resolved_count"], 1, "{preview}");
+        assert_eq!(preview["applied_count"], 0, "{preview}");
+        let rev = preview["files"][0]["revision"]
+            .as_str()
+            .expect("revision")
+            .to_string();
+        assert!(!rev.is_empty());
+
+        // 2. Apply mode with stale revision fails closed without modifying working tree
+        let stale = handle_tool_call(
+            "waylode_resolve_conflicts",
+            &serde_json::json!({
+                "repo_path": repo_str,
+                "apply": true,
+                "expected_revisions": [{ "file_path": "src.rs", "revision": "deadbeef" }],
+            }),
+        );
+        match stale {
+            Ok(val) => {
+                assert_eq!(val["applied_count"], 0, "{val}");
+                assert!(
+                    val["ok"] == false || val["stopped_on_error"].is_string(),
+                    "expected stale revision to fail closed: {val}"
+                );
+            }
+            Err(err) => {
+                assert!(
+                    err.to_lowercase().contains("revision")
+                        || err.to_lowercase().contains("changed")
+                        || err.to_lowercase().contains("stale"),
+                    "unexpected error on stale revision: {err}"
+                );
+            }
+        }
+        let still_conflicted = std::fs::read_to_string(repo.join("src.rs")).expect("read src.rs");
+        assert!(still_conflicted.contains("<<<<<<<"), "{still_conflicted}");
+
+        // 3. Apply mode with matching revision writes and stages the resolved file
+        let applied = handle_tool_call(
+            "waylode_resolve_conflicts",
+            &serde_json::json!({
+                "repo_path": repo_str,
+                "apply": true,
+                "expected_revisions": [{ "file_path": "src.rs", "revision": rev }],
+            }),
+        )
+        .expect("apply should succeed");
+        assert_eq!(applied["ok"], true, "{applied}");
+        assert_eq!(applied["applied_count"], 1, "{applied}");
+        assert_eq!(applied["files"][0]["applied"], true, "{applied}");
+        assert_eq!(applied["files"][0]["staged"], true, "{applied}");
+        let on_disk = std::fs::read_to_string(repo.join("src.rs")).expect("read src.rs");
+        assert!(on_disk.contains("use std::fs;"), "{on_disk}");
+        assert!(on_disk.contains("use std::io;"), "{on_disk}");
+        assert!(!on_disk.contains("<<<<<<<"), "{on_disk}");
+    }
+
+    #[test]
+    fn mcp_land_proposals_supports_content_chunks_and_session_trailers() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let repo = dir.path();
+        let run_git = |args: &[&str]| {
+            use crate::procguard::LockedSpawn as _;
+            let out = std::process::Command::new("git")
+                .current_dir(repo)
+                .args(args)
+                .output_locked()
+                .expect("git");
+            assert!(
+                out.status.success(),
+                "git {:?} failed: {}",
+                args,
+                String::from_utf8_lossy(&out.stderr)
+            );
+            String::from_utf8_lossy(&out.stdout).trim().to_string()
+        };
+
+        run_git(&["init", "-b", "main"]);
+        run_git(&["config", "user.name", "Waylode Test"]);
+        run_git(&["config", "user.email", "test@waylode.local"]);
+
+        std::fs::create_dir_all(repo.join(".waylode")).expect("mkdir .waylode");
+        std::fs::write(
+            repo.join(".waylode/ci.toml"),
+            "[[step]]\nname = \"ok\"\nprogram = \"cargo\"\nargs = [\"--version\"]\n",
+        )
+        .expect("write ci.toml");
+        std::fs::write(repo.join("a.txt"), "base-a\n").expect("write a");
+        std::fs::write(repo.join("b.txt"), "base-b\n").expect("write b");
+        run_git(&["add", ".waylode/ci.toml", "a.txt", "b.txt"]);
+        run_git(&["commit", "-m", "base"]);
+
+        run_git(&["checkout", "-b", "feat/prop"]);
+        std::fs::write(repo.join("a.txt"), "theirs-a\n").expect("write a feat");
+        std::fs::write(repo.join("b.txt"), "theirs-b\n").expect("write b feat");
+        run_git(&["add", "a.txt", "b.txt"]);
+        run_git(&["commit", "-m", "feat changes"]);
+        let feat_sha = run_git(&["rev-parse", "HEAD"]);
+
+        run_git(&["checkout", "main"]);
+        std::fs::write(repo.join("a.txt"), "ours-a\n").expect("write a main");
+        std::fs::write(repo.join("b.txt"), "ours-b\n").expect("write b main");
+        run_git(&["add", "a.txt", "b.txt"]);
+        run_git(&["commit", "-m", "main changes"]);
+        let main_sha = run_git(&["rev-parse", "HEAD"]);
+
+        let summary = crate::engine::land_proposals::create_proposal(
+            repo,
+            &crate::engine::land_proposals::CreateProposalRequest {
+                branch: "main".to_string(),
+                tip_oid: main_sha.clone(),
+                source_commit_oid: feat_sha.clone(),
+                resolver: "test-resolver".to_string(),
+                requested_by: "test-user".to_string(),
+                files: vec![
+                    crate::engine::land_proposals::ProposedFileInput {
+                        path: "a.txt".to_string(),
+                        mode: "100644".to_string(),
+                        bytes: b"proposed-a\n".to_vec(),
+                    },
+                    crate::engine::land_proposals::ProposedFileInput {
+                        path: "b.txt".to_string(),
+                        mode: "100644".to_string(),
+                        bytes: b"proposed-b\n".to_vec(),
+                    },
+                ],
+                expected_old_oid: None,
+            },
+        )
+        .expect("create conflict proposal");
+
+        run_git(&["config", "waylode.provenanceTrailers", "true"]);
+        let repo_str = repo.to_string_lossy().to_string();
+        let view = crate::repository_trust::inspect(&repo_str).expect("inspect trust");
+        crate::repository_trust::grant(&repo_str, &view.identity, false)
+            .expect("grant session trust");
+        let landed = handle_tool_call(
+            "waylode_land_proposals",
+            &serde_json::json!({
+                "repo_path": repo_str,
+                "action": "land",
+                "ref_name": summary.ref_name,
+                "target_branch": "main",
+                "resolutions": [
+                    {
+                        "file_path": "a.txt",
+                        "choice": "content",
+                        "content": "custom-merged-a\n"
+                    },
+                    {
+                        "file_path": "b.txt",
+                        "choice": "chunks",
+                        "chunks": [
+                            { "choice": "accept_both_ours_first" }
+                        ]
+                    }
+                ],
+                "session": {
+                    "actor_kind": "claude",
+                    "session_id": "sess-author-1"
+                },
+                "resolver_session": {
+                    "actor_kind": "codex",
+                    "session_id": "sess-resolver-2"
+                }
+            }),
+        )
+        .expect("land proposal with content + chunks + sessions");
+        assert_eq!(landed["ok"], true, "{landed}");
+        let landed_oid = landed["landed_oid"]
+            .as_str()
+            .or_else(|| landed["landed"]["landed_oid"].as_str())
+            .expect("landed_oid");
+        assert_eq!(run_git(&["show", "main:a.txt"]), "custom-merged-a");
+        let b_content = run_git(&["show", "main:b.txt"]);
+        assert!(b_content.contains("ours-b"), "{b_content}");
+        assert!(b_content.contains("theirs-b"), "{b_content}");
+        let commit_msg = run_git(&["log", "-1", "--format=%B", landed_oid]);
+        assert!(
+            commit_msg.contains("Waylode-Session: sess-author-1"),
+            "expected author session trailer in commit message:\n{commit_msg}"
+        );
+        assert!(
+            commit_msg.contains("Waylode-Actor: claude"),
+            "expected author actor trailer in commit message:\n{commit_msg}"
+        );
+        let note = crate::engine::provenance::read_session_note(&repo_str, landed_oid)
+            .expect("read_session_note")
+            .expect("session note recorded on landed commit");
+        assert_eq!(note.session_id, "sess-author-1");
+        assert!(
+            note.summary
+                .as_deref()
+                .unwrap_or("")
+                .contains("sess-resolver-2"),
+            "expected resolver session in note summary: {:?}",
+            note.summary
+        );
     }
 }
 

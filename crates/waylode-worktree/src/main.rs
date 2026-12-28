@@ -495,13 +495,7 @@ enum Subcommand {
         message: Option<String>,
         verify_in_scratch: bool,
     },
-    Proposals {
-        repo: String,
-        action: String,
-        branch: Option<String>,
-        ttl_secs: Option<u64>,
-        max_per_branch: Option<usize>,
-    },
+    Proposals(Box<ProposalsArgs>),
     CheckpointRestore {
         repo: String,
         worktree: Option<String>,
@@ -515,6 +509,30 @@ enum Subcommand {
         register_root: Option<String>,
         auto_worktree_caches: Option<bool>,
     },
+}
+
+#[derive(Debug, Default, PartialEq, Eq)]
+struct ProposalsArgs {
+    repo: String,
+    action: String,
+    branch: Option<String>,
+    target_branch: Option<String>,
+    source_oid: Option<String>,
+    ref_name: Option<String>,
+    include_blobs: bool,
+    resolutions_json: Option<String>,
+    resolutions_file: Option<String>,
+    tree_oid: Option<String>,
+    expected_proposal_commit_oid: Option<String>,
+    expected_target_tip_oid: Option<String>,
+    resolver: Option<String>,
+    requested_by: Option<String>,
+    commit_message: Option<String>,
+    session_json: Option<String>,
+    resolver_session_json: Option<String>,
+    held: bool,
+    ttl_secs: Option<u64>,
+    max_per_branch: Option<usize>,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -1350,12 +1368,27 @@ fn parse_cli(argv: &[String]) -> Result<Invocation, (bool, String)> {
             let mut repo = None;
             let mut action = None;
             let mut branch = None;
+            let mut target_branch = None;
+            let mut source_oid = None;
+            let mut ref_name = None;
+            let mut include_blobs = false;
+            let mut resolutions_json = None;
+            let mut resolutions_file = None;
+            let mut tree_oid = None;
+            let mut expected_proposal_commit_oid = None;
+            let mut expected_target_tip_oid = None;
+            let mut resolver = None;
+            let mut requested_by = None;
+            let mut commit_message = None;
+            let mut session_json = None;
+            let mut resolver_session_json = None;
+            let mut held = false;
             let mut ttl_secs = None;
             let mut max_per_branch = None;
             let mut i = 0;
             while i < rest.len() {
                 match rest[i].as_str() {
-                    "list" | "sweep" if action.is_none() => {
+                    "list" | "read" | "land" | "drop" | "sweep" if action.is_none() => {
                         action = Some(rest[i].clone());
                     }
                     "--action" => {
@@ -1365,6 +1398,57 @@ fn parse_cli(argv: &[String]) -> Result<Invocation, (bool, String)> {
                     "--branch" => {
                         branch = Some(take_val(rest, &mut i, "--branch").map_err(map_err)?)
                     }
+                    "--target" | "--target-branch" => {
+                        target_branch =
+                            Some(take_val(rest, &mut i, "--target-branch").map_err(map_err)?)
+                    }
+                    "--source-oid" => {
+                        source_oid = Some(take_val(rest, &mut i, "--source-oid").map_err(map_err)?)
+                    }
+                    "--ref" | "--ref-name" | "--proposal-ref" => {
+                        ref_name = Some(take_val(rest, &mut i, "--ref").map_err(map_err)?)
+                    }
+                    "--include-blobs" => include_blobs = true,
+                    "--resolutions-json" => {
+                        resolutions_json =
+                            Some(take_val(rest, &mut i, "--resolutions-json").map_err(map_err)?)
+                    }
+                    "--resolutions-file" => {
+                        resolutions_file =
+                            Some(take_val(rest, &mut i, "--resolutions-file").map_err(map_err)?)
+                    }
+                    "--tree-oid" => {
+                        tree_oid = Some(take_val(rest, &mut i, "--tree-oid").map_err(map_err)?)
+                    }
+                    "--expected-proposal-oid" => {
+                        expected_proposal_commit_oid = Some(
+                            take_val(rest, &mut i, "--expected-proposal-oid").map_err(map_err)?,
+                        )
+                    }
+                    "--expected-target-tip" => {
+                        expected_target_tip_oid =
+                            Some(take_val(rest, &mut i, "--expected-target-tip").map_err(map_err)?)
+                    }
+                    "--resolver" => {
+                        resolver = Some(take_val(rest, &mut i, "--resolver").map_err(map_err)?)
+                    }
+                    "--requested-by" => {
+                        requested_by =
+                            Some(take_val(rest, &mut i, "--requested-by").map_err(map_err)?)
+                    }
+                    "--message" | "--commit-message" => {
+                        commit_message = Some(take_val(rest, &mut i, "--message").map_err(map_err)?)
+                    }
+                    "--session-json" => {
+                        session_json =
+                            Some(take_val(rest, &mut i, "--session-json").map_err(map_err)?)
+                    }
+                    "--resolver-session-json" => {
+                        resolver_session_json = Some(
+                            take_val(rest, &mut i, "--resolver-session-json").map_err(map_err)?,
+                        )
+                    }
+                    "--held" => held = true,
                     "--ttl-secs" => {
                         let raw = take_val(rest, &mut i, "--ttl-secs").map_err(map_err)?;
                         let parsed = raw.parse::<u64>().map_err(|_| {
@@ -1391,23 +1475,41 @@ fn parse_cli(argv: &[String]) -> Result<Invocation, (bool, String)> {
             let act = action.ok_or_else(|| {
                 (
                     json_mode,
-                    "proposals requires `list` or `sweep` (positional or via --action)".to_string(),
+                    "proposals requires `list`, `read`, `land`, `drop`, or `sweep` (positional or via --action)".to_string(),
                 )
             })?;
             let normalized = act.trim().to_ascii_lowercase();
-            if normalized != "list" && normalized != "sweep" {
+            if !matches!(
+                normalized.as_str(),
+                "list" | "read" | "land" | "drop" | "sweep"
+            ) {
                 return Err((
                     json_mode,
-                    format!("unknown proposals action {act:?} (expected list or sweep)"),
+                    format!("unknown proposals action {act:?} (expected list, read, land, drop, or sweep)"),
                 ));
             }
-            Subcommand::Proposals {
+            Subcommand::Proposals(Box::new(ProposalsArgs {
                 repo: require_flag(repo, "--repo", "proposals").map_err(map_err)?,
                 action: normalized,
                 branch,
+                target_branch,
+                source_oid,
+                ref_name,
+                include_blobs,
+                resolutions_json,
+                resolutions_file,
+                tree_oid,
+                expected_proposal_commit_oid,
+                expected_target_tip_oid,
+                resolver,
+                requested_by,
+                commit_message,
+                session_json,
+                resolver_session_json,
+                held,
                 ttl_secs,
                 max_per_branch,
-            }
+            }))
         }
         "checkpoint-restore" => {
             let mut repo = None;
@@ -2856,18 +2958,37 @@ fn execute_subcommand(cmd: Subcommand) -> Result<Value, String> {
             }
             Ok(payload)
         }
-        Subcommand::Proposals {
-            repo,
-            action,
-            branch,
-            ttl_secs,
-            max_per_branch,
-        } => {
+        Subcommand::Proposals(args) => {
+            let ProposalsArgs {
+                repo,
+                action,
+                branch,
+                target_branch,
+                source_oid,
+                ref_name,
+                include_blobs,
+                resolutions_json,
+                resolutions_file,
+                tree_oid,
+                expected_proposal_commit_oid,
+                expected_target_tip_oid,
+                resolver,
+                requested_by,
+                commit_message,
+                session_json,
+                resolver_session_json,
+                held,
+                ttl_secs,
+                max_per_branch,
+            } = *args;
             waylode_lib::repository_trust::require(Path::new(&repo))
                 .map_err(CommandError::into_message)?;
             let family =
                 resolve_worktree_family(&repo, &repo).map_err(CommandError::into_message)?;
             let anchor = family.anchor;
+            let anchor_str = anchor
+                .to_str()
+                .ok_or_else(|| "repository anchor path is not valid UTF-8".to_string())?;
             match action.as_str() {
                 "list" => {
                     let report = waylode_lib::engine::land_proposals::list_proposals_report(
@@ -2881,6 +3002,173 @@ fn execute_subcommand(cmd: Subcommand) -> Result<Value, String> {
                         "branch": branch,
                         "proposals": report.proposals,
                         "skipped": report.skipped,
+                    }))
+                }
+                "read" => {
+                    let pkg = if let Some(ref exact_ref) = ref_name {
+                        waylode_lib::engine::land_proposals::read_proposal_by_ref(
+                            &anchor, exact_ref,
+                        )
+                        .map_err(CommandError::into_message)?
+                    } else {
+                        let b = branch.as_deref().ok_or(
+                            "proposals read requires --ref or both --branch and --source-oid",
+                        )?;
+                        let oid = source_oid.as_deref().ok_or(
+                            "proposals read requires --ref or both --branch and --source-oid",
+                        )?;
+                        waylode_lib::engine::land_proposals::read_proposal(&anchor, b, oid)
+                            .map_err(CommandError::into_message)?
+                    };
+                    let proposal_json = pkg.map(|p| {
+                        let files: Vec<serde_json::Value> = p
+                            .files
+                            .iter()
+                            .map(|f| {
+                                let mut entry = json!({
+                                    "path": f.path,
+                                    "mode": f.mode,
+                                    "blob_oid": f.blob_oid,
+                                    "size_bytes": f.bytes.len(),
+                                });
+                                if include_blobs {
+                                    const BLOB_PREVIEW_CAP: usize = 32 * 1024;
+                                    let truncated = f.bytes.len() > BLOB_PREVIEW_CAP;
+                                    let slice = &f.bytes[..f.bytes.len().min(BLOB_PREVIEW_CAP)];
+                                    entry["content"] = json!(String::from_utf8_lossy(slice));
+                                    entry["truncated"] = json!(truncated);
+                                }
+                                entry
+                            })
+                            .collect();
+                        json!({
+                            "summary": p.summary,
+                            "files": files,
+                        })
+                    });
+                    Ok(json!({
+                        "ok": true,
+                        "action": "read",
+                        "proposal": proposal_json,
+                    }))
+                }
+                "drop" => {
+                    let exact_ref = if let Some(ref r) = ref_name {
+                        waylode_lib::engine::land_proposals::validate_proposal_ref(r)
+                            .map_err(CommandError::into_message)?;
+                        r.clone()
+                    } else {
+                        let b = branch.as_deref().ok_or(
+                            "proposals drop requires --ref or both --branch and --source-oid",
+                        )?;
+                        let oid = source_oid.as_deref().ok_or(
+                            "proposals drop requires --ref or both --branch and --source-oid",
+                        )?;
+                        waylode_lib::engine::land_proposals::proposal_ref_name(b, oid)
+                            .map_err(CommandError::into_message)?
+                    };
+                    let dropped = waylode_lib::engine::land_proposals::drop_proposal_with_gate(
+                        &anchor,
+                        &exact_ref,
+                        &mut |argv| {
+                            waylode_lib::harness::guard_argv(anchor_str, argv)
+                                .map(drop)
+                                .map_err(CommandError::plain)
+                        },
+                    )
+                    .map_err(CommandError::into_message)?;
+                    Ok(json!({
+                        "ok": true,
+                        "action": "drop",
+                        "ref_name": exact_ref,
+                        "dropped": dropped,
+                    }))
+                }
+                "land" => {
+                    let resolved_target = target_branch
+                        .as_deref()
+                        .or(branch.as_deref())
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .ok_or("proposals land requires --target-branch (or --branch)")?
+                        .to_string();
+                    let exact_ref = if let Some(ref r) = ref_name {
+                        waylode_lib::engine::land_proposals::validate_proposal_ref(r)
+                            .map_err(CommandError::into_message)?;
+                        r.clone()
+                    } else {
+                        let oid = source_oid
+                            .as_deref()
+                            .ok_or("proposals land requires --ref or --source-oid")?;
+                        waylode_lib::engine::land_proposals::proposal_ref_name(
+                            &resolved_target,
+                            oid,
+                        )
+                        .map_err(CommandError::into_message)?
+                    };
+                    let raw_resolutions = match (resolutions_json, resolutions_file) {
+                        (Some(raw), None) => raw,
+                        (None, Some(path)) => std::fs::read_to_string(&path).map_err(|e| {
+                            format!("failed to read --resolutions-file {path:?}: {e}")
+                        })?,
+                        (Some(_), Some(_)) => {
+                            return Err(
+                                "pass only one of --resolutions-json or --resolutions-file"
+                                    .to_string(),
+                            );
+                        }
+                        (None, None) => {
+                            return Err(
+                                "proposals land requires --resolutions-json or --resolutions-file"
+                                    .to_string(),
+                            );
+                        }
+                    };
+                    let resolutions: Vec<
+                        waylode_lib::engine::conflict_service::ProposalResolutionInput,
+                    > = serde_json::from_str(&raw_resolutions)
+                        .map_err(|e| format!("invalid resolutions JSON: {e}"))?;
+                    let session: Option<waylode_lib::engine::git_writer::CommitSessionContext> =
+                        match session_json {
+                            Some(raw) => Some(
+                                serde_json::from_str(&raw)
+                                    .map_err(|e| format!("invalid --session-json: {e}"))?,
+                            ),
+                            None => None,
+                        };
+                    let resolver_session: Option<
+                        waylode_lib::engine::git_writer::CommitSessionContext,
+                    > = match resolver_session_json {
+                        Some(raw) => Some(
+                            serde_json::from_str(&raw)
+                                .map_err(|e| format!("invalid --resolver-session-json: {e}"))?,
+                        ),
+                        None => None,
+                    };
+                    let outcome =
+                        waylode_lib::engine::conflict_service::land_proposal_with_resolutions(
+                            waylode_lib::engine::conflict_service::LandProposalServiceRequest {
+                                repo_path: anchor_str.to_string(),
+                                proposal_ref: exact_ref,
+                                target_branch: resolved_target,
+                                expected_proposal_commit_oid,
+                                expected_target_tip_oid,
+                                tree_oid,
+                                resolutions,
+                                held,
+                                resolver,
+                                default_resolver: "waylode-worktree".to_string(),
+                                requested_by,
+                                default_requested_by: "cli".to_string(),
+                                commit_message,
+                                session,
+                                resolver_session,
+                            },
+                        )?;
+                    Ok(json!({
+                        "ok": true,
+                        "action": "land",
+                        "landed": outcome,
                     }))
                 }
                 "sweep" => {
@@ -4216,13 +4504,12 @@ mod tests {
             prop_list,
             Invocation::Command {
                 json: true,
-                cmd: Subcommand::Proposals {
+                cmd: Subcommand::Proposals(Box::new(ProposalsArgs {
                     repo: "/tmp/repo".to_string(),
                     action: "list".to_string(),
                     branch: Some("main".to_string()),
-                    ttl_secs: None,
-                    max_per_branch: None,
-                },
+                    ..Default::default()
+                })),
             }
         );
 
@@ -4242,13 +4529,13 @@ mod tests {
             prop_sweep,
             Invocation::Command {
                 json: false,
-                cmd: Subcommand::Proposals {
+                cmd: Subcommand::Proposals(Box::new(ProposalsArgs {
                     repo: "/tmp/repo".to_string(),
                     action: "sweep".to_string(),
-                    branch: None,
                     ttl_secs: Some(60),
                     max_per_branch: Some(2),
-                },
+                    ..Default::default()
+                })),
             }
         );
 
@@ -4308,14 +4595,14 @@ mod tests {
             repo: repo_str.clone(),
         })
         .is_err());
-        assert!(execute_subcommand(Subcommand::Proposals {
-            repo: repo_str.clone(),
-            action: "list".to_string(),
-            branch: None,
-            ttl_secs: None,
-            max_per_branch: None,
-        })
-        .is_err());
+        assert!(
+            execute_subcommand(Subcommand::Proposals(Box::new(ProposalsArgs {
+                repo: repo_str.clone(),
+                action: "list".to_string(),
+                ..Default::default()
+            })))
+            .is_err()
+        );
 
         // Grant in-memory session trust (never persisted to disk) and clean up on drop.
         trust_for_this_process(&repo_str);
@@ -4366,24 +4653,24 @@ mod tests {
             )
             .expect("create_proposal");
         }
-        let listed = execute_subcommand(Subcommand::Proposals {
+        let listed = execute_subcommand(Subcommand::Proposals(Box::new(ProposalsArgs {
             repo: repo_str.clone(),
             action: "list".to_string(),
             branch: Some("main".to_string()),
-            ttl_secs: None,
-            max_per_branch: None,
-        })
+            ..Default::default()
+        })))
         .expect("proposals list");
         assert_eq!(listed["ok"], json!(true));
         assert_eq!(listed["proposals"].as_array().unwrap().len(), 2);
 
-        let swept = execute_subcommand(Subcommand::Proposals {
+        let swept = execute_subcommand(Subcommand::Proposals(Box::new(ProposalsArgs {
             repo: repo_str.clone(),
             action: "sweep".to_string(),
             branch: Some("main".to_string()),
             ttl_secs: Some(3600),
             max_per_branch: Some(1),
-        })
+            ..Default::default()
+        })))
         .expect("proposals sweep");
         assert_eq!(swept["ok"], json!(true));
         assert_eq!(swept["report"]["deleted_excess"], json!(1));
@@ -5415,5 +5702,252 @@ mod tests {
         ]))
         .expect_err("missing --head-sha must fail");
         assert!(missing_sha.1.contains("--head-sha"));
+    }
+
+    #[test]
+    fn parse_cli_handles_proposals_read_land_and_drop_with_sessions() {
+        let read_cmd = parse_cli(&vec_str(&[
+            "--json",
+            "proposals",
+            "--repo",
+            "/tmp/repo",
+            "--action",
+            "read",
+            "--proposal-ref",
+            "refs/waylode/proposals/feat/a/1234",
+        ]))
+        .expect("parse proposals read");
+        assert!(matches!(
+            read_cmd,
+            Invocation::Command {
+                json: true,
+                cmd: Subcommand::Proposals(ref args),
+            } if args.action == "read"
+                && args.ref_name.as_deref() == Some("refs/waylode/proposals/feat/a/1234")
+        ));
+
+        let land_cmd = parse_cli(&vec_str(&[
+            "--json",
+            "proposals",
+            "--repo",
+            "/tmp/repo",
+            "--action",
+            "land",
+            "--proposal-ref",
+            "refs/waylode/proposals/feat/a/1234",
+            "--target",
+            "main",
+            "--resolutions-json",
+            "[{\"path\":\"src/lib.rs\",\"choice\":\"content\",\"content\":\"ok\\n\"}]",
+            "--session-json",
+            "{\"agent\":\"claude-code\"}",
+            "--resolver-session-json",
+            "{\"agent\":\"codex\"}",
+        ]))
+        .expect("parse proposals land");
+        assert!(matches!(
+            land_cmd,
+            Invocation::Command {
+                json: true,
+                cmd: Subcommand::Proposals(ref args),
+            } if args.action == "land"
+                && args.target_branch.as_deref() == Some("main")
+                && args.resolutions_json.is_some()
+                && args.session_json.is_some()
+                && args.resolver_session_json.is_some()
+        ));
+
+        let drop_cmd = parse_cli(&vec_str(&[
+            "proposals",
+            "--repo",
+            "/tmp/repo",
+            "--action",
+            "drop",
+            "--proposal-ref",
+            "refs/waylode/proposals/feat/a/1234",
+        ]))
+        .expect("parse proposals drop");
+        assert!(matches!(
+            drop_cmd,
+            Invocation::Command {
+                json: false,
+                cmd: Subcommand::Proposals(ref args),
+            } if args.action == "drop"
+        ));
+    }
+
+    #[test]
+    fn proposals_read_land_with_content_chunks_sessions_and_drop_end_to_end() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let repo = dir.path();
+        run_git(repo, &["init", "-q", "-b", "main"]);
+        run_git(repo, &["config", "user.name", "Waylode Test"]);
+        run_git(repo, &["config", "user.email", "test@waylode.local"]);
+
+        std::fs::create_dir_all(repo.join(".waylode")).unwrap();
+        std::fs::write(
+            repo.join(".waylode/ci.toml"),
+            "[[step]]\nname = \"ok\"\nprogram = \"cargo\"\nargs = [\"--version\"]\n",
+        )
+        .unwrap();
+        std::fs::write(repo.join("a.txt"), "base-a\n").unwrap();
+        std::fs::write(repo.join("b.txt"), "base-b\n").unwrap();
+        run_git(repo, &["add", ".waylode/ci.toml", "a.txt", "b.txt"]);
+        run_git(repo, &["commit", "-q", "-m", "base"]);
+
+        run_git(repo, &["checkout", "-q", "-b", "feat/prop"]);
+        std::fs::write(repo.join("a.txt"), "theirs-a\n").unwrap();
+        std::fs::write(repo.join("b.txt"), "theirs-b\n").unwrap();
+        run_git(repo, &["add", "a.txt", "b.txt"]);
+        run_git(repo, &["commit", "-q", "-m", "feat"]);
+        let feat_oid = run_git(repo, &["rev-parse", "HEAD"]);
+
+        run_git(repo, &["checkout", "-q", "main"]);
+        std::fs::write(repo.join("a.txt"), "ours-a\n").unwrap();
+        std::fs::write(repo.join("b.txt"), "ours-b\n").unwrap();
+        run_git(repo, &["add", "a.txt", "b.txt"]);
+        run_git(repo, &["commit", "-q", "-m", "main"]);
+        let main_oid = run_git(repo, &["rev-parse", "HEAD"]);
+
+        let repo_str = repo.to_string_lossy().to_string();
+        trust_for_this_process(&repo_str);
+
+        let summary = waylode_lib::engine::land_proposals::create_proposal(
+            repo,
+            &waylode_lib::engine::land_proposals::CreateProposalRequest {
+                branch: "main".to_string(),
+                tip_oid: main_oid.clone(),
+                source_commit_oid: feat_oid.clone(),
+                resolver: "cli-test".to_string(),
+                requested_by: "tester".to_string(),
+                files: vec![
+                    waylode_lib::engine::land_proposals::ProposedFileInput {
+                        path: "a.txt".to_string(),
+                        mode: "100644".to_string(),
+                        bytes: b"proposed-a\n".to_vec(),
+                    },
+                    waylode_lib::engine::land_proposals::ProposedFileInput {
+                        path: "b.txt".to_string(),
+                        mode: "100644".to_string(),
+                        bytes: b"proposed-b\n".to_vec(),
+                    },
+                ],
+                expected_old_oid: None,
+            },
+        )
+        .expect("create_proposal");
+
+        // 1. proposals read --include-blobs
+        let read_out = execute_subcommand(Subcommand::Proposals(Box::new(ProposalsArgs {
+            repo: repo_str.clone(),
+            action: "read".to_string(),
+            ref_name: Some(summary.ref_name.clone()),
+            include_blobs: true,
+            ..Default::default()
+        })))
+        .expect("proposals read");
+        assert_eq!(read_out["ok"], json!(true));
+        assert_eq!(read_out["action"], json!("read"));
+        let files = read_out["proposal"]["files"].as_array().expect("files");
+        assert_eq!(files.len(), 2);
+        assert_eq!(files[0]["content"], json!("proposed-a\n"));
+
+        // 2. proposals land with content + chunks + session + resolver_session
+        let resolutions = json!([
+            {
+                "file_path": "a.txt",
+                "choice": "content",
+                "content": "merged-a-via-cli\n"
+            },
+            {
+                "file_path": "b.txt",
+                "choice": "chunks",
+                "chunks": [
+                    { "choice": "both_ours_first" }
+                ]
+            }
+        ]);
+        run_git(repo, &["config", "waylode.provenanceTrailers", "true"]);
+        let session = json!({
+            "session_id": "sess-origin-cli",
+            "actor_kind": "claude-code",
+            "summary": "originating task"
+        });
+        let resolver_session = json!({
+            "session_id": "sess-resolver-cli",
+            "actor_kind": "codex"
+        });
+        let land_out = execute_subcommand(Subcommand::Proposals(Box::new(ProposalsArgs {
+            repo: repo_str.clone(),
+            action: "land".to_string(),
+            ref_name: Some(summary.ref_name.clone()),
+            target_branch: Some("main".to_string()),
+            resolutions_json: Some(resolutions.to_string()),
+            session_json: Some(session.to_string()),
+            resolver_session_json: Some(resolver_session.to_string()),
+            ..Default::default()
+        })))
+        .expect("proposals land");
+        assert_eq!(land_out["ok"], json!(true));
+        let landed_oid = land_out["landed"]["landed_oid"]
+            .as_str()
+            .expect("landed_oid");
+        assert_eq!(
+            run_git(repo, &["show", &format!("{landed_oid}:a.txt")]),
+            "merged-a-via-cli"
+        );
+        let b_content = run_git(repo, &["show", &format!("{landed_oid}:b.txt")]);
+        assert!(b_content.contains("ours-b") && b_content.contains("theirs-b"));
+        let commit_msg = run_git(repo, &["log", "-1", "--format=%B", landed_oid]);
+        assert!(
+            commit_msg.contains("Waylode-Session: sess-origin-cli"),
+            "{commit_msg}"
+        );
+        assert!(
+            commit_msg.contains("Waylode-Actor: claude-code"),
+            "{commit_msg}"
+        );
+        let note = waylode_lib::engine::provenance::read_session_note(&repo_str, landed_oid)
+            .expect("read_session_note")
+            .expect("session note recorded on landed commit");
+        assert_eq!(note.session_id, "sess-origin-cli");
+        assert!(
+            note.summary
+                .as_deref()
+                .unwrap_or("")
+                .contains("sess-resolver-cli"),
+            "expected resolver session in note summary: {:?}",
+            note.summary
+        );
+
+        // 3. Create another proposal and drop it via `proposals drop`
+        let new_tip = run_git(repo, &["rev-parse", "refs/heads/main"]);
+        let drop_summary = waylode_lib::engine::land_proposals::create_proposal(
+            repo,
+            &waylode_lib::engine::land_proposals::CreateProposalRequest {
+                branch: "main".to_string(),
+                tip_oid: new_tip,
+                source_commit_oid: feat_oid,
+                resolver: "cli-test".to_string(),
+                requested_by: "tester".to_string(),
+                files: vec![waylode_lib::engine::land_proposals::ProposedFileInput {
+                    path: "a.txt".to_string(),
+                    mode: "100644".to_string(),
+                    bytes: b"drop-me\n".to_vec(),
+                }],
+                expected_old_oid: None,
+            },
+        )
+        .expect("create_proposal for drop");
+
+        let drop_out = execute_subcommand(Subcommand::Proposals(Box::new(ProposalsArgs {
+            repo: repo_str.clone(),
+            action: "drop".to_string(),
+            ref_name: Some(drop_summary.ref_name.clone()),
+            ..Default::default()
+        })))
+        .expect("proposals drop");
+        assert_eq!(drop_out["ok"], json!(true));
+        assert_eq!(drop_out["dropped"], json!(true));
     }
 }

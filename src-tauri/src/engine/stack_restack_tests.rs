@@ -1375,3 +1375,71 @@ mod mcp {
         );
     }
 }
+
+#[test]
+fn apply_auto_resolves_disjoint_import_conflict_and_fails_closed_on_overlap() {
+    // 1. Disjoint import conflict resolves deterministically during restack
+    let repo = Repo::new();
+    repo.commit(
+        "main",
+        "src.rs",
+        "use std::fmt;\n\nfn main() {\n    println!(\"hello\");\n}\n",
+    );
+    let base = repo.tip("main");
+    repo.child("feat/imports", "main");
+    repo.commit(
+        "feat/imports",
+        "src.rs",
+        "use std::fmt;\nuse std::io;\n\nfn main() {\n    println!(\"hello\");\n}\n",
+    );
+    repo.commit(
+        "main",
+        "src.rs",
+        "use std::fmt;\nuse std::fs;\n\nfn main() {\n    println!(\"hello\");\n}\n",
+    );
+
+    let p = plan(repo.path(), "feat/imports", "main", &base).expect("plan");
+    let done = apply(repo.arg(), repo.path(), &p, &FREE)
+        .expect("disjoint import conflict should auto-resolve during restack");
+    assert_eq!(done.moved.len(), 1);
+    assert_eq!(repo.git(&["rev-parse", "feat/imports^"]), repo.tip("main"));
+    let merged = repo.git(&["show", "feat/imports:src.rs"]);
+    assert!(merged.contains("use std::fs;"), "{merged}");
+    assert!(merged.contains("use std::io;"), "{merged}");
+    assert!(!merged.contains("<<<<<<<"), "{merged}");
+
+    // 2. Overlapping body edit fails closed and leaves the branch tip untouched
+    let repo2 = Repo::new();
+    repo2.commit(
+        "main",
+        "src.rs",
+        "use std::fmt;\n\nfn main() {\n    println!(\"hello\");\n}\n",
+    );
+    let base2 = repo2.tip("main");
+    repo2.child("feat/overlap", "main");
+    repo2.commit(
+        "feat/overlap",
+        "src.rs",
+        "use std::fmt;\n\nfn main() {\n    println!(\"from feat\");\n}\n",
+    );
+    let before_tip = repo2.tip("feat/overlap");
+    repo2.commit(
+        "main",
+        "src.rs",
+        "use std::fmt;\n\nfn main() {\n    println!(\"from main\");\n}\n",
+    );
+
+    let p2 = plan(repo2.path(), "feat/overlap", "main", &base2).expect("plan2");
+    let err = apply(repo2.arg(), repo2.path(), &p2, &FREE)
+        .expect_err("overlapping body edit must fail closed during restack");
+    assert!(
+        err.message().contains("conflict"),
+        "expected conflict error, got: {}",
+        err.message()
+    );
+    assert_eq!(
+        repo2.tip("feat/overlap"),
+        before_tip,
+        "failed restack must not move any branch ref"
+    );
+}
