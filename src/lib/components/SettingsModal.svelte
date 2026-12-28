@@ -151,6 +151,7 @@
   import TrustedFoldersSetting from "./TrustedFoldersSetting.svelte";
   import ManviConnection from "./ManviConnection.svelte";
   import LocalModelServers from "./LocalModelServers.svelte";
+  import AutoVerifySettings from "./AutoVerifySettings.svelte";
   import ManviStewardSettings from "./ManviStewardSettings.svelte";
   import { harnessStore } from "../stores/harnessStore";
   import {
@@ -2321,6 +2322,9 @@
                 </div>
                 <div data-setting="local-model-servers" hidden={!shown("local-model-servers")}>
                   <LocalModelServers />
+                </div>
+                <div data-setting="auto-verify" hidden={!shown("auto-verify")}>
+                  <AutoVerifySettings active={isOpen && activeSection === "agents"} />
                 </div>
                 <div data-setting="manvi-steward" hidden={!shown("manvi-steward")}>
                   <ManviStewardSettings active={isOpen && activeSection === "agents"} repoPath={$currentRepoPath} />

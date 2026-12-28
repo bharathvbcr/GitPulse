@@ -214,7 +214,7 @@ describe("ManviStewardSettings", () => {
       const body = shown(asking);
       expect(body).toContain('data-testid="manvi-steward-allow-claude"');
       expect(body).toContain("Let the steward use Claude?");
-      expect(body).toContain("Until you allow it, nothing is sent");
+      expect(body).toContain("Until you allow it, the steward sends nothing");
       expect(body).not.toContain('data-testid="manvi-steward-model-ready"');
       expect(body).toContain("even when no agent is working");
 

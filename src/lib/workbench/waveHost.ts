@@ -13,6 +13,7 @@ import { getCollisionRisk, getLaunchPreflight, planWaveBatch } from "../insights
 import type { CollisionRisk } from "../insights/types";
 import { invoke } from "../ipc/invoke";
 import { checkTasksReadiness } from "./readiness";
+import { autoVerifyStatus } from "./autoVerify";
 import { kindLabel, type RepoOperation } from "../repos/operation";
 import { identityKey, isCaseInsensitiveFs } from "../repos/paths";
 import { interfaceStore } from "../stores/interfaceStore";
@@ -254,8 +255,20 @@ export async function waveDeps(repositoryId: string, persist: WaveDeps["persist"
       catch (cause) { if (cause instanceof WorkbenchError && cause.code === "not_found") return null; throw cause; }
     },
     verify: async (taskId, signal, post) => {
-      await bounded(startVerification(taskId, post?.base), undefined, undefined, signal);
       const until = Date.now() + VERIFY_WAIT_MS;
+      // Asked again while nothing was sent and the person's answer still allows it: one refusal does not hold the member for good.
+      for (;;) {
+        try {
+          await bounded(startVerification(taskId, post?.base), undefined, undefined, signal);
+          break;
+        } catch (cause) {
+          if (!(cause instanceof WorkbenchError) || !UNSENT_FOR_NOW.has(cause.code) || CANNOT_WAIT.has(cause.message) || Date.now() > until) throw cause;
+          const { state } = await bounded(autoVerifyStatus(), undefined, undefined, signal);
+          if (state !== "send" && state !== "busy") throw cause;
+          await sleep(VERIFY_POLL_MS, signal);
+          if (signal.aborted) throw new Error("The wave was stopped while waiting for verification.");
+        }
+      }
       for (;;) {
         const verdict = await bounded(getVerification(taskId), undefined, undefined, signal);
         // After a merge the task's newest record may still be the earlier one: a verdict is waited for only once it is for the tip asked about.
@@ -357,8 +370,39 @@ function end(stop: () => Promise<void>): Promise<void> {
   return alone("A wave is running or starting here, so nothing was stopped. Look at it again.", stop);
 }
 
+export const WAVE_CHECKS_OFF = "Automatic verification is off, so a wave couldn't merge anything. Turn it on in Settings → Agents → Verify finished tasks automatically.";
+
+/** A wave whose checks could not be sent is not started: it would launch its agents and then hold every result. */
+export class WaveChecksRefused extends Error {
+  constructor(readonly state: "off" | "ask" | "unreadable", message: string) {
+    super(message);
+    this.name = "WaveChecksRefused";
+  }
+}
+
+/** Codes of a check nothing was sent for, which a later try may get past. */
+const UNSENT_FOR_NOW: ReadonlySet<string> = new Set(["verification_not_sent", "verification_model_busy", "model_pending"]);
+
+/** Refusals that waiting cannot change: `auto_verify.rs`'s texts. */
+const CANNOT_WAIT: ReadonlySet<string> = new Set([
+  "Manvi is not installed, so nothing was sent.",
+  "This Manvi is too old to say which model it uses, so nothing was sent. Update Manvi.",
+  "Waylode can't start Manvi on the local model you chose, and a check might not stay on this computer, so nothing was sent. Choose a local model in the Manvi pane.",
+]);
+
+async function requireChecks(): Promise<void> {
+  const { state } = await autoVerifyStatus();
+  if (state === "send") return;
+  // Under load Manvi was not asked, so there may still be a question to answer.
+  if (state === "busy") throw new WaveChecksRefused("unreadable", "This machine is too busy to read which model Manvi uses, so no agent was started. Try again.");
+  if (state === "off") throw new WaveChecksRefused(state, WAVE_CHECKS_OFF);
+  if (state === "ask") throw new WaveChecksRefused(state, "Checking finished tasks needs your answer first, so no agent was started.");
+  throw new WaveChecksRefused("unreadable", "Couldn't read which model Manvi uses, so no agent was started. Try again.");
+}
+
 export function beginWave(input: { repositoryId: string; n: number; waves: number; acceptUnchecked?: boolean; overridePreflight?: boolean; maxPriority?: number }): Promise<WaveRunner> {
   return begin(async () => {
+    await requireChecks();
     const found = await findActiveWave(taskApi);
     if (found.record) throw new Error("A wave from before a restart is still marked running on the board. Resume or stop it before starting another.");
     if (found.unreadable.length > 0) throw new Error("A wave left running on the board can't be read. Stop it before starting another.");
@@ -440,6 +484,7 @@ const seenAt = (members: readonly LeftoverMember[]) => JSON.stringify(members.ma
 /** Carries on with the wave the person was shown, at the commits they were shown, because they said so. */
 export function resumeLeftover(shown: LeftoverWave): Promise<WaveRunner> {
   return begin(async () => {
+    await requireChecks();
     const { record } = await stillLeft(shown);
     const members = await describeMembers(record);
     if ([...shown.members, ...members].some((member) => !member.read)) throw new Error("Not every branch of the wave could be read, so nothing was resumed. Look at it again, then resume or stop it.");

@@ -53,7 +53,7 @@ the agent can read it back with `waylode_get_task`.
 **Done means verified.** When the agent calls `waylode_complete_task` with `done`, the card moves to Done
 only if Manvi's verification passed for the head the agent's worktree is still on. Otherwise the card
 moves to Review with the reason (`held_for_review`), and no argument changes that. An agent never reopens
-a card that is already Done.
+a card that is already Done. With no model chosen in Manvi, Waylode asks before it sends the first task to be checked (**Settings → Agents → Verify finished tasks automatically**).
 
 You can run several attempts at once. The limit is **Settings → Agents → Agents running at once**, from 1
 to 64 (8 until you change it); terminal sessions are capped separately, 32 across repositories by default.

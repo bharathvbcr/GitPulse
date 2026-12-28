@@ -17,7 +17,7 @@ flowchart TD
     subgraph Boundary["Security & Isolation Boundary"]
         direction TB
         Webview["Tauri Webview<br/>(Strict CSP: default-src 'self')"]
-        IPCBoundary["Tauri IPC Seam<br/>(647 Registered cmd_* Handlers)"]
+        IPCBoundary["Tauri IPC Seam<br/>(649 Registered cmd_* Handlers)"]
         LocalEngine["Rust Core Engine<br/>(Validated paths, git sandbox & policy gates)"]
         
         Webview -->|Typed IPC Only| IPCBoundary
@@ -52,10 +52,12 @@ flowchart TD
 
 ### Telemetry Posture & Network Behavior
 - Waylode is local-first with no centralized backend and no analytics dependency added (a full network audit is pending). Opt-in remote mobile control is off by default and is built to connect only to a user-configured relay over end-to-end encrypted Noise `IK` tunnels (`GPTF` v1) and `https://`/`wss://` (loopback-only cleartext for local testing); its relay runtime is not yet wired into a running daemon (see *Remote Control & Mobile Transport Hardening* below). See [PRIVACY.md](../PRIVACY.md) and [TELEMETRY.md](../TELEMETRY.md).
-- Network-capable features run through user actions or explicitly enabled settings,
-  including scheduled release checks, automatic task suggestions, and the
-  default-on GitHub alert scan (Dependabot and code scanning via the local `gh`
-  CLI when a repository opens). A failed GitHub check does not toast.
+- Network-capable features run through user actions, settings you turn on (such as
+  scheduled release checks) or uses that are on by default, among them automatic
+  task verification, automatic task suggestions and the GitHub alert scan
+  (Dependabot and code scanning via the local `gh` CLI when a repository opens).
+  [PRIVACY.md](../PRIVACY.md) lists the known ones. A failed GitHub check does not
+  toast.
 - Firebase App Hosting listings are user-action only, never automatic, because
   they can enable an API on your Google Cloud project. See *Local `firebase`
   Credential Safety* below.
@@ -1527,6 +1529,12 @@ for the commit it names and a clean worktree at that commit; anything not establ
 `error`, and a verdict that cannot be tied to the commit posts nothing. The content is a
 fixed vocabulary, counts and criterion numbers: no command output, environment, diff hunks
 or free text. The request is `gh api`; Waylode never reads, stores or logs the token.
+
+Without a model chosen in Manvi, Waylode sends a finished task to Claude to be checked only
+after you allow it, and only the app's window records that answer: no MCP tool, workbench
+method or config import does. The command gate refuses an agent's `manvi use cloud`,
+`local` or `bedrock` and its writes to `tools.json` and Manvi's user config. A process that
+does not pass through that gate can still change either file.
 
 ## macOS Keep Awake & Lid-Closed Power Boundary
 

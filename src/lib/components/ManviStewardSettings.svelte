@@ -275,7 +275,7 @@
           when disk space is critically low, it sends the folder paths and sizes of build caches
           even when no agent is working, and Claude picks which to remove.
           {stewardOn
-            ? "Until you allow it, nothing is sent, and any message to your agents is a built-in one."
+            ? "Until you allow it, the steward sends nothing, and any message to your agents is a built-in one."
             : "The steward is switched off, so nothing is sent now."}
         </p>
         {#if view.manvi_detail}

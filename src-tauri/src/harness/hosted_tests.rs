@@ -229,6 +229,11 @@ fn a_record_is_about_the_socket_that_was_dialled() {
         "{why}"
     );
     // A record from before the path was kept says nothing either way.
+    // An older app refuses fields it does not know, so this one is left out
+    // while unset.
+    assert!(!serde_json::to_string(&record)
+        .unwrap()
+        .contains("key_changed"));
     let unrecorded = Record {
         socket: String::new(),
         ..record

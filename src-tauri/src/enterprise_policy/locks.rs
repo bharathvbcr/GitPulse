@@ -583,7 +583,25 @@ impl Parsed {
                 }
             }
         }
+        parsed.withhold_consents();
         parsed
+    }
+
+    /// An administrator may forbid what needs a person's yes, and may not give
+    /// that yes for them.
+    fn withhold_consents(&mut self) {
+        let mut withheld = Vec::new();
+        if withhold(&mut self.overlay, "auto_verify") {
+            withheld.push("auto_verify");
+        }
+        if let Some(Value::Object(steward)) = self.overlay.get_mut("manvi_steward") {
+            if withhold(steward, "claude_allowed") {
+                withheld.push("manvi_steward.claude_allowed");
+            }
+        }
+        self.problems.extend(withheld.into_iter().map(|path| {
+            format!("locked_tool_config: \"{path}\" can only be false: the yes is the person's")
+        }));
     }
 
     /// Takes one entry; `false` when `path` is not in [`LOCKABLE`].
@@ -649,6 +667,23 @@ impl Parsed {
             "{problem}. Until this is fixed, settings are not read and agents do not get the MCP tools that can be switched off"
         ));
         self.unfit.get_or_insert(problem);
+    }
+}
+
+/// Keeps a yes of `key` from a policy and says whether the entry was wrong. A
+/// `true` is taken out; anything else that is not `false` was meant to forbid
+/// and counts as `false`.
+fn withhold(block: &mut Map<String, Value>, key: &str) -> bool {
+    match block.get(key) {
+        None | Some(Value::Bool(false)) => false,
+        Some(Value::Bool(true)) => {
+            block.remove(key);
+            true
+        }
+        Some(_) => {
+            block.insert(key.to_owned(), Value::Bool(false));
+            true
+        }
     }
 }
 

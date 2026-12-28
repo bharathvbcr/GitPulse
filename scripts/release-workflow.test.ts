@@ -317,6 +317,19 @@ describe("release workflow contracts", () => {
     expect(headlessSuite).not.toContain("_suite_deps/Manvi/crates/manvi-desktop");
   });
 
+  it("links the C runtime into the Windows archive programs, not through the installer builds", () => {
+    const builds = [job("headless-cli"), job("headless-suite")].flatMap(steps).filter((step) => /^ +cargo build /m.test(step));
+    expect(builds).toHaveLength(4);
+    for (const build of builds) {
+      for (const target of ["X86_64", "AARCH64"]) {
+        expect(build).toContain(`          CARGO_TARGET_${target}_PC_WINDOWS_MSVC_RUSTFLAGS: "-C target-feature=+crt-static"\n`);
+      }
+    }
+    // The app gets its runtime from tauri-build. RUSTFLAGS would replace the flags above.
+    expect(buildWorkflow).not.toContain("crt-static");
+    expect(workflow).not.toMatch(/^\s+(CARGO_ENCODED_)?RUSTFLAGS:/m);
+  });
+
   it("uses exact asset-manifest verification after the matrix completes", () => {
     expect(stateScript).toContain("inspectReleaseAssets({ tag, json: release })");
     expect(workflow).not.toContain("grep -qE");

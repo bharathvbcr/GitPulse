@@ -436,6 +436,10 @@ released version needs a heading of the form `## [x.y.z] - YYYY-MM-DD` (or
 
 ### Changed
 
+- **Waylode asks before it checks finished tasks with Claude.** If you never chose a
+  model for Manvi, a finished task now waits in Review until you answer. **Settings →
+  Agents → Verify finished tasks automatically** turns the checks on or off. If you
+  chose a model, nothing changes. While they are off, a wave does not start.
 - **The Manvi system steward asks before it uses Claude.** A Claude account or key on
   this machine used to be enough for it to send memory, processor and disk figures to
   Claude while the machine was under load. Now it sends nothing until you press
@@ -631,6 +635,12 @@ released version needs a heading of the form `## [x.y.z] - YYYY-MM-DD` (or
 
 ### Fixed
 
+- **A worktree's code map written by a newer DevMap is left as it is.** Seeding a
+  worktree replaced any map this version could not open, including an intact one
+  from a newer DevMap. A map is replaced now only when it is missing, holds no
+  index, is in an older format, is damaged or was built for another folder (a
+  copied or moved worktree); otherwise the seeding is skipped and says why. Copying a map
+  never writes through a map folder that links outside the worktree.
 - **Apply suggestion refuses characters nobody can see.** A suggested change in a pull
   request that holds control, format or other unseen characters is shown with them
   written out, such as `\u{202e}`, and can't be applied. Tabs, line ends and the
@@ -651,10 +661,14 @@ released version needs a heading of the form `## [x.y.z] - YYYY-MM-DD` (or
   could stop the whole window, and one line of output was enough. The xterm terminal
   now prints at most a screen of repeats for each sequence, and cuts scroll, line and
   tab counts to the grid ([#2411](https://github.com/bharathvbcr/GitPulse/issues/2411)).
-- **The privacy notice names every known use of the network that is on by default.** It listed
-  two things and left out three: the pull requests, issues, workflow runs and releases
+- **The privacy notice names more of the uses of the network that are on by default.** It listed
+  two things and left out six: the pull requests, issues, workflow runs and releases
   the Work view reads from GitHub; the dependency audit that starts when Health is
-  open; and CI watch. `PRIVACY.md` and `TELEMETRY.md` now say what each sends and
+  open; CI watch; the check of a task an agent reports done, which sends part of the
+  diff to Manvi's model; the automatic wording suggestions for a saved task, once a
+  model has been chosen; and the Manvi system steward, which sends memory, processor
+  and disk figures to Claude while the machine is under load, once you allow it or
+  have chosen Claude for Manvi. `PRIVACY.md` and `TELEMETRY.md` now say what each sends and
   where to turn it off. The Work view's reads have no setting for that, and the notice
   says so.
 - **The terminal dock no longer looks clear after an overlap check that stopped short.**

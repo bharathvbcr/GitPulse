@@ -283,6 +283,9 @@ struct HostedPeer {
     /// connection's and holds runs, so it cannot be replaced yet: what to tell
     /// a caller whose call depends on the model.
     model_pending: Mutex<Option<String>>,
+    /// Set with `model_pending` when a check has to wait as well: not between
+    /// two servers that both go to Claude.
+    check_waits: std::sync::atomic::AtomicBool,
     /// Which connection this is, so a late end of an older one cannot undo the
     /// observation a newer one made (see [`hosted::observe_detached`]).
     conn_id: u64,
@@ -2064,7 +2067,11 @@ fn sidecar_command(
                 .env("MANVI_LLM_PROVIDER_DEFAULT", "local")
                 .env("MANVI_MODEL", model)
                 .env("MANVI_LLM_LOCAL_BASE_URL", base_url)
-                .env_remove("MANVI_LLM_LOCAL_MODEL");
+                .env_remove("MANVI_LLM_LOCAL_MODEL")
+                // A tier that names a provider applies on a local session too,
+                // and so would a check's critic. Empty means the main model.
+                .env("MANVI_LLM_TIER_ADVISOR", "")
+                .env("MANVI_LLM_TIER_ADVISOR_FALLBACK", "");
         }
         Some(ModelSelection::Claude { model }) => {
             // No credential is set here: a saved key is attached after, over a
@@ -2562,6 +2569,7 @@ fn socket_sidecar(
             log: paths.log.clone(),
             identity: OnceLock::new(),
             model_pending: Mutex::new(None),
+            check_waits: std::sync::atomic::AtomicBool::new(false),
             conn_id: hosted::next_conn_id(),
         }),
         inbox: Inbox::new(rx),
@@ -2599,6 +2607,13 @@ fn hosted_fingerprint(
     wanted
 }
 
+/// Whether a hosted server recorded so sends to Claude: started for a Claude
+/// model, or without one while Manvi's saved choice was cloud.
+#[cfg(unix)]
+fn goes_to_claude(fingerprint: &str) -> bool {
+    fingerprint.starts_with("claude|") || fingerprint.starts_with("default|use=cloud|")
+}
+
 /// Connects to the hosted server (starting one in [`HostMode::Start`] when none
 /// is running) and returns a handshaken connection to it.
 ///
@@ -2624,6 +2639,7 @@ fn spawn_hosted(
         || super::anthropic_account::credential_label(&super::anthropic_account::detect()),
         caps.as_ref(),
     );
+    let wanted = plan.tell_apart(selection, wanted);
     let binary = resolve_binary();
     // Twice: the second pass starts the server that replaced one which held
     // nothing and was out of date.
@@ -2905,6 +2921,12 @@ fn attach(
                 } else {
                     ("model", "the model you selected applies")
                 };
+                peer.check_waits.store(
+                    record.key_changed
+                        || (record.selection != wanted
+                            && !(goes_to_claude(&record.selection) && goes_to_claude(wanted))),
+                    std::sync::atomic::Ordering::Release,
+                );
                 *relock(&peer.model_pending) = Some(format!(
                     "The agent runtime is keeping {runs} managed run{} going with the {kept} it started with; {waits} once {} ended.",
                     if runs == 1 { "" } else { "s" },
@@ -3034,6 +3056,11 @@ impl Sidecar {
     fn model_pending(&self) -> Option<String> {
         self.hosted_peer()
             .and_then(|peer| relock(&peer.model_pending).clone())
+    }
+
+    fn check_waits(&self) -> bool {
+        self.hosted_peer()
+            .is_some_and(|peer| peer.check_waits.load(std::sync::atomic::Ordering::Acquire))
     }
 
     /// How many jobs the hosted server holds now.
@@ -3500,7 +3527,9 @@ fn call_in_slot(
         // them rather than quietly running on the wrong one; once they have
         // ended, the server is replaced here and the call goes on.
         #[cfg(unix)]
-        if MODEL_BOUND_OPS.contains(&op) {
+        // A check waits too: it is not for a server that may send somewhere
+        // else than the choice it was picked by.
+        if MODEL_BOUND_OPS.contains(&op) || (op == "work.verify.task" && sidecar.check_waits()) {
             if let Some(why) = sidecar.model_pending() {
                 if sidecar.hosted_job_count()? == 0 {
                     guard.drop_sidecar().notify();
@@ -3621,6 +3650,9 @@ fn record_fault(
 /// harness. Older Manvi binaries can refuse this optional session independently.
 pub(crate) struct ProfileConnection {
     slot: Mutex<Slot>,
+    /// What Manvi's choice read as when this worker was made, for one that
+    /// names no model.
+    default_use: Option<String>,
     closing: std::sync::atomic::AtomicBool,
 }
 
@@ -3659,7 +3691,17 @@ impl ProfileConnection {
                 runs_lost: None,
             }),
             closing: std::sync::atomic::AtomicBool::new(false),
+            default_use: None,
         })
+    }
+
+    pub(crate) fn started_for(mut self, default_use: Option<String>) -> Self {
+        self.default_use = default_use;
+        self
+    }
+
+    pub(crate) fn default_use(&self) -> Option<&str> {
+        self.default_use.as_deref()
     }
 
     pub(crate) fn call(&self, op: &str, params: Value) -> Result<Value, HarnessError> {
@@ -5498,6 +5540,14 @@ done
             !envs.contains_key(std::ffi::OsStr::new(CLAUDE_KEY_ENV)),
             "a local selection must never carry the Claude key"
         );
+        for tier in ["MANVI_LLM_TIER_ADVISOR", "MANVI_LLM_TIER_ADVISOR_FALLBACK"] {
+            assert_eq!(
+                envs.get(std::ffi::OsStr::new(tier))
+                    .and_then(|v| v.as_ref()),
+                Some(&std::ffi::OsString::new()),
+                "{tier}"
+            );
+        }
 
         let without = sidecar_command("manvi", dir.path(), None, None);
         let cleared: std::collections::HashMap<_, _> = without
@@ -5694,6 +5744,7 @@ done
             selection: low.clone(),
             profile: String::new(),
             restart: false,
+            key_changed: false,
             start_us: 0,
             origin: None,
         };

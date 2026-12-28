@@ -16,8 +16,8 @@
  *   (c) a shared field whose normalized wire type or backend-required
  *       presence no longer agrees.
  *
- * SCOPE: see CONTRACTS below for exactly what is checked — 246 contracts over
- * 674 structs, spanning both wire surfaces: command returns and event payloads.
+ * SCOPE: see CONTRACTS below for exactly what is checked — 247 contracts over
+ * 675 structs, spanning both wire surfaces: command returns and event payloads.
  * Enums are still skipped here and covered separately, by
  * scripts/enum-variant-contract.test.ts. That is most, not all, of the named types crossing the IPC
  * boundary: the ones still missing declare their TypeScript interface inside a
@@ -134,6 +134,7 @@ export const CONTRACTS = Object.freeze([
   { label: "vscode-extensions", rustPath: rust("vscode_ext", "mod.rs"), tsPath: ts("vscode", "types.ts"), structs: ["ExtensionsSnapshot", "InstalledExtensionView"] },
   { label: "lfs", rustPath: rust("engine", "lfs.rs"), tsPath: ts("repos", "lfs.ts"), structs: ["LfsObjectPreview", "RepoTaskProgressEvent"] },
   { label: "attempt-review", rustPath: rust("workbench", "review.rs"), tsPath: ts("workbench", "attemptReview.ts"), structs: ["AttemptReview"] },
+  { label: "auto-verify", rustPath: rust("workbench", "auto_verify.rs"), tsPath: ts("workbench", "autoVerify.ts"), structs: ["AutoVerifyView"] },
   { label: "manvi-pr-review", rustPath: rust("github", "manvi_review.rs"), tsPath: ts("github", "manviReview.ts"), structs: ["ManviReviewTarget", "ManviReviewFinding", "ManviReviewOmission", "ManviReview"] },
   { label: "attempt-ai-review", rustPath: rust("workbench", "attempt_ai_review.rs"), tsPath: ts("workbench", "attemptAiReview.ts"), structs: ["AttemptAiReview"] },
   { label: "ai-review-route", rustPath: rust("tool_config.rs"), tsPath: ts("workbench", "attemptAiReview.ts"), structs: ["AiReviewRoute"] },

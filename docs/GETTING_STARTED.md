@@ -133,7 +133,7 @@ not guard.
    explains both.
 7. **Finish.** An agent calls `waylode_complete_task` when its work is done and
    verified. The card moves to Done only when Manvi has recorded a passed verification
-   for the head the worktree is still on; otherwise it moves to Review, and you decide. Merge or remove the worktree from
+   for the head the worktree is still on; otherwise it moves to Review, and you decide. With no model chosen in Manvi, Waylode asks before it has the work checked. Merge or remove the worktree from
    **Worktrees** when you have reviewed the result.
 
 ## 6. Add optional capabilities when you need them
