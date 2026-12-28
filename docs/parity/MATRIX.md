@@ -12,7 +12,7 @@
 
 | Product | Version read | Checked | Verified cells |
 | --- | --- | --- | ---: |
-| [Waylode](#waylode) | main at f6c00e7f (0.2.0-beta.2, not published) | 2026-12-25 | 66 / 67 |
+| [Waylode](#waylode) | main at f6c00e7f (0.2.0-beta.2, not published) | 2026-12-27 | 66 / 67 |
 | [GitKraken Desktop](#gitkraken) | 12.8.0 (15 December 2026) | 2026-12-25 | 39 / 67 |
 | [Tower](#tower) | 18.6 for Mac (15 December 2026); 16.0 for Windows (27 November 2026) | 2026-12-25 | 45 / 67 |
 | [Fork](#fork) | 2.73 for Mac (18 December 2026); 2.24 for Windows (6 November 2026) | 2026-12-25 | 24 / 67 |
@@ -129,7 +129,7 @@
 
 | Capability | Waylode | GitKraken Desktop | Tower | Fork | Sublime Merge | GitHub Desktop | lazygit |
 | --- | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
-| Screen reader support | ◐ | ? | ? | ? | ? | ✅ | ? |
+| Screen reader support | ◐† | ? | ? | ? | ? | ✅ | ? |
 | Command palette | ✅ | ✅ | ✅ | ✅ | ✅ | ? | ✅ |
 | Rebind shortcuts | ◐† | ? | ◐ | ? | ✅ | ? | ✅ |
 | Contrast, colour or motion options | ✅ | ✅ | ? | ◐ | ? | ◐ | ? |
@@ -253,7 +253,7 @@
 
 | Capability | Waylode | T3 Code | Orca | Conductor | Cursor (now Grok Build Desktop) | Claude Code Desktop | Codex app (ChatGPT desktop app) | Vibe Kanban | Warp |
 | --- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
-| Screen reader support | ◐ | ✅ | ? | ? | ? | ? | ? | ? | ✅ |
+| Screen reader support | ◐† | ✅ | ? | ? | ? | ? | ? | ? | ✅ |
 | Command palette | ✅ | ✅ | ? | ✅ | ✅ | ? | ✅ | ✅ | ✅ |
 | Rebind shortcuts | ◐† | ✅ | ✅ | ✅ | ✅ | ? | ✅ | ◐ | ✅ |
 | Contrast, colour or motion options | ✅ | ◐ | ◐ | ✅ | ? | ✅ | ? | ? | ◐ |
@@ -377,7 +377,7 @@
 
 | Capability | Waylode | VS Code | Zed |
 | --- | :---: | :---: | :---: |
-| Screen reader support | ◐ | ✅ | ✅ |
+| Screen reader support | ◐† | ✅ | ✅ |
 | Command palette | ✅ | ✅ | ✅ |
 | Rebind shortcuts | ◐† | ✅ | ✅ |
 | Contrast, colour or motion options | ✅ | ✅ | ✅ |
@@ -464,14 +464,14 @@ One table per product. Unverified cells are listed by name under it.
 | Scroll frame rate | ◐ | Median 17 fps on ripgrep, 18 fps on Babel, 17 fps on Linux, drawn in software, without a graphics card. Measured on a build of `main`. | [Head-to-head run, Linux](../../docs/parity/runs/2026-12-25-linux.json) 2026-12-25 |
 | Status refresh | ◐ | File change shown in 1.0 s on ripgrep, 1.3 s on Babel, 1.1 s on Linux. Measured on a build of `main`. | [Head-to-head run, Linux](../../docs/parity/runs/2026-12-25-linux.json) 2026-12-25 |
 | Memory | ◐ | 694 MB on ripgrep, 826 MB on Babel, 1,464 MB on Linux, all processes. Measured on a build of `main`. | [Head-to-head run, Linux](../../docs/parity/runs/2026-12-25-linux.json) 2026-12-25 |
-| Screen reader support | ◐ | A screen reader mode exists for the terminal only, is off by default, and does not expose the shell's input line; no named screen reader is documented as supported for the rest of the app. | [Terminal session component](../../src/lib/components/TerminalSession.svelte) 2026-12-25<br>[Terminal documentation](../../docs/TERMINAL.md) 2026-12-25 |
+| Screen reader support | ◐† | Screen reader mode turns on by itself while VoiceOver runs. It gives terminals a readable row tree and plain shells an editable command field, and staging, committing and resolving a conflict are announced. The app has not been walked by hand with VoiceOver, and no other named screen reader is documented as supported. | [Terminal session component](../../src/lib/components/TerminalSession.svelte) 2026-12-25<br>[Terminal documentation](../../docs/TERMINAL.md) 2026-12-25 |
 | Command palette | ✅ | A searchable command list opens with Cmd or Ctrl and K. | [Command palette](../../src/lib/components/CommandPalette.svelte) 2026-12-25<br>[App shell and mounted views](../../src/App.svelte) 2026-12-25 |
 | Rebind shortcuts | ◐† | Catalogued actions can be rebound in settings or a file; menu, repository tab and some diff shortcuts are fixed. | [Shortcut catalogue and rebinding rules](../../src/lib/keyboard/keymap.ts) 2026-12-25<br>[Keyboard settings](../../src/lib/components/KeybindingsSettings.svelte) 2026-12-25<br>[Shortcuts window with fixed entries](../../src/lib/components/ShortcutsModal.svelte) 2026-12-25 |
 | Contrast, colour or motion options | ✅ | A reduce-motion setting, plus styles that follow the system's higher-contrast preference; there is no colour-blind theme. | [Appearance settings](../../src/lib/components/AppearanceSettings.svelte) 2026-12-25<br>[App styles with contrast and motion rules](../../src/app.css) 2026-12-25 |
 | macOS | ◐ | The only published build is the v0.2.0-beta.1 pre-release for macOS, which is not notarised; there is no stable release. | [README release status](../../README.md) 2026-12-25<br>[Release workflow](../../.github/workflows/release.yml) 2026-12-25 |
 | Windows | ❌ | The published release holds macOS files only; Windows installers are configured for beta 2, which is not published. | [README release status](../../README.md) 2026-12-25<br>[Release workflow](../../.github/workflows/release.yml) 2026-12-25 |
 | Linux | ❌ | The published release holds macOS files only; Linux packages are configured for beta 2, which is not published. | [README release status](../../README.md) 2026-12-25<br>[Release workflow](../../.github/workflows/release.yml) 2026-12-25 |
-| Settings sync | ◐† | Settings move between machines only by manually exporting and importing JSON. | [Profile export and import](../../src/lib/components/settings/ProfilesSettingsSection.svelte) 2026-12-25<br>[IPC handler list](../../src-tauri/src/lib.rs) 2026-12-25 |
+| Settings sync | ◐† | Appearance, layout, features and shortcuts stay in step through a file in a folder the user picks, with conflicts shown. The user brings their own sync app or repository; other settings move by export and import. | [Settings sync through a folder](../../src/lib/settings/folderSync.ts) 2026-12-27<br>[Profile export and import](../../src/lib/components/settings/ProfilesSettingsSection.svelte) 2026-12-25<br>[IPC handler list](../../src-tauri/src/lib.rs) 2026-12-25 |
 | Import from other tools | ✅† | Opens the repositories chosen from those Cursor, VS Code, GitKraken, GitHub Desktop, Sublime Merge, Claude Code and Codex list, and keeps their groups as workspaces. Tower, Fork, Conductor and T3 Code are read only when picked, and have not been tried on real files. MCP definitions can be stored in Waylode's own config, but no agent gets them; no settings or sessions are imported. | [Workspace import window](../../src/lib/components/settings/WorkspaceImportModal.svelte) 2026-12-25<br>[Workspace importers](../../src-tauri/src/workspace/importers.rs) 2026-12-25 |
 | Usable at no cost | ✅ | Free, with no paid tier needed for the desktop app; agent plans are paid for separately. | [Licence file](../../LICENSE) 2026-12-25<br>[Package manifest with licence and version](../../package.json) 2026-12-25 |
 | Free for commercial and private repositories | ✅ | The MIT or Apache 2.0 terms allow commercial use, with no limit on private repositories. | [Licence file](../../LICENSE) 2026-12-25 |
