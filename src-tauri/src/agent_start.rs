@@ -8,7 +8,8 @@
 //! By default a start that gives the new agent more than its caller has is
 //! refused. Where the person set `agent_starts.hold_to_caller` to `false` in
 //! `tools.json` ([`crate::tool_config::AgentStartSettings`]) nothing is refused,
-//! and such a start is only told to them.
+//! and such a start is only told to them. A caller whose mode Waylode does not
+//! know counts as `ask` for both.
 //!
 //! The caller's mode is the one Waylode started it with; a change made later
 //! inside the agent's own program is not seen.
@@ -24,8 +25,8 @@ pub const DENIED: &str = "kickoff_permission_denied";
 pub const BEYOND_CALLER_EVENT: &str = "agent-start-beyond-caller";
 
 /// What an agent that Waylode cannot identify, or whose mode it never recorded,
-/// counts as while agents are held to their caller. In `ask` the new agent has to
-/// ask the person before it acts, so it gains nothing the person did not allow.
+/// counts as. In `ask` the new agent has to ask the person before it acts, so it
+/// gains nothing the person did not allow.
 const UNKNOWN_CALLER_MODE: &str = "ask";
 
 /// The most a Mavi thread counts as. A thread is named by an id its agent
@@ -98,7 +99,10 @@ impl Caller {
 /// A start that gives the new agent more than its caller has.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct Beyond {
+    /// What the caller has, or counts as when `caller_known` is false.
     pub caller_mode: String,
+    /// Whether Waylode knows which mode the caller has.
+    pub caller_known: bool,
     pub agent: String,
     pub mode: String,
 }
@@ -106,6 +110,12 @@ pub struct Beyond {
 impl Beyond {
     /// What the agent that asked is told.
     pub fn warning(&self) -> String {
+        if !self.caller_known {
+            return format!(
+                "{} was started in '{}'. Waylode does not know its caller's permission mode, which counts as '{}', and the person was told.",
+                self.agent, self.mode, self.caller_mode
+            );
+        }
         format!(
             "{} was started in '{}', which can do more than the '{}' its caller has.",
             self.agent, self.mode, self.caller_mode
@@ -117,7 +127,7 @@ impl Beyond {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Decision {
     pub mode: String,
-    /// Set when the caller is known and the new agent may do more than it can.
+    /// Set when the new agent may do more than its caller has or counts as.
     pub beyond: Option<Beyond>,
 }
 
@@ -168,12 +178,13 @@ pub fn largest_within(child_agent: &str, limits: &[(Option<&str>, &str)]) -> &'s
         .unwrap_or("inspect")
 }
 
-/// What `caller` starting `agent` in `mode` amounts to, when the caller's own
-/// mode is known and allows less.
+/// What `caller` starting `agent` in `mode` amounts to, when what the caller has,
+/// or counts as, allows less.
 pub fn compare(caller: &Caller, agent: &str, mode: &str) -> Option<Beyond> {
-    let caller_mode = caller.mode.as_deref()?;
+    let caller_mode = caller.limit();
     beyond(caller.agent.as_deref(), caller_mode, agent, mode).then(|| Beyond {
         caller_mode: caller_mode.to_owned(),
+        caller_known: caller.mode.is_some(),
         agent: agent.to_owned(),
         mode: mode.to_owned(),
     })
@@ -251,21 +262,58 @@ mod tests {
             assert_eq!(got.mode, requested.unwrap_or("edit"));
             let beyond = got.beyond.expect("more than plan mode");
             assert_eq!(beyond.caller_mode, "inspect");
+            assert!(beyond.caller_known);
             assert!(beyond.warning().contains(&got.mode));
         }
-        // No more than the caller, and callers nobody can place, say nothing.
-        for caller in [
-            session("claude", "edit"),
-            session("claude", "bypass"),
-            Caller::session("shell", None),
-            Caller::default(),
-        ] {
+        // No more than the caller says nothing.
+        for caller in [session("claude", "edit"), session("claude", "bypass")] {
             let got = resolve(Some("edit"), "edit", "claude", &caller, false).unwrap();
             assert_eq!(
                 (got.mode.as_str(), got.beyond),
                 ("edit", None),
                 "{caller:?}"
             );
+        }
+    }
+
+    #[test]
+    fn off_a_caller_whose_mode_is_not_known_starts_what_it_asked_for_and_the_person_is_told() {
+        for caller in [Caller::default(), Caller::session("shell", None)] {
+            for requested in [None, Some("edit"), Some("preapproved")] {
+                let got = resolve(requested, "edit", "claude", &caller, false)
+                    .expect("nothing is refused");
+                assert_eq!(got.mode, requested.unwrap_or("edit"), "{caller:?}");
+                let beyond = got.beyond.expect("more than ask");
+                assert_eq!(beyond.caller_mode, UNKNOWN_CALLER_MODE);
+                assert!(!beyond.caller_known, "{caller:?}");
+                assert!(beyond.warning().contains("does not know"), "{beyond:?}");
+            }
+            for requested in ["inspect", "ask"] {
+                let got = resolve(Some(requested), "edit", "claude", &caller, false).unwrap();
+                assert_eq!((got.mode.as_str(), got.beyond), (requested, None));
+            }
+        }
+    }
+
+    /// What is told while agents are not held is what is refused while they are.
+    #[test]
+    fn the_person_is_told_of_exactly_the_starts_that_holding_would_refuse() {
+        for caller in [
+            Caller::default(),
+            Caller::session("shell", None),
+            session("claude", "inspect"),
+            session("codex", "edit"),
+            session("claude", "bypass"),
+            Caller::thread("claude", "bypass"),
+        ] {
+            for mode in MODES {
+                let told = resolve(Some(mode), "edit", "claude", &caller, false)
+                    .expect("nothing is refused")
+                    .beyond
+                    .is_some();
+                let refused = resolve(Some(mode), "edit", "claude", &caller, true).is_err();
+                assert_eq!(told, refused, "{caller:?} {mode}");
+            }
         }
     }
 

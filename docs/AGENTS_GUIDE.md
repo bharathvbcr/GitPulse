@@ -220,9 +220,9 @@ Two agents editing one file in different worktrees is the case Waylode warns abo
 
    An agent can't start another one, this way or with `waylode_terminal_spawn`, that may do more than it can. Waylode
    refuses it before a worktree or a claim is made, with a reason that starts with `kickoff_permission_denied` and names
-   the most the agent may ask for. **Settings → Agents → Hold agents that agents start to the same permissions**
-   (`agent_starts.hold_to_caller` in `tools.json`) is on by default. Turned off (`false`), Waylode lets the agent start
-   and only tells you, with both permission modes. A start that names no mode then gets the most it may have, up to its usual default. An agent Waylode
+   the most the agent may ask for. A start that names no mode then gets the most it may have, up to its usual default.
+   **Settings → Agents → Hold agents that agents start to the same permissions** (`agent_starts.hold_to_caller` in
+   `tools.json`) is on by default. Turned off (`false`), Waylode lets the agent start and only tells you. An agent Waylode
    cannot identify, or whose mode it did not record, counts as `ask`: a session outside Waylode's terminals, a managed
    run, a task attempt, and a child terminal after Waylode restarts. The mode compared is the one the agent was started
    in, not one changed later inside it.

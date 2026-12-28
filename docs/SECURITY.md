@@ -17,7 +17,7 @@ flowchart TD
     subgraph Boundary["Security & Isolation Boundary"]
         direction TB
         Webview["Tauri Webview<br/>(Strict CSP: default-src 'self')"]
-        IPCBoundary["Tauri IPC Seam<br/>(465 Registered cmd_* Handlers)"]
+        IPCBoundary["Tauri IPC Seam<br/>(647 Registered cmd_* Handlers)"]
         LocalEngine["Rust Core Engine<br/>(Validated paths, git sandbox & policy gates)"]
         
         Webview -->|Typed IPC Only| IPCBoundary
@@ -226,7 +226,8 @@ flowchart TD
     promotes, cancels or records a run of a race, whatever consent the call claims.
   - **Agents that start agents.** By default an agent can't start another one
     that may do more than it can. With **Hold agents that agents start to the same
-    permissions** turned off it can, and you are told. The rule compares permission modes, not what an
+    permissions** turned off it can, and you are told. An agent whose permission
+    mode Waylode does not know counts as `ask`. The rule compares permission modes, not what an
     agent does: a command typed into a plain child shell is judged by the command
     check alone, and an agent that writes `tools.json` can change the setting, as
     it can any other. A terminal session proves itself with its token. A Mavi
@@ -1327,6 +1328,19 @@ is built to have no way back in:
 
 Once the page has keyboard focus it receives keystrokes, as any browser does;
 nothing typed there reaches Waylode.
+
+### Remote Runners: Signing In to a Host
+
+**Sign in…** on a runner's row opens ssh in a terminal tab, and you answer the host's prompts there. ssh keeps that
+connection open so the calls after it need no new sign-in.
+
+- **How long:** it can be reused for up to 10 minutes after its last use, and stays open while a session uses it.
+- **Who can use it:** your user account. Its socket is in a folder that must belong to you and be closed to every
+  other account; otherwise no connection is shared and no sign-in tab is opened.
+- **Ending it:** **End sign-in** on the same row closes the connection at once. Sessions that use it disconnect, and
+  their agents keep running on the host. The next sign-in asks again.
+- **What it carries:** host keys are checked as strictly as for every other call, and no agent, port or X11 is
+  forwarded.
 
 ### Remote Runners: The Mac Sign-In Token
 

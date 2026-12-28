@@ -750,6 +750,8 @@ fn write_landed_human(l: &Landed) {
 /// Sets one of the provenance settings after the command gate has judged the
 /// exact `git config` line, as the app's own settings write does.
 fn set_config_gated(repo_path: &str, key: &str, enabled: bool) -> Result<(), CommandError> {
+    // First, so that a repository without trust is refused as such.
+    crate::engine::git_cli::validate_repo(repo_path)?;
     let value = if enabled { "true" } else { "false" };
     let argv = GitWriter::set_repo_config_argv(key, value);
     crate::harness::guard_argv(repo_path, &argv.line())?;

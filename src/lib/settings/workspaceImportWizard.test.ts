@@ -36,7 +36,11 @@ describe("workspaceImportWizard", () => {
     }
     // Its list has no reader yet, so it is not offered.
     expect(values).not.toContain("orca");
-    expect(PICKED_SOURCES_NOTE).toContain("only when you pick them");
+    const [picked = ""] = PICKED_SOURCES_NOTE.split(" are read only when you pick them.");
+    for (const tool of ["GitHub Desktop", "Sublime Merge", "Tower", "Fork", "Conductor", "T3 Code"]) {
+      expect(picked).toContain(tool);
+    }
+    expect(IMPORT_SOURCE_OPTIONS[0]!.label).toBe("All sources (5 tools)");
   });
 
   it("detects existing and in-batch MCP name conflicts and defaults to skip", () => {

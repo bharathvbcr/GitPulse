@@ -8539,6 +8539,12 @@ pub(crate) mod tests {
             let (mode, beyond) = decide(&caller, "claude", None).unwrap();
             assert_eq!(mode, None, "left to the launch");
             assert_eq!(beyond.unwrap().mode, "ask");
+            // A caller with no terminal of its own starts it too, and is told of.
+            let outside = CallerIdentity::External("mcp-123".into());
+            let (mode, beyond) = decide(&outside, "claude", Some("edit")).unwrap();
+            assert_eq!(mode.as_deref(), Some("edit"));
+            assert!(!beyond.unwrap().caller_known);
+            assert_eq!(decide(&outside, "claude", None).unwrap(), (None, None));
         }
 
         // Nothing set: held.

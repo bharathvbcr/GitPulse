@@ -341,6 +341,18 @@ pub async fn cmd_runner_signin<R: tauri::Runtime>(
     .await
 }
 
+/// Closes the connection a sign-in to the runner's host left open. `false` when
+/// none was open.
+#[tauri::command(async)]
+pub async fn cmd_runner_signin_end(runner_id: String) -> Result<bool, IpcError> {
+    off_thread(move || {
+        RunnerService::global()
+            .end_signin(&runner_id)
+            .map_err(CommandError::from)
+    })
+    .await
+}
+
 /// The tracked sessions, filtered to `repo_path` when given.
 #[tauri::command(async)]
 pub async fn cmd_runner_sessions(

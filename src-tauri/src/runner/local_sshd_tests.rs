@@ -1507,5 +1507,13 @@ fn local_sshd_a_sign_in_outlives_its_tab() {
     // With the key gone, only that connection gets through.
     std::fs::write(farm.root().join("authorized"), "").unwrap();
     assert!(w.service.probe(&runners[0].id).unwrap().ready);
-    // Farm's drop ends the master: its arguments name the folder.
+    // Ended, nothing gets through any more.
+    assert!(w.service.end_signin(&runners[0].id).unwrap());
+    assert!(
+        wait_until(Duration::from_secs(10), || !ssh::is_shared(&env, "mini")),
+        "the connection is still open"
+    );
+    assert!(w.service.probe(&runners[0].id).is_err());
+    assert!(!w.service.end_signin(&runners[0].id).unwrap());
+    // Farm's drop ends a master that is left: its arguments name the folder.
 }

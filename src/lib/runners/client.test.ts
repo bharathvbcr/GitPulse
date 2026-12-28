@@ -54,6 +54,7 @@ import {
   startSigninChoices,
   setProvisionBudget,
   signinRunner,
+  endRunnerSignin,
   startRunnerSession,
   stopRunnerSession,
   teardownProvisionedVm,
@@ -199,6 +200,12 @@ describe("runners/client — all 17 Wave-2 runner & cloud_vms IPCs", () => {
     invokeMock.mockRejectedValueOnce(new Error("no tab was opened"));
     await expect(signinRunner({ runnerId: "r-1", repoPath: "/repo", bus })).rejects.toThrow("no tab was opened");
     expect(release).toHaveBeenCalledTimes(1);
+  });
+
+  it("ends a sign-in and says whether one was open", async () => {
+    invokeMock.mockResolvedValueOnce(true);
+    await expect(endRunnerSignin("r-1")).resolves.toBe(true);
+    expect(invokeMock).toHaveBeenLastCalledWith("cmd_runner_signin_end", { runnerId: "r-1" });
   });
 
   it("accepts brought-back work and files the gate's verdict once", async () => {

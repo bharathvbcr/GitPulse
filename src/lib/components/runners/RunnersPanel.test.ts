@@ -194,6 +194,17 @@ describe("RunnersPanel", () => {
     expect(source).toContain("without a check. Sign in to it, then probe it.");
   });
 
+  it("offers to end a sign-in after it worked too, and says when none was open", () => {
+    const button = source.slice(source.lastIndexOf("{#if", source.indexOf("handleEndSignin(runner)}")), source.indexOf("<span>End sign-in</span>"));
+    // Not tied to the offer to sign in, which goes away once a sign-in worked.
+    expect(button).toMatch(/^\{#if status\?\.multiplexing\}/);
+    expect(button).not.toContain("offersSignin");
+    const end = source.slice(source.indexOf("async function handleEndSignin"), source.indexOf("async function handleStopSession"));
+    expect(end).toContain("await endRunnerSignin(runner.id)");
+    expect(end).toContain("No sign-in to ${runner.label} was open.");
+    expect(end).toContain("error = formatError(err);");
+  });
+
   it("checks every runner only on a click, a few at a time", () => {
     expect(source.match(/handleCheckAll\(/g)).toHaveLength(2);
     expect(source).toContain("onclick={() => void handleCheckAll()}");
