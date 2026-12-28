@@ -92,6 +92,11 @@ released version needs a heading of the form `## [x.y.z] - YYYY-MM-DD` (or
   with every setting it can lock, have it checked as they type, compare it with the
   installed one, and search and export the isolation logs. It changes nothing on the
   machine: you install the file. `wl policy console` serves it without the app.
+  It gives the install commands for macOS, Linux and Windows.
+- `wl policy install <file>` checks a `policy.json` and installs it with the right
+  owner and permissions. It refuses a folder that others can change.
+- On Windows, a policy file that is ignored because it does not belong to an
+  administrator is listed under **Organization policy** and in `wl policy status`.
 - **Settings → Updates** says when your organization manages updates, and why. A
   policy that could not be verified showed a default channel there instead.
 - A log of what Waylode's signer was asked to sign for sandboxed sessions, beside
@@ -380,6 +385,14 @@ released version needs a heading of the form `## [x.y.z] - YYYY-MM-DD` (or
   snapshot with the old commits.
 - **Landing several branches keeps a worktree that somebody works in by then.** It was
   only looked at before the landing in the app, and only for agents through MCP.
+- **The DevMap store moves one way to schema 48.** Waylode now reads and expects
+  the DevMap at DevCouncil `3401f3ee`. A repository's index is rebuilt once. The
+  reader floor stays 30, so an earlier Waylode still reads the new index, but an
+  earlier `devmap` refuses to write it: update a separately installed `devmap`
+  with the app. Manvi moves to the version that expects the same DevMap.
+- The code map draws large graphs in far fewer strokes. When more than 12,000
+  unselected links are in view (6,000 when zoomed far out), it draws an even
+  sample of them. Links of a selected symbol are always all drawn.
 - **A detached window only suggests restacks**, also with automatic restacks on: it
   shows neither the result nor the undo.
 - **Restacking is refused when nobody can tell whether the branch was pushed**, for
@@ -509,6 +522,21 @@ released version needs a heading of the form `## [x.y.z] - YYYY-MM-DD` (or
 
 ### Fixed
 
+- **A Mavi agent you stopped could be shown as failed.** If it ended while the
+  stop was still under way, its exit was not yet known to be yours.
+- **Repeated characters no longer freeze the terminal.** With the terminal's screen
+  reader setting on, a wide character followed by a very large repeat (`CSI Ps b`)
+  could stop the whole window, and one line of output was enough. The xterm terminal
+  now prints at most a screen of repeats for each sequence, and cuts scroll, line and
+  tab counts to the grid ([#2411](https://github.com/bharathvbcr/GitPulse/issues/2411)).
+- **The privacy notice names every known use of the network that is on by default.** It listed
+  two things and left out four: the pull requests, issues, workflow runs and releases
+  the Work view reads from GitHub; the dependency audit that starts when Health is
+  open; CI watch; and the Manvi system steward, which sends memory, processor and
+  disk figures to Claude while the machine is under load, if Manvi has a Claude
+  account or key to use. `PRIVACY.md` and `TELEMETRY.md` now say what each sends and
+  where to turn it off. The Work view's reads have no setting for that, and the notice
+  says so.
 - **The phone and the desktop speak the same protocol.** The phone's own types had
   drifted from the desktop's, so an inbox snapshot failed, terminal output came
   through empty and answered approvals stayed listed. Both now read one shared set
@@ -524,6 +552,9 @@ released version needs a heading of the form `## [x.y.z] - YYYY-MM-DD` (or
 - **Stopping a runner session holds.** The desktop app now retries a stop that could
   not reach its host, and a session stopped while it is being sent never starts its
   agent. One slow runner no longer holds up the list for the others.
+- **Reading a repository no longer waits up to 15 ms after git has finished** (macOS
+  and Linux). When git closed its output a moment before it exited, Waylode could
+  sleep out a full step before it noticed.
 - **Personal ssh settings no longer change runner connections.** Shared connections
   and `RemoteCommand` from `~/.ssh/config` are turned off for them, and a pinned host
   key follows `HostKeyAlias`.
@@ -986,7 +1017,7 @@ released version needs a heading of the form `## [x.y.z] - YYYY-MM-DD` (or
 
 ### Upgrade
 
-- **The DevMap store moves one way from schema 29 to schema 45.** The reader
+- **The DevMap store moves one way from schema 29 to schema 48.** The reader
   floor is 30, so a `devmap` CLI or `waylode-mcp` that reads only schema 29
   (including the beta.1 builds) cannot read an index beta.2 writes. After
   updating the app, update a separately installed `devmap` CLI too. Run

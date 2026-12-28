@@ -48,8 +48,8 @@ use crate::model::{
     ReceiverChain, ReceiverChainStep, ReceiverChainStepKind, ReferenceKind, ScopeReceiver,
     SymbolKind, TextRange,
 };
+use crate::syntax::Node;
 use crate::treesitter::is_anonymous_callable;
-use tree_sitter::Node;
 
 pub(crate) fn extract_kotlin_call(
     node: Node,

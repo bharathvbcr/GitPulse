@@ -120,6 +120,8 @@ fn disjoint_hunk_edits_in_same_file_produce_zero_csr_overlap() {
     )
     .unwrap();
 
+    conn.execute_batch(include_str!("fixtures/devmap_edge_rows.sql"))
+        .unwrap();
     conn.execute(
         "INSERT INTO edge_rows
            (edge_id, source_file_id, target_file_id,

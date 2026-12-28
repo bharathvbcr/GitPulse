@@ -2041,7 +2041,7 @@ fn rust_attribute_marks_test(attr_text: &str) -> bool {
 #[cfg(feature = "parse")]
 fn collect_excluded_spans(
     framework_name: &str,
-    root: tree_sitter::Node,
+    root: crate::syntax::Node,
     source: &str,
 ) -> Vec<(usize, usize)> {
     let is_rust = matches!(framework_name, "rust" | "axum" | "hyper");
@@ -2129,7 +2129,7 @@ fn collect_excluded_spans(
 pub fn extract_framework_routes_in_tree(
     framework_name: &str,
     source: &str,
-    root: tree_sitter::Node,
+    root: crate::syntax::Node,
 ) -> Result<Vec<ExtractedRoute>, String> {
     let excluded = collect_excluded_spans(framework_name, root, source);
     extract_framework_routes_with_exclusions(framework_name, source, &excluded)

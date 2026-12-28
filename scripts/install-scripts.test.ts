@@ -57,7 +57,7 @@ function makeFakeEnv(options: {
   const target = currentTarget();
   const targetBinaries = expectedSuiteBinaries(target);
 
-  // Build unified waylode-suite archive for the current host target (15 binaries on Linux, 14 on macOS).
+  // Build unified waylode-suite archive for the current host target (SUITE_BINARIES, and the bridge on Linux).
   for (const bin of targetBinaries) {
     writeFileSync(path.join(suiteSrc, bin), `#!/bin/sh\necho ${bin}\n`, { mode: 0o755 });
   }

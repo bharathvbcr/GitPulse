@@ -129,6 +129,31 @@ pub struct FederatedRepoStatus {
     pub degraded_reason: Option<String>,
 }
 
+/// Says that a report's health verdicts do not rest on a walk of the working
+/// trees. Absent from a report whose trees were walked.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FederatedSourceFreshness {
+    pub verified_by_tree_walk: bool,
+    pub reason: String,
+}
+
+impl FederatedSourceFreshness {
+    /// The disclosure a report opened with `freshness` owes its reader: one
+    /// under [`Freshness::GenerationOnly`], none under [`Freshness::WalkTree`].
+    pub fn for_freshness(freshness: Freshness) -> Option<Self> {
+        match freshness {
+            Freshness::WalkTree => None,
+            Freshness::GenerationOnly => Some(Self {
+                verified_by_tree_walk: false,
+                reason: "the working trees were not walked: staleness reflects only each \
+                    store's generation and pending queue; pass --check-freshness to verify \
+                    each tree"
+                    .to_string(),
+            }),
+        }
+    }
+}
+
 /// Complete envelope returned by `devmap federate status`.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct FederatedStatusReport {
@@ -136,6 +161,10 @@ pub struct FederatedStatusReport {
     /// Whether repository roots were confined to the manifest's directory,
     /// and why.
     pub root_confinement: RootConfinement,
+    /// Present when the working trees were not walked, so an edit made since
+    /// a store's last build with nothing watching it reads as healthy here.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_freshness: Option<FederatedSourceFreshness>,
     pub repos_total: usize,
     pub repos_queried: usize,
     pub repos_degraded: Vec<FederatedDegradedRepo>,
@@ -210,6 +239,10 @@ pub struct FederatedImpactReport {
     /// Whether repository roots were confined to the manifest's directory,
     /// and why.
     pub root_confinement: RootConfinement,
+    /// Present when the working trees were not walked, so an edit made since
+    /// a store's last build with nothing watching it reads as healthy here.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_freshness: Option<FederatedSourceFreshness>,
     pub defining_repos: Vec<FederatedDefinition>,
     pub repos_queried: usize,
     pub repos_degraded: Vec<FederatedDegradedRepo>,
@@ -1106,6 +1139,12 @@ impl OpenedWorkspace {
         )
     }
 
+    /// What a report over this workspace must say about its trees: that they
+    /// were not walked, or nothing when they were.
+    pub fn source_freshness(&self) -> Option<FederatedSourceFreshness> {
+        FederatedSourceFreshness::for_freshness(self.freshness)
+    }
+
     /// How many repositories the workspace declares.
     pub fn repos_total(&self) -> usize {
         self.entries.len()
@@ -1114,33 +1153,41 @@ impl OpenedWorkspace {
     /// One health row per declared repository, in manifest order: what its
     /// store holds when it opened, or why it did not. Under
     /// [`Freshness::GenerationOnly`], node and edge counts are still read
-    /// cheaply from SQLite without walking the working tree.
+    /// cheaply from SQLite without walking the working tree; a store whose
+    /// counts will not read is degraded, not healthy with its counts missing.
     pub fn status_rows(&self) -> Vec<FederatedRepoStatus> {
         self.map_entries_parallel(|entry| match self.open_entry(entry) {
             Ok(opened) => {
-                let (symbols, edges) = match &opened.status {
+                let (symbols, edges, count_error) = match &opened.status {
                     Some(status) => (
                         Some(status.node_count as u64),
                         Some(status.edge_count as u64),
+                        None,
                     ),
                     None => match opened
                         .store
                         .latest_generation_counts(opened.latest_generation)
                     {
-                        Ok((nodes, edges)) => (Some(nodes as u64), Some(edges as u64)),
-                        Err(_) => (None, None),
+                        Ok((nodes, edges)) => (Some(nodes as u64), Some(edges as u64), None),
+                        Err(err) => (
+                            None,
+                            None,
+                            Some(format!("failed to read generation counts ({err})")),
+                        ),
                     },
                 };
+                let degraded_reason =
+                    devmap_analyze::combine_reasons(opened.staleness_reason.clone(), count_error);
                 FederatedRepoStatus {
                     repo: opened.spec.name.clone(),
                     root: opened.resolved_root.display().to_string(),
                     db_path: opened.db_path.display().to_string(),
-                    healthy: opened.staleness_reason.is_none(),
+                    healthy: degraded_reason.is_none(),
                     schema_version: Some(CURRENT_SCHEMA_VERSION),
                     generation: Some(opened.latest_generation),
                     symbols,
                     edges,
-                    degraded_reason: opened.staleness_reason.clone(),
+                    degraded_reason,
                 }
             }
             Err(refused) => FederatedRepoStatus {
@@ -1361,6 +1408,7 @@ pub fn federate_status_in(workspace: &OpenedWorkspace) -> FederatedStatusReport 
     FederatedStatusReport {
         workspace_path: workspace.manifest_path().display().to_string(),
         root_confinement: workspace.root_confinement.clone(),
+        source_freshness: workspace.source_freshness(),
         repos_total: workspace.repos_total(),
         repos_queried: queried,
         repos_degraded: degraded,
@@ -3761,6 +3809,7 @@ fn federate_impact_in_with_bounds(
         target: target.to_string(),
         workspace_path: workspace_path.display().to_string(),
         root_confinement: workspace.root_confinement.clone(),
+        source_freshness: workspace.source_freshness(),
         defining_repos,
         repos_queried,
         repos_degraded,
@@ -7213,8 +7262,30 @@ def assert_invoice_totals(rows, expected, tolerance):
         // GenerationOnly status_rows populates accurate symbols and edges counts matching WalkTree.
         let fast_status = federate_status_in(&ws_fast);
         let walk_status = federate_status_in(&ws_walk);
+        // The one difference is what the fast report did not check.
+        let disclosed = fast_status.source_freshness.as_ref().unwrap();
+        assert!(!disclosed.verified_by_tree_walk);
+        assert!(
+            disclosed.reason.contains("--check-freshness"),
+            "{disclosed:?}"
+        );
+        assert!(walk_status.source_freshness.is_none());
         assert_eq!(
-            serde_json::to_string(&fast_status).unwrap(),
+            federate_impact_in(&ws_fast, "ComputeMetric", None, 200)
+                .unwrap()
+                .source_freshness,
+            fast_status.source_freshness
+        );
+        assert!(federate_impact_in(&ws_walk, "ComputeMetric", None, 200)
+            .unwrap()
+            .source_freshness
+            .is_none());
+        let fast_without_disclosure = FederatedStatusReport {
+            source_freshness: None,
+            ..fast_status.clone()
+        };
+        assert_eq!(
+            serde_json::to_string(&fast_without_disclosure).unwrap(),
             serde_json::to_string(&walk_status).unwrap()
         );
         for row in &fast_status.repos {
@@ -7249,6 +7320,26 @@ def assert_invoice_totals(rows, expected, tolerance):
         )
         .unwrap();
         assert_eq!(search_a, search_b);
+
+        // A store whose counts will not read is degraded with the error, not
+        // healthy with its counts missing.
+        let db = devmap_extract::paths::store_path(root.join("repo-3"));
+        let changed = rusqlite::Connection::open(&db)
+            .unwrap()
+            .execute("UPDATE build_history SET symbols = 'not a count'", [])
+            .unwrap();
+        assert!(changed > 0, "the fixture has a history row to damage");
+        let damaged = federate_status_in(&ws_fast);
+        let row = damaged.repos.iter().find(|r| r.repo == "repo-3").unwrap();
+        assert!(!row.healthy, "{row:?}");
+        assert!(row.symbols.is_none(), "{row:?}");
+        assert!(
+            row.degraded_reason
+                .as_deref()
+                .is_some_and(|why| why.contains("failed to read generation counts")),
+            "{row:?}"
+        );
+        assert_eq!(damaged.repos_degraded.len(), 1, "{damaged:?}");
 
         let _ = std::fs::remove_dir_all(&root);
     }

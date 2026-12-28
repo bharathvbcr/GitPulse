@@ -114,6 +114,10 @@ not published upstream releases.
   both build without warnings in debug and release without them. Retire the
   remaining allow when a published TAO adopts the current bindings.
 
+- `tauri/Cargo.toml` names its build script (`build = "build.rs"`). Cargo finds
+  that file by itself, but Dependabot copies only the manifests, and Cargo then
+  refuses a package with `links` and no build script. Every grouped Cargo update
+  that reached this crate failed on it. Keep the line on each refresh.
 - Tauri's Android library (`tauri/mobile/android/build.gradle.kts`) moves
   `jackson-databind` and `jackson-datatype-json-org` from 2.15.3 to 2.18.12,
   the newest release of the 2.18 line. 2.15.3 is affected by GitHub advisories

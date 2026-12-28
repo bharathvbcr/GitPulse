@@ -4,10 +4,14 @@ on:
   push:
     tags:
       - 'v*'
-  # Manual dispatch (GitHub UI or Waylode's workflow trigger) requires an
-  # explicit tag, since a branch ref has no tag name to release. The tag must
-  # already exist: preflight resolves it once and every later job uses that
-  # exact commit. Remote tag identity is checked again before uploads.
+  # Manual dispatch (GitHub UI or `gh`) runs ON the tag it releases, and names
+  # it again:
+  #   gh workflow run release.yml --ref vX.Y.Z -f tag=vX.Y.Z
+  # From a branch or another tag, preflight fails and no job that writes or
+  # signs starts: this file is read from the ref the run is on, and it must be
+  # the released tag's own. The tag must already exist: preflight resolves it
+  # once and every later job uses that exact commit. Remote tag identity is
+  # checked again before uploads.
   workflow_dispatch:
     inputs:
       tag:
@@ -32,8 +36,8 @@ env:
   RELEASE_TAG: ${{ inputs.tag || github.ref_name }}
   # Keep in lockstep with ci.yml / coverage.yml / test-parallel.yml so preflight
   # tests the exact devmap and manvi commits CI verifies.
-  DEVMAP_REV: 5fd773d26878ca71e8493432c83a47a1442cd144
-  MANVI_REV: c6741bf443d3006a2109d697c9448183a3b979a1
+  DEVMAP_REV: 3401f3eef1b9b5c63724f0ea8587da694efef782
+  MANVI_REV: 3b258553b7418f476a5b101ba44fd6703ff4956c
 
 jobs:
   preflight:
@@ -44,6 +48,17 @@ jobs:
       commit: ${{ steps.identity.outputs.commit }}
       version: ${{ steps.identity.outputs.version }}
     steps:
+      # First, before anything is checked out or built. The jobs that write or
+      # sign carry the same condition themselves.
+      - name: Refuse A Run That Is Not On The Tag
+        env:
+          REF: ${{ github.ref }}
+        run: |
+          if [ "$REF" != "refs/tags/$RELEASE_TAG" ]; then
+            echo "::error::This run is on '$REF', not on the tag '$RELEASE_TAG' it releases. Start it with: gh workflow run release.yml --ref <tag> -f tag=<tag>"
+            exit 1
+          fi
+
       - name: Checkout Release Tag
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
@@ -187,8 +202,7 @@ jobs:
             crates/waylode-gate-proxy
             src-tauri/crates/waylode-vt
           prefix-key: ${{ env.RUST_CACHE_PREFIX }}
-          # A manual dispatch runs in the default branch's cache scope while building
-          # a tagged commit; only a tag push (cache scoped to its own ref) may save.
+          # Only the tag's own push saves a cache; a manual dispatch reads.
           save-if: ${{ github.event_name == 'push' }}
           cache-on-failure: true
 
@@ -337,9 +351,18 @@ jobs:
       # One after the other, each with its own step and time stamps: built in
       # one go, rustc compiled the library and its test harness side by side and
       # runners were lost mid-build. See scripts/ci-linux-rust-build.sh.
+      - name: Build the dependencies and the library first
+        shell: bash
+        env:
+          WAYLODE_SIDECAR_VERIFYING_KEYS: ${{ vars.WAYLODE_SIDECAR_VERIFYING_KEYS }}
+        run: bash scripts/ci-linux-rust-build.sh cargo test --manifest-path src-tauri/Cargo.toml --locked --test acl_contract --no-run
+
+      # One compile job, which also limits rustc to one code generation thread:
+      # this is the build with the highest peak.
       - name: Build the library's unit tests first
         shell: bash
         env:
+          CARGO_BUILD_JOBS: "1"
           WAYLODE_SIDECAR_VERIFYING_KEYS: ${{ vars.WAYLODE_SIDECAR_VERIFYING_KEYS }}
         run: bash scripts/ci-linux-rust-build.sh cargo test --manifest-path src-tauri/Cargo.toml --locked --lib --no-run
 
@@ -367,6 +390,7 @@ jobs:
     # is what every later write job needs, so nothing reaches the draft from a
     # commit whose tests failed.
     needs: [preflight, tests]
+    if: github.ref == format('refs/tags/{0}', inputs.tag || github.ref_name)
     runs-on: ubuntu-latest
     timeout-minutes: 10
     permissions:
@@ -415,20 +439,45 @@ jobs:
       # the builds have to be re-run as well.
       retention-days: 7
 
-  # Signs the updater payloads in sign-installers.yml, the only workflow that
-  # reads the Tauri signing key (read-only token). The build matrix above has no
-  # secret in reach and the publish job below has a write token but no key.
-  # It reads a secret, so like every job that can write it waits for the tests.
+  # Signs the updater payloads in sign-installers.yml (read-only token); the one
+  # other reader of the Tauri signing key is sign-manifests below. The build
+  # matrix above has no secret in reach and the publish job below has a write
+  # token but no key. It reads a secret, so like every job that can write it
+  # waits for the tests.
   sign:
     name: Sign Updater Payloads
     needs: [preflight, tests, prepare, release]
+    if: github.ref == format('refs/tags/{0}', inputs.tag || github.ref_name)
     permissions:
       contents: read
     uses: ./.github/workflows/sign-installers.yml
+    # By name, so that the called jobs get the values of the release-signing
+    # environment they run in. This job runs in no environment and reads none.
+    secrets:
+      APPLE_CERTIFICATE: ${{ secrets.APPLE_CERTIFICATE }}
+      APPLE_CERTIFICATE_PASSWORD: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
+      APPLE_SIGNING_IDENTITY: ${{ secrets.APPLE_SIGNING_IDENTITY }}
+      APPLE_INSTALLER_IDENTITY: ${{ secrets.APPLE_INSTALLER_IDENTITY }}
+      APPLE_INSTALLER_CERTIFICATE: ${{ secrets.APPLE_INSTALLER_CERTIFICATE }}
+      APPLE_INSTALLER_CERTIFICATE_PASSWORD: ${{ secrets.APPLE_INSTALLER_CERTIFICATE_PASSWORD }}
+      APPLE_API_KEY: ${{ secrets.APPLE_API_KEY }}
+      APPLE_API_KEY_ID: ${{ secrets.APPLE_API_KEY_ID }}
+      APPLE_API_ISSUER: ${{ secrets.APPLE_API_ISSUER }}
+      APPLE_ID: ${{ secrets.APPLE_ID }}
+      APPLE_PASSWORD: ${{ secrets.APPLE_PASSWORD }}
+      APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+      WINDOWS_SIGNING_CERT_BASE64: ${{ secrets.WINDOWS_SIGNING_CERT_BASE64 }}
+      WINDOWS_SIGNING_CERT_PASSWORD: ${{ secrets.WINDOWS_SIGNING_CERT_PASSWORD }}
+      GPG_PRIVATE_KEY: ${{ secrets.GPG_PRIVATE_KEY }}
+      GPG_PASSPHRASE: ${{ secrets.GPG_PASSPHRASE }}
+      TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+      TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
     with:
       commit: ${{ needs.preflight.outputs.commit }}
       version: ${{ needs.preflight.outputs.version }}
       tag: ${{ inputs.tag || github.ref_name }}
+      # As long as the builds above, so a late "Re-run failed jobs" finds both.
+      retention-days: 7
 
   # Waylode-only headless CLI release archives (`wl`, `wayloded`, `waylode-mcp`,
   # `waylode-hook`, `waylode-ptyd`) built with `--no-default-features` (no GUI,
@@ -461,7 +510,7 @@ jobs:
             target: aarch64-pc-windows-msvc
             archive: zip
     runs-on: ${{ matrix.runner }}
-    timeout-minutes: 45
+    timeout-minutes: 300
     steps:
       - name: Checkout Release Tag
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
@@ -493,6 +542,11 @@ jobs:
           toolchain: '1.100.0'
           targets: ${{ matrix.target }}
 
+      # The app's library, as in the installers: see build-installers.yml.
+      - name: Make Room in Memory for the Release Build (Linux)
+        if: runner.os == 'Linux'
+        run: bash scripts/ci-linux-rust-build.sh
+
       - name: Build Headless CLI Binaries
         shell: bash
         env:
@@ -502,16 +556,16 @@ jobs:
           set -euo pipefail
           if [[ "$TARGET" == "x86_64-unknown-linux-musl" ]]; then
             export CC_x86_64_unknown_linux_musl=musl-gcc
-            export CARGO_TARGET_X86_64_UNKNOWN_LINUX_MUSL_LINKER=musl-gcc
           elif [[ "$TARGET" == "aarch64-unknown-linux-musl" ]]; then
             export CC_aarch64_unknown_linux_musl=musl-gcc
-            export CARGO_TARGET_AARCH64_UNKNOWN_LINUX_MUSL_LINKER=musl-gcc
           fi
           cargo build --manifest-path src-tauri/Cargo.toml --locked --release --no-default-features --target "$TARGET" \
             --bin wl --bin wayloded --bin waylode-mcp --bin waylode-hook --bin waylode-ptyd --bin waylode-rustc
 
       - name: Package Headless CLI Archive
         shell: bash
+        # A program that hangs when it is started ends the job here.
+        timeout-minutes: 20
         env:
           TARGET: ${{ matrix.target }}
           ARCHIVE: ${{ matrix.archive }}
@@ -529,13 +583,15 @@ jobs:
           for bin in wl wayloded waylode-mcp waylode-hook waylode-ptyd waylode-rustc; do
             cp "src-tauri/target/${TARGET}/release/${bin}${EXE}" "${STAGE_DIR}/${bin}${EXE}"
           done
+          bash scripts/start-packed-programs.sh "$STAGE_DIR" "$TARGET" wl wayloded waylode-mcp waylode-hook waylode-ptyd waylode-rustc
           ASSET="waylode-cli-${VERSION}-${TARGET}.${ARCHIVE}"
           if [[ "$ARCHIVE" == "zip" ]]; then
-            powershell -NoProfile -Command "Compress-Archive -Path '${STAGE_DIR}\*' -DestinationPath '${OUT_DIR}\${ASSET}' -Force"
+            powershell -NoProfile -Command "Compress-Archive -Path '${STAGE_DIR}\*' -DestinationPath '${OUT_DIR}\\${ASSET}' -Force"
           else
             chmod +x "${STAGE_DIR}"/*
             COPYFILE_DISABLE=1 tar -czf "${OUT_DIR}/${ASSET}" -C "${STAGE_DIR}" wl wayloded waylode-mcp waylode-hook waylode-ptyd waylode-rustc
           fi
+          ls -lh "${OUT_DIR}/${ASSET}"
           echo "Staged headless CLI archive: ${ASSET}"
 
       - name: Upload Headless CLI Archive Artifact
@@ -546,11 +602,15 @@ jobs:
           if-no-files-found: error
           retention-days: 7
 
+      - name: Report Swap and Disk (macOS)
+        if: always() && runner.os == 'macOS'
+        run: |
+          sysctl vm.swapusage
+          df -h /
+
   # Unified headless CLI + sidecar suite archives (`waylode-suite-<version>-<target>.{tar.gz,zip}`).
   # Compiles Waylode with `--no-default-features` (zero GTK/WebKit2GTK on Linux),
   # plus all DevCouncil and Manvi binaries, into one portable offline archive per platform.
-  # Platform caveat: on Windows, `manvi.exe` builds with `CGO_ENABLED=0` (no Gusset
-  # `O_NOFOLLOW` engine because `gusset` is Unix-only).
   headless-suite:
     name: Headless Suite (${{ matrix.target }})
     needs: [preflight]
@@ -591,7 +651,7 @@ jobs:
             goarch: arm64
             archive_ext: zip
     runs-on: ${{ matrix.runner }}
-    timeout-minutes: 90
+    timeout-minutes: 300
     steps:
       # By tag, then compared with the commit preflight identified: see the
       # tests job for why the commit output is not checked out directly.
@@ -668,6 +728,33 @@ jobs:
           go-version-file: _suite_deps/Manvi/manvi/go.mod
           cache: false
 
+      # The Go programs first: they take minutes and the Rust builds below take
+      # hours, so a companion that cannot build stops the job here. They build
+      # with CGO_ENABLED=0, without the Gusset engine. For manvi that leaves out
+      # only its `gusset-check`; its policy decisions do not use the engine.
+      # DevCouncil builds like this on Linux and macOS only from a pin whose
+      # gusset files are tagged `unix && cgo`.
+      - name: Build Go Programs
+        shell: bash
+        env:
+          GOOS: ${{ matrix.goos }}
+          GOARCH: ${{ matrix.goarch }}
+        run: |
+          set -euo pipefail
+          EXT=""
+          if [ "$GOOS" = "windows" ]; then EXT=".exe"; fi
+          (cd _suite_deps/DevCouncil/backend/go_orchestrator && CGO_ENABLED=0 go build -o "${RUNNER_TEMP}/devcouncil${EXT}" ./cmd/devcouncil)
+          (cd _suite_deps/Manvi/manvi && CGO_ENABLED=0 go build -o "${RUNNER_TEMP}/manvi${EXT}" ./cmd/manvi)
+          (cd _suite_deps/Manvi/manvi && CGO_ENABLED=0 go build -o "${RUNNER_TEMP}/anthropic-account${EXT}" ./cmd/anthropic-account)
+          if [ "$GOOS" = "linux" ]; then
+            (cd _suite_deps/Manvi/manvi && CGO_ENABLED=0 go build -o "${RUNNER_TEMP}/manvi-proxy-bridge" ./cmd/manvi-proxy-bridge)
+          fi
+
+      # The app's library, as in the installers: see build-installers.yml.
+      - name: Make Room in Memory for the Release Build (Linux)
+        if: runner.os == 'Linux'
+        run: bash scripts/ci-linux-rust-build.sh
+
       - name: Build Waylode Headless Binaries
         shell: bash
         env:
@@ -684,8 +771,6 @@ jobs:
         shell: bash
         env:
           TARGET: ${{ matrix.target }}
-          GOOS: ${{ matrix.goos }}
-          GOARCH: ${{ matrix.goarch }}
         run: |
           set -euo pipefail
           if [[ "$TARGET" == *-linux-musl ]]; then
@@ -698,33 +783,22 @@ jobs:
             -p dc-grep --bin dcgrep \
             -p dc-redact-cli --bin dcredact \
             -p dc-compat --bin dc-compat
-          EXT=""
-          if [ "$GOOS" = "windows" ]; then EXT=".exe"; fi
-          (cd _suite_deps/DevCouncil/backend/go_orchestrator && CGO_ENABLED=0 go build -o "${RUNNER_TEMP}/devcouncil${EXT}" ./cmd/devcouncil)
 
       - name: Build Manvi Binaries
         shell: bash
         env:
           TARGET: ${{ matrix.target }}
-          GOOS: ${{ matrix.goos }}
-          GOARCH: ${{ matrix.goarch }}
         run: |
           set -euo pipefail
           if [[ "$TARGET" == *-linux-musl ]]; then
             export CC="musl-gcc"
           fi
-          EXT=""
-          if [ "$GOOS" = "windows" ]; then EXT=".exe"; fi
-          # Note: on Windows, gusset (O_NOFOLLOW) is Unix-only so manvi.exe builds with CGO_ENABLED=0.
-          (cd _suite_deps/Manvi/manvi && CGO_ENABLED=0 go build -o "${RUNNER_TEMP}/manvi${EXT}" ./cmd/manvi)
-          (cd _suite_deps/Manvi/manvi && CGO_ENABLED=0 go build -o "${RUNNER_TEMP}/anthropic-account${EXT}" ./cmd/anthropic-account)
-          if [ "$GOOS" = "linux" ]; then
-            (cd _suite_deps/Manvi/manvi && CGO_ENABLED=0 go build -o "${RUNNER_TEMP}/manvi-proxy-bridge" ./cmd/manvi-proxy-bridge)
-          fi
           cargo build --manifest-path _suite_deps/Manvi/native/Cargo.toml --locked --release --target "$TARGET" -p manvi-desktop --bin manvi-desktop
 
       - name: Stage Unified Headless Suite Archive
         shell: bash
+        # A program that hangs when it is started ends the job here.
+        timeout-minutes: 20
         env:
           TARGET: ${{ matrix.target }}
           GOOS: ${{ matrix.goos }}
@@ -765,6 +839,7 @@ jobs:
             test -f "${STAGE_DIR}/${bin}${EXT}" || { echo "::error::Missing suite binary ${bin}${EXT}"; exit 1; }
           done
 
+          bash scripts/start-packed-programs.sh "$STAGE_DIR" "$TARGET" "${expected[@]}"
           ASSET="waylode-suite-${VERSION}-${TARGET}.${ARCHIVE_EXT}"
           if [ "$ARCHIVE_EXT" = "zip" ]; then
             powershell -NoProfile -Command "Compress-Archive -Path '${STAGE_DIR}\\*' -DestinationPath '${OUT_DIR}\\${ASSET}' -Force"
@@ -782,9 +857,16 @@ jobs:
           if-no-files-found: error
           retention-days: 7
 
+      - name: Report Swap and Disk (macOS)
+        if: always() && runner.os == 'macOS'
+        run: |
+          sysctl vm.swapusage
+          df -h /
+
   publish:
     name: Publish Draft Installers
     needs: [preflight, tests, prepare, release, sign, headless-cli, headless-suite]
+    if: github.ref == format('refs/tags/{0}', inputs.tag || github.ref_name)
     runs-on: ubuntu-latest
     timeout-minutes: 20
     # Holds contents: write solely to verify the prepared draft identity and
@@ -1041,6 +1123,7 @@ jobs:
   attest:
     name: Checksums, SBOMs & Attestations
     needs: [preflight, tests, prepare, release, publish]
+    if: github.ref == format('refs/tags/{0}', inputs.tag || github.ref_name)
     runs-on: ubuntu-latest
     timeout-minutes: 20
     permissions:
@@ -1139,17 +1222,10 @@ jobs:
   # It holds `contents: read` (cannot mutate tags or drafts), disables caching
   # (`no-cache: true`), and produces signed updater metadata and detached GPG
   # checksum signatures for `verify` to validate before draft finalization.
-  #
-  # Phase 2 OS Code-Signing Readiness Hooks (deferred — see docs/RELEASE_SIGNING.md
-  # and src-tauri/tauri.conf.json:L62-L64):
-  #   - macOS Developer ID notarization: provision APPLE_CERTIFICATE,
-  #     APPLE_CERTIFICATE_PASSWORD, APPLE_SIGNING_IDENTITY, APPLE_ID,
-  #     APPLE_PASSWORD, APPLE_TEAM_ID and set bundle.macOS.signingIdentity.
-  #   - Windows Authenticode: provision WINDOWS_SIGNING_THUMBPRINT / Azure
-  #     Trusted Signing credentials and set bundle.windows.certificateThumbprint.
   sign-manifests:
     name: Sign Updater Manifest & Checksums
     needs: [preflight, tests, prepare, attest]
+    if: github.ref == format('refs/tags/{0}', inputs.tag || github.ref_name)
     environment: release-signing
     runs-on: ubuntu-latest
     timeout-minutes: 15
@@ -1220,17 +1296,20 @@ jobs:
           checksums="$RUNNER_TEMP/release-checksums/Waylode_${version}_SHA256SUMS.txt"
           out_asc="$RUNNER_TEMP/signed-manifests/Waylode_${version}_SHA256SUMS.txt.asc"
           GNUPGHOME="$(mktemp -d)"
-          chmod 700 "$GNUPGHOME"
+          public_home="$(mktemp -d)"
+          chmod 700 "$GNUPGHOME" "$public_home"
           export GNUPGHOME
-          trap 'rm -rf "$GNUPGHOME"' EXIT
+          trap 'rm -rf "$GNUPGHOME" "$public_home"' EXIT
           printf '%s\n' "$GPG_PRIVATE_KEY" | gpg --batch --import
           if [ -n "${GPG_PASSPHRASE:-}" ]; then
             printf '%s' "$GPG_PASSPHRASE" | gpg --batch --yes --pinentry-mode loopback --passphrase-fd 0 --armor --detach-sign --output "$out_asc" "$checksums"
           else
             gpg --batch --yes --armor --detach-sign --output "$out_asc" "$checksums"
           fi
-          gpg --batch --import docs/security/WAYLODE_RELEASE_GPG.asc
-          gpg --batch --verify "$out_asc" "$checksums"
+          # Checked in a keyring holding only the committed public key: the signing
+          # keyring holds the secret key's own public half, which verifies any key.
+          GNUPGHOME="$public_home" gpg --batch --import docs/security/WAYLODE_RELEASE_GPG.asc
+          GNUPGHOME="$public_home" gpg --batch --verify "$out_asc" "$checksums"
 
       - name: Upload Signed Manifests Artifact
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
@@ -1245,8 +1324,9 @@ jobs:
     needs: [preflight, tests, prepare, release, sign, headless-cli, headless-suite, publish, attest, sign-manifests]
     # Runs even when a platform leg failed — that is precisely the case this
     # job exists to report. Without it, `fail-fast: false` produces a draft
-    # release that looks finished while silently missing a platform.
-    if: always()
+    # release that looks finished while silently missing a platform. It can
+    # write, so like the others it starts only on the tag being released.
+    if: always() && github.ref == format('refs/tags/{0}', inputs.tag || github.ref_name)
     runs-on: ubuntu-latest
     # Seven bundles are downloaded and opened before the notes are written.
     # That check has one 10-minute budget (BUNDLE_CHECK_BUDGET_MS in

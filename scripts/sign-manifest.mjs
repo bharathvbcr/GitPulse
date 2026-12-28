@@ -20,6 +20,7 @@ import { spawnSync } from "node:child_process";
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
+import { strictBase64 } from "./sign-updater-assets.mjs";
 
 const REPO_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const DEFAULT_TAURI_CONF = path.join(REPO_ROOT, "src-tauri", "tauri.conf.json");
@@ -97,7 +98,9 @@ export function loadUpdaterConfig(tauriConfPath = DEFAULT_TAURI_CONF) {
 }
 
 /**
- * Verify a 4-line minisign `.sig` box against `payloadBytes` and a parsed pubkey.
+ * Verify a minisign `.sig` against `payloadBytes` and a parsed pubkey. Two forms
+ * are read: the four-line box, and the single base64 line holding that box
+ * which the Tauri CLI writes.
  *
  * @param {Buffer} payloadBytes
  * @param {string} signatureText
@@ -105,14 +108,15 @@ export function loadUpdaterConfig(tauriConfPath = DEFAULT_TAURI_CONF) {
  * @returns {boolean}
  */
 export function verifyMinisignBox(payloadBytes, signatureText, parsedKey) {
-  const lines = String(signatureText)
-    .split(/\r?\n/)
-    .map((line) => line.trim())
-    .filter(Boolean);
-  if (lines.length < 4) {
+  const trimmed = String(signatureText).trim();
+  const box = trimmed.includes("\n")
+    ? trimmed
+    : strictBase64(trimmed, "minisign signature").toString("utf8").trim();
+  const lines = box.split(/\r?\n/).map((line) => line.trim());
+  if (lines.length !== 4 || !lines[0].startsWith("untrusted comment:")) {
     throw new Error("Invalid minisign signature box (expected 4 lines)");
   }
-  const sigBox = Buffer.from(lines[1], "base64");
+  const sigBox = strictBase64(lines[1], "minisign signature line");
   if (sigBox.length !== 74) {
     throw new Error(`Invalid minisign signature box length (${sigBox.length})`);
   }
@@ -137,7 +141,7 @@ export function verifyMinisignBox(payloadBytes, signatureText, parsedKey) {
     throw new Error("Missing 'trusted comment:' line in minisign signature box");
   }
   const trustedComment = trustedLine.slice("trusted comment:".length).trimStart();
-  const globalSig = Buffer.from(lines[3], "base64");
+  const globalSig = strictBase64(lines[3], "minisign global signature line");
   if (globalSig.length !== 64) {
     throw new Error(`Invalid minisign global signature length (${globalSig.length})`);
   }

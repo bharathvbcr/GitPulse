@@ -542,75 +542,22 @@ fn collect_pnpm_workspace_packages(
         return;
     };
 
-    let mut patterns: Vec<String> = Vec::new();
-    let mut in_packages = false;
-    let mut saw_packages_key = false;
-    let mut has_non_comment = false;
-
-    for raw_line in text.lines() {
-        let stripped_comment = strip_yaml_comment(raw_line);
-        let trimmed = stripped_comment.trim();
-        if trimmed.is_empty() {
-            continue;
+    let patterns = match devmap_extract::workspaces::parse_pnpm_workspace(&text) {
+        Ok(Some(patterns)) => patterns,
+        Ok(None) => {
+            gaps.push(
+                "pnpm-workspace.yaml does not declare a valid `packages:` key, so workspace sub-packages are unknown"
+                    .to_string(),
+            );
+            return;
         }
-        has_non_comment = true;
-        if let Some(after_key) = trimmed.strip_prefix("packages:") {
-            saw_packages_key = true;
-            in_packages = true;
-            let inline = after_key.trim();
-            if inline.starts_with('[') {
-                if !inline.ends_with(']') {
-                    gaps.push(
-                        "pnpm-workspace.yaml has an unclosed inline `packages:` array, so workspace sub-packages are unknown"
-                            .to_string(),
-                    );
-                    return;
-                }
-                let inner = &inline[1..inline.len() - 1];
-                for item in inner.split(',') {
-                    if let Some(pat) = unquote_yaml_scalar(item.trim()) {
-                        if !pat.is_empty() {
-                            patterns.push(pat);
-                        }
-                    } else if !item.trim().is_empty() {
-                        gaps.push(
-                            "pnpm-workspace.yaml has a malformed entry in `packages:`, so workspace sub-packages are unknown"
-                                .to_string(),
-                        );
-                        return;
-                    }
-                }
-                in_packages = false;
-            }
-            continue;
+        Err(reason) => {
+            gaps.push(format!(
+                "pnpm-workspace.yaml {reason}, so workspace sub-packages are unknown"
+            ));
+            return;
         }
-        if in_packages {
-            if let Some(rest) = trimmed.strip_prefix('-') {
-                let item = rest.trim();
-                if let Some(pat) = unquote_yaml_scalar(item) {
-                    if !pat.is_empty() {
-                        patterns.push(pat);
-                    }
-                } else {
-                    gaps.push(
-                        "pnpm-workspace.yaml has a malformed list item under `packages:`, so workspace sub-packages are unknown"
-                            .to_string(),
-                    );
-                    return;
-                }
-            } else if !raw_line.starts_with([' ', '\t']) && trimmed.contains(':') {
-                in_packages = false;
-            }
-        }
-    }
-
-    if has_non_comment && !saw_packages_key {
-        gaps.push(
-            "pnpm-workspace.yaml does not declare a valid `packages:` key, so workspace sub-packages are unknown"
-                .to_string(),
-        );
-        return;
-    }
+    };
 
     let mut include_dirs: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
     let mut exclude_dirs: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
@@ -636,6 +583,12 @@ fn collect_pnpm_workspace_packages(
 
     for dir in include_dirs {
         if exclude_dirs.contains(&dir) {
+            continue;
+        }
+        // The manifest walk already declared the members it linked.
+        if provided.iter().any(|known| {
+            matches!(&known.origin, DeclarationOrigin::NpmWorkspacePackage { dir: linked } if *linked == dir)
+        }) {
             continue;
         }
         let rel_pkg = if dir.is_empty() {
@@ -667,37 +620,6 @@ fn collect_pnpm_workspace_packages(
             }
         }
     }
-}
-
-fn strip_yaml_comment(line: &str) -> &str {
-    let mut in_single = false;
-    let mut in_double = false;
-    for (idx, ch) in line.char_indices() {
-        match ch {
-            '\'' if !in_double => in_single = !in_single,
-            '"' if !in_single => in_double = !in_double,
-            '#' if !in_single && !in_double => return &line[..idx],
-            _ => {}
-        }
-    }
-    line
-}
-
-fn unquote_yaml_scalar(raw: &str) -> Option<String> {
-    let s = raw.trim();
-    if s.is_empty() {
-        return Some(String::new());
-    }
-    if let Some(rest) = s.strip_prefix('"') {
-        return rest.strip_suffix('"').map(str::to_string);
-    }
-    if let Some(rest) = s.strip_prefix('\'') {
-        return rest.strip_suffix('\'').map(str::to_string);
-    }
-    if s.contains('"') || s.contains('\'') {
-        return None;
-    }
-    Some(s.to_string())
 }
 
 fn expand_workspace_dir_pattern(root: &std::path::Path, pattern: &str, out: &mut Vec<String>) {

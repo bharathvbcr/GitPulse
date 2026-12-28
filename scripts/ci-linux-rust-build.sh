@@ -2,7 +2,7 @@
 # SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
 # SPDX-License-Identifier: MIT OR Apache-2.0
 #
-# Makes room in memory on a Linux runner for src-tauri's test builds, then runs
+# Makes room in memory on a Linux runner for src-tauri's builds, then runs
 # the build given as arguments and reports what it left over.
 #
 #   bash scripts/ci-linux-rust-build.sh                 # swap and a reading
@@ -12,6 +12,7 @@
 # coverage instrumentation) on a 16 GB runner that comes with 3 GB of swap. Shards
 # that built it next to the library itself lost their runner mid-build. So every
 # job builds the library's unit tests on their own first, with a swap file added.
+# The release build of the app is as large; its jobs only take the swap.
 #
 # Exit status: the build's own. 1 also when the swap file cannot be added, so a
 # job never goes on to build without the room it asked for.

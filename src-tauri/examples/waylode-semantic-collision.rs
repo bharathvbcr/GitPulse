@@ -327,6 +327,8 @@ fn run_scale_benchmark(branches: usize, runs: usize) -> ScaleResult {
             .unwrap();
         }
     }
+    conn.execute_batch(include_str!("../tests/fixtures/devmap_edge_rows.sql"))
+        .unwrap();
     for (eid, (src_fid, dst_fid, src_sym, dst_sym)) in edge_specs.iter().enumerate() {
         conn.execute(
             "INSERT INTO edge_rows

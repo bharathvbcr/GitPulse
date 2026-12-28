@@ -9,7 +9,7 @@
 //! `import <nixpkgs>` names a search-path entry, never a file in this
 //! repository. It reaches the resolver, matches nothing and produces no edge.
 
-use tree_sitter::Node;
+use crate::syntax::Node;
 
 use super::{file_import, first_string_literal};
 use crate::model::ExtractedImport;

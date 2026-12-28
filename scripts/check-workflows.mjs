@@ -647,7 +647,9 @@ export function parseWorkflowYaml(text) {
       let quoted = readQuoted(acc, 0);
       while (!quoted) {
         if (pos >= lines.length) throw fail(line, "a quoted string is never closed");
-        acc += ` ${lines[pos].body}`;
+        // In double quotes a backslash at the end of a line joins the two with nothing between.
+        const joined = acc.startsWith('"') && (/\\*$/.exec(acc)?.[0].length ?? 0) % 2 === 1;
+        acc = joined ? `${acc.slice(0, -1)}${lines[pos].body}` : `${acc} ${lines[pos].body}`;
         pos += 1;
         quoted = readQuoted(acc, 0);
       }

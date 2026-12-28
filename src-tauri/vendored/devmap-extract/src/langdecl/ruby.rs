@@ -7,7 +7,7 @@
 //! header, saw none of these, and called every method public — so a private
 //! method nothing calls was exempt and never reported (measured 2026-10-09).
 
-use tree_sitter::Node;
+use crate::syntax::Node;
 
 use crate::model::{ExtractedSymbol, SymbolKind};
 use crate::treesitter::{bounded_parent, get_node_text, node_span, walk_deadline_passed};
@@ -48,7 +48,7 @@ pub(crate) fn is_exported(node: Node, source: &str, name: &str) -> bool {
     }
     // A bare `private` / `protected` / `public` earlier in the same body sets
     // the default for this `def`; the nearest one wins.
-    let mut sibling = crate::parent_index::prev_named_sibling_of(node);
+    let mut sibling = node.prev_named_sibling();
     while let Some(previous) = sibling {
         if previous.kind() == "identifier" {
             let word = get_node_text(previous, source);
@@ -59,7 +59,7 @@ pub(crate) fn is_exported(node: Node, source: &str, name: &str) -> bool {
                 break;
             }
         }
-        sibling = crate::parent_index::prev_named_sibling_of(previous);
+        sibling = previous.prev_named_sibling();
     }
     // `private :helper, :other` anywhere in the same body.
     let mut cursor = parent.walk();

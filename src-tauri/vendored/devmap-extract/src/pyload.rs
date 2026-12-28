@@ -49,9 +49,9 @@
 //! depends on the rest of the corpus can be baked into an extraction.
 
 use crate::model::{ExtractedImport, PathLoad, PathLoadKind, Span};
+use crate::syntax::Node;
 use crate::treesitter::{enclosing_callable_qualified, walk_deadline_passed};
 use std::collections::{BTreeMap, HashMap, HashSet};
-use tree_sitter::Node;
 
 /// The longest literal path accepted. A real path is a few dozen bytes; past
 /// this the literal is data, not a location, and is refused rather than
@@ -375,7 +375,7 @@ fn collect_events<'tree>(
     // One `enclosing_callable_qualified` per function, not per event. Asked of
     // the function's body so the answer is that function's identity — the
     // string its calls record as `caller_symbol`.
-    let mut scopes: HashMap<usize, Option<String>> = HashMap::new();
+    let mut scopes: HashMap<u64, Option<String>> = HashMap::new();
     let mut parameters: HashMap<Option<String>, Vec<Param>> = HashMap::new();
     let mut globals: HashSet<String> = HashSet::new();
     let mut scope_of = |context: &Context<'tree>| -> Option<String> {
@@ -1791,12 +1791,12 @@ mod tests {
     use super::python_path_loads;
     use std::time::{Duration, Instant};
 
-    fn parse(source: &str) -> tree_sitter::Tree {
+    fn parse(source: &str) -> crate::syntax::Tree {
         let mut parser = tree_sitter::Parser::new();
         parser
             .set_language(&tree_sitter_python::LANGUAGE.into())
             .expect("python grammar");
-        parser.parse(source, None).expect("parse")
+        crate::syntax::Tree::new(parser.parse(source, None).expect("parse"))
     }
 
     /// The loader-function shape, which exercises everything the pass does

@@ -440,6 +440,45 @@ fn latest_generation_source_symbol_read_uses_partial_source_symbol_index() {
     );
 }
 
+/// The callee read is what "who calls this name" asks, and it may name the
+/// source-symbol index and still scan the whole ledger. Only a `SEARCH` on the
+/// callee index is a lookup per name, for both forms the public reads use.
+#[test]
+fn latest_generation_callee_read_uses_the_callee_index() {
+    let (store, [_, latest]) = two_generations();
+    let keys = strings(&["hub", "ghost"]);
+    for unattributed_only in [false, true] {
+        let sql = keyed_ledger_sql(
+            LedgerKey::Callee,
+            keys.len(),
+            unattributed_only,
+            true,
+            LedgerReceiverFilter::Any,
+            true,
+        );
+        let mut bound: Vec<Value> = keys.iter().map(|k| Value::Text(k.clone())).collect();
+        bound.push(Value::Integer(i64::from(latest)));
+        if unattributed_only {
+            bound.extend(
+                devmap_resolve::UNATTRIBUTED_LABELS
+                    .iter()
+                    .map(|label| Value::Text((*label).to_string())),
+            );
+        }
+        bound.push(Value::Integer(6));
+        let plan = plan_of(&store, &sql, &bound);
+        let details: Vec<&str> = plan.iter().map(|(_, _, d)| d.as_str()).collect();
+        assert!(
+            details
+                .iter()
+                .any(|d| d.contains("SEARCH u USING INDEX idx_unresolved_rows_callee")),
+            "unattributed={unattributed_only}: expected SEARCH u USING INDEX \
+             idx_unresolved_rows_callee, got:\n{}",
+            details.join("\n")
+        );
+    }
+}
+
 /// A key list is chunked, so a list past SQLite's variable limit is answered
 /// instead of failing to prepare, and a key in a later chunk is read exactly as
 /// it is in a short list. The sizes straddle the chunk size and the limit

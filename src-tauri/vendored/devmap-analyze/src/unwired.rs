@@ -4,6 +4,9 @@
 //! and static artifacts (`code_graph.json`, `repo_map.json`) compute file unwiredness
 //! from one place and never disagree.
 
+use devmap_extract::framework_registry::{
+    matches_framework_route, parse_route_root_target, RouteConvention,
+};
 use devmap_extract::languages::Capability;
 use devmap_extract::model::{
     confidence_millis, EdgeKind, Extraction, FileLiveness, ParseOutcome, WiringKind,
@@ -135,6 +138,11 @@ pub struct UnwiredScan {
     /// the directory (for example, a Terraform `.tf` file).
     #[serde(default)]
     pub excluded_directory_unit: usize,
+    /// Auditable exemption provenance for files exempted as framework route
+    /// roots by the manifest-driven router registry, keyed by file path and
+    /// naming the activating manifest and framework rule.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub framework_route_exemptions: BTreeMap<String, String>,
 }
 
 /// Coverage / exclusion counts from an [`UnwiredScan`], without duplicating the
@@ -244,6 +252,8 @@ pub fn reached_dynamically(path: &str, forms: &BTreeSet<&str>) -> bool {
         "/index.ts",
         "/index.tsx",
         "/index.js",
+        "/index.mjs",
+        "/index.cjs",
         "/mod.rs",
     ] {
         if let Some(package) = path.strip_suffix(init) {
@@ -256,15 +266,18 @@ pub fn reached_dynamically(path: &str, forms: &BTreeSet<&str>) -> bool {
 }
 
 /// Whether one resolved edge is evidence that another file depends on this one.
-fn is_wiring_evidence(edge: &ResolvedEdge) -> bool {
+fn is_wiring_evidence_fields(edge_kind: EdgeKind, confidence: f32) -> bool {
     if matches!(
-        edge.edge_kind,
+        edge_kind,
         EdgeKind::Contains | EdgeKind::Defines | EdgeKind::MemberOf
     ) {
         return false;
     }
-    edge.edge_kind == EdgeKind::Imports
-        || confidence_millis(edge.confidence.0) >= EXTRACTED_FLOOR_MILLIS
+    edge_kind == EdgeKind::Imports || confidence_millis(confidence) >= EXTRACTED_FLOOR_MILLIS
+}
+
+fn is_wiring_evidence(edge: &ResolvedEdge) -> bool {
+    is_wiring_evidence_fields(edge.edge_kind, edge.confidence.0)
 }
 
 /// Iterative Tarjan's SCC over a file dependency graph.
@@ -331,6 +344,18 @@ fn file_strongly_connected_components(adjacency: &[Vec<u32>]) -> Vec<Vec<u32>> {
     components
 }
 
+/// One package-scoped framework route-root claim extracted from a manifest or
+/// framework config file.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FrameworkRouteRootEntry {
+    pub framework_id: String,
+    pub package_dir: String,
+    pub route_root: String,
+    pub convention: RouteConvention,
+    pub is_custom_root: bool,
+    pub provenance: String,
+}
+
 /// Compact per-file metadata needed for file-level unwiredness analysis without
 /// retaining full `Extraction` payloads in memory.
 #[derive(Debug, Clone)]
@@ -343,6 +368,8 @@ pub struct UnwiredFileSummary {
     pub is_parse_failure_or_fallback: bool,
     pub has_imports_capability: bool,
     pub dynamic_import_targets: Vec<String>,
+    pub is_js_package_manifest: bool,
+    pub framework_route_roots: Vec<FrameworkRouteRootEntry>,
 }
 
 impl UnwiredFileSummary {
@@ -355,6 +382,7 @@ impl UnwiredFileSummary {
                 WiringKind::TestFile | WiringKind::Vendored | WiringKind::GeneratedFile
             )
         });
+        let is_fixture = ext.wiring.iter().any(|w| w.kind == WiringKind::Fixture);
         let has_entry_wiring = ext.wiring.iter().any(|w| {
             matches!(
                 w.kind,
@@ -374,6 +402,29 @@ impl UnwiredFileSummary {
                 .map(|w| w.target_symbol.clone())
                 .collect()
         };
+        let norm_path = ext.file_path.replace('\\', "/");
+        let is_js_package_manifest = !is_non_authoring_importer
+            && !is_fixture
+            && norm_path.rsplit('/').next() == Some("package.json");
+        let framework_route_roots = if is_non_authoring_importer || is_fixture {
+            Vec::new()
+        } else {
+            ext.wiring
+                .iter()
+                .filter(|w| w.kind == WiringKind::ConfigEntryPoint)
+                .filter_map(|w| {
+                    let parsed = parse_route_root_target(&w.target_symbol)?;
+                    Some(FrameworkRouteRootEntry {
+                        framework_id: parsed.framework_id.to_string(),
+                        package_dir: parsed.package_dir.to_string(),
+                        route_root: parsed.route_root.to_string(),
+                        convention: parsed.convention,
+                        is_custom_root: parsed.is_custom_root,
+                        provenance: w.details.clone(),
+                    })
+                })
+                .collect()
+        };
         Self {
             file_path: ext.file_path.clone(),
             language: ext.language.clone(),
@@ -384,7 +435,83 @@ impl UnwiredFileSummary {
                 || matches!(ext.parse_outcome, ParseOutcome::Fallback { .. }),
             has_imports_capability: ext.capabilities().contains(Capability::Imports),
             dynamic_import_targets,
+            is_js_package_manifest,
+            framework_route_roots,
         }
+    }
+}
+
+/// Package-scoped framework route-root rules indexed by manifest directory.
+///
+/// Mirrors `ManifestScopes` in `liveness.rs`: every `package.json` registers
+/// its directory even when it activates no framework, so a plain JS subpackage
+/// nested under a framework app shadows the outer framework's route roots.
+struct FrameworkRouteScopes<'a> {
+    by_dir: HashMap<String, Vec<&'a FrameworkRouteRootEntry>>,
+}
+
+impl<'a> FrameworkRouteScopes<'a> {
+    fn build(files: &'a [UnwiredFileSummary]) -> Self {
+        let mut by_dir: HashMap<String, Vec<&'a FrameworkRouteRootEntry>> = HashMap::new();
+        for file in files {
+            if file.is_js_package_manifest {
+                let norm = file.file_path.replace('\\', "/");
+                let dir = norm.rsplit_once('/').map_or("", |(d, _)| d).to_string();
+                by_dir.entry(dir).or_default();
+            }
+            for entry in &file.framework_route_roots {
+                by_dir
+                    .entry(entry.package_dir.clone())
+                    .or_default()
+                    .push(entry);
+            }
+        }
+        // Within each package directory, if a framework config declares a
+        // custom route root (e.g. Expo Router `root: "./screens"`), suppress
+        // that framework's default roots for that package directory.
+        for entries in by_dir.values_mut() {
+            let custom_frameworks: BTreeSet<&str> = entries
+                .iter()
+                .filter(|e| e.is_custom_root)
+                .map(|e| e.framework_id.as_str())
+                .collect();
+            if !custom_frameworks.is_empty() {
+                entries.retain(|e| {
+                    e.is_custom_root || !custom_frameworks.contains(e.framework_id.as_str())
+                });
+            }
+        }
+        Self { by_dir }
+    }
+
+    /// Return auditable exemption provenance if `path` matches a route root
+    /// declared by its nearest manifest scope directory.
+    fn match_route_root(&self, path: &str) -> Option<&'a str> {
+        if self.by_dir.is_empty() {
+            return None;
+        }
+        let norm = path.replace('\\', "/");
+        let (nearest_dir, entries) = self
+            .by_dir
+            .iter()
+            .filter(|(dir, _)| {
+                dir.is_empty()
+                    || (norm.len() > dir.len()
+                        && norm.starts_with(dir.as_str())
+                        && norm.as_bytes()[dir.len()] == b'/')
+            })
+            .max_by_key(|(dir, _)| dir.len())?;
+
+        let rel_path = if nearest_dir.is_empty() {
+            norm.as_str()
+        } else {
+            &norm[nearest_dir.len() + 1..]
+        };
+
+        entries
+            .iter()
+            .find(|entry| matches_framework_route(&entry.route_root, entry.convention, rel_path))
+            .map(|entry| entry.provenance.as_str())
     }
 }
 
@@ -454,6 +581,41 @@ pub fn unwired_candidates(extractions: &[Extraction], edges: &[ResolvedEdge]) ->
     unwired_candidates_from_summaries(&files, &wiring_edges)
 }
 
+/// [`unwired_candidates`] generalized over any [`devmap_resolve::interned::ResolutionView`].
+pub fn unwired_candidates_view<R: devmap_resolve::interned::ResolutionView>(
+    extractions: &[Extraction],
+    resolution: &R,
+) -> UnwiredScan {
+    let files: Vec<UnwiredFileSummary> = extractions
+        .iter()
+        .map(UnwiredFileSummary::from_extraction)
+        .collect();
+    let non_authoring: BTreeSet<&str> = files
+        .iter()
+        .filter(|f| f.is_non_authoring_importer)
+        .map(|f| f.file_path.as_str())
+        .collect();
+    let mut seen: std::collections::HashSet<(&str, &str)> = std::collections::HashSet::new();
+    let mut wiring_edges: Vec<(String, String)> = Vec::new();
+    for edge in resolution.edges_iter() {
+        if !is_wiring_evidence_fields(edge.edge_kind, edge.confidence.0)
+            || edge.source_file == edge.target_file
+        {
+            continue;
+        }
+        if non_authoring.contains(edge.source_file) {
+            continue;
+        }
+        if edge.target_file.starts_with("module:") {
+            continue;
+        }
+        if seen.insert((edge.source_file, edge.target_file)) {
+            wiring_edges.push((edge.source_file.to_string(), edge.target_file.to_string()));
+        }
+    }
+    unwired_candidates_from_summaries(&files, &wiring_edges)
+}
+
 /// Scan compact [`UnwiredFileSummary`] records and deduplicated file-to-file
 /// `(source_file, target_file)` wiring edges for unwired production files.
 ///
@@ -477,6 +639,8 @@ pub fn unwired_candidates_from_summaries(
         .filter(|f| !non_authoring_importers.contains(f.file_path.as_str()))
         .flat_map(|f| f.dynamic_import_targets.iter().map(String::as_str))
         .collect();
+    let framework_route_scopes = FrameworkRouteScopes::build(files);
+    let mut framework_route_exemptions: BTreeMap<String, String> = BTreeMap::new();
 
     // Assign compact node ids to every extracted file, plus any external file
     // referenced by wiring edges.
@@ -486,11 +650,22 @@ pub fn unwired_candidates_from_summaries(
 
     for file in files {
         let path = file.file_path.as_str();
+        let framework_route_provenance = if matches!(file.file_liveness, FileLiveness::Candidate) {
+            framework_route_scopes.match_route_root(path)
+        } else {
+            None
+        };
+        if let Some(provenance) = framework_route_provenance {
+            framework_route_exemptions
+                .entry(file.file_path.clone())
+                .or_insert_with(|| provenance.to_string());
+        }
         let peelable = matches!(file.file_liveness, FileLiveness::Candidate)
             && !file.has_entry_wiring
             && !file.is_parse_failure_or_fallback
             && file.has_imports_capability
-            && !reached_dynamically(path, &dynamic_forms);
+            && !reached_dynamically(path, &dynamic_forms)
+            && framework_route_provenance.is_none();
         let id = match id_of.get(path) {
             Some(&existing) => {
                 // If duplicated, stay conservative (non-peelable wins).
@@ -707,7 +882,12 @@ pub fn unwired_candidates_from_summaries(
                 }
                 continue;
             }
-            FileLiveness::Candidate => {}
+            FileLiveness::Candidate => {
+                if framework_route_exemptions.contains_key(&file.file_path) {
+                    excluded_exempt += 1;
+                    continue;
+                }
+            }
         }
         if file.is_parse_failure_or_fallback {
             excluded_coverage_loss += 1;
@@ -745,6 +925,7 @@ pub fn unwired_candidates_from_summaries(
         excluded_not_code_reasons,
         excluded_exempt,
         excluded_directory_unit,
+        framework_route_exemptions,
     }
 }
 
@@ -1101,5 +1282,378 @@ mod tests {
                 scan.paths
             );
         }
+    }
+
+    #[cfg(feature = "parse")]
+    #[test]
+    fn expo_router_routes_imported_helpers_and_registered_plugins_are_wired() {
+        use devmap_extract::extract_file;
+        use devmap_resolve::Resolver;
+
+        let files = [
+            (
+                "apps/mobile/package.json",
+                r#"{ "name": "@acme/mobile", "main": "expo-router/entry" }"#,
+            ),
+            (
+                "apps/mobile/app.config.ts",
+                r#"
+                export default function config() {
+                    return {
+                        name: "Acme",
+                        plugins: [
+                            "expo-router",
+                            ["./plugins/with-nse", { appGroup: "group.com.acme" }],
+                        ],
+                    };
+                }
+                "#,
+            ),
+            (
+                "apps/mobile/app/_layout.tsx",
+                "import { ThemeProvider } from '../src/theme';\nexport default function Layout() { return ThemeProvider(); }\n",
+            ),
+            (
+                "apps/mobile/app/index.tsx",
+                "import { Card } from '../src/components/Card';\nexport default function Home() { return Card(); }\n",
+            ),
+            (
+                "apps/mobile/src/theme.ts",
+                "export function ThemeProvider() { return null; }\n",
+            ),
+            (
+                "apps/mobile/src/components/Card.tsx",
+                "export function Card() { return null; }\n",
+            ),
+            (
+                "apps/mobile/plugins/with-nse.ts",
+                "import { patchPlist } from './plist-helper';\nexport default function withNse(cfg: any) { return patchPlist(cfg); }\n",
+            ),
+            (
+                "apps/mobile/plugins/plist-helper.ts",
+                "export function patchPlist(cfg: any) { return cfg; }\n",
+            ),
+            // Unregistered plugin must remain flagged as unwired.
+            (
+                "apps/mobile/plugins/unregistered.ts",
+                "export default function unusedPlugin(cfg: any) { return cfg; }\n",
+            ),
+        ];
+
+        let extractions: Vec<Extraction> = files
+            .iter()
+            .map(|(path, source)| extract_file(path, source))
+            .collect();
+        let mut resolver = Resolver::new();
+        resolver.index_extractions(&extractions);
+        let resolved = resolver.resolve_all(&extractions).unwrap();
+        let scan = unwired_candidates(&extractions, &resolved.edges);
+
+        assert_eq!(
+            scan.paths,
+            vec!["apps/mobile/plugins/unregistered.ts".to_string()],
+            "only the unregistered Expo plugin should be unwired; got {:?}",
+            scan.paths
+        );
+
+        let provenance = scan
+            .framework_route_exemptions
+            .get("apps/mobile/app/index.tsx")
+            .expect("route root must record auditable provenance");
+        assert!(
+            provenance.contains("Expo Router")
+                && (provenance.contains("apps/mobile/package.json")
+                    || provenance.contains("apps/mobile/app.config.ts")),
+            "provenance must name framework and activating manifest: {provenance}"
+        );
+    }
+
+    #[cfg(feature = "parse")]
+    #[test]
+    fn nextjs_routes_are_wired_while_colocated_app_helpers_remain_unwired() {
+        use devmap_extract::extract_file;
+        use devmap_resolve::Resolver;
+
+        let files = [
+            (
+                "apps/web/package.json",
+                r#"{ "name": "@acme/web", "dependencies": { "next": "15.1.0" } }"#,
+            ),
+            ("apps/web/next.config.mjs", "export default {};\n"),
+            (
+                "apps/web/pages/about.tsx",
+                "export default function About() { return null; }\n",
+            ),
+            (
+                "apps/web/app/layout.tsx",
+                "export default function RootLayout({ children }: any) { return children; }\n",
+            ),
+            (
+                "apps/web/app/page.tsx",
+                "import { formatTitle } from './used-helper';\nexport default function Page() { return formatTitle(); }\n",
+            ),
+            (
+                "apps/web/app/used-helper.ts",
+                "export function formatTitle() { return 'hi'; }\n",
+            ),
+            (
+                "apps/web/app/api/health/route.ts",
+                "export function GET() { return { ok: true }; }\n",
+            ),
+            (
+                "apps/web/middleware.ts",
+                "export function middleware() { return null; }\n",
+            ),
+            // Colocated unused helper under app/ must remain flagged as unwired.
+            (
+                "apps/web/app/dashboard/unused-helper.ts",
+                "export function deadHelper() { return 42; }\n",
+            ),
+        ];
+
+        let extractions: Vec<Extraction> = files
+            .iter()
+            .map(|(path, source)| extract_file(path, source))
+            .collect();
+        let mut resolver = Resolver::new();
+        resolver.index_extractions(&extractions);
+        let resolved = resolver.resolve_all(&extractions).unwrap();
+        let scan = unwired_candidates(&extractions, &resolved.edges);
+
+        assert_eq!(
+            scan.paths,
+            vec!["apps/web/app/dashboard/unused-helper.ts".to_string()],
+            "only colocated unused helper under Next.js app/ should be unwired; got {:?}",
+            scan.paths
+        );
+        assert!(scan
+            .framework_route_exemptions
+            .get("apps/web/app/page.tsx")
+            .is_some_and(|p| p.contains("Next.js")));
+    }
+
+    #[cfg(feature = "parse")]
+    #[test]
+    fn sveltekit_routes_and_hooks_are_wired_while_colocated_helpers_remain_unwired() {
+        use devmap_extract::extract_file;
+        use devmap_resolve::Resolver;
+
+        let files = [
+            (
+                "package.json",
+                r#"{ "name": "kit-app", "devDependencies": { "@sveltejs/kit": "^2.5.0" } }"#,
+            ),
+            ("svelte.config.js", "export default {};\n"),
+            (
+                "src/routes/+page.svelte",
+                "<script lang=\"ts\">\nimport { greet } from '../lib/greet';\nconst x = greet();\n</script>\n<p>{x}</p>\n",
+            ),
+            (
+                "src/lib/greet.ts",
+                "export function greet() { return 'hello'; }\n",
+            ),
+            (
+                "src/routes/+layout.ts",
+                "export function load() { return {}; }\n",
+            ),
+            (
+                "src/routes/api/+server.ts",
+                "export function GET() { return new Response('ok'); }\n",
+            ),
+            ("src/routes/+error.svelte", "<h1>Error</h1>\n"),
+            (
+                "src/hooks.server.ts",
+                "export function handle({ event, resolve }: any) { return resolve(event); }\n",
+            ),
+            (
+                "src/hooks.client.ts",
+                "export function handleError() {}\n",
+            ),
+            // Colocated unused helper under src/routes/ must remain flagged.
+            (
+                "src/routes/unused-helper.ts",
+                "export function nope() { return 1; }\n",
+            ),
+        ];
+
+        let extractions: Vec<Extraction> = files
+            .iter()
+            .map(|(path, source)| extract_file(path, source))
+            .collect();
+        let mut resolver = Resolver::new();
+        resolver.index_extractions(&extractions);
+        let resolved = resolver.resolve_all(&extractions).unwrap();
+        let scan = unwired_candidates(&extractions, &resolved.edges);
+
+        assert_eq!(
+            scan.paths,
+            vec!["src/routes/unused-helper.ts".to_string()],
+            "only colocated unused helper in SvelteKit src/routes/ should be unwired; got {:?}",
+            scan.paths
+        );
+    }
+
+    #[cfg(feature = "parse")]
+    #[test]
+    fn nuxt_routes_and_local_config_modules_are_wired() {
+        use devmap_extract::extract_file;
+        use devmap_resolve::Resolver;
+
+        let files = [
+            (
+                "package.json",
+                r#"{ "name": "nuxt-app", "dependencies": { "nuxt": "^3.15.0" } }"#,
+            ),
+            (
+                "nuxt.config.ts",
+                r#"
+                export default defineNuxtConfig({
+                    modules: ['./modules/analytics'],
+                    plugins: ['./plugins-extra/telemetry'],
+                });
+                "#,
+            ),
+            ("pages/index.ts", "export default function Page() {}\n"),
+            (
+                "layouts/default.ts",
+                "export default function Layout() {}\n",
+            ),
+            ("middleware/auth.ts", "export default function auth() {}\n"),
+            ("plugins/init.ts", "export default function init() {}\n"),
+            ("server/api/ping.ts", "export default function ping() {}\n"),
+            (
+                "modules/analytics.ts",
+                "export default function analytics() {}\n",
+            ),
+            (
+                "plugins-extra/telemetry.ts",
+                "export default function telemetry() {}\n",
+            ),
+            ("lib/orphan.ts", "export function orphan() { return 0; }\n"),
+        ];
+
+        let extractions: Vec<Extraction> = files
+            .iter()
+            .map(|(path, source)| extract_file(path, source))
+            .collect();
+        let mut resolver = Resolver::new();
+        resolver.index_extractions(&extractions);
+        let resolved = resolver.resolve_all(&extractions).unwrap();
+        let scan = unwired_candidates(&extractions, &resolved.edges);
+
+        assert_eq!(
+            scan.paths,
+            vec!["lib/orphan.ts".to_string()],
+            "only lib/orphan.ts should be unwired in Nuxt fixture; got {:?}",
+            scan.paths
+        );
+    }
+
+    #[cfg(feature = "parse")]
+    #[test]
+    fn nearest_manifest_scoping_isolates_mixed_framework_monorepo_and_negative_controls() {
+        use devmap_extract::extract_file;
+        use devmap_resolve::Resolver;
+
+        let files = [
+            // Expo app package
+            (
+                "apps/mobile/package.json",
+                r#"{ "name": "@mono/mobile", "main": "expo-router/entry" }"#,
+            ),
+            (
+                "apps/mobile/app/index.tsx",
+                "export default function MobileHome() { return null; }\n",
+            ),
+            // Plain JS subpackage nested INSIDE apps/mobile/ — nearest manifest is
+            // apps/mobile/packages/sublib/package.json (non-Expo), so its app/ must NOT be exempted.
+            (
+                "apps/mobile/packages/sublib/package.json",
+                r#"{ "name": "@mono/sublib" }"#,
+            ),
+            (
+                "apps/mobile/packages/sublib/app/orphan.tsx",
+                "export default function SublibOrphan() { return null; }\n",
+            ),
+            // Sibling non-Expo plain JS package with its own app/ folder.
+            (
+                "packages/plain/package.json",
+                r#"{ "name": "@mono/plain" }"#,
+            ),
+            (
+                "packages/plain/app/index.tsx",
+                "export default function PlainOrphan() { return null; }\n",
+            ),
+            // Standalone top-level app/index.tsx with no matching manifest at root.
+            (
+                "app/index.tsx",
+                "export default function StandaloneOrphan() { return null; }\n",
+            ),
+        ];
+
+        let extractions: Vec<Extraction> = files
+            .iter()
+            .map(|(path, source)| extract_file(path, source))
+            .collect();
+        let mut resolver = Resolver::new();
+        resolver.index_extractions(&extractions);
+        let resolved = resolver.resolve_all(&extractions).unwrap();
+        let scan = unwired_candidates(&extractions, &resolved.edges);
+
+        assert_eq!(
+            scan.paths,
+            vec![
+                "app/index.tsx".to_string(),
+                "apps/mobile/packages/sublib/app/orphan.tsx".to_string(),
+                "packages/plain/app/index.tsx".to_string(),
+            ],
+            "non-framework app/ directories must remain flagged as unwired; got {:?}",
+            scan.paths
+        );
+    }
+
+    #[cfg(feature = "parse")]
+    #[test]
+    fn framework_route_root_exemption_does_not_hide_uncalled_internal_helpers_from_liveness() {
+        use devmap_extract::extract_file;
+        use devmap_resolve::Resolver;
+
+        let files = [
+            (
+                "apps/mobile/package.json",
+                r#"{ "name": "@acme/mobile", "main": "expo-router/entry" }"#,
+            ),
+            (
+                "apps/mobile/app/index.tsx",
+                "function deadInternalHelper() { return 1; }\nexport default function Home() { return null; }\n",
+            ),
+        ];
+
+        let extractions: Vec<Extraction> = files
+            .iter()
+            .map(|(path, source)| extract_file(path, source))
+            .collect();
+        let mut resolver = Resolver::new();
+        resolver.index_extractions(&extractions);
+        let resolved = resolver.resolve_all(&extractions).unwrap();
+
+        // File-level unwired scan exempts the Expo route file.
+        let unwired = unwired_candidates(&extractions, &resolved.edges);
+        assert!(
+            unwired.paths.is_empty(),
+            "Expo route file should not be unwired: {:?}",
+            unwired.paths
+        );
+
+        // Symbol-level liveness still reports the uncalled internal helper inside it.
+        let dead_symbols = crate::analyze_liveness(&extractions, &resolved);
+        assert!(
+            dead_symbols
+                .iter()
+                .any(|d| d.file_path == "apps/mobile/app/index.tsx"
+                    && d.symbol_name == "deadInternalHelper"),
+            "uncalled internal helper inside a route file must remain detectable by symbol liveness: {:?}",
+            dead_symbols
+        );
     }
 }

@@ -3,24 +3,24 @@
   "packages": {
     "@bharathvbcr/manvi-contracts": {
       "owner": "Manvi",
-      "version": "0.0.6",
-      "commit": "3a1c1cd265664c2770b8fddb91d6667c16c0bfd5",
-      "tarball": "manvi-contracts-0.0.6.tgz",
-      "tarball_sha256": "9c9a20ae64c1da3d2c1fb0353861f2558677665f2a0085d13cc4f441035e4e8f",
-      "checksums_sha256": "37864d6dbfb7aae6a361426a631f06eca3665f0480a6dafeeb3060e7bd62a6e8",
+      "version": "0.0.8",
+      "commit": "3b258553b7418f476a5b101ba44fd6703ff4956c",
+      "tarball": "manvi-contracts-0.0.8.tgz",
+      "tarball_sha256": "171743d179a18375a9dc3a2727839396af4232b70198b8986643e4caf5d3ee27",
+      "checksums_sha256": "0a818f096d496997612a5478066ceb4c8a9bcfc47193f5f828f4010ab6a87fe4",
       "files": {
         "serve.ops.schema.json": {
-          "sha256": "aa54ddc2a28705be938742c1ee5b65b4504d943781eab2d158f0ab4466c49c42"
+          "sha256": "baf0719fb07d91d05330d2646570553263bb51254ea43a1776558a3e00487ccb"
         }
       }
     },
     "@bharathvbcr/devcouncil-contracts": {
       "owner": "DevCouncil",
       "version": "0.2.5",
-      "commit": "9124980221b4e123a26fc268066bf34e4835de88",
+      "commit": "3401f3eef1b9b5c63724f0ea8587da694efef782",
       "tarball": "devcouncil-contracts-0.2.5.tgz",
-      "tarball_sha256": "17bccb6af7e9be88463cd25d8fb276f68d2277c604966aff1ee70a9198081056",
-      "checksums_sha256": "8121aa8afe9d0be2310cb21150103de5d102f9b31bfbbaf0d464027e2a58ed62",
+      "tarball_sha256": "d16c6e5dd4ca05968c5ac06f09026d504411d9d4b76a845f7318954efc3adeef",
+      "checksums_sha256": "180d8b261e4992c97bf3d02881154074b756af2d6dcc7d57d2d1c3a93f7bf7a4",
       "files": {
         "contracts/README.md": {
           "sha256": "f15ee514463a4c7a59ec1d82a4ed57d06d280b8b114754a2ff663f89874a9c8a",
@@ -31,7 +31,7 @@
           "consumer_path": "contracts/dcgrep.schema.json"
         },
         "contracts/devmap.mcp.schema.json": {
-          "sha256": "f9ab0b7af9c281dcc56205c9bbfacae79d1c1d30780f1bb709560f14a8de7db4",
+          "sha256": "43ed2ab262e407483dbd557d4bc34b7dcd25d821bb7d6e8bd8b290256c323e33",
           "consumer_path": "contracts/devmap.mcp.schema.json"
         },
         "contracts/lease.schema.md": {

@@ -12,8 +12,11 @@ pub mod bincodec;
 mod delta;
 mod deps;
 use deps::{Fingerprint, TableId, TrackedMap, TrackedSet, TrackedValue, TrackedVec};
+mod glob_memo;
 mod gotypes;
 mod jsobjects;
+mod parse_state;
+mod published;
 mod snapshot;
 pub use snapshot::DeltaIndexOutcome;
 mod structural;
@@ -186,9 +189,12 @@ fn evidence_bytes_of(candidates: &[(String, String)]) -> u64 {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum UsePosition<'a> {
     /// A call or expression-position identifier, with its exact receiver
-    /// binding. Graph caller scopes cannot distinguish anonymous callbacks.
+    /// binding and optional AST receiver metadata. Graph caller scopes cannot
+    /// distinguish anonymous callbacks.
     Value {
         receiver_binding: Option<&'a LocalBinding>,
+        receiver_kind: Option<devmap_extract::model::ReceiverKind>,
+        receiver_dom_type: Option<devmap_extract::model::DomType>,
     },
     /// A type annotation. `types` names the value this annotation types — `t`
     /// for `t *testing.T` — when the extractor recorded one, because that is
@@ -209,6 +215,21 @@ impl<'a> UsePosition<'a> {
                     .local_binding_at(start_byte, Resolver::path_root(receiver))
                     .or_else(|| extraction.local_binding_at(start_byte, receiver))
             }),
+            receiver_kind: None,
+            receiver_dom_type: None,
+        }
+    }
+
+    fn call_at(extraction: &'a Extraction, call: &'a devmap_extract::model::ExtractedCall) -> Self {
+        let receiver = call.receiver_expr.as_deref();
+        Self::Value {
+            receiver_binding: receiver.and_then(|receiver| {
+                extraction
+                    .local_binding_at(call.span.start_byte, Resolver::path_root(receiver))
+                    .or_else(|| extraction.local_binding_at(call.span.start_byte, receiver))
+            }),
+            receiver_kind: call.receiver_kind,
+            receiver_dom_type: call.receiver_dom_type,
         }
     }
 }
@@ -353,12 +374,6 @@ impl Fingerprint for rust_site_scope::RustRestrictedGlobTarget {
 }
 
 impl Fingerprint for rust_site_scope::CrateMacros {
-    fn fingerprint(&self, h: &mut deps::DetHasher) {
-        deps::fingerprint_debug(self, h);
-    }
-}
-
-impl Fingerprint for rust_site_scope::RustFileScope {
     fn fingerprint(&self, h: &mut deps::DetHasher) {
         deps::fingerprint_debug(self, h);
     }
@@ -612,6 +627,12 @@ pub struct Resolver {
     /// reads names from, so `from m import *` may take any name they bind. See
     /// [`pytypes::python_all_is_dynamic`].
     python_dynamic_all: TrackedSet<String>,
+    /// Which names of which file an import or a re-export anywhere in the corpus
+    /// asks for, as `published::import_key`s. No rung reads it: it tells
+    /// [`Self::update_extractions_delta`] whether an edit moves a name another
+    /// file's index entries were built from. A file-scoped update adds to it and
+    /// takes nothing out, which can cost a full index and never an answer.
+    imported_names: BTreeSet<u64>,
     /// `(file, function or class qualified name)` -> what each import written
     /// in that scope binds its local name to; `None` when it resolved to no
     /// file or the scope imports the name from two places. The flat
@@ -1270,6 +1291,7 @@ impl Resolver {
             python_decorated: TrackedSet::new(TableId::PythonDecorated),
             python_class_enclosers: TrackedMap::new(TableId::PythonClassEnclosers),
             python_dynamic_all: TrackedSet::new(TableId::PythonDynamicAll),
+            imported_names: BTreeSet::new(),
             python_scoped_import_bindings: TrackedMap::new(TableId::PythonScopedImportBindings),
             python_ambiguous_scoped_imports: TrackedSet::new(TableId::PythonAmbiguousScopedImports),
             py_facts_extracted: TrackedSet::new(TableId::PyFactsExtracted),
@@ -1659,18 +1681,10 @@ impl Resolver {
     }
 }
 
-fn go_package_name_of(ext: &Extraction) -> Option<String> {
-    if let Some(pkg) = ext.go_package.as_deref().filter(|pkg| !pkg.is_empty()) {
-        return Some(pkg.to_string());
-    }
-    ext.source_code.as_deref().and_then(|source| {
-        source.lines().find_map(|line| {
-            line.trim()
-                .strip_prefix("package ")
-                .map(|pkg| pkg.trim_matches(';').trim().to_string())
-                .filter(|pkg| !pkg.is_empty())
-        })
-    })
+/// The package a Go file declares: its extracted `package` clause, and `None`
+/// when the extractor read none.
+pub fn go_package_name_of(ext: &Extraction) -> Option<String> {
+    ext.go_package.clone().filter(|pkg| !pkg.is_empty())
 }
 
 /// Whether `bindings` imports the member a symbol names (`Type.member` or a
@@ -1687,10 +1701,11 @@ fn hits_import_binding(
 }
 
 mod contracts;
-pub use contracts::{contract_node_id, CONTRACT_NODE_PREFIX};
+pub use contracts::{contract_node_edges, contract_node_id, CONTRACT_NODE_PREFIX};
 
 mod value_types;
 
+mod ts_chain_types;
 mod ts_export_graph;
 mod ts_mapping;
 
@@ -1702,11 +1717,11 @@ mod index;
 
 mod resolve_all;
 pub use resolve_all::{
-    resolution_reuse_dir_name, ChunkFileOutput, DeltaResolutionPatch, ResolutionBudgetUsage,
-    ResolutionChunkSink, ResolutionEdgesSnapshot, ResolutionMetaSnapshot, ResolutionStateSnapshot,
-    ResolveReuse, ReuseBudgetReceipt, ReusedFileResolution, StreamedResolutionError,
-    StreamedResolutionSummary, DEFAULT_RESOLUTION_CHUNK_SIZE, RESOLUTION_REUSE_EPOCH,
-    RESOLUTION_REUSE_FORMAT,
+    resolution_reuse_dir_name, sort_file_unresolved, ChunkFileOutput, DeltaResolutionPatch,
+    ResolutionBudgetUsage, ResolutionChunkSink, ResolutionEdgesSnapshot, ResolutionMetaSnapshot,
+    ResolutionStateSnapshot, ResolveReuse, ReuseBudgetReceipt, ReusedFileResolution,
+    StreamedResolutionError, StreamedResolutionSummary, DEFAULT_RESOLUTION_CHUNK_SIZE,
+    RESOLUTION_REUSE_EPOCH, RESOLUTION_REUSE_FORMAT,
 };
 
 mod candidates;
@@ -1766,3 +1781,6 @@ mod parallel_sort_tests;
 
 #[cfg(test)]
 mod reference_resolution_tests;
+
+#[cfg(all(test, feature = "parse"))]
+mod published_tests;

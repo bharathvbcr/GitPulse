@@ -47,7 +47,7 @@ pub(super) fn split_rust_cfg_copies(extraction: &mut Extraction) -> bool {
 pub(super) fn split_cfg_copies(
     extraction: &mut Extraction,
     effective_lang: &str,
-    root: Option<tree_sitter::Node<'_>>,
+    root: Option<crate::syntax::Node<'_>>,
     tu_private_static_spans: &mut [(String, crate::model::Span)],
 ) -> bool {
     let is_c_family = super::is_c_family_grammar(effective_lang);
@@ -181,10 +181,10 @@ fn retarget_tu_private_statics(
 struct BranchScope {
     start_byte: usize,
     end_byte: usize,
-    node_id: usize,
+    node_id: u64,
 }
 
-fn collect_c_family_branch_scopes(root: tree_sitter::Node<'_>) -> Option<Vec<BranchScope>> {
+fn collect_c_family_branch_scopes(root: crate::syntax::Node<'_>) -> Option<Vec<BranchScope>> {
     let mut scopes = Vec::new();
     let mut stack = vec![root];
     let mut cursor = root.walk();
@@ -227,7 +227,7 @@ fn collect_c_family_branch_scopes(root: tree_sitter::Node<'_>) -> Option<Vec<Bra
     Some(scopes)
 }
 
-fn c_family_branch_key(start_byte: usize, end_byte: usize, scopes: &[BranchScope]) -> Vec<usize> {
+fn c_family_branch_key(start_byte: usize, end_byte: usize, scopes: &[BranchScope]) -> Vec<u64> {
     scopes
         .iter()
         .filter(|scope| scope.start_byte <= start_byte && end_byte <= scope.end_byte)
@@ -261,7 +261,7 @@ fn plan_c_family_group(
             return Vec::new();
         }
     }
-    let mut branch_groups: Vec<(Vec<usize>, Vec<usize>)> = Vec::new();
+    let mut branch_groups: Vec<(Vec<u64>, Vec<usize>)> = Vec::new();
     for &index in &ordered {
         let span = &symbols[index].span;
         let key = c_family_branch_key(span.start_byte, span.end_byte, scopes);

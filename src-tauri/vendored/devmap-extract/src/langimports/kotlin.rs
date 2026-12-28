@@ -11,7 +11,7 @@
 //! resolver concern; extracting the specifier is correct either way, and a
 //! specifier that matches no file produces no edge rather than a wrong one.
 
-use tree_sitter::Node;
+use crate::syntax::Node;
 
 use super::{file_import, jvm_dotted_specifier};
 use crate::model::ExtractedImport;

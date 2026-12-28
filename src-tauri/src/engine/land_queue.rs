@@ -16015,6 +16015,8 @@ qa = "require_full_suite"
             .unwrap();
         }
         for (idx, (caller, callee)) in calls.iter().enumerate() {
+            conn.execute_batch(include_str!("../../tests/fixtures/devmap_edge_rows.sql"))
+                .unwrap();
             conn.execute(
                 "INSERT INTO edge_rows
                    (edge_id, source_file_id, target_file_id,
@@ -16692,6 +16694,8 @@ qa = "require_full_suite"
             .unwrap();
         }
         // Two leaf callers both call the shared callee (file 3).
+        conn.execute_batch(include_str!("../../tests/fixtures/devmap_edge_rows.sql"))
+            .unwrap();
         conn.execute(
             "INSERT INTO edge_rows
                (edge_id, source_file_id, target_file_id,
@@ -16751,7 +16755,7 @@ qa = "require_full_suite"
             caller_2_oid.clone(),
             callee_oid.clone(),
         ];
-        let report = devmap_query::plan_merge_queue(
+        let mut report = devmap_query::plan_merge_queue(
             repo,
             &store,
             &targets,
@@ -16762,10 +16766,16 @@ qa = "require_full_suite"
         )
         .unwrap();
         drop(store);
+        // This build has no parser, so the plan orders the lanes but may not call
+        // itself verified. A landing asks the `devmap` program instead.
+        assert!(!report.verified, "{report:?}");
         assert!(
-            report.verified,
-            "expected verified planner report, got status={} degraded_reason={:?}",
-            report.status, report.degraded_reason
+            report
+                .degraded_reason
+                .as_deref()
+                .is_some_and(|reason| reason.contains("without `parse`")),
+            "{:?}",
+            report.degraded_reason
         );
         // The planner itself, before any landing, must keep the declaration-drifted
         // callee in an earlier batch than both callers: a signature change on the
@@ -16820,6 +16830,23 @@ qa = "require_full_suite"
             },
             passing_scratch_verifier(),
         ));
+
+        // As it stands that plan orders no landing: the lanes keep the order
+        // they were submitted in.
+        let submitted = [&caller_1_oid, &caller_2_oid, &callee_oid]
+            .iter()
+            .enumerate()
+            .map(|(index, oid)| ((*oid).clone(), vec![index]))
+            .collect::<HashMap<_, _>>();
+        let unverified = plan_batches_from_report(&[0, 1, 2], submitted, report.clone());
+        assert!(!unverified.plan_applied, "an unverified plan ordered lanes");
+        assert_eq!(unverified.groups, vec![vec![0, 1, 2]]);
+        assert!(unverified.batch_indices.is_empty());
+
+        // What the `devmap` program, which has the parser, says of this plan.
+        report.status = "conflicts".to_string();
+        report.verified = true;
+        report.degraded_reason = None;
 
         #[cfg(unix)]
         let (_mock_dir, _ep_guard, _bin_guard) = {

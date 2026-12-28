@@ -143,6 +143,19 @@ impl RecoveryAction {
         }
     }
 
+    /// Recovery action for a store stamped with a number no release wrote
+    /// (`SKIPPED_SCHEMA_VERSIONS`). A build refuses it too, so it has to go first.
+    pub fn replace_unreleased_store(found: i32) -> Self {
+        Self {
+            command: "devmap build --manifest".to_string(),
+            summary: format!(
+                "Schema {found} was written only by unreleased builds and cannot be migrated. \
+                 Stop the DevMap daemon, move the store file and its `-wal` and `-shm` away, \
+                 then run `devmap build --manifest`."
+            ),
+        }
+    }
+
     /// Recovery action when `preview` is invoked on the parser-free
     /// `waylode-mcp` server.
     pub fn preview_via_cli(file: &str) -> Self {

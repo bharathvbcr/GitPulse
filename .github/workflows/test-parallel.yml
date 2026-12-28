@@ -27,10 +27,10 @@ permissions:
 env:
   # The DevCouncil commit `devmap` is built from, as in ci.yml. A copy that
   # drifts from the vendored crates fails `check:vendor-schema` below.
-  DEVMAP_REV: 5fd773d26878ca71e8493432c83a47a1442cd144
+  DEVMAP_REV: 3401f3eef1b9b5c63724f0ea8587da694efef782
   # The Manvi commit the MANVI gate tests run against (see the manvi steps).
   # Its own scripts/module-pins.txt pins the DevCouncil and gusset it builds with.
-  MANVI_REV: c6741bf443d3006a2109d697c9448183a3b979a1
+  MANVI_REV: 3b258553b7418f476a5b101ba44fd6703ff4956c
 
 jobs:
   rust-parallel:
@@ -182,9 +182,18 @@ jobs:
       # One after the other, each with its own step and time stamps: built in
       # one go, rustc compiled the library and its test harness side by side and
       # runners were lost mid-build. See scripts/ci-linux-rust-build.sh.
+      - name: Build the dependencies and the library first
+        if: ${{ !cancelled() && runner.os == 'Linux' }}
+        shell: bash
+        run: bash scripts/ci-linux-rust-build.sh cargo test --manifest-path src-tauri/Cargo.toml --locked --test acl_contract --no-run
+
+      # One compile job, which also limits rustc to one code generation thread:
+      # this is the build with the highest peak.
       - name: Build the library's unit tests first
         if: ${{ !cancelled() && runner.os == 'Linux' }}
         shell: bash
+        env:
+          CARGO_BUILD_JOBS: "1"
         run: bash scripts/ci-linux-rust-build.sh cargo test --manifest-path src-tauri/Cargo.toml --locked --lib --no-run
 
       - name: Build the rest of the test suite

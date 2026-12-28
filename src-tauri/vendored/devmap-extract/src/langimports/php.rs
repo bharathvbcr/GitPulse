@@ -19,7 +19,7 @@
 //! `use function` / `use const` directive as a scoped [`PhpUseFact`] and every
 //! `namespace` declaration as a [`PhpNamespaceScope`], which feed that index.
 
-use tree_sitter::Node;
+use crate::syntax::Node;
 
 use super::{aliased_import, file_import, unquote};
 use crate::model::{

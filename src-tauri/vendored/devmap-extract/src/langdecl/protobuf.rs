@@ -1,6 +1,6 @@
 //! Protocol Buffers (`protobuf`) declarations: `message`, `enum`, `service`, and `rpc`.
 
-use tree_sitter::Node;
+use crate::syntax::Node;
 
 use crate::model::SymbolKind;
 use crate::treesitter::get_node_text;

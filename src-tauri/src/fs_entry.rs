@@ -148,9 +148,11 @@ pub(crate) fn rename_noreplace_at(
         )
     };
     #[cfg(target_os = "linux")]
+    // The call itself: the musl that Rust links against has no `renameat2` function.
     // SAFETY: descriptors and terminated names remain valid for the syscall.
     let result = unsafe {
-        libc::renameat2(
+        libc::syscall(
+            libc::SYS_renameat2,
             source_parent.as_raw_fd(),
             source.as_ptr(),
             target_parent.as_raw_fd(),

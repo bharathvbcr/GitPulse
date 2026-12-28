@@ -19,16 +19,16 @@ permissions:
 
 env:
   # The DevCouncil commit `devmap` is built from for the tests that drive the CLI:
-  # the one the vendored devmap crates were synced to (store schema 45). A new
+  # the one the vendored devmap crates were synced to (store schema 48). A new
   # re-vendor moves this with it: `bun run check:vendor-schema` below fails the
   # job when the schema numbers disagree, and scripts/devmap-pin-contract.test.ts
   # fails when this is not the commit VENDOR.json records for the devmap crates.
-  DEVMAP_REV: 5fd773d26878ca71e8493432c83a47a1442cd144
+  DEVMAP_REV: 3401f3eef1b9b5c63724f0ea8587da694efef782
   # The Manvi commit the MANVI gate tests run against (see the manvi steps),
   # kept in lockstep with sidecar-pins.json. Its own scripts/module-pins.txt
   # pins the DevCouncil and gusset it builds with, and manvi/go.mod must have
   # no local `replace` directives so Rung 3 `go install` succeeds.
-  MANVI_REV: c6741bf443d3006a2109d697c9448183a3b979a1
+  MANVI_REV: 3b258553b7418f476a5b101ba44fd6703ff4956c
 
 jobs:
   # One job per OS used to run everything in a row: the contract checks, the
@@ -354,8 +354,11 @@ jobs:
       # build with no Tauri in the graph (spec 004 T-25). The stand-ins that make
       # that possible (desktop_headless.rs, workbench/*_headless.rs) are compiled
       # only here, so without this step they drift from the real modules unnoticed.
+      # Linux and macOS here. Windows runs the programs' half in e2e-desktop.yml,
+      # which no branch rule requires: waylode-worktree, the other half, is in no
+      # release download and has never been compiled on Windows.
       - name: Headless Build Check
-        if: ${{ !cancelled() && runner.os == 'Linux' }}
+        if: ${{ !cancelled() && runner.os != 'Windows' }}
         run: bun run check:headless
 
       # check:headless only compiles. This runs the headless build's own tests
@@ -464,6 +467,54 @@ jobs:
       - name: Credential Broker Clippy
         if: ${{ !cancelled() && runner.os == 'Linux' }}
         run: cargo clippy --manifest-path crates/waylode-cred-broker/Cargo.toml --locked --all-targets -- -D warnings
+
+  # The release downloads include command-line programs linked against musl, and
+  # nothing else here compiles for it: a libc type that differs from glibc's was
+  # first seen in a release build. This builds what release.yml's headless-cli
+  # job builds, for one of its two Linux targets (scripts/headless-build-contract.test.ts
+  # holds them together). It builds rather than checks: a function musl does not
+  # export type checks and fails only at the link. The dev profile links the same
+  # code in much less time and memory than the release's.
+  headless-musl:
+    name: Headless Programs Compile (musl)
+    runs-on: ubuntu-22.04
+    timeout-minutes: 45
+    steps:
+      - name: Checkout Repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+
+      - name: Install musl toolchain
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y musl-tools
+
+      - name: Setup Rust Toolchain
+        uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec # stable
+        with:
+          toolchain: '1.100.0'
+          targets: x86_64-unknown-linux-musl
+
+      - name: Key the Rust cache to this runner image
+        shell: bash
+        run: echo "RUST_CACHE_PREFIX=${ImageOS:-unknown}-${ImageVersion:-unknown}-gp3" >> "$GITHUB_ENV"
+
+      - name: Rust Cache
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        with:
+          workspaces: src-tauri
+          prefix-key: ${{ env.RUST_CACHE_PREFIX }}
+          cache-on-failure: true
+
+      - name: Build Headless Binaries
+        shell: bash
+        env:
+          CC_x86_64_unknown_linux_musl: musl-gcc
+          CARGO_PROFILE_DEV_DEBUG: '0'
+        run: |
+          cargo build --manifest-path src-tauri/Cargo.toml --locked --no-default-features --target x86_64-unknown-linux-musl \
+            --bin wl --bin wayloded --bin waylode-mcp --bin waylode-hook --bin waylode-ptyd --bin waylode-rustc
 
   # All three OSes run the Rust suite as serial `cargo nextest` shards
   # (`--partition hash:M/N`, `--profile ci` in src-tauri/.config/nextest.toml):
@@ -647,9 +698,18 @@ jobs:
       # One after the other, each with its own step and time stamps: built in
       # one go, rustc compiled the library and its test harness side by side and
       # runners were lost mid-build. See scripts/ci-linux-rust-build.sh.
+      - name: Build the dependencies and the library first
+        if: ${{ !cancelled() }}
+        shell: bash
+        run: bash scripts/ci-linux-rust-build.sh cargo test --manifest-path src-tauri/Cargo.toml --locked --test acl_contract --no-run
+
+      # One compile job, which also limits rustc to one code generation thread:
+      # this is the build with the highest peak.
       - name: Build the library's unit tests first
         if: ${{ !cancelled() }}
         shell: bash
+        env:
+          CARGO_BUILD_JOBS: "1"
         run: bash scripts/ci-linux-rust-build.sh cargo test --manifest-path src-tauri/Cargo.toml --locked --lib --no-run
 
       - name: Build the rest of the test suite
@@ -770,9 +830,18 @@ jobs:
       # One after the other, each with its own step and time stamps: built in
       # one go, rustc compiled the library and its test harness side by side and
       # runners were lost mid-build. See scripts/ci-linux-rust-build.sh.
+      - name: Build the dependencies and the library first
+        if: ${{ !cancelled() }}
+        shell: bash
+        run: bash scripts/ci-linux-rust-build.sh cargo test --manifest-path src-tauri/Cargo.toml --locked --test acl_contract --no-run
+
+      # One compile job, which also limits rustc to one code generation thread:
+      # this is the build with the highest peak.
       - name: Build the library's unit tests first
         if: ${{ !cancelled() }}
         shell: bash
+        env:
+          CARGO_BUILD_JOBS: "1"
         run: bash scripts/ci-linux-rust-build.sh cargo test --manifest-path src-tauri/Cargo.toml --locked --lib --no-run
 
       - name: Rust Doctests
@@ -1659,6 +1728,11 @@ jobs:
           echo "Extra tauri build args for $PLATFORM: ${args:-(none)}"
           echo "args=$args" >> "$GITHUB_OUTPUT"
 
+      # As the release build: see build-installers.yml.
+      - name: Make Room in Memory for the Release Build (Linux)
+        if: runner.os == 'Linux'
+        run: bash scripts/ci-linux-rust-build.sh
+
       # No release inputs: tauri-action builds and bundles without uploading.
       - name: Build Tauri Bundles
         id: tauri
@@ -1687,8 +1761,8 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 20
     env:
-      DEVCOUNCIL_PIN: 3b58dd7ce790fedb8510fa581cba492727e749ad
-      GUSSET_PIN: 92c205609f02ab116a12844a074a8b424c121359
+      DEVCOUNCIL_PIN: 3401f3eef1b9b5c63724f0ea8587da694efef782
+      GUSSET_PIN: 4bf426aeaa18a3f70908b87f7385835be553bd9a
     steps:
       - name: Checkout Repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7

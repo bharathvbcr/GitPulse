@@ -515,7 +515,7 @@ pub fn answer_within(
             "fresh": null,
             "reason": "the working trees were not walked: `stale` names stores with pending \
                 unindexed changes, read from each store's generation and pending queue; run \
-                `devmap workspace list` for a verdict that walks each tree"
+                `devmap workspace list --check-freshness` for a verdict that walks each tree"
         }),
     );
     Ok(Value::Object(body))
