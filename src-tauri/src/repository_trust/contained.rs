@@ -904,22 +904,42 @@ fn is_own_worktree(current: &Identity, dot_git: &Path) -> bool {
     });
     git_dir.parent() == Some(common.join("worktrees").as_path())
         && matches!(shared, Some(Ok(shared)) if shared == *common)
-        && read(&git_dir.join("config.worktree"))
-            .is_ok_and(|own| own.unwrap_or_default().is_empty())
+        && has_no_settings_of_its_own(&git_dir)
+}
+
+/// Whether the worktree with this Git directory adds nothing to the settings it shares.
+fn has_no_settings_of_its_own(git_dir: &Path) -> bool {
+    read(&git_dir.join("config.worktree")).is_ok_and(|own| own.unwrap_or_default().is_empty())
 }
 
 /// Why trusting a folder does not reach the repository `current`: it lies in a checkout that
-/// had a contained session, and that checkout's list does not have it, or not like this. A
+/// had a contained session, and that checkout's list does not have it, or not like this. Both
+/// places count: that of the checkout, and that of the shared Git directory, which is the one
+/// a trusted folder is matched with and lies elsewhere for a linked worktree. A
 /// checkout above whose Git files cannot be followed is a reason too: nobody can tell then
 /// whether a session ran there. Only a `.git` that is not there says that a folder is no
 /// checkout. Every other error is a reason, also that the folder is not a directory: it was
 /// one when `current` was read, so it changed since.
 pub(super) fn not_covered_by_folder(root: &Path, current: &Identity) -> Option<String> {
     let checkout = &current.checkout.path;
-    for above in checkout.ancestors().skip(1) {
+    let common = &current.common_dir.path;
+    // The second walk ends where the folders are the first one's: an ordinary repository and
+    // a bare one have no second walk.
+    let of_checkout = checkout.ancestors().skip(1).map(|above| (above, true));
+    let of_common = common
+        .ancestors()
+        .skip(1)
+        .take_while(|above| !checkout.starts_with(above))
+        .map(|above| (above, false));
+    for (above, holds_checkout) in of_checkout.chain(of_common) {
+        let what = if holds_checkout {
+            "it"
+        } else {
+            "its repository"
+        };
         let unread = |detail: &str| {
             Some(format!(
-                "it lies in {}, whose .git cannot be read: {detail}",
+                "{what} lies in {}, whose .git cannot be read: {detail}",
                 above.display()
             ))
         };
@@ -933,12 +953,12 @@ pub(super) fn not_covered_by_folder(root: &Path, current: &Identity) -> Option<S
             Some(Err(error)) => return unread(error.message()),
             None => return unread("its path is not UTF-8"),
         };
-        if outer.common_dir.path == current.common_dir.path {
+        if outer.common_dir.path == *common {
             continue;
         }
         let why = |detail: &str| {
             Some(format!(
-                "it lies in {}, where a contained session ran, and {detail}",
+                "{what} lies in {}, where a contained session ran, and {detail}",
                 above.display()
             ))
         };
@@ -947,20 +967,48 @@ pub(super) fn not_covered_by_folder(root: &Path, current: &Identity) -> Option<S
             Ok(Some(record)) => record,
             Err(error) => return why(error.message()),
         };
-        let name = checkout.strip_prefix(above).map(key).unwrap_or_default();
-        let known = record
-            .nested
-            .get(&key(&outer.checkout.path))
-            .and_then(|nested| nested.get(&name));
-        let dot_git = checkout.join(".git");
-        let print = fs::symlink_metadata(&dot_git)
-            .map_err(|e| e.to_string())
-            .and_then(|meta| fingerprint(checkout, &dot_git, &meta));
-        if known.is_none() || print.ok().map(|print| print.0).as_ref() != known {
+        let listed = if holds_checkout {
+            let name = checkout.strip_prefix(above).map(key).unwrap_or_default();
+            record
+                .nested
+                .get(&key(&outer.checkout.path))
+                .and_then(|nested| nested.get(&name))
+                .is_some_and(|known| is_unchanged(checkout, known))
+        } else {
+            // Waylode's sandbox holds the folder of the submodules' Git directories read-only.
+            // The list says what a repository shares and not what one of its worktrees adds.
+            let git_dir = &current.git_dir.path;
+            common.starts_with(outer.common_dir.path.join("modules"))
+                || (has_common(&record, common)
+                    && (git_dir == common || has_no_settings_of_its_own(git_dir)))
+        };
+        if !listed {
             return why("it is new or changed since");
         }
     }
     None
+}
+
+/// Whether the repository at `nested` is still what `known` was taken of.
+fn is_unchanged(nested: &Path, known: &str) -> bool {
+    let dot_git = nested.join(".git");
+    fs::symlink_metadata(&dot_git)
+        .map_err(|e| e.to_string())
+        .and_then(|meta| fingerprint(nested, &dot_git, &meta))
+        .is_ok_and(|(print, _)| print == known)
+}
+
+/// Whether one of the repositories on the list has `common` as its shared Git directory and
+/// is unchanged. The list says where each was, and what is there now says what it shares.
+fn has_common(record: &Record, common: &Path) -> bool {
+    record.nested.iter().any(|(checkout, nested)| {
+        nested.iter().any(|(name, known)| {
+            let path = Path::new(checkout).join(name);
+            let shared = path.to_str().map(located);
+            matches!(shared, Some(Ok(there)) if there.common_dir.path == common)
+                && is_unchanged(&path, known)
+        })
+    })
 }
 
 /// The `.git` entries a sandbox has to hold: those of nested repositories, and the ones that
@@ -1886,6 +1934,124 @@ mod tests {
         let (planted, why) = scope(&repo.join("loose"));
         assert_eq!(planted, TrustScope::None);
         assert!(why.unwrap().contains("a contained session ran"));
+    }
+
+    /// A linked worktree of `repo` at `at`, on a new branch named like its folder.
+    fn worktree(repo: &Path, at: &Path) -> Identity {
+        let branch = at.file_name().unwrap().to_str().unwrap();
+        let path = at.to_str().unwrap();
+        git_in(repo, &["worktree", "add", "-q", "-b", branch, path]);
+        identity(path).unwrap()
+    }
+
+    #[test]
+    fn a_trusted_folder_goes_by_where_the_repository_of_a_worktree_lies_too() {
+        use super::super::{folder, resolve_in, GrantSource};
+        let (_tmp, repo, _) = fixture();
+        let store = persistent_root().unwrap();
+        let elsewhere = tempfile::tempdir().unwrap();
+        let away = elsewhere.path().canonicalize().unwrap();
+        let why = |current: &Identity| not_covered_by_folder(&store, current);
+
+        git_in(&repo, &["clone", "-q", "--bare", ".", "bare"]);
+        let of_bare = worktree(&repo.join("bare"), &away.join("of-bare"));
+        let bare = identity(repo.join("bare").to_str().unwrap()).unwrap();
+        let in_git = repo.join(".git/bare");
+        git_in(&repo, &["clone", "-q", "--bare", ".", ".git/bare"]);
+        let of_in_git = worktree(&in_git, &away.join("of-in-git"));
+        let of_old = worktree(&repo.join("old"), &away.join("of-old"));
+        let own = worktree(&repo, &away.join("own"));
+        let all = [&of_bare, &bare, &of_in_git, &of_old, &own];
+        assert!(all.iter().all(|one| why(one).is_none()), "no session ran");
+
+        begin(&repo).unwrap();
+        assert_eq!(why(&own), None, "a worktree of the repository itself");
+        assert_eq!(why(&of_old), None, "its repository is on the list");
+        for (current, place) in [(&of_bare, "in the checkout"), (&of_in_git, "in .git")] {
+            let reason = why(current).expect(place);
+            let start = format!("its repository lies in {}, where", repo.display());
+            assert!(reason.starts_with(&start), "{reason}");
+        }
+        let reason = why(&bare).unwrap();
+        let start = format!("it lies in {}, where", repo.display());
+        assert!(reason.starts_with(&start), "{reason}");
+        git_in(&repo.join("old"), &["config", "core.sshCommand", "x"]);
+        assert!(why(&of_old).is_some(), "it is not the one on the list now");
+
+        // And so says the answer that everything asks for.
+        let above = repo.parent().unwrap().to_str().unwrap();
+        let places = folder::Places::default();
+        let preview = folder::inspect_in(&store, above, &places).unwrap();
+        let yes = |_: &str, _: &str| true;
+        folder::grant_confirmed_in(
+            &store,
+            above,
+            &preview.identity,
+            GrantSource::Cli,
+            &places,
+            &yes,
+        )
+        .unwrap();
+        git_in(&repo.join("bare"), &["config", "core.sshCommand", "x"]);
+        assert_eq!(resolve_in(&store, &own).unwrap().scope, TrustScope::Folder);
+        assert_eq!(
+            resolve_in(&store, &of_bare).unwrap().scope,
+            TrustScope::None
+        );
+    }
+
+    /// Git keeps a submodule's directory in `.git/modules`, and that of one in a linked
+    /// worktree in `.git/worktrees/<name>/modules`.
+    #[test]
+    fn a_trusted_folder_reaches_submodules_and_their_worktrees_after_a_session() {
+        let tmp = tempfile::tempdir().unwrap();
+        let elsewhere = tempfile::tempdir().unwrap();
+        let top = tmp.path().canonicalize().unwrap();
+        let away = elsewhere.path().canonicalize().unwrap();
+        nest(&top, "source");
+        nest(&top, "repo");
+        let (source, repo) = (top.join("source"), top.join("repo"));
+        let local = ["-c", "protocol.file.allow=always", "submodule"];
+        let from = source.to_str().unwrap();
+        git_in(&repo, &[&local[..], &["add", "-q", from, "sub"]].concat());
+        git_in(&repo, &["commit", "-q", "-m", "sub"]);
+        let linked = worktree(&repo, &away.join("linked")).checkout.path;
+        git_in(&linked, &[&local[..], &["update", "-q", "--init"]].concat());
+        trust_repo(&repo);
+
+        let store = persistent_root().unwrap();
+        let sub = identity(repo.join("sub").to_str().unwrap()).unwrap();
+        let of_sub = worktree(&repo.join("sub"), &away.join("of-sub"));
+        let linked_sub = identity(linked.join("sub").to_str().unwrap()).unwrap();
+        let of_linked_sub = worktree(&linked.join("sub"), &away.join("of-linked-sub"));
+        let git = repo.join(".git");
+        assert_eq!(of_sub.common_dir.path, git.join("modules/sub"));
+        let inside = linked_sub.common_dir.path.starts_with(&git);
+        assert!(inside && !linked_sub.common_dir.path.starts_with(git.join("modules")));
+        begin(&repo).unwrap();
+        for (current, which) in [
+            (&sub, "a submodule"),
+            (&of_sub, "its worktree"),
+            (&linked_sub, "a submodule in a linked worktree"),
+            (&of_linked_sub, "the worktree of that one"),
+        ] {
+            assert_eq!(not_covered_by_folder(&store, current), None, "{which}");
+        }
+        // A worktree with settings of its own is not what the list says of its repository.
+        let sub_of_linked = linked.join("sub");
+        git_in(
+            &sub_of_linked,
+            &["config", "extensions.worktreeConfig", "true"],
+        );
+        assert_eq!(not_covered_by_folder(&store, &of_linked_sub), None);
+        let own = of_linked_sub.git_dir.path.join("config.worktree");
+        fs::write(&own, "[core]\n\tsshCommand = x\n").unwrap();
+        let reason = not_covered_by_folder(&store, &of_linked_sub).expect("settings of its own");
+        assert!(reason.contains("new or changed since"), "{reason}");
+        assert_eq!(not_covered_by_folder(&store, &linked_sub), None);
+        // The submodule's checkout may be gone, as on a branch without it.
+        fs::remove_dir_all(repo.join("sub")).unwrap();
+        assert_eq!(not_covered_by_folder(&store, &of_sub), None);
     }
 
     #[test]
