@@ -160,3 +160,46 @@ describe("PullRequestDetail merge consent across an in-place reload", () => {
     expect(load).toContain('if (next && patchHeadState(next.head_oid, detail?.head_oid ?? "") === "other") void load();');
   });
 });
+
+describe("PullRequestDetail branch-protection checklist, fail-closed merge button, and lifecycle controls", () => {
+  const source = readFileSync(new URL("./PullRequestDetail.svelte", import.meta.url), "utf8");
+
+  it("renders the structured branch-protection checklist and fallback notice inside Local Preflight", () => {
+    expect(source).toContain("buildBranchProtectionChecklist(detail, preflight)");
+    expect(source).toContain('data-testid="pr-branch-protection-checklist"');
+    expect(source).toContain('data-testid="pr-bp-item-{item.id}"');
+    expect(source).toContain('data-testid="pr-branch-protection-fallback"');
+  });
+
+  it("disables Merge whenever preflight or branch protection blocks unless overridePreflight is toggled", () => {
+    expect(source).toContain("const mergeBlocked = $derived(preflightBlocked || (detail !== null && detailBlocksMerge(detail)));");
+    expect(source).toContain("const overrideOffered = $derived(mergeBlocked || (preflight === null && !preflightLoading));");
+    expect(source).toContain("const mergeDisabled = $derived(");
+    expect(source).toContain("busy || locked || Boolean(detail?.is_draft) || (mergeBlocked && !overridePreflight)");
+    expect(source).toContain('data-testid="pr-merge-btn"');
+    expect(source).toContain("disabled={mergeDisabled}");
+  });
+
+  it("exposes all 7 lifecycle controls including auto-merge in PullRequestDetail.svelte", () => {
+    expect(source).toContain('data-testid="pr-lifecycle"');
+    expect(source).toContain("PullRequestEditForm");
+    expect(source).toContain("Mark ready for review…");
+    expect(source).toContain("Convert to draft…");
+    expect(source).toContain("Update branch…");
+    expect(source).toContain("Rebase branch…");
+    expect(source).toContain("Enable auto-merge…");
+    expect(source).toContain("Disable auto-merge…");
+    expect(source).toContain("Close…");
+    expect(source).toContain("Reopen…");
+    expect(source).toContain('kind: "auto_merge"');
+    const autoMergeAction: PrAction = {
+      kind: "auto_merge",
+      number: 42,
+      enable: true,
+      method: "squash",
+      delete_branch: true,
+      head_oid: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+    };
+    expect(autoMergeAction.kind).toBe("auto_merge");
+  });
+});

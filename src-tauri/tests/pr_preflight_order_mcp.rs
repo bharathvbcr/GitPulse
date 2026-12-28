@@ -519,6 +519,9 @@ fn pr_coordinator_gate_policy_blocks_and_allows_with_override_and_policy_file() 
             check_run_id: Some(777),
         }],
         pending_checks: vec![],
+        merge_state: String::new(),
+        review_decision: String::new(),
+        branch_protection: None,
         warnings: vec![],
         blockers: vec!["Local merge-tree detected 1 conflicting path(s) against main".into()],
     };

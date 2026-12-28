@@ -4246,6 +4246,45 @@ pub fn fetch_check_run_annotations(
     })
 }
 
+/// Branch-protection, review-requirement, CODEOWNERS, and unresolved
+/// review-thread summary for a pull request, read via a read-only GraphQL query
+/// with graceful fallback when ruleset permissions are unavailable.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct PrBranchProtectionSummary {
+    /// True when the GraphQL branch-protection query succeeded without
+    /// permission denial. False when token scopes, repository plan, or API
+    /// errors prevented reading ruleset details.
+    #[serde(default)]
+    pub available: bool,
+    /// Required status check contexts from branch protection rules.
+    #[serde(default)]
+    pub required_checks: Vec<String>,
+    /// Required approving review count from branch protection rules (`None` when unavailable).
+    #[serde(default)]
+    pub required_approving_review_count: Option<u64>,
+    /// Current count of approving reviews (`APPROVED`) on the pull request.
+    #[serde(default)]
+    pub approving_review_count: u64,
+    /// Whether branch protection requires review from CODEOWNERS (`None` when unavailable).
+    #[serde(default)]
+    pub requires_code_owner_reviews: Option<bool>,
+    /// Whether CODEOWNERS approval is satisfied (`None` when unavailable or not required).
+    #[serde(default)]
+    pub code_owner_approval_satisfied: Option<bool>,
+    /// Whether branch protection requires all review threads to be resolved (`None` when unavailable).
+    #[serde(default)]
+    pub requires_conversation_resolution: Option<bool>,
+    /// Number of currently unresolved review threads on the pull request.
+    #[serde(default)]
+    pub unresolved_thread_count: u64,
+    /// True when the pull request has more review threads than the summary cap fetched.
+    #[serde(default)]
+    pub unresolved_threads_truncated: bool,
+    /// Non-fatal advisory message when GraphQL ruleset data was unavailable.
+    #[serde(default)]
+    pub fallback_notice: Option<String>,
+}
+
 /// One pull request in detail, from `gh pr view`: what a reader needs before
 /// reviewing or merging it.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -4294,6 +4333,13 @@ pub struct PullRequestDetail {
     /// same number somewhere else.
     #[serde(default)]
     pub repository: String,
+    /// True when GitHub auto-merge is currently enabled on this pull request.
+    #[serde(default)]
+    pub auto_merge_enabled: bool,
+    /// Structured branch-protection and review-thread summary fetched via
+    /// read-only GraphQL with graceful fallback.
+    #[serde(default)]
+    pub branch_protection: Option<PrBranchProtectionSummary>,
 }
 
 /// How much of a pull request's description, or of one conversation comment,
@@ -4339,6 +4385,8 @@ struct GhPullRequestDetail {
     created_at: Option<String>,
     #[serde(rename = "updatedAt", default)]
     updated_at: Option<String>,
+    #[serde(rename = "autoMergeRequest", default)]
+    auto_merge_request: Option<Value>,
 }
 
 /// The `gh pr view` arguments for one pull request. Every field name is from
@@ -4350,7 +4398,7 @@ fn pr_view_leading_args(number: &str) -> Vec<&str> {
         "view",
         number,
         "--json",
-        "number,title,state,url,isDraft,author,headRefName,baseRefName,headRefOid,body,additions,deletions,changedFiles,mergeable,mergeStateStatus,reviewDecision,statusCheckRollup,isCrossRepository,headRepositoryOwner,createdAt,updatedAt",
+        "number,title,state,url,isDraft,author,headRefName,baseRefName,headRefOid,body,additions,deletions,changedFiles,mergeable,mergeStateStatus,reviewDecision,statusCheckRollup,isCrossRepository,headRepositoryOwner,createdAt,updatedAt,autoMergeRequest",
     ]
 }
 
@@ -4391,7 +4439,205 @@ fn parse_pr_view(stdout: &[u8]) -> Result<PullRequestDetail, String> {
         created_at: pr.created_at.unwrap_or_default(),
         updated_at: pr.updated_at.unwrap_or_default(),
         repository: String::new(),
+        auto_merge_enabled: pr.auto_merge_request.is_some(),
+        branch_protection: None,
     })
+}
+
+const PR_BRANCH_PROTECTION_FALLBACK_NOTICE: &str = "Branch-protection ruleset details unavailable via GraphQL; falling back to merge state and review decision.";
+
+fn build_pr_branch_protection_query(number: u64) -> String {
+    format!(
+        "query($owner: String!, $repo: String!) {{ \
+           repository(owner: $owner, name: $repo) {{ \
+             pullRequest(number: {number}) {{ \
+               latestReviews(first: 50) {{ nodes {{ state }} }} \
+               reviewThreads(first: 100) {{ pageInfo {{ hasNextPage }} nodes {{ isResolved }} }} \
+               baseRef {{ \
+                 branchProtectionRule {{ \
+                   requiredApprovingReviewCount \
+                   requiresCodeOwnerReviews \
+                   requiresConversationResolution \
+                   requiresStatusChecks \
+                   requiredStatusCheckContexts \
+                 }} \
+               }} \
+             }} \
+           }} \
+         }}"
+    )
+}
+
+/// Parses a read-only GraphQL branch-protection response for a pull request.
+///
+/// Degrades gracefully when GitHub returns GraphQL permission errors or omits
+/// `branchProtectionRule`, preserving any review-thread or review counts that
+/// were readable and attaching an advisory `fallback_notice`.
+pub(crate) fn parse_pr_branch_protection_graphql(
+    stdout: &[u8],
+    review_decision: &str,
+    merge_state: &str,
+) -> PrBranchProtectionSummary {
+    let fallback = |notice: String| PrBranchProtectionSummary {
+        available: false,
+        fallback_notice: Some(notice),
+        ..PrBranchProtectionSummary::default()
+    };
+    let Ok(doc) = serde_json::from_slice::<Value>(stdout) else {
+        return fallback(PR_BRANCH_PROTECTION_FALLBACK_NOTICE.to_string());
+    };
+    let has_graphql_errors = doc
+        .get("errors")
+        .and_then(Value::as_array)
+        .is_some_and(|errs| !errs.is_empty());
+    let Some(pr) = doc
+        .get("data")
+        .and_then(|d| d.get("repository"))
+        .and_then(|r| r.get("pullRequest"))
+        .filter(|v| !v.is_null())
+    else {
+        return fallback(PR_BRANCH_PROTECTION_FALLBACK_NOTICE.to_string());
+    };
+
+    let approving_review_count = pr
+        .get("latestReviews")
+        .and_then(|r| r.get("nodes"))
+        .and_then(Value::as_array)
+        .map(|nodes| {
+            nodes
+                .iter()
+                .filter(|n| {
+                    n.get("state")
+                        .and_then(Value::as_str)
+                        .is_some_and(|s| s.eq_ignore_ascii_case("APPROVED"))
+                })
+                .count() as u64
+        })
+        .unwrap_or(0);
+
+    let review_threads = pr.get("reviewThreads");
+    let unresolved_threads_truncated = review_threads
+        .and_then(|t| t.get("pageInfo"))
+        .and_then(|p| p.get("hasNextPage"))
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let unresolved_thread_count = review_threads
+        .and_then(|t| t.get("nodes"))
+        .and_then(Value::as_array)
+        .map(|nodes| {
+            nodes
+                .iter()
+                .filter(|n| {
+                    !n.get("isResolved")
+                        .and_then(Value::as_bool)
+                        .unwrap_or(false)
+                })
+                .count() as u64
+        })
+        .unwrap_or(0);
+
+    let rule = pr
+        .get("baseRef")
+        .and_then(|b| b.get("branchProtectionRule"))
+        .filter(|v| !v.is_null());
+
+    if let Some(rule) = rule {
+        let requires_status_checks = rule
+            .get("requiresStatusChecks")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        let required_checks = if requires_status_checks {
+            rule.get("requiredStatusCheckContexts")
+                .and_then(Value::as_array)
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(Value::as_str)
+                        .map(sanitize_gh_title)
+                        .filter(|s| !s.is_empty())
+                        .collect::<Vec<_>>()
+                })
+                .unwrap_or_default()
+        } else {
+            Vec::new()
+        };
+        let required_approving_review_count = rule
+            .get("requiredApprovingReviewCount")
+            .and_then(Value::as_u64);
+        let requires_code_owner_reviews = rule
+            .get("requiresCodeOwnerReviews")
+            .and_then(Value::as_bool);
+        let code_owner_approval_satisfied = match requires_code_owner_reviews {
+            Some(true) => {
+                let approved = review_decision.eq_ignore_ascii_case("APPROVED");
+                let blocked = merge_state.eq_ignore_ascii_case("BLOCKED");
+                Some(approved && !blocked)
+            }
+            _ => None,
+        };
+        let requires_conversation_resolution = rule
+            .get("requiresConversationResolution")
+            .and_then(Value::as_bool);
+
+        PrBranchProtectionSummary {
+            available: !has_graphql_errors,
+            required_checks,
+            required_approving_review_count,
+            approving_review_count,
+            requires_code_owner_reviews,
+            code_owner_approval_satisfied,
+            requires_conversation_resolution,
+            unresolved_thread_count,
+            unresolved_threads_truncated,
+            fallback_notice: if has_graphql_errors {
+                Some(PR_BRANCH_PROTECTION_FALLBACK_NOTICE.to_string())
+            } else {
+                None
+            },
+        }
+    } else {
+        // `branchProtectionRule` is null: either no classic rule exists,
+        // repository rulesets are used, or the token lacks permission to read
+        // branch protection rules.
+        let ruleset_unavailable = has_graphql_errors || merge_state.eq_ignore_ascii_case("BLOCKED");
+        PrBranchProtectionSummary {
+            available: !ruleset_unavailable,
+            required_checks: Vec::new(),
+            required_approving_review_count: None,
+            approving_review_count,
+            requires_code_owner_reviews: None,
+            code_owner_approval_satisfied: None,
+            requires_conversation_resolution: None,
+            unresolved_thread_count,
+            unresolved_threads_truncated,
+            fallback_notice: if ruleset_unavailable {
+                Some(PR_BRANCH_PROTECTION_FALLBACK_NOTICE.to_string())
+            } else {
+                None
+            },
+        }
+    }
+}
+
+/// Fetches read-only branch-protection, review, CODEOWNERS, and unresolved
+/// thread counts for `number`. Never fails the caller; returns a fallback
+/// summary with `available: false` when GraphQL or ruleset access fails.
+pub(crate) fn fetch_pr_branch_protection(
+    remote: &GitHubRepoRef,
+    number: u64,
+    review_decision: &str,
+    merge_state: &str,
+) -> PrBranchProtectionSummary {
+    let query = build_pr_branch_protection_query(number);
+    match capture_gh_graphql(remote, &query, Duration::from_secs(20)) {
+        Ok(captured) if !captured.stdout.is_empty() => {
+            parse_pr_branch_protection_graphql(&captured.stdout, review_decision, merge_state)
+        }
+        Ok(_) | Err(_) => PrBranchProtectionSummary {
+            available: false,
+            fallback_notice: Some(PR_BRANCH_PROTECTION_FALLBACK_NOTICE.to_string()),
+            ..PrBranchProtectionSummary::default()
+        },
+    }
 }
 
 /// Reads one pull request with `gh pr view`. Read-only, like the listings.
@@ -4405,15 +4651,23 @@ pub fn view_pull_request(repo_path: &str, number: u64) -> Result<PullRequestDeta
     }
     let remote = discover_github_remote(repo_path)?
         .ok_or_else(|| "No GitHub remote configured".to_string())?;
-    let number = number.to_string();
+    let number_str = number.to_string();
     let stdout = run_gh(
         &remote,
-        &pr_view_leading_args(&number),
+        &pr_view_leading_args(&number_str),
         Duration::from_secs(45),
         Some(&repo),
     )?;
     let mut detail = parse_pr_view(&stdout).map_err(CommandError::from)?;
     detail.repository = gh_repo_flag_value(&remote);
+    if detail.state.eq_ignore_ascii_case("OPEN") {
+        detail.branch_protection = Some(fetch_pr_branch_protection(
+            &remote,
+            number,
+            &detail.review_decision,
+            &detail.merge_state,
+        ));
+    }
     Ok(detail)
 }
 
@@ -5479,6 +5733,18 @@ pub enum PrAction {
         number: u64,
         #[serde(default)]
         rebase: bool,
+    },
+    /// Enables (`enable: true`) or disables (`enable: false`) GitHub auto-merge
+    /// on the pull request (`gh pr merge <n> --auto ...` or `--disable-auto`).
+    AutoMerge {
+        number: u64,
+        enable: bool,
+        #[serde(default)]
+        method: Option<PrMergeMethod>,
+        #[serde(default)]
+        delete_branch: bool,
+        #[serde(default)]
+        head_oid: Option<String>,
     },
     /// Sets the reader's own "Viewed" mark on one changed file. Only they see
     /// it. GitHub finds the pull request by `pull_request_id` alone.
@@ -6753,6 +7019,40 @@ pub fn pr_action_argv(
             args.extend(["update-branch".to_string(), pr_number_arg(*number)?]);
             if *rebase {
                 args.push("--rebase".into());
+            }
+        }
+        PrAction::AutoMerge {
+            number,
+            enable,
+            method,
+            delete_branch,
+            head_oid,
+        } => {
+            let num = pr_number_arg(*number)?;
+            if *enable {
+                let flag = match method.unwrap_or(PrMergeMethod::Squash) {
+                    PrMergeMethod::Merge => "--merge",
+                    PrMergeMethod::Squash => "--squash",
+                    PrMergeMethod::Rebase => "--rebase",
+                };
+                args.extend([
+                    "merge".to_string(),
+                    num,
+                    "--auto".to_string(),
+                    flag.to_string(),
+                ]);
+                if let Some(oid) = head_oid.as_deref().filter(|s| !s.is_empty()) {
+                    if !matches!(oid.len(), 40 | 64) || !oid.chars().all(|c| c.is_ascii_hexdigit())
+                    {
+                        return Err("Auto-merge head_oid must be a valid commit SHA".into());
+                    }
+                    args.extend(["--match-head-commit".to_string(), oid.to_string()]);
+                }
+                if *delete_branch {
+                    args.push("--delete-branch".into());
+                }
+            } else {
+                args.extend(["merge".to_string(), num, "--disable-auto".to_string()]);
             }
         }
         PrAction::SetFileViewed {
@@ -8768,6 +9068,34 @@ mod tests {
                     "-- not a flag",
                 ],
             ),
+            (
+                PrAction::AutoMerge {
+                    number: 12,
+                    enable: true,
+                    method: Some(PrMergeMethod::Squash),
+                    delete_branch: true,
+                    head_oid: Some("a".repeat(40)),
+                },
+                vec![
+                    "merge",
+                    "12",
+                    "--auto",
+                    "--squash",
+                    "--match-head-commit",
+                    "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+                    "--delete-branch",
+                ],
+            ),
+            (
+                PrAction::AutoMerge {
+                    number: 12,
+                    enable: false,
+                    method: None,
+                    delete_branch: false,
+                    head_oid: None,
+                },
+                vec!["merge", "12", "--disable-auto"],
+            ),
         ] {
             let mut wanted = vec!["gh", "pr"];
             wanted.extend(expected);
@@ -8799,12 +9127,105 @@ mod tests {
                 number: 0,
                 rebase: false,
             },
+            PrAction::AutoMerge {
+                number: 0,
+                enable: true,
+                method: Some(PrMergeMethod::Squash),
+                delete_branch: false,
+                head_oid: None,
+            },
+            PrAction::AutoMerge {
+                number: 12,
+                enable: true,
+                method: Some(PrMergeMethod::Merge),
+                delete_branch: false,
+                head_oid: Some("not-a-sha".into()),
+            },
         ] {
             assert!(
                 pr_action_argv(&acme(), &refused, None).is_err(),
                 "{refused:?}"
             );
         }
+    }
+
+    #[test]
+    fn parse_pr_branch_protection_graphql_parses_rules_and_degrades_gracefully() {
+        let full = serde_json::json!({
+            "data": {
+                "repository": {
+                    "pullRequest": {
+                        "latestReviews": {
+                            "nodes": [
+                                { "state": "APPROVED" },
+                                { "state": "COMMENTED" }
+                            ]
+                        },
+                        "reviewThreads": {
+                            "pageInfo": { "hasNextPage": false },
+                            "nodes": [
+                                { "isResolved": false },
+                                { "isResolved": true }
+                            ]
+                        },
+                        "baseRef": {
+                            "branchProtectionRule": {
+                                "requiredApprovingReviewCount": 2,
+                                "requiresCodeOwnerReviews": true,
+                                "requiresConversationResolution": true,
+                                "requiresStatusChecks": true,
+                                "requiredStatusCheckContexts": ["CI / test", "lint"]
+                            }
+                        }
+                    }
+                }
+            }
+        });
+        let parsed = parse_pr_branch_protection_graphql(
+            full.to_string().as_bytes(),
+            "REVIEW_REQUIRED",
+            "BLOCKED",
+        );
+        assert!(parsed.available);
+        assert_eq!(parsed.required_checks, vec!["CI / test", "lint"]);
+        assert_eq!(parsed.required_approving_review_count, Some(2));
+        assert_eq!(parsed.approving_review_count, 1);
+        assert_eq!(parsed.requires_code_owner_reviews, Some(true));
+        assert_eq!(parsed.code_owner_approval_satisfied, Some(false));
+        assert_eq!(parsed.requires_conversation_resolution, Some(true));
+        assert_eq!(parsed.unresolved_thread_count, 1);
+        assert!(!parsed.unresolved_threads_truncated);
+        assert!(parsed.fallback_notice.is_none());
+
+        // Permission error on branchProtectionRule preserves thread counts and sets fallback notice.
+        let partial = serde_json::json!({
+            "data": {
+                "repository": {
+                    "pullRequest": {
+                        "latestReviews": { "nodes": [] },
+                        "reviewThreads": {
+                            "pageInfo": { "hasNextPage": false },
+                            "nodes": [{ "isResolved": false }]
+                        },
+                        "baseRef": { "branchProtectionRule": null }
+                    }
+                }
+            },
+            "errors": [{ "type": "FORBIDDEN", "message": "Resource not accessible" }]
+        });
+        let degraded = parse_pr_branch_protection_graphql(
+            partial.to_string().as_bytes(),
+            "REVIEW_REQUIRED",
+            "BLOCKED",
+        );
+        assert!(!degraded.available);
+        assert_eq!(degraded.unresolved_thread_count, 1);
+        assert!(degraded.fallback_notice.is_some());
+
+        // Malformed payload degrades cleanly without panicking.
+        let bad = parse_pr_branch_protection_graphql(b"not-json", "", "BLOCKED");
+        assert!(!bad.available);
+        assert!(bad.fallback_notice.is_some());
     }
 
     #[test]

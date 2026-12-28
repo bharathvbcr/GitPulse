@@ -79,7 +79,9 @@
   import { pullRequestDiscussionPrompt, reviewThreadPrompt } from "../../github/prAgentPrompt";
   import {
     arrangeChecks,
+    buildBranchProtectionChecklist,
     checksSummary,
+    detailBlocksMerge,
     newCommitsArrived,
     patchHeadState,
     preflightBlocks,
@@ -540,8 +542,15 @@
     ),
   );
   const preflightBlocked = $derived(preflight !== null && detail !== null && preflightBlocks(preflight, detail.head_oid));
-  /** Overriding is offered when preflight said no, and when it could not say anything. */
-  const overrideOffered = $derived(preflightBlocked || (preflight === null && !preflightLoading));
+  const mergeBlocked = $derived(preflightBlocked || (detail !== null && detailBlocksMerge(detail)));
+  /** Overriding is offered when preflight/branch protection said no, and when preflight could not say anything. */
+  const overrideOffered = $derived(mergeBlocked || (preflight === null && !preflightLoading));
+  const mergeDisabled = $derived(
+    busy || locked || Boolean(detail?.is_draft) || (mergeBlocked && !overridePreflight),
+  );
+  const branchProtectionChecklist = $derived(
+    detail ? buildBranchProtectionChecklist(detail, preflight) : null,
+  );
 
   let gone = false;
   onDestroy(() => (gone = true));
@@ -1509,6 +1518,7 @@
           <span class="gp-chip" data-tone={fact.tone}>{fact.label}</span>
         {/each}
         {#if isForkPr(detail)}<span class="gp-chip" data-tone="warn" title={FORK_CHIP_TITLE}>fork</span>{/if}
+        {#if detail.auto_merge_enabled}<span class="gp-chip" data-tone="accent" data-testid="pr-auto-merge-badge">Auto-merge</span>{/if}
         {#if threads && threads.threads.length > 0}
           <span class="gp-chip" data-tone={unresolvedThreads > 0 ? "warn" : "neutral"} data-testid="pr-unresolved-threads">
             {unresolvedThreads}{threads.truncated ? "+" : ""} unresolved {unresolvedThreads === 1 && !threads.truncated ? "thread" : "threads"}
@@ -2081,6 +2091,27 @@
         {:else if preflightLoading}
           <div class="text-meta text-textMuted">Running local preflight…</div>
         {/if}
+        {#if branchProtectionChecklist && branchProtectionChecklist.items.length > 0}
+          <div class="space-y-1 pt-1" data-testid="pr-branch-protection-checklist">
+            <div class="text-micro font-medium text-textPrimary">Branch protection checklist</div>
+            <div class="grid gap-1 sm:grid-cols-2">
+              {#each branchProtectionChecklist.items as item (item.id)}
+                <div
+                  class="flex items-center justify-between gap-2 rounded border border-edge bg-background/60 px-2 py-1 text-micro"
+                  data-testid="pr-bp-item-{item.id}"
+                >
+                  <span class="text-textMuted">{item.label}</span>
+                  <span class="gp-chip" data-size="inline" data-tone={item.tone}>{item.detail}</span>
+                </div>
+              {/each}
+            </div>
+            {#if branchProtectionChecklist.fallbackNotice}
+              <div class="gp-notice text-micro" data-tone="warn" role="status" data-testid="pr-branch-protection-fallback">
+                <span>{branchProtectionChecklist.fallbackNotice}</span>
+              </div>
+            {/if}
+          </div>
+        {/if}
       </div>
 
       <div class="rounded-lg border border-edge bg-surface/40 p-2 space-y-1.5" data-testid="pr-order-panel">
@@ -2312,8 +2343,13 @@
           class="gp-btn"
           data-variant="danger"
           data-size="sm"
-          disabled={busy || locked || detail.is_draft}
-          title={detail.is_draft ? "A draft cannot be merged" : `Merge, pinned to ${shortHash(detail.head_oid)}`}
+          data-testid="pr-merge-btn"
+          disabled={mergeDisabled}
+          title={detail.is_draft
+            ? "A draft cannot be merged"
+            : mergeBlocked && !overridePreflight
+              ? "Merge is blocked by preflight or branch protection; resolve blockers or check Override preflight"
+              : `Merge, pinned to ${shortHash(detail.head_oid)}`}
           onclick={() => void merge()}
         >Merge…</button>
       </div>
@@ -2336,6 +2372,37 @@
         {/if}
         <button type="button" class="gp-btn" data-size="sm" disabled={busy || locked} title="Merge {detail.base_ref} into {prHeadLabel(detail)} on GitHub" onclick={() => void run({ kind: "update_branch", number }, `Updated the branch of #${number}.`)}>Update branch…</button>
         <button type="button" class="gp-btn" data-size="sm" disabled={busy || locked} title="Rebase {prHeadLabel(detail)} onto {detail.base_ref} on GitHub" onclick={() => void run({ kind: "update_branch", number, rebase: true }, `Rebased the branch of #${number}.`)}>Rebase branch…</button>
+        {#if detail.auto_merge_enabled}
+          <button
+            type="button"
+            class="gp-btn"
+            data-size="sm"
+            data-testid="pr-auto-merge-btn"
+            disabled={busy || locked}
+            onclick={() => void run({ kind: "auto_merge", number, enable: false }, `Disabled auto-merge on #${number}.`)}
+          >Disable auto-merge…</button>
+        {:else}
+          <button
+            type="button"
+            class="gp-btn"
+            data-size="sm"
+            data-testid="pr-auto-merge-btn"
+            disabled={busy || locked || detail.is_draft}
+            title={detail.is_draft ? "Mark ready for review before enabling auto-merge" : "Enable GitHub auto-merge once checks and reviews pass"}
+            onclick={() =>
+              void run(
+                {
+                  kind: "auto_merge",
+                  number,
+                  enable: true,
+                  method: mergeMethod,
+                  delete_branch: deleteBranch,
+                  head_oid: detail?.head_oid,
+                },
+                `Enabled auto-merge on #${number}.`,
+              )}
+          >Enable auto-merge…</button>
+        {/if}
         <button type="button" class="gp-btn" data-variant="danger" data-size="sm" disabled={busy || locked} onclick={() => void run({ kind: "close", number }, `Closed #${number}.`)}>Close…</button>
       </div>
     {:else if detail.state === "CLOSED"}

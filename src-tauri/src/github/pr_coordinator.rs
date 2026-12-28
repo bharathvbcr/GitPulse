@@ -91,6 +91,11 @@ pub struct PrGatePolicy {
     /// Block create/merge when a local `ci_local` verification note recorded a failure.
     #[serde(default = "default_true")]
     pub block_on_failed_ci_local: bool,
+    /// Block merge when GitHub branch protection (`BLOCKED`/`BEHIND`), review
+    /// decision (`REVIEW_REQUIRED`/`CHANGES_REQUESTED`), required approvals,
+    /// CODEOWNERS, or unresolved review threads are not satisfied.
+    #[serde(default = "default_true")]
+    pub block_on_branch_protection: bool,
     /// Optional per-repo relaxation: allow draft PR creation in advisory mode.
     #[serde(default)]
     pub allow_draft_pr_bypass: bool,
@@ -106,6 +111,7 @@ impl Default for PrGatePolicy {
             block_on_merge_conflict: true,
             block_on_failing_checks: true,
             block_on_failed_ci_local: true,
+            block_on_branch_protection: true,
             allow_draft_pr_bypass: false,
             advisory_ci_local: false,
         }
@@ -375,13 +381,84 @@ pub fn evaluate_preflight_gate(
         }
     }
 
+    // 4b. Branch protection, review decision, CODEOWNERS, and unresolved review threads (merge only).
+    if matches!(action, PrGateAction::Merge { .. }) {
+        let mut bp_issues: Vec<String> = Vec::new();
+        match report.merge_state.trim().to_ascii_uppercase().as_str() {
+            "BLOCKED" => {
+                bp_issues
+                    .push("GitHub branch protection blocks merge (merge state: BLOCKED)".into());
+            }
+            "BEHIND" => {
+                bp_issues.push(
+                    "pull request branch is behind its base branch (merge state: BEHIND)".into(),
+                );
+            }
+            _ => {}
+        }
+        match report.review_decision.trim().to_ascii_uppercase().as_str() {
+            "REVIEW_REQUIRED" => {
+                bp_issues.push(
+                    "required approving review is missing (review decision: REVIEW_REQUIRED)"
+                        .into(),
+                );
+            }
+            "CHANGES_REQUESTED" => {
+                bp_issues
+                    .push("reviewer requested changes (review decision: CHANGES_REQUESTED)".into());
+            }
+            _ => {}
+        }
+        if let Some(ref bp) = report.branch_protection {
+            if let Some(required) = bp.required_approving_review_count {
+                if required > 0 && bp.approving_review_count < required {
+                    bp_issues.push(format!(
+                        "branch protection requires {required} approving review(s) ({} approved)",
+                        bp.approving_review_count
+                    ));
+                }
+            }
+            if bp.requires_code_owner_reviews == Some(true)
+                && bp.code_owner_approval_satisfied != Some(true)
+            {
+                bp_issues.push("CODEOWNERS review approval is required before merging".into());
+            }
+            if bp.unresolved_thread_count > 0 {
+                let plus = if bp.unresolved_threads_truncated {
+                    "+"
+                } else {
+                    ""
+                };
+                bp_issues.push(format!(
+                    "{}{plus} unresolved review thread(s) must be resolved before merging",
+                    bp.unresolved_thread_count
+                ));
+            }
+        }
+        for msg in bp_issues {
+            if policy.block_on_branch_protection {
+                blockers.push(msg);
+            } else {
+                downgraded_to_advisory = true;
+                warnings.push(format!("Advisory branch protection: {msg}"));
+            }
+        }
+    }
+
     // 5. Structural blockers (detached HEAD, head == base, PR not OPEN, draft merge).
     let mut structural_blockers = Vec::new();
     for b in &report.blockers {
         let already_classified = b.contains("check run(s) failed")
             || b.contains("ci_local verification note")
             || b.contains("conflicting path")
-            || b.contains("GitHub reports merge conflicts");
+            || b.contains("GitHub reports merge conflicts")
+            || b.contains("merge state: BLOCKED")
+            || b.contains("merge state: BEHIND")
+            || b.contains("review decision: REVIEW_REQUIRED")
+            || b.contains("review decision: CHANGES_REQUESTED")
+            || b.contains("approving review(s)")
+            || b.contains("CODEOWNERS review approval")
+            || b.contains("unresolved review thread(s)");
         if !already_classified {
             structural_blockers.push(b.clone());
         }
@@ -1480,9 +1557,59 @@ mod tests {
             ci_status: "success".into(),
             failing_checks: Vec::new(),
             pending_checks: Vec::new(),
+            merge_state: "CLEAN".into(),
+            review_decision: "APPROVED".into(),
+            branch_protection: None,
             warnings: Vec::new(),
             blockers: Vec::new(),
         }
+    }
+
+    #[test]
+    fn default_gate_policy_blocks_branch_protection_review_decision_and_unresolved_threads() {
+        let policy = PrGatePolicy::default();
+        let mut report = sample_preflight();
+        report.merge_state = "BLOCKED".into();
+        report.review_decision = "REVIEW_REQUIRED".into();
+        report.branch_protection = Some(crate::github::PrBranchProtectionSummary {
+            available: true,
+            required_checks: Vec::new(),
+            required_approving_review_count: Some(1),
+            approving_review_count: 0,
+            requires_code_owner_reviews: Some(true),
+            code_owner_approval_satisfied: Some(false),
+            requires_conversation_resolution: Some(true),
+            unresolved_thread_count: 1,
+            unresolved_threads_truncated: false,
+            fallback_notice: None,
+        });
+        let action = PrGateAction::Merge {
+            number: 42,
+            expected_head_oid: report.head_oid.clone(),
+        };
+
+        let err = evaluate_preflight_gate(&report, &policy, &action, false, None).unwrap_err();
+        let msg = err.into_message();
+        assert!(msg.contains("BLOCKED"), "expected BLOCKED blocker: {msg}");
+        assert!(
+            msg.contains("REVIEW_REQUIRED"),
+            "expected REVIEW_REQUIRED blocker: {msg}"
+        );
+        assert!(
+            msg.contains("CODEOWNERS"),
+            "expected CODEOWNERS blocker: {msg}"
+        );
+        assert!(
+            msg.contains("1 unresolved review thread"),
+            "expected unresolved thread blocker: {msg}"
+        );
+
+        let eval =
+            evaluate_preflight_gate(&report, &policy, &action, true, Some("Maintainer override"))
+                .unwrap();
+        assert!(eval.allowed);
+        assert!(eval.overridden);
+        assert_eq!(eval.override_reason.as_deref(), Some("Maintainer override"));
     }
 
     #[test]

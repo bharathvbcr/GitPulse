@@ -323,6 +323,20 @@ export interface PrPreflightDevmapBlast {
   reason: string | null;
 }
 
+/** Mirrors `PrBranchProtectionSummary` in src-tauri/src/github/mod.rs. */
+export interface PrBranchProtectionSummary {
+  available: boolean;
+  required_checks: string[];
+  required_approving_review_count: number | null;
+  approving_review_count: number;
+  requires_code_owner_reviews: boolean | null;
+  code_owner_approval_satisfied: boolean | null;
+  requires_conversation_resolution: boolean | null;
+  unresolved_thread_count: number;
+  unresolved_threads_truncated: boolean;
+  fallback_notice: string | null;
+}
+
 /** Mirrors `PrPreflightReport` in src-tauri/src/github/pr_preflight.rs. */
 export interface PrPreflightReport {
   verdict: string;
@@ -340,6 +354,9 @@ export interface PrPreflightReport {
   ci_status: string;
   failing_checks: PullRequestCheckRun[];
   pending_checks: PullRequestCheckRun[];
+  merge_state?: string;
+  review_decision?: string;
+  branch_protection?: PrBranchProtectionSummary | null;
   warnings: string[];
   blockers: string[];
 }
@@ -433,6 +450,10 @@ export interface PullRequestDetail {
   updated_at?: string;
   /** The repository this was read from, as `repositoryRef` names it. Actions pass it back. */
   repository: string;
+  /** True when GitHub auto-merge is currently enabled on this pull request. */
+  auto_merge_enabled?: boolean;
+  /** Structured branch-protection and review-thread summary fetched via read-only GraphQL. */
+  branch_protection?: PrBranchProtectionSummary | null;
 }
 
 /** Mirrors `PullRequestReviewComment` in src-tauri/src/github/mod.rs. */
@@ -854,6 +875,14 @@ export type PrAction =
   | { kind: "close"; number: number }
   | { kind: "reopen"; number: number }
   | { kind: "update_branch"; number: number; rebase?: boolean }
+  | {
+      kind: "auto_merge";
+      number: number;
+      enable: boolean;
+      method?: PrMergeMethod;
+      delete_branch?: boolean;
+      head_oid?: string;
+    }
   /** The reader's own mark, which only they see: the one action that is not confirmed. */
   | { kind: "set_file_viewed"; number: number; pull_request_id: string; path: string; viewed: boolean };
 
