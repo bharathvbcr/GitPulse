@@ -325,6 +325,8 @@ pub(crate) enum MailboxError {
     Full(String),
     /// Something on disk is not what this user alone made.
     Insecure(String),
+    /// The envelope is whole and its provenance is of a kind this build does not know.
+    Unknown(String),
     /// The file system said no.
     Io(String),
 }
@@ -332,7 +334,11 @@ pub(crate) enum MailboxError {
 impl std::fmt::Display for MailboxError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            Self::Invalid(m) | Self::Full(m) | Self::Insecure(m) | Self::Io(m) => f.write_str(m),
+            Self::Invalid(m)
+            | Self::Full(m)
+            | Self::Insecure(m)
+            | Self::Unknown(m)
+            | Self::Io(m) => f.write_str(m),
         }
     }
 }
@@ -1101,8 +1107,28 @@ impl Mailbox {
         file.take(MAX_META_BYTES + 1)
             .read_to_string(&mut text)
             .map_err(|e| io("could not read envelope provenance", &e))?;
-        serde_json::from_str(&text)
-            .map_err(|e| MailboxError::Invalid(format!("corrupt envelope provenance: {e}")))
+        serde_json::from_str(&text).map_err(|e| {
+            // The app, the hooks and the MCP server are updated at different times, so a build
+            // can meet an envelope a newer one left. That one is for its reader to take: it is
+            // neither delivered here nor deleted. Anything else unreadable is damage.
+            let whole = serde_json::from_str::<serde_json::Value>(&text)
+                .is_ok_and(|v| v.get("kind").is_some_and(serde_json::Value::is_string));
+            if whole {
+                MailboxError::Unknown(format!("envelope provenance of an unknown form: {e}"))
+            } else {
+                MailboxError::Invalid(format!("corrupt envelope provenance: {e}"))
+            }
+        })
+    }
+
+    /// Whether the pending file `name` holds an envelope only a newer build can read.
+    fn is_unknown_envelope(&self, session_uuid: &str, name: &str) -> bool {
+        parse_message_name(name).is_some_and(|(_, _, id)| {
+            matches!(
+                self.read_provenance(session_uuid, id),
+                Err(MailboxError::Unknown(_))
+            )
+        })
     }
 
     fn remove_provenance(&self, session_uuid: &str, request_id: &str) {
@@ -1493,6 +1519,11 @@ impl Mailbox {
                     }
                 }
             }
+            // One this build can never hand over would hold a slot until it expires, and a few of
+            // them would close the mailbox to everything it can.
+            if self.is_unknown_envelope(&key, name) {
+                continue;
+            }
             pending += 1;
             if counts_as_peer {
                 if let Some((_, _, id)) = parse_message_name(name) {
@@ -1670,7 +1701,9 @@ impl Mailbox {
     }
 
     /// [`Self::try_claim_batch_filtered`] that also reports whether `accept` refused at least one
-    /// pending envelope, decided under the same lock acquisition as the claim.
+    /// pending envelope, decided under the same lock acquisition as the claim. An envelope of a
+    /// kind this build does not know stays pending for a newer reader, and is not `refused`:
+    /// nothing `accept` weighs, such as a hop limit, kept it back.
     fn claim_batch_reporting_refused<F>(
         &self,
         session: &str,
@@ -1704,6 +1737,9 @@ impl Mailbox {
         for name in pending {
             if claimed_batch.len() >= max_items {
                 break;
+            }
+            if self.is_unknown_envelope(&key, &name) {
+                continue;
             }
             if let Some((_, _, id)) = parse_message_name(&name) {
                 if let (Ok(text), Ok(prov)) = (
@@ -1831,6 +1867,9 @@ impl Mailbox {
                             },
                         ));
                     }
+                }
+                (Ok(_), Err(MailboxError::Unknown(why))) => {
+                    log::debug!(target: "mailbox", "left a pending message for a newer reader: {why}");
                 }
                 (Err(error), _) | (_, Err(error)) => {
                     log::warn!(target: "mailbox", "left an unreadable pending message in place: {error}");

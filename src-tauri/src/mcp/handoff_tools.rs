@@ -127,12 +127,11 @@ pub(crate) fn record_offer(p: &OfferParams) -> Result<Offered, String> {
         );
     }
     let selector = p.to_peer.trim();
-    if selector.eq_ignore_ascii_case("all")
-        || agent_bus::provider_class_of(selector).is_some()
+    if agent_bus::is_group_selector(selector)
         || agent_bus::split_groups::is_split_selector(selector)
     {
         return Err(
-            "a handoff goes to one peer: name a peer_id, session id, role or branch (waylode_agent_send reaches several)"
+            "a handoff goes to one peer: name a peer_id, callsign, session id, role or branch (waylode_agent_send reaches several)"
                 .into(),
         );
     }
@@ -224,6 +223,7 @@ pub(crate) fn record_offer(p: &OfferParams) -> Result<Offered, String> {
             task_id: p.task_id.clone(),
             transfer_claims: p.transfer_claims,
             expires_at_ms: None,
+            ..Default::default()
         },
     )
     .map_err(CommandError::into_message)

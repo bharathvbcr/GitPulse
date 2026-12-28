@@ -2416,3 +2416,80 @@ fn teammate_peer_agent_never_promotes_to_human_and_respects_peer_overflow_and_ma
         .iter()
         .any(|c| c.claim.text.contains("waylode_agent_inbox")));
 }
+
+/// Rewrites the sidecar of a deposited envelope as `text`.
+fn rewrite_provenance(mailbox: &Mailbox, id: &str, text: &str) {
+    let key = session_key(SESSION).unwrap();
+    std::fs::write(mailbox.meta_path(&key, id), text).unwrap();
+}
+
+#[test]
+fn an_envelope_of_a_kind_this_build_does_not_know_stays_pending_for_a_newer_reader() {
+    let (_dir, mailbox) = mailbox();
+    let now = SystemTime::now();
+    let deposit = |id: &str, after: u64| {
+        mailbox
+            .deposit_with_provenance(
+                SESSION,
+                id,
+                "text",
+                peer_provenance(id, 1, 6),
+                now + Duration::from_millis(after),
+            )
+            .unwrap()
+    };
+    for n in 0..4 {
+        let id = format!("newer-{n}");
+        deposit(&id, n);
+        rewrite_provenance(
+            &mailbox,
+            &id,
+            r#"{"kind":"from_another_version","msg_id":"x","origin":{"host":"h"}}"#,
+        );
+    }
+    let later = now + Duration::from_secs(1);
+    assert!(mailbox.peek_pending(SESSION, 8, later).unwrap().is_empty());
+    let (claimed, refused) = mailbox
+        .claim_batch_reporting_refused(SESSION, 8, later, |_| true)
+        .unwrap();
+    assert!(claimed.is_empty());
+    assert!(!refused, "no hop limit or filter kept it back");
+    for n in 0..4 {
+        assert_eq!(
+            mailbox.status(SESSION, &format!("newer-{n}")),
+            Delivery::Pending
+        );
+    }
+    // They hold no slot of what this build delivers.
+    for n in 0..MAX_PEER_PENDING as u64 {
+        deposit(&format!("known-{n}"), 2_000 + n);
+    }
+    let got = mailbox
+        .try_claim_batch(SESSION, MAX_PENDING, now + Duration::from_secs(9))
+        .unwrap();
+    assert_eq!(got.len(), MAX_PEER_PENDING);
+    assert!(got.iter().all(|e| e.claim.request_id.starts_with("known-")));
+}
+
+#[test]
+fn an_envelope_with_damaged_provenance_is_still_dropped_when_it_is_claimed() {
+    let (_dir, mailbox) = mailbox();
+    let now = SystemTime::now();
+    for (id, text) in [
+        ("cut", r#"{"kind":"peer_agent","msg_"#),
+        ("other", "[1]"),
+        ("empty", "{}"),
+    ] {
+        mailbox
+            .deposit_with_provenance(SESSION, id, "text", peer_provenance(id, 1, 6), now)
+            .unwrap();
+        rewrite_provenance(&mailbox, id, text);
+    }
+    assert!(mailbox
+        .try_claim_batch(SESSION, 8, now + Duration::from_secs(1))
+        .unwrap()
+        .is_empty());
+    for id in ["cut", "other", "empty"] {
+        assert_eq!(mailbox.status(SESSION, id), Delivery::Absent, "{id}");
+    }
+}

@@ -1,0 +1,1134 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
+//! The identity and coordination contract of the bus, from the outside: names, addressing, files
+//! written by other builds, lapsed offers and the hop limit.
+
+use super::*;
+
+const SID_A: &str = "aaaaaaaa-1111-4111-8111-111111111111";
+const SID_B: &str = "bbbbbbbb-2222-4222-8222-222222222222";
+/// A pid no Linux, macOS or Windows process can have.
+const NO_PROCESS: u32 = 2_000_000_000;
+
+struct Bus {
+    dir: tempfile::TempDir,
+}
+
+impl Bus {
+    fn new() -> Self {
+        let dir = crate::test_support::git_repo();
+        crate::test_support::trust_repo(dir.path());
+        Self { dir }
+    }
+
+    fn repo(&self) -> &str {
+        self.dir.path().to_str().unwrap()
+    }
+
+    fn lanes(&self) -> PathBuf {
+        let (_repo, lanes) = lanes_dir_for_repo(self.repo()).unwrap();
+        fs::create_dir_all(&lanes).unwrap();
+        lanes
+    }
+
+    fn write(&self, file: &str, value: &serde_json::Value) {
+        fs::write(self.lanes().join(file), serde_json::to_vec(value).unwrap()).unwrap();
+    }
+
+    fn read(&self, file: &str) -> serde_json::Value {
+        serde_json::from_slice(&fs::read(self.lanes().join(file)).unwrap()).unwrap()
+    }
+
+    fn stored(&self, peer_id: &str) -> Option<PeerRecord> {
+        list_stored_peers(self.repo())
+            .unwrap()
+            .into_iter()
+            .find(|p| p.peer_id == peer_id)
+    }
+
+    fn post(&self, from: &str, to: &str, thread: &str) -> AgentBusMessage {
+        post_peer_message(
+            self.repo(),
+            MessageOrigin::Agent,
+            from,
+            Some(to),
+            Some(thread),
+            "note",
+            "text",
+            None,
+            None,
+            1,
+            DEFAULT_MAX_HOPS,
+        )
+        .unwrap()
+    }
+
+    fn offer(&self, id: &str, to: &str, expires_at_ms: Option<u64>) -> Result<(), CommandError> {
+        create_work_handoff(
+            self.repo(),
+            MessageOrigin::Agent,
+            WorkHandoffOffer {
+                handoff_id: Some(id.into()),
+                title: "title".into(),
+                summary: "summary".into(),
+                from_peer: "claude:lead".into(),
+                to_peer: to.into(),
+                task_id: Some("T-7".into()),
+                expires_at_ms,
+                ..Default::default()
+            },
+        )
+        .map(|_| ())
+    }
+}
+
+fn session(sid: &str) -> PeerUpsert {
+    PeerUpsert {
+        provider: "claude".into(),
+        surface: "external_cli".into(),
+        provider_session_id: Some(sid.into()),
+        ..Default::default()
+    }
+}
+
+fn named(id: &str) -> PeerUpsert {
+    PeerUpsert {
+        peer_id: Some(id.into()),
+        provider: "claude".into(),
+        surface: "external_cli".into(),
+        names: NamePolicy::Refuse,
+        ..Default::default()
+    }
+}
+
+fn register(bus: &Bus, update: PeerUpsert) -> Result<PeerRecord, PeerWriteError> {
+    upsert_peer_checked(
+        bus.repo(),
+        PeerRichUpsert {
+            base: update,
+            ..Default::default()
+        },
+        None,
+    )
+}
+
+fn error_of(result: Result<PeerRecord, PeerWriteError>) -> String {
+    result.unwrap_err().into_command_error().into_message()
+}
+
+fn known(id: &str, liveness: &str, role: Option<&str>) -> ReconciledPeer {
+    serde_json::from_value(serde_json::json!({
+        "peer_id": id, "provider": "claude", "surface": "terminal", "worktree_path": "/r",
+        "turn_state": "running", "updated_at_ms": 1, "role": role, "liveness": liveness,
+    }))
+    .unwrap()
+}
+
+// Names
+
+#[test]
+fn a_hidden_character_is_refused_in_every_name_and_reserved_names_stay_reserved() {
+    let bus = Bus::new();
+    let post = |from: &str, to: &str, kind: &str, thread: &str| {
+        post_peer_message(
+            bus.repo(),
+            MessageOrigin::Agent,
+            from,
+            Some(to),
+            Some(thread),
+            kind,
+            "text",
+            None,
+            None,
+            1,
+            6,
+        )
+    };
+    for (from, to, kind, thread) in [
+        ("us\u{200b}er", "b", "note", "t"),
+        ("claude:a\u{2060}", "b", "note", "t"),
+        ("a", "b\u{202e}", "note", "t"),
+        ("a", "b", "no\u{200b}te", "t"),
+        ("a", "b", "note", "t\u{2028}x"),
+    ] {
+        assert!(post(from, to, kind, thread).is_err(), "{from:?} {to:?}");
+    }
+    for reserved in ["waylode", "Waylode", "waylode:delivery", "waylode-steward"] {
+        assert!(post(reserved, "b", "note", "t").is_err(), "{reserved}");
+        assert!(require_agent_sender(reserved).is_err(), "{reserved}");
+    }
+    assert!(require_agent_sender("developer\u{200b}").is_err());
+    assert!(require_role_not_steward("dev\u{200d}").is_err());
+    assert!(post("waylode:worker", "b", "note", "t").is_ok());
+    // A branch is Git's word for something and no name: it is left out, the message is not.
+    let sent = post_peer_message(
+        bus.repo(),
+        MessageOrigin::Agent,
+        "a",
+        Some("b"),
+        None,
+        "note",
+        "text",
+        Some("feature\u{200b}x"),
+        None,
+        1,
+        6,
+    )
+    .unwrap();
+    assert_eq!(sent.branch, None);
+}
+
+#[test]
+fn every_peer_gets_a_unique_callsign_and_keeps_it() {
+    let bus = Bus::new();
+    let first = register(&bus, session(SID_A)).unwrap();
+    let name = first.callsign.clone().expect("a callsign");
+    let again = register(
+        &bus,
+        PeerUpsert {
+            turn_state: Some("idle".into()),
+            ..session(SID_A)
+        },
+    )
+    .unwrap();
+    assert_eq!(again.callsign.as_ref(), Some(&name));
+
+    // An older build writes the file without callsigns: the same one comes back.
+    let mut file = bus.read(PEERS_FILE);
+    file["peers"][0].as_object_mut().unwrap().remove("callsign");
+    bus.write(PEERS_FILE, &file);
+    let listed = list_reconciled_peers(bus.repo()).unwrap();
+    let shown = listed
+        .iter()
+        .find(|p| p.record.peer_id == first.peer_id)
+        .unwrap();
+    assert_eq!(shown.record.callsign.as_ref(), Some(&name));
+    assert_eq!(
+        register(&bus, session(SID_A)).unwrap().callsign.as_ref(),
+        Some(&name)
+    );
+
+    // Another peer that asked for that name first is not renamed; the derived one gives way.
+    let bus = Bus::new();
+    register(
+        &bus,
+        PeerUpsert {
+            callsign: Some(name.clone()),
+            ..named("claude:early")
+        },
+    )
+    .unwrap();
+    let late = register(&bus, session(SID_A)).unwrap();
+    assert_eq!(late.callsign, Some(format!("{name}-2")));
+}
+
+#[test]
+fn a_taken_name_is_refused_with_its_holder_and_a_free_one() {
+    let bus = Bus::new();
+    register(
+        &bus,
+        PeerUpsert {
+            callsign: Some("Amber-Otter".into()),
+            role: Some("reviewer".into()),
+            ..named("claude:one")
+        },
+    )
+    .unwrap();
+    assert_eq!(
+        bus.stored("claude:one").unwrap().callsign.as_deref(),
+        Some("amber-otter")
+    );
+    let taken = error_of(register(
+        &bus,
+        PeerUpsert {
+            callsign: Some("amber-otter".into()),
+            ..named("claude:two")
+        },
+    ));
+    assert!(taken.starts_with("name_taken:"), "{taken}");
+    assert!(taken.contains("claude:one"), "{taken}");
+    assert!(taken.contains("'amber-otter-2' is free"), "{taken}");
+    assert!(bus.stored("claude:two").is_none(), "nothing half applied");
+
+    for (update, why) in [
+        // Another agent's id is no role, and another's role or callsign is no id.
+        (
+            PeerUpsert {
+                role: Some("claude:one".into()),
+                ..named("claude:two")
+            },
+            "name_taken:",
+        ),
+        (named("reviewer"), "name_taken:"),
+        (named("amber-otter"), "name_taken:"),
+        (
+            PeerUpsert {
+                role: Some("role:x".into()),
+                ..named("claude:two")
+            },
+            "name_refused:",
+        ),
+        (named("all"), "name_refused:"),
+        (named("remote:abc"), "name_refused:"),
+        (
+            PeerUpsert {
+                callsign: Some("Not A Word".into()),
+                ..named("claude:two")
+            },
+            "name_refused:",
+        ),
+    ] {
+        let refused = error_of(register(&bus, update));
+        assert!(refused.starts_with(why), "{refused}");
+    }
+    // Two agents may do the same work.
+    let two = register(
+        &bus,
+        PeerUpsert {
+            role: Some("reviewer".into()),
+            ..named("claude:two")
+        },
+    )
+    .unwrap();
+    assert_eq!(two.role.as_deref(), Some("reviewer"));
+}
+
+#[test]
+fn a_writer_nobody_answers_loses_the_name_and_not_the_registration() {
+    let bus = Bus::new();
+    register(
+        &bus,
+        PeerUpsert {
+            callsign: Some("amber-otter".into()),
+            ..named("claude:one")
+        },
+    )
+    .unwrap();
+    let hook = register(
+        &bus,
+        PeerUpsert {
+            role: Some("amber-otter".into()),
+            callsign: Some("amber-otter".into()),
+            branch: Some("topic\u{200b}".into()),
+            job_id: Some("a task/with spaces".into()),
+            ..session(SID_A)
+        },
+    )
+    .expect("a heartbeat never fails over a label");
+    assert_eq!(hook.peer_id, format!("claude:{SID_A}"));
+    assert_eq!(hook.role, None);
+    assert_ne!(hook.callsign.as_deref(), Some("amber-otter"));
+    assert!(hook.callsign.is_some());
+    assert_eq!(hook.branch, None);
+    assert_eq!(hook.job_id, job_id_for_task("a task/with spaces"));
+
+    // A record from before the rules keeps its heartbeat, whatever it is called.
+    let mut file = bus.read(PEERS_FILE);
+    let row = file["peers"]
+        .as_array_mut()
+        .unwrap()
+        .iter_mut()
+        .find(|p| p["peer_id"] == "claude:one")
+        .unwrap();
+    row["peer_id"] = "all".into();
+    row["role"] = "role:odd".into();
+    bus.write(PEERS_FILE, &file);
+    let kept = register(
+        &bus,
+        PeerUpsert {
+            role: Some("role:odd".into()),
+            turn_state: Some("idle".into()),
+            ..named("all")
+        },
+    )
+    .unwrap();
+    assert_eq!(kept.role.as_deref(), Some("role:odd"));
+}
+
+#[test]
+fn taking_a_sessions_id_as_a_role_does_not_part_the_session_from_it() {
+    let bus = Bus::new();
+    register(
+        &bus,
+        PeerUpsert {
+            role: Some("ses_known".into()),
+            ..named("claude:squatter")
+        },
+    )
+    .unwrap();
+    let hook = register(&bus, session("ses_known")).unwrap();
+    assert_eq!(hook.provider_session_id.as_deref(), Some("ses_known"));
+    // A caller that names its own ids is told instead.
+    let refused = error_of(register(
+        &bus,
+        PeerUpsert {
+            names: NamePolicy::Refuse,
+            terminal_session_id: Some("ses_known".into()),
+            ..session(SID_A)
+        },
+    ));
+    assert!(refused.starts_with("name_taken:"), "{refused}");
+    assert!(
+        !refused.contains("is free"),
+        "a host's id has no substitute: {refused}"
+    );
+}
+
+#[test]
+fn a_name_held_by_a_dead_peer_may_be_taken() {
+    let bus = Bus::new();
+    register(
+        &bus,
+        PeerUpsert {
+            callsign: Some("amber-otter".into()),
+            pid: Some(NO_PROCESS),
+            proc_start_ns: Some(1),
+            ..named("claude:gone")
+        },
+    )
+    .unwrap();
+    let heir = register(
+        &bus,
+        PeerUpsert {
+            callsign: Some("amber-otter".into()),
+            ..named("claude:heir")
+        },
+    )
+    .unwrap();
+    assert_eq!(heir.callsign.as_deref(), Some("amber-otter"));
+    let gone = bus.stored("claude:gone").expect("the record stays");
+    assert!(gone.callsign.is_some() && gone.callsign != heir.callsign);
+}
+
+#[test]
+fn an_update_that_names_no_id_never_renames_the_peer() {
+    let bus = Bus::new();
+    let chosen = register(
+        &bus,
+        PeerUpsert {
+            role: Some("planner".into()),
+            ..PeerUpsert {
+                peer_id: Some("claude:lead".into()),
+                ..session(SID_A)
+            }
+        },
+    )
+    .unwrap();
+    // The hook's heartbeat knows only the session.
+    let beat = register(
+        &bus,
+        PeerUpsert {
+            turn_state: Some("idle".into()),
+            ..session(SID_A)
+        },
+    )
+    .unwrap();
+    assert_eq!(beat.peer_id, "claude:lead");
+    assert_eq!(beat.role.as_deref(), Some("planner"));
+    assert_eq!(beat.callsign, chosen.callsign);
+    assert_eq!(list_stored_peers(bus.repo()).unwrap().len(), 1);
+}
+
+#[test]
+fn a_renamed_peer_still_answers_to_its_earlier_id_and_nobody_else_may_have_it() {
+    let bus = Bus::new();
+    let with_id = |id: &str| PeerUpsert {
+        peer_id: Some(id.into()),
+        names: NamePolicy::Refuse,
+        ..session(SID_A)
+    };
+    let first = register(&bus, with_id("claude:early")).unwrap();
+    bus.post("claude:other", "claude:early", "t1");
+    register_or_update_lane(
+        bus.repo(),
+        "claude:early",
+        "main",
+        None,
+        &[],
+        &["src/a.rs".into()],
+        &[],
+    )
+    .unwrap();
+    let renamed = register(&bus, with_id("claude:late")).unwrap();
+    assert_eq!(renamed.former_ids, ["claude:early"]);
+    assert_eq!(renamed.callsign, first.callsign, "a rename keeps the name");
+    let peers = vec![ReconciledPeer {
+        record: renamed.clone(),
+        liveness: "live".into(),
+        liveness_reason: None,
+    }];
+    assert_eq!(
+        resolve_target_from_list(&peers, "claude:early")
+            .unwrap()
+            .record
+            .peer_id,
+        "claude:late"
+    );
+    let aliases = expand_peer_aliases(&["claude:late".into()], std::slice::from_ref(&renamed));
+    assert!(alias_matches_set("claude:early", &aliases));
+    let taken = error_of(register(
+        &bus,
+        PeerUpsert {
+            peer_id: Some("claude:early".into()),
+            names: NamePolicy::Refuse,
+            ..session(SID_B)
+        },
+    ));
+    assert!(taken.starts_with("name_taken:"), "{taken}");
+    assert!(release_lane(bus.repo(), "claude:late").unwrap());
+}
+
+#[test]
+fn two_records_of_one_session_become_one() {
+    let bus = Bus::new();
+    let row = |id: &str, role: Option<&str>| {
+        serde_json::json!({
+            "peer_id": id, "provider": "claude", "surface": "external_cli",
+            "provider_session_id": SID_A, "worktree_path": "/w", "turn_state": "idle",
+            "updated_at_ms": now_epoch_ms(), "role": role,
+        })
+    };
+    bus.write(
+        PEERS_FILE,
+        &serde_json::json!({ "peers": [
+            row("claude:lead", Some("planner")),
+            row(&format!("claude:{SID_A}"), None),
+        ]}),
+    );
+    let one = register(&bus, session(SID_A)).unwrap();
+    assert_eq!(one.peer_id, "claude:lead", "the chosen id survives");
+    assert_eq!(one.role.as_deref(), Some("planner"));
+    assert!(one.former_ids.is_empty(), "its session form is no news");
+    assert_eq!(list_stored_peers(bus.repo()).unwrap().len(), 1);
+}
+
+#[test]
+fn an_empty_value_clears_a_label_and_an_absent_one_keeps_it() {
+    let bus = Bus::new();
+    let rich = |role: Option<&str>, job: Option<&str>, task: Option<&str>, name: Option<&str>| {
+        let own = |v: Option<&str>| v.map(str::to_string);
+        upsert_peer_with_meta(
+            bus.repo(),
+            PeerRichUpsert {
+                base: PeerUpsert {
+                    role: own(role),
+                    job_id: own(job),
+                    callsign: own(name),
+                    ..session(SID_A)
+                },
+                current_task_id: own(task),
+                ..Default::default()
+            },
+        )
+        .unwrap()
+    };
+    let automatic = rich(None, None, None, None).callsign;
+    let set = rich(
+        Some("reviewer"),
+        Some("T-7"),
+        Some("T-7"),
+        Some("amber-otter"),
+    );
+    assert_eq!(set.job_id.as_deref(), Some("T-7"));
+    let mut kept = rich(None, None, None, None);
+    kept.updated_at_ms = set.updated_at_ms;
+    assert_eq!(kept, set);
+    let cleared = rich(Some(""), Some(" "), Some(""), Some(""));
+    assert_eq!(cleared.role, None);
+    assert_eq!(cleared.job_id, None);
+    assert_eq!(cleared.current_task_id, None);
+    assert_eq!(cleared.callsign, automatic, "back to the automatic name");
+
+    let bad = error_of(register(
+        &bus,
+        PeerUpsert {
+            job_id: Some("no spaces allowed".into()),
+            names: NamePolicy::Refuse,
+            ..session(SID_A)
+        },
+    ));
+    assert!(bad.starts_with("job_id_invalid:"), "{bad}");
+}
+
+#[test]
+fn a_session_id_that_is_no_uuid_is_a_session() {
+    let bus = Bus::new();
+    let opaque = register(&bus, session("SES_abc123")).unwrap();
+    assert_eq!(opaque.provider_session_id.as_deref(), Some("ses_abc123"));
+    assert_eq!(opaque.peer_id, "claude:ses_abc123");
+    // What Waylode hands out is none.
+    let pane = register(
+        &bus,
+        PeerUpsert {
+            terminal_session_id: Some("term-4-1".into()),
+            ..session("term-4-1")
+        },
+    )
+    .unwrap();
+    assert_eq!(pane.provider_session_id, None);
+    assert_eq!(pane.peer_id, "claude:term-4-1");
+
+    let aliases = expand_peer_aliases(&["claude:ses_abc123".into()], &[opaque]);
+    assert!(alias_matches_set("claude:SES_ABC123", &aliases));
+    assert!(!alias_matches_set("codex:ses_abc123", &aliases));
+    let role = BTreeSet::from(["planner".to_string()]);
+    assert!(
+        !alias_matches_set("claude:planner", &role),
+        "an id is not the role its tail spells"
+    );
+}
+
+// Addressing
+
+#[test]
+fn an_exact_id_ends_the_search_whatever_its_liveness() {
+    let peers = vec![
+        known("claude:lead", "exited", None),
+        known("claude:7", "live", Some("claude:lead")),
+        known("claude:lost", "unknown", None),
+    ];
+    for id in ["claude:lead", "claude:lost"] {
+        let err = resolve_target_from_list(&peers, id).unwrap_err();
+        assert!(
+            matches!(&err, PeerResolutionError::Unreachable { peer, .. } if peer.record.peer_id == id),
+            "{err:?}"
+        );
+        let text = err.into_command_error().into_message();
+        assert!(text.starts_with("peer_unreachable:"), "{text}");
+        assert!(text.contains("nothing was sent"), "{text}");
+    }
+    let resumable = vec![
+        known("lead", "resumable", None),
+        known("claude:7", "live", Some("lead")),
+    ];
+    assert_eq!(
+        resolve_target_from_list(&resumable, "lead")
+            .unwrap()
+            .record
+            .peer_id,
+        "lead"
+    );
+}
+
+#[test]
+fn a_callsign_is_found_with_or_without_the_at_sign_and_before_a_role() {
+    let mut otter = known("claude:1", "live", None);
+    otter.record.callsign = Some("amber-otter".into());
+    let peers = vec![otter, known("claude:2", "live", Some("amber-otter"))];
+    for target in ["amber-otter", "@amber-otter", " @Amber-Otter "] {
+        assert_eq!(
+            resolve_target_from_list(&peers, target)
+                .unwrap()
+                .record
+                .peer_id,
+            "claude:1",
+            "{target}"
+        );
+    }
+    assert!(matches!(
+        resolve_target_from_list(&peers, "@nobody"),
+        Err(PeerResolutionError::NotFound { .. })
+    ));
+}
+
+// Files of other builds
+
+#[test]
+fn files_from_before_these_fields_still_load() {
+    let bus = Bus::new();
+    bus.write(
+        PEERS_FILE,
+        &serde_json::json!({ "peers": [{
+            "peer_id": "claude:old", "provider": "claude", "surface": "terminal",
+            "worktree_path": "/w", "turn_state": "idle", "updated_at_ms": now_epoch_ms(),
+        }]}),
+    );
+    bus.write(
+        MESSAGES_FILE,
+        &serde_json::json!({ "next_seq": 1, "dropped_before_seq": 0, "messages": [{
+            "seq": 1, "from_agent": "claude:old", "to_agent": "claude:new", "kind": "note",
+            "body": "b", "branch": null, "created_at_ms": 1,
+        }]}),
+    );
+    bus.write(
+        HANDOFFS_FILE,
+        &serde_json::json!({ "handoffs": [{
+            "handoff_id": "h-old", "title": "t", "summary": "s", "from_peer": "claude:lead",
+            "to_peer": "claude:old", "status": "accepted", "task_id": "T-9",
+            "created_at_ms": 1, "updated_at_ms": 1, "thread_key": "handoff-h-old", "seq": 1,
+        }]}),
+    );
+    let peer = bus.stored("claude:old").unwrap();
+    assert_eq!((peer.callsign, peer.job_id), (None, None));
+    let page = read_messages(bus.repo(), None, 0).unwrap();
+    assert_eq!(page.messages[0].job_id, None);
+    let by_job = list_work_handoffs_filtered(
+        bus.repo(),
+        WorkHandoffFilter {
+            job_id: Some("T-9".into()),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert_eq!(by_job.len(), 1, "an old record is found by its task's job");
+    assert!(!by_job[0].lapsed);
+
+    // And the version does not move, so the build that wrote them reads them back.
+    register(&bus, session(SID_A)).unwrap();
+    bus.post("claude:old", "claude:new", "t");
+    bus.offer("h-new", "claude:old", None).unwrap();
+    for file in [PEERS_FILE, MESSAGES_FILE, HANDOFFS_FILE] {
+        assert_eq!(bus.read(file)["version"], 1, "{file}");
+    }
+}
+
+#[test]
+fn unknown_fields_of_every_file_survive_a_rewrite_and_reach_no_reader() {
+    let bus = Bus::new();
+    register(&bus, session(SID_A)).unwrap();
+    bus.post("claude:a", "claude:b", "t");
+    bus.offer("h-1", "claude:b", None).unwrap();
+    register_or_update_lane(
+        bus.repo(),
+        "claude:b",
+        "main",
+        None,
+        &[],
+        &["src/a.rs".into()],
+        &[],
+    )
+    .unwrap();
+    let files = [
+        (PEERS_FILE, "peers"),
+        (MESSAGES_FILE, "messages"),
+        (HANDOFFS_FILE, "handoffs"),
+        (CLAIMS_FILE, "lanes"),
+    ];
+    for (file, list) in files {
+        let mut state = bus.read(file);
+        state["later"] = "file".into();
+        state[list][0]["later"] = serde_json::json!({ "row": 1 });
+        bus.write(file, &state);
+    }
+    register(&bus, session(SID_B)).unwrap();
+    bus.post("claude:a", "claude:b", "t");
+    bus.offer("h-2", "claude:b", None).unwrap();
+    register_or_update_lane(
+        bus.repo(),
+        "claude:c",
+        "main",
+        None,
+        &[],
+        &["src/b.rs".into()],
+        &[],
+    )
+    .unwrap();
+    for (file, list) in files {
+        let state = bus.read(file);
+        assert_eq!(state["later"], "file", "{file}");
+        let carried = state[list]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|row| row["later"]["row"] == 1)
+            .count();
+        assert_eq!(carried, 1, "{file}");
+    }
+    let shown = serde_json::to_string(&(
+        list_reconciled_peers(bus.repo()).unwrap(),
+        read_messages(bus.repo(), None, 0).unwrap(),
+        list_work_handoffs(bus.repo(), None, None).unwrap(),
+        list_lanes(bus.repo()).unwrap(),
+    ))
+    .unwrap();
+    assert!(!shown.contains("later"), "{shown}");
+}
+
+#[test]
+fn a_handoff_status_of_another_build_costs_only_that_handoff() {
+    let bus = Bus::new();
+    bus.offer("h-1", "claude:b", None).unwrap();
+    bus.offer("h-2", "claude:b", None).unwrap();
+    let mut state = bus.read(HANDOFFS_FILE);
+    state["handoffs"][0]["status"] = "paused".into();
+    bus.write(HANDOFFS_FILE, &state);
+
+    let listed = list_work_handoffs(bus.repo(), None, None).unwrap();
+    assert_eq!(listed.len(), 1);
+    assert_eq!(listed[0].handoff_id, "h-2");
+    assert!(open_handoff_ids(bus.repo()).unwrap().contains("h-1"));
+    let transition = transition_work_handoff(
+        bus.repo(),
+        MessageOrigin::Person,
+        "user",
+        "h-1",
+        HandoffStatus::Cancelled,
+        None,
+        None,
+    )
+    .map(|_| ());
+    for err in [
+        get_work_handoff(bus.repo(), "h-1").map(|_| ()).unwrap_err(),
+        transition.unwrap_err(),
+    ] {
+        assert!(err.message().starts_with("handoff_unreadable:"), "{err:?}");
+    }
+    // Another handoff is still written, and the row goes back as it was.
+    bus.offer("h-3", "claude:b", None).unwrap();
+    assert!(bus.read(HANDOFFS_FILE)["handoffs"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|h| h["handoff_id"] == "h-1" && h["status"] == "paused"));
+    assert!(
+        bus.offer("h-1", "claude:b", None).is_err(),
+        "its id is taken"
+    );
+
+    // A row that names nothing is damage.
+    let mut state = bus.read(HANDOFFS_FILE);
+    state["handoffs"][0] = serde_json::json!({ "status": "paused" });
+    bus.write(HANDOFFS_FILE, &state);
+    assert!(list_work_handoffs(bus.repo(), None, None).is_err());
+}
+
+// Jobs and labels
+
+#[test]
+fn a_message_and_a_handoff_carry_their_job() {
+    let bus = Bus::new();
+    let sent = post_labelled_message(
+        bus.repo(),
+        MessageOrigin::Agent,
+        "claude:a",
+        Some("claude:b"),
+        Some("work"),
+        "note",
+        "text",
+        None,
+        Some("m-1"),
+        None,
+        1,
+        6,
+        MessageLabels {
+            job_id: Some("T-7".into()),
+            from_role: Some("planner".into()),
+            from_callsign: Some("amber-otter".into()),
+        },
+    )
+    .unwrap();
+    assert_eq!(sent.from_agent, "claude:a", "the sender is its id");
+    assert_eq!(sent.from_role.as_deref(), Some("planner"));
+    bus.post("claude:a", "claude:b", "other");
+    let threads = |job: &str| {
+        list_inbox_threads_filtered(
+            bus.repo(),
+            InboxThreadFilter {
+                job_id: Some(job.into()),
+                ..Default::default()
+            },
+        )
+        .unwrap()
+        .into_iter()
+        .map(|t| t.thread_key)
+        .collect::<Vec<_>>()
+    };
+    assert_eq!(threads("T-7"), ["work"]);
+    bus.offer("h-1", "claude:b", None).unwrap();
+    let handoff = get_work_handoff(bus.repo(), "h-1").unwrap().unwrap();
+    assert_eq!(handoff.job_id.as_deref(), Some("T-7"));
+    assert_eq!(threads("T-7").len(), 2, "the offer's thread is on the job");
+    assert!(threads("T-8").is_empty());
+}
+
+// Lapsed offers
+
+#[test]
+fn a_lapsed_offer_is_reported_by_a_read_and_closed_by_the_next_write() {
+    let bus = Bus::new();
+    let now = now_epoch_ms();
+    bus.offer("h-late", "claude:b", Some(now - 1)).unwrap();
+    let before = fs::read(bus.lanes().join(HANDOFFS_FILE)).unwrap();
+    let read = get_work_handoff(bus.repo(), "h-late").unwrap().unwrap();
+    assert!(read.lapsed);
+    assert_eq!(read.status, HandoffStatus::Offered);
+    assert_eq!(
+        before,
+        fs::read(bus.lanes().join(HANDOFFS_FILE)).unwrap(),
+        "a read writes nothing"
+    );
+
+    bus.offer("h-next", "claude:b", None).unwrap();
+    let closed = get_work_handoff(bus.repo(), "h-late").unwrap().unwrap();
+    assert_eq!(closed.status, HandoffStatus::Cancelled);
+    assert_eq!(closed.closed_by.as_deref(), Some(CLOSED_BY_TTL));
+    assert!(!closed.lapsed);
+    let told = read_thread_messages(bus.repo(), Some("handoff-h-late"), None, 0)
+        .unwrap()
+        .messages;
+    let notice = told.last().unwrap();
+    assert_eq!(notice.kind, crate::engine::handoff::HANDOFF_UPDATE_KIND);
+    assert_eq!(notice.from_agent, DELIVERY_NOTICE_SENDER);
+    assert_eq!(notice.to_agent.as_deref(), Some("claude:lead"));
+    assert_eq!(notice.job_id.as_deref(), Some("T-7"));
+}
+
+#[test]
+fn a_lapsed_offer_cannot_be_taken_up_but_can_be_declined() {
+    let bus = Bus::new();
+    let late = now_epoch_ms() - 1;
+    let to = |id: &str, next: HandoffStatus| {
+        transition_work_handoff(
+            bus.repo(),
+            MessageOrigin::Agent,
+            "claude:b",
+            id,
+            next,
+            None,
+            None,
+        )
+    };
+    bus.offer("h-1", "claude:b", Some(late)).unwrap();
+    let err = to("h-1", HandoffStatus::Accepted).unwrap_err();
+    assert!(err.message().starts_with("handoff_lapsed:"), "{err:?}");
+    let closed = get_work_handoff(bus.repo(), "h-1").unwrap().unwrap();
+    assert_eq!(closed.status, HandoffStatus::Cancelled);
+
+    bus.offer("h-2", "claude:b", Some(late)).unwrap();
+    let (declined, _) = to("h-2", HandoffStatus::Declined).unwrap();
+    assert_eq!(declined.status, HandoffStatus::Declined);
+    assert_eq!(
+        declined.closed_by.as_deref(),
+        Some(CLOSED_BY_AGENT_TRANSITION)
+    );
+
+    // Work that was accepted in time goes on past the offer's limit.
+    let soon = now_epoch_ms() + 60_000;
+    bus.offer("h-3", "claude:b", Some(soon)).unwrap();
+    to("h-3", HandoffStatus::Accepted).unwrap();
+    let mut state = bus.read(HANDOFFS_FILE);
+    for h in state["handoffs"].as_array_mut().unwrap() {
+        if h["handoff_id"] == "h-3" {
+            h["expires_at_ms"] = 1.into();
+        }
+    }
+    bus.write(HANDOFFS_FILE, &state);
+    assert!(!get_work_handoff(bus.repo(), "h-3").unwrap().unwrap().lapsed);
+    to("h-3", HandoffStatus::InProgress).unwrap();
+}
+
+#[test]
+fn a_full_handoff_file_gives_way_only_where_nobody_can_be_working() {
+    let row = |id: usize, to: &str, updated: u64, status: &str| -> AgentWorkHandoff {
+        serde_json::from_value(serde_json::json!({
+            "handoff_id": format!("h-{id}"), "title": "t", "summary": "s",
+            "from_peer": "claude:lead", "to_peer": to, "status": status,
+            "created_at_ms": 1, "updated_at_ms": updated, "expires_at_ms": 1,
+            "thread_key": format!("handoff-h-{id}"), "seq": id,
+        }))
+        .unwrap()
+    };
+    let here: PeerRecord = known("claude:here", "live", None).record;
+    let now = 10 * HANDOFF_DEFAULT_TTL_MS;
+    let full = |to: &str, updated: u64| HandoffsState {
+        handoffs: (0..MAX_HANDOFFS)
+            .map(|i| row(i, to, updated + i as u64, "in_progress"))
+            .collect(),
+        ..Default::default()
+    };
+    let peers = std::slice::from_ref(&here);
+    let alive = |_: &PeerRecord| false;
+    // Somebody is registered under it, however old the work is.
+    assert!(make_room_for_handoff(&mut full("claude:here", 1), peers, now, &alive).is_err());
+    // Nobody is, but the work changed within a lifetime.
+    assert!(
+        make_room_for_handoff(&mut full("claude:gone", now - 1000), peers, now, &alive).is_err()
+    );
+    // Nobody is, and it is old: the oldest gives way and its offerer is to be told.
+    let mut state = full("claude:gone", 1);
+    let gone = make_room_for_handoff(&mut state, peers, now, &alive)
+        .unwrap()
+        .unwrap();
+    assert_eq!(gone.handoff_id, "h-0");
+    assert_eq!(gone.closed_by.as_deref(), Some(CLOSED_BY_TTL));
+    assert_eq!(state.handoffs.len(), MAX_HANDOFFS - 1);
+    // The addressee's process is gone.
+    assert!(
+        make_room_for_handoff(&mut full("claude:here", 1), peers, now, &|_| true)
+            .unwrap()
+            .is_some()
+    );
+    // A record that ended goes before any open one, and nobody needs telling.
+    let mut state = full("claude:gone", 1);
+    state.handoffs[5] = row(5, "claude:gone", now, "completed");
+    assert!(make_room_for_handoff(&mut state, peers, now, &alive)
+        .unwrap()
+        .is_none());
+    assert!(state.handoffs.iter().all(|h| h.handoff_id != "h-5"));
+}
+
+// Hops
+
+#[test]
+fn a_flat_post_neither_resets_nor_lowers_a_threads_hop_limit() {
+    let bus = Bus::new();
+    let turn = |from: &str, to: &str, max: u32| {
+        post_peer_message(
+            bus.repo(),
+            MessageOrigin::Agent,
+            from,
+            Some(to),
+            Some("t"),
+            "note",
+            "text",
+            None,
+            None,
+            1,
+            max,
+        )
+        .unwrap()
+    };
+    let flat = |origin: MessageOrigin, from: &str, kind: &str| {
+        post_thread_message(
+            bus.repo(),
+            origin,
+            from,
+            None,
+            Some("t"),
+            kind,
+            "text",
+            None,
+        )
+        .unwrap()
+    };
+    assert_eq!(turn("claude:a", "claude:b", 9).hop, Some(1));
+    assert_eq!(turn("claude:b", "claude:a", 9).hop, Some(2));
+    let post = flat(MessageOrigin::Agent, "claude:c", "note");
+    assert_eq!((post.hop, post.max_hops), (Some(1), Some(9)));
+    flat(
+        MessageOrigin::Agent,
+        "claude:c",
+        crate::engine::handoff::HANDOFF_UPDATE_KIND,
+    );
+    let next = turn("claude:a", "claude:b", 9);
+    assert_eq!((next.hop, next.max_hops), (Some(3), Some(9)));
+    // A person's message starts the climb again; the ceiling stays the thread's.
+    flat(MessageOrigin::Person, "user", "reply");
+    let after = turn("claude:b", "claude:a", 32);
+    assert_eq!((after.hop, after.max_hops), (Some(1), Some(9)));
+}
+
+#[test]
+fn agents_that_answer_each_other_reach_the_limit() {
+    let bus = Bus::new();
+    let mut hops = Vec::new();
+    for turn in 0..DEFAULT_MAX_HOPS + 2 {
+        let from = if turn % 2 == 0 {
+            "claude:a"
+        } else {
+            "claude:b"
+        };
+        let answer = answer_ask(bus.repo(), MessageOrigin::Agent, from, "t", "text").unwrap();
+        assert_eq!(answer.max_hops, Some(DEFAULT_MAX_HOPS));
+        hops.push(answer.hop.unwrap());
+    }
+    assert!(hops.windows(2).all(|w| w[0] <= w[1]), "{hops:?}");
+    assert!(*hops.last().unwrap() >= DEFAULT_MAX_HOPS, "{hops:?}");
+}
+
+// Sequence recovery
+
+#[test]
+fn next_seq_is_recovered_from_a_damaged_file_this_build_wrote() {
+    let state = MessagesState {
+        version: AGENT_BUS_SCHEMA_VERSION,
+        next_seq: 9_000_000_000_123,
+        dropped_before_seq: 5,
+        messages: Vec::new(),
+    };
+    for bytes in [
+        serde_json::to_vec(&state).unwrap(),
+        serde_json::to_vec_pretty(&state).unwrap(),
+    ] {
+        // Cut in the rows, as a write that stopped short leaves it.
+        let cut = &bytes[..bytes.len() - 2];
+        assert_eq!(prefix_next_seq(cut), Some(9_000_000_000_123));
+    }
+    for (head, want) in [
+        (r#"{"next_seq": 7, "messages": ["#, Some(7)),
+        (
+            r#"{"note": "a \" b, \"next_seq\": 3", "next_seq": 7,"#,
+            Some(7),
+        ),
+        // A body may say anything: nothing past the first list is read.
+        (r#"{"version": 1, "messages": [{"next_seq": 7, "#, None),
+        (r#"{"version": 1, "x": {"next_seq": 7}, "#, None),
+        // Cut inside the number.
+        (r#"{"version": 1, "next_seq": 7"#, None),
+        (r#"{"version": 1, "next_seq": null, "#, None),
+        ("", None),
+    ] {
+        assert_eq!(prefix_next_seq(head.as_bytes()), want, "{head}");
+    }
+}
+
+#[test]
+fn a_repair_never_reuses_a_seq_when_the_clock_is_behind_the_file() {
+    // The file, and the copy an earlier repair set aside, both hold a seq past the clock.
+    let ahead = now_epoch_ms() + 1_000_000_000;
+    let damaged = {
+        let bytes = serde_json::to_vec_pretty(&MessagesState {
+            version: AGENT_BUS_SCHEMA_VERSION,
+            next_seq: ahead,
+            dropped_before_seq: 0,
+            messages: Vec::new(),
+        })
+        .unwrap();
+        bytes[..bytes.len() - 3].to_vec()
+    };
+    let bus = Bus::new();
+    fs::write(bus.lanes().join(MESSAGES_FILE), &damaged).unwrap();
+    assert!(bus.post("claude:a", "claude:b", "t").seq > ahead);
+
+    let aside: Vec<PathBuf> = fs::read_dir(bus.lanes())
+        .unwrap()
+        .filter_map(|e| Some(e.ok()?.path()))
+        .filter(|p| {
+            let name = p.file_name().unwrap().to_string_lossy().into_owned();
+            name.starts_with(MESSAGES_FILE) && name != MESSAGES_FILE
+        })
+        .collect();
+    assert!(!aside.is_empty(), "the damaged file is set aside");
+    // A repair cut short left no main file at all.
+    fs::remove_file(bus.lanes().join(MESSAGES_FILE)).unwrap();
+    assert!(bus.post("claude:a", "claude:b", "t").seq > ahead);
+}
+
+// The registry's cap
+
+#[test]
+fn a_full_registry_drops_a_dead_peer_before_a_live_one() {
+    let peers: Vec<PeerRecord> = (0..MAX_PEER_RECORDS)
+        .map(|i| {
+            let mut p = known(&format!("claude:{i:04}"), "live", None).record;
+            p.updated_at_ms = 100 + i as u64;
+            p
+        })
+        .collect();
+    let mut with_dead = peers.clone();
+    make_room_for_peer(&mut with_dead, &|p| p.peer_id == "claude:0003");
+    assert_eq!(with_dead.len(), MAX_PEER_RECORDS - 1);
+    assert!(with_dead.iter().any(|p| p.peer_id == "claude:0000"));
+    assert!(with_dead.iter().all(|p| p.peer_id != "claude:0003"));
+
+    let probes = std::cell::Cell::new(0);
+    let mut all_live = peers;
+    make_room_for_peer(&mut all_live, &|_| {
+        probes.set(probes.get() + 1);
+        false
+    });
+    assert!(all_live.iter().all(|p| p.peer_id != "claude:0000"));
+    assert_eq!(all_live.len(), MAX_PEER_RECORDS - 1);
+    assert_eq!(probes.get(), MAX_PRUNE_PROBES);
+}

@@ -7197,6 +7197,7 @@ fn upsert_hook_peer_on(
                 proc_identity,
                 transcript_path: (!input.transcript_path.is_empty())
                     .then(|| input.transcript_path.clone()),
+                ..Default::default()
             },
             workspace_paths: (!workspace_paths.is_empty()).then(|| workspace_paths.to_vec()),
             artifact_dir,
@@ -17029,6 +17030,7 @@ done
                     proc_identity: None,
                     proc_start_ns: None,
                     transcript_path: None,
+                    ..Default::default()
                 },
             )
             .unwrap();

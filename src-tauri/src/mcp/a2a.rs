@@ -14,6 +14,7 @@
 //!   `agent-mailbox` when no desktop owner is reachable).
 
 use crate::agent_mailbox::{EnvelopeProvenance, Mailbox, MailboxError, PeerDeposit};
+use crate::engine::agent_bus::identity::{answers_to_name, provider_session_key};
 use crate::engine::agent_bus::split_groups::{self, SplitLookup};
 use crate::engine::agent_bus::{
     self, AgentBusMessage, ClaimConflict, ClaimTransferRequest, PeerCapabilities,
@@ -161,15 +162,14 @@ impl Drop for StandInProcess {
 
 fn resolve_caller_identity() -> CallerIdentity {
     let (env_session_id, env_terminal_id) = super::read_caller_env(|| {
-        let env_session_id =
-            crate::env_compat::var_compat("WAYLODE_SESSION_ID", "GITPULSE_SESSION_ID")
-                .map(|s| s.trim().to_string())
-                .filter(|s| crate::workbench::terminal_command::is_canonical_uuid(s))
-                .map(|s| s.to_ascii_lowercase());
         let env_terminal_id =
             crate::env_compat::var_compat("WAYLODE_TERMINAL_SESSION", "GITPULSE_TERMINAL_SESSION")
                 .map(|s| s.trim().to_string())
                 .filter(|s| !s.is_empty());
+        // Waylode's own panes put the pane id here, which is no provider session.
+        let env_session_id =
+            crate::env_compat::var_compat("WAYLODE_SESSION_ID", "GITPULSE_SESSION_ID")
+                .and_then(|s| provider_session_key(&s, env_terminal_id.as_deref()));
         (env_session_id, env_terminal_id)
     });
     #[cfg(test)]
@@ -685,7 +685,12 @@ pub(crate) fn handle_agent_register(a: super::AgentRegisterArgs) -> Result<Value
     let inferred_from_id = peer_id.as_deref().and_then(|id| {
         id.split_once(':')
             .map(|(prefix, _)| prefix)
-            .filter(|p| matches!(*p, "claude" | "agy" | "antigravity" | "codex" | "cursor"))
+            .filter(|p| {
+                matches!(
+                    *p,
+                    "claude" | "agy" | "antigravity" | "codex" | "cursor" | "grok"
+                )
+            })
             .map(agent_bus::canonical_provider)
     });
     let explicit_match = reconciled.iter().find(|p| {
@@ -813,8 +818,7 @@ pub(crate) fn handle_agent_register(a: super::AgentRegisterArgs) -> Result<Value
     // are given this same value, so the first cannot see a session where the second sees none
     // and goes on to match by terminal.
     let provider_session_id = provider_session_id
-        .map(|id| id.trim().to_ascii_lowercase())
-        .filter(|id| crate::workbench::terminal_command::is_canonical_uuid(id));
+        .and_then(|id| provider_session_key(&id, terminal_session_id.as_deref()));
 
     let mut rich = PeerRichUpsert {
         base: PeerUpsert {
@@ -833,6 +837,9 @@ pub(crate) fn handle_agent_register(a: super::AgentRegisterArgs) -> Result<Value
             proc_start_ns,
             proc_identity,
             transcript_path: None,
+            // The caller chose its names and is there to choose others.
+            names: agent_bus::NamePolicy::Refuse,
+            ..Default::default()
         },
         capabilities,
         model: a.model.clone(),
@@ -1004,6 +1011,11 @@ fn refuse_peer_takeover(
     let keeps = |new: &Option<String>, held: &Option<String>| {
         new.is_none() || new.as_deref() == held.as_deref()
     };
+    // For what an empty string clears: clearing a value somebody set is a change too.
+    let keeps_label = |new: &Option<String>, held: &Option<String>| match new.as_deref() {
+        None => true,
+        Some(value) => value.trim() == held.as_deref().unwrap_or_default(),
+    };
     let mut matched_another = false;
     for peer in reconciled {
         let held = &peer.record;
@@ -1026,14 +1038,16 @@ fn refuse_peer_takeover(
             continue;
         }
         matched_another = true;
-        let renames = (update.peer_id.is_some() || sid.is_some())
-            && Some(held.peer_id.as_str()) != peer_id.as_deref();
+        // A session or terminal alone never renames the record it matches (see the upsert).
+        let renames = given(&update.peer_id).is_some_and(|id| id != held.peer_id);
         let unchanged = !renames
             && keeps(&sid, &held.provider_session_id)
             && keeps(&tid, &held.terminal_session_id)
             && keeps(&given(&update.run_id), &held.run_id)
             && (update.pid.is_none() || update.pid == held.pid)
-            && keeps(&given(&update.role), &held.role)
+            && keeps_label(&update.role, &held.role)
+            && keeps_label(&update.callsign, &held.callsign)
+            && keeps_label(&update.job_id, &held.job_id)
             && keeps(&given(&update.branch), &held.branch)
             && (update.worktree_path.is_empty()
                 || agent_bus::same_worktree_path(&update.worktree_path, &held.worktree_path))
@@ -1413,13 +1427,12 @@ fn deposit_into_mailbox(
             "overflow_notice": overflow_notice,
         })
     };
-    let Some(sid) = session.filter(|s| crate::workbench::terminal_command::is_canonical_uuid(s))
-    else {
+    let Some(sid) = session.and_then(|s| provider_session_key(s, None)) else {
         return report(
             false,
             Some("no_session"),
             Some(
-                "The target peer has no canonical provider session id (Claude session_id / Antigravity conversationId), so there is no mailbox to deposit into."
+                "The target peer registered no provider session id that can name a mailbox (Claude session_id, Antigravity conversationId, or another provider's own), so there is none to deposit into."
                     .into(),
             ),
             false,
@@ -1438,7 +1451,7 @@ fn deposit_into_mailbox(
             )
         }
     };
-    match mb.deposit_peer_or_overflow(sid, msg_id, preview, provenance, SystemTime::now()) {
+    match mb.deposit_peer_or_overflow(&sid, msg_id, preview, provenance, SystemTime::now()) {
         Ok(PeerDeposit::Deposited(d)) => report(true, None, None, d.duplicate, false),
         Ok(PeerDeposit::Overflowed { notice }) => report(
             false,
@@ -1503,9 +1516,13 @@ pub(super) fn resolve_send_target(repo_path: &str, selector: &str) -> Result<Sen
             liveness: peer.liveness,
         }),
         // A sender that never registered cannot be found as a peer, but a reply to it must
-        // still work: the message it sent is on the bus under that exact identity. Only an
-        // exact match counts, and an ambiguous peer stays an error.
-        Err(agent_bus::PeerResolutionError::NotFound { target }) => {
+        // still work: the message it sent is on the bus under that exact identity. So must one
+        // to a sender whose session has ended since, which the bus row reaches if it comes
+        // back. Only an exact match counts, and an ambiguous peer stays an error.
+        Err(
+            unreached @ (agent_bus::PeerResolutionError::NotFound { .. }
+            | agent_bus::PeerResolutionError::Unreachable { .. }),
+        ) => {
             match agent_bus::find_bus_sender(repo_path, selector)
                 .map_err(CommandError::into_message)?
             {
@@ -1515,9 +1532,7 @@ pub(super) fn resolve_send_target(repo_path: &str, selector: &str) -> Result<Sen
                     session_id: None,
                     liveness: "unregistered".to_string(),
                 }),
-                None => Err(agent_bus::PeerResolutionError::NotFound { target }
-                    .into_command_error()
-                    .into_message()),
+                None => Err(unreached.into_command_error().into_message()),
             }
         }
         Err(e) => Err(e.into_command_error().into_message()),
@@ -1813,19 +1828,13 @@ fn refuse_spoofed_sender(
 
     // One peer's own name, against a role that several may hold.
     let named = |p: &agent_bus::ReconciledPeer| {
-        p.record.peer_id == from_clean
-            || p.record
-                .provider_session_id
-                .as_deref()
-                .is_some_and(|s| s.eq_ignore_ascii_case(from_clean))
+        answers_to_name(&p.record, from_clean)
             || (from_uuid.is_some()
                 && p.record
                     .provider_session_id
                     .as_deref()
                     .map(str::to_ascii_lowercase)
                     == from_uuid)
-            || p.record.terminal_session_id.as_deref() == Some(from_clean)
-            || p.record.run_id.as_deref() == Some(from_clean)
     };
     let in_role = |p: &agent_bus::ReconciledPeer| p.record.role.as_deref() == Some(from_clean);
     // A caller proven to hold the role acts in it; the others who hold it do not make that
@@ -2262,15 +2271,7 @@ pub(crate) fn handle_agent_send(a: super::AgentSendArgs) -> Result<Value, String
                 &a.body,
             )
             .map_err(|e| e.into_command_error().into_message())?,
-            None => reconciled
-                .iter()
-                .filter(|p| {
-                    p.liveness == "live"
-                        && p.record.peer_id != from_clean
-                        && p.record.role.as_deref() != Some(from_clean)
-                })
-                .cloned()
-                .collect(),
+            None => agent_bus::live_peers_except(&reconciled, from_clean),
         };
         let targets: Vec<SendTarget> = chosen
             .into_iter()
@@ -2695,23 +2696,20 @@ fn resolve_inbox_reader(
     let mut aliases = BTreeSet::new();
     aliases.insert(clean_peer.to_string());
     let mut canonical_reader = clean_peer.to_string();
-    let mut resolved_session_id = explicit_session_id
-        .map(str::trim)
-        .filter(|s| crate::workbench::terminal_command::is_canonical_uuid(s))
-        .map(|s| s.to_ascii_lowercase());
+    let mut resolved_session_id = explicit_session_id.and_then(|s| provider_session_key(s, None));
 
     let reconciled = agent_bus::list_reconciled_peers(repo_path)
         .map_err(|e| format!("peer_list_failed: {}", e.into_message()))?;
     {
+        // A peer's own name is that peer's, whoever else has it as a role.
+        let own_name = reconciled
+            .iter()
+            .any(|p| answers_to_name(&p.record, clean_peer));
         let mut matching: Vec<_> = reconciled
             .iter()
             .filter(|p| {
-                p.record.peer_id == clean_peer
-                    || p.record.role.as_deref() == Some(clean_peer)
-                    || p.record
-                        .provider_session_id
-                        .as_deref()
-                        .is_some_and(|s| s.eq_ignore_ascii_case(clean_peer))
+                answers_to_name(&p.record, clean_peer)
+                    || (!own_name && p.record.role.as_deref() == Some(clean_peer))
                     || (resolved_session_id.is_some()
                         && p.record.provider_session_id == resolved_session_id)
             })
@@ -2733,6 +2731,7 @@ fn resolve_inbox_reader(
             let m = &matching[0].record;
             canonical_reader = m.peer_id.clone();
             aliases.insert(m.peer_id.clone());
+            aliases.extend(m.former_ids.iter().cloned());
             if let Some(ref sid) = m.provider_session_id {
                 aliases.insert(sid.clone());
                 if resolved_session_id.is_none() {
@@ -2761,14 +2760,9 @@ fn resolve_inbox_reader(
             let mut from_aliases = BTreeSet::new();
             from_aliases.insert(fp_raw.to_string());
             for p in &reconciled {
-                if p.record.peer_id == fp_raw
-                    || p.record.role.as_deref() == Some(fp_raw)
-                    || p.record
-                        .provider_session_id
-                        .as_deref()
-                        .is_some_and(|s| s.eq_ignore_ascii_case(fp_raw))
-                {
+                if answers_to_name(&p.record, fp_raw) || p.record.role.as_deref() == Some(fp_raw) {
                     from_aliases.insert(p.record.peer_id.clone());
+                    from_aliases.extend(p.record.former_ids.iter().cloned());
                     if let Some(ref r) = p.record.role {
                         from_aliases.insert(r.clone());
                     }
@@ -2938,6 +2932,9 @@ fn collect_deduped_peer_inbox(
                                     read_by: Vec::new(),
                                     hop: Some(hop),
                                     max_hops: Some(max_hops),
+                                    job_id: None,
+                                    from_role: None,
+                                    from_callsign: None,
                                 },
                                 false,
                                 false,
@@ -2971,6 +2968,9 @@ fn collect_deduped_peer_inbox(
                                     read_by: Vec::new(),
                                     hop: Some(0),
                                     max_hops: Some(1),
+                                    job_id: None,
+                                    from_role: None,
+                                    from_callsign: None,
                                 },
                                 false,
                                 bus_seq > 0,
@@ -2991,6 +2991,9 @@ fn collect_deduped_peer_inbox(
                             read_by: Vec::new(),
                             hop: Some(0),
                             max_hops: Some(agent_bus::DEFAULT_MAX_HOPS),
+                            job_id: None,
+                            from_role: None,
+                            from_callsign: None,
                         },
                         false,
                         false,
@@ -3202,9 +3205,20 @@ const MAX_EXPIRY_NOTICES_PER_CALL: usize = 16;
 /// directory per session, so it is not run on every poll).
 const EXPIRY_SWEEP_EVERY_MS: u64 = 30_000;
 
-/// The bus msg_id of the notice for message `msg_id`: derived, so posting the same notice again
-/// is the exact retry the bus answers with the stored row instead of a second row.
-fn expiry_notice_msg_id(msg_id: &str) -> String {
+/// The bus msg_id of the notice that `msg_id` expired unread in the mailbox of `session`:
+/// derived, so posting the same notice again is the exact retry the bus answers with the stored
+/// row instead of a second row. A broadcast expires once per recipient, so the session is part
+/// of it.
+fn expiry_notice_msg_id(msg_id: &str, session: &str) -> String {
+    use sha2::{Digest, Sha256};
+    let digest = Sha256::digest(format!("{msg_id}\n{}", session.to_ascii_lowercase()).as_bytes());
+    let hex: String = digest.iter().take(16).map(|b| format!("{b:02x}")).collect();
+    format!("exp-{hex}")
+}
+
+/// The id a notice had before it named its recipient: one per message, and two long ids with a
+/// common beginning shared it. Still read, so a notice an older build posted is not lost.
+fn older_expiry_notice_msg_id(msg_id: &str) -> String {
     let prefix = "exp-";
     let room = 64usize.saturating_sub(prefix.len());
     format!("{prefix}{}", msg_id.chars().take(room).collect::<String>())
@@ -3234,20 +3248,24 @@ pub(crate) fn settle_expired_delivery_notices_in(mb: &Mailbox, repo_path: &str) 
     post_expired_delivery_notices(mb, repo_path, now);
 }
 
-/// The session whose mailbox should hold the notice for `from_peer`: the uuid of a
-/// `<provider>:<session>` id, else the one stored peer with that id or role. `None` when the
-/// sender names no session (or several), so the notice stays on the bus only.
+/// The session whose mailbox should hold the notice for `from_peer`: that of the stored peer with
+/// that id or callsign, else the uuid of a `<provider>:<session>` id, else the one stored peer in
+/// that role. `None` when the sender names no session (or several), so the notice stays on the
+/// bus only.
 fn notice_recipient_session(repo_path: &str, from_peer: &str) -> Option<String> {
     let id = from_peer.trim();
+    let stored = agent_bus::list_stored_peers(repo_path).unwrap_or_default();
+    if let Some(sender) = stored.iter().find(|p| answers_to_name(p, id)) {
+        return sender.provider_session_id.clone();
+    }
     if let Some((_, tail)) = id.split_once(':') {
         if crate::workbench::terminal_command::is_canonical_uuid(tail) {
             return Some(tail.to_ascii_lowercase());
         }
     }
-    let mut sessions = agent_bus::list_stored_peers(repo_path)
-        .ok()?
+    let mut sessions = stored
         .into_iter()
-        .filter(|p| p.peer_id == id || p.role.as_deref() == Some(id))
+        .filter(|p| p.role.as_deref() == Some(id))
         .filter_map(|p| p.provider_session_id);
     let first = sessions.next()?;
     sessions.next().is_none().then_some(first)
@@ -3295,7 +3313,7 @@ fn post_expired_delivery_notices(mb: &Mailbox, repo_path: &str, now: SystemTime)
             &notice.from_peer,
             thread,
             &body,
-            &expiry_notice_msg_id(&notice.msg_id),
+            &expiry_notice_msg_id(&notice.msg_id, &notice.session),
         ) {
             Ok(_) => {
                 // Left on the sender's mailbox too, so its next boundary shows it. It is dated at
@@ -3304,7 +3322,7 @@ fn post_expired_delivery_notices(mb: &Mailbox, repo_path: &str, now: SystemTime)
                 let kept = notice_recipient_session(repo_path, &notice.from_peer)
                     .map(|session| {
                         let limit = notice.max_hops.max(1);
-                        let notice_id = expiry_notice_msg_id(&notice.msg_id);
+                        let notice_id = expiry_notice_msg_id(&notice.msg_id, &notice.session);
                         mb.deposit_with_provenance(
                             &session,
                             &notice_id,
@@ -3336,12 +3354,19 @@ fn post_expired_delivery_notices(mb: &Mailbox, repo_path: &str, now: SystemTime)
                     posted += 1;
                 }
             }
-            Err(error) => log::debug!(
-                target: "mailbox",
-                "could not post the expiry notice for {}: {}",
-                notice.msg_id,
-                error.into_message()
-            ),
+            Err(error) => {
+                // Another row has the id, and always will: kept, the record would be tried on
+                // every call and take a slot from the ones that can be posted.
+                if error.message().contains(agent_bus::ANOTHER_PAYLOAD) {
+                    mb.settle_expired_peer_notice(&notice);
+                }
+                log::debug!(
+                    target: "mailbox",
+                    "could not post the expiry notice for {}: {}",
+                    notice.msg_id,
+                    error.into_message()
+                );
+            }
         }
     }
     if posted > 0 {
@@ -3450,37 +3475,38 @@ pub(crate) fn handle_agent_peek(a: super::AgentPeekArgs) -> Result<Value, String
 /// Most messages one `waylode_agent_status` call reports.
 const STATUS_MAX_MESSAGES: usize = 64;
 
-/// Whether the peer `for_peer` names is `to`: its id, or a role, session or terminal id that the
-/// stored record for `to` carries.
+/// Whether the peer `for_peer` names is `to`: its id, or a callsign, role, session, terminal or
+/// earlier id that the stored record for `to` carries.
 fn status_peer_matches(for_peer: &str, to: &str, stored: &[PeerRecord]) -> bool {
     if to.eq_ignore_ascii_case(for_peer) {
         return true;
     }
     stored.iter().any(|p| {
-        p.peer_id == to
-            && (p.role.as_deref() == Some(for_peer)
-                || p.provider_session_id
-                    .as_deref()
-                    .is_some_and(|s| s.eq_ignore_ascii_case(for_peer))
-                || p.terminal_session_id.as_deref() == Some(for_peer))
+        (p.peer_id == to || p.former_ids.iter().any(|id| id == to))
+            && (p.role.as_deref() == Some(for_peer) || answers_to_name(p, for_peer))
     })
 }
 
 /// The mailbox session behind a recipient peer id: its stored session id, else the session id the
-/// peer id itself spells (`<provider>:<uuid>`).
+/// peer id itself spells (`<provider>:<uuid>`; any other tail may be a role or a pid).
 fn status_recipient_session(to: &str, stored: &[PeerRecord]) -> Option<String> {
     stored
         .iter()
-        .find(|p| p.peer_id == to)
-        .and_then(|p| p.provider_session_id.clone())
-        .or_else(|| to.split_once(':').map(|(_, rest)| rest.to_string()))
-        .filter(|s| crate::workbench::terminal_command::is_canonical_uuid(s))
-        .map(|s| s.to_ascii_lowercase())
+        .find(|p| p.peer_id == to || p.former_ids.iter().any(|id| id == to))
+        .and_then(|p| p.provider_session_id.as_deref())
+        .and_then(|sid| provider_session_key(sid, None))
+        .or_else(|| {
+            to.split_once(':')
+                .map(|(_, rest)| rest)
+                .filter(|s| crate::workbench::terminal_command::is_canonical_uuid(s))
+                .map(str::to_ascii_lowercase)
+        })
 }
 
 /// Read-only receipts for what was sent: per bus message and recipient, the bus row, who has read
 /// it, where the recipient session's mailbox holds it (`pending`, `claimed`, `absent`, or
-/// `expired` when a `delivery_expired` notice says it was deleted unread) and that notice.
+/// `expired` when a `delivery_expired` notice says this recipient's copy was deleted unread and it
+/// has not read the bus row since) and that notice.
 pub(crate) fn handle_agent_status(a: super::AgentStatusArgs) -> Result<Value, String> {
     crate::repository_trust::require(Path::new(&a.repo_path))
         .map_err(CommandError::into_message)?;
@@ -3513,8 +3539,15 @@ pub(crate) fn handle_agent_status(a: super::AgentStatusArgs) -> Result<Value, St
     };
     rows.sort_by_key(|m| m.seq);
     let is_notice = |m: &AgentBusMessage| m.kind == DELIVERY_EXPIRED_KIND;
-    let notices_in_page: Vec<AgentBusMessage> =
-        rows.iter().filter(|m| is_notice(m)).cloned().collect();
+    // Every notice on the bus, read once: a broadcast has one per recipient.
+    let notices: std::collections::HashMap<String, AgentBusMessage> =
+        agent_bus::read_thread_messages(&a.repo_path, None, None, 0)
+            .map(|page| page.messages)
+            .unwrap_or_default()
+            .into_iter()
+            .filter(&is_notice)
+            .filter_map(|m| m.msg_id.clone().map(|id| (id, m)))
+            .collect();
     let stored = agent_bus::list_stored_peers(&a.repo_path).unwrap_or_default();
     rows.retain(|m| !is_notice(m));
     if let Some(peer) = for_peer {
@@ -3535,16 +3568,14 @@ pub(crate) fn handle_agent_status(a: super::AgentStatusArgs) -> Result<Value, St
     let mut messages = Vec::with_capacity(rows.len());
     for m in &rows {
         let id = m.msg_id.clone().unwrap_or_else(|| format!("msg-{}", m.seq));
-        let notice_id = expiry_notice_msg_id(&id);
-        let notice = notices_in_page
-            .iter()
-            .find(|n| n.msg_id.as_deref() == Some(notice_id.as_str()))
-            .cloned()
-            .or_else(|| {
-                agent_bus::get_message_by_id(&a.repo_path, &notice_id)
-                    .ok()
-                    .flatten()
-            });
+        let older_notice = notices.get(&older_expiry_notice_msg_id(&id));
+        // An older notice names its recipient's session in its text only.
+        let notice_for = |session: &str| {
+            notices
+                .get(&expiry_notice_msg_id(&id, session))
+                .or_else(|| older_notice.filter(|n| n.body.contains(session)))
+        };
+        let mut first_notice: Option<&AgentBusMessage> = None;
         // A broadcast row names no recipient; the receipts name the peers it was delivered to.
         let broadcast_targets: Vec<String> = if m.to_agent.is_none() {
             receipts
@@ -3561,32 +3592,38 @@ pub(crate) fn handle_agent_status(a: super::AgentStatusArgs) -> Result<Value, St
             .chain(broadcast_targets.iter())
             .map(|to| {
                 let session = status_recipient_session(to, &stored);
-                let state = match (&mailbox, &session) {
-                    (None, _) => "unavailable",
-                    (_, None) => "no_session",
-                    (Some(mb), Some(sid)) => match mb.status(sid, &id) {
-                        crate::agent_mailbox::Delivery::Pending => "pending",
-                        crate::agent_mailbox::Delivery::Claimed => "claimed",
-                        crate::agent_mailbox::Delivery::Absent if notice.is_some() => "expired",
-                        crate::agent_mailbox::Delivery::Absent => "absent",
-                    },
-                };
                 let receipt = receipts.iter().find(|r| {
                     r.msg_id == id
                         && (r.recipient_peer == *to
                             || status_peer_matches(&r.recipient_peer, to, &stored))
                 });
                 let read_at_ms = receipt.and_then(|r| r.read_at_ms);
+                let read = read_at_ms.is_some() || m.read_by.iter().any(|r| r == to);
+                let notice = session.as_deref().and_then(&notice_for);
+                first_notice = first_notice.or(notice);
+                let state = match (&mailbox, &session) {
+                    (None, _) => "unavailable",
+                    (_, None) => "no_session",
+                    (Some(mb), Some(sid)) => match mb.status(sid, &id) {
+                        crate::agent_mailbox::Delivery::Pending => "pending",
+                        crate::agent_mailbox::Delivery::Claimed => "claimed",
+                        crate::agent_mailbox::Delivery::Absent if notice.is_some() && !read => {
+                            "expired"
+                        }
+                        crate::agent_mailbox::Delivery::Absent => "absent",
+                    },
+                };
                 json!({
                     "peer_id": to,
                     "session_id": session,
-                    "read": read_at_ms.is_some() || m.read_by.iter().any(|r| r == to),
+                    "read": read,
                     "read_at_ms": read_at_ms,
                     "receipt": receipt.is_some(),
                     "delivery_outcome": receipt.map(|r| r.delivery_outcome.clone()),
                     "mailbox_deposited": receipt.map(|r| r.mailbox_deposited),
                     "delivered_at_ms": receipt.and_then(|r| r.delivered_at_ms),
                     "mailbox": state,
+                    "delivery_expired": notice,
                 })
             })
             .collect();
@@ -3604,7 +3641,7 @@ pub(crate) fn handle_agent_status(a: super::AgentStatusArgs) -> Result<Value, St
             "created_at_ms": m.created_at_ms,
             "read_by": m.read_by,
             "recipients": recipients,
-            "delivery_expired": notice,
+            "delivery_expired": first_notice.or(older_notice),
         }));
     }
     Ok(json!({
@@ -4167,6 +4204,7 @@ mod unit_tests {
                 proc_identity: None,
                 proc_start_ns: self_start_ns,
                 transcript_path: None,
+                ..Default::default()
             },
             model: Some("claude-sonnet-4-6".into()),
             availability: Some("available".into()),
@@ -4189,6 +4227,7 @@ mod unit_tests {
                 proc_identity: None,
                 proc_start_ns: self_start_ns,
                 transcript_path: None,
+                ..Default::default()
             },
             ..Default::default()
         };
@@ -4258,6 +4297,7 @@ mod unit_tests {
                     proc_identity: None,
                     proc_start_ns,
                     transcript_path: None,
+                    ..Default::default()
                 },
                 ..Default::default()
             },
@@ -5173,10 +5213,12 @@ mod unit_tests {
         };
         let before = agent_bus::list_stored_peers(&repo_str).unwrap();
         for junk in [
-            "junk",
+            "a/b",
             "{55555555-5555-4555-8555-555555555512}",
-            " x ",
+            " .. ",
             "claude:y",
+            "pid-7",
+            "TERM-9-9",
         ] {
             let err = super::super::handle_tool_call(
                 "waylode_agent_register",
@@ -5191,6 +5233,63 @@ mod unit_tests {
                 before,
                 "{junk}"
             );
+        }
+    }
+
+    /// An empty value clears a name, so it is as much a change as another one; and a session id
+    /// alone is no rename, because the upsert keeps the id the record has.
+    #[test]
+    fn a_stranger_may_say_a_peer_is_there_and_not_clear_its_names() {
+        let repo = crate::test_support::git_repo();
+        crate::test_support::trust_repo(repo.path());
+        let repo_str = repo.path().to_string_lossy().into_owned();
+        let (victim, intruder) = (StandInProcess::spawn(), StandInProcess::spawn());
+        let sid = "55555555-5555-4555-8555-555555555521";
+        register_test_peer(
+            &repo_str,
+            "claude:victim",
+            Some(sid),
+            victim.pid(),
+            crate::workbench::process_birth::started_unix_nanos(victim.pid()),
+        );
+        let mut reconciled = agent_bus::list_reconciled_peers(&repo_str).unwrap();
+        let held = reconciled
+            .iter_mut()
+            .find(|p| p.record.peer_id == "claude:victim")
+            .unwrap();
+        held.record.role = Some("reviewer".into());
+        held.record.job_id = Some("T-7".into());
+        let _ancestor = TestAncestor::bind(intruder.pid());
+        let caller = resolve_caller_identity();
+        let present = PeerUpsert {
+            provider: "claude".into(),
+            provider_session_id: Some(sid.into()),
+            ..Default::default()
+        };
+        assert_eq!(
+            refuse_peer_takeover(&caller, &reconciled, &present, false),
+            Ok(true)
+        );
+        for change in [
+            PeerUpsert {
+                role: Some(String::new()),
+                ..present.clone()
+            },
+            PeerUpsert {
+                job_id: Some(String::new()),
+                ..present.clone()
+            },
+            PeerUpsert {
+                callsign: Some("amber-otter".into()),
+                ..present.clone()
+            },
+            PeerUpsert {
+                peer_id: Some("claude:renamed".into()),
+                ..present.clone()
+            },
+        ] {
+            let err = refuse_peer_takeover(&caller, &reconciled, &change, false).unwrap_err();
+            assert!(err.contains("peer_takeover_refused"), "{err}");
         }
     }
 
@@ -5364,6 +5463,7 @@ mod unit_tests {
                     proc_identity: None,
                     proc_start_ns: victim_start_ns,
                     transcript_path: None,
+                    ..Default::default()
                 },
                 ..Default::default()
             },
@@ -5468,6 +5568,7 @@ mod unit_tests {
                 proc_identity: None,
                 proc_start_ns: None,
                 transcript_path: None,
+                ..Default::default()
             },
         )
         .expect("register sibling peer");

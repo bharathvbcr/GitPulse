@@ -1919,9 +1919,13 @@ fn agent_status_output_schema() -> Value {
             "mailbox": {
                 "type": "string",
                 "enum": ["pending", "claimed", "absent", "expired", "no_session", "unavailable"]
+            },
+            "delivery_expired": {
+                "type": ["object", "null"],
+                "description": "The notice that this recipient's copy expired unread, when there is one"
             }
         },
-        "required": ["peer_id", "session_id", "read", "mailbox"]
+        "required": ["peer_id", "session_id", "read", "mailbox", "delivery_expired"]
     });
     let message = json!({
         "type": "object",
@@ -1939,7 +1943,10 @@ fn agent_status_output_schema() -> Value {
             "created_at_ms": { "type": "integer", "minimum": 0 },
             "read_by": { "type": "array", "items": { "type": "string" } },
             "recipients": { "type": "array", "items": recipient },
-            "delivery_expired": { "type": ["object", "null"] }
+            "delivery_expired": {
+                "type": ["object", "null"],
+                "description": "The first recipient's expiry notice; each recipient has its own"
+            }
         },
         "required": [
             "seq", "msg_id", "kind", "from", "to", "broadcast", "thread_key", "hop",
@@ -8179,7 +8186,9 @@ pub(crate) fn handle_tool_call(requested: &str, arguments: &Value) -> Result<Val
                 } else {
                     a.body.clone()
                 };
-            let message = crate::engine::agent_bus::post_thread_message(
+            // It is delivered to a live peer, so it is a turn of the thread: a flat post here
+            // would let two agents wake each other without ever reaching the hop limit.
+            let message = crate::engine::agent_bus::post_peer_message(
                 &a.repo_path,
                 crate::engine::agent_bus::MessageOrigin::Agent,
                 &a.from_agent,
@@ -8188,6 +8197,9 @@ pub(crate) fn handle_tool_call(requested: &str, arguments: &Value) -> Result<Val
                 kind,
                 &effective_body,
                 a.branch.as_deref(),
+                None,
+                1,
+                crate::engine::agent_bus::DEFAULT_MAX_HOPS,
             )
             .map_err(CommandError::into_message)?;
             a2a::deliver_bus_message_to_peer_if_live(&a.repo_path, &message);
@@ -8207,6 +8219,7 @@ pub(crate) fn handle_tool_call(requested: &str, arguments: &Value) -> Result<Val
                     kind: a.kind.clone(),
                     peer: a.peer.clone(),
                     limit: None,
+                    ..Default::default()
                 },
             )
             .map_err(CommandError::into_message)?;

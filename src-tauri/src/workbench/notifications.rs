@@ -1847,6 +1847,9 @@ mod tests {
             read_by: Vec::new(),
             hop: None,
             max_hops: None,
+            job_id: None,
+            from_role: None,
+            from_callsign: None,
         };
         sync_graft_inbox_message(&ask);
 
@@ -1874,6 +1877,9 @@ mod tests {
             read_by: Vec::new(),
             hop: None,
             max_hops: None,
+            job_id: None,
+            from_role: None,
+            from_callsign: None,
         };
         sync_graft_inbox_message(&reply);
 

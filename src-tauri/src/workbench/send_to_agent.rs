@@ -736,7 +736,7 @@ fn mailbox_error(error: MailboxError) -> WorkbenchError {
         MailboxError::Invalid(_) => "invalid_input",
         MailboxError::Full(_) => "mailbox_full",
         MailboxError::Insecure(_) => "mailbox_unsafe",
-        MailboxError::Io(_) => "mailbox_error",
+        MailboxError::Unknown(_) | MailboxError::Io(_) => "mailbox_error",
     };
     WorkbenchError::new(code, error.to_string())
 }
