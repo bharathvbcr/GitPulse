@@ -251,7 +251,10 @@ fn degrades_gracefully_on_binary_plist_leveldb_malformed_and_oversized_files() {
     .unwrap();
 
     assert!(preview.warnings.iter().any(|w| w.contains("binary plist")));
-    assert!(preview.warnings.iter().any(|w| w.contains("LevelDB")));
+    assert!(preview
+        .warnings
+        .iter()
+        .any(|w| w.contains("Quit GitHub Desktop")));
     assert!(preview
         .warnings
         .iter()

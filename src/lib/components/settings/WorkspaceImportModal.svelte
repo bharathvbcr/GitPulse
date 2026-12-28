@@ -238,7 +238,6 @@
           <X size={14} />
         </button>
       </header>
-
       <nav
         aria-label="Migration wizard steps"
         class="flex items-center gap-1.5 px-4 py-2 bg-background/20 overflow-x-auto"

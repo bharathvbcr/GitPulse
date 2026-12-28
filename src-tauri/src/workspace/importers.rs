@@ -2,13 +2,14 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
 //! Read-only, non-destructive importers for migrating repositories, workspace
-//! groups, and MCP server entries from VS Code, Cursor, GitKraken, Claude Code,
-//! Codex, Tower, Fork, Sublime Merge, GitHub Desktop, Conductor, T3 Code, and
-//! Orca.
+//! groups, and MCP server entries from VS Code, Cursor, GitKraken, GitHub
+//! Desktop (IndexedDB + JSON exports), Claude Code, Codex, Tower, Fork,
+//! Sublime Merge, Conductor, T3 Code, and Orca.
 //!
 //! Never mutates any external configuration file. Persisting selected MCP
 //! server definitions writes only to Waylode's own `tools.json`.
 
+use super::chromium_idb;
 use crate::ipc_error::{CommandError, IpcError};
 use rusqlite::{Connection, OpenFlags};
 use serde::{Deserialize, Serialize};
@@ -77,13 +78,13 @@ pub enum ImportSourceFilter {
     Vscode,
     Cursor,
     GitKraken,
+    GitHubDesktop,
     ClaudeCode,
     Codex,
     CodeWorkspace,
     Tower,
     Fork,
     SublimeMerge,
-    GitHubDesktop,
     Conductor,
     T3Code,
     Orca,
@@ -99,13 +100,13 @@ impl ImportSourceFilter {
             "vscode" | "vs_code" | "code" => Ok(Self::Vscode),
             "cursor" => Ok(Self::Cursor),
             "gitkraken" | "git_kraken" => Ok(Self::GitKraken),
+            "github_desktop" | "githubdesktop" | "gh-desktop" => Ok(Self::GitHubDesktop),
             "claude" | "claude_code" | "claudecode" => Ok(Self::ClaudeCode),
             "codex" => Ok(Self::Codex),
             "code_workspace" | "workspace" => Ok(Self::CodeWorkspace),
             "tower" | "git-tower" | "fournova" => Ok(Self::Tower),
             "fork" | "git-fork" => Ok(Self::Fork),
             "sublime_merge" | "sublimemerge" | "smerge" => Ok(Self::SublimeMerge),
-            "github_desktop" | "githubdesktop" | "gh-desktop" => Ok(Self::GitHubDesktop),
             "conductor" | "conductor-build" => Ok(Self::Conductor),
             "t3_code" | "t3code" | "t3" => Ok(Self::T3Code),
             "orca" | "orca-code" => Ok(Self::Orca),
@@ -567,6 +568,17 @@ pub fn preview_workspace_imports_with_roots(
         scan_gitkraken(home, appdata, &mut acc);
     }
 
+    if filter.includes(ImportSourceFilter::GitHubDesktop) {
+        let mut roots = vec![
+            home.join("Library/Application Support"),
+            home.join(".config"),
+        ];
+        roots.extend(appdata.map(Path::to_path_buf));
+        for root in roots {
+            scan_github_desktop(&root.join("GitHub Desktop"), &mut acc);
+        }
+    }
+
     if filter.includes(ImportSourceFilter::ClaudeCode) {
         let claude_json = home.join(".claude.json");
         if claude_json.is_file() {
@@ -595,10 +607,6 @@ pub fn preview_workspace_imports_with_roots(
 
     if filter.includes(ImportSourceFilter::SublimeMerge) {
         scan_sublime_merge(home, appdata, &mut acc);
-    }
-
-    if filter.includes(ImportSourceFilter::GitHubDesktop) {
-        scan_github_desktop(home, appdata, &mut acc);
     }
 
     if filter.includes(ImportSourceFilter::Conductor) {
@@ -879,6 +887,7 @@ fn scan_custom_path(path: &Path, acc: &mut Accumulator) {
         return;
     }
     if path.is_dir() {
+        scan_github_desktop(path, acc);
         let cursor_mcp = path.join(".cursor/mcp.json");
         if cursor_mcp.is_file() {
             scan_mcp_json_file(&cursor_mcp, "cursor", acc);
@@ -1267,6 +1276,65 @@ fn scan_gitkraken_config(path: &Path, acc: &mut Accumulator) {
             }
         }
     }
+}
+
+/// Reads the repositories GitHub Desktop lists. They are in its page's
+/// IndexedDB: the `repositories` table of `Database`, whose fields are in
+/// `app/src/lib/databases/repositories-database.ts` in desktop/desktop.
+/// Also accepts optional JSON export files placed in the same directory.
+fn scan_github_desktop(app_data: &Path, acc: &mut Accumulator) {
+    for filename in ["repositories.json", "github-desktop.json", "export.json"] {
+        let file = app_data.join(filename);
+        if file.is_file() {
+            scan_generic_client_json(&file, "github_desktop", acc);
+        }
+    }
+
+    let pages = app_data.join("IndexedDB");
+    let list = pages.join("file__0.indexeddb.leveldb");
+    if !list.is_dir() {
+        return;
+    }
+    acc.record_source(&list);
+    acc.record_detected("github_desktop");
+    let found = match chromium_idb::read_store(&list, "Database", "repositories") {
+        Ok(found) => found,
+        Err(error) => {
+            acc.push_warning_for(
+                "github_desktop",
+                format!(
+                    "Could not read GitHub Desktop's repository list. Quit GitHub Desktop, then preview again. ({error})"
+                ),
+            );
+            return;
+        }
+    };
+    let mut unreadable = found.unreadable;
+    for repository in &found.rows {
+        match github_desktop_path(repository) {
+            Some(path) => {
+                let alias = repository.get("alias").map(String::as_str);
+                acc.push_repo(path, alias, "github_desktop", None);
+            }
+            None => unreadable += 1,
+        }
+    }
+    if unreadable > 0 {
+        acc.push_warning_for(
+            "github_desktop",
+            format!("GitHub Desktop entries that could not be read: {unreadable}"),
+        );
+    }
+}
+
+/// Switching to a linked worktree replaces `path` and keeps the main folder,
+/// which is what is left once the worktree is deleted.
+fn github_desktop_path(repository: &std::collections::BTreeMap<String, String>) -> Option<&str> {
+    let path = repository.get("path")?;
+    let main = repository
+        .get("mainWorktreePath")
+        .filter(|main| !Path::new(path).is_dir() && Path::new(main).is_dir());
+    Some(main.unwrap_or(path))
 }
 
 fn scan_codex_toml(path: &Path, acc: &mut Accumulator) {
@@ -2060,39 +2128,6 @@ fn scan_sublime_merge_file(path: &Path, acc: &mut Accumulator) {
     }
 }
 
-// --- 4. GitHub Desktop ---
-
-fn scan_github_desktop(home: &Path, appdata: Option<&Path>, acc: &mut Accumulator) {
-    for dir in app_support_dirs(
-        home,
-        appdata,
-        "GitHub Desktop",
-        "GitHub Desktop",
-        "GitHub Desktop",
-    ) {
-        let mut found_json = false;
-        for filename in ["repositories.json", "github-desktop.json", "export.json"] {
-            let file = dir.join(filename);
-            if file.is_file() {
-                found_json = true;
-                scan_generic_client_json(&file, "github_desktop", acc);
-            }
-        }
-        let leveldb_dir = dir.join("IndexedDB/file__0.indexeddb.leveldb");
-        if leveldb_dir.is_dir() && !found_json {
-            acc.record_source(&leveldb_dir);
-            acc.record_detected("github_desktop");
-            acc.push_warning_for(
-                "github_desktop",
-                format!(
-                    "GitHub Desktop stores repositories in binary LevelDB at {}; export your repository list to JSON and select it via custom path",
-                    leveldb_dir.display()
-                ),
-            );
-        }
-    }
-}
-
 // --- 5. Conductor ---
 
 fn scan_conductor(home: &Path, appdata: Option<&Path>, acc: &mut Accumulator) {
@@ -2714,6 +2749,60 @@ mod tests {
     }
 
     #[test]
+    fn github_desktop_repositories_are_found_and_damage_is_said() {
+        let home = tempfile::tempdir().unwrap();
+        // Joined a folder at a time, as the scan does: Windows keeps a `/` it is
+        // given, and the paths are compared as text.
+        let app_data = home.path().join(".config").join("GitHub Desktop");
+        let list = app_data.join("IndexedDB").join("file__0.indexeddb.leveldb");
+        super::chromium_idb::tests::unpack("unflushed", &list);
+        let preview = |custom: Option<&Path>| {
+            preview_workspace_imports_with_roots(
+                Some(home.path()),
+                None,
+                ImportSourceFilter::parse(Some("github_desktop")).unwrap(),
+                custom,
+            )
+            .unwrap()
+        };
+
+        let found = preview(None);
+        assert!(found.warnings.is_empty(), "{:?}", found.warnings);
+        assert_eq!(found.scanned_sources, [list.display().to_string()]);
+        assert_eq!(found.repositories.len(), 6);
+        let api = found.repositories.iter().find(|r| r.path == "/code/api");
+        let api = api.expect("the first repository");
+        assert_eq!(api.name, "API service", "the alias is its name");
+        assert_eq!((api.source.as_str(), &api.group), ("github_desktop", &None));
+        assert!(found.repositories.iter().any(|r| r.name == "café"));
+        assert_eq!(preview(Some(&app_data)), found, "its folder can be named");
+
+        std::fs::write(list.join("CURRENT"), "").unwrap();
+        let damaged = preview(None);
+        assert!(damaged.repositories.is_empty());
+        assert_eq!(damaged.warnings.len(), 1);
+        assert!(damaged.warnings[0].contains("Quit GitHub Desktop"));
+    }
+
+    #[test]
+    fn a_deleted_worktree_gives_way_to_its_main_repository() {
+        let home = tempfile::tempdir().unwrap();
+        let main = home.path().join("main");
+        let gone = home.path().join("gone");
+        let row = |path: &Path| {
+            std::collections::BTreeMap::from([
+                ("path".to_owned(), path.display().to_string()),
+                ("mainWorktreePath".to_owned(), main.display().to_string()),
+            ])
+        };
+        assert_eq!(github_desktop_path(&row(&gone)), gone.to_str());
+        std::fs::create_dir(&main).unwrap();
+        assert_eq!(github_desktop_path(&row(&gone)), main.to_str());
+        std::fs::create_dir(&gone).unwrap();
+        assert_eq!(github_desktop_path(&row(&gone)), gone.to_str());
+    }
+
+    #[test]
     fn a_folder_keeps_every_group_that_lists_it() {
         let home = tempfile::tempdir().unwrap();
         let repo = home.path().join("api");
@@ -3089,7 +3178,10 @@ mod tests {
         .unwrap();
 
         assert!(preview.warnings.iter().any(|w| w.contains("binary plist")));
-        assert!(preview.warnings.iter().any(|w| w.contains("LevelDB")));
+        assert!(preview
+            .warnings
+            .iter()
+            .any(|w| w.contains("Quit GitHub Desktop")));
         assert!(preview
             .warnings
             .iter()

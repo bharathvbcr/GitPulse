@@ -141,6 +141,19 @@ fn call_mcp_stdio(requests: &[Value]) -> Vec<Value> {
         .collect()
 }
 
+/// What the tool call `id` answered. A refusal is text, not JSON, so a call that
+/// failed is reported in its own words.
+fn tool_payload(responses: &[Value], id: u64) -> Value {
+    let response = responses
+        .iter()
+        .find(|r| r.get("id") == Some(&json!(id)))
+        .unwrap_or_else(|| panic!("no answer to call {id}: {responses:?}"));
+    let result = &response["result"];
+    assert_eq!(result["isError"], json!(false), "call {id}: {response}");
+    let text = result["content"][0]["text"].as_str().expect("a text block");
+    serde_json::from_str(text).unwrap_or_else(|error| panic!("call {id}: {error}: {text}"))
+}
+
 #[test]
 fn mcp_advertises_all_eight_pr_tools_and_matches_schema_snapshot() {
     common::unmetered_spawns();
@@ -417,38 +430,14 @@ fn mcp_advertises_pr_orchestration_tools_and_runs_local_pipeline() {
         );
     }
 
-    let list_payload: Value = serde_json::from_str(
-        responses
-            .iter()
-            .find(|r| r.get("id") == Some(&json!(3)))
-            .unwrap()["result"]["content"][0]["text"]
-            .as_str()
-            .unwrap(),
-    )
-    .unwrap();
+    let list_payload = tool_payload(&responses, 3);
     assert_eq!(list_payload["total"], json!(3));
 
-    let cluster_payload: Value = serde_json::from_str(
-        responses
-            .iter()
-            .find(|r| r.get("id") == Some(&json!(4)))
-            .unwrap()["result"]["content"][0]["text"]
-            .as_str()
-            .unwrap(),
-    )
-    .unwrap();
+    let cluster_payload = tool_payload(&responses, 4);
     assert_eq!(cluster_payload["duplicate_count"], json!(1));
     assert_eq!(cluster_payload["unique_clusters"], json!(2));
 
-    let plan_payload: Value = serde_json::from_str(
-        responses
-            .iter()
-            .find(|r| r.get("id") == Some(&json!(5)))
-            .unwrap()["result"]["content"][0]["text"]
-            .as_str()
-            .unwrap(),
-    )
-    .unwrap();
+    let plan_payload = tool_payload(&responses, 5);
     assert_eq!(plan_payload["ready_to_merge"], json!(2));
     assert_eq!(plan_payload["duplicate_closures"], json!(1));
     assert_eq!(
