@@ -327,6 +327,11 @@ describe("MaviNewThread Codex and ACP agents", () => {
     expect(newThreadSource).toContain("...(chosen.launcherId ? { launcherId: chosen.launcherId } : {}),");
   });
 
+  it("brings a Manvi draft back as Manvi, and reads its model then", () => {
+    expect(newThreadSource).toContain('agent === "codex" || agent === "acp" || agent === "manvi") newThreadProviders.set(');
+    expect(newThreadSource).toContain('if (agent === "manvi") untrack(readManviStatus);');
+  });
+
   it("holds the others to what the host accepts: local, text only, and no Mavi mode for ACP", () => {
     expect(newThreadSource).toContain('let supportsSsh = $derived(agent === "claude");');
     expect(newThreadSource).toContain('let supportsAttachments = $derived(agent === "claude" || agent === "agy");');

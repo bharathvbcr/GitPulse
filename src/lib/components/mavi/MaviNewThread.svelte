@@ -552,7 +552,7 @@
         mode,
         attachments: [...attachments],
       });
-      if (agent === "codex" || agent === "acp") newThreadProviders.set(key, { backend: agent, launcherId, model });
+      if (agent === "codex" || agent === "acp" || agent === "manvi") newThreadProviders.set(key, { backend: agent, launcherId, model });
       else newThreadProviders.delete(key);
     } else if (composerDraftStore.has(key)) {
       composerDraftStore.delete(key);
@@ -735,6 +735,11 @@
     acknowledged = false;
     if (nextAgent === "manvi" && !isManviMode(mode)) mode = "ask";
   }
+
+  // The form can open or bring a draft back with Manvi already chosen.
+  $effect(() => {
+    if (agent === "manvi") untrack(readManviStatus);
+  });
 
   function readManviStatus() {
     maviClient.manviStatus().then(
