@@ -601,7 +601,12 @@ pub fn build_macos_sbpl_profile(spec: &IsolationSpawnSpec) -> Result<String, Str
     // is in: `.git/worktrees/<name>`, the checkout, and what lies between the checkout and a
     // writable folder above it. The rules name paths, so each of these has to keep its own.
     // A writable folder with nothing protected in it, such as the temporary one, is not held.
-    for path in &denied {
+    // The same goes for the folders above a path that is not to be read.
+    let hidden = spec
+        .deny_read
+        .iter()
+        .map(|path| canonicalize_for_sandbox(Path::new(path)));
+    for path in denied.iter().cloned().chain(hidden) {
         for above in path.ancestors().skip(1) {
             if writable.iter().any(|root| above.starts_with(root))
                 && !protected_parents.iter().any(|known| known == above)
@@ -4575,7 +4580,11 @@ print("PROXIED_ALLOWED_OK")
             )
             .unwrap()
             .spawn_spec;
-            let script = "cat \"$C/api/.env\"; cat \"$C/plain\"".to_owned();
+            // It stays hidden wherever its folder goes, or the folder stays.
+            let script = "cat \"$C/api/.env\"; cat \"$C/plain\"; \
+                 mv \"$C/api\" \"$C/moved\" && { cat \"$C/moved/.env\"; mv \"$C/moved\" \"$C/api\"; }; \
+                 mkdir \"$C/made\" && mv \"$C/made\" \"$C/other\" && rmdir \"$C/other\" && echo WORKED"
+                .to_owned();
             let wrapped = wrap_command("/bin/sh", &["-c".to_owned(), script], &spec).unwrap();
             let output = std::process::Command::new(&wrapped.program)
                 .args(&wrapped.args)
@@ -4584,6 +4593,7 @@ print("PROXIED_ALLOWED_OK")
                 .unwrap();
             let said = String::from_utf8_lossy(&output.stdout);
             assert!(said.contains("PLAIN"), "hide={hide}: {said}");
+            assert!(said.contains("WORKED"), "hide={hide}: {said}");
             assert_eq!(said.contains("MARK=seen"), !hide, "hide={hide}: {said}");
         }
     }
