@@ -274,6 +274,19 @@ impl UseCache {
         self.last = Some((now, status));
     }
 
+    /// [`Self::get`], without an older answer standing in.
+    fn current(
+        &mut self,
+        now: Instant,
+        read: impl FnOnce() -> Result<ManviStatus, crate::ipc_error::CommandError>,
+    ) -> Option<ManviStatus> {
+        self.get(now, read)?;
+        self.last
+            .as_ref()
+            .filter(|(at, _)| now.saturating_duration_since(*at) < CACHE_FOR)
+            .map(|(_, status)| status.clone())
+    }
+
     /// `None` when the read was deferred under load and no readable answer is
     /// recent enough to stand in: that says nothing about Manvi.
     fn get(
@@ -323,6 +336,12 @@ pub(crate) fn read_fresh() -> ManviStatus {
     let status = read();
     with_use_cache(|cache| cache.keep(Instant::now(), status.clone()));
     status
+}
+
+/// [`read_cached`] for sending a check: never an answer older than a minute,
+/// which a deferred read would otherwise stand in with.
+pub(crate) fn read_for_check() -> Option<ManviStatus> {
+    with_use_cache(|cache| cache.current(Instant::now(), try_read))
 }
 
 /// Manvi's choice for a reader that asks often: at most one `manvi use` a
@@ -820,6 +839,9 @@ mod manvi_use_tests {
             Some(good.clone())
         );
         assert_eq!(cache.get(at(120), deferred), Some(good.clone()));
+        // A check is not sent on it.
+        assert_eq!(cache.current(at(120), deferred), None);
+        assert_eq!(cache.current(at(30), deferred), Some(good.clone()));
         assert_eq!(cache.get(at(602), deferred), None);
         // Any other failure is an answer of its own, never the old one.
         let failed = cache.get(at(700), || Err("manvi use: timed out".to_string().into()));

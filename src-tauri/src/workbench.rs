@@ -1450,7 +1450,7 @@ impl WorkbenchState {
         by: auto_verify::StartedBy,
     ) -> Result<Value, WorkbenchError> {
         let answer = crate::tool_config::auto_verify();
-        let cached = crate::harness::manvi_use::read_cached;
+        let cached = crate::harness::manvi_use::read_for_check;
         let fresh = crate::harness::manvi_use::read_fresh;
         // A state with a test-supplied profile never reads this machine's
         // choice of model.
