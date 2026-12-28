@@ -774,6 +774,7 @@ pub fn list_prs(req: &PrListRequest) -> Result<PrListResult, CommandError> {
     let base_sha = rev_parse(&repo, &base_ref)?;
     let local_refs = discover_local_pr_refs(&repo)?;
     let locked_set = build_locked_set(&req.locked_branches);
+    let locked_tips = read_locked_tips(&repo, &locked_set)?;
 
     // Map head SHA -> lowest PR number for stack-parent detection.
     let mut sha_to_pr: HashMap<String, u64> = HashMap::new();
@@ -790,7 +791,7 @@ pub fn list_prs(req: &PrListRequest) -> Result<PrListResult, CommandError> {
         let (title, author, committed_at) = read_commit_meta(&repo, head_sha);
         let changed_files = count_changed_files(&repo, &merge_base, head_sha);
         let stacked_on = detect_stack_parent(&repo, number, head_sha, &merge_base, &sha_to_pr);
-        let is_locked_in = is_branch_locked(&repo, ref_name, head_sha, &locked_set);
+        let is_locked_in = is_branch_locked(ref_name, head_sha, &locked_set, &locked_tips);
 
         prs.push(PrRefEntry {
             number,
@@ -2127,30 +2128,46 @@ fn build_locked_set(extra: &[String]) -> BTreeSet<String> {
     set
 }
 
-fn is_branch_locked(
+/// The commits the locked branches point at, here and on `origin`.
+///
+/// One git process for every name. A lookup per name, repeated for each pull
+/// request, started 36 processes to list three of them, and a repository with a
+/// dozen or more ran into the spawn limit (see `engine::process`). An error is
+/// returned rather than read as "no such branch": the answer decides whether a
+/// merge may delete the head branch.
+fn read_locked_tips(
     repo: &Path,
+    locked_set: &BTreeSet<String>,
+) -> Result<HashSet<String>, CommandError> {
+    let names: BTreeSet<String> = locked_set
+        .iter()
+        .flat_map(|locked| {
+            [
+                format!("refs/heads/{locked}"),
+                format!("refs/remotes/origin/{locked}"),
+            ]
+        })
+        .collect();
+    let mut args = vec!["for-each-ref", "--format=%(objectname) %(refname)"];
+    args.extend(names.iter().map(String::as_str));
+    let raw = git_text(repo, &args)?;
+    Ok(raw
+        .lines()
+        .filter_map(|line| line.split_once(' '))
+        // `refs/heads/dev` also lists `refs/heads/dev/x`, which is not locked.
+        .filter(|(_, refname)| names.contains(*refname))
+        .map(|(oid, _)| oid.to_string())
+        .collect())
+}
+
+/// Whether `ref_name` is a locked branch, or `head_sha` is the tip of one.
+fn is_branch_locked(
     ref_name: &str,
     head_sha: &str,
     locked_set: &BTreeSet<String>,
+    locked_tips: &HashSet<String>,
 ) -> bool {
-    if locked_set.contains(ref_name) {
-        return true;
-    }
-    // Check if any locked local/remote branch points to this exact head SHA.
-    for locked in locked_set {
-        let candidates = [
-            format!("refs/heads/{locked}"),
-            format!("refs/remotes/origin/{locked}"),
-        ];
-        for cand in &candidates {
-            if let Ok(oid) = rev_parse(repo, cand) {
-                if oid == head_sha {
-                    return true;
-                }
-            }
-        }
-    }
-    false
+    locked_set.contains(ref_name) || locked_tips.contains(head_sha)
 }
 
 /// Computes canonical `git patch-id --stable` over `git diff <base> <head>`.
@@ -2564,6 +2581,77 @@ mod tests {
     /// A receipt that names `plan`, as a person approving it would write.
     fn receipt_for(plan: &PrDryRunPlan) -> String {
         format!("owner approved plan {}", plan.plan_hash)
+    }
+
+    fn list_with_locked(repo: &Path, locked: &[&str]) -> Result<PrListResult, CommandError> {
+        list_prs(&PrListRequest {
+            repo_path: repo.to_string_lossy().to_string(),
+            base_ref: Some("main".to_string()),
+            locked_branches: locked.iter().map(|name| name.to_string()).collect(),
+        })
+    }
+
+    #[test]
+    fn a_pull_request_at_the_tip_of_a_locked_branch_is_locked_in() {
+        let dir = init_repo();
+        let mut heads = HashMap::new();
+        for number in 1..=6 {
+            let file = format!("f{number}.txt");
+            let sha = create_pr_ref(dir.path(), "main", number, &file, "x\n", "change");
+            heads.insert(number, sha);
+        }
+        for (refname, number) in [
+            ("refs/heads/release", 1),
+            ("refs/remotes/origin/develop", 2),
+            ("refs/heads/mine", 3),
+            // Under a locked name, or matching one as a pattern, is not locked.
+            ("refs/heads/dev/topic", 4),
+            ("refs/heads/feature-a", 5),
+        ] {
+            run_git(dir.path(), &["update-ref", refname, &heads[&number]]);
+        }
+        let list = list_with_locked(dir.path(), &["mine", "feature-*"]).expect("list_prs");
+        let locked: Vec<u64> = list
+            .prs
+            .iter()
+            .filter(|pr| pr.is_locked_in)
+            .map(|pr| pr.number)
+            .collect();
+        assert_eq!(locked, vec![1, 2, 3]);
+    }
+
+    #[test]
+    fn the_locked_branches_are_read_once_however_many_pull_requests_there_are() {
+        let spawned = |count: u64| {
+            let dir = init_repo();
+            for number in 1..=count {
+                let file = format!("f{number}.txt");
+                create_pr_ref(dir.path(), "main", number, &file, "x\n", "change");
+            }
+            let before = crate::engine::process::spawn_log::spawns_in(dir.path()).len();
+            let list = list_with_locked(dir.path(), &[]).expect("list_prs");
+            assert_eq!(list.total as u64, count);
+            crate::engine::process::spawn_log::spawns_in(dir.path()).len() - before
+        };
+        let (one, four) = (spawned(1), spawned(4));
+        assert!(one > 0, "the count sees no git at all");
+        // What a further pull request costs: its merge base, its commit, its
+        // files and its ancestors. A lookup per locked name made it 16.
+        assert!(
+            four - one <= 3 * 4,
+            "{one} git processes for one pull request, {four} for four"
+        );
+    }
+
+    #[test]
+    fn locked_branches_that_could_not_be_read_are_an_error_not_unlocked() {
+        let dir = init_repo();
+        let locked = build_locked_set(&[]);
+        assert!(read_locked_tips(dir.path(), &locked).is_ok());
+        let refused =
+            crate::engine::process::with_forced_deferral(|| read_locked_tips(dir.path(), &locked));
+        let message = refused.expect_err("nothing was read").into_message();
+        assert!(message.contains("deferred under load"), "{message}");
     }
 
     #[test]
