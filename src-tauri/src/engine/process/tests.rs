@@ -3487,6 +3487,42 @@ fn a_draining_observer_streams_without_the_run_buffering_the_output() {
     );
 }
 
+/// What arrives after the child exited reaches a draining observer once, and is
+/// not handed back as well: a caller that read both would count it twice.
+#[cfg(unix)]
+#[test]
+fn output_read_after_the_exit_reaches_a_draining_observer_once() {
+    #[derive(Default)]
+    struct Keeping(Vec<u8>);
+    impl ProcessObserver for Keeping {
+        fn output(&mut self, stream: OutputStream, bytes: &[u8]) {
+            if matches!(stream, OutputStream::Stdout) {
+                self.0.extend_from_slice(bytes);
+            }
+        }
+        fn drains_stdout(&self) -> bool {
+            true
+        }
+    }
+    let mut kept = Keeping::default();
+    let run = run_observed_with(
+        // The background writer holds the pipe open past the shell's own exit.
+        Command::new("sh").args(["-c", "(sleep 0.3; printf tail) & printf head-"]),
+        "sh",
+        RunOptions {
+            drain_grace: Duration::from_secs(20),
+            ..RunOptions::new(Duration::from_secs(30))
+        },
+        None,
+        1024,
+        &mut kept,
+    )
+    .expect("run");
+    assert!(run.success && run.incomplete.is_none());
+    assert_eq!(String::from_utf8_lossy(&kept.0), "head-tail");
+    assert_eq!(String::from_utf8_lossy(&run.stdout), "");
+}
+
 #[test]
 fn network_timeout_exceeds_default_and_is_30_minutes() {
     assert_eq!(NETWORK_TIMEOUT, Duration::from_secs(30 * 60));

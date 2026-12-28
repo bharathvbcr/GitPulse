@@ -1093,9 +1093,9 @@ pub(crate) trait ProcessObserver {
     /// producing a [`BoundedRun`].
     fn exited(&mut self, _facts: &ExitFacts) {}
     /// True when the observer keeps what it needs from stdout itself, so the
-    /// run need not retain it: each chunk is dropped once `output` has seen it
-    /// and the returned [`BoundedRun::stdout`] holds only the unseen tail
-    /// (empty in practice). The byte cap still applies to the stream as a
+    /// run need not retain it: each chunk is dropped once `output` has seen it,
+    /// the one read after the child exited included, so the returned
+    /// [`BoundedRun::stdout`] is empty. The byte cap still applies to the stream as a
     /// whole. For a reader of a long stream that wants a few bytes per record
     /// out of megabytes, which would otherwise be buffered whole.
     fn drains_stdout(&self) -> bool {
@@ -2077,6 +2077,10 @@ fn run_admitted_inner(
             },
     );
     observe_output(observer, &mut cursors, &stdout.bytes, &stderr.bytes);
+    if observer.drains_stdout() {
+        // Seen just now. Handed back as well, it would be read twice.
+        stdout.discard_observed();
+    }
     // A stdout we could not read to the end is not a shorter stdout:
     // every caller past this point parses what it is handed as the
     // whole answer. A broken read is a fault and fails the run; an
