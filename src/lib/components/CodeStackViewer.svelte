@@ -56,6 +56,7 @@
     createdPullRequest,
     fillStackTables,
     planStackPrChain,
+    returnToStartBranch,
     stackReadNote,
     upsertStackNavigationBody,
     type StackPrPlan,
@@ -243,6 +244,8 @@
     let pushedCount = 0;
     let retargetedCount = 0;
     const created = stackPrCreated;
+    const startBranch = $repoStore.currentBranch;
+    let switched = false;
 
     try {
       for (const item of plan.items) {
@@ -257,6 +260,7 @@
         if (item.action === "create" && !created.has(item.branch)) {
           submitProgress = `Creating PR for ${item.branch} → ${item.baseBranch}…`;
           if ($repoStore.currentBranch !== item.branch) {
+            switched = true;
             const outcome = await repoStore.checkoutBranch(item.branch);
             if (!outcome.ok) {
               throw new Error(`Failed to check out ${item.branch} before opening PR.`);
@@ -312,6 +316,15 @@
       invalidateGitHubContext(repoPath);
       submitError = reportPanelError("stack", err);
     } finally {
+      // Also after a failure part-way: the sync checked out branches of its own.
+      if (switched) {
+        const stranded = await returnToStartBranch(startBranch, {
+          isShown: () => repoStore.targetIsActive(target ?? null),
+          current: () => $repoStore.currentBranch,
+          checkout: (branch) => repoStore.checkoutBranch(branch),
+        });
+        if (stranded) submitError = [submitError, stranded].filter(Boolean).join(" ");
+      }
       submitSyncing = false;
       submitProgress = null;
     }
