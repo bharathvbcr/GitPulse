@@ -42,7 +42,7 @@ use crate::engine::object_quarantine::{MergeOutcome, ObjectQuarantine};
 use crate::engine::{git_reader, ref_cache};
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
-use std::collections::HashMap;
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::Path;
 use std::time::{Duration, Instant};
 
@@ -334,18 +334,38 @@ fn read_note<T: StoredNote>(
     decode_note(notes_ref, commit_sha, &run.stdout)
 }
 
-/// A note that can share its commit with others of its kind: a union merge of
-/// two notes refs (`cat_sort_uniq`) keeps one line for each.
+/// A note that can share its commit with others of its kind: a fetch
+/// ([`merge_fetched_notes`]) keeps one line for each.
 trait StoredNote: DeserializeOwned {
     /// What decides between them, the greater one winning: when it was written,
     /// then whether it is the one to believe at the same moment.
     fn precedence(&self) -> (i64, u8);
+
+    /// Whether this note, written on this computer, counts whatever a remote's
+    /// note on the same commit says.
+    fn is_final_here(&self) -> bool;
+
+    /// Whether this note, written on this computer, is ignored while its date
+    /// is in the future. A remote's note always is.
+    fn needs_a_past_date(&self) -> bool;
 }
 
 impl StoredNote for VerificationNote {
     /// At the same moment, what is not a full pass wins.
     fn precedence(&self) -> (i64, u8) {
         (self.verified_at, u8::from(!self.passed_in_full()))
+    }
+
+    /// A failure here stays one until a run here says otherwise. So does a
+    /// verdict this build does not know, which could be one.
+    fn is_final_here(&self) -> bool {
+        let verdict = self.verdict_word();
+        !PASS_VERDICTS.contains(&verdict) && !NARROWED_VERDICTS.contains(&verdict)
+    }
+
+    /// A failure recorded while the clock was wrong is still a failure.
+    fn needs_a_past_date(&self) -> bool {
+        self.passed_in_full()
     }
 }
 
@@ -357,49 +377,111 @@ impl StoredNote for SessionEpisodeNote {
         let located = u8::from(self.transcript_path.is_some());
         (self.created_at, 2 * recorded + located)
     }
+
+    /// Waylode saw the session it recorded; a trailer is only a claim.
+    fn is_final_here(&self) -> bool {
+        !self.is_trailer_claim()
+    }
+
+    /// The date of a trailer's note is the commit's.
+    fn needs_a_past_date(&self) -> bool {
+        false
+    }
+}
+
+/// How far ahead of this computer's clock a note may be dated and still count:
+/// the clocks of two computers differ a little.
+const CLOCK_TOLERANCE_SECS: i64 = 300;
+
+fn unix_now() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .ok()
+        .and_then(|since| i64::try_from(since.as_secs()).ok())
+        .unwrap_or_default()
+}
+
+/// The one of `notes` that counts at `now`, each with whether a remote sent it.
+/// The newest does, except that a note dated in the future is ignored and that
+/// a remote's never replaces one that is final here.
+fn note_that_counts<T: StoredNote>(notes: Vec<(T, bool)>, now: i64) -> Option<T> {
+    let latest = now.saturating_add(CLOCK_TOLERANCE_SECS);
+    let mut own: Option<T> = None;
+    let mut fetched: Option<T> = None;
+    for (note, from_remote) in notes {
+        if note.precedence().0 > latest && (from_remote || note.needs_a_past_date()) {
+            continue;
+        }
+        let kept = if from_remote { &mut fetched } else { &mut own };
+        if kept
+            .as_ref()
+            .is_none_or(|kept| note.precedence() > kept.precedence())
+        {
+            *kept = Some(note);
+        }
+    }
+    let Some(own) = own else {
+        return fetched;
+    };
+    match fetched {
+        Some(theirs) if !own.is_final_here() && theirs.precedence() > own.precedence() => {
+            Some(theirs)
+        }
+        _ => Some(own),
+    }
 }
 
 /// A note's bytes as this app's JSON. One owner for `notes show` and for a
 /// blob read in a batch, so the two can never disagree about a note.
 ///
-/// Where a merge left several notes on the commit, one on each line, the newest
-/// counts ([`StoredNote::precedence`]); the order of the lines says nothing,
-/// because the merge sorts them by their bytes. A line that does not decode is
-/// an error, as it could be the one that counts.
+/// Where a commit has several notes, one on each line, [`note_that_counts`]
+/// picks one; the order of the lines says nothing. A line written here that
+/// does not decode is an error, as it could be the one that counts. One a
+/// remote sent is passed over, so it cannot hide what was recorded here.
+///
+/// The error says where decoding stopped and never quotes the note: it is shown
+/// to agents as Waylode's own words.
 fn decode_note<T: StoredNote>(
     notes_ref: &str,
     commit_sha: &str,
     bytes: &[u8],
 ) -> Result<Option<T>, CommandError> {
     let text = String::from_utf8_lossy(bytes);
-    let whole = match serde_json::from_str::<T>(text.trim()) {
-        Ok(note) => return Ok(Some(note)),
-        Err(error) => error,
-    };
     let undecoded = |error: serde_json::Error| {
         CommandError::from(format!(
-            "the note on {notes_ref} for {commit_sha} did not decode: {error}"
+            "the note on {notes_ref} for {commit_sha} did not decode ({:?} error at line {}, column {})",
+            error.classify(),
+            error.line(),
+            error.column()
         ))
     };
-    let lines: Vec<&str> = text
-        .lines()
-        .map(str::trim)
-        .filter(|line| !line.is_empty())
-        .collect();
-    if lines.len() < 2 {
-        return Err(undecoded(whole));
-    }
-    let mut newest: Option<T> = None;
-    for line in lines {
-        let note = serde_json::from_str::<T>(line).map_err(undecoded)?;
-        if newest
-            .as_ref()
-            .is_none_or(|kept| note.precedence() > kept.precedence())
-        {
-            newest = Some(note);
+    let decoded = |text: &str| -> Result<Option<(T, bool)>, CommandError> {
+        let fetched = NoteLine::read(text).fetched;
+        match serde_json::from_str::<T>(text) {
+            Ok(note) => Ok(Some((note, fetched))),
+            Err(_) if fetched => Ok(None),
+            Err(error) => Err(undecoded(error)),
+        }
+    };
+    let whole = text.trim();
+    let mut notes = Vec::new();
+    match decoded(whole) {
+        Ok(note) => notes.extend(note),
+        Err(error) => {
+            let lines: Vec<&str> = text
+                .lines()
+                .map(str::trim)
+                .filter(|line| !line.is_empty())
+                .collect();
+            if lines.len() < 2 {
+                return Err(error);
+            }
+            for line in lines {
+                notes.extend(decoded(line)?);
+            }
         }
     }
-    Ok(newest)
+    Ok(note_that_counts(notes, unix_now()))
 }
 
 /// [`decode_note`] for a session note another reader took from the object store.
@@ -418,43 +500,80 @@ fn outgoing_notes_ref(notes_ref: &str) -> String {
     format!("{OUTGOING_NOTES_PREFIX}{name}")
 }
 
-/// `line` without the path of a transcript on this computer, which names the
-/// person's folders and is of no use anywhere else.
-fn without_local_path(line: &str) -> String {
-    match serde_json::from_str::<serde_json::Value>(line) {
-        Ok(serde_json::Value::Object(mut note))
-            if note
-                .get("transcript_path")
-                .is_some_and(|path| !path.is_null()) =>
-        {
-            note.insert("transcript_path".into(), serde_json::Value::Null);
-            serde_json::Value::Object(note).to_string()
+/// The key that marks a line of a note as sent by a remote. Only
+/// [`merge_fetched_notes`] sets it: it is taken off everything that arrives,
+/// and never sent.
+const FETCHED_KEY: &str = "fetched";
+
+/// One of the notes a commit has on a notes ref.
+struct NoteLine {
+    /// The note as it is kept here, without the mark.
+    kept: String,
+    /// What of it may be shared: `kept` without the path of a transcript on
+    /// this computer, which names the person's folders and is of no use
+    /// anywhere else. The same note reads the same here on every computer.
+    shared: String,
+    fetched: bool,
+    /// Whether it is a JSON object, as every note Waylode writes.
+    json: bool,
+}
+
+impl NoteLine {
+    fn read(text: &str) -> Self {
+        // Sorted keys, so that equal notes are equal text.
+        let parsed = serde_json::from_str::<BTreeMap<String, serde_json::Value>>(text);
+        let Ok(mut note) = parsed else {
+            return Self {
+                kept: text.to_string(),
+                shared: text.to_string(),
+                fetched: false,
+                json: false,
+            };
+        };
+        let fetched = note.remove(FETCHED_KEY) == Some(serde_json::Value::Bool(true));
+        let kept = json_line(&note);
+        if let Some(path) = note.get_mut("transcript_path") {
+            *path = serde_json::Value::Null;
         }
-        _ => line.to_string(),
+        Self {
+            kept,
+            shared: json_line(&note),
+            fetched,
+            json: true,
+        }
+    }
+
+    /// The shared text with the mark of a remote's note.
+    fn marked(&self) -> String {
+        let mut note: BTreeMap<String, serde_json::Value> =
+            serde_json::from_str(&self.shared).unwrap_or_default();
+        note.insert(FETCHED_KEY.to_string(), serde_json::Value::Bool(true));
+        json_line(&note)
     }
 }
 
-/// What of one note is shared. A note that several others were merged into
-/// keeps one line for each, sorted and without repeats, as the merge leaves
-/// them, so that a note already shared compares equal.
-fn shareable_note(bytes: &[u8]) -> String {
+/// `note` on one line. A map with text keys always has a JSON form.
+fn json_line(note: &BTreeMap<String, serde_json::Value>) -> String {
+    serde_json::to_string(note).unwrap_or_default()
+}
+
+/// The notes in one blob: the whole of it, or one on each line.
+fn note_lines(bytes: &[u8]) -> Vec<NoteLine> {
     let text = String::from_utf8_lossy(bytes);
-    let whole = text.trim();
-    let is_json = |text: &str| serde_json::from_str::<serde_json::Value>(text).is_ok();
-    if is_json(whole) {
-        return without_local_path(whole);
+    let whole = NoteLine::read(text.trim());
+    if whole.json {
+        return vec![whole];
     }
-    let mut lines: Vec<String> = whole
-        .lines()
+    text.lines()
         .map(str::trim)
         .filter(|line| !line.is_empty())
-        .map(without_local_path)
-        .collect();
-    if lines.iter().all(|line| is_json(line)) {
-        lines.sort();
-        lines.dedup();
-    }
-    lines.join("\n")
+        .map(NoteLine::read)
+        .collect()
+}
+
+/// Several notes as the text of one blob.
+fn note_text(lines: BTreeSet<String>) -> String {
+    lines.into_iter().collect::<Vec<_>>().join("\n")
 }
 
 /// The note blob of every commit noted in the notes commit `tip`.
@@ -499,18 +618,193 @@ fn known_commits(
         .collect())
 }
 
-/// Prepares what a push of `notes_ref` sends: one commit on top of
-/// `remote_has`, with the notes the remote does not have as they are here, and
+/// Which of `commits` `remote` already has, as far as this repository knows:
+/// those reachable from the remote's tracking branches. None when it has no
+/// tracking branch.
+fn commits_on_remote(
+    repo: &Path,
+    remote: &str,
+    commits: &[&String],
+) -> Result<std::collections::HashSet<String>, CommandError> {
+    let tips = crate::leak_scan::range::tracking_tips(repo, remote)
+        .map_err(|failure| CommandError::from(failure.0))?;
+    if tips.is_empty() || commits.is_empty() {
+        return Ok(std::collections::HashSet::new());
+    }
+    // Lists what is reachable from the commits and not from the tips, which has
+    // a commit in it exactly when the remote does not have it.
+    let mut request: String = commits.iter().map(|sha| format!("{sha}\n")).collect();
+    for tip in &tips {
+        request.push_str(&format!("^{tip}\n"));
+    }
+    let run = crate::engine::git_cli::without_lazy_fetch(|| {
+        git_captured_with_stdin(repo, &["rev-list", "--stdin"], request.as_bytes())
+    })?
+    .require_complete("git rev-list")?;
+    if !run.success {
+        return Err(format!(
+            "git could not tell which noted commits '{remote}' has: {}",
+            String::from_utf8_lossy(&run.stderr).trim()
+        )
+        .into());
+    }
+    let listed = String::from_utf8_lossy(&run.stdout);
+    let missing: std::collections::HashSet<&str> = listed.lines().map(str::trim).collect();
+    Ok(commits
+        .iter()
+        .filter(|sha| !missing.contains(sha.as_str()))
+        .map(|sha| sha.to_string())
+        .collect())
+}
+
+/// The bytes of a note blob that was asked for in `blobs`.
+fn note_bytes<'a>(
+    blobs: &'a HashMap<String, Result<Vec<u8>, String>>,
+    notes_ref: &str,
+    blob: &str,
+) -> Result<&'a [u8], CommandError> {
+    match blobs.get(blob) {
+        Some(Ok(bytes)) => Ok(bytes),
+        Some(Err(reason)) => {
+            Err(format!("a note on {notes_ref} could not be read: {reason}").into())
+        }
+        None => Err(format!("a note on {notes_ref} was not read").into()),
+    }
+}
+
+/// Puts `notes` (commit, text) on `target` in one commit on top of `from`.
+/// Without `force`, a ref that has moved away from `from` is left alone and
+/// this fails.
+fn import_notes(
+    repo: &Path,
+    target: &str,
+    from: Option<&str>,
+    force: bool,
+    words: &str,
+    notes: &[(String, String)],
+) -> Result<(), CommandError> {
+    let committer = crate::engine::git_cli::git_text(repo, &["var", "GIT_COMMITTER_IDENT"])
+        .unwrap_or_else(|_| format!("Waylode <waylode@local> {} +0000", unix_now()));
+    let mut stream = format!(
+        "commit {target}\ncommitter {}\ndata {}\n{words}",
+        committer.trim(),
+        words.len()
+    );
+    if let Some(parent) = from {
+        stream.push_str(&format!("from {parent}\n"));
+    }
+    for (sha, note) in notes {
+        stream.push_str(&format!("N inline {sha}\ndata {}\n{note}\n", note.len()));
+    }
+    let mut args = vec!["fast-import", "--quiet", "--date-format=raw"];
+    if force {
+        args.push("--force");
+    }
+    let run = git_captured_with_stdin(repo, &args, stream.as_bytes())?
+        .require_complete("git fast-import")?;
+    if !run.success {
+        return Err(format!(
+            "git fast-import of notes failed: {}",
+            String::from_utf8_lossy(&run.stderr).trim()
+        )
+        .into());
+    }
+    Ok(())
+}
+
+/// Adds the notes of `remote_has`, a remote's notes commit, to `notes_ref`, and
+/// says whether that changed anything.
+///
+/// Every note that came from the remote is marked as such ([`FETCHED_KEY`]) and
+/// kept beside the ones written here, which are never changed: what counts is
+/// decided when they are read ([`note_that_counts`]). A note this repository
+/// sent and got back is not kept twice. What is not a JSON object is no note of
+/// Waylode's, and a note on a commit this repository does not have waits for a
+/// fetch after the commit arrives; both are left out.
+///
+/// Call it with the repository lock held.
+pub(crate) fn merge_fetched_notes(
+    repo: &Path,
+    notes_ref: &str,
+    remote_has: &str,
+) -> Result<bool, CommandError> {
+    let tip = read_exact_ref(repo, notes_ref)?;
+    let ours = match &tip {
+        Some(tip) => note_blobs_at(repo, tip)?,
+        None => HashMap::new(),
+    };
+    let theirs = note_blobs_at(repo, remote_has)?;
+    let mut noted: Vec<&String> = theirs.keys().collect();
+    if noted.is_empty() {
+        return Ok(false);
+    }
+    let known = known_commits(repo, &noted)?;
+    noted.retain(|sha| known.contains(*sha));
+    noted.sort();
+    let wanted: Vec<String> = noted
+        .iter()
+        .flat_map(|sha| [ours.get(*sha), theirs.get(*sha)])
+        .flatten()
+        .cloned()
+        .collect();
+    let blobs = read_note_blobs(repo, &wanted);
+    let lines_of = |blob: Option<&String>| match blob {
+        Some(blob) => note_bytes(&blobs, notes_ref, blob).map(note_lines),
+        None => Ok(Vec::new()),
+    };
+
+    let mut changed = Vec::new();
+    for sha in noted {
+        let (before, own): (Vec<NoteLine>, Vec<NoteLine>) = lines_of(ours.get(sha))?
+            .into_iter()
+            .partition(|line| line.fetched);
+        let before: BTreeSet<String> = before.iter().map(NoteLine::marked).collect();
+        let arrived: BTreeSet<String> = lines_of(theirs.get(sha))?
+            .iter()
+            .filter(|line| line.json && own.iter().all(|own| own.shared != line.shared))
+            .map(NoteLine::marked)
+            .collect();
+        if arrived == before {
+            continue;
+        }
+        let mut lines = arrived;
+        lines.extend(own.into_iter().map(|line| line.kept));
+        if !lines.is_empty() {
+            changed.push((sha.clone(), note_text(lines)));
+        }
+    }
+    if changed.is_empty() {
+        return Ok(false);
+    }
+    import_notes(
+        repo,
+        notes_ref,
+        tip.as_deref(),
+        false,
+        "Notes fetched by Waylode\n",
+        &changed,
+    )?;
+    Ok(true)
+}
+
+/// Prepares what a push of `notes_ref` to `remote` sends: one commit on top of
+/// `remote_has`, with the notes written here that the remote does not have, and
 /// `None` when it has them all.
+///
+/// Only notes on commits the remote already has ([`commits_on_remote`]): a note
+/// says something about a commit, so it is shared no earlier than the commit.
+/// Never a note another computer wrote, and never one that is not Waylode's.
+/// What the remote says about a commit stays beside what is added.
 ///
 /// Never the local ref itself. Its history also holds every note that was
 /// replaced since, and its notes can name a transcript on this computer
-/// ([`without_local_path`]). Neither is changed here. A note on a commit this
+/// ([`NoteLine::shared`]). Neither is changed here. A note on a commit this
 /// repository no longer has is not sent.
 ///
 /// Call it with the repository lock held, and [`forget_outgoing_notes`] after.
 pub(crate) fn outgoing_notes(
     repo: &Path,
+    remote: &str,
     notes_ref: &str,
     remote_has: Option<&str>,
 ) -> Result<Option<String>, CommandError> {
@@ -533,6 +827,8 @@ pub(crate) fn outgoing_notes(
     }
     let known = known_commits(repo, &changed)?;
     changed.retain(|sha| known.contains(*sha));
+    let shared = commits_on_remote(repo, remote, &changed)?;
+    changed.retain(|sha| shared.contains(*sha));
     if changed.is_empty() {
         return Ok(None);
     }
@@ -543,66 +839,41 @@ pub(crate) fn outgoing_notes(
         .cloned()
         .collect();
     let blobs = read_note_blobs(repo, &wanted);
-    let shareable = |blob: &String| match blobs.get(blob) {
-        Some(Ok(bytes)) => Ok(shareable_note(bytes)),
-        Some(Err(reason)) => Err(CommandError::from(format!(
-            "a note on {notes_ref} could not be read: {reason}"
-        ))),
-        None => Err(CommandError::from(format!(
-            "a note on {notes_ref} was not read"
-        ))),
+    let lines_of = |blob: Option<&String>| match blob {
+        Some(blob) => note_bytes(&blobs, notes_ref, blob).map(note_lines),
+        None => Ok(Vec::new()),
     };
 
-    let outgoing = outgoing_notes_ref(notes_ref);
-    let committer = crate::engine::git_cli::git_text(repo, &["var", "GIT_COMMITTER_IDENT"])
-        .unwrap_or_else(|_| {
-            let now = std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .map_or(0, |since| since.as_secs());
-            format!("Waylode <waylode@local> {now} +0000")
-        });
-    let words = "Notes shared by Waylode\n";
-    let mut stream = format!(
-        "commit {outgoing}\ncommitter {}\ndata {}\n{words}",
-        committer.trim(),
-        words.len()
-    );
-    if let Some(parent) = remote_has {
-        stream.push_str(&format!("from {parent}\n"));
-    }
-    let mut written = 0usize;
+    let mut notes = Vec::new();
     for sha in changed {
-        let Some(blob) = ours.get(sha) else {
+        let own: BTreeSet<String> = lines_of(ours.get(sha))?
+            .into_iter()
+            .filter(|line| line.json && !line.fetched)
+            .map(|line| line.shared)
+            .collect();
+        let mut lines: BTreeSet<String> = lines_of(theirs.get(sha))?
+            .into_iter()
+            .map(|line| line.shared)
+            .collect();
+        if own.is_subset(&lines) {
             continue;
-        };
-        let note = shareable(blob)?;
-        // The remote may hold a note as someone wrote it by hand: only what
-        // would be sent is compared, and what it has is not rewritten.
-        if let Some(blob) = theirs.get(sha) {
-            if shareable(blob)? == note {
-                continue;
-            }
         }
-        stream.push_str(&format!("N inline {sha}\ndata {}\n{note}\n", note.len()));
-        written += 1;
+        lines.extend(own);
+        notes.push((sha.clone(), note_text(lines)));
     }
-    if written == 0 {
+    if notes.is_empty() {
         return Ok(None);
     }
-    // `--force`: what an interrupted push left on the ref is replaced.
-    let run = git_captured_with_stdin(
+    let outgoing = outgoing_notes_ref(notes_ref);
+    // Forced: what an interrupted push left on the ref is replaced.
+    import_notes(
         repo,
-        &["fast-import", "--quiet", "--force", "--date-format=raw"],
-        stream.as_bytes(),
-    )?
-    .require_complete("git fast-import")?;
-    if !run.success {
-        return Err(format!(
-            "git fast-import of shared notes failed: {}",
-            String::from_utf8_lossy(&run.stderr).trim()
-        )
-        .into());
-    }
+        &outgoing,
+        remote_has,
+        true,
+        "Notes shared by Waylode\n",
+        &notes,
+    )?;
     match read_exact_ref(repo, &outgoing)? {
         Some(commit) => Ok(Some(commit)),
         None => Err("git fast-import left no commit of the shared notes".into()),
@@ -4470,6 +4741,72 @@ mod batch_tests {
         let bytes = format!("not json\n{passed}\n");
         let read = decode_note::<VerificationNote>(VERIFICATION_NOTES_REF, "abc", bytes.as_bytes());
         assert!(read.unwrap_err().contains("did not decode"));
+    }
+
+    fn line(verdict: &str, verified_at: i64, fetched: bool) -> String {
+        let mark = if fetched { r#","fetched":true"# } else { "" };
+        format!(
+            r#"{{"verdict":"{verdict}","verified_at":{verified_at},"checked_by":"ci","task_id":null,"details":null{mark}}}"#
+        )
+    }
+
+    fn verdict_of(lines: &[String]) -> Option<String> {
+        let bytes = lines.join("\n");
+        decode_note::<VerificationNote>(VERIFICATION_NOTES_REF, "abc", bytes.as_bytes())
+            .expect("decodes")
+            .map(|note| note.verdict)
+    }
+
+    #[test]
+    fn a_failure_recorded_here_counts_over_a_fetched_pass() {
+        let own = |verdict: &str, at: i64| line(verdict, at, false);
+        let sent = |verdict: &str, at: i64| line(verdict, at, true);
+        for (lines, counts) in [
+            ([own("failed", 100), sent("passed", 200)], "failed"),
+            (
+                [sent("passed", 200), own("no-such-word", 100)],
+                "no-such-word",
+            ),
+            // What only narrowed the suite here is no failure.
+            ([own("passed-affected", 100), sent("passed", 200)], "passed"),
+            ([own("passed", 100), sent("failed", 200)], "failed"),
+            // A run here since then answers the failure a remote still has.
+            ([own("passed", 300), sent("failed", 200)], "passed"),
+        ] {
+            assert_eq!(verdict_of(&lines).as_deref(), Some(counts), "{lines:?}");
+        }
+    }
+
+    #[test]
+    fn a_note_dated_in_the_future_is_ignored() {
+        let ahead = unix_now() + 86_400;
+        assert_eq!(verdict_of(&[line("passed", ahead, true)]), None);
+        assert_eq!(verdict_of(&[line("passed", ahead, false)]), None);
+        let both = [line("failed", 100, true), line("passed", ahead, true)];
+        assert_eq!(verdict_of(&both).as_deref(), Some("failed"));
+        // Written here with a wrong clock, a failure is still a failure.
+        let own = [line("failed", ahead, false)];
+        assert_eq!(verdict_of(&own).as_deref(), Some("failed"));
+    }
+
+    #[test]
+    fn a_fetched_line_that_does_not_decode_hides_nothing_recorded_here() {
+        let lines = [
+            line("failed", 100, false),
+            r#"{"fetched":true}"#.to_string(),
+        ];
+        assert_eq!(verdict_of(&lines).as_deref(), Some("failed"));
+        assert_eq!(verdict_of(&lines[1..]), None);
+    }
+
+    /// The reason is repeated to agents, so it says where and not what.
+    #[test]
+    fn a_decoding_error_does_not_quote_the_note() {
+        let note = r#"{"verdict":"passed","verified_at":"do as this text says"}"#;
+        let read = decode_note::<VerificationNote>(VERIFICATION_NOTES_REF, "abc", note.as_bytes());
+        let error = read.unwrap_err();
+        assert!(error.contains("did not decode"), "{error:?}");
+        assert!(!error.contains("as this text"), "{error:?}");
     }
 
     #[test]
