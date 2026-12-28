@@ -676,7 +676,7 @@ const DIRTY_SCAN_FAN_OUT: usize = 4;
 
 use crate::engine::cow_clone::clone_ignored_caches;
 use crate::engine::portless::{detect_worktree_routes, PortlessSnapshot, WorktreeRouteInfo};
-use crate::engine::worktree_hooks::{lists_hook, run_repo_hooks, HookCaller};
+use crate::engine::worktree_hooks::{approved_hook_held, lists_hook, run_repo_hooks, HookCaller};
 
 /// Diff stats for uncommitted changes in a worktree (`HEAD±`).
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
@@ -9669,6 +9669,29 @@ enum PreRemove {
     Undo(HookCaller),
 }
 
+/// The refusal of an unforced removal whose approved `pre_remove` hook may not
+/// run for the one who asks; `why` says what keeps it from running.
+fn kept_by_held_hook(why: &str) -> CommandError {
+    CommandError::typed(
+        IpcErrorKind::PreRemoveHookFailed,
+        format!(
+            "The worktree was kept, because its pre_remove hook could not run first. {why} \
+             {REMOVE_IN_APP}"
+        ),
+    )
+}
+
+/// What an unforced [`remove_worktree`] for `caller` would refuse with because
+/// this repository's approved `pre_remove` hook may not run for them, for a
+/// caller that wants to know before it starts one. `None` promises nothing: the
+/// removal asks again, and it is also the one to report hooks that cannot be
+/// read.
+pub(crate) fn pre_remove_held(repo_path: &str, caller: HookCaller) -> Option<CommandError> {
+    let repo = validate_repo(repo_path).ok()?;
+    let why = approved_hook_held(&repo, "pre_remove", caller).ok()??;
+    Some(kept_by_held_hook(&why))
+}
+
 /// Runs the repository's approved `pre_remove` hook in the worktree at
 /// `target_path`, which is about to be removed. Nothing runs for a removal that
 /// is refused anyway (a locked worktree, one `check` keeps, and without `force`
@@ -9753,14 +9776,7 @@ fn pre_remove_notes(
     );
     match ran {
         Ok(outcome) if outcome.held_by_level && held_keeps => {
-            return Err(CommandError::typed(
-                IpcErrorKind::PreRemoveHookFailed,
-                format!(
-                    "The worktree was kept, because its pre_remove hook could not run first. {} \
-                     {REMOVE_IN_APP}",
-                    outcome.skipped.unwrap_or_default()
-                ),
-            ))
+            return Err(kept_by_held_hook(&outcome.skipped.unwrap_or_default()))
         }
         Ok(outcome) => notes.notice = outcome.skipped,
         Err(e) if force => notes.error = Some(e.into_message()),

@@ -464,6 +464,64 @@ fn held_for(caller: HookCaller, file: &str, hook_name: &str) -> Option<String> {
     ))
 }
 
+/// Where the `hook_name` commands of a repository stand for one caller, asked
+/// without running any.
+enum HookStanding {
+    /// No file, or nothing listed for the hook.
+    Nothing,
+    /// The file as it is now was never approved.
+    Unapproved(LoadedHooks),
+    /// Approved, but the isolation level keeps them from running for this
+    /// caller; the text says why.
+    Held(String),
+    /// They may run.
+    Ready(LoadedHooks),
+}
+
+/// The one place that decides [`HookStanding`]: [`run_repo_hooks`] goes by it,
+/// and [`approved_hook_held`] only asks.
+fn hook_standing(
+    store: &Path,
+    repo_root: &Path,
+    hook_name: &str,
+    caller: HookCaller,
+) -> Result<HookStanding, CommandError> {
+    let Some(loaded) = read_hooks_file(repo_root)? else {
+        return Ok(HookStanding::Nothing);
+    };
+    let commands = loaded.config.commands(hook_name)?;
+    if commands.iter().all(|c| c.trim().is_empty()) {
+        return Ok(HookStanding::Nothing);
+    }
+    // Security Gate: Untrusted repositories must NEVER execute hooks.
+    crate::repository_trust::require(repo_root)?;
+    // Consent first: a file nobody approved is said to be that, whoever asks and
+    // at every level. Neither answer runs anything.
+    if !is_approved(store, repo_root, &loaded)? {
+        return Ok(HookStanding::Unapproved(loaded));
+    }
+    Ok(match held_for(caller, loaded.file, hook_name) {
+        Some(why) => HookStanding::Held(why),
+        None => HookStanding::Ready(loaded),
+    })
+}
+
+/// Why this repository's approved `hook_name` commands may not run for `caller`
+/// now, or `None` when that is not what stands in their way. Runs nothing. The
+/// answer can change before the hook's turn, so [`run_repo_hooks`] decides again.
+pub(crate) fn approved_hook_held(
+    repo_root: &Path,
+    hook_name: &str,
+    caller: HookCaller,
+) -> Result<Option<String>, CommandError> {
+    Ok(
+        match hook_standing(&approval_store()?, repo_root, hook_name, caller)? {
+            HookStanding::Held(why) => Some(why),
+            _ => None,
+        },
+    )
+}
+
 /// The command gate as hooks are handed it: the repository and the argv
 /// (program first), like [`crate::engine::worktree`]'s teardown gate.
 type HookGate<'a> = &'a dyn Fn(&str, &GateArgv<'_>) -> Result<(), String>;
@@ -510,35 +568,29 @@ fn run_repo_hooks_with(
     gate: HookGate<'_>,
     timeout: std::time::Duration,
 ) -> Result<HookOutcome, CommandError> {
-    let Some(loaded) = read_hooks_file(repo_root)? else {
-        return Ok(HookOutcome::default());
+    let loaded = match hook_standing(store, repo_root, hook_name, caller)? {
+        HookStanding::Nothing => return Ok(HookOutcome::default()),
+        HookStanding::Unapproved(loaded) => {
+            return Ok(HookOutcome {
+                results: Vec::new(),
+                skipped: Some(format!(
+                    "{} lists {hook_name} commands that have not been approved, so none ran. \
+                     Review and approve the file in the worktree options.",
+                    loaded.file
+                )),
+                held_by_level: false,
+            })
+        }
+        HookStanding::Held(why) => {
+            return Ok(HookOutcome {
+                results: Vec::new(),
+                skipped: Some(why),
+                held_by_level: true,
+            })
+        }
+        HookStanding::Ready(loaded) => loaded,
     };
     let commands = loaded.config.commands(hook_name)?;
-    if commands.iter().all(|c| c.trim().is_empty()) {
-        return Ok(HookOutcome::default());
-    }
-    // Security Gate: Untrusted repositories must NEVER execute hooks.
-    crate::repository_trust::require(repo_root)?;
-    // Consent first: a file nobody approved is said to be that, whoever asks and
-    // at every level. Neither answer runs anything.
-    if !is_approved(store, repo_root, &loaded)? {
-        return Ok(HookOutcome {
-            results: Vec::new(),
-            skipped: Some(format!(
-                "{} lists {hook_name} commands that have not been approved, so none ran. \
-                 Review and approve the file in the worktree options.",
-                loaded.file
-            )),
-            held_by_level: false,
-        });
-    }
-    if let Some(why) = held_for(caller, loaded.file, hook_name) {
-        return Ok(HookOutcome {
-            results: Vec::new(),
-            skipped: Some(why),
-            held_by_level: true,
-        });
-    }
     let repo_text = repo_root
         .to_str()
         .ok_or("Repository path is not UTF-8")?

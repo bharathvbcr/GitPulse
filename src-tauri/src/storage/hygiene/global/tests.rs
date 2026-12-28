@@ -3023,6 +3023,19 @@ fn the_prune_scope_removes_only_a_stale_worktree_and_never_forces() {
     );
 }
 
+/// Lists a `pre_remove` hook in `repo` that leaves the file `ran`. Returns the
+/// hooks file's text, for approving it.
+#[cfg(unix)]
+fn list_pre_remove_hook(repo: &Path, ran: &Path) -> String {
+    let hooks =
+        serde_json::json!({"worktree": {"pre_remove": [format!("touch {}", ran.display())]}})
+            .to_string();
+    fs::create_dir_all(repo.join(".gitpulse")).unwrap();
+    fs::write(repo.join(".gitpulse/hooks.json"), &hooks).unwrap();
+    fs::write(repo.join(".git/info/exclude"), ".gitpulse/\n").unwrap();
+    hooks
+}
+
 /// The cleaner removes worktrees with nobody asking, so their approved
 /// `pre_remove` hook runs only at the native level. Where it may not run, the
 /// worktree stays; the run's row says what happened to the hook either way.
@@ -3047,12 +3060,7 @@ fn the_prune_scope_runs_a_pre_remove_hook_only_at_the_native_level() {
         let cleaner = Arc::new(service);
         let (repo, stale) = worktree_with_cargo_target(&root);
         let ran = root.join("torn-down");
-        let hooks =
-            serde_json::json!({"worktree": {"pre_remove": [format!("touch {}", ran.display())]}})
-                .to_string();
-        fs::create_dir_all(repo.join(".gitpulse")).unwrap();
-        fs::write(repo.join(".gitpulse/hooks.json"), &hooks).unwrap();
-        fs::write(repo.join(".git/info/exclude"), ".gitpulse/\n").unwrap();
+        let hooks = list_pre_remove_hook(&repo, &ran);
         if approved {
             crate::engine::approve_worktree_hooks(&repo, &hooks).unwrap();
         }
@@ -3087,6 +3095,141 @@ fn the_prune_scope_runs_a_pre_remove_hook_only_at_the_native_level() {
             "{level} {approved}: {row:?}"
         );
     }
+}
+
+/// A worktree kept for its `pre_remove` hook is not an attempted removal: with
+/// as many of them in front as a run has targets, the one behind them is still
+/// removed, and each kept one is listed with its reason.
+#[cfg(unix)]
+#[test]
+fn worktrees_kept_for_their_pre_remove_hook_do_not_use_up_the_target_count() {
+    let _serial = crate::storage::hygiene::tests::serial();
+    let harness = crate::harness::sidecar::test_serial();
+    let _no_harness = crate::harness::sidecar::bind_no_binary(&harness);
+    let (temp, _old, root) = fixture();
+    let mut service = Cleaner::new(
+        crate::engine::process::canonicalize_plain(temp.path())
+            .unwrap()
+            .join("held-state"),
+    );
+    service.activity_override = Some(|_| Ok(()));
+    let cleaner = Arc::new(service);
+    let ran = root.join("torn-down");
+    let held: Vec<_> = ["a-held", "b-held"]
+        .iter()
+        .map(|name| {
+            let (repo, stale) = worktree_with_cargo_target(&root.join(name));
+            let hooks = list_pre_remove_hook(&repo, &ran);
+            crate::engine::approve_worktree_hooks(&repo, &hooks).unwrap();
+            stale
+        })
+        .collect();
+    let (_, free) = worktree_with_cargo_target(&root.join("c-free"));
+    // Larger trees sort first, then by path, so both kept worktrees come before
+    // this one.
+    let blob = free.join("target/debug/blob.bin");
+    fs::write(&blob, "small").unwrap();
+    set_old(&blob);
+    let mut c = config(&cleaner, &root);
+    c.max_targets = held.len() as u32;
+    c.scopes = super::ReclaimScopes {
+        prune_worktrees: true,
+        ..super::ReclaimScopes::none()
+    };
+    cleaner.save(c).unwrap();
+    let offered: Vec<_> = cleaner
+        .inventory()
+        .unwrap()
+        .candidates
+        .into_iter()
+        .filter(|c| c.scope == "prune-worktree")
+        .map(|c| std::path::PathBuf::from(c.path))
+        .collect();
+    assert_eq!(offered.len(), 3, "{offered:?}");
+    assert_eq!(offered.last(), Some(&free), "{offered:?}");
+    let saved = cleaner.state().unwrap().config;
+
+    let _policy = crate::isolation::effective::SavedPolicyForTest::posture("contained");
+    let run = run_now(&cleaner, &saved, "held-run");
+
+    assert!(!free.exists(), "{run:?}");
+    assert!(!ran.exists(), "{run:?}");
+    for stale in &held {
+        assert!(stale.is_dir(), "{run:?}");
+        let row = run
+            .items
+            .iter()
+            .find(|row| Path::new(&row.path) == stale)
+            .expect("a row for the kept worktree");
+        assert_eq!(row.status, "skipped", "{row:?}");
+        assert!(
+            row.message.contains("pre_remove") && row.message.contains("contained"),
+            "{row:?}"
+        );
+    }
+    assert!(
+        !run.issues.iter().any(|i| i.contains("Run limit reached")),
+        "{run:?}"
+    );
+}
+
+/// The level can change after the run has asked about the hook. The removal
+/// asks again, so the worktree stays all the same.
+#[cfg(unix)]
+#[test]
+fn a_level_that_changes_before_the_removal_still_keeps_the_worktree() {
+    use crate::isolation::effective::SavedPolicyForTest;
+    let _serial = crate::storage::hygiene::tests::serial();
+    let harness = crate::harness::sidecar::test_serial();
+    let _no_harness = crate::harness::sidecar::bind_no_binary(&harness);
+    let (temp, _old, root) = fixture();
+    let mut service = Cleaner::new(
+        crate::engine::process::canonicalize_plain(temp.path())
+            .unwrap()
+            .join("level-change-state"),
+    );
+    service.activity_override = Some(|_| Ok(()));
+    let cleaner = Arc::new(service);
+    let (repo, stale) = worktree_with_cargo_target(&root);
+    let ran = root.join("torn-down");
+    let hooks = list_pre_remove_hook(&repo, &ran);
+    crate::engine::approve_worktree_hooks(&repo, &hooks).unwrap();
+    scoped(
+        &cleaner,
+        &root,
+        super::ReclaimScopes {
+            prune_worktrees: true,
+            ..super::ReclaimScopes::none()
+        },
+    );
+    cleaner.inventory().unwrap();
+    let saved = cleaner.state().unwrap().config;
+    cleaner
+        .cancel
+        .store(false, std::sync::atomic::Ordering::SeqCst);
+    let mut run = journaled_run(&cleaner, "level-change-run");
+    let _run_lock = cleaner.lock("run.lock").unwrap();
+    let _native = SavedPolicyForTest::posture("native");
+    let mut contained = None;
+    cleaner
+        .perform_with_gate(&saved, &mut run, |_, _, _| {
+            contained.get_or_insert_with(|| SavedPolicyForTest::posture("contained"));
+            Ok(())
+        })
+        .unwrap();
+
+    assert!(contained.is_some(), "the removal was started: {run:?}");
+    assert!(stale.is_dir() && !ran.exists(), "{run:?}");
+    let row = run
+        .items
+        .iter()
+        .find(|row| Path::new(&row.path) == stale)
+        .expect("a row for the worktree");
+    assert_eq!(row.status, "skipped", "{row:?}");
+    assert!(
+        row.message.contains("pre_remove") && row.message.contains("contained"),
+        "{row:?}"
+    );
 }
 
 /// Read-only: what the reclaim scopes WOULD offer in a real repository, with

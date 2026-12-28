@@ -477,6 +477,11 @@ pub struct CleanerCandidate {
 const SCOPE_REPOSITORY: &str = "repository";
 const SCOPE_WORKTREE_CACHE: &str = "worktree-cache";
 const SCOPE_PRUNE_WORKTREE: &str = "prune-worktree";
+/// Who a run removes stale worktrees for. A person switched the cleaner on, and
+/// may have started the run, but nobody asks for the one removal, and an agent
+/// can have left what a `pre_remove` hook calls. A hook that may not run keeps
+/// the worktree, and the row says so.
+const PRUNE_CALLER: crate::engine::HookCaller = crate::engine::HookCaller::Agent;
 fn repository_scope() -> String {
     SCOPE_REPOSITORY.into()
 }
@@ -2228,6 +2233,18 @@ impl Cleaner {
                 if let Some(reason) = refused_repos.get(&veto_key) {
                     return Err(CommandError::from(reason.clone()));
                 }
+                // A worktree whose approved `pre_remove` hook may not run here
+                // is kept, run after run, so it is asked about before it can
+                // use up a target or the time its veto takes. That is no
+                // refusal of its repository, whose other candidates go on. The
+                // removal below decides again.
+                if candidate.scope == SCOPE_PRUNE_WORKTREE && Path::new(&candidate.path).is_dir() {
+                    if let Some(kept) =
+                        crate::engine::worktree::pre_remove_held(&candidate.repo_path, PRUNE_CALLER)
+                    {
+                        return Err(kept);
+                    }
+                }
                 if let Err(error) = self.quiet_with_backoff(
                     config,
                     &run.id,
@@ -2285,11 +2302,7 @@ impl Cleaner {
                             &candidate.repo_path,
                             &candidate.path,
                             false,
-                            // A person switched the cleaner on, but nobody asks
-                            // for this removal, and an agent can have left what
-                            // the hook calls. A hook that may not run keeps the
-                            // worktree, and the row says so.
-                            crate::engine::HookCaller::Agent,
+                            PRUNE_CALLER,
                         )?;
                         row.status = "completed".into();
                         row.message =
