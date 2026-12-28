@@ -16,6 +16,9 @@ use waylode_lib::engine::agent_bus::{
 use waylode_lib::mcp::{process_request, tools, Era, JsonRpcRequest};
 use waylode_lib::preflight_policy::{LaunchCoordinator, LaunchGateRequest};
 
+#[path = "../../../src-tauri/src/test_support/env.rs"]
+mod hermetic_env;
+
 fn git(dir: &Path, args: &[&str]) -> String {
     let out = Command::new("git")
         .current_dir(dir)

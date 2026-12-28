@@ -1,6 +1,8 @@
 // SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
+mod common;
+
 use rusqlite::Connection;
 use std::path::Path;
 use waylode_lib::workspace::importers::{
@@ -126,8 +128,15 @@ fn scans_the_added_clients_read_only_with_groups_and_redacted_mcps() {
         preview_workspace_imports_with_roots(Some(home.path()), None, filter, None).unwrap()
     };
     let mut preview = scan(ImportSourceFilter::All);
-    // Opening the window scans `All`: these four wait until they are picked.
-    let asked = ["tower", "fork", "conductor", "t3_code"];
+    // Opening the window scans `All`: these six wait until they are picked.
+    let asked = [
+        "github_desktop",
+        "sublime_merge",
+        "tower",
+        "fork",
+        "conductor",
+        "t3_code",
+    ];
     assert!(!preview
         .repositories
         .iter()
@@ -136,7 +145,7 @@ fn scans_the_added_clients_read_only_with_groups_and_redacted_mcps() {
         .detected_clients
         .iter()
         .any(|c| asked.contains(&c.id.as_str())));
-    assert_eq!(preview.detected_clients.len(), 7);
+    assert_eq!(preview.detected_clients.len(), 5);
     for source in asked {
         let picked = scan(ImportSourceFilter::parse(Some(source)).unwrap());
         assert_eq!(picked.detected_clients.len(), 1, "{source}");
@@ -217,7 +226,7 @@ fn degrades_gracefully_on_binary_plist_leveldb_malformed_and_oversized_files() {
     std::fs::write(cond_dir.join("config.json"), &big).unwrap();
 
     let mut warnings = Vec::new();
-    for source in ["all", "tower", "fork", "conductor"] {
+    for source in ["all", "github_desktop", "tower", "fork", "conductor"] {
         let filter = ImportSourceFilter::parse(Some(source)).unwrap();
         let found =
             preview_workspace_imports_with_roots(Some(home.path()), None, filter, None).unwrap();
@@ -247,7 +256,8 @@ fn apply_workspace_import_persists_mcps_skips_conflicts_and_refuses_raw_secrets(
     let repo_missing = dir.path().join("gone-repo");
 
     // Isolate tools.json to this test's tempdir
-    std::env::set_var("WAYLODE_TOOL_CONFIG", &cfg_path);
+    let serial = common::env::env_serial();
+    let _env = common::env::bind_env(&serial).set("WAYLODE_TOOL_CONFIG", &cfg_path);
 
     let first = apply_workspace_import(WorkspaceImportApplyRequest {
         repositories: vec![

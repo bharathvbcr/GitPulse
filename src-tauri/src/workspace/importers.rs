@@ -3392,7 +3392,7 @@ mod tests {
         std::fs::write(cond_dir.join("config.json"), &big).unwrap();
 
         let mut warnings = Vec::new();
-        for source in ["all", "tower", "fork", "conductor"] {
+        for source in ["all", "github_desktop", "tower", "fork", "conductor"] {
             let filter = ImportSourceFilter::parse(Some(source)).unwrap();
             let found = preview_workspace_imports_with_roots(Some(home.path()), None, filter, None)
                 .unwrap();

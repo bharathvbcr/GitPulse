@@ -873,7 +873,7 @@ fn path_git_wrapper_records_session_note_on_plain_git_commit_no_verify_without_a
         assert_eq!(note, None, "nothing is written without the lock");
         assert!(said.contains("session note was not written"), "{said}");
         assert!(
-            started.elapsed() < std::time::Duration::from_secs(30),
+            started.elapsed() < hermetic_env::coverage_relaxed(std::time::Duration::from_secs(30)),
             "the commit waited {:?} for the lock",
             started.elapsed()
         );

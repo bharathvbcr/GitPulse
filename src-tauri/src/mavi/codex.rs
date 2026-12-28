@@ -667,16 +667,13 @@ impl ClaimCheck {
         if read.untrusted {
             return Err("the repository is not trusted".to_owned());
         }
-        if let Some(why) = read.degraded() {
-            log::warn!(target: "mavi", "claims of {}: {why}", self.repo_root.display());
-        }
+        // Windows may spell one of the two with its long-path prefix.
+        let plain = |text: &str| text.strip_prefix(r"\\?\").unwrap_or(text).to_owned();
+        let root = plain(&self.repo_root.to_string_lossy());
         for path in paths {
-            let relative = std::path::Path::new(&path)
-                .strip_prefix(&self.repo_root)
-                .ok()
-                .and_then(|rest| rest.to_str())
-                .unwrap_or(&path);
-            let wanted = claims::normalize_rel(relative).unwrap_or_else(|_| relative.to_owned());
+            let relative = super::worktree::relative_text(&root, &plain(&path))
+                .unwrap_or_else(|| path.clone());
+            let wanted = claims::normalize_rel(&relative).unwrap_or(relative);
             let mut holders: Vec<String> = Vec::new();
             for claim in &read.rows {
                 // The thread's own earlier edits are claims of this worktree.
@@ -702,7 +699,8 @@ impl ClaimCheck {
                 return Ok(Some((wanted, holders)));
             }
         }
-        Ok(None)
+        // A list with gaps cannot say that nobody claims the files.
+        read.degraded().map_or(Ok(None), Err)
     }
 }
 
@@ -2070,6 +2068,21 @@ mod tests {
             ..check.clone()
         };
         assert!(alone.objection(&of("src/raced.rs")).is_some());
+
+        // Nor does a list with a line nobody can read say that a file is free.
+        use std::io::Write as _;
+        writeln!(
+            std::fs::OpenOptions::new()
+                .append(true)
+                .open(claims::store_path(&repo.join(".git")))
+                .unwrap(),
+            "not a claim"
+        )
+        .unwrap();
+        let gap = check.objection(&of("src/free.rs")).expect("not free");
+        assert!(gap.contains("was not checked"), "{gap}");
+        let held = check.objection(&approval).expect("still held");
+        assert!(held.contains("sess-other"), "{held}");
 
         // Not checked is said, and is not the same as free.
         let unnamed = check.objection(&edit(json!({ "reason": "outside" })));
