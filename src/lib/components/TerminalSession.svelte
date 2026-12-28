@@ -378,7 +378,8 @@
   import { foregroundName, isProvablyIdle, isShellProgram, parseTerminalContext, readSessionContext, type ContextRead } from "../terminal/sessionContext";
   import { isEditingElsewhere, isTypingBesideTerminal } from "../keyboard/terminalFocus";
   import { offMacMenuKey } from "../ui/webviewShortcuts";
-  import { planInsert, planPaste } from "../terminal/pasteGuard";
+  import { PASTE_START, planInsert, planPaste } from "../terminal/pasteGuard";
+  import { createPasteWait } from "../terminal/pasteWait";
   import { adaptBroadcastInput, broadcastLeavesOut } from "../terminal/broadcastPanes";
   import { composerHold, submitComposedPrompt, type ComposerOutcome } from "../terminal/agentComposer";
   import AgentComposer from "./AgentComposer.svelte";
@@ -1805,7 +1806,7 @@
     });
     created.onData((data) => {
       // Behind the paste that waits: the terminal says it again then.
-      if (behindPaste) { behindPaste.push(() => created.input(data, false)); return; }
+      if (pasteWait.hold(() => created.input(data, false))) return;
       // A cursor or attribute report asked for by an ended session's replayed output: nobody is waiting for it.
       if (endedReplaying && isTerminalReplyOnly(data)) return;
       const shape = describeTerminalControl(data);
@@ -1829,11 +1830,11 @@
     });
     created.onBinary((data) => {
       const send = () => {
+        if (pasteWait.hold(send)) return;
         lifecycle?.write(data, true);
         onPtyInput?.(data, true);
       };
-      if (behindPaste) behindPaste.push(send);
-      else send();
+      send();
     });
     // The renderer benches (scripts/tui-redraw-bench.mjs) ask for frame
     // pacing from inside the session. The answer goes back as the terminal's
@@ -3131,33 +3132,24 @@
 
   /** Pieces of output that xterm has not read yet. The modes it answers with are from before them. */
   let unreadOutput = 0;
-  /** What came in while a paste waits for that output. It goes in after the paste. */
-  let behindPaste: (() => void)[] | null = null;
+  const pasteWait = createPasteWait(() => unreadOutput, () => { syncFrames.flush(); rafWrites.flushSync(); });
 
   /**
    * Pastes text planned for a program that takes pastes in brackets, or not. Output that xterm has
    * not read yet may change that, so it is read first; the Rust engine asks itself at the paste's turn.
+   * `refused` plans it anew, ahead of what was typed behind it.
    */
-  function pasteInto(current: SessionTerminal, text: string, bracketed: boolean): Promise<PasteEnd> {
-    if (current instanceof RustTerminal) return current.paste(text, bracketed);
-    if (behindPaste) {
-      const waiting = behindPaste;
-      return new Promise((resolve) => waiting.push(() => void pasteInto(current, text, bracketed).then(resolve)));
-    }
-    const take = (): PasteEnd => {
-      if (current.modes.bracketedPasteMode !== bracketed) return "refused";
+  function pasteInto(current: SessionTerminal, text: string, bracketed: boolean, refused?: () => void): Promise<PasteEnd> {
+    const answered = (end: PasteEnd): PasteEnd => {
+      if (end === "refused") refused?.();
+      return end;
+    };
+    if (current instanceof RustTerminal) return current.paste(text, bracketed).then(answered);
+    return Promise.resolve(pasteWait.inTurn(current, (): PasteEnd => {
+      if (disposed) return "lost";
+      if (current.modes.bracketedPasteMode !== bracketed) return answered("refused");
       current.paste(text);
       return "taken";
-    };
-    if (unreadOutput === 0) return Promise.resolve(take());
-    behindPaste = [];
-    syncFrames.flush();
-    rafWrites.flushSync();
-    return new Promise((resolve) => current.write("", () => {
-      const waited = behindPaste ?? [];
-      behindPaste = null;
-      resolve(disposed ? "lost" : take());
-      for (const run of waited) run();
     }));
   }
 
@@ -3178,14 +3170,14 @@
       if (plan.kind === "paste") {
         const owner = lifecycle;
         const bracketed = current.modes.bracketedPasteMode;
-        const pasted = pasteInto(current, plan.text, bracketed);
-        if (options?.pasted) options.pasted(pasted);
         // Planned for the other mode: what is right for this one is decided anew.
-        else void pasted.then((end) => {
-          if (end !== "refused" || disposed || lifecycle !== owner) return;
+        const anew = () => {
+          if (disposed || lifecycle !== owner) return;
           const refusal = current.modes.bracketedPasteMode === bracketed ? PASTE_MODE_CHANGED : insertChecked(text, options);
           if (refusal) warning = refusal;
-        });
+        };
+        const pasted = pasteInto(current, plan.text, bracketed, options?.pasted ? undefined : anew);
+        options?.pasted?.(pasted);
       } else current.input(plan.text, true);
       if (options?.focus !== false) current.focus();
       return null;
@@ -3272,11 +3264,18 @@
    * Writes raw bytes directly to this PTY (used by split broadcast input without re-emitting onData).
    * "left-out": a pasted block this pane would run line by line, so none of it was written.
    */
-  export function sendRawInput(data: string, binary = false): boolean | "left-out" {
+  export function sendRawInput(data: string, binary = false): boolean | "left-out" | Promise<boolean | "left-out"> {
     if (disposed || exited || !lifecycle) return false;
-    if (!binary && broadcastLeavesOut(data, (term ?? leaving)?.modes.bracketedPasteMode ?? false)) return "left-out";
-    typeRaw(binary ? data : adaptBroadcastInput(data, (term ?? leaving)?.modes.bracketedPasteMode ?? false), binary);
-    return true;
+    const current = term ?? leaving;
+    // A pasted block is judged by the mode this pane is in after the output it has not read.
+    const unread = !binary && data.includes(PASTE_START) && !(current instanceof RustTerminal) ? current : null;
+    // Behind this pane's own paste, if one waits: broadcast input must not overtake it.
+    return pasteWait.inTurn(unread, () => {
+      if (disposed || exited || !lifecycle) return false;
+      if (!binary && broadcastLeavesOut(data, (term ?? leaving)?.modes.bracketedPasteMode ?? false)) return "left-out";
+      typeRaw(binary ? data : adaptBroadcastInput(data, (term ?? leaving)?.modes.bracketedPasteMode ?? false), binary);
+      return true;
+    });
   }
 
   /** What this terminal's fit measured, for the grid a pane beside it would hold; null out of sight. */
@@ -3688,7 +3687,7 @@
         // The answer was about the other mode, or nobody was asked: plan it again for this one.
         const again = () => { if (tries < 2) pastePlainText(raw, to, tries + 1); else warning = PASTE_MODE_CHANGED; };
         if (to.modes.bracketedPasteMode !== bracketed) { again(); return; }
-        void pasteInto(to, plan.text, bracketed).then((end) => { if (end === "refused" && !disposed && lifecycle === owner) again(); });
+        void pasteInto(to, plan.text, bracketed, () => { if (!disposed && lifecycle === owner) again(); });
       };
       if (!plan.question) { paste(); return; }
       void askConfirm({ ...plan.question, confirmLabel: "Paste" }).then((confirmed) => {

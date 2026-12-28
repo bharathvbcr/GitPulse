@@ -77,7 +77,8 @@ describe("split broadcast input", () => {
     const panel = read("TerminalPanel.svelte");
     const fanOut = between(panel, "function handlePanePtyInput(", "let recipeBranchSeq");
     expect(fanOut).toContain('=== "left-out"');
-    expect(fanOut).toContain("if (data.includes(PASTE_START)) broadcastLeftOut = leftOut.length > 0 ? leftOutNote(leftOut) : null;");
+    expect(fanOut).toContain("if (!data.includes(PASTE_START)) return;");
+    expect(fanOut).toContain("broadcastLeftOut = leftOut.length > 0 ? leftOutNote(leftOut) : null;");
     expect(between(panel, 'data-testid="terminal-broadcast-banner"', "Turn off")).toContain("{broadcastLeftOut}");
   });
 
