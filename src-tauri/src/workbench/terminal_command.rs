@@ -961,6 +961,9 @@ pub(crate) fn build_container_spawn_spec(
     }
 }
 
+/// Why a contained session does not start in a bare repository.
+const CONTAINED_BARE_REFUSAL: &str = "A contained session cannot start in a bare repository, because its settings and hooks could not be protected. Open one of its worktrees instead.";
+
 /// Applies Waylode's configured isolation posture (`Native` / `Contained` / `Container`)
 /// onto already-built launcher arguments without double-sandboxing providers.
 pub(crate) fn apply_isolation_posture(
@@ -995,6 +998,13 @@ pub(crate) fn apply_isolation_posture(
         IsolationPosture::Contained => {
             if let Some(ref raw_args) = args {
                 reject_bypass_args(raw_args)?;
+            }
+            // The protected paths are derived from a checkout's `.git`, and a bare repository
+            // keeps its settings and hooks without one, also when it lies inside a checkout.
+            if crate::engine::git_cli::find_git_root(repo_root)
+                .is_some_and(|root| !root.join(".git").exists())
+            {
+                return Err(CONTAINED_BARE_REFUSAL.into());
             }
             let git_common_dir = detect_git_common_dir_best_effort(repo_root);
             let home_dir = home_dir_best_effort();
@@ -4800,6 +4810,83 @@ mod hook_launch_tests {
         assert_eq!(kept["disableBypassPermissionsMode"], "disable");
         for gone in ["allow", "defaultMode"] {
             assert!(kept.get(gone).is_none(), "{gone}: {kept}");
+        }
+    }
+
+    #[test]
+    fn a_contained_session_starts_in_a_worktree_of_a_bare_repository_and_not_in_it() {
+        use crate::isolation::policy::{IsolationPolicy, IsolationPosture};
+        use crate::test_support::{git_in, trust_repo};
+
+        let start = |posture: IsolationPosture, provider: &str, dir: &std::path::Path| {
+            let policy = IsolationPolicy {
+                posture,
+                ..Default::default()
+            };
+            super::apply_isolation_posture(Some(provider), None, dir, &policy, None)
+        };
+        // One with a sandbox of its own, and one that runs in Waylode's.
+        let providers: &[&str] = if cfg!(any(target_os = "macos", target_os = "linux")) {
+            &["codex", "grok"]
+        } else {
+            &["codex"]
+        };
+
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().canonicalize().unwrap();
+        let outer = root.join("outer");
+        std::fs::create_dir(&outer).unwrap();
+        git_in(&outer, &["init", "-q", "-b", "main"]);
+        git_in(&outer, &["commit", "-q", "--allow-empty", "-m", "one"]);
+        // One on its own, and one inside another checkout.
+        let (alone, inside) = (root.join("alone.git"), outer.join("inside.git"));
+        for (index, bare) in [&alone, &inside].into_iter().enumerate() {
+            git_in(
+                &outer,
+                &["clone", "-q", "--bare", ".", bare.to_str().unwrap()],
+            );
+            let beside = root.join(format!("beside-{index}"));
+            let below = bare.join("below");
+            for (branch, worktree) in [("beside", &beside), ("below", &below)] {
+                let path = worktree.to_str().unwrap();
+                git_in(bare, &["worktree", "add", "-q", "-b", branch, path]);
+                trust_repo(worktree);
+            }
+            for provider in providers {
+                for dir in [bare.clone(), bare.join("objects")] {
+                    assert_eq!(
+                        start(IsolationPosture::Contained, provider, &dir)
+                            .err()
+                            .as_deref(),
+                        Some(super::CONTAINED_BARE_REFUSAL),
+                        "{provider} {}",
+                        dir.display()
+                    );
+                }
+                for worktree in [&beside, &below] {
+                    let started = start(IsolationPosture::Contained, provider, worktree);
+                    assert!(
+                        started.as_ref().is_ok_and(|(_, spec)| spec.is_some()),
+                        "{provider} {}: {:?}",
+                        worktree.display(),
+                        started.err()
+                    );
+                }
+                // The other two levels do not answer for this.
+                for posture in [IsolationPosture::Native, IsolationPosture::Container] {
+                    assert!(start(posture, provider, bare).is_ok(), "{provider}");
+                }
+            }
+        }
+
+        // A checkout, and a folder that is no repository.
+        let plain = root.join("plain");
+        std::fs::create_dir(&plain).unwrap();
+        for provider in providers {
+            for dir in [&outer, &plain] {
+                let started = start(IsolationPosture::Contained, provider, dir);
+                assert!(started.is_ok(), "{provider} {}", dir.display());
+            }
         }
     }
 
