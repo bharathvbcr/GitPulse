@@ -2270,11 +2270,9 @@
     if (session) void goToSession(session);
   }
 
-  /** The dock hands over new props on every store write. Derived, so only another repository, or a show, scans again. */
-  const scannedRepo = $derived(visible ? repoPath : null);
   $effect(() => {
-    const here = scannedRepo;
-    if (!here) {
+    const here = repoPath;
+    if (!visible || !here) {
       collisionSummary = null;
       return;
     }
