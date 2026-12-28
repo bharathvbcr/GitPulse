@@ -3,6 +3,7 @@
 
 //! GitHub, Firebase and local CI commands.
 
+use super::policy::guard_naming_rule as guard;
 use super::*;
 use crate::harness::GateArgv;
 use crate::ipc_error::CommandError;

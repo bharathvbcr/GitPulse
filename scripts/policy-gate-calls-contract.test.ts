@@ -93,6 +93,7 @@ const LIST: Record<string, Row[]> = {
   "commands/policy.rs": [
     ["guard", "guard_command", 1, "entry", "What the commands call for plain words."],
     ["guard_background", "guard_command", 1, "entry", "The same, for a command nobody clicked."],
+    ["guard_naming_rule", "guard_command_naming_rule", 1, "entry", "The same as guard, for the pull request and issue actions."],
   ],
   "commands/refs.rs": [
     ["cmd_checkout_branch", "guard", 1, "own", "git switch."],
@@ -168,7 +169,7 @@ const LIST: Record<string, Row[]> = {
     ["run_repo_hooks_with", "plain_line", 1, "foreign", "The commands of the repository's own hooks file."],
   ],
   "github/orchestrate.rs": [
-    ["guard", "guard_command", 1, "either-way", "gh, not git: a plan from the app's panel, from wl pr execute or from an agent's tool."],
+    ["guard", "guard_command_naming_rule", 1, "either-way", "gh, not git: a plan from the app's panel, from wl pr execute or from an agent's tool."],
   ],
   "github/pr_worktree.rs": [
     ["open_pull_request_worktree", "plain_args", 2, "own", "git remote -v, then the git config read of the chosen remote."],
@@ -187,6 +188,7 @@ const LIST: Record<string, Row[]> = {
     ["guard", "judge_marked", 1, "entry", "A command on its route, a refusal turned into an error."],
   ],
   "harness/mod.rs": [
+    ["guard_command_naming_rule", "judge_marked", 1, "entry", "The gate for plain words, a refusal naming its rule."],
     ["guard_command", "guard_command_allowing", 1, "entry", "The gate for plain words."],
     ["guard_command_allowing", "judge_marked", 1, "entry", "The same, with a declared allowlist."],
     ["guard_argv", "judge_marked", 1, "entry", "The same, for a gate closure."],
@@ -292,7 +294,7 @@ const TOOL = crate("crates/waylode-worktree");
 
 /** The names that take plain words, or stand for having no route. */
 const FORMS =
-  /\b(?:guard_command_allowing|guard_command|guard_background|judge_command|judge_marked|check_agent_command_in_scope|check_command_in_scope|command_in_scope|check_command_allowing|check_agent_command_on|check_command_on|check_own_command|(?:harness|policy)::check_command|plain_args|plain_line|HostRoute::(?:Unmarked|default))\b/g;
+  /\b(?:guard_command_naming_rule|guard_command_allowing|guard_command|guard_background|judge_command|judge_marked|check_agent_command_in_scope|check_command_in_scope|command_in_scope|check_command_allowing|check_agent_command_on|check_command_on|check_own_command|(?:harness|policy)::check_command|plain_args|plain_line|HostRoute::(?:Unmarked|default))\b/g;
 /** `commands/` has a `guard` for plain words, and a `guard_argv` that is on the app's route. */
 const IN_COMMANDS = /(?<![\w.])guard(?=\s*[(,)])|\bharness::guard_argv\b/g;
 /** Everywhere else `guard_argv` is the harness's, which has no route. */

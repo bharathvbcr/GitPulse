@@ -61,6 +61,7 @@
     upsertStackNavigationBody,
     type StackPrPlan,
   } from "../stack/submitStack";
+  import { changePage, explainRefusal } from "../github/manviRefusal";
   import { invalidateGitHubContext, readGitHubContext } from "../ipc/githubContext";
   import type { GitHubContext, GitHubWriteTarget, PrAction, PullRequestDetail } from "../github/types";
   import { elsewhereNotice, readWriteTarget, repositoryRef } from "../github/prActions";
@@ -211,7 +212,7 @@
   }
 
   /** Sends one pull-request action of a sync. The preview the person ran it from named it. */
-  async function sendPrAction(repoPath: string, repository: string, action: PrAction, label: string): Promise<string> {
+  async function sendPrAction(repoPath: string, repository: string, action: PrAction, label: string, head?: string): Promise<string> {
     const kind = `pr-${action.kind}`;
     try {
       const res = await invoke<Guarded<string>>("cmd_github_pr_action", { repoPath, action, repository });
@@ -220,7 +221,7 @@
       return res.output;
     } catch (error) {
       harnessStore.recordAction({ repoPath, kind, label, ok: false });
-      throw error;
+      throw explainRefusal(error, changePage(repository, action.kind === "create" ? { ...action, head } : action));
     }
   }
 
@@ -274,7 +275,7 @@
             base: item.baseBranch,
             draft: stackPrDraft,
           };
-          const output = await sendPrAction(repoPath, repository, action, `pr create ${item.branch} -> ${item.baseBranch}`);
+          const output = await sendPrAction(repoPath, repository, action, `pr create ${item.branch} -> ${item.baseBranch}`, item.branch);
           const pr = createdPullRequest(output);
           if (pr) created.set(item.branch, pr);
           createdCount += 1;

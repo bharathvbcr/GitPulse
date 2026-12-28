@@ -254,6 +254,11 @@ impl CommandError {
         &self.message
     }
 
+    /// The structured detail of a typed error.
+    pub(crate) fn detail(&self) -> Option<&serde_json::Value> {
+        self.origin.as_ref().and_then(|(_, detail)| detail.as_ref())
+    }
+
     /// The text alone, for a caller outside any command (a log line, an MCP
     /// reply, a status field) that has no use for the kind.
     pub fn into_message(self) -> String {

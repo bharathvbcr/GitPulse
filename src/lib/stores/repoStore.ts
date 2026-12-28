@@ -1,6 +1,7 @@
 // SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
+import { changePage, explainRefusal } from "../github/manviRefusal";
 import type { AgreedRestack, RestackRecord, StackRestack } from "../workbench/postLandRestack";
 import type { RebaseOutcome, RebaseRangeCommit, RebaseStep } from "../rebase/planner";
 import type { CommitSignatureCheck } from "../pulse/types";
@@ -2002,7 +2003,9 @@ export function createRepoStore(deps: RepoStoreDeps = {}) {
       target: { repository: string; repoPath?: string },
     ): Promise<MutationOutcome<string>> => {
       const create = (path: string) =>
-        invokeFn("cmd_github_create_issue", { repoPath: path, title, body, labels, repository: target.repository });
+        invokeFn("cmd_github_create_issue", { repoPath: path, title, body, labels, repository: target.repository }).catch((error: unknown) => {
+          throw explainRefusal(error, changePage(target.repository, { kind: "issue" }));
+        });
       const label = title.slice(0, 80);
       if (target.repoPath === undefined) return runMutating<string>("issue-report", label, create);
       const path = target.repoPath.trim();

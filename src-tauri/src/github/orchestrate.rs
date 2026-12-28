@@ -180,6 +180,8 @@ pub enum PrRefusalCode {
     /// The command gate (`harness::guard_command`) refused a merge or close
     /// command line, or could not judge it.
     CommandGateRefused,
+    /// The command gate, under one of Manvi's rules for changes to GitHub.
+    ManviRefused,
     /// The fail-closed preflight merge gate refused a merge, or could not run.
     PreflightGateRefused,
     AdminBypassForbidden,
@@ -584,7 +586,7 @@ pub trait PrMutationGates {
 
     /// Judges the exact command line through the command gate. `Err` when a
     /// rule refuses it, or when the gate could not run.
-    fn guard(&mut self, repo_path: &str, argv: &[&str]) -> Result<(), String>;
+    fn guard(&mut self, repo_path: &str, argv: &[&str]) -> Result<(), CommandError>;
 
     /// Runs the fresh fail-closed preflight merge gate for one PR pinned at
     /// `pinned_head_sha`. `Err` when it refuses, or when it could not run.
@@ -612,8 +614,8 @@ impl PrMutationGates for HarnessPrGates {
         crate::github::unattended_write_target(repo_path, named)?.require_default_for_merge()
     }
 
-    fn guard(&mut self, repo_path: &str, argv: &[&str]) -> Result<(), String> {
-        crate::harness::guard_command(repo_path, argv).map(|_| ())
+    fn guard(&mut self, repo_path: &str, argv: &[&str]) -> Result<(), CommandError> {
+        crate::harness::guard_command_naming_rule(repo_path, argv).map(|_| ())
     }
 
     fn merge_gate(
@@ -1821,11 +1823,16 @@ where
                 repo_str,
                 req,
                 PrExecutionRefusal {
-                    code: PrRefusalCode::CommandGateRefused,
+                    code: if refused.detail().is_some() {
+                        PrRefusalCode::ManviRefused
+                    } else {
+                        PrRefusalCode::CommandGateRefused
+                    },
                     message: format!(
-                        "Refused: the command gate did not admit `{}` for PR #{}: {refused}",
+                        "Refused: the command gate did not admit `{}` for PR #{}: {}",
                         refs[..refs.len().min(3)].join(" "),
-                        action.pr_number
+                        action.pr_number,
+                        refused.message()
                     ),
                     pr_number: Some(action.pr_number),
                     expected_plan_hash: Some(supplied_hash.to_string()),
@@ -2525,12 +2532,12 @@ mod tests {
             })
         }
 
-        fn guard(&mut self, _repo_path: &str, argv: &[&str]) -> Result<(), String> {
+        fn guard(&mut self, _repo_path: &str, argv: &[&str]) -> Result<(), CommandError> {
             self.guarded
                 .push(argv.iter().map(|s| s.to_string()).collect());
             match self.refuse_command {
                 Some(sub) if argv.get(2) == Some(&sub) => {
-                    Err(format!("command gate refused gh pr {sub}"))
+                    Err(format!("command gate refused gh pr {sub}").into())
                 }
                 _ => Ok(()),
             }
@@ -3039,8 +3046,10 @@ mod tests {
             fn target(&mut self, _: &str, _: Option<&str>) -> Result<GitHubRepoRef, CommandError> {
                 FakeGates::default().target("", None)
             }
-            fn guard(&mut self, _repo_path: &str, _argv: &[&str]) -> Result<(), String> {
-                Err("The command gate could not run, so this was not checked".to_string())
+            fn guard(&mut self, _repo_path: &str, _argv: &[&str]) -> Result<(), CommandError> {
+                Err(CommandError::plain(
+                    "The command gate could not run, so this was not checked",
+                ))
             }
             fn merge_gate(&mut self, _: &str, _: u64, _: &str) -> Result<(), CommandError> {
                 panic!("no merge gate runs after the command gate refused")

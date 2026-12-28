@@ -1,6 +1,7 @@
 // SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
+import { changePage, explainRefusal } from "./manviRefusal";
 import type { GitHubWriteTarget, PrAction, PrReviewComment, PrReviewCommentSide, PullRequestDetail } from "./types";
 import type { ReviewComment, ReviewCommentSide } from "../diff/reviewComments";
 import { shortHash } from "../format";
@@ -150,7 +151,7 @@ export async function setPullRequestFileViewed(
     harnessStore.recordAction({ repoPath, kind: `pr-${action.kind}`, label, ok: true });
   } catch (error) {
     harnessStore.recordAction({ repoPath, kind: `pr-${action.kind}`, label, ok: false });
-    throw error;
+    throw explainRefusal(error, changePage(repository, action));
   }
 }
 
@@ -179,7 +180,7 @@ export async function confirmAndRunPrAction(
     return result;
   } catch (error) {
     harnessStore.recordAction({ repoPath, kind: `pr-${action.kind}`, label, ok: false });
-    throw error;
+    throw explainRefusal(error, changePage(repository, action.kind === "create" ? { ...action, head: context.headBranch } : action));
   } finally {
     // Merged, closed or created: every reader of the shared GitHub context
     // (Work, the GitHub panel, the MANVI panel) must see it, not a read taken

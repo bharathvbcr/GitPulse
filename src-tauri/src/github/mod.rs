@@ -7309,10 +7309,10 @@ pub fn pr_action_gate_lines(
 
 /// Puts each of [`pr_action_gate_lines`] to `judge`; one refusal refuses. The
 /// verdict returned is the first that is not a clean allow.
-pub fn judge_pr_action(
+pub fn judge_pr_action<E: From<String>>(
     lines: &[Vec<String>],
-    mut judge: impl FnMut(&[&str]) -> Result<PolicyVerdict, String>,
-) -> Result<PolicyVerdict, String> {
+    mut judge: impl FnMut(&[&str]) -> Result<PolicyVerdict, E>,
+) -> Result<PolicyVerdict, E> {
     let mut answer: Option<PolicyVerdict> = None;
     for line in lines {
         let words: Vec<&str> = line.iter().map(String::as_str).collect();
@@ -7324,7 +7324,9 @@ pub fn judge_pr_action(
             answer = Some(verdict);
         }
     }
-    answer.ok_or_else(|| "There was no command line to judge, so nothing was run.".to_string())
+    answer.ok_or_else(|| {
+        E::from("There was no command line to judge, so nothing was run.".to_string())
+    })
 }
 
 /// The review GitHub says it created, checked against what was sent. A POST to

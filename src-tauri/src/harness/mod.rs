@@ -42,6 +42,7 @@ mod concurrent_tests;
 #[cfg(all(test, unix))]
 mod not_used_tests;
 
+use crate::ipc_error::CommandError;
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 
@@ -149,6 +150,28 @@ pub(crate) fn guard_command_allowing(
     allowed: &[String],
 ) -> Result<PolicyVerdict, String> {
     judge_marked(repo_path, repo_path, argv, allowed, None).and_then(gated)
+}
+
+/// [`guard_command`] for the pull request and issue actions. A refusal under one
+/// of Manvi's two rules for changes to GitHub also carries the rule, so that the
+/// app can say what happened without reading the text.
+pub(crate) fn guard_command_naming_rule(
+    repo_path: &str,
+    argv: &[&str],
+) -> Result<PolicyVerdict, CommandError> {
+    let verdict = judge_marked(repo_path, repo_path, argv, &[], None)?;
+    if verdict.checked && verdict.blocks() && is_github_change_rule(&verdict.rule) {
+        return Err(CommandError::typed_with_detail(
+            crate::ipc_error::IpcErrorKind::Unclassified,
+            verdict.refusal(),
+            serde_json::json!({ "manvi_rule": verdict.rule }),
+        ));
+    }
+    Ok(gated(verdict)?)
+}
+
+fn is_github_change_rule(rule: &str) -> bool {
+    matches!(rule, "command.not_allowed" | "command.remote_pr_mutation")
 }
 
 /// Records a review-gate refusal reached outside [`guard_command`] and returns
@@ -6967,5 +6990,17 @@ mod security_hardening_tests {
             matches!(hook_scope(untrusted_str), HookScope::Untrusted),
             "untrusted repo without ci.toml must remain HookScope::Untrusted"
         );
+    }
+}
+
+#[cfg(test)]
+mod github_change_rule_tests {
+    #[test]
+    fn only_the_two_rules_for_changes_to_github_are_named() {
+        assert!(super::is_github_change_rule("command.not_allowed"));
+        assert!(super::is_github_change_rule("command.remote_pr_mutation"));
+        for other in ["command.deny", "secret.found", "policy", ""] {
+            assert!(!super::is_github_change_rule(other), "{other}");
+        }
     }
 }
