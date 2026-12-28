@@ -642,6 +642,10 @@ released version needs a heading of the form `## [x.y.z] - YYYY-MM-DD` (or
   index, is in an older format, is damaged or was built for another folder (a
   copied or moved worktree); otherwise the seeding is skipped and says why. Copying a map
   never writes through a map folder that links outside the worktree.
+- **Agent defaults that were not read are never saved.** Choosing Antigravity's default
+  model right after start could replace your deny rules, permissions and other agent
+  defaults with empty ones. Settings that were not read are no longer saved, and a
+  save writes only what you changed.
 - **Apply suggestion refuses characters nobody can see.** A suggested change in a pull
   request that holds control, format or other unseen characters is shown with them
   written out, such as `\u{202e}`, and can't be applied. Tabs, line ends and the
