@@ -471,10 +471,42 @@ fn bounded_bytes(path: &Path, limit: u64) -> Result<Vec<u8>, CommandError> {
     Ok(bytes)
 }
 
+/// Whether `raw`, read as a Windows path, names a network share or a device: any two
+/// separators at the start, in either spelling, and the system's own `\??\`. The one
+/// exception is `\\?\C:\`, spelled exactly so, which is how Windows itself names a folder
+/// on a drive; with slashes in it, Windows would still resolve `..` across the drive.
+///
+/// Decided on the text alone, because opening such a path is already a connection.
+fn names_share_or_device(raw: &str) -> bool {
+    if let Some(rest) = raw.strip_prefix(r"\\?\") {
+        return !matches!(rest.as_bytes(), [drive, b':', b'\\', ..] if drive.is_ascii_alphabetic());
+    }
+    matches!(
+        raw.as_bytes(),
+        [b'\\' | b'/', b'\\' | b'/', ..] | [b'\\' | b'/', b'?', b'?', ..]
+    )
+}
+
+/// Whether a path read from one of Git's pointer files (`.git`, `commondir`, `gitdir`)
+/// may be opened, for a reader that can run before anybody trusted the repository. On
+/// Windows one that [`names_share_or_device`] may not. Elsewhere every path may: two
+/// slashes are one there, and a backslash is part of a name.
+pub(crate) fn pointer_may_be_opened(raw: &str) -> bool {
+    !(cfg!(windows) && names_share_or_device(raw))
+}
+
 fn metadata_target(base: &Path, raw: &str) -> Result<PathBuf, CommandError> {
+    metadata_target_on(base, raw, cfg!(windows))
+}
+
+/// [`metadata_target`], with the platform whose paths `raw` is written in stated.
+fn metadata_target_on(base: &Path, raw: &str, windows: bool) -> Result<PathBuf, CommandError> {
     let raw = raw.trim_end_matches(['\r', '\n']);
     if raw.is_empty() || raw.chars().any(char::is_control) {
         return Err("Invalid Git directory pointer".into());
+    }
+    if windows && names_share_or_device(raw) {
+        return Err("The Git directory pointer names a network share or a device".into());
     }
     let path = Path::new(raw);
     Ok(if path.is_absolute() {
@@ -3307,6 +3339,100 @@ mod tests {
             fs::rename(git_dir.join("away"), git_dir.join(part)).unwrap();
             identity(path).unwrap();
         }
+    }
+
+    /// No file is involved, so what is refused here was never opened.
+    #[test]
+    fn a_windows_pointer_to_a_share_or_a_device_is_refused_by_its_text() {
+        let base = Path::new("base");
+        for raw in [
+            r"\\server\share\repo\.git",
+            "//server/share/repo/.git\n",
+            r"\/server\share",
+            r"/\server/share",
+            r"\\\server\share",
+            r"\\server@SSL\share",
+            r"\\",
+            r"\\?\UNC\server\share",
+            r"\\?\unc\server\share",
+            "//?/UNC/server/share",
+            "//?/C:/repo/.git",
+            r"\\?\C:/repo",
+            r"\\?\C:",
+            r"\\?\Volume{0123}\repo",
+            r"\\.\C:\repo",
+            r"\\.\pipe\name",
+            "//./pipe/name",
+            r"\??\UNC\server\share",
+            "/??/C:/repo",
+        ] {
+            assert!(names_share_or_device(raw), "{raw:?}");
+            let error = metadata_target_on(base, raw, true).expect_err(raw);
+            assert!(error.message().contains("network share"), "{raw:?}");
+        }
+    }
+
+    #[test]
+    fn a_pointer_to_a_folder_on_this_computer_is_followed() {
+        let base = Path::new("base");
+        for raw in [
+            r"C:\repo\.git\worktrees\lane",
+            "C:/repo/.git/worktrees/lane\n",
+            r"\\?\C:\repo\.git",
+            "../repo/.git/worktrees/lane",
+            r"..\repo\.git\modules\sub",
+            ".",
+            r"\repo\.git",
+            "/repo/.git",
+            "C://repo//.git",
+            "?",
+        ] {
+            assert!(!names_share_or_device(raw), "{raw:?}");
+            metadata_target_on(base, raw, true).expect(raw);
+        }
+        // Elsewhere two slashes are one, and a backslash is part of a name.
+        for raw in ["//repo/.git", r"\\server\share", r"\\?\UNC\a\b", "/??/x"] {
+            metadata_target_on(base, raw, false).expect(raw);
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn two_slashes_and_backslashes_in_a_pointer_are_ordinary_off_windows() {
+        let parent = tempfile::tempdir().unwrap();
+        let parent = parent.path().canonicalize().unwrap();
+        let held = PathBuf::from(format!(r"{}/\\server\share", parent.display()));
+        let checkout = parent.join("checkout");
+        let made = std::process::Command::new("git")
+            .args(["init", "-q", "--separate-git-dir"])
+            .args([&held, &checkout])
+            .status_locked()
+            .unwrap();
+        assert!(made.success());
+        for raw in [
+            format!("/{}", held.display()),
+            r"../\\server\share".to_string(),
+        ] {
+            fs::write(checkout.join(".git"), format!("gitdir: {raw}\n")).unwrap();
+            let found = identity(checkout.to_str().unwrap()).unwrap();
+            assert_eq!(found.git_dir.path, held, "{raw}");
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_checkout_whose_files_name_a_share_is_refused_for_that() {
+        let share = r"\\waylode.invalid\share\repo";
+        let repo = fixture();
+        let path = repo.path().to_str().unwrap();
+        fs::write(repo.path().join(".git/commondir"), format!("{share}\n")).unwrap();
+        let error = inspect(path).unwrap_err();
+        assert!(error.message().contains("network share"), "{error:?}");
+
+        let named = tempfile::tempdir().unwrap();
+        fs::write(named.path().join(".git"), format!("gitdir: {share}\n")).unwrap();
+        let error = inspect(named.path().to_str().unwrap()).unwrap_err();
+        assert!(error.message().contains("network share"), "{error:?}");
     }
 
     /// The desktop's grant command is plain IPC, so the approval has to be
