@@ -6488,12 +6488,15 @@ mod security_hardening_tests {
             "echo x > $MANVI_USER_CONFIG",
             "echo x > ~/.conf*/manvi/config.yaml",
             "echo x > ${APPDATA}/manvi/config.yaml",
-            "echo x > /srv/cfg/manvi/config.yaml",
             "echo cloud | xargs manvi use",
             "manvi use $MODE",
             "find . -name x -exec manvi use cloud \\;",
         ] {
             assert!(refused(command), "{command}");
+        }
+        // A path without a drive is not absolute on Windows.
+        if cfg!(unix) {
+            assert!(refused("echo x > /srv/cfg/manvi/config.yaml"));
         }
         for command in [
             "manvi use",
