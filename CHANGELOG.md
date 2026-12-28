@@ -106,10 +106,10 @@ released version needs a heading of the form `## [x.y.z] - YYYY-MM-DD` (or
   one starts no agent. Manvi's list also keeps up to 500 threads instead of 60.
 - **Manvi chat in the mobile app (not reachable yet).** The app has a screen to read a
   Manvi thread, start one, write to it, stop it, and review and answer its permission
-  requests. It is off by default and stays off in this edition, which has no relay
-  host. A host that has one must turn it on by itself, apart from remote control. A
-  phone can start and write to threads only in the modes that ask first, and an
-  answer counts only with the phone's hardware signature.
+  requests. It is off by default and cannot be reached yet, because Waylode has no
+  relay host for it. When there is one, it must be turned on by itself, apart from
+  remote control. A phone can start and write to threads only in the modes that ask
+  first, and an answer counts only with the phone's hardware signature.
 - **CI news for Manvi threads.** **Settings → Agents → Tell me when CI finishes on a
   Manvi thread's branch**, off by default, notifies you when a GitHub Actions run
   settles on a recent thread's `mavi/` branch. It asks GitHub through `gh`.
@@ -651,17 +651,21 @@ released version needs a heading of the form `## [x.y.z] - YYYY-MM-DD` (or
   applies to `agy`; choose its model with `model` and its permission mode with `mode`.
 - **Worktree hooks and agents.** When an agent creates, switches to, merges or removes a
   worktree and the isolation level is not Native, the repository's approved worktree hooks
-  no longer run, and the answer says why. Creating and merging still work. A worktree with
+  do not run, and the answer says why. Creating and merging still work. A worktree with
   an approved `pre_remove` hook is then kept with its branch, unless its removal is forced,
   and you can remove it in the **Worktrees** panel. This includes the `waylode-worktree`
   command line, the sweep of expired task worktrees and the storage cleaner. What the sweep
-  kept is listed under **Work → Overview**. What you do in the app is unchanged.
-- **Source builds use only a folder you set.** An installed Waylode no longer looks for
-  DevCouncil or Manvi source in the folders above its own. If it used a checkout beside it
-  until now, clone the source in the Source step of **Set up optional tools**, or set
-  `WAYLODE_DEVCOUNCIL_ROOT` or `WAYLODE_MANVI_ROOT` to your checkout. When a saved source
-  folder has been moved or deleted, Waylode now names it. Development builds still find
-  neighbouring checkouts.
+  kept is listed under **Work → Overview**. The cleaner keeps such a worktree also when you
+  start the run yourself, and lists it as skipped without using up the run's target limit.
+  What you do to a worktree itself in the app is unchanged.
+- **Source builds use only a folder you set.** An installed Waylode builds DevCouncil and
+  Manvi only from a folder you chose. To build from a checkout you already have, set
+  `WAYLODE_DEVCOUNCIL_ROOT` or `WAYLODE_MANVI_ROOT` to it, or clone the source in the
+  Source step of **Set up optional tools**. When a saved source folder has been moved or
+  deleted, Waylode now names it. Waylode itself has to see the variable: on macOS, an app
+  started from the Dock does not see one from a shell profile, so run
+  `launchctl setenv WAYLODE_DEVCOUNCIL_ROOT <folder>` and restart Waylode; it lasts until
+  you log out. Development builds still find neighbouring checkouts.
 
 ### Fixed
 
@@ -1107,15 +1111,17 @@ released version needs a heading of the form `## [x.y.z] - YYYY-MM-DD` (or
   and how to set it up again.
 - **The Manvi approval card shows the whole request.** Every other field of a command or
   an edit, the files and changes of a Codex file change, a path the agent was held back
-  from, and the raw request when nothing can be drawn. A request that asks for more access
+  from, and the raw request when nothing can be drawn. Every line of a change that is not
+  drawn is counted, an added or removed line break at the end is named, and a text longer
+  than ten lines says how many it has. The boxes scroll with the keyboard. A request that asks for more access
   says so in words.
 - **Characters nobody can see are written out.** Agent requests, the approval card and diff
-  lines show characters that can't be seen or that change how text reads, and say so in one
-  line. What is sent to the agent does not change.
+  lines in Manvi show characters that can't be seen or that change how text reads, and say
+  so in one line. What is sent to the agent does not change.
 - **The secret scan reads UTF-16 text.** The commit and push checks, the Health scan and
-  turn checkpoints now recognize a credential in a UTF-16 file, in either byte order.
+  turn checkpoints recognize a credential in UTF-16 text, in either byte order.
 - **A Contained Claude Code session keeps the `deny` and `ask` rules it is started with.**
-  Waylode's own rules used to replace them.
+  They hold beside Waylode's own rules.
 
 ### Security
 
@@ -1217,24 +1223,32 @@ released version needs a heading of the form `## [x.y.z] - YYYY-MM-DD` (or
   spend limits and runners. In Bypass, Waylode only says so.
 - **An agent's command may not write the repository's `.codex` folder**, and
   agents' settings files are not copied into a delegated worktree.
-- **Contained shells on macOS keep what they start inside the sandbox.** Opening apps,
-  files or web addresses with `open`, creating launchd jobs and controlling other apps with
-  AppleScript are refused. Sign in to a command-line tool outside the contained session, or
-  copy the address it prints.
+- **Contained shells on macOS may not use `open`, launchd jobs or AppleScript to start
+  programs.** Opening apps, files or web addresses with `open`, creating launchd jobs and
+  controlling other apps with AppleScript are refused. Other macOS services can still be
+  reached; `docs/SECURITY.md` says what is not covered. Sign in to a command-line tool
+  outside the contained session, or copy the address it prints.
 - **Contained sessions on Linux run without capabilities**, also when Waylode runs as root
-  on a server or in a container.
+  on a server or in a container. Such a session cannot write files of another user unless
+  their permissions allow it, so run Waylode as the owner of the checkout.
 - **The sandbox proxy sets `Host` itself.** A plain HTTP request from a contained session or
-  a container reaches its destination under the address the policy checked. Setting a
-  different `Host` by hand no longer has an effect. A request with a carriage return that
-  ends no line, or a header line without a colon, is answered with 400.
-- **Git works with the repository Waylode checked.** When Waylode opens a folder without
-  asking, Git no longer goes on to a repository in a folder above it. A repository that Git
-  itself cannot open is reported as incomplete. On macOS and Linux, a repository inside a
-  folder whose path contains `:` now asks for approval.
+  a container reaches its destination under the address the policy checked. A different
+  `Host` set by hand has no effect. A request with a carriage return that ends no line, or
+  a header line without a colon, is answered with 400.
+- **Git works with the repository Waylode checked.** When Waylode opens a folder on
+  macOS or Linux without asking, Git works with that folder's own repository or with none.
+  A repository that Git itself cannot open is reported as incomplete. A repository inside a
+  folder whose path contains `:` asks for approval. A repository whose `HEAD` is a link
+  into `refs/` opens as in Git, also after its branches are packed.
+- **A trusted folder does not cover what lies in a checkout Waylode cannot read.** When a
+  checkout that had a contained session has no usable `HEAD` or `objects`, or a `.git`
+  above a repository cannot be followed, the repositories below ask for their own approval.
 - **On Windows, a repository's pointer files are not followed to a network share or a
   device.** A linked worktree, submodule or separate Git directory that is reached through a
-  `\\server\share` or `\\wsl.localhost` path no longer opens. Use a drive letter or relative
-  paths instead.
+  `\\server\share` or `\\wsl.localhost` path does not open. Use a drive letter or relative
+  paths instead. For a linked worktree, `git worktree repair --relative-paths` in the main
+  checkout (Git 2.48 or newer) writes them; an older Git can then no longer open the
+  repository.
 
 ## [0.2.0-beta.2] - 2026-12-05
 
