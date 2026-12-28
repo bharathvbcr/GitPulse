@@ -177,7 +177,8 @@ export const RUNG_LABELS: Record<InstallRung, { title: string; detail: string }>
   },
   local_checkout: {
     title: "Build from local checkout",
-    detail: "Builds from a sibling or chosen local repository clone",
+    detail:
+      "Builds from the source folder you set. If none is set, clone one in the Source step, or set WAYLODE_DEVCOUNCIL_ROOT or WAYLODE_MANVI_ROOT to its folder",
   },
 };
 

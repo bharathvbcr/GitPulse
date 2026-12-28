@@ -5988,17 +5988,31 @@ pub fn saved_binary(tool: crate::tool_install::ExternalTool) -> Option<String> {
 
 /// Saved source root for a tool, only when the directory still exists.
 pub fn saved_source_root(tool: crate::tool_install::ExternalTool) -> Option<PathBuf> {
+    source_root_as_saved(tool).filter(|path| path.is_dir())
+}
+
+/// Why the saved source root for a tool cannot be used, with its path. `None` when it can
+/// or none is saved.
+pub(crate) fn saved_source_root_problem(tool: crate::tool_install::ExternalTool) -> Option<String> {
+    let path = source_root_as_saved(tool)?;
+    if path.is_dir() {
+        return None;
+    }
+    let problem = if path.exists() {
+        "is not a folder"
+    } else {
+        "is no longer there"
+    };
+    Some(format!("{} {problem}", path.display()))
+}
+
+fn source_root_as_saved(tool: crate::tool_install::ExternalTool) -> Option<PathBuf> {
     let cfg = load().ok()?;
-    let path = match tool {
+    match tool {
         crate::tool_install::ExternalTool::Devmap => cfg.devmap.source_root.clone(),
         crate::tool_install::ExternalTool::Manvi => cfg.manvi.source_root.clone(),
-    }?;
-    let pb = PathBuf::from(&path);
-    if pb.is_dir() {
-        Some(pb)
-    } else {
-        None
     }
+    .map(PathBuf::from)
 }
 
 /// Persist a binary path after a successful install.

@@ -6,9 +6,11 @@
 //! Three-rung ladder (best available first):
 //! 1. Already on PATH / saved config / explicit env override
 //! 2. Prebuilt GitHub release pinned in `waylode-dist-manifest.json` (SHA-256 verified; mismatch refuses)
-//! 3. Build from a local checkout (sibling or saved source root)
+//! 3. Build from a local checkout (named in the environment, saved by Setup, or
+//!    in a development build only, a sibling)
 //!
-//! Precedence for resolution: env → saved config → sibling (source) → PATH.
+//! Precedence for resolution: env → saved config → sibling (source, development
+//! builds only) → PATH.
 //! Progress streams via rate-limited `tool-install-progress` events.
 
 pub mod companion;
@@ -570,8 +572,22 @@ fn search_roots() -> Vec<PathBuf> {
     roots
 }
 
-/// Source root: env → saved config → sibling walk.
+/// Source root: env → saved config → in a development build, the sibling walk.
 pub fn resolve_source_root(tool: ExternalTool) -> Result<PathBuf, String> {
+    resolve_source_root_from(tool, cfg!(debug_assertions), &search_roots())
+}
+
+/// [`resolve_source_root`] with the kind of build and the folders the sibling
+/// walk starts from as parameters.
+///
+/// Only a development build walks: it runs inside its own source tree. What this
+/// returns is built and run as the person, so an installed app uses only a
+/// folder the person chose, never one it found above its own.
+fn resolve_source_root_from(
+    tool: ExternalTool,
+    development_build: bool,
+    walk_from: &[PathBuf],
+) -> Result<PathBuf, String> {
     if let Some((var, explicit)) = tool.env_root_override() {
         let path = PathBuf::from(&explicit);
         if path.is_dir() {
@@ -584,13 +600,22 @@ pub fn resolve_source_root(tool: ExternalTool) -> Result<PathBuf, String> {
     if let Some(saved) = tool_config::saved_source_root(tool) {
         return Ok(saved);
     }
-    for root in search_roots() {
-        if let Some(found) = find_sibling(tool, &root) {
-            return Ok(found);
+    if development_build {
+        for root in walk_from {
+            if let Some(found) = find_sibling(tool, root) {
+                return Ok(found);
+            }
         }
     }
+    if let Some(problem) = tool_config::saved_source_root_problem(tool) {
+        return Err(format!(
+            "the saved {} source folder {problem}: clone it again in the Source step of Set up optional tools, or set {} to its folder",
+            tool.sibling_names()[0],
+            tool.env_root()
+        ));
+    }
     Err(format!(
-        "no {} checkout found beside Waylode (set {} or run setup)",
+        "no {} source folder is set: clone it in the Source step of Set up optional tools, or set {} to its folder",
         tool.sibling_names()[0],
         tool.env_root()
     ))
@@ -786,6 +811,27 @@ fn prebuilt_rung(release: release::ReleaseAvailability) -> RungStatus {
     }
 }
 
+/// Why the local-checkout rung cannot be used when there is no source folder.
+fn no_source_block(tool: ExternalTool) -> String {
+    // A folder named in the environment is used before a saved one.
+    if tool.env_root_override().is_none() {
+        if let Some(problem) = tool_config::saved_source_root_problem(tool) {
+            return format!(
+                "the saved source folder {problem} (clone {} again in the Source step of Set up optional tools, or set {} / {} to its folder)",
+                tool.public_git(),
+                tool.env_root(),
+                tool.legacy_env_root(),
+            );
+        }
+    }
+    format!(
+        "no local checkout (clone {} in the Source step of Set up optional tools, or set {} / {} to its folder)",
+        tool.public_git(),
+        tool.env_root(),
+        tool.legacy_env_root(),
+    )
+}
+
 fn assess_ladder_with(tool: ExternalTool, probe: ReleaseProbe<'_>) -> LadderAssessment {
     let on_path = match tool {
         ExternalTool::Devmap => crate::devmap::cli::resolve_binary().ok().map(|r| r.path),
@@ -844,14 +890,7 @@ fn assess_ladder_with(tool: ExternalTool, probe: ReleaseProbe<'_>) -> LadderAsse
                             .err()
                             .unwrap_or_else(|| format!("source at {} is incomplete", s.display()))
                     })
-                    .unwrap_or_else(|| {
-                        format!(
-                            "no local checkout (clone {}, or set {} / {})",
-                            tool.public_git(),
-                            tool.env_root(),
-                            tool.legacy_env_root(),
-                        )
-                    }),
+                    .unwrap_or_else(|| no_source_block(tool)),
             ),
         ),
         (Some(_), false) => (
@@ -3272,6 +3311,146 @@ mod tests {
         // satisfy it (e.g. %LOCALAPPDATA%\\Manvi on a Windows host).
         assert!(find_sibling(ExternalTool::Devmap, &nest).is_none());
         assert!(find_sibling(ExternalTool::Manvi, &nest).is_none());
+    }
+
+    /// Both tools' source beside `<tmp>/apps/Waylode`, the folder to walk from.
+    fn sources_beside_the_app(tmp: &Path) -> PathBuf {
+        let app = tmp.join("apps/Waylode");
+        fs::create_dir_all(&app).unwrap();
+        make_devcouncil_checkout(&tmp.join("apps/DevCouncil"));
+        make_manvi_checkout(&tmp.join("apps/Manvi"));
+        app
+    }
+
+    const ROOT_ENVS: [&str; 4] = [
+        "WAYLODE_DEVCOUNCIL_ROOT",
+        "GITPULSE_DEVCOUNCIL_ROOT",
+        "WAYLODE_MANVI_ROOT",
+        "GITPULSE_MANVI_ROOT",
+    ];
+
+    #[test]
+    fn only_a_development_build_looks_for_source_above_its_own_folder() {
+        let serial = crate::test_support::env::env_serial();
+        let tmp = TempDir::new().unwrap();
+        let mut env = crate::test_support::env::bind_env(&serial).set(
+            crate::tool_config::TOOL_CONFIG_ENV,
+            tmp.path().join("tools.json"),
+        );
+        for name in ROOT_ENVS {
+            env = env.remove(name);
+        }
+        let _env = env.invalidating(crate::tool_config::invalidate_cache);
+        let walk_from = [sources_beside_the_app(tmp.path())];
+        for (tool, name, root_env) in [
+            (
+                ExternalTool::Devmap,
+                "DevCouncil",
+                "WAYLODE_DEVCOUNCIL_ROOT",
+            ),
+            (ExternalTool::Manvi, "Manvi", "WAYLODE_MANVI_ROOT"),
+        ] {
+            assert_eq!(
+                resolve_source_root_from(tool, true, &walk_from),
+                Ok(tmp.path().join("apps").join(name))
+            );
+            let reason = resolve_source_root_from(tool, false, &walk_from)
+                .expect_err("an installed app does not search");
+            for step in [name, "Source step", root_env] {
+                assert!(reason.contains(step), "{step} missing: {reason}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_source_folder_the_person_set_is_used_in_every_build() {
+        let serial = crate::test_support::env::env_serial();
+        let tmp = TempDir::new().unwrap();
+        let mut env = crate::test_support::env::bind_env(&serial).set(
+            crate::tool_config::TOOL_CONFIG_ENV,
+            tmp.path().join("tools.json"),
+        );
+        for name in ROOT_ENVS {
+            env = env.remove(name);
+        }
+        let _env = env.invalidating(crate::tool_config::invalidate_cache);
+        let walk_from = [sources_beside_the_app(tmp.path())];
+        let saved = tmp.path().join("saved");
+        let named = tmp.path().join("named");
+        fs::create_dir_all(&saved).unwrap();
+        fs::create_dir_all(&named).unwrap();
+        for (tool, root_env) in [
+            (ExternalTool::Devmap, "WAYLODE_DEVCOUNCIL_ROOT"),
+            (ExternalTool::Manvi, "WAYLODE_MANVI_ROOT"),
+        ] {
+            crate::tool_config::set_source_root(tool, saved.to_str().unwrap()).unwrap();
+            for development_build in [false, true] {
+                assert_eq!(
+                    resolve_source_root_from(tool, development_build, &walk_from),
+                    Ok(saved.clone())
+                );
+            }
+            let _named = crate::test_support::env::bind_env(&serial).set(root_env, &named);
+            for development_build in [false, true] {
+                assert_eq!(
+                    resolve_source_root_from(tool, development_build, &walk_from),
+                    Ok(named.clone())
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn a_saved_source_folder_that_is_gone_is_named() {
+        let _lock = crate::harness::sidecar::test_serial();
+        let serial = crate::test_support::env::env_serial();
+        let tmp = TempDir::new().unwrap();
+        let mut env = crate::test_support::env::bind_env(&serial).set(
+            crate::tool_config::TOOL_CONFIG_ENV,
+            tmp.path().join("tools.json"),
+        );
+        for name in ROOT_ENVS {
+            env = env.remove(name);
+        }
+        let _env = env.invalidating(crate::tool_config::invalidate_cache);
+        let walk_from = [sources_beside_the_app(tmp.path())];
+        for (tool, name, root_env) in [
+            (
+                ExternalTool::Devmap,
+                "DevCouncil",
+                "WAYLODE_DEVCOUNCIL_ROOT",
+            ),
+            (ExternalTool::Manvi, "Manvi", "WAYLODE_MANVI_ROOT"),
+        ] {
+            let gone = tmp.path().join(format!("moved-away-{name}"));
+            let saved = gone.to_str().unwrap();
+            crate::tool_config::set_source_root(tool, saved).unwrap();
+            let reason = resolve_source_root_from(tool, false, &walk_from).unwrap_err();
+            for part in [name, saved, "no longer there", "Source step", root_env] {
+                assert!(reason.contains(part), "{part} missing: {reason}");
+            }
+            assert!(!reason.contains("is set:"), "{reason}");
+
+            // What Setup shows, for a build that found no other source.
+            let block = no_source_block(tool);
+            for part in [saved, "no longer there", "Source step", root_env] {
+                assert!(block.contains(part), "{part} missing: {block}");
+            }
+
+            // Something else is at that place now: it is not gone, and not usable.
+            fs::write(&gone, "").unwrap();
+            let reason = resolve_source_root_from(tool, false, &walk_from).unwrap_err();
+            assert!(reason.contains(saved), "{reason}");
+            assert!(reason.contains("is not a folder"), "{reason}");
+
+            // A folder named in the environment is what counts then, saved or not.
+            let missing = tmp.path().join("missing");
+            let _named = crate::test_support::env::bind_env(&serial).set(root_env, &missing);
+            let reason = resolve_source_root_from(tool, false, &walk_from).unwrap_err();
+            assert!(reason.contains(root_env), "{reason}");
+            assert!(!reason.contains(saved), "{reason}");
+            assert!(!no_source_block(tool).contains(saved));
+        }
     }
 
     #[test]
