@@ -2438,6 +2438,8 @@ mod tests {
     fn dead_symbols_say_what_was_left_out_and_why_a_row_may_be_live() {
         let (_dir, root) = two_hop_repo();
         let conn = rusqlite::Connection::open(crate::codeintel::devmap_db_path(&root)).unwrap();
+        conn.execute_batch(include_str!("../../tests/fixtures/devmap_ledger_rows.sql"))
+            .unwrap();
         conn.execute(
             "INSERT INTO generation_dead_symbols
                (generation_id, ordinal, file_path, symbol_name, confidence, is_exempt,

@@ -136,6 +136,15 @@ pub(super) fn member_access_fields(kind: &str) -> Option<(&'static str, &'static
     }
 }
 
+/// Whether the first argument of a Rust call is a range (`1..3`, `2..`, `..`).
+pub(crate) fn rust_first_argument_is_range(call: Node) -> bool {
+    call.kind() == "call_expression"
+        && call
+            .child_by_field_name("arguments")
+            .and_then(|arguments| arguments.named_child(0))
+            .is_some_and(|first| first.kind() == "range_expression")
+}
+
 /// What a receiver expression *is*, rather than what it says.
 ///
 /// X44. The receiver used to be `get_node_text` of the receiver node, whole, so
@@ -189,7 +198,13 @@ pub(crate) fn receiver_identity(node: Node, source: &str, depth: usize) -> Strin
                 // external — is recorded. `runner.invoke` keeps that root and
                 // still drops the argument list, which is the part that made
                 // the string unique.
-                let (name, receiver) = split_call_target_inner(target, source, depth + 1);
+                let (mut name, receiver) = split_call_target_inner(target, source, depth + 1);
+                // Rust's `items.get(1..3)` hands out a slice and `items.get(1)`
+                // an element. What is called on it next is another type's.
+                if matches!(name.as_str(), "get" | "get_mut") && rust_first_argument_is_range(node)
+                {
+                    name.push_str("(..)");
+                }
                 match receiver.filter(|receiver| !receiver.is_empty()) {
                     Some(receiver) if !name.is_empty() => format!("{receiver}.{name}"),
                     _ => name,

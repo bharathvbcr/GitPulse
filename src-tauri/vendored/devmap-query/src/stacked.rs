@@ -1138,7 +1138,16 @@ fn publish_base_snapshot_with(source_root: &Path, reuse: bool) -> Result<(PathBu
                     let _ = write_donor_blob_pointer(&common_git_dir, &key, &final_dir, &existing);
                     return Ok((final_dir, existing));
                 }
-                Err(why) => note_replaced_base(&why),
+                Err(why) => {
+                    note_replaced_base(&why);
+                    if blob_files_match(&final_dir, &manifest) {
+                        let _ = remove_readonly_tree(&stage_dir);
+                        replace_blob_manifest(&final_dir, &manifest)?;
+                        let _ =
+                            write_donor_blob_pointer(&common_git_dir, &key, &final_dir, &manifest);
+                        return Ok((final_dir, manifest));
+                    }
+                }
             }
         }
         remove_readonly_tree(&final_dir)
@@ -1165,6 +1174,50 @@ fn publish_base_snapshot_with(source_root: &Path, reuse: bool) -> Result<(PathBu
             }
         }
     }
+}
+
+/// Whether the blob at `dir` holds, sealed and with nothing beside them, the
+/// files `manifest` describes, so that only its own manifest is wrong. A
+/// `manifest.json` that is no regular file is left to a whole replacement.
+fn blob_files_match(dir: &Path, manifest: &BaseManifest) -> bool {
+    if fs::symlink_metadata(dir.join(MANIFEST)).is_ok_and(|meta| !meta.is_file()) {
+        return false;
+    }
+    let check = || -> Result<bool> {
+        let pinned = PinnedDir::open(dir, false)?;
+        for suffix in SQLITE_SIDECARS {
+            require_child_absent(&pinned, &format!("{BASE_SQLITE}{suffix}"), "published blob")?;
+        }
+        let holds = |name: &str, recorded: &str| -> Result<bool> {
+            let file = open_sealed_child(&pinned, name, "published blob", None)?;
+            Ok(sha256_of_open_file(&file)? == recorded)
+        };
+        if !holds(BASE_SQLITE, &manifest.base_sqlite_sha256)? {
+            return Ok(false);
+        }
+        match &manifest.csr_sha256 {
+            Some(recorded) => holds(BASE_CSR, recorded),
+            None => require_child_absent(&pinned, BASE_CSR, "published blob").map(|()| true),
+        }
+    };
+    check().unwrap_or(false)
+}
+
+/// Put `manifest` in place of the one in the published blob at `dir`, leaving
+/// the files the lanes have open alone. Windows deletes no file that a reader's
+/// SQLite connection holds, so replacing the whole blob for its manifest failed
+/// there for as long as any lane was being read.
+fn replace_blob_manifest(dir: &Path, manifest: &BaseManifest) -> Result<()> {
+    let path = dir.join(MANIFEST);
+    set_dir_mode(dir, 0o755)?;
+    // Windows does not rename over a read-only file.
+    if path.exists() {
+        set_file_writable(&path)?;
+    }
+    write_atomic(&path, &serde_json::to_vec_pretty(manifest)?)
+        .with_context(|| format!("cannot replace {}", path.display()))?;
+    set_file_readonly(&path)?;
+    set_dir_mode(dir, 0o555)
 }
 
 #[cfg(unix)]
@@ -2966,7 +3019,11 @@ fn is_locked_git_worktree(wt_path: &Path, common_canon: &Path) -> bool {
     let Ok(entries) = fs::read_dir(common_canon.join("worktrees")) else {
         return false;
     };
-    let expected_gitdir = wt_path.join(".git");
+    // The lease holds a canonical path, `\\?\C:\...` on Windows, and git writes
+    // `C:/...`, or a relative path under `worktree.useRelativePaths`. The two
+    // are compared as spellings of one place, and in the ordinary spelling so
+    // that they still meet when no part of an unmounted drive resolves.
+    let expected = devmap_extract::subprocess::plain_path(wt_path);
     for entry in entries.flatten() {
         let dir = entry.path();
         if !dir.join("locked").exists() {
@@ -2975,14 +3032,12 @@ fn is_locked_git_worktree(wt_path: &Path, common_canon: &Path) -> bool {
         let Ok(raw) = fs::read_to_string(dir.join("gitdir")) else {
             continue;
         };
-        let gitdir = Path::new(raw.trim());
-        if gitdir == expected_gitdir {
+        let gitdir = dir.join(raw.trim());
+        if gitdir
+            .parent()
+            .is_some_and(|root| same_root(&devmap_extract::subprocess::plain_path(root), &expected))
+        {
             return true;
-        }
-        if let Some(parent) = gitdir.parent() {
-            if parent == wt_path {
-                return true;
-            }
         }
     }
     false
@@ -11347,6 +11402,12 @@ mod tests {
         let republished: BaseManifest =
             serde_json::from_slice(&fs::read(&manifest_path).unwrap()).unwrap();
         assert_eq!(republished.head_sha, lease.head_sha);
+        // Its files were good, so lane-b, still open, keeps the ones it leased.
+        let open = File::open(lease_b.base_sqlite_path()).unwrap();
+        assert_eq!(
+            file_record(&open, lease_b.base.sha256.clone()).unwrap(),
+            lease_b.base
+        );
         // In Format 3, replacing the corrupted shared blob changes its inode, so
         // lane-a rechecks length and sha256, which the honest bytes pass.
         let a = StackedStore::open(&lane_a).unwrap();
@@ -11610,6 +11671,26 @@ mod tests {
         drop(held);
         gc_unused_bases(&common).unwrap();
         let _ = remove_readonly_tree(&root);
+    }
+
+    #[cfg(feature = "parse")]
+    #[test]
+    fn a_locked_worktree_is_found_however_git_spells_its_path() {
+        let root = temp_repo_dir("locked-spelling").canonicalize().unwrap();
+        let common = root.join("main/.git");
+        let registered = common.join("worktrees/lane");
+        fs::create_dir_all(&registered).unwrap();
+        fs::write(registered.join("locked"), "unmounted\n").unwrap();
+        let lane = root.join("lane");
+        let plain = devmap_extract::subprocess::plain_path(&lane);
+        for spec in [
+            plain.join(".git").to_string_lossy().replace('\\', "/"),
+            "../../../../lane/.git".to_string(),
+        ] {
+            fs::write(registered.join("gitdir"), format!("{spec}\n")).unwrap();
+            assert!(is_locked_git_worktree(&lane, &common), "{spec}");
+            assert!(!is_locked_git_worktree(&root.join("other"), &common));
+        }
     }
 
     #[cfg(feature = "parse")]

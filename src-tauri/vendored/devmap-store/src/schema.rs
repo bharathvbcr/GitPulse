@@ -2586,13 +2586,134 @@ CREATE INDEX IF NOT EXISTS idx_file_payloads_version
     ON file_payloads(payload_id, language, grammar_version, analyzer_version);
 "#;
 
+/// v48: what every generation used to copy whole is held once.
+///
+/// Measured on DevCouncil (3,543 files) at v47:
+///
+/// * `generation_scoped_attribution_buckets` was 24.9 MiB a generation, one JSON
+///   row per bucket, copied by every build whether or not a bucket changed.
+///   `attribution_chunks` holds each scope's buckets as compressed runs on
+///   validity ranges (see `attribution_chunks.rs`), so a build writes the runs
+///   that changed. The old table stays, empty: a v43 to v47 reader takes a
+///   generation with no rows in it as one to answer from the ledger, which it
+///   has to be able to do for a store older than v43.
+/// * `generation_dead_symbols` was 6.2 MiB a generation, with a path and a
+///   sentence on every row. `dead_reports` holds the rows once per *list*, and
+///   `dead_lists` says which list a generation has. The old name stays as a view
+///   with the columns the table had.
+///
+/// Every view v47 declares keeps its text, because a reader compares each view
+/// it knows with its own. So the reader floor stays at 30.
+///
+/// Converting the bucket rows and taking the superseded dead lists out of
+/// `generations.analysis_json` is Rust (`Store::migrate_to_v48`).
+pub const V48_TABLES: &str = r#"
+CREATE TABLE IF NOT EXISTS attribution_chunks (
+    chunk_id     INTEGER PRIMARY KEY,
+    scope_kind   INTEGER NOT NULL CHECK (scope_kind IN (1, 2, 3)),
+    scope_id     TEXT NOT NULL,
+    first_callee TEXT NOT NULL,
+    bucket_count INTEGER NOT NULL CHECK (bucket_count > 0),
+    valid_from   INTEGER NOT NULL,
+    valid_to     INTEGER,
+    buckets      BLOB NOT NULL,
+    CHECK (valid_to IS NULL OR valid_to > valid_from)
+);
+
+CREATE UNIQUE INDEX IF NOT EXISTS idx_attribution_chunks_scope
+    ON attribution_chunks(scope_kind, scope_id, first_callee, valid_from);
+
+-- The few sentences and cited paths dead rows repeat.
+CREATE TABLE IF NOT EXISTS dead_labels (
+    id   INTEGER PRIMARY KEY,
+    text TEXT NOT NULL UNIQUE
+);
+
+-- `list_id` is the generation that wrote the list.
+CREATE TABLE IF NOT EXISTS dead_lists (
+    generation_id INTEGER PRIMARY KEY,
+    list_id       INTEGER NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS dead_reports (
+    list_id              INTEGER NOT NULL,
+    ordinal              INTEGER NOT NULL,
+    file_id              INTEGER NOT NULL REFERENCES paths(id),
+    symbol_name          TEXT NOT NULL,
+    confidence           REAL NOT NULL,
+    is_exempt            INTEGER NOT NULL,
+    exemption_reason_id  INTEGER REFERENCES dead_labels(id),
+    evidence_sites       INTEGER,
+    evidence_path_id     INTEGER REFERENCES dead_labels(id),
+    evidence_byte        INTEGER,
+    test_reachability_id INTEGER REFERENCES dead_labels(id),
+    test_caller_count    INTEGER,
+    PRIMARY KEY (list_id, ordinal)
+) WITHOUT ROWID;
+"#;
+
+/// Copy the v47 dead rows into [`V48_TABLES`].
+pub const V48_DEAD_BACKFILL: &str = r#"
+INSERT INTO paths (path)
+SELECT DISTINCT file_path FROM generation_dead_symbols
+ WHERE file_path NOT IN (SELECT path FROM paths)
+ ORDER BY file_path;
+
+INSERT INTO dead_labels (text)
+SELECT exemption_reason FROM generation_dead_symbols WHERE exemption_reason IS NOT NULL
+ UNION SELECT evidence_path FROM generation_dead_symbols WHERE evidence_path IS NOT NULL
+ UNION SELECT test_reachability FROM generation_dead_symbols WHERE test_reachability IS NOT NULL
+ ORDER BY 1;
+
+INSERT INTO dead_lists (generation_id, list_id)
+SELECT DISTINCT generation_id, generation_id FROM generation_dead_symbols;
+
+INSERT INTO dead_reports
+    (list_id, ordinal, file_id, symbol_name, confidence, is_exempt, exemption_reason_id,
+     evidence_sites, evidence_path_id, evidence_byte, test_reachability_id, test_caller_count)
+SELECT d.generation_id, d.ordinal,
+       (SELECT p.id FROM paths p WHERE p.path = d.file_path),
+       d.symbol_name, d.confidence, d.is_exempt,
+       (SELECT t.id FROM dead_labels t WHERE t.text = d.exemption_reason),
+       d.evidence_sites,
+       (SELECT t.id FROM dead_labels t WHERE t.text = d.evidence_path),
+       d.evidence_byte,
+       (SELECT t.id FROM dead_labels t WHERE t.text = d.test_reachability),
+       d.test_caller_count
+  FROM generation_dead_symbols d
+ ORDER BY d.generation_id, d.ordinal;
+"#;
+
+/// Replace the dead-symbol table with a view. The path is a join and not a
+/// subquery so that asking for one file's rows starts from that file.
+pub const V48_DEAD_SWAP: &str = r#"
+DROP TABLE generation_dead_symbols;
+
+CREATE VIEW generation_dead_symbols AS
+SELECT l.generation_id     AS generation_id,
+       d.ordinal           AS ordinal,
+       p.path              AS file_path,
+       d.symbol_name       AS symbol_name,
+       d.confidence        AS confidence,
+       d.is_exempt         AS is_exempt,
+       (SELECT t.text FROM dead_labels t WHERE t.id = d.exemption_reason_id) AS exemption_reason,
+       d.evidence_sites    AS evidence_sites,
+       (SELECT t.text FROM dead_labels t WHERE t.id = d.evidence_path_id) AS evidence_path,
+       d.evidence_byte     AS evidence_byte,
+       (SELECT t.text FROM dead_labels t WHERE t.id = d.test_reachability_id) AS test_reachability,
+       d.test_caller_count AS test_caller_count
+  FROM dead_lists l
+  JOIN dead_reports d ON d.list_id = l.list_id
+  LEFT JOIN paths p ON p.id = d.file_id;
+"#;
+
 /// Relations earlier batches create as tables and index, and that v47 turned
 /// into views. Their old `CREATE INDEX` text is still in those batches; it is
 /// neither demanded by the index gate nor replayed against the view. Each name
 /// is declared again on the table that replaced it.
 pub const RELATIONS_MOVED_BY_V47: &[&str] = &["unresolved_rows", "payload_literals", "edge_rows"];
 
-pub const CURRENT_SCHEMA_VERSION: i32 = 47;
+pub const CURRENT_SCHEMA_VERSION: i32 = 48;
 
 /// Numbers below [`CURRENT_SCHEMA_VERSION`] that no release wrote.
 ///
@@ -2659,6 +2780,7 @@ pub const SCHEMA_READER_FLOORS: &[(i32, i32)] = &[
     (44, 30),
     (45, 30),
     (47, 30),
+    (48, 30),
 ];
 
 /// Where a writer records [`MIN_READER_SCHEMA_VERSION`].
@@ -2732,6 +2854,20 @@ CREATE TABLE IF NOT EXISTS generation_analysis_meta (
     status_json TEXT NOT NULL,
     resolver_epoch TEXT NOT NULL,
     resolution_rate_json TEXT
+);
+"#;
+
+/// How many full-text rows retention has deleted since the indexes were last
+/// rewritten whole. FTS5 keeps a deleted row's postings, plus a marker that
+/// hides them, until a merge reaches the segment that holds them; this is what
+/// lets a prune decide whether there is enough of that to be worth a rewrite.
+///
+/// Added without a `user_version` bump, like the tables above: only the prune
+/// reads it, and no row means nothing has been deleted.
+pub const FULL_TEXT_COMPACTION_TABLE: &str = r#"
+CREATE TABLE IF NOT EXISTS full_text_compaction (
+    singleton INTEGER PRIMARY KEY CHECK (singleton = 1),
+    rows_deleted INTEGER NOT NULL
 );
 "#;
 
@@ -2885,12 +3021,16 @@ pub const FRESH_SCHEMA_BATCHES: &[&str] = &[
     V47_EDGE_TABLES,
     V47_EDGE_SWAP,
     V47_PAYLOAD_VERSION_INDEX,
+    // v48 holds the attribution buckets and dead lists once (see `Store::migrate_to_v48`).
+    V48_TABLES,
+    V48_DEAD_SWAP,
     // Not a rung: no `user_version` bump. Every writer open creates it — the
     // fresh path and the ladder alike — so both still land on one schema.
     READER_COMPAT_TABLE,
     SEED_REBIND_TABLE,
     FTS_INTEGRITY_WATERMARK_TABLE,
     GENERATION_ANALYSIS_META_TABLE,
+    FULL_TEXT_COMPACTION_TABLE,
     DELTA_REUSE_TABLES,
 ];
 

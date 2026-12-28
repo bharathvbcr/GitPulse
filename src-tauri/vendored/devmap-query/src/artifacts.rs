@@ -1,5 +1,6 @@
 //! Artifact writers with tmp+rename (V14) and fingerprint skip-on-unchanged.
 
+use crate::artifact_load::ArtifactInputs;
 use std::collections::BTreeMap;
 use std::fs;
 use std::io::Write;
@@ -1031,15 +1032,96 @@ pub(crate) fn refuse_foreign_artifact(
 
 pub(crate) fn is_foreign_artifact(path: &Path, engine_pointer: &str) -> anyhow::Result<bool> {
     let existing = fs::read_to_string(path)?;
-    let Ok(value) = serde_json::from_str::<serde_json::Value>(&existing) else {
-        // A check that could not run must never report the same result as a
-        // check that ran and passed.
-        return Ok(true);
-    };
-    Ok(value
-        .pointer(engine_pointer)
-        .and_then(serde_json::Value::as_str)
-        != Some(CONSUMER_MAP_ENGINE))
+    // A check that could not run must never report the same result as a check
+    // that ran and passed: a document that is not JSON, to its last byte, is
+    // foreign.
+    Ok(!matches!(
+        string_at(&existing, engine_pointer),
+        Ok(Some(engine)) if engine == CONSUMER_MAP_ENGINE
+    ))
+}
+
+/// The string a `/`-separated path of object keys leads to in a JSON document,
+/// or `None` when it leads nowhere or to something else. An error when `json` is
+/// not one JSON value.
+///
+/// The rest of the document is checked and stepped over, never built: the
+/// question is asked of `code_graph.json`, and a [`serde_json::Value`] of its
+/// 100 MB takes a gigabyte to answer for one key.
+pub(crate) fn string_at(json: &str, pointer: &str) -> serde_json::Result<Option<String>> {
+    use serde::de::DeserializeSeed;
+    let keys: Vec<&str> = pointer.split('/').skip(1).collect();
+    let mut document = serde_json::Deserializer::from_str(json);
+    let found = PointerProbe(&keys).deserialize(&mut document)?;
+    document.end()?;
+    Ok(found)
+}
+
+/// See [`string_at`]: the keys still to follow.
+struct PointerProbe<'a>(&'a [&'a str]);
+
+impl<'de> serde::de::DeserializeSeed<'de> for PointerProbe<'_> {
+    type Value = Option<String>;
+
+    fn deserialize<D: serde::Deserializer<'de>>(
+        self,
+        deserializer: D,
+    ) -> Result<Self::Value, D::Error> {
+        deserializer.deserialize_any(self)
+    }
+}
+
+impl<'de> serde::de::Visitor<'de> for PointerProbe<'_> {
+    type Value = Option<String>;
+
+    fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str("a JSON value")
+    }
+
+    fn visit_map<A: serde::de::MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
+        let mut found = None;
+        while let Some(key) = map.next_key::<std::borrow::Cow<'de, str>>()? {
+            match self.0.split_first() {
+                // The last of a repeated key counts, as it does in a `Value`.
+                Some((want, rest)) if key == *want => {
+                    found = map.next_value_seed(PointerProbe(rest))?;
+                }
+                _ => {
+                    map.next_value::<serde::de::IgnoredAny>()?;
+                }
+            }
+        }
+        Ok(found)
+    }
+
+    fn visit_seq<A: serde::de::SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
+        while seq.next_element::<serde::de::IgnoredAny>()?.is_some() {}
+        Ok(None)
+    }
+
+    fn visit_str<E: serde::de::Error>(self, text: &str) -> Result<Self::Value, E> {
+        Ok(self.0.is_empty().then(|| text.to_string()))
+    }
+
+    fn visit_bool<E: serde::de::Error>(self, _: bool) -> Result<Self::Value, E> {
+        Ok(None)
+    }
+
+    fn visit_i64<E: serde::de::Error>(self, _: i64) -> Result<Self::Value, E> {
+        Ok(None)
+    }
+
+    fn visit_u64<E: serde::de::Error>(self, _: u64) -> Result<Self::Value, E> {
+        Ok(None)
+    }
+
+    fn visit_f64<E: serde::de::Error>(self, _: f64) -> Result<Self::Value, E> {
+        Ok(None)
+    }
+
+    fn visit_unit<E: serde::de::Error>(self) -> Result<Self::Value, E> {
+        Ok(None)
+    }
 }
 
 /// The exports of an index that a clean-up came upon and did not write again.
@@ -1312,6 +1394,17 @@ fn check_artifact_cancel(request: &ConsumerArtifactRequest<'_>) -> anyhow::Resul
     Ok(())
 }
 
+fn load_inputs(
+    store: &devmap_store::Store,
+    request: &ConsumerArtifactRequest<'_>,
+    artifact: &str,
+) -> anyhow::Result<ArtifactInputs> {
+    crate::artifact_load::load_artifact_inputs(store, artifact, &mut || {
+        check_artifact_cancel(request).is_err()
+    })?
+    .ok_or_else(|| anyhow::Error::new(ArtifactWriteCancelled))
+}
+
 fn ensure_parent_dir(path: &Path) -> anyhow::Result<()> {
     if let Some(parent) = path.parent() {
         if !parent.as_os_str().is_empty() {
@@ -1347,10 +1440,14 @@ fn relative_guide_path(tree: &Path, absolute: &Path) -> String {
     text.strip_prefix("./").unwrap_or(&text).to_string()
 }
 
+/// The guides, and in `loaded` what rendering them read of the store, for the
+/// artifacts that are rendered from the same generation next.
 fn write_guides_for_mode(
     store: &devmap_store::Store,
     request: &ConsumerArtifactRequest<'_>,
     tree: &Path,
+    generation: u32,
+    loaded: &mut Option<(u32, ArtifactInputs)>,
 ) -> anyhow::Result<Vec<crate::guides::GuideOutcome>> {
     let map_rel = relative_guide_path(tree, &devmap_extract::paths::repo_map_path(tree));
     let graph_rel = relative_guide_path(tree, &devmap_extract::paths::code_graph_path(tree));
@@ -1367,16 +1464,7 @@ fn write_guides_for_mode(
     }
 
     check_artifact_cancel(request)?;
-    let extractions = store.latest_extractions()?;
-    let analysis = store
-        .latest_analysis()?
-        .ok_or_else(|| anyhow::anyhow!("guides unavailable: build a persisted generation first"))?;
-    let edges = store
-        .latest_edges(0.0)?
-        .into_iter()
-        .map(crate::resolved_edge_from_stored)
-        .collect::<anyhow::Result<Vec<_>>>()?;
-    let package_manifests = store.latest_package_manifests()?;
+    let (_, inputs) = loaded.insert((generation, load_inputs(store, request, "guides")?));
     check_artifact_cancel(request)?;
 
     let placeholder = crate::FreshnessInfo {
@@ -1386,13 +1474,13 @@ fn write_guides_for_mode(
         stamped: crate::StampedFreshness::default(),
     };
     let (_manifest, json_str) = crate::generate_manifest_with_edges_and_packages(
-        &extractions,
-        &analysis,
+        &inputs.extractions,
+        &inputs.analysis,
         placeholder,
-        &edges,
+        &inputs.edges,
         Some(tree),
         None,
-        Some(&package_manifests),
+        Some(&inputs.package_manifests),
     );
     let map: serde_json::Value = serde_json::from_str(&json_str)?;
     check_artifact_cancel(request)?;
@@ -1543,7 +1631,8 @@ pub fn write_consumer_artifacts(
         }
     }
 
-    let guides = write_guides_for_mode(store, &request, &tree)?;
+    let mut guide_inputs = None;
+    let guides = write_guides_for_mode(store, &request, &tree, gen_id, &mut guide_inputs)?;
     check_artifact_cancel(&request)?;
 
     let (stamped, freshness_source, freshness_unavailable_reason, inventory_capped_from) =
@@ -1649,20 +1738,17 @@ pub fn write_consumer_artifacts(
     }
 
     check_artifact_cancel(&request)?;
-    let (extractions, analysis, edges, package_manifests) =
-        run_hook_phase(hooks, "artifacts:load", || {
-            let extractions = store.latest_extractions()?;
-            let analysis = store.latest_analysis()?.ok_or_else(|| {
-                anyhow::anyhow!("manifest unavailable: build a persisted generation first")
-            })?;
-            let edges = store
-                .latest_edges(0.0)?
-                .into_iter()
-                .map(crate::resolved_edge_from_stored)
-                .collect::<anyhow::Result<Vec<_>>>()?;
-            let package_manifests = store.latest_package_manifests()?;
-            Ok((extractions, analysis, edges, package_manifests))
-        })?;
+    let inputs_loaded = run_hook_phase(hooks, "artifacts:load", || {
+        // The guides were rendered from this generation a moment ago. Read again
+        // when the store has moved on since, so a guide never lends the
+        // artifacts another generation's rows.
+        match guide_inputs.take() {
+            Some((generation, inputs)) if store.latest_generation_id()? == Some(generation) => {
+                Ok(inputs)
+            }
+            _ => load_inputs(store, &request, "manifest"),
+        }
+    })?;
     check_artifact_cancel(&request)?;
 
     let freshness = crate::FreshnessInfo {
@@ -1671,8 +1757,18 @@ pub fn write_consumer_artifacts(
         pending_count: status.pending_count,
         stamped,
     };
+    let include_code_graph = request.include_code_graph;
+    let want_compact = compact_dest.is_some();
     let (json_str, graph_json, compact_graph_json) =
-        run_hook_phase(hooks, "artifacts:render", || {
+        run_hook_phase(hooks, "artifacts:render", move || {
+            // Moved in, so the inputs are gone before the write lays the graph
+            // out beside the previous file.
+            let ArtifactInputs {
+                extractions,
+                analysis,
+                edges,
+                package_manifests,
+            } = inputs_loaded;
             let (_manifest, json_str) = crate::manifest::generate_manifest_with_edges_and_packages(
                 &extractions,
                 &analysis,
@@ -1682,7 +1778,7 @@ pub fn write_consumer_artifacts(
                 inventory_capped_from,
                 Some(&package_manifests),
             );
-            let (graph_json, compact_graph_json) = if request.include_code_graph {
+            let (graph_json, compact_graph_json) = if include_code_graph {
                 let (graph, compact) =
                     crate::code_graph::generate_code_graph_encodings_with_inventory_cap(
                         &extractions,
@@ -1690,7 +1786,7 @@ pub fn write_consumer_artifacts(
                         &edges,
                         &freshness,
                         repo_root.as_deref(),
-                        compact_dest.is_some(),
+                        want_compact,
                         inventory_capped_from,
                     )?;
                 (Some(graph), compact)
@@ -1865,6 +1961,58 @@ mod tests {
         map.insert("generation_id".to_string(), generation.into());
         map.insert("content_fingerprint".to_string(), "c2:abc".into());
         map
+    }
+
+    #[test]
+    fn the_engine_probe_reads_one_key_and_checks_the_whole_document() {
+        let ours = CONSUMER_MAP_ENGINE;
+        let pointer = "/meta/map_engine";
+        for (json, want) in [
+            (
+                format!(
+                    r#"{{"edges":[{{"a":[1,-2,0.5,null]}}],"meta":{{"x":{{}},"map_engine":"{ours}"}}}}"#
+                ),
+                Some(ours),
+            ),
+            (
+                format!("{{\n \"m\\u0065ta\": {{\"map_engine\": \"{ours}\"}}}}  \n"),
+                Some(ours),
+            ),
+            (
+                r#"{"meta":{"map_engine":"python"}}"#.to_string(),
+                Some("python"),
+            ),
+            // The last of a repeated key wins, as in a `Value`.
+            (
+                format!(r#"{{"meta":{{"map_engine":"{ours}"}},"meta":{{}}}}"#),
+                None,
+            ),
+            (r#"{"meta":{"map_engine":7}}"#.to_string(), None),
+            (r#"{"meta":["map_engine"]}"#.to_string(), None),
+            (format!(r#"{{"map_engine":"{ours}"}}"#), None),
+            (r#"["meta"]"#.to_string(), None),
+            ("null".to_string(), None),
+        ] {
+            assert_eq!(
+                string_at(&json, pointer).unwrap().as_deref(),
+                want,
+                "{json}"
+            );
+            let value: serde_json::Value = serde_json::from_str(&json).unwrap();
+            assert_eq!(
+                value.pointer(pointer).and_then(|v| v.as_str()),
+                want,
+                "{json}"
+            );
+        }
+        for broken in [
+            String::new(),
+            format!(r#"{{"meta":{{"map_engine":"{ours}"}}"#),
+            format!(r#"{{"meta":{{"map_engine":"{ours}"}}}} trailing"#),
+            format!(r#"{{"meta":{{"map_engine":"{ours}"}},"nodes":[1,}}"#),
+        ] {
+            assert!(string_at(&broken, pointer).is_err(), "{broken}");
+        }
     }
 
     /// Currency is false whenever it cannot be proved: no stamp, no store

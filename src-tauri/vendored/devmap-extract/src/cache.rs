@@ -1319,7 +1319,17 @@ pub const ANALYZER_VERSION: &str = env!("CARGO_PKG_VERSION");
 /// 157 withholds more in secret files, among it what a route or a client call
 /// names, and lists a link to such a file as not read. States before it were
 /// built under 156 as well, so no payload under that number says which it holds.
-pub const EXTRACTION_SCHEMA_VERSION: &str = "157";
+///
+/// 158 keeps the Constructor references of C# and PHP in the stored payload. An
+/// earlier payload cannot say whether a call is `new T()` or `T()`.
+///
+/// 159 is v158 together with a change made beside it: it records which `macro_rules!` definitions and invocations cannot declare a
+/// name (`RustMacroFacts::inert`, `RustMacroCall::plain_arguments`), what a Rust
+/// container field, parameter or local holds, and the element type of a JS/TS
+/// collection field read through a typed name; and `*` under a Python file's
+/// `{file}::__all__` when the list is not only the literals written in it. An
+/// earlier payload has none of them.
+pub const EXTRACTION_SCHEMA_VERSION: &str = "159";
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct CacheKey {

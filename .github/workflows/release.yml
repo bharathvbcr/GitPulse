@@ -4,10 +4,14 @@ on:
   push:
     tags:
       - 'v*'
-  # Manual dispatch (GitHub UI or Waylode's workflow trigger) requires an
-  # explicit tag, since a branch ref has no tag name to release. The tag must
-  # already exist: preflight resolves it once and every later job uses that
-  # exact commit. Remote tag identity is checked again before uploads.
+  # Manual dispatch (GitHub UI or `gh`) runs ON the tag it releases, and names
+  # it again:
+  #   gh workflow run release.yml --ref vX.Y.Z -f tag=vX.Y.Z
+  # From a branch or another tag, preflight fails and no job that writes or
+  # signs starts: this file is read from the ref the run is on, and it must be
+  # the released tag's own. The tag must already exist: preflight resolves it
+  # once and every later job uses that exact commit. Remote tag identity is
+  # checked again before uploads.
   workflow_dispatch:
     inputs:
       tag:
@@ -32,8 +36,8 @@ env:
   RELEASE_TAG: ${{ inputs.tag || github.ref_name }}
   # Keep in lockstep with ci.yml / coverage.yml / test-parallel.yml so preflight
   # tests the exact devmap and manvi commits CI verifies.
-  DEVMAP_REV: d984bb6b19f68ceacaae624fe85e2aece1fd2418
-  MANVI_REV: b829d42b096a5ab1b94f112518a093f0d36f33c8
+  DEVMAP_REV: 3401f3eef1b9b5c63724f0ea8587da694efef782
+  MANVI_REV: 3b258553b7418f476a5b101ba44fd6703ff4956c
 
 jobs:
   preflight:
@@ -44,6 +48,17 @@ jobs:
       commit: ${{ steps.identity.outputs.commit }}
       version: ${{ steps.identity.outputs.version }}
     steps:
+      # First, before anything is checked out or built. The jobs that write or
+      # sign carry the same condition themselves.
+      - name: Refuse A Run That Is Not On The Tag
+        env:
+          REF: ${{ github.ref }}
+        run: |
+          if [ "$REF" != "refs/tags/$RELEASE_TAG" ]; then
+            echo "::error::This run is on '$REF', not on the tag '$RELEASE_TAG' it releases. Start it with: gh workflow run release.yml --ref <tag> -f tag=<tag>"
+            exit 1
+          fi
+
       - name: Checkout Release Tag
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
@@ -187,8 +202,7 @@ jobs:
             crates/waylode-gate-proxy
             src-tauri/crates/waylode-vt
           prefix-key: ${{ env.RUST_CACHE_PREFIX }}
-          # A manual dispatch runs in the default branch's cache scope while building
-          # a tagged commit; only a tag push (cache scoped to its own ref) may save.
+          # Only the tag's own push saves a cache; a manual dispatch reads.
           save-if: ${{ github.event_name == 'push' }}
           cache-on-failure: true
 
@@ -376,6 +390,7 @@ jobs:
     # is what every later write job needs, so nothing reaches the draft from a
     # commit whose tests failed.
     needs: [preflight, tests]
+    if: github.ref == format('refs/tags/{0}', inputs.tag || github.ref_name)
     runs-on: ubuntu-latest
     timeout-minutes: 10
     permissions:
@@ -424,16 +439,39 @@ jobs:
       # the builds have to be re-run as well.
       retention-days: 7
 
-  # Signs the updater payloads in sign-installers.yml, the only workflow that
-  # reads the Tauri signing key (read-only token). The build matrix above has no
-  # secret in reach and the publish job below has a write token but no key.
-  # It reads a secret, so like every job that can write it waits for the tests.
+  # Signs the updater payloads in sign-installers.yml (read-only token); the one
+  # other reader of the Tauri signing key is sign-manifests below. The build
+  # matrix above has no secret in reach and the publish job below has a write
+  # token but no key. It reads a secret, so like every job that can write it
+  # waits for the tests.
   sign:
     name: Sign Updater Payloads
     needs: [preflight, tests, prepare, release]
+    if: github.ref == format('refs/tags/{0}', inputs.tag || github.ref_name)
     permissions:
       contents: read
     uses: ./.github/workflows/sign-installers.yml
+    # By name, so that the called jobs get the values of the release-signing
+    # environment they run in. This job runs in no environment and reads none.
+    secrets:
+      APPLE_CERTIFICATE: ${{ secrets.APPLE_CERTIFICATE }}
+      APPLE_CERTIFICATE_PASSWORD: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
+      APPLE_SIGNING_IDENTITY: ${{ secrets.APPLE_SIGNING_IDENTITY }}
+      APPLE_INSTALLER_IDENTITY: ${{ secrets.APPLE_INSTALLER_IDENTITY }}
+      APPLE_INSTALLER_CERTIFICATE: ${{ secrets.APPLE_INSTALLER_CERTIFICATE }}
+      APPLE_INSTALLER_CERTIFICATE_PASSWORD: ${{ secrets.APPLE_INSTALLER_CERTIFICATE_PASSWORD }}
+      APPLE_API_KEY: ${{ secrets.APPLE_API_KEY }}
+      APPLE_API_KEY_ID: ${{ secrets.APPLE_API_KEY_ID }}
+      APPLE_API_ISSUER: ${{ secrets.APPLE_API_ISSUER }}
+      APPLE_ID: ${{ secrets.APPLE_ID }}
+      APPLE_PASSWORD: ${{ secrets.APPLE_PASSWORD }}
+      APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+      WINDOWS_SIGNING_CERT_BASE64: ${{ secrets.WINDOWS_SIGNING_CERT_BASE64 }}
+      WINDOWS_SIGNING_CERT_PASSWORD: ${{ secrets.WINDOWS_SIGNING_CERT_PASSWORD }}
+      GPG_PRIVATE_KEY: ${{ secrets.GPG_PRIVATE_KEY }}
+      GPG_PASSPHRASE: ${{ secrets.GPG_PASSPHRASE }}
+      TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+      TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
     with:
       commit: ${{ needs.preflight.outputs.commit }}
       version: ${{ needs.preflight.outputs.version }}
@@ -828,6 +866,7 @@ jobs:
   publish:
     name: Publish Draft Installers
     needs: [preflight, tests, prepare, release, sign, headless-cli, headless-suite]
+    if: github.ref == format('refs/tags/{0}', inputs.tag || github.ref_name)
     runs-on: ubuntu-latest
     timeout-minutes: 20
     # Holds contents: write solely to verify the prepared draft identity and
@@ -1084,6 +1123,7 @@ jobs:
   attest:
     name: Checksums, SBOMs & Attestations
     needs: [preflight, tests, prepare, release, publish]
+    if: github.ref == format('refs/tags/{0}', inputs.tag || github.ref_name)
     runs-on: ubuntu-latest
     timeout-minutes: 20
     permissions:
@@ -1110,6 +1150,8 @@ jobs:
         uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2
         with:
           bun-version-file: package.json
+          # What this job attests must not pass through a cache any job on main can write.
+          no-cache: true
 
       - name: Setup Rust Toolchain
         uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec # stable
@@ -1180,17 +1222,10 @@ jobs:
   # It holds `contents: read` (cannot mutate tags or drafts), disables caching
   # (`no-cache: true`), and produces signed updater metadata and detached GPG
   # checksum signatures for `verify` to validate before draft finalization.
-  #
-  # Phase 2 OS Code-Signing Readiness Hooks (deferred — see docs/RELEASE_SIGNING.md
-  # and src-tauri/tauri.conf.json:L62-L64):
-  #   - macOS Developer ID notarization: provision APPLE_CERTIFICATE,
-  #     APPLE_CERTIFICATE_PASSWORD, APPLE_SIGNING_IDENTITY, APPLE_ID,
-  #     APPLE_PASSWORD, APPLE_TEAM_ID and set bundle.macOS.signingIdentity.
-  #   - Windows Authenticode: provision WINDOWS_SIGNING_THUMBPRINT / Azure
-  #     Trusted Signing credentials and set bundle.windows.certificateThumbprint.
   sign-manifests:
     name: Sign Updater Manifest & Checksums
     needs: [preflight, tests, prepare, attest]
+    if: github.ref == format('refs/tags/{0}', inputs.tag || github.ref_name)
     environment: release-signing
     runs-on: ubuntu-latest
     timeout-minutes: 15
@@ -1289,8 +1324,9 @@ jobs:
     needs: [preflight, tests, prepare, release, sign, headless-cli, headless-suite, publish, attest, sign-manifests]
     # Runs even when a platform leg failed — that is precisely the case this
     # job exists to report. Without it, `fail-fast: false` produces a draft
-    # release that looks finished while silently missing a platform.
-    if: always()
+    # release that looks finished while silently missing a platform. It can
+    # write, so like the others it starts only on the tag being released.
+    if: always() && github.ref == format('refs/tags/{0}', inputs.tag || github.ref_name)
     runs-on: ubuntu-latest
     # Seven bundles are downloaded and opened before the notes are written.
     # That check has one 10-minute budget (BUNDLE_CHECK_BUDGET_MS in

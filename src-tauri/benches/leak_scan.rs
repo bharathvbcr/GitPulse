@@ -26,7 +26,7 @@
 //! * `parse_patch 4 MiB`: the strict `-U0` patch parser alone.
 //! * `push range 20 commits` / `push range 20 commits (null pair)`: the
 //!   push gate's scan (`resolve_push` + `scan_range`) of 20 unpushed commits
-//!   of 50 added lines each, interleaved with an identical second row for the
+//!   of 50 added lines each and their messages, interleaved with an identical second row for the
 //!   noise floor. This is what `cmd_push` adds before git's own push.
 //! * `push range 500 commits`: 500 unpushed commits (eight `git log` batches),
 //!   to size the per-push commit and time limits.

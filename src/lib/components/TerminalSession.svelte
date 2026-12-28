@@ -449,6 +449,7 @@
   import { fitActionForRendererChange } from "../terminal/rendererFit";
   import { pinCellAdvance } from "../terminal/cellAdvance";
   import { followPromptRepaints } from "../terminal/promptRepaint";
+  import { boundRepeats } from "../terminal/repeatBound";
   import { createAdaptiveTimer } from "../runtime/adaptiveTimer";
   import { giveUpRustEngine, rustTerminalRefusal, terminalPort } from "../terminal/rust/connection";
   import { diagnostics } from "../diagnostics/diagnostics";
@@ -1702,6 +1703,8 @@
         allowNonHttpProtocols: false,
       },
     });
+    // Before anything is written, and before `adoptTerm` follows prompts on the same input handler.
+    boundRepeats(created);
     // xterm's built-in width table is Unicode 6, which gives every emoji one
     // cell while the font draws two. The addon registers the Unicode 11 table
     // and the version is switched before anything is written, so the cursor

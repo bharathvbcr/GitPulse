@@ -704,16 +704,76 @@ impl Drop for StreamedUnresolvedSidecar {
 /// All temporary files live beside the store and are unlinked on [`Drop`] if
 /// dropped before [`Self::finish`]. A build killed first leaves them behind, and
 /// the next [`Self::new`] over that directory removes them.
+///
+/// Frames are encoded and written on a thread of their own, in chunk order, so
+/// the resolver starts the next chunk instead of waiting for zstd.
 pub struct Stage2SidecarWriter {
     write_delta_file_state: bool,
     unresolved_path: Option<PathBuf>,
     delta_state_path: Option<PathBuf>,
-    unresolved_enc: Option<ZstdFileEncoder>,
-    delta_state_enc: Option<ZstdFileEncoder>,
-    scratch: Vec<u8>,
+    frames: Option<SidecarFrameThread>,
     total_unresolved: usize,
-    unresolved_summary: devmap_resolve::UnresolvedAnalysisAccumulator,
     bucket_counts: std::collections::HashMap<u64, u32>,
+}
+
+/// `(file path, deps blob, unresolved blob)`.
+type DeltaStateChunkRow = (String, Vec<u8>, Vec<u8>);
+
+/// One resolved chunk's rows on their way to the sidecars.
+struct SidecarChunk {
+    delta_rows: Vec<DeltaStateChunkRow>,
+    unresolved: Vec<UnresolvedReference>,
+}
+
+struct SidecarFrameThread {
+    chunks: std::sync::mpsc::SyncSender<SidecarChunk>,
+    thread: std::thread::JoinHandle<Result<devmap_resolve::UnresolvedAnalysisSummary, String>>,
+}
+
+impl SidecarFrameThread {
+    fn start(unresolved_path: PathBuf, delta_state_path: Option<PathBuf>) -> Result<Self, String> {
+        let mut unresolved_enc = create_temp_zst_encoder(&unresolved_path)?;
+        let mut delta_state_enc = delta_state_path
+            .as_deref()
+            .map(create_temp_zst_encoder)
+            .transpose()?;
+        // One chunk may wait: a longer queue would only hold memory.
+        let (chunks, queue) = std::sync::mpsc::sync_channel::<SidecarChunk>(1);
+        let thread = std::thread::Builder::new()
+            .name("devmap-sidecar".to_string())
+            .spawn(move || {
+                let mut scratch: Vec<u8> = Vec::with_capacity(256 * 1024);
+                let mut summary = devmap_resolve::UnresolvedAnalysisAccumulator::default();
+                for chunk in queue {
+                    if let Some(enc) = delta_state_enc.as_mut() {
+                        if !chunk.delta_rows.is_empty() {
+                            write_framed_chunk(enc, &mut scratch, &chunk.delta_rows)?;
+                        }
+                    }
+                    for row in &chunk.unresolved {
+                        summary.record(row);
+                    }
+                    if !chunk.unresolved.is_empty() {
+                        write_framed_chunk(&mut unresolved_enc, &mut scratch, &chunk.unresolved)?;
+                    }
+                }
+                finish_framed_zst_encoder(unresolved_enc, &unresolved_path)?;
+                if let (Some(enc), Some(path)) = (delta_state_enc, delta_state_path) {
+                    finish_framed_zst_encoder(enc, &path)?;
+                }
+                Ok(summary.finish())
+            })
+            .map_err(|e| format!("start the sidecar writer thread: {e}"))?;
+        Ok(Self { chunks, thread })
+    }
+
+    /// Ends the queue and returns what the thread made of it.
+    fn finish(self) -> Result<devmap_resolve::UnresolvedAnalysisSummary, String> {
+        drop(self.chunks);
+        self.thread
+            .join()
+            .unwrap_or_else(|panic| std::panic::resume_unwind(panic))
+    }
 }
 
 impl Stage2SidecarWriter {
@@ -728,28 +788,23 @@ impl Stage2SidecarWriter {
             write_delta_file_state,
             unresolved_path: Some(unresolved_path),
             delta_state_path,
-            unresolved_enc: None,
-            delta_state_enc: None,
-            scratch: Vec::with_capacity(256 * 1024),
+            frames: None,
             total_unresolved: 0,
-            unresolved_summary: devmap_resolve::UnresolvedAnalysisAccumulator::default(),
             bucket_counts: std::collections::HashMap::new(),
         };
-        writer.open_encoders()?;
+        writer.open_frames()?;
         Ok(writer)
     }
 
-    fn open_encoders(&mut self) -> Result<(), String> {
-        self.unresolved_enc = None;
-        self.delta_state_enc = None;
+    fn open_frames(&mut self) -> Result<(), String> {
         let unresolved_path = self
             .unresolved_path
-            .as_ref()
+            .clone()
             .ok_or_else(|| "temp unresolved path missing".to_string())?;
-        self.unresolved_enc = Some(create_temp_zst_encoder(unresolved_path)?);
-        if let Some(delta_state_path) = self.delta_state_path.as_ref() {
-            self.delta_state_enc = Some(create_temp_zst_encoder(delta_state_path)?);
-        }
+        self.frames = Some(SidecarFrameThread::start(
+            unresolved_path,
+            self.delta_state_path.clone(),
+        )?);
         Ok(())
     }
 
@@ -765,16 +820,11 @@ impl Stage2SidecarWriter {
         ),
         String,
     > {
-        if let (Some(enc), Some(path)) = (self.unresolved_enc.take(), self.unresolved_path.as_ref())
-        {
-            finish_framed_zst_encoder(enc, path)?;
-        }
-        if let (Some(enc), Some(path)) =
-            (self.delta_state_enc.take(), self.delta_state_path.as_ref())
-        {
-            finish_framed_zst_encoder(enc, path)?;
-        }
-        let summary = std::mem::take(&mut self.unresolved_summary).finish();
+        let summary = self
+            .frames
+            .take()
+            .ok_or_else(|| "the sidecar writer has stopped".to_string())?
+            .finish()?;
         let unresolved_sidecar = StreamedUnresolvedSidecar {
             path: self.unresolved_path.take(),
             total_unresolved: self.total_unresolved,
@@ -792,22 +842,25 @@ impl Stage2SidecarWriter {
 impl devmap_resolve::interned::ResolutionSidecarWriter for Stage2SidecarWriter {
     fn reset_for_retry(&mut self) -> Result<(), String> {
         self.total_unresolved = 0;
-        self.unresolved_summary.clear();
         self.bucket_counts.clear();
-        self.open_encoders()
+        // The thread closes its files before new ones are created over them.
+        if let Some(frames) = self.frames.take() {
+            frames.finish()?;
+        }
+        self.open_frames()
     }
 
     fn accept_chunk(
         &mut self,
         chunk: &mut [devmap_resolve::resolver::ChunkFileOutput<'_>],
     ) -> Result<(), String> {
-        for file in chunk.iter_mut() {
+        chunk.par_iter_mut().for_each(|file| {
             devmap_resolve::resolver::sort_file_unresolved(&mut file.unresolved);
-        }
+        });
 
+        let mut delta_rows: Vec<DeltaStateChunkRow> = Vec::new();
         if self.write_delta_file_state {
-            type DeltaStateChunkRow = (String, Vec<u8>, Vec<u8>);
-            let delta_rows: Result<Vec<DeltaStateChunkRow>, String> = chunk
+            delta_rows = chunk
                 .par_iter()
                 .map(|file| {
                     let bucket_ids: Vec<u64> = file.index_deps.iter().map(|(b, _)| *b).collect();
@@ -815,39 +868,37 @@ impl devmap_resolve::interned::ResolutionSidecarWriter for Stage2SidecarWriter {
                     let unresolved_blob = crate::db::encode_zst_bincode(&file.unresolved)?;
                     Ok((file.file_path.to_string(), deps_blob, unresolved_blob))
                 })
-                .collect();
-            let delta_rows = delta_rows?;
+                .collect::<Result<_, String>>()?;
             for file in chunk.iter() {
                 for (bucket, _) in &file.index_deps {
                     let count = self.bucket_counts.entry(*bucket).or_insert(0);
                     *count = count.saturating_add(1);
                 }
             }
-            if !delta_rows.is_empty() {
-                let enc = self
-                    .delta_state_enc
-                    .as_mut()
-                    .ok_or_else(|| "temp delta_state encoder not open".to_string())?;
-                write_framed_chunk(enc, &mut self.scratch, &delta_rows)?;
-            }
         }
 
-        let extra_unresolved: usize = chunk.iter().map(|f| f.unresolved.len()).sum();
-        let mut chunk_unresolved: Vec<UnresolvedReference> = Vec::with_capacity(extra_unresolved);
+        let rows: usize = chunk.iter().map(|f| f.unresolved.len()).sum();
+        let mut unresolved: Vec<UnresolvedReference> = Vec::with_capacity(rows);
         for file in chunk.iter_mut() {
-            self.total_unresolved = self.total_unresolved.saturating_add(file.unresolved.len());
-            for row in &file.unresolved {
-                self.unresolved_summary.record(row);
-            }
-            chunk_unresolved.extend(std::mem::take(&mut file.unresolved));
+            unresolved.append(&mut file.unresolved);
         }
+        self.total_unresolved = self.total_unresolved.saturating_add(rows);
 
-        if !chunk_unresolved.is_empty() {
-            let enc = self
-                .unresolved_enc
-                .as_mut()
-                .ok_or_else(|| "temp unresolved encoder not open".to_string())?;
-            write_framed_chunk(enc, &mut self.scratch, &chunk_unresolved)?;
+        let sent = self
+            .frames
+            .as_ref()
+            .ok_or_else(|| "the sidecar writer has stopped".to_string())?
+            .chunks
+            .send(SidecarChunk {
+                delta_rows,
+                unresolved,
+            });
+        if sent.is_err() {
+            // The thread leaves its queue only on an error, which it returns.
+            return Err(match self.frames.take().map(SidecarFrameThread::finish) {
+                Some(Err(error)) => error,
+                _ => "the sidecar writer has stopped".to_string(),
+            });
         }
         Ok(())
     }
@@ -855,8 +906,11 @@ impl devmap_resolve::interned::ResolutionSidecarWriter for Stage2SidecarWriter {
 
 impl Drop for Stage2SidecarWriter {
     fn drop(&mut self) {
-        self.unresolved_enc = None;
-        self.delta_state_enc = None;
+        // The thread owns the open files; they are removed once it has ended.
+        if let Some(SidecarFrameThread { chunks, thread }) = self.frames.take() {
+            drop(chunks);
+            let _ = thread.join();
+        }
         for slot in [&mut self.unresolved_path, &mut self.delta_state_path] {
             if let Some(path) = slot.take() {
                 let _ = std::fs::remove_file(&path);
@@ -3265,5 +3319,38 @@ mod tests {
         );
 
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// The writer thread ends early only on an error. The build must see that
+    /// error at the next chunk, not finish with a sidecar missing rows.
+    #[test]
+    fn a_failed_sidecar_write_is_the_error_of_a_later_chunk_and_leaves_no_file() {
+        use devmap_resolve::interned::ResolutionSidecarWriter;
+
+        let dir = std::env::temp_dir().join(format!("devmap-sidecar-err-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let files = || std::fs::read_dir(&dir).unwrap().count();
+        let mut writer = Stage2SidecarWriter::new(&dir, true).unwrap();
+        writer.accept_chunk(&mut []).unwrap();
+        assert_eq!(files(), 2);
+
+        let (chunks, queue) = std::sync::mpsc::sync_channel::<SidecarChunk>(1);
+        let thread = std::thread::spawn(move || {
+            let _ = queue.recv();
+            Err("disk full".to_string())
+        });
+        let healthy = writer.frames.replace(SidecarFrameThread { chunks, thread });
+        healthy.unwrap().finish().unwrap();
+        let error = (0..10).find_map(|_| writer.accept_chunk(&mut []).err());
+        assert_eq!(error.as_deref(), Some("disk full"));
+        assert!(writer.accept_chunk(&mut []).is_err());
+
+        // A retry starts over with new files.
+        writer.reset_for_retry().unwrap();
+        writer.accept_chunk(&mut []).unwrap();
+        assert_eq!(files(), 2);
+        drop(writer);
+        assert_eq!(files(), 0);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

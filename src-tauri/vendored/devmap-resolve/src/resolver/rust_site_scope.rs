@@ -27,8 +27,13 @@
 //! * (a) does it declare the name, or import it by name? That answers.
 //! * (c) otherwise, does it hold a macro invocation that could emit the name?
 //!   Then the answer is `Unknown` and the walk stops. [`macro_providers`] lists the
-//!   only macros taken to emit nothing, and only while nothing in the crate
-//!   could have rebound the name or its path (see [`CrateMacros`]). An attribute
+//!   macros of other crates taken to emit nothing, and only while nothing in the
+//!   crate could have rebound the name or its path (see [`CrateMacros`]). A
+//!   `macro_rules!` of the crate itself emits nothing when no definition of the
+//!   name holds a token that can declare one (an item keyword, `use`, `let`),
+//!   the invocation's own tokens hold none either, every macro either of them
+//!   invokes is silent in turn, and nothing but the crate's definition can be
+//!   what the name means there ([`Resolver::rust_crate_macro_is_inert`]). An attribute
 //!   macro on a block item, or on a `use`, `mod` or `extern crate` item, counts
 //!   as a macro in the scope that holds it. A macro is silent only when no glob
 //!   import visible at the call may bring a macro of that name into scope (see
@@ -107,6 +112,27 @@ fn macro_providers(name: &str) -> Option<&'static [&'static str]> {
     }
 }
 
+/// The std macros that expand to an expression and are not in
+/// [`macro_providers`]: they are met inside another macro's tokens, never asked
+/// about as a statement of their own. `is_the_preludes` says whether the bare
+/// name can only be the std one where it is invoked.
+fn rust_builtin_expression_macro(name: &str, is_the_preludes: impl Fn(&str) -> bool) -> bool {
+    matches!(
+        name,
+        "concat"
+            | "stringify"
+            | "line"
+            | "column"
+            | "file"
+            | "module_path"
+            | "env"
+            | "option_env"
+            | "cfg"
+            | "include_str"
+            | "include_bytes"
+    ) && is_the_preludes(name)
+}
+
 /// Whether `name` is a macro [`macro_providers`] lists.
 pub(super) fn is_silent_macro_name(name: &str) -> bool {
     macro_providers(name).is_some()
@@ -133,6 +159,16 @@ pub(super) struct CrateMacros {
     pub(super) defined: BTreeSet<String>,
     /// Names a `use` imports from anywhere but the crate that owns the macro.
     pub(super) rebound: BTreeSet<String>,
+    /// The `macro_rules!` names every definition of which, in every file of
+    /// the crate, declares nothing by itself, each with the macros those
+    /// definitions invoke (see `devmap_extract::model::RustInertMacro`).
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub(super) inert: BTreeMap<String, BTreeSet<String>>,
+    /// Every name a `use` of the crate binds, other than `use crate::name;` of
+    /// that same name: a macro of the crate's own name brought in from
+    /// somewhere else is not the crate's definition.
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub(super) use_bound: BTreeSet<String>,
     /// Path roots that a local item may stand for: a module of the crate, or a
     /// `use .. as` of a std/log/tracing/anyhow/eyre name.
     pub(super) shadowed_roots: BTreeSet<String>,
@@ -155,9 +191,10 @@ pub(super) struct CrateMacros {
     pub(super) exported_names: BTreeSet<String>,
     /// Every `pub use path::*` of the crate, as `(file, path)`.
     pub(super) glob_reexports: Vec<(String, String)>,
-    /// A file of the crate did not parse cleanly, so it may export names (a
-    /// declarative `macro`, which the grammar does not read) the index never saw.
-    pub(super) parse_gaps: bool,
+    /// The files of the crate that did not parse cleanly. While there is one,
+    /// the crate may export names (a declarative `macro`, which the grammar does
+    /// not read) the index never saw.
+    pub(super) parse_gaps: BTreeSet<String>,
 }
 
 impl CrateMacros {
@@ -526,6 +563,9 @@ pub(super) struct Lookup {
     /// `R-cfg` abstention reason when multiple cfg-gated arms disagree or a
     /// gated import shares a scope with a glob/ungated arm.
     pub(super) abstain: Option<&'static str>,
+    /// The scope of this file whose declaration answered, when the origin is
+    /// [`RustOrigin::Own`].
+    pub(super) own_scope: Option<usize>,
 }
 
 #[derive(Debug, Clone, Default, serde::Serialize, serde::Deserialize)]
@@ -545,9 +585,129 @@ pub(super) struct RustFileScope {
     absorbed_super_sites: Vec<(usize, usize)>,
     /// Scopes that hold a macro invocation which may emit items or `use`s.
     macro_scopes: BTreeSet<usize>,
+    /// `(scope, identity)` of every declaration of a name the file declares
+    /// under more than one identity outside a type: `fn scratch()` in two
+    /// inline test modules. Empty for every other name, whose one identity the
+    /// symbol table already has.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    namesakes: BTreeMap<String, Vec<(usize, String)>>,
+    /// The `static`s a `thread_local!` written in the file's own module names.
+    /// They are no symbols, so a glob of the file publishes names the symbol
+    /// table does not hold; a reader of the glob takes each as present and
+    /// unknown.
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    root_macro_statics: BTreeSet<String>,
     /// Names the file re-exports from elsewhere (`pub use a::b;`,
     /// `pub use a::b as c;`); its own `pub` items are in `decls`.
     exports: BTreeSet<String>,
+}
+
+/// What another file can learn from a file's scopes.
+///
+/// No byte offset goes in, so an edit that only moves text leaves the file's
+/// readers alone. A position is looked up in the scopes of the file it was read
+/// from, and that file is resolved again whenever it is edited. Another file asks
+/// which scopes there are and what each holds, and it follows an import, a glob
+/// or a scope of this one from where that stands: what a lookup there answers is
+/// hashed in place of the position. The target of an import and the names a
+/// block glob provides it reads from `rust_import_targets` and
+/// `rust_glob_names` under the position of the `use`: when that moves the entry
+/// goes, and the reader with it.
+///
+/// Every field is named, so a new one has to be placed on one side or the other.
+impl Fingerprint for RustFileScope {
+    fn fingerprint(&self, h: &mut deps::DetHasher) {
+        let Self {
+            known,
+            scopes,
+            decls,
+            mod_decls,
+            item_vis,
+            named,
+            globs,
+            cfg_spans,
+            cfg_attr_spans,
+            absorbed_super_sites: _,
+            macro_scopes,
+            namesakes,
+            root_macro_statics,
+            exports,
+        } = self;
+        deps::fingerprint_debug(
+            &(
+                (known, decls, mod_decls, item_vis),
+                (macro_scopes, namesakes, root_macro_statics, exports),
+            ),
+            h,
+        );
+        let standing = |at: usize| {
+            (
+                self.scope_at(at),
+                self.absorbed_super_at(at),
+                // Which `cfg`s a position is under, so that two positions
+                // compare as they do in the file.
+                cfg_spans
+                    .iter()
+                    .chain(cfg_attr_spans)
+                    .enumerate()
+                    .filter(|(_, (from, to))| *from <= at && at < *to)
+                    .map(|(index, _)| index)
+                    .collect::<Vec<_>>(),
+            )
+        };
+        scopes.len().fingerprint(h);
+        for Scope {
+            module,
+            name,
+            start,
+            end: _,
+            parent,
+            cfg_gated,
+            twin_cfg,
+        } in scopes
+        {
+            deps::fingerprint_debug(
+                &(module, name, parent, cfg_gated, twin_cfg, standing(*start)),
+                h,
+            );
+        }
+        named.len().fingerprint(h);
+        for (local, imports) in named {
+            local.fingerprint(h);
+            imports.len().fingerprint(h);
+            for NamedImport {
+                scope,
+                at,
+                imported,
+                in_file_target,
+                specifier,
+                cfg_gated,
+            } in imports
+            {
+                deps::fingerprint_debug(
+                    &(
+                        scope,
+                        imported,
+                        in_file_target,
+                        specifier,
+                        cfg_gated,
+                        standing(*at),
+                    ),
+                    h,
+                );
+            }
+        }
+        globs.len().fingerprint(h);
+        for GlobImport {
+            scope,
+            in_file_supers,
+            at,
+            specifier,
+        } in globs
+        {
+            deps::fingerprint_debug(&(scope, in_file_supers, specifier, standing(*at)), h);
+        }
+    }
 }
 
 fn leading_supers(raw_import: &str) -> usize {
@@ -688,6 +848,13 @@ impl RustFileScope {
                 scope.scopes[i].twin_cfg = true;
             }
         }
+        for call in &macro_facts.calls {
+            if !call.declares.is_empty() && scope.scope_at(call.start) == 0 {
+                scope
+                    .root_macro_statics
+                    .extend(call.declares.iter().cloned());
+            }
+        }
         // An attribute macro can emit items and `use`s beside its item.
         for attr in &macro_facts.attrs {
             let at = scope.scope_at(attr.start);
@@ -778,8 +945,25 @@ impl RustFileScope {
             }
             if !is_type_member {
                 scope.decls.entry(sym.name.clone()).or_default().push(decl);
+                // The identity the index files this declaration under: a
+                // `#[cfg]` copy in the same module is its base, a namesake in
+                // another module is itself.
+                let identity = if canonical != sym.qualified_name
+                    && sym_chain.get(canonical) == sym_chain.get(sym.qualified_name.as_str())
+                {
+                    canonical
+                } else {
+                    sym.qualified_name.as_str()
+                };
+                let seen = scope.namesakes.entry(sym.name.clone()).or_default();
+                if !seen.iter().any(|(s, id)| *s == at && id == identity) {
+                    seen.push((at, identity.to_string()));
+                }
             }
         }
+        scope
+            .namesakes
+            .retain(|_, decls| decls.iter().any(|(_, identity)| *identity != decls[0].1));
         for imp in &ext.imports {
             let at = scope.scope_at(imp.span.start_byte);
             if let Some(mod_name) = rust_mod_declaration_name(&imp.raw_import) {
@@ -836,14 +1020,14 @@ impl RustFileScope {
     }
 
     /// Decide, for each macro invocation of the file, whether it declares
-    /// nothing the index cannot see. `silent(scope, at, pos, path)` answers for the
-    /// invocation `path` written at byte `pos`, in scope `at`. A silent invocation declares only
+    /// nothing the index cannot see. `silent(scope, at, call)` answers for the
+    /// invocation `call`, in scope `at`. A silent invocation declares only
     /// the names it is known to (`thread_local!`'s statics); any other leaves its
     /// scope unanswered for every name.
     pub(super) fn apply_macros(
         &mut self,
         ext: &Extraction,
-        silent: &dyn Fn(&RustFileScope, usize, usize, &str) -> bool,
+        silent: &dyn Fn(&RustFileScope, usize, &devmap_extract::model::RustMacroCall) -> bool,
     ) {
         let Some(macro_facts) = ext
             .rust_scope_facts
@@ -860,7 +1044,7 @@ impl RustFileScope {
             .iter()
             .map(|call| {
                 let at = self.scope_at(call.start);
-                (at, silent(self, at, call.start, &call.name))
+                (at, silent(self, at, call))
             })
             .collect();
         for (call, (at, is_silent)) in macro_facts.calls.iter().zip(verdicts) {
@@ -887,6 +1071,18 @@ impl RustFileScope {
             .iter()
             .chain(self.cfg_attr_spans.iter())
             .any(|(start, end)| *start <= from && from < *end && !(*start <= to && to < *end))
+    }
+
+    /// Whether every `cfg` over `import` is one over the whole of the scope
+    /// `level` that holds it: `#[cfg(test)] mod tests { use super::h; .. }`.
+    /// Wherever anything in that scope is compiled the import is too, so for a
+    /// use written there it is no variant and no "may be absent". A gate
+    /// written on the `use` itself, on a statement around it, or a module that
+    /// has a `cfg` twin of its own name, does not qualify.
+    fn gate_covers_scope(&self, import: &NamedImport, level: usize) -> bool {
+        import.scope == level
+            && !self.is_in_gated_twin_module(level)
+            && !self.cfg_separates(import.at, self.scopes[level].start)
     }
 
     /// Whether `name` is imported by name in `at` or a scope enclosing it up to
@@ -1152,6 +1348,13 @@ impl RustFileScope {
         self.decls.get(name)?.iter().find(|decl| decl.scope == 0)
     }
 
+    /// Every item declared at the root of the file, with its visibility.
+    pub(super) fn root_decls(&self) -> impl Iterator<Item = (&str, &RustVis)> {
+        self.decls
+            .keys()
+            .filter_map(|name| Some((name.as_str(), &self.root_decl(name)?.vis)))
+    }
+
     pub(super) fn root_decl_vis(&self, file: &str, name: &str) -> Option<&RustVis> {
         if self.known {
             self.root_decl(name).map(|decl| &decl.vis)
@@ -1287,8 +1490,18 @@ impl RustFileScope {
             .any(|g| g.at == at && g.in_file_supers.is_none())
     }
 
+    /// See the field.
+    pub(super) fn root_macro_statics(&self) -> &BTreeSet<String> {
+        &self.root_macro_statics
+    }
+
     pub(super) fn exports(&self) -> &BTreeSet<String> {
         &self.exports
+    }
+
+    /// Every glob import of the file as written, whatever scope it is in.
+    pub(super) fn glob_specifiers(&self) -> impl Iterator<Item = &str> {
+        self.globs.iter().map(|glob| glob.specifier.as_str())
     }
 
     pub(super) fn imported_names(&self) -> impl Iterator<Item = &String> {
@@ -1408,7 +1621,7 @@ impl Resolver {
                     in_file_target: import.in_file_target,
                     specifier: import.specifier.as_str(),
                     target,
-                    cfg_gated: import.cfg_gated,
+                    cfg_gated: import.cfg_gated && !scope.gate_covers_scope(import, level),
                 });
             }
         }
@@ -1472,17 +1685,19 @@ impl Resolver {
 
     fn arm_to_lookup(&self, scope: &RustFileScope, arm: ExplicitArm<'_>) -> Lookup {
         match arm {
-            ExplicitArm::Own { .. } => Lookup {
+            ExplicitArm::Own { decl_scope, .. } => Lookup {
                 origin: RustOrigin::Own,
                 import_at: None,
                 glob_at: None,
                 abstain: None,
+                own_scope: Some(decl_scope),
             },
             ExplicitArm::Mod => Lookup {
                 origin: RustOrigin::Mod,
                 import_at: None,
                 glob_at: None,
                 abstain: None,
+                own_scope: None,
             },
             ExplicitArm::Named {
                 at,
@@ -1504,6 +1719,7 @@ impl Resolver {
                         import_at: None,
                         glob_at: None,
                         abstain: None,
+                        own_scope: in_file_target,
                     }
                 } else {
                     Lookup {
@@ -1511,6 +1727,7 @@ impl Resolver {
                         import_at: Some((at, local.to_string())),
                         glob_at: None,
                         abstain: None,
+                        own_scope: None,
                     }
                 }
             }
@@ -1527,6 +1744,7 @@ impl Resolver {
             import_at: None,
             glob_at: None,
             abstain,
+            own_scope: None,
         };
         if !scope.known {
             return Some(unknown(None));
@@ -1606,6 +1824,7 @@ impl Resolver {
                         import_at: None,
                         glob_at: Some(at),
                         abstain: None,
+                        own_scope: None,
                     });
                 }
             } else if unproven || !provides.is_empty() {
@@ -1629,6 +1848,7 @@ impl Resolver {
             import_at: None,
             glob_at: None,
             abstain: None,
+            own_scope: None,
         })
     }
 
@@ -1908,6 +2128,39 @@ impl Resolver {
             && self
                 .rust_origin_at(file, name, site)
                 .is_some_and(|origin| origin != RustOrigin::Own)
+    }
+
+    /// The identity of the declaration of this file that answers the bare
+    /// `name` at `site`, for a name the file declares under more than one
+    /// identity outside a type (`fn scratch()` in two inline test modules).
+    ///
+    /// The symbol table files every such declaration under the file's own
+    /// namespace and cannot choose; the scope walk can, because it stops at the
+    /// one scope whose declaration (or whose `use` of a declaration in this
+    /// file) is in scope at the site. `None` for a name with one identity (the
+    /// lexical walk has it), for an origin that is not this file, and where two
+    /// identities share the answering scope.
+    pub(super) fn rust_own_identity_at(
+        &self,
+        file: &str,
+        name: &str,
+        site: Site,
+    ) -> Option<String> {
+        let scope = self.rust_site_scope.get(file)?;
+        let declared = scope.namesakes.get(name)?;
+        let lookup = self.rust_lookup(file, name, site.pos)?;
+        if lookup.origin != RustOrigin::Own {
+            return None;
+        }
+        let answering = lookup.own_scope?;
+        let mut identities = declared
+            .iter()
+            .filter(|(at, _)| *at == answering)
+            .map(|(_, identity)| identity);
+        let first = identities.next()?;
+        identities
+            .all(|other| other == first)
+            .then(|| first.clone())
     }
 
     /// Three-valued visibility check: can `caller_file` at `caller_site` name `target_symbol`
@@ -2546,7 +2799,8 @@ impl Resolver {
                 return;
             }
         }
-        let (published, complete) = self.rust_glob_published(file, Site::of(glob.at), &target_file);
+        let glob_names = self.rust_glob_published_once(file, Site::of(glob.at), &target_file);
+        let (published, complete) = (&glob_names.0, glob_names.1);
         match published.get(name) {
             Some(Some(decl_file)) => {
                 self.rust_origin_walk(
@@ -2812,8 +3066,9 @@ impl Resolver {
                     .map(ResolvedImportTarget::into_path)
                 {
                     if target_file != file {
-                        let (published, complete) =
-                            self.rust_glob_published(file, Site::of(g.at), &target_file);
+                        let glob_names =
+                            self.rust_glob_published_once(file, Site::of(g.at), &target_file);
+                        let (published, complete) = (&glob_names.0, glob_names.1);
                         match published.get(name) {
                             Some(Some(decl)) => {
                                 if self.rust_binds_externally(decl, 0, name, depth + 1) {
@@ -3458,8 +3713,6 @@ impl RustModuleGraph {
 
         // `instances` entries reference `crate_roots[crate_id]`, so include the
         // resolved `CrateRootInfo` in each file's fingerprint.
-        let mut whole_inst = deps::DetHasher::new();
-        self.instances.as_untracked().len().hash(&mut whole_inst);
         for (file, insts) in self.instances.as_untracked() {
             let mut h = deps::DetHasher::new();
             insts.len().hash(&mut h);
@@ -3469,22 +3722,16 @@ impl RustModuleGraph {
                     deps::fingerprint_debug(root, &mut h);
                 }
             }
-            let bid = deps::bucket_id(TableId::RustModuleGraphInstances, file);
-            let fp = h.finish_non_zero();
-            deps::put_fingerprint(out, bid, fp);
-            bid.hash(&mut whole_inst);
-            fp.hash(&mut whole_inst);
+            deps::write_entry(
+                out,
+                TableId::RustModuleGraphInstances,
+                file,
+                h.finish_non_zero(),
+            );
         }
-        deps::put_fingerprint(
-            out,
-            deps::whole_bucket_id(TableId::RustModuleGraphInstances),
-            whole_inst.finish_non_zero(),
-        );
 
         // `crate_set_of` maps file -> index into `crate_sets`; hash the
         // resolved crate set so set-content changes always invalidate.
-        let mut whole_set = deps::DetHasher::new();
-        self.crate_set_of.as_untracked().len().hash(&mut whole_set);
         for (file, &set_id) in self.crate_set_of.as_untracked() {
             let mut h = deps::DetHasher::new();
             set_id.hash(&mut h);
@@ -3496,17 +3743,13 @@ impl RustModuleGraph {
                     }
                 }
             }
-            let bid = deps::bucket_id(TableId::RustModuleGraphCrateSetOf, file);
-            let fp = h.finish_non_zero();
-            deps::put_fingerprint(out, bid, fp);
-            bid.hash(&mut whole_set);
-            fp.hash(&mut whole_set);
+            deps::write_entry(
+                out,
+                TableId::RustModuleGraphCrateSetOf,
+                file,
+                h.finish_non_zero(),
+            );
         }
-        deps::put_fingerprint(
-            out,
-            deps::whole_bucket_id(TableId::RustModuleGraphCrateSetOf),
-            whole_set.finish_non_zero(),
-        );
     }
     fn dir_of(file: &str) -> String {
         file.rsplit_once('/')
@@ -4455,7 +4698,7 @@ impl Resolver {
     }
 
     /// The crate whose manifest names `package` as its package or library name.
-    fn rust_crate_key_of_package(&self, package: &str) -> Option<String> {
+    pub(super) fn rust_crate_key_of_package(&self, package: &str) -> Option<String> {
         let mut claimants = self
             .rust_manifest_crates
             .iter()
@@ -4502,8 +4745,8 @@ impl Resolver {
             let Some(mut scope) = self.rust_site_scope.remove(&file) else {
                 continue;
             };
-            scope.apply_macros(ext, &|scope, at, pos, path| {
-                self.rust_macro_is_silent(&pass, &file, scope, at, pos, path)
+            scope.apply_macros(ext, &|scope, at, call| {
+                self.rust_macro_call_is_silent(&pass, &file, scope, at, call)
             });
             self.rust_site_scope.insert(file, scope);
         }
@@ -4539,10 +4782,161 @@ impl Resolver {
             memo: RefCell::new(BTreeMap::new()),
             extern_memo: RefCell::new(BTreeMap::new()),
         };
-        scope.apply_macros(ext, &|scope, at, pos, path| {
-            self.rust_macro_is_silent(&pass, &ext.file_path, scope, at, pos, path)
+        scope.apply_macros(ext, &|scope, at, call| {
+            self.rust_macro_call_is_silent(&pass, &ext.file_path, scope, at, call)
         });
         self.rust_site_scope.insert(ext.file_path.clone(), scope);
+    }
+
+    /// How deep a macro of the crate may invoke another before the walk gives
+    /// up and reads the scope as unknown.
+    const RUST_INERT_MACRO_DEPTH: usize = 4;
+
+    /// Whether one statement or item macro invocation declares nothing the
+    /// index cannot see: a std/log/tracing/anyhow macro that is the real one
+    /// ([`Self::rust_macro_is_silent`]), or a `macro_rules!` of this crate that
+    /// declares nothing whatever it is handed
+    /// ([`Self::rust_crate_macro_is_inert`]) and is handed tokens that declare
+    /// nothing either.
+    fn rust_macro_call_is_silent(
+        &self,
+        pass: &MacroPass<'_>,
+        file: &str,
+        scope: &RustFileScope,
+        at: usize,
+        call: &devmap_extract::model::RustMacroCall,
+    ) -> bool {
+        if self.rust_macro_is_silent(pass, file, scope, at, call.start, &call.name) {
+            return true;
+        }
+        let Some(handed) = call.plain_arguments.as_ref() else {
+            return false;
+        };
+        self.rust_crate_macro_is_inert(pass, file, scope, at, call.start, &call.name, 0)
+            && handed.iter().all(|inner| {
+                self.rust_inner_macro_is_silent(pass, file, scope, at, call.start, inner, 1)
+            })
+    }
+
+    /// A macro invoked inside another macro's tokens, by bare name: it is
+    /// looked up where the outer invocation is written.
+    #[allow(clippy::too_many_arguments)]
+    fn rust_inner_macro_is_silent(
+        &self,
+        pass: &MacroPass<'_>,
+        file: &str,
+        scope: &RustFileScope,
+        at: usize,
+        pos: usize,
+        name: &str,
+        depth: usize,
+    ) -> bool {
+        self.rust_macro_is_silent(pass, file, scope, at, pos, name)
+            || rust_builtin_expression_macro(name, |n| {
+                self.rust_macro_name_is_the_preludes(pass, file, scope, at, pos, n)
+            })
+            || self.rust_crate_macro_is_inert(pass, file, scope, at, pos, name, depth)
+    }
+
+    /// Whether the bare `name`, invoked in scope `at` of `file`, is a
+    /// `macro_rules!` of this crate that cannot declare a name by itself.
+    ///
+    /// Every definition of the name in the crate must be inert, since which one
+    /// is in textual scope is not followed. Nothing else may be what the name
+    /// means at the invocation: no `use` of the crate binds it (but `use
+    /// crate::name;`, the same macro once exported), no `#[macro_use]` crate
+    /// and no glob import visible at the invocation may bring it, and it is
+    /// not a name the std/log/anyhow list owns. Every macro its definitions
+    /// invoke must be silent at the invocation too, to a fixed depth.
+    #[allow(clippy::too_many_arguments)]
+    fn rust_crate_macro_is_inert(
+        &self,
+        pass: &MacroPass<'_>,
+        file: &str,
+        scope: &RustFileScope,
+        at: usize,
+        pos: usize,
+        name: &str,
+        depth: usize,
+    ) -> bool {
+        if depth >= Self::RUST_INERT_MACRO_DEPTH
+            || name.contains("::")
+            || macro_providers(name).is_some()
+        {
+            return false;
+        }
+        let crate_key = self.rust_crate_key(file);
+        let Some(env) = self
+            .rust_crate_macros
+            .get(&crate_key)
+            .filter(|env| env.complete && !env.macro_use)
+        else {
+            return false;
+        };
+        let Some(invokes) = env.inert.get(name) else {
+            return false;
+        };
+        if env.use_bound.contains(name) {
+            return false;
+        }
+        for item in env.externs.iter().filter(|item| item.macro_use) {
+            if self.rust_extern_may_publish(pass, &crate_key, env, &item.name, name) {
+                return false;
+            }
+        }
+        if !scope.named_import_in_chain(name, at, pos) {
+            for specifier in scope.visible_globs(at) {
+                if self.rust_glob_brings(pass, file, specifier, name) {
+                    return false;
+                }
+            }
+        }
+        invokes.iter().all(|inner| {
+            self.rust_inner_macro_is_silent(pass, file, scope, at, pos, inner, depth + 1)
+        })
+    }
+
+    /// Whether the bare macro `name`, invoked in scope `at`, can only be the
+    /// one the std prelude has under that name: the crate defines and imports
+    /// none of the name, has the std prelude, and no `#[macro_use]` crate or
+    /// visible glob may bring one.
+    fn rust_macro_name_is_the_preludes(
+        &self,
+        pass: &MacroPass<'_>,
+        file: &str,
+        scope: &RustFileScope,
+        at: usize,
+        pos: usize,
+        name: &str,
+    ) -> bool {
+        let crate_key = self.rust_crate_key(file);
+        let Some(env) = self
+            .rust_crate_macros
+            .get(&crate_key)
+            .filter(|env| env.complete && !env.macro_use)
+        else {
+            return false;
+        };
+        if env.no_std
+            || env.no_implicit_prelude
+            || env.defined.contains(name)
+            || env.use_bound.contains(name)
+        {
+            return false;
+        }
+        for item in env.externs.iter().filter(|item| item.macro_use) {
+            if self.rust_extern_may_publish(pass, &crate_key, env, &item.name, name) {
+                return false;
+            }
+        }
+        if !scope.named_import_in_chain(name, at, pos) {
+            for specifier in scope.visible_globs(at) {
+                if self.rust_glob_brings(pass, file, specifier, name) {
+                    return false;
+                }
+            }
+        }
+        true
     }
 
     /// Whether the macro invoked as `path` in scope `at` of `file` is the real
@@ -4754,7 +5148,7 @@ impl Resolver {
             return true;
         };
         if !env.complete
-            || env.parse_gaps
+            || !env.parse_gaps.is_empty()
             || env.defined.contains(name)
             || env.exported_names.contains(name)
         {

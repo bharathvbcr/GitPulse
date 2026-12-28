@@ -36,7 +36,7 @@
 //! *not* what was indexed. That is exactly the case the basis check exists to
 //! catch, and it surfaces as a `BlobMismatch` rather than as a wrong answer.
 
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
 use dc_regress::history::HistoryRefusal;
@@ -65,6 +65,74 @@ const CONE_BUDGET: u32 = 60_000;
 /// list is short — not which tests fell off it.
 const TESTS_BUDGET: u32 = 60_000;
 
+/// How far the second walk in [`StoreGraph::seams_past_depth`] looks for a file
+/// other code starts or embeds.
+///
+/// It only fills in the reason of a test list that is already incomplete, so it
+/// is bounded where it still reaches a binary's root file from the crates
+/// compiled into it.
+const SEAM_WALK_DEPTH: usize = 8;
+
+/// Symbols of some files, with the nodes that name a file kept apart.
+#[derive(Default)]
+struct FileTable {
+    by_file: HashMap<String, Vec<GraphSymbol>>,
+    /// Node ids that name a file rather than a symbol in one.
+    ///
+    /// Retained so `resolve_symptom` still accepts a path — asking about a
+    /// whole file is a real question — without letting the file node reach
+    /// [`CodeGraph::symbols_in`].
+    nodes: BTreeSet<String>,
+}
+
+impl FileTable {
+    fn of(symbols: Vec<devmap_store::StoredSymbol>) -> Self {
+        let mut table = Self::default();
+        for symbol in symbols {
+            // The node-id shape decides, not the stored `kind`: `file_of` and
+            // the cone walk already agree that an id without `::` names a
+            // file, and a second rule here could disagree with them about the
+            // same node. One convention, checked in one way.
+            if file_of(&symbol.qualified_name).is_none() {
+                table.nodes.insert(symbol.qualified_name);
+                continue;
+            }
+            table
+                .by_file
+                .entry(symbol.path.clone())
+                .or_default()
+                .push(GraphSymbol {
+                    qualified_name: symbol.qualified_name,
+                    file_path: symbol.path,
+                    span_start: symbol.span_start,
+                    span_end: symbol.span_end,
+                    // The store keeps two generations, which is not enough to
+                    // compare a symbol's body signature across an arbitrary
+                    // commit in the window. Carried as `None` — "not asked" —
+                    // rather than invented.
+                    body_exact: None,
+                });
+        }
+        table
+    }
+}
+
+/// Where a graph's symbols come from.
+enum SymbolSource {
+    /// All of them, read when the graph was made.
+    Read(FileTable),
+    /// One generation of the store, a file at a time. Pinned to the generation
+    /// that was latest when the graph was made, so files read minutes apart
+    /// still describe one index.
+    Pinned {
+        generation: u32,
+        files: std::sync::Mutex<HashMap<String, std::sync::Arc<FileRead>>>,
+    },
+}
+
+/// One file of a pinned generation, or why it could not be read.
+type FileRead = Result<FileTable, String>;
+
 pub struct StoreGraph<'a> {
     store: &'a Store,
     /// Optional stacked-worktree delta overlay (`base.sqlite` + `delta.sqlite` + tombstones).
@@ -79,9 +147,11 @@ pub struct StoreGraph<'a> {
     /// worktree `HEAD`, so unsynced commits on the stacked branch surface as a
     /// `BlobMismatch` instead of matching stale base byte offsets.
     base_head_sha: Option<String>,
-    /// Symbols by file, read once. The alternative is a full table scan per
-    /// file in the cone, and the cone is chosen precisely because it spans
-    /// several files.
+    /// Symbols by file, as [`Self::file_symbols`] serves them: every file's at
+    /// once for a stacked lane, whose merged symbols come as one page, and each
+    /// file's the first time it is asked for otherwise. A change touches a few
+    /// files, and reading the whole generation to place it was a quarter of
+    /// `blast`.
     ///
     /// **File nodes are not in here.** The store holds one node per file whose
     /// span is the entire file and whose id is the bare path, and presenting
@@ -90,15 +160,9 @@ pub struct StoreGraph<'a> {
     /// as landing outside every symbol. A changed import, a changed top-level
     /// constant and a changed license header would all be silently credited to
     /// "the file", and the report would claim to have placed lines it had not
-    /// placed. They are kept in [`Self::file_nodes`] for resolution, where
+    /// placed. They are kept in [`FileTable::nodes`] for resolution, where
     /// naming a whole file is a legitimate thing to ask for.
-    by_file: HashMap<String, Vec<GraphSymbol>>,
-    /// Node ids that name a file rather than a symbol in one.
-    ///
-    /// Retained so `resolve_symptom` still accepts a path — asking about a
-    /// whole file is a real question — without letting the file node reach
-    /// [`CodeGraph::symbols_in`].
-    file_nodes: std::collections::BTreeSet<String>,
+    symbols: SymbolSource,
     /// Where blob ids come from. One reader for the graph's life, so the
     /// basis of every file costs one `cat-file` process between them, and an
     /// analysis run over this graph reads its blobs through the same one.
@@ -134,57 +198,40 @@ impl<'a> StoreGraph<'a> {
             .ok(),
             None => base_head_sha.clone(),
         };
-        let mut by_file: HashMap<String, Vec<GraphSymbol>> = HashMap::new();
-        let mut file_nodes: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
         let symbols = match stacked {
-            Some(stacked) => stacked
-                .all_merged_symbols()?
-                .map(|page| page.rows)
-                .unwrap_or_default(),
-            None => store.all_symbols()?,
-        };
-        for symbol in symbols {
-            // The node-id shape decides, not the stored `kind`: `file_of` and
-            // the cone walk already agree that an id without `::` names a
-            // file, and a second rule here could disagree with them about the
-            // same node. One convention, checked in one way.
-            if file_of(&symbol.qualified_name).is_none() {
-                file_nodes.insert(symbol.qualified_name);
-                continue;
-            }
-            by_file
-                .entry(symbol.path.clone())
-                .or_default()
-                .push(GraphSymbol {
-                    qualified_name: symbol.qualified_name,
-                    file_path: symbol.path,
-                    span_start: symbol.span_start,
-                    span_end: symbol.span_end,
-                    // The store keeps two generations, which is not enough to
-                    // compare a symbol's body signature across an arbitrary
-                    // commit in the window. Carried as `None` — "not asked" —
-                    // rather than invented.
-                    body_exact: None,
-                });
-        }
-        if let Some(stacked) = stacked {
-            // Delta-overlay extractions store symbol entries without bare file
-            // nodes; retain the overlay file paths so whole-file symptom lookup
-            // still resolves against newly added or edited files.
-            for path in stacked.overlay().added_extractions.keys() {
-                if !stacked.overlay().is_file_tombstoned(Path::new(path)) {
-                    file_nodes.insert(path.clone());
+            Some(stacked) => {
+                let mut table = FileTable::of(
+                    stacked
+                        .all_merged_symbols()?
+                        .map(|page| page.rows)
+                        .unwrap_or_default(),
+                );
+                // Delta-overlay extractions store symbol entries without bare
+                // file nodes; retain the overlay file paths so whole-file
+                // symptom lookup still resolves against newly added or edited
+                // files.
+                for path in stacked.overlay().added_extractions.keys() {
+                    if !stacked.overlay().is_file_tombstoned(Path::new(path)) {
+                        table.nodes.insert(path.clone());
+                    }
                 }
+                SymbolSource::Read(table)
             }
-        }
+            None => match store.latest_generation_id()? {
+                Some(generation) => SymbolSource::Pinned {
+                    generation,
+                    files: std::sync::Mutex::new(HashMap::new()),
+                },
+                None => SymbolSource::Read(FileTable::default()),
+            },
+        };
         Ok(Self {
             store,
             stacked,
             repo: repo.to_path_buf(),
             head_sha,
             base_head_sha,
-            by_file,
-            file_nodes,
+            symbols,
             blobs: BlobReader::new(std::ffi::OsStr::new("git"), repo),
         })
     }
@@ -245,15 +292,66 @@ impl<'a> StoreGraph<'a> {
         &self.repo
     }
 
-    fn is_known_symbol(&self, target: &str) -> bool {
-        if self.file_nodes.contains(target) {
-            return true;
+    /// `file`'s part of a pinned generation, read once.
+    fn pinned_file(
+        &self,
+        generation: u32,
+        files: &std::sync::Mutex<HashMap<String, std::sync::Arc<FileRead>>>,
+        file: &str,
+    ) -> std::sync::Arc<FileRead> {
+        let mut files = files
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(read) = files.get(file) {
+            return std::sync::Arc::clone(read);
         }
-        file_of(target).is_some_and(|file| {
-            self.by_file
-                .get(file)
-                .is_some_and(|symbols| symbols.iter().any(|s| s.qualified_name == target))
-        })
+        let read = match self.store.symbols_for_file_in_generation(generation, file) {
+            Ok(Some(symbols)) => Ok(FileTable::of(symbols)),
+            Ok(None) => Err(format!(
+                "index generation {generation}, the one this analysis started from, was pruned \
+                 before the symbols of {file} were read; ask again"
+            )),
+            Err(error) => Err(format!("the symbols of {file} could not be read: {error}")),
+        };
+        let read = std::sync::Arc::new(read);
+        files.insert(file.to_string(), std::sync::Arc::clone(&read));
+        read
+    }
+
+    /// The symbols declared in `file`, or why they could not be read.
+    fn file_symbols(&self, file: &str) -> Result<Vec<GraphSymbol>, String> {
+        let of = |table: &FileTable| table.by_file.get(file).cloned().unwrap_or_default();
+        match &self.symbols {
+            SymbolSource::Read(table) => Ok(of(table)),
+            SymbolSource::Pinned { generation, files } => {
+                match &*self.pinned_file(*generation, files, file) {
+                    Ok(table) => Ok(of(table)),
+                    Err(reason) => Err(reason.clone()),
+                }
+            }
+        }
+    }
+
+    fn is_known_symbol(&self, target: &str) -> bool {
+        let known = |table: &FileTable| {
+            table.nodes.contains(target)
+                || file_of(target).is_some_and(|file| {
+                    table
+                        .by_file
+                        .get(file)
+                        .is_some_and(|symbols| symbols.iter().any(|s| s.qualified_name == target))
+                })
+        };
+        match &self.symbols {
+            SymbolSource::Read(table) => known(table),
+            SymbolSource::Pinned { generation, files } => {
+                let file = file_of(target).unwrap_or(target);
+                self.pinned_file(*generation, files, file)
+                    .as_ref()
+                    .as_ref()
+                    .is_ok_and(known)
+            }
+        }
     }
 
     /// Returns `true` only when `target` names a symbol or file node known to
@@ -300,6 +398,92 @@ impl<'a> StoreGraph<'a> {
             }
         }
         files
+    }
+
+    /// Why a test walk stopped at `depth` may lack the tests on the far side of
+    /// a process or asset seam: the files (a binary's root, an embedded asset) the
+    /// change reaches, and the directories whose code starts or embeds them.
+    ///
+    /// A change in a Rust library is several containment and import hops from
+    /// the binary it is compiled into, so at the default depth the Go package
+    /// that runs the binary is never reached. The directories are named rather
+    /// than their tests listed: every test that touches such a client qualifies,
+    /// which would swamp the list of tests that call the change.
+    fn seams_past_depth(
+        &self,
+        engine: &StoreQueryEngine<'_>,
+        seeds: &[String],
+        depth: u32,
+    ) -> anyhow::Result<Option<String>> {
+        let depth = depth as usize;
+        if depth >= SEAM_WALK_DEPTH {
+            return Ok(None);
+        }
+        let walk = engine.blast_walk_unsampled_many(seeds, 0.0, SEAM_WALK_DEPTH)?;
+        let distances: HashMap<&str, usize> = walk
+            .bands
+            .iter()
+            .flat_map(|band| {
+                band.members
+                    .iter()
+                    .map(|(symbol, _)| (symbol.as_str(), band.depth))
+            })
+            .chain(walk.seeds.iter().map(|(symbol, _)| (symbol.as_str(), 0)))
+            .collect();
+        let edges = match self.stacked {
+            Some(stacked) => stacked
+                .generation_edges_with_id(&devmap_query::Cancel::new())?
+                .map(|(_, edges)| edges),
+            None => self.store.generation_edges()?,
+        };
+        let Some(edges) = edges else {
+            return Ok(None);
+        };
+        // Whether the walk that stopped at `depth` left out anything above `user`.
+        // A nearby client is not enough to say it did not: its tests may sit
+        // behind wrappers of their own.
+        let cut_above = |user: &str| {
+            let mut seen = HashSet::from([user]);
+            let mut pending = vec![user];
+            while let Some(symbol) = pending.pop() {
+                // Absent means further than this walk went as well.
+                if distances.get(symbol).is_none_or(|&at| at > depth) {
+                    return true;
+                }
+                for &id in edges.into_target_symbol(symbol) {
+                    let caller = edges.source_symbol(id);
+                    if seen.insert(caller) {
+                        pending.push(caller);
+                    }
+                }
+            }
+            false
+        };
+        // Keyed by distance first, so the bounded reason names the nearest seams.
+        let mut users: BTreeMap<(usize, &str), BTreeSet<&str>> = BTreeMap::new();
+        for id in 0..edges.len() as u32 {
+            // Only a process or asset seam targets a file node; a route seam
+            // targets the handler's own symbol.
+            if edges.kind_label(id) != "WiredTo" || file_of(edges.target_symbol(id)).is_some() {
+                continue;
+            }
+            // The walk must have come through the seam: a client may also start
+            // a binary that the change is not compiled into.
+            let (Some(&target), Some(&user)) = (
+                distances.get(edges.target_symbol(id)),
+                distances.get(edges.source_symbol(id)),
+            ) else {
+                continue;
+            };
+            if target < user && cut_above(edges.source_symbol(id)) {
+                let file = edges.source_file(id);
+                users
+                    .entry((target, edges.target_file(id)))
+                    .or_default()
+                    .insert(file.rsplit_once('/').map_or(".", |(dir, _)| dir));
+            }
+        }
+        Ok(format_seams_past_depth(depth, &users))
     }
 
     /// The blob id of `file` as of the indexed commit.
@@ -445,14 +629,50 @@ fn format_unmatched_targets(scope: &str, unmatched: &BTreeSet<String>) -> Option
     }
 }
 
+/// Format the seams [`StoreGraph::seams_past_depth`] found, bounded and in a
+/// fixed order.
+fn format_seams_past_depth(
+    depth: usize,
+    users: &BTreeMap<(usize, &str), BTreeSet<&str>>,
+) -> Option<String> {
+    const SAMPLE_CAP: usize = 3;
+    fn sample<T: AsRef<str>>(items: impl ExactSizeIterator<Item = T>) -> String {
+        let overflow = items.len().saturating_sub(SAMPLE_CAP);
+        let shown: Vec<String> = items
+            .take(SAMPLE_CAP)
+            .map(|item| item.as_ref().to_string())
+            .collect();
+        if overflow > 0 {
+            format!("{} (+{overflow} more)", shown.join(", "))
+        } else {
+            shown.join(", ")
+        }
+    }
+    if users.is_empty() {
+        return None;
+    }
+    let seams = sample(
+        users
+            .iter()
+            .map(|((_, target), dirs)| format!("{target} (used by {})", sample(dirs.iter()))),
+    );
+    Some(format!(
+        "tests past depth {depth} may run or embed what this change is built into: {seams}"
+    ))
+}
+
 impl CodeGraph for StoreGraph<'_> {
     fn blob_reader(&self) -> Option<&BlobReader> {
         Some(&self.blobs)
     }
 
     fn symbols_in(&self, file: &str) -> (Vec<GraphSymbol>, BlobIdentity) {
-        let symbols = self.by_file.get(file).cloned().unwrap_or_default();
-        (symbols, self.basis_for(file))
+        match self.file_symbols(file) {
+            Ok(symbols) => (symbols, self.basis_for(file)),
+            // Not "this file declares nothing": the read did not happen, and a
+            // basis that says so is refused by name.
+            Err(reason) => (Vec::new(), BlobIdentity::Unreadable { reason }),
+        }
     }
 
     fn cone(&self, symbol: &str, depth: u32) -> (Vec<ConeEntry>, WalkCompleteness) {
@@ -673,6 +893,8 @@ impl CodeGraph for StoreGraph<'_> {
         let mut unknown_unmatched: BTreeSet<String> = BTreeSet::new();
         let mut known_zero_inbound: BTreeSet<String> = BTreeSet::new();
 
+        let mut stopped_at_depth = false;
+
         let preloaded_test_symbols = match engine.latest_test_entry_symbols() {
             Ok(symbols) => Some(symbols),
             Err(err) => {
@@ -736,15 +958,26 @@ impl CodeGraph for StoreGraph<'_> {
             if report.tests.truncated {
                 collector.push_reason("affected-tests list truncated by token budget");
             }
-            if report.blast_radius.layers.truncated {
-                collector.push_reason("affected-tests blast layers truncated by token budget");
-            }
+            // `blast_radius.layers.truncated` is not a reason here: the test list
+            // comes from the whole walk, and only the layers' display was trimmed.
+            stopped_at_depth |= [&report.tests.honesty, &report.blast_radius.layers.honesty]
+                .into_iter()
+                .flat_map(|honesty| &honesty.caveats)
+                .any(|caveat| matches!(caveat, HonestyCaveat::DepthStop { .. }));
             for test in &report.tests.items {
                 let distance = test.depth as u32;
                 nearest
                     .entry(test.path.clone())
                     .and_modify(|held| *held = (*held).min(distance))
                     .or_insert(distance);
+            }
+        }
+        if stopped_at_depth {
+            match self.seams_past_depth(&engine, seeds, depth) {
+                Ok(note) => note.into_iter().for_each(|n| collector.push_reason(n)),
+                Err(err) => {
+                    collector.push_reason(format!("process and asset seam lookup failed: {err}"))
+                }
             }
         }
         if let Some(note) = format_unmatched_targets("affected-tests walk", &unknown_unmatched) {
@@ -783,20 +1016,30 @@ impl CodeGraph for StoreGraph<'_> {
         // devmap answer means that symbol and not everything sharing its name.
         // A bare path is checked too — naming a whole file is a legitimate
         // question, and the file node is the only node that answers it.
-        if self.file_nodes.contains(symptom)
-            || self
-                .by_file
-                .values()
-                .flatten()
-                .any(|s| s.qualified_name == symptom)
-        {
+        if self.is_known_symbol(symptom) {
             return vec![symptom.to_string()];
         }
         // Otherwise match by name against the symbol table directly rather
         // than through `search`: the table already holds every exact
         // `qualified_name` (including type-owned methods such as
         // `file::Thing.method`), so reading it avoids an extra search query.
-        let mut matches: Vec<String> = self
+        let everything;
+        let table = match &self.symbols {
+            SymbolSource::Read(table) => table,
+            SymbolSource::Pinned { generation, .. } => {
+                match self.store.all_symbols_in_generation(*generation) {
+                    Ok(Some(symbols)) => {
+                        everything = FileTable::of(symbols);
+                        &everything
+                    }
+                    // The table could not be read, which is not "no symbol has
+                    // this name". Handed on as given, the name is a seed the
+                    // walk reports as unmatched, and the answer as incomplete.
+                    Ok(None) | Err(_) => return vec![symptom.to_string()],
+                }
+            }
+        };
+        let mut matches: Vec<String> = table
             .by_file
             .values()
             .flatten()
@@ -1022,6 +1265,250 @@ mod tests {
             resolution: None,
             details: None,
         }
+    }
+
+    /// A store holding only `edges`.
+    fn store_of(edges: Vec<devmap_resolve::model::ResolvedEdge>) -> devmap_store::Store {
+        let resolution = devmap_resolve::ResolutionResult {
+            edges,
+            receiver_types: std::collections::BTreeMap::new(),
+            reexport_chains: std::collections::BTreeMap::new(),
+            unresolved: Vec::new(),
+        };
+        let analysis = devmap_analyze::analyze(&[], &resolution);
+        let store = devmap_store::Store::open_in_memory().unwrap();
+        store.save_generation(&[], &resolution, &analysis).unwrap();
+        store
+    }
+
+    /// The layers are a display of the walk and the test list is not derived
+    /// from them, so trimming the display leaves the test list whole.
+    #[test]
+    fn trimmed_blast_layers_do_not_make_the_test_list_incomplete() {
+        // One caller per band with a long path, so the bands outgrow the layer
+        // half of the budget while one test is all there is to list.
+        let caller = |i: usize| format!("src/{}/c{i}.rs::caller", "d".repeat(20_000));
+        let mut edges = vec![
+            call_edge("tests/seed_test.rs::seed_test", "src/lib.rs::seed", 1.0),
+            call_edge(&caller(0), "src/lib.rs::seed", 1.0),
+        ];
+        edges.extend((1..10).map(|i| call_edge(&caller(i), &caller(i - 1), 1.0)));
+        let store = store_of(edges);
+        let seeds = vec!["src/lib.rs::seed".to_string()];
+
+        let report = devmap_query::StoreQueryEngine::new(&store)
+            .affected_tests(&seeds, super::TESTS_BUDGET, 0.0, 16)
+            .unwrap();
+        assert!(
+            report.blast_radius.layers.truncated && !report.tests.truncated,
+            "premise: only the layers are over budget"
+        );
+
+        let graph = super::StoreGraph::new(&store, std::path::Path::new(".")).unwrap();
+        let (tests, completeness) = dc_regress::CodeGraph::affected_tests(&graph, &seeds, 16);
+        assert_eq!(tests.len(), 1, "{tests:?}");
+        assert_eq!(completeness, dc_regress::WalkCompleteness::Complete);
+    }
+
+    /// A test that runs a binary from another language is further from a
+    /// library change than the default depth. The list stays incomplete, and
+    /// its reason says which binary and which package to look in.
+    #[test]
+    fn a_test_list_cut_before_a_binary_names_the_code_that_runs_it() {
+        let kind = |source: &str, target: &str, edge_kind| {
+            let mut edge = call_edge(source, target, 1.0);
+            edge.edge_kind = edge_kind;
+            edge
+        };
+        use devmap_extract::model::EdgeKind::{Contains, WiredTo};
+        let mut edges = vec![
+            call_edge("rust/tool/src/run.rs::run", "rust/core/src/lib.rs::f", 1.0),
+            call_edge(
+                "rust/tool/src/main.rs::main",
+                "rust/tool/src/run.rs::run",
+                1.0,
+            ),
+            kind(
+                "rust/tool/src/main.rs",
+                "rust/tool/src/main.rs::main",
+                Contains,
+            ),
+            kind(
+                "go/tool/client.go::Client.invoke",
+                "rust/tool/src/main.rs",
+                WiredTo,
+            ),
+            call_edge(
+                "go/app/app_test.go::TestApp",
+                "go/tool/client.go::Client.invoke",
+                1.0,
+            ),
+        ];
+        // The client also starts a binary the change is not compiled into.
+        edges.push(kind(
+            "go/tool/client.go::Client.invoke",
+            "rust/apart/src/main.rs",
+            WiredTo,
+        ));
+        // An unrelated library whose callers also run past the depth.
+        for i in 0..6 {
+            edges.push(call_edge(
+                &format!("rust/other/src/m{}.rs::g", i + 1),
+                &format!("rust/other/src/m{i}.rs::g"),
+                1.0,
+            ));
+        }
+        let store = store_of(edges);
+        let graph = super::StoreGraph::new(&store, std::path::Path::new(".")).unwrap();
+        let ask = |seed: &str, depth| {
+            let (tests, completeness) =
+                dc_regress::CodeGraph::affected_tests(&graph, &[seed.to_string()], depth);
+            let paths: Vec<String> = tests.into_iter().map(|t| t.path).collect();
+            let reason = completeness.reason().unwrap_or_default().to_string();
+            (paths, completeness.is_incomplete(), reason)
+        };
+
+        let (tests, incomplete, reason) = ask("rust/core/src/lib.rs::f", 3);
+        assert!(tests.is_empty(), "{tests:?}");
+        assert!(incomplete);
+        assert!(
+            reason.contains("rust/tool/src/main.rs (used by go/tool)"),
+            "{reason}"
+        );
+        assert!(!reason.contains("rust/apart"), "{reason}");
+
+        // Deep enough to list the test, there is nothing left to name.
+        let (tests, _, reason) = ask("rust/core/src/lib.rs::f", 6);
+        assert_eq!(tests, ["go/app/app_test.go"]);
+        assert!(!reason.contains("run or embed"), "{reason}");
+
+        let (_, incomplete, reason) = ask("rust/other/src/m0.rs::g", 3);
+        assert!(incomplete);
+        assert!(!reason.contains("run or embed"), "{reason}");
+    }
+
+    /// A change in the binary's own root file reaches the client early, while a
+    /// test two wrappers above that client is still past the depth.
+    #[test]
+    fn a_client_inside_the_depth_is_named_when_tests_above_it_are_cut() {
+        let mut edges = vec![
+            call_edge("rust/tool/src/main.rs", "rust/tool/src/main.rs::run", 1.0),
+            call_edge(
+                "go/tool/client.go::Client.invoke",
+                "rust/tool/src/main.rs",
+                1.0,
+            ),
+            call_edge(
+                "go/tool/client.go::Client.Build",
+                "go/tool/client.go::Client.invoke",
+                1.0,
+            ),
+            call_edge(
+                "go/app/app.go::build",
+                "go/tool/client.go::Client.Build",
+                1.0,
+            ),
+            call_edge("go/app/app_test.go::TestApp", "go/app/app.go::build", 1.0),
+            // A second binary, whose client has nothing above it but one test.
+            call_edge("rust/near/src/main.rs", "rust/near/src/main.rs::run", 1.0),
+            call_edge(
+                "go/near/client.go::Near.invoke",
+                "rust/near/src/main.rs",
+                1.0,
+            ),
+            call_edge(
+                "go/near/near_test.go::TestNear",
+                "go/near/client.go::Near.invoke",
+                1.0,
+            ),
+        ];
+        edges[0].edge_kind = devmap_extract::model::EdgeKind::Contains;
+        edges[1].edge_kind = devmap_extract::model::EdgeKind::WiredTo;
+        edges[5].edge_kind = devmap_extract::model::EdgeKind::Contains;
+        edges[6].edge_kind = devmap_extract::model::EdgeKind::WiredTo;
+        let store = store_of(edges);
+        let graph = super::StoreGraph::new(&store, std::path::Path::new(".")).unwrap();
+        // Both files change, so the first binary's cut walk is no reason to name
+        // the second, whose tests are all listed.
+        let seeds = [
+            "rust/tool/src/main.rs::run".to_string(),
+            "rust/near/src/main.rs::run".to_string(),
+        ];
+        for depth in [3, 4] {
+            let (tests, completeness) =
+                dc_regress::CodeGraph::affected_tests(&graph, &seeds, depth);
+            let paths: Vec<String> = tests.into_iter().map(|t| t.path).collect();
+            assert_eq!(paths, ["go/near/near_test.go"], "depth {depth}");
+            let reason = completeness.reason().unwrap_or_default();
+            assert!(
+                reason.contains("rust/tool/src/main.rs (used by go/tool)"),
+                "depth {depth}: {reason}"
+            );
+            assert!(!reason.contains("rust/near"), "depth {depth}: {reason}");
+        }
+
+        let (tests, completeness) = dc_regress::CodeGraph::affected_tests(&graph, &seeds, 5);
+        assert_eq!(tests.len(), 2, "{tests:?}");
+        assert_eq!(completeness, dc_regress::WalkCompleteness::Complete);
+    }
+
+    /// A graph over a plain store reads the files it is asked about, and each
+    /// holds what a read of the whole generation puts in it.
+    #[test]
+    fn a_files_symbols_are_read_when_it_is_asked_for_and_are_all_of_them() {
+        use dc_regress::CodeGraph;
+        let extractions = vec![
+            devmap_extract::extract_file(
+                "src/a.py",
+                "def one():\n    return two()\n\nclass Box:\n    def two(self):\n        return 1\n",
+            ),
+            devmap_extract::extract_file("src/b.py", "def three():\n    return 3\n"),
+        ];
+        let save = |store: &devmap_store::Store, files: &[devmap_extract::Extraction]| {
+            let mut resolver = devmap_resolve::Resolver::new();
+            resolver.index_extractions(files);
+            let resolution = resolver.resolve_all(files).unwrap();
+            let analysis = devmap_analyze::analyze(files, &resolution);
+            store
+                .save_generation(files, &resolution, &analysis)
+                .unwrap()
+        };
+        let store = devmap_store::Store::open_in_memory().unwrap();
+        save(&store, &extractions);
+        let whole = super::FileTable::of(store.all_symbols().unwrap());
+
+        let graph = super::StoreGraph::new(&store, std::path::Path::new(".")).unwrap();
+        let read = || match &graph.symbols {
+            super::SymbolSource::Pinned { files, .. } => {
+                let mut names: Vec<String> = files.lock().unwrap().keys().cloned().collect();
+                names.sort();
+                names
+            }
+            super::SymbolSource::Read(_) => panic!("a plain store is read a file at a time"),
+        };
+        assert!(read().is_empty());
+        assert_eq!(graph.symbols_in("src/a.py").0, whole.by_file["src/a.py"]);
+        assert_eq!(graph.symbols_in("src/a.py").0.len(), 3);
+        assert_eq!(read(), ["src/a.py"]);
+        assert!(graph.is_known_symbol("src/b.py"));
+        assert!(graph.is_known_symbol("src/b.py::three"));
+        assert!(!graph.is_known_symbol("src/b.py::four"));
+        assert!(graph.symbols_in("src/absent.py").0.is_empty());
+
+        // The generation goes away under a graph: a file read before still
+        // answers, one that was not says why instead of "declares nothing".
+        let graph = super::StoreGraph::new(&store, std::path::Path::new(".")).unwrap();
+        graph.symbols_in("src/a.py");
+        save(&store, &extractions[..1]);
+        save(&store, &extractions[..1]);
+        store.prune_generations_except_latest(1).unwrap();
+        assert_eq!(graph.symbols_in("src/a.py").0.len(), 3);
+        let (symbols, basis) = graph.symbols_in("src/b.py");
+        assert!(symbols.is_empty());
+        assert!(
+            matches!(&basis, dc_regress::BlobIdentity::Unreadable { reason } if reason.contains("was pruned")),
+            "{basis:?}"
+        );
     }
 
     /// Regression test: `StoreGraph::impacted` must consume unsampled blast bands

@@ -28,6 +28,13 @@ lets every user add files: turn off inheritance on `Waylode` and give `Users` re
 access only. The file must not be a symbolic link. A `policy.json` that fails this,
 or is not valid, is **rejected**. One exception: on Windows a file that does not
 belong to an administrator is ignored, so a user cannot refuse the policy for everyone.
+Waylode lists such a file as not in force.
+
+`wl policy install <file>` puts a policy there with the right permissions. Run it as
+an administrator, or with `sudo`. It does not install a policy that would be rejected,
+and it does not repair folders: if others can change one that is there already, or
+users cannot open it, it stops without changing it. `wl` is part of the command line
+tools in the `waylode-cli` archive of a release; the desktop app does not install it.
 
 ## `policy.json`
 
@@ -120,7 +127,9 @@ refused until it is fixed.
   entry that is not in force, and the isolation floor.
 - `wl policy status` prints the same; `--json` is for your management tool. It
   exits 0 when there is no policy or all of it is in force, and 1 when the policy
-  is rejected, part of it is not in force, or the floor cannot be verified.
+  is rejected, part of it is not in force, or the floor cannot be verified. On
+  Windows it also exits 1 when either file is ignored because it does not belong to
+  an administrator.
 - `wl policy check <file>` validates a file before you roll it out. It does not
   check ownership, because the file is not installed yet.
 

@@ -43,5 +43,5 @@ path = "junit.xml"
 
 # What a start costs, in the log of every run and not only of a red one.
 [[profile.ci.overrides]]
-filter = "binary(process_spawn_timing) and test(=a_fast_command_is_not_delayed_by_a_fixed_poll_quantum)"
+filter = "binary(process_spawn_timing)"
 success-output = "immediate"

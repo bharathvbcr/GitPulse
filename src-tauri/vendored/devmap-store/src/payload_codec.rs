@@ -92,11 +92,17 @@ thread_local! {
 
 /// Compress one extraction document for storage.
 pub(crate) fn compress_document(json: &str) -> rusqlite::Result<Vec<u8>> {
-    if json.len() > MAX_DOCUMENT_BYTES {
+    compress_bytes(json.as_bytes(), "extraction document")
+}
+
+/// Compress `bytes` into one checksummed zstd frame. `what` names the kind of
+/// document for the refusal.
+pub(crate) fn compress_bytes(bytes: &[u8], what: &str) -> rusqlite::Result<Vec<u8>> {
+    if bytes.len() > MAX_DOCUMENT_BYTES {
         return Err(refusal(format!(
-            "an extraction document of {} bytes is over the {MAX_DOCUMENT_BYTES}-byte limit the \
+            "an {what} of {} bytes is over the {MAX_DOCUMENT_BYTES}-byte limit the \
              store will keep; refusing to write what a reader would refuse",
-            json.len()
+            bytes.len()
         )));
     }
     COMPRESSOR.with(|slot| {
@@ -114,24 +120,35 @@ pub(crate) fn compress_document(json: &str) -> rusqlite::Result<Vec<u8>> {
         }
         slot.as_mut()
             .expect("the compressor was just created")
-            .compress(json.as_bytes())
+            .compress(bytes)
             .map_err(|error| refusal(format!("zstd could not compress a document: {error}")))
     })
 }
 
-/// Decompress a stored frame. `what` names the payload for the refusal.
+/// Decompress a stored extraction. `what` names the payload for the refusal.
 pub(crate) fn inflate_document(frame: &[u8], what: &str) -> rusqlite::Result<String> {
+    let bytes = inflate_bytes(frame, &format!("extraction for {what}"))?;
+    String::from_utf8(bytes).map_err(|error| {
+        refusal(format!(
+            "stored extraction for {what} is not UTF-8: {error}"
+        ))
+    })
+}
+
+/// Decompress a frame [`compress_bytes`] wrote. `what` names the document for
+/// the refusal, after the word "stored".
+pub(crate) fn inflate_bytes(frame: &[u8], what: &str) -> rusqlite::Result<Vec<u8>> {
     let declared = match zstd::zstd_safe::get_frame_content_size(frame) {
         Ok(Some(declared)) => declared,
         Ok(None) => {
             return Err(refusal(format!(
-                "stored extraction for {what} is a zstd frame that does not declare its size; \
+                "stored {what} is a zstd frame that does not declare its size; \
                  this store never writes one, so it is not this store's"
             )))
         }
         Err(_) => {
             return Err(refusal(format!(
-                "stored extraction for {what} is a BLOB but not a zstd frame ({} bytes)",
+                "stored {what} is a BLOB but not a zstd frame ({} bytes)",
                 frame.len()
             )))
         }
@@ -141,7 +158,7 @@ pub(crate) fn inflate_document(frame: &[u8], what: &str) -> rusqlite::Result<Str
         .filter(|declared| *declared <= MAX_DOCUMENT_BYTES)
         .ok_or_else(|| {
             refusal(format!(
-                "stored extraction for {what} declares {declared} bytes decompressed, over the \
+                "stored {what} declares {declared} bytes decompressed, over the \
                  {MAX_DOCUMENT_BYTES}-byte limit; refusing to allocate for it"
             ))
         })?;
@@ -158,7 +175,7 @@ pub(crate) fn inflate_document(frame: &[u8], what: &str) -> rusqlite::Result<Str
             .decompress(frame, declared)
             .map_err(|error| {
                 refusal(format!(
-                    "stored extraction for {what} did not decompress (a damaged or truncated \
+                    "stored {what} did not decompress (a damaged or truncated \
                      frame of {} bytes): {error}",
                     frame.len()
                 ))
@@ -166,16 +183,12 @@ pub(crate) fn inflate_document(frame: &[u8], what: &str) -> rusqlite::Result<Str
     })?;
     if bytes.len() != declared {
         return Err(refusal(format!(
-            "stored extraction for {what} decompressed to {} bytes, not the {declared} its frame \
+            "stored {what} decompressed to {} bytes, not the {declared} its frame \
              declares",
             bytes.len()
         )));
     }
-    String::from_utf8(bytes).map_err(|error| {
-        refusal(format!(
-            "stored extraction for {what} is not UTF-8: {error}"
-        ))
-    })
+    Ok(bytes)
 }
 
 /// Compress one JSON document into a checksummed zstd frame, for a file kept

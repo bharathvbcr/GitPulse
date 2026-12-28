@@ -4757,6 +4757,1672 @@
             }
           }
         },
+        "prior_review": {
+          "type": "object",
+          "required": false,
+          "omitempty": true,
+          "nullable": true,
+          "fields": {
+            "attestation": {
+              "type": "object",
+              "required": true,
+              "fields": {
+                "acceptance_criterion_id": {
+                  "type": "string",
+                  "required": true
+                },
+                "base_sha": {
+                  "type": "string",
+                  "required": true
+                },
+                "carried_findings": {
+                  "type": "integer",
+                  "required": false,
+                  "omitempty": true
+                },
+                "chain_depth": {
+                  "type": "integer",
+                  "required": false,
+                  "omitempty": true
+                },
+                "criterion_sha256": {
+                  "type": "string",
+                  "required": true
+                },
+                "degraded": {
+                  "type": "array",
+                  "required": false,
+                  "omitempty": true,
+                  "nullable": true,
+                  "items": {
+                    "type": "object",
+                    "required": false,
+                    "fields": {
+                      "code": {
+                        "type": "string",
+                        "required": true,
+                        "enum": [
+                          "response_format_dropped",
+                          "learnings_unreadable"
+                        ]
+                      },
+                      "detail": {
+                        "type": "string",
+                        "required": false,
+                        "omitempty": true
+                      },
+                      "reviewer_id": {
+                        "type": "string",
+                        "required": false,
+                        "omitempty": true
+                      }
+                    }
+                  }
+                },
+                "files_omitted": {
+                  "type": "array",
+                  "required": true,
+                  "nullable": true,
+                  "items": {
+                    "type": "object",
+                    "required": false,
+                    "fields": {
+                      "path": {
+                        "type": "string",
+                        "required": true
+                      },
+                      "reason": {
+                        "type": "string",
+                        "required": true,
+                        "enum": [
+                          "binary",
+                          "deleted",
+                          "lockfile",
+                          "budget",
+                          "truncated",
+                          "unsafe_path",
+                          "secret_path",
+                          "generated"
+                        ]
+                      }
+                    }
+                  }
+                },
+                "files_skipped": {
+                  "type": "array",
+                  "required": true,
+                  "nullable": true,
+                  "items": {
+                    "type": "string",
+                    "required": false
+                  }
+                },
+                "findings_over_cap": {
+                  "type": "integer",
+                  "required": true
+                },
+                "head_sha": {
+                  "type": "string",
+                  "required": true
+                },
+                "incremental_from_sha": {
+                  "type": "string",
+                  "required": true
+                },
+                "key_id": {
+                  "type": "string",
+                  "required": true
+                },
+                "lappi_first_pass_sha256": {
+                  "type": "string",
+                  "required": false,
+                  "omitempty": true
+                },
+                "lappi_first_pass_status": {
+                  "type": "string",
+                  "required": false,
+                  "omitempty": true,
+                  "enum": [
+                    "passed",
+                    "escalated",
+                    "skipped",
+                    "not_run"
+                  ]
+                },
+                "learnings_path": {
+                  "type": "string",
+                  "required": false,
+                  "omitempty": true
+                },
+                "learnings_sha256": {
+                  "type": "string",
+                  "required": false,
+                  "omitempty": true
+                },
+                "merge_base_sha": {
+                  "type": "string",
+                  "required": true
+                },
+                "pr_gate_outcome": {
+                  "type": "string",
+                  "required": true
+                },
+                "pr_gate_sha256": {
+                  "type": "string",
+                  "required": true
+                },
+                "prior_record_signature": {
+                  "type": "string",
+                  "required": false,
+                  "omitempty": true
+                },
+                "pull_number": {
+                  "type": "integer",
+                  "required": false,
+                  "omitempty": true
+                },
+                "record_signature": {
+                  "type": "string",
+                  "required": true
+                },
+                "redaction": {
+                  "type": "string",
+                  "required": false,
+                  "omitempty": true,
+                  "enum": [
+                    "dcredact",
+                    "builtin"
+                  ]
+                },
+                "repository": {
+                  "type": "string",
+                  "required": false,
+                  "omitempty": true
+                },
+                "review_kind": {
+                  "type": "string",
+                  "required": false,
+                  "omitempty": true,
+                  "enum": [
+                    "lappi_triage",
+                    "deterministic"
+                  ]
+                },
+                "reviewers_at_cap": {
+                  "type": "integer",
+                  "required": true
+                },
+                "schema": {
+                  "type": "string",
+                  "required": true
+                },
+                "signature": {
+                  "type": "string",
+                  "required": true
+                },
+                "subject_hash": {
+                  "type": "string",
+                  "required": true
+                },
+                "unanchored_findings": {
+                  "type": "array",
+                  "required": true,
+                  "nullable": true,
+                  "items": {
+                    "type": "string",
+                    "required": false
+                  }
+                },
+                "verdict": {
+                  "type": "object",
+                  "required": true,
+                  "fields": {
+                    "decided_by": {
+                      "type": "array",
+                      "required": true,
+                      "nullable": true,
+                      "items": {
+                        "type": "string",
+                        "required": false
+                      }
+                    },
+                    "recommendation": {
+                      "type": "string",
+                      "required": true,
+                      "enum": [
+                        "no_concerns_found",
+                        "needs_review",
+                        "changes_required"
+                      ]
+                    }
+                  }
+                }
+              }
+            },
+            "pr_gate": {
+              "type": "object",
+              "required": true,
+              "fields": {
+                "base_sha": {
+                  "type": "string",
+                  "required": false,
+                  "omitempty": true
+                },
+                "blast": {
+                  "type": "object",
+                  "required": true,
+                  "fields": {
+                    "affected_layers": {
+                      "type": "array",
+                      "required": false,
+                      "omitempty": true,
+                      "nullable": true,
+                      "items": {
+                        "type": "string",
+                        "required": false
+                      }
+                    },
+                    "affected_subsystems": {
+                      "type": "array",
+                      "required": false,
+                      "omitempty": true,
+                      "nullable": true,
+                      "items": {
+                        "type": "object",
+                        "required": false,
+                        "fields": {
+                          "changed_files": {
+                            "type": "integer",
+                            "required": true
+                          },
+                          "impacted": {
+                            "type": "integer",
+                            "required": true
+                          },
+                          "layer": {
+                            "type": "string",
+                            "required": false,
+                            "omitempty": true
+                          },
+                          "seeds": {
+                            "type": "integer",
+                            "required": true
+                          },
+                          "subsystem": {
+                            "type": "string",
+                            "required": true
+                          }
+                        }
+                      }
+                    },
+                    "affected_test_details": {
+                      "type": "array",
+                      "required": false,
+                      "omitempty": true,
+                      "nullable": true,
+                      "items": {
+                        "type": "object",
+                        "required": false,
+                        "fields": {
+                          "distance": {
+                            "type": "integer",
+                            "required": true
+                          },
+                          "path": {
+                            "type": "string",
+                            "required": true
+                          }
+                        }
+                      }
+                    },
+                    "affected_tests": {
+                      "type": "array",
+                      "required": true,
+                      "nullable": true,
+                      "items": {
+                        "type": "string",
+                        "required": false
+                      }
+                    },
+                    "available": {
+                      "type": "boolean",
+                      "required": true
+                    },
+                    "changed_files_count": {
+                      "type": "integer",
+                      "required": true
+                    },
+                    "complete": {
+                      "type": "boolean",
+                      "required": true
+                    },
+                    "completeness_envelope": {
+                      "type": "object",
+                      "required": false,
+                      "omitempty": true,
+                      "nullable": true,
+                      "fields": {
+                        "complete": {
+                          "type": "boolean",
+                          "required": true
+                        },
+                        "degraded_reasons": {
+                          "type": "array",
+                          "required": true,
+                          "nullable": true,
+                          "items": {
+                            "type": "string",
+                            "required": false
+                          }
+                        },
+                        "schema_version": {
+                          "type": "integer",
+                          "required": true
+                        },
+                        "stale": {
+                          "type": "boolean",
+                          "required": true
+                        },
+                        "truncated": {
+                          "type": "boolean",
+                          "required": true
+                        },
+                        "unattributed": {
+                          "type": "array",
+                          "required": false,
+                          "omitempty": true,
+                          "nullable": true,
+                          "items": {
+                            "type": "object",
+                            "required": false,
+                            "fields": {
+                              "path": {
+                                "type": "string",
+                                "required": true
+                              },
+                              "reason": {
+                                "type": "string",
+                                "required": true
+                              },
+                              "status": {
+                                "type": "string",
+                                "required": false,
+                                "omitempty": true
+                              }
+                            }
+                          }
+                        },
+                        "walk_incomplete": {
+                          "type": "string",
+                          "required": true,
+                          "nullable": true
+                        }
+                      }
+                    },
+                    "completeness_tier": {
+                      "type": "string",
+                      "required": false,
+                      "omitempty": true
+                    },
+                    "degraded": {
+                      "type": "array",
+                      "required": true,
+                      "nullable": true,
+                      "items": {
+                        "type": "object",
+                        "required": false,
+                        "fields": {
+                          "code": {
+                            "type": "string",
+                            "required": true
+                          },
+                          "message": {
+                            "type": "string",
+                            "required": true
+                          },
+                          "path": {
+                            "type": "string",
+                            "required": false,
+                            "omitempty": true
+                          }
+                        }
+                      }
+                    },
+                    "error": {
+                      "type": "boolean",
+                      "required": false,
+                      "omitempty": true
+                    },
+                    "error_code": {
+                      "type": "string",
+                      "required": false,
+                      "omitempty": true
+                    },
+                    "fallback_resolved": {
+                      "type": "integer",
+                      "required": false,
+                      "omitempty": true
+                    },
+                    "full_suite_fallback": {
+                      "type": "string",
+                      "required": false,
+                      "omitempty": true
+                    },
+                    "full_suite_verified": {
+                      "type": "boolean",
+                      "required": false,
+                      "omitempty": true
+                    },
+                    "head_sha": {
+                      "type": "string",
+                      "required": false,
+                      "omitempty": true
+                    },
+                    "impacted_count": {
+                      "type": "integer",
+                      "required": true
+                    },
+                    "impacted_files": {
+                      "type": "array",
+                      "required": false,
+                      "omitempty": true,
+                      "nullable": true,
+                      "items": {
+                        "type": "object",
+                        "required": false,
+                        "fields": {
+                          "changed": {
+                            "type": "boolean",
+                            "required": true
+                          },
+                          "nearest_distance": {
+                            "type": "integer",
+                            "required": true
+                          },
+                          "path": {
+                            "type": "string",
+                            "required": true
+                          },
+                          "symbols": {
+                            "type": "integer",
+                            "required": true
+                          }
+                        }
+                      }
+                    },
+                    "impacted_files_count": {
+                      "type": "integer",
+                      "required": false,
+                      "omitempty": true
+                    },
+                    "impacted_modules": {
+                      "type": "array",
+                      "required": false,
+                      "omitempty": true,
+                      "nullable": true,
+                      "items": {
+                        "type": "object",
+                        "required": false,
+                        "fields": {
+                          "changed": {
+                            "type": "boolean",
+                            "required": true
+                          },
+                          "files": {
+                            "type": "integer",
+                            "required": true
+                          },
+                          "nearest_distance": {
+                            "type": "integer",
+                            "required": true
+                          },
+                          "path": {
+                            "type": "string",
+                            "required": true
+                          },
+                          "symbols": {
+                            "type": "integer",
+                            "required": true
+                          },
+                          "test_signal": {
+                            "type": "string",
+                            "required": true
+                          }
+                        }
+                      }
+                    },
+                    "impacted_modules_count": {
+                      "type": "integer",
+                      "required": false,
+                      "omitempty": true
+                    },
+                    "module_test_signals": {
+                      "type": "map",
+                      "required": false,
+                      "omitempty": true,
+                      "nullable": true,
+                      "items": {
+                        "type": "integer",
+                        "required": false
+                      }
+                    },
+                    "notices": {
+                      "type": "array",
+                      "required": true,
+                      "nullable": true,
+                      "items": {
+                        "type": "object",
+                        "required": false,
+                        "fields": {
+                          "code": {
+                            "type": "string",
+                            "required": true
+                          },
+                          "message": {
+                            "type": "string",
+                            "required": true
+                          },
+                          "path": {
+                            "type": "string",
+                            "required": false,
+                            "omitempty": true
+                          }
+                        }
+                      }
+                    },
+                    "seeds_count": {
+                      "type": "integer",
+                      "required": true
+                    },
+                    "unattributed_count": {
+                      "type": "integer",
+                      "required": true
+                    }
+                  }
+                },
+                "blast_completeness_tier": {
+                  "type": "string",
+                  "required": false,
+                  "omitempty": true
+                },
+                "breaking": {
+                  "type": "object",
+                  "required": false,
+                  "omitempty": true,
+                  "nullable": true,
+                  "fields": {
+                    "advisory_count": {
+                      "type": "integer",
+                      "required": true
+                    },
+                    "available": {
+                      "type": "boolean",
+                      "required": true
+                    },
+                    "blocking_count": {
+                      "type": "integer",
+                      "required": true
+                    },
+                    "broken_callers_count": {
+                      "type": "integer",
+                      "required": true
+                    },
+                    "error": {
+                      "type": "boolean",
+                      "required": false,
+                      "omitempty": true
+                    },
+                    "error_code": {
+                      "type": "string",
+                      "required": false,
+                      "omitempty": true
+                    },
+                    "file_cache_hits": {
+                      "type": "integer",
+                      "required": false,
+                      "omitempty": true
+                    },
+                    "file_cache_misses": {
+                      "type": "integer",
+                      "required": false,
+                      "omitempty": true
+                    },
+                    "range_cache_hit": {
+                      "type": "boolean",
+                      "required": false,
+                      "omitempty": true
+                    },
+                    "route_mismatches_count": {
+                      "type": "integer",
+                      "required": true
+                    },
+                    "schema": {
+                      "type": "string",
+                      "required": false,
+                      "omitempty": true
+                    },
+                    "transitive_broken_callers_count": {
+                      "type": "integer",
+                      "required": true
+                    },
+                    "updated_callers_count": {
+                      "type": "integer",
+                      "required": true
+                    },
+                    "verdict": {
+                      "type": "string",
+                      "required": false,
+                      "omitempty": true
+                    }
+                  }
+                },
+                "checks": {
+                  "type": "array",
+                  "required": false,
+                  "nullable": true,
+                  "items": {
+                    "type": "object",
+                    "required": false,
+                    "fields": {
+                      "name": {
+                        "type": "string",
+                        "required": true
+                      },
+                      "reason": {
+                        "type": "string",
+                        "required": false,
+                        "omitempty": true
+                      },
+                      "status": {
+                        "type": "string",
+                        "required": true
+                      }
+                    }
+                  }
+                },
+                "coverage": {
+                  "type": "object",
+                  "required": true,
+                  "fields": {
+                    "measured": {
+                      "type": "boolean",
+                      "required": true
+                    },
+                    "status": {
+                      "type": "string",
+                      "required": true
+                    }
+                  }
+                },
+                "degraded": {
+                  "type": "array",
+                  "required": true,
+                  "nullable": true,
+                  "items": {
+                    "type": "object",
+                    "required": false,
+                    "fields": {
+                      "code": {
+                        "type": "string",
+                        "required": true
+                      },
+                      "message": {
+                        "type": "string",
+                        "required": true
+                      },
+                      "path": {
+                        "type": "string",
+                        "required": false,
+                        "omitempty": true
+                      }
+                    }
+                  }
+                },
+                "dependency_paths": {
+                  "type": "array",
+                  "required": true,
+                  "nullable": true,
+                  "items": {
+                    "type": "string",
+                    "required": false
+                  }
+                },
+                "diff_check": {
+                  "type": "object",
+                  "required": false,
+                  "omitempty": true,
+                  "nullable": true,
+                  "fields": {
+                    "available": {
+                      "type": "boolean",
+                      "required": true
+                    },
+                    "complete": {
+                      "type": "boolean",
+                      "required": true
+                    },
+                    "error": {
+                      "type": "boolean",
+                      "required": false,
+                      "omitempty": true
+                    },
+                    "error_code": {
+                      "type": "string",
+                      "required": false,
+                      "omitempty": true
+                    },
+                    "files_checked": {
+                      "type": "integer",
+                      "required": true
+                    },
+                    "findings_count": {
+                      "type": "integer",
+                      "required": true
+                    },
+                    "head_sha": {
+                      "type": "string",
+                      "required": false,
+                      "omitempty": true
+                    }
+                  }
+                },
+                "error_code": {
+                  "type": "string",
+                  "required": false,
+                  "omitempty": true
+                },
+                "exit_code": {
+                  "type": "integer",
+                  "required": true
+                },
+                "findings": {
+                  "type": "array",
+                  "required": true,
+                  "nullable": true,
+                  "items": {
+                    "type": "object",
+                    "required": false,
+                    "fields": {
+                      "blocking": {
+                        "type": "boolean",
+                        "required": true
+                      },
+                      "evidence_redacted": {
+                        "type": "string",
+                        "required": false,
+                        "omitempty": true
+                      },
+                      "gap_type": {
+                        "type": "string",
+                        "required": true
+                      },
+                      "hard_safety": {
+                        "type": "boolean",
+                        "required": true
+                      },
+                      "id": {
+                        "type": "string",
+                        "required": true
+                      },
+                      "line": {
+                        "type": "integer",
+                        "required": false,
+                        "omitempty": true
+                      },
+                      "message": {
+                        "type": "string",
+                        "required": true
+                      },
+                      "path": {
+                        "type": "string",
+                        "required": false,
+                        "omitempty": true
+                      },
+                      "severity": {
+                        "type": "string",
+                        "required": true
+                      }
+                    }
+                  }
+                },
+                "full_suite_fallback": {
+                  "type": "string",
+                  "required": false,
+                  "omitempty": true
+                },
+                "full_suite_verified": {
+                  "type": "boolean",
+                  "required": false,
+                  "omitempty": true
+                },
+                "gates_run": {
+                  "type": "array",
+                  "required": true,
+                  "nullable": true,
+                  "items": {
+                    "type": "string",
+                    "required": false
+                  }
+                },
+                "head_sha": {
+                  "type": "string",
+                  "required": false,
+                  "omitempty": true
+                },
+                "merge_base_sha": {
+                  "type": "string",
+                  "required": false,
+                  "omitempty": true
+                },
+                "merge_queue_external_scope": {
+                  "type": "string",
+                  "required": false,
+                  "omitempty": true
+                },
+                "merge_queue_labels": {
+                  "type": "map",
+                  "required": false,
+                  "omitempty": true,
+                  "nullable": true,
+                  "items": {
+                    "type": "string",
+                    "required": false
+                  }
+                },
+                "merge_queue_plan": {
+                  "type": "object",
+                  "required": false,
+                  "omitempty": true,
+                  "nullable": true,
+                  "fields": {
+                    "base_head_sha": {
+                      "type": "string",
+                      "required": false,
+                      "omitempty": true
+                    },
+                    "compatible_batches": {
+                      "type": "array",
+                      "required": false,
+                      "omitempty": true,
+                      "nullable": true,
+                      "items": {
+                        "type": "object",
+                        "required": false,
+                        "fields": {
+                          "batch_index": {
+                            "type": "integer",
+                            "required": true
+                          },
+                          "max_risk_score": {
+                            "type": "integer",
+                            "required": true
+                          },
+                          "targets": {
+                            "type": "array",
+                            "required": true,
+                            "nullable": true,
+                            "items": {
+                              "type": "string",
+                              "required": false
+                            }
+                          },
+                          "total_risk_score": {
+                            "type": "integer",
+                            "required": true
+                          }
+                        }
+                      }
+                    },
+                    "conflict_matrix": {
+                      "type": "array",
+                      "required": false,
+                      "omitempty": true,
+                      "nullable": true,
+                      "items": {
+                        "type": "object",
+                        "required": false,
+                        "fields": {
+                          "added_path_collisions": {
+                            "type": "array",
+                            "required": false,
+                            "omitempty": true,
+                            "nullable": true,
+                            "items": {
+                              "type": "string",
+                              "required": false
+                            }
+                          },
+                          "caller_callee_edges": {
+                            "type": "array",
+                            "required": false,
+                            "omitempty": true,
+                            "nullable": true,
+                            "items": {
+                              "type": "object",
+                              "required": false,
+                              "fields": {
+                                "callee_file": {
+                                  "type": "string",
+                                  "required": true
+                                },
+                                "callee_symbol": {
+                                  "type": "string",
+                                  "required": true
+                                },
+                                "caller_file": {
+                                  "type": "string",
+                                  "required": true
+                                },
+                                "caller_symbol": {
+                                  "type": "string",
+                                  "required": true
+                                }
+                              }
+                            }
+                          },
+                          "caller_callee_links": {
+                            "type": "integer",
+                            "required": true
+                          },
+                          "cycle_break_edge": {
+                            "type": "boolean",
+                            "required": false,
+                            "omitempty": true
+                          },
+                          "dependency_direction": {
+                            "type": "string",
+                            "required": false,
+                            "omitempty": true
+                          },
+                          "direct_symbol_overlap": {
+                            "type": "integer",
+                            "required": true
+                          },
+                          "direct_symbols": {
+                            "type": "array",
+                            "required": false,
+                            "omitempty": true,
+                            "nullable": true,
+                            "items": {
+                              "type": "object",
+                              "required": false,
+                              "fields": {
+                                "file_path": {
+                                  "type": "string",
+                                  "required": true
+                                },
+                                "qualified_name": {
+                                  "type": "string",
+                                  "required": true
+                                }
+                              }
+                            }
+                          },
+                          "git_merge_tree_conflict": {
+                            "type": "boolean",
+                            "required": true
+                          },
+                          "merge_tree_paths": {
+                            "type": "array",
+                            "required": false,
+                            "omitempty": true,
+                            "nullable": true,
+                            "items": {
+                              "type": "string",
+                              "required": false
+                            }
+                          },
+                          "path_add_add_collisions": {
+                            "type": "integer",
+                            "required": true
+                          },
+                          "relation": {
+                            "type": "string",
+                            "required": true
+                          },
+                          "target_a": {
+                            "type": "string",
+                            "required": true
+                          },
+                          "target_b": {
+                            "type": "string",
+                            "required": true
+                          }
+                        }
+                      }
+                    },
+                    "csr_generation": {
+                      "type": "integer",
+                      "required": false,
+                      "omitempty": true,
+                      "nullable": true
+                    },
+                    "csr_graph_available": {
+                      "type": "boolean",
+                      "required": true
+                    },
+                    "degraded_reason": {
+                      "type": "string",
+                      "required": false,
+                      "omitempty": true
+                    },
+                    "diagnostic_note": {
+                      "type": "string",
+                      "required": false,
+                      "omitempty": true
+                    },
+                    "has_conflicts": {
+                      "type": "boolean",
+                      "required": true,
+                      "nullable": true
+                    },
+                    "index_state": {
+                      "type": "string",
+                      "required": false,
+                      "omitempty": true
+                    },
+                    "recommended_order": {
+                      "type": "array",
+                      "required": false,
+                      "omitempty": true,
+                      "nullable": true,
+                      "items": {
+                        "type": "string",
+                        "required": false
+                      }
+                    },
+                    "recovery_action": {
+                      "type": "object",
+                      "required": false,
+                      "omitempty": true,
+                      "nullable": true,
+                      "fields": {
+                        "command": {
+                          "type": "string",
+                          "required": true
+                        },
+                        "summary": {
+                          "type": "string",
+                          "required": true
+                        }
+                      }
+                    },
+                    "repository": {
+                      "type": "object",
+                      "required": false,
+                      "omitempty": true,
+                      "nullable": true,
+                      "fields": {
+                        "resolved_from": {
+                          "type": "string",
+                          "required": false,
+                          "omitempty": true
+                        },
+                        "root": {
+                          "type": "string",
+                          "required": true
+                        },
+                        "store": {
+                          "type": "string",
+                          "required": true,
+                          "nullable": true
+                        }
+                      }
+                    },
+                    "source_freshness": {
+                      "type": "object",
+                      "required": false,
+                      "omitempty": true,
+                      "nullable": true,
+                      "fields": {
+                        "fresh": {
+                          "type": "boolean",
+                          "required": true,
+                          "nullable": true
+                        },
+                        "generation_id": {
+                          "type": "integer",
+                          "required": false,
+                          "omitempty": true,
+                          "nullable": true
+                        },
+                        "reason": {
+                          "type": "string",
+                          "required": false,
+                          "omitempty": true
+                        },
+                        "verified_age_ms": {
+                          "type": "integer",
+                          "required": false,
+                          "omitempty": true,
+                          "nullable": true
+                        }
+                      }
+                    },
+                    "status": {
+                      "type": "string",
+                      "required": true
+                    },
+                    "targets": {
+                      "type": "array",
+                      "required": false,
+                      "omitempty": true,
+                      "nullable": true,
+                      "items": {
+                        "type": "object",
+                        "required": false,
+                        "fields": {
+                          "batch_index": {
+                            "type": "integer",
+                            "required": true
+                          },
+                          "blast_radius": {
+                            "type": "integer",
+                            "required": true
+                          },
+                          "conflict_degree": {
+                            "type": "integer",
+                            "required": true
+                          },
+                          "hot_file_overlap": {
+                            "type": "integer",
+                            "required": true
+                          },
+                          "merge_base": {
+                            "type": "string",
+                            "required": false,
+                            "omitempty": true
+                          },
+                          "rank": {
+                            "type": "integer",
+                            "required": true
+                          },
+                          "risk_score": {
+                            "type": "integer",
+                            "required": true
+                          },
+                          "risk_tier": {
+                            "type": "string",
+                            "required": true
+                          },
+                          "target": {
+                            "type": "string",
+                            "required": true
+                          },
+                          "touched_symbols": {
+                            "type": "integer",
+                            "required": true
+                          }
+                        }
+                      }
+                    },
+                    "targets_analyzed": {
+                      "type": "integer",
+                      "required": true
+                    },
+                    "targets_requested": {
+                      "type": "integer",
+                      "required": true
+                    },
+                    "truncated": {
+                      "type": "boolean",
+                      "required": true
+                    },
+                    "verified": {
+                      "type": "boolean",
+                      "required": true
+                    }
+                  }
+                },
+                "merge_tree": {
+                  "type": "object",
+                  "required": false,
+                  "omitempty": true,
+                  "nullable": true,
+                  "fields": {
+                    "conflict_count": {
+                      "type": "integer",
+                      "required": true
+                    },
+                    "results": {
+                      "type": "array",
+                      "required": false,
+                      "omitempty": true,
+                      "nullable": true,
+                      "items": {
+                        "type": "object",
+                        "required": false,
+                        "fields": {
+                          "conflict_paths": {
+                            "type": "array",
+                            "required": false,
+                            "omitempty": true,
+                            "nullable": true,
+                            "items": {
+                              "type": "string",
+                              "required": false
+                            }
+                          },
+                          "error": {
+                            "type": "string",
+                            "required": false,
+                            "omitempty": true
+                          },
+                          "has_conflict": {
+                            "type": "boolean",
+                            "required": true
+                          },
+                          "head_sha": {
+                            "type": "string",
+                            "required": false,
+                            "omitempty": true
+                          },
+                          "ref": {
+                            "type": "string",
+                            "required": true
+                          }
+                        }
+                      }
+                    },
+                    "scope": {
+                      "type": "string",
+                      "required": true
+                    },
+                    "siblings_checked": {
+                      "type": "integer",
+                      "required": true
+                    }
+                  }
+                },
+                "mode": {
+                  "type": "string",
+                  "required": true
+                },
+                "notices": {
+                  "type": "array",
+                  "required": true,
+                  "nullable": true,
+                  "items": {
+                    "type": "object",
+                    "required": false,
+                    "fields": {
+                      "code": {
+                        "type": "string",
+                        "required": true
+                      },
+                      "message": {
+                        "type": "string",
+                        "required": true
+                      },
+                      "path": {
+                        "type": "string",
+                        "required": false,
+                        "omitempty": true
+                      }
+                    }
+                  }
+                },
+                "outcome": {
+                  "type": "string",
+                  "required": true
+                },
+                "schema": {
+                  "type": "string",
+                  "required": true
+                },
+                "sensitive_paths": {
+                  "type": "array",
+                  "required": true,
+                  "nullable": true,
+                  "items": {
+                    "type": "string",
+                    "required": false
+                  }
+                },
+                "should_post": {
+                  "type": "boolean",
+                  "required": true
+                },
+                "status_context": {
+                  "type": "string",
+                  "required": true
+                },
+                "status_description": {
+                  "type": "string",
+                  "required": false,
+                  "omitempty": true
+                },
+                "status_state": {
+                  "type": "string",
+                  "required": false,
+                  "omitempty": true
+                },
+                "structural": {
+                  "type": "object",
+                  "required": false,
+                  "omitempty": true,
+                  "nullable": true,
+                  "fields": {
+                    "available": {
+                      "type": "boolean",
+                      "required": true
+                    },
+                    "dead_symbols": {
+                      "type": "integer",
+                      "required": true
+                    },
+                    "degraded": {
+                      "type": "boolean",
+                      "required": true
+                    },
+                    "degraded_codes": {
+                      "type": "array",
+                      "required": false,
+                      "omitempty": true,
+                      "nullable": true,
+                      "items": {
+                        "type": "string",
+                        "required": false
+                      }
+                    },
+                    "duplicate_groups": {
+                      "type": "integer",
+                      "required": true
+                    },
+                    "generation_id": {
+                      "type": "integer",
+                      "required": false,
+                      "omitempty": true
+                    },
+                    "stranded_clusters": {
+                      "type": "integer",
+                      "required": true
+                    },
+                    "structural_bloat": {
+                      "type": "integer",
+                      "required": true
+                    },
+                    "unwired_files": {
+                      "type": "integer",
+                      "required": true
+                    }
+                  }
+                },
+                "stub_allowed": {
+                  "type": "array",
+                  "required": true,
+                  "nullable": true,
+                  "items": {
+                    "type": "object",
+                    "required": false,
+                    "fields": {
+                      "line": {
+                        "type": "integer",
+                        "required": false,
+                        "omitempty": true
+                      },
+                      "path": {
+                        "type": "string",
+                        "required": false,
+                        "omitempty": true
+                      }
+                    }
+                  }
+                },
+                "summary": {
+                  "type": "object",
+                  "required": true,
+                  "fields": {
+                    "advisory_findings": {
+                      "type": "integer",
+                      "required": true
+                    },
+                    "affected_tests": {
+                      "type": "integer",
+                      "required": true
+                    },
+                    "blocking_findings": {
+                      "type": "integer",
+                      "required": true
+                    },
+                    "breaking_blocking": {
+                      "type": "integer",
+                      "required": false,
+                      "omitempty": true
+                    },
+                    "breaking_broken_callers": {
+                      "type": "integer",
+                      "required": false,
+                      "omitempty": true
+                    },
+                    "breaking_route_mismatches": {
+                      "type": "integer",
+                      "required": false,
+                      "omitempty": true
+                    },
+                    "breaking_updated_callers": {
+                      "type": "integer",
+                      "required": false,
+                      "omitempty": true
+                    },
+                    "changed_files": {
+                      "type": "integer",
+                      "required": true
+                    },
+                    "degraded": {
+                      "type": "integer",
+                      "required": true
+                    },
+                    "dependency_paths": {
+                      "type": "integer",
+                      "required": true
+                    },
+                    "hard_safety": {
+                      "type": "integer",
+                      "required": true
+                    },
+                    "mutating_seeds": {
+                      "type": "integer",
+                      "required": false,
+                      "omitempty": true
+                    },
+                    "notices": {
+                      "type": "integer",
+                      "required": true
+                    },
+                    "readonly_seeds": {
+                      "type": "integer",
+                      "required": false,
+                      "omitempty": true
+                    },
+                    "sensitive_paths": {
+                      "type": "integer",
+                      "required": true
+                    },
+                    "stub_allowed": {
+                      "type": "integer",
+                      "required": true
+                    },
+                    "unrecorded_sites": {
+                      "type": "integer",
+                      "required": false,
+                      "omitempty": true
+                    }
+                  }
+                },
+                "unscanned_paths": {
+                  "type": "array",
+                  "required": false,
+                  "omitempty": true,
+                  "nullable": true,
+                  "items": {
+                    "type": "string",
+                    "required": false
+                  }
+                }
+              }
+            },
+            "review_record": {
+              "type": "object",
+              "required": true,
+              "fields": {
+                "acceptance_criterion_id": {
+                  "type": "string",
+                  "required": true
+                },
+                "criterion_sha256": {
+                  "type": "string",
+                  "required": true
+                },
+                "findings": {
+                  "type": "array",
+                  "required": true,
+                  "nullable": true,
+                  "items": {
+                    "type": "object",
+                    "required": false,
+                    "fields": {
+                      "category": {
+                        "type": "string",
+                        "required": false,
+                        "omitempty": true
+                      },
+                      "confidence": {
+                        "type": "string",
+                        "required": false,
+                        "omitempty": true
+                      },
+                      "id": {
+                        "type": "string",
+                        "required": true
+                      },
+                      "location": {
+                        "type": "string",
+                        "required": false,
+                        "omitempty": true
+                      },
+                      "note": {
+                        "type": "string",
+                        "required": false,
+                        "omitempty": true
+                      },
+                      "persona": {
+                        "type": "string",
+                        "required": false,
+                        "omitempty": true
+                      },
+                      "quote": {
+                        "type": "string",
+                        "required": false,
+                        "omitempty": true
+                      },
+                      "resolution": {
+                        "type": "string",
+                        "required": true
+                      },
+                      "severity": {
+                        "type": "string",
+                        "required": true
+                      },
+                      "summary": {
+                        "type": "string",
+                        "required": true
+                      }
+                    }
+                  }
+                },
+                "harness": {
+                  "type": "string",
+                  "required": true
+                },
+                "isolation": {
+                  "type": "object",
+                  "required": true,
+                  "fields": {
+                    "detail": {
+                      "type": "string",
+                      "required": true
+                    },
+                    "probe": {
+                      "type": "string",
+                      "required": true
+                    }
+                  }
+                },
+                "key_id": {
+                  "type": "string",
+                  "required": true
+                },
+                "reviewers": {
+                  "type": "array",
+                  "required": true,
+                  "nullable": true,
+                  "items": {
+                    "type": "object",
+                    "required": false,
+                    "fields": {
+                      "error": {
+                        "type": "string",
+                        "required": false,
+                        "omitempty": true
+                      },
+                      "id": {
+                        "type": "string",
+                        "required": true
+                      },
+                      "model": {
+                        "type": "string",
+                        "required": true
+                      },
+                      "persona": {
+                        "type": "string",
+                        "required": true
+                      },
+                      "status": {
+                        "type": "string",
+                        "required": true
+                      }
+                    }
+                  }
+                },
+                "rubric": {
+                  "type": "object",
+                  "required": true,
+                  "fields": {
+                    "path": {
+                      "type": "string",
+                      "required": true
+                    },
+                    "sha256": {
+                      "type": "string",
+                      "required": true
+                    }
+                  }
+                },
+                "schema": {
+                  "type": "integer",
+                  "required": true
+                },
+                "signature": {
+                  "type": "string",
+                  "required": true
+                },
+                "subject_hash": {
+                  "type": "string",
+                  "required": true
+                },
+                "task_id": {
+                  "type": "string",
+                  "required": true
+                },
+                "verdict": {
+                  "type": "string",
+                  "required": false
+                }
+              }
+            }
+          }
+        },
         "pull_number": {
           "type": "integer",
           "required": false,
@@ -4853,6 +6519,11 @@
           "type": "string",
           "required": false,
           "omitempty": true
+        },
+        "verify_findings": {
+          "type": "boolean",
+          "required": false,
+          "omitempty": true
         }
       }
     },
@@ -4873,6 +6544,16 @@
             "base_sha": {
               "type": "string",
               "required": true
+            },
+            "carried_findings": {
+              "type": "integer",
+              "required": false,
+              "omitempty": true
+            },
+            "chain_depth": {
+              "type": "integer",
+              "required": false,
+              "omitempty": true
             },
             "criterion_sha256": {
               "type": "string",
@@ -4930,7 +6611,8 @@
                       "budget",
                       "truncated",
                       "unsafe_path",
-                      "secret_path"
+                      "secret_path",
+                      "generated"
                     ]
                   }
                 }
@@ -4999,6 +6681,11 @@
               "type": "string",
               "required": true
             },
+            "prior_record_signature": {
+              "type": "string",
+              "required": false,
+              "omitempty": true
+            },
             "pull_number": {
               "type": "integer",
               "required": false,
@@ -5021,6 +6708,15 @@
               "type": "string",
               "required": false,
               "omitempty": true
+            },
+            "review_kind": {
+              "type": "string",
+              "required": false,
+              "omitempty": true,
+              "enum": [
+                "lappi_triage",
+                "deterministic"
+              ]
             },
             "reviewers_at_cap": {
               "type": "integer",
@@ -5249,6 +6945,14 @@
                 "type": "string",
                 "required": false,
                 "omitempty": true
+              },
+              "source": {
+                "type": "string",
+                "required": false,
+                "omitempty": true,
+                "enum": [
+                  "pr_gate"
+                ]
               }
             }
           }
@@ -6000,7 +7704,8 @@
                   "budget",
                   "truncated",
                   "unsafe_path",
-                  "secret_path"
+                  "secret_path",
+                  "generated"
                 ]
               }
             }
@@ -6024,6 +7729,65 @@
           "items": {
             "type": "string",
             "required": false
+          }
+        },
+        "finding_verification": {
+          "type": "object",
+          "required": false,
+          "omitempty": true,
+          "nullable": true,
+          "fields": {
+            "checks": {
+              "type": "array",
+              "required": false,
+              "omitempty": true,
+              "nullable": true,
+              "items": {
+                "type": "object",
+                "required": false,
+                "fields": {
+                  "id": {
+                    "type": "string",
+                    "required": true
+                  },
+                  "outcome": {
+                    "type": "string",
+                    "required": true,
+                    "enum": [
+                      "supported",
+                      "doubtful",
+                      "inconclusive",
+                      "corroborated"
+                    ]
+                  },
+                  "reason": {
+                    "type": "string",
+                    "required": false,
+                    "omitempty": true
+                  }
+                }
+              }
+            },
+            "model": {
+              "type": "string",
+              "required": false,
+              "omitempty": true
+            },
+            "skipped_reason": {
+              "type": "string",
+              "required": false,
+              "omitempty": true
+            },
+            "status": {
+              "type": "string",
+              "required": true,
+              "enum": [
+                "completed",
+                "not_needed",
+                "skipped",
+                "failed"
+              ]
+            }
           }
         },
         "findings_over_cap": {
@@ -7451,6 +9215,48 @@
           "enum": [
             "dcredact",
             "builtin"
+          ]
+        },
+        "review_chain": {
+          "type": "object",
+          "required": false,
+          "omitempty": true,
+          "nullable": true,
+          "fields": {
+            "carried_findings": {
+              "type": "integer",
+              "required": false,
+              "omitempty": true
+            },
+            "depth": {
+              "type": "integer",
+              "required": false,
+              "omitempty": true
+            },
+            "fallback_reason": {
+              "type": "string",
+              "required": false,
+              "omitempty": true
+            },
+            "prior_head_sha": {
+              "type": "string",
+              "required": false,
+              "omitempty": true
+            },
+            "used": {
+              "type": "boolean",
+              "required": true
+            }
+          }
+        },
+        "review_kind": {
+          "type": "string",
+          "required": false,
+          "omitempty": true,
+          "enum": [
+            "agent",
+            "lappi_triage",
+            "deterministic"
           ]
         },
         "review_record": {

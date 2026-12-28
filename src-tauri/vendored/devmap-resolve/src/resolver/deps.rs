@@ -102,13 +102,6 @@ pub(super) const fn non_zero(h: u64) -> u64 {
     }
 }
 
-/// Combine two fingerprints when two distinct keys happen to share a bucket ID
-/// (or when folding order-independent entries).
-#[inline]
-pub(super) const fn combine_fingerprints(a: u64, b: u64) -> u64 {
-    non_zero(splitmix64(a).wrapping_add(splitmix64(b)))
-}
-
 /// Fast identity hasher for pre-hashed `u64` bucket IDs.
 #[derive(Default)]
 pub(super) struct IdentityHasher(u64);
@@ -370,8 +363,9 @@ pub(super) enum TableId {
 }
 
 /// Bitmask bounding per-key dependency bucket IDs to a 28-bit space
-/// (`268,435,456` buckets). Collisions are already sound because
-/// [`put_fingerprint`] combines fingerprints deterministically; bounding the
+/// (`268,435,456` buckets). Collisions are sound because a bucket's
+/// fingerprint is the sum of its entries' terms ([`add_bucket_term`]): it
+/// changes when any one of them does, and only then. Bounding the
 /// bucket space to 28 bits cuts sorted delta-varint `deps_blob` storage from
 /// ~43.1 MiB to ~14.8 MiB on large corpora with negligible false-positive
 /// invalidation (~1 in 268M per bucket pair).
@@ -395,15 +389,107 @@ pub(super) fn whole_bucket_id(table: TableId) -> u64 {
     WHOLE_BUCKET_BASE | (table as u64)
 }
 
-/// Insert `(bucket, fp)` into `out`, combining deterministically if `bucket`
-/// was already populated (guards soundness even in the event of a 64-bit hash
-/// collision).
+/// Add `term` to the running sum held for `bucket`.
+///
+/// A bucket's fingerprint is the wrapping sum of what each of its entries
+/// contributes, so of two keys that share a 28-bit bucket ID each can be taken
+/// out and put back on its own. An update that knows one entry's old and new
+/// contribution then arrives at the very sum a cold index computes, whatever
+/// else lives in the bucket. A sum of zero is an empty bucket and is not
+/// stored. The whole-table bucket is the same sum over every entry.
+#[inline]
+pub(super) fn add_bucket_term(out: &mut BucketMap, bucket: u64, term: u64) {
+    if term == 0 {
+        return;
+    }
+    let sum = out
+        .get(&bucket)
+        .copied()
+        .unwrap_or(ABSENT_FINGERPRINT)
+        .wrapping_add(term);
+    if sum == ABSENT_FINGERPRINT {
+        out.remove(&bucket);
+    } else {
+        out.insert(bucket, sum);
+    }
+}
+
+/// Add `fp` to `bucket`'s fingerprint (see [`add_bucket_term`]).
 #[inline]
 pub(super) fn put_fingerprint(out: &mut BucketMap, bucket: u64, fp: u64) {
-    let fp = non_zero(fp);
-    out.entry(bucket)
-        .and_modify(|existing| *existing = combine_fingerprints(*existing, fp))
-        .or_insert(fp);
+    add_bucket_term(out, bucket, non_zero(fp));
+}
+
+/// 64-bit identity of one entry, for what it contributes to a bucket and for
+/// what a delta update notes about it before an edit.
+#[inline]
+fn entry_key_hash<K: Hash + ?Sized>(table: TableId, key: &K) -> u64 {
+    let mut h = DetHasher::new();
+    0x02u8.hash(&mut h);
+    (table as u16).hash(&mut h);
+    key.hash(&mut h);
+    h.finish()
+}
+
+/// What the entry `key_hash` holding a value of fingerprint `value_fp`
+/// contributes to its buckets.
+#[inline]
+const fn entry_term(key_hash: u64, value_fp: u64) -> u64 {
+    if value_fp == ABSENT_FINGERPRINT {
+        0
+    } else {
+        splitmix64(key_hash ^ splitmix64(value_fp))
+    }
+}
+
+/// Add one present entry to its own bucket and to its table's.
+pub(super) fn write_entry<K: Hash + ?Sized>(
+    out: &mut BucketMap,
+    table: TableId,
+    key: &K,
+    value_fp: u64,
+) {
+    let term = entry_term(entry_key_hash(table, key), value_fp);
+    add_bucket_term(out, bucket_id(table, key), term);
+    add_bucket_term(out, whole_bucket_id(table), term);
+}
+
+/// The value fingerprints entries held before an edit, by [`entry_key_hash`].
+#[derive(Default)]
+pub(super) struct NotedEntries(BucketMap);
+
+impl NotedEntries {
+    /// Record what `key` holds, unless something is on record already.
+    fn note<K: Hash + ?Sized>(&mut self, table: TableId, key: &K, value_fp: impl FnOnce() -> u64) {
+        self.0
+            .entry(entry_key_hash(table, key))
+            .or_insert_with(value_fp);
+    }
+
+    /// Move `key`'s buckets from the value noted for it to `new`
+    /// ([`ABSENT_FINGERPRINT`] on either side for an absent key), and record
+    /// them in `mutated` if they changed. Only this entry's own terms move, so
+    /// a second key sharing the 28-bit bucket neither makes an unchanged key
+    /// look edited nor has its contribution lost.
+    fn refresh<K: Hash + ?Sized>(
+        &self,
+        table: TableId,
+        key: &K,
+        new: u64,
+        fps: &mut BucketMap,
+        mutated: &mut BucketSet,
+    ) {
+        let key_hash = entry_key_hash(table, key);
+        let old = self.0.get(&key_hash).copied().unwrap_or(ABSENT_FINGERPRINT);
+        if old == new {
+            return;
+        }
+        let moved = entry_term(key_hash, new).wrapping_sub(entry_term(key_hash, old));
+        for bucket in [bucket_id(table, key), whole_bucket_id(table)] {
+            add_bucket_term(fps, bucket, moved);
+            mutated.insert(bucket);
+        }
+    }
 }
 
 /// Deterministic content fingerprint for index values.
@@ -674,63 +760,45 @@ impl<K: Ord, V> TrackedMap<K, V> {
 
 impl<K: Ord + Hash, V: Fingerprint> TrackedMap<K, V> {
     pub(super) fn write_fingerprints(&self, out: &mut BucketMap) {
-        let mut whole = DetHasher::new();
-        self.inner.len().hash(&mut whole);
         for (k, v) in &self.inner {
-            let bid = bucket_id(self.table, k);
-            let vfp = fingerprint_of(v);
-            put_fingerprint(out, bid, vfp);
-            bid.hash(&mut whole);
-            vfp.hash(&mut whole);
+            write_entry(out, self.table, k, fingerprint_of(v));
         }
-        put_fingerprint(out, whole_bucket_id(self.table), whole.finish_non_zero());
     }
 
-    /// Recompute the bucket fingerprint for a single key (or remove it if absent)
-    /// and record the mutated bucket ID if the fingerprint changed.
-    pub(super) fn refresh_key_fingerprint<Q>(
-        &self,
-        key: &Q,
-        fps: &mut BucketMap,
-        mutated: &mut BucketSet,
-    ) where
+    fn value_fingerprint<Q>(&self, key: &Q) -> u64
+    where
+        K: Borrow<Q>,
+        Q: Ord + ?Sized,
+    {
+        self.inner
+            .get(key)
+            .map_or(ABSENT_FINGERPRINT, fingerprint_of)
+    }
+
+    /// Record what `key` holds now, unless it is on record already: the value
+    /// [`Self::refresh_key_fingerprint`] takes out of the key's buckets once
+    /// the table has been edited. Call it before the edit for every key the
+    /// edit may change or remove, and for one it may add to a table where
+    /// another file can hold that key.
+    pub(super) fn note_fingerprint<Q>(&self, key: &Q, before: &mut NotedEntries)
+    where
         K: Borrow<Q>,
         Q: Ord + Hash + ?Sized,
     {
-        let bid = bucket_id(self.table, key);
-        let old = fps.get(&bid).copied().unwrap_or(ABSENT_FINGERPRINT);
-        let new = match self.inner.get(key) {
-            Some(v) => fingerprint_of(v),
-            None => ABSENT_FINGERPRINT,
-        };
-        if old != new {
-            if new == ABSENT_FINGERPRINT {
-                fps.remove(&bid);
-            } else {
-                fps.insert(bid, new);
-            }
-            mutated.insert(bid);
-        }
+        before.note(self.table, key, || self.value_fingerprint(key));
     }
 
-    /// Recompute only the whole-table bucket fingerprint (called when any key
-    /// in this table changed during a delta update).
-    pub(super) fn refresh_whole_fingerprint(&self, fps: &mut BucketMap, mutated: &mut BucketSet) {
-        let mut whole = DetHasher::new();
-        self.inner.len().hash(&mut whole);
-        for (k, v) in &self.inner {
-            let bid = bucket_id(self.table, k);
-            let vfp = fps.get(&bid).copied().unwrap_or_else(|| fingerprint_of(v));
-            bid.hash(&mut whole);
-            vfp.hash(&mut whole);
-        }
-        let whole_bid = whole_bucket_id(self.table);
-        let new = whole.finish_non_zero();
-        let old = fps.get(&whole_bid).copied().unwrap_or(ABSENT_FINGERPRINT);
-        if old != new {
-            fps.insert(whole_bid, new);
-            mutated.insert(whole_bid);
-        }
+    /// Move `key`'s bucket and the table's from what `before` noted to what
+    /// the table holds now, and record them if they changed. A key with
+    /// nothing noted was absent before the edit.
+    pub(super) fn refresh_key_fingerprint(
+        &self,
+        key: &K,
+        before: &NotedEntries,
+        fps: &mut BucketMap,
+        mutated: &mut BucketSet,
+    ) {
+        before.refresh(self.table, key, self.value_fingerprint(key), fps, mutated);
     }
 }
 
@@ -809,56 +877,41 @@ impl<K: Ord> TrackedSet<K> {
 
 impl<K: Ord + Hash> TrackedSet<K> {
     pub(super) fn write_fingerprints(&self, out: &mut BucketMap) {
-        let mut whole = DetHasher::new();
-        self.inner.len().hash(&mut whole);
         for k in &self.inner {
-            let bid = bucket_id(self.table, k);
-            put_fingerprint(out, bid, PRESENT_FINGERPRINT);
-            bid.hash(&mut whole);
+            write_entry(out, self.table, k, PRESENT_FINGERPRINT);
         }
-        put_fingerprint(out, whole_bucket_id(self.table), whole.finish_non_zero());
     }
 
-    pub(super) fn refresh_key_fingerprint<Q>(
-        &self,
-        key: &Q,
-        fps: &mut BucketMap,
-        mutated: &mut BucketSet,
-    ) where
+    fn value_fingerprint<Q>(&self, key: &Q) -> u64
+    where
         K: Borrow<Q>,
-        Q: Ord + Hash + ?Sized,
+        Q: Ord + ?Sized,
     {
-        let bid = bucket_id(self.table, key);
-        let old = fps.get(&bid).copied().unwrap_or(ABSENT_FINGERPRINT);
-        let new = if self.inner.contains(key) {
+        if self.inner.contains(key) {
             PRESENT_FINGERPRINT
         } else {
             ABSENT_FINGERPRINT
-        };
-        if old != new {
-            if new == ABSENT_FINGERPRINT {
-                fps.remove(&bid);
-            } else {
-                fps.insert(bid, new);
-            }
-            mutated.insert(bid);
         }
     }
 
-    pub(super) fn refresh_whole_fingerprint(&self, fps: &mut BucketMap, mutated: &mut BucketSet) {
-        let mut whole = DetHasher::new();
-        self.inner.len().hash(&mut whole);
-        for k in &self.inner {
-            let bid = bucket_id(self.table, k);
-            bid.hash(&mut whole);
-        }
-        let whole_bid = whole_bucket_id(self.table);
-        let new = whole.finish_non_zero();
-        let old = fps.get(&whole_bid).copied().unwrap_or(ABSENT_FINGERPRINT);
-        if old != new {
-            fps.insert(whole_bid, new);
-            mutated.insert(whole_bid);
-        }
+    /// The set's [`TrackedMap::note_fingerprint`].
+    pub(super) fn note_fingerprint<Q>(&self, key: &Q, before: &mut NotedEntries)
+    where
+        K: Borrow<Q>,
+        Q: Ord + Hash + ?Sized,
+    {
+        before.note(self.table, key, || self.value_fingerprint(key));
+    }
+
+    /// The set's [`TrackedMap::refresh_key_fingerprint`].
+    pub(super) fn refresh_key_fingerprint(
+        &self,
+        key: &K,
+        before: &NotedEntries,
+        fps: &mut BucketMap,
+        mutated: &mut BucketSet,
+    ) {
+        before.refresh(self.table, key, self.value_fingerprint(key), fps, mutated);
     }
 }
 
@@ -1019,5 +1072,66 @@ mod tests {
         assert_eq!(outer_ids.len(), 2);
         assert!(outer_ids.contains(&bucket_id(TableId::ReexportChains, "a.ts::foo")));
         assert!(outer_ids.contains(&bucket_id(TableId::ReexportChains, "x.ts::bar")));
+    }
+
+    /// Two `declared_types`-shaped keys that share a 28-bit bucket.
+    fn colliding_keys(table: TableId) -> (String, String) {
+        let mut seen: HashMap<u64, String> = HashMap::new();
+        for i in 0..2_000_000u32 {
+            let key = format!("src/f{i}.rs:Owner:field{i}@type");
+            if let Some(other) = seen.insert(bucket_id(table, &key), key.clone()) {
+                return (other, key);
+            }
+        }
+        panic!("no 28-bit bucket collision among two million keys");
+    }
+
+    fn cold_fingerprints(map: &TrackedMap<String, String>) -> BucketMap {
+        let mut fps = BucketMap::default();
+        map.write_fingerprints(&mut fps);
+        fps
+    }
+
+    /// Editing, removing and re-adding one of two keys in a shared bucket
+    /// leaves exactly the fingerprints a cold index of the result computes and
+    /// reports the bucket as changed each time; putting the same value back
+    /// reports nothing. The refresh used to compare the key's own fingerprint
+    /// with the bucket's combined one, call the key edited, and so dirty the
+    /// whole table; and removing the key dropped the other key's bucket.
+    #[test]
+    fn a_refreshed_key_in_a_shared_bucket_matches_a_cold_index() {
+        let table = TableId::DeclaredTypes;
+        let (left, right) = colliding_keys(table);
+        let mut map = TrackedMap::new(table);
+        map.insert(left.clone(), "Left".to_string());
+        map.insert(right.clone(), "Right".to_string());
+        map.insert("src/other.rs:T:x@type".to_string(), "X".to_string());
+        let mut fps = cold_fingerprints(&map);
+
+        for (value, moves) in [
+            (Some("Left"), false),
+            (Some("Edited"), true),
+            (None, true),
+            (None, false),
+            (Some("Back"), true),
+        ] {
+            let mut before = NotedEntries::default();
+            map.note_fingerprint(left.as_str(), &mut before);
+            map.remove(left.as_str());
+            if let Some(value) = value {
+                map.insert(left.clone(), value.to_string());
+            }
+            let mut mutated = BucketSet::default();
+            map.refresh_key_fingerprint(&left, &before, &mut fps, &mut mutated);
+            let expected: BucketSet = if moves {
+                [bucket_id(table, &left), whole_bucket_id(table)]
+                    .into_iter()
+                    .collect()
+            } else {
+                BucketSet::default()
+            };
+            assert_eq!(mutated, expected, "{value:?}");
+            assert_eq!(fps, cold_fingerprints(&map), "{value:?}");
+        }
     }
 }

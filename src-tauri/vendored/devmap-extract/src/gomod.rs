@@ -209,6 +209,16 @@ pub struct ProjectManifests {
     /// collected from workspace build manifests (`package.json` scripts and
     /// referenced local bundle scripts). Sorted and deduplicated.
     pub asset_bundles: Vec<AssetBundleMapping>,
+    /// Each `package.json` read past an ignore rule (see
+    /// `read_ignored_members`) and each TypeScript config reached only through
+    /// another's `extends` or `references`, with the identity of the bytes
+    /// read, sorted by path.
+    ///
+    /// Discovery never admits these, so no file hash covers them, and the
+    /// package fingerprint holds a member's name and directory but not its
+    /// `main` or `exports`. A build that compares only those would call a
+    /// generation current after the entry point it resolved through moved.
+    pub unindexed_manifests: Vec<(String, u64)>,
 }
 
 /// One workspace executable binary declared by a Cargo manifest or Go `cmd/`
@@ -1274,7 +1284,7 @@ pub(crate) fn finalize_project_manifests(
     // looked there, so "names no package.json" would be a false gap; the
     // exclusion itself is already in the discovery report.
     let excluded = |dir: &str| policy.evaluate_dir(dir).is_some() && repo.root().join(dir).is_dir();
-    let excluded_members = read_ignored_members(
+    let mut ignored = read_ignored_members(
         repo,
         excluded,
         &mut package_manifests,
@@ -1284,7 +1294,7 @@ pub(crate) fn finalize_project_manifests(
     let workspaces = crate::workspaces::link_workspaces_excluding(
         &package_manifests,
         excluded,
-        &excluded_members,
+        &ignored.excluded,
     );
     refusals.extend(
         workspaces
@@ -1311,6 +1321,13 @@ pub(crate) fn finalize_project_manifests(
     contracts.dedup();
     let ts = crate::tsconfig::build_ts_projects(repo, &ts_configs);
     examined.extend(ts.examined);
+    // Those the walk found are indexed files, whose hashes answer for them.
+    ignored.read.extend(
+        ts.read
+            .into_iter()
+            .filter(|(path, _)| ts_configs.binary_search(path).is_err()),
+    );
+    ignored.read.sort();
     refusals.extend(
         ts.unreadable
             .into_iter()
@@ -1337,7 +1354,19 @@ pub(crate) fn finalize_project_manifests(
         contracts,
         workspace_binaries,
         asset_bundles,
+        unindexed_manifests: ignored.read,
     })
+}
+
+/// What [`read_ignored_members`] found beside the manifests it read.
+#[derive(Default)]
+struct IgnoredMembers {
+    /// The member directories left out because the path policy names them, so a
+    /// pattern that selects only those is not reported as selecting nothing.
+    excluded: BTreeSet<String>,
+    /// Each manifest read, with the identity of its bytes: no file hash covers
+    /// a file discovery never admits, so the caller has to carry it.
+    read: Vec<(String, u64)>,
 }
 
 /// Read the `package.json` of each workspace member the walk entered but whose
@@ -1350,18 +1379,15 @@ pub(crate) fn finalize_project_manifests(
 /// stays out, and so does one inside a directory `excluded` names: the graph
 /// holds none of its sources. A `**` pattern is not
 /// expanded here, only matched against the manifests already read.
-///
-/// Returns the member directories left out because `excluded` names them, so a
-/// pattern that selects only those is not reported as selecting nothing.
 fn read_ignored_members(
     repo: &RepoReader,
     excluded: impl Fn(&str) -> bool,
     manifests: &mut Vec<(String, crate::workspaces::PackageManifest)>,
     examined: &mut BTreeSet<String>,
     refusals: &mut Vec<(String, DiscoverySkipReason)>,
-) -> BTreeSet<String> {
+) -> IgnoredMembers {
     let root = repo.root();
-    let mut excluded_members = BTreeSet::new();
+    let mut ignored = IgnoredMembers::default();
     let mut candidates = BTreeSet::new();
     for (path, manifest) in manifests.iter() {
         let base = path.rsplit_once('/').map_or("", |(dir, _)| dir);
@@ -1375,7 +1401,7 @@ fn read_ignored_members(
             continue;
         }
         if excluded(&dir) {
-            excluded_members.insert(dir);
+            ignored.excluded.insert(dir);
             continue;
         }
         let mut refuse = |reason: String| {
@@ -1390,17 +1416,22 @@ fn read_ignored_members(
             }
         }
         match read_manifest(repo, &path, crate::tsconfig::MAX_CONFIG_BYTES) {
-            ManifestRead::Read(source) => match crate::workspaces::parse_package_json(&source) {
-                Ok(manifest) => manifests.push((path.clone(), manifest)),
-                Err(reason) => refuse(reason),
-            },
+            ManifestRead::Read(source) => {
+                ignored
+                    .read
+                    .push((path.clone(), crate::source_identity(&source)));
+                match crate::workspaces::parse_package_json(&source) {
+                    Ok(manifest) => manifests.push((path.clone(), manifest)),
+                    Err(reason) => refuse(reason),
+                }
+            }
             ManifestRead::Absent | ManifestRead::Skipped => {}
             ManifestRead::Refused(reason) => refuse(reason),
         }
         examined.insert(path);
     }
     manifests.sort_by(|left, right| left.0.cmp(&right.0));
-    excluded_members
+    ignored
 }
 
 fn join_rel(dir: &str, rel: &str) -> String {

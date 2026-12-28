@@ -1227,7 +1227,11 @@ impl Store {
     /// no external SQLite write has mutated `generations.analysis_json` since the
     /// last verified commit). In-memory stores have no file/WAL watermark to
     /// detect direct SQL mutations and fall back to `generations.analysis_json`.
-    fn analysis_meta_trusted(&self, conn: &rusqlite::Connection, generation: u32) -> Result<bool> {
+    pub(super) fn analysis_meta_trusted(
+        &self,
+        conn: &rusqlite::Connection,
+        generation: u32,
+    ) -> Result<bool> {
         if self.db_path.is_none() {
             return Ok(false);
         }
@@ -1593,6 +1597,36 @@ impl Store {
         )?;
         let rows = stmt
             .query_map(params![payload_id], stored_symbol_from_row)?
+            .collect::<Result<Vec<_>>>()?;
+        Ok(Some(rows))
+    }
+
+    /// The symbols `generation` holds for `path`, in the order
+    /// [`Self::all_symbols`] lists them. `None` when the store no longer holds
+    /// `generation`; an empty list is a file it does not index or that declares
+    /// nothing.
+    pub fn symbols_for_file_in_generation(
+        &self,
+        generation: u32,
+        path: &str,
+    ) -> Result<Option<Vec<StoredSymbol>>> {
+        let conn = lock_conn(&self.conn)?;
+        let Some(snapshot) = Self::generation_snapshot(&conn, generation)? else {
+            return Ok(None);
+        };
+        let mut stmt = snapshot.prepare(
+            "SELECT n.name, n.qualified_name, n.kind, p.path,
+                    n.span_start, n.span_end, n.is_exported, f.content_hash
+             FROM paths p
+             JOIN file_rows r ON r.file_id = p.id
+              AND r.valid_from <= ?1 AND (r.valid_to IS NULL OR ?1 < r.valid_to)
+             JOIN payload_nodes n ON n.payload_id = r.payload_id
+             JOIN file_payloads f ON f.payload_id = r.payload_id
+             WHERE p.path = ?2
+             ORDER BY r.row_id, n.ord_in_file",
+        )?;
+        let rows = stmt
+            .query_map(params![generation, path], stored_symbol_from_row)?
             .collect::<Result<Vec<_>>>()?;
         Ok(Some(rows))
     }
@@ -3098,6 +3132,19 @@ generation {latest}; run `devmap status` to re-verify",
                 None,
             ));
         }
+        // A manifest read past an ignore rule is in no file hash, so an edit
+        // of its `main` or `exports` shows only here.
+        if current.unindexed_manifests != stored.unindexed_manifests {
+            return Ok((
+                Some(false),
+                Some(
+                    "a workspace manifest outside the index differs from the indexed generation; \
+                     rebuild required"
+                        .to_string(),
+                ),
+                None,
+            ));
+        }
         // A file over the limit that the generation never held — created
         // that size, or grown past it and since rebuilt around — leaves the
         // hashes equal, so only this comparison sees it. Reported as the
@@ -3550,7 +3597,7 @@ generation {latest}; run `devmap status` to re-verify",
     ///
     /// Read before the rows a held answer is computed from, so a commit that
     /// lands in between can only make the answer look older than it is.
-    fn connection_stamp(conn: &rusqlite::Connection) -> Result<ConnectionStamp> {
+    pub(super) fn connection_stamp(conn: &rusqlite::Connection) -> Result<ConnectionStamp> {
         Ok(ConnectionStamp {
             data_version: conn.query_row("PRAGMA data_version", [], |row| row.get(0))?,
             changes: conn.total_changes(),
@@ -3752,6 +3799,7 @@ generation {latest}; run `devmap status` to re-verify",
         let inventory = crate::DiscoveryInventory {
             refusals: read(crate::GAP_DISCOVERY_REFUSED)?,
             over_limit: read(crate::GAP_OVER_LIMIT)?,
+            unindexed_manifests: read(crate::GAP_UNINDEXED_MANIFEST)?,
         };
         drop(stmt);
         drop(snapshot);

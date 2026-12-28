@@ -2361,7 +2361,8 @@ fn push_identity_segment(
 fn join_quoted_literals_step(line: &str) -> Option<(String, ShadowStep)> {
     let b = line.as_bytes();
     // Two literals that both close.
-    if b.iter().filter(|c| matches!(c, b'"' | b'\'')).count() < 4 {
+    let quotes = b.iter().filter(|c| matches!(c, b'"' | b'\'')).count();
+    if quotes < 4 {
         return None;
     }
     let dead = Dead::default();
@@ -2369,7 +2370,10 @@ fn join_quoted_literals_step(line: &str) -> Option<(String, ShadowStep)> {
         return None;
     }
     let mut shadow = String::with_capacity(line.len());
-    let mut segments = Vec::new();
+    // One segment per literal and one per run, of two literals or more, after
+    // the text before the first. Room for them all: a list that grows is copied
+    // each time, and the copies it leaves behind can stay resident.
+    let mut segments = Vec::with_capacity(1 + quotes - quotes / 4);
     let mut i = 0;
     while i < line.len() {
         match at_literal(line, i, &dead) {

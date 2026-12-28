@@ -47,21 +47,88 @@ pub const ASK_FTS_BM25_WEIGHT_BODY: f64 = 0.5;
 /// Single-character terms and terms longer than 64 bytes are dropped.
 pub fn tokenize(text: &str) -> Vec<String> {
     let mut terms: Vec<String> = Vec::new();
-    let mut push = |raw: &str| {
-        if raw.len() > MAX_ASK_FTS_TERM_BYTES || raw.chars().count() < MIN_ASK_FTS_TERM_CHARS {
-            return;
-        }
-        terms.push(raw.to_lowercase());
-    };
+    visit_terms(text, usize::MAX, |term| {
+        terms.push(if term.is_ascii() {
+            term.to_ascii_lowercase()
+        } else {
+            term.to_lowercase()
+        });
+    });
+    terms
+}
 
-    for run in text.split(|c: char| !c.is_alphanumeric()) {
+/// Hand `visit` the first `limit` terms of `text` in order, not yet lowercased.
+/// Reading stops with the term that reaches the limit.
+fn visit_terms(text: &str, limit: usize, mut visit: impl FnMut(&str)) {
+    let mut left = limit;
+    let mut push = |raw: &str| {
+        if left == 0
+            || raw.len() > MAX_ASK_FTS_TERM_BYTES
+            || (raw.len() < 4 * MIN_ASK_FTS_TERM_CHARS
+                && raw.chars().count() < MIN_ASK_FTS_TERM_CHARS)
+        {
+            return left > 0;
+        }
+        visit(raw);
+        left -= 1;
+        left > 0
+    };
+    if limit == 0 {
+        return;
+    }
+    for run in text.split(|c: char| {
+        if c.is_ascii() {
+            !c.is_ascii_alphanumeric()
+        } else {
+            !c.is_alphanumeric()
+        }
+    }) {
         if run.is_empty() {
             continue;
         }
-        push(run);
-        split_identifier(run, &mut push);
+        if !push(run) {
+            return;
+        }
+        if run.is_ascii() {
+            split_ascii_identifier(run, &mut |part| {
+                push(part);
+            });
+        } else {
+            split_identifier(run, &mut |part| {
+                push(part);
+            });
+        }
     }
-    terms
+}
+
+/// [`split_identifier`] for a run of ASCII letters and digits, which needs no
+/// list of characters or cuts.
+fn split_ascii_identifier(run: &str, emit: &mut impl FnMut(&str)) {
+    let bytes = run.as_bytes();
+    let mut from = 0usize;
+    for at in 1..bytes.len() {
+        let (current, next) = (bytes[at - 1], bytes[at]);
+        let cut = if (current.is_ascii_lowercase() && next.is_ascii_uppercase())
+            || (current.is_ascii_digit() != next.is_ascii_digit())
+        {
+            at
+        } else if current.is_ascii_uppercase()
+            && next.is_ascii_lowercase()
+            && at > 1
+            && bytes[at - 2].is_ascii_uppercase()
+        {
+            at - 1
+        } else {
+            continue;
+        };
+        if cut > from {
+            emit(&run[from..cut]);
+            from = cut;
+        }
+    }
+    if from > 0 {
+        emit(&run[from..]);
+    }
 }
 
 /// Emit each part of one alphanumeric run split at case, acronym, and digit
@@ -108,11 +175,20 @@ fn split_identifier(run: &str, emit: &mut impl FnMut(&str)) {
 /// insertion into `ask_fts` or `ask_body_fts`, optionally truncating to
 /// `max_tokens`.
 pub fn tokenize_for_fts(text: &str, max_tokens: Option<usize>) -> String {
-    let mut terms = tokenize(text);
-    if let Some(limit) = max_tokens {
-        terms.truncate(limit);
-    }
-    terms.join(" ")
+    let mut joined = String::new();
+    visit_terms(text, max_tokens.unwrap_or(usize::MAX), |term| {
+        if !joined.is_empty() {
+            joined.push(' ');
+        }
+        if term.is_ascii() {
+            let from = joined.len();
+            joined.push_str(term);
+            joined[from..].make_ascii_lowercase();
+        } else {
+            joined.push_str(&term.to_lowercase());
+        }
+    });
+    joined
 }
 
 /// Extract bounded pre-tokenized body terms for a symbol's byte span
@@ -366,6 +442,38 @@ mod tests {
         let many: String = (0..1000).map(|i| format!("tok{i} ")).collect();
         let capped = extract_symbol_body_tokens(&many, 0, many.len());
         assert_eq!(capped.split_whitespace().count(), MAX_ASK_FTS_BODY_TOKENS);
+    }
+
+    /// The ASCII reading of a run is a shortcut: it cuts where the reading of
+    /// any alphabet does, and a bound only shortens the answer.
+    #[test]
+    fn an_ascii_run_is_cut_where_any_run_is() {
+        let alphabet = ['a', 'b', 'A', 'B', '1', '2'];
+        let mut runs = vec![String::new()];
+        for from in 0..alphabet.len().pow(5) {
+            let mut at = from;
+            let run: String = (0..5)
+                .map(|_| {
+                    let letter = alphabet[at % alphabet.len()];
+                    at /= alphabet.len();
+                    letter
+                })
+                .collect();
+            runs.extend((1..=5).map(|len| run[..len].to_string()));
+        }
+        for run in &runs {
+            let (mut any, mut ascii) = (Vec::new(), Vec::new());
+            split_identifier(run, &mut |part| any.push(part.to_string()));
+            split_ascii_identifier(run, &mut |part| ascii.push(part.to_string()));
+            assert_eq!(any, ascii, "{run}");
+        }
+        let text = "parseHTTPResponse2x \u{c9}t\u{e9}Cache a \u{4e2d} \u{4e2d}\u{6587} x9 ID";
+        let terms = tokenize(text);
+        for limit in 0..terms.len() + 2 {
+            let kept = &terms[..limit.min(terms.len())];
+            assert_eq!(tokenize_for_fts(text, Some(limit)), kept.join(" "));
+        }
+        assert_eq!(tokenize_for_fts(text, None), terms.join(" "));
     }
 
     #[test]

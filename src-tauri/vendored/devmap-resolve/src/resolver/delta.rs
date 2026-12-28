@@ -16,8 +16,8 @@
 //!    `index_rust_local_bindings_for_file`) and preserves sorted `file_path`
 //!    ordering inside shared candidate `Vec`s so bucket fingerprints remain
 //!    bit-for-bit identical to a cold `index_extractions`.
-//! 4. Recomputes fingerprints ONLY for touched buckets (and whole-table buckets
-//!    only for tables where at least one key fingerprint actually changed).
+//! 4. Moves the buckets of touched keys, and their tables' whole-table buckets,
+//!    from what each key held before the edit to what it holds now.
 
 use std::collections::{BTreeSet, HashMap};
 use std::hash::Hash;
@@ -26,15 +26,39 @@ use devmap_extract::model::{
     rust_mod_declaration_name, Extraction, ParseOutcome, ReferenceKind, SymbolKind,
 };
 
-use super::deps::{self, BucketSet, DetHasher, Fingerprint, TrackedMap, TrackedSet};
+use super::deps::{self, BucketSet, DetHasher, Fingerprint, NotedEntries, TrackedMap, TrackedSet};
 use super::snapshot::{DeltaIndexOutcome, FileSurfaceDigest};
 use super::{LangFamily, Resolver};
 
 /// Languages whose per-file indexing is supported by `update_extractions_delta`.
-fn is_delta_supported_language(language: &str) -> bool {
+///
+/// The second list is the data, markup and script languages that contribute
+/// nothing to the index beyond the tables every file writes (symbols,
+/// selectors, members, scope locals, import bindings), all of which the update
+/// removes and re-inserts, the names it compares for whoever imports them, and
+/// the heritage, exports and parse loss the surface hash covers. It names
+/// languages, not families: a language nobody has checked lands in `Generic`
+/// too, and has to be read against `index_file_pass1` and `index_file_pass2`
+/// before it is added. Not here, because a corpus-wide table is built from
+/// their facts and this update does not maintain it: Java, Kotlin and Scala
+/// (`jvm_*`), Swift, the C family, C#, PHP and Ruby.
+pub(super) fn is_delta_supported_language(language: &str) -> bool {
     matches!(
         LangFamily::from_lang(language),
         LangFamily::JsTs | LangFamily::Rust | LangFamily::Python | LangFamily::Go
+    ) || matches!(
+        language,
+        "markdown"
+            | "json"
+            | "yaml"
+            | "toml"
+            | "config"
+            | "css"
+            | "shell"
+            | "sql"
+            | "hcl"
+            | "protobuf"
+            | "powershell"
     )
 }
 
@@ -48,9 +72,10 @@ pub(super) fn compute_global_surface_hash(ext: &Extraction) -> u64 {
     family.hash(&mut h);
     ext.language.fingerprint(&mut h);
 
-    // 1. Parse-loss / unvouched / constrained state.
-    ext.parse_outcome.may_have_lost_declarations().hash(&mut h);
+    // 1. Parse-loss / unvouched / constrained state of a Go file, which decides
+    //    for its package. [`Resolver::parse_state_moved`] has the others.
     if ext.file_path.ends_with(".go") {
+        ext.parse_outcome.may_have_lost_declarations().hash(&mut h);
         matches!(
             ext.parse_outcome,
             ParseOutcome::Clean | ParseOutcome::Partial { .. }
@@ -79,8 +104,18 @@ pub(super) fn compute_global_surface_hash(ext: &Extraction) -> u64 {
     if family == LangFamily::JsTs {
         Resolver::is_js_module(ext).hash(&mut h);
     }
-    ext.exports.len().hash(&mut h);
-    for export in &ext.exports {
+    //
+    //    A symbol published under its own name is left out: it is in no such
+    //    table. Whoever imports it is found by name
+    //    ([`Resolver::published_names_moved`]), and one that republishes an
+    //    import is hashed with that import below. Rust keeps them, because a
+    //    crate's exported names are in `rust_crate_macros`.
+    let feeds_a_table = |export: &&devmap_extract::model::ExtractedExport| {
+        family == LangFamily::Rust
+            || export.module_specifier.is_some()
+            || export.local_name.as_deref() != Some(export.exported_name.as_str())
+    };
+    for export in ext.exports.iter().filter(feeds_a_table) {
         export.exported_name.fingerprint(&mut h);
         export.local_name.fingerprint(&mut h);
         export.module_specifier.fingerprint(&mut h);
@@ -121,9 +156,21 @@ pub(super) fn compute_global_surface_hash(ext: &Extraction) -> u64 {
         // `rust_aliased_names`, `rust_module_graph` (`mod` decls),
         // `rust_scope_globs`, `rust_scope_named`, `rust_glob_names`,
         // `rust_crate_macros` (`use` / `extern crate` / globs).
+        // Which of them stand in the file's own module, and which globs in a
+        // block of it, decides the tables an import feeds.
+        let scope = super::rust_site_scope::RustFileScope::build(ext);
         for imp in &ext.imports {
+            let at = imp.span.start_byte;
+            scope.is_root_scope_at(at).hash(&mut h);
             let is_mod_decl = rust_mod_declaration_name(&imp.raw_import).is_some();
             let is_glob = imp.alias.as_deref() == Some(".") && !is_mod_decl;
+            if is_glob {
+                (
+                    scope.is_root_block_glob(at),
+                    scope.has_cross_file_glob_at(at),
+                )
+                    .hash(&mut h);
+            }
             let is_pub = imp.raw_import.trim_start().starts_with("pub");
             let is_alias = imp.alias.is_some()
                 || imp
@@ -157,7 +204,31 @@ pub(super) fn compute_global_surface_hash(ext: &Extraction) -> u64 {
                 1u8.hash(&mut h);
                 m.facts_version.hash(&mut h);
                 m.defined.fingerprint(&mut h);
+                // `RustFileScope::root_macro_statics`, which globs of the file
+                // read from other files.
+                // Only an invocation at the file root publishes, so one that
+                // moves between the root and an inline module or a block changes
+                // the set without changing a name.
+                for call in m.calls.iter().filter(|call| !call.declares.is_empty()) {
+                    let nested = facts
+                        .scopes
+                        .iter()
+                        .any(|span| span.start <= call.start && call.start < span.end);
+                    nested.hash(&mut h);
+                    call.declares.fingerprint(&mut h);
+                }
+                m.inert.len().hash(&mut h);
+                for inert in &m.inert {
+                    inert.name.fingerprint(&mut h);
+                    inert.invokes.fingerprint(&mut h);
+                }
                 m.macro_use.hash(&mut h);
+                // Crate-wide through `RustCrateMacros`: which prelude macros a
+                // bare name can mean, so whether a crate macro that invokes one
+                // is inert and whether a `thread_local!` file is an opaque glob
+                // publisher - in files this one never names.
+                m.no_std.hash(&mut h);
+                m.no_implicit_prelude.hash(&mut h);
                 m.macro_use_mods.fingerprint(&mut h);
                 m.extern_crates.len().hash(&mut h);
                 for ec in &m.extern_crates {
@@ -173,9 +244,13 @@ pub(super) fn compute_global_surface_hash(ext: &Extraction) -> u64 {
         }
     }
 
-    // 5. Python global tables (`python_dynamic_all`, star imports).
+    // 5. Python star imports.
     if family == LangFamily::Python {
-        super::pytypes::python_all_is_dynamic(ext).hash(&mut h);
+        // What `from m import *` binds in every file that writes it.
+        let all_scope = format!("{}::__all__", ext.file_path);
+        for (_, name) in ext.scope_locals.iter().filter(|(s, _)| *s == all_scope) {
+            name.fingerprint(&mut h);
+        }
         for imp in &ext.imports {
             if imp.alias.as_deref() == Some(".") || imp.imported_names.iter().any(|n| n == "*") {
                 imp.raw_import.fingerprint(&mut h);
@@ -220,7 +295,13 @@ pub(super) fn compute_global_surface_hash(ext: &Extraction) -> u64 {
 
     // 7. JS/TS/Svelte cross-file structural & store-type tables.
     if family == LangFamily::JsTs {
-        deps::fingerprint_debug(&ext.structural_shapes, &mut h);
+        // Where a shape is written is read by nothing here; an edit above it
+        // moves the offset and not the shape.
+        for shape in &ext.structural_shapes {
+            let mut shape = shape.clone();
+            *shape.start_byte_mut() = 0;
+            deps::fingerprint_debug(&shape, &mut h);
+        }
         deps::fingerprint_debug(&ext.svelte_store_payloads, &mut h);
         // Local exports (`export { ns }`, `export { a as b }`) can republish
         // imported bindings into `ts_export_graph`; hash matching imports so
@@ -273,16 +354,18 @@ fn compute_exported_names_hash(ext: &Extraction) -> u64 {
 }
 
 /// Remove all entries from a `TrackedMap<(String, A), V>` whose `.0 == file`,
-/// returning the removed keys.
-fn remove_tuple2_by_file<A: Ord + Clone + Default, V>(
+/// returning the removed keys and noting in `before` what each held.
+fn remove_tuple2_by_file<A: Ord + Hash + Clone + Default, V: Fingerprint>(
     map: &mut TrackedMap<(String, A), V>,
     file: &str,
+    before: &mut NotedEntries,
 ) -> Vec<(String, A)> {
     let mut removed = Vec::new();
     for (k, _) in map.as_untracked().range((file.to_string(), A::default())..) {
         if k.0 != file {
             break;
         }
+        map.note_fingerprint(k, before);
         removed.push(k.clone());
     }
     for k in &removed {
@@ -292,10 +375,15 @@ fn remove_tuple2_by_file<A: Ord + Clone + Default, V>(
 }
 
 /// Remove all entries from a `TrackedMap<(String, A, B), V>` whose `.0 == file`,
-/// returning the removed keys.
-fn remove_tuple3_by_file<A: Ord + Clone + Default, B: Ord + Clone + Default, V>(
+/// returning the removed keys and noting in `before` what each held.
+fn remove_tuple3_by_file<
+    A: Ord + Hash + Clone + Default,
+    B: Ord + Hash + Clone + Default,
+    V: Fingerprint,
+>(
     map: &mut TrackedMap<(String, A, B), V>,
     file: &str,
+    before: &mut NotedEntries,
 ) -> Vec<(String, A, B)> {
     let mut removed = Vec::new();
     for (k, _) in map
@@ -305,6 +393,7 @@ fn remove_tuple3_by_file<A: Ord + Clone + Default, B: Ord + Clone + Default, V>(
         if k.0 != file {
             break;
         }
+        map.note_fingerprint(k, before);
         removed.push(k.clone());
     }
     for k in &removed {
@@ -314,16 +403,18 @@ fn remove_tuple3_by_file<A: Ord + Clone + Default, B: Ord + Clone + Default, V>(
 }
 
 /// Remove all entries from a `TrackedSet<(String, A)>` whose `.0 == file`,
-/// returning the removed keys.
-fn remove_set_tuple2_by_file<A: Ord + Clone + Default>(
+/// returning the removed keys and noting in `before` what each held.
+fn remove_set_tuple2_by_file<A: Ord + Hash + Clone + Default>(
     set: &mut TrackedSet<(String, A)>,
     file: &str,
+    before: &mut NotedEntries,
 ) -> Vec<(String, A)> {
     let mut removed = Vec::new();
     for k in set.as_untracked().range((file.to_string(), A::default())..) {
         if k.0 != file {
             break;
         }
+        set.note_fingerprint(k, before);
         removed.push(k.clone());
     }
     for k in &removed {
@@ -333,10 +424,11 @@ fn remove_set_tuple2_by_file<A: Ord + Clone + Default>(
 }
 
 /// Remove all entries from a `TrackedSet<(String, A, B)>` whose `.0 == file`,
-/// returning the removed keys.
-fn remove_set_tuple3_by_file<A: Ord + Clone + Default, B: Ord + Clone + Default>(
+/// returning the removed keys and noting in `before` what each held.
+fn remove_set_tuple3_by_file<A: Ord + Hash + Clone + Default, B: Ord + Hash + Clone + Default>(
     set: &mut TrackedSet<(String, A, B)>,
     file: &str,
+    before: &mut NotedEntries,
 ) -> Vec<(String, A, B)> {
     let mut removed = Vec::new();
     for k in set
@@ -346,6 +438,7 @@ fn remove_set_tuple3_by_file<A: Ord + Clone + Default, B: Ord + Clone + Default>
         if k.0 != file {
             break;
         }
+        set.note_fingerprint(k, before);
         removed.push(k.clone());
     }
     for k in &removed {
@@ -355,13 +448,18 @@ fn remove_set_tuple3_by_file<A: Ord + Clone + Default, B: Ord + Clone + Default>
 }
 
 /// Remove all entries from a `TrackedMap<String, V>` whose key starts with `prefix`,
-/// returning the removed keys.
-fn remove_map_prefix<V>(map: &mut TrackedMap<String, V>, prefix: &str) -> Vec<String> {
+/// returning the removed keys and noting in `before` what each held.
+fn remove_map_prefix<V: Fingerprint>(
+    map: &mut TrackedMap<String, V>,
+    prefix: &str,
+    before: &mut NotedEntries,
+) -> Vec<String> {
     let mut removed = Vec::new();
     for (k, _) in map.as_untracked().range(prefix.to_string()..) {
         if !k.starts_with(prefix) {
             break;
         }
+        map.note_fingerprint(k, before);
         removed.push(k.clone());
     }
     for k in &removed {
@@ -371,13 +469,18 @@ fn remove_map_prefix<V>(map: &mut TrackedMap<String, V>, prefix: &str) -> Vec<St
 }
 
 /// Remove all entries from a `TrackedSet<String>` whose key starts with `prefix`,
-/// returning the removed keys.
-fn remove_set_prefix(set: &mut TrackedSet<String>, prefix: &str) -> Vec<String> {
+/// returning the removed keys and noting in `before` what each held.
+fn remove_set_prefix(
+    set: &mut TrackedSet<String>,
+    prefix: &str,
+    before: &mut NotedEntries,
+) -> Vec<String> {
     let mut removed = Vec::new();
     for k in set.as_untracked().range(prefix.to_string()..) {
         if !k.starts_with(prefix) {
             break;
         }
+        set.note_fingerprint(k, before);
         removed.push(k.clone());
     }
     for k in &removed {
@@ -387,7 +490,7 @@ fn remove_set_prefix(set: &mut TrackedSet<String>, prefix: &str) -> Vec<String> 
 }
 
 /// Collect all keys in a `TrackedMap<(String, A), V>` whose `.0 == file`.
-fn collect_tuple2_by_file<A: Ord + Clone + Default, V>(
+fn collect_tuple2_by_file<A: Ord + Hash + Clone + Default, V>(
     map: &TrackedMap<(String, A), V>,
     file: &str,
     out: &mut BTreeSet<(String, A)>,
@@ -401,7 +504,7 @@ fn collect_tuple2_by_file<A: Ord + Clone + Default, V>(
 }
 
 /// Collect all keys in a `TrackedMap<(String, A, B), V>` whose `.0 == file`.
-fn collect_tuple3_by_file<A: Ord + Clone + Default, B: Ord + Clone + Default, V>(
+fn collect_tuple3_by_file<A: Ord + Hash + Clone + Default, B: Ord + Hash + Clone + Default, V>(
     map: &TrackedMap<(String, A, B), V>,
     file: &str,
     out: &mut BTreeSet<(String, A, B)>,
@@ -418,7 +521,7 @@ fn collect_tuple3_by_file<A: Ord + Clone + Default, B: Ord + Clone + Default, V>
 }
 
 /// Collect all keys in a `TrackedSet<(String, A)>` whose `.0 == file`.
-fn collect_set_tuple2_by_file<A: Ord + Clone + Default>(
+fn collect_set_tuple2_by_file<A: Ord + Hash + Clone + Default>(
     set: &TrackedSet<(String, A)>,
     file: &str,
     out: &mut BTreeSet<(String, A)>,
@@ -432,7 +535,7 @@ fn collect_set_tuple2_by_file<A: Ord + Clone + Default>(
 }
 
 /// Collect all keys in a `TrackedSet<(String, A, B)>` whose `.0 == file`.
-fn collect_set_tuple3_by_file<A: Ord + Clone + Default, B: Ord + Clone + Default>(
+fn collect_set_tuple3_by_file<A: Ord + Hash + Clone + Default, B: Ord + Hash + Clone + Default>(
     set: &TrackedSet<(String, A, B)>,
     file: &str,
     out: &mut BTreeSet<(String, A, B)>,
@@ -468,47 +571,34 @@ fn collect_set_prefix(set: &TrackedSet<String>, prefix: &str, out: &mut BTreeSet
     }
 }
 
-/// Refresh a set of keys in a `TrackedMap` and, if any key fingerprint changed,
-/// also refresh the table's whole-table bucket fingerprint.
+/// Bring the buckets of `keys` in a `TrackedMap`, and the table's own, from
+/// what `before` noted to what the table holds now.
 fn refresh_map_keys<K: Ord + Hash, V: Fingerprint>(
     map: &TrackedMap<K, V>,
     keys: &BTreeSet<K>,
+    before: &NotedEntries,
     fps: &mut deps::BucketMap,
     mutated: &mut BucketSet,
 ) {
-    if keys.is_empty() {
-        return;
-    }
-    let before = mutated.len();
     for k in keys {
-        map.refresh_key_fingerprint(k, fps, mutated);
-    }
-    if mutated.len() != before {
-        map.refresh_whole_fingerprint(fps, mutated);
+        map.refresh_key_fingerprint(k, before, fps, mutated);
     }
 }
 
-/// Refresh a set of keys in a `TrackedSet` and, if any key fingerprint changed,
-/// also refresh the table's whole-table bucket fingerprint.
+/// Bring the buckets of `keys` in a `TrackedSet`, and the table's own, from
+/// what `before` noted to what the table holds now. Returns whether any moved.
 fn refresh_set_keys<K: Ord + Hash>(
     set: &TrackedSet<K>,
     keys: &BTreeSet<K>,
+    before: &NotedEntries,
     fps: &mut deps::BucketMap,
     mutated: &mut BucketSet,
 ) -> bool {
-    if keys.is_empty() {
-        return false;
-    }
-    let before = mutated.len();
+    let known = mutated.len();
     for k in keys {
-        set.refresh_key_fingerprint(k, fps, mutated);
+        set.refresh_key_fingerprint(k, before, fps, mutated);
     }
-    if mutated.len() != before {
-        set.refresh_whole_fingerprint(fps, mutated);
-        true
-    } else {
-        false
-    }
+    mutated.len() != known
 }
 
 /// Re-order newly appended entries for `changed_files` inside a shared `Vec`
@@ -640,8 +730,10 @@ impl Resolver {
         }
     }
 
-    /// Check whether `file_path` is a target of any glob re-export in the corpus.
-    fn is_glob_reexport_target(&self, file_path: &str) -> bool {
+    /// Check whether `file_path` is a target of any Rust glob re-export in the
+    /// corpus. A JS/TS `export * from` asks for every name of its target, which
+    /// [`Self::published_names_moved`] compares.
+    pub(super) fn is_glob_reexport_target(&self, file_path: &str) -> bool {
         if self
             .rust_module_globs
             .as_untracked()
@@ -658,10 +750,7 @@ impl Resolver {
         {
             return true;
         }
-        // Conservative check for JS/TS `export * from ...`: if any barrel file
-        // has `star_export_files` and this is a JS/TS file, changing its
-        // exported names could alter `reexport_chains`.
-        !self.star_export_files.as_untracked().is_empty()
+        false
     }
 
     /// Apply a file-scoped delta update to this already-indexed [`Resolver`].
@@ -719,6 +808,11 @@ impl Resolver {
         let mut new_hashes: Vec<(u64, u64)> = Vec::with_capacity(changed.len());
         let mut prior_exts: Vec<&Extraction> = Vec::with_capacity(changed.len());
         let mut surface_digests_changed = false;
+        let asked: BTreeSet<u64> = changed
+            .iter()
+            .flat_map(|ext| self.imported_keys(ext))
+            .collect();
+        let mut new_chains: Vec<(String, Option<String>)> = Vec::new();
         for ext in changed {
             let Some(old_digest) = self.file_surface_digests.get(&ext.file_path) else {
                 return DeltaIndexOutcome::FallbackRequired(format!(
@@ -776,8 +870,32 @@ impl Resolver {
                 }
                 surface_digests_changed = true;
             }
+            if let Some(why) = self.published_names_moved(prior_ext, ext) {
+                return DeltaIndexOutcome::FallbackRequired(format!("{why}: {}", ext.file_path));
+            }
+            if LangFamily::from_lang(&ext.language) == LangFamily::Python {
+                match self.python_edit_chains(prior_ext, ext, changed, &asked) {
+                    Ok(chains) => new_chains.extend(chains),
+                    Err(why) => {
+                        return DeltaIndexOutcome::FallbackRequired(format!(
+                            "{why}: {}",
+                            ext.file_path
+                        ));
+                    }
+                }
+            }
             new_hashes.push((new_global_hash, new_exported_hash));
             prior_exts.push(prior_ext);
+        }
+
+        if let Some(name) = self.type_standing_moved(&prior_exts, changed) {
+            return DeltaIndexOutcome::FallbackRequired(format!(
+                "the type name `{name}` became unique, or stopped being it"
+            ));
+        }
+
+        if let Some(why) = self.parse_state_moved(changed) {
+            return DeltaIndexOutcome::FallbackRequired(why);
         }
 
         // Compute prior shared-table keys on demand BEFORE mutating any table
@@ -786,6 +904,71 @@ impl Resolver {
             .iter()
             .map(|ext| self.compute_shared_table_keys(ext))
             .collect();
+
+        // What every entry this update may touch holds before it is touched, so
+        // Phase 4 can take exactly that out of the entry's buckets. The per-file
+        // tables note it as Phase 1 removes a file's entries (a key Phase 2 adds
+        // beyond those was absent). The shared tables are keyed by name, and a
+        // name the incoming extraction adds may already be held for another
+        // file, so both sides' keys are noted here.
+        let mut before = NotedEntries::default();
+        let incoming: Vec<SharedTableKeys> = changed
+            .iter()
+            .map(|ext| self.compute_shared_table_keys(ext))
+            .collect();
+        for keys in prior_keys.iter().chain(&incoming) {
+            for k in &keys.symbol_index_keys {
+                self.symbol_index.note_fingerprint(k, &mut before);
+            }
+            for k in &keys.selector_keys {
+                self.selector_symbols.note_fingerprint(k, &mut before);
+            }
+            for k in &keys.type_method_keys {
+                self.type_methods.note_fingerprint(k, &mut before);
+            }
+            for k in &keys.type_field_keys {
+                self.type_fields.note_fingerprint(k, &mut before);
+            }
+            for k in &keys.go_package_symbol_keys {
+                self.go_package_symbols.note_fingerprint(k, &mut before);
+            }
+            for k in &keys.go_package_method_keys {
+                self.go_package_methods.note_fingerprint(k, &mut before);
+            }
+            for k in &keys.inert_value_keys {
+                self.inert_values.note_fingerprint(k, &mut before);
+            }
+        }
+        drop(incoming);
+        // `entry_names` keys are read back from the table, not derived from the
+        // extraction, so the incoming side cannot be listed yet. The table is
+        // small (shader entry points): every name in it is noted.
+        for k in self.entry_names.as_untracked().keys() {
+            self.entry_names.note_fingerprint(k, &mut before);
+        }
+
+        // What a block glob provides is held under the position of its `use`. The
+        // surface hash has the file's imports in order, so the nth is the nth.
+        let mut t_rust_glob_names: BTreeSet<(String, usize)> = BTreeSet::new();
+        for (prior, next) in prior_exts.iter().zip(changed) {
+            let mut moved = Vec::new();
+            for (was, is) in prior.imports.iter().zip(&next.imports) {
+                let (was, is) = (was.span.start_byte, is.span.start_byte);
+                let key = (next.file_path.clone(), was);
+                if was != is && self.rust_glob_names.as_untracked().contains_key(&key) {
+                    moved.push((key, (next.file_path.clone(), is)));
+                }
+            }
+            for key in moved.iter().flat_map(|(was, is)| [was, is]) {
+                self.rust_glob_names.note_fingerprint(key, &mut before);
+                t_rust_glob_names.insert(key.clone());
+            }
+            let held: Vec<_> = moved
+                .into_iter()
+                .filter_map(|(was, is)| Some((is, self.rust_glob_names.remove(&was)?)))
+                .collect();
+            self.rust_glob_names.extend(held);
+        }
 
         // Build Pass2Universe once before mutating per-file entries (file path
         // set is unchanged so `file_symbols.keys()` and `rust_crate_roots` are
@@ -918,114 +1101,236 @@ impl Resolver {
 
             // Direct `file`-keyed maps/sets.
             t_file_symbols.insert(file.to_string());
+            self.file_symbols.note_fingerprint(file, &mut before);
             self.file_symbols.remove(file);
+            self.path_module_bindings
+                .note_fingerprint(file, &mut before);
             self.path_module_bindings.remove(file);
+            self.py_search_dirs.note_fingerprint(file, &mut before);
             self.py_search_dirs.remove(file);
+            self.rust_site_scope.note_fingerprint(file, &mut before);
             self.rust_site_scope.remove(file);
+            self.rust_impl_row_files.note_fingerprint(file, &mut before);
             self.rust_impl_row_files.remove(file);
+            self.import_bindings.note_fingerprint(file, &mut before);
             self.import_bindings.remove(file);
+            self.external_imports.note_fingerprint(file, &mut before);
             self.external_imports.remove(file);
+            self.unindexed_local_imports
+                .note_fingerprint(file, &mut before);
             self.unindexed_local_imports.remove(file);
+            self.external_module_roots
+                .note_fingerprint(file, &mut before);
             self.external_module_roots.remove(file);
+            self.local_module_roots.note_fingerprint(file, &mut before);
             self.local_module_roots.remove(file);
+            self.rust_cargo_external_roots
+                .note_fingerprint(file, &mut before);
             self.rust_cargo_external_roots.remove(file);
+            self.python_import_binds.note_fingerprint(file, &mut before);
             self.python_import_binds.remove(file);
+            self.py_facts_extracted.note_fingerprint(file, &mut before);
             self.py_facts_extracted.remove(file);
+            self.js_objects.note_fingerprint(file, &mut before);
             self.js_objects.remove(file);
 
             // `{file}:`-prefixed string maps/sets.
             let colon_prefix = format!("{file}:");
-            t_receiver_types.extend(remove_map_prefix(&mut self.receiver_types, &colon_prefix));
+            t_receiver_types.extend(remove_map_prefix(
+                &mut self.receiver_types,
+                &colon_prefix,
+                &mut before,
+            ));
             t_scoped_receiver_types.extend(remove_map_prefix(
                 &mut self.scoped_receiver_types,
                 &colon_prefix,
+                &mut before,
             ));
             t_poisoned_receiver_keys.extend(remove_set_prefix(
                 &mut self.poisoned_receiver_keys,
                 &colon_prefix,
+                &mut before,
             ));
-            t_declared_types.extend(remove_map_prefix(&mut self.declared_types, &colon_prefix));
+            t_declared_types.extend(remove_map_prefix(
+                &mut self.declared_types,
+                &colon_prefix,
+                &mut before,
+            ));
             t_field_initializers.extend(remove_map_prefix(
                 &mut self.field_initializers,
                 &colon_prefix,
+                &mut before,
             ));
 
             // `(file, ...)` composite-keyed maps/sets.
-            t_rust_signatures.extend(remove_tuple2_by_file(&mut self.rust_signatures, file));
+            t_rust_signatures.extend(remove_tuple2_by_file(
+                &mut self.rust_signatures,
+                file,
+                &mut before,
+            ));
             t_unexported_symbols.extend(remove_set_tuple2_by_file(
                 &mut self.unexported_symbols,
                 file,
+                &mut before,
             ));
-            t_shared_identities
-                .extend(remove_set_tuple2_by_file(&mut self.shared_identities, file));
-            t_return_types.extend(remove_tuple2_by_file(&mut self.return_types, file));
-            t_qualified_names.extend(remove_tuple2_by_file(&mut self.qualified_names, file));
-            t_symbol_parents.extend(remove_tuple2_by_file(&mut self.symbol_parents, file));
-            t_scope_children.extend(remove_tuple3_by_file(&mut self.scope_children, file));
-            t_scope_locals.extend(remove_set_tuple3_by_file(&mut self.scope_locals, file));
+            t_shared_identities.extend(remove_set_tuple2_by_file(
+                &mut self.shared_identities,
+                file,
+                &mut before,
+            ));
+            t_return_types.extend(remove_tuple2_by_file(
+                &mut self.return_types,
+                file,
+                &mut before,
+            ));
+            t_qualified_names.extend(remove_tuple2_by_file(
+                &mut self.qualified_names,
+                file,
+                &mut before,
+            ));
+            t_symbol_parents.extend(remove_tuple2_by_file(
+                &mut self.symbol_parents,
+                file,
+                &mut before,
+            ));
+            t_scope_children.extend(remove_tuple3_by_file(
+                &mut self.scope_children,
+                file,
+                &mut before,
+            ));
+            t_scope_locals.extend(remove_set_tuple3_by_file(
+                &mut self.scope_locals,
+                file,
+                &mut before,
+            ));
             t_uppercase_local_names.extend(remove_set_tuple2_by_file(
                 &mut self.uppercase_local_names,
                 file,
+                &mut before,
             ));
-            t_value_imports.extend(remove_tuple2_by_file(&mut self.value_imports, file));
-            t_module_value_types.extend(remove_tuple2_by_file(&mut self.module_value_types, file));
-            t_module_value_members
-                .extend(remove_tuple2_by_file(&mut self.module_value_members, file));
+            t_value_imports.extend(remove_tuple2_by_file(
+                &mut self.value_imports,
+                file,
+                &mut before,
+            ));
+            t_module_value_types.extend(remove_tuple2_by_file(
+                &mut self.module_value_types,
+                file,
+                &mut before,
+            ));
+            t_module_value_members.extend(remove_tuple2_by_file(
+                &mut self.module_value_members,
+                file,
+                &mut before,
+            ));
             t_module_value_factories.extend(remove_tuple2_by_file(
                 &mut self.module_value_factories,
                 file,
+                &mut before,
             ));
-            t_rust_import_targets
-                .extend(remove_tuple3_by_file(&mut self.rust_import_targets, file));
-            t_rust_cfg_bodies.extend(remove_set_tuple2_by_file(&mut self.rust_cfg_bodies, file));
-            t_rust_method_impls.extend(remove_tuple3_by_file(&mut self.rust_method_impls, file));
-            t_rust_local_bindings
-                .extend(remove_tuple3_by_file(&mut self.rust_local_bindings, file));
-            t_svelte_store_bindings
-                .extend(remove_tuple3_by_file(&mut self.svelte_store_bindings, file));
+            t_rust_import_targets.extend(remove_tuple3_by_file(
+                &mut self.rust_import_targets,
+                file,
+                &mut before,
+            ));
+            t_rust_cfg_bodies.extend(remove_set_tuple2_by_file(
+                &mut self.rust_cfg_bodies,
+                file,
+                &mut before,
+            ));
+            t_rust_method_impls.extend(remove_tuple3_by_file(
+                &mut self.rust_method_impls,
+                file,
+                &mut before,
+            ));
+            t_rust_local_bindings.extend(remove_tuple3_by_file(
+                &mut self.rust_local_bindings,
+                file,
+                &mut before,
+            ));
+            t_svelte_store_bindings.extend(remove_tuple3_by_file(
+                &mut self.svelte_store_bindings,
+                file,
+                &mut before,
+            ));
             t_svelte_store_factories.extend(remove_tuple2_by_file(
                 &mut self.svelte_store_factories,
                 file,
+                &mut before,
             ));
-            t_python_bases.extend(remove_tuple2_by_file(&mut self.python_bases, file));
-            t_python_decorated.extend(remove_set_tuple2_by_file(&mut self.python_decorated, file));
+            t_python_bases.extend(remove_tuple2_by_file(
+                &mut self.python_bases,
+                file,
+                &mut before,
+            ));
+            t_python_decorated.extend(remove_set_tuple2_by_file(
+                &mut self.python_decorated,
+                file,
+                &mut before,
+            ));
             t_python_class_enclosers.extend(remove_tuple2_by_file(
                 &mut self.python_class_enclosers,
                 file,
+                &mut before,
             ));
             t_python_scoped_imports.extend(remove_tuple2_by_file(
                 &mut self.python_scoped_import_bindings,
                 file,
+                &mut before,
             ));
             t_python_ambiguous_scoped.extend(remove_set_tuple2_by_file(
                 &mut self.python_ambiguous_scoped_imports,
                 file,
+                &mut before,
             ));
             t_py_local_rebindings.extend(remove_set_tuple3_by_file(
                 &mut self.py_local_rebindings,
                 file,
+                &mut before,
             ));
             t_py_multi_bound_locals.extend(remove_set_tuple3_by_file(
                 &mut self.py_multi_bound_locals,
                 file,
+                &mut before,
             ));
             t_py_callable_params.extend(remove_set_tuple3_by_file(
                 &mut self.py_callable_params,
                 file,
+                &mut before,
             ));
-            t_py_attr_assigns.extend(remove_tuple3_by_file(&mut self.py_attr_assigns, file));
-            t_py_tuple_unpacks.extend(remove_tuple3_by_file(&mut self.py_tuple_unpacks, file));
-            t_py_return_shapes.extend(remove_tuple2_by_file(&mut self.py_return_shapes, file));
-            t_py_fixtures.extend(remove_tuple2_by_file(&mut self.py_fixtures, file));
+            t_py_attr_assigns.extend(remove_tuple3_by_file(
+                &mut self.py_attr_assigns,
+                file,
+                &mut before,
+            ));
+            t_py_tuple_unpacks.extend(remove_tuple3_by_file(
+                &mut self.py_tuple_unpacks,
+                file,
+                &mut before,
+            ));
+            t_py_return_shapes.extend(remove_tuple2_by_file(
+                &mut self.py_return_shapes,
+                file,
+                &mut before,
+            ));
+            t_py_fixtures.extend(remove_tuple2_by_file(
+                &mut self.py_fixtures,
+                file,
+                &mut before,
+            ));
             t_py_fixture_functions.extend(remove_set_tuple2_by_file(
                 &mut self.py_fixture_functions,
                 file,
+                &mut before,
             ));
             t_py_parametrized_params.extend(remove_tuple2_by_file(
                 &mut self.py_parametrized_params,
                 file,
+                &mut before,
             ));
         }
+
+        let t_rust_crates = self.update_parse_state(changed, &mut before);
 
         // Phase 2: Re-index each changed file using the shared Pass 1 + Pass 2
         // helpers.
@@ -1045,6 +1350,17 @@ impl Resolver {
                 self.apply_rust_macro_facts_for_file(ext);
             }
         }
+        // Pass 2 reads the chains.
+        let mut t_reexport_chains: BTreeSet<String> = BTreeSet::new();
+        for (key, end) in new_chains {
+            self.reexport_chains.note_fingerprint(&key, &mut before);
+            match end {
+                Some(end) => self.reexport_chains.insert(key.clone(), end),
+                None => self.reexport_chains.remove(&key),
+            };
+            t_reexport_chains.insert(key);
+        }
+        let asked_before = self.imported_names.len();
         for ext in changed {
             self.index_file_pass2(ext, &universe, &mut scratch_slice_types);
             self.index_rust_local_bindings_for_file(ext);
@@ -1230,242 +1546,482 @@ impl Resolver {
         let mut mutated = BucketSet::default();
         let fps = &mut self.bucket_fingerprints;
 
-        refresh_map_keys(&self.symbol_index, &t_symbol_index, fps, &mut mutated);
-        refresh_map_keys(&self.file_symbols, &t_file_symbols, fps, &mut mutated);
+        refresh_map_keys(
+            &self.symbol_index,
+            &t_symbol_index,
+            &before,
+            fps,
+            &mut mutated,
+        );
+        refresh_map_keys(
+            &self.file_symbols,
+            &t_file_symbols,
+            &before,
+            fps,
+            &mut mutated,
+        );
         refresh_map_keys(
             &self.selector_symbols,
             &t_selector_symbols,
+            &before,
             fps,
             &mut mutated,
         );
-        refresh_map_keys(&self.entry_names, &t_entry_names, fps, &mut mutated);
-        refresh_map_keys(&self.type_methods, &t_type_methods, fps, &mut mutated);
-        refresh_map_keys(&self.type_fields, &t_type_fields, fps, &mut mutated);
-        refresh_map_keys(&self.go_package_symbols, &t_go_pkg_syms, fps, &mut mutated);
+        refresh_map_keys(
+            &self.entry_names,
+            &t_entry_names,
+            &before,
+            fps,
+            &mut mutated,
+        );
+        refresh_map_keys(
+            &self.type_methods,
+            &t_type_methods,
+            &before,
+            fps,
+            &mut mutated,
+        );
+        refresh_map_keys(
+            &self.type_fields,
+            &t_type_fields,
+            &before,
+            fps,
+            &mut mutated,
+        );
+        refresh_map_keys(
+            &self.go_package_symbols,
+            &t_go_pkg_syms,
+            &before,
+            fps,
+            &mut mutated,
+        );
         refresh_map_keys(
             &self.go_package_methods,
             &t_go_pkg_methods,
+            &before,
             fps,
             &mut mutated,
         );
-        let inert_values_changed =
-            refresh_set_keys(&self.inert_values, &t_inert_values, fps, &mut mutated);
+        let inert_values_changed = refresh_set_keys(
+            &self.inert_values,
+            &t_inert_values,
+            &before,
+            fps,
+            &mut mutated,
+        );
+
+        // Parse state.
+        refresh_set_keys(
+            &self.declaration_loss_scopes,
+            &t_file_symbols,
+            &before,
+            fps,
+            &mut mutated,
+        );
+        refresh_set_keys(
+            &self.python_dynamic_all,
+            &t_file_symbols,
+            &before,
+            fps,
+            &mut mutated,
+        );
+        refresh_set_keys(
+            &self.rust_opaque_publishers,
+            &t_file_symbols,
+            &before,
+            fps,
+            &mut mutated,
+        );
+        refresh_map_keys(
+            &self.rust_crate_macros,
+            &t_rust_crates,
+            &before,
+            fps,
+            &mut mutated,
+        );
 
         // File-keyed tables.
         refresh_map_keys(
             &self.path_module_bindings,
             &t_file_symbols,
+            &before,
             fps,
             &mut mutated,
         );
-        refresh_map_keys(&self.py_search_dirs, &t_file_symbols, fps, &mut mutated);
-        refresh_map_keys(&self.rust_site_scope, &t_file_symbols, fps, &mut mutated);
+        refresh_map_keys(
+            &self.py_search_dirs,
+            &t_file_symbols,
+            &before,
+            fps,
+            &mut mutated,
+        );
+        refresh_map_keys(
+            &self.rust_site_scope,
+            &t_file_symbols,
+            &before,
+            fps,
+            &mut mutated,
+        );
         refresh_set_keys(
             &self.rust_impl_row_files,
             &t_file_symbols,
+            &before,
             fps,
             &mut mutated,
         );
-        refresh_map_keys(&self.import_bindings, &t_file_symbols, fps, &mut mutated);
-        refresh_map_keys(&self.external_imports, &t_file_symbols, fps, &mut mutated);
+        refresh_map_keys(
+            &self.import_bindings,
+            &t_file_symbols,
+            &before,
+            fps,
+            &mut mutated,
+        );
+        refresh_map_keys(
+            &self.external_imports,
+            &t_file_symbols,
+            &before,
+            fps,
+            &mut mutated,
+        );
         refresh_map_keys(
             &self.unindexed_local_imports,
             &t_file_symbols,
+            &before,
             fps,
             &mut mutated,
         );
         refresh_map_keys(
             &self.external_module_roots,
             &t_file_symbols,
+            &before,
             fps,
             &mut mutated,
         );
-        refresh_map_keys(&self.local_module_roots, &t_file_symbols, fps, &mut mutated);
+        refresh_map_keys(
+            &self.local_module_roots,
+            &t_file_symbols,
+            &before,
+            fps,
+            &mut mutated,
+        );
         refresh_map_keys(
             &self.rust_cargo_external_roots,
             &t_file_symbols,
+            &before,
             fps,
             &mut mutated,
         );
         refresh_map_keys(
             &self.python_import_binds,
             &t_file_symbols,
+            &before,
             fps,
             &mut mutated,
         );
-        refresh_set_keys(&self.py_facts_extracted, &t_file_symbols, fps, &mut mutated);
-        refresh_map_keys(&self.js_objects, &t_file_symbols, fps, &mut mutated);
+        refresh_set_keys(
+            &self.py_facts_extracted,
+            &t_file_symbols,
+            &before,
+            fps,
+            &mut mutated,
+        );
+        refresh_map_keys(
+            &self.js_objects,
+            &t_file_symbols,
+            &before,
+            fps,
+            &mut mutated,
+        );
 
         // Prefix-keyed tables.
-        refresh_map_keys(&self.receiver_types, &t_receiver_types, fps, &mut mutated);
+        refresh_map_keys(
+            &self.receiver_types,
+            &t_receiver_types,
+            &before,
+            fps,
+            &mut mutated,
+        );
         refresh_map_keys(
             &self.scoped_receiver_types,
             &t_scoped_receiver_types,
+            &before,
             fps,
             &mut mutated,
         );
         refresh_set_keys(
             &self.poisoned_receiver_keys,
             &t_poisoned_receiver_keys,
+            &before,
             fps,
             &mut mutated,
         );
-        refresh_map_keys(&self.declared_types, &t_declared_types, fps, &mut mutated);
+        refresh_map_keys(
+            &self.declared_types,
+            &t_declared_types,
+            &before,
+            fps,
+            &mut mutated,
+        );
         refresh_map_keys(
             &self.field_initializers,
             &t_field_initializers,
+            &before,
             fps,
             &mut mutated,
         );
 
         // Composite `(file, ...)`-keyed tables.
-        refresh_map_keys(&self.rust_signatures, &t_rust_signatures, fps, &mut mutated);
+        refresh_map_keys(
+            &self.rust_signatures,
+            &t_rust_signatures,
+            &before,
+            fps,
+            &mut mutated,
+        );
         refresh_set_keys(
             &self.unexported_symbols,
             &t_unexported_symbols,
+            &before,
             fps,
             &mut mutated,
         );
         refresh_set_keys(
             &self.shared_identities,
             &t_shared_identities,
+            &before,
             fps,
             &mut mutated,
         );
-        refresh_map_keys(&self.return_types, &t_return_types, fps, &mut mutated);
-        refresh_map_keys(&self.qualified_names, &t_qualified_names, fps, &mut mutated);
-        refresh_map_keys(&self.symbol_parents, &t_symbol_parents, fps, &mut mutated);
-        refresh_map_keys(&self.scope_children, &t_scope_children, fps, &mut mutated);
-        refresh_set_keys(&self.scope_locals, &t_scope_locals, fps, &mut mutated);
+        refresh_map_keys(
+            &self.return_types,
+            &t_return_types,
+            &before,
+            fps,
+            &mut mutated,
+        );
+        refresh_map_keys(
+            &self.qualified_names,
+            &t_qualified_names,
+            &before,
+            fps,
+            &mut mutated,
+        );
+        refresh_map_keys(
+            &self.symbol_parents,
+            &t_symbol_parents,
+            &before,
+            fps,
+            &mut mutated,
+        );
+        refresh_map_keys(
+            &self.scope_children,
+            &t_scope_children,
+            &before,
+            fps,
+            &mut mutated,
+        );
+        refresh_set_keys(
+            &self.scope_locals,
+            &t_scope_locals,
+            &before,
+            fps,
+            &mut mutated,
+        );
         refresh_set_keys(
             &self.uppercase_local_names,
             &t_uppercase_local_names,
+            &before,
             fps,
             &mut mutated,
         );
-        refresh_map_keys(&self.value_imports, &t_value_imports, fps, &mut mutated);
+        refresh_map_keys(
+            &self.value_imports,
+            &t_value_imports,
+            &before,
+            fps,
+            &mut mutated,
+        );
         refresh_map_keys(
             &self.module_value_types,
             &t_module_value_types,
+            &before,
             fps,
             &mut mutated,
         );
         refresh_map_keys(
             &self.module_value_members,
             &t_module_value_members,
+            &before,
             fps,
             &mut mutated,
         );
         refresh_map_keys(
             &self.module_value_factories,
             &t_module_value_factories,
+            &before,
+            fps,
+            &mut mutated,
+        );
+        refresh_map_keys(
+            &self.rust_glob_names,
+            &t_rust_glob_names,
+            &before,
             fps,
             &mut mutated,
         );
         refresh_map_keys(
             &self.rust_import_targets,
             &t_rust_import_targets,
+            &before,
             fps,
             &mut mutated,
         );
-        refresh_set_keys(&self.rust_cfg_bodies, &t_rust_cfg_bodies, fps, &mut mutated);
+        refresh_set_keys(
+            &self.rust_cfg_bodies,
+            &t_rust_cfg_bodies,
+            &before,
+            fps,
+            &mut mutated,
+        );
         refresh_map_keys(
             &self.rust_method_impls,
             &t_rust_method_impls,
+            &before,
             fps,
             &mut mutated,
         );
         refresh_map_keys(
             &self.rust_local_bindings,
             &t_rust_local_bindings,
+            &before,
             fps,
             &mut mutated,
         );
         refresh_map_keys(
             &self.svelte_store_bindings,
             &t_svelte_store_bindings,
+            &before,
             fps,
             &mut mutated,
         );
         refresh_map_keys(
             &self.svelte_store_factories,
             &t_svelte_store_factories,
+            &before,
             fps,
             &mut mutated,
         );
-        refresh_map_keys(&self.python_bases, &t_python_bases, fps, &mut mutated);
+        refresh_map_keys(
+            &self.python_bases,
+            &t_python_bases,
+            &before,
+            fps,
+            &mut mutated,
+        );
         refresh_set_keys(
             &self.python_decorated,
             &t_python_decorated,
+            &before,
             fps,
             &mut mutated,
         );
         refresh_map_keys(
             &self.python_class_enclosers,
             &t_python_class_enclosers,
+            &before,
+            fps,
+            &mut mutated,
+        );
+        refresh_map_keys(
+            &self.reexport_chains,
+            &t_reexport_chains,
+            &before,
             fps,
             &mut mutated,
         );
         refresh_map_keys(
             &self.python_scoped_import_bindings,
             &t_python_scoped_imports,
+            &before,
             fps,
             &mut mutated,
         );
         refresh_set_keys(
             &self.python_ambiguous_scoped_imports,
             &t_python_ambiguous_scoped,
+            &before,
             fps,
             &mut mutated,
         );
         refresh_set_keys(
             &self.py_local_rebindings,
             &t_py_local_rebindings,
+            &before,
             fps,
             &mut mutated,
         );
         refresh_set_keys(
             &self.py_multi_bound_locals,
             &t_py_multi_bound_locals,
+            &before,
             fps,
             &mut mutated,
         );
         refresh_set_keys(
             &self.py_callable_params,
             &t_py_callable_params,
+            &before,
             fps,
             &mut mutated,
         );
-        refresh_map_keys(&self.py_attr_assigns, &t_py_attr_assigns, fps, &mut mutated);
+        refresh_map_keys(
+            &self.py_attr_assigns,
+            &t_py_attr_assigns,
+            &before,
+            fps,
+            &mut mutated,
+        );
         refresh_map_keys(
             &self.py_tuple_unpacks,
             &t_py_tuple_unpacks,
+            &before,
             fps,
             &mut mutated,
         );
         refresh_map_keys(
             &self.py_return_shapes,
             &t_py_return_shapes,
+            &before,
             fps,
             &mut mutated,
         );
-        refresh_map_keys(&self.py_fixtures, &t_py_fixtures, fps, &mut mutated);
+        refresh_map_keys(
+            &self.py_fixtures,
+            &t_py_fixtures,
+            &before,
+            fps,
+            &mut mutated,
+        );
         refresh_set_keys(
             &self.py_fixture_functions,
             &t_py_fixture_functions,
+            &before,
             fps,
             &mut mutated,
         );
         refresh_map_keys(
             &self.py_parametrized_params,
             &t_py_parametrized_params,
+            &before,
             fps,
             &mut mutated,
         );
 
         let mutated_buckets = Self::into_sorted_buckets(mutated);
-        let resolver_mutated =
-            !mutated_buckets.is_empty() || inert_values_changed || surface_digests_changed;
+        let resolver_mutated = !mutated_buckets.is_empty()
+            || inert_values_changed
+            || surface_digests_changed
+            || self.imported_names.len() != asked_before;
         DeltaIndexOutcome::Applied {
             mutated_buckets,
             inert_values_changed,
@@ -1859,17 +2415,17 @@ mod tests {
         assert!(!ts_graph.contains_key("leaf1.ts"));
         assert!(!ts_graph.contains_key("leaf2.ts"));
 
-        // Verify old DMRSLV02 header is cleanly rejected on load.
+        // Verify old DMRSLV04 header is cleanly rejected on load.
         let mut snap = resolver.to_snapshot_bytes().expect("snapshot bytes");
-        assert_eq!(&snap[..8], b"DMRSLV03");
-        snap[..8].copy_from_slice(b"DMRSLV02");
+        assert_eq!(&snap[..8], b"DMRSLV05");
+        snap[..8].copy_from_slice(b"DMRSLV04");
         let err = match Resolver::from_snapshot_bytes(&snap, &manifests) {
-            Ok(_) => panic!("DMRSLV02 snapshot must be rejected cleanly"),
+            Ok(_) => panic!("DMRSLV04 snapshot must be rejected cleanly"),
             Err(err) => err,
         };
         assert!(
             !err.is_empty(),
-            "rejected DMRSLV02 snapshot should return a diagnostic error"
+            "rejected DMRSLV04 snapshot should return a diagnostic error"
         );
     }
 }

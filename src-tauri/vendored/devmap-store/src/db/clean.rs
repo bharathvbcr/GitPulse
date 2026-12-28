@@ -22,7 +22,10 @@ use std::path::Path;
 /// The first extraction number that stores no text a later rule withholds.
 /// Raise it together with `EXTRACTION_SCHEMA_VERSION` when a rule withholds
 /// more than the one before.
-const CLEAN_SINCE_EXTRACTION: i32 = 157;
+///
+/// The rules are those of 157. 158 was first given to a line of work without
+/// them, so a payload that names it may hold what they withhold.
+const CLEAN_SINCE_EXTRACTION: i32 = 159;
 
 /// What a clean store is marked with: the number above, and in the last two
 /// digits which clean-up it went through. Raise those when the clean-up itself

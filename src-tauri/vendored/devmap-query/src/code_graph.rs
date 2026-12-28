@@ -22,10 +22,14 @@
 //! unconditionally, which is the flag `CLAUDE.md` already tells agents means
 //! "ignore `unreachable_files`".
 
+use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
+use std::rc::Rc;
 
-use crate::artifacts::{file_area, refuse_foreign_artifact, write_atomic, write_consumer_artifact};
+use crate::artifacts::{
+    file_area, refuse_foreign_artifact, string_at, write_atomic, write_consumer_artifact,
+};
 use crate::engine::byte_span_to_line_range_in;
 use crate::manifest::{entry_root_paths, CONSUMER_MAP_ENGINE, UNWIRED_CANDIDATE_CAP};
 use crate::model::FreshnessInfo;
@@ -36,6 +40,8 @@ use devmap_extract::model::{
     WiringKind,
 };
 use devmap_resolve::model::ResolvedEdge;
+use serde::ser::SerializeMap;
+use serde::Serialize;
 use serde_json::{json, Map, Value};
 
 /// Every top-level key `code_graph.json` carries, sorted.
@@ -289,14 +295,17 @@ fn contract_language(rel_path: &str) -> &'static str {
 /// up against the node ids produced here;
 /// `dead_code_ids_join_the_node_ids_and_a_miss_is_explicit` fails the moment
 /// they diverge.
-fn relative_qualname(symbol: &ExtractedSymbol, file_path: &str) -> String {
+fn relative_qualname<'a>(symbol: &'a ExtractedSymbol, file_path: &str) -> &'a str {
     symbol
         .qualified_name
         .strip_prefix(file_path)
         .and_then(|rest| rest.strip_prefix("::"))
-        .map(str::to_string)
-        .unwrap_or_else(|| symbol.name.clone())
+        .unwrap_or(&symbol.name)
 }
+
+/// `extras.line_resolution` where a span could not be turned into lines.
+const LINE_UNAVAILABLE: &str =
+    "unavailable: source file could not be read from the indexed repository root";
 
 /// File path to community name, smallest name winning a tie.
 ///
@@ -594,13 +603,140 @@ struct GraphProvenance {
 /// artifact ([`build_code_graph_value`]) and the query surfaces
 /// ([`build_graph_core_value`]) both take theirs from [`graph_core`], so a row
 /// cannot differ between what `export` writes and what `cypher` answers from.
-struct GraphCore {
-    nodes: Vec<Value>,
-    edges: Vec<Value>,
+struct GraphCore<'a> {
+    nodes: Vec<GraphNodeRow<'a>>,
+    edges: Vec<GraphEdgeRow<'a>>,
     /// id -> (line, kind label), so `dead_code` can carry the line and kind its
     /// schema declares instead of a zero that means nothing.
     node_index: BTreeMap<String, (u32, &'static str)>,
     provenance: GraphProvenance,
+}
+
+/// One row of `nodes`.
+///
+/// A struct borrowing from the extraction rather than a [`Value`]: an object's
+/// map alone is a kilobyte, and this repository's graph is 70,000 nodes and
+/// 290,000 edges. The rows are written straight to the output text; a caller
+/// that wants a `Value` gets one from [`rows_as_values`].
+///
+/// Fields are declared in alphabetical order, here and in the other rows,
+/// because that is the order a `Value` serializes in and the artifact's bytes
+/// are pinned. `typed_rows_serialize_as_their_values_do` holds them to it.
+#[derive(Serialize)]
+struct GraphNodeRow<'a> {
+    area: Rc<str>,
+    community: &'a str,
+    end_line: u32,
+    exported: bool,
+    extras: NodeExtras<'a>,
+    id: Cow<'a, str>,
+    kind: &'static str,
+    language: &'a str,
+    line: u32,
+    name: Cow<'a, str>,
+    path: &'a str,
+}
+
+/// `GraphNodeRow::extras`: a key is present only on the kind of node that has
+/// the fact, and absent, never null, everywhere else.
+#[derive(Default, Serialize)]
+struct NodeExtras<'a> {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    contract: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    contract_path: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    framework: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    line_resolution: Option<&'static str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    liveness: Option<&'static str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    liveness_reason: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    middleware: Option<Vec<MiddlewareRow<'a>>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    qualname: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    route: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    synthetic: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    verb: Option<&'a str>,
+}
+
+#[derive(Serialize)]
+struct MiddlewareRow<'a> {
+    expression: &'a str,
+    name: &'a str,
+    qualifier: Option<&'a str>,
+    scope: &'static str,
+}
+
+/// One row of `edges`.
+#[derive(Serialize)]
+struct GraphEdgeRow<'a> {
+    confidence: &'static str,
+    extras: EmptyObject,
+    kind: &'static str,
+    /// Not derivable: `generation_edges` persists no reason text. Python's own
+    /// `compact` export tier blanks this field for the same reason, so "" is a
+    /// value consumers already handle.
+    reason: &'static str,
+    /// What the confidence rests on: the resolver's evidence tier
+    /// (`ResolutionKind::label`).
+    resolution: &'static str,
+    /// Whether that tier was resolved in this process, read back from the
+    /// store's column, or reconstructed from a generation that predates it. ""
+    /// only on an edge built by hand with no evidence at all.
+    resolution_source: &'static str,
+    source: &'a str,
+    target: &'a str,
+}
+
+/// `{}`.
+#[derive(Serialize)]
+struct EmptyObject {}
+
+fn rows_as_values<T: Serialize>(rows: Vec<T>) -> Vec<Value> {
+    rows.into_iter()
+        .map(|row| serde_json::to_value(row).expect("a graph row has string keys and no floats"))
+        .collect()
+}
+
+/// The code graph before it is text: the two large arrays as typed rows, and
+/// every other top-level field as the value it is.
+struct CodeGraphDocument<'a> {
+    nodes: Vec<GraphNodeRow<'a>>,
+    edges: Vec<GraphEdgeRow<'a>>,
+    fields: Map<String, Value>,
+}
+
+impl CodeGraphDocument<'_> {
+    fn into_value(self) -> Value {
+        let mut object = self.fields;
+        object.insert("nodes".to_string(), rows_as_values(self.nodes).into());
+        object.insert("edges".to_string(), rows_as_values(self.edges).into());
+        Value::Object(object)
+    }
+}
+
+/// As [`CodeGraphDocument::into_value`] would serialize, without building it.
+impl Serialize for CodeGraphDocument<'_> {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        let mut keys: Vec<&str> = self.fields.keys().map(String::as_str).collect();
+        keys.extend(["nodes", "edges"]);
+        keys.sort_unstable();
+        let mut map = serializer.serialize_map(Some(keys.len()))?;
+        for key in keys {
+            match key {
+                "nodes" => map.serialize_entry(key, &self.nodes)?,
+                "edges" => map.serialize_entry(key, &self.edges)?,
+                _ => map.serialize_entry(key, &self.fields[key])?,
+            }
+        }
+        map.end()
+    }
 }
 
 /// `nodes` and `edges` as the artifact emits them, and nothing else.
@@ -621,17 +757,17 @@ pub fn build_graph_core_value(
     let core = graph_core(extractions, analysis, edges, repo_root);
     json!({
         "schema_version": CODE_GRAPH_SCHEMA_VERSION,
-        "nodes": core.nodes,
-        "edges": core.edges,
+        "nodes": rows_as_values(core.nodes),
+        "edges": rows_as_values(core.edges),
     })
 }
 
-fn graph_core(
-    extractions: &[Extraction],
-    analysis: &AnalysisSummary,
-    edges: &[ResolvedEdge],
+fn graph_core<'a>(
+    extractions: &'a [Extraction],
+    analysis: &'a AnalysisSummary,
+    edges: &'a [ResolvedEdge],
     repo_root: Option<&str>,
-) -> GraphCore {
+) -> GraphCore<'a> {
     let mut provenance = GraphProvenance::default();
     // One owner for "which files contributed no call edges", shared with
     // `analyze_liveness`, which caps dead-code confidence from the same two
@@ -646,7 +782,7 @@ fn graph_core(
     let mut ordered: Vec<&Extraction> = extractions.iter().collect();
     ordered.sort_by(|left, right| left.file_path.cmp(&right.file_path));
 
-    let mut nodes: Vec<Value> = Vec::new();
+    let mut nodes: Vec<GraphNodeRow<'a>> = Vec::new();
     let mut node_index: BTreeMap<String, (u32, &'static str)> = BTreeMap::new();
 
     for ext in &ordered {
@@ -663,7 +799,7 @@ fn graph_core(
         if lines.is_none() {
             provenance.files_without_readable_source += 1;
         }
-        let area = file_area(&ext.file_path);
+        let area: Rc<str> = file_area(&ext.file_path).into();
         let community = communities
             .get(ext.file_path.as_str())
             .copied()
@@ -694,7 +830,7 @@ fn graph_core(
                 continue;
             }
 
-            let mut extras = Map::new();
+            let mut extras = NodeExtras::default();
             // A file node has no declaration line; Python emits 0/0 for one and
             // that is a fact about files, not an unknown.
             let (line, end_line) = if symbol.kind == SymbolKind::File {
@@ -705,35 +841,22 @@ fn graph_core(
                     None => {
                         // The span is bytes; without the file there is no line.
                         // Say so rather than reporting the top of the file.
-                        extras.insert(
-                            "line_resolution".to_string(),
-                            Value::String(
-                                "unavailable: source file could not be read from the \
-                                 indexed repository root"
-                                    .to_string(),
-                            ),
-                        );
+                        extras.line_resolution = Some(LINE_UNAVAILABLE);
                         (0, 0)
                     }
                 }
             };
 
             if symbol.kind != SymbolKind::File {
-                extras.insert(
-                    "qualname".to_string(),
-                    Value::String(relative_qualname(symbol, &ext.file_path)),
-                );
+                extras.qualname = Some(relative_qualname(symbol, &ext.file_path));
             } else {
                 // In `extras` rather than as a top-level node key: `GraphNode`
                 // in `schema.py` is a pydantic model and `extras` is its
                 // free-form map, so this is additive for every consumer that
                 // predates it. A symbol node carries no liveness — the
                 // question is about files.
-                extras.insert(
-                    "liveness".to_string(),
-                    Value::String(liveness.label().to_string()),
-                );
-                let why = match &liveness {
+                extras.liveness = Some(liveness.label());
+                extras.liveness_reason = match &liveness {
                     devmap_extract::model::FileLiveness::NotCode { reason } => {
                         Some((*reason).to_string())
                     }
@@ -742,26 +865,23 @@ fn graph_core(
                     }
                     devmap_extract::model::FileLiveness::Candidate => None,
                 };
-                if let Some(why) = why {
-                    extras.insert("liveness_reason".to_string(), Value::String(why));
-                }
             }
 
             let kind = node_kind_label(symbol.kind);
             node_index.insert(symbol.qualified_name.clone(), (line, kind));
-            nodes.push(json!({
-                "id": symbol.qualified_name,
-                "kind": kind,
-                "path": ext.file_path,
-                "name": symbol.name,
-                "line": line,
-                "end_line": end_line,
-                "area": area,
-                "language": ext.language,
-                "exported": symbol.is_exported,
-                "community": community,
-                "extras": Value::Object(extras),
-            }));
+            nodes.push(GraphNodeRow {
+                id: Cow::Borrowed(&symbol.qualified_name),
+                kind,
+                path: &ext.file_path,
+                name: Cow::Borrowed(&symbol.name),
+                line,
+                end_line,
+                area: Rc::clone(&area),
+                language: &ext.language,
+                exported: symbol.is_exported,
+                community,
+                extras,
+            });
         }
 
         // Route nodes.
@@ -784,18 +904,11 @@ fn graph_core(
                 continue;
             }
 
-            let mut extras = Map::new();
+            let mut extras = NodeExtras::default();
             let (line, end_line) = match &lines {
                 Some(lines) => byte_span_to_line_range_in(lines, &route.span),
                 None => {
-                    extras.insert(
-                        "line_resolution".to_string(),
-                        Value::String(
-                            "unavailable: source file could not be read from the \
-                             indexed repository root"
-                                .to_string(),
-                        ),
-                    );
+                    extras.line_resolution = Some(LINE_UNAVAILABLE);
                     (0, 0)
                 }
             };
@@ -804,58 +917,45 @@ fn graph_core(
             // method — a Flask `@app.route` with no `methods=` — which
             // consumers already read as "matches any verb" rather than as a
             // missing value.
-            extras.insert(
-                "route".to_string(),
-                Value::String(route.path_pattern.clone()),
-            );
-            extras.insert("verb".to_string(), Value::String(route.http_method.clone()));
-            extras.insert(
-                "framework".to_string(),
-                Value::String(route.framework.clone()),
-            );
+            extras.route = Some(&route.path_pattern);
+            extras.verb = Some(&route.http_method);
+            extras.framework = Some(&route.framework);
             // The middleware as declared, including entries that name no
             // symbol and so have no `registers` edge — an inline arrow
             // function is still middleware the route runs. The key is absent
             // when no producer ran for this route, which is the one signal a
             // consumer has that "unknown" is not "none".
-            if let Some(middleware) = &route.middleware {
-                extras.insert(
-                    "middleware".to_string(),
-                    Value::Array(
-                        middleware
-                            .iter()
-                            .map(|entry| {
-                                json!({
-                                    "name": entry.name,
-                                    "qualifier": entry.qualifier,
-                                    "expression": entry.expression,
-                                    "scope": entry.scope.label(),
-                                })
-                            })
-                            .collect(),
-                    ),
-                );
-            }
+            extras.middleware = route.middleware.as_ref().map(|middleware| {
+                middleware
+                    .iter()
+                    .map(|entry| MiddlewareRow {
+                        name: &entry.name,
+                        qualifier: entry.qualifier.as_deref(),
+                        expression: &entry.expression,
+                        scope: entry.scope.label(),
+                    })
+                    .collect()
+            });
 
             let kind = node_kind_label(SymbolKind::Route);
             node_index.insert(id.clone(), (line, kind));
             provenance.route_nodes += 1;
-            nodes.push(json!({
-                "id": id,
-                "kind": kind,
-                "path": ext.file_path,
-                "name": format!("{} {}", route.http_method, route.path_pattern),
-                "line": line,
-                "end_line": end_line,
-                "area": area,
-                "language": ext.language,
+            nodes.push(GraphNodeRow {
+                id: Cow::Owned(id),
+                kind,
+                path: &ext.file_path,
+                name: Cow::Owned(format!("{} {}", route.http_method, route.path_pattern)),
+                line,
+                end_line,
+                area: Rc::clone(&area),
+                language: &ext.language,
                 // An HTTP route is reached from outside the program by
                 // definition; there is no module boundary for it to be
                 // private to.
-                "exported": true,
-                "community": community,
-                "extras": Value::Object(extras),
-            }));
+                exported: true,
+                community,
+                extras,
+            });
         }
     }
 
@@ -888,35 +988,30 @@ fn graph_core(
             let community = communities.get(contract_id).copied().unwrap_or_default();
             let language = contract_language(rel_path);
             let kind = node_kind_label(SymbolKind::Interface);
-            let mut extras = Map::new();
-            extras.insert("contract".to_string(), Value::Bool(true));
-            extras.insert("synthetic".to_string(), Value::Bool(true));
-            extras.insert(
-                "contract_path".to_string(),
-                Value::String(rel_path.to_string()),
-            );
+            let extras = NodeExtras {
+                contract: Some(true),
+                synthetic: Some(true),
+                contract_path: Some(rel_path),
+                ..NodeExtras::default()
+            };
             node_index.insert(contract_id.to_string(), (0, kind));
             provenance.contract_nodes += 1;
-            nodes.push(json!({
-                "id": contract_id,
-                "kind": kind,
-                "path": rel_path,
-                "name": name,
-                "line": 0,
-                "end_line": 0,
-                "area": area,
-                "language": language,
-                "exported": true,
-                "community": community,
-                "extras": Value::Object(extras),
-            }));
+            nodes.push(GraphNodeRow {
+                id: Cow::Borrowed(contract_id),
+                kind,
+                path: rel_path,
+                name: Cow::Borrowed(name),
+                line: 0,
+                end_line: 0,
+                area: area.into(),
+                language,
+                exported: true,
+                community,
+                extras,
+            });
         }
         // Keep `nodes` in sorted `id` order (pinned by artifact ordering tests).
-        nodes.sort_by(|left, right| {
-            let l = left.get("id").and_then(Value::as_str).unwrap_or("");
-            let r = right.get("id").and_then(Value::as_str).unwrap_or("");
-            l.cmp(r)
-        });
+        nodes.sort_by(|left, right| left.id.cmp(&right.id));
     }
 
     // (source, target, kind, confidence, resolution, resolution_source) —
@@ -957,7 +1052,7 @@ fn graph_core(
     });
     provenance.duplicate_edges_dropped = before_dedup - edge_keys.len();
 
-    let mut edge_values: Vec<Value> = Vec::with_capacity(edge_keys.len());
+    let mut edge_rows: Vec<GraphEdgeRow<'a>> = Vec::with_capacity(edge_keys.len());
     // Sorted, so the count is a function of the identities and not of edge
     // order, and so a future emitter can list them without a second pass.
     let mut missing_endpoints: BTreeSet<&str> = BTreeSet::new();
@@ -973,31 +1068,23 @@ fn graph_core(
         if target_missing {
             missing_endpoints.insert(target);
         }
-        edge_values.push(json!({
-            "source": source,
-            "target": target,
-            "kind": kind,
-            "confidence": confidence,
-            // Not derivable: `generation_edges` persists no reason text.
-            // Python's own `compact` export tier blanks this field for the
-            // same reason, so "" is a value consumers already handle.
-            "reason": "",
-            // What the confidence rests on — the resolver's evidence tier
-            // (`ResolutionKind::label`) — and whether that tier was resolved
-            // in this process, read back from the store's column, or
-            // reconstructed from a generation that predates it. "" only on
-            // an edge built by hand with no evidence at all.
-            "resolution": resolution,
-            "resolution_source": resolution_source,
-            "extras": {},
-        }));
+        edge_rows.push(GraphEdgeRow {
+            source,
+            target,
+            kind,
+            confidence,
+            reason: "",
+            resolution,
+            resolution_source,
+            extras: EmptyObject {},
+        });
     }
 
     provenance.distinct_edge_endpoints_without_node = missing_endpoints.len();
 
     GraphCore {
         nodes,
-        edges: edge_values,
+        edges: edge_rows,
         node_index,
         provenance,
     }
@@ -1033,13 +1120,24 @@ pub fn build_code_graph_value(
     freshness: &FreshnessInfo,
     repo_root: Option<&str>,
 ) -> anyhow::Result<Value> {
+    Ok(code_graph_document(extractions, analysis, edges, freshness, repo_root, None)?.into_value())
+}
+
+fn code_graph_document<'a>(
+    extractions: &'a [Extraction],
+    analysis: &'a AnalysisSummary,
+    edges: &'a [ResolvedEdge],
+    freshness: &FreshnessInfo,
+    repo_root: Option<&str>,
+    inventory_capped_from: Option<usize>,
+) -> anyhow::Result<CodeGraphDocument<'a>> {
     if freshness.generation_id == 0 {
         anyhow::bail!("code graph unavailable: no committed generation (build a generation first)");
     }
 
     let GraphCore {
         nodes,
-        edges: edge_values,
+        edges: edge_rows,
         node_index,
         mut provenance,
     } = graph_core(extractions, analysis, edges, repo_root);
@@ -1208,10 +1306,8 @@ pub fn build_code_graph_value(
     let symbol_sizes = devmap_analyze::symbol_sizes_from_extractions(extractions);
     let intel = artifact_graph_intel(edges, repo_root, &known_files, &symbol_sizes);
 
-    let payload = json!({
+    let mut fields = json!({
         "schema_version": CODE_GRAPH_SCHEMA_VERSION,
-        "nodes": nodes,
-        "edges": edge_values,
         "dead_code": dead_code,
         // One finding per abandoned cycle, beside the per-symbol list rather
         // than inside it: a 40-symbol dead subsystem is one thing a reader acts
@@ -1379,7 +1475,22 @@ pub fn build_code_graph_value(
     // Indentation was therefore 23.3% of the file (27.30 MB → 20.94 MB
     // measured) spent on whitespace no reader sees, paid again on every write,
     // every read, and every byte of disk churn the watcher causes.
-    Ok(payload)
+    if let (Some(capped_from), Some(rust_meta)) = (
+        inventory_capped_from,
+        fields
+            .pointer_mut("/meta/devmap_rust")
+            .and_then(Value::as_object_mut),
+    ) {
+        rust_meta.insert("inventory_capped_from".to_string(), json!(capped_from));
+    }
+    let Value::Object(fields) = fields else {
+        unreachable!("an object literal")
+    };
+    Ok(CodeGraphDocument {
+        nodes,
+        edges: edge_rows,
+        fields,
+    })
 }
 
 /// Verbose encoding: the artifact eleven Python consumers under
@@ -1447,17 +1558,16 @@ pub fn generate_code_graph_encodings_with_inventory_cap(
     want_compact: bool,
     inventory_capped_from: Option<usize>,
 ) -> anyhow::Result<(String, Option<String>)> {
-    let mut payload = build_code_graph_value(extractions, analysis, edges, freshness, repo_root)?;
-    if let Some(capped_from) = inventory_capped_from {
-        if let Some(rust_meta) = payload
-            .pointer_mut("/meta/devmap_rust")
-            .and_then(Value::as_object_mut)
-        {
-            rust_meta.insert("inventory_capped_from".to_string(), json!(capped_from));
-        }
-    }
+    let document = code_graph_document(
+        extractions,
+        analysis,
+        edges,
+        freshness,
+        repo_root,
+        inventory_capped_from,
+    )?;
     let verbose = bound_code_graph_json(
-        serde_json::to_string(&payload)?,
+        serde_json::to_string(&document)?,
         freshness,
         CODE_GRAPH_EXPORT_MAX_BYTES,
     );
@@ -1465,7 +1575,9 @@ pub fn generate_code_graph_encodings_with_inventory_cap(
     // compact form would only hide the same refusal behind a smaller file that
     // still cannot reconstruct the graph a host needs.
     let compact = if want_compact && !code_graph_json_is_export_stub(&verbose) {
-        Some(serde_json::to_string(&encode_compact(&payload)?)?)
+        Some(serde_json::to_string(&encode_compact(
+            &document.into_value(),
+        )?)?)
     } else {
         None
     };
@@ -1487,16 +1599,10 @@ fn bound_code_graph_json(json: String, freshness: &FreshnessInfo, limit: u64) ->
 
 /// Whether [`bound_code_graph_json`] replaced the full model with a stub.
 pub fn code_graph_json_is_export_stub(json: &str) -> bool {
-    serde_json::from_str::<Value>(json)
-        .ok()
-        .and_then(|value| {
-            value
-                .get("meta")
-                .and_then(|meta| meta.get("graph_export_incomplete_reason"))
-                .and_then(Value::as_str)
-                .map(|reason| reason.starts_with("oversized:"))
-        })
-        .unwrap_or(false)
+    matches!(
+        string_at(json, "/meta/graph_export_incomplete_reason"),
+        Ok(Some(reason)) if reason.starts_with("oversized:")
+    )
 }
 
 /// Explicit size-capped stub for an export that would exceed the host ceiling.
@@ -1930,6 +2036,54 @@ mod tests {
 
     fn tmp_graph(contents: &str) -> std::path::PathBuf {
         tmp_artifact_file("devmap-code-graph", "code_graph.json", contents)
+    }
+
+    /// The typed rows and the document write what the `Value` of the same graph
+    /// writes: keys in sorted order, absent extras absent.
+    #[test]
+    fn typed_rows_serialize_as_their_values_do() {
+        let extractions = vec![
+            devmap_extract::extract_file(
+                "server.js",
+                "const app = require('express')();\nfunction guard(a, b, c) { c(); }\n\
+                 app.get('/items', guard, (req, res) => res.json([]));\n",
+            ),
+            devmap_extract::extract_file("README.md", "# T\n"),
+        ];
+        let mut resolver = devmap_resolve::Resolver::new();
+        resolver.index_extractions(&extractions);
+        let mut edges = resolver.resolve_all(&extractions).unwrap().edges;
+        let mut contract = edges[0].clone();
+        contract.target_file = "contract:api/items.schema.json".to_string();
+        contract.target_symbol = contract.target_file.clone();
+        contract.evidence = None;
+        edges.push(contract);
+        let analysis = empty_analysis();
+        for capped_from in [None, Some(9)] {
+            let document = code_graph_document(
+                &extractions,
+                &analysis,
+                &edges,
+                &freshness(),
+                None,
+                capped_from,
+            )
+            .unwrap();
+            let written = serde_json::to_string(&document).unwrap();
+            for present in [
+                "\"middleware\":[{",
+                "\"contract\":true",
+                "\"liveness_reason\"",
+            ] {
+                assert!(written.contains(present), "{present}: {written}");
+            }
+            assert_eq!(
+                written.contains("\"inventory_capped_from\":9"),
+                capped_from.is_some()
+            );
+            let value = document.into_value();
+            assert_eq!(written, serde_json::to_string(&value).unwrap());
+        }
     }
 
     /// The keys the Python `CodeGraph` model declares, all of them, exactly.

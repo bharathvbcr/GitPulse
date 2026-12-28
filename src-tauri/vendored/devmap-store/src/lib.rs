@@ -3,6 +3,7 @@ include!("../../testsupport/scratch.rs");
 
 pub mod architecture;
 pub mod ask_fts;
+pub(crate) mod attribution_chunks;
 pub mod coverage;
 pub mod csr;
 pub mod db;
@@ -46,10 +47,11 @@ pub use delta::{
 
 pub use coverage::{
     add_manifest_refusals, discovery_refusals, excluded_by_policy_inventory, over_limit_inventory,
-    refusal_inventory, CoverageGapCategorySummary, CoverageGapPathEntry, CoverageGapRow,
-    CoverageGapSample, CoverageGapSummary, CoverageGaps, DiscoveryInventory, DiscoveryRefusal,
-    OverLimitGapEntry, PartialParseGap, COVERAGE_GAP_SAMPLE, GAP_DISCOVERY_REFUSED,
-    GAP_EXCLUDED_BY_POLICY, GAP_OVER_LIMIT, GAP_RESOLUTION_BUDGET,
+    refusal_inventory, unindexed_manifest_inventory, CoverageGapCategorySummary,
+    CoverageGapPathEntry, CoverageGapRow, CoverageGapSample, CoverageGapSummary, CoverageGaps,
+    DiscoveryInventory, DiscoveryRefusal, OverLimitGapEntry, PartialParseGap, COVERAGE_GAP_SAMPLE,
+    GAP_DISCOVERY_REFUSED, GAP_EXCLUDED_BY_POLICY, GAP_OVER_LIMIT, GAP_RESOLUTION_BUDGET,
+    GAP_UNINDEXED_MANIFEST,
 };
 pub use csr::{
     AtomicGraphHandle, CsrFileChanged, CsrGraphReader, CsrGraphWriter, CsrHashEntry,
@@ -80,7 +82,8 @@ pub use db::{count_query_reads, interruption, QueryReadCounts};
 #[cfg(feature = "parse")]
 pub use db::{
     encode_resolver_snapshot_zst, encode_resolver_snapshot_zst_to_temp_file, encode_seam_state_zst,
-    serialize_delta_limits_json, serialize_delta_usage_json, store_names_its_resolver_snapshot,
+    release_freed_heap_pages, serialize_delta_limits_json, serialize_delta_usage_json,
+    store_names_its_resolver_snapshot,
 };
 pub use devmap_analyze::ResolutionRate;
 pub use edge_index::{

@@ -4,6 +4,11 @@
 
 Newest first. Each re-check adds an entry, including one that changed nothing.
 
+## 2026-12-26: import reads GitHub Desktop
+
+- Waylode's import also lists GitHub Desktop's repositories. "Import from other tools" stays ✅ †; its note names the sixth source.
+- P2 stays open for Tower, Fork, Sublime Merge, Conductor, T3 Code and Orca.
+
 ## 2026-12-25: import opens several repositories
 
 - Waylode's "Import from other tools" goes from ◐ to ✅, with a † until it is in a release. It opens the chosen repositories together and keeps their groups as workspaces. The other products were rated ✅ for importing one kind of thing, so the same test applies.

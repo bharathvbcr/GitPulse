@@ -149,7 +149,7 @@ impl LangFamily {
     }
 
     /// Deterministic lowercase scope identifier used as `scope_id` for
-    /// `scope_kind = 'lang'` rows in `generation_scoped_attribution_buckets`.
+    /// the store's `Lang` attribution buckets.
     pub fn scope_id(self) -> &'static str {
         match self {
             LangFamily::Python => "python",

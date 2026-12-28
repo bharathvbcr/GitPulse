@@ -1656,6 +1656,9 @@ impl Store {
         let effective_policy_rule_set: Option<&str> =
             policy_rule_set.or(prev_policy_rule_set.as_deref());
 
+        // Before the insert, so the pages the superseded list frees hold the new
+        // document instead of growing the file.
+        Self::drop_dead_lists_before(&tx, i64::MAX)?;
         tx.execute(
             "INSERT INTO generations (created_at, head_sha, analysis_json, repo_root, policy_rule_set)
              VALUES (?1, ?2, ?3, ?4, ?5)",
@@ -2079,7 +2082,7 @@ impl Store {
             && !files_membership_changed
             && fresh.len() <= 64
         {
-            compare_fresh_against_prev(&tx, &fresh, &open_rows, &path_ids)?
+            compare_fresh_against_prev(&tx, prev_gen, &fresh, &open_rows, &path_ids)?
         } else {
             FreshComparison::all_changed()
         };
@@ -2796,7 +2799,7 @@ impl Store {
             if !full_rewrite {
                 let mut stmt = tx.prepare(
                     "SELECT gap, path, reason FROM generation_coverage_gaps
-                     WHERE generation_id = ?1 AND gap NOT IN (?2, ?3, ?4, ?5)",
+                     WHERE generation_id = ?1 AND gap NOT IN (?2, ?3, ?4, ?5, ?6)",
                 )?;
                 let rows = stmt.query_map(
                     params![
@@ -2805,7 +2808,9 @@ impl Store {
                         crate::coverage::GAP_OVER_LIMIT,
                         // Re-derived from this write's own resolution below.
                         crate::coverage::GAP_RESOLUTION_BUDGET,
-                        crate::coverage::GAP_EXCLUDED_BY_POLICY
+                        crate::coverage::GAP_EXCLUDED_BY_POLICY,
+                        // Whole from the caller's manifest pass, or absent.
+                        crate::coverage::GAP_UNINDEXED_MANIFEST
                     ],
                     |row| {
                         Ok((
@@ -2911,6 +2916,15 @@ impl Store {
         for row in opts.over_limit.iter().flatten() {
             gap_rows.push((
                 crate::coverage::GAP_OVER_LIMIT.to_string(),
+                row.path.clone(),
+                row.reason.clone(),
+            ));
+        }
+        // Never carried forward: a writer that did not read the manifests
+        // cannot vouch for what they held.
+        for row in opts.unindexed_manifests.iter().flatten() {
+            gap_rows.push((
+                crate::coverage::GAP_UNINDEXED_MANIFEST.to_string(),
                 row.path.clone(),
                 row.reason.clone(),
             ));
@@ -4161,61 +4175,26 @@ impl Store {
 
         {
             let _dead_charge = charge(&mut spent.dead);
-            let mut carried_dead = false;
-            if scope_by_digest
-                && !edges_changed
-                && !unresolved_changed
-                && !files_membership_changed
-                && fresh_cmp.dead_inputs_unchanged
-                && coverage_gaps_unchanged
-                && packages_unchanged
-            {
-                if let Some(prev) = prev_gen {
-                    if dead_symbols_match_prev(&tx, prev, &analysis.dead_symbols)? {
-                        tx.execute(
-                            "INSERT INTO generation_dead_symbols
-                             (generation_id, ordinal, file_path, symbol_name, confidence, is_exempt,
-                              exemption_reason, evidence_sites, evidence_path, evidence_byte,
-                              test_reachability, test_caller_count)
-                             SELECT ?1, ordinal, file_path, symbol_name, confidence, is_exempt,
-                                    exemption_reason, evidence_sites, evidence_path, evidence_byte,
-                                    test_reachability, test_caller_count
-                               FROM generation_dead_symbols WHERE generation_id = ?2",
-                            params![gen_id, prev],
-                        )?;
-                        fast_path_stats.dead_symbols_carried = true;
-                        carried_dead = true;
-                    }
-                }
-            }
-            if !carried_dead {
-                let mut insert_dead = tx.prepare_cached(
-                    "INSERT INTO generation_dead_symbols
-                     (generation_id, ordinal, file_path, symbol_name, confidence, is_exempt,
-                      exemption_reason, evidence_sites, evidence_path, evidence_byte,
-                      test_reachability, test_caller_count)
-                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
+            // The same list is the same rows: this generation points at them.
+            let kept_list = match prev_gen {
+                Some(prev) => dead_symbols_match_prev(&tx, prev, &analysis.dead_symbols)?,
+                None => false,
+            };
+            if kept_list {
+                tx.execute(
+                    "INSERT INTO dead_lists (generation_id, list_id)
+                     SELECT ?1, list_id FROM dead_lists WHERE generation_id = ?2",
+                    params![gen_id, prev_gen],
                 )?;
-                for (ordinal, dead) in analysis.dead_symbols.iter().enumerate() {
-                    let ordinal = u32::try_from(ordinal).map_err(|_| {
-                        refusal("dead-symbol row count exceeds SQLite generation ordinal capacity")
-                    })?;
-                    let evidence = dead.evidence.as_ref();
-                    insert_dead.execute(params![
-                        gen_id,
-                        ordinal,
-                        dead.file_path,
-                        dead.symbol_name,
-                        confidence_millis(dead.confidence) as f64 / 1000.0,
-                        dead.is_exempt as i32,
-                        dead.exemption_reason,
-                        evidence.map(|evidence| evidence.sites),
-                        evidence.and_then(|evidence| evidence.first_path.as_deref()),
-                        evidence.and_then(|evidence| evidence.first_byte),
-                        dead.test_reachability.map(|r| r.as_str()),
-                        dead.test_caller_count,
-                    ])?;
-                }
+                fast_path_stats.dead_symbols_carried = scope_by_digest
+                    && !edges_changed
+                    && !unresolved_changed
+                    && !files_membership_changed
+                    && fresh_cmp.dead_inputs_unchanged
+                    && coverage_gaps_unchanged
+                    && packages_unchanged;
+            } else {
+                insert_dead_list(&tx, &mut path_ids, gen_id, &analysis.dead_symbols)?;
             }
         }
 
@@ -4865,14 +4844,8 @@ impl Store {
                                 &prev_blob, prev, gen_id,
                             )
                         {
-                            tx.execute(
-                                "INSERT OR REPLACE INTO generation_scoped_attribution_buckets
-                                 (generation_id, scope_kind, scope_id, callee_name, sites_json, overflow_count)
-                                 SELECT ?1, scope_kind, scope_id, callee_name, sites_json, overflow_count
-                                   FROM generation_scoped_attribution_buckets
-                                  WHERE generation_id = ?2",
-                                params![gen_id, prev],
-                            )?;
+                            // The attribution runs are on validity ranges and stay
+                            // open: carrying them forward writes nothing.
                             tx.execute(
                                 "INSERT OR REPLACE INTO generation_summary_snapshots
                                  (generation_id, format_version, snapshot_blob)
@@ -4895,6 +4868,8 @@ impl Store {
             let mut live_file_inputs_opt: Option<Vec<crate::summary_snapshot::SummaryFileInput>> =
                 None;
             if !carried_summary_snapshot {
+                let mut attribution =
+                    crate::attribution_chunks::AttributionWriter::new(&tx, gen_id)?;
                 let (live_file_inputs, live_symbol_names) = if extractions_cover_all {
                     let mut files = Vec::with_capacity(member_files.len());
                     let mut sym_names = std::collections::BTreeSet::new();
@@ -5068,32 +5043,12 @@ impl Store {
                             live_file_inputs,
                             live_symbol_names.clone(),
                         );
-                    let mut insert_bucket = tx.prepare(
-                        "INSERT OR REPLACE INTO generation_scoped_attribution_buckets
-                         (generation_id, scope_kind, scope_id, callee_name, sites_json, overflow_count)
-                         VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
-                    )?;
                     let mut sql_err: Option<rusqlite::Error> = None;
                     let stream_res = streamed_unresolved.for_each_chunk(|chunk| {
                         let file_buckets = scoped_builder.push_chunk(&chunk);
-                        for (key, bucket) in &file_buckets {
-                            let sites_json =
-                                serde_json::to_string(&bucket.sites).map_err(|err| {
-                                    format!(
-                                        "could not encode scoped attribution bucket sites: {err}"
-                                    )
-                                })?;
-                            if let Err(err) = insert_bucket.execute(params![
-                                gen_id,
-                                key.scope_kind.as_str(),
-                                key.scope_id,
-                                key.callee_name,
-                                sites_json,
-                                i64::from(bucket.overflow_count),
-                            ]) {
-                                sql_err = Some(err);
-                                return Err("sqlite scoped bucket insert error".to_string());
-                            }
+                        if let Err(err) = attribution.write(&file_buckets) {
+                            sql_err = Some(err);
+                            return Err("sqlite scoped bucket insert error".to_string());
                         }
                         drop(file_buckets);
                         for u in &chunk {
@@ -5114,23 +5069,9 @@ impl Store {
                     }
                     stream_res.map_err(refusal)?;
                     let outer_buckets = scoped_builder.finish();
-                    for (key, bucket) in &outer_buckets {
-                        let sites_json = serde_json::to_string(&bucket.sites).map_err(|err| {
-                            refusal(format!(
-                                "could not encode scoped attribution bucket sites: {err}"
-                            ))
-                        })?;
-                        insert_bucket.execute(params![
-                            gen_id,
-                            key.scope_kind.as_str(),
-                            key.scope_id,
-                            key.callee_name,
-                            sites_json,
-                            i64::from(bucket.overflow_count),
-                        ])?;
-                    }
+                    attribution.write(&outer_buckets)?;
                     drop(outer_buckets);
-                    drop(insert_bucket);
+                    attribution.finish()?;
                     drop(live_sym_refs);
                     drop(live_symbol_names);
 
@@ -5164,29 +5105,8 @@ impl Store {
                             opts.package_manifests.as_ref(),
                         )
                     };
-                    if !scoped_buckets.is_empty() {
-                        let mut insert_bucket = tx.prepare(
-                            "INSERT OR REPLACE INTO generation_scoped_attribution_buckets
-                             (generation_id, scope_kind, scope_id, callee_name, sites_json, overflow_count)
-                             VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
-                        )?;
-                        for (key, bucket) in &scoped_buckets {
-                            let sites_json =
-                                serde_json::to_string(&bucket.sites).map_err(|err| {
-                                    refusal(format!(
-                                        "scoped attribution sites serialization failed: {err}"
-                                    ))
-                                })?;
-                            insert_bucket.execute(params![
-                                gen_id,
-                                key.scope_kind.as_str(),
-                                key.scope_id,
-                                key.callee_name,
-                                sites_json,
-                                i64::from(bucket.overflow_count),
-                            ])?;
-                        }
-                    }
+                    attribution.write(&scoped_buckets)?;
+                    attribution.finish()?;
                     let unresolved_inputs: Vec<
                         crate::summary_snapshot::SummaryUnresolvedInput<'_>,
                     > = if scoped_resolution_slice {
@@ -6475,6 +6395,7 @@ impl FreshComparison {
 #[cfg(feature = "parse")]
 fn compare_fresh_against_prev(
     tx: &rusqlite::Transaction<'_>,
+    prev_gen: Option<u32>,
     fresh: &[&Extraction],
     open_rows: &std::collections::HashMap<u32, (i64, i64)>,
     path_ids: &std::collections::HashMap<String, u32>,
@@ -6491,6 +6412,10 @@ fn compare_fresh_against_prev(
         "SELECT language, engine_json, parse_outcome_json, entry_wiring_json
            FROM file_payloads WHERE payload_id = ?1",
     )?;
+    let mut entry_point_stmt = tx.prepare_cached(
+        "SELECT is_entry_point FROM generation_file_subsystems
+          WHERE generation_id = ?1 AND file_id = ?2",
+    )?;
     let mut nodes_stmt = tx.prepare_cached(
         "SELECT name, qualified_name, kind, span_start, span_end, is_exported, body_nodes
            FROM payload_nodes WHERE payload_id = ?1",
@@ -6503,6 +6428,14 @@ fn compare_fresh_against_prev(
         let Some(&(_, old_pid)) = open_rows.get(&file_id) else {
             return Ok(FreshComparison::all_changed());
         };
+        // Which wiring makes a file an entry point of its subsystem is wider
+        // than the entry wiring the payload carries, so the flag itself is read.
+        let was_entry_point: Option<bool> = entry_point_stmt
+            .query_row(params![prev_gen, file_id], |row| row.get(0))
+            .optional()?;
+        if was_entry_point != Some(crate::architecture::is_entry_point_extraction(ext)) {
+            arch_inputs_unchanged = false;
+        }
         let new_pid: Option<i64> = cur_payload_stmt
             .query_row(params![file_id], |row| row.get(0))
             .optional()?;
@@ -6741,6 +6674,67 @@ fn packages_match_prev(
     Ok(prev_deps == cur_deps)
 }
 
+/// Write `dead_symbols` as `generation`'s own list.
+#[cfg(feature = "parse")]
+fn insert_dead_list(
+    tx: &rusqlite::Transaction<'_>,
+    path_ids: &mut std::collections::HashMap<String, u32>,
+    generation: u32,
+    dead_symbols: &[devmap_analyze::model::DeadSymbolReport],
+) -> Result<()> {
+    if dead_symbols.is_empty() {
+        return Ok(());
+    }
+    tx.execute(
+        "INSERT INTO dead_lists (generation_id, list_id) VALUES (?1, ?1)",
+        params![generation],
+    )?;
+    let mut labels: std::collections::HashMap<Box<str>, i64> = tx
+        .prepare("SELECT text, id FROM dead_labels")?
+        .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?
+        .collect::<Result<_>>()?;
+    let mut insert_label = tx.prepare("INSERT INTO dead_labels (text) VALUES (?1)")?;
+    let mut label = |text: Option<&str>| -> Result<Option<i64>> {
+        let Some(text) = text else {
+            return Ok(None);
+        };
+        if let Some(id) = labels.get(text) {
+            return Ok(Some(*id));
+        }
+        let id = insert_label.insert(params![text])?;
+        labels.insert(Box::from(text), id);
+        Ok(Some(id))
+    };
+    let mut insert = tx.prepare(
+        "INSERT INTO dead_reports
+         (list_id, ordinal, file_id, symbol_name, confidence, is_exempt,
+          exemption_reason_id, evidence_sites, evidence_path_id, evidence_byte,
+          test_reachability_id, test_caller_count)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
+    )?;
+    for (ordinal, dead) in dead_symbols.iter().enumerate() {
+        let ordinal = u32::try_from(ordinal).map_err(|_| {
+            refusal("dead-symbol row count exceeds SQLite generation ordinal capacity")
+        })?;
+        let evidence = dead.evidence.as_ref();
+        insert.execute(params![
+            generation,
+            ordinal,
+            Store::ensure_path_id_cached(tx, path_ids, &dead.file_path)?,
+            dead.symbol_name,
+            confidence_millis(dead.confidence) as f64 / 1000.0,
+            dead.is_exempt as i32,
+            label(dead.exemption_reason.as_deref())?,
+            evidence.map(|evidence| evidence.sites),
+            label(evidence.and_then(|evidence| evidence.first_path.as_deref()))?,
+            evidence.and_then(|evidence| evidence.first_byte),
+            label(dead.test_reachability.map(|reach| reach.as_str()))?,
+            dead.test_caller_count,
+        ])?;
+    }
+    Ok(())
+}
+
 /// Whether the previous generation's dead-symbol rows are the ones this analysis
 /// would write, ordinal for ordinal.
 ///
@@ -6753,8 +6747,8 @@ fn packages_match_prev(
 /// another file, and an edit there moves the byte while this row's file is
 /// untouched.
 ///
-/// The table has no index by file, so asking for some files' rows walked the
-/// whole generation too.
+/// A list that differs mostly differs near its start, so a build that changed
+/// verdicts pays for few rows here.
 #[cfg(feature = "parse")]
 fn dead_symbols_match_prev(
     tx: &rusqlite::Transaction<'_>,

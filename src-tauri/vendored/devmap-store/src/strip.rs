@@ -58,10 +58,14 @@ use Past::{Follows, Names, Outlives};
 const TABLES: &[(&str, Fate, Past)] = &[
     ("ask_body_fts", Emptied, Follows),
     ("ask_fts", Rewritten, Follows),
+    ("attribution_chunks", Emptied, Follows),
     ("breaking_file_decl_cache", Emptied, Outlives),
     ("breaking_range_verdict_cache", Emptied, Outlives),
     ("build_history", Kept, Names),
     ("clone_block_rows", Kept, Follows),
+    ("dead_labels", Rewritten, Follows),
+    ("dead_lists", Kept, Follows),
+    ("dead_reports", Rewritten, Follows),
     ("delta_file_state", Emptied, Outlives),
     ("delta_patch_meta", Emptied, Outlives),
     ("delta_patch_prior_payloads", Emptied, Outlives),
@@ -74,9 +78,9 @@ const TABLES: &[(&str, Fate, Past)] = &[
     ("file_payloads", Rewritten, Follows),
     ("file_rows", Kept, Follows),
     ("fts_integrity_watermark", Kept, Names),
+    ("full_text_compaction", Kept, Names),
     ("generation_analysis_meta", Kept, Follows),
     ("generation_coverage_gaps", Rewritten, Follows),
-    ("generation_dead_symbols", Rewritten, Follows),
     ("generation_edge_snapshots", Kept, Follows),
     ("generation_file_coupling", Kept, Follows),
     ("generation_file_subsystems", Kept, Follows),
@@ -265,7 +269,7 @@ fn rewrite(
     count("payload_routes", rewrite_routes(conn)?);
     count("ledger_rows.receiver_id", rewrite_receivers(conn)?);
     count("ledger_text_shapes", rewrite_ledger_reasons(conn)?);
-    count("generation_dead_symbols", rewrite_dead_reasons(conn, said)?);
+    count("dead_labels", rewrite_dead_reasons(conn, said)?);
     count("generation_coverage_gaps.reason", rewrite_gaps(conn)?);
     Ok(changed)
 }
@@ -574,20 +578,30 @@ fn rewrite_dead_reasons(conn: &Connection, said: &HashMap<String, String>) -> Re
     let mut changed = 0;
     let reasons = conn
         .prepare(
-            "SELECT DISTINCT exemption_reason FROM generation_dead_symbols
-              WHERE exemption_reason IS NOT NULL",
+            "SELECT id, text FROM dead_labels
+              WHERE id IN (SELECT exemption_reason_id FROM dead_reports)",
         )?
-        .query_map([], |row| row.get(0))?
-        .collect::<rusqlite::Result<Vec<String>>>()?;
-    for reason in reasons {
+        .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?
+        .collect::<rusqlite::Result<Vec<(i64, String)>>>()?;
+    for (id, reason) in reasons {
         if let Some(kept) = withhold(&reason) {
+            // Two reasons can become one, and a label is stored once: the rows
+            // are pointed at the kept text, and the old label goes below.
+            conn.execute(
+                "INSERT OR IGNORE INTO dead_labels (text) VALUES (?1)",
+                [&kept],
+            )?;
             changed += conn.execute(
-                "UPDATE generation_dead_symbols SET exemption_reason = ?2
-                  WHERE exemption_reason = ?1",
-                params![reason, kept],
+                "UPDATE dead_reports
+                    SET exemption_reason_id = (SELECT id FROM dead_labels WHERE text = ?2)
+                  WHERE exemption_reason_id = ?1",
+                params![id, kept],
             )?;
         }
     }
+    // Whether or not this pass changed one: a label nothing names would leave
+    // with the archive unread.
+    changed += conn.execute(crate::db::RETIRE_DEAD_LABELS, [])?;
     let analyses = conn
         .prepare("SELECT id, analysis_json FROM generations")?
         .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?
@@ -709,24 +723,34 @@ mod tests {
         let reason = "by @c('three'), @a('one') @b('two'), @a('one') and @d('";
         let kept = "by @c('<w>'), @a('<w>') @b('<w>'), @a('<w>') and @d('<w>";
         conn.execute(
-            "INSERT INTO generation_dead_symbols
-                 (generation_id, ordinal, file_path, symbol_name, confidence, is_exempt,
-                  exemption_reason)
-             VALUES (1, 0, 'a.py', 'f', 0.9, 1, ?1)",
-            [reason],
+            "INSERT INTO dead_labels (id, text) VALUES (1, ?1), (2, ?2), (3, 'nothing names it')",
+            [reason, kept],
+        )
+        .unwrap();
+        // The second row already says what the first one comes to.
+        conn.execute_batch(
+            "INSERT INTO paths (id, path) VALUES (1, 'a.py');
+             INSERT INTO dead_lists (generation_id, list_id) VALUES (1, 1);
+             INSERT INTO dead_reports
+                 (list_id, ordinal, file_id, symbol_name, confidence, is_exempt,
+                  exemption_reason_id)
+             VALUES (1, 0, 1, 'f', 0.9, 1, 1), (1, 1, 1, 'g', 0.9, 1, 2);",
         )
         .unwrap();
         let mut places = BTreeSet::new();
         assert!(rewrite(&conn, &mut said, Some(&mut places)).unwrap() >= 1);
-        assert!(places.contains("generation_dead_symbols"), "{places:?}");
-        let stored: String = conn
-            .query_row(
-                "SELECT exemption_reason FROM generation_dead_symbols",
-                [],
-                |row| row.get(0),
-            )
-            .unwrap();
-        assert_eq!(stored, kept);
+        assert!(places.contains("dead_labels"), "{places:?}");
+        let texts = |sql: &str| -> Vec<String> {
+            conn.prepare(sql)
+                .unwrap()
+                .query_map([], |row| row.get(0))
+                .unwrap()
+                .collect::<rusqlite::Result<_>>()
+                .unwrap()
+        };
+        let stored = texts("SELECT exemption_reason FROM generation_dead_symbols ORDER BY ordinal");
+        assert_eq!(stored, [kept, kept]);
+        assert_eq!(texts("SELECT text FROM dead_labels"), [kept]);
         assert_eq!(rewrite(&conn, &mut said, None).unwrap(), 0, "it is stable");
         let _ = std::fs::remove_dir_all(&dir);
     }
