@@ -658,8 +658,9 @@ released version needs a heading of the form `## [x.y.z] - YYYY-MM-DD` (or
   kept is listed under **Work → Overview**. The cleaner keeps such a worktree also when you
   start the run yourself, and lists it as skipped without using up the run's target limit.
   What you do to a worktree itself in the app is unchanged.
-  The cleaner's saved history stays within its size limit by dropping the oldest finished
-  runs, and one that is already larger opens again.
+- **The storage cleaner's saved history stays within its size limit.** The oldest finished
+  runs are dropped first. A cleaner that started no more runs because its history was full
+  starts them again.
 - **Source builds use only a folder you set.** An installed Waylode builds DevCouncil and
   Manvi only from a folder you chose. To build from a checkout you already have, set
   `WAYLODE_DEVCOUNCIL_ROOT` or `WAYLODE_MANVI_ROOT` to it, or clone the source in the
@@ -1184,6 +1185,8 @@ released version needs a heading of the form `## [x.y.z] - YYYY-MM-DD` (or
   what is not, including your own terminal.
 - **A Contained session does not start in a bare repository opened directly.** Open one of
   its worktrees instead.
+- **A file hidden from a contained session stays hidden for the whole session.** On macOS
+  the folders above it keep their place until the session ends.
 - **Waylode notices nested repositories that a contained session left.** If the index,
   or the branch you go to, lists a new or changed one, Waylode does not run Git in that
   checkout until you trust the repository again. The prompt says how many there are and

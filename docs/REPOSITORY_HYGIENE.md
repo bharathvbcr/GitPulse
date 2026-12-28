@@ -338,8 +338,9 @@ file or move it away. Earlier files are not read while `WAYLODE_TOOL_CONFIG` is
 set. A scope turned off is written explicitly
 (`false`) so it reads back off.
 
-The newest 20 runs retain exact target paths, before/after logical bytes, skips,
-errors and partial outcomes. An item is journaled before mutation; failed journal
+Up to 20 of the newest runs retain exact target paths, before/after logical bytes,
+skips, errors and partial outcomes. The saved state stays within 1 MiB; the oldest
+finished runs are dropped first. An item is journaled before mutation; failed journal
 writes stop further work. Interrupted operations are reported, never replayed.
 Source, environments, downloads and Git history are outside the scheduled scope.
 Shared package caches keep their native retention and explicit manual actions.
