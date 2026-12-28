@@ -752,10 +752,11 @@ fn write_landed_human(l: &Landed) {
 fn set_config_gated(repo_path: &str, key: &str, enabled: bool) -> Result<(), CommandError> {
     // First, so that a repository without trust is refused as such.
     crate::engine::git_cli::validate_repo(repo_path)?;
+    let key = GitWriter::validate_repo_config_key(key)?;
     let value = if enabled { "true" } else { "false" };
-    let argv = GitWriter::set_repo_config_argv(key, value);
+    let argv = GitWriter::set_repo_config_argv(&key, value);
     crate::harness::guard_argv(repo_path, &argv.line())?;
-    GitWriter::set_repo_config_value(repo_path, key, value)
+    GitWriter::set_repo_config_value(repo_path, &key, value)
 }
 
 pub fn run_provenance(cmd: ProvenanceCommand) -> i32 {
