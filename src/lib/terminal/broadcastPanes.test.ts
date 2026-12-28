@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
 import { describe, expect, it } from "vitest";
-import { adaptBroadcastInput, broadcastRecipients } from "./broadcastPanes";
+import { adaptBroadcastInput, broadcastRecipients, broadcastLeavesOut, leftOutNote } from "./broadcastPanes";
 import { PASTE_END, PASTE_START } from "./pasteGuard";
 
 describe("broadcastRecipients", () => {
@@ -42,5 +42,35 @@ describe("adaptBroadcastInput", () => {
       expect(adaptBroadcastInput(input, false)).toBe(input);
       expect(adaptBroadcastInput(input, true)).toBe(input);
     }
+  });
+});
+
+describe("a paste copied into a pane without bracketed paste", () => {
+  // Both engines send a paste as one piece, its line breaks as Return.
+  const paste = (body: string) => `\x1b[200~${body}\x1b[201~`;
+
+  it("goes in whole or not at all: several lines are left out of that pane", () => {
+    for (const body of ["a\rb", "a\rb\r", "a\r\r", "a\nb", "\ra"]) {
+      expect(broadcastLeavesOut(paste(body), false), JSON.stringify(body)).toBe(true);
+      expect(broadcastLeavesOut(paste(body), true)).toBe(false);
+    }
+  });
+
+  it("goes in when it is one line; one closing newline goes along, so that pane runs it", () => {
+    expect(broadcastLeavesOut(paste("make test"), false)).toBe(false);
+    // Where it was pasted the line waits for Enter. Here the Return arrives as typed.
+    expect(broadcastLeavesOut(paste("make test\r"), false)).toBe(false);
+    expect(adaptBroadcastInput(paste("make test\r"), false)).toBe("make test\r");
+  });
+
+  it("leaves typing as it was", () => {
+    for (const typed of ["a", "\r", "\x1b\r", "ls\r"]) expect(broadcastLeavesOut(typed, false), JSON.stringify(typed)).toBe(false);
+  });
+
+  it("says which panes were left out, and why", () => {
+    expect(leftOutNote(["pane 2 (zsh)"])).toBe("Not pasted into pane 2 (zsh): it does not take a block of lines as one paste.");
+    expect(leftOutNote(["pane 2 (zsh)", "pane 3 (sh)"])).toBe(
+      "Not pasted into pane 2 (zsh), pane 3 (sh): they do not take a block of lines as one paste.",
+    );
   });
 });

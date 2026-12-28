@@ -95,7 +95,8 @@
     splitRecipesStore,
     type SavedSplitRecipe,
   } from "../terminal/splitRecipes";
-  import { broadcastRecipients } from "../terminal/broadcastPanes";
+  import { broadcastRecipients, leftOutNote } from "../terminal/broadcastPanes";
+  import { PASTE_START } from "../terminal/pasteGuard";
   import { tokenizeCommand } from "../terminal/tokenize";
   import type { TerminalRunResult } from "../terminal/runResult";
   import { isImeComposition } from "../keyboard/imeGuard";
@@ -990,13 +991,24 @@
     }
   });
 
+  /** Which panes the last broadcast paste was not copied into, and why. */
+  let broadcastLeftOut = $state<string | null>(null);
+  $effect(() => {
+    if (!broadcastInput) broadcastLeftOut = null;
+  });
+
   function handlePanePtyInput(sourceTabId: string, data: string, binary: boolean) {
     // xterm's own focus, cursor, attribute and mouse reports answer the program
     // in this pane; typed into another pane's program they are stray input.
     if (!broadcastInput || !splitRoot || binary || isTerminalReplyOnly(data)) return;
+    const leftOut: string[] = [];
     for (const targetId of broadcastRecipients(broadcastTargets, broadcastWaiting, sourceTabId)) {
-      sessions[targetId]?.sendRawInput(data, binary);
+      if (sessions[targetId]?.sendRawInput(data, binary) === "left-out") {
+        leftOut.push(`pane ${splitSlotByTabId[targetId] ?? "?"} (${labelOfTabId(targetId)})`);
+      }
     }
+    // Typing leaves the last paste's answer standing; the next paste gives its own.
+    if (data.includes(PASTE_START)) broadcastLeftOut = leftOut.length > 0 ? leftOutNote(leftOut) : null;
   }
 
   let recipeBranchSeq = 0;
@@ -7972,6 +7984,9 @@
                 data-testid="terminal-broadcast-waiting"
                 title="A pane that waits for your answer gets no broadcast input, and what you type in it stays there."
               >{broadcastWaiting.size} waiting for an answer, skipped</span>
+            {/if}
+            {#if broadcastLeftOut}
+              <span data-testid="terminal-broadcast-left-out">{broadcastLeftOut}</span>
             {/if}
           </span>
           <button

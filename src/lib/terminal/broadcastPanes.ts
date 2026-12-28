@@ -1,7 +1,7 @@
 // SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
-import { stripPasteMarkers } from "./pasteGuard";
+import { PASTE_START, stripPasteMarkers } from "./pasteGuard";
 
 /**
  * Which panes of a split a broadcast keystroke is copied to.
@@ -27,4 +27,22 @@ export function broadcastRecipients(
  */
 export function adaptBroadcastInput(data: string, bracketedPaste: boolean): string {
   return bracketedPaste ? data : stripPasteMarkers(data);
+}
+
+/**
+ * Whether a pane gets none of this input: a pasted block of several lines goes
+ * in only as one bracketed paste (`planInsert`), since without it each line
+ * would run as it arrives. One closing newline is not a second line
+ * (`planPaste`). Both terminal engines send a paste as one piece, so the whole
+ * block is here to decide on.
+ */
+export function broadcastLeavesOut(data: string, bracketedPaste: boolean): boolean {
+  if (bracketedPaste || !data.includes(PASTE_START)) return false;
+  return /[\r\n]/.test(stripPasteMarkers(data).replace(/(?:\r\n|\r|\n)$/, ""));
+}
+
+/** What the person is told about the panes a paste was not copied into. */
+export function leftOutNote(panes: readonly string[]): string {
+  const they = panes.length === 1 ? "it does" : "they do";
+  return `Not pasted into ${panes.join(", ")}: ${they} not take a block of lines as one paste.`;
 }

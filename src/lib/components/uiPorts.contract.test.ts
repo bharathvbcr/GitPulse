@@ -69,6 +69,18 @@ describe("split broadcast input", () => {
     expect(send).toContain("typeRaw(binary ? data : adaptBroadcastInput(data, (term ?? leaving)?.modes.bracketedPasteMode ?? false), binary);");
   });
 
+  it("types nothing of a pasted block into a pane that would run it line by line, and says so", () => {
+    const send = between(read("TerminalSession.svelte"), "export function sendRawInput(", "return true;");
+    const held = send.indexOf('if (!binary && broadcastLeavesOut(data, (term ?? leaving)?.modes.bracketedPasteMode ?? false)) return "left-out";');
+    expect(held).toBeGreaterThan(-1);
+    expect(held).toBeLessThan(send.indexOf("typeRaw("));
+    const panel = read("TerminalPanel.svelte");
+    const fanOut = between(panel, "function handlePanePtyInput(", "let recipeBranchSeq");
+    expect(fanOut).toContain('=== "left-out"');
+    expect(fanOut).toContain("if (data.includes(PASTE_START)) broadcastLeftOut = leftOut.length > 0 ? leftOutNote(leftOut) : null;");
+    expect(between(panel, 'data-testid="terminal-broadcast-banner"', "Turn off")).toContain("{broadcastLeftOut}");
+  });
+
   it("asks who receives an answer before the answered pane stops waiting", () => {
     const typed = between(read("TerminalSession.svelte"), "created.onData((data) => {", "created.onBinary(");
     expect(typed.indexOf("onPtyInput?.(data, false)")).toBeGreaterThan(-1);

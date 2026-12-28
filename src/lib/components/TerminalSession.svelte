@@ -379,7 +379,7 @@
   import { isEditingElsewhere, isTypingBesideTerminal } from "../keyboard/terminalFocus";
   import { offMacMenuKey } from "../ui/webviewShortcuts";
   import { planInsert, planPaste } from "../terminal/pasteGuard";
-  import { adaptBroadcastInput } from "../terminal/broadcastPanes";
+  import { adaptBroadcastInput, broadcastLeavesOut } from "../terminal/broadcastPanes";
   import { composerHold, submitComposedPrompt, type ComposerOutcome } from "../terminal/agentComposer";
   import AgentComposer from "./AgentComposer.svelte";
   import AccessibleTerminalInput from "./AccessibleTerminalInput.svelte";
@@ -3232,9 +3232,13 @@
     return false;
   }
 
-  /** Writes raw bytes directly to this PTY (used by split broadcast input without re-emitting onData). */
-  export function sendRawInput(data: string, binary = false): boolean {
+  /**
+   * Writes raw bytes directly to this PTY (used by split broadcast input without re-emitting onData).
+   * "left-out": a pasted block this pane would run line by line, so none of it was written.
+   */
+  export function sendRawInput(data: string, binary = false): boolean | "left-out" {
     if (disposed || exited || !lifecycle) return false;
+    if (!binary && broadcastLeavesOut(data, (term ?? leaving)?.modes.bracketedPasteMode ?? false)) return "left-out";
     typeRaw(binary ? data : adaptBroadcastInput(data, (term ?? leaving)?.modes.bracketedPasteMode ?? false), binary);
     return true;
   }
