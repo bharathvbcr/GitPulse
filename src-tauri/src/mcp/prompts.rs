@@ -373,16 +373,12 @@ mod tests {
 
     #[test]
     fn expose_legacy_includes_the_four_deprecated_gitpulse_prompts() {
-        let serial = crate::test_support::env::env_serial();
-        {
-            let _off = crate::test_support::env::bind_env(&serial)
-                .remove(super::super::EXPOSE_LEGACY_ENV)
-                .remove(super::super::LEGACY_EXPOSE_LEGACY_ENV);
-            assert_eq!(list().len(), 4);
-        }
+        assert_eq!(list().len(), 4);
 
-        let _on =
-            crate::test_support::env::bind_env(&serial).set(super::super::EXPOSE_LEGACY_ENV, "1");
+        let _on = super::super::listing_flags_for_test(super::super::ListingFlags {
+            expose_legacy: true,
+            no_devmap: false,
+        });
         let expanded = list();
         assert_eq!(expanded.len(), 8);
         assert!(expanded.iter().any(|p| p["name"] == "gitpulse_preflight"));
