@@ -70,7 +70,6 @@
     type MaviNewThreadDraft,
   } from "../../stores/composerDraftStore";
   import { agentDefaults, agentDefaultsStore, saveAgyModelDefault } from "../../stores/agentDefaultsStore";
-  import { explainError } from "../../workbench/client";
   import { EFFORT_LEVELS, effectiveMode, modelChoiceOf, type EffortLevel } from "../../terminal/agentDefaults";
   import { agentModelCatalogs, loadAgentModels } from "../../terminal/agentModelCatalog";
   import { terminalLaunchRequests } from "../../terminal/launchRequests";
@@ -939,12 +938,9 @@
         let repoPath = startedRepo;
         if (!repoPath) return;
         if (chosen.keepAgyModel) {
-          // A default that could not be saved does not stop the thread.
-          try {
-            await saveAgyModelDefault(chosen.model ?? "");
-          } catch (cause) {
-            toastStore.warning(explainError(cause));
-          }
+          // The launch takes the saved default: were the save refused, going on
+          // would send the prompt to the model saved before.
+          await saveAgyModelDefault(chosen.model ?? "");
         }
         if (chosen.newWorktree) {
           repoPath = await createWorktree(repoPath, branchFrom, startedTarget);
