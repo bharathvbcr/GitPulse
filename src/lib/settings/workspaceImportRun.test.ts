@@ -63,6 +63,13 @@ describe("importRows", () => {
     ]);
   });
 
+  it("shows the name someone gave a folder, whichever tool has it", () => {
+    const named = { ...entry("/code/api", "github_desktop"), name: "API service" };
+    const plain = entry("/code/api", "claude_code");
+    expect(importRows([plain, named]).map((row) => row.name)).toEqual(["API service"]);
+    expect(importRows([named, plain]).map((row) => row.name)).toEqual(["API service"]);
+  });
+
   it("keeps two files that use one name as two groups with two names", () => {
     const rows = importRows([
       entry("/a/one", "vscode", "/work/a/project.code-workspace"),

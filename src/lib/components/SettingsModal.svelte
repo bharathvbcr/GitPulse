@@ -2191,7 +2191,7 @@
                     <div>
                       <h4 class="gp-label">Workspace &amp; MCP Importer</h4>
                       <p class="text-micro text-textMuted">
-                        Preview and import repositories and MCP servers from Cursor, VS Code, GitKraken, Claude Code, or Codex.
+                        Preview and import repositories and MCP servers from Cursor, VS Code, GitKraken, GitHub Desktop, Claude Code, or Codex.
                       </p>
                     </div>
                     <button

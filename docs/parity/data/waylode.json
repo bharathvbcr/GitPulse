@@ -1146,7 +1146,7 @@
     },
     "platform.import": {
       "status": "yes",
-      "note": "Opens the repositories chosen from those Cursor, VS Code, GitKraken, Claude Code and Codex list, and keeps their groups as workspaces. MCP entries are only listed; no settings or sessions are imported.",
+      "note": "Opens the repositories chosen from those Cursor, VS Code, GitKraken, GitHub Desktop, Claude Code and Codex list, and keeps their groups as workspaces. MCP entries are only listed; no settings or sessions are imported.",
       "sources": [
         "importui",
         "importers"
