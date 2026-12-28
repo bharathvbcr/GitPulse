@@ -238,6 +238,7 @@ fn record_for(plan: &hosted::HostPlan, shared: &Shared, profile: &Path, selectio
             selection: selection.to_string(),
             profile: profile.display().to_string(),
             restart: false,
+            key_changed: false,
             start_us: 0,
             origin: Some(from_outside()),
         },
@@ -603,6 +604,7 @@ fn a_server_cannot_be_ended_when_it_holds_runs_or_is_not_the_recorded_process() 
         selection: "default".into(),
         profile: "/p".into(),
         restart: false,
+        key_changed: false,
         start_us: 1,
         origin: None,
     };
@@ -647,6 +649,7 @@ fn a_live_process_that_is_not_the_one_recorded_is_not_signalled() {
         selection: "default".into(),
         profile: "/p".into(),
         restart: false,
+        key_changed: false,
         // Not this process's start time.
         start_us: 1,
         origin: None,
@@ -1260,7 +1263,7 @@ fn only_runs_that_ended_are_said_to_have_ended() {
 }
 
 /// What a server that names no model and holds a run does with a check.
-fn check_against(recorded: &str, now: &str) -> (Result<(), String>, usize) {
+fn check_against(recorded: &str, now: &str, key_changed: bool) -> (Result<(), String>, usize) {
     let dir = short_dir();
     let mut plan = plan_in(dir.path(), None);
     plan.default_use = Some(now.into());
@@ -1268,6 +1271,9 @@ fn check_against(recorded: &str, now: &str) -> (Result<(), String>, usize) {
     let server = FakeServer::start(&plan.paths.socket, &[("a", "running")], true);
     let (connection, profile) = connection(dir.path(), plan.clone(), None);
     record_for(&plan, &server.shared, &profile, recorded);
+    if key_changed {
+        hosted::mark_key_changed(&plan.paths).unwrap();
+    }
     let sent = match connection.call("work.verify.task", json!({})) {
         Ok(_) => Ok(()),
         Err(HarnessError::Refused(WireError { code, .. })) => Err(code),
@@ -1282,8 +1288,13 @@ fn a_check_waits_for_a_server_that_may_send_elsewhere_and_not_between_two_claude
     let _reset = Reset;
     let cloud = "cloud|anthropic||m";
     assert_eq!(
-        check_against(&format!("default|use={cloud}"), "bedrock|bedrock||m"),
+        check_against(&format!("default|use={cloud}"), "bedrock|bedrock||m", false),
         (Err("model_pending".to_string()), 0)
     );
-    assert_eq!(check_against("claude|m|key", cloud), (Ok(()), 1));
+    assert_eq!(check_against("claude|m|key", cloud, false), (Ok(()), 1));
+    // The server still holds the key that was replaced or removed.
+    assert_eq!(
+        check_against("claude|m|key", cloud, true),
+        (Err("model_pending".to_string()), 0)
+    );
 }

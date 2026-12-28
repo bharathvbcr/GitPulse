@@ -520,6 +520,20 @@ impl WorkbenchState {
     /// spawns one with whatever key is saved now. A worker on a local model
     /// holds no key and is left alone.
     pub(crate) fn retire_claude_worker(&self) {
+        // Also a server nothing here is connected to may hold the old key. A
+        // state with a test-supplied profile has none of its own.
+        #[cfg(unix)]
+        if self.0.path.is_none() {
+            let marked = crate::harness::hosted::HostPaths::for_app()
+                .and_then(|paths| crate::harness::hosted::mark_key_changed(&paths));
+            if let Err(why) = marked {
+                log::warn!(target: "workbench", "could not mark the hosted Manvi's Claude key as changed: {why}");
+            }
+        }
+        self.drop_claude_worker();
+    }
+
+    fn drop_claude_worker(&self) {
         let previous = {
             let mut guard = crate::supervisor::lock_or_recover(&self.0.worker);
             match guard.as_ref() {
@@ -550,7 +564,7 @@ impl WorkbenchState {
             log::info!(target: "workbench", "Manvi holds runs; it gets the new spend caps when it is next started");
             return;
         }
-        self.retire_claude_worker();
+        self.drop_claude_worker();
     }
 
     /// Resolves a board task for `waylode_kickoff_agent(spawn: "managed")` by

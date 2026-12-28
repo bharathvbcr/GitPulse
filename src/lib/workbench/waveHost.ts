@@ -387,6 +387,7 @@ const UNSENT_FOR_NOW: ReadonlySet<string> = new Set(["verification_not_sent", "v
 const CANNOT_WAIT: ReadonlySet<string> = new Set([
   "Manvi is not installed, so nothing was sent.",
   "This Manvi is too old to say which model it uses, so nothing was sent. Update Manvi.",
+  "Waylode can't start Manvi on the local model you chose, and a check might not stay on this computer, so nothing was sent. Choose a local model in the Manvi pane.",
 ]);
 
 async function requireChecks(): Promise<void> {

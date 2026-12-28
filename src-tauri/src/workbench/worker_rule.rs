@@ -5,7 +5,9 @@
 //! worker keeps the model it was started with, so what counts is the live one
 //! and not only what Manvi says now.
 
-use super::auto_verify::{NOT_INSTALLED, NOT_SENT, OTHER_MODEL, OUTDATED, UNREADABLE_MODEL};
+use super::auto_verify::{
+    NOT_INSTALLED, NOT_SENT, OTHER_MODEL, OUTDATED, UNPINNED_LOCAL, UNREADABLE_MODEL,
+};
 use super::{reconcile, WorkbenchError, WorkbenchState, WorkerFingerprint};
 use crate::harness::manvi_use::ManviStatus;
 use crate::harness::sidecar::{ModelSelection, ProfileConnection};
@@ -27,6 +29,10 @@ pub(super) enum ModelChoice {
     },
     /// Why nothing is known to be right.
     Unknown(&'static str),
+    /// Local is chosen and no worker can be started on it. A worker that names
+    /// no model may run its critic on a tier Manvi's config puts in the cloud,
+    /// so no check goes to one.
+    UnpinnedLocal { record: Option<String> },
 }
 
 impl ModelChoice {
@@ -52,11 +58,15 @@ impl ModelChoice {
         } else {
             ""
         };
+        let record = Some(format!(
+            "{from}{}|{}|{}|{}",
+            manvi.mode, manvi.provider, manvi.local_base_url, manvi.model
+        ));
+        if manvi.state == "ready" && manvi.mode == "local" {
+            return Self::UnpinnedLocal { record };
+        }
         Self::Default {
-            record: Some(format!(
-                "{from}{}|{}|{}|{}",
-                manvi.mode, manvi.provider, manvi.local_base_url, manvi.model
-            )),
+            record,
             accepts_named: manvi.state == "not_chosen" || manvi.mode == "cloud",
             keeps_claude: manvi.state == "ready" && manvi.mode == "cloud",
         }
@@ -124,6 +134,7 @@ impl WorkbenchState {
         ));
         match choice {
             ModelChoice::Unknown(why) => Err(WorkbenchError::new(NOT_SENT, why)),
+            ModelChoice::UnpinnedLocal { .. } => Err(WorkbenchError::new(NOT_SENT, UNPINNED_LOCAL)),
             ModelChoice::Local(local) => self.slot(
                 Some(local.clone()),
                 None,
@@ -173,6 +184,12 @@ impl WorkbenchState {
                 |fingerprint, _| {
                     keeps_claude || !matches!(fingerprint, Some(ModelSelection::Claude { .. }))
                 },
+                refusal,
+            ),
+            ModelChoice::UnpinnedLocal { record } => self.slot(
+                None,
+                record,
+                |fingerprint, _| !matches!(fingerprint, Some(ModelSelection::Claude { .. })),
                 refusal,
             ),
             ModelChoice::Unknown(_) => self.slot(None, None, |_, _| true, refusal),
@@ -255,8 +272,11 @@ done
             of("ready", "local", Some(local("m"))),
             ModelChoice::Local(local("m"))
         );
+        assert!(matches!(
+            of("ready", "local", None),
+            ModelChoice::UnpinnedLocal { record: Some(_) }
+        ));
         for (state, mode, named) in [
-            ("ready", "local", false),
             ("ready", "bedrock", false),
             ("ready", "other", false),
             ("ready", "cloud", true),
@@ -326,6 +346,17 @@ done
             assert_eq!(
                 code(host.verification_worker(of("ready", "bedrock", None))),
                 Some(OTHER_MODEL.to_string())
+            );
+        });
+    }
+
+    #[test]
+    fn a_local_choice_without_a_model_to_hold_it_to_is_not_checked() {
+        with_host(|host| {
+            let refused = host.verification_worker(of("ready", "local", None));
+            assert_eq!(
+                refused.err().map(|e| (e.code, e.message)),
+                Some((NOT_SENT.to_string(), UNPINNED_LOCAL.to_string()))
             );
         });
     }

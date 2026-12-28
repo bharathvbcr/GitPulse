@@ -133,6 +133,9 @@ pub(crate) fn judge(
     }
 }
 
+/// The refusal for a local choice no worker can be held to.
+pub(crate) const UNPINNED_LOCAL: &str = "Waylode can't start Manvi on the local model you chose, and a check might not stay on this computer, so nothing was sent. Choose a local model in the Manvi pane.";
+
 /// What automatic verification may do now.
 pub(crate) fn permit() -> Permit {
     decide(crate::tool_config::auto_verify(), manvi_use::read_cached)

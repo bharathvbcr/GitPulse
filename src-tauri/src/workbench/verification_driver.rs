@@ -51,7 +51,9 @@
 //!   default), a card gets only so many automatic checks for as long as the app
 //!   runs. The next claim is recorded as `could_not_run`; Verify is not limited.
 
-use super::auto_verify::{Permit, StartedBy, NOT_INSTALLED, NOT_SENT, OTHER_MODEL, OUTDATED};
+use super::auto_verify::{
+    Permit, StartedBy, NOT_INSTALLED, NOT_SENT, OTHER_MODEL, OUTDATED, UNPINNED_LOCAL,
+};
 use super::intake::{self, HELD_MARKER};
 use super::store_probe::FileId;
 use super::verification_gate::{
@@ -652,6 +654,7 @@ fn start(
     match backend.start(params, StartedBy::Automatic) {
         Ok(_) => Ok(Started::Yes),
         // Nothing was sent, so there is no verdict to store.
+        Err(e) if e.message == UNPINNED_LOCAL => Ok(Started::NotSent("local")),
         Err(e) if e.code == OTHER_MODEL || e.code == "model_pending" => {
             Ok(Started::NotSent("other_model"))
         }
@@ -996,8 +999,8 @@ pub(crate) fn judge_candidate_with(
                 // the same limit while the person's answer still allows it.
                 Err(error)
                     if [NOT_SENT, OTHER_MODEL, "model_pending"].contains(&error.code.as_str())
-                        // Waiting does not install or update Manvi.
-                        && ![NOT_INSTALLED, OUTDATED].contains(&error.message.as_str())
+                        // Waiting does not install or update Manvi, or choose a model.
+                        && ![NOT_INSTALLED, OUTDATED, UNPINNED_LOCAL].contains(&error.message.as_str())
                         && matches!(backend.permit(), Permit::Send | Permit::Busy)
                         && backend.now() < deadline => {}
                 Err(error) => return Err(error.message),

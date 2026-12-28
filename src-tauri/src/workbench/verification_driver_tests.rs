@@ -9,7 +9,9 @@ use super::gate_tests::{head_of, record, store_record};
 use super::tests::{filed, live, person_edits, profile};
 use super::{complete_task, resolve};
 use crate::ipc_error::CommandError;
-use crate::workbench::auto_verify::{Permit, StartedBy, NOT_SENT, OTHER_MODEL};
+use crate::workbench::auto_verify::{
+    Permit, StartedBy, NOT_INSTALLED, NOT_SENT, OTHER_MODEL, OUTDATED, UNPINNED_LOCAL,
+};
 use crate::workbench::verification_driver::{
     base_from_parent_read, decide, judge_candidate_with, run_at, run_now, status, status_batch,
     target_of, verdict_covers, verification_base, Backend, Driver, Facts, Report, Step, Target,
@@ -39,9 +41,10 @@ struct Fake {
     permit: Cell<Permit>,
     /// How often the permit was asked for.
     asked: Cell<usize>,
-    /// When set, `start` refuses with [`NOT_SENT`], as the gate does when the
-    /// answer changes after the permit was read.
+    /// When set, `start` refuses with this code and `refusal`, as the gate does
+    /// when the answer changes after the permit was read.
     refuses: Cell<Option<&'static str>>,
+    refusal: Cell<&'static str>,
     waiting: RefCell<std::collections::BTreeMap<String, &'static str>>,
 }
 
@@ -60,6 +63,7 @@ impl Fake {
             permit: Cell::new(Permit::Send),
             asked: Cell::new(0),
             refuses: Cell::new(None),
+            refusal: Cell::new("not sent"),
             waiting: RefCell::default(),
         }
     }
@@ -75,7 +79,7 @@ impl Backend for Fake {
     }
     fn start(&self, params: Value, _by: StartedBy) -> Result<Value, WorkbenchError> {
         if let Some(code) = self.refuses.get() {
-            return Err(WorkbenchError::new(code, "not sent"));
+            return Err(WorkbenchError::new(code, self.refusal.get()));
         }
         if self.sidecar_down.get() {
             return Err(WorkbenchError::new(
@@ -2460,7 +2464,7 @@ fn an_answer_taken_back_between_the_permit_and_the_start_writes_nothing() {
     fake.refuses.set(Some(NOT_SENT));
     let mut driver = Driver::default();
     assert_eq!(driver.sweep(&store, &fake), Report::default());
-    fake.refuses.set(false);
+    fake.refuses.set(None);
     assert_eq!(driver.sweep(&store, &fake).started, 1, "nothing held it");
 }
 
@@ -2547,4 +2551,29 @@ fn a_check_held_for_another_model_leaves_the_card_waiting() {
         );
         assert!(Memo::new().latest(&store, &id).unwrap().is_none(), "{code}");
     }
+}
+
+#[test]
+fn a_candidate_check_is_not_waited_out_when_waiting_cannot_change_it() {
+    for why in [NOT_INSTALLED, OUTDATED, UNPINNED_LOCAL] {
+        let (_d, store, repo, id) = setup();
+        let head = head_of(&repo);
+        let fake = Fake::new();
+        fake.refuses.set(Some(NOT_SENT));
+        fake.refusal.set(why);
+        let (result, sleeps) = judge(&store, &fake, &repo, &id, &head);
+        assert_eq!((result, sleeps), (Err(why.to_string()), 0));
+    }
+}
+
+#[test]
+fn a_card_on_a_local_choice_that_cannot_be_held_to_says_so() {
+    let (_d, store, repo, id) = setup();
+    claim(&store, &repo, &id);
+    let fake = Fake::new();
+    fake.refuses.set(Some(NOT_SENT));
+    fake.refusal.set(UNPINNED_LOCAL);
+    let mut driver = Driver::default();
+    driver.sweep(&store, &fake);
+    assert_eq!(driver.waiting.get(&id).copied(), Some("local"));
 }

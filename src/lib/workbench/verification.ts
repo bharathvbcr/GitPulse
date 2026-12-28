@@ -20,7 +20,7 @@ export interface VerificationRecord {
   criteria: CriterionResult[]; degraded: string[]; critic_summary: string;
 }
 /** Why a finished task's check is not being sent; it waits instead. */
-export const WAITING = ["off", "ask", "unreadable", "other_model"] as const;
+export const WAITING = ["off", "ask", "unreadable", "other_model", "local"] as const;
 export type Waiting = (typeof WAITING)[number];
 
 export const WAITING_LABELS: Readonly<Record<Waiting, string>> = Object.freeze({
@@ -28,6 +28,7 @@ export const WAITING_LABELS: Readonly<Record<Waiting, string>> = Object.freeze({
   ask: "not verified: waiting for your answer",
   unreadable: "not verified: Waylode couldn't read which model Manvi uses",
   other_model: "not verified: Manvi is busy on another model",
+  local: "not verified: choose a local model in the Manvi pane",
 });
 
 export interface Verification {

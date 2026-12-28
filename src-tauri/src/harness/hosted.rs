@@ -439,6 +439,11 @@ pub(crate) struct Record {
     /// changed: the server is replaced as soon as it holds no run.
     #[serde(default)]
     pub restart: bool,
+    /// Set when the Claude key was replaced or removed: a check does not go to
+    /// this server any more. Left out while unset, so that an older app can
+    /// still read the record.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub key_changed: bool,
     /// The server process's start time as the operating system reported it
     /// when GitPulse started it, in microseconds; 0 when it could not be read.
     /// What lets a later signal tell this process from a pid that was reused.
@@ -506,6 +511,7 @@ impl Record {
             selection: selection.to_string(),
             profile: profile.display().to_string(),
             restart: false,
+            key_changed: false,
             start_us: i32::try_from(status.process_id)
                 .ok()
                 .and_then(start_of)
@@ -585,6 +591,19 @@ pub(crate) fn mark_restart(paths: &HostPaths) -> Result<(), String> {
     match read_record(paths)? {
         Some(mut record) if !record.restart => {
             record.restart = true;
+            write_record(paths, &record)
+        }
+        _ => Ok(()),
+    }
+}
+
+/// [`mark_restart`] for a Claude key that was replaced or removed.
+#[cfg(unix)]
+pub(crate) fn mark_key_changed(paths: &HostPaths) -> Result<(), String> {
+    match read_record(paths)? {
+        Some(mut record) if !record.key_changed => {
+            record.restart = true;
+            record.key_changed = true;
             write_record(paths, &record)
         }
         _ => Ok(()),

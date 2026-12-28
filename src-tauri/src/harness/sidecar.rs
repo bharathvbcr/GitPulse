@@ -2067,7 +2067,11 @@ fn sidecar_command(
                 .env("MANVI_LLM_PROVIDER_DEFAULT", "local")
                 .env("MANVI_MODEL", model)
                 .env("MANVI_LLM_LOCAL_BASE_URL", base_url)
-                .env_remove("MANVI_LLM_LOCAL_MODEL");
+                .env_remove("MANVI_LLM_LOCAL_MODEL")
+                // A tier that names a provider applies on a local session too,
+                // and so would a check's critic. Empty means the main model.
+                .env("MANVI_LLM_TIER_ADVISOR", "")
+                .env("MANVI_LLM_TIER_ADVISOR_FALLBACK", "");
         }
         Some(ModelSelection::Claude { model }) => {
             // No credential is set here: a saved key is attached after, over a
@@ -2918,8 +2922,9 @@ fn attach(
                     ("model", "the model you selected applies")
                 };
                 peer.check_waits.store(
-                    record.selection != wanted
-                        && !(goes_to_claude(&record.selection) && goes_to_claude(wanted)),
+                    record.key_changed
+                        || (record.selection != wanted
+                            && !(goes_to_claude(&record.selection) && goes_to_claude(wanted))),
                     std::sync::atomic::Ordering::Release,
                 );
                 *relock(&peer.model_pending) = Some(format!(
@@ -5535,6 +5540,14 @@ done
             !envs.contains_key(std::ffi::OsStr::new(CLAUDE_KEY_ENV)),
             "a local selection must never carry the Claude key"
         );
+        for tier in ["MANVI_LLM_TIER_ADVISOR", "MANVI_LLM_TIER_ADVISOR_FALLBACK"] {
+            assert_eq!(
+                envs.get(std::ffi::OsStr::new(tier))
+                    .and_then(|v| v.as_ref()),
+                Some(&std::ffi::OsString::new()),
+                "{tier}"
+            );
+        }
 
         let without = sidecar_command("manvi", dir.path(), None, None);
         let cleared: std::collections::HashMap<_, _> = without
@@ -5731,6 +5744,7 @@ done
             selection: low.clone(),
             profile: String::new(),
             restart: false,
+            key_changed: false,
             start_us: 0,
             origin: None,
         };
