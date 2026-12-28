@@ -178,6 +178,11 @@ describe("PullRequestDetail & UnifiedPatchView inline review comments", () => {
     expect(review).toContain("...pinned,");
   });
 
+  it("marks no file viewed from a commit range, which shows only part of its change", () => {
+    const source = readFileSync(new URL("./PullRequestDetail.svelte", import.meta.url), "utf8");
+    expect(source).toContain("onToggleViewed={rangeFiles ? undefined : ");
+  });
+
   it("drops a posted comment's draft itself, for the pull request it was sent to", () => {
     // A row closed mid-post has no draft effect left to do it.
     const source = readFileSync(new URL("./PullRequestDetail.svelte", import.meta.url), "utf8");
