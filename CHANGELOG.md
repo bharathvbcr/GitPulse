@@ -645,7 +645,7 @@ released version needs a heading of the form `## [x.y.z] - YYYY-MM-DD` (or
 - **Agent defaults that were not read are never saved.** Choosing Antigravity's default
   model right after start could replace your deny rules, permissions and other agent
   defaults with empty ones. Settings that were not read are no longer saved, and a
-  save writes only what you changed.
+  save changes only what you changed among the settings this version can read.
 - **Large files in a pull request.** The viewer no longer shows the missing lines of a
   large file as blank lines, and says when a file preview is cut.
 - **Viewed, in a commit range.** Looking at a commit range no longer lets you mark a

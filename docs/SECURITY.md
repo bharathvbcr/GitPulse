@@ -231,8 +231,9 @@ flowchart TD
     permissions** turned off it can, and you are told. An agent whose permission
     mode Waylode does not know counts as `ask`. The rule compares permission modes, not what an
     agent does: a command typed into a plain child shell is judged by the command
-    check alone. The command check refuses a guarded agent's writes to
-    `tools.json`; an agent without that check is not held. A terminal session proves itself with its token. A Mavi
+    check alone. The guard refuses a guarded agent's writes to `tools.json`
+    within the limits given under **Waylode's own settings**; an agent without
+    the guard is not held. A terminal session proves itself with its token. A Mavi
     thread only names itself, so it counts as `edit` at most, and only while it
     runs in the same repository and may start other threads.
   - **Agents that edit without asking.** After that consent, or a campaign's,
