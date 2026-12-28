@@ -524,6 +524,8 @@ released version needs a heading of the form `## [x.y.z] - YYYY-MM-DD` (or
 
 - **A Mavi agent you stopped could be shown as failed.** If it ended while the
   stop was still under way, its exit was not yet known to be yours.
+- **`install.sh` no longer names a winget package that does not exist.** On Windows it
+  points to `distribution/install.ps1` alone.
 - **Repeated characters no longer freeze the terminal.** With the terminal's screen
   reader setting on, a wide character followed by a very large repeat (`CSI Ps b`)
   could stop the whole window, and one line of output was enough. The xterm terminal
@@ -903,8 +905,6 @@ released version needs a heading of the form `## [x.y.z] - YYYY-MM-DD` (or
   and **Save as new file**. Saving never replaces a file that exists.
 - **A JSON Lines file with broken comments no longer freezes the window.** The
   preview stops after 1,000 lines it cannot read and says so.
-- **`install.sh` no longer names a winget package that does not exist.** On Windows it
-  points to `distribution/install.ps1` alone.
 - **Unsent review comments past the storage limit are not dropped silently.**
   Waylode says how many there are, and saves them again once there is room.
 - **A worktree that was moved gets better advice**: `git worktree repair` first,
