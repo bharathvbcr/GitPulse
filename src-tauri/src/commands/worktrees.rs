@@ -2194,16 +2194,49 @@ mod tests {
             devmap_query::paths::store_path(sp_local_wt).is_file(),
             "zero_copy_devmap=false with sparse_paths must provision local devmap.sqlite"
         );
-        remove_after_its_build(sandbox, sp_local_wt);
+        remove_after_its_build([sandbox], sp_local_wt);
     }
 
-    /// Removes `sandbox` once the build that was started in `wt`, a worktree in it, is
-    /// over. A build that still writes leaves the folder behind without its repository.
-    /// It stays known to this process, and then no test finds a tool in a checkout.
-    fn remove_after_its_build(sandbox: tempfile::TempDir, wt: &std::path::Path) {
-        let _no_build = crate::devmap::live::quiesce_for_removal(wt.to_str().expect("utf-8"))
-            .expect("the build ends");
-        sandbox.close().expect("the sandbox is removed");
+    /// Removes a test's folders, the ones `wt` is in and its repository, in that order,
+    /// once the build that was started in `wt` is over.
+    ///
+    /// Dropping them is not enough. The base that zero-copy lanes share is sealed under
+    /// `.git`, in folders nobody may write to, and a `TempDir` that cannot be removed
+    /// stops where it is and says nothing. Depending on the order the disk lists files in,
+    /// that leaves a worktree without its repository. This process still knows it, cannot
+    /// place it, and from then on finds no tool in any checkout. Only root is spared.
+    fn remove_after_its_build<const N: usize>(
+        folders: [tempfile::TempDir; N],
+        wt: &std::path::Path,
+    ) {
+        let _no_build = match crate::devmap::live::quiesce_for_removal(wt.to_str().expect("utf-8"))
+        {
+            Ok(hold) => hold,
+            Err(error) => {
+                // Still being written to: left whole, as a worktree the app may not remove.
+                let kept = folders.map(tempfile::TempDir::keep);
+                panic!("{error}; kept {kept:?}");
+            }
+        };
+        for folder in folders {
+            #[cfg(unix)]
+            unseal(folder.path());
+            folder.close().expect("the folder is removed");
+        }
+    }
+
+    /// Gives the owner back the right to change `dir` and every folder in it.
+    #[cfg(unix)]
+    fn unseal(dir: &std::path::Path) {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700)).expect("chmod");
+        for entry in std::fs::read_dir(dir).expect("read folder") {
+            let entry = entry.expect("read entry");
+            // Not through a link: it can lead out of the folder.
+            if entry.file_type().expect("file type").is_dir() {
+                unseal(&entry.path());
+            }
+        }
     }
 
     /// What the Worktrees panel asks for by default: a full checkout whose
@@ -2292,7 +2325,7 @@ mod tests {
             );
             std::thread::sleep(std::time::Duration::from_millis(25));
         }
-        remove_after_its_build(sandbox, &wt);
+        remove_after_its_build([sandbox, anchor_fixture], &wt);
     }
 
     #[test]
