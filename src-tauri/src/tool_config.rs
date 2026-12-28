@@ -6268,11 +6268,22 @@ fn keep_unedited_defaults(
     own: &AgentDefaults,
 ) -> Result<AgentDefaults, String> {
     let failed = |e: serde_json::Error| format!("failed to compare the settings: {e}");
-    let [next_json, base_json, own_json] = [next, base, own].map(serde_json::to_value);
+    // An empty map is left out of the JSON, and a map that is missing could not
+    // be compared entry by entry.
+    let spelled = |defaults: &AgentDefaults| -> Result<serde_json::Value, String> {
+        let mut all = serde_json::to_value(defaults).map_err(failed)?;
+        if let Some(all) = all.as_object_mut() {
+            for map in ["permission", "models", "commit_models"] {
+                all.entry(map)
+                    .or_insert_with(|| serde_json::Value::Object(Default::default()));
+            }
+        }
+        Ok(all)
+    };
     let merged = unless_edited(
-        Some(&next_json.map_err(failed)?),
-        Some(&base_json.map_err(failed)?),
-        Some(&own_json.map_err(failed)?),
+        Some(&spelled(next)?),
+        Some(&spelled(base)?),
+        Some(&spelled(own)?),
     );
     let mut merged: AgentDefaults =
         serde_json::from_value(merged.unwrap_or_default()).map_err(failed)?;
@@ -7565,6 +7576,27 @@ mod tests {
         // The page takes its own rule away and adds one.
         set_agent_defaults_from(rules(&["sudo"]), Some(read)).unwrap();
         assert_eq!(agent_defaults().command_deny_rules, ["sudo", "rm -rf"]);
+
+        // The model maps, when the page had none and when it takes its last one.
+        let models = |names: &[&str]| -> AgentDefaults {
+            let models: serde_json::Map<_, _> = names
+                .iter()
+                .map(|name| ((*name).to_string(), serde_json::json!({ "model": "m1" })))
+                .collect();
+            serde_json::from_value(serde_json::json!({ "models": models })).unwrap()
+        };
+        let launchers = || agent_defaults().models.into_keys().collect::<Vec<_>>();
+        set_agent_defaults(models(&[])).unwrap();
+        let read = agent_defaults();
+        set_agent_defaults(models(&["claude"])).unwrap();
+        set_agent_defaults_from(models(&["agy"]), Some(read)).unwrap();
+        assert_eq!(launchers(), ["agy", "claude"]);
+
+        set_agent_defaults(models(&["agy"])).unwrap();
+        let read = agent_defaults();
+        set_agent_defaults(models(&["agy", "claude"])).unwrap();
+        set_agent_defaults_from(models(&[]), Some(read)).unwrap();
+        assert_eq!(launchers(), ["claude"]);
     }
 
     /// Saving the turn-checkpoint switch keeps keys a newer build stored in the
