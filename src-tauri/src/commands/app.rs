@@ -748,7 +748,7 @@ pub async fn cmd_compiler_cache_clear() -> Result<crate::build_cache::CompilerCa
 #[tauri::command(async)]
 pub async fn cmd_auto_verify_status(
 ) -> Result<crate::workbench::auto_verify::AutoVerifyView, IpcError> {
-    off_thread(crate::workbench::auto_verify::view).await
+    off_thread(|| Ok(crate::workbench::auto_verify::view()?)).await
 }
 
 /// Records the person's answer. A desktop command for the app's window: no MCP
@@ -759,7 +759,7 @@ pub async fn cmd_auto_verify_save(
 ) -> Result<crate::workbench::auto_verify::AutoVerifyView, IpcError> {
     off_thread(move || {
         crate::tool_config::set_auto_verify(enabled)?;
-        crate::workbench::auto_verify::view()
+        Ok(crate::workbench::auto_verify::view()?)
     })
     .await
 }

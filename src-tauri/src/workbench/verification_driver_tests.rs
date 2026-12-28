@@ -385,7 +385,7 @@ fn a_card_past_its_automatic_checks_waits_for_the_person_only_while_checks_are_l
             status(&store, &fake, &id).unwrap()["state"],
             "could_not_run"
         );
-        run_now(&store, &fake, &id, None).expect("the person may always check");
+        run_now(&store, &fake, &id, None, StartedBy::Person).expect("the person may always check");
         assert_eq!(fake.starts.borrow().len(), started + 1);
     }
 }

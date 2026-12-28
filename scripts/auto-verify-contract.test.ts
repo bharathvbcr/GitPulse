@@ -7,7 +7,7 @@ import { fileURLToPath } from "node:url";
 import { describe, expect, it } from "vitest";
 
 const SOURCE = fileURLToPath(new URL("../src-tauri/src", import.meta.url));
-const files = readdirSync(SOURCE, { recursive: true, encoding: "utf8" }).filter((file) => file.endsWith(".rs"));
+const files = readdirSync(SOURCE, { recursive: true, encoding: "utf8" }).filter((file) => file.endsWith(".rs") && !file.endsWith("_tests.rs"));
 /** A file without its test module, so a test's own calls are not callers. */
 const shipped = (file: string) => readFileSync(path.join(SOURCE, file), "utf8").split(/\n#\[cfg\((?:all\()?test\b[^\n]*\]\n(?:#\[[^\n]*\]\n)*mod /)[0];
 const callersOf = (name: string) => files.filter((file) => new RegExp(`(?<!fn )\\b${name}\\(`).test(shipped(file))).map((file) => file.replaceAll("\\", "/"));

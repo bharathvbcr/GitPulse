@@ -2308,7 +2308,10 @@ mod profile_owner_tests;
 
 #[cfg(test)]
 mod tests {
-    use super::{generation_input, worker_error, Inner, WorkbenchState, MAX_IN_FLIGHT, MAX_QUEUED};
+    use super::{
+        auto_verify, generation_input, worker_error, Inner, ModelChoice, WorkbenchState,
+        MAX_IN_FLIGHT, MAX_QUEUED,
+    };
 
     /// The default profile's directory is this edition's folder of the Waylode
     /// profile; resolving the path makes it `0700` even when it already exists
