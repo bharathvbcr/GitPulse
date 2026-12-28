@@ -283,6 +283,9 @@ struct HostedPeer {
     /// connection's and holds runs, so it cannot be replaced yet: what to tell
     /// a caller whose call depends on the model.
     model_pending: Mutex<Option<String>>,
+    /// Set with `model_pending` when a check has to wait as well: not between
+    /// two servers that both go to Claude.
+    check_waits: std::sync::atomic::AtomicBool,
     /// Which connection this is, so a late end of an older one cannot undo the
     /// observation a newer one made (see [`hosted::observe_detached`]).
     conn_id: u64,
@@ -2562,6 +2565,7 @@ fn socket_sidecar(
             log: paths.log.clone(),
             identity: OnceLock::new(),
             model_pending: Mutex::new(None),
+            check_waits: std::sync::atomic::AtomicBool::new(false),
             conn_id: hosted::next_conn_id(),
         }),
         inbox: Inbox::new(rx),
@@ -2597,6 +2601,13 @@ fn hosted_fingerprint(
         wanted.push_str(&caps.label());
     }
     wanted
+}
+
+/// Whether a hosted server recorded so sends to Claude: started for a Claude
+/// model, or without one while Manvi's saved choice was cloud.
+#[cfg(unix)]
+fn goes_to_claude(fingerprint: &str) -> bool {
+    fingerprint.starts_with("claude|") || fingerprint.starts_with("default|use=cloud|")
 }
 
 /// Connects to the hosted server (starting one in [`HostMode::Start`] when none
@@ -2906,6 +2917,11 @@ fn attach(
                 } else {
                     ("model", "the model you selected applies")
                 };
+                peer.check_waits.store(
+                    record.selection != wanted
+                        && !(goes_to_claude(&record.selection) && goes_to_claude(wanted)),
+                    std::sync::atomic::Ordering::Release,
+                );
                 *relock(&peer.model_pending) = Some(format!(
                     "The agent runtime is keeping {runs} managed run{} going with the {kept} it started with; {waits} once {} ended.",
                     if runs == 1 { "" } else { "s" },
@@ -3035,6 +3051,11 @@ impl Sidecar {
     fn model_pending(&self) -> Option<String> {
         self.hosted_peer()
             .and_then(|peer| relock(&peer.model_pending).clone())
+    }
+
+    fn check_waits(&self) -> bool {
+        self.hosted_peer()
+            .is_some_and(|peer| peer.check_waits.load(std::sync::atomic::Ordering::Acquire))
     }
 
     /// How many jobs the hosted server holds now.
@@ -3501,9 +3522,9 @@ fn call_in_slot(
         // them rather than quietly running on the wrong one; once they have
         // ended, the server is replaced here and the call goes on.
         #[cfg(unix)]
-        // A check waits too: it is not for a server that still runs another
-        // model.
-        if MODEL_BOUND_OPS.contains(&op) || op == "work.verify.task" {
+        // A check waits too: it is not for a server that may send somewhere
+        // else than the choice it was picked by.
+        if MODEL_BOUND_OPS.contains(&op) || (op == "work.verify.task" && sidecar.check_waits()) {
             if let Some(why) = sidecar.model_pending() {
                 if sidecar.hosted_job_count()? == 0 {
                     guard.drop_sidecar().notify();

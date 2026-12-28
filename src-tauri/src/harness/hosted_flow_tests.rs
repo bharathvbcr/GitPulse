@@ -71,11 +71,16 @@ impl Shared {
                     "work.runs.managed.stop",
                     "work.enhancements.generate",
                     "work.enhancements.configuration",
+                    "work.verify.task",
                 ]
                 .into_iter()
                 .filter(|op| Some(*op) != missing)
                 .collect();
-                json!({"protocol": 1, "ops": ops, "posture": "host"})
+                json!({
+                    "protocol": 1, "ops": ops, "posture": "host",
+                    "withholds_provider_credentials": true,
+                    "withheld_provider_env": ["ANTHROPIC_API_KEY"]
+                })
             }
             "serve.stop_all" => {
                 let pending = relock(&self.stubborn).clone();
@@ -1252,4 +1257,33 @@ fn only_runs_that_ended_are_said_to_have_ended() {
         hosted::interrupted_sentence().as_deref(),
         Some("Waylode ended 1 agent run, because its agent runtime was not known to come from outside your projects.")
     );
+}
+
+/// What a server that names no model and holds a run does with a check.
+fn check_against(recorded: &str, now: &str) -> (Result<(), String>, usize) {
+    let dir = short_dir();
+    let mut plan = plan_in(dir.path(), None);
+    plan.default_use = Some(now.into());
+    plan.paths.prepare().unwrap();
+    let server = FakeServer::start(&plan.paths.socket, &[("a", "running")], true);
+    let (connection, profile) = connection(dir.path(), plan.clone(), None);
+    record_for(&plan, &server.shared, &profile, recorded);
+    let sent = match connection.call("work.verify.task", json!({})) {
+        Ok(_) => Ok(()),
+        Err(HarnessError::Refused(WireError { code, .. })) => Err(code),
+        Err(other) => panic!("{other:?}"),
+    };
+    (sent, server.shared.saw("work.verify.task"))
+}
+
+#[test]
+fn a_check_waits_for_a_server_that_may_send_elsewhere_and_not_between_two_claude_ones() {
+    let _serial = test_serial();
+    let _reset = Reset;
+    let cloud = "cloud|anthropic||m";
+    assert_eq!(
+        check_against(&format!("default|use={cloud}"), "bedrock|bedrock||m"),
+        (Err("model_pending".to_string()), 0)
+    );
+    assert_eq!(check_against("claude|m|key", cloud), (Ok(()), 1));
 }

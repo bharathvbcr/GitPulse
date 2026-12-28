@@ -1481,6 +1481,7 @@ impl WorkbenchState {
             return ModelChoice::Default {
                 record: None,
                 accepts_named: true,
+                keeps_claude: false,
             };
         }
         ModelChoice::of(crate::harness::manvi_use::read_cached().as_ref())

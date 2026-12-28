@@ -22,6 +22,8 @@ pub(super) enum ModelChoice {
     Default {
         record: Option<String>,
         accepts_named: bool,
+        /// Cloud is the chosen model, so a live Claude worker stays.
+        keeps_claude: bool,
     },
     /// Why nothing is known to be right.
     Unknown(&'static str),
@@ -42,12 +44,20 @@ impl ModelChoice {
                 return Self::Local(local.clone());
             }
         }
+        // A choice made in the environment is not what a server, started
+        // without those variables, goes by.
+        let from = if manvi.provider_from == "env" {
+            "env|"
+        } else {
+            ""
+        };
         Self::Default {
             record: Some(format!(
-                "{}|{}|{}|{}",
+                "{from}{}|{}|{}|{}",
                 manvi.mode, manvi.provider, manvi.local_base_url, manvi.model
             )),
             accepts_named: manvi.state == "not_chosen" || manvi.mode == "cloud",
+            keeps_claude: manvi.state == "ready" && manvi.mode == "cloud",
         }
     }
 }
@@ -122,6 +132,7 @@ impl WorkbenchState {
             ModelChoice::Default {
                 record,
                 accepts_named,
+                ..
             } => self.slot(
                 None,
                 record.clone(),
@@ -151,10 +162,16 @@ impl WorkbenchState {
                 |fingerprint, _| fingerprint.as_ref() == Some(&local),
                 refusal,
             ),
-            ModelChoice::Default { record, .. } => self.slot(
+            ModelChoice::Default {
+                record,
+                keeps_claude,
+                ..
+            } => self.slot(
                 None,
                 record,
-                |fingerprint, _| !matches!(fingerprint, Some(ModelSelection::Claude { .. })),
+                |fingerprint, _| {
+                    keeps_claude || !matches!(fingerprint, Some(ModelSelection::Claude { .. }))
+                },
                 refusal,
             ),
             ModelChoice::Unknown(_) => self.slot(None, None, |_, _| true, refusal),
@@ -247,7 +264,7 @@ done
             assert!(
                 matches!(
                     of(state, mode, None),
-                    ModelChoice::Default { record: Some(_), accepts_named } if accepts_named == named
+                    ModelChoice::Default { record: Some(_), accepts_named, .. } if accepts_named == named
                 ),
                 "{state} {mode}"
             );
@@ -325,6 +342,23 @@ done
             );
             assert_eq!(code(refused), Some(NOT_SENT.to_string()));
             assert!(Arc::ptr_eq(&live, &host.current_worker().unwrap()));
+        });
+    }
+
+    #[test]
+    fn a_call_that_names_no_model_keeps_a_claude_worker_only_when_cloud_is_chosen() {
+        with_host(|host| {
+            let claude = ModelSelection::Claude {
+                model: "claude-sonnet-5-5".into(),
+            };
+            // No process is started until a call is made.
+            let live = host.worker(Some(claude)).unwrap();
+            let kept = host.unnamed_worker(of("ready", "cloud", None)).unwrap();
+            assert!(Arc::ptr_eq(&live, &kept));
+            let other = host
+                .unnamed_worker(of("not_chosen", "cloud", None))
+                .unwrap();
+            assert!(!Arc::ptr_eq(&live, &other));
         });
     }
 
