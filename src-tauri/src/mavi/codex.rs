@@ -442,6 +442,26 @@ pub fn translate_codex_notification(
                                 json!({ "files": paths, "diff": diff }),
                             ));
                         }
+                    } else if let Some(changes) = item.get("changes").filter(|c| !c.is_null()) {
+                        // A request to make this change names only the item, so
+                        // the page needs the change itself. No `file_path`: a
+                        // file counts as touched once it is written.
+                        tracker.flush_message(&mut out.lines);
+                        out.lines.push(
+                            json!({
+                                "type": "assistant",
+                                "message": {
+                                    "role": "assistant",
+                                    "content": [{
+                                        "type": "tool_use",
+                                        "id": item_id,
+                                        "name": "Edit",
+                                        "input": { "files": paths, "changes": changes }
+                                    }]
+                                }
+                            })
+                            .to_string(),
+                        );
                     }
                 }
                 "mcpToolCall" | "mcp_tool_call" => {
@@ -731,26 +751,32 @@ pub fn translate_codex_approval_with_warning(
     if let Some(reason) = parsed_params.get("reason") {
         input["reason"] = reason.clone();
     }
-    if let Some(changes) = parsed_params
-        .get("changes")
-        .or_else(|| parsed_params.get("fileChanges"))
-    {
+    let mut lists = ["changes", "fileChanges"]
+        .into_iter()
+        .filter_map(|key| Some((key, parsed_params.get(key).filter(|v| !v.is_null())?)));
+    if let Some((_, changes)) = lists.next() {
         input["changes"] = changes.clone();
     }
+    let second_list = lists.next();
     if let Some(warning) = collision_warning {
         input["collision_warning"] = Value::String(warning.to_owned());
     }
     // Codex can ask for more than the fields above say (another folder to write
     // to, the network). A session rule covers no request with any of that.
-    let unread: Vec<&String> = parsed_params
+    // The names keep that rule; the values are for the person who answers.
+    let mut unread: serde_json::Map<String, Value> = parsed_params
         .as_object()
         .into_iter()
         .flatten()
         .filter(|(key, value)| !value.is_null() && !READ_APPROVAL_FIELDS.contains(&key.as_str()))
-        .map(|(key, _)| key)
+        .map(|(key, value)| (key.clone(), value.clone()))
         .collect();
+    if let Some((key, value)) = second_list {
+        unread.insert(key.to_owned(), value.clone());
+    }
     if !unread.is_empty() {
-        input["unread"] = json!(unread);
+        input["unread"] = json!(unread.keys().collect::<Vec<_>>());
+        input["unread_fields"] = Value::Object(unread);
     }
 
     json!({
@@ -1922,6 +1948,70 @@ mod tests {
             line["request"]["input"]["unread"],
             json!(["additionalPermissions"])
         );
+    }
+
+    #[test]
+    fn a_codex_approval_carries_the_values_of_the_fields_it_names_as_unread() {
+        let input = |method: &str, params: Value| {
+            let line = translate_codex_approval(&CodexApprovalRequest {
+                rpc_id: json!(7),
+                item_id: "fc-1".into(),
+                thread_id: "thr-1".into(),
+                turn_id: "turn-1".into(),
+                method: method.into(),
+                summary: "Edit".into(),
+                canonical_bytes: params.to_string(),
+                input_sha256: "abc123".into(),
+                serial: 1,
+            });
+            let line: Value = serde_json::from_str(&line).unwrap();
+            line["request"]["input"].clone()
+        };
+        let edit = "item/fileChange/requestApproval";
+
+        let asked = input(edit, json!({"grantRoot": "/elsewhere", "method": "other"}));
+        assert_eq!(asked["unread"], json!(["grantRoot", "method"]));
+        assert_eq!(
+            asked["unread_fields"],
+            json!({"grantRoot": "/elsewhere", "method": "other"})
+        );
+        // A field of the request never takes the place of the host's own.
+        assert_eq!(asked["method"], edit);
+
+        let listed = json!({"a.rs": {"type": "delete"}});
+        let asked = input("applyPatchApproval", json!({"fileChanges": listed}));
+        assert_eq!(asked["changes"], listed);
+        assert!(asked.get("unread_fields").is_none());
+
+        // An empty list does not hide the other one, and neither do two lists.
+        let asked = input(edit, json!({"changes": null, "fileChanges": listed}));
+        assert_eq!(asked["changes"], listed);
+        let asked = input(
+            edit,
+            json!({"changes": [{"path": "b.rs"}], "fileChanges": listed}),
+        );
+        assert_eq!(asked["changes"], json!([{"path": "b.rs"}]));
+        assert_eq!(asked["unread_fields"], json!({"fileChanges": listed}));
+    }
+
+    #[test]
+    fn a_file_change_is_shown_with_its_changes_when_it_starts() {
+        let changes =
+            json!([{"path": "a.rs", "kind": {"type": "update"}, "diff": "@@ -1 +1 @@\n-a\n+b\n"}]);
+        let item = json!({"item": {"id": "fc-1", "type": "fileChange", "changes": changes}});
+        let mut tracker = StreamTracker::new("codex");
+        let started = codex(&mut tracker, "item/started", item);
+        assert_eq!(started.len(), 1);
+        let call = &started[0]["message"]["content"][0];
+        assert_eq!(call["type"], "tool_use");
+        assert_eq!(call["id"], "fc-1");
+        assert_eq!(call["name"], "Edit");
+        assert_eq!(call["input"]["changes"], changes);
+        // Nothing is written yet, so no file counts as touched.
+        assert!(call["input"].get("file_path").is_none());
+
+        let bare = json!({"item": {"id": "fc-2", "type": "fileChange"}});
+        assert!(codex(&mut tracker, "item/started", bare).is_empty());
     }
 
     #[test]

@@ -7,17 +7,22 @@
    * reported them (`structuredPatch`, `git diff`); a proposed edit built from
    * a request has none yet, and says so in its header instead of inventing
    * them. Signs are printed, so the diff never relies on colour alone.
+   * A character nobody can see is written out, with one warning above, unless
+   * the owner of the diff warns for all of what it shows.
    */
   import type { MaviHunk } from "../../mavi/types";
+  import { unseenNotice, withoutLineEnd, writtenOut } from "../../text/unseenCharacters";
 
   let {
     hunks,
     numbered = true,
     maxLines = 600,
+    warnUnseen = true,
   }: {
     hunks: readonly MaviHunk[];
     numbered?: boolean;
     maxLines?: number;
+    warnUnseen?: boolean;
   } = $props();
 
   type Line = { sign: "+" | "-" | " "; text: string; old: number | null; new: number | null };
@@ -32,7 +37,7 @@
       const lines: Line[] = [];
       for (const raw of hunk.lines) {
         const sign = (raw[0] === "+" || raw[0] === "-" ? raw[0] : " ") as Line["sign"];
-        const text = raw.length ? raw.slice(1) : "";
+        const text = withoutLineEnd(raw.length ? raw.slice(1) : "");
         const line: Line = {
           sign,
           text,
@@ -55,9 +60,13 @@
     }
     return { out, hidden };
   });
+  let unseen = $derived(warnUnseen ? unseenNotice(blocks.out.flatMap((block) => block.lines.map((line) => line.text))) : null);
 </script>
 
 <div class="mavi-hunks font-mono text-meta select-text">
+  {#if unseen}
+    <p class="m-0 px-2.5 py-1.5 font-sans text-meta text-warn" role="note" data-unseen-warning>{unseen}</p>
+  {/if}
   {#if blocks.out.length > 0}
     <table class="w-full border-collapse table-fixed" aria-label="Changes">
       <colgroup>
@@ -104,7 +113,7 @@
                 class:text-ok={line.sign === "+"}
                 class:text-danger={line.sign === "-"}
               ><span aria-hidden="true">{line.sign}</span><span class="sr-only">{signLabel}</span></td>
-              <td class="mavi-code whitespace-pre-wrap break-all text-textPrimary">{line.text || " "}</td>
+              <td class="mavi-code whitespace-pre-wrap break-all text-textPrimary">{writtenOut(line.text) || " "}</td>
             </tr>
           {/each}
         </tbody>

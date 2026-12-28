@@ -322,6 +322,45 @@ export async function runMaviChecks({ calls, host, report }: Fixture): Promise<v
         await unmount(approval);
         target.remove();
       }
+      const wideTarget = document.body.appendChild(document.createElement("div"));
+      const wide = mount(MaviApproval, {
+        target: wideTarget,
+        props: {
+          tool: {
+            kind: "tool",
+            id: "t-wide",
+            turn: 1,
+            name: "Bash",
+            input: { command: "npm test", dangerouslyDisableSandbox: true, extra: `${"x".repeat(3000)}TAIL` },
+            partialInput: "",
+            status: "running",
+            result: "",
+            patch: null,
+            parentId: null,
+            approval: { requestId: "req-wide", ask: 1, state: "open", reason: null },
+            background: false,
+            startedAt: null,
+          },
+          root: ROOT,
+          onAnswer: async () => {},
+        },
+      });
+      try {
+        await sleep(30);
+        const text = () => wideTarget.textContent ?? "";
+        check("MaviApproval says in words that a request widens access", () =>
+          wideTarget.querySelector("[data-widens]")?.getAttribute("role") === "note" && text().includes("asks for more access"));
+        const whole = wideTarget.querySelector<HTMLButtonElement>("[data-whole-request]");
+        check("MaviApproval cuts a long field until the whole request is asked for", () =>
+          Boolean(whole) && whole!.getAttribute("aria-expanded") === "false" && !text().includes("TAIL"));
+        whole?.click();
+        await sleep(30);
+        check("MaviApproval shows the whole request on request", () =>
+          whole?.getAttribute("aria-expanded") === "true" && text().includes("TAIL"));
+      } finally {
+        await unmount(wide);
+        wideTarget.remove();
+      }
       const politeRegion = document.querySelector('[data-testid="sr-announcer-polite"]');
       check("Manvi screen reader polite live region is mounted", () => politeRegion?.getAttribute("aria-live") === "polite");
     }

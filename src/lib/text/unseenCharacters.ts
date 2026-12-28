@@ -60,3 +60,20 @@ export function withUnseenWrittenOut(line: string): TextPart[] {
   if (from < line.length) parts.push({ text: line.slice(from), unseen: false });
   return parts;
 }
+
+/** `text`, of any number of lines, to draw with its unseen characters written out. */
+export function writtenOut(text: string): string {
+  const inLine = (line: string) => withUnseenWrittenOut(line).map((part) => part.text).join("");
+  return text.split("\n").map(inLine).join("\n");
+}
+
+/** One line for the reader about the unseen characters of `texts`, or null when there are none. */
+export function unseenNotice(texts: readonly string[]): string | null {
+  const found = unseenCharacters(texts.flatMap((text) => text.split("\n")));
+  if (found.length === 0) return null;
+  const named = found.slice(0, 3).join(", ") + (found.length > 3 ? ` and ${found.length - 3} more` : "");
+  return `This text contains characters that can't be seen or that change how it reads (${named}). They are written out as codes, such as \\u{202e}.`;
+}
+
+/** Line endings are the file's own, so a line of a diff is taken without its carriage return. */
+export const withoutLineEnd = (line: string) => line.replace(/\r$/, "");

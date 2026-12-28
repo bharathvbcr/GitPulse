@@ -178,6 +178,20 @@ describe("MaviHunks", () => {
     expect(body.indexOf(noticeMatch![0])).toBeGreaterThan(tableEnd);
   });
 
+  it("writes out characters nobody can see and warns once, unless its owner does", () => {
+    const hunks: MaviHunk[] = [
+      { oldStart: 1, oldLines: 1, newStart: 1, newLines: 2, lines: ["-a\u200b", "+b\u202e", "+\u05e9\u05dc\u05d5\u05dd\r"] },
+    ];
+    const { body } = render(MaviHunks, { props: { hunks } });
+    expect(body).not.toMatch(/[\u200b\u202e]/);
+    expect(body).toContain("a\\u{200b}");
+    expect(body).toContain("b\\u{202e}");
+    expect(body).toContain("\u05e9\u05dc\u05d5\u05dd</td>");
+    expect(body.split("data-unseen-warning")).toHaveLength(2);
+    expect(body).toContain("(U+200B, U+202E)");
+    expect(render(MaviHunks, { props: { hunks: sampleHunks } }).body).not.toContain("data-unseen-warning");
+  });
+
   it("skips rendering the table and headers when there are no visible hunks", () => {
     const { body } = render(MaviHunks, {
       props: { hunks: [] },

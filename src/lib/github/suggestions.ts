@@ -10,7 +10,7 @@
 import { invoke } from "../ipc/invoke";
 import { harnessStore, type Guarded } from "../stores/harnessStore";
 import type { FileBlob, SavedFile } from "../files/types";
-import { unseenCharacters } from "../text/unseenCharacters";
+import { unseenCharacters, withoutLineEnd } from "../text/unseenCharacters";
 import { formatError } from "../ui/formatError";
 
 export type CommentSegment =
@@ -251,9 +251,6 @@ export function buildSuggestionDiffLines(
   }
   return diff;
 }
-
-/** Line endings are the file's own, so a suggested line is taken without its carriage return. */
-const withoutLineEnd = (line: string) => line.replace(/\r$/, "");
 
 /** Why the lines of a suggestion must not go into a file, or null when they may. */
 export function suggestionRefusal(replacementLines: readonly string[]): string | null {

@@ -345,6 +345,8 @@ export interface ToolItem {
     awaitsCall?: boolean;
     state: ApprovalState;
     reason: string | null;
+    /** What the agent says beside the input, such as a path it was held back from. */
+    beside?: Record<string, unknown>;
     /** Set when the host withheld the request's input (its size in bytes). */
     hiddenBytes?: number;
     /** What Waylode's own checks said (Codex and ACP threads); absent until they answer. */

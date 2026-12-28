@@ -211,6 +211,20 @@ describe("approvals and live changes", () => {
     expect(openApprovals(cancelled)).toHaveLength(0);
   });
 
+  it("keeps what a request says beside its input, and nothing the host never uses", () => {
+    const state = emptyThread();
+    const ask = (request: Record<string, unknown>) =>
+      applyLine(state, JSON.stringify({ type: "control_request", request_id: `r-${String(request.tool_use_id)}`, request: { subtype: "can_use_tool", tool_name: "Bash", input: { command: "ls" }, ...request } }));
+    ask({ tool_use_id: "a", description: "List it", decision_reason: "Outside the folder", blocked_path: "/etc", permission_suggestions: [{ type: "addRules" }] });
+    ask({ tool_use_id: "b", decision_reason: "Asked by a rule", permission_suggestions: [], blocked_path: null });
+    const approvals = state.items.flatMap((item) => (item.kind === "tool" && item.approval ? [item.approval] : []));
+    expect(approvals[0]).toMatchObject({ reason: "List it", beside: { decision_reason: "Outside the folder", blocked_path: "/etc" } });
+    expect(approvals[0]!.beside).not.toHaveProperty("permission_suggestions");
+    // Shown as the reason already, so it is not said twice.
+    expect(approvals[1]!.reason).toBe("Asked by a rule");
+    expect(approvals[1]!.beside).toBeUndefined();
+  });
+
   it("marks a request whose input the host withheld, without inventing one", () => {
     const state = emptyThread();
     applyLine(state, JSON.stringify({ type: "mavi_user", text: "go", turn: 1 }));

@@ -576,6 +576,18 @@ function parseSessionRules(raw: unknown): SessionRule[] {
   return out;
 }
 
+/** Drawn by the card itself, or, for the rules an agent suggests, never used by the host. */
+const READ_FIELDS = new Set(["subtype", "tool_name", "tool_use_id", "input", "permission_suggestions"]);
+
+/** What a request says beside its input, without what is empty or already its reason. */
+function besideInput(request: Json, reason: string | null): Json | null {
+  const said = Object.entries(request).filter(([key, value]) => {
+    if (READ_FIELDS.has(key) || value === null || value === "") return false;
+    return !((key === "description" || key === "decision_reason") && value === reason);
+  });
+  return said.length ? Object.fromEntries(said) : null;
+}
+
 function onControlRequest(state: ThreadState, line: Json): void {
   const request = obj(line.request);
   const requestId = str(line.request_id);
@@ -608,12 +620,15 @@ function onControlRequest(state: ThreadState, line: Json): void {
     tool.input = { ...tool.input, ...input };
   }
   const rulePreview = !hidden && tool.name !== "AskUserQuestion" ? parseRulePreview(line.mavi_rule_preview) : null;
+  const reason = str(request.description) ?? str(request.decision_reason);
+  const beside = besideInput(request, reason);
   tool.approval = {
     requestId,
     ...(ask === null ? {} : { ask }),
     ...(awaitsCall ? { awaitsCall } : {}),
     state: "open",
-    reason: str(request.description) ?? str(request.decision_reason),
+    reason,
+    ...(beside ? { beside } : {}),
     ...(hidden ? { hiddenBytes: num(sent.bytes) ?? 0 } : {}),
     ...(rulePreview ? { rulePreview } : {}),
   };
