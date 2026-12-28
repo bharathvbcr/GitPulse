@@ -95,8 +95,8 @@ pub struct HookExecutionResult {
 pub enum HookCaller {
     /// A person in the app, or the app doing what a person set it to do.
     Person,
-    /// An agent, a caller that cannot tell whether it is one, or a cleanup that
-    /// runs with nobody asking.
+    /// An agent, a caller that cannot tell whether it is one, or a cleanup, whose
+    /// single removals nobody asks for even when a person started it.
     Agent,
 }
 
@@ -443,11 +443,12 @@ pub(crate) fn lists_hook(repo_root: &Path, hook_name: &str) -> Result<bool, Comm
 }
 
 /// How [`HookOutcome::skipped`] begins when the isolation level kept the hooks
-/// from running for an [`HookCaller::Agent`], and only then.
-pub(crate) const SKIPPED_FOR_AGENT: &str = "Hooks skipped, because no person in the app asked: ";
+/// from running for an [`HookCaller::Agent`], and only then. A setup note on disk
+/// is known by it too, so a new wording keeps this beginning.
+pub(crate) const SKIPPED_FOR_AGENT: &str = "Hooks skipped, because no person ";
 
 /// Why hooks do not run for `caller` on this host, or `None` when they may. A
-/// level that cannot be read is not the native one.
+/// damaged file for the level is not the native one; with no saved level, the default counts.
 fn held_for(caller: HookCaller, file: &str, hook_name: &str) -> Option<String> {
     if caller == HookCaller::Person {
         return None;
@@ -458,9 +459,10 @@ fn held_for(caller: HookCaller, file: &str, hook_name: &str) -> Option<String> {
         Err(why) => format!("the level here could not be read ({why})"),
     };
     Some(format!(
-        "{SKIPPED_FOR_AGENT}{file} lists {hook_name} commands, which run on the host outside any \
-         sandbox. An agent's request or an unattended cleanup runs them only at the native \
-         isolation level, and {level}. A person's own request in the Waylode app runs them."
+        "{SKIPPED_FOR_AGENT}asked for this worktree action itself in the app: {file} lists \
+         {hook_name} commands, which run on the host outside any sandbox. An agent's request or a \
+         cleanup, also one started by hand, runs them only at the native isolation level, and \
+         {level}. A person who asks for the action itself in the Waylode app runs them."
     ))
 }
 

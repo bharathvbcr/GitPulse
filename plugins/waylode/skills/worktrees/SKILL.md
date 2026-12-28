@@ -89,5 +89,5 @@ When working on stacked feature branches (e.g., `feat/part-2` built on `feat/par
 
 1. Release any lane claim you hold first with `waylode_worktree_release` (an active claim blocks pruning).
 2. Always run `waylode_worktree_prune` with `dry_run: true` first, then without `dry_run` after checking every row in `outcomes`.
-3. Never pass `force: true` unless the owner explicitly approved discarding uncommitted files. Locked worktrees, `gitpulse.lockedBranch` entries, `archive/**`, and live sessions are always protected.
+3. Never pass `force: true` unless the owner explicitly approved discarding uncommitted files. `force` also goes ahead without the repository's `pre_remove` hook when that hook failed or may not run. Locked worktrees, `gitpulse.lockedBranch` entries, `archive/**`, and live sessions are always protected.
 4. For merging verified branches into the default branch, use `waylode:commit-and-merge`; for full multi-agent teardown and cleanup, use `waylode:wrap-up`.

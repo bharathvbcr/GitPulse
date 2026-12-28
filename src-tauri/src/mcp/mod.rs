@@ -1254,7 +1254,7 @@ tool_args! {
         branch: Option<String> = path_spec("Optional specific branch to prune. If omitted, prunes all integrated worktrees."),
         reap_processes: Option<bool> = Spec::flag("Terminate detached background processes running with CWD in the worktree. Default false: without it a worktree with a live process inside is skipped, not removed"),
         dry_run: Option<bool> = Spec::flag("Simulate pruning and return prunable status without altering disk"),
-        force: Option<bool> = Spec::flag("Force removal of dirty or unmerged worktrees"),
+        force: Option<bool> = Spec::flag("Force removal of dirty or unmerged worktrees. Also goes ahead without the repository's pre_remove hook when that hook failed or may not run"),
     }
 }
 
@@ -4462,7 +4462,7 @@ fn build_tools() -> Vec<Value> {
         destructive_tool(
             "waylode_worktree_prune",
             "Prune worktrees",
-            "Safely prune worktrees and delete branches verified as integrated via 6-point check. A worktree with a live process working inside it is skipped with the reason unless reap_processes is true (opt-in: it terminates those processes), and even then a process the reaper spares (an agent session, an interactive shell, a supervisor-owned launch) keeps the worktree and its branch: it is skipped and named in `spared_pids`. `force` skips only the uncommitted-changes and integration checks: it never removes a worktree that has a lane claim (waylode_worktree_claim) or an attributed live agent session. There is no confirmation channel over MCP, so the person removes such a worktree in the app, or the agent calls waylode_worktree_release first. Every worktree gets its own outcome in `outcomes` (removed, would_remove, removed_branch_kept, skipped or failed, with why); one failing never aborts the rest. In a dry run `pruned_worktrees` lists what would be removed",
+            "Safely prune worktrees and delete branches verified as integrated via 6-point check. A worktree with a live process working inside it is skipped with the reason unless reap_processes is true (opt-in: it terminates those processes), and even then a process the reaper spares (an agent session, an interactive shell, a supervisor-owned launch) keeps the worktree and its branch: it is skipped and named in `spared_pids`. `force` skips only the uncommitted-changes and integration checks, and goes ahead without a pre_remove hook that failed or may not run. It never removes a worktree that has a lane claim (waylode_worktree_claim) or an attributed live agent session. There is no confirmation channel over MCP, so the person removes such a worktree in the app, or the agent calls waylode_worktree_release first. Every worktree gets its own outcome in `outcomes` (removed, would_remove, removed_branch_kept, skipped or failed, with why); one failing never aborts the rest. In a dry run `pruned_worktrees` lists what would be removed",
             WorktreePruneArgs::properties(),
             &WorktreePruneArgs::required(),
             json!({
@@ -19242,6 +19242,30 @@ mod tests {
             .as_str()
             .expect("mailbox description");
         assert!(mailbox.contains("hop_limit"), "{mailbox}");
+    }
+
+    /// A forced prune does not wait for a `pre_remove` hook, so the tool says so
+    /// where an agent reads about `force`, in the published copy as well.
+    #[test]
+    fn the_prune_tool_says_what_force_does_about_a_pre_remove_hook() {
+        let tool = tools()
+            .into_iter()
+            .find(|tool| tool["name"] == "waylode_worktree_prune")
+            .expect("the prune tool is advertised");
+        let force = &tool["inputSchema"]["properties"]["force"]["description"];
+        for text in [&tool["description"], force] {
+            let text = text.as_str().expect("description");
+            assert!(
+                text.contains("pre_remove hook") && text.contains("may not run"),
+                "{text}"
+            );
+        }
+        let snapshot: Value =
+            serde_json::from_str(include_str!("tool_input_schemas.snapshot.json")).unwrap();
+        assert_eq!(
+            &snapshot["waylode_worktree_prune"]["properties"]["force"]["description"],
+            force
+        );
     }
 
     #[test]

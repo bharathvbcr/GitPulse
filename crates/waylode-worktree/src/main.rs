@@ -241,7 +241,7 @@ SUBCOMMANDS:
       --repo <path>      Repository checkout path (required)
       --branch <name>    Restrict pruning to a single branch
       --dry-run          Report prunable worktrees without deleting
-      --force            Prune even if unintegrated
+      --force            Prune even if unintegrated, and without a pre_remove hook that failed or may not run
       --no-reap          Skip process reaping inside pruned worktrees
 
     build                Run cargo in a worktree with zero-copy waylode-rustc build caching

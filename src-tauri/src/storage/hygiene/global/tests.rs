@@ -3036,7 +3036,7 @@ fn list_pre_remove_hook(repo: &Path, ran: &Path) -> String {
     hooks
 }
 
-/// The cleaner removes worktrees with nobody asking, so their approved
+/// Nobody asks for the single removals of a cleaner run, so their approved
 /// `pre_remove` hook runs only at the native level. Where it may not run, the
 /// worktree stays; the run's row says what happened to the hook either way.
 #[cfg(unix)]
@@ -3164,6 +3164,13 @@ fn worktrees_kept_for_their_pre_remove_hook_do_not_use_up_the_target_count() {
         assert_eq!(row.status, "skipped", "{row:?}");
         assert!(
             row.message.contains("pre_remove") && row.message.contains("contained"),
+            "{row:?}"
+        );
+        // This run was started by hand, and the reason is true of it.
+        assert_eq!(run.trigger, "manual");
+        assert!(
+            row.message.contains("a cleanup, also one started by hand")
+                && !row.message.contains("no person in the app asked"),
             "{row:?}"
         );
     }

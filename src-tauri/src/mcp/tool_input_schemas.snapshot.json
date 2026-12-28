@@ -5368,7 +5368,7 @@
         "type": "boolean"
       },
       "force": {
-        "description": "Force removal of dirty or unmerged worktrees",
+        "description": "Force removal of dirty or unmerged worktrees. Also goes ahead without the repository's pre_remove hook when that hook failed or may not run",
         "type": "boolean"
       },
       "reap_processes": {
