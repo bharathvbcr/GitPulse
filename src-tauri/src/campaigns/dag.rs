@@ -248,6 +248,10 @@ impl CampaignDag {
             return Err(CampaignDagError::InvalidConcurrency(self.max_concurrency));
         }
         validate_revision_oid(&self.base_oid)?;
+        // Only a full commit id goes to Git from a record.
+        if !crate::engine::git_writer::is_full_oid(&self.base_oid) {
+            return Err(CampaignViolation::InvalidRevisionOid(self.base_oid.clone()).into());
+        }
 
         let mut index_by_id: BTreeMap<&str, usize> = BTreeMap::new();
         for (idx, node) in self.nodes.iter().enumerate() {
@@ -1280,6 +1284,12 @@ mod capacity_tests {
             .validate()
             .expect("100-branch campaign DAG must pass validation");
         assert_eq!(order.len(), 100);
+
+        for base in ["HEAD", "main", "abc123"] {
+            let mut edited = dag.clone();
+            edited.base_oid = base.to_string();
+            assert!(edited.validate().is_err(), "{base}");
+        }
 
         let mut over_cap = dag.clone();
         over_cap.max_concurrency = MAX_CAMPAIGN_CONCURRENCY + 1;

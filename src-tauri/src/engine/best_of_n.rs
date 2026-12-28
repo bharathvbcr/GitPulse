@@ -16,7 +16,7 @@ use crate::engine::git_cli::{
 };
 use crate::engine::git_reader::{CommitFileChange, CompareFiles, DiffPayload};
 use crate::engine::git_writer::{
-    record_commit_session_note, validate_ref_name, CommitSessionContext, GitWriter,
+    is_full_oid, record_commit_session_note, validate_ref_name, CommitSessionContext, GitWriter,
 };
 use crate::engine::index_notes::{index_notes, named};
 use crate::engine::land_queue::{global_land_queue, harness_policy_gate, LandError, LandRequest};
@@ -2529,13 +2529,27 @@ fn load_persisted_races(repo: &Path) -> Result<Vec<BestOfNRace>, CommandError> {
             continue;
         }
         if let Ok(raw) = std::fs::read_to_string(&p) {
-            if let Ok(race) = serde_json::from_str::<BestOfNRace>(&raw) {
+            if let Ok(mut race) = serde_json::from_str::<BestOfNRace>(&raw) {
+                drop_unusable_bases(&mut race);
                 out.push(race);
             }
         }
     }
     out.sort_by_key(|a| std::cmp::Reverse(a.created_at_ms));
     Ok(out)
+}
+
+/// A base goes to Git from the record, so one that is no full commit id is
+/// emptied: every comparison with it then fails, and the race and its lanes stay.
+fn drop_unusable_bases(race: &mut BestOfNRace) {
+    let bases = std::iter::once(&mut race.base_oid)
+        .chain(race.candidates.iter_mut().map(|cand| &mut cand.base_oid));
+    for base in bases {
+        if !base.is_empty() && !is_full_oid(base) {
+            log::warn!(target: "best_of_n", "race {}: the recorded base is not a full commit id", race.id);
+            base.clear();
+        }
+    }
 }
 
 fn advance_race_seq_from_id(race_id: &str) {
@@ -4183,6 +4197,33 @@ mod tests {
         assert!(coordinator
             .create_race(&root.to_string_lossy(), "Title", "Prompt", &dup, None)
             .is_err());
+    }
+
+    #[test]
+    fn a_stored_base_that_is_not_a_full_commit_id_is_not_kept() {
+        let (_dir, root) = init_repo();
+        let root_str = root.to_string_lossy().into_owned();
+        let race = BestOfNCoordinator::new()
+            .create_race(
+                &root_str,
+                "Edited record",
+                "Add helper function",
+                &[BestOfNCandidateSpec {
+                    label: "Claude".into(),
+                    provider: "claude".into(),
+                    model: None,
+                }],
+                None,
+            )
+            .expect("create race");
+        let path = resolve_race_path(&root_str, &race.id).unwrap();
+        let raw = std::fs::read_to_string(&path).unwrap();
+        assert!(raw.contains(&race.base_oid));
+        std::fs::write(&path, raw.replace(&race.base_oid, "HEAD")).unwrap();
+
+        let loaded = load_persisted_races(&root).unwrap().remove(0);
+        assert_eq!(loaded.base_oid, "");
+        assert!(loaded.candidates.iter().all(|c| c.base_oid.is_empty()));
     }
 
     #[test]

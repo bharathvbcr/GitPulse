@@ -32,7 +32,7 @@ use crate::ci_local::redefined_checks;
 use crate::engine::best_of_n::commit_lane_leftovers;
 use crate::engine::git_cli::{git_captured, git_text, validate_repo};
 use crate::engine::git_writer::{
-    record_commit_session_note, validate_ref_name, CommitSessionContext,
+    is_full_oid, record_commit_session_note, validate_ref_name, CommitSessionContext,
 };
 use crate::engine::land_queue::{global_land_queue, harness_policy_gate, LandRequest};
 use crate::engine::lane_hooks::{
@@ -775,10 +775,17 @@ impl CampaignRunner {
             )),
             Err(why) => notes.push(format!("The changed checks couldn't be listed: {why}.")),
         }
-        match git_text(
-            root,
-            &["diff", "--no-renames", "--name-only", "-z", base, commit],
-        ) {
+        let changed = if is_full_oid(base) && is_full_oid(commit) {
+            git_text(
+                root,
+                &["diff", "--no-renames", "--name-only", "-z", base, commit],
+            )
+        } else {
+            Err(CommandError::plain(
+                "the recorded commits are not full commit ids",
+            ))
+        };
+        match changed {
             Ok(changed) => {
                 let changed: Vec<String> = changed
                     .split('\0')
