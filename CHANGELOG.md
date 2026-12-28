@@ -517,6 +517,16 @@ released version needs a heading of the form `## [x.y.z] - YYYY-MM-DD` (or
 
 ### Fixed
 
+- **A terminal with nothing on it says so.** A tab whose program is running but has
+  shown no text for four seconds now says that, with **Restart** for a shell, and the
+  app log records what the tab knew. A plain shell no longer waits for the agent
+  settings before it starts, and an agent tab says when it does. If Waylode can't tell
+  what a tab is running when you close it, the question says why: still starting, no
+  answer in time, or not connected.
+- **A terminal that never opened says so.** A new tab could be left with an empty half
+  of the dock: no title bar, no program and no word about it. After about four seconds
+  Waylode now says the terminal didn't open, offers **Try again** for a plain shell,
+  and writes what it saw to the app log.
 - **The phone and the desktop speak the same protocol.** The phone's own types had
   drifted from the desktop's, so an inbox snapshot failed, terminal output came
   through empty and answered approvals stayed listed. Both now read one shared set
