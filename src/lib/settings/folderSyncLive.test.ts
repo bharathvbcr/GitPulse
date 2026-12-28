@@ -245,7 +245,7 @@ describe("what is saved here", () => {
     interfaceStore.applySettingsPatch({ density: "spacious" });
     await folderSync.sync();
     expect([shared, base]).toEqual([text, agreed]);
-    expect(get(folderSync).problem).toMatch(/could not save its settings/);
+    expect(get(folderSync).problem).toMatch(/couldn't save its settings/);
   });
 
   it("publishes nothing from a start with storage blocked", async () => {
@@ -256,7 +256,7 @@ describe("what is saved here", () => {
     const { sync } = await restarted();
     await sync.sync();
     expect([shared, base]).toEqual([text, agreed]);
-    expect(get(sync).problem).toMatch(/could not save its settings/);
+    expect(get(sync).problem).toMatch(/couldn't save its settings/);
   });
 
   it("waits for the shortcuts file, and does not count shortcuts it refused", async () => {

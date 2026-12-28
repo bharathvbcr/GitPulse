@@ -245,7 +245,7 @@
 
       <nav
         aria-label="Migration wizard steps"
-        class="flex items-center gap-1.5 px-4 py-2 bg-background/20 overflow-x-auto"
+        class="flex items-center gap-1.5 px-4 py-2 bg-background/30 overflow-x-auto"
         data-testid="workspace-import-stepper"
       >
         {#each WIZARD_STEPS as item (item.step)}

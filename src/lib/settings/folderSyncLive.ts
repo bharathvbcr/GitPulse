@@ -53,7 +53,7 @@ export function readSyncedSettings(): Record<string, unknown> {
   return settings;
 }
 
-const NOT_SAVED = "This computer could not save its settings, so they are not syncing.";
+const NOT_SAVED = "This computer couldn't save its settings, so they are not syncing.";
 
 /**
  * What may be sent out: only what is saved here. Otherwise a restart would
