@@ -58,6 +58,9 @@ const LIST: Record<string, Row[]> = {
   "ci_local.rs": [
     ["finish_run", "guard_command_allowing", 1, "foreign", "The repository's own CI steps, each declared as allowed."],
   ],
+  "cli/provenance.rs": [
+    ["set_config_gated", "guard_argv", 1, "unrouted", "git config of a provenance setting. An agent can run `wl` too, so it is judged as anybody's."],
+  ],
   "commands/analysis.rs": [
     ["cmd_tuning_apply", "guard", 1, "own", "Every planned tuning line has a HostCommand; this arm is for a line that has none."],
     ["cmd_hygiene_execute", "guard", 1, "either-way", "Clears a package cache with the package manager's own command; not a git command."],
@@ -134,6 +137,7 @@ const LIST: Record<string, Row[]> = {
     ["restore_backup_with_gate", "plain_line", 1, "own", "git branch for each branch in the backup."],
   ],
   "engine/git_writer.rs": [
+    ["judge_notes_command", "guard_command", 1, "own", "git fetch and git push of the provenance notes, asked as the app's fetch and push are."],
     ["change_index_with", "plain_line", 1, "own", "git add, or git reset --quiet with paths."],
     ["rollback_inner", "plain_args", 1, "own", "git merge --abort or git reset --merge."],
     ["merge_branch", "plain_args", 1, "own", "git merge."],
