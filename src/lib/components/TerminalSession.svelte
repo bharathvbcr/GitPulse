@@ -1658,7 +1658,10 @@
     const next = buildTerm();
     // The screen was saved at this size: written to any other, its last rows are cut off by the resize that follows.
     next.resize(from.cols, from.rows);
-    if (kept) next.write(kept);
+    if (kept) {
+      unreadOutput += 1;
+      next.write(kept, () => { unreadOutput -= 1; });
+    }
     adoptTerm(next);
     mountTerm?.(next);
     fitNow("swap");
@@ -1801,6 +1804,8 @@
       if (!(created instanceof RustTerminal) && revealPin.shouldRepin(scrolledBack)) repinToTail(created);
     });
     created.onData((data) => {
+      // Behind the paste that waits: the terminal says it again then.
+      if (behindPaste) { behindPaste.push(() => created.input(data, false)); return; }
       // A cursor or attribute report asked for by an ended session's replayed output: nobody is waiting for it.
       if (endedReplaying && isTerminalReplyOnly(data)) return;
       const shape = describeTerminalControl(data);
@@ -1823,8 +1828,12 @@
       lifecycle?.write(data);
     });
     created.onBinary((data) => {
-      lifecycle?.write(data, true);
-      onPtyInput?.(data, true);
+      const send = () => {
+        lifecycle?.write(data, true);
+        onPtyInput?.(data, true);
+      };
+      if (behindPaste) behindPaste.push(send);
+      else send();
     });
     // The renderer benches (scripts/tui-redraw-bench.mjs) ask for frame
     // pacing from inside the session. The answer goes back as the terminal's
@@ -2128,7 +2137,9 @@
         rafWrites.flushSync();
         termNow.write("", () => { replaying = true; });
       }
+      unreadOutput += 1;
       syncFrames.push(token.bytes, () => {
+        unreadOutput -= 1;
         // Also when the end of it, an update not closed yet, had to wait for newer output.
         if (replay) replaying = false;
         acknowledgeOutput(token.sessionId, token.release());
@@ -3118,11 +3129,36 @@
 
   const PASTE_MODE_CHANGED = "The program changed how it takes pasted text at that moment, so nothing was inserted. Paste it again.";
 
-  /** Pastes text planned for a program that takes pastes in brackets, or not; xterm's own answer to that can't be out of date. */
+  /** Pieces of output that xterm has not read yet. The modes it answers with are from before them. */
+  let unreadOutput = 0;
+  /** What came in while a paste waits for that output. It goes in after the paste. */
+  let behindPaste: (() => void)[] | null = null;
+
+  /**
+   * Pastes text planned for a program that takes pastes in brackets, or not. Output that xterm has
+   * not read yet may change that, so it is read first; the Rust engine asks itself at the paste's turn.
+   */
   function pasteInto(current: SessionTerminal, text: string, bracketed: boolean): Promise<PasteEnd> {
     if (current instanceof RustTerminal) return current.paste(text, bracketed);
-    current.paste(text);
-    return Promise.resolve("taken");
+    if (behindPaste) {
+      const waiting = behindPaste;
+      return new Promise((resolve) => waiting.push(() => void pasteInto(current, text, bracketed).then(resolve)));
+    }
+    const take = (): PasteEnd => {
+      if (current.modes.bracketedPasteMode !== bracketed) return "refused";
+      current.paste(text);
+      return "taken";
+    };
+    if (unreadOutput === 0) return Promise.resolve(take());
+    behindPaste = [];
+    syncFrames.flush();
+    rafWrites.flushSync();
+    return new Promise((resolve) => current.write("", () => {
+      const waited = behindPaste ?? [];
+      behindPaste = null;
+      resolve(disposed ? "lost" : take());
+      for (const run of waited) run();
+    }));
   }
 
   /**

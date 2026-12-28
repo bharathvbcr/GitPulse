@@ -2264,9 +2264,11 @@
     if (session) void goToSession(session);
   }
 
+  /** The dock hands over new props on every store write. Derived, so only another repository, or a show, scans again. */
+  const scannedRepo = $derived(visible ? repoPath : null);
   $effect(() => {
-    const here = repoPath;
-    if (!visible || !here) {
+    const here = scannedRepo;
+    if (!here) {
       collisionSummary = null;
       return;
     }
@@ -2274,7 +2276,8 @@
     let pushed = false;
     void getCollisionRisk(here)
       .then((risk) => {
-        if (!cancelled) collisionSummary = risk;
+        // What was pushed meanwhile is newer than what this asked for.
+        if (!cancelled && !pushed) collisionSummary = risk;
       })
       .catch((error: unknown) => {
         // A scan that was pushed meanwhile did succeed; the failure says nothing about it.

@@ -624,12 +624,14 @@ fn judged_since(repo: &str, cursor: i64) -> Vec<(String, String)> {
         .collect()
 }
 
-/// `wl provenance config <flag> <value>` in a process of its own, asking the
-/// Manvi `manvi` names, or the one this machine has.
-fn wl_config(repo: &str, flag: &str, value: &str, manvi: Option<&Path>) -> (Option<i32>, String) {
+/// `wl provenance <words>` in a process of its own, because a program keeps the
+/// Manvi it started. It asks the one `manvi` names, or the one this machine has.
+fn wl_provenance(repo: &str, words: &[&str], manvi: Option<&Path>) -> (Option<i32>, String) {
     let logs = tempfile::tempdir().expect("logs");
     let mut wl = Command::new(env!("CARGO_BIN_EXE_wl"));
-    wl.args(["provenance", "config", flag, value, "--repo", repo])
+    wl.arg("provenance")
+        .args(words)
+        .args(["--repo", repo])
         .env(waylode_lib::logging::LOG_DIR_ENV, logs.path());
     if let Some(manvi) = manvi {
         wl.env("WAYLODE_MANVI_BIN", manvi)
@@ -654,7 +656,7 @@ fn both_settings_are_refused(clone: &Path, manvi: Option<&Path>, reason: &str) {
         for (before, wanted) in [("false", "true"), ("true", "false")] {
             git(clone, &["config", "--local", key, before]);
             let cursor = waylode_lib::ledger::latest_cursor(repo).expect("cursor");
-            let (code, said) = wl_config(repo, flag, wanted, manvi);
+            let (code, said) = wl_provenance(repo, &["config", flag, wanted], manvi);
             let line = format!("git config --local {key} {wanted}");
             assert_eq!(code, Some(1), "{line}: {said}");
             assert!(said.contains(reason), "{line}: {said}");
@@ -713,7 +715,7 @@ fn a_manvi_that_refuses_the_setting_leaves_it_and_names_the_way_out() {
 
     // Refused from off, so off it stays, and nothing is shared.
     turn_off_sync(&clone_a);
-    let (code, said) = wl_config(a_path, "--notes-sync", "true", Some(&refuses));
+    let (code, said) = wl_provenance(a_path, &["config", "--notes-sync", "true"], Some(&refuses));
     assert_eq!(code, Some(1), "{said}");
     let push = parse_provenance(&os(&["sync", "push", "--repo", a_path])).unwrap();
     assert_eq!(run_provenance(push), 1);
@@ -765,41 +767,64 @@ fn the_real_manvi_refuses_the_setting_and_lets_the_sync_through() {
     }
 }
 
-/// The gate records every line it judges, also when there is no Manvi to ask.
+/// The gate records every line it judges: with no Manvi to ask, with one that
+/// allows, and with one that refuses the setting, which a person then sets by hand.
 #[test]
 fn the_sync_and_its_setting_pass_the_command_gate() {
-    if !manvi_gate::runs_without_manvi("the_sync_and_its_setting_pass_the_command_gate") {
-        return;
+    let gates = tempfile::tempdir().expect("gates tempdir");
+    let absent = gates.path().join("no-manvi");
+    setting_and_sync_are_judged_by(&absent, false);
+    #[cfg(unix)]
+    {
+        let allows = manvi_gate::stand_in(gates.path(), "allows", None);
+        setting_and_sync_are_judged_by(&allows, false);
+        let refuses = manvi_gate::stand_in(gates.path(), "refuses", Some("git config"));
+        setting_and_sync_are_judged_by(&refuses, true);
     }
-    let (_tmp, _bare, clone_a, _clone_b) = init_bare_and_two_clones();
+}
+
+fn setting_and_sync_are_judged_by(manvi: &Path, refuses_config: bool) {
+    let (_tmp, bare, clone_a, _clone_b) = init_bare_and_two_clones();
     let root = clone_a.canonicalize().expect("canonical clone");
     let a_path = root.to_str().unwrap();
     let sha = git(&clone_a, &["rev-parse", "HEAD"]).trim().to_string();
     write_verification_note(a_path, &sha, &verification("passed", 10, None)).expect("note");
     let before = waylode_lib::ledger::latest_cursor(a_path).expect("cursor");
-    for args in [
-        &["config", "--notes-sync", "true", "--repo", a_path][..],
-        &["sync", "push", "--repo", a_path],
-    ] {
-        assert_eq!(run_provenance(parse_provenance(&os(args)).unwrap()), 0);
+
+    let (code, said) = wl_provenance(a_path, &["config", "--notes-sync", "true"], Some(manvi));
+    let sync_is_on = GitWriter::provenance_config(a_path)
+        .expect("read provenance_config")
+        .provenance_notes_sync;
+    if refuses_config {
+        assert_eq!(code, Some(1), "{said}");
+        assert!(said.contains(manvi_gate::STAND_IN_REASON), "{said}");
+        assert!(!sync_is_on, "a refused setting was written");
+        // The person's own git is not judged.
+        turn_on_sync(&clone_a);
+    } else {
+        assert_eq!(code, Some(0), "{said}");
+        assert!(sync_is_on, "the setting was not written");
     }
-    let judged: Vec<String> = waylode_lib::ledger::tail(a_path, before, 100)
-        .expect("tail")
-        .into_iter()
-        .filter(|row| row.verdict_json.is_some())
-        .filter_map(|row| row.argv_json)
-        .collect();
+    let (code, said) = wl_provenance(a_path, &["sync", "push"], Some(manvi));
+    assert_eq!(code, Some(0), "{said}");
+    assert!(notes_on(&bare).contains("passed"));
+
+    let judged = judged_since(a_path, before);
     for (verb, names) in [
         ("config", PROVENANCE_NOTES_SYNC_CONFIG_KEY),
         ("fetch", "refs/notes/gitpulse/*"),
         ("push", "refs/notes/gitpulse/verification"),
     ] {
-        assert!(
-            judged
-                .iter()
-                .any(|argv| argv.starts_with(&format!("[\"git\",\"{verb}\""))
-                    && argv.contains(names)),
-            "git {verb} was not judged: {judged:?}"
+        let (_, verdict) = judged
+            .iter()
+            .find(|(argv, _)| {
+                argv.starts_with(&format!("[\"git\",\"{verb}\"")) && argv.contains(names)
+            })
+            .unwrap_or_else(|| panic!("git {verb} was not judged: {judged:?}"));
+        assert_eq!(
+            verdict.contains(manvi_gate::STAND_IN_REASON),
+            refuses_config && verb == "config",
+            "git {verb}: {verdict}"
         );
     }
 }
@@ -908,11 +933,15 @@ fn path_git_wrapper_records_session_note_on_plain_git_commit_no_verify_without_a
         .tempdir()
         .expect("state tempdir");
     let hook_bin = PathBuf::from(env!("CARGO_BIN_EXE_waylode-hook"));
-    waylode_lib::hooks::git_wrapper::ensure_link(state_dir.path(), &hook_bin)
-        .expect("ensure git wrapper symlink");
-
     // The wrapper is a shipped binary: it logs here, not in the user's log.
     let logs = state_dir.path().join("logs");
+    {
+        // This starts it too, to ask what it serves, with this process's variables.
+        let serial = hermetic_env::env_serial();
+        let _env = hermetic_env::bind_env(&serial).set(waylode_lib::logging::LOG_DIR_ENV, &logs);
+        waylode_lib::hooks::git_wrapper::ensure_link(state_dir.path(), &hook_bin)
+            .expect("ensure git wrapper symlink");
+    }
     let settings = state_dir.path().join("tools.json");
     std::fs::write(&settings, r#"{"version":1,"agent_git_wrapper":true}"#).expect("turn it on");
 

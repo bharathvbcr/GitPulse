@@ -36,6 +36,8 @@ import { adoptOutput, pushOutput, pushedBytes, emitExit } from "./tauriMocks";
       let overlapScanFails = true;
       /** What the host last found: the panel scans again by itself, and has to hear the same as was pushed. */
       let lastOverlapScan = {};
+      /** How often the page asked the host for an overlap scan. */
+      let overlapScans = 0;
       const overlapScan = (over) => ({
         ok: true, error: "", overlapping_files: 0, worktrees_involved: 0, scanned_worktrees: 128, unscanned_worktrees: 0,
         failed_worktrees: 0, truncated: false, items: [], shared_worktree_files: 0, shared_worktrees: [], sessions_ok: true, sessions_error: "", ...over,
@@ -217,6 +219,7 @@ import { adoptOutput, pushOutput, pushedBytes, emitExit } from "./tauriMocks";
             if (!bypassDefaults) throw new Error(`Unimplemented fixture: ${cmd}`);
             return { defaults: { permission: { claude: "bypass" } }, modes: ["inspect", "ask", "edit", "auto_review", "preapproved", "bypass"], launchers: ["claude", "codex", "grok", "agy"] };
           case "cmd_collision_risk":
+            overlapScans++;
             if (overlapScanFails) throw new Error("the overlap scan did not start");
             return overlapScan(lastOverlapScan);
           case "cmd_terminal_ack":
@@ -1925,6 +1928,10 @@ import { adoptOutput, pushOutput, pushedBytes, emitExit } from "./tauriMocks";
           {
             const chips = () => visible('[data-testid^="dock-console-ctx-collision"]').map((el) => `${el.textContent.trim()} | ${el.title}`).join();
             await pushScan({ unscanned_worktrees: 12, truncated: true }, () => chips() !== "");
+            // Growing the dock gives the panel new props. What it was pushed about this repository still stands.
+            const scansBefore = overlapScans;
+            button("Expand the dock").click(); await wait(); button("Restore dock size").click(); await wait();
+            check("resizing the dock asks for no new overlap scan", () => overlapScans === scansBefore, () => `${overlapScans - scansBefore} scans; ${chips()}`);
             const short = chips();
             await pushScan({}, () => chips() === "");
             const clean = chips();
@@ -2571,8 +2578,8 @@ import { adoptOutput, pushOutput, pushedBytes, emitExit } from "./tauriMocks";
             check("a block of lines is refused, with the reason, by a shell that is not in bracketed-paste mode, and nothing is typed", () => /bracketed-paste/.test(refused ?? "") && written.join("") === "");
             const engineHere = field.closest("[data-engine]")?.dataset.engine;
             check("the pane under test runs on the engine this page is for", () => engineHere === (rustEngine ? "rust" : "xterm"), () => String(engineHere));
-            if (rustEngine) {
-              // Brackets go on and off again between the page's last picture and the paste: it must ask after all.
+            {
+              // Brackets go on and off again between what the page last read and the paste: it must ask after all.
               await output(lastWriteId, "\u001b[?2004h");
               await wait(100);
               written = [];
@@ -2582,6 +2589,17 @@ import { adoptOutput, pushOutput, pushedBytes, emitExit } from "./tauriMocks";
               const lateAsk = get(promptState);
               check("a paste planned for brackets that are gone by its turn asks first and sends nothing", () => lateAsk?.options.title === "Paste 2 lines?" && written.join("") === "", () => JSON.stringify({ asked: lateAsk?.options.title, written }));
               completePrompt(false);
+              await wait(100);
+              // What is typed right behind a paste stays behind it.
+              await output(lastWriteId, "\u001b[?2004h");
+              await wait(100);
+              written = [];
+              void output(lastWriteId, "working");
+              paste("make\nmake install");
+              field.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", code: "Enter", keyCode: 13, bubbles: true, cancelable: true }));
+              await wait(300);
+              check("Return pressed right after a paste arrives behind it", () => written.join("") === "\u001b[200~make\rmake install\u001b[201~\r", () => JSON.stringify(written));
+              await output(lastWriteId, "\u001b[?2004l");
               await wait(100);
             }
             // The same block once the shell has asked for bracketed paste: one paste, never typed line by line.
