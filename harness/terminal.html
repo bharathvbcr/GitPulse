@@ -4661,6 +4661,7 @@ import { adoptOutput, pushOutput, pushedBytes, emitExit } from "./tauriMocks";
           document.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", code: "Escape", bubbles: true, cancelable: true }));
           await waitFor(() => visible('[data-testid="terminal-tab-context-menu"]').length === 0);
 
+          const sincePairMenu = pairMenuEvents();
           check("G4c: right-clicking a pair badge opens group context menu and right-clicking a split pane header opens tab context menu", () => {
             return (
               Boolean(groupCtxMenu) &&
@@ -4672,7 +4673,7 @@ import { adoptOutput, pushOutput, pushedBytes, emitExit } from "./tauriMocks";
               headerTabCtxText.includes("Flip Split Orientation") &&
               headerTabCtxText.includes("Swap Split Panes")
             );
-          }, () => JSON.stringify({ pair: groupCtxMenu ? groupCtxText : null, header: headerTabCtxMenu ? headerTabCtxText : null, pageFocus: document.hasFocus(), events: pairMenuEvents() }));
+          }, () => JSON.stringify({ pair: groupCtxMenu ? groupCtxText : null, header: headerTabCtxMenu ? headerTabCtxText : null, pageFocus: document.hasFocus(), events: sincePairMenu }));
 
           // Collapsing a 3rd File Explorer split pane into the docked File Explorer sidebar
           {
