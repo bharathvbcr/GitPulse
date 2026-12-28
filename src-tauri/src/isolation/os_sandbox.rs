@@ -845,7 +845,8 @@ fn verify_host_bridge_socket(spec: &IsolationSpawnSpec) -> Result<PathBuf, Strin
     Ok(canonicalize_for_sandbox(raw))
 }
 
-/// Builds `/usr/bin/bwrap` argv for Linux Contained mode (`--unshare-pid --unshare-ipc`).
+/// Builds `/usr/bin/bwrap` argv for Linux Contained mode (`--unshare-pid --unshare-ipc
+/// --cap-drop ALL`).
 ///
 /// Under `EgressMode::DenyAll`, passes `--unshare-net`. Under
 /// `EgressMode::Allowlist` with a host Unix bridge socket configured, passes
@@ -933,6 +934,10 @@ where
         "--new-session".to_owned(),
         "--unshare-pid".to_owned(),
         "--unshare-ipc".to_owned(),
+        // bwrap keeps root's capabilities unless told otherwise. It does its own mounts
+        // before it lets go of them, and the network is attached from outside.
+        "--cap-drop".to_owned(),
+        "ALL".to_owned(),
         "--ro-bind".to_owned(),
         "/".to_owned(),
         "/".to_owned(),
@@ -1082,16 +1087,13 @@ where
                     })?;
                 if unshare_net_for_allowlist {
                     // Unshare user + network namespaces so slirp4netns can attach from the
-                    // host via `/proc/<child_pid>/ns/{user,net}` while dropping all capabilities
-                    // inside the sandboxed process.
+                    // host via `/proc/<child_pid>/ns/{user,net}`.
                     bwrap.extend([
                         "--unshare-user".to_owned(),
                         "--uid".to_owned(),
                         "0".to_owned(),
                         "--gid".to_owned(),
                         "0".to_owned(),
-                        "--cap-drop".to_owned(),
-                        "ALL".to_owned(),
                         "--unshare-net".to_owned(),
                     ]);
                     if let Some(fd) = info_fd {
@@ -3035,6 +3037,55 @@ mod tests {
         assert!(!args.iter().any(|a| a.contains("missing-dotfile")));
     }
 
+    /// bwrap leaves root its capabilities unless it is told otherwise, and a
+    /// session needs none, whichever way it reaches the network.
+    #[test]
+    fn bwrap_drops_every_capability_in_every_egress_mode() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut spec = sample_spec(
+            tmp.path(),
+            &tmp.path().join(".git"),
+            &tmp.path().join(".ssh"),
+        );
+        spec.owner = SandboxOwner::WaylodeBwrap;
+        spec.egress_proxy_addr = Some("127.0.0.1:49876".into());
+        let check = |case: &str, args: Vec<String>| {
+            let command = args.iter().position(|arg| arg == "--").unwrap();
+            let drops: Vec<usize> = args
+                .windows(2)
+                .enumerate()
+                .filter(|(_, pair)| *pair == ["--cap-drop", "ALL"])
+                .map(|(at, _)| at)
+                .collect();
+            assert!(
+                drops.len() == 1 && drops[0] < command,
+                "{case}: once, before the command: {args:?}"
+            );
+            assert!(!args.contains(&"--cap-add".to_owned()), "{case}: {args:?}");
+        };
+        for mode in [EgressMode::Open, EgressMode::DenyAll, EgressMode::Allowlist] {
+            spec.egress.mode = mode;
+            let args = build_linux_bwrap_args("/bin/sh", &[], &spec).unwrap();
+            check(&format!("{mode:?}"), args);
+        }
+        // Allowlist through slirp4netns, attached from outside the session.
+        let args =
+            build_linux_bwrap_args_with_fds("/bin/sh", &[], &spec, Some(7), Some(8)).unwrap();
+        check("slirp4netns", args);
+        // And through the bridge socket, which is what a terminal uses.
+        #[cfg(unix)]
+        {
+            let socket = tmp.path().join("egress.sock");
+            let _listener = std::os::unix::net::UnixListener::bind(&socket).unwrap();
+            let bridge = tmp.path().join("waylode-ptyd");
+            std::fs::write(&bridge, "#!/bin/sh\n").unwrap();
+            spec.egress_proxy_bridge_socket = Some(socket.to_string_lossy().into_owned());
+            let args =
+                build_linux_bwrap_args_with_bridge("/bin/sh", &[], &spec, || Ok(bridge)).unwrap();
+            check("bridge", args);
+        }
+    }
+
     #[cfg(not(unix))]
     #[test]
     fn the_egress_bridge_is_refused_where_it_cannot_exist() {
@@ -4284,6 +4335,28 @@ print("PROXIED_ALLOWED_OK")
         std::fs::write(repo.join(".git/commondir"), "/elsewhere\n").unwrap();
         let refused = wrap_command("/bin/true", &[], &spec).unwrap_err();
         assert!(refused.contains("planted"), "{refused}");
+    }
+
+    /// The same through real bubblewrap. It shows the difference where the tests run
+    /// as root: another user's session has none to begin with.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_real_bwrap_session_holds_no_capabilities() {
+        let probe = probe_linux_containment();
+        if !probe.bwrap_usable {
+            not_checked(probe.bwrap_reason.as_deref().unwrap_or("missing"));
+            return;
+        }
+        let tmp = tempfile::tempdir().unwrap();
+        let (repo, _) = plantable_repo(tmp.path());
+        let said = run_contained("cat /proc/self/status", &repo, &repo, None);
+        for set in ["CapPrm", "CapEff", "CapAmb"] {
+            let held = said
+                .lines()
+                .find_map(|line| line.strip_prefix(set)?.strip_prefix(':'))
+                .unwrap_or_else(|| panic!("no {set}: {said}"));
+            assert_eq!(u64::from_str_radix(held.trim(), 16), Ok(0), "{set}: {said}");
+        }
     }
 
     /// The switch that hides `.env` files, through the real sandbox: off, the
