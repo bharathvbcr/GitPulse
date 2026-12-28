@@ -76,6 +76,7 @@ describe("browser regression gate", () => {
   });
   it("gives a long page its own deadline and keeps the minute for every other page", () => {
     expect(harnessDeadlineSeconds("tasks")).toBe(480);
+    expect(harnessDeadlineSeconds("terminal")).toBe(580);
     expect(harnessDeadlineSeconds("terminal-rust")).toBe(harnessDeadlineSeconds("terminal"));
     expect(harnessDeadlineSeconds("health")).toBe(120);
     for (const harness of BROWSER_HARNESSES.filter(name => !(name in HARNESS_DEADLINE_SECONDS))) expect(harnessDeadlineSeconds(harness)).toBe(DEFAULT_DEADLINE_SECONDS);
