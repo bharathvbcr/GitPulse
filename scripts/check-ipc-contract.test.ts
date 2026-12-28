@@ -522,7 +522,12 @@ describe("annotated but unregistered commands", { timeout: 30_000 }, () => {
     // 614 with cmd_mavi_delegate_options (what the delegation form may offer).
     // 615 with cmd_github_write_target (where a write from this checkout goes).
     // 614 without cmd_github_pr_conversation: the timeline read serves the tab.
-    expect(found.size).toBe(614);
+    // 617 with cmd_github_pr_commits, cmd_github_pr_compare and cmd_github_pr_file_content
+    // (per-commit/range PR diffs and on-demand blob/context loading).
+    expect(found.size).toBe(617);
+    expect(found.has("cmd_github_pr_commits")).toBe(true);
+    expect(found.has("cmd_github_pr_compare")).toBe(true);
+    expect(found.has("cmd_github_pr_file_content")).toBe(true);
     expect(found.has("cmd_set_task_planned_symbols")).toBe(true);
     expect(found.has("cmd_list_conflict_proposals")).toBe(true);
     expect(found.has("cmd_worktree_merge_queue_plan")).toBe(true);

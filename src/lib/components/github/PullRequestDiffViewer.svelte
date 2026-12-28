@@ -759,7 +759,7 @@
   </div>
 
   {#if activeRange.mode !== "all"}
-    <div class="flex items-center justify-between gap-2 rounded border border-accent/40 bg-accent/10 px-2.5 py-1 text-micro text-textPrimary" data-testid="pr-diff-active-range">
+    <div class="flex items-center justify-between gap-2 rounded border border-accent/35 bg-accent/10 px-2.5 py-1 text-micro text-textPrimary" data-testid="pr-diff-active-range">
       <span>Showing range: <span class="font-mono">{activeRange.label ?? `${activeRange.baseSha?.slice(0, 7)}...${activeRange.headSha?.slice(0, 7)}`}</span></span>
       {#if onSelectRange}
         <button type="button" class="gp-btn" data-size="sm" onclick={() => onSelectRange?.({ mode: "all" })}>
@@ -778,7 +778,7 @@
     <div class="flex flex-col gap-2 lg:flex-row">
       <!-- File rail -->
       <aside class="flex flex-col rounded border border-border bg-background overflow-hidden lg:w-56 shrink-0" style="max-height: 600px;" data-testid="pr-diff-file-rail">
-        <div class="flex items-center gap-1.5 border-b border-border/65 px-2 py-1.5">
+        <div class="flex items-center gap-1.5 bg-surface/40 px-2 py-1.5">
           <Filter size={11} class="shrink-0 text-textMuted" />
           <input
             bind:value={fileFilter}
@@ -844,7 +844,7 @@
       <!-- Active file diff viewport -->
       <section class="min-w-0 flex-1 rounded border border-border bg-background overflow-hidden flex flex-col">
         {#if activeFile}
-          <div class="flex flex-wrap items-center justify-between gap-2 border-b border-border bg-surface/50 px-3 py-1.5 text-micro">
+          <div class="flex flex-wrap items-center justify-between gap-2 bg-surface/50 px-3 py-1.5 text-micro">
             <div class="min-w-0 flex items-center gap-1.5 font-mono text-textPrimary">
               <FileCode size={13} class="shrink-0 text-textMuted" />
               <span class="truncate" data-testid="pr-diff-active-path">
@@ -883,7 +883,7 @@
           {/if}
 
           {#if activeFileState?.truncated}
-            <div class="px-3 py-1.5 text-micro text-warn border-b border-border/50" data-testid="pr-diff-file-truncated">
+            <div class="px-3 py-1.5 text-micro text-warn bg-warn/10" data-testid="pr-diff-file-truncated">
               This file's diff was cut{activeFileState.totalBytes ? ` (total size ${formatByteCount(activeFileState.totalBytes)})` : ""}.
             </div>
           {/if}
@@ -903,7 +903,7 @@
                 <div class="flex items-center gap-1.5 shrink-0">
                   {#if onLoadFile && !activeFileState.loading}
                     <button type="button" class="gp-btn" data-size="sm" onclick={() => onLoadFile?.(activeFile.path)}>
-                      {activeFileState.error ? "Retry diff" : "Load diff"}
+                      {activeFileState.error ? "Try again" : "Load diff"}
                     </button>
                   {/if}
                   {#if onLoadFileContent}
@@ -1108,7 +1108,7 @@
 
           <!-- Inline comment composer & anchored comments / review threads for active file -->
           {#if draftAnchor && draftAnchor.filePath === activeFile.path}
-            <div class="border-t border-accent/35 bg-surface p-2.5 font-sans space-y-1.5" data-testid="pr-diff-comment-composer">
+            <div class="mt-1 bg-surface p-2.5 font-sans space-y-1.5" data-testid="pr-diff-comment-composer">
               <div class="text-micro font-mono text-textMuted">
                 Comment on {draftAnchor.filePath}:{draftAnchor.lineNumber} ({draftAnchor.side})
               </div>
@@ -1135,7 +1135,7 @@
           {/if}
 
           {#if activeFileComments.length > 0 || activeFileThreads.length > 0}
-            <div class="border-t border-border bg-surface/30 p-2 space-y-1.5" data-testid="pr-diff-file-annotations">
+            <div class="bg-surface/30 p-2 space-y-1.5" data-testid="pr-diff-file-annotations">
               {#each activeFileComments as c (c.id)}
                 <div class="flex items-start justify-between gap-2 rounded border border-accent/35 bg-accent/10 px-2.5 py-1.5 font-sans text-micro text-textPrimary" data-testid="pr-diff-inline-comment">
                   <div class="min-w-0 flex-1">
