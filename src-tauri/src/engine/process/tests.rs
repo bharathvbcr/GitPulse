@@ -3487,6 +3487,45 @@ fn a_draining_observer_streams_without_the_run_buffering_the_output() {
     );
 }
 
+/// Output that arrives after the last look at the pipes is shown to a draining
+/// observer once and not returned as well: a caller that read both counted it
+/// twice. The child writes when it is asked to stop, which is after that look.
+#[cfg(unix)]
+#[test]
+fn a_draining_observer_is_not_handed_the_last_output_again() {
+    #[derive(Default)]
+    struct Stopping(Vec<u8>);
+    impl ProcessObserver for Stopping {
+        fn cancelled(&self) -> bool {
+            self.0.starts_with(b"ready")
+        }
+        fn output(&mut self, stream: OutputStream, bytes: &[u8]) {
+            if matches!(stream, OutputStream::Stdout) {
+                self.0.extend_from_slice(bytes);
+            }
+        }
+        fn drains_stdout(&self) -> bool {
+            true
+        }
+    }
+    let mut seen = Stopping::default();
+    let run = run_observed(
+        Command::new("sh").args([
+            "-c",
+            "trap 'printf last; exit 0' TERM; printf ready; while :; do sleep 0.05; done",
+        ]),
+        "sh",
+        Duration::from_secs(30),
+        None,
+        1024,
+        &mut seen,
+    )
+    .expect("run");
+    assert!(run.cancelled);
+    assert_eq!(String::from_utf8_lossy(&seen.0), "readylast");
+    assert_eq!(String::from_utf8_lossy(&run.stdout), "");
+}
+
 /// Output that arrives after the child has exited reaches a draining observer
 /// once, and is not handed back for the caller to read a second time.
 #[cfg(unix)]
