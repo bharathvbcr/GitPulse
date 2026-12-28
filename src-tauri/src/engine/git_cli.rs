@@ -2098,6 +2098,66 @@ pub(crate) fn set_for_git(name: &'static str, value: impl Into<PathBuf>) -> GitV
     GitVariable(std::marker::PhantomData)
 }
 
+/// Runs `body`, a git call nobody asked for just now, with every way for git to open a
+/// credential dialog closed. `GIT_TERMINAL_PROMPT` stops the terminal question only: with it
+/// set, git still starts `core.askPass` or an inherited `SSH_ASKPASS`, and ssh its own, so a
+/// timer could put a password window in front of whatever the person was typing into.
+///
+/// Saved credentials keep working: credential helpers and the ssh agent are not touched. A
+/// fetch that a person clicked is not run through this, so a key with a passphrase can still
+/// ask for it there.
+pub(crate) fn without_credential_dialogs<T>(repo: &Path, body: impl FnOnce() -> T) -> T {
+    // An empty `GIT_ASKPASS` is git's own "no program": it is found first, so neither
+    // `core.askPass` nor `SSH_ASKPASS` is looked at.
+    let _askpass = set_for_git("GIT_ASKPASS", "");
+    let _ssh_askpass = set_for_git("SSH_ASKPASS", "");
+    // OpenSSH 8.4 and later; an older one runs the empty program above, which fails.
+    let _never = set_for_git("SSH_ASKPASS_REQUIRE", "never");
+    let _batch =
+        unattended_ssh_command(repo).map(|command| set_for_git("GIT_SSH_COMMAND", command));
+    body()
+}
+
+/// The person's own ssh command told to ask nothing, or `None` when it is not OpenSSH, which
+/// would not know the option, or cannot be read. `GIT_SSH_COMMAND` outranks `core.sshCommand`,
+/// so the configured command is what the option is added to.
+fn unattended_ssh_command(repo: &Path) -> Option<String> {
+    let read = |key: &str| -> Option<Option<String>> {
+        let ran = git_captured(repo, &["config", "--get", key]).ok()?;
+        match ran.status_code {
+            0 => Some(Some(
+                String::from_utf8_lossy(&ran.stdout).trim().to_string(),
+            )),
+            // Git's own answer for "not set".
+            1 => Some(None),
+            _ => None,
+        }
+    };
+    let command = read("core.sshCommand")?.filter(|c| !c.is_empty());
+    let variant = read("ssh.variant")?;
+    batch_mode_ssh(command.as_deref(), variant.as_deref())
+}
+
+/// `command` (OpenSSH when none is configured) with `BatchMode` on, when it is OpenSSH.
+fn batch_mode_ssh(command: Option<&str>, variant: Option<&str>) -> Option<String> {
+    let command = command.unwrap_or("ssh");
+    // Git reads the variant from the program's name when it is not told it.
+    let is_openssh = match variant.map(str::to_ascii_lowercase).as_deref() {
+        Some("ssh") => true,
+        None | Some("auto") => {
+            let program = command
+                .strip_prefix(['"', '\''])
+                .and_then(|rest| rest.split(['"', '\'']).next())
+                .or_else(|| command.split_whitespace().next())
+                .unwrap_or_default();
+            let name = program.rsplit(['/', '\\']).next().unwrap_or(program);
+            name.eq_ignore_ascii_case("ssh") || name.eq_ignore_ascii_case("ssh.exe")
+        }
+        Some(_) => false,
+    };
+    is_openssh.then(|| format!("{command} -o BatchMode=yes"))
+}
+
 /// Detects transient git lock contention (a background agent or terminal
 /// holding `index.lock`) from git's OWN diagnosis: the first line of the
 /// message, which is where git states a lock it could not take.
@@ -4442,6 +4502,38 @@ mod tests {
     /// If it flattened that into `Err` like [`git`] does, the caller could not
     /// tell "git looked and found nothing" from "git could not look" — and a
     /// failure to spawn must never arrive as an ordinary empty answer.
+    #[test]
+    fn an_unattended_ssh_asks_nothing_and_stays_the_persons_own_command() {
+        for (command, variant, expected) in [
+            (None, None, Some("ssh -o BatchMode=yes")),
+            (
+                Some("ssh -i ~/.ssh/work"),
+                None,
+                Some("ssh -i ~/.ssh/work -o BatchMode=yes"),
+            ),
+            (
+                Some("\"C:/Program Files/OpenSSH/ssh.exe\" -v"),
+                Some("auto"),
+                Some("\"C:/Program Files/OpenSSH/ssh.exe\" -v -o BatchMode=yes"),
+            ),
+            (
+                Some("my-wrapper"),
+                Some("ssh"),
+                Some("my-wrapper -o BatchMode=yes"),
+            ),
+            // Not OpenSSH, or nobody can say: an option it does not know would break the fetch.
+            (Some("my-wrapper"), None, None),
+            (Some("plink.exe"), None, None),
+            (Some("ssh"), Some("simple"), None),
+        ] {
+            assert_eq!(
+                batch_mode_ssh(command, variant).as_deref(),
+                expected,
+                "{command:?} {variant:?}"
+            );
+        }
+    }
+
     #[test]
     fn git_captured_reports_a_non_zero_exit_as_data_and_a_spawn_failure_as_an_error() {
         let dir = tempfile::tempdir().expect("tempdir");

@@ -4341,15 +4341,20 @@ fn gate_wait(command: &str, waited: Result<ScopedVerdict, BudgetMiss>) -> Option
 const CHECK_NOT_RUN: &str = "check_not_run";
 
 // ref_guard:begin
-/// Bash git ref-mutation guard (`refs/gitpulse/*`, `refs/waylode/retired/*`, DWIM decoy prefixes, and
-/// `> 1024`-byte ref targets), aligned with `git-ai` spec §6.
+/// Bash git ref-mutation guard (`refs/gitpulse/*`, `refs/waylode/retired/*`,
+/// `refs/waylode/handoffs/*`, DWIM decoy prefixes, and `> 1024`-byte ref targets), aligned with
+/// `git-ai` spec §6.
 ///
 /// Pure string inspection: never runs `git` or writes any ref.
 mod ref_guard {
     const MAX_REF_NAME_BYTES: usize = 1024;
-    /// What only Waylode writes: its undo log, and the saved work of lanes that lost a race,
-    /// which nothing else holds.
-    const RESERVED_REFS: &[&str] = &["refs/gitpulse", "refs/waylode/retired"];
+    /// What only Waylode writes: its undo log, the saved work of lanes that lost a race, and the
+    /// uncommitted work shared with a handoff. Nothing else holds the last two.
+    const RESERVED_REFS: &[&str] = &[
+        "refs/gitpulse",
+        "refs/waylode/retired",
+        "refs/waylode/handoffs",
+    ];
     const DWIM_DECOY_PREFIXES: &[&str] = &[
         "refs/refs/",
         "refs/tags/refs/",
@@ -4400,9 +4405,16 @@ mod ref_guard {
                 .is_some_and(|rest| rest.is_empty() || rest.starts_with('/'))
         });
         if let Some(name) = reserved {
+            // A handoff's snapshot fetched from another clone has a place of its own, so the way
+            // out is named rather than left to a second guess.
+            let instead = if *name == "refs/waylode/handoffs" {
+                " To keep a snapshot from another clone, fetch it to `refs/waylode/imported/<name>`."
+            } else {
+                ""
+            };
             return Some(format!(
                 "GitPulse blocked git ref mutation targeting reserved namespace `{full}`: \
-                 `{name}/*` is managed exclusively by GitPulse."
+                 `{name}/*` is managed exclusively by GitPulse.{instead}"
             ));
         }
         if !is_delete {
@@ -18001,6 +18013,12 @@ done
             "git update-ref -d refs/waylode/retired/race/lane/1".to_string(),
             format!("git update-ref refs/waylode/retired/race/lane/1 {oid}"),
             "git push origin :refs/waylode/retired/race/lane/1".to_string(),
+            // The only copy of the work a handoff shared.
+            "git update-ref -d refs/waylode/handoffs/ho-1".to_string(),
+            format!("git update-ref refs/waylode/handoffs/ho-1 {oid}"),
+            "git push origin :refs/waylode/handoffs/ho-1".to_string(),
+            "git push origin HEAD:refs/waylode/handoffs/ho-1".to_string(),
+            "git fetch origin refs/waylode/handoffs/ho-1:refs/waylode/handoffs/ho-1".to_string(),
             format!("git update-ref refs/heads/refs/heads/main {oid}"),
             format!("git update-ref refs/tags/refs/foo {oid}"),
             format!("git update-ref refs/remotes/refs/foo {oid}"),
@@ -18063,6 +18081,9 @@ done
             "git branch feat/ok".to_string(),
             // The way back to the work of a lane that lost a race.
             "git branch restored/lane refs/waylode/retired/race/lane/1".to_string(),
+            // Taking a handoff's snapshot: from here, or from another clone into its own place.
+            "git branch picked-up refs/waylode/handoffs/ho-1".to_string(),
+            "git fetch origin refs/waylode/handoffs/ho-1:refs/waylode/imported/ho-1".to_string(),
             "git branch -a".to_string(),
             "git branch -D refs/heads/main".to_string(),
             "git tag v1.0.0".to_string(),

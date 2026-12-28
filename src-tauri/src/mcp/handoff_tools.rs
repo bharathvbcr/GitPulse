@@ -270,6 +270,16 @@ pub(crate) fn offer_handoff(p: OfferParams) -> Result<Value, String> {
     out["handoff_id"] = json!(envelope.handoff_id);
     out["thread_key"] = json!(handoff::thread_key(&envelope.handoff_id));
     out["base_oid"] = json!(envelope.base_oid);
+    let (on_remote, unknown) = handoff::base_on_remote(Path::new(&p.repo_path), &envelope.base_oid);
+    out["base_on_remote"] = json!(on_remote);
+    out["base_on_remote_note"] = json!(match on_remote {
+        Some(true) => None,
+        Some(false) => Some(
+            "no remote branch held base_oid when this clone last fetched: push the branch before anyone in another clone starts from it"
+                .to_string(),
+        ),
+        None => unknown,
+    });
     out["work_ref"] = json!(envelope.work_ref);
     out["work_oid"] = json!(envelope.work_oid);
     out["envelope"] = serde_json::to_value(envelope).map_err(|e| e.to_string())?;

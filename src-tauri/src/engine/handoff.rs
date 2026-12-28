@@ -794,6 +794,48 @@ pub struct Verification {
     pub commits_ahead: Option<u64>,
 }
 
+/// Why a commit id nobody here has is refused, and the way on: the usual cause is work done in
+/// another clone, whose branch was pushed and not fetched here.
+fn unknown_commit(what: &str, id: &str) -> String {
+    format!(
+        "{what} {id} names no commit in this repository; it may exist only in another clone or on a remote: fetch the branch that holds it (git fetch <remote> <branch>), then retry"
+    )
+}
+
+/// Whether a remote-tracking ref of this repository contains `base`, as last fetched: `Some(true)`
+/// means another clone can fetch it, `Some(false)` that no fetched remote branch holds it, and
+/// `None`, with the reason, that this could not be told. It never contacts a remote.
+pub fn base_on_remote(repo: &Path, base: &str) -> (Option<bool>, Option<String>) {
+    let ask = |args: &[&str]| -> Result<bool, String> {
+        let ran = git_captured(repo, args).map_err(crate::ipc_error::CommandError::into_message)?;
+        if ran.success {
+            Ok(!ran.stdout.trim_ascii().is_empty())
+        } else {
+            Err(String::from_utf8_lossy(&ran.stderr)
+                .trim()
+                .chars()
+                .take(200)
+                .collect())
+        }
+    };
+    if let Err(why) = oid("base_oid", base) {
+        return (None, Some(why));
+    }
+    let contains = format!("--contains={base}");
+    match ask(&["for-each-ref", &contains, "--count=1", "refs/remotes/"]) {
+        Ok(true) => (Some(true), None),
+        Ok(false) => match ask(&["for-each-ref", "--count=1", "refs/remotes/"]) {
+            Ok(true) => (Some(false), None),
+            Ok(false) => (
+                None,
+                Some("this clone has no remote-tracking branches".into()),
+            ),
+            Err(why) => (None, Some(why)),
+        },
+        Err(why) => (None, Some(why)),
+    }
+}
+
 /// Checks that `head` is a commit in this repository and descends from `base`. A claim that
 /// fails a check is `Ok` with `verified: false`; `Err` is a check that could not run, never a
 /// pass and never a failed claim.
@@ -807,9 +849,20 @@ pub fn verify_descends(repo: &Path, base: &str, head: &str) -> Result<Verificati
     if !exists.success {
         return Ok(Verification {
             verified: false,
-            reasons: vec![format!(
-                "head_oid {head} names no commit in this repository"
-            )],
+            reasons: vec![unknown_commit("head_oid", head)],
+            commits_ahead: None,
+        });
+    }
+    // A clone that never had the base cannot say what descends from it. Git answers that with
+    // an error, which would read here as a check that broke.
+    let base_object = format!("{base}^{{commit}}");
+    if !git_captured(repo, &["cat-file", "-e", &base_object])
+        .map_err(ran)?
+        .success
+    {
+        return Ok(Verification {
+            verified: false,
+            reasons: vec![unknown_commit("base_oid", base)],
             commits_ahead: None,
         });
     }
@@ -1534,11 +1587,41 @@ mod tests {
         let missing = verify_descends(root, &base, &"9".repeat(40)).unwrap();
         assert!(!missing.verified);
         assert!(missing.reasons[0].contains("no commit"), "{missing:?}");
+        assert!(missing.reasons[0].contains("git fetch"), "{missing:?}");
+        // A base from another clone is an unmet claim that names the fetch, not a broken check.
+        let foreign = verify_descends(root, &"9".repeat(40), &child).unwrap();
+        assert!(!foreign.verified);
+        assert!(
+            foreign.reasons[0].contains("base_oid") && foreign.reasons[0].contains("git fetch"),
+            "{foreign:?}"
+        );
         // A tree is an object but not a commit.
         let tree = run_ok(root, &["rev-parse", "HEAD^{tree}"]).unwrap();
         assert!(!verify_descends(root, &base, &tree).unwrap().verified);
         // An abbreviation never reaches git.
         assert!(verify_descends(root, &base, &child[..12]).is_err());
+    }
+
+    #[test]
+    fn a_base_is_on_a_remote_only_as_last_fetched() {
+        let (dir, _repo) = repo_with_commit();
+        let root = dir.path();
+        let base = head_oid(root).unwrap();
+        // Without a remote-tracking branch there is nothing to answer from.
+        let (known, why) = base_on_remote(root, &base);
+        assert_eq!(known, None);
+        assert!(why.unwrap().contains("no remote-tracking"));
+
+        git_in(root, &["update-ref", "refs/remotes/origin/main", &base]);
+        assert_eq!(base_on_remote(root, &base), (Some(true), None));
+        std::fs::write(root.join("tracked.txt"), "not pushed\n").unwrap();
+        git_in(root, &["commit", "-q", "-am", "local only"]);
+        let local = head_oid(root).unwrap();
+        assert_eq!(base_on_remote(root, &local), (Some(false), None));
+
+        let (unknown, why) = base_on_remote(root, &"9".repeat(40));
+        assert_eq!(unknown, None);
+        assert!(why.is_some());
     }
 
     #[test]

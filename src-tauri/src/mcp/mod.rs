@@ -5240,6 +5240,8 @@ fn build_tools() -> Vec<Value> {
                     "handoff_id": { "type": "string" },
                     "thread_key": { "type": "string" },
                     "base_oid": { "type": "string" },
+                    "base_on_remote": { "type": ["boolean", "null"], "description": "Whether a remote branch held base_oid when this clone last fetched. False: it exists only here, so push before anyone in another clone starts from it. Null when it could not be told" },
+                    "base_on_remote_note": { "type": ["string", "null"], "description": "What to do about base_on_remote, or why it could not be told" },
                     "work_ref": { "type": ["string", "null"] },
                     "work_oid": { "type": ["string", "null"] },
                     "commits_ahead": { "type": ["integer", "null"] },

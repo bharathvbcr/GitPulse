@@ -111,6 +111,14 @@ fn a_handoff_with_uncommitted_work_posts_an_envelope_and_leaves_the_sender_alone
     assert_eq!(out["ok"], true, "{out}");
     assert_eq!(out["thread_key"], "handoff-ho-e2e-1");
     assert_eq!(out["base_oid"], head);
+    // This clone has no remote, so whether another could fetch the base is not known.
+    assert!(out["base_on_remote"].is_null(), "{out}");
+    assert!(
+        out["base_on_remote_note"]
+            .as_str()
+            .is_some_and(|why| why.contains("remote")),
+        "{out}"
+    );
     assert_eq!(out["work_ref"], "refs/waylode/handoffs/ho-e2e-1");
     let work_oid = out["work_oid"].as_str().unwrap();
     assert_eq!(

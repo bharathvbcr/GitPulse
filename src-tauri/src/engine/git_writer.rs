@@ -6,7 +6,7 @@ use crate::engine::git_cli::{
     find_git_root, git_captured, git_captured_with_stdin, git_global, git_global_observed_with_env,
     git_rebase_with_todo, git_text, git_text_network, git_with_stdin, git_with_timeout,
     is_git_repository, is_transient_git_lock_error, read_objects_batch, resolve_git_common_dir,
-    resolve_git_dir, sandbox_join, validate_repo, BatchObject,
+    resolve_git_dir, sandbox_join, validate_repo, without_credential_dialogs, BatchObject,
 };
 use crate::engine::git_reader::parse_status_records;
 use crate::engine::git_reader::{
@@ -4375,7 +4375,9 @@ Unset the local override with `git config --local --unset-all user.name` and \
             }
         };
         match with_background_processes(|| {
-            git_with_timeout(&repo, &AUTO_FETCH_ARGV[1..], AUTO_FETCH_TIMEOUT)
+            without_credential_dialogs(&repo, || {
+                git_with_timeout(&repo, &AUTO_FETCH_ARGV[1..], AUTO_FETCH_TIMEOUT)
+            })
         }) {
             Ok(_) => Ok(AutoFetchOutcome::Fetched),
             Err(error)
@@ -8028,13 +8030,23 @@ pub fn validate_ref_name(name: &str) -> Result<(), CommandError> {
 
 /// Validates a ref name for external/agent mutations, additionally protecting
 /// `refs/gitpulse/*` internal refs (while [`validate_ref_name`] continues to
-/// validate internal `refs/gitpulse/{green,turns}/*` refs).
+/// validate internal `refs/gitpulse/{green,turns}/*` refs) and the two places
+/// that hold work nothing else does: `refs/waylode/retired/*` and the
+/// snapshots under `refs/waylode/handoffs/*`. The hook's `ref_guard` refuses
+/// the same three to an agent's shell.
 pub fn validate_agent_ref_name(name: &str) -> Result<(), CommandError> {
     validate_ref_name(name)?;
-    if name == "refs/gitpulse" || name.starts_with(RESERVED_GITPULSE_REF_PREFIX) {
-        return Err(
-            "Invalid ref name: refs/gitpulse/* is reserved for Waylode internal state".into(),
-        );
+    for reserved in [
+        RESERVED_GITPULSE_REF_PREFIX,
+        crate::engine::retired_lane::RETIRED_REF_PREFIX,
+        crate::engine::handoff::REF_PREFIX,
+    ] {
+        if name.starts_with(reserved) || Some(name) == reserved.strip_suffix('/') {
+            return Err(format!(
+                "Invalid ref name: {reserved}* is reserved for Waylode internal state"
+            )
+            .into());
+        }
     }
     Ok(())
 }
@@ -10520,6 +10532,20 @@ mod tests {
         assert!(validate_agent_ref_name("refs/gitpulse").is_err());
         assert!(validate_agent_ref_name("refs/gitpulse/ops/1").is_err());
         assert!(validate_agent_ref_name("refs/gitpulse/green/main").is_err());
+        // So are the refs that hold the only copy of someone's work.
+        for reserved in [
+            "refs/waylode/retired",
+            "refs/waylode/retired/race/lane/1-work",
+            "refs/waylode/handoffs",
+            "refs/waylode/handoffs/ho-1",
+        ] {
+            let err = validate_agent_ref_name(reserved).expect_err(reserved);
+            assert!(err.message().contains("reserved"), "{}", err.message());
+            assert!(GitWriter::delete_branch_argv(reserved, true).is_err());
+        }
+        // A fetched pull request head and an imported snapshot are ordinary refs.
+        assert!(validate_agent_ref_name("refs/waylode/pr/7/head").is_ok());
+        assert!(validate_agent_ref_name("refs/waylode/imported/ho-1").is_ok());
         assert!(GitWriter::create_branch_argv("refs/gitpulse/ops/1", None).is_err());
         assert!(GitWriter::delete_branch_argv("refs/gitpulse/ops/1", true).is_err());
         assert!(GitWriter::create_branch_argv("refs/heads/main", None).is_err());
@@ -16070,6 +16096,48 @@ mod tests {
         );
         let lock = repo_mutation_lock(&local.path().canonicalize().unwrap());
         assert!(lock.try_lock().is_ok(), "the repository is still held");
+    }
+
+    /// A timer must not put a password window in front of what the person is typing into: with
+    /// the terminal question off, git still starts `core.askPass` for a remote that wants a
+    /// credential. A fetch the person clicked may.
+    #[cfg(unix)]
+    #[test]
+    fn an_unattended_fetch_never_starts_the_askpass_program() {
+        let (local, _origin) = diverged_clone();
+        let asked = local.path().join(".git/asked");
+        let script = local.path().join(".git/askpass");
+        crate::test_support::write_git_script(
+            &script,
+            &format!(
+                "#!/bin/sh\ntouch {}\necho secret\n",
+                crate::test_support::sh_quote(&asked)
+            ),
+            true,
+        );
+        // What git does for an https remote that wants a password, without a server: the
+        // helper program asks git's own credential machinery, as git-remote-http does.
+        let transport = local.path().join(".git/asking-upload-pack");
+        crate::test_support::write_git_script(
+            &transport,
+            "#!/bin/sh\nprintf 'protocol=https\\nhost=example.invalid\\n\\n' | git credential fill >/dev/null 2>&1\nexec git upload-pack \"$@\"\n",
+            true,
+        );
+        for (key, value) in [
+            ("core.askPass", &script),
+            ("remote.origin.uploadpack", &transport),
+        ] {
+            git_ok(local.path(), &["config", key, value.to_str().unwrap()]);
+        }
+        crate::test_support::trust_repo(local.path());
+        let path = repo_path(&local);
+        assert_eq!(
+            GitWriter::auto_fetch(&path).unwrap(),
+            AutoFetchOutcome::Fetched
+        );
+        assert!(!asked.exists(), "the timer's fetch started the dialog");
+        GitWriter::fetch(&path, Some("origin")).unwrap();
+        assert!(asked.exists(), "the fixture asks when a dialog is allowed");
     }
 
     /// Stopping the unattended fetch is not a failure to report.

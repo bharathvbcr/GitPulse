@@ -41,12 +41,12 @@ A box is ticked only when the change and its test are on the branch. Finding ids
 - [ ] [T-42] A coordination section in `waylode_insights` (MCP-7)
 - [ ] [T-43] The peers resource keeps its completeness flags (MCP-8)
 - [ ] [T-44] Pushed branches of other hosts appear in `waylode_merge_conflicts` as last fetched (CLOUD-7)
-- [ ] [T-45] A handoff says when its base exists only here, and an unknown commit names the fetch (MCP-3)
+- [x] [T-45] A handoff says when its base exists only here, and an unknown commit names the fetch (MCP-3)
 
 ## Phase 6: Cloud, guards and documents
-- [ ] [T-50] Unattended Git calls never open a credential dialog (CLOUD-4)
+- [x] [T-50] Unattended Git calls never open a credential dialog (CLOUD-4)
 - [ ] [T-51] The session hook names an archive install correctly (CLOUD-8), and `setup.sh` never blocks a session over an unknown flag (CLOUD-9)
-- [ ] [T-52] Handoff refs are guarded like the other reserved refs (CLOUD-11)
+- [x] [T-52] Handoff refs are guarded like the other reserved refs (CLOUD-11)
 - [ ] [T-53] The skill and the documents say what reaches which host (CLOUD-10, MCP-12)
 - [ ] [T-54] The app shows callsign, role and job
 

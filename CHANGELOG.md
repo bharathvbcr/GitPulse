@@ -538,6 +538,14 @@ released version needs a heading of the form `## [x.y.z] - YYYY-MM-DD` (or
 
 ### Fixed
 
+- **An automatic fetch no longer opens a password window.** With the terminal question
+  off, Git still started `core.askPass` or the system's `SSH_ASKPASS` program for a remote
+  that wanted a credential. The timer's fetch now fails with the reason instead. A fetch
+  you click can still ask.
+- **A handoff says when its base commit exists only here.** The offer now carries
+  `base_on_remote`, as this clone last fetched it. A result that names a commit this clone
+  does not have says to fetch the branch, and an unknown base no longer reads as a broken
+  check.
 - **A cloud session is told which `devmap` it has.** The session hook said that a
   default install had no install stamp. It now names the release, and says that its
   match to the repository's pin is unverified. An argument `scripts/cloud/setup.sh`
@@ -934,6 +942,10 @@ released version needs a heading of the form `## [x.y.z] - YYYY-MM-DD` (or
 
 ### Security
 
+- **An agent's shell can no longer delete a handoff's work.** `refs/waylode/handoffs/*`
+  holds the only copy of uncommitted work shared with a handoff. It is now guarded like
+  `refs/gitpulse/*` and `refs/waylode/retired/*`, in the shell guard and in the branch and
+  tag actions, which guarded only the first.
 - **A malformed certificate file is not quoted in the log.** When `SSL_CERT_FILE` or
   `SSL_CERT_DIR` named a private key that had lost its line breaks, the warning about
   root certificates, and the error shown when none could be used, held the key's bytes.
