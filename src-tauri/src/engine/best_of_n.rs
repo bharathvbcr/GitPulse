@@ -1224,7 +1224,7 @@ impl BestOfNCoordinator {
                 Some(&base_oid),
                 false,
                 false,
-                false,
+                None,
             ) {
                 Ok(created) => {
                     let initial_metrics = CandidateMetrics::default();
@@ -4341,7 +4341,7 @@ mod tests {
             Some(&race.base_oid),
             false,
             false,
-            false,
+            None,
         )
         .expect("create orphan worktree");
 

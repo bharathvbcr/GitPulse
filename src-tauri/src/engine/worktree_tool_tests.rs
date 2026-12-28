@@ -33,6 +33,7 @@ fn asked(repo: &str) -> NewWorktree<'_> {
         base: None,
         target: None,
         contents: Contents::Nothing,
+        caller: HookCaller::Agent,
     }
 }
 
@@ -243,6 +244,41 @@ fn only_a_delegated_worktree_goes_without_agents_settings() {
             with_settings,
             "{contents:?}"
         );
+    }
+}
+
+/// The command line cannot tell who runs it, so approved hooks run for it as for
+/// an agent, while a person's own request keeps them at every level.
+#[test]
+fn approved_hooks_run_for_an_agent_only_at_the_native_level() {
+    let serial = test_serial();
+    let harness = tempfile::tempdir().unwrap();
+    let _binary = bind_test_binary(&serial, recorder(harness.path(), HOST_ACTION));
+    for (level, caller, runs) in [
+        ("native", HookCaller::Agent, true),
+        ("contained", HookCaller::Agent, false),
+        ("contained", HookCaller::Person, true),
+    ] {
+        let _policy = crate::isolation::effective::SavedPolicyForTest::posture(level);
+        let (_folder, repo) = repository();
+        let hooks = r#"{"worktree":{"post_create":["touch ran.marker"]}}"#;
+        std::fs::create_dir_all(Path::new(&repo).join(".gitpulse")).unwrap();
+        std::fs::write(Path::new(&repo).join(".gitpulse/hooks.json"), hooks).unwrap();
+        crate::engine::approve_worktree_hooks(Path::new(&repo), hooks).unwrap();
+        let made = create_worktree(&NewWorktree {
+            contents: Contents::Seeded {
+                share_caches: false,
+                devmap: DevmapMode::None,
+            },
+            caller,
+            ..asked(&repo)
+        })
+        .unwrap();
+        let ran = Path::new(&made.path).join("ran.marker").is_file();
+        assert_eq!(ran, runs, "{level} {caller:?}");
+        assert_eq!(made.hook_error, None);
+        let said = made.hook_notice.unwrap_or_default();
+        assert_eq!(said.contains(level), !runs, "{level} {caller:?}: {said}");
     }
 }
 

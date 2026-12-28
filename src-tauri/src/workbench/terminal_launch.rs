@@ -580,7 +580,12 @@ fn prepare_kind(
                 ),
             })
         }
-        ok => finish(ok),
+        ok => finish(ok).map(|mut answer| {
+            if let Some(why) = &provisioned.hook_notice {
+                answer["hook_notice"] = json!(why);
+            }
+            answer
+        }),
     }
 }
 
@@ -721,7 +726,12 @@ fn own_prepared(
                 .duration_since(std::time::UNIX_EPOCH)
                 .map(|elapsed| elapsed.as_secs())
                 .unwrap_or_default();
-            replay_verdict(&saved, input, kind, now).map(Some)
+            let mut answer = replay_verdict(&saved, input, kind, now)?;
+            // Read from the attempt's own worktree: the first answer may be lost.
+            if let Some(why) = super::agent_worktree::hook_notice_of(&saved["item"]) {
+                answer["hook_notice"] = json!(why);
+            }
+            Ok(Some(answer))
         }
         Err(error) if error.code == "not_found" => Ok(None),
         Err(error) => Err(error),
@@ -2976,6 +2986,115 @@ mod tests {
             "a live preparation lost its worktree"
         );
         assert_eq!(gitpulse_branches(&root), "gitpulse/preserve-e42-f2f2f2f2");
+    }
+
+    /// The first answer can be lost on its way, so asking again has to say as
+    /// well that the lane was made without the repository's setup.
+    #[test]
+    fn a_repeated_preparation_still_says_that_hooks_did_not_run() {
+        let serial = crate::harness::sidecar::test_serial();
+        let _no_harness = crate::harness::sidecar::bind_no_binary(&serial);
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("repo");
+        init(&root);
+        let hooks = json!({"worktree":{"post_create":["exit 1"]}}).to_string();
+        std::fs::create_dir_all(root.join(".gitpulse")).unwrap();
+        std::fs::write(root.join(".gitpulse/hooks.json"), &hooks).unwrap();
+        commit(&root);
+        crate::engine::approve_worktree_hooks(&root, &hooks).unwrap();
+        let state = host(&dir.path().join("profile.sqlite"));
+        seed(&state, &root);
+        let _policy = crate::isolation::effective::SavedPolicyForTest::posture("contained");
+        let ask = || {
+            state
+                .request_on(
+                    crate::harness::HostRoute::tool(crate::harness::McpTool::KickoffAgent, false),
+                    "runs.prepare_terminal",
+                    &with_worktree(&root, "a9a9a9a9-r").to_string(),
+                )
+                .unwrap()
+        };
+        let first = ask();
+        let said = first["hook_notice"].as_str().unwrap_or_default();
+        assert!(
+            said.contains("post_create") && said.contains("contained"),
+            "{first}"
+        );
+        let again = ask();
+        assert_eq!(again["item"]["cwd"], first["item"]["cwd"], "{again}");
+        assert_eq!(again["hook_notice"], first["hook_notice"], "{again}");
+    }
+
+    /// Nobody watches the sweep. A lane it keeps, and a hook that did not run
+    /// for one it removed, stand in the repository's activity, once each however
+    /// often the app starts.
+    #[test]
+    fn what_the_sweep_leaves_or_skips_is_told_in_the_repositorys_activity() {
+        let serial = crate::harness::sidecar::test_serial();
+        let _no_harness = crate::harness::sidecar::bind_no_binary(&serial);
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("repo");
+        init(&root);
+        let hooks = json!({"worktree":{"pre_remove":["exit 1"]}}).to_string();
+        let file = root.join(".gitpulse/hooks.json");
+        std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+        std::fs::write(&file, &hooks).unwrap();
+        git_text(&root, &["add", "-f", ".gitpulse/hooks.json"]).unwrap();
+        commit(&root);
+        crate::engine::approve_worktree_hooks(&root, &hooks).unwrap();
+        let state = host(&dir.path().join("profile.sqlite"));
+        seed(&state, &root);
+        let run = state
+            .request_from_app(
+                "runs.prepare_terminal",
+                &with_worktree(&root, "e1e1e1e1-x").to_string(),
+            )
+            .unwrap();
+        let lane = Path::new(run["item"]["cwd"].as_str().unwrap());
+        state
+            .with_store(|store| {
+                store
+                    .connection()
+                    .execute(
+                        "UPDATE work_runs SET body=json_set(body,'$.expires_at',1)",
+                        [],
+                    )
+                    .map_err(|e| super::super::WorkbenchError::new("store_error", e.to_string()))
+            })
+            .unwrap();
+        let told = |action: &str| -> Vec<(String, String)> {
+            crate::ledger::tail_newest(root.to_str().unwrap(), 0, 1000)
+                .unwrap()
+                .into_iter()
+                .filter(|event| event.action == action)
+                .map(|event| (event.outcome, event.object.unwrap_or_default()))
+                .collect()
+        };
+
+        let _policy = crate::isolation::effective::SavedPolicyForTest::posture("contained");
+        state.reconcile_stale_runs().unwrap();
+        state.reconcile_stale_runs().unwrap();
+        assert!(lane.is_dir(), "the lane went without its hook");
+        let kept = told("worktree.kept");
+        assert_eq!(kept.len(), 1, "{kept:?}");
+        let (outcome, said) = &kept[0];
+        assert_eq!(outcome, "failed", "{said}");
+        assert!(
+            said.contains("pre_remove")
+                && said.contains("contained")
+                && said.contains("A person can remove it in the Waylode app"),
+            "{said}"
+        );
+
+        // A changed file is one nobody approved, which keeps no lane.
+        std::fs::write(&file, format!("{hooks} ")).unwrap();
+        state.reconcile_stale_runs().unwrap();
+        assert!(!lane.exists(), "an unapproved hook kept the lane");
+        let removed = told("worktree.removed");
+        assert_eq!(removed.len(), 1, "{removed:?}");
+        let (outcome, said) = &removed[0];
+        assert_eq!(outcome, "ok", "{said}");
+        assert!(said.contains("not been approved"), "{said}");
     }
 
     #[test]

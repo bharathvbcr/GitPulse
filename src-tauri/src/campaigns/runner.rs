@@ -850,17 +850,10 @@ impl CampaignRunner {
         let path = parent.join(&node.id).to_string_lossy().into_owned();
         let add = add_worktree_argv(&path, Some(&branch), Some(&input), false);
         harness_policy_gate(route, root, &add.args()).map_err(plain)?;
-        let lane = add_worktree_extended(
-            repo,
-            &path,
-            Some(&branch),
-            Some(&input),
-            false,
-            false,
-            false,
-        )
-        .map_err(plain)?
-        .path;
+        let lane =
+            add_worktree_extended(repo, &path, Some(&branch), Some(&input), false, false, None)
+                .map_err(plain)?
+                .path;
         // On disk before the agent starts, so that it can be found whatever happens.
         self.update(repo, campaign_id, |sup| {
             let node = &mut sup.dag.nodes[index];

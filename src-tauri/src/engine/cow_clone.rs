@@ -2890,7 +2890,7 @@ mod tests {
             Some(base.trim()),
             false,
             true,
-            false,
+            None,
         )
         .expect("created");
         assert_eq!(created.cache_error, None);

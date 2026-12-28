@@ -94,6 +94,7 @@ pub mod validate;
 #[cfg(all(test, unix))]
 mod worktree_seed_tests;
 
+use crate::engine::worktree_hooks::HookCaller;
 use crate::harness::{HostCommand, HostRoute, McpTool};
 use crate::ipc_error::CommandError;
 use devmap_query::contract::with_repository_output;
@@ -423,7 +424,7 @@ struct PruneOutcome {
     /// shells, supervisor-owned launches), still working in the worktree.
     spared: Vec<i32>,
     cleanup_error: Option<String>,
-    /// A `pre_remove` hook that failed or was not approved.
+    /// A `pre_remove` hook that failed or did not run.
     hook_note: Option<String>,
 }
 
@@ -594,6 +595,7 @@ fn prune_one(
         repo_path,
         &wt.path,
         force,
+        HookCaller::Agent,
         &mut |at| match crate::engine::worktree::live_process_refusal(std::path::Path::new(at)) {
             Some(why) => Err(format!("The worktree was kept: {why}").into()),
             None => Ok(()),
@@ -4392,6 +4394,7 @@ fn build_tools() -> Vec<Value> {
                     "cache_error": { "type": ["string", "null"], "description": "Why the build caches were not (all) shared: a copy that failed, or one skipped for want of disk. Null when none was asked for or all were copied" },
                     "devmap_outcome": { "type": "object", "description": "What seeding the DevMap store did: `status` is `provisioned` (with `zero_copy`), `skipped` (with `reason`) or `failed` (with `error`)" },
                     "hook_error": { "type": ["string", "null"] },
+                    "hook_notice": { "type": ["string", "null"], "description": "Why the repository's post_create hooks did not run: no person approved the file, or the isolation level is not native, where hooks do not run for an agent. The worktree was made, but the setup they do is missing. Does not change `ok`" },
                     "command_exit_code": { "type": ["integer", "null"], "description": "Exit status of `execute_command`; null when none was given or it did not run to an exit" },
                     "command_error": { "type": ["string", "null"], "description": "Why `execute_command` failed. The worktree and branch exist regardless: `worktree_path` and `branch` are always present" },
                     "problems": { "type": "array", "items": { "type": "string" }, "description": "Every part of the creation that did not happen; `ok` is true only when this is empty" }
@@ -4427,6 +4430,7 @@ fn build_tools() -> Vec<Value> {
                     "devmap_outcome": { "type": "object" },
                     "cache_error": { "type": ["string", "null"] },
                     "hook_error": { "type": ["string", "null"] },
+                    "hook_notice": { "type": ["string", "null"], "description": "Why the repository's post_create hooks did not run: no person approved the file, or the isolation level is not native, where hooks do not run for an agent. The worktree was made, but the setup they do is missing. Does not change `ok`" },
                     "problem": { "type": ["string", "null"], "description": "Every part of the creation that did not happen, joined; null when `ok`" }
                 },
                 "required": ["ok", "branch"]
@@ -4508,6 +4512,7 @@ fn build_tools() -> Vec<Value> {
                     "worktree_removed": { "type": "boolean" },
                     "worktree_kept_reason": { "type": ["string", "null"], "description": "Why the source worktree and its branch were kept although remove_worktree was true: an agent session or process still works in it, the command gate refused, or git could not remove it. The merge itself still happened" },
                     "scan_note": { "type": ["string", "null"], "description": "Set when the secret scan did not read everything the merge added" },
+                    "hook_notice": { "type": ["string", "null"], "description": "Why the repository's pre_remove hook did not run or finish in the worktree that was removed" },
                     "error": { "type": ["string", "null"] }
                 },
                 "required": ["ok", "source_branch", "target_branch", "worktree_removed"]
@@ -5917,6 +5922,7 @@ fn build_tools() -> Vec<Value> {
                                 "backup_ref": { "type": ["string", "null"] },
                                 "conflict_paths": { "type": "array", "items": { "type": "string" } },
                                 "scan_note": { "type": ["string", "null"], "description": "Set when the secret scan did not read everything the branch added" },
+                                "hook_notice": { "type": ["string", "null"], "description": "Why the repository's pre_remove hook did not run or finish in the worktree that was removed" },
                                 "error": { "type": ["string", "null"] },
                                 "plan_batch_index": { "type": ["integer", "null"], "minimum": 0 },
                                 "plan_degraded_reason": { "type": ["string", "null"] }
@@ -7587,6 +7593,7 @@ pub(crate) fn handle_tool_call(requested: &str, arguments: &Value) -> Result<Val
                     .map_err(CommandError::plain)
             };
             let selection = crate::engine::cow_clone::CacheSelection::for_new_worktree();
+            let mut hook_notice = None;
             let (worktree_path, devmap, sparse_cone, cache_error, low_disk, hook_error) =
                 if let Some(ref sparse) = a.sparse_paths.filter(|p| !p.is_empty()) {
                     let created = match layout {
@@ -7632,7 +7639,7 @@ pub(crate) fn handle_tool_call(requested: &str, arguments: &Value) -> Result<Val
                         a.base.as_deref(),
                         false,
                         share_cache.then_some(&selection),
-                        !zero_copy,
+                        (!zero_copy).then_some(HookCaller::Agent),
                         if zero_copy {
                             crate::engine::worktree::DevmapMode::ZeroCopy
                         } else {
@@ -7640,6 +7647,7 @@ pub(crate) fn handle_tool_call(requested: &str, arguments: &Value) -> Result<Val
                         },
                     )
                     .map_err(CommandError::into_message)?;
+                    hook_notice = created.hook_notice;
                     (
                         created.path,
                         created.devmap,
@@ -7735,6 +7743,7 @@ pub(crate) fn handle_tool_call(requested: &str, arguments: &Value) -> Result<Val
                 "zero_copy_devmap": zero_copy_devmap,
                 "sparse_cone": sparse_cone,
                 "hook_error": hook_error,
+                "hook_notice": hook_notice,
                 "command_output": command_output,
                 "command_exit_code": command_exit_code,
                 "command_error": command_error,
@@ -7831,7 +7840,7 @@ pub(crate) fn handle_tool_call(requested: &str, arguments: &Value) -> Result<Val
                     a.base.as_deref(),
                     false,
                     Some(&selection),
-                    true,
+                    Some(HookCaller::Agent),
                     crate::engine::worktree::DevmapMode::Copy,
                 )
                 .map_err(CommandError::into_message)?;
@@ -7864,6 +7873,7 @@ pub(crate) fn handle_tool_call(requested: &str, arguments: &Value) -> Result<Val
                     "devmap_outcome": created.devmap,
                     "cache_error": created.cache_error,
                     "hook_error": created.hook_error,
+                    "hook_notice": created.hook_notice,
                     "preflight": preflight,
                     "problem": (!problems.is_empty()).then(|| problems.join("; "))
                 }));
@@ -8064,6 +8074,7 @@ pub(crate) fn handle_tool_call(requested: &str, arguments: &Value) -> Result<Val
                 "worktree_removed": res.worktree_removed,
                 "worktree_kept_reason": res.worktree_kept_reason,
                 "scan_note": res.scan_note,
+                "hook_notice": res.hook_notice,
                 "error": res.error
             }))
         }
@@ -10383,7 +10394,8 @@ fn handle_session_teardown(a: SessionTeardownArgs) -> Result<Value, String> {
 }
 
 /// Refuses to run a caller-supplied command on the host unless the effective
-/// isolation posture is Native.
+/// isolation posture is Native. A repository's approved worktree hooks are held
+/// to the same posture where they run ([`crate::engine::worktree_hooks`]).
 ///
 /// A handler here runs in the server process, outside any sandbox, so the
 /// command is held to what the host is configured for: the same rule, and the
@@ -10391,38 +10403,8 @@ fn handle_session_teardown(a: SessionTeardownArgs) -> Result<Value, String> {
 /// child. Only handlers that execute a command the caller wrote call this, and
 /// only when one was given, so nothing else reads the policy.
 fn authorize_mcp_host_command(operation: &str) -> Result<(), String> {
-    let policy = host_isolation_policy()?;
+    let policy = crate::isolation::effective::host_isolation_policy()?;
     crate::terminal::orchestrate::authorize_host_mutation(policy.posture, operation)
-}
-
-#[cfg(not(test))]
-fn host_isolation_policy() -> Result<crate::isolation::policy::IsolationPolicy, String> {
-    crate::isolation::effective::effective_isolation_policy()
-}
-
-#[cfg(test)]
-thread_local! {
-    static ISOLATION_CONFIG_DIR_OVERRIDE: std::cell::RefCell<Option<std::path::PathBuf>> = const { std::cell::RefCell::new(None) };
-}
-
-/// A test never reads the machine's saved policy, and never the process
-/// environment that names it: the policy comes from the directory the test set
-/// on its own thread, or is the default when it set none. So a test that
-/// installs a non-Native policy cannot be seen by a handler running in another
-/// test, and no handler here waits on the environment lock for this read. The
-/// evaluation is the one the build outside tests reaches through
-/// `effective_isolation_policy`; only where the directories come from differs.
-/// The managed enterprise directories are left out as well: they are fixed
-/// machine paths (`/etc/waylode` on Linux), so a floor an administrator
-/// installed on the machine running the tests would otherwise raise the posture
-/// under a test that expects Native.
-#[cfg(test)]
-fn host_isolation_policy() -> Result<crate::isolation::policy::IsolationPolicy, String> {
-    let dir = ISOLATION_CONFIG_DIR_OVERRIDE.with(|cell| cell.borrow().clone());
-    Ok(
-        crate::isolation::effective::effective_isolation_policy_in_dirs(&[], dir.as_deref())?
-            .policy,
-    )
 }
 
 fn handle_worktree_merge_batch(a: WorktreeMergeBatchArgs) -> Result<Value, String> {
@@ -10607,6 +10589,7 @@ fn handle_worktree_merge_batch(a: WorktreeMergeBatchArgs) -> Result<Value, Strin
                     let mut branch_deleted = false;
                     let mut backup_ref: Option<String> = None;
                     let mut note: Option<String> = None;
+                    let mut hook_notice: Option<String> = None;
 
                     let kept = remove_worktrees
                         .then(|| {
@@ -10668,6 +10651,7 @@ fn handle_worktree_merge_batch(a: WorktreeMergeBatchArgs) -> Result<Value, Strin
                                             &a.repo_path,
                                             wt_path,
                                             false,
+                                            HookCaller::Agent,
                                             &mut |at| {
                                                 let at = std::path::Path::new(at);
                                                 match crate::engine::worktree::live_process_refusal(at) {
@@ -10676,7 +10660,11 @@ fn handle_worktree_merge_batch(a: WorktreeMergeBatchArgs) -> Result<Value, Strin
                                                 }
                                             },
                                         ) {
-                                            Ok(_) => worktree_removed = true,
+                                            Ok(removal) => {
+                                                worktree_removed = true;
+                                                hook_notice =
+                                                    removal.hook_error.or(removal.hook_notice);
+                                            }
                                             Err(err) => {
                                                 note = Some(err.into_message());
                                                 safe_to_delete_branch = false;
@@ -10748,6 +10736,7 @@ fn handle_worktree_merge_batch(a: WorktreeMergeBatchArgs) -> Result<Value, Strin
                         "backup_ref": backup_ref,
                         "conflict_paths": [],
                         "scan_note": landed.scan_note,
+                        "hook_notice": hook_notice,
                         "error": note,
                     })
                 }
@@ -15248,7 +15237,12 @@ mod tests {
             &mut validated,
         );
         // Remove the linked worktree before restacking so git can update the branch ref cleanly.
-        let _ = crate::engine::worktree::remove_worktree(&wt_repo, &wt_stack_path, false);
+        let _ = crate::engine::worktree::remove_worktree(
+            &wt_repo,
+            &wt_stack_path,
+            false,
+            HookCaller::Person,
+        );
         call_writer(
             "waylode_stack_restack",
             json!({
@@ -21503,6 +21497,7 @@ mod tests {
     /// without a command is not a command execution and is left alone.
     #[test]
     fn create_runs_execute_command_only_under_the_native_isolation_posture() {
+        use crate::isolation::effective::ISOLATION_CONFIG_DIR_OVERRIDE;
         // The policy directory is set for this thread only, never through the
         // process environment, so no other test's handler can read it.
         struct ClearOverride;
@@ -21580,6 +21575,184 @@ mod tests {
         assert!(err, "{out}");
         assert!(out.to_string().contains("isolation policy"), "{out}");
         assert!(!branch_exists(&repo, "feat/corrupt-cmd"));
+    }
+
+    /// [`honesty_repo`] whose committed hooks file a person has approved.
+    fn repo_with_approved_hooks(hooks: &Value) -> (tempfile::TempDir, String) {
+        let (sandbox, repo) = honesty_repo();
+        let root = std::path::Path::new(&repo);
+        let text = hooks.to_string();
+        std::fs::create_dir_all(root.join(".gitpulse")).expect("mkdir");
+        std::fs::write(root.join(".gitpulse/hooks.json"), &text).expect("write hooks");
+        git_ok(&["-C", &repo, "config", "user.name", "T"]);
+        git_ok(&["-C", &repo, "config", "user.email", "t@example.com"]);
+        git_ok(&["-C", &repo, "add", "-f", ".gitpulse/hooks.json"]);
+        git_ok(&["-C", &repo, "commit", "-q", "-m", "hooks"]);
+        crate::engine::approve_worktree_hooks(root, &text).expect("approve");
+        (sandbox, repo)
+    }
+
+    /// An approved hook runs on the host, so an agent's request runs it only
+    /// where the agent's own `execute_command` would run too. The worktree is
+    /// made either way, and the answer says which it was.
+    #[test]
+    fn create_and_switch_run_approved_hooks_only_under_the_native_isolation_posture() {
+        use crate::isolation::effective::SavedPolicyForTest;
+        // A harness that allows everything: this is about the level.
+        #[cfg(unix)]
+        let _harness = {
+            let serial = crate::harness::sidecar::test_serial();
+            let dir = tempfile::tempdir().expect("harness");
+            let path = recorder(dir.path(), HOST_ACTION);
+            let binding = crate::harness::sidecar::bind_test_binary(&serial, path);
+            (binding, dir, serial)
+        };
+        let (_sandbox, repo) = repo_with_approved_hooks(
+            &json!({ "worktree": { "post_create": ["echo ran> ran.marker"] } }),
+        );
+        for (tool, option) in [
+            ("waylode_worktree_create", ("share_cache", false)),
+            ("waylode_worktree_switch", ("create_if_missing", true)),
+        ] {
+            let make = |case: &str| {
+                let branch = format!("feat/{}-{case}", option.0.replace('_', "-"));
+                let mut args = json!({ "repo_path": repo, "branch": branch });
+                args[option.0] = json!(option.1);
+                let (err, out) = tool_json(tool, args);
+                assert!(!err, "{tool} {case}: {out}");
+                assert_eq!(out["ok"], true, "{tool} {case}: {out}");
+                let made = std::path::Path::new(out["worktree_path"].as_str().expect("path"));
+                assert!(made.join("a.txt").is_file(), "{tool} {case}: {out}");
+                (made.join("ran.marker").is_file(), out)
+            };
+            let (ran, out) = make("native");
+            assert!(ran, "{tool}: {out}");
+            assert_eq!(out["hook_notice"], Value::Null, "{tool}: {out}");
+            for (case, policy, why) in [
+                ("contained", r#"{"posture":"contained"}"#, "contained"),
+                ("container", r#"{"posture":"container"}"#, "container"),
+                ("unreadable", "{not-json", "could not be read"),
+            ] {
+                let _policy = SavedPolicyForTest::text(policy);
+                let (ran, out) = make(case);
+                assert!(!ran, "{tool} {case}: {out}");
+                assert!(
+                    out["hook_notice"]
+                        .as_str()
+                        .is_some_and(|said| said.contains(why)
+                            && said.contains("agent")
+                            && said.contains("post_create")),
+                    "{tool} {case}: {out}"
+                );
+            }
+        }
+    }
+
+    /// The tools that take a worktree away hold its `pre_remove` hook to the same
+    /// level. Where it may not run, the worktree and its branch stay, each answer
+    /// says why and who can remove it, and what was merged stays merged.
+    #[cfg(unix)]
+    #[test]
+    fn prune_and_the_merges_keep_a_worktree_whose_pre_remove_hook_may_not_run() {
+        use crate::isolation::effective::SavedPolicyForTest;
+        let serial = crate::harness::sidecar::test_serial();
+        let harness = tempfile::tempdir().expect("harness");
+        let _binary = crate::harness::sidecar::bind_test_binary(
+            &serial,
+            recorder(harness.path(), HOST_ACTION),
+        );
+        for native in [true, false] {
+            let _policy = SavedPolicyForTest::posture(if native { "native" } else { "contained" });
+            let marker = tempfile::tempdir().expect("marker");
+            let ran = marker.path().join("ran");
+            let (_sandbox, repo) = repo_with_approved_hooks(&json!({
+                "worktree": { "pre_remove": [format!("touch {}", ran.display())] }
+            }));
+            git_ok(&["-C", &repo, "branch", "scratch/target"]);
+            let lane = |branch: &str, file: &str| {
+                let lane = create_lane(&repo, branch);
+                std::fs::write(std::path::Path::new(&lane).join(file), "x").expect("write");
+                git_ok(&["-C", &lane, "add", file]);
+                git_ok(&["-C", &lane, "commit", "-q", "-m", "lane work"]);
+                lane
+            };
+            let check = |tool: &str, branch: &str, lane: &str, kept: &Value, out: &Value| {
+                let stays = std::path::Path::new(lane).is_dir();
+                assert_eq!(stays, !native, "{tool}: {out}");
+                assert_eq!(branch_exists(&repo, branch), !native, "{tool}: {out}");
+                assert_eq!(ran.exists(), native, "{tool}: {out}");
+                assert_eq!(
+                    kept.as_str().is_some_and(|s| {
+                        s.starts_with("The worktree was kept")
+                            && s.contains("contained")
+                            && s.contains("pre_remove")
+                            && s.contains("A person can remove it in the Waylode app")
+                    }),
+                    !native,
+                    "{tool}: {out}"
+                );
+                let _ = std::fs::remove_file(&ran);
+            };
+
+            let idle = create_lane(&repo, "feat/idle");
+            let prune = || {
+                tool_json(
+                    "waylode_worktree_prune",
+                    json!({ "repo_path": repo, "branch": "feat/idle" }),
+                )
+            };
+            let (err, out) = once_placed(prune(), prune);
+            assert!(!err, "{out}");
+            let pruned = outcome_for(&out, &idle);
+            check("prune", "feat/idle", &idle, &pruned["reason"], &out);
+            assert_eq!(out["ok"], native, "{out}");
+            assert_eq!(pruned["status"] == "removed", native, "{out}");
+
+            let batched = lane("feat/batched", "batched.txt");
+            let land = || {
+                tool_json(
+                    "waylode_worktree_merge_batch",
+                    json!({
+                        "repo_path": repo,
+                        "target_branch": "scratch/target",
+                        "remove_worktrees": true,
+                        "lanes": [{
+                            "branch": "feat/batched",
+                            "worktree_path": batched,
+                            "verify_in_scratch": false,
+                        }],
+                    }),
+                )
+            };
+            let (err, out) = once_placed(land(), land);
+            assert!(!err, "{out}");
+            let landed = &out["outcomes"][0];
+            check("batch", "feat/batched", &batched, &landed["error"], &out);
+            assert!(landed["landed_oid"].is_string(), "{out}");
+            assert_eq!(landed["worktree_removed"], native, "{out}");
+
+            let merged = lane("feat/merged", "merged.txt");
+            let merge = || {
+                tool_json(
+                    "waylode_worktree_merge",
+                    json!({
+                        "repo_path": repo,
+                        "source_branch": "feat/merged",
+                        "target_branch": "main",
+                        "squash": true,
+                        "remove_worktree": true,
+                    }),
+                )
+            };
+            let (err, out) = once_placed(merge(), merge);
+            assert!(!err, "{out}");
+            let kept = &out["worktree_kept_reason"];
+            check("merge", "feat/merged", &merged, kept, &out);
+            assert_eq!(out["ok"], true, "{out}");
+            assert_eq!(out["worktree_removed"], native, "{out}");
+            assert!(out["merged_sha"].is_string(), "{out}");
+            git_ok(&["-C", &repo, "cat-file", "-e", "main:merged.txt"]);
+        }
     }
 
     #[test]

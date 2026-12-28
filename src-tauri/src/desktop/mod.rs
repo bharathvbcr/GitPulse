@@ -1356,7 +1356,10 @@ pub(crate) fn serve_kickoff_spawn<R: tauri::Runtime>(
     )?;
     if let Some(beyond) = &start.beyond {
         announce_beyond_caller(app, beyond);
-        answer["warnings"] = serde_json::json!([beyond.warning()]);
+        match answer["warnings"].as_array_mut() {
+            Some(warnings) => warnings.push(serde_json::json!(beyond.warning())),
+            None => answer["warnings"] = serde_json::json!([beyond.warning()]),
+        }
     }
     Ok(answer)
 }
@@ -1562,7 +1565,7 @@ fn kickoff_on_surface<R: tauri::Runtime>(
             if let Some(permit) = permit {
                 permit.keep();
             }
-            Ok(serde_json::json!({
+            let mut answer = serde_json::json!({
                 "ok": true,
                 "spawn": "managed",
                 "provider": chosen_provider,
@@ -1573,7 +1576,11 @@ fn kickoff_on_surface<R: tauri::Runtime>(
                 // `runs.launch_managed` runs on the worker thread started above and
                 // only logs a failure, so the run has not started when this returns.
                 "delivery_outcome": "launch_scheduled",
-            }))
+            });
+            if let Some(why) = prepared["hook_notice"].as_str() {
+                answer["warnings"] = serde_json::json!([why]);
+            }
+            Ok(answer)
         }
         other => Err(format!("unsupported spawn surface '{other}'")),
     }

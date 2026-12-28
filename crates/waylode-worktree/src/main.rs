@@ -44,6 +44,7 @@ use waylode_lib::engine::worktree::{
     user_changed_paths, verify_branch_integration, DevmapMode, DevmapOutcome, WorktreeMergeResult,
     REMOVAL_REFUSED,
 };
+use waylode_lib::engine::worktree_hooks::HookCaller;
 use waylode_lib::engine::worktree_tool::{create_worktree, Contents, NewWorktree};
 use waylode_lib::github::{
     build_radar_check_request, parse_github_repo_slug, publish_radar_pr_check,
@@ -1892,6 +1893,7 @@ fn execute_subcommand(cmd: Subcommand) -> Result<Value, String> {
                 base: base.as_deref(),
                 target: target.as_deref(),
                 contents,
+                caller: HookCaller::Agent,
             };
             let effective_mode = CliDevmapMode::resolve(zero_copy, devmap_mode);
 
@@ -1899,6 +1901,8 @@ fn execute_subcommand(cmd: Subcommand) -> Result<Value, String> {
             let mut devmap_refresh: Option<Value> = None;
             // Why a stacked (zero-copy) lane came out without a shared store.
             let mut zero_copy_refused: Option<String> = None;
+            // Why the repository's post_create hooks did not run.
+            let mut hook_notice: Option<String> = None;
             let (worktree_path, devmap_seeded, zero_copy_devmap, sparse_cone) = if !sparse
                 .is_empty()
             {
@@ -1986,6 +1990,7 @@ fn execute_subcommand(cmd: Subcommand) -> Result<Value, String> {
                     .then(|| refresh_seeded_inline(&created.path));
                 let current = refresh.as_ref().is_none_or(|r| r.current);
                 devmap_refresh = refresh.map(|r| r.report);
+                hook_notice = created.hook_notice;
                 (created.path, seeded && current, false, None)
             };
 
@@ -2055,6 +2060,7 @@ fn execute_subcommand(cmd: Subcommand) -> Result<Value, String> {
                 "lane_claim": lane_claim,
                 "preflight": preflight,
                 "command_output": cmd_out,
+                "hook_notice": hook_notice,
             })))
         }
         Subcommand::Switch {
@@ -2120,6 +2126,7 @@ fn execute_subcommand(cmd: Subcommand) -> Result<Value, String> {
                         share_caches: true,
                         devmap: effective_mode.to_engine_mode(),
                     },
+                    caller: HookCaller::Agent,
                 })
                 .map_err(CommandError::into_message)?;
                 let provisioned = matches!(created.devmap, DevmapOutcome::Provisioned { .. });
@@ -2134,6 +2141,7 @@ fn execute_subcommand(cmd: Subcommand) -> Result<Value, String> {
                     "preflight": preflight,
                     "devmap_seeded": devmap_seeded,
                     "devmap_refresh": refresh.map(|r| r.report),
+                    "hook_notice": created.hook_notice,
                 })));
             }
             Err(format!("worktree for branch {branch:?} does not exist"))
@@ -2663,6 +2671,8 @@ fn execute_subcommand(cmd: Subcommand) -> Result<Value, String> {
             // One that cannot go, because a program has it open, is no reason to
             // leave the others.
             let mut kept = Vec::new();
+            // What a pre_remove hook that did not run or finish left to say.
+            let mut hook_notes = Vec::new();
 
             for wt in worktrees {
                 if wt.is_main {
@@ -2704,8 +2714,13 @@ fn execute_subcommand(cmd: Subcommand) -> Result<Value, String> {
                     if dry_run {
                         pruned.push(wt.path);
                     } else {
-                        match remove_worktree(&repo, &wt.path, force) {
-                            Ok(_) => pruned.push(wt.path),
+                        match remove_worktree(&repo, &wt.path, force, HookCaller::Agent) {
+                            Ok(removal) => {
+                                if let Some(said) = removal.hook_error.or(removal.hook_notice) {
+                                    hook_notes.push(json!({"path": wt.path, "note": said}));
+                                }
+                                pruned.push(wt.path);
+                            }
                             Err(why) => {
                                 kept.push(json!({"path": wt.path, "reason": why.into_message()}))
                             }
@@ -2726,6 +2741,7 @@ fn execute_subcommand(cmd: Subcommand) -> Result<Value, String> {
                 "dry_run": dry_run,
                 "pruned_worktrees": pruned,
                 "kept_worktrees": kept,
+                "hook_notes": hook_notes,
                 "reaped_pids": reaped_pids,
             }))
         }

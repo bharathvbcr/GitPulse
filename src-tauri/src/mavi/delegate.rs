@@ -2640,7 +2640,7 @@ fn start_child(host: &Arc<Host>, id: &str) -> Result<(), NoStart> {
     let worktree = match &d.worktree {
         Some(path) => path.clone(),
         None => {
-            let (path, warning) = make_worktree(&d).map_err(failed)?;
+            let (path, warning) = make_worktree(&d, by_person).map_err(failed)?;
             // Written down even when it was stopped: the worktree is there.
             host.state.delegates.edit(|inner| {
                 if let Some(e) = inner.find(id) {
@@ -2817,7 +2817,8 @@ fn agent_process(host: &Host, session: &str) -> Option<u32> {
 /// Makes the child's worktree at the commit the delegation names, the way every
 /// worktree of Waylode's is made. Returns its path and what the person should
 /// know about it.
-fn make_worktree(d: &Delegation) -> Result<(String, Option<String>), String> {
+fn make_worktree(d: &Delegation, by_person: bool) -> Result<(String, Option<String>), String> {
+    use crate::engine::worktree_hooks::HookCaller;
     use crate::engine::worktree_tool::{create_worktree, Contents, NewWorktree};
     let (Some(branch), Some(base)) = (d.branch.as_deref(), d.base_oid.as_deref()) else {
         return Err("The delegation names no branch or commit to start from.".into());
@@ -2829,6 +2830,11 @@ fn make_worktree(d: &Delegation) -> Result<(String, Option<String>), String> {
         target: None,
         contents: Contents::Delegated {
             devmap: crate::engine::worktree::DevmapMode::Stacked,
+        },
+        caller: if by_person {
+            HookCaller::Person
+        } else {
+            HookCaller::Agent
         },
     })
     .map_err(|why| format!("Its worktree could not be made: {}", why.into_message()))?;
@@ -2843,7 +2849,8 @@ fn make_worktree(d: &Delegation) -> Result<(String, Option<String>), String> {
     Ok((
         made.path,
         made.hook_error
-            .map(|why| format!("A hook failed while its worktree was made: {why}")),
+            .map(|why| format!("A hook failed while its worktree was made: {why}"))
+            .or(made.hook_notice),
     ))
 }
 

@@ -2281,15 +2281,24 @@ impl Cleaner {
                             "Pruned the stale linked worktree record with git worktree prune."
                                 .into();
                     } else {
-                        crate::engine::worktree::remove_worktree(
+                        let removal = crate::engine::worktree::remove_worktree(
                             &candidate.repo_path,
                             &candidate.path,
                             false,
+                            // A person switched the cleaner on, but nobody asks
+                            // for this removal, and an agent can have left what
+                            // the hook calls. A hook that may not run keeps the
+                            // worktree, and the row says so.
+                            crate::engine::HookCaller::Agent,
                         )?;
                         row.status = "completed".into();
                         row.message =
                             "Removed the stale linked worktree with git worktree remove. Its branch is kept."
                                 .into();
+                        if let Some(said) = removal.hook_error.or(removal.hook_notice) {
+                            row.message.push(' ');
+                            row.message.push_str(&said);
+                        }
                     }
                     row.bytes_after = Some(0);
                     return Ok(());

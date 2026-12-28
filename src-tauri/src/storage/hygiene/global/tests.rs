@@ -3023,6 +3023,72 @@ fn the_prune_scope_removes_only_a_stale_worktree_and_never_forces() {
     );
 }
 
+/// The cleaner removes worktrees with nobody asking, so their approved
+/// `pre_remove` hook runs only at the native level. Where it may not run, the
+/// worktree stays; the run's row says what happened to the hook either way.
+#[cfg(unix)]
+#[test]
+fn the_prune_scope_runs_a_pre_remove_hook_only_at_the_native_level() {
+    let _serial = crate::storage::hygiene::tests::serial();
+    let harness = crate::harness::sidecar::test_serial();
+    let _no_harness = crate::harness::sidecar::bind_no_binary(&harness);
+    for (level, approved, goes, says) in [
+        ("native", true, true, None),
+        ("contained", true, false, Some("contained")),
+        ("contained", false, true, Some("not been approved")),
+    ] {
+        let (temp, _old, root) = fixture();
+        let mut service = Cleaner::new(
+            crate::engine::process::canonicalize_plain(temp.path())
+                .unwrap()
+                .join("prune-hook-state"),
+        );
+        service.activity_override = Some(|_| Ok(()));
+        let cleaner = Arc::new(service);
+        let (repo, stale) = worktree_with_cargo_target(&root);
+        let ran = root.join("torn-down");
+        let hooks =
+            serde_json::json!({"worktree": {"pre_remove": [format!("touch {}", ran.display())]}})
+                .to_string();
+        fs::create_dir_all(repo.join(".gitpulse")).unwrap();
+        fs::write(repo.join(".gitpulse/hooks.json"), &hooks).unwrap();
+        fs::write(repo.join(".git/info/exclude"), ".gitpulse/\n").unwrap();
+        if approved {
+            crate::engine::approve_worktree_hooks(&repo, &hooks).unwrap();
+        }
+        scoped(
+            &cleaner,
+            &root,
+            super::ReclaimScopes {
+                prune_worktrees: true,
+                ..super::ReclaimScopes::none()
+            },
+        );
+        cleaner.inventory().unwrap();
+        let saved = cleaner.state().unwrap().config;
+        let _policy = crate::isolation::effective::SavedPolicyForTest::posture(level);
+        let run = run_now(&cleaner, &saved, "prune-hook-run");
+
+        assert_eq!(stale.exists(), !goes, "{level} {approved}: {run:?}");
+        assert_eq!(ran.exists(), level == "native", "{level}: {run:?}");
+        let row = run
+            .items
+            .iter()
+            .find(|row| Path::new(&row.path) == stale)
+            .expect("a row for the worktree");
+        assert_eq!(row.status == "completed", goes, "{level}: {row:?}");
+        assert_eq!(
+            row.message.contains("pre_remove"),
+            says.is_some(),
+            "{level} {approved}: {row:?}"
+        );
+        assert!(
+            says.is_none_or(|word| row.message.contains(word)),
+            "{level} {approved}: {row:?}"
+        );
+    }
+}
+
 /// Read-only: what the reclaim scopes WOULD offer in a real repository, with
 /// private bytes. Runs only when `GITPULSE_DRY_RUN_ROOT` names a directory,
 /// under the test process's hermetic HOME (its trust grants and cleaner state
