@@ -6783,7 +6783,7 @@ mod tests {
         .expect("status")
     }
 
-    #[cfg(target_os = "macos")]
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
     fn skip_of(state: &WatcherState, path: &str) -> Arc<filter::EventFilter> {
         state.filter_for(path).expect("a live session has a filter")
     }
@@ -7357,16 +7357,27 @@ mod tests {
     }
 
     /// Linux: inotify also reports each file that is opened, so a poll's own read counts
-    /// as an event and the next poll reads again.
+    /// as an event and the next poll reads again. The report comes a moment after the
+    /// read, so each poll waits for the one before it to be reported.
     #[cfg(target_os = "linux")]
     #[test]
     fn without_a_recursive_root_watch_every_poll_reads() {
         watched_repo_counting_status_reads(|state, path, _, reads| {
             start_watch_inner(state, path.to_string(), |_| {}).unwrap();
-            for _ in 0..4 {
+            let filter = skip_of(state, path);
+            for polls in 1..=4 {
                 poll(state, path);
+                assert_eq!(reads_of(reads), polls);
+                // One time for the whole wait: a kept read that only grew too old
+                // would end it without any report.
+                let polled = Instant::now();
+                assert!(
+                    crate::test_support::env::wait_until(PRIME_DEADLINE, || {
+                        filter.skip().begin(polled, true).served.is_none()
+                    }),
+                    "read {polls} was never reported, so the next poll would not read"
+                );
             }
-            assert_eq!(reads_of(reads), 4);
         });
     }
 

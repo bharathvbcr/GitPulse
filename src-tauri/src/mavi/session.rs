@@ -5147,11 +5147,19 @@ read change; echo 'Connection reset by peer' >&2; exit 255"#,
                 Duration::from_millis(10),
             );
             let asked = Arc::new(AtomicUsize::new(0));
+            // The host answers after both stops: once it has refused, a further
+            // stop is right to ask again.
+            let (stopped_twice, both_stops) = std::sync::mpsc::channel::<()>();
             session.set_remote_end({
                 let asked = Arc::clone(&asked);
                 let answer = answer.clone();
+                let both_stops = Mutex::new(both_stops);
                 Box::new(move |_| {
                     asked.fetch_add(1, Ordering::SeqCst);
+                    let _ = both_stops
+                        .lock()
+                        .unwrap()
+                        .recv_timeout(Duration::from_secs(10));
                     answer.clone()
                 })
             });
@@ -5160,6 +5168,7 @@ read change; echo 'Connection reset by peer' >&2; exit 255"#,
             }
             session.stop();
             session.stop();
+            stopped_twice.send(()).unwrap();
             assert!(crate::test_support::wait_until(
                 Duration::from_secs(10),
                 || asked.load(Ordering::SeqCst) == 1
