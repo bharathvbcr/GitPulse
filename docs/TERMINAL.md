@@ -176,10 +176,11 @@ from widening an agent's permissions, and also drops that repository's
 allow-lists and hooks, its own `deny` and `ask` rules, and the project's
 `CLAUDE.md`, rules, skills, subagents, commands and MCP servers. The choice
 holds at the `Contained` level too: a Contained Claude Code session loads the
-project's settings files unless you turn them off, and hooks named there run
-outside Claude Code's Bash sandbox. Those files can also allow commands without
-asking, and add folders and web addresses for Claude Code's own file and web
-tools; the paths and tools Waylode denies stay denied. [Security](SECURITY.md)
+project's settings files unless you turn them off, and programs named there, such
+as hooks, a status line command or an `apiKeyHelper` script, run outside Claude
+Code's Bash sandbox. So do local MCP servers that the project's `.mcp.json`
+names. The settings files can also allow commands without asking, and add folders
+and web addresses for Claude Code's own file and web tools; the paths and tools Waylode denies stay denied. [Security](SECURITY.md)
 says what the sandbox itself takes from them. Managed task runs, which
 are not Manvi threads, always load your user settings only; that is Manvi's rule, since project settings could answer the approvals the
 managed lane exists to show you.
