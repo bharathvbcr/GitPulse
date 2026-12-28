@@ -122,6 +122,7 @@ const LOCAL: readonly string[] = [
   "mavi autoScroll",
   "mavi showThinking",
   "mavi showTurnMeta",
+  "tools AgentStartSettings.hold_to_caller",
   "tools HostLoadSettings.enabled",
   "tools HostLoadSettings.govern_launches",
   "tools NotificationPreferences.desktop_banners",
