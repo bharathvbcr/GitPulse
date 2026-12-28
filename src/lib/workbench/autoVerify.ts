@@ -32,3 +32,27 @@ export function autoVerifyStatus(): Promise<AutoVerifyView> {
 export function saveAutoVerify(enabled: boolean): Promise<AutoVerifyView> {
   return invoke<AutoVerifyView>("cmd_auto_verify_save", { enabled });
 }
+
+/** What moving the switch to `next` does; `reread` asks the host again. */
+export async function switchStep(
+  next: boolean,
+  view: AutoVerifyView,
+  reread: () => Promise<AutoVerifyView | null>,
+): Promise<"save" | "ask" | "unreadable" | "none"> {
+  if (!next || view.answer === true) return "save";
+  // Not knowing whether there is a question is asked about again first.
+  const known = view.ask === null ? await reread() : view;
+  if (!known) return "none";
+  // Turning it on must not stand for an answer to a question not shown.
+  if (known.ask === null) return "unreadable";
+  return known.ask ? "ask" : "save";
+}
+
+/**
+ * Whether an answer given to a press starts the check. "Keep off" runs
+ * nothing, and a card that waits is started by the host: a second start would
+ * collide with it.
+ */
+export function startsAfterAnswer(pressed: boolean, allowed: boolean, waiting: string | undefined): boolean {
+  return pressed && allowed && !waiting;
+}

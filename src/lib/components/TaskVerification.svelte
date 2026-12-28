@@ -19,6 +19,7 @@
     postAvailability, postConfirm, postedSummary, postVerifyResult, setVerifyStatus, verifyStatusEnabled,
   } from "../workbench/verifyStatus";
   import AutoVerifyQuestion from "./AutoVerifyQuestion.svelte";
+  import { startsAfterAnswer } from "../workbench/autoVerify";
   import Toggle from "./Toggle.svelte";
   import VerificationChip from "./VerificationChip.svelte";
 
@@ -71,8 +72,7 @@
   async function onAnswer(allowed: boolean) {
     const pressed = pressAsks;
     pressAsks = false; answered = true;
-    // "Keep off" runs nothing. A card that waits is started by the host, and a second start would collide with it.
-    if (pressed && allowed && !verification?.waiting) await verify();
+    if (startsAfterAnswer(pressed, allowed, verification?.waiting)) await verify();
     else await refresh();
     if (pressed) { await tick(); verifyButton?.focus(); }
   }

@@ -4,7 +4,7 @@
 <script lang="ts">
   /** Settings -> Agents: the switch for checking finished tasks automatically. */
   import { explainError } from "../workbench/client";
-  import { AUTO_VERIFY_QUESTION, autoVerifyStatus, saveAutoVerify, type AutoVerifyView } from "../workbench/autoVerify";
+  import { AUTO_VERIFY_QUESTION, autoVerifyStatus, saveAutoVerify, switchStep, type AutoVerifyView } from "../workbench/autoVerify";
   import AutoVerifyQuestion from "./AutoVerifyQuestion.svelte";
   import SettingToggle from "./SettingToggle.svelte";
 
@@ -21,14 +21,10 @@
   }
   async function toggle(next: boolean) {
     if (busy || !view) return;
-    if (next && view.answer !== true) {
-      // Not knowing whether there is a question is asked about again first.
-      if (view.ask === null) await load();
-      if (!view) return;
-      // Turning it on must not stand for an answer to a question not shown.
-      if (view.ask === null) { error = "Couldn't read which model Manvi uses, so it was not turned on. Try again."; return; }
-      if (view.ask) { asking = true; return; }
-    }
+    const step = await switchStep(next, view, async () => { await load(); return view; });
+    if (step === "unreadable") error = "Couldn't read which model Manvi uses, so it was not turned on. Try again.";
+    if (step === "ask") asking = true;
+    if (step !== "save") return;
     busy = true; error = ""; asking = false;
     try { view = await saveAutoVerify(next); }
     catch (cause) { error = `Couldn't save this setting. ${explainError(cause)}`; }
