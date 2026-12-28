@@ -34,6 +34,7 @@
     <!-- svelte-ignore a11y_no_noninteractive_tabindex -->
     <pre class="mavi-command font-mono text-meta select-text" tabindex="0" role="group" aria-label={label}>{text}</pre>
   {:else}
+    <!-- Justified: as above. -->
     <!-- svelte-ignore a11y_no_noninteractive_tabindex -->
     <div class="mavi-text select-text" tabindex="0" role="group" aria-label={label}>{text}</div>
   {/if}

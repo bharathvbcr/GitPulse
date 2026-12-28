@@ -339,6 +339,7 @@
             {#if file.outside}<span class="text-warn">Outside this thread's folder.</span>{/if}
           </p>
           {#if file.hunks.length}
+            <!-- Justified: a scrollable region must be focusable so the keyboard can scroll it. -->
             <!-- svelte-ignore a11y_no_noninteractive_tabindex -->
             <div class="mavi-proposed" class:mavi-proposed-compact={compact} tabindex="0" role="group" aria-label="Proposed change to {writtenOut(shortPath(file.path, root))}">
               <MaviHunks hunks={file.hunks} numbered={false} maxLines={compact ? 40 : 200} warnUnseen={false} />
