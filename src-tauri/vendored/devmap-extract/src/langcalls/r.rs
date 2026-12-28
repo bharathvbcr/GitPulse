@@ -48,8 +48,8 @@
 //!   code that cannot run.
 
 use crate::model::{ExtractedCall, ExtractedReference, ReferenceKind};
+use crate::syntax::Node;
 use crate::treesitter::{get_child_text, get_node_text, node_span, split_call_target};
-use tree_sitter::Node;
 
 /// magrittr operators whose right operand is a function that gets applied, so a
 /// bare name on the right is an invocation. Kept sorted; searched linearly
@@ -113,6 +113,8 @@ pub fn extract_r_call(
         callee_name,
         receiver_expr,
         receiver_chain: None,
+        receiver_kind: None,
+        receiver_dom_type: None,
         span: node_span(node),
     });
 }
@@ -200,7 +202,7 @@ mod tests {
         parser
             .set_language(&tree_sitter_r::LANGUAGE.into())
             .unwrap();
-        let tree = parser.parse(source, None).unwrap();
+        let tree = crate::syntax::Tree::new(parser.parse(source, None).unwrap());
         let mut calls = Vec::new();
         let mut references = Vec::new();
         let mut worklist = vec![tree.root_node()];
@@ -258,7 +260,7 @@ mod tests {
         parser
             .set_language(&tree_sitter_r::LANGUAGE.into())
             .unwrap();
-        let tree = parser.parse(NESTED, None).unwrap();
+        let tree = crate::syntax::Tree::new(parser.parse(NESTED, None).unwrap());
 
         let mut worklist = vec![tree.root_node()];
         let mut probe = None;

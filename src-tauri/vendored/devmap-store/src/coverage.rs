@@ -62,6 +62,16 @@ pub const GAP_EXCLUDED_BY_POLICY: &str = "excluded_by_policy";
 /// time and a stale row would claim a cap the current graph does not have.
 pub const GAP_RESOLUTION_BUDGET: &str = "resolution_budget";
 
+/// A manifest the resolver read that discovery never admitted (a workspace
+/// member's `package.json` behind an ignore rule), with the identity of its
+/// bytes as the reason.
+///
+/// Not a coverage gap and not one of [`CoverageGaps::labels`]: nothing is
+/// missing from the graph. It is stored beside the discovery inventory because
+/// it answers the same question, "is the stored generation still this tree",
+/// for an input no file hash covers. [`DiscoveryInventory`] reads it back.
+pub const GAP_UNINDEXED_MANIFEST: &str = "unindexed_manifest";
+
 /// Most paths of one kind that a status answer carries.
 ///
 /// A sample, and every surface that renders it carries the true total beside
@@ -448,6 +458,26 @@ pub fn excluded_by_policy_inventory(report: &DiscoveryReport) -> Vec<DiscoveryRe
         .collect()
 }
 
+/// One row per manifest or TypeScript config read past an ignore rule, by path,
+/// with the identity of the bytes it read as the reason.
+///
+/// Discovery never admits such a file, so the generation's file hashes cannot
+/// say whether it changed, and the package fingerprint holds a member's name
+/// and directory but not the `main` or `exports` the resolver binds through.
+pub fn unindexed_manifest_inventory(manifests: &ProjectManifests) -> Vec<DiscoveryRefusal> {
+    let rows: BTreeMap<&str, u64> = manifests
+        .unindexed_manifests
+        .iter()
+        .map(|(path, identity)| (path.as_str(), *identity))
+        .collect();
+    rows.into_iter()
+        .map(|(path, identity)| DiscoveryRefusal {
+            path: path.to_string(),
+            reason: format!("content {identity:016x}"),
+        })
+        .collect()
+}
+
 /// Everything a walk of the tree established that the graph cannot show: what
 /// discovery and the manifest pass refused, and what discovery skipped for
 /// size.
@@ -463,6 +493,9 @@ pub struct DiscoveryInventory {
     pub refusals: Vec<DiscoveryRefusal>,
     /// [`over_limit_inventory`]'s rows, stored under [`GAP_OVER_LIMIT`].
     pub over_limit: Vec<DiscoveryRefusal>,
+    /// [`unindexed_manifest_inventory`]'s rows, stored under
+    /// [`GAP_UNINDEXED_MANIFEST`].
+    pub unindexed_manifests: Vec<DiscoveryRefusal>,
 }
 
 impl DiscoveryInventory {
@@ -471,6 +504,7 @@ impl DiscoveryInventory {
         Self {
             refusals: refusal_inventory(report, manifests),
             over_limit: over_limit_inventory(report),
+            unindexed_manifests: unindexed_manifest_inventory(manifests),
         }
     }
 

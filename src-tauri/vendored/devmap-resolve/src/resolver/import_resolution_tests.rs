@@ -594,13 +594,11 @@ fn only_go_files_contribute_suffix_tier_candidates() {
 
 /// A file's Go package survives having its source stripped.
 ///
-/// `go_package_name_of` prefers the extracted `go_package` field and falls
-/// back to scanning source text. The whole function was replaceable with
-/// `None`, `Some("")` and `Some("xyzzy")`, and both emptiness filters were
-/// deletable. The fallback hides the important case: `for_durable_store`
-/// strips `source_code`, so after a reload the field is the *only* record of
-/// the package, and losing it breaks every package-level import edge on
-/// exactly the path a restarted daemon takes.
+/// `go_package_name_of` reads the extracted `go_package` field and nothing
+/// else. `for_durable_store` strips `source_code`, so after a reload the field
+/// is the *only* record of the package, and losing it breaks every
+/// package-level import edge on exactly the path a restarted daemon takes. A
+/// name guessed from source text would hold only until that reload.
 #[test]
 #[cfg(feature = "parse")]
 fn a_go_package_name_survives_source_stripping() {
@@ -630,10 +628,9 @@ fn a_go_package_name_survives_source_stripping() {
     empty_clause.go_package = Some(String::new());
     empty_clause.source_code = Some("package \npackage real\n".to_string());
     assert_eq!(
-        go_package_name_of(&empty_clause).as_deref(),
-        Some("real"),
-        "an empty clause is skipped in favour of a real one, not returned as an \
-             empty package name"
+        go_package_name_of(&empty_clause),
+        None,
+        "an empty clause is no package name, and source text does not supply one"
     );
 }
 

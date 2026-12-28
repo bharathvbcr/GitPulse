@@ -20,7 +20,7 @@
 //! are in `tests/heritage.rs`, which fails if a grammar renames one.
 
 use crate::model::{ExtractedReference, ReferenceKind, Span, OPAQUE_BASE};
-use tree_sitter::Node;
+use crate::syntax::Node;
 
 /// Whether a supertype was stated as an interface the type implements.
 ///

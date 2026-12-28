@@ -14,9 +14,9 @@
 use crate::model::{
     FactoryLocalInit, StructuralProperty, StructuralShapeFact, StructuralValueExpr,
 };
+use crate::syntax::Node;
 use crate::treesitter::{is_module_level, push_named_children, walk_deadline_passed};
 use std::collections::{BTreeMap, BTreeSet, HashSet};
-use tree_sitter::Node;
 
 /// Maximum object-literal nesting depth extracted into `StructuralProperty::Nested`.
 const MAX_NESTING: usize = 4;

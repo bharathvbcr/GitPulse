@@ -411,7 +411,7 @@ pub(super) fn walk_tree<'tree>(
     references: &mut Vec<ExtractedReference>,
     wiring: &mut Vec<WiringAnnotation>,
     mut site_nodes: Option<
-        &mut HashMap<(usize, usize), Node<'tree>, crate::parent_index::NodeIdBuildHasher>,
+        &mut HashMap<(usize, usize), Node<'tree>, crate::syntax::NodeIdBuildHasher>,
     >,
     deadline: std::time::Instant,
 ) -> bool {
@@ -537,7 +537,7 @@ pub(super) fn walk_tree<'tree>(
 
 #[inline]
 fn record_site_node<'tree>(
-    cache: &mut HashMap<(usize, usize), Node<'tree>, crate::parent_index::NodeIdBuildHasher>,
+    cache: &mut HashMap<(usize, usize), Node<'tree>, crate::syntax::NodeIdBuildHasher>,
     node: Node<'tree>,
     node_start: usize,
     node_end: usize,
@@ -738,6 +738,21 @@ pub(super) fn find_string_child(node: Node, source: &str) -> Option<String> {
     None
 }
 
+/// What [`enclosing_callable_qualified`] answered for one file.
+#[derive(Default)]
+struct KnownCallers {
+    tree: u64,
+    source: (usize, usize),
+    file_symbol_name: String,
+    /// By node: the caller of a child of it.
+    by_parent: HashMap<u64, Option<String>, crate::syntax::NodeIdBuildHasher>,
+    climbed: Vec<u64>,
+}
+
+thread_local! {
+    static KNOWN_CALLERS: RefCell<KnownCallers> = RefCell::default();
+}
+
 /// Graph identity of the function or method lexically containing `node`.
 ///
 /// Without this every call edge is attributed to the file rather than to the
@@ -748,6 +763,50 @@ pub(crate) fn enclosing_callable_qualified(
     node: Node,
     source: &str,
     file_symbol_name: &str,
+) -> Option<String> {
+    // A `call` can sit in a default of the callable above it, so its answer is
+    // its own. Every other node has its parent's, and every use in a statement
+    // climbs the same ancestors.
+    if node.kind() == "call" {
+        return climb_to_caller(node, source, file_symbol_name, |_| None);
+    }
+    // Taken out rather than borrowed: nothing the climb calls comes back here,
+    // and if something did it would find an empty memo, not a held one.
+    let mut known = KNOWN_CALLERS.take();
+    let text = (source.as_ptr() as usize, source.len());
+    if (known.tree, known.source) != (node.tree_id(), text)
+        || known.file_symbol_name != file_symbol_name
+    {
+        known.tree = node.tree_id();
+        known.source = text;
+        known.file_symbol_name = file_symbol_name.to_string();
+        known.by_parent.clear();
+    }
+    let caller = climb_to_caller(node, source, file_symbol_name, |ancestor| {
+        let answer = known.by_parent.get(&ancestor.id()).cloned();
+        if answer.is_none() {
+            known.climbed.push(ancestor.id());
+        }
+        answer
+    });
+    // A climb the clock stopped found nothing, which is no fact about it.
+    if walk_overran() {
+        known.climbed.clear();
+    }
+    for ancestor in known.climbed.drain(..) {
+        known.by_parent.insert(ancestor, caller.clone());
+    }
+    KNOWN_CALLERS.set(known);
+    caller
+}
+
+/// [`enclosing_callable_qualified`], asking `known` about each ancestor until
+/// the first that names a caller.
+fn climb_to_caller(
+    node: Node,
+    source: &str,
+    file_symbol_name: &str,
+    mut known: impl FnMut(Node) -> Option<Option<String>>,
 ) -> Option<String> {
     let mut scope_node = node;
     let mut ancestor = bounded_parent(node);
@@ -761,6 +820,11 @@ pub(crate) fn enclosing_callable_qualified(
         }
         if since_check >= PARENT_CHECK_STRIDE {
             since_check = 0;
+        }
+        if names.is_empty() {
+            if let Some(caller) = known(parent) {
+                return caller;
+            }
         }
         // Python defaults are evaluated by the enclosing scope, before the
         // function's parameters exist. Calls in the body keep the callable.
@@ -816,4 +880,73 @@ pub(crate) fn enclosing_callable_qualified(
         qualified.push_str(name);
     }
     Some(qualified)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The memo answers as a fresh climb does, from every node, whatever was
+    /// asked before it.
+    #[test]
+    fn a_remembered_caller_is_the_one_a_climb_finds() {
+        let sources = [
+            (
+                "python",
+                "class A:\n  def m(self, a=load(), b=make(lambda: load())):\n    \
+                 def inner(x=load(a)):\n      return load(x)\n    return inner(load())\n\
+                 def top(v=A().m()):\n  return [load(i) for i in v]\nload()\n",
+            ),
+            (
+                "rust",
+                "impl<T> S<T> { fn m(&self) { fn n() { g(|| h()) } n(); } }\n\
+                 trait Q { fn d() { k(); } }\nfn f() { S::m(); }\nstatic X: u8 = z();\n",
+            ),
+            (
+                "typescript",
+                "const o = { a() { go(() => stop()); }, b: () => go() };\n\
+                 class C { p = () => go(); q() { const r = function s() { go(); }; } }\n\
+                 export default { z() { go(); } };\ngo();\n",
+            ),
+            (
+                "go",
+                "package p\nfunc (s *S) M() { go func() { s.N() }() }\nfunc F() { F() }\n",
+            ),
+            (
+                "cpp",
+                "namespace n { struct A { void m() { g(); } }; void A2::k() { [&]{ h(); }(); } }\n",
+            ),
+        ];
+        for (lang, source) in sources {
+            let (_, language) = grammar_for(lang).expect("a linked grammar");
+            let mut parser = Parser::new();
+            parser.set_language(&language).expect("the grammar loads");
+            let tree = crate::syntax::Tree::new(parser.parse(source, None).expect("a tree"));
+            let mut nodes = vec![tree.root_node()];
+            let mut at = 0;
+            let mut cursor = tree.root_node().walk();
+            while let Some(&node) = nodes.get(at) {
+                nodes.extend(node.children(&mut cursor));
+                at += 1;
+            }
+            let _armed = BudgetGuard::arm(std::time::Instant::now() + DEFAULT_PARSE_BUDGET);
+            let mut callers = BTreeSet::new();
+            // Outermost first, then innermost first, then under another name.
+            let inward = nodes.iter().map(|node| (node, "f"));
+            let outward = nodes.iter().rev().map(|node| (node, "f"));
+            let renamed = nodes.iter().rev().map(|node| (node, "g"));
+            for (node, file) in inward.chain(renamed).chain(outward) {
+                let climbed = climb_to_caller(*node, source, file, |_| None);
+                assert_eq!(
+                    enclosing_callable_qualified(*node, source, file),
+                    climbed,
+                    "{lang}: {} at {:?}",
+                    node.kind(),
+                    node.byte_range()
+                );
+                callers.insert(climbed);
+            }
+            assert!(callers.len() > 4, "{lang} has few callers: {callers:?}");
+        }
+    }
 }

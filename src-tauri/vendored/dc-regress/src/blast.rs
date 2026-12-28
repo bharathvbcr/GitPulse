@@ -1201,6 +1201,7 @@ fn classify_outside_symbol_range(
     let syntax = comment_syntax_for_language(language);
     let scan_start = scan_start.max(1).min(start_line);
     let mut in_block_comment = false;
+    let mut py_docstring_delim: Option<&'static str> = None;
     let mut import_block_depth: usize = 0;
     let mut import_block_open = '(';
     let mut import_block_close = ')';
@@ -1220,17 +1221,33 @@ fn classify_outside_symbol_range(
         let trimmed = raw_line.trim();
 
         // If a preceding non-comment line in the gap contains a multiline
-        // raw/template string delimiter, lexical context for `/*` scanning is
-        // uncertain; fail closed rather than misclassifying code as a comment.
+        // raw/template string delimiter (other than a standalone Python
+        // docstring handled explicitly below), lexical context for `/*`
+        // scanning is uncertain; fail closed rather than misclassifying code.
         if !in_target
             && !in_block_comment
+            && py_docstring_delim.is_none()
             && !is_single_line_comment(trimmed, syntax)
+            && !(language == "python"
+                && (trimmed.starts_with("\"\"\"") || trimmed.starts_with("'''")))
             && contains_multiline_string_delimiter(trimmed)
         {
             return None;
         }
 
-        let line_kind = if in_block_comment {
+        let line_kind = if let Some(delim) = py_docstring_delim {
+            if let Some(pos) = trimmed.find(delim) {
+                py_docstring_delim = None;
+                let rest = trimmed[pos + delim.len()..].trim();
+                if rest.is_empty() || is_single_line_comment(rest, syntax) {
+                    Some(NonSymbolKind::Comment)
+                } else {
+                    None
+                }
+            } else {
+                Some(NonSymbolKind::Comment)
+            }
+        } else if in_block_comment {
             if let Some(pos) = trimmed.find("*/") {
                 in_block_comment = false;
                 let rest = trimmed[pos + 2..].trim();
@@ -1246,6 +1263,26 @@ fn classify_outside_symbol_range(
             Some(NonSymbolKind::Whitespace)
         } else if is_single_line_comment(trimmed, syntax) {
             Some(NonSymbolKind::Comment)
+        } else if language == "python"
+            && (trimmed.starts_with("\"\"\"") || trimmed.starts_with("'''"))
+        {
+            let delim = if trimmed.starts_with("\"\"\"") {
+                "\"\"\""
+            } else {
+                "'''"
+            };
+            let after_open = &trimmed[delim.len()..];
+            if let Some(pos) = after_open.find(delim) {
+                let rest = after_open[pos + delim.len()..].trim();
+                if rest.is_empty() || is_single_line_comment(rest, syntax) {
+                    Some(NonSymbolKind::Comment)
+                } else {
+                    None
+                }
+            } else {
+                py_docstring_delim = Some(delim);
+                Some(NonSymbolKind::Comment)
+            }
         } else if syntax.c_block && trimmed.starts_with("/*") {
             let after_open = &trimmed[2..];
             if let Some(pos) = after_open.find("*/") {
@@ -1438,7 +1475,22 @@ fn is_import_start(trimmed: &str, language: &str) -> bool {
             trimmed.starts_with("import ")
                 || (trimmed.starts_with("from ") && trimmed.contains(" import "))
         }
-        "java" | "kotlin" | "scala" | "dart" | "swift" => trimmed.starts_with("import "),
+        "java" | "kotlin" | "scala" | "dart" => trimmed.starts_with("import "),
+        "swift" => {
+            // Exclude `@_exported import` and `public import` (re-exports) so
+            // public API surface edits remain unattributed.
+            if trimmed.starts_with("@_exported ") || trimmed.starts_with("public ") {
+                return false;
+            }
+            trimmed.starts_with("import ")
+                || trimmed.starts_with("@testable import ")
+                || trimmed.starts_with("@preconcurrency import ")
+                || trimmed.starts_with("@_implementationOnly import ")
+                || trimmed.starts_with("internal import ")
+                || trimmed.starts_with("private import ")
+                || trimmed.starts_with("fileprivate import ")
+                || trimmed.starts_with("package import ")
+        }
         "csharp" => trimmed.starts_with("using "),
         "c" | "cpp" | "objc" | "cuda" => {
             trimmed.starts_with("#include ") || trimmed.starts_with("#include<")
@@ -2276,5 +2328,46 @@ mod tests {
         );
         assert!(!report.complete);
         assert!(report.owners.is_empty());
+    }
+
+    #[test]
+    fn swift_testable_and_private_imports_are_benign_while_reexports_stay_unattributed() {
+        let src = "@testable import ArgumentParser\n@_implementationOnly import Foundation\ninternal import Utilities\n@_exported import PublicAPI\npublic import ReExported\n";
+        assert_eq!(
+            classify_outside_symbol_range(src, "swift", 1, 1, 3),
+            Some(NonSymbolKind::Import)
+        );
+        assert_eq!(classify_outside_symbol_range(src, "swift", 1, 4, 4), None);
+        assert_eq!(classify_outside_symbol_range(src, "swift", 1, 5, 5), None);
+    }
+
+    #[test]
+    fn python_standalone_docstrings_are_comments_while_string_assignments_stay_unattributed() {
+        let src = "\"\"\"Single-line module docstring.\"\"\"\n\n\"\"\"\nMulti-line\nmodule docstring.\n\"\"\"\nDEFAULT_BANNER = \"\"\"not a comment\"\"\"\n";
+        assert_eq!(
+            classify_outside_symbol_range(src, "python", 1, 1, 1),
+            Some(NonSymbolKind::Comment)
+        );
+        assert_eq!(
+            classify_outside_symbol_range(src, "python", 1, 3, 6),
+            Some(NonSymbolKind::Comment)
+        );
+        assert_eq!(classify_outside_symbol_range(src, "python", 1, 7, 7), None);
+    }
+
+    /// The Go gate recomputes this rule and never waives an unindexed file, so
+    /// not even prose may be benign here.
+    #[test]
+    fn an_unindexed_file_is_never_benign() {
+        for path in ["CHANGELOG.md", "README.md", "src/errors.ts"] {
+            let change = UnattributedChange {
+                path: path.into(),
+                start_line: 1,
+                end_line: 5,
+                reason: UnattributedReason::FileNotIndexed,
+            };
+            assert!(!is_benign_unattributed(&change, true), "{path}");
+            assert!(!is_benign_unattributed(&change, false), "{path}");
+        }
     }
 }

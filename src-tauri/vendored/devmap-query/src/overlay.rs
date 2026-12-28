@@ -13,6 +13,11 @@ use std::path::{Path, PathBuf};
 
 pub const CAS_TOMBSTONE: &str = "CAS_TOMBSTONE";
 
+/// Start of the marker of a tombstone for a path the lane was refused (a link
+/// the repository does not contain). The rows are masked as for a deletion;
+/// the rest of the marker is the refusal's reason.
+pub const CAS_REFUSED_PREFIX: &str = "CAS_REFUSED: ";
+
 /// Default maximum symbol diagnostics returned per category in [`SemanticConflictsReport`].
 pub const DEFAULT_SEMANTIC_CONFLICTS_LIMIT: usize = 16;
 /// Hard ceiling on symbol diagnostics returned per category in [`SemanticConflictsReport`].
@@ -405,6 +410,92 @@ fn stored_symbol_key(row: &StoredSymbol) -> &str {
     } else {
         row.qualified_name.as_str()
     }
+}
+
+/// Stored symbols re-measured on a merge-base text; see
+/// [`respan_stored_symbols_on_base`].
+#[cfg(feature = "parse")]
+pub(crate) struct RespannedSymbols {
+    /// Each stored symbol the base text declares, with its span there.
+    pub(crate) placed: Vec<StoredSymbol>,
+    /// The base text's symbols that have no stored namesake, with their spans
+    /// there. The indexed commit renamed, moved or deleted them, so the graph
+    /// has no node a hunk on one of them can be charged to.
+    pub(crate) unplaced: Vec<StoredSymbol>,
+}
+
+/// `rows` re-measured on `base_ext`: each stored symbol with the span its
+/// namesake has in the base text `base_ext` was extracted from.
+///
+/// A stored span is a byte range of the content the index read. When hunks are
+/// measured on a different base text (a target that branched from a commit
+/// older than the indexed one), those ranges name other lines, and often other
+/// symbols. The base text's own extraction says where each symbol is there.
+///
+/// A stored symbol the base text does not declare is left out: it was added
+/// after the base, so no hunk on the base text can touch it. The converse is
+/// not harmless: a base symbol with no stored namesake still takes hunks, and
+/// they have no row to land on. Those are returned as `unplaced`, and the
+/// caller must mark the file whole when a hunk touches one.
+///
+/// `None` when the re-measurement cannot be trusted at all and the caller must
+/// mark the file whole: the base did not parse cleanly with a grammar, or it
+/// declares one of the stored names more than once.
+#[cfg(feature = "parse")]
+pub(crate) fn respan_stored_symbols_on_base(
+    rows: &[StoredSymbol],
+    base_ext: &Extraction,
+) -> Option<RespannedSymbols> {
+    use devmap_extract::model::{ExtractionEngine, ParseOutcome, SymbolKind};
+    if !matches!(base_ext.parse_outcome, ParseOutcome::Clean)
+        || !matches!(base_ext.engine, ExtractionEngine::TreeSitter { .. })
+    {
+        return None;
+    }
+    let base_map = index_unique_extracted_symbols(&base_ext.symbols);
+    let mut placed = Vec::with_capacity(rows.len());
+    let mut stored_keys: HashSet<&str> = HashSet::with_capacity(rows.len());
+    for row in rows {
+        if row.kind.eq_ignore_ascii_case("file") {
+            continue;
+        }
+        let key = stored_symbol_key(row);
+        stored_keys.insert(key);
+        match base_map.get(key) {
+            Some(Some(symbol)) => placed.push(StoredSymbol {
+                span_start: symbol.span.start_byte,
+                span_end: symbol.span.end_byte,
+                ..row.clone()
+            }),
+            Some(None) => return None,
+            None => {}
+        }
+    }
+    let content_hash = rows.first().map_or(0, |row| row.content_hash);
+    let unplaced = base_ext
+        .symbols
+        .iter()
+        .filter(|symbol| symbol.kind != SymbolKind::File)
+        .filter(|symbol| {
+            let key = if symbol.qualified_name.is_empty() {
+                symbol.name.as_str()
+            } else {
+                symbol.qualified_name.as_str()
+            };
+            !stored_keys.contains(key)
+        })
+        .map(|symbol| StoredSymbol {
+            name: symbol.name.clone(),
+            qualified_name: symbol.qualified_name.clone(),
+            kind: format!("{:?}", symbol.kind),
+            path: base_ext.file_path.clone(),
+            span_start: symbol.span.start_byte,
+            span_end: symbol.span.end_byte,
+            is_exported: symbol.is_exported,
+            content_hash,
+        })
+        .collect();
+    Some(RespannedSymbols { placed, unplaced })
 }
 
 /// Returns `true` when `row`'s declaration changed between `base_map` and `target_map`,
@@ -1407,6 +1498,18 @@ impl WorktreeOverlay {
                 .unwrap_or(false)
     }
 
+    /// The tombstoned paths that were refused, not deleted, with the reason.
+    pub fn refusals(&self) -> impl Iterator<Item = (&str, &str)> {
+        self.modified_files.iter().filter_map(|(path, marker)| {
+            Some((path.to_str()?, marker.strip_prefix(CAS_REFUSED_PREFIX)?))
+        })
+    }
+
+    /// How many tombstoned paths are deletions, leaving out the refused ones.
+    pub fn deleted_count(&self) -> usize {
+        self.tombstoned_files.len() - self.refusals().count()
+    }
+
     /// Query whether a symbol is deleted in this worktree overlay.
     pub fn is_symbol_tombstoned(&self, symbol_id: &str) -> bool {
         self.tombstoned_symbols.contains(symbol_id)
@@ -1419,16 +1522,13 @@ impl WorktreeOverlay {
 
     /// Resolve a file's effective CAS hash, overlaying worktree changes over base storage.
     pub fn resolve_file<'a>(&'a self, path: &Path, base_hash: Option<&'a str>) -> Option<&'a str> {
-        if let Some(overlay_hash) = self.modified_files.get(path) {
-            if overlay_hash == CAS_TOMBSTONE {
-                None
-            } else {
-                Some(overlay_hash.as_str())
-            }
-        } else if self.tombstoned_files.contains(path) {
+        if self.is_file_tombstoned(path) {
             None
         } else {
-            base_hash
+            self.modified_files
+                .get(path)
+                .map(String::as_str)
+                .or(base_hash)
         }
     }
 }

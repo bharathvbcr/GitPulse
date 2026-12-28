@@ -52,6 +52,10 @@ fn sources(modules: usize, revision: usize, edited: &[usize]) -> Vec<(String, St
             )
         })
         .collect();
+    // A loop long enough to be a clone block, so those rows are compared too.
+    if let Some((_, body)) = files.get_mut(3) {
+        body.push_str("\n\ndef bill(rows, rate):\n    total = 0\n    for row in rows:\n        if row.active:\n            total += row.amount * rate + row.fee\n        else:\n            total -= row.penalty * rate + row.fee\n    return total\n");
+    }
     files.push((
         "pkg/broken.py".to_string(),
         format!("def broken(:\n    return {revision}\n"),
@@ -344,8 +348,11 @@ fn the_table_dump_covers_the_relations_the_write_fills() {
         "file_payloads",
         "file_rows",
         "payload_nodes",
-        "payload_literals",
-        "edge_rows",
+        "literal_rows",
+        "literal_values",
+        "clone_block_rows",
+        "edge_facts",
+        "symbol_texts",
         "digest_rows",
     ] {
         assert!(

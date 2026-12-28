@@ -1,6 +1,6 @@
 //! Protocol Buffers `import [weak | public | option] "path.proto";`.
 
-use tree_sitter::Node;
+use crate::syntax::Node;
 
 use super::{file_import, unquote};
 use crate::model::ExtractedImport;

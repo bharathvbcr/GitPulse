@@ -14,8 +14,8 @@ use crate::model::{
     ExtractedSymbol, JavaAnonymousSubclass, JavaCtorTypeSpan, JavaFacts, JavaQualifiedType,
     JavaTypeParam, MAX_JAVA_FACTS_PER_FILE,
 };
+use crate::syntax::Node;
 use std::collections::{HashMap, HashSet};
-use tree_sitter::Node;
 
 const MAX_QUALIFIER_SEGMENTS: usize = 64;
 

@@ -77,6 +77,15 @@ export interface CodeGraphGlobeFrame {
 /** Nodes within this depth of the limb are foreshortened to a sliver: unlabelled. */
 export const GLOBE_LABEL_MIN_DEPTH = 0.3;
 const GLOBE_BACK_ALPHA = 0.18;
+/** Quiet edges are stroked together, so dense graphs cost a few strokes, not one per edge. */
+const EDGE_PATH_SEGMENTS = 4000;
+/** A quiet edge spanning less than this many CSS pixels is not drawn. */
+const MIN_QUIET_EDGE_PX = 1.5;
+/** Past this many quiet edges in view, every Nth link index is drawn. Active edges always are. */
+const QUIET_EDGE_BUDGET = 12_000;
+const QUIET_EDGE_BUDGET_ZOOMED_OUT = 6_000;
+/** linkIndex, emphasized, ax, ay, bx, by, bundled, cp1x, cp1y, cp2x, cp2y. */
+const QUIET_STRIDE = 11;
 
 /** Uniform spatial hash grid cell size in CSS pixels for label collision checks. */
 export const LABEL_GRID_CELL_PX = 64;
@@ -894,33 +903,73 @@ export function paintCodeGraph(
   }
   ctx.globalAlpha = 1;
 
-  const paintNode = (i: number) => {
-    const node = model.nodes[i];
-    if (req.visibleIds && !req.visibleIds.has(node.id)) return;
-    const x = nx(i), y = ny(i), r = nr(i);
-    const pad = r + 6 / scale;
-    if (outside(x - pad, y - pad, x + pad, y + pad)) return;
-    const selected = req.selectedId === node.id, hovered = req.hoveredId === node.id;
-    const color = getCodeGraphColor(node, req.light, req.colorFor);
-    const front = isFront(i);
-    const lit = emphasized(node);
-    ctx.globalAlpha = front ? (lit ? 1 : 0.16) : (lit ? GLOBE_BACK_ALPHA : GLOBE_BACK_ALPHA / 2);
-    if (selected || hovered) {
-      ctx.beginPath();
-      ctx.arc(x, y, r + 5 / scale, 0, Math.PI * 2);
-      ctx.fillStyle = color + "30";
+  // Nodes that look alike share one path. The selected and hovered nodes are
+  // drawn last, one at a time, so nothing in their pass covers them.
+  type ArcBatch = { alpha: number; color: string; arcs: number[] };
+  const addArc = (batches: Map<string, ArcBatch>, alpha: number, color: string, x: number, y: number, r: number) => {
+    const key = `${alpha}|${color}`;
+    let batch = batches.get(key);
+    if (!batch) batches.set(key, batch = { alpha, color, arcs: [] });
+    batch.arcs.push(x, y, r);
+  };
+  const traceArcs = (arcs: number[]) => {
+    ctx.beginPath();
+    for (let k = 0; k < arcs.length; k += 3) {
+      // moveTo starts a new subpath, so arcs are not joined by chords.
+      ctx.moveTo(arcs[k] + arcs[k + 2], arcs[k + 1]);
+      ctx.arc(arcs[k], arcs[k + 1], arcs[k + 2], 0, Math.PI * 2);
+    }
+  };
+  const paintNodes = (hemisphere: boolean | null) => {
+    const fills = new Map<string, ArcBatch>();
+    const rings = new Map<string, ArcBatch>();
+    const focused: Array<() => void> = [];
+    for (let i = 0; i < model.nodes.length; i++) {
+      const front = isFront(i);
+      if (hemisphere !== null && front !== hemisphere) continue;
+      const node = model.nodes[i];
+      if (req.visibleIds && !req.visibleIds.has(node.id)) continue;
+      const x = nx(i), y = ny(i), r = nr(i);
+      const pad = r + 6 / scale;
+      if (outside(x - pad, y - pad, x + pad, y + pad)) continue;
+      const color = getCodeGraphColor(node, req.light, req.colorFor);
+      const lit = emphasized(node);
+      const alpha = front ? (lit ? 1 : 0.16) : (lit ? GLOBE_BACK_ALPHA : GLOBE_BACK_ALPHA / 2);
+      const flag = flagColor(node, theme);
+      if (req.selectedId !== node.id && req.hoveredId !== node.id) {
+        addArc(fills, alpha, color, x, y, r);
+        if (flag) addArc(rings, alpha, flag, x, y, r);
+        continue;
+      }
+      focused.push(() => {
+        ctx.globalAlpha = alpha;
+        ctx.beginPath();
+        ctx.arc(x, y, r + 5 / scale, 0, Math.PI * 2);
+        ctx.fillStyle = color + "30";
+        ctx.fill();
+        ctx.beginPath();
+        ctx.arc(x, y, r, 0, Math.PI * 2);
+        ctx.fillStyle = color;
+        ctx.fill();
+        ctx.strokeStyle = theme.selection;
+        ctx.lineWidth = 2 / scale;
+        ctx.stroke();
+      });
+    }
+    for (const batch of fills.values()) {
+      ctx.globalAlpha = batch.alpha;
+      ctx.fillStyle = batch.color;
+      traceArcs(batch.arcs);
       ctx.fill();
     }
-    ctx.beginPath();
-    ctx.arc(x, y, r, 0, Math.PI * 2);
-    ctx.fillStyle = color;
-    ctx.fill();
-    const flag = flagColor(node, theme);
-    if (selected || hovered || flag) {
-      ctx.strokeStyle = selected || hovered ? theme.selection : flag || color;
-      ctx.lineWidth = (selected || hovered ? 2 : 1.5) / scale;
+    for (const batch of rings.values()) {
+      ctx.globalAlpha = batch.alpha;
+      ctx.strokeStyle = batch.color;
+      ctx.lineWidth = 1.5 / scale;
+      traceArcs(batch.arcs);
       ctx.stroke();
     }
+    for (const draw of focused) draw();
   };
 
   const paintLinks = () => {
@@ -954,6 +1003,15 @@ export function paintCodeGraph(
       }
     }
 
+    const quiet: number[] = [];
+    type ActiveBatch = { alpha: number; color: string; edges: number[]; arrows: number[] };
+    const activeBatches = new Map<string, ActiveBatch>();
+    const traceEdge = (e: number[], k: number) => {
+      ctx.moveTo(e[k], e[k + 1]);
+      if (e[k + 4]) ctx.bezierCurveTo(e[k + 5], e[k + 6], e[k + 7], e[k + 8], e[k + 2], e[k + 3]);
+      else ctx.lineTo(e[k + 2], e[k + 3]);
+    };
+
     for (const [linkIndex, link] of model.links.entries()) {
       const a = model.nodes[link.sourceIndex], b = model.nodes[link.targetIndex];
       if (!a || !b) continue;
@@ -986,42 +1044,78 @@ export function paintCodeGraph(
       } else if (outside(Math.min(ax, bx) - pad, Math.min(ay, by) - pad, Math.max(ax, bx) + pad, Math.max(ay, by) + pad)) {
         continue;
       }
-      const visible = emphasized(a) && emphasized(b);
-      // Dense overviews need quiet edges; selecting a node reveals its full
-      // neighborhood. All relationships remain available for inspection.
-      ctx.globalAlpha = (active ? 0.9 : (visible ? overviewAlpha : 0.025)) * (bothFront ? 1 : 0.3);
-      ctx.beginPath();
-      ctx.moveTo(ax, ay);
-      if (bundled) {
-        ctx.bezierCurveTo(cp1x, cp1y, cp2x, cp2y, bx, by);
-      } else {
-        ctx.lineTo(bx, by);
+      if (!active) {
+        const spanX = bundled ? Math.max(ax, bx, cp1x, cp2x) - Math.min(ax, bx, cp1x, cp2x) : Math.abs(bx - ax);
+        const spanY = bundled ? Math.max(ay, by, cp1y, cp2y) - Math.min(ay, by, cp1y, cp2y) : Math.abs(by - ay);
+        if (Math.max(spanX, spanY) * scale < MIN_QUIET_EDGE_PX) continue;
+        const lit = emphasized(a) && emphasized(b) ? 1 : 0;
+        quiet.push(linkIndex, lit, ax, ay, bx, by, bundled ? 1 : 0, cp1x, cp1y, cp2x, cp2y);
+        continue;
       }
-      ctx.strokeStyle = active ? getCodeGraphColor(a, req.light, req.colorFor) : theme.linkMuted;
-      ctx.lineWidth = (active ? 1.7 : 0.7) / scale;
-      ctx.stroke();
-      if (active && !isUndirectedGraphLink(link)) {
+      const color = getCodeGraphColor(a, req.light, req.colorFor);
+      const alpha = 0.9 * (bothFront ? 1 : 0.3);
+      const key = `${alpha}|${color}`;
+      let batch = activeBatches.get(key);
+      if (!batch) activeBatches.set(key, batch = { alpha, color, edges: [], arrows: [] });
+      batch.edges.push(ax, ay, bx, by, bundled ? 1 : 0, cp1x, cp1y, cp2x, cp2y);
+      if (!isUndirectedGraphLink(link)) {
         const angle = Math.atan2(by - ay, bx - ax);
         const tipX = bx - Math.cos(angle) * (nr(link.targetIndex) + 2 / scale);
         const tipY = by - Math.sin(angle) * (nr(link.targetIndex) + 2 / scale);
-        ctx.beginPath();
-        ctx.moveTo(tipX - Math.cos(angle - 0.5) * 6 / scale, tipY - Math.sin(angle - 0.5) * 6 / scale);
-        ctx.lineTo(tipX, tipY);
-        ctx.lineTo(tipX - Math.cos(angle + 0.5) * 6 / scale, tipY - Math.sin(angle + 0.5) * 6 / scale);
-        ctx.stroke();
+        batch.arrows.push(
+          tipX - Math.cos(angle - 0.5) * 6 / scale, tipY - Math.sin(angle - 0.5) * 6 / scale,
+          tipX, tipY,
+          tipX - Math.cos(angle + 0.5) * 6 / scale, tipY - Math.sin(angle + 0.5) * 6 / scale,
+        );
       }
+    }
+
+    // Dense overviews need quiet edges; selecting a node reveals its full
+    // neighborhood. All relationships remain available for inspection.
+    const budget = !globe && scale < 0.5 ? QUIET_EDGE_BUDGET_ZOOMED_OUT : QUIET_EDGE_BUDGET;
+    const stride = Math.max(1, Math.ceil(quiet.length / QUIET_STRIDE / budget));
+    ctx.strokeStyle = theme.linkMuted;
+    ctx.lineWidth = 0.7 / scale;
+    for (let lit = 0; lit <= 1; lit++) {
+      ctx.globalAlpha = lit ? overviewAlpha : 0.025;
+      let pending = 0;
+      for (let k = 0; k < quiet.length; k += QUIET_STRIDE) {
+        if (quiet[k + 1] !== lit || quiet[k] % stride !== 0) continue;
+        if (pending === 0) ctx.beginPath();
+        traceEdge(quiet, k + 2);
+        if (++pending === EDGE_PATH_SEGMENTS) {
+          ctx.stroke();
+          pending = 0;
+        }
+      }
+      if (pending) ctx.stroke();
+    }
+
+    ctx.lineWidth = 1.7 / scale;
+    for (const batch of activeBatches.values()) {
+      ctx.globalAlpha = batch.alpha;
+      ctx.strokeStyle = batch.color;
+      ctx.beginPath();
+      for (let k = 0; k < batch.edges.length; k += 9) traceEdge(batch.edges, k);
+      const head = batch.arrows;
+      for (let k = 0; k < head.length; k += 6) {
+        ctx.moveTo(head[k], head[k + 1]);
+        ctx.lineTo(head[k + 2], head[k + 3]);
+        ctx.lineTo(head[k + 4], head[k + 5]);
+      }
+      ctx.stroke();
     }
   };
 
   if (globe) {
     // Back to front: the far hemisphere first, its edges and the near
     // hemisphere over it.
-    for (let i = 0; i < model.nodes.length; i++) if (!isFront(i)) paintNode(i);
+    paintNodes(false);
     paintLinks();
-    for (let i = 0; i < model.nodes.length; i++) if (isFront(i)) paintNode(i);
+    paintNodes(true);
   } else {
     paintLinks();
-    for (let i = 0; i < model.nodes.length; i++) paintNode(i);
+    paintNodes(null);
   }
   ctx.globalAlpha = 1;
 

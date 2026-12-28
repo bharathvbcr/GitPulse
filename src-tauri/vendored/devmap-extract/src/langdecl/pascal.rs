@@ -30,7 +30,7 @@
 //! this module, and a strict improvement over emitting two nodes that no edge
 //! can tell apart.
 
-use tree_sitter::Node;
+use crate::syntax::Node;
 
 use crate::model::SymbolKind;
 use crate::treesitter::{get_node_text, is_callee_identity};

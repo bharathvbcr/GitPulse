@@ -282,6 +282,10 @@ impl<W: Write> ser::Serializer for &mut BinSerializer<W> {
     type SerializeStruct = Self;
     type SerializeStructVariant = Self;
 
+    fn is_human_readable(&self) -> bool {
+        false
+    }
+
     fn serialize_bool(self, v: bool) -> CodecResult<()> {
         self.push_byte(u8::from(v))
     }
@@ -690,6 +694,10 @@ impl<R: Read> BinDeserializer<R> {
 impl<'de, R: Read> de::Deserializer<'de> for &mut BinDeserializer<R> {
     type Error = CodecError;
 
+    fn is_human_readable(&self) -> bool {
+        false
+    }
+
     fn deserialize_any<V: Visitor<'de>>(self, _visitor: V) -> CodecResult<V::Value> {
         Err(CodecError("deserialize_any is not supported".to_string()))
     }
@@ -1036,6 +1044,26 @@ mod tests {
     use serde::{Deserialize, Serialize};
 
     use super::*;
+
+    /// Stored blobs name a `Resolution` by position, so a variant added before
+    /// the last one stored would make them decode as something else.
+    #[test]
+    fn stored_resolution_variants_keep_their_positions() {
+        use crate::model::Resolution;
+
+        let namespaced = Resolution::UniqueNamespaced {
+            target_symbol: "s".into(),
+            target_file: "f".into(),
+        };
+        let scip = Resolution::Scip {
+            target_symbol: "s".into(),
+            target_file: "f".into(),
+            indexer: "i".into(),
+            indexer_version: "v".into(),
+        };
+        assert_eq!(to_bytes(&namespaced).unwrap()[0], 12);
+        assert_eq!(to_bytes(&scip).unwrap()[0], 13);
+    }
 
     #[derive(Debug, PartialEq, Serialize, Deserialize)]
     enum SampleEnum {

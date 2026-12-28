@@ -236,6 +236,25 @@ pub fn peel_collection_element(ty: &str) -> Option<&str> {
     None
 }
 
+/// The deref-transparent wrappers a written Rust type holds its value through,
+/// outermost first and `/`-separated: `Box<Arc<T>>` is `Box/Arc`. The text's
+/// counterpart of `treesitter::rust_holding_wrapper`.
+pub fn holding_wrappers(ty: &str) -> Option<String> {
+    let mut wrappers: Vec<&str> = Vec::new();
+    let mut current = strip_ref_prefixes(ty);
+    for _ in 0..8 {
+        let Some((outer, args)) = generic_parts(current) else {
+            break;
+        };
+        if !crate::deref::RUST_DEREF_TRANSPARENT.contains(&outer) {
+            break;
+        }
+        wrappers.push(outer);
+        current = args.trim();
+    }
+    (!wrappers.is_empty()).then(|| wrappers.join("/"))
+}
+
 /// The bare outer type identifier of a written Rust type `ty`, after stripping
 /// leading references/lifetimes and `RUST_DEREF_TRANSPARENT` wrappers.
 ///

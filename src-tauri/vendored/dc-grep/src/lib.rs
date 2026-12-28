@@ -3668,6 +3668,9 @@ mod tests {
     #[test]
     fn exclude_paths_uses_exact_equality_without_glob_or_directory_expansion() {
         let scratch = Scratch::new();
+        // Windows allows no `*` in a file name. The exclusion below still names
+        // it there, and must not take `axb.txt` with it.
+        #[cfg(not(windows))]
         scratch.write("a*b.txt", b"needle literal star\n");
         scratch.write("axb.txt", b"needle plain\n");
         scratch.write("f[0].txt", b"needle literal bracket\n");

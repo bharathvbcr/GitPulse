@@ -18,7 +18,7 @@
 //! The module is the first path segment; the member is recorded so
 //! classification can see `Date` as coming from `Foundation`.
 
-use tree_sitter::Node;
+use crate::syntax::Node;
 
 use super::{file_import, named_import};
 use crate::model::ExtractedImport;

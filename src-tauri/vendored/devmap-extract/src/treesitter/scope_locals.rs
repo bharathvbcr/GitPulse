@@ -9,8 +9,12 @@ pub(super) fn scope_locals_len() -> usize {
 }
 
 pub(crate) fn is_callable_node(node: Node) -> bool {
+    node.is_callable()
+}
+
+pub(crate) fn is_callable_kind(kind: &str) -> bool {
     matches!(
-        node.kind(),
+        kind,
         "function_definition"
             | "function_declaration"
             | "method_definition"
@@ -815,12 +819,12 @@ pub(super) fn collect_site_bindings<'tree>(
     calls: &[ExtractedCall],
     references: &[ExtractedReference],
     imports: &[ExtractedImport],
-    site_nodes: &HashMap<(usize, usize), Node<'tree>, crate::parent_index::NodeIdBuildHasher>,
+    site_nodes: &HashMap<(usize, usize), Node<'tree>, crate::syntax::NodeIdBuildHasher>,
 ) -> Vec<LocalBinding> {
     let fixtures = python_fixture_names(root, source, imports);
     let mut declared_types = binding_declared_types(references);
-    if lang == "java" {
-        drop_conflicting_java_types(&mut declared_types, references);
+    if matches!(lang, "java" | "csharp") {
+        drop_conflicting_block_types(&mut declared_types, references);
     }
     let mut initializers = binding_initializers(references, calls);
     collapse_initializers_to_statements(root, &mut initializers);
@@ -828,20 +832,21 @@ pub(super) fn collect_site_bindings<'tree>(
         filter_kotlin_compound_initializers(root, source, &mut initializers);
     }
     let mut sites = BTreeSet::new();
-    let mut parameters: HashMap<usize, BTreeSet<String>> = HashMap::new();
+    let mut parameters: HashMap<u64, BTreeSet<String>> = HashMap::new();
     // Rust only; built lazily per block, so it costs nothing elsewhere.
     let mut binders = crate::rustlocal::Binders::new(source);
     // JS/TS/TSX only; built lazily per block to avoid O(N^2) scans on large blocks.
-    // Skip entirely when the file has no JS_ELEMENT_SLOT collection declarations.
+    // Skip entirely when the file annotates no name: an element's collection is
+    // one it declares, or a field of a name whose type another file declares.
     let has_js_elements = matches!(lang, "javascript" | "typescript" | "tsx")
-        && references.iter().any(|r| {
-            r.kind == ReferenceKind::Type
-                && r.assigned_to
-                    .as_deref()
-                    .is_some_and(|s| s.ends_with(crate::model::JS_ELEMENT_SLOT))
-        });
+        && references
+            .iter()
+            .any(|r| r.kind == ReferenceKind::Type && r.assigned_to.is_some());
     let mut js_blocks = JsBlockIndex::default();
     let is_js_ts = matches!(lang, "javascript" | "typescript" | "tsx");
+    let is_rust = lang == "rust";
+    let has_js_dom_roots = is_js_ts && js_source_may_have_dom_roots(source);
+    let document_imported = has_js_dom_roots && js_file_imports_name(imports, "document");
     fn dotted_root(recv: &str) -> Option<&str> {
         let (first, _) = recv.split_once('.')?;
         (!first.is_empty()
@@ -900,8 +905,31 @@ pub(super) fn collect_site_bindings<'tree>(
                     let root = dotted_root(r.receiver_expr.as_deref()?)?;
                     Some((&r.span, root, false))
                 }),
+        )
+        .map(|(span, name, is_name)| (span, name, is_name, false))
+        // The root of a Rust chain that reads a value out of a container
+        // (`o.inner.lock().unwrap().put()`), where a shadowing binder makes it
+        // another value than the parameter of its name.
+        .chain(
+            calls
+                .iter()
+                .map(|call| (&call.span, call.receiver_expr.as_deref()))
+                .chain(
+                    references
+                        .iter()
+                        .filter(|r| r.kind == ReferenceKind::Name)
+                        .map(|r| (&r.span, r.receiver_expr.as_deref())),
+                )
+                .filter(move |_| is_rust)
+                .filter_map(|(span, receiver)| {
+                    let receiver = receiver?;
+                    let root = dotted_root(receiver).filter(|root| *root != "self")?;
+                    crate::model::rust_container_accesses(receiver)
+                        .any(|(container, ..)| container != root)
+                        .then_some((span, root, false, true))
+                }),
         );
-    for (span, name, is_name_reference) in inputs {
+    for (span, name, is_name_reference, rust_chain_root) in inputs {
         if walk_deadline_passed() {
             break;
         }
@@ -969,6 +997,8 @@ pub(super) fn collect_site_bindings<'tree>(
                             held_by: None,
                             element_of,
                             lambda_param_of: None,
+                            dom_type: None,
+                            holds: None,
                         });
                         break;
                     }
@@ -987,6 +1017,15 @@ pub(super) fn collect_site_bindings<'tree>(
                     if names.contains(name)
                         || with_scope_locals(scope, source, |locals| locals.contains(name))
                     {
+                        // Asked for a chain's root, which the function's own
+                        // `(scope, name)` facts type unless a nearer binder
+                        // took the name over.
+                        if rust_chain_root
+                            && scope.kind() == "function_item"
+                            && !binders.binder_shadows_param(node, name, scope)
+                        {
+                            break;
+                        }
                         // A pytest signature requests a declared fixture. Preserve
                         // that dependency at the signature only; uses in its body
                         // refer to the injected value and are still local bindings.
@@ -1078,7 +1117,9 @@ pub(super) fn collect_site_bindings<'tree>(
                             // resolver as an initializer shape, in place of the
                             // facts' guess at the same binding.
                             let mut held_by = None;
+                            let mut holds = None;
                             if lang == "rust" {
+                                holds = binders.binder_holds(node, name, scope);
                                 if let Some(stated) = binders.binder_type(node, name, scope) {
                                     declared_type = Some(stated);
                                 } else {
@@ -1103,6 +1144,18 @@ pub(super) fn collect_site_bindings<'tree>(
                             } else {
                                 None
                             };
+                            let dom_type = if has_js_dom_roots && declared_type.is_none() {
+                                js_dom_type_for_name(
+                                    node,
+                                    source,
+                                    name,
+                                    &mut js_blocks,
+                                    document_imported,
+                                    0,
+                                )
+                            } else {
+                                None
+                            };
                             sites.insert(LocalBinding {
                                 start_byte: span.start_byte,
                                 name: name.to_string(),
@@ -1112,6 +1165,8 @@ pub(super) fn collect_site_bindings<'tree>(
                                 held_by,
                                 element_of,
                                 lambda_param_of,
+                                dom_type,
+                                holds,
                             });
                             emitted_binding = true;
                         }
@@ -1121,8 +1176,18 @@ pub(super) fn collect_site_bindings<'tree>(
             }
             ancestor = bounded_parent(scope);
         }
-        if !emitted_binding && has_js_elements {
-            if let Some(coll) = js_ts_element_of_at(node, None, source, name, &mut js_blocks) {
+        if !emitted_binding && (has_js_elements || has_js_dom_roots) {
+            let element_of = if has_js_elements {
+                js_ts_element_of_at(node, None, source, name, &mut js_blocks)
+            } else {
+                None
+            };
+            let dom_type = if has_js_dom_roots {
+                js_dom_type_for_name(node, source, name, &mut js_blocks, document_imported, 0)
+            } else {
+                None
+            };
+            if element_of.is_some() || dom_type.is_some() {
                 sites.insert(LocalBinding {
                     start_byte: span.start_byte,
                     name: name.to_string(),
@@ -1130,8 +1195,10 @@ pub(super) fn collect_site_bindings<'tree>(
                     declared_type: None,
                     initializer: None,
                     held_by: None,
-                    element_of: Some(coll),
+                    element_of,
                     lambda_param_of: None,
+                    dom_type,
+                    holds: None,
                 });
             }
         }
@@ -1164,6 +1231,8 @@ pub(super) fn collect_site_bindings<'tree>(
                     held_by: None,
                     element_of: None,
                     lambda_param_of: None,
+                    dom_type: None,
+                    holds: None,
                 });
             }
         }
@@ -1316,6 +1385,7 @@ pub(super) fn binding_initializers(
 ) -> HashMap<String, Vec<(usize, String)>> {
     // (start, end of the expression it begins, shape) per bound name.
     let mut candidates: HashMap<String, Vec<(usize, usize, String)>> = HashMap::new();
+    let calls = CallIndex::new(calls);
     for reference in references {
         let Some(bound) = reference.assigned_to.as_ref() else {
             continue;
@@ -1323,22 +1393,13 @@ pub(super) fn binding_initializers(
         if bound.is_empty() {
             continue;
         }
-        let Some(shape) = reference.initializer_shape(calls) else {
+        let Some(shape) = reference.initializer_shape(&calls) else {
             continue;
         };
         if is_transparent_svelte_rune_shape(&shape) {
             continue;
         }
-        let extent_end = calls
-            .iter()
-            .filter(|call| {
-                call.callee_name == reference.name
-                    && call.span.start_byte <= reference.span.start_byte
-                    && call.span.end_byte >= reference.span.end_byte
-            })
-            .map(|call| call.span.end_byte)
-            .min()
-            .unwrap_or(reference.span.end_byte);
+        let extent_end = calls.end_of(reference).unwrap_or(reference.span.end_byte);
         candidates.entry(bound.clone()).or_default().push((
             reference.span.start_byte,
             extent_end,
@@ -1347,23 +1408,27 @@ pub(super) fn binding_initializers(
     }
     candidates
         .into_iter()
-        .map(|(name, found)| {
-            let mut outermost: Vec<(usize, String)> = found
-                .iter()
-                .filter(|(start, end, _)| {
-                    !found.iter().any(|(other_start, other_end, _)| {
-                        // An argument of another candidate's call.
-                        (other_start < start && start < other_end)
-                            // The outer link of a chain rooted at another
-                            // candidate: `PipeDrain::new(r).expect(..)` starts
-                            // where `PipeDrain::new` starts and contains it.
-                            // The value is typed by the root, and the outer
-                            // link's shape names a method of an expression.
-                            || (other_start == start && other_end < end)
-                    })
-                })
-                .map(|(start, _, shape)| (*start, shape.clone()))
-                .collect();
+        .map(|(name, mut found)| {
+            found.sort_by_key(|&(start, end, _)| (start, end));
+            let mut outermost: Vec<(usize, String)> = Vec::new();
+            // Where the last of the candidates starting earlier ends.
+            let mut reach = 0;
+            for together in found.chunk_by(|left, right| left.0 == right.0) {
+                let (start, shortest, _) = together[0];
+                // Otherwise an argument of another candidate's call.
+                if reach <= start {
+                    // The outer link of a chain rooted at another candidate:
+                    // `PipeDrain::new(r).expect(..)` starts where
+                    // `PipeDrain::new` starts and contains it. The value is
+                    // typed by the root, and the outer link's shape names a
+                    // method of an expression.
+                    let roots = together.iter().take_while(|(_, end, _)| *end == shortest);
+                    outermost.extend(roots.map(|(_, _, shape)| (start, shape.clone())));
+                }
+                reach = together
+                    .iter()
+                    .fold(reach, |reach, found| reach.max(found.1));
+            }
             outermost.sort();
             outermost.dedup();
             (name, outermost)
@@ -1390,27 +1455,24 @@ pub(super) fn collapse_initializers_to_statements(
         // earliest; a candidate whose statement the tree cannot name stands
         // alone.
         let mut current: Option<usize> = None;
-        assignments.retain(|(start, _)| {
-            let statement = statement_start(root, *start);
+        assignments.retain_mut(|(start, shape)| {
+            let first = root.descendant_for_byte_range(*start, *start);
+            let statement = first.map(|first| statement_of(root, first).start_byte());
             let repeats = statement.is_some() && statement == current;
             current = statement;
-            !repeats
-        });
-        for (start, shape) in assignments.iter_mut() {
-            if !shape.starts_with("await ") && initializer_is_awaited(root, *start) {
+            if !repeats && !shape.starts_with("await ") && first.is_some_and(initializer_is_awaited)
+            {
                 *shape = format!("await {shape}");
             }
-        }
+            !repeats
+        });
     }
 }
 
-/// Whether the initializer reference starting at `start` is the directly
+/// Whether the initializer reference `node` starts is the directly
 /// awaited expression of a `variable_declarator` or `assignment_expression`
 /// (`const s = await loadSvc()`, `this.s = await loadSvc()`).
-fn initializer_is_awaited(root: Node, start: usize) -> bool {
-    let Some(mut node) = root.descendant_for_byte_range(start, start) else {
-        return false;
-    };
+fn initializer_is_awaited(mut node: Node) -> bool {
     for _ in 0..12 {
         let Some(parent) = bounded_parent(node) else {
             return false;
@@ -1605,15 +1667,15 @@ fn kotlin_rhs_is_direct_initializer(rhs: Node, source: &str, local_fns: &BTreeSe
     false
 }
 
-/// Start byte of the statement holding the byte at `start`: the highest
-/// ancestor below a block, a callable, or the file.
-pub(super) fn statement_start(root: Node, start: usize) -> Option<usize> {
-    statement_node(root, start).map(|statement| statement.start_byte())
+/// The statement holding the byte at `start`. See [`statement_of`].
+pub(super) fn statement_node(root: Node, start: usize) -> Option<Node> {
+    let first = root.descendant_for_byte_range(start, start)?;
+    Some(statement_of(root, first))
 }
 
-/// The statement holding the byte at `start`, as [`statement_start`] finds it.
-pub(super) fn statement_node(root: Node, start: usize) -> Option<Node> {
-    let mut node = root.descendant_for_byte_range(start, start)?;
+/// The statement holding `node`: its highest ancestor below a block, a
+/// callable, or the file.
+fn statement_of<'tree>(root: Node<'tree>, mut node: Node<'tree>) -> Node<'tree> {
     while let Some(parent) = bounded_parent(node) {
         if parent.id() == root.id()
             || is_callable_node(parent)
@@ -1630,11 +1692,11 @@ pub(super) fn statement_node(root: Node, start: usize) -> Option<Node> {
                     | "declaration_list"
             )
         {
-            return Some(node);
+            return node;
         }
         node = parent;
     }
-    Some(node)
+    node
 }
 
 /// Whether a use inside the statement that assigns `name` at `start` reads the
@@ -1715,17 +1777,16 @@ pub(super) fn initializer_at(
 ) -> Option<String> {
     let assignments = initializers.get(name)?;
     let use_start = use_node.start_byte();
+    // In source order, as [`binding_initializers`] leaves them.
+    let before = &assignments[..assignments.partition_point(|(start, _)| *start < use_start)];
     let mut region = bounded_parent(use_node);
     while let Some(node) = region {
         let is_scope = node.id() == scope.id();
         if is_scope || is_callable_node(node) || node.kind() == "func_literal" {
             let mut seen: Option<&str> = None;
             let mut settled = false;
-            for (start, shape) in assignments
-                .iter()
-                .rev()
-                .filter(|(start, _)| *start >= node.start_byte() && *start < use_start)
-            {
+            let inside = before.iter().rev();
+            for (start, shape) in inside.take_while(|(start, _)| *start >= node.start_byte()) {
                 if reassigns_from_itself(shape, name)
                     || use_reads_the_earlier_binding(node, *start, use_node)
                 {
@@ -1803,16 +1864,24 @@ fn java_constructor(lang: &str, node: Node) -> bool {
     lang == "java" && node.kind() == "constructor_declaration"
 }
 
-/// Withdraw every Java binding written with two different types.
+/// Withdraw every Java or C# binding written with two different types.
 ///
 /// `binding_declared_types` keeps the first type a `(callable, name)` pair is
-/// declared with, which is right when a name is declared once. Java reuses a
-/// name freely across sibling blocks (`for (A item : a) {…}` then
-/// `for (B item : b) {…}`), and the first would then type every use of the
-/// second: a deterministic edge to a method of the wrong class. A name with
-/// conflicting declarations has no single type at a use site this pass cannot
-/// place, so it has none.
-fn drop_conflicting_java_types(
+/// declared with, which is right when a name is declared once. Java and C#
+/// reuse a name freely across sibling blocks (`for (A item : a) {…}` then
+/// `for (B item : b) {…}`; `{ A x = …; }` then `{ B x = …; }`), and the first
+/// would then type every use of the second: a deterministic edge to a method of
+/// the wrong class. A name with conflicting declarations has no single type at
+/// a use site this pass cannot place, so it has none.
+///
+/// Overloads are the same case, by decision. They share one qualified name, so
+/// a parameter two overloads name alike with different types
+/// (`Handle(OrderCreated evt)`, `Handle(OrderShipped evt)`) is one key with two
+/// types, and the first would type the second overload's uses as well. The name
+/// is withdrawn in both: the first overload's receiver-typed calls on it are
+/// given up along with the second's mistyped ones, until bindings are keyed by
+/// the declaration rather than by its name.
+fn drop_conflicting_block_types(
     declared_types: &mut HashMap<(Option<String>, String), String>,
     references: &[ExtractedReference],
 ) {
@@ -2306,8 +2375,15 @@ pub(super) fn collect_scope_locals(
         }
         // What `from this_module import *` takes, when `__all__` says: filed
         // under a scope no symbol can have (`{file}::__all__`), so a reader that
-        // asks about a real scope never sees it.
-        let all = python_all_exports(root, source);
+        // asks about a real scope never sees it. `*` there says the names
+        // are not what the list holds, and the empty name that it holds none.
+        let list = python_all_list(root, source);
+        let mut all = list.names;
+        if list.computed || facts.rebound.contains("__all__") {
+            all.insert("*".to_string());
+        } else if list.empty {
+            all.insert(String::new());
+        }
         if !all.is_empty() {
             by_scope
                 .entry(format!("{file_symbol_name}::__all__"))
@@ -2530,6 +2606,37 @@ pub(super) fn python_self_field_binding(
     (origin.id() == right.id()
         || (origin.start_byte() >= right.start_byte() && origin.end_byte() <= function.end_byte()))
     .then(|| format!("self.{}", get_node_text(attribute, source)))
+}
+
+/// `self.<field>: T`, as `(the field's type slot, T)`, when `T` is one dotted name: a
+/// container, optional or quoted annotation is not a class to look a method up
+/// in (`z6_a_generic_field_annotation_binds_nothing`).
+pub(super) fn python_self_field_annotation(
+    assignment: Node,
+    source: &str,
+) -> Option<(String, String)> {
+    let annotation = assignment.child_by_field_name("type")?;
+    let left = assignment
+        .child_by_field_name("left")
+        .filter(|left| left.kind() == "attribute")?;
+    let object = left.child_by_field_name("object")?;
+    let attribute = left.child_by_field_name("attribute")?;
+    let written = annotation
+        .named_child(0)
+        .filter(|only| annotation.named_child_count() == 1 && python_is_dotted_name(*only))?;
+    (object.kind() == "identifier"
+        && get_node_text(object, source) == "self"
+        && python_self_names_an_instance(assignment, source))
+    .then(|| {
+        (
+            format!(
+                "self.{}{}",
+                get_node_text(attribute, source),
+                crate::model::PYTHON_FIELD_TYPE_SLOT
+            ),
+            get_node_text(written, source),
+        )
+    })
 }
 
 /// `name` or `a.b.c`, with nothing but identifiers in it.
@@ -2848,10 +2955,20 @@ pub(super) fn simple_binding_name(mut node: Node, source: &str) -> Option<String
 /// used to carry no `assigned_to`. Without that binding, `reader.read()`
 /// cannot dispatch on `Reader` and falls to AmbiguousGlobal the moment a
 /// second type also declares `read` — the MarkDev save/highlight shape.
+///
+/// A type written inside a collection, tuple or function type is not what the
+/// parameter holds: `cs: [Command.Type]` is an array, and `m: [String: Item]`
+/// was recorded as a `String`.
 pub(super) fn swift_parameter_bound_from_type(node: Node, source: &str) -> Option<String> {
     let mut current = node;
     for _ in 0..8 {
         let parent = bounded_parent(current)?;
+        if matches!(
+            parent.kind(),
+            "array_type" | "dictionary_type" | "tuple_type" | "function_type"
+        ) {
+            return None;
+        }
         if parent.kind() == "parameter" {
             let mut cursor = parent.walk();
             if !cursor.goto_first_child() {
@@ -3012,7 +3129,7 @@ pub(super) fn js_this_field_binding(
     }
     let object = left.child_by_field_name("object")?;
     let property = left.child_by_field_name("property")?;
-    if object.kind() != "this" || property.kind() != "property_identifier" {
+    if object.kind() != "this" || !is_js_property_ident_kind(property.kind()) {
         return None;
     }
     let mut right = assignment.child_by_field_name("right")?;
@@ -3033,7 +3150,7 @@ pub(super) fn js_this_field_binding(
         return None;
     }
     let field_name = get_node_text(property, source);
-    if !is_user_ident(&field_name) {
+    if !is_js_property_ident(&field_name) {
         return None;
     }
     (origin.id() == right.id()
@@ -3065,7 +3182,8 @@ fn js_field_initializer_binding(field_def: Node, origin: Node, source: &str) -> 
     }
     let name_node = field_def
         .child_by_field_name("name")
-        .filter(|n| n.kind() == "property_identifier")?;
+        .or_else(|| field_def.child_by_field_name("property"))
+        .filter(|n| is_js_property_ident_kind(n.kind()))?;
     let mut right = field_def.child_by_field_name("value")?;
     for _ in 0..4 {
         match right.kind() {
@@ -3093,7 +3211,7 @@ fn js_field_initializer_binding(field_def: Node, origin: Node, source: &str) -> 
         return None;
     }
     let field_name = get_node_text(name_node, source);
-    is_user_ident(&field_name).then(|| format!("this.{field_name}"))
+    is_js_property_ident(&field_name).then(|| format!("this.{field_name}"))
 }
 
 pub(super) fn js_field_is_static(node: Node, source: &str) -> bool {
@@ -3756,9 +3874,10 @@ pub(super) fn ts_field_bound_from_type(node: Node, source: &str) -> Option<Strin
     }
     let name_node = parent
         .child_by_field_name("name")
-        .filter(|n| n.kind() == "property_identifier")?;
+        .or_else(|| parent.child_by_field_name("property"))
+        .filter(|n| is_js_property_ident_kind(n.kind()))?;
     let field_name = get_node_text(name_node, source);
-    is_user_ident(&field_name).then(|| format!("this.{field_name}"))
+    is_js_property_ident(&field_name).then(|| format!("this.{field_name}"))
 }
 
 /// Builtin type name (`Array`, `string`, `number`, `boolean`, `bigint`, `symbol`)
@@ -4049,7 +4168,7 @@ pub(super) fn ts_new_collection_element(mut node: Node, source: &str) -> Option<
     ts_unwrap_nominal_element_type(elem, source)
 }
 
-/// Extract the collection receiver name (`nodes` or `this.nodes`) from a JS/TS
+/// Extract the collection receiver name (`nodes`, `this.nodes` or `model.nodes`) from a JS/TS
 /// collection expression, unwrapping parentheses, non-null assertions,
 /// single-spread copies (`[...nodes]`), and element-preserving array methods
 /// (`.filter`, `.slice`, `.sort`, `.reverse`, `.toSorted`, `.toReversed`).
@@ -4094,12 +4213,21 @@ fn js_collection_receiver_name(mut node: Node, source: &str) -> Option<String> {
         "member_expression" => {
             let obj = node.child_by_field_name("object")?;
             let prop = node.child_by_field_name("property")?;
-            if obj.kind() == "this" && prop.kind() == "property_identifier" {
-                let field = get_node_text(prop, source);
-                is_user_ident(&field).then(|| format!("this.{field}"))
-            } else {
-                None
+            if !is_js_property_ident_kind(prop.kind()) {
+                return None;
             }
+            let field = get_node_text(prop, source);
+            let owner = match obj.kind() {
+                "this" => "this".to_string(),
+                // `model.nodes`: a field of whatever `model` is declared as,
+                // which the resolver reads across files. One level only.
+                "identifier" => {
+                    let name = get_node_text(obj, source);
+                    is_user_ident(&name).then_some(name)?
+                }
+                _ => return None,
+            };
+            is_js_property_ident(&field).then(|| format!("{owner}.{field}"))
         }
         _ => None,
     }
@@ -4120,7 +4248,7 @@ fn js_pattern_binds_name(pattern: Node, source: &str, name: &str) -> bool {
 /// in source order so repeated lookups across thousands of sites stay linear.
 #[derive(Default)]
 struct JsBlockIndex<'tree> {
-    blocks: HashMap<usize, HashMap<String, Vec<(usize, Node<'tree>)>>>,
+    blocks: HashMap<u64, HashMap<String, Vec<(usize, Node<'tree>)>>>,
 }
 
 impl<'tree> JsBlockIndex<'tree> {
@@ -4243,6 +4371,11 @@ fn js_for_in_is_of(for_node: Node) -> bool {
 /// Verify that `coll` (a bare identifier referenced at `binder`) is not lexically
 /// shadowed by an untyped/non-collection local or parameter, nor declared only
 /// inside an anonymous callable whose bindings are not indexed in the outer scope.
+///
+/// For a field of a name (`model.nodes`) the question is asked of `model`, and
+/// the binding that answers has to state a type of its own: the resolver types
+/// `model` by name within the function, so one bound by a loop, by a callback or
+/// to a value nobody annotated would be read as an outer namesake.
 fn js_ts_collection_binding_valid_at<'tree>(
     binder: Node<'tree>,
     source: &str,
@@ -4252,6 +4385,10 @@ fn js_ts_collection_binding_valid_at<'tree>(
     if coll.starts_with("this.") {
         return true;
     }
+    let (coll, of_field) = match coll.split_once('.') {
+        Some((root, _)) => (root, true),
+        None => (coll, false),
+    };
     let mut current = bounded_parent(binder);
     for _ in 0..64 {
         let Some(node) = current else {
@@ -4278,6 +4415,12 @@ fn js_ts_collection_binding_valid_at<'tree>(
                     if js_node_in_anonymous_callable(decl, source) {
                         return false;
                     }
+                    if of_field {
+                        return decl.child_by_field_name("type").is_some()
+                            || decl
+                                .child_by_field_name("value")
+                                .is_some_and(|value| value.kind() == "new_expression");
+                    }
                     let has_elem = decl
                         .child_by_field_name("type")
                         .and_then(|ty| ts_type_annotation_collection_element(ty, source))
@@ -4301,6 +4444,9 @@ fn js_ts_collection_binding_valid_at<'tree>(
                     if !is_simple || callable_binding_name(node, source).is_none() {
                         return false;
                     }
+                    if of_field {
+                        return param_node.child_by_field_name("type").is_some();
+                    }
                     return param_node
                         .child_by_field_name("type")
                         .and_then(|ty| ts_type_annotation_collection_element(ty, source))
@@ -4311,7 +4457,9 @@ fn js_ts_collection_binding_valid_at<'tree>(
         }
         current = bounded_parent(node);
     }
-    true
+    // Nothing here declares it. A field of such a name (`process.argv`) has no type
+    // to read.
+    !of_field
 }
 
 /// If `callable` is an anonymous callback passed as the first argument to a
@@ -4440,6 +4588,11 @@ fn js_ts_element_of_at<'tree>(
                         }
                         _ => return None,
                     };
+                    // A module's own constant is a symbol. A site that called it a
+                    // local would hide it from the bare names that read it.
+                    if node.kind() == "program" && coll.contains('.') {
+                        return None;
+                    }
                     return js_ts_collection_binding_valid_at(decl, source, &coll, js_blocks)
                         .then_some(coll);
                 }
@@ -4702,5 +4855,366 @@ pub(crate) fn node_span(node: Node) -> Span {
     Span {
         start_byte: node.start_byte(),
         end_byte: node.end_byte(),
+    }
+}
+
+/// Fast linear pre-check: a JS/TS file with no `document`, `Element`,
+/// `ShadowRoot`, or `DocumentFragment` token cannot produce any [`DomType`]
+/// binding or receiver hint, so DOM propagation skips it in O(n) bytes.
+fn js_source_may_have_dom_roots(source: &str) -> bool {
+    source.contains("document")
+        || source.contains("Element")
+        || source.contains("ShadowRoot")
+        || source.contains("DocumentFragment")
+}
+
+/// Whether `imports` binds `name` locally in this file (alias or named import).
+fn js_file_imports_name(imports: &[ExtractedImport], name: &str) -> bool {
+    imports.iter().any(|imp| {
+        imp.alias.as_deref() == Some(name) || imp.local_names.iter().any(|local| local == name)
+    })
+}
+
+/// Whether `name` is locally shadowed at `node` by a file import, enclosing
+/// callable parameter, local variable/function/class declaration, or preceding
+/// block declarator.
+fn js_name_is_locally_shadowed<'tree>(
+    node: Node<'tree>,
+    source: &str,
+    name: &str,
+    js_blocks: &mut JsBlockIndex<'tree>,
+    file_imported: bool,
+) -> bool {
+    if file_imported {
+        return true;
+    }
+    let use_byte = node.start_byte();
+    let mut cur = bounded_parent(node);
+    while let Some(scope) = cur {
+        if is_callable_node(scope)
+            && (js_callable_param_info(scope, source, name).is_some()
+                || with_scope_locals(scope, source, |locals| locals.contains(name)))
+        {
+            return true;
+        }
+        if matches!(
+            scope.kind(),
+            "statement_block"
+                | "program"
+                | "switch_case"
+                | "switch_default"
+                | "for_statement"
+                | "for_in_statement"
+        ) {
+            if js_blocks
+                .last_preceding_declarator(scope, use_byte, source, name)
+                .is_some()
+            {
+                return true;
+            }
+            if scope.kind() == "program" {
+                let mut cursor = scope.walk();
+                for stmt in scope.named_children(&mut cursor) {
+                    let decl = if stmt.kind() == "export_statement" {
+                        stmt.child_by_field_name("declaration").unwrap_or(stmt)
+                    } else {
+                        stmt
+                    };
+                    if matches!(
+                        decl.kind(),
+                        "function_declaration"
+                            | "generator_function_declaration"
+                            | "class_declaration"
+                    ) && get_child_text(decl, "name", source).as_deref() == Some(name)
+                    {
+                        return true;
+                    }
+                }
+            }
+        }
+        cur = bounded_parent(scope);
+    }
+    false
+}
+
+/// Extract a lightweight [`DomType`] from a TypeScript `type_annotation` node
+/// (including `HTMLElement | null` / `Element | undefined` unions).
+fn js_type_annotation_dom_type(type_ann: Node, source: &str) -> Option<DomType> {
+    let mut cur = type_ann.named_child(0)?;
+    for _ in 0..8 {
+        match cur.kind() {
+            "type_identifier" | "predefined_type" => {
+                return DomType::from_type_name(&get_node_text(cur, source));
+            }
+            "generic_type" => {
+                let name = cur.child_by_field_name("name")?;
+                return DomType::from_type_name(&get_node_text(name, source));
+            }
+            "parenthesized_type" | "readonly_type" => {
+                cur = cur.named_child(0)?;
+            }
+            "union_type" => {
+                let mut cursor = cur.walk();
+                let mut found: Option<DomType> = None;
+                for branch in cur.named_children(&mut cursor) {
+                    let text = get_node_text(branch, source);
+                    if matches!(text.as_str(), "null" | "undefined" | "void") {
+                        continue;
+                    }
+                    let dt = match branch.kind() {
+                        "type_identifier" | "predefined_type" => DomType::from_type_name(&text),
+                        "generic_type" => branch
+                            .child_by_field_name("name")
+                            .and_then(|n| DomType::from_type_name(&get_node_text(n, source))),
+                        _ => None,
+                    }?;
+                    match found {
+                        None => found = Some(dt),
+                        Some(prev) if prev == dt => {}
+                        Some(_) => return None,
+                    }
+                }
+                return found;
+            }
+            _ => return None,
+        }
+    }
+    None
+}
+
+/// Infer a lightweight [`DomType`] for an identifier `name` used at `use_node`
+/// by walking outward through enclosing blocks and callables.
+fn js_dom_type_for_name<'tree>(
+    use_node: Node<'tree>,
+    source: &str,
+    name: &str,
+    js_blocks: &mut JsBlockIndex<'tree>,
+    document_imported: bool,
+    depth: usize,
+) -> Option<DomType> {
+    if depth > 4 || name == "document" || name.is_empty() {
+        return None;
+    }
+    let use_byte = use_node.start_byte();
+    let mut cur = bounded_parent(use_node);
+    while let Some(scope) = cur {
+        if is_callable_node(scope) {
+            if let Some((_, has_type, is_simple, param_node)) =
+                js_callable_param_info(scope, source, name)
+            {
+                if has_type && is_simple {
+                    if let Some(type_ann) = param_node.child_by_field_name("type") {
+                        return js_type_annotation_dom_type(type_ann, source);
+                    }
+                }
+                return None;
+            }
+        }
+        if matches!(
+            scope.kind(),
+            "statement_block"
+                | "program"
+                | "switch_case"
+                | "switch_default"
+                | "for_statement"
+                | "for_in_statement"
+        ) {
+            if let Some(decl) = js_blocks.last_preceding_declarator(scope, use_byte, source, name) {
+                let target = decl.child_by_field_name("name")?;
+                if target.kind() != "identifier" || use_byte < decl.end_byte() {
+                    return None;
+                }
+                if let Some(type_ann) = decl.child_by_field_name("type") {
+                    return js_type_annotation_dom_type(type_ann, source);
+                }
+                let value = decl.child_by_field_name("value")?;
+                return js_dom_expr_type(value, source, js_blocks, document_imported, depth + 1);
+            }
+        }
+        cur = bounded_parent(scope);
+    }
+    None
+}
+
+/// Infer a lightweight [`DomType`] for a JS/TS/TSX expression rooted in an
+/// unshadowed `document` query/creation API or a DOM-typed local/chain.
+fn js_dom_expr_type<'tree>(
+    expr: Node<'tree>,
+    source: &str,
+    js_blocks: &mut JsBlockIndex<'tree>,
+    document_imported: bool,
+    depth: usize,
+) -> Option<DomType> {
+    if depth > 6 {
+        return None;
+    }
+    let node = unwrap_js_transparent(expr);
+    match node.kind() {
+        "identifier" => {
+            let name = get_node_text(node, source);
+            if name == "document" {
+                return None;
+            }
+            js_dom_type_for_name(node, source, &name, js_blocks, document_imported, depth + 1)
+        }
+        "call_expression" => {
+            let mut func = unwrap_js_transparent(node.child_by_field_name("function")?);
+            if func.kind() == "generic_function" {
+                func = unwrap_js_transparent(func.child_by_field_name("function")?);
+            }
+            if func.kind() != "member_expression" {
+                return None;
+            }
+            let obj = unwrap_js_transparent(func.child_by_field_name("object")?);
+            let prop = get_child_text(func, "property", source)?;
+            if obj.kind() == "identifier" && get_node_text(obj, source) == "document" {
+                if js_name_is_locally_shadowed(
+                    obj,
+                    source,
+                    "document",
+                    js_blocks,
+                    document_imported,
+                ) {
+                    return None;
+                }
+                return match prop.as_str() {
+                    "getElementById" | "createElement" | "createElementNS" => {
+                        Some(DomType::HTMLElement)
+                    }
+                    "querySelector" | "elementFromPoint" => Some(DomType::Element),
+                    "querySelectorAll" => Some(DomType::NodeList),
+                    "getElementsByClassName"
+                    | "getElementsByTagName"
+                    | "getElementsByTagNameNS"
+                    | "getElementsByName" => Some(DomType::HTMLCollection),
+                    "createDocumentFragment" => Some(DomType::DocumentFragment),
+                    _ => None,
+                };
+            }
+            let base_ty = js_dom_expr_type(obj, source, js_blocks, document_imported, depth + 1)?;
+            if base_ty.is_element_like() {
+                return match prop.as_str() {
+                    "querySelector" | "closest" | "cloneNode" => Some(DomType::Element),
+                    "querySelectorAll" => Some(DomType::NodeList),
+                    "getElementsByClassName"
+                    | "getElementsByTagName"
+                    | "getElementsByTagNameNS" => Some(DomType::HTMLCollection),
+                    "getBoundingClientRect" => Some(DomType::DOMRect),
+                    _ => None,
+                };
+            }
+            None
+        }
+        "member_expression" => {
+            let obj = unwrap_js_transparent(node.child_by_field_name("object")?);
+            let prop = get_child_text(node, "property", source)?;
+            if obj.kind() == "identifier" && get_node_text(obj, source) == "document" {
+                if js_name_is_locally_shadowed(
+                    obj,
+                    source,
+                    "document",
+                    js_blocks,
+                    document_imported,
+                ) {
+                    return None;
+                }
+                return match prop.as_str() {
+                    "body" | "head" | "documentElement" | "activeElement" | "scrollingElement" => {
+                        Some(DomType::HTMLElement)
+                    }
+                    _ => None,
+                };
+            }
+            let base_ty = js_dom_expr_type(obj, source, js_blocks, document_imported, depth + 1)?;
+            if base_ty.is_element_like() {
+                return match prop.as_str() {
+                    "classList" => Some(DomType::DOMTokenList),
+                    "style" => Some(DomType::CSSStyleDeclaration),
+                    "dataset" => Some(DomType::DOMStringMap),
+                    "parentElement"
+                    | "firstElementChild"
+                    | "lastElementChild"
+                    | "nextElementSibling"
+                    | "previousElementSibling"
+                    | "offsetParent" => Some(DomType::HTMLElement),
+                    "children" => Some(DomType::HTMLCollection),
+                    "childNodes" => Some(DomType::NodeList),
+                    "shadowRoot" => Some(DomType::ShadowRoot),
+                    _ => None,
+                };
+            }
+            None
+        }
+        _ => None,
+    }
+}
+
+/// Populate `ExtractedCall::receiver_dom_type` for JS/TS/TSX calls (including
+/// embedded Svelte and HTML scripts) whose receiver expression evaluates to a
+/// known DOM type (e.g. `document.querySelector(...).click()`, `btn.classList.add(...)`,
+/// `el.closest('.card').getAttribute('id')`).
+pub(super) fn stamp_js_dom_receiver_types<'tree>(
+    root: Node<'tree>,
+    source: &str,
+    imports: &[ExtractedImport],
+    site_nodes: &HashMap<(usize, usize), Node<'tree>, crate::syntax::NodeIdBuildHasher>,
+    calls: &mut [ExtractedCall],
+) {
+    if !js_source_may_have_dom_roots(source) {
+        return;
+    }
+    let document_imported = js_file_imports_name(imports, "document");
+    let mut js_blocks = JsBlockIndex::default();
+    for call in calls.iter_mut() {
+        if walk_deadline_passed() {
+            break;
+        }
+        if call.receiver_expr.is_none()
+            || !matches!(
+                call.receiver_kind,
+                Some(ReceiverKind::CallResult | ReceiverKind::PropertyPath)
+            )
+        {
+            continue;
+        }
+        let Some(mut node) = site_nodes
+            .get(&(call.span.start_byte, call.span.end_byte))
+            .copied()
+            .or_else(|| root.descendant_for_byte_range(call.span.start_byte, call.span.end_byte))
+        else {
+            continue;
+        };
+        while node.kind() != "call_expression" {
+            let Some(parent) = bounded_parent(node) else {
+                break;
+            };
+            if parent.start_byte() == call.span.start_byte
+                && parent.end_byte() == call.span.end_byte
+            {
+                node = parent;
+            } else {
+                break;
+            }
+        }
+        if node.kind() != "call_expression" {
+            continue;
+        }
+        let Some(func) = node.child_by_field_name("function") else {
+            continue;
+        };
+        let mut target = unwrap_js_transparent(func);
+        if target.kind() == "generic_function" {
+            if let Some(inner) = target.child_by_field_name("function") {
+                target = unwrap_js_transparent(inner);
+            }
+        }
+        if target.kind() != "member_expression" {
+            continue;
+        }
+        let Some(object) = target.child_by_field_name("object") else {
+            continue;
+        };
+        call.receiver_dom_type =
+            js_dom_expr_type(object, source, &mut js_blocks, document_imported, 0);
     }
 }
