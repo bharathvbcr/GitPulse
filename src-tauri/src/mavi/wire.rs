@@ -2729,6 +2729,11 @@ mod tests {
         assert_eq!(parsed["tool_count"], 3);
 
         // Oversized arrays and MCP error secrets are capped and redacted.
+        let synthetic_secret_error = format!(
+            "auth failed with Authorization: Bearer {}{}",
+            "sk-ant-api03-",
+            "A".repeat(95)
+        );
         let mut huge = json!({
             "type": "system",
             "subtype": "init",
@@ -2741,7 +2746,7 @@ mod tests {
                 "name": format!("srv-{i}"),
                 "status": "failed",
                 "source": "workspace",
-                "error": "auth failed with Authorization: Bearer sk-ant-api03-AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+                "error": synthetic_secret_error
             })).collect::<Vec<_>>(),
         });
         slim(&mut huge);
