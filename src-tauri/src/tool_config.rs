@@ -5657,7 +5657,7 @@ fn spelled_out(cfg: &ToolConfig) -> Result<serde_json::Map<String, serde_json::V
         host_load_sessions = serde_json::to_value(&cfg.host_load_sessions),
         fleet_limits = write_fleet_limits(&cfg.fleet_limits, ToJson),
         manvi_steward = serde_json::to_value(&cfg.manvi_steward),
-        browser = serde_json::to_value(&cfg.browser),
+        browser = serde_json::to_value(cfg.browser),
         awake = serde_json::to_value(&cfg.awake),
         land_queue = serde_json::to_value(&cfg.land_queue),
     );
