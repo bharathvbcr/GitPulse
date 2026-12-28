@@ -933,8 +933,10 @@ function readLegacyDensity(): Density {
 function readPrefs(): InterfacePrefs {
   preservedUnknownKeys = {};
   preservedSchemaVersion = INTERFACE_PREFS_SCHEMA_VERSION;
-  if (typeof window === "undefined" || !window.localStorage) return freshDefaults();
+  if (typeof window === "undefined") return freshDefaults();
   try {
+    // Inside the try, as in `persist`: blocked storage throws when looked at.
+    if (!window.localStorage) return freshDefaults();
     const raw = window.localStorage.getItem(STORAGE_KEY);
     // No stored preferences yet: a reader who only ever changed the old
     // density setting still has it under its own key.
@@ -1170,8 +1172,10 @@ function readPrefs(): InterfacePrefs {
 
 /** Whether the preferences are now in storage. */
 function persist(prefs: InterfacePrefs): boolean {
-  if (typeof window === "undefined" || !window.localStorage) return false;
+  if (typeof window === "undefined") return false;
   try {
+    // Inside the try: where storage is blocked, only looking at it throws.
+    if (!window.localStorage) return false;
     const payload = {
       ...preservedUnknownKeys,
       ...prefs,

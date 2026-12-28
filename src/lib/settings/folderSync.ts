@@ -43,6 +43,14 @@ export interface Agreed {
   local: string;
   /** How many of this computer's own writes `file` followed from. */
   writes: number;
+  /**
+   * The highest number this computer has given a write. Not the same as
+   * `writes`: a sync app may put back a file from before the last one, and a
+   * number used twice would hide that the later write was dropped.
+   */
+  used: number;
+  /** What this computer could not use of `file`, in words. */
+  refused?: readonly string[];
 }
 export type AgreedValues = Readonly<Record<string, Agreed>>;
 
@@ -196,6 +204,8 @@ function parseAgreed(text: string | null): Record<string, Agreed> {
         file: entry.file,
         local: entry.local,
         writes: Number.isSafeInteger(entry.writes) ? (entry.writes as number) : 0,
+        used: Number.isSafeInteger(entry.used) ? (entry.used as number) : 0,
+        ...(Array.isArray(entry.refused) ? { refused: entry.refused.map(String) } : {}),
       };
     }
     return out;
@@ -352,17 +362,28 @@ export function createFolderSync(deps: FolderSyncDeps): FolderSync {
       const applied: Applied = Object.keys(plan.incoming).length > 0
         ? await deps.apply(plan.incoming)
         : { values: {}, refused: [], problem: null };
-      const writes = (key: string) => Math.max(writesBy(shared.history, key, computer), agreed[key]?.writes ?? 0) + 1;
+      const writes = (key: string) => Math.max(writesBy(shared.history, key, computer), agreed[key]?.used ?? 0) + 1;
       const next: Record<string, Agreed> = { ...agreed };
       const open = new Set(conflicts.map(({ key }) => key));
       for (const key of Object.keys(before)) {
         const came = has(plan.incoming, key);
         if (open.has(key) || (came && !has(applied.values, key))) continue;
         const wrote = has(plan.outgoing, key);
-        next[key] = {
+        const entry = {
           file: spelling(key, wrote ? plan.outgoing[key] : file[key]),
           local: spelling(key, came ? applied.values[key] : before[key]),
-          writes: wrote ? writes(key) : writesBy(shared.history, key, computer),
+        };
+        const seen = writesBy(shared.history, key, computer);
+        // Kept for as long as the two differ, over a restart too: the file still
+        // holds something that this computer does not use.
+        const refused = came
+          ? applied.refused.filter((words) => words.split(":", 1)[0] === key)
+          : entry.file === entry.local ? [] : agreed[key]?.refused ?? [];
+        next[key] = {
+          ...entry,
+          writes: wrote ? writes(key) : seen,
+          used: wrote ? writes(key) : Math.max(seen, agreed[key]?.used ?? 0),
+          ...(refused.length > 0 ? { refused } : {}),
         };
       }
       taken = { ...taken, ...Object.fromEntries(Object.keys(plan.incoming).flatMap((key) => (next[key] ? [[key, next[key]]] : []))) };
@@ -385,13 +406,7 @@ export function createFolderSync(deps: FolderSyncDeps): FolderSync {
       if (!lost || conflicts.every(({ key }) => IN_OWN_FILE.has(key))) deps.keep(computer);
       state.update((now) => ({
         ...now, loaded: true, folder, conflicts, problem: applied.problem, missing: false, lastSyncedAt: deps.now(),
-        notUsed: [
-          ...now.notUsed.filter((entry) => {
-            const key = entry.split(":", 1)[0];
-            return !has(plan.incoming, key) && !has(plan.outgoing, key);
-          }),
-          ...applied.refused,
-        ],
+        notUsed: Object.keys(next).flatMap((key) => (open.has(key) ? [] : next[key].refused ?? [])),
       }));
       return;
     }

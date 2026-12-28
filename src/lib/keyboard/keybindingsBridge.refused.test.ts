@@ -53,6 +53,7 @@ describe("a keybindings file the backend refuses to write", () => {
     await vi.waitFor(() => expect(get(keymapStore).configDir).toBe("/config/waylode"));
     keymapStore.rebindAction("global", "git.fetch", "Alt+Shift+F");
     await vi.waitFor(() => expect(refused).toBe(true));
+    expect(await keymapStore.saved()).toBe(false);
     expect(bound()["Alt+Shift+F"]).toBe("git.fetch");
     // What settings sync asks before it calls the shortcuts here saved.
     expect(await keymapStore.saved()).toBe(false);
@@ -60,6 +61,7 @@ describe("a keybindings file the backend refuses to write", () => {
     keymapStore.rebindAction("global", "git.pull", "Alt+Shift+L");
     await vi.waitFor(() => expect(writes()).toHaveLength(2));
     const sent = (writes()[1][1]?.keys as UserKeysConfig).global;
+    expect(await keymapStore.saved()).toBe(true);
     expect(sent).toMatchObject({ "Alt+Shift+F": "git.fetch", "Alt+Shift+L": "git.pull" });
     expect(await keymapStore.saved()).toBe(true);
     stop();

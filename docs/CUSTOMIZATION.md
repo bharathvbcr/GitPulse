@@ -53,7 +53,7 @@ In **Settings → Profiles & Sync**, export or import:
 
 **Settings → Profiles & Sync → Sync settings through a folder** keeps several computers in step without an account or a server. Choose the same folder on each: one that iCloud Drive, Dropbox or Syncthing already keeps, or a dotfiles repository. Waylode only reads and writes `waylode-settings.json` there, and your sync app or `git` moves it.
 
-- **What syncs:** the settings in a UI profile (appearance, layout, features that are off, and shortcuts), except Zen mode. Secrets, trusted repositories, approvals, protection modes, terminal recipes and repository paths are never in the file, and a file that names one has no effect.
+- **What syncs:** the settings in a UI profile (accent, fonts, density and other appearance settings, layout, features that are off, and shortcuts), except Zen mode. The light, dark or system theme is set on each computer. Waylode never puts secrets, trusted repositories, approvals, protection modes, terminal recipes or repository paths in the file, and a file that names one has no effect. What someone else added to the file is kept there, so look through a file you did not start before you publish it.
 - **When:** at start, when you come back to the window, and shortly after you change a setting.
 - **Conflicts:** when a setting was changed on two computers, both values are shown and neither is changed until you choose. This includes a change that your sync app dropped in favour of another computer's copy. The other settings keep syncing.
 - **When something is wrong:** a file that is damaged, from a newer version, or in a folder that is not there is left alone, and the card says why. If the file has gone from the folder, Waylode asks before it writes it again.

@@ -17,7 +17,7 @@
   <p class="text-micro text-textMuted leading-snug">
     Keeps appearance, layout, features and shortcuts in <code>waylode-settings.json</code>, in a folder you
     choose: one your own sync app keeps, or a dotfiles repository. Waylode only reads and writes that file; it
-    sends nothing anywhere itself. Secrets, trusted repositories, approvals and protection modes are never in it.
+    sends nothing anywhere itself. Waylode never puts secrets, trusted repositories, approvals or protection modes in it.
   </p>
 
   {#if !desktop}

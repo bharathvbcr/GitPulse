@@ -1415,6 +1415,13 @@ function createKeymapStore() {
         if (save === lastSave) return written;
       }
     },
+    /**
+     * Shows the shortcuts of `earlier` again, after newer ones could not be
+     * saved. Nothing is written, so this says nothing about what the file holds.
+     */
+    putBack: ({ keys, preset, leaderKey }: KeymapState) => {
+      publish({ ...state, keys, preset, leaderKey, revision: state.revision + 1 }, true, { skipFilePersist: true });
+    },
     setLeaderKey: (leaderKey: string) => {
       const trimmed = leaderKey.trim();
       if (state.leaderKey === trimmed) return;
