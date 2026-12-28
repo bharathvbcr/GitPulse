@@ -2175,11 +2175,12 @@ const MANVI_SETTINGS: &str = "Manvi's own settings";
 
 /// The folders Manvi's `manvi/config.yaml` stands in, as a path or a command
 /// line spells them.
-const MANVI_FOLDER_PARENTS: [&str; 7] = [
+const MANVI_FOLDER_PARENTS: [&str; 8] = [
     "application support",
     ".config",
     "roaming",
     "$appdata",
+    "${appdata}",
     "%appdata%",
     "$xdg_config_home",
     "${xdg_config_home}",
@@ -2204,7 +2205,46 @@ fn manvi_settings_target(parts: &[String], is: NameMatch) -> Option<&'static str
         if is(file, "config.yaml")
             && is(manvi, "manvi")
             && MANVI_FOLDER_PARENTS.iter().any(|name| parent.eq_ignore_ascii_case(name)));
-    (named || usual).then_some(MANVI_SETTINGS)
+    // The folders as this process finds them, also where a pattern leads there.
+    let found = || {
+        is(last, "config.yaml")
+            && manvi_folders().iter().any(|folder| {
+                parts.len() == folder.len() + 1 && starts_with_ignoring_case(parts, folder)
+            })
+    };
+    let patterned = || {
+        led_by_pattern(
+            parts,
+            is,
+            &manvi_folders(),
+            &|end| matches!(parts.get(end..), Some([file]) if is(file, "config.yaml")),
+        )
+    };
+    (named || usual || found() || patterned()).then_some(MANVI_SETTINGS)
+}
+
+/// Where Manvi's user config folder is or may be, by this process's variables
+/// and by the usual paths under the home folder however it is written.
+fn manvi_folders() -> Vec<Vec<String>> {
+    let base = |name: &str| crate::env_compat::absolute_base(std::env::var_os(name));
+    let mut folders: Vec<Vec<String>> = ["XDG_CONFIG_HOME", "APPDATA"]
+        .into_iter()
+        .filter_map(base)
+        .flat_map(|dir| spellings_of(&dir.join("manvi")))
+        .collect();
+    let homes = ["~", "$HOME", "${HOME}"]
+        .into_iter()
+        .map(|written| vec![written.to_owned()])
+        .chain(base("HOME").map(|home| normalize_slash_components(&home)));
+    for home in homes {
+        for below in [&["Library", "Application Support"][..], &[".config"]] {
+            let mut folder = home.clone();
+            folder.extend(below.iter().map(|part| (*part).to_owned()));
+            folder.push("manvi".to_owned());
+            folders.push(folder);
+        }
+    }
+    folders
 }
 
 /// Whether the clause runs `manvi use` with a model to use (`manvi global` is
@@ -2222,20 +2262,39 @@ fn changes_manvi_model(tokens: &[ShellToken<'_>]) -> bool {
     };
     // After a wrapper, whose options take words of their own, the program is the
     // first later word that is Manvi.
+    let program_after = |from: usize| {
+        tokens[from..]
+            .iter()
+            .position(is_manvi)
+            .map(|found| from + found)
+    };
     let at = if is_manvi(first) {
-        start
+        Some(start)
     } else if is_command_wrapper(first) {
-        match tokens[start + 1..].iter().position(is_manvi) {
-            Some(found) => start + 1 + found,
-            None => return false,
-        }
+        program_after(start + 1)
     } else {
+        // `find … -exec manvi use cloud`
+        tokens
+            .iter()
+            .position(|tok| matches!(tok.word(), "-exec" | "-execdir" | "-ok" | "-okdir"))
+            .and_then(|flag| program_after(flag + 1))
+    };
+    let Some(at) = at else {
         return false;
     };
     let words = words_of(&tokens[at + 1..]);
     let mut words = words.iter().skip_while(|word| word.starts_with('-'));
-    matches!(words.next(), Some(&("use" | "global")))
-        && words.any(|word| matches!(*word, "cloud" | "local" | "bedrock"))
+    if !matches!(words.next(), Some(&("use" | "global"))) {
+        return false;
+    }
+    // A mode that is written, one the shell or `xargs` still has to supply.
+    words.any(|word| matches!(*word, "cloud" | "local" | "bedrock"))
+        || tokens[at + 1..]
+            .iter()
+            .any(|tok| tok.expands && !tok.is_redirect)
+        || tokens[..at]
+            .iter()
+            .any(|tok| tok.word().rsplit('/').next() == Some("xargs"))
 }
 
 /// Files in Waylode's data folders that say what an agent may do or spend, or
@@ -2342,19 +2401,25 @@ fn waylode_settings_target(parts: &[String], is: NameMatch) -> Option<&'static s
         .flat_map(|dir| spellings_of(&dir))
         .any(|dir| starts_with_ignoring_case(parts, &dir) && inside(dir.len()))
     };
-    (spelled || found_now() || led_by_pattern(parts, is, &inside)).then_some(WAYLODE_SETTINGS)
+    (spelled || found_now() || led_by_pattern(parts, is, &data_folders(), &inside))
+        .then_some(WAYLODE_SETTINGS)
 }
 
 /// Whether a pattern in `parts` can expand into a data folder: only where what
 /// is written before it is the beginning of that folder's path. So
 /// `~/.config/way*/tools.json` can, and `dist/*/*/*` in a project cannot.
-fn led_by_pattern(parts: &[String], is: NameMatch, inside: &dyn Fn(usize) -> bool) -> bool {
+fn led_by_pattern(
+    parts: &[String],
+    is: NameMatch,
+    folders: &[Vec<String>],
+    inside: &dyn Fn(usize) -> bool,
+) -> bool {
     let fixed = parts.iter().position(|part| part.contains(['*', '?', '[']));
     // A pattern from the first component on has no beginning to go by.
     if fixed.is_none_or(|at| at == 0) {
         return false;
     }
-    data_folders().iter().any(|folder| {
+    folders.iter().any(|folder| {
         parts.len() > folder.len()
             && parts.iter().zip(folder).all(|(part, name)| is(part, name))
             && inside(folder.len())
@@ -6389,7 +6454,9 @@ mod security_hardening_tests {
     #[test]
     fn an_agent_cannot_change_the_model_manvi_uses() {
         let serial = crate::test_support::env::env_serial();
-        let _env = crate::test_support::env::bind_env(&serial).remove("MANVI_USER_CONFIG");
+        let _env = crate::test_support::env::bind_env(&serial)
+            .remove("MANVI_USER_CONFIG")
+            .set("XDG_CONFIG_HOME", "/srv/cfg");
         let dir = tempfile::tempdir().unwrap();
         let cwd = dir.path().to_str().unwrap();
         let refused = |command: &str| {
@@ -6419,6 +6486,12 @@ mod security_hardening_tests {
             "sed -i s/local/anthropic/ $XDG_CONFIG_HOME/manvi/config.yaml",
             "rm -f ~/.config/man*/config.yaml",
             "echo x > $MANVI_USER_CONFIG",
+            "echo x > ~/.conf*/manvi/config.yaml",
+            "echo x > ${APPDATA}/manvi/config.yaml",
+            "echo x > /srv/cfg/manvi/config.yaml",
+            "echo cloud | xargs manvi use",
+            "manvi use $MODE",
+            "find . -name x -exec manvi use cloud \\;",
         ] {
             assert!(refused(command), "{command}");
         }

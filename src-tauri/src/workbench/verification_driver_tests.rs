@@ -2487,9 +2487,43 @@ fn a_candidate_check_that_may_not_be_sent_is_refused_at_once() {
     let head = head_of(&repo);
     let fake = Fake::new();
     fake.refuses.set(true);
+    fake.permit.set(Permit::Off);
     let (result, sleeps) = judge(&store, &fake, &repo, &id, &head);
     assert_eq!(result, Err("not sent".to_string()));
     assert_eq!(sleeps, 0);
     let written = Memo::new().latest(&store, &id).unwrap();
     assert!(written.is_none(), "{written:?}");
+}
+
+#[test]
+fn a_candidate_check_refused_for_now_is_asked_again_while_it_may_be_sent() {
+    let (_d, store, repo, id) = setup();
+    let head = head_of(&repo);
+    let fake = Fake::new();
+    fake.refuses.set(true);
+    let mut sleeps = 0;
+    let result = judge_candidate_with(&store, &fake, &id, repo.path(), &head, &mut |wait| {
+        sleeps += 1;
+        fake.refuses.set(sleeps < 3);
+        fake.clock.set(fake.clock.get() + wait);
+    });
+    assert!(result.unwrap_err().contains("did not finish"));
+    assert_eq!(fake.starts.borrow().len(), 1);
+}
+
+#[test]
+fn a_card_that_was_waiting_does_not_become_could_not_run() {
+    let (_d, store, repo, id) = setup();
+    claim(&store, &repo, &id);
+    let fake = Fake::new();
+    let mut driver = Driver::default();
+    fake.permit.set(Permit::Off);
+    driver.sweep(&store, &fake);
+    assert_eq!(driver.waiting.get(&id).copied(), Some("off"));
+    fake.permit.set(Permit::Send);
+    *fake.head_error.borrow_mut() = Some("fatal: not a git repository".into());
+    let report = driver.sweep(&store, &fake);
+    assert_eq!(report.could_not_run, 0);
+    assert_eq!(driver.waiting.get(&id).copied(), Some("off"));
+    assert!(Memo::new().latest(&store, &id).unwrap().is_none());
 }

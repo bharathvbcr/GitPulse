@@ -828,6 +828,11 @@ mod manvi_use_tests {
 
     #[test]
     fn bedrock_is_a_readable_choice_and_a_default_needs_an_answer() {
+        let answer = with(|v| {
+            v["mode"] = json!("bedrock");
+            v["provider"] = json!("bedrock");
+        });
+        assert_eq!(parse(&answer).map(|s| s.mode), Ok("bedrock".to_string()));
         let chosen = ManviStatus {
             provider_from: "config".into(),
             ..ManviStatus::default()

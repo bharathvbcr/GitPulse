@@ -380,7 +380,7 @@ impl Driver {
         let mut seen = HashSet::new();
         // Asked at most once a sweep, and only when a card needs it.
         let mut permit = None;
-        self.waiting.clear();
+        let waited = std::mem::take(&mut self.waiting);
         for (card, target, id) in &held {
             if backend.cancelled() {
                 return report;
@@ -400,6 +400,7 @@ impl Driver {
                 &key,
                 latest,
                 &mut permit,
+                waited.get(id).copied(),
                 &mut report,
             );
         }
@@ -421,6 +422,7 @@ impl Driver {
         key: &(String, String),
         latest: Result<Option<Record>, String>,
         permit: &mut Option<Permit>,
+        waited: Option<&'static str>,
         report: &mut Report,
     ) {
         let revision = card["revision"].as_i64().unwrap_or_default();
@@ -448,6 +450,12 @@ impl Driver {
         };
         if unsent {
             if let Some(why) = permit.get_or_insert_with(|| backend.permit()).waiting() {
+                self.waiting.insert(id.to_owned(), why);
+                return;
+            }
+            // A card that was already waiting was never sent, so it does not
+            // become "could not run" once sending is possible again.
+            if let (Step::CouldNotRun(_), Some(why)) = (&step, waited) {
                 self.waiting.insert(id.to_owned(), why);
                 return;
             }
@@ -982,8 +990,16 @@ pub(crate) fn judge_candidate_with(
             Ok(_) => {}
         }
         if !started {
-            run_at(store, backend, task_id, scratch, candidate).map_err(|error| error.message)?;
-            started = true;
+            match run_at(store, backend, task_id, scratch, candidate) {
+                Ok(_) => started = true,
+                // Refused for now, and nothing was sent: asked again within
+                // the same limit while the person's answer still allows it.
+                Err(error)
+                    if [NOT_SENT, OTHER_MODEL, "model_pending"].contains(&error.code.as_str())
+                        && matches!(backend.permit(), Permit::Send | Permit::Busy)
+                        && backend.now() < deadline => {}
+                Err(error) => return Err(error.message),
+            }
         }
         if backend.now() >= deadline {
             return Err(format!(

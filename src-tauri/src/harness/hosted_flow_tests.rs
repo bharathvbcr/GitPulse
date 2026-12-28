@@ -553,6 +553,12 @@ fn a_model_that_changed_waits_for_the_runs_that_keep_the_server_and_never_signal
         other => panic!("{other:?}"),
     }
 
+    // A check waits for the same reason.
+    match connection.call("work.verify.task", json!({})).unwrap_err() {
+        HarnessError::Refused(WireError { code, .. }) => assert_eq!(code, "model_pending"),
+        other => panic!("{other:?}"),
+    }
+
     // Once the runs have ended the server must be replaced — and this "server"
     // is the test process itself, which is never signalled.
     relock(&server.shared.jobs).clear();

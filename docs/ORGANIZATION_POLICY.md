@@ -107,6 +107,9 @@ replaces the one in `tools.json`, but something else may override it. The list i
 short on purpose: a value that an environment variable or a single launch can
 override is not accepted, so that a lock is never claimed where it would not hold.
 
+One exception: `auto_verify` and `manvi_steward.claude_allowed` can only be `false`.
+A yes to sending something to a model is the person's, and a policy does not give it.
+
 ### How a lock behaves
 
 - It applies in the app, in `waylode-mcp`, in the hooks and in `wl`. A changed
