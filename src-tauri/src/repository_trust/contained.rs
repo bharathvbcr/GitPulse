@@ -909,15 +909,27 @@ fn is_own_worktree(current: &Identity, dot_git: &Path) -> bool {
 }
 
 /// Why trusting a folder does not reach the repository `current`: it lies in a checkout that
-/// had a contained session, and that checkout's list does not have it, or not like this.
+/// had a contained session, and that checkout's list does not have it, or not like this. A
+/// checkout above whose Git files cannot be followed is a reason too: nobody can tell then
+/// whether a session ran there.
 pub(super) fn not_covered_by_folder(root: &Path, current: &Identity) -> Option<String> {
     let checkout = &current.checkout.path;
     for above in checkout.ancestors().skip(1) {
         if fs::symlink_metadata(above.join(".git")).is_err() {
             continue;
         }
-        let Some(Ok(outer)) = above.to_str().map(located) else {
-            continue;
+        let outer = match above.to_str().map(located) {
+            Some(Ok(outer)) => outer,
+            unread => {
+                let detail = match &unread {
+                    Some(Err(error)) => error.message(),
+                    _ => "its path is not UTF-8",
+                };
+                return Some(format!(
+                    "it lies in {}, whose .git cannot be read: {detail}",
+                    above.display()
+                ));
+            }
         };
         if outer.common_dir.path == current.common_dir.path {
             continue;
@@ -1749,6 +1761,38 @@ mod tests {
         fs::write(&mark, serde_json::to_vec(&before).unwrap()).unwrap();
     }
 
+    /// A folder without a `.git` says nothing. One whose `.git` leads nowhere is a reason,
+    /// because whether a session ran there cannot be told.
+    #[test]
+    fn a_trusted_folder_does_not_reach_below_a_checkout_that_cannot_be_read() {
+        let tmp = tempfile::tempdir().unwrap();
+        let store = tmp.path().join("store");
+        let above = tmp.path().canonicalize().unwrap().join("above");
+        fs::create_dir(&above).unwrap();
+        nest(&above, "inner");
+        let inner = identity(above.join("inner").to_str().unwrap()).unwrap();
+        let why = || not_covered_by_folder(&store, &inner);
+        assert_eq!(why(), None, "no .git above");
+
+        let dot_git = above.join(".git");
+        fs::create_dir(&dot_git).unwrap();
+        assert_eq!(why(), None, "readable, and no session ran");
+        fs::write(dot_git.join("commondir"), "missing\n").unwrap();
+        let reason = why().expect("its shared directory is not there");
+        assert!(reason.contains(above.to_str().unwrap()), "{reason}");
+        fs::remove_dir_all(&dot_git).unwrap();
+        fs::write(&dot_git, "gitdir: missing\n").unwrap();
+        assert!(why().is_some(), "its Git directory is not there");
+        fs::remove_file(&dot_git).unwrap();
+        std::os::unix::fs::symlink("missing", &dot_git).unwrap();
+        assert!(why().is_some(), "a link to nothing");
+        fs::remove_file(&dot_git).unwrap();
+        let name = std::ffi::CString::new(dot_git.to_str().unwrap()).unwrap();
+        // SAFETY: the path is a live NUL-terminated string.
+        assert_eq!(unsafe { libc::mkfifo(name.as_ptr(), 0o600) }, 0);
+        assert!(why().is_some(), "neither a file nor a directory");
+    }
+
     #[test]
     fn a_trusted_folder_does_not_reach_what_a_session_left_in_a_checkout() {
         let (_tmp, repo, _) = fixture();
@@ -1766,7 +1810,17 @@ mod tests {
         let kept = fs::read(&head).unwrap();
         fs::write(&head, "damaged\n").unwrap();
         assert!(!reached("loose"), "whatever became of the checkout above");
+        fs::remove_file(&head).unwrap();
+        assert!(!reached("loose"), "without a HEAD");
+        assert!(reached("old"), "the list still counts");
+        std::os::unix::fs::symlink("refs/heads/none", &head).unwrap();
+        assert!(!reached("loose"), "a HEAD that leads to no branch");
+        fs::remove_file(&head).unwrap();
         fs::write(&head, kept).unwrap();
+        let (objects, away) = (repo.join(".git/objects"), repo.join(".git/away"));
+        fs::rename(&objects, &away).unwrap();
+        assert!(!reached("loose"), "without objects");
+        fs::rename(&away, &objects).unwrap();
         let linked = identity(repo.parent().unwrap().join("linked").to_str().unwrap()).unwrap();
         assert!(not_covered_by_folder(&store, &linked).is_none());
         git_in(&repo.join("old"), &["config", "core.sshCommand", "x"]);

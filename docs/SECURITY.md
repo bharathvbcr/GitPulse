@@ -121,8 +121,9 @@ flowchart TD
   still admits the target in its own right because Git scans it internally. A
   target in the approved repository is answered by that same grant; a target in
   a repository nobody approved is refused before Git starts. A bare folder whose
-  `HEAD` is a link is judged itself, not as part of the repository around it;
-  when the link leads to nothing, Waylode refuses the folder. On Windows, a path
+  `HEAD` is a link is judged itself, not as part of the repository around it.
+  As for Git, a link into `refs/` counts whether or not that branch exists; a
+  link to anywhere else is refused. On Windows, a path
   in `.git`, `commondir` or a worktree's `gitdir` file that names a network share
   or a device is refused by its text, before the file system is asked about it.
   That includes `\\server\share` and `\\wsl.localhost`. A linked worktree,
@@ -639,7 +640,7 @@ opening it, so a preview cannot reach outside the repository or the opened folde
       - **It asks once more than you may expect** after you add a submodule yourself, when you go to a branch whose submodules were not on the list, and when another repository, such as a fresh clone, takes the place of one that had a contained session.
       - **`gh pr checkout`, and merging a pull request with its branch deleted,** run Git by themselves, and Waylode cannot see the branch beforehand. After a contained session they are refused while the checkout holds a repository that is not on the list. Move it out, or use a separate worktree; merging without deleting the branch works. Trusting the repository again does not change this.
       - **The same holds for Git commands whose target cannot be seen beforehand:** pulling, ending or continuing a merge, rebase, pick, revert or bisect, a commit while a merge left saved changes, and any command Waylode has not classified. Fetching, pushing and showing changes are held to it only when your settings make Git go into submodules (submodules in use, `push.recurseSubmodules`, `submodule.recurse`, `diff.submodule=diff`). In a checkout without such a repository nothing changes.
-      - **Trusted folders** do not cover a repository inside such a checkout unless it is on the list, unchanged.
+      - **Trusted folders** do not cover a repository inside such a checkout unless it is on the list, unchanged. They do not cover one below a folder whose `.git` cannot be followed either.
     - **What this does not cover:**
       - Changes you make to a protected file on Linux while a Grok or shell session runs. The protection holds for the file that was there when the session started. Before you change this repository's Git settings (`git config`, `git push -u`) or renew a login kept in a single file (`~/.netrc`, `~/.npmrc`, `~/.git-credentials`), end the Contained sessions you do not trust, and start them again afterwards.
       - Local services on Linux that listen in a place not named above, such as Docker Desktop, Incus or libvirt. A Grok or shell session runs with your user account and can talk to those your account may use. Stop them first, or use the `Container` level.

@@ -588,7 +588,8 @@ fn head_is_valid(path: &Path) -> bool {
 
 /// [`identity`] by where the files are alone, for a caller that must also find a
 /// repository Git no longer opens: taking an approval back, and telling whether a
-/// contained session ran in a checkout.
+/// contained session ran in a checkout. What the directories hold is not looked at:
+/// whether Git would open them is [`git_opens`]'s question.
 fn located(repo_path: &str) -> Result<Identity, CommandError> {
     let checkout = directory(&crate::engine::git_cli::validate_repo_path(repo_path)?)?;
     let dotgit = checkout.path.join(".git");
@@ -608,6 +609,8 @@ fn located(repo_path: &str) -> Result<Identity, CommandError> {
             .into());
         }
         target
+    } else if dotgit.exists() {
+        return Err("Invalid .git entry: neither a file nor a directory".into());
     } else {
         checkout.path.clone()
     };
@@ -621,9 +624,6 @@ fn located(repo_path: &str) -> Result<Identity, CommandError> {
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => git_dir.clone(),
         Err(error) => return Err(format!("Cannot inspect common Git directory: {error}").into()),
     };
-    if !git_dir.path.join("HEAD").is_file() || !common_dir.path.join("objects").is_dir() {
-        return Err("Incomplete Git repository metadata".into());
-    }
     Ok(Identity {
         version: 1,
         checkout,
@@ -3399,6 +3399,33 @@ mod tests {
             assert_eq!(head_is_valid(&head), opens, "{target}");
             fs::remove_file(&head).unwrap();
         }
+    }
+
+    /// Git before 3.0 can keep `HEAD` as a link, and packing the branches removes the
+    /// file it leads to.
+    #[cfg(unix)]
+    #[test]
+    fn a_head_that_is_a_link_still_opens_once_its_branch_is_packed() {
+        let repo = fixture();
+        let path = repo.path().to_str().unwrap();
+        let git_dir = repo.path().join(".git");
+        git_in(repo.path(), &["commit", "-q", "--allow-empty", "-m", "x"]);
+        let head = git_dir.join("HEAD");
+        let text = fs::read_to_string(&head).unwrap();
+        let branch = text.trim().strip_prefix("ref: ").unwrap();
+        fs::remove_file(&head).unwrap();
+        std::os::unix::fs::symlink(branch, &head).unwrap();
+        identity(path).unwrap();
+        git_in(repo.path(), &["pack-refs", "--all"]);
+        assert!(!head.exists(), "the link leads to nothing now");
+        git_in(repo.path(), &["rev-parse", "--verify", "HEAD"]);
+        identity(path).unwrap();
+
+        // One that leads somewhere else is not a HEAD to Git.
+        fs::remove_file(&head).unwrap();
+        std::os::unix::fs::symlink("heads/main", &head).unwrap();
+        let error = identity(path).unwrap_err();
+        assert!(error.message().contains("valid HEAD"), "{error:?}");
     }
 
     /// No file is involved, so what is refused here was never opened.

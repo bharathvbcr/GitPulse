@@ -2663,13 +2663,21 @@ fn a_bare_folder_whose_head_is_a_link_is_not_passed_over() {
             Some((itself.dev(), itself.ino()))
         );
 
+        // Judged by its own settings, and Git then works with it and nothing above.
+        let git = admitted_git(dir, WHICH_GIT_DIR);
+        assert_eq!(git_dir_used(git).as_ref(), Some(&bare));
+    }
+
+    fs::write(
+        bare.join("config"),
+        "[core]\n\tbare = true\n\thooksPath = hooks-elsewhere\n",
+    )
+    .unwrap();
+    for dir in [&bare, &below] {
         let mut git = std::process::Command::new(absolute_git());
         git.args(WHICH_GIT_DIR).current_dir(dir);
-        assert!(
-            check_command(&mut git).is_err(),
-            "admitted from {}",
-            dir.display()
-        );
+        let refusal = check_command(&mut git).err().expect("its own settings ask");
+        assert!(refused(refusal.message()), "{refusal:?}");
     }
 }
 
@@ -2711,5 +2719,26 @@ fn a_damaged_checkout_can_still_be_revoked() {
         let preview = inspect(&text(checkout)).unwrap();
         assert_eq!(preview.scope, TrustScope::None);
         assert!(preview.always_ask);
+    }
+}
+
+/// The same without a `HEAD`, or without the objects all checkouts share: a revoke from
+/// one checkout still reaches the approval that was given for another.
+#[test]
+fn a_checkout_with_missing_parts_can_still_be_revoked_for_the_whole_repository() {
+    for part in [".git/worktrees/w/HEAD", ".git/objects"] {
+        let parent = tempfile::tempdir().unwrap();
+        let (primary, linked) = approved_with_worktree(parent.path());
+        approve(&primary);
+        assert_eq!(scope_of(&linked), TrustScope::Repository);
+        let (part, away) = (primary.join(part), primary.join("away"));
+        fs::rename(&part, &away).unwrap();
+        revoke(&text(&linked)).unwrap();
+        fs::rename(&away, &part).unwrap();
+        for checkout in [&primary, &linked] {
+            let preview = inspect(&text(checkout)).unwrap();
+            assert_eq!(preview.scope, TrustScope::None, "{}", part.display());
+            assert!(preview.always_ask, "{}", part.display());
+        }
     }
 }
