@@ -87,10 +87,10 @@ released version needs a heading of the form `## [x.y.z] - YYYY-MM-DD` (or
   session on commits from agent terminals**, off by default, gives each commit an agent
   makes in one of Waylode's terminals a local git note naming the session. The commit
   and its message are not changed.
-- **Provenance notes shared with your team.** `wl provenance sync` fetches, merges and
-  pushes Waylode's session and verification notes. `wl provenance config --notes-sync
-  true`, off by default, does it with each fetch and branch push of that repository.
-  Both use the repository's own remote only. Notes are sent only for commits that
+- **Provenance notes shared with your team.** After `wl provenance config --notes-sync
+  true`, off by default, Waylode's session and verification notes are fetched, merged
+  and pushed with each fetch and branch push of that repository, or by hand with `wl
+  provenance sync`. Only the repository's own remote is used. Notes are sent only for commits that
   remote has, and are scanned for secrets first; local transcript paths are left out. A
   failure recorded on your computer counts over a fetched pass, and agents get text
   from notes marked as untrusted.
