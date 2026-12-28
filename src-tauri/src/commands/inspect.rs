@@ -388,6 +388,10 @@ pub async fn cmd_get_file_blob(
 /// `overwrite` is the conflict banner's Overwrite: the buffer replaces a disk
 /// file the editor could not round-trip (invalid UTF-8, mixed line endings)
 /// byte-exactly instead of being refused. Leaving it out is an ordinary save.
+///
+/// `outside_text` says that the change is text somebody else wrote, such as a
+/// suggestion in a pull request: one that adds a character nobody can see is
+/// refused. Leaving it out is a person's own edit, which may hold any text.
 #[tauri::command(async)]
 pub async fn cmd_write_file_content(
     repo_path: String,
@@ -395,12 +399,16 @@ pub async fn cmd_write_file_content(
     content: String,
     expected_base: Option<String>,
     overwrite: Option<bool>,
+    outside_text: Option<bool>,
 ) -> Result<Guarded<SavedFile>, FileWriteError> {
     super::payload::check_content("file content", &content, super::payload::MAX_CONTENT_BYTES)
         .map_err(|e| FileWriteError::from(e.to_string()))?;
     // The pool carries `String` errors; the typed one rides inside the `Ok`.
     off_thread(move || {
         Ok((|| {
+            if outside_text == Some(true) {
+                refuse_unseen_change(&repo_path, &file_path, &content, expected_base.as_deref())?;
+            }
             let done = save_file(
                 &repo_path,
                 &file_path,

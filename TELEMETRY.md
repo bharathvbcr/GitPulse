@@ -17,6 +17,12 @@ This notice explains both what Waylode **never transmits** off your machine and 
   - When a repository opens, Waylode asks GitHub for its security alerts (Settings → Analysis → Check GitHub alerts on launch).
   - The commit graph loads authors' profile pictures from GitHub (Settings → Commit graph → GitHub profile pictures).
   - While a task's agent works on its own branch, Waylode asks GitHub how CI went there (Settings → Features → CI watch).
+- **Off until you turn it on or ask for it, and not telemetry:** these send nothing to Waylode either. What each sends, and where, is in [PRIVACY.md](PRIVACY.md).
+  - **AI review** sends a diff to the model your AI features use, which is Claude if Manvi is set to it. It runs when you press **Review with AI**, or for finished agent runs in a repository where you turned that on.
+  - **Pull request review by Manvi** sends a pull request's title, description and changes to the model Manvi is set to (Settings → Agents → Review pull requests with Manvi). It asks before each one.
+  - **Provenance notes sharing** sends Waylode's notes about commits to the repository's own Git remote (`wl provenance config --notes-sync true`, or `wl provenance sync` for once).
+  - **Continuing after a usage limit** sends "Continue from where you left off." to the thread's own agent, which goes on with its provider (Settings → Agents → Continue Mavi threads after a usage limit resets).
+  - **CI results for Mavi threads** asks GitHub how CI went on a Mavi thread's branch, through your own `gh` (Settings → Agents → Tell me when CI finishes on a Mavi thread's branch). It needs CI watch to be on.
 
 ---
 
