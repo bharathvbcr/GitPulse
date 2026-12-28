@@ -172,6 +172,8 @@
         cmd_resolve_repo_paths_batch: (a) => a.repoPaths.map((path) => ({
           inputPath: path, ok: true, resolved: fixtures.cmd_resolve_repo({ repoPath: path }), error: null, errorKind: null,
         })),
+        // No settings folder is chosen.
+        cmd_settings_folder_status: () => ({ folder: null, text: null, revision: null, base: null, computer: "harness", problem: null }),
         // An empty keybindings.json on disk: nothing rebound, and nothing to migrate into it.
         cmd_keybindings_read: () => ({
           config_dir: "/fixture/home/.waylode", file_exists: true, ui: {}, keys: { global: {}, terminal: {}, tasks: {}, diff: {}, views: {}, leader: {} }, errors: [], migrated: false, revision: 1,

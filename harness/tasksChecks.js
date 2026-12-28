@@ -198,6 +198,8 @@ mockIPC(async (cmd, args) => {
   // The launch sheet's conflict check: nothing in the way, and no plan naming the task's files.
   if (cmd === "cmd_launch_preflight") return launchPreflightFixture();
   if (cmd === "cmd_task_scopes") return [];
+  // Finished tasks may be checked, with a model chosen: there is nothing to ask first.
+  if (cmd === "cmd_auto_verify_status") return { answer: true, state: "send", ask: false };
   // The Agent Inbox's snapshot (commands/worktrees.rs `InboxSnapshot`): no threads, no claimed lanes.
   if (cmd === "cmd_inbox_read") return { ok: true, repo_path: args.repoPath, threads: [], lanes: [], total: 0 };
   if (cmd === "cmd_ai_status") {

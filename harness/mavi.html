@@ -473,6 +473,9 @@
           error: null,
         };
       }
+      // The host always answers with a view, or an error: never null.
+      case "cmd_tool_config_get":
+        return { config: { version: 1, devmap: {}, manvi: {}, onboarding: { skipped_tools: [], dismissed: true } }, path: "/fixture/tools.json", stale: [] };
       default:
         return null;
     }
