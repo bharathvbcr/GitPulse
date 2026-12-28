@@ -4208,11 +4208,11 @@ mod tests {
                 &root_str,
                 "Edited record",
                 "Add helper function",
-                &[BestOfNCandidateSpec {
-                    label: "Claude".into(),
-                    provider: "claude".into(),
+                &["claude", "codex"].map(|provider| BestOfNCandidateSpec {
+                    label: provider.into(),
+                    provider: provider.into(),
                     model: None,
-                }],
+                }),
                 None,
             )
             .expect("create race");
