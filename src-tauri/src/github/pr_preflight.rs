@@ -33,7 +33,7 @@ use crate::engine::git_writer::{is_full_oid, validate_ref_name};
 use crate::engine::object_quarantine::{
     refuse_partial_clone, render_path, MergeCandidate, ObjectQuarantine,
 };
-use crate::engine::provenance::read_verification_note;
+use crate::engine::provenance::{quote_note_text, read_verification_note};
 use crate::engine::validate_repo_git_safe;
 use crate::ipc_error::CommandError;
 use serde::{Deserialize, Serialize};
@@ -235,8 +235,10 @@ fn inspect_ci_note(repo_path: &str, head_oid: &str) -> PrPreflightCiNote {
             };
             PrPreflightCiNote {
                 status: status.into(),
-                verdict: Some(note.verdict),
-                checked_by: Some(note.checked_by),
+                // The report also goes to agents over MCP, so it carries no
+                // text of the note as Waylode's own.
+                verdict: Some(note.verdict_word().to_string()),
+                checked_by: Some(quote_note_text(&note.checked_by, 200)),
                 verified_at: Some(note.verified_at),
                 reason: None,
             }

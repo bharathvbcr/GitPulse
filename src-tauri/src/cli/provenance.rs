@@ -633,9 +633,10 @@ fn write_freshness_human(f: &ProvenanceFreshness) {
     if let Some(ref v) = f.verification {
         let _ = writeln!(
             out,
-            "verification: {} (checked_by: {}, verified_at: {})",
-            v.verdict, v.checked_by, v.verified_at
+            "verification: {} (verified_at: {})",
+            v.verdict, v.verified_at
         );
+        let _ = writeln!(out, "checked_by: {}", v.checked_by);
     }
     if let Some(d) = f.distance {
         let _ = writeln!(out, "distance: {d}");
@@ -762,7 +763,7 @@ pub fn run_provenance(cmd: ProvenanceCommand) -> i32 {
                     return 2;
                 }
             };
-            let freshness = compute_freshness(&repo_path, &commit, base.as_deref());
+            let freshness = compute_freshness(&repo_path, &commit, base.as_deref()).for_agent();
             let exit = freshness_exit(&freshness);
             if json {
                 write_json_exit(&freshness, exit)
