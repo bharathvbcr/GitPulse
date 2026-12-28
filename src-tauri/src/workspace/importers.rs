@@ -2920,8 +2920,8 @@ mod tests {
         let recent = |path: &str| {
             serde_json::json!({
                 "path": path,
-                "previous_commit_messages": ["a private message"],
-                "search": { "history": ["a private search"] },
+                "previous_commit_messages": ["a withheld message"],
+                "search": { "history": ["a withheld search"] },
                 "side_bar_visible": true,
             })
         };
@@ -2971,7 +2971,7 @@ mod tests {
         ];
         expected.sort();
         assert_eq!(rows, expected);
-        assert!(!serde_json::to_string(&found).unwrap().contains("private"));
+        assert!(!serde_json::to_string(&found).unwrap().contains("withheld"));
         assert_eq!(preview(Some(&data)), found, "its folder can be named");
         assert_eq!(preview(Some(&file)), found, "and its file");
         assert_eq!(std::fs::read_to_string(&file).unwrap(), text);
@@ -2991,11 +2991,11 @@ mod tests {
         assert!(paths.contains(&entry("café 日本")) && paths.contains(&entry("only-open")));
 
         // An error that quoted the value would show it.
-        std::fs::write(&file, r#"{ "recent": "a private message" }"#).unwrap();
+        std::fs::write(&file, r#"{ "recent": "a withheld message" }"#).unwrap();
         let damaged = preview(None);
         assert!(damaged.repositories.is_empty());
         assert_eq!(damaged.warnings.len(), 1);
-        assert!(!damaged.warnings[0].contains("private"));
+        assert!(!damaged.warnings[0].contains("withheld"));
     }
 
     #[test]

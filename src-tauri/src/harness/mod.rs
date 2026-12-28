@@ -2201,9 +2201,12 @@ fn manvi_settings_target(parts: &[String], is: NameMatch) -> Option<&'static str
                 .iter()
                 .any(|file| file.len() == parts.len() && starts_with_ignoring_case(parts, file))
         });
+    // As for Waylode's folders, `*` stands for this one's name only after a
+    // variable: `.config/*/*` in a project is any program's.
     let usual = matches!(parts, [.., parent, manvi, file]
         if is(file, "config.yaml")
-            && is(manvi, "manvi")
+            && (manvi.eq_ignore_ascii_case("manvi")
+                || (parent.starts_with(['$', '%']) && is(manvi, "manvi")))
             && MANVI_FOLDER_PARENTS.iter().any(|name| parent.eq_ignore_ascii_case(name)));
     // The folders as this process finds them, also where a pattern leads there.
     let found = || {
@@ -6485,6 +6488,7 @@ mod security_hardening_tests {
             "cp new.yaml \"$HOME/Library/Application Support/manvi/config.yaml\"",
             "sed -i s/local/anthropic/ $XDG_CONFIG_HOME/manvi/config.yaml",
             "rm -f ~/.config/man*/config.yaml",
+            "rm -f $XDG_CONFIG_HOME/m*/config.yaml",
             "echo x > $MANVI_USER_CONFIG",
             "echo x > ~/.conf*/manvi/config.yaml",
             "echo x > ${APPDATA}/manvi/config.yaml",

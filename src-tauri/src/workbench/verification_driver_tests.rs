@@ -128,6 +128,14 @@ fn setup() -> (tempfile::TempDir, Store, tempfile::TempDir, String) {
     (dir, store, repo, id)
 }
 
+/// A commit on the default branch is checked against its parent, so it needs one.
+fn second_commit(repo: &tempfile::TempDir) {
+    crate::test_support::git_in(
+        repo.path(),
+        &["commit", "-q", "--allow-empty", "-m", "second"],
+    );
+}
+
 /// The agent claims done and is held in review.
 fn claim(store: &Store, repo: &tempfile::TempDir, id: &str) {
     let r = complete_task(
@@ -2488,6 +2496,7 @@ fn the_permit_is_asked_once_a_sweep_and_only_when_a_card_needs_it() {
 #[test]
 fn a_candidate_check_that_may_not_be_sent_is_refused_at_once() {
     let (_d, store, repo, id) = setup();
+    second_commit(&repo);
     let head = head_of(&repo);
     let fake = Fake::new();
     fake.refuses.set(Some(NOT_SENT));
@@ -2503,6 +2512,7 @@ fn a_candidate_check_that_may_not_be_sent_is_refused_at_once() {
 fn a_candidate_check_refused_for_now_is_asked_again_while_it_may_be_sent() {
     for code in [NOT_SENT, OTHER_MODEL, "model_pending"] {
         let (_d, store, repo, id) = setup();
+        second_commit(&repo);
         let head = head_of(&repo);
         let fake = Fake::new();
         fake.refuses.set(Some(code));
@@ -2557,6 +2567,7 @@ fn a_check_held_for_another_model_leaves_the_card_waiting() {
 fn a_candidate_check_is_not_waited_out_when_waiting_cannot_change_it() {
     for why in [NOT_INSTALLED, OUTDATED, UNPINNED_LOCAL] {
         let (_d, store, repo, id) = setup();
+        second_commit(&repo);
         let head = head_of(&repo);
         let fake = Fake::new();
         fake.refuses.set(Some(NOT_SENT));

@@ -656,6 +656,8 @@ released version needs a heading of the form `## [x.y.z] - YYYY-MM-DD` (or
   agent when you reopen it while the app is running.
 - **Changing the Claude key.** It no longer marks a kept server on a local model for
   replacement.
+- **SSH threads on a Mac.** Resuming a conversation on a Mac you reach over SSH could be
+  refused because an agent that had already ended still counted as running.
 - **Apply suggestion refuses characters nobody can see.** A suggested change in a pull
   request that holds control, format or other unseen characters is shown with them
   written out, such as `\u{202e}`, and can't be applied. Tabs, line ends and the

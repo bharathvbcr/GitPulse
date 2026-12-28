@@ -1304,7 +1304,11 @@ fn nothing_but_the_app_reaches_the_restack_or_its_setting() {
         ),
         (
             "tool_config::update(",
-            &["commands/mods.rs", "mavi/delegate/tests.rs"][..],
+            &[
+                "commands/mods.rs",
+                "mavi/delegate/tests.rs",
+                "workspace/importers.rs",
+            ][..],
         ),
         ("tool_config::save(", &["tool_install/mod.rs"][..]),
     ] {

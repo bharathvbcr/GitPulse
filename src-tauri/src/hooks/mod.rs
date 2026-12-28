@@ -2932,9 +2932,14 @@ fn collision_guard_evaluated(
     // The rest of the race or campaign this agent is one of holds the same files
     // on purpose.
     if let Some(run) = &input.run {
+        let all = facts.others.len();
         facts
             .others
             .retain(|other| !run.holds(&other.worktree, Some(&other.branch)));
+        if facts.others.len() < all {
+            // Judged with the rivals among the holders, so not about the rest.
+            facts.entity = None;
+        }
     }
     if let (Some(incoming), false) = (input.incoming.clone(), facts.others.is_empty()) {
         facts.entity = Some(classify_incoming_edit(
@@ -17619,6 +17624,16 @@ done
                     path.display()
                 );
             }
+            // The stand-in for `git` is no hook. It takes the repository's lock
+            // around the note it adds and nothing else from the writer.
+            let sanitized = if path.file_name().and_then(|s| s.to_str()) == Some("git_wrapper.rs") {
+                sanitized.replace(
+                    "use crate::engine::git_writer::{repo_mutation_lock, AskerDeadline};",
+                    "",
+                )
+            } else {
+                sanitized
+            };
             if path.file_name().and_then(|s| s.to_str()) != Some("worktree.rs") {
                 for needle in ["GitWriter", "git_writer"] {
                     assert!(
