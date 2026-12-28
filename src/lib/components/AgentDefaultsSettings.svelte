@@ -211,6 +211,7 @@
         class="gp-field text-meta flex-1 min-w-0 font-mono"
         data-size="sm"
         data-testid="command-deny-rule-input"
+        aria-label="Command deny rule"
         placeholder="e.g. rm -rf * or git push --force"
         disabled={busy}
         bind:value={newDenyRule}
