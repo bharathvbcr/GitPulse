@@ -440,6 +440,12 @@ released version needs a heading of the form `## [x.y.z] - YYYY-MM-DD` (or
 
 ### Changed
 
+- **`check:schema-parity` compares Manvi's DevMap schema mirror at Manvi's own pin.**
+  It asked Manvi for a contract package Manvi does not hold, so the row was always
+  red. It now compares Manvi's `contracts/devmap.mcp.schema.json` with the file at
+  the DevCouncil commit Manvi pins, byte for byte. The full check is red for this
+  row when no Manvi checkout is found; name one with `WAYLODE_MANVI_ROOT`, or use
+  `--source-only` to check without the companion programs.
 - **Waylode asks before it checks finished tasks with Claude.** If you never chose a
   model for Manvi, a finished task now waits in Review until you answer. **Settings →
   Agents → Verify finished tasks automatically** turns the checks on or off. If you
