@@ -8505,7 +8505,7 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn a_child_agent_starts_as_asked_unless_agents_are_held_to_their_caller() {
+    fn a_child_agent_is_held_to_its_caller_unless_the_person_turned_that_off() {
         let (_dir, repo) = init_trusted_repo();
         let state = TerminalSessions::default();
         let ui = TestUiSink::default();
@@ -8528,7 +8528,10 @@ pub(crate) mod tests {
         };
 
         {
-            let _env = with_settings(&settings, r#"{"version":1}"#);
+            let _env = with_settings(
+                &settings,
+                r#"{"version":1,"agent_starts":{"hold_to_caller":false}}"#,
+            );
             let (mode, beyond) = decide(&caller, "claude", Some("edit")).unwrap();
             assert_eq!(mode.as_deref(), Some("edit"));
             assert_eq!(beyond.unwrap().caller_mode, "inspect");
@@ -8538,10 +8541,8 @@ pub(crate) mod tests {
             assert_eq!(beyond.unwrap().mode, "ask");
         }
 
-        let _env = with_settings(
-            &settings,
-            r#"{"version":1,"agent_starts":{"hold_to_caller":true}}"#,
-        );
+        // Nothing set: held.
+        let _env = with_settings(&settings, r#"{"version":1}"#);
         let refused = decide(&caller, "claude", Some("edit")).unwrap_err();
         assert!(refused.contains("'inspect' at most"), "{refused}");
         assert_eq!(

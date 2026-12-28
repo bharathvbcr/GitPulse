@@ -110,7 +110,8 @@ type StartLimit = keyof typeof START_LIMITS;
 /**
  * What `agent_starts` amounts to, read as the backend reads it
  * (`tool_config::AgentStartSettings`): a block that is there and has a value of
- * the wrong type counts as on. `block` is what to change and save.
+ * the wrong type counts as on. Holding agents to their caller is on unless the
+ * file says `false`; the limits are off unless it says `true`. `block` is what to change and save.
  */
 export function agentStarts(config: ToolConfigView["config"] | undefined): {
   holdToCaller: boolean;
@@ -122,7 +123,7 @@ export function agentStarts(config: ToolConfigView["config"] | undefined): {
 } {
   const raw: unknown = config?.agent_starts;
   if (raw === undefined || raw === null) {
-    return { holdToCaller: false, limited: false, numbers: START_LIMITS, unreadable: false, block: {} };
+    return { holdToCaller: true, limited: false, numbers: START_LIMITS, unreadable: false, block: {} };
   }
   const block = raw as AgentStartsBlock;
   const flag = (value: unknown) => value === undefined || typeof value === "boolean";
@@ -146,7 +147,7 @@ export function agentStarts(config: ToolConfigView["config"] | undefined): {
   }
   const numbers = { ...START_LIMITS } as Record<StartLimit, number>;
   for (const name of names) numbers[name] = Math.min(100, Math.max(1, block[name] ?? START_LIMITS[name]));
-  return { holdToCaller: block.hold_to_caller === true, limited: block.limits === true, numbers, unreadable: false, block };
+  return { holdToCaller: block.hold_to_caller !== false, limited: block.limits === true, numbers, unreadable: false, block };
 }
 
 export interface ToolConfigView {

@@ -4,7 +4,8 @@
 <script lang="ts">
   /**
    * What an agent may start on its own, by a kickoff or in a child terminal
-   * (`agent_starts` in `tools.json`). Off unless the file says otherwise.
+   * (`agent_starts` in `tools.json`). Holding agents to the one that starts them
+   * is on unless the file says otherwise; the limits are off.
    */
   import { agentStarts, getToolConfig, saveToolConfig, type ToolConfigView } from "../tools/externalTools";
   import { formatError } from "../ui/formatError";
@@ -62,8 +63,8 @@
     onchange={(next) => void choose({ hold_to_caller: next })}
   />
   <p class="text-textMuted text-micro leading-snug mt-1">
-    Off by default. On, an agent can't start another agent, by kickoff or in a terminal, that may do more than it can. An
-    agent Waylode can't identify counts as Ask every time. Off, Waylode only tells you.
+    On by default. An agent can't start another agent, by kickoff or in a terminal, that may do more than it can. An agent
+    Waylode can't identify counts as Ask every time. Off, Waylode only tells you.
   </p>
   <SettingToggle
     label="Limit how many agents agents can start"
