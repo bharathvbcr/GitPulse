@@ -36,7 +36,9 @@
 //!   embedded repository or submodule) and is in a shape this can read
 //!   ([`assess_repository`]). Git reads a nested repository's own configuration
 //!   and runs what it names during an ordinary `status`, so the outer
-//!   repository being plain proves nothing about it.
+//!   repository being plain proves nothing about it;
+//! * the folder the checkout is in can be named to Git ([`ceiling`]), so that Git
+//!   does not go on to a repository above the one judged here.
 //!
 //! Anything this cannot read, bound or understand is "not inert", never inert.
 //!
@@ -113,7 +115,26 @@ pub(crate) fn assess_repository(
     checkout: &Path,
 ) -> Result<(), NotInert> {
     assess(common)?;
-    embedded(common, git_dir, checkout)
+    embedded(common, git_dir, checkout)?;
+    ceiling(checkout).map(|_| ())
+}
+
+/// The folder a Git started in `checkout` may not look for a repository in, nor above
+/// it: the one `checkout` is in, for `GIT_CEILING_DIRECTORIES`. `checkout` has to be
+/// canonical, because Git compares it with the folder it finds itself in. `None` for
+/// the root of the disk, which has nothing above it.
+///
+/// That variable is a list separated by `:` with no way to write one in a path, so a
+/// folder with a `:` is refused rather than left without a ceiling.
+#[cfg(unix)]
+pub(crate) fn ceiling(checkout: &Path) -> Result<Option<&Path>, NotInert> {
+    let Some(above) = checkout.parent() else {
+        return Ok(None);
+    };
+    if above.as_os_str().as_encoded_bytes().contains(&b':') {
+        return no("the path of the folder it is in has a ':', which Git cannot be given");
+    }
+    Ok(Some(above))
 }
 
 #[cfg(not(unix))]

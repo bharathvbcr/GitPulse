@@ -411,8 +411,8 @@ fn corrupted_head_errors_cleanly_never_panics() {
     let path = repo.path().to_str().unwrap();
     std::fs::write(repo.path().join(".git/HEAD"), "").unwrap();
 
-    // validate_repo still accepts the directory (.git exists), so every
-    // command reaches git and must surface Err — not a panic, not fake data.
+    // Git no longer opens it, so no command is started for it either, and every
+    // one must surface Err — not a panic, not fake data.
     assert!(GitReader::get_status(path).is_err());
     assert!(GitReader::read_commit_history(path, 50, None).is_err());
     assert!(GitReader::get_file_diff(path, "seed.txt", false, false).is_err());

@@ -440,6 +440,13 @@ fn directory(path: &Path) -> Result<DirectoryIdentity, CommandError> {
 /// Reads a regular file of at most `limit` bytes, refusing a larger one rather
 /// than returning a prefix, and refusing anything that is not a regular file.
 pub(crate) fn bounded_text(path: &Path, limit: u64) -> Result<String, CommandError> {
+    String::from_utf8(bounded_bytes(path, limit)?)
+        .map_err(|e| format!("Cannot read {}: {e}", path.display()).into())
+}
+
+/// [`bounded_text`] for a file that need not be UTF-8, such as a `HEAD` that
+/// names a branch.
+fn bounded_bytes(path: &Path, limit: u64) -> Result<Vec<u8>, CommandError> {
     let mut options = OpenOptions::new();
     options.read(true);
     #[cfg(unix)]
@@ -454,14 +461,14 @@ pub(crate) fn bounded_text(path: &Path, limit: u64) -> Result<String, CommandErr
     if !file.metadata().map_err(|e| e.to_string())?.is_file() {
         return Err(format!("Expected a regular file: {}", path.display()).into());
     }
-    let mut text = String::new();
+    let mut bytes = Vec::new();
     file.take(limit + 1)
-        .read_to_string(&mut text)
+        .read_to_end(&mut bytes)
         .map_err(|e| format!("Cannot read {}: {e}", path.display()))?;
-    if text.len() as u64 > limit {
+    if bytes.len() as u64 > limit {
         return Err(format!("File exceeds {limit} bytes: {}", path.display()).into());
     }
-    Ok(text)
+    Ok(bytes)
 }
 
 fn metadata_target(base: &Path, raw: &str) -> Result<PathBuf, CommandError> {
@@ -482,7 +489,60 @@ fn metadata_target(base: &Path, raw: &str) -> Result<PathBuf, CommandError> {
 /// A worktree and its repository name each other, and both have to do so already: making
 /// them agree, as `git worktree repair` does, would let a directory join an approved
 /// repository by asking to.
+///
+/// Only a repository Git itself would open has one ([`git_opens`]): what is judged
+/// here has to be what Git then works with.
 fn identity(repo_path: &str) -> Result<Identity, CommandError> {
+    let current = located(repo_path)?;
+    if !git_opens(&current) {
+        return Err(
+            "Incomplete Git repository metadata: Git needs a valid HEAD, and the objects and \
+             refs directories"
+                .into(),
+        );
+    }
+    Ok(current)
+}
+
+/// Whether Git takes these directories for a repository, by the rules of its own
+/// `is_git_directory`: a valid `HEAD` in the Git directory, and `objects` and `refs`
+/// in the common one, both directories that can be entered. Git passes over a
+/// directory that fails them and goes on looking in the folders above.
+///
+/// Not [`crate::engine::git_cli::is_git_directory`]: that one decides which folders
+/// the editor must leave alone, so it takes a damaged `HEAD` for one too.
+fn git_opens(current: &Identity) -> bool {
+    // The `.` makes the system enter the directory, which a mode can forbid.
+    let entered = |name: &str| {
+        fs::metadata(current.common_dir.path.join(name).join(".")).is_ok_and(|meta| meta.is_dir())
+    };
+    head_is_valid(&current.git_dir.path.join("HEAD")) && entered("objects") && entered("refs")
+}
+
+/// Whether Git accepts the `HEAD` at `path`: a file with `ref:` and a name in `refs/`,
+/// or with an object id, or a symbolic link into `refs/`. Whether that ref exists does
+/// not matter: a new repository has none.
+fn head_is_valid(path: &Path) -> bool {
+    if let Ok(target) = fs::read_link(path) {
+        return target.as_os_str().as_encoded_bytes().starts_with(b"refs/");
+    }
+    let Ok(head) = bounded_bytes(path, MAX_METADATA) else {
+        return false;
+    };
+    if let Some(name) = head.strip_prefix(b"ref:") {
+        let blank = |byte: &u8| matches!(byte, b' ' | b'\t' | b'\r' | b'\n');
+        let start = name.iter().take_while(|byte| blank(byte)).count();
+        return name[start..].starts_with(b"refs/");
+    }
+    // SHA-1's length; a SHA-256 id starts with as many.
+    head.get(..40)
+        .is_some_and(|id| id.iter().all(u8::is_ascii_hexdigit))
+}
+
+/// [`identity`] by where the files are alone, for a caller that must also find a
+/// repository Git no longer opens: taking an approval back, and telling whether a
+/// contained session ran in a checkout.
+fn located(repo_path: &str) -> Result<Identity, CommandError> {
     let checkout = directory(&crate::engine::git_cli::validate_repo_path(repo_path)?)?;
     let dotgit = checkout.path.join(".git");
     let git_path = if dotgit.is_dir() {
@@ -2665,7 +2725,7 @@ fn revoke_at(root: &Path, repo_path: &str) -> Result<(), CommandError> {
     // A checkout that has already been removed cannot name its family any
     // more; revoking then falls back to the path itself, which is all that is
     // left to identify.
-    let resolved = identity(repo_path).ok();
+    let resolved = located(repo_path).ok();
     let repository = resolved.as_ref().map(|id| id.common_dir.path.clone());
     // "Revoked" means "ask me", not "ask me unless a rule would admit it". The
     // record goes down first, before anything is removed, so a revoke that
@@ -2834,7 +2894,7 @@ pub(crate) fn check_command(cmd: &mut std::process::Command) -> Result<AdmittedC
 fn pin_and_admit(
     cwd: &Path,
     program: Option<&std::ffi::OsStr>,
-) -> Result<(crate::fs_entry::PinnedDir, Option<TrustScope>), CommandError> {
+) -> Result<(crate::fs_entry::PinnedDir, Option<(Identity, TrustScope)>), CommandError> {
     use std::os::unix::fs::MetadataExt;
     // Canonicalize first. A canonical path holds no symlink by construction,
     // so the no-follow walk below accepts every legitimate location — macOS
@@ -2882,8 +2942,7 @@ fn pin_and_admit(
             );
         }
     }
-    let scope = approved.map(|(_, scope)| scope);
-    Ok((pinned, scope))
+    Ok((pinned, approved))
 }
 
 /// The programs inert admission covers: Git, and nothing else.
@@ -2982,12 +3041,19 @@ fn admit_directory(
 ) -> Result<AdmittedCwd, CommandError> {
     use std::os::fd::AsRawFd;
     use std::os::unix::process::CommandExt;
-    let (pinned, scope) = pin_and_admit(cwd, Some(cmd.get_program()))?;
-    if scope == Some(TrustScope::Inert) {
+    let (pinned, admitted) = pin_and_admit(cwd, Some(cmd.get_program()))?;
+    if let Some((judged, TrustScope::Inert)) = &admitted {
         // Defense in depth: an inert-admitted process has no explicit user
         // approval, so prevent Git from initiating lazy network fetches even if
         // a promisor configuration were missed during static inspection.
         cmd.env("GIT_NO_LAZY_FETCH", "1");
+        // Nobody approved anything here, so Git gets the repository that was judged or
+        // none: it may not look for one above it. Not `GIT_DIR`, which would also
+        // switch off Git's own check of who owns the repository, hold for a `-C` to
+        // another checkout, and make the folder it starts in the working tree.
+        if let Some(above) = inert::ceiling(&judged.checkout.path).map_err(|why| why.0)? {
+            cmd.env("GIT_CEILING_DIRECTORIES", above);
+        }
     }
     if pinned.exclusive {
         // Nobody outside this user can rename a component of this path, so the
@@ -3202,6 +3268,45 @@ mod tests {
             .unwrap();
         assert!(status.success());
         dir
+    }
+
+    #[test]
+    fn a_repository_is_identified_only_when_git_would_open_it() {
+        let repo = fixture();
+        let path = repo.path().to_str().unwrap();
+        let git_dir = repo.path().join(".git");
+        let heads: [(&[u8], bool); 11] = [
+            (b"ref: refs/heads/main\n", true),
+            (b"ref:refs/heads/main", true),
+            (b"ref: \t refs/heads/main\n", true),
+            (b"ref: refs/heads/caf\xe9\n", true),
+            (b"0123456789abcdef0123456789abcdef01234567\n", true),
+            (
+                b"0123456789ABCDEF0123456789abcdef0123456789abcdef0123456789abcdef\n",
+                true,
+            ),
+            (b"", false),
+            (b"0123456789abcdef0123456789abcdef0123456\n", false),
+            (b"ref: heads/main\n", false),
+            (b"refs/heads/main\n", false),
+            (b" ref: refs/heads/main\n", false),
+        ];
+        for (head, opens) in heads {
+            fs::write(git_dir.join("HEAD"), head).unwrap();
+            assert_eq!(
+                identity(path).is_ok(),
+                opens,
+                "{:?}",
+                String::from_utf8_lossy(head)
+            );
+        }
+        fs::write(git_dir.join("HEAD"), "ref: refs/heads/main\n").unwrap();
+        for part in ["HEAD", "objects", "refs"] {
+            fs::rename(git_dir.join(part), git_dir.join("away")).unwrap();
+            assert!(identity(path).is_err(), "without {part}");
+            fs::rename(git_dir.join("away"), git_dir.join(part)).unwrap();
+            identity(path).unwrap();
+        }
     }
 
     /// The desktop's grant command is plain IPC, so the approval has to be

@@ -2440,3 +2440,227 @@ fn an_approval_pack_widened_covers_its_checkout_alone() {
         "a person approved it all"
     );
 }
+
+// ------------------------------------- the repository that was judged
+
+/// Git as Waylode starts it in `dir`: past the last admission check, which
+/// also decides the child's environment.
+fn admitted_git(dir: &Path, args: &[&str]) -> std::process::Command {
+    let mut command = std::process::Command::new(absolute_git());
+    crate::test_support::pin_git(&mut command);
+    command.args(args).current_dir(dir);
+    check_command(&mut command).expect("the repository is admitted for Git");
+    command
+}
+
+/// The Git directory such a Git works with, or `None` when it finds none.
+fn git_dir_used(mut git: std::process::Command) -> Option<PathBuf> {
+    let output = git.output_locked().unwrap();
+    output.status.success().then(|| {
+        let text = String::from_utf8(output.stdout).unwrap();
+        Path::new(text.trim()).canonicalize().unwrap()
+    })
+}
+
+const WHICH_GIT_DIR: &[&str] = &["rev-parse", "--absolute-git-dir"];
+
+/// Git works with the repository that was judged or with none, also when that
+/// repository changes between the decision and the start.
+#[test]
+fn an_admitted_git_never_looks_above_the_repository_that_was_judged() {
+    let outer = repo();
+    let inner = outer.path().join("inner");
+    init(&inner);
+    let below = inner.join("some/folder");
+    fs::create_dir_all(&below).unwrap();
+    let judged = inner.join(".git").canonicalize().unwrap();
+    for dir in [&inner, &below] {
+        let git = admitted_git(dir, WHICH_GIT_DIR);
+        assert_eq!(git_dir_used(git).as_ref(), Some(&judged));
+
+        let git = admitted_git(dir, WHICH_GIT_DIR);
+        fs::rename(judged.join("refs"), judged.join("kept")).unwrap();
+        let used = git_dir_used(git);
+        fs::rename(judged.join("kept"), judged.join("refs")).unwrap();
+        assert_eq!(used, None, "from {}", dir.display());
+    }
+}
+
+/// Every layout Git opens still works from its top and from a folder below it,
+/// each of them inside another repository.
+#[test]
+fn every_layout_of_a_repository_is_the_one_git_works_with() {
+    let outer = repo();
+    let at = |name: &str| outer.path().join(name);
+    let (plain, unborn, linked) = (at("plain"), at("unborn"), at("linked"));
+    init(&plain);
+    git_ok(&plain, &["commit", "-q", "--allow-empty", "-m", "x"]);
+    init(&unborn);
+    git_ok(
+        &plain,
+        &["worktree", "add", "-q", "--detach", &text(&linked)],
+    );
+    let bare = at("bare.git");
+    git_ok(outer.path(), &["init", "-q", "--bare", &text(&bare)]);
+    let by_link = at("by-link");
+    std::os::unix::fs::symlink(&plain, &by_link).unwrap();
+    let mut layouts = vec![
+        (plain.clone(), plain.join(".git")),
+        (unborn.clone(), unborn.join(".git")),
+        (linked, plain.join(".git/worktrees/linked")),
+        (bare.clone(), bare),
+        (by_link, plain.join(".git")),
+    ];
+    let reftable = at("reftable");
+    let made = std::process::Command::new("git")
+        .args(["init", "-q", "--ref-format=reftable"])
+        .arg(&reftable)
+        .output_locked()
+        .unwrap();
+    if made.status.success() {
+        layouts.push((reftable.clone(), reftable.join(".git")));
+    } else {
+        eprintln!("this git has no reftable; that layout is not checked");
+    }
+    let works_in = |top: &Path, git_dir: &Path| {
+        let below = top.join("some/folder");
+        fs::create_dir_all(&below).unwrap();
+        let expected = git_dir.canonicalize().unwrap();
+        for dir in [top, &below] {
+            let git = admitted_git(dir, WHICH_GIT_DIR);
+            assert_eq!(
+                git_dir_used(git).as_ref(),
+                Some(&expected),
+                "{}",
+                dir.display()
+            );
+        }
+    };
+    for (top, git_dir) in &layouts {
+        assert_eq!(scope_of(top), TrustScope::Inert, "{}", top.display());
+        works_in(top, git_dir);
+    }
+
+    // A submodule is not inert, so it works once a person approved it.
+    let superproject = at("super");
+    init(&superproject);
+    git_ok(
+        &superproject,
+        &[
+            "-c",
+            "protocol.file.allow=always",
+            "submodule",
+            "add",
+            "-q",
+            &text(&plain),
+            "sub",
+        ],
+    );
+    let submodule = superproject.join("sub");
+    refused_with_required(require_git_safe(&submodule));
+    approve(&submodule);
+    works_in(&submodule, &superproject.join(".git/modules/sub"));
+}
+
+/// What Git does not open is no repository here either, and since an approval
+/// would not change that, none is asked for.
+#[test]
+fn a_git_directory_git_does_not_open_is_not_admitted() {
+    type Damage = (&'static str, fn(&Path));
+    let damages: [Damage; 5] = [
+        ("no refs", |git| {
+            fs::remove_dir_all(git.join("refs")).unwrap()
+        }),
+        ("refs is a file", |git| {
+            fs::remove_dir_all(git.join("refs")).unwrap();
+            fs::write(git.join("refs"), "").unwrap();
+        }),
+        ("an empty HEAD", |git| {
+            fs::write(git.join("HEAD"), "").unwrap()
+        }),
+        ("a HEAD that names no ref", |git| {
+            fs::write(git.join("HEAD"), "ref: elsewhere\n").unwrap()
+        }),
+        ("a HEAD that is a link to a file", |git| {
+            fs::rename(git.join("HEAD"), git.join("other")).unwrap();
+            std::os::unix::fs::symlink("other", git.join("HEAD")).unwrap();
+        }),
+    ];
+    let mut damages = damages.to_vec();
+    // SAFETY: `geteuid` takes no arguments and cannot fail.
+    if unsafe { libc::geteuid() } != 0 {
+        damages.push(("refs cannot be entered", |git| {
+            fs::set_permissions(git.join("refs"), fs::Permissions::from_mode(0o600)).unwrap()
+        }));
+    }
+    let outer = repo();
+    let above = outer.path().join(".git").canonicalize().unwrap();
+    for (what, damage) in damages {
+        let inner = outer.path().join("inner");
+        init(&inner);
+        require_git_safe(&inner).unwrap();
+        let git_dir = inner.join(".git");
+        damage(&git_dir);
+        // The premise, asked of Git itself with nothing holding it back.
+        let mut free = std::process::Command::new(absolute_git());
+        crate::test_support::pin_git(&mut free);
+        free.args(WHICH_GIT_DIR).current_dir(&inner);
+        assert_eq!(git_dir_used(free).as_ref(), Some(&above), "{what}");
+
+        let refusals = [
+            require_git_safe(&inner).err(),
+            inspect(&text(&inner)).err(),
+            crate::engine::git_cli::git_text(&inner, WHICH_GIT_DIR).err(),
+        ];
+        if git_dir.join("refs").is_dir() {
+            let mode = fs::Permissions::from_mode(0o700);
+            fs::set_permissions(git_dir.join("refs"), mode).unwrap();
+        }
+        fs::remove_dir_all(&inner).unwrap();
+        for refusal in refusals {
+            let refusal = refusal.unwrap_or_else(|| panic!("admitted with {what}"));
+            assert!(!refused(refusal.message()), "{what}: {refusal:?}");
+        }
+    }
+}
+
+/// Git takes the folder it may not go above from a list separated by `:`, so a
+/// path with one cannot be given to it. Such a repository asks.
+#[test]
+fn a_repository_whose_place_cannot_be_told_to_git_asks_for_an_approval() {
+    let parent = tempfile::tempdir().unwrap();
+    let inside = parent.path().join("a:b").join("repo");
+    fs::create_dir_all(&inside).unwrap();
+    init(&inside);
+    let preview = inspect(&text(&inside)).unwrap();
+    assert_eq!(preview.scope, TrustScope::None);
+    assert!(preview.not_inert.unwrap().contains("':'"));
+    refused_with_required(require_git_safe(&inside));
+    approve(&inside);
+    require_git_safe(&inside).unwrap();
+
+    // Its own name does not matter, only what is above it.
+    let named = parent.path().join("c:d");
+    init(&named);
+    require_git_safe(&named).unwrap();
+}
+
+/// A repository that Git no longer opens can still be told to ask, for all of
+/// its checkouts.
+#[test]
+fn a_damaged_checkout_can_still_be_revoked() {
+    let parent = tempfile::tempdir().unwrap();
+    let (primary, linked) = approved_with_worktree(parent.path());
+    approve(&primary);
+    assert_eq!(scope_of(&linked), TrustScope::Repository);
+    let head = primary.join(".git/worktrees/w/HEAD");
+    let kept = fs::read(&head).unwrap();
+    fs::write(&head, "damaged\n").unwrap();
+    revoke(&text(&linked)).unwrap();
+    fs::write(&head, kept).unwrap();
+    for checkout in [&primary, &linked] {
+        let preview = inspect(&text(checkout)).unwrap();
+        assert_eq!(preview.scope, TrustScope::None);
+        assert!(preview.always_ask);
+    }
+}

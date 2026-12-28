@@ -17,8 +17,8 @@
 //! repository that never had a contained session has neither and costs one file lookup.
 
 use super::{
-    display_reason, fnv1a64, identity, persistent_root, publish_locked, stored, with_store_lock,
-    CommandError, DirectoryIdentity, Identity,
+    display_reason, fnv1a64, identity, located, persistent_root, publish_locked, stored,
+    with_store_lock, CommandError, DirectoryIdentity, Identity,
 };
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -916,7 +916,7 @@ pub(super) fn not_covered_by_folder(root: &Path, current: &Identity) -> Option<S
         if fs::symlink_metadata(above.join(".git")).is_err() {
             continue;
         }
-        let Some(Ok(outer)) = above.to_str().map(identity) else {
+        let Some(Ok(outer)) = above.to_str().map(located) else {
             continue;
         };
         if outer.common_dir.path == current.common_dir.path {
@@ -1762,6 +1762,11 @@ mod tests {
         begin(&repo).unwrap();
         assert!(reached("old"));
         assert!(!reached("loose"));
+        let head = repo.join(".git/HEAD");
+        let kept = fs::read(&head).unwrap();
+        fs::write(&head, "damaged\n").unwrap();
+        assert!(!reached("loose"), "whatever became of the checkout above");
+        fs::write(&head, kept).unwrap();
         let linked = identity(repo.parent().unwrap().join("linked").to_str().unwrap()).unwrap();
         assert!(not_covered_by_folder(&store, &linked).is_none());
         git_in(&repo.join("old"), &["config", "core.sshCommand", "x"]);
