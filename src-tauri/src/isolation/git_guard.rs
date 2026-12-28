@@ -16,7 +16,9 @@ use std::path::{Path, PathBuf};
 /// What to do about protected paths under the folders a session may write.
 #[derive(Debug, Default, PartialEq, Eq)]
 pub(crate) struct GitGuard {
-    /// Folders above a protected path, outermost first. Each must stay where it is.
+    /// Folders above a protected path and below a writable one, outermost first. Each must stay
+    /// where it is, and so must that writable folder: bwrap holds it by its own mount, and the
+    /// macOS profile names it.
     pub pins: Vec<PathBuf>,
     /// Protected paths that exist, outermost first.
     pub read_only: Vec<PathBuf>,
@@ -761,7 +763,7 @@ mod tests {
         }
         assert!(
             !guard.pins.contains(&repo),
-            "a root is held by its own mount"
+            "bwrap holds a root by its own mount, and the macOS profile adds it"
         );
         assert!(guard.links.is_empty());
 

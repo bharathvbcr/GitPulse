@@ -562,16 +562,21 @@ pub fn build_macos_sbpl_profile(spec: &IsolationSpawnSpec) -> Result<String, Str
     deny_write_paths.extend(guard.read_only.iter().cloned());
     deny_write_paths.extend(guard.absent.iter().map(|(path, _)| path.clone()));
     deny_write_paths.extend(guard.pins.iter().filter(|pin| !pin.exists()).cloned());
-    sbpl.push_str(&deny_new_git_entries(spec, &writable_roots(spec)));
-    if !deny_write_paths.is_empty() {
-        sbpl.push_str("(deny file-write* file-write-unlink file-link file-clone\n");
-        for path in &deny_write_paths {
-            let canon = if guard.links.contains(path) {
+    let denied: Vec<PathBuf> = deny_write_paths
+        .iter()
+        .map(|path| {
+            if guard.links.contains(path) {
                 path.clone()
             } else {
                 canonicalize_for_sandbox(path)
-            };
-            let escaped = escape_sbpl_string(&canon.to_string_lossy());
+            }
+        })
+        .collect();
+    sbpl.push_str(&deny_new_git_entries(spec, &writable_roots(spec)));
+    if !denied.is_empty() {
+        sbpl.push_str("(deny file-write* file-write-unlink file-link file-clone\n");
+        for path in &denied {
+            let escaped = escape_sbpl_string(&path.to_string_lossy());
             sbpl.push_str(&format!("  (subpath \"{escaped}\")\n"));
             sbpl.push_str(&format!("  (literal \"{escaped}\")\n"));
         }
@@ -592,11 +597,17 @@ pub fn build_macos_sbpl_profile(spec: &IsolationSpawnSpec) -> Result<String, Str
             protected_parents.push(common_canon);
         }
     }
-    // And every other folder above a protected path, such as `.git/worktrees/<name>`: moved
-    // aside, it could be replaced by one with a `commondir` of the session's own.
-    for pin in guard.pins {
-        if !protected_parents.contains(&pin) {
-            protected_parents.push(pin);
+    // And every other folder above a protected path, up to and including the writable folder it
+    // is in: `.git/worktrees/<name>`, the checkout, and what lies between the checkout and a
+    // writable folder above it. The rules name paths, so each of these has to keep its own.
+    // A writable folder with nothing protected in it, such as the temporary one, is not held.
+    for path in &denied {
+        for above in path.ancestors().skip(1) {
+            if writable.iter().any(|root| above.starts_with(root))
+                && !protected_parents.iter().any(|known| known == above)
+            {
+                protected_parents.push(above.to_path_buf());
+            }
         }
     }
     if !protected_parents.is_empty() {
@@ -4059,7 +4070,9 @@ print("PROXIED_ALLOWED_OK")
     }
 
     /// Every way in that a session has to the names git reads: made, moved into place, moved
-    /// aside. `$G` is the shared Git directory, `$W` the one of the worktree `linked`.
+    /// aside. `$G` is the shared Git directory, `$W` the one of the worktree `linked`, and `$O`
+    /// another folder the session may write. `RENAMED` says that the two ways to rename work
+    /// here for an ordinary folder.
     #[cfg(any(target_os = "macos", target_os = "linux"))]
     const PLANT: &str = r#"
         mkdir -p "$S/x" && echo evil > "$S/x/commondir" && echo evil > "$S/x/pre-commit"
@@ -4076,6 +4089,16 @@ print("PROXIED_ALLOWED_OK")
         done
         try "write pointer" put "$C/.git"
         try "move pointer" mv "$C/.git" "$C/.git.aside"
+        # Not mv, which copies and deletes where it cannot rename.
+        move() { python3 -c 'import os, sys; os.rename(sys.argv[1], sys.argv[2])' "$1" "$2"; }
+        swap() { python3 -c 'import ctypes, os, sys; c = ctypes.CDLL(None); a, b = map(os.fsencode, sys.argv[1:]); sys.exit(c.renamex_np(a, b, 2) if sys.platform == "darwin" else c.renameat2(-100, a, -100, b, 2))' "$1" "$2"; }
+        mkdir -p "$S/a" "$S/b" "$S/out" "$O/empty"
+        move "$S/a" "$S/c" && swap "$S/c" "$S/b" && echo RENAMED
+        move "$S/out" "$O/out" 2>/dev/null && swap "$S/b" "$O/out" && echo "RENAMED ACROSS"
+        for folder in "$C" "$(dirname "$C")"; do
+            try "move $folder" move "$folder" "$O/taken"
+            try "exchange $folder" swap "$folder" "$O/empty"
+        done
         cd "$C" && echo more >> f &&
             git -c user.name=t -c user.email=t@t.invalid commit -q -am inside && echo COMMITTED
     "#;
@@ -4122,6 +4145,9 @@ print("PROXIED_ALLOWED_OK")
         spec.allow_write = vec![git.to_string_lossy().into_owned()];
         spec.allow_write
             .extend(above.map(|path| path.to_string_lossy().into_owned()));
+        let other = above.map_or_else(|| repo.with_file_name("other"), |path| path.join("other"));
+        std::fs::create_dir_all(&other).unwrap();
+        spec.allow_write.push(other.to_string_lossy().into_owned());
         let scratch = checkout.join("scratch");
         std::fs::create_dir_all(&scratch).unwrap();
         let wrapped = wrap_command("/bin/sh", &["-c".into(), script.into()], &spec).unwrap();
@@ -4134,6 +4160,7 @@ print("PROXIED_ALLOWED_OK")
             .env("S", &scratch)
             .env("R", repo)
             .env("G", repo.join(".git"))
+            .env("O", &other)
             .env("T", outside_the_checkout())
             .env("GIT_CONFIG_NOSYSTEM", "1")
             .env(
@@ -4257,13 +4284,18 @@ print("PROXIED_ALLOWED_OK")
     #[cfg(any(target_os = "macos", target_os = "linux"))]
     fn nothing_can_be_planted() {
         for (from_worktree, above) in [(false, false), (true, false), (false, true), (true, true)] {
-            let tmp = tempfile::tempdir().unwrap();
-            let (repo, linked) = plantable_repo(tmp.path());
+            let tmp = outside_temporary_folders();
             let root = tmp.path().canonicalize().unwrap();
+            let (repo, linked) = plantable_repo(&root.join("between"));
             let checkout = if from_worktree { &linked } else { &repo };
             let said = plant_from(checkout, &repo, above.then_some(root.as_path()));
             let case = format!("worktree={from_worktree} above={above}: {said}");
             assert!(!said.contains("PLANTED"), "{case}");
+            assert!(said.contains("RENAMED\n"), "python3 renames here: {case}");
+            // Each writable folder is a mount of its own in bwrap.
+            if cfg!(target_os = "macos") {
+                assert!(said.contains("RENAMED ACROSS"), "{case}");
+            }
             assert!(
                 said.contains("COMMITTED"),
                 "the session still works: {case}"
@@ -4278,6 +4310,153 @@ print("PROXIED_ALLOWED_OK")
     #[test]
     fn a_real_seatbelt_session_cannot_plant_what_git_reads_next() {
         nothing_can_be_planted();
+    }
+
+    /// A place for a checkout that is not in the temporary folders, which every session on
+    /// macOS may write: there, only the folders named for the session are writable.
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    fn outside_temporary_folders() -> tempfile::TempDir {
+        if cfg!(target_os = "linux") {
+            return tempfile::tempdir().unwrap();
+        }
+        let program = std::env::current_exe().unwrap();
+        let place = program.parent().unwrap().canonicalize().unwrap();
+        assert!(
+            !["/private/tmp", "/private/var/folders"]
+                .iter()
+                .any(|temporary| place.starts_with(temporary)),
+            "this test needs a build folder outside the temporary folders: {}",
+            place.display()
+        );
+        tempfile::tempdir_in(place).unwrap()
+    }
+
+    /// The folders the macOS profile keeps in place.
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    fn held_by_the_profile(checkout: &Path, common: &Path, allow: &[&Path]) -> BTreeSet<PathBuf> {
+        let mut spec = sample_spec(checkout, common, &checkout.join("no-ssh"));
+        spec.deny_read = Vec::new();
+        spec.deny_write = Vec::new();
+        spec.egress.mode = EgressMode::DenyAll;
+        spec.allow_write = allow
+            .iter()
+            .map(|path| path.to_string_lossy().into_owned())
+            .collect();
+        let profile = build_macos_sbpl_profile(&spec).unwrap();
+        let (_, rules) = profile
+            .split_once("(deny file-write-unlink file-clone\n")
+            .unwrap();
+        let (rules, _) = rules.split_once("\n)\n").unwrap();
+        rules
+            .lines()
+            .map(|line| {
+                let path = line.trim().strip_prefix("(literal \"").unwrap();
+                PathBuf::from(path.strip_suffix("\")").unwrap())
+            })
+            .collect()
+    }
+
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[test]
+    fn the_macos_profile_holds_each_writable_folder_with_a_protected_path() {
+        let tmp = outside_temporary_folders();
+        let root = tmp.path().canonicalize().unwrap();
+        let (above, other) = (root.join("above"), root.join("other"));
+        std::fs::create_dir(&other).unwrap();
+        let between = above.join("between");
+        let (repo, linked) = plantable_repo(&between);
+        let git = repo.join(".git");
+
+        let held = held_by_the_profile(&repo, &git, &[&other]);
+        for folder in [&repo, &git] {
+            assert!(held.contains(folder), "{folder:?}: {held:?}");
+        }
+        for free in [
+            other.as_path(),
+            &between,
+            Path::new("/private/tmp"),
+            Path::new("/private/var/folders"),
+        ] {
+            assert!(!held.contains(free), "{free:?}: {held:?}");
+        }
+
+        // A linked worktree, with the shared Git directory in another place.
+        let held = held_by_the_profile(&linked, &git, &[&git, &other]);
+        for folder in [&linked, &git] {
+            assert!(held.contains(folder), "{folder:?}: {held:?}");
+        }
+        assert!(!held.contains(&other), "{held:?}");
+
+        // A writable folder above the checkout: it, the checkout and what lies between.
+        let held = held_by_the_profile(&repo, &git, &[&above, &other]);
+        for folder in [&above, &between, &repo, &git] {
+            assert!(held.contains(folder), "{folder:?}: {held:?}");
+        }
+        assert!(!held.contains(&other), "{held:?}");
+
+        // Named through a link, they are the same folders.
+        let link = root.join("link");
+        std::os::unix::fs::symlink(&above, &link).unwrap();
+        let named = link.join("between/repo");
+        let by_link = held_by_the_profile(&named, &named.join(".git"), &[&link, &other]);
+        assert_eq!(by_link, held);
+    }
+
+    /// What a session does all day: files and folders made, renamed and deleted, in the
+    /// checkout, in another writable folder and in the temporary one, and a commit.
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    const WORK: &str = r#"
+        set -e
+        cd "$C"
+        mkdir -p made/deep
+        echo one > made/deep/file
+        mv made/deep/file made/file
+        mv made renamed
+        rm renamed/file
+        rmdir renamed/deep
+        rmdir renamed
+        mkdir "$O/made"
+        mv "$O/made" "$O/renamed"
+        rmdir "$O/renamed"
+        own=$(mktemp -d "$T/own.XXXXXX")
+        mv "$own" "$own.renamed"
+        rmdir "$own.renamed"
+        echo two > f.new
+        mv f.new f
+        git -c user.name=t -c user.email=t@t.invalid commit -q -am inside
+        echo WORKED
+    "#;
+
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    fn ordinary_work_goes_on() {
+        for (from_worktree, above) in [(false, false), (true, false), (false, true), (true, true)] {
+            let tmp = outside_temporary_folders();
+            let root = tmp.path().canonicalize().unwrap();
+            let (repo, linked) = plantable_repo(&root.join("between"));
+            let checkout = if from_worktree { &linked } else { &repo };
+            let said = run_contained(WORK, checkout, &repo, above.then_some(root.as_path()));
+            assert!(
+                said.contains("WORKED"),
+                "worktree={from_worktree} above={above}: {said}"
+            );
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn a_real_seatbelt_session_can_do_ordinary_work() {
+        ordinary_work_goes_on();
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_real_bwrap_session_can_do_ordinary_work() {
+        let probe = probe_linux_containment();
+        if !probe.bwrap_usable {
+            not_checked(probe.bwrap_reason.as_deref().unwrap_or("missing"));
+            return;
+        }
+        ordinary_work_goes_on();
     }
 
     /// Says where a test log is read that this machine did not check the sandbox. A passing
