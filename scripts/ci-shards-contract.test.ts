@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
 import { execFileSync, spawnSync } from "node:child_process";
-import { chmodSync, existsSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import nodePath from "node:path";
 import { fileURLToPath } from "node:url";
@@ -565,7 +565,7 @@ afterEach(() => made.splice(0).forEach((dir) => rmSync(dir, { recursive: true, f
  * they were asked for: the swap file is listed once `swapon` has been asked for,
  * unless the stub is told to do nothing.
  */
-function runBuild(args: string[], { freeGiB = 70, swapComesUp = true, alreadyOn = false } = {}) {
+function runBuild(args: string[], { freeGiB = 70, swapComesUp = true, alreadyOn = false, memoryGroups = true, limitTaken = true } = {}) {
   const dir = mkdtempSync(nodePath.join(tmpdir(), "ci-linux-build-"));
   made.push(dir);
   const on = nodePath.join(dir, "swaps");
@@ -575,16 +575,25 @@ function runBuild(args: string[], { freeGiB = 70, swapComesUp = true, alreadyOn 
     writeFileSync(nodePath.join(dir, name), `#!/usr/bin/env bash\n${body}\n`);
     chmodSync(nodePath.join(dir, name), 0o755);
   };
-  stub("sudo", `echo "$*" >>"${calls}"\n${swapComesUp ? `[ "$1" = swapon ] && echo "$2 file 10485756 0 -3" >>"${on}"` : ""}\nexit 0`);
+  const groups = nodePath.join(dir, "cgroup");
+  mkdirSync(groups);
+  if (memoryGroups) writeFileSync(nodePath.join(groups, "cgroup.subtree_control"), "cpuset cpu io memory pids\n");
+  // `sudo tee` really writes, into the stand-in for /sys/fs/cgroup.
+  const real = `case "$1" in mkdir) exec "$@" ;; tee) ${limitTaken ? 'exec "$@"' : "exit 1"} ;; esac`;
+  stub("sudo", `echo "$*" >>"${calls}"\n${real}\n${swapComesUp ? `[ "$1" = swapon ] && echo "$2 file 10485756 0 -3" >>"${on}"` : ""}\nexit 0`);
   stub("df", `echo "Filesystem 1024-blocks Used Available Capacity Mounted"; echo "/dev/root 1 1 ${freeGiB * 1024 * 1024} 1% /"`);
   stub("free", "echo stub-free");
   writeFileSync(nodePath.join(dir, "meminfo"), "MemTotal: 16384000 kB\nMemAvailable: 4096000 kB\nSwapTotal: 2048000 kB\nSwapFree: 1024000 kB\n");
   const result = spawnSync("bash", [BUILD_SCRIPT_FILE, ...args], {
     encoding: "utf8",
-    env: { ...process.env, PATH: `${dir}:${process.env.PATH}`, CI_MEMINFO: nodePath.join(dir, "meminfo"), CI_SWAPS: on },
+    env: { ...process.env, PATH: `${dir}:${process.env.PATH}`, CI_MEMINFO: nodePath.join(dir, "meminfo"), CI_SWAPS: on, CI_CGROUPS: groups },
     timeout: 30_000,
   });
-  return { status: result.status, out: result.stdout, err: result.stderr, calls: existsSync(calls) ? readFileSync(calls, "utf8") : "" };
+  const setting = (name: string) => {
+    const file = nodePath.join(groups, "waylode-build", name);
+    return existsSync(file) ? readFileSync(file, "utf8").trim() : null;
+  };
+  return { status: result.status, out: result.stdout, err: result.stderr, limit: setting("memory.max"), member: setting("cgroup.procs"), calls: existsSync(calls) ? readFileSync(calls, "utf8") : "" };
 }
 
 describe.skipIf(process.platform === "win32")("ci-linux-rust-build.sh", () => {
@@ -594,6 +603,26 @@ describe.skipIf(process.platform === "win32")("ci-linux-rust-build.sh", () => {
     expect(done.calls).toContain("swapon /swap-ci");
     expect(done.out).toBe("built\n");
     expect(done.err).toContain("::notice title=Linux build memory::exit 0; peak sampled: 12000 MiB of memory in use, 1000 MiB of swap in use");
+  });
+
+  it("holds the build to all of the memory but 3 GiB, which stays with the runner", () => {
+    const done = runBuild(["bash", "-c", "echo $PPID"]);
+    expect(done.status, done.err).toBe(0);
+    expect(done.limit).toBe("12928M");
+    // The build's parent is the script itself, so the build starts inside.
+    expect(done.member).toBe(done.out.trim());
+    expect(done.err).not.toContain("::warning");
+  });
+
+  it.each([{ memoryGroups: false }, { limitTaken: false }])("still builds, with a warning, where no limit can be set: %o", (runner) => {
+    const done = runBuild(["echo", "built"], runner);
+    expect(done.status, done.err).toBe(0);
+    expect(done.out).toBe("built\n");
+    expect(done.err).toContain("::warning title=Linux build memory::no memory limit could be set");
+  });
+
+  it("limits nothing when it only adds the swap", () => {
+    expect(runBuild([]).limit).toBeNull();
   });
 
   it("hands on the build's exit status, with the report", () => {

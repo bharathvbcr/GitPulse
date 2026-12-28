@@ -13,6 +13,13 @@
 # that built it next to the library itself lost their runner mid-build. So every
 # job builds the library's unit tests on their own first, with a swap file added.
 #
+# Swap alone was not enough. The build still took 15.1 to 15.5 GB of the 16, and
+# the runner's own agent had to share what was left: on 2026-12-27 six jobs
+# "lost communication with the server" in the step that makes it. So it also gets a
+# memory limit. Past it, the build's own pages go to swap, not the agent's.
+# Measured on a machine of that size: 2.2 GB always left instead of 0.35, for 302
+# seconds instead of 290.
+#
 # Exit status: the build's own. 1 also when the swap file cannot be added, so a
 # job never goes on to build without the room it asked for.
 set -euo pipefail
@@ -24,6 +31,10 @@ DISK_SPARE_GIB=10
 MEMINFO="${CI_MEMINFO:-/proc/meminfo}"
 SWAPS="${CI_SWAPS:-/proc/swaps}"
 SAMPLE_SECONDS=2
+CGROUPS="${CI_CGROUPS:-/sys/fs/cgroup}"
+BUILD_GROUP=waylode-build
+# Kept from the build, for the runner's agent and the rest of the system.
+KEEP_FREE_MIB=3072
 
 say() { printf '%s\n' "$*" >&2; }
 die() { say "::error title=Linux build memory::$*"; exit 1; }
@@ -48,6 +59,24 @@ add_swap() {
   sudo mkswap "$SWAP_FILE" >&2 || die "mkswap failed on $SWAP_FILE"
   sudo swapon "$SWAP_FILE" || die "swapon failed on $SWAP_FILE"
   swap_is_on || die "$SWAP_FILE is not listed as swap after swapon"
+}
+
+# Puts this script, and so the build it starts, in a control group with a memory
+# limit. A build without the limit usually still passes, so a runner that cannot
+# set one gets a warning on the run, not a failure.
+limit_memory() {
+  local group="$CGROUPS/$BUILD_GROUP" total_mib limit_mib
+  total_mib="$(awk '/^MemTotal:/ {print int($2 / 1024)}' "$MEMINFO")"
+  limit_mib=$((total_mib - KEEP_FREE_MIB))
+  if ((limit_mib > KEEP_FREE_MIB)) &&
+    grep -qw memory "$CGROUPS/cgroup.subtree_control" 2>/dev/null &&
+    sudo mkdir -p "$group" &&
+    echo "${limit_mib}M" | sudo tee "$group/memory.max" >/dev/null &&
+    echo "$$" | sudo tee "$group/cgroup.procs" >/dev/null; then
+    say "The build may use ${limit_mib} MiB of memory; the rest goes to swap."
+  else
+    say "::warning title=Linux build memory::no memory limit could be set, so the build can starve the runner"
+  fi
 }
 
 # "<memory in use> <swap in use>", in MiB.
@@ -78,6 +107,7 @@ free -m >&2
 df -h / >&2
 (($#)) || exit 0
 
+limit_memory
 peaks="$(mktemp)"
 # One reading before the build starts, so a short build has one too.
 read_peak "$peaks"
