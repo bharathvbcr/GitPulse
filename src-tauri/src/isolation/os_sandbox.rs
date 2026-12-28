@@ -516,7 +516,8 @@ fn plan_git_guard(spec: &IsolationSpawnSpec, writable: &[PathBuf]) -> Result<Git
 /// outside `repo_root` / `allow_write` / temp dirs, explicit `(deny file-write*
 /// file-write-unlink file-link file-clone ...)` over `.git` pointer files, `.git/hooks`,
 /// `.git/config`, `<git-common-dir>`, and `core.hooksPath`, `(deny file-read* ...)` over
-/// protected credential paths, and `(deny network*)` (covering both IP and AF_UNIX
+/// protected credential paths, `(deny job-creation)`, `(deny lsopen)` and
+/// `(deny appleevent-send)`, and `(deny network*)` (covering both IP and AF_UNIX
 /// sockets) under `DenyAll`.
 pub fn build_macos_sbpl_profile(spec: &IsolationSpawnSpec) -> Result<String, String> {
     let mut sbpl = String::new();
@@ -625,6 +626,14 @@ pub fn build_macos_sbpl_profile(spec: &IsolationSpawnSpec) -> Result<String, Str
     // `security find-generic-password -w` on a throwaway keychain: denying
     // `com.apple.securityd.xpc` or `com.apple.secd` alone did not block it.
     sbpl.push_str("(deny mach-lookup (global-name \"com.apple.SecurityServer\"))\n");
+
+    // The profile covers a session's own child processes. One that launchd,
+    // LaunchServices or another app starts for it is not a child, so the session
+    // may not ask for that. `open` fails here, for a web address too, so a tool
+    // that signs in through the browser has to print the address instead.
+    sbpl.push_str("(deny job-creation)\n");
+    sbpl.push_str("(deny lsopen)\n");
+    sbpl.push_str("(deny appleevent-send)\n");
 
     match spec.egress.mode {
         EgressMode::DenyAll => {
@@ -2480,6 +2489,120 @@ mod tests {
                 "{mode:?} profile must deny the Keychain daemon:\n{sbpl}"
             );
         }
+    }
+
+    /// What launchd, LaunchServices or another app starts for a session does not
+    /// carry the session's profile, so the session may not ask for it, whatever
+    /// its network rules are.
+    #[test]
+    fn macos_profile_keeps_programs_a_session_starts_inside_the_profile() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut spec = sample_spec(
+            tmp.path(),
+            &tmp.path().join(".git"),
+            &tmp.path().join(".ssh"),
+        );
+        spec.egress_proxy_addr = Some("127.0.0.1:49876".into());
+        for mode in [EgressMode::Open, EgressMode::Allowlist, EgressMode::DenyAll] {
+            spec.egress.mode = mode;
+            let sbpl = build_macos_sbpl_profile(&spec).unwrap();
+            for operation in ["job-creation", "lsopen", "appleevent-send"] {
+                assert!(
+                    sbpl.lines()
+                        .any(|line| line == format!("(deny {operation})")),
+                    "{mode:?} profile must deny {operation}:\n{sbpl}"
+                );
+                assert!(
+                    !sbpl.contains(&format!("(allow {operation}")),
+                    "{mode:?} profile allows {operation} again:\n{sbpl}"
+                );
+            }
+        }
+    }
+
+    /// The same through the real Seatbelt, with an app that only writes a file.
+    /// Where an app cannot be opened at all, as without a login session, it says
+    /// so: a refusal there would prove nothing.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn a_real_seatbelt_session_cannot_open_an_app() {
+        use crate::engine::process::capture_command;
+        use crate::test_support::env::wait_until;
+        use std::os::unix::fs::PermissionsExt as _;
+        use std::time::Duration;
+
+        const LSREGISTER: &str = "/System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister";
+        const LIMIT: Duration = Duration::from_secs(20);
+
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().canonicalize().unwrap();
+        let repo = root.join("repo");
+        std::fs::create_dir_all(&repo).unwrap();
+        let started = root.join("started");
+        let app = root.join("Probe.app");
+        let program = app.join("Contents/MacOS/probe");
+        std::fs::create_dir_all(app.join("Contents/MacOS")).unwrap();
+        std::fs::write(
+            app.join("Contents/Info.plist"),
+            format!(
+                "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<plist version=\"1.0\"><dict>\
+                 <key>CFBundleIdentifier</key><string>invalid.waylode.test.probe-{}</string>\
+                 <key>CFBundleExecutable</key><string>probe</string>\
+                 <key>CFBundlePackageType</key><string>APPL</string>\
+                 <key>LSBackgroundOnly</key><true/></dict></plist>\n",
+                std::process::id()
+            ),
+        )
+        .unwrap();
+        std::fs::write(
+            &program,
+            format!("#!/bin/sh\n: > '{}'\n", started.display()),
+        )
+        .unwrap();
+        std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let app = app.to_string_lossy().into_owned();
+        let mut spec = sample_spec(&repo, &repo.join(".git"), &root.join("ssh"));
+        spec.egress.mode = EgressMode::DenyAll;
+        let wrapped = wrap_command(
+            "/usr/bin/open",
+            &["-g".into(), "-n".into(), app.clone()],
+            &spec,
+        )
+        .unwrap();
+        let run = |args: &[String]| {
+            let args: Vec<&str> = args.iter().map(String::as_str).collect();
+            capture_command(&wrapped.program, &args, None, LIMIT, &[])
+        };
+
+        // First the same profile without the rule, to know that the rule is what refuses.
+        let mut without_rule = wrapped.args.clone();
+        without_rule[1] = without_rule[1].replace("(deny lsopen)\n", "");
+        let control = run(&without_rule);
+        let opens = control.as_ref().is_ok_and(|output| output.success)
+            && wait_until(LIMIT, || started.exists());
+        let refused = opens.then(|| {
+            std::fs::remove_file(&started).unwrap();
+            let output = run(&wrapped.args);
+            let ran = wait_until(Duration::from_secs(3), || started.exists());
+            (output, ran)
+        });
+        // LaunchServices remembers an app it was shown; it should not keep this one.
+        let _ = capture_command(LSREGISTER, &["-u", &app], None, LIMIT, &[]);
+
+        let Some((output, ran)) = refused else {
+            eprintln!(
+                "NOT CHECKED: this machine opens no app, so whether a contained session can was not tested ({})",
+                match control {
+                    Ok(output) => output.stderr_text(),
+                    Err(error) => error.message().to_owned(),
+                }
+            );
+            return;
+        };
+        let output = output.unwrap_or_else(|error| panic!("{}", error.message()));
+        assert!(!output.success, "open must be refused");
+        assert!(!ran, "the app must not start: {}", output.stderr_text());
     }
 
     #[cfg(target_os = "macos")]
