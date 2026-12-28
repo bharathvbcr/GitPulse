@@ -156,7 +156,7 @@ describe("installAgentStartNotices", () => {
     ]);
     vi.mocked(toastStore.warning).mockClear();
     const emit = (payload: unknown) => handlers.get("agent-start-beyond-caller")?.({ payload });
-    emit({ caller_mode: "inspect", agent: "claude", mode: "preapproved" });
+    emit({ caller_mode: "inspect", caller_known: true, agent: "claude", mode: "preapproved" });
     expect(toastStore.warning).toHaveBeenCalledWith(
       "An agent in Plan only started Claude in Pre-approved, which can do more.",
     );
@@ -164,6 +164,11 @@ describe("installAgentStartNotices", () => {
       emit(bad);
     }
     expect(toastStore.warning).toHaveBeenCalledTimes(1);
+    // A caller Waylode cannot place is never said to be in the mode it counts as.
+    emit({ caller_mode: "ask", caller_known: false, agent: "claude", mode: "preapproved" });
+    expect(toastStore.warning).toHaveBeenLastCalledWith(
+      "An agent whose permissions Waylode doesn't know started Claude in Pre-approved.",
+    );
     stop();
     expect(unlisten).toHaveBeenCalledTimes(2);
   });

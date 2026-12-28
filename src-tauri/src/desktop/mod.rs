@@ -3152,14 +3152,17 @@ mod tests {
         assert_eq!(told.len(), 1);
         assert_eq!(told[0]["caller_mode"], "inspect");
         assert_eq!(told[0]["mode"], "preapproved");
+        assert_eq!(told[0]["caller_known"], true);
 
-        // A caller nobody can vouch for starts it too, and nobody is told.
+        // A caller nobody can vouch for starts it too, and the person is told.
         let wrong = "0".repeat(bench.token.len());
         for caller in [None, Some((bench.session, wrong.as_str()))] {
             let started = bench.ask(Some("terminal"), "kickoff:edit", caller).unwrap();
-            assert!(started.get("warnings").is_none(), "{started}");
+            assert!(started["warnings"][0].as_str().is_some(), "{started}");
             let (kickoffs, told) = bench.drained();
-            assert_eq!((kickoffs.len(), told.len()), (1, 0));
+            assert_eq!((kickoffs.len(), told.len()), (1, 1));
+            assert_eq!(told[0]["caller_known"], false);
+            assert_eq!(told[0]["mode"], "preapproved");
         }
     }
 

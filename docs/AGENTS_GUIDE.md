@@ -219,7 +219,8 @@ Two agents editing one file in different worktrees is the case Waylode warns abo
    `waylode_kickoff_agent` registers a subtask's file claims before any edit and posts a handoff thread for a `claude`, `agy` or `codex` lane; with its `spawn` argument it also starts the lane in a Waylode terminal, and without `spawn` it starts no agent.
 
    An agent can start another one, this way or with `waylode_terminal_spawn`, that may do more than it can. Waylode then
-   tells you, and names both permission modes. **Settings → Agents → Hold agents that agents start to the same
+   tells you, and names both permission modes. It also tells you when an agent whose mode it does not know starts one in
+   more than `ask`. **Settings → Agents → Hold agents that agents start to the same
    permissions** (`"agent_starts": {"hold_to_caller": true}` in `tools.json`, off by default) refuses it instead, before a
    worktree or a claim is made, with a reason that starts with `kickoff_permission_denied` and names the most the agent
    may ask for. A start that names no mode then gets the most it may have, up to its usual default. An agent Waylode

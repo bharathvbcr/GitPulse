@@ -225,7 +225,8 @@ flowchart TD
     one in the app. No MCP tool, daemon method or `wl` command starts, verifies,
     promotes, cancels or records a run of a race, whatever consent the call claims.
   - **Agents that start agents.** By default an agent can start another one that
-    may do more than it can, and you are told. **Hold agents that agents start to
+    may do more than it can, and you are told, also when Waylode does not know the
+    permission mode of the one that asked, which then counts as `ask`. **Hold agents that agents start to
     the same permissions** refuses it. It compares permission modes, not what an
     agent does: a command typed into a plain child shell is judged by the command
     check alone, and an agent that writes `tools.json` can change the setting, as
