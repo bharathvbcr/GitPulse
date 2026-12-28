@@ -152,10 +152,14 @@ function newKey(): string {
 /** Starting an agent in a new thread, without sending it anything yet. */
 export interface StartThreadOptions {
   target: { kind: "local"; repoPath: string } | { kind: "ssh"; host: string; dir: string };
-  /** The agent runtime; Claude Code when absent. Codex and ACP run locally only. */
+  /** The agent runtime; Claude Code when absent. */
   backend?: MaviBackend;
   /** The custom launcher an `acp` thread runs. */
   launcherId?: string | null;
+  /** Opt-in: deliver this Mac's saved Claude sign-in token to an SSH Claude agent. */
+  useMacSignin?: boolean;
+  /** Named Mac sign-in account to deliver, or null/omitted for the default saved token. */
+  macSigninAccount?: string | null;
   mode: MaviModeId;
   acknowledged?: boolean;
   model?: string;
@@ -992,6 +996,10 @@ class MaviStore {
     const backend = options.backend ?? "claude";
     if (backend !== "claude") request.backend = backend;
     if (backend === "acp" && options.launcherId) request.launcherId = options.launcherId;
+    if (options.target.kind === "ssh" && backend === "claude" && options.useMacSignin) {
+      request.useMacSignin = true;
+      if (options.macSigninAccount) request.macSigninAccount = options.macSigninAccount;
+    }
     // The key exists before the agent does: the host names the agent's tabs by it.
     const threadKey = newKey();
     request.threadKey = threadKey;

@@ -23,6 +23,7 @@
   import TriangleAlert from "@lucide/svelte/icons/triangle-alert";
   import LoaderCircle from "@lucide/svelte/icons/loader-circle";
   import ExternalLink from "@lucide/svelte/icons/external-link";
+  import Eye from "@lucide/svelte/icons/eye";
   import GitCompareArrows from "@lucide/svelte/icons/git-compare-arrows";
   import Pencil from "@lucide/svelte/icons/pencil";
   import PanelRightClose from "@lucide/svelte/icons/panel-right-close";
@@ -38,14 +39,17 @@
   let {
     thread,
     root,
+    remoteTarget = null,
     threadKey = null,
     sessionId,
     focus = $bindable(null),
     turn = $bindable(null),
     onHide,
+    onPreviewRemote,
   }: {
     thread: ThreadState;
     root: string | null;
+    remoteTarget?: { readonly host: string; readonly dir: string } | null;
     /** The thread shown, so review comments made in Diff can come back to it. */
     threadKey?: string | null;
     sessionId: string | null;
@@ -54,6 +58,7 @@
     /** The turn shown; null follows the newest turn that changed anything. */
     turn?: number | null;
     onHide: () => void;
+    onPreviewRemote?: (path: string) => void;
   } = $props();
 
   let wholeThread = $state(false);
@@ -319,6 +324,19 @@
                     onclick={() => void openChangeInEditor(change)}
                   >
                     <Pencil size={11} aria-hidden="true" /> Open in editor
+                  </button>
+                </div>
+              {:else if remoteTarget && onPreviewRemote}
+                <div class="mt-2.5 flex flex-wrap items-center gap-1.5">
+                  <button
+                    type="button"
+                    class="gp-btn"
+                    data-variant="ghost"
+                    data-size="sm"
+                    data-testid="mavi-change-preview-remote"
+                    onclick={() => onPreviewRemote(change.path)}
+                  >
+                    <Eye size={11} aria-hidden="true" /> Preview remote file
                   </button>
                 </div>
               {/if}

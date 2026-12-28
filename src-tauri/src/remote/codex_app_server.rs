@@ -142,6 +142,11 @@ pub struct CodexLaunchConfig {
     /// Name the person as the reviewer of approvals. Otherwise Codex's own
     /// configuration picks, which may be its classifier.
     pub person_reviews: bool,
+    /// When true, `program` is `ssh` wrapping a remote `codex app-server`: skip
+    /// local `current_dir` and confine the child environment via
+    /// `mavi::ssh::confine_env` as the final step so no local secrets leak over
+    /// `SendEnv`.
+    pub confine_ssh_env: bool,
 }
 
 impl CodexLaunchConfig {
@@ -157,6 +162,7 @@ impl CodexLaunchConfig {
             env_remove: Vec::new(),
             developer_instructions: None,
             person_reviews: true,
+            confine_ssh_env: false,
         }
     }
 }
@@ -363,10 +369,12 @@ impl CodexAppServerClient {
     pub(super) fn launch_command(config: &CodexLaunchConfig) -> Command {
         let mut cmd = Command::new(&config.program);
         cmd.args(&config.args)
-            .current_dir(&config.cwd)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::null());
+        if !config.confine_ssh_env {
+            cmd.current_dir(&config.cwd);
+        }
         crate::engine::process::look_on_path_alone(&mut cmd);
         for name in &config.env_remove {
             cmd.env_remove(name);
@@ -374,8 +382,13 @@ impl CodexAppServerClient {
         for (name, value) in &config.env {
             cmd.env(name, value);
         }
-        // Last: it puts the lease links in front of the PATH set above.
-        crate::sysload::lease::apply_agent_launch_env(&mut cmd);
+        if config.confine_ssh_env {
+            #[cfg(feature = "gui")]
+            crate::mavi::ssh::confine_env(&mut cmd);
+        } else {
+            // Last: it puts the lease links in front of the PATH set above.
+            crate::sysload::lease::apply_agent_launch_env(&mut cmd);
+        }
         cmd
     }
 

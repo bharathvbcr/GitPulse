@@ -49,6 +49,7 @@
     triggerOptionId,
     type AgentModelOption,
     type MaviAgentKind,
+    type RepoFileTarget,
     type SlashCommandItem,
     type TriggerKind,
   } from "../../mavi/composerTriggers";
@@ -79,6 +80,7 @@
     sendKey = "enter",
     textSize = "md",
     repoPath = null,
+    fileTarget = null,
     commandRoot = null,
     listedCommands = null,
     touchedFiles = [],
@@ -124,6 +126,8 @@
     sendKey?: "enter" | "mod_enter";
     textSize?: "sm" | "md" | "lg";
     repoPath?: string | null;
+    /** Explicit local or SSH target for `@` file mentions. Overrides `repoPath` when set. */
+    fileTarget?: RepoFileTarget | null;
     /** The checkout whose Claude Code commands and skills `/` offers; null when the agent cannot run them or it is not on this computer. */
     commandRoot?: string | null;
     /** What the running agent said it offers. */
@@ -185,9 +189,21 @@
   let filesError = $state<string | null>(null);
   let modelsRequested = false;
 
+  const remoteListingCache = new Map<string, readonly string[]>();
+
   const repoFileLoader = createRepoFileTriggerLoader({
     list: listRepoFiles,
     peek: peekRepoListing,
+    listRemote: async (host, dir, options) => {
+      const key = `${host}:${dir}`;
+      if (!options?.force && remoteListingCache.has(key)) {
+        return remoteListingCache.get(key) ?? [];
+      }
+      const res = await maviClient.listRemoteFiles(host, dir);
+      remoteListingCache.set(key, res.files);
+      return res.files;
+    },
+    peekRemote: (host, dir) => remoteListingCache.get(`${host}:${dir}`) ?? null,
     describeError: (err) => describeError(err, "files"),
     onChange: (state) => {
       repoFiles = state.files;
@@ -195,6 +211,8 @@
       filesError = state.error;
     },
   });
+
+  let effectiveFileTarget = $derived<RepoFileTarget | string | null>(fileTarget ?? repoPath);
 
   let projectCommands = $state<readonly MaviProjectCommand[]>([]);
   let projectCommandsError = $state<string | null>(null);
@@ -294,9 +312,9 @@
   });
 
   $effect(() => {
-    repoFileLoader.syncRepo(repoPath);
+    repoFileLoader.syncRepo(effectiveFileTarget);
     if (activeTrigger?.kind === "@") {
-      repoFileLoader.ensure(repoPath);
+      repoFileLoader.ensure(effectiveFileTarget);
     }
   });
 
@@ -314,7 +332,7 @@
   });
 
   function handleRetryFiles() {
-    repoFileLoader.retry(repoPath);
+    repoFileLoader.retry(effectiveFileTarget);
   }
 
   function handleRetryModels() {

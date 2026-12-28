@@ -86,6 +86,7 @@ pub enum MaviBackend {
     Claude,
     Codex,
     Acp,
+    Manvi,
 }
 
 impl From<MaviBackend> for DelegateBackend {
@@ -93,7 +94,7 @@ impl From<MaviBackend> for DelegateBackend {
         match backend {
             MaviBackend::Claude => Self::Claude,
             MaviBackend::Codex => Self::Codex,
-            MaviBackend::Acp => Self::Acp,
+            MaviBackend::Acp | MaviBackend::Manvi => Self::Acp,
         }
     }
 }
@@ -1297,6 +1298,36 @@ impl Session {
         let (session, msg_tx) = Self::new_backend_session(
             id,
             MaviBackend::Acp,
+            target,
+            mode,
+            model.clone(),
+            emit,
+            None,
+            ctrl_tx,
+            ties,
+        )?;
+        super::codex::spawn_acp_driver(config, cwd, model, guidance, msg_tx, ctrl_rx)?;
+        Ok(session)
+    }
+
+    /// Starts a Mavi session backed by Manvi's ACP stdio transport (`MaviBackend::Manvi`).
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn spawn_manvi(
+        id: String,
+        target: MaviTarget,
+        mode: String,
+        model: Option<String>,
+        config: crate::acp::AcpLaunchConfig,
+        cwd: String,
+        guidance: Option<String>,
+        emit: Emit,
+        ties: ThreadTies,
+    ) -> Result<Arc<Session>, String> {
+        let (ctrl_tx, ctrl_rx) =
+            tokio::sync::mpsc::unbounded_channel::<super::codex::BackendControl>();
+        let (session, msg_tx) = Self::new_backend_session(
+            id,
+            MaviBackend::Manvi,
             target,
             mode,
             model.clone(),

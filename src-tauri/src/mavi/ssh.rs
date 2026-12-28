@@ -248,17 +248,118 @@ pub(crate) fn remote_agent_command(
     agent: &RemoteAgent<'_>,
     announce: bool,
 ) -> String {
+    remote_agent_command_with_signin(dir, program, args, agent, announce, None)
+}
+
+/// Same as [`remote_agent_command`], optionally waiting on a `0600` named pipe
+/// under `~/.waylode-mavi/` for a Mac sign-in token delivered on stdin by
+/// [`deliver_mac_signin_token`].
+pub(crate) fn remote_agent_command_with_signin(
+    dir: &str,
+    program: &str,
+    args: &[String],
+    agent: &RemoteAgent<'_>,
+    announce: bool,
+    signin_fifo: Option<&str>,
+) -> String {
     let up = if announce {
         format!(r"printf '\n%s\n' {REMOTE_UP_MARK}; ")
     } else {
         String::new()
     };
+    let signin = signin_fifo
+        .map(mac_signin_before_script)
+        .unwrap_or_default();
     let before = format!(
-        r#"{AGENT_RECORDS}mavi_conv={}; mavi_owner={}; mavi_sweep; [ -z "$mavi_left" ] || {{ echo "The agent that was working in this conversation is still running on this host and could not be stopped, so no second one was started." >&2; exit {EXIT_AGENT_LEFT}; }}; [ -z "$mavi_unsure" ] || echo "Waylode could not tell whether an earlier agent of this conversation is still running on this host." >&2; ( umask 077; mkdir -p "$mavi_d" && chmod 700 "$mavi_d" && mavi_i=$(mavi_id "$$"); printf '%s %s %s %s\n' "$$" "$mavi_owner" "$mavi_node" "${{mavi_i:-unknown}}" >"$mavi_d/.$$" && mv -f "$mavi_d/.$$" "$mavi_d/$mavi_conv.agent" ) 2>/dev/null || echo "Waylode could not record this agent on the host, so it cannot end it if the connection drops." >&2; {up}"#,
+        r#"{AGENT_RECORDS}mavi_conv={}; mavi_owner={}; mavi_sweep; [ -z "$mavi_left" ] || {{ echo "The agent that was working in this conversation is still running on this host and could not be stopped, so no second one was started." >&2; exit {EXIT_AGENT_LEFT}; }}; [ -z "$mavi_unsure" ] || echo "Waylode could not tell whether an earlier agent of this conversation is still running on this host." >&2; ( umask 077; mkdir -p "$mavi_d" && chmod 700 "$mavi_d" && mavi_i=$(mavi_id "$$"); printf '%s %s %s %s\n' "$$" "$mavi_owner" "$mavi_node" "${{mavi_i:-unknown}}" >"$mavi_d/.$$" && mv -f "$mavi_d/.$$" "$mavi_d/$mavi_conv.agent" ) 2>/dev/null || echo "Waylode could not record this agent on the host, so it cannot end it if the connection drops." >&2; {signin}{up}"#,
         quote(agent.conversation),
         quote(agent.owner),
     );
     in_sh(&remote_script(dir, &before, program, args))
+}
+
+/// Name of the short-lived `0600` FIFO inside `~/.waylode-mavi/` used to pass
+/// a Mac sign-in token without ever placing it on argv or in a regular file.
+pub(crate) fn mac_signin_fifo_name(nonce: &str) -> String {
+    format!("signin-{nonce}.fifo")
+}
+
+/// POSIX snippet that creates a `0600` named pipe under `$HOME/.waylode-mavi/`,
+/// reads one line into `CLAUDE_CODE_OAUTH_TOKEN`, removes the pipe immediately,
+/// and enables `CLAUDE_CODE_SUBPROCESS_ENV_SCRUB=1`.
+pub(crate) fn mac_signin_before_script(fifo_name: &str) -> String {
+    let env_name = crate::runner::mac_signin::TOKEN_ENV;
+    format!(
+        r#"umask 077; mkdir -p "$mavi_d" && chmod 700 "$mavi_d" || exit 92; mavi_fifo="$mavi_d"/{}; rm -f -- "$mavi_fifo"; mkfifo -m 600 "$mavi_fifo" || exit 92; trap 'rm -f -- "$mavi_fifo"' EXIT; unset {env_name}; IFS= read -r {env_name} <"$mavi_fifo" || {{ rm -f -- "$mavi_fifo"; exit 92; }}; rm -f -- "$mavi_fifo"; trap - EXIT; [ -n "${{{env_name}:-}}" ] || exit 92; export {env_name}; CLAUDE_CODE_SUBPROCESS_ENV_SCRUB=1; export CLAUDE_CODE_SUBPROCESS_ENV_SCRUB; "#,
+        quote(fifo_name),
+    )
+}
+
+/// Remote command that waits briefly for the `0600` FIFO to appear, verifies
+/// `[ -p "$mavi_fifo" ]` (never writing a regular file), and streams stdin to it.
+pub(crate) fn mac_signin_delivery_command(fifo_name: &str) -> String {
+    in_sh(&format!(
+        r#"mavi_fifo="$HOME/.waylode-mavi"/{}; mavi_k=0; while [ "$mavi_k" -lt 80 ] && [ ! -p "$mavi_fifo" ]; do sleep 0.1 2>/dev/null || sleep 1; mavi_k=$((mavi_k+1)); done; [ -p "$mavi_fifo" ] || exit 92; cat >"$mavi_fifo""#,
+        quote(fifo_name),
+    ))
+}
+
+/// Delivers `token` to `fifo_name` on `host` strictly over stdin of a confined
+/// batch `ssh` call. Never places the token in argv, scripts, or environment.
+pub(crate) fn deliver_mac_signin_token(
+    host: &str,
+    fifo_name: &str,
+    token: &crate::runner::mac_signin::Token,
+) -> Result<(), String> {
+    deliver_mac_signin_token_with(&ssh_program()?, host, fifo_name, token)
+}
+
+pub(crate) fn deliver_mac_signin_token_with(
+    program: &str,
+    host: &str,
+    fifo_name: &str,
+    token: &crate::runner::mac_signin::Token,
+) -> Result<(), String> {
+    use crate::engine::process::{self, Incomplete};
+    if !valid_host(host) {
+        return Err("That is not a host name ssh accepts here.".into());
+    }
+    let remote = mac_signin_delivery_command(fifo_name);
+    let args = ssh_args(host, &remote);
+    let refs: Vec<&str> = args.iter().map(String::as_str).collect();
+    let path_var = std::env::var_os("PATH");
+    let home = std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE"));
+    let mut cmd = process::build_capture_command(
+        program,
+        &refs,
+        None,
+        &[],
+        path_var.as_deref(),
+        home.as_deref(),
+    );
+    confine_env(&mut cmd);
+    let mut payload = zeroize::Zeroizing::new(Vec::with_capacity(token.expose().len() + 1));
+    payload.extend_from_slice(token.expose().as_bytes());
+    payload.push(b'\n');
+    let run = process::run_bounded_capped(
+        cmd,
+        "ssh",
+        Duration::from_secs(20),
+        Some(payload.as_slice()),
+        4096,
+    )
+    .map_err(|e| e.message().to_string())?;
+    if matches!(run.incomplete, Some(Incomplete::Deadline { .. })) {
+        return Err("Timed out delivering Mac sign-in token to the remote host.".into());
+    }
+    if run.success {
+        return Ok(());
+    }
+    let stderr = String::from_utf8_lossy(&run.stderr);
+    if run.status_code == 255 {
+        return Err(classify_probe(Some(255), "", &stderr).1);
+    }
+    Err("The remote host did not accept the Mac sign-in token.".into())
 }
 
 /// Printed by [`remote_end_command`] when the attachments could not be removed.
@@ -355,6 +456,144 @@ pub(crate) fn remote_diff_command(dir: &str, path: &str) -> String {
         quoted_dir(dir),
         quote(path)
     ))
+}
+
+/// Maximum number of paths returned by [`list_remote_files`].
+pub(crate) const MAX_REMOTE_FILE_LIST_PATHS: usize = 10_000;
+/// Maximum raw stdout bytes read by [`list_remote_files`] (512 KiB).
+pub(crate) const MAX_REMOTE_FILE_LIST_BYTES: usize = 512 * 1024;
+/// Maximum raw file bytes read by [`read_remote_file`] (256 KiB).
+pub(crate) const MAX_REMOTE_FILE_READ_BYTES: usize = 256 * 1024;
+
+/// Bounded list of remote repository files for SSH `@` mentions.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MaviRemoteFileList {
+    pub files: Vec<String>,
+    pub truncated: bool,
+    pub total: usize,
+}
+
+/// Bounded, secret-redacted remote file preview for SSH threads.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MaviRemoteFileRead {
+    pub path: String,
+    pub content: String,
+    pub truncated: bool,
+    pub size_bytes: usize,
+}
+
+/// Remote command that lists files inside the repository top level (or `dir`
+/// when outside Git), NUL-separated, skipping `.git/`.
+pub(crate) fn remote_list_files_command(dir: &str) -> String {
+    in_sh(&format!(
+        r#"cd {} || exit 97; {REMOTE_PATH_PREFIX}; LC_ALL=C; export LC_ALL; if top=$(git rev-parse --show-toplevel 2>/dev/null); then cd "$top" || exit 97; git --no-optional-locks ls-files --cached --others --exclude-standard -z 2>/dev/null; else top=$(pwd -P) || exit 97; cd "$top" || exit 97; find . -maxdepth 8 -type f ! -path '*/.git/*' -print0 2>/dev/null; fi"#,
+        quoted_dir(dir),
+    ))
+}
+
+/// Parses NUL-separated paths from [`remote_list_files_command`] into a bounded
+/// [`MaviRemoteFileList`]. Pure.
+pub(crate) fn parse_remote_file_list(bytes: &[u8], cut: bool) -> MaviRemoteFileList {
+    let mut files = Vec::new();
+    let mut truncated = cut;
+    let mut total = 0usize;
+    for chunk in bytes.split(|&b| b == 0) {
+        if chunk.is_empty() {
+            continue;
+        }
+        let raw = String::from_utf8_lossy(chunk);
+        let rel = raw.strip_prefix("./").unwrap_or(&raw);
+        if rel.is_empty() || rel.starts_with('/') || !valid_remote_path(rel) {
+            continue;
+        }
+        total += 1;
+        if files.len() < MAX_REMOTE_FILE_LIST_PATHS {
+            files.push(rel.to_owned());
+        } else {
+            truncated = true;
+        }
+    }
+    files.sort();
+    files.dedup();
+    MaviRemoteFileList {
+        files,
+        truncated,
+        total,
+    }
+}
+
+/// Lists files in `dir` on `host`, bounded to [`MAX_REMOTE_FILE_LIST_PATHS`]
+/// paths and [`MAX_REMOTE_FILE_LIST_BYTES`] bytes.
+pub(crate) fn list_remote_files(host: &str, dir: &str) -> Result<MaviRemoteFileList, String> {
+    if !valid_host(host) {
+        return Err("That is not a host name ssh accepts here.".into());
+    }
+    if !valid_remote_dir(dir) {
+        return Err("Give the remote directory as an absolute or ~/ path.".into());
+    }
+    let (ok, bytes, cut) = run_remote(
+        host,
+        &remote_list_files_command(dir),
+        Duration::from_secs(20),
+        MAX_REMOTE_FILE_LIST_BYTES,
+    )?;
+    if !ok && bytes.is_empty() {
+        return Err("Couldn't list files on the remote host.".into());
+    }
+    Ok(parse_remote_file_list(&bytes, cut))
+}
+
+/// Remote command that reads at most [`MAX_REMOTE_FILE_READ_BYTES`] + 1 bytes
+/// of one regular file inside the repository top level (or `dir` outside Git),
+/// refusing any path or symlink escaping the top level (exit 95) or non-regular
+/// files (exit 96).
+pub(crate) fn remote_read_file_command(dir: &str, path: &str) -> String {
+    let cap = MAX_REMOTE_FILE_READ_BYTES + 1;
+    in_sh(&format!(
+        r#"cd {} || exit 97; {REMOTE_PATH_PREFIX}; LC_ALL=C; export LC_ALL; if top=$(git rev-parse --show-toplevel 2>/dev/null); then :; else top=$(pwd -P) || exit 97; fi; p={}; case "$p" in /*) case "$p" in "$top"/*) p=${{p#"$top"/}} ;; *) exit 95 ;; esac ;; esac; cd "$top" || exit 97; if d=$(cd -P -- "$(dirname -- "$p")" 2>/dev/null && pwd -P); then case "$d/" in "$top"/*) ;; *) exit 95 ;; esac; else exit 95; fi; [ ! -L "$p" ] && [ -f "$p" ] || exit 96; head -c {cap} -- "$p""#,
+        quoted_dir(dir),
+        quote(path),
+    ))
+}
+
+/// Reads a bounded, secret-redacted preview of `path` inside `dir` on `host`.
+pub(crate) fn read_remote_file(
+    host: &str,
+    dir: &str,
+    path: &str,
+) -> Result<MaviRemoteFileRead, String> {
+    if !valid_host(host) {
+        return Err("That is not a host name ssh accepts here.".into());
+    }
+    if !valid_remote_dir(dir) {
+        return Err("Give the remote directory as an absolute or ~/ path.".into());
+    }
+    if !valid_remote_path(path) {
+        return Err("That path is not inside the remote repository.".into());
+    }
+    let (ok, mut bytes, cut) = run_remote(
+        host,
+        &remote_read_file_command(dir, path),
+        Duration::from_secs(20),
+        MAX_REMOTE_FILE_READ_BYTES + 1,
+    )?;
+    if !ok && bytes.is_empty() {
+        return Err("Couldn't read that file from the remote host.".into());
+    }
+    let truncated = cut || bytes.len() > MAX_REMOTE_FILE_READ_BYTES;
+    if bytes.len() > MAX_REMOTE_FILE_READ_BYTES {
+        bytes.truncate(MAX_REMOTE_FILE_READ_BYTES);
+    }
+    let size_bytes = bytes.len();
+    let content = crate::ledger::redact::vendor_text(&String::from_utf8_lossy(&bytes));
+    Ok(MaviRemoteFileRead {
+        path: path.to_owned(),
+        content,
+        truncated,
+        size_bytes,
+    })
 }
 
 /// Whether `path` may be asked of the host as a file in a thread's repository:
@@ -771,13 +1010,219 @@ fn write_remote(host: &str, remote: &str, input: &[u8]) -> Result<String, String
         .collect())
 }
 
-/// The full ssh argument list for running `remote` on `host`.
-pub(crate) fn ssh_args(host: &str, remote: &str) -> Vec<String> {
+/// Waylode-managed `known_hosts` file for explicitly confirmed Mavi SSH hosts.
+pub(crate) fn mavi_known_hosts_path() -> Option<std::path::PathBuf> {
+    crate::path_layout::state_dir().map(|dir| dir.join("mavi-known_hosts"))
+}
+
+/// The full ssh argument list for running `remote` on `host`, optionally
+/// including a Waylode-managed pinned `known_hosts` file alongside
+/// `StrictHostKeyChecking=yes` and all other hardened [`SSH_OPTIONS`].
+pub(crate) fn ssh_args_with_known_hosts(
+    host: &str,
+    remote: &str,
+    known_hosts: Option<&Path>,
+) -> Vec<String> {
     let mut args: Vec<String> = SSH_OPTIONS.iter().map(|s| (*s).to_owned()).collect();
+    if let Some(path) = known_hosts {
+        let path_str = path.to_string_lossy();
+        if !path_str.is_empty()
+            && !path_str.contains('"')
+            && !path_str.chars().any(char::is_control)
+        {
+            args.push("-o".into());
+            args.push(format!(
+                "UserKnownHostsFile=\"{path_str}\" ~/.ssh/known_hosts ~/.ssh/known_hosts2"
+            ));
+        }
+    }
     args.push("--".into());
     args.push(host.to_owned());
     args.push(remote.to_owned());
     args
+}
+
+/// The full ssh argument list for running `remote` on `host`.
+pub(crate) fn ssh_args(host: &str, remote: &str) -> Vec<String> {
+    let pinned = mavi_known_hosts_path().filter(|p| p.is_file());
+    ssh_args_with_known_hosts(host, remote, pinned.as_deref())
+}
+
+/// Result of scanning or pinning an SSH host key for Mavi onboarding.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MaviHostKeyTrustResult {
+    pub host: String,
+    pub host_entry: String,
+    pub key_type: String,
+    pub fingerprint: String,
+    pub pinned: bool,
+}
+
+/// Scans `host`'s SSH host key via [`crate::runner::hostkey::scan`]. When
+/// `expected_fingerprint` is `None`, returns the scanned `SHA256:` fingerprint
+/// without writing anything so the UI can ask for explicit user confirmation.
+/// When `expected_fingerprint` is `Some(fp)`, verifies an exact match and pins
+/// the key into Waylode's managed `mavi-known_hosts` file (`0600`).
+pub(crate) fn trust_ssh_host(
+    host: &str,
+    expected_fingerprint: Option<&str>,
+) -> Result<MaviHostKeyTrustResult, String> {
+    let ssh = std::path::PathBuf::from(ssh_program()?);
+    let known_hosts = mavi_known_hosts_path().ok_or_else(|| {
+        "Cannot resolve Waylode's state folder for pinned SSH host keys.".to_string()
+    })?;
+    trust_ssh_host_with(&ssh, &known_hosts, host, expected_fingerprint)
+}
+
+pub(crate) fn trust_ssh_host_with(
+    ssh_path: &Path,
+    known_hosts_path: &Path,
+    host: &str,
+    expected_fingerprint: Option<&str>,
+) -> Result<MaviHostKeyTrustResult, String> {
+    use crate::engine::process;
+    if !valid_host(host) {
+        return Err("That is not a host name ssh accepts here.".into());
+    }
+    let path_var = std::env::var_os("PATH");
+    let home = std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE"));
+    let mut cfg_cmd = process::build_capture_command(
+        &ssh_path.to_string_lossy(),
+        &["-G", "--", host],
+        None,
+        &[],
+        path_var.as_deref(),
+        home.as_deref(),
+    );
+    confine_env(&mut cfg_cmd);
+    let config_stdout = process::run_bounded_capped(
+        cfg_cmd,
+        "ssh",
+        Duration::from_secs(10),
+        None,
+        MAX_PROBE_OUTPUT,
+    )
+    .ok()
+    .filter(|r| r.success)
+    .map(|r| r.stdout)
+    .unwrap_or_default();
+
+    let values = crate::runner::ssh::config_values(&config_stdout);
+    let resolved_host = values
+        .get("hostname")
+        .filter(|h| !h.is_empty())
+        .cloned()
+        .unwrap_or_else(|| host.to_owned());
+    let port = values
+        .get("port")
+        .filter(|p| !p.is_empty())
+        .cloned()
+        .unwrap_or_else(|| "22".to_owned());
+
+    let host_entry =
+        crate::runner::hostkey::known_hosts_name(&config_stdout, &resolved_host, &port)
+            .map_err(|e| e.message)?;
+    let env = crate::runner::ssh::SshEnv {
+        ssh: ssh_path.to_path_buf(),
+        config_file: None,
+        known_hosts_file: None,
+        control_dir: None,
+    };
+    let scanned = crate::runner::hostkey::scan(&env, &config_stdout, &resolved_host, &port)
+        .map_err(|e| e.message)?;
+
+    let Some(expected) = expected_fingerprint
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    else {
+        return Ok(MaviHostKeyTrustResult {
+            host: host.to_owned(),
+            host_entry,
+            key_type: scanned.key_type,
+            fingerprint: scanned.fingerprint,
+            pinned: false,
+        });
+    };
+
+    if expected != scanned.fingerprint {
+        return Err(format!(
+            "The host key fingerprint changed during verification (expected {expected}, got {}). Nothing was pinned.",
+            scanned.fingerprint
+        ));
+    }
+
+    pin_host_key_line(
+        known_hosts_path,
+        &host_entry,
+        &scanned.key_type,
+        &scanned.key_b64,
+    )?;
+
+    Ok(MaviHostKeyTrustResult {
+        host: host.to_owned(),
+        host_entry,
+        key_type: scanned.key_type,
+        fingerprint: scanned.fingerprint,
+        pinned: true,
+    })
+}
+
+fn pin_host_key_line(
+    known_hosts_path: &Path,
+    host_entry: &str,
+    key_type: &str,
+    key_b64: &str,
+) -> Result<(), String> {
+    if let Some(parent) = known_hosts_path.parent() {
+        std::fs::create_dir_all(parent)
+            .map_err(|e| format!("Could not create state directory for known_hosts: {e}"))?;
+    }
+    let existing = match std::fs::read_to_string(known_hosts_path) {
+        Ok(text) => text,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => String::new(),
+        Err(err) => return Err(format!("Could not read pinned known_hosts: {err}")),
+    };
+    let new_line = crate::runner::hostkey::named_key_line(host_entry, key_type, key_b64);
+    let mut already_present = false;
+    for line in existing.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            continue;
+        }
+        let parts: Vec<&str> = trimmed.split_whitespace().collect();
+        if let [entry, kt, kb, ..] = parts[..] {
+            if entry == host_entry && kt == key_type {
+                if kb != key_b64 {
+                    return Err(format!(
+                        "A different {key_type} host key is already pinned for {host_entry}. Remove the old pin manually before trusting a new key."
+                    ));
+                }
+                already_present = true;
+            }
+        }
+    }
+    if !already_present {
+        use std::io::Write as _;
+        let mut file = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(known_hosts_path)
+            .map_err(|e| format!("Could not open pinned known_hosts for writing: {e}"))?;
+        if !existing.is_empty() && !existing.ends_with('\n') {
+            file.write_all(b"\n")
+                .map_err(|e| format!("Could not write pinned known_hosts: {e}"))?;
+        }
+        writeln!(file, "{new_line}")
+            .map_err(|e| format!("Could not write pinned known_hosts: {e}"))?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            let _ =
+                std::fs::set_permissions(known_hosts_path, std::fs::Permissions::from_mode(0o600));
+        }
+    }
+    Ok(())
 }
 
 /// The concrete hosts in the person's `~/.ssh/config` and the files it
@@ -824,12 +1269,15 @@ const PROBE_SCRIPT_MARK_DIR: &str = "MAVI_NO_DIR";
 const PROBE_SCRIPT_MARK_AGENT: &str = "MAVI_AGENT_OK";
 const PROBE_SCRIPT_MARK_REPO: &str = "MAVI_NOT_REPO";
 
-fn probe_script(dir: &str) -> String {
+/// Probe script that verifies `dir` exists, checks whether `binary` is on the
+/// remote PATH, and checks whether `dir` is inside a Git repository.
+pub(crate) fn probe_script_for(dir: &str, binary: &str) -> String {
     in_sh(&format!(
         "cd {} 2>/dev/null || {{ echo {PROBE_SCRIPT_MARK_DIR}; exit 0; }}; {REMOTE_PATH_PREFIX}; \
-         command -v claude >/dev/null 2>&1 && echo {PROBE_SCRIPT_MARK_AGENT}; \
+         command -v {} >/dev/null 2>&1 && echo {PROBE_SCRIPT_MARK_AGENT}; \
          git rev-parse --show-toplevel 2>/dev/null || echo {PROBE_SCRIPT_MARK_REPO}",
-        quoted_dir(dir)
+        quoted_dir(dir),
+        quote(binary),
     ))
 }
 
@@ -860,6 +1308,15 @@ pub(crate) fn classify_probe(
     stdout: &str,
     stderr: &str,
 ) -> (MaviProbeKind, String, Option<String>) {
+    classify_probe_for(exit, stdout, stderr, "Claude Code")
+}
+
+pub(crate) fn classify_probe_for(
+    exit: Option<i32>,
+    stdout: &str,
+    stderr: &str,
+    agent_label: &str,
+) -> (MaviProbeKind, String, Option<String>) {
     let err = stderr.to_ascii_lowercase();
     if exit == Some(255) || exit.is_none() && !err.is_empty() {
         // Asked first: ssh ends a changed key with the unknown-key line too.
@@ -869,7 +1326,7 @@ pub(crate) fn classify_probe(
         if err.contains("host key verification failed") {
             return (
                 MaviProbeKind::HostKey,
-                "The host key is unknown. Connect once from a terminal to confirm it.".into(),
+                "The host key is unknown. Verify and trust it here, or connect once from a terminal.".into(),
                 None,
             );
         }
@@ -933,7 +1390,7 @@ pub(crate) fn classify_probe(
     if !stdout.contains(PROBE_SCRIPT_MARK_AGENT) {
         return (
             MaviProbeKind::AgentMissing,
-            "Claude Code is not installed on the host, or not on its PATH.".into(),
+            format!("{agent_label} is not installed on the host, or not on its PATH."),
             None,
         );
     }
@@ -952,8 +1409,9 @@ pub(crate) fn classify_probe(
     (MaviProbeKind::Ok, "Ready.".into(), root)
 }
 
-/// Asks the host whether Mavi can run in `dir`, within [`PROBE_DEADLINE`].
-pub(crate) fn probe(host: &str, dir: &str) -> MaviProbe {
+/// Asks the host whether `binary` (`agent_label`) can run in `dir`, within
+/// [`PROBE_DEADLINE`].
+pub(crate) fn probe_for(host: &str, dir: &str, binary: &str, agent_label: &str) -> MaviProbe {
     let started = Instant::now();
     let done = |kind, message: String, root| MaviProbe {
         kind,
@@ -975,6 +1433,13 @@ pub(crate) fn probe(host: &str, dir: &str) -> MaviProbe {
             None,
         );
     }
+    if binary.trim().is_empty() || binary.chars().any(char::is_control) {
+        return done(
+            MaviProbeKind::Failed,
+            "That agent binary name cannot be probed over ssh.".into(),
+            None,
+        );
+    }
     use crate::engine::process::{self, Incomplete};
     let Some(program) = process::find_external_tool("ssh") else {
         return done(
@@ -985,7 +1450,7 @@ pub(crate) fn probe(host: &str, dir: &str) -> MaviProbe {
     };
     // Through the process seam: its deadline stops ssh (and anything it
     // started), and both streams are capped.
-    let args = ssh_args(host, &probe_script(dir));
+    let args = ssh_args(host, &probe_script_for(dir, binary));
     let refs: Vec<&str> = args.iter().map(String::as_str).collect();
     let path_var = std::env::var_os("PATH");
     let home = std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE"));
@@ -1019,7 +1484,7 @@ pub(crate) fn probe(host: &str, dir: &str) -> MaviProbe {
     let stdout = String::from_utf8_lossy(&run.stdout).into_owned();
     let stderr = String::from_utf8_lossy(&run.stderr).into_owned();
     let code = (run.signal.is_none() && run.status_code >= 0).then_some(run.status_code);
-    let (kind, message, root) = classify_probe(code, &stdout, &stderr);
+    let (kind, message, root) = classify_probe_for(code, &stdout, &stderr, agent_label);
     done(kind, message, root)
 }
 
@@ -2463,5 +2928,206 @@ exec /usr/bin/stat -f "$fmt" -- "$@""#,
             matches!(resume, Ok(super::super::history::RemoteLoad::Absent)),
             "{resume:?}"
         );
+    }
+
+    #[test]
+    fn ssh_args_with_known_hosts_preserves_security_options_and_pins_file() {
+        let kh = Path::new("/tmp/waylode/mavi-known_hosts");
+        let args = ssh_args_with_known_hosts("devbox", "echo ok", Some(kh));
+        for required in [
+            "BatchMode=yes",
+            "StrictHostKeyChecking=yes",
+            "ClearAllForwardings=yes",
+            "ForwardAgent=no",
+            "ForwardX11=no",
+            "PermitLocalCommand=no",
+        ] {
+            assert!(
+                args.iter().any(|a| a == required),
+                "missing required SSH option {required}: {args:?}"
+            );
+        }
+        assert!(
+            args.iter().any(|a| {
+                a == r#"UserKnownHostsFile="/tmp/waylode/mavi-known_hosts" ~/.ssh/known_hosts ~/.ssh/known_hosts2"#
+            }),
+            "missing pinned UserKnownHostsFile: {args:?}"
+        );
+        let sep = args.iter().position(|a| a == "--").unwrap();
+        assert_eq!(args[sep + 1], "devbox");
+        assert_eq!(args[sep + 2], "echo ok");
+    }
+
+    #[test]
+    fn probe_script_for_checks_requested_backend_binary() {
+        for bin in ["claude", "codex", "manvi", "my-acp-agent"] {
+            let script = probe_script_for("/srv/app", bin);
+            assert!(
+                script.contains(&format!(r"command -v '\''{bin}'\''")),
+                "probe_script_for({bin}) should check quoted binary: {script}"
+            );
+        }
+        let (kind, msg, _) = classify_probe_for(Some(0), "", "", "Codex");
+        assert_eq!(kind, MaviProbeKind::AgentMissing);
+        assert!(msg.contains("Codex"), "{msg}");
+    }
+
+    #[test]
+    fn parse_remote_file_list_filters_traversal_and_caps_count() {
+        let mut raw = Vec::new();
+        raw.extend_from_slice(b"./src/main.rs\0../etc/passwd\0/abs/path\0Cargo.toml\0");
+        let list = parse_remote_file_list(&raw, false);
+        assert_eq!(list.files, vec!["Cargo.toml", "src/main.rs"]);
+        assert!(!list.truncated);
+        assert_eq!(list.total, 2);
+
+        let mut huge = Vec::new();
+        for i in 0..(MAX_REMOTE_FILE_LIST_PATHS + 5) {
+            huge.extend_from_slice(format!("f{i}.rs\0").as_bytes());
+        }
+        let capped = parse_remote_file_list(&huge, false);
+        assert_eq!(capped.files.len(), MAX_REMOTE_FILE_LIST_PATHS);
+        assert!(capped.truncated);
+        assert_eq!(capped.total, MAX_REMOTE_FILE_LIST_PATHS + 5);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn remote_list_and_read_file_commands_enforce_containment_and_bounds() {
+        let base = tempfile::tempdir().unwrap();
+        let repo = base.path().join("repo");
+        std::fs::create_dir_all(repo.join("src")).unwrap();
+        std::fs::write(repo.join("src/lib.rs"), "pub fn ok() {}\n").unwrap();
+        let outside = base.path().join("secret.txt");
+        std::fs::write(&outside, "TOP_SECRET").unwrap();
+        std::os::unix::fs::symlink(&outside, repo.join("src/escape.txt")).unwrap();
+
+        let dir = repo.to_string_lossy().into_owned();
+        let list_out = Command::new("sh")
+            .args(["-c", &remote_list_files_command(&dir)])
+            .output_locked()
+            .unwrap();
+        assert!(list_out.status.success());
+        let listed = parse_remote_file_list(&list_out.stdout, false);
+        assert!(listed.files.contains(&"src/lib.rs".to_string()));
+
+        let read_ok = Command::new("sh")
+            .args(["-c", &remote_read_file_command(&dir, "src/lib.rs")])
+            .output_locked()
+            .unwrap();
+        assert!(read_ok.status.success());
+        assert_eq!(String::from_utf8_lossy(&read_ok.stdout), "pub fn ok() {}\n");
+
+        // Absolute path outside repo fails closed with exit 95.
+        let read_outside = Command::new("sh")
+            .args([
+                "-c",
+                &remote_read_file_command(&dir, &outside.to_string_lossy()),
+            ])
+            .output_locked()
+            .unwrap();
+        assert_eq!(read_outside.status.code(), Some(95));
+        assert!(read_outside.stdout.is_empty());
+
+        // Symlink inside repo fails closed with exit 96.
+        let read_symlink = Command::new("sh")
+            .args(["-c", &remote_read_file_command(&dir, "src/escape.txt")])
+            .output_locked()
+            .unwrap();
+        assert!(!read_symlink.status.success());
+        assert!(read_symlink.stdout.is_empty());
+
+        // Path traversal rejected before ssh even runs.
+        assert!(!valid_remote_path("../etc/passwd"));
+        assert!(read_remote_file("devbox", &dir, "../etc/passwd").is_err());
+    }
+
+    #[test]
+    fn mac_signin_fifo_scripts_never_carry_token_and_require_fifo() {
+        let fifo = mac_signin_fifo_name("11111111-1111-4111-8111-111111111111");
+        let before = mac_signin_before_script(&fifo);
+        assert!(before.contains("mkfifo -m 600"), "{before}");
+        assert!(
+            before.contains("CLAUDE_CODE_SUBPROCESS_ENV_SCRUB=1"),
+            "{before}"
+        );
+        assert!(
+            before.contains(crate::runner::mac_signin::TOKEN_ENV),
+            "{before}"
+        );
+
+        let deliver = mac_signin_delivery_command(&fifo);
+        assert!(deliver.contains("[ -p \"$mavi_fifo\" ]"), "{deliver}");
+        assert!(deliver.contains("cat >\"$mavi_fifo\""), "{deliver}");
+
+        let token =
+            crate::runner::mac_signin::Token::new("sk-ant-oat01-test-token-value-1234567890")
+                .expect("valid setup token");
+        assert_eq!(format!("{token:?}"), "Token(redacted)");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn trust_ssh_host_requires_explicit_confirmation_and_pins_key() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let base = tempfile::tempdir().unwrap();
+        let bin_dir = base.path().join("bin");
+        std::fs::create_dir_all(&bin_dir).unwrap();
+        let fake_ssh = bin_dir.join("ssh");
+        let fake_keyscan = bin_dir.join("ssh-keyscan");
+        let key_b64 = "AAAAC3NzaC1lZDI1NTE5AAAAIMockKeyDataForMaviSshTrustTest1234567890AB";
+
+        std::fs::write(
+            &fake_ssh,
+            "#!/bin/sh\nprintf 'hostname devbox.internal\\nport 2222\\n'\n",
+        )
+        .unwrap();
+        std::fs::write(
+            &fake_keyscan,
+            format!("#!/bin/sh\nprintf 'devbox.internal ssh-ed25519 {key_b64}\\n'\n"),
+        )
+        .unwrap();
+        for p in [&fake_ssh, &fake_keyscan] {
+            std::fs::set_permissions(p, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+
+        let known_hosts = base.path().join("mavi-known_hosts");
+
+        // Step 1: scan without confirmation writes nothing.
+        let scanned = trust_ssh_host_with(&fake_ssh, &known_hosts, "devbox", None).unwrap();
+        assert!(!scanned.pinned);
+        assert_eq!(scanned.host_entry, "[devbox.internal]:2222");
+        assert!(scanned.fingerprint.starts_with("SHA256:"));
+        assert!(!known_hosts.exists());
+
+        // Step 2: wrong fingerprint fails closed and writes nothing.
+        let mismatch = trust_ssh_host_with(
+            &fake_ssh,
+            &known_hosts,
+            "devbox",
+            Some("SHA256:wrongfingerprint"),
+        );
+        assert!(mismatch.is_err());
+        assert!(!known_hosts.exists());
+
+        // Step 3: exact fingerprint confirmation pins the key with mode 0600.
+        let pinned = trust_ssh_host_with(
+            &fake_ssh,
+            &known_hosts,
+            "devbox",
+            Some(&scanned.fingerprint),
+        )
+        .unwrap();
+        assert!(pinned.pinned);
+        assert!(known_hosts.is_file());
+        let contents = std::fs::read_to_string(&known_hosts).unwrap();
+        assert!(contents.contains(&format!("[devbox.internal]:2222 ssh-ed25519 {key_b64}")));
+        let mode = std::fs::metadata(&known_hosts)
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(mode, 0o600);
     }
 }

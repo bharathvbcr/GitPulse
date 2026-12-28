@@ -35,6 +35,7 @@
   import MaviRail from "./MaviRail.svelte";
   import MaviPane, { type EndRequest } from "./MaviPane.svelte";
   import MaviChanges from "./MaviChanges.svelte";
+  import MaviRemoteFilePreview from "./MaviRemoteFilePreview.svelte";
   import MaviCustomizePopover from "./MaviCustomizePopover.svelte";
   import MaviEndSessionDialog from "./MaviEndSessionDialog.svelte";
   import MaviDelegateForm, { type DelegateFormRequest } from "./MaviDelegateForm.svelte";
@@ -275,6 +276,8 @@
   let record = $derived(maviStore.openKey ? maviStore.record(maviStore.openKey) : undefined);
   let thread = $derived(record ? maviStore.timelines[record.key] : undefined);
   let root = $derived(record?.target.kind === "local" ? record.target.root : null);
+  let remoteTarget = $derived(record?.target.kind === "ssh" ? { host: record.target.host, dir: record.target.dir } : null);
+  let remotePreview = $state<{ host: string; dir: string; path: string; sessionId: string | null } | null>(null);
   let hasChanges = $derived(thread ? hasAnyChange(thread) : false);
   let endRecord = $derived(endDialogTarget ? maviStore.record(endDialogTarget.key) : undefined);
   let focusedComposing = $derived(!!composingPanes[maviStore.focusedPaneId]);
@@ -429,6 +432,9 @@
           onComposing={(on) => {
             if (!!composingPanes[pane.id] !== on) composingPanes[pane.id] = on;
           }}
+          onPreviewRemote={(host, dir, path, sessionId) => {
+            remotePreview = { host, dir, path, sessionId };
+          }}
         />
       {/each}
     </div>
@@ -467,11 +473,22 @@
         <MaviChanges
           {thread}
           {root}
+          {remoteTarget}
           threadKey={record.key}
           sessionId={record.sessionId}
           bind:focus={focusPath}
           bind:turn={focusTurn}
           onHide={hideChanges}
+          onPreviewRemote={remoteTarget
+            ? (path) => {
+                remotePreview = {
+                  host: remoteTarget.host,
+                  dir: remoteTarget.dir,
+                  path,
+                  sessionId: record.sessionId,
+                };
+              }
+            : undefined}
         />
       {/key}
     </div>
@@ -511,6 +528,15 @@
       if (continueTarget) paneRefs[continueTarget.paneId]?.resetView();
     }}
   />
+  {#if remotePreview}
+    <MaviRemoteFilePreview
+      host={remotePreview.host}
+      dir={remotePreview.dir}
+      path={remotePreview.path}
+      sessionId={remotePreview.sessionId}
+      onClose={() => (remotePreview = null)}
+    />
+  {/if}
 </div>
 
 <style>

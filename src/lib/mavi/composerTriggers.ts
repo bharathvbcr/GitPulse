@@ -702,25 +702,56 @@ export interface RepoFileTriggerState {
   readonly error: string | null;
 }
 
+export type RepoFileTarget =
+  | { readonly kind: "local"; readonly repoPath: string }
+  | { readonly kind: "ssh"; readonly host: string; readonly dir: string };
+
+export type RepoFileTargetInput = string | RepoFileTarget | null | undefined;
+
+export function normalizeRepoFileTarget(target: RepoFileTargetInput): RepoFileTarget | null {
+  if (!target) return null;
+  if (typeof target === "string") {
+    const trimmed = target.trim();
+    return trimmed ? { kind: "local", repoPath: trimmed } : null;
+  }
+  if (target.kind === "local") {
+    const trimmed = target.repoPath.trim();
+    return trimmed ? { kind: "local", repoPath: trimmed } : null;
+  }
+  const host = target.host.trim();
+  const dir = target.dir.trim() || "~";
+  return host ? { kind: "ssh", host, dir } : null;
+}
+
+export function repoFileTargetKey(target: RepoFileTarget | null): string | null {
+  if (!target) return null;
+  return target.kind === "local" ? `local:${target.repoPath}` : `ssh:${target.host}:${target.dir}`;
+}
+
 export interface RepoFileTriggerLoaderDeps {
   readonly list: (repoPath: string, options?: { force?: boolean }) => Promise<readonly string[]>;
   readonly peek: (repoPath: string) => readonly string[] | null;
+  readonly listRemote?: (host: string, dir: string, options?: { force?: boolean }) => Promise<readonly string[]>;
+  readonly peekRemote?: (host: string, dir: string) => readonly string[] | null;
   readonly describeError: (err: unknown) => string;
   readonly onChange: (state: RepoFileTriggerState) => void;
 }
 
 /**
  * Coordinates `@` repository file listing for a composer:
- * - Resets cached files, errors, and latches on repository switches, and
- *   invalidates any in-flight response from the previous repository.
- * - Clears the loaded-repo latch on failure while recording the failed repo
+ * - Supports both local repositories and remote SSH targets (`host` + `dir`),
+ *   and never falls back to listing a local repository when targeting SSH.
+ * - Resets cached files, errors, and latches on target switches, and
+ *   invalidates any in-flight response from the previous target.
+ * - Clears the loaded latch on failure while recording the failed target
  *   so reactive `$effect` re-runs do not spin in an automatic retry loop.
  * - Keeps previously cached files visible when a forced retry fails.
  */
 export function createRepoFileTriggerLoader(deps: RepoFileTriggerLoaderDeps) {
-  let activeRepoPath: string | null = null;
-  let loadedRepoPath = "";
-  let failedRepoPath = "";
+  let activeKey: string | null = null;
+  let activeTarget: RepoFileTarget | null = null;
+  let loadedKey = "";
+  let failedKey = "";
   let requestId = 0;
   let state: RepoFileTriggerState = {
     files: [],
@@ -733,33 +764,46 @@ export function createRepoFileTriggerLoader(deps: RepoFileTriggerLoaderDeps) {
     deps.onChange(state);
   }
 
-  function syncRepo(repoPath: string | null): void {
-    const normalized = repoPath || null;
-    if (normalized === activeRepoPath) return;
-    activeRepoPath = normalized;
-    loadedRepoPath = "";
-    failedRepoPath = "";
+  function peekTarget(target: RepoFileTarget | null): readonly string[] {
+    if (!target) return [];
+    if (target.kind === "local") return deps.peek(target.repoPath) ?? [];
+    return deps.peekRemote?.(target.host, target.dir) ?? [];
+  }
+
+  function syncRepo(targetInput: RepoFileTargetInput): void {
+    const normalized = normalizeRepoFileTarget(targetInput);
+    const key = repoFileTargetKey(normalized);
+    if (key === activeKey) return;
+    activeKey = key;
+    activeTarget = normalized;
+    loadedKey = "";
+    failedKey = "";
     requestId += 1;
     publish({
-      files: normalized ? (deps.peek(normalized) ?? []) : [],
+      files: peekTarget(normalized),
       loading: false,
       error: null,
     });
   }
 
-  function startLoad(repoPath: string, force: boolean): Promise<void> {
-    loadedRepoPath = repoPath;
-    failedRepoPath = "";
+  function startLoad(target: RepoFileTarget, key: string, force: boolean): Promise<void> {
+    loadedKey = key;
+    failedKey = "";
     const currentRequestId = ++requestId;
     publish({
       files: state.files,
       loading: true,
       error: null,
     });
-    return deps
-      .list(repoPath, force ? { force: true } : undefined)
+    const req =
+      target.kind === "local"
+        ? deps.list(target.repoPath, force ? { force: true } : undefined)
+        : deps.listRemote
+          ? deps.listRemote(target.host, target.dir, force ? { force: true } : undefined)
+          : Promise.resolve([] as readonly string[]);
+    return req
       .then((files) => {
-        if (currentRequestId !== requestId || activeRepoPath !== repoPath) return;
+        if (currentRequestId !== requestId || activeKey !== key) return;
         publish({
           files,
           loading: false,
@@ -767,9 +811,9 @@ export function createRepoFileTriggerLoader(deps: RepoFileTriggerLoaderDeps) {
         });
       })
       .catch((err: unknown) => {
-        if (currentRequestId !== requestId || activeRepoPath !== repoPath) return;
-        loadedRepoPath = "";
-        failedRepoPath = repoPath;
+        if (currentRequestId !== requestId || activeKey !== key) return;
+        loadedKey = "";
+        failedKey = key;
         publish({
           files: state.files,
           loading: false,
@@ -778,17 +822,17 @@ export function createRepoFileTriggerLoader(deps: RepoFileTriggerLoaderDeps) {
       });
   }
 
-  function ensure(repoPath: string | null): Promise<void> | null {
-    syncRepo(repoPath);
-    if (!activeRepoPath) return null;
-    if (loadedRepoPath === activeRepoPath || failedRepoPath === activeRepoPath) return null;
-    return startLoad(activeRepoPath, false);
+  function ensure(targetInput: RepoFileTargetInput): Promise<void> | null {
+    syncRepo(targetInput);
+    if (!activeTarget || !activeKey) return null;
+    if (loadedKey === activeKey || failedKey === activeKey) return null;
+    return startLoad(activeTarget, activeKey, false);
   }
 
-  function retry(repoPath: string | null): Promise<void> | null {
-    syncRepo(repoPath);
-    if (!activeRepoPath) return null;
-    return startLoad(activeRepoPath, true);
+  function retry(targetInput: RepoFileTargetInput): Promise<void> | null {
+    syncRepo(targetInput);
+    if (!activeTarget || !activeKey) return null;
+    return startLoad(activeTarget, activeKey, true);
   }
 
   return {

@@ -107,6 +107,7 @@
     onDelegate,
     onContinueWith,
     onComposing,
+    onPreviewRemote,
   }: {
     paneId: string;
     threadKey: string | null;
@@ -135,6 +136,8 @@
     onContinueWith: (key: string) => void;
     /** Told whether the pane shows the new-thread form, so the page's changes column can step aside. */
     onComposing?: (on: boolean) => void;
+    /** Opens a read-only remote file preview drawer for SSH thread attachments. */
+    onPreviewRemote?: (host: string, dir: string, path: string, sessionId: string | null) => void;
   } = $props();
 
   let composing = $state(false);
@@ -590,6 +593,10 @@
   }
 
   function openAttachmentFile(relPath: string) {
+    if (record?.target.kind === "ssh" && onPreviewRemote) {
+      onPreviewRemote(record.target.host, record.target.dir, relPath, record.sessionId);
+      return;
+    }
     const activeRoot = $currentRepoPath;
     if (root && activeRoot && root.replace(/\/+$/, "") === activeRoot.replace(/\/+$/, "")) {
       repoStore.selectFilePath(relPath);
@@ -993,7 +1000,14 @@
             onChangeModel={record.backend ? undefined : (next) => maviStore.setModel(record.key, next)}
             sendKey={maviPrefs.sendKey}
             textSize={maviPrefs.textSize}
-            repoPath={root ?? $currentRepoPath}
+            repoPath={root}
+            fileTarget={record.target.kind === "ssh"
+              ? { kind: "ssh", host: record.target.host, dir: record.target.dir }
+              : root
+                ? { kind: "local", repoPath: root }
+                : $currentRepoPath
+                  ? { kind: "local", repoPath: $currentRepoPath }
+                  : null}
             commandRoot={runsClaude ? root : null}
             listedCommands={runsClaude ? (thread ?? null) : null}
             touchedFiles={summary?.touched ?? []}

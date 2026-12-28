@@ -35,7 +35,12 @@
     planPathAttachments,
     readBrowserFiles,
   } from "../../mavi/attachments";
-  import type { MaviAttachmentDraft, MaviProjectCommand } from "../../mavi/types";
+  import type {
+    MaviAttachmentDraft,
+    MaviHostKeyTrustResult,
+    MaviMacSigninAccounts,
+    MaviProjectCommand,
+  } from "../../mavi/types";
   import {
     agentSlashCommands,
     applyTriggerReplacement,
@@ -51,6 +56,7 @@
     triggerOptionId,
     type AgentModelOption,
     type MaviAgentKind,
+    type RepoFileTarget,
     type SlashCommandItem,
     type TriggerKind,
   } from "../../mavi/composerTriggers";
@@ -136,8 +142,8 @@
     }
   }
   function seededModelFor(kind: MaviAgentKind): string {
-    // A custom launcher's own configuration names its model.
-    if (kind === "acp") return "";
+    // A custom launcher or Manvi brings its own model configuration.
+    if (kind === "acp" || kind === "manvi") return "";
     try {
       return modelChoiceOf(agentDefaults().defaults, kind).model ?? "";
     } catch {
@@ -167,9 +173,9 @@
   let agentChosen = Boolean(untrack(() => initialAgent) || heldProvider || initialDraft?.agent);
   let agent = $state<MaviAgentKind>(firstAgent);
   let launcherId = $state<string | null>(untrack(() => initialLauncherId ?? heldProvider?.launcherId ?? null));
-  // Codex and ACP threads run only in a local worktree and take text alone;
-  // an ACP launcher also brings its own model and its own permission prompts.
-  let supportsSsh = $derived(agent === "claude");
+  // Claude, Codex, ACP, and Manvi all run locally or over SSH; only Antigravity
+  // is terminal-dock local only.
+  let supportsSsh = $derived(agent !== "agy");
   let supportsAttachments = $derived(agent === "claude" || agent === "agy");
   let hasModes = $derived(agent === "claude" || agent === "codex");
   let selectedAcpLauncher = $derived(
@@ -179,19 +185,26 @@
     const pref = maviPrefs.defaultAgent;
     if (!initialAgent && !agentChosen) {
       agent = pref;
-      if (pref !== "claude" && untrack(() => where) === "ssh") where = "local";
+      if (pref === "agy" && untrack(() => where) === "ssh") where = "local";
     }
   });
 
   let where = $state<"local" | "ssh">(
-    // Only Claude Code runs over ssh, whatever target the kept draft had.
-    firstAgent === "claude" ? (initialDraft?.where ?? "local") : "local",
+    firstAgent !== "agy" ? (initialDraft?.where ?? "local") : "local",
   );
   let host = $state(initialDraft?.host ?? "");
   let dir = $state(initialDraft?.dir ?? "~/");
   let hosts = $state<string[]>([]);
   let probe = $state<Probe | null>(null);
   let probing = $state(false);
+  let trustScanning = $state(false);
+  let trustConfirming = $state(false);
+  let trustPending = $state<MaviHostKeyTrustResult | null>(null);
+  let trustError = $state<string | null>(null);
+  let useMacSignin = $state(false);
+  let macSigninAccount = $state("");
+  let macSigninState = $state<MaviMacSigninAccounts>({ accounts: [], hasUnnamed: false });
+  let macSigninLoaded = false;
   let mode = $state<MaviModeId>(initialDraft?.mode ?? seededMode());
   let acknowledged = $state(false);
   // A remote thread offers only the remote modes (spec 004 T-06): moving to
@@ -270,9 +283,21 @@
   let repoFilesLoading = $state(false);
   let repoFilesError = $state<string | null>(null);
 
+  const remoteListingCache = new Map<string, readonly string[]>();
+
   const repoFileLoader = createRepoFileTriggerLoader({
     list: listRepoFiles,
     peek: peekRepoListing,
+    listRemote: async (sshHost, sshDir, options) => {
+      const key = `${sshHost}:${sshDir}`;
+      if (!options?.force && remoteListingCache.has(key)) {
+        return remoteListingCache.get(key) ?? [];
+      }
+      const res = await maviClient.listRemoteFiles(sshHost, sshDir);
+      remoteListingCache.set(key, res.files);
+      return res.files;
+    },
+    peekRemote: (sshHost, sshDir) => remoteListingCache.get(`${sshHost}:${sshDir}`) ?? null,
     describeError: (err) => describeError(err, "files"),
     onChange: (state) => {
       repoFiles = state.files;
@@ -280,6 +305,16 @@
       repoFilesError = state.error;
     },
   });
+
+  let effectiveFileTarget = $derived<RepoFileTarget | null>(
+    where === "ssh" && supportsSsh
+      ? host.trim()
+        ? { kind: "ssh", host: host.trim(), dir: dir.trim() || "~" }
+        : null
+      : $currentRepoPath
+        ? { kind: "local", repoPath: $currentRepoPath }
+        : null,
+  );
 
   let projectCommands = $state<readonly MaviProjectCommand[]>([]);
   let projectCommandsError = $state<string | null>(null);
@@ -293,11 +328,11 @@
   });
 
   function ensureRepoFiles() {
-    repoFileLoader.ensure($currentRepoPath);
+    repoFileLoader.ensure(effectiveFileTarget);
   }
 
   function retryRepoFiles() {
-    repoFileLoader.retry($currentRepoPath);
+    repoFileLoader.retry(effectiveFileTarget);
   }
 
   let requestedCatalogs = false;
@@ -365,7 +400,7 @@
   );
 
   function refreshActiveCatalog() {
-    if (agent !== "acp") void loadAgentModels(agent, true);
+    if (agent !== "acp" && agent !== "manvi") void loadAgentModels(agent, true);
   }
 
   let rawTrigger = $derived(detectTrigger(message, caret));
@@ -380,10 +415,28 @@
 
   let activeTrigger = $derived(triggerSuppressed ? null : rawTrigger);
   $effect(() => {
-    repoFileLoader.syncRepo($currentRepoPath);
+    repoFileLoader.syncRepo(effectiveFileTarget);
     if (!activeTrigger) return;
     if (activeTrigger.kind === "@") ensureRepoFiles();
     else if (activeTrigger.kind === "&") ensureAgentCatalogs();
+  });
+
+  $effect(() => {
+    void host;
+    trustPending = null;
+    trustError = null;
+  });
+
+  $effect(() => {
+    if (where === "ssh" && agent === "claude" && !macSigninLoaded) {
+      macSigninLoaded = true;
+      void maviClient
+        .macSigninAccounts()
+        .then((res) => {
+          macSigninState = res;
+        })
+        .catch(() => {});
+    }
   });
 
   let agentCommands = $derived(agentSlashCommands(projectCommands, null));
@@ -718,8 +771,8 @@
     agent = nextAgent;
     launcherId = nextAgent === "acp" ? nextLauncher : null;
     model = defaultModelOf(nextAgent);
-    // Only Claude Code runs over ssh.
-    if (nextAgent !== "claude") where = "local";
+    // Only Antigravity is restricted to the local terminal dock.
+    if (nextAgent === "agy") where = "local";
     acknowledged = false;
   }
 
@@ -727,14 +780,48 @@
     probing = true;
     error = null;
     try {
+      const probeBackend = agent === "agy" ? "claude" : agent;
+      const probeLauncher = agent === "acp" ? selectedAcpLauncher?.id ?? null : null;
       const answer = await checkRemote(
         () => ({ host: host.trim(), dir: dir.trim() }),
-        (h, d) => maviClient.sshProbe(h, d),
+        (h, d) => maviClient.sshProbe(h, d, probeBackend, probeLauncher),
       );
       if (answer && "probe" in answer) probe = answer.probe;
       else if (answer) error = answer.error;
     } finally {
       probing = false;
+    }
+  }
+
+  async function scanHostKey() {
+    const targetHost = host.trim();
+    if (!targetHost || trustScanning) return;
+    trustScanning = true;
+    trustError = null;
+    try {
+      trustPending = await maviClient.trustSshHost(targetHost, null);
+    } catch (e) {
+      trustError = e instanceof Error ? e.message : String(e);
+    } finally {
+      trustScanning = false;
+    }
+  }
+
+  async function confirmTrustHostKey() {
+    const targetHost = host.trim();
+    if (!targetHost || !trustPending || trustConfirming) return;
+    trustConfirming = true;
+    trustError = null;
+    try {
+      const res = await maviClient.trustSshHost(targetHost, trustPending.fingerprint);
+      if (res.pinned) {
+        trustPending = null;
+        await check();
+      }
+    } catch (e) {
+      trustError = e instanceof Error ? e.message : String(e);
+    } finally {
+      trustConfirming = false;
     }
   }
 
@@ -964,6 +1051,9 @@
           : { kind: "ssh", host: chosen.host, dir: chosen.dir },
         backend: chosen.agent,
         ...(chosen.launcherId ? { launcherId: chosen.launcherId } : {}),
+        ...(!chosen.local && chosen.agent === "claude" && useMacSignin
+          ? { useMacSignin: true, macSigninAccount: macSigninAccount || null }
+          : {}),
         mode: chosen.mode,
         acknowledged: chosen.acknowledged,
         model: chosen.model,
@@ -1238,6 +1328,7 @@
                 <div class="flex flex-col gap-0.5" role="group" aria-label="Agent">
                   {@render agentChoice("claude", null, "Claude Code")}
                   {@render agentChoice("codex", null, "Codex")}
+                  {@render agentChoice("manvi", null, "Manvi")}
                   {@render agentChoice("agy", null, "Antigravity")}
                   {#each acpLaunchers.profiles as profile (profile.id)}
                     {@render agentChoice("acp", profile.id, profile.label, profile.binary)}
@@ -1248,7 +1339,7 @@
                 </div>
 
 
-                {#if agent !== "acp"}
+                {#if agent !== "acp" && agent !== "manvi"}
                   <div class="flex items-center justify-between gap-2 px-1">
                     <span class="gp-label">Models</span>
                     <button
@@ -1363,7 +1454,7 @@
             data-testid="mavi-start-target-pill"
             onclick={() => togglePopover("target")}
           >
-            {#if where === "ssh" && agent === "claude"}
+            {#if where === "ssh" && supportsSsh}
               <Server size={12} class="text-textMuted" aria-hidden="true" />
               <span class="text-textPrimary truncate max-w-36">{host.trim() || "SSH host"}</span>
             {:else}
@@ -1391,9 +1482,6 @@
               aria-label="Where the agent runs"
             >
               <div class="p-2.5 flex flex-col gap-2.5">
-                {#if agent === "codex" || agent === "acp"}
-                  <p class="text-micro text-textMuted px-1">{agentName} threads run on this computer. Only Claude Code runs on an SSH host.</p>
-                {/if}
                 <div class="gp-segmented w-full" data-size="sm" role="group" aria-label="Target environment">
                   <button
                     type="button"
@@ -1538,7 +1626,7 @@
     <p class="gp-notice gp-notice-error text-meta w-full mx-0" role="alert">{error}</p>
   {/if}
 
-  {#if where === "ssh" && agent === "claude"}
+  {#if where === "ssh" && supportsSsh}
     <div class="mavi-ssh w-full flex flex-col gap-2.5 px-1">
       {#if attachments.some((a) => a.kind === "directory")}
         <p class="gp-notice text-meta w-full mx-0" data-tone="warn" role="status">
@@ -1582,6 +1670,79 @@
           </span>
         {/if}
       </div>
+      {#if probe?.kind === "host_key" && !probe.message.toLowerCase().includes("not the one you accepted before")}
+        <div class="rounded-lg border border-borderSubtle bg-background/60 p-2.5 flex flex-col gap-2" data-testid="mavi-ssh-trust-hostkey">
+          {#if !trustPending}
+            <div class="flex flex-wrap items-center justify-between gap-2">
+              <span class="text-micro text-textMuted">Fetch this host's key and verify its SHA256 fingerprint before pinning.</span>
+              <button
+                type="button"
+                class="gp-btn"
+                data-size="sm"
+                data-testid="mavi-ssh-trust-scan"
+                disabled={!host.trim() || trustScanning}
+                onclick={scanHostKey}
+              >
+                {#if trustScanning}<LoaderCircle size={12} class="animate-spin" aria-hidden="true" />{/if}
+                Verify and trust host key
+              </button>
+            </div>
+          {:else}
+            <div class="flex flex-col gap-1.5">
+              <div class="text-xs font-medium text-textPrimary">Confirm host key for <span class="font-mono">{trustPending.hostEntry}</span></div>
+              <div class="text-micro text-textMuted">Compare this fingerprint with the host or provider console before pinning:</div>
+              <code class="rounded bg-surfaceSecondary px-2 py-1 text-xs font-mono text-textPrimary break-all" data-testid="mavi-ssh-fingerprint">{trustPending.keyType} {trustPending.fingerprint}</code>
+              <div class="flex items-center gap-2 pt-1">
+                <button
+                  type="button"
+                  class="gp-btn"
+                  data-variant="primary"
+                  data-size="sm"
+                  data-testid="mavi-ssh-trust-confirm"
+                  disabled={trustConfirming}
+                  onclick={confirmTrustHostKey}
+                >
+                  {#if trustConfirming}<LoaderCircle size={12} class="animate-spin" aria-hidden="true" />{/if}
+                  Confirm &amp; pin host key
+                </button>
+                <button
+                  type="button"
+                  class="gp-btn"
+                  data-variant="ghost"
+                  data-size="sm"
+                  onclick={() => (trustPending = null)}
+                >
+                  Cancel
+                </button>
+              </div>
+            </div>
+          {/if}
+          {#if trustError}
+            <p class="text-micro text-danger" role="alert">{trustError}</p>
+          {/if}
+        </div>
+      {/if}
+      {#if agent === "claude"}
+        <div class="rounded-lg border border-borderSubtle bg-background/40 px-2.5 py-2 flex flex-col gap-2" data-testid="mavi-ssh-mac-signin">
+          <Checkbox
+            label="Use this Mac's Claude sign-in"
+            description="Delivers your saved Mac setup token to the remote Claude process over a private 0600 named pipe (never on the command line or in env files)."
+            checked={useMacSignin}
+            onchange={(next) => (useMacSignin = next)}
+          />
+          {#if useMacSignin && macSigninState.accounts.length > 0}
+            <label class="flex items-center justify-between gap-2 pl-6">
+              <span class="gp-label">Sign-in account</span>
+              <select class="gp-select text-meta min-w-0" data-size="sm" data-testid="mavi-ssh-mac-signin-account" bind:value={macSigninAccount}>
+                <option value="">Default saved token</option>
+                {#each macSigninState.accounts as acct (acct)}
+                  <option value={acct}>{acct}</option>
+                {/each}
+              </select>
+            </label>
+          {/if}
+        </div>
+      {/if}
       <p class="text-micro text-textMuted leading-relaxed">
         Uses your ssh config, keys and known hosts. The agent runs on the host for as long as this connection lasts; if it drops, resume the thread to continue the conversation.
       </p>

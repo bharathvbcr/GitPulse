@@ -67,6 +67,11 @@ pub struct AcpLaunchConfig {
     pub permission_timeout: Duration,
     pub client_info: AcpClientInfo,
     pub client_capabilities: AcpClientCapabilities,
+    /// When true, `program` is `ssh` wrapping a remote ACP agent: skip local
+    /// `current_dir` and confine the child environment via
+    /// `mavi::ssh::confine_env` as the final step so no local secrets leak over
+    /// `SendEnv`.
+    pub confine_ssh_env: bool,
 }
 
 impl AcpLaunchConfig {
@@ -82,6 +87,7 @@ impl AcpLaunchConfig {
             permission_timeout: DEFAULT_PERMISSION_TIMEOUT,
             client_info: AcpClientInfo::default(),
             client_capabilities: AcpClientCapabilities::default(),
+            confine_ssh_env: false,
         }
     }
 }
@@ -473,10 +479,11 @@ impl AcpClient {
         let path_var = std::env::var_os("PATH");
         let home = std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE"));
 
+        let cwd_opt = (!config.confine_ssh_env).then_some(config.cwd.as_path());
         let mut cmd = crate::engine::process::build_capture_command_in(
             &config.program,
             &arg_refs,
-            Some(&config.cwd),
+            cwd_opt,
             &extra_env,
             path_var.as_deref(),
             home.as_deref(),
@@ -490,7 +497,12 @@ impl AcpClient {
         cmd.stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
-        crate::sysload::lease::apply_agent_launch_env(&mut cmd);
+        if config.confine_ssh_env {
+            #[cfg(feature = "gui")]
+            crate::mavi::ssh::confine_env(&mut cmd);
+        } else {
+            crate::sysload::lease::apply_agent_launch_env(&mut cmd);
+        }
         cmd
     }
 

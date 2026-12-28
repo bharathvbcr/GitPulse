@@ -19,8 +19,12 @@ import type {
   MaviFileDiff,
   MaviHistory,
   MaviHistoryRequest,
+  MaviHostKeyTrustResult,
+  MaviMacSigninAccounts,
   MaviProbe,
   MaviProjectCommand,
+  MaviRemoteFileList,
+  MaviRemoteFileRead,
   MaviReplay,
   MaviSummary,
   MaviWorkSummary,
@@ -74,6 +78,10 @@ export interface StartRequest {
   backend?: MaviBackend;
   /** The custom launcher (an ACP profile in Settings) an `acp` thread runs. */
   launcherId?: string;
+  /** Opt-in: deliver this Mac's saved Claude sign-in token to the remote SSH Claude agent over a 0600 named pipe. */
+  useMacSignin?: boolean;
+  /** Named Mac sign-in account to deliver, or null/omitted for the default saved token. */
+  macSigninAccount?: string | null;
 }
 
 export type Probe = MaviProbe;
@@ -102,7 +110,23 @@ export const maviClient = {
   history: (request: MaviHistoryRequest) => invoke<MaviHistory>("cmd_mavi_history", { request }),
   fileDiff: (id: string, path: string) => invoke<MaviFileDiff>("cmd_mavi_file_diff", { id, path }),
   sshHosts: () => invoke<string[]>("cmd_mavi_ssh_hosts"),
-  sshProbe: (host: string, dir: string) => invoke<MaviProbe>("cmd_mavi_ssh_probe", { host, dir }),
+  sshProbe: (host: string, dir: string, backend?: MaviBackend, launcherId?: string | null) =>
+    invoke<MaviProbe>("cmd_mavi_ssh_probe", {
+      host,
+      dir,
+      ...(backend !== undefined ? { backend } : {}),
+      ...(launcherId !== undefined && launcherId !== null ? { launcherId } : {}),
+    }),
+  trustSshHost: (host: string, expectedFingerprint?: string | null) =>
+    invoke<MaviHostKeyTrustResult>("cmd_mavi_trust_ssh_host", {
+      host,
+      expectedFingerprint: expectedFingerprint ?? null,
+    }),
+  macSigninAccounts: () => invoke<MaviMacSigninAccounts>("cmd_mavi_mac_signin_accounts"),
+  listRemoteFiles: (host: string, dir: string) =>
+    invoke<MaviRemoteFileList>("cmd_mavi_list_remote_files", { host, dir }),
+  readRemoteFile: (host: string, dir: string, path: string) =>
+    invoke<MaviRemoteFileRead>("cmd_mavi_read_remote_file", { host, dir, path }),
   conversationCheck: (repoPath: string, conversationId: string) =>
     invoke<MaviConversationCheck>("cmd_mavi_conversation_check", { repoPath, conversationId }),
   listCommands: (repoPath: string) => invoke<MaviProjectCommand[]>("cmd_mavi_list_commands", { repoPath }),

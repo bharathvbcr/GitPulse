@@ -354,6 +354,13 @@ pub struct StartRequest {
     /// Custom BYO ACP launcher profile id in `tools.json` when `backend == Acp`.
     #[serde(default)]
     launcher_id: Option<String>,
+    /// Opt-in: deliver a saved Mac Claude sign-in token over a short-lived
+    /// `0600` remote named pipe on stdin (SSH Claude threads only).
+    #[serde(default)]
+    use_mac_signin: bool,
+    /// Named Mac sign-in account to deliver, or `None` for the default saved token.
+    #[serde(default)]
+    mac_signin_account: Option<String>,
     /// Adds [`WORKTREE_EDIT_ARGS`]. Set only by the constructors that take
     /// proof of a person's consent; the page cannot send it.
     #[serde(skip)]
@@ -409,6 +416,8 @@ impl StartRequest {
             thread_key: None,
             backend,
             launcher_id: None,
+            use_mac_signin: false,
+            mac_signin_account: None,
             worktree_edits,
             one_of_many: true,
             parent_key: None,
@@ -441,6 +450,8 @@ impl StartRequest {
             thread_key: None,
             backend,
             launcher_id: None,
+            use_mac_signin: false,
+            mac_signin_account: None,
             worktree_edits,
             one_of_many: true,
             parent_key: None,
@@ -478,6 +489,8 @@ impl StartRequest {
             thread_key: Some(start.child_key),
             backend: start.backend,
             launcher_id: start.launcher_id,
+            use_mac_signin: false,
+            mac_signin_account: None,
             worktree_edits: false,
             one_of_many: false,
             parent_key: Some(start.parent_key),
@@ -923,11 +936,6 @@ fn start_inner(
     program_override: Option<String>,
     policy_override: Option<&crate::isolation::policy::IsolationPolicy>,
 ) -> Result<MaviSummary, CommandError> {
-    if request.backend != MaviBackend::Claude && request.host.is_some() {
-        return Err(CommandError::plain(
-            "Codex and ACP Mavi threads currently run only in a local worktree.",
-        ));
-    }
     // Refused rather than dropped: the thread would run at another effort than
     // the one asked for.
     if request.backend != MaviBackend::Claude
@@ -944,7 +952,7 @@ fn start_inner(
         refuse_unattended_remote(&request.mode)?;
     }
     refuse_delegate_bypass(request.parent_key.as_deref(), &request.mode)?;
-    if request.backend == MaviBackend::Acp {
+    if matches!(request.backend, MaviBackend::Acp | MaviBackend::Manvi) {
         // No provider's flags carry the mode to an ACP agent, but it is still
         // the shared table that says which modes there are and that bypass
         // needs its acknowledgement.
@@ -958,7 +966,7 @@ fn start_inner(
             .is_some_and(|id| !id.trim().is_empty())
         {
             return Err(CommandError::plain(
-                "Waylode cannot resume a custom ACP agent's conversation. Start a new thread.",
+                "Waylode cannot resume an ACP or Manvi conversation. Start a new thread.",
             ));
         }
     }
@@ -979,6 +987,7 @@ fn start_inner(
     let posture = policy.as_ref().map(|policy| policy.posture);
     // Marks every agent this thread starts on a host.
     let remote_owner = ssh::new_uuid()?;
+    let mut mac_signin_delivery: Option<(String, String, crate::runner::mac_signin::Token)> = None;
     let (target, claude_command) = match (&request.repo_path, &request.host) {
         (Some(repo), None) => {
             let root = worktree_root(repo)?;
@@ -1035,9 +1044,6 @@ fn start_inner(
             (MaviTarget::Local { root: root_text }, cmd)
         }
         (None, Some(host)) => {
-            let args = claude_command_args.as_ref().ok_or_else(|| {
-                CommandError::plain("SSH is supported only for Claude Mavi threads.")
-            })?;
             let dir = request.dir.as_deref().unwrap_or("~").trim().to_owned();
             if !ssh::valid_host(host) {
                 return Err(CommandError::plain(
@@ -1049,28 +1055,60 @@ fn start_inner(
                     "Give the remote directory as an absolute or ~/ path.",
                 ));
             }
-            let (program, path) = resolve("ssh")?;
-            let mut command = ssh_command(&program, path);
-            let (args, conversation) = with_conversation(args.clone(), request.resume.as_deref())?;
-            command.args(ssh::ssh_args(
-                host,
-                &ssh::remote_agent_command(
-                    &dir,
-                    "claude",
-                    &args,
-                    &ssh::RemoteAgent {
-                        conversation: &conversation,
-                        owner: &remote_owner,
-                    },
-                    false,
-                ),
-            ));
+            let cmd = if let Some(args) = claude_command_args.as_ref() {
+                let (program, path) = match program_override.as_deref() {
+                    Some(custom) => (custom.to_owned(), std::env::var_os("PATH")),
+                    None => resolve("ssh")?,
+                };
+                let mut command = ssh_command(&program, path);
+                let (args, conversation) =
+                    with_conversation(args.clone(), request.resume.as_deref())?;
+                let signin_fifo = if request.use_mac_signin {
+                    let account = request
+                        .mac_signin_account
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty());
+                    let validated = account
+                        .map(crate::harness::claude_key::validate_signin_account)
+                        .transpose()?;
+                    let source = crate::runner::mac_signin::system();
+                    let token = source.load(validated)?.ok_or_else(|| {
+                        CommandError::plain(format!(
+                            "No saved Mac sign-in token found. Save one under '{}' in Settings first.",
+                            crate::runner::mac_signin::TOKEN_CONTROL
+                        ))
+                    })?;
+                    let fifo = ssh::mac_signin_fifo_name(&ssh::new_uuid()?);
+                    mac_signin_delivery = Some((host.clone(), fifo.clone(), token));
+                    Some(fifo)
+                } else {
+                    None
+                };
+                command.args(ssh::ssh_args(
+                    host,
+                    &ssh::remote_agent_command_with_signin(
+                        &dir,
+                        "claude",
+                        &args,
+                        &ssh::RemoteAgent {
+                            conversation: &conversation,
+                            owner: &remote_owner,
+                        },
+                        false,
+                        signin_fifo.as_deref(),
+                    ),
+                ));
+                Some(command)
+            } else {
+                None
+            };
             (
                 MaviTarget::Ssh {
                     host: host.clone(),
                     dir,
                 },
-                Some(command),
+                cmd,
             )
         }
         _ => {
@@ -1237,6 +1275,15 @@ fn start_inner(
                 reconnect,
                 ties,
             )?;
+            if let Some((host, fifo, token)) = mac_signin_delivery {
+                let _ = std::thread::Builder::new()
+                    .name("mavi-mac-signin".into())
+                    .spawn(move || {
+                        if let Err(err) = ssh::deliver_mac_signin_token(&host, &fifo, &token) {
+                            log::warn!(target: "mavi", "mac sign-in token delivery failed: {err}");
+                        }
+                    });
+            }
             if let Some(end) = remote_end {
                 session.set_remote_end(end);
             }
@@ -1245,49 +1292,104 @@ fn start_inner(
         MaviBackend::Codex => {
             let (approval_policy, sandbox_mode) =
                 codex::codex_policy_for_mode(&mode, request.acknowledged)?;
-            let (program, path) = match program_override {
-                Some(custom) => (custom, None),
-                None => resolve("codex")?,
-            };
-            let MaviTarget::Local { root } = &target else {
-                return Err(CommandError::plain("Codex requires a local worktree."));
-            };
-            let mut cfg =
-                crate::remote::codex_app_server::CodexLaunchConfig::default_for_repo(root);
-            let (isolated_args, isolation_spec) = session::apply_local_isolation(
-                "codex",
-                &mode,
-                Path::new(root),
-                cfg.args,
-                policy.as_ref(),
-            )
-            .map_err(CommandError::plain)?;
-            session::require_provider_sandbox(isolation_spec.as_ref())
-                .map_err(CommandError::plain)?;
-            cfg.program = PathBuf::from(program);
-            cfg.args = isolated_args;
-            cfg.approval_policy = approval_policy;
-            // In `auto_review` the person chose the agent's own classifier; every
-            // other mode that asks, asks a person.
-            cfg.person_reviews = mode != "auto_review";
-            cfg.sandbox_mode = sandbox_mode;
-            cfg.developer_instructions = Some(request.guidance());
-            cfg.env_remove = inherited_identity().map(str::to_owned).collect();
-            if let Some(path) = path {
-                cfg.env.push(("PATH".into(), path));
+            match &target {
+                MaviTarget::Local { root } => {
+                    let (program, path) = match program_override {
+                        Some(custom) => (custom, None),
+                        None => resolve("codex")?,
+                    };
+                    let mut cfg =
+                        crate::remote::codex_app_server::CodexLaunchConfig::default_for_repo(root);
+                    let (isolated_args, isolation_spec) = session::apply_local_isolation(
+                        "codex",
+                        &mode,
+                        Path::new(root),
+                        cfg.args,
+                        policy.as_ref(),
+                    )
+                    .map_err(CommandError::plain)?;
+                    session::require_provider_sandbox(isolation_spec.as_ref())
+                        .map_err(CommandError::plain)?;
+                    cfg.program = PathBuf::from(program);
+                    cfg.args = isolated_args;
+                    cfg.approval_policy = approval_policy;
+                    // In `auto_review` the person chose the agent's own classifier; every
+                    // other mode that asks, asks a person.
+                    cfg.person_reviews = mode != "auto_review";
+                    cfg.sandbox_mode = sandbox_mode;
+                    cfg.developer_instructions = Some(request.guidance());
+                    cfg.env_remove = inherited_identity().map(str::to_owned).collect();
+                    if let Some(path) = path {
+                        cfg.env.push(("PATH".into(), path));
+                    }
+                    if let Some(owner) = owner_key_for(&request) {
+                        cfg.env.push((
+                            crate::terminal::orchestrate::ORCHESTRATE_CALLER_ENV.into(),
+                            owner.into(),
+                        ));
+                    }
+                    let session = Session::spawn_codex(
+                        id.clone(),
+                        target,
+                        mode,
+                        model,
+                        cfg,
+                        emit,
+                        resume_id,
+                        ties,
+                    )?;
+                    if let Some(reason) =
+                        isolation_spec.and_then(|spec| spec.effective().degraded_reason)
+                    {
+                        session.notice(&reason);
+                    }
+                    session
+                }
+                MaviTarget::Ssh { host, dir } => {
+                    let (program, path) = match program_override {
+                        Some(custom) => (custom, std::env::var_os("PATH")),
+                        None => resolve("ssh")?,
+                    };
+                    let conversation = ssh::new_uuid()?;
+                    let remote_cmd = ssh::remote_agent_command(
+                        dir,
+                        "codex",
+                        &["app-server".to_owned()],
+                        &ssh::RemoteAgent {
+                            conversation: &conversation,
+                            owner: &remote_owner,
+                        },
+                        false,
+                    );
+                    let mut cfg =
+                        crate::remote::codex_app_server::CodexLaunchConfig::default_for_repo(dir);
+                    cfg.program = PathBuf::from(program);
+                    cfg.args = ssh::ssh_args(host, &remote_cmd);
+                    cfg.approval_policy = approval_policy;
+                    cfg.person_reviews = mode != "auto_review";
+                    cfg.sandbox_mode = sandbox_mode;
+                    cfg.developer_instructions = Some(request.guidance());
+                    cfg.confine_ssh_env = true;
+                    if let Some(path) = path {
+                        cfg.env.push(("PATH".into(), path));
+                    }
+                    let host_end = host.clone();
+                    let session = Session::spawn_codex(
+                        id.clone(),
+                        target,
+                        mode,
+                        model,
+                        cfg,
+                        emit,
+                        resume_id,
+                        ties,
+                    )?;
+                    session.set_remote_end(Box::new(move |uploads: Option<&str>| {
+                        ssh::end_remote_agents(&host_end, &remote_owner, uploads)
+                    }));
+                    session
+                }
             }
-            if let Some(owner) = owner_key_for(&request) {
-                cfg.env.push((
-                    crate::terminal::orchestrate::ORCHESTRATE_CALLER_ENV.into(),
-                    owner.into(),
-                ));
-            }
-            let session =
-                Session::spawn_codex(id.clone(), target, mode, model, cfg, emit, resume_id, ties)?;
-            if let Some(reason) = isolation_spec.and_then(|spec| spec.effective().degraded_reason) {
-                session.notice(&reason);
-            }
-            session
         }
         MaviBackend::Acp => {
             let launcher_id = request
@@ -1303,40 +1405,147 @@ fn start_inner(
                 crate::tool_config::CustomLauncherMode::Acp,
             )
             .map_err(CommandError::plain)?;
-            let MaviTarget::Local { root } = &target else {
-                return Err(CommandError::plain("ACP requires a local worktree."));
-            };
-            let cwd = root.clone();
-            let mut cfg = crate::acp::AcpLaunchConfig::new(profile.binary, &cwd);
-            cfg.args = profile.args;
-            cfg.env = profile.env;
-            // The profile names a program and its settings, not who it acts as.
-            for name in inherited_identity() {
-                cfg.env.remove(name);
+            match &target {
+                MaviTarget::Local { root } => {
+                    let cwd = root.clone();
+                    let mut cfg = crate::acp::AcpLaunchConfig::new(profile.binary, &cwd);
+                    cfg.args = profile.args;
+                    cfg.env = profile.env;
+                    // The profile names a program and its settings, not who it acts as.
+                    for name in inherited_identity() {
+                        cfg.env.remove(name);
+                    }
+                    if let Some(owner) = owner_key_for(&request) {
+                        cfg.env.insert(
+                            crate::terminal::orchestrate::ORCHESTRATE_CALLER_ENV.to_owned(),
+                            owner,
+                        );
+                    }
+                    session::apply_acp_isolation(&mut cfg, &mode, policy.as_ref())
+                        .map_err(CommandError::plain)?;
+                    // After isolation, which sets the list. A name set above stays.
+                    cfg.env_remove
+                        .extend(inherited_identity().map(str::to_owned));
+                    Session::spawn_acp(
+                        id.clone(),
+                        target,
+                        mode,
+                        model,
+                        cfg,
+                        cwd,
+                        Some(request.guidance()),
+                        emit,
+                        ties,
+                    )?
+                }
+                MaviTarget::Ssh { host, dir } => {
+                    let (program, _) = match program_override {
+                        Some(custom) => (custom, None),
+                        None => resolve("ssh")?,
+                    };
+                    let conversation = ssh::new_uuid()?;
+                    let remote_cmd = ssh::remote_agent_command(
+                        dir,
+                        &profile.binary,
+                        &profile.args,
+                        &ssh::RemoteAgent {
+                            conversation: &conversation,
+                            owner: &remote_owner,
+                        },
+                        false,
+                    );
+                    let cwd = dir.clone();
+                    let mut cfg = crate::acp::AcpLaunchConfig::new(program, &cwd);
+                    cfg.args = ssh::ssh_args(host, &remote_cmd);
+                    cfg.confine_ssh_env = true;
+                    let host_end = host.clone();
+                    let session = Session::spawn_acp(
+                        id.clone(),
+                        target,
+                        mode,
+                        model,
+                        cfg,
+                        cwd,
+                        Some(request.guidance()),
+                        emit,
+                        ties,
+                    )?;
+                    session.set_remote_end(Box::new(move |uploads: Option<&str>| {
+                        ssh::end_remote_agents(&host_end, &remote_owner, uploads)
+                    }));
+                    session
+                }
             }
-            if let Some(owner) = owner_key_for(&request) {
-                cfg.env.insert(
-                    crate::terminal::orchestrate::ORCHESTRATE_CALLER_ENV.to_owned(),
-                    owner,
-                );
-            }
-            session::apply_acp_isolation(&mut cfg, &mode, policy.as_ref())
-                .map_err(CommandError::plain)?;
-            // After isolation, which sets the list. A name set above stays.
-            cfg.env_remove
-                .extend(inherited_identity().map(str::to_owned));
-            Session::spawn_acp(
-                id.clone(),
-                target,
-                mode,
-                model,
-                cfg,
-                cwd,
-                Some(request.guidance()),
-                emit,
-                ties,
-            )?
         }
+        MaviBackend::Manvi => match &target {
+            MaviTarget::Local { root } => {
+                let (program, _) = match program_override {
+                    Some(custom) => (custom, None),
+                    None => resolve("manvi")?,
+                };
+                let cwd = root.clone();
+                let mut cfg = crate::acp::AcpLaunchConfig::new(program, &cwd);
+                cfg.args = vec!["acp".to_owned()];
+                if let Some(owner) = owner_key_for(&request) {
+                    cfg.env.insert(
+                        crate::terminal::orchestrate::ORCHESTRATE_CALLER_ENV.to_owned(),
+                        owner,
+                    );
+                }
+                session::apply_acp_isolation(&mut cfg, &mode, policy.as_ref())
+                    .map_err(CommandError::plain)?;
+                cfg.env_remove
+                    .extend(inherited_identity().map(str::to_owned));
+                Session::spawn_manvi(
+                    id.clone(),
+                    target,
+                    mode,
+                    model,
+                    cfg,
+                    cwd,
+                    Some(request.guidance()),
+                    emit,
+                    ties,
+                )?
+            }
+            MaviTarget::Ssh { host, dir } => {
+                let (program, _) = match program_override {
+                    Some(custom) => (custom, None),
+                    None => resolve("ssh")?,
+                };
+                let conversation = ssh::new_uuid()?;
+                let remote_cmd = ssh::remote_agent_command(
+                    dir,
+                    "manvi",
+                    &["acp".to_owned()],
+                    &ssh::RemoteAgent {
+                        conversation: &conversation,
+                        owner: &remote_owner,
+                    },
+                    false,
+                );
+                let cwd = dir.clone();
+                let mut cfg = crate::acp::AcpLaunchConfig::new(program, &cwd);
+                cfg.args = ssh::ssh_args(host, &remote_cmd);
+                cfg.confine_ssh_env = true;
+                let host_end = host.clone();
+                let session = Session::spawn_manvi(
+                    id.clone(),
+                    target,
+                    mode,
+                    model,
+                    cfg,
+                    cwd,
+                    Some(request.guidance()),
+                    emit,
+                    ties,
+                )?;
+                session.set_remote_end(Box::new(move |uploads: Option<&str>| {
+                    ssh::end_remote_agents(&host_end, &remote_owner, uploads)
+                }));
+                session
+            }
+        },
     };
     session.set_posture(posture);
     if unchecked_commands {
@@ -1918,8 +2127,107 @@ pub async fn cmd_mavi_ssh_hosts() -> Result<Vec<String>, IpcError> {
 
 /// Whether Mavi can run in `dir` on `host`, as a typed answer.
 #[tauri::command(async)]
-pub async fn cmd_mavi_ssh_probe(host: String, dir: String) -> Result<ssh::MaviProbe, IpcError> {
-    off_thread(move || Ok(ssh::probe(&host, &dir))).await
+pub async fn cmd_mavi_ssh_probe(
+    host: String,
+    dir: String,
+    backend: Option<MaviBackend>,
+    launcher_id: Option<String>,
+) -> Result<ssh::MaviProbe, IpcError> {
+    off_thread(move || {
+        let (binary, label) = match backend.unwrap_or(MaviBackend::Claude) {
+            MaviBackend::Claude => ("claude".to_owned(), "Claude Code".to_owned()),
+            MaviBackend::Codex => ("codex".to_owned(), "Codex".to_owned()),
+            MaviBackend::Manvi => ("manvi".to_owned(), "Manvi".to_owned()),
+            MaviBackend::Acp => {
+                let Some(id) = launcher_id
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                else {
+                    return Ok(ssh::MaviProbe {
+                        kind: ssh::MaviProbeKind::Failed,
+                        message: "Select an ACP custom launcher profile first.".into(),
+                        root: None,
+                        millis: 0,
+                    });
+                };
+                let profile = match crate::tool_config::custom_launcher_for(
+                    id,
+                    crate::tool_config::CustomLauncherMode::Acp,
+                ) {
+                    Ok(p) => p,
+                    Err(msg) => {
+                        return Ok(ssh::MaviProbe {
+                            kind: ssh::MaviProbeKind::Failed,
+                            message: msg,
+                            root: None,
+                            millis: 0,
+                        })
+                    }
+                };
+                (profile.binary, profile.label)
+            }
+        };
+        Ok(ssh::probe_for(&host, &dir, &binary, &label))
+    })
+    .await
+}
+
+/// Scans or pins an SSH host key for Mavi onboarding via `runner::hostkey`.
+/// When `expected_fingerprint` is `None`, scans and returns the `SHA256:`
+/// fingerprint without writing anything. When `Some(fp)`, verifies an exact
+/// match and pins the key into Waylode's managed `mavi-known_hosts` file.
+#[tauri::command(async)]
+pub async fn cmd_mavi_trust_ssh_host(
+    host: String,
+    expected_fingerprint: Option<String>,
+) -> Result<ssh::MaviHostKeyTrustResult, IpcError> {
+    off_thread(move || {
+        ssh::trust_ssh_host(&host, expected_fingerprint.as_deref()).map_err(CommandError::plain)
+    })
+    .await
+}
+
+/// Saved Mac sign-in accounts available from `runner::mac_signin::TokenSource`.
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MaviMacSigninAccounts {
+    pub accounts: Vec<String>,
+    pub has_unnamed: bool,
+}
+
+/// Lists saved Mac sign-in accounts without exposing any token values.
+#[tauri::command(async)]
+pub async fn cmd_mavi_mac_signin_accounts() -> Result<MaviMacSigninAccounts, IpcError> {
+    off_thread(move || {
+        let source = crate::runner::mac_signin::system();
+        let accounts = source.accounts().unwrap_or_default();
+        let has_unnamed = source.present(None).unwrap_or(false);
+        Ok(MaviMacSigninAccounts {
+            accounts,
+            has_unnamed,
+        })
+    })
+    .await
+}
+
+/// Lists bounded remote repository files over SSH for `@` mentions.
+#[tauri::command(async)]
+pub async fn cmd_mavi_list_remote_files(
+    host: String,
+    dir: String,
+) -> Result<ssh::MaviRemoteFileList, IpcError> {
+    off_thread(move || ssh::list_remote_files(&host, &dir).map_err(CommandError::plain)).await
+}
+
+/// Reads a bounded, secret-redacted remote file preview over SSH.
+#[tauri::command(async)]
+pub async fn cmd_mavi_read_remote_file(
+    host: String,
+    dir: String,
+    path: String,
+) -> Result<ssh::MaviRemoteFileRead, IpcError> {
+    off_thread(move || ssh::read_remote_file(&host, &dir, &path).map_err(CommandError::plain)).await
 }
 
 /// Summarizes a Mavi thread's session work with a small model.
@@ -1951,6 +2259,8 @@ mod tests {
             thread_key: None,
             backend: MaviBackend::Claude,
             launcher_id: None,
+            use_mac_signin: false,
+            mac_signin_account: None,
             worktree_edits: false,
             one_of_many: false,
             parent_key: None,
@@ -2964,5 +3274,77 @@ mod tests {
             .iter()
             .any(|line| line.contains("\"type\":\"mavi_user\"")));
         assert!(history.truncated && history.turns == 1);
+    }
+
+    #[test]
+    fn start_inner_accepts_non_claude_backends_over_ssh() {
+        for backend in [MaviBackend::Codex, MaviBackend::Manvi] {
+            let mut req = request("ask", false);
+            req.host = Some("devbox".into());
+            req.dir = Some("/srv/app".into());
+            req.backend = backend;
+            let err = start_inner(
+                &MaviState::default(),
+                req,
+                Arc::new(|_, _| {}),
+                Some("/nonexistent/fake-ssh".into()),
+                None,
+            )
+            .expect_err("nonexistent ssh binary should fail at spawn, not at Claude-only guard");
+            let msg = err.into_message();
+            assert!(
+                !msg.contains("Codex and ACP Mavi threads currently run only in a local worktree")
+                    && !msg.contains("SSH is supported only for Claude"),
+                "unexpected Claude-only SSH refusal for {backend:?}: {msg}"
+            );
+        }
+
+        // ACP over SSH also passes the SSH guard and reaches launcher profile validation.
+        let mut acp_req = request("ask", false);
+        acp_req.host = Some("devbox".into());
+        acp_req.dir = Some("/srv/app".into());
+        acp_req.backend = MaviBackend::Acp;
+        let acp_err = start_inner(
+            &MaviState::default(),
+            acp_req,
+            Arc::new(|_, _| {}),
+            Some("/nonexistent/fake-ssh".into()),
+            None,
+        )
+        .expect_err("ACP without launcher_id should ask for a launcher profile");
+        assert!(
+            acp_err.into_message().contains("launcher profile"),
+            "ACP over SSH should reach launcher profile lookup, not a Claude-only guard"
+        );
+    }
+
+    #[test]
+    fn refuse_unattended_remote_applies_to_all_ssh_backends() {
+        for backend in [
+            MaviBackend::Claude,
+            MaviBackend::Codex,
+            MaviBackend::Acp,
+            MaviBackend::Manvi,
+        ] {
+            for mode in ["auto_review", "preapproved", "bypass"] {
+                let mut req = request(mode, true);
+                req.host = Some("devbox".into());
+                req.dir = Some("/srv/app".into());
+                req.backend = backend;
+                let err = start_inner(
+                    &MaviState::default(),
+                    req,
+                    Arc::new(|_, _| {}),
+                    Some("/nonexistent/fake-ssh".into()),
+                    None,
+                )
+                .expect_err("unattended remote mode must be refused");
+                assert_eq!(
+                    err.into_message(),
+                    SSH_UNGATED_REFUSAL,
+                    "{backend:?} in {mode} must be refused on SSH"
+                );
+            }
+        }
     }
 }

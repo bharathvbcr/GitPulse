@@ -12,7 +12,7 @@ export type MaviTarget =
   | { readonly kind: "ssh"; readonly host: string; readonly dir: string };
 
 /** Backend agent runtime powering a Mavi thread (`MaviBackend` in session.rs). */
-export type MaviBackend = "claude" | "codex" | "acp";
+export type MaviBackend = "claude" | "codex" | "acp" | "manvi";
 
 /** The host's phase for a thread (`Phase` in session.rs). */
 export type MaviPhase = "ready" | "idle" | "working" | "approval" | "ended";
@@ -85,6 +85,36 @@ export interface MaviProbe {
   readonly message: string;
   readonly root: string | null;
   readonly millis: number;
+}
+
+/** `MaviHostKeyTrustResult` in ssh.rs (`cmd_mavi_trust_ssh_host`). */
+export interface MaviHostKeyTrustResult {
+  readonly host: string;
+  readonly hostEntry: string;
+  readonly keyType: string;
+  readonly fingerprint: string;
+  readonly pinned: boolean;
+}
+
+/** `MaviMacSigninAccounts` in mavi/mod.rs (`cmd_mavi_mac_signin_accounts`). */
+export interface MaviMacSigninAccounts {
+  readonly accounts: string[];
+  readonly hasUnnamed: boolean;
+}
+
+/** `MaviRemoteFileList` in ssh.rs (`cmd_mavi_list_remote_files`). */
+export interface MaviRemoteFileList {
+  readonly files: string[];
+  readonly truncated: boolean;
+  readonly total: number;
+}
+
+/** `MaviRemoteFileRead` in ssh.rs (`cmd_mavi_read_remote_file`). */
+export interface MaviRemoteFileRead {
+  readonly path: string;
+  readonly content: string;
+  readonly truncated: boolean;
+  readonly sizeBytes: number;
 }
 
 /** `MaviTranscriptState` in src-tauri/src/mavi/history.rs. */
