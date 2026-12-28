@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
 import { get } from "svelte/store";
-import { describe, expect, it, vi } from "vitest";
+import { beforeEach, describe, expect, it, vi } from "vitest";
 import { interfaceStore } from "../stores/interfaceStore";
 import { canonical } from "./folderSync";
 import { applySyncedSettings, readSyncedSettings } from "./folderSyncLive";
@@ -10,6 +10,17 @@ import { validateProfileImport, PROFILE_SCHEMA_ID } from "./profiles";
 
 const invoke = vi.hoisted(() => vi.fn());
 vi.mock("../ipc/invoke", () => ({ invoke }));
+
+beforeEach(() => {
+  const kept = new Map<string, string>();
+  vi.stubGlobal("window", {
+    localStorage: {
+      getItem: (key: string) => kept.get(key) ?? null,
+      setItem: (key: string, value: string) => void kept.set(key, value),
+      removeItem: (key: string) => void kept.delete(key),
+    },
+  });
+});
 
 /** A yes to sending something to a model belongs to one computer. */
 const ANSWERS = { auto_verify: true, autoVerify: true, claude_allowed: true, manvi_steward: { claude_allowed: true } };
