@@ -127,7 +127,7 @@
   let draftAnchor = $state<DraftAnchor | null>(null);
   let draftNote = $state("");
   let hydratedDraftKey: string | null = null;
-  let dragSelection = $state<DragSelectionState | null>(null);
+  let dragSelection: DragSelectionState | null = null;
   let suppressNextClick = false;
 
   function anchorDraftKey(anchor: DraftAnchor | null): string | null {
@@ -153,26 +153,15 @@
     }
   });
 
-  const dragging = $derived(dragSelection !== null);
-
   function endLineDrag(): void {
-    if (dragSelection?.moved) {
+    if (!dragSelection) return;
+    if (dragSelection.moved) {
       // The click that ends a drag comes right after this event, if at all.
       suppressNextClick = true;
       setTimeout(() => (suppressNextClick = false), 0);
     }
     dragSelection = null;
   }
-
-  $effect(() => {
-    if (!dragging) return;
-    window.addEventListener("pointerup", endLineDrag);
-    window.addEventListener("pointercancel", endLineDrag);
-    return () => {
-      window.removeEventListener("pointerup", endLineDrag);
-      window.removeEventListener("pointercancel", endLineDrag);
-    };
-  });
 
   /** Finds the bottom-most rendered rowKey matching `endLine` on `side` within `file`. */
   function findRowKeyForLine(
@@ -298,7 +287,7 @@
     if (!dragSelection || dragSelection.filePath !== file.path || dragSelection.fileKey !== fileKey) return;
     if (!isCompatibleDiffSide(dragSelection.side, side)) return;
     if (lineNumber === dragSelection.anchorLine && !dragSelection.moved) return;
-    dragSelection = { ...dragSelection, moved: true };
+    dragSelection.moved = true;
     applyRangeUpdate(file, fileKey, dragSelection.anchorLine, lineNumber, dragSelection.side, rowKey);
   }
 
@@ -520,6 +509,8 @@
     }
   }
 </script>
+
+<svelte:window onpointerup={endLineDrag} onpointercancel={endLineDrag} />
 
 {#snippet threadCard(thread: PullRequestReviewThread, showLocation: boolean)}
   <ReviewThreadCard
