@@ -1488,6 +1488,8 @@ pub struct InboxSnapshot {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub handoffs: Vec<crate::engine::agent_bus::AgentWorkHandoff>,
     pub total: usize,
+    /// Whether `limit` left threads out of `threads`.
+    pub truncated: bool,
 }
 
 #[derive(Debug, Serialize)]
@@ -1495,6 +1497,34 @@ pub struct InboxMessageReceipt {
     pub ok: bool,
     pub thread_key: Option<String>,
     pub message: crate::engine::agent_bus::AgentBusMessage,
+    /// What became of the message: `bus_only` when it reached nobody. The words are
+    /// `waylode_agent_send`'s.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub delivery_outcome: Option<String>,
+    /// What the person should know about it, when there is something: that the recipient's name
+    /// reaches nobody, or that the answered thread had no open ask.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub note: Option<String>,
+}
+
+/// Hands a person's post to the agent it names, and says what became of it. A name that reaches
+/// nobody is not an error, since the agent may register later, but the person is told.
+fn posted_receipt(
+    repo_path: &str,
+    thread_key: Option<String>,
+    recipient: &crate::mcp::a2a::Recipient,
+    message: crate::engine::agent_bus::AgentBusMessage,
+) -> InboxMessageReceipt {
+    let delivery = crate::mcp::a2a::deliver_to_recipient(repo_path, recipient, &message);
+    InboxMessageReceipt {
+        ok: true,
+        thread_key,
+        message,
+        delivery_outcome: delivery["delivery_outcome"].as_str().map(str::to_string),
+        note: delivery["unresolved_target"]["detail"]
+            .as_str()
+            .map(str::to_string),
+    }
 }
 
 #[derive(Debug, Serialize)]
@@ -1528,35 +1558,32 @@ pub async fn cmd_inbox_read(
     limit: Option<usize>,
 ) -> Result<InboxSnapshot, IpcError> {
     off_thread(move || {
-        let mut threads = crate::engine::agent_bus::list_inbox_threads(
+        // The handoff records are read again below, and there a failure fails the call.
+        let listing = crate::engine::agent_bus::list_inbox_threads_reporting(
             &repo_path,
-            agent_id.as_deref(),
-            status.as_deref(),
+            crate::engine::agent_bus::InboxThreadFilter {
+                agent_id,
+                status,
+                thread_key: thread_key
+                    .map(|key| key.trim().to_string())
+                    .filter(|key| !key.is_empty()),
+                limit: Some(limit.unwrap_or(100)),
+                ..Default::default()
+            },
         )?;
-        if let Some(tk) = thread_key
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-        {
-            threads.retain(|t| t.thread_key == tk);
-        }
-        let total = threads.len();
-        let cap = limit.unwrap_or(100).clamp(1, 256);
-        if threads.len() > cap {
-            threads.truncate(cap);
-        }
         let lanes = crate::engine::agent_bus::list_lanes(&repo_path)?;
         let (peers, peers_hidden) = listed_peers(&repo_path, false)?;
         let handoffs = crate::engine::agent_bus::list_work_handoffs(&repo_path, None, None)?;
         Ok(InboxSnapshot {
             ok: true,
             repo_path,
-            threads,
+            truncated: listing.total > listing.threads.len(),
+            threads: listing.threads,
             lanes,
             peers,
             peers_hidden,
             handoffs,
-            total,
+            total: listing.total,
         })
     })
     .await
@@ -1604,21 +1631,23 @@ pub async fn cmd_inbox_post(
             } else {
                 body
             };
+        let recipient = crate::mcp::a2a::recipient_of(&repo_path, to_agent.as_deref());
         let message = crate::engine::agent_bus::post_thread_message(
             &repo_path,
             crate::engine::agent_bus::MessageOrigin::Person,
             &from_agent,
-            to_agent.as_deref(),
+            recipient.stored.as_deref(),
             Some(&thread_key),
             effective_kind,
             &effective_body,
             branch.as_deref(),
         )?;
-        Ok(InboxMessageReceipt {
-            ok: true,
-            thread_key: Some(thread_key),
+        Ok(posted_receipt(
+            &repo_path,
+            Some(thread_key),
+            &recipient,
             message,
-        })
+        ))
     })
     .await
 }
@@ -1638,21 +1667,19 @@ pub async fn cmd_worktree_send_message(
         crate::repository_trust::require(std::path::Path::new(&repo_path))?;
         crate::engine::process::mark_user_action(&repo_path);
         let effective_kind = kind.as_deref().unwrap_or("note");
+        let recipient = crate::mcp::a2a::recipient_of(&repo_path, to_agent.as_deref());
         let message = crate::engine::agent_bus::post_thread_message(
             &repo_path,
             crate::engine::agent_bus::MessageOrigin::Person,
             &from_agent,
-            to_agent.as_deref(),
+            recipient.stored.as_deref(),
             thread_key.as_deref(),
             effective_kind,
             &body,
             branch.as_deref(),
         )?;
-        Ok(InboxMessageReceipt {
-            ok: true,
-            thread_key: message.thread_key.clone(),
-            message,
-        })
+        let thread_key = message.thread_key.clone();
+        Ok(posted_receipt(&repo_path, thread_key, &recipient, message))
     })
     .await
 }
@@ -1668,17 +1695,21 @@ pub async fn cmd_inbox_withdraw(
     off_thread(move || {
         crate::repository_trust::require(std::path::Path::new(&repo_path))?;
         crate::engine::process::mark_user_action(&repo_path);
-        let message = crate::engine::agent_bus::withdraw_ask(
+        let done = crate::engine::agent_bus::withdraw_open_ask(
             &repo_path,
             crate::engine::agent_bus::MessageOrigin::Person,
             &from_agent,
             &thread_key,
             &reason,
+            Default::default(),
         )?;
+        let retracted = crate::mcp::a2a::retract_withdrawn_asks(&repo_path, &done);
         Ok(InboxMessageReceipt {
             ok: true,
             thread_key: Some(thread_key),
-            message,
+            message: done.message,
+            delivery_outcome: retracted["delivery_outcome"].as_str().map(str::to_string),
+            note: retracted["mailbox_error"].as_str().map(str::to_string),
         })
     })
     .await
@@ -1695,17 +1726,26 @@ pub async fn cmd_inbox_answer(
     off_thread(move || {
         crate::repository_trust::require(std::path::Path::new(&repo_path))?;
         crate::engine::process::mark_user_action(&repo_path);
-        let message = crate::engine::agent_bus::answer_ask(
+        let answer = crate::engine::agent_bus::answer_open_ask(
             &repo_path,
             crate::engine::agent_bus::MessageOrigin::Person,
             &from_agent,
             &thread_key,
             &body,
+            Default::default(),
         )?;
+        let delivery = crate::mcp::a2a::deliver_answer(&repo_path, &answer);
+        let message = answer
+            .messages
+            .into_iter()
+            .next()
+            .ok_or_else(|| CommandError::plain("the answer was not stored"))?;
         Ok(InboxMessageReceipt {
             ok: true,
             thread_key: Some(thread_key),
             message,
+            delivery_outcome: delivery["delivery_outcome"].as_str().map(str::to_string),
+            note: delivery["note"].as_str().map(str::to_string),
         })
     })
     .await
@@ -1831,6 +1871,7 @@ pub async fn cmd_agent_handoff(
                     include_uncommitted: false,
                     force_ignored: false,
                     task_id,
+                    job_id: None,
                     branch,
                     worktree_path,
                     base_commit,

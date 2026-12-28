@@ -1313,6 +1313,7 @@ fn managed_peer_xml(
         m.hop.unwrap_or(1),
         m.max_hops.unwrap_or(6),
         Some(to_peer),
+        &crate::engine::agent_bus::MessageLabels::on(m),
         &m.body,
     )
 }

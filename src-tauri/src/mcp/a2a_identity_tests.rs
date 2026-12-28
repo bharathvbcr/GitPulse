@@ -1,0 +1,771 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
+//! Who a message is from, who it reaches, and what the caller is told about it, through the tool
+//! dispatcher: agents that share a role, asks and their answers, groups, and kickoffs.
+
+use super::a2a::{StandInProcess, TestAncestor};
+use super::a2a_tests::{pending_for, send_json, trusted_git_repo};
+use super::handle_tool_call;
+use serde_json::{json, Value};
+
+/// A registered agent with a process of its own, which proves it is the caller.
+struct Agent {
+    process: StandInProcess,
+    sid: String,
+    peer_id: String,
+}
+
+impl Agent {
+    fn join(repo: &str, sid: &str, extra: Value) -> Self {
+        let process = StandInProcess::spawn();
+        let mut args = json!({
+            "repo_path": repo, "provider": "claude", "surface": "terminal",
+            "provider_session_id": sid, "pid": process.pid(),
+        });
+        merge(&mut args, extra);
+        let out = call("waylode_agent_register", args);
+        let peer_id = out["peer"]["peer_id"]
+            .as_str()
+            .expect("peer id")
+            .to_string();
+        Self {
+            process,
+            sid: sid.to_string(),
+            peer_id,
+        }
+    }
+
+    /// Runs `tool` as this agent.
+    fn try_call(&self, tool: &str, args: Value) -> Result<Value, String> {
+        let _ancestor = TestAncestor::bind(self.process.pid());
+        handle_tool_call(tool, &args)
+    }
+
+    fn call(&self, tool: &str, args: Value) -> Value {
+        self.try_call(tool, args)
+            .unwrap_or_else(|e| panic!("{tool}: {e}"))
+    }
+
+    fn pending(&self) -> usize {
+        pending_for(&self.sid)
+    }
+}
+
+fn merge(args: &mut Value, extra: Value) {
+    for (key, value) in extra.as_object().expect("object") {
+        args[key] = value.clone();
+    }
+}
+
+fn call(tool: &str, args: Value) -> Value {
+    handle_tool_call(tool, &args).unwrap_or_else(|e| panic!("{tool}: {e}"))
+}
+
+fn ask(repo: &str, from: &Agent, to: Option<&str>, thread: &str, body: &str) -> Value {
+    let mut args = json!({
+        "repo_path": repo, "from_agent": from.peer_id, "thread_key": thread,
+        "kind": "ask", "body": body,
+    });
+    if let Some(to) = to {
+        args["to_agent"] = json!(to);
+    }
+    from.call("waylode_inbox_post", args)
+}
+
+fn bodies(answer: &Value) -> Vec<&str> {
+    answer["messages"]
+        .as_array()
+        .expect("messages")
+        .iter()
+        .filter_map(|m| m["body"].as_str())
+        .collect()
+}
+
+#[test]
+fn agents_that_share_a_role_each_see_what_the_other_wrote() {
+    let (_dir, repo) = trusted_git_repo();
+    let one = Agent::join(
+        &repo,
+        "1d000001-0000-4000-8000-000000000001",
+        json!({"role": "reviewer", "callsign": "amber-fox", "job_id": "gp-7"}),
+    );
+    let two = Agent::join(
+        &repo,
+        "1d000001-0000-4000-8000-000000000002",
+        json!({"role": "reviewer"}),
+    );
+    // Each names itself by the role, which both hold.
+    let sent = one.call(
+        "waylode_agent_send",
+        json!({"repo_path": repo, "from_peer": "reviewer", "to_peer": two.peer_id,
+               "body": "please check my reading"}),
+    );
+    let row = &sent["message"];
+    assert_eq!(row["from_agent"], one.peer_id.as_str(), "{sent}");
+    assert_eq!(row["from_role"], "reviewer", "{sent}");
+    assert_eq!(row["from_callsign"], "amber-fox", "{sent}");
+    assert_eq!(row["job_id"], "gp-7", "the sender's job: {sent}");
+    assert_eq!(sent["from_peer"], one.peer_id.as_str(), "{sent}");
+    assert_eq!(sent["job_id"], "gp-7", "{sent}");
+
+    let read = two.call(
+        "waylode_agent_inbox",
+        json!({"repo_path": repo, "for_peer": two.peer_id}),
+    );
+    assert_eq!(bodies(&read), ["please check my reading"], "{read}");
+    assert_eq!(read["messages"][0]["from_callsign"], "amber-fox", "{read}");
+    // One reviewer reading it does not read it for the other's own mail.
+    let other_job = two.call(
+        "waylode_agent_peek",
+        json!({"repo_path": repo, "for_peer": two.peer_id, "job_id": "gp-8"}),
+    );
+    assert!(bodies(&other_job).is_empty(), "{other_job}");
+}
+
+#[test]
+fn a_registration_sets_and_clears_its_labels_and_peers_can_be_filtered_by_them() {
+    let (_dir, repo) = trusted_git_repo();
+    let sid = "1d000002-0000-4000-8000-000000000001";
+    let one = Agent::join(
+        &repo,
+        sid,
+        json!({"role": "planner", "callsign": "Quiet-Owl", "job_id": "gp-8",
+               "current_task_id": "GP 9"}),
+    );
+    let _two = Agent::join(
+        &repo,
+        "1d000002-0000-4000-8000-000000000002",
+        json!({"role": "builder"}),
+    );
+    let list = |extra: Value| {
+        let mut args = json!({"repo_path": repo});
+        merge(&mut args, extra);
+        call("waylode_agent_peers", args)
+    };
+    let by_role = list(json!({"role": "Planner"}));
+    assert_eq!(by_role["total"], 1, "{by_role}");
+    assert_eq!(by_role["peers"][0]["callsign"], "quiet-owl", "{by_role}");
+    assert_eq!(by_role["peers"][0]["job_id"], "gp-8", "{by_role}");
+    assert_eq!(list(json!({"job_id": "gp-8"}))["total"], 1);
+    let nobody = list(json!({"job_id": "other"}));
+    assert_eq!(nobody["total"], 0);
+    assert!(
+        nobody["discovery"]["hints"]
+            .to_string()
+            .contains("job 'other'"),
+        "{nobody}"
+    );
+
+    let register = |extra: Value| {
+        let mut args = json!({"repo_path": repo, "provider": "claude", "provider_session_id": sid,
+                              "surface": "terminal", "pid": one.process.pid()});
+        merge(&mut args, extra);
+        one.call("waylode_agent_register", args)
+    };
+    let kept = register(json!({"job_id": ""}));
+    assert!(kept["peer"]["job_id"].is_null(), "{kept}");
+    assert_eq!(
+        (&kept["peer"]["role"], &kept["peer"]["callsign"]),
+        (&json!("planner"), &json!("quiet-owl")),
+        "what a call leaves out stays: {kept}"
+    );
+    // With no job of its own, the task it named is its job.
+    assert_eq!(list(json!({"job_id": "GP 9"}))["total"], 1);
+
+    let cleared = register(json!({"role": "", "current_task_id": "", "callsign": ""}));
+    assert_eq!(
+        cleared["peer"]["peer_id"],
+        one.peer_id.as_str(),
+        "{cleared}"
+    );
+    assert!(cleared["peer"]["role"].is_null(), "{cleared}");
+    assert!(cleared["peer"]["current_task_id"].is_null(), "{cleared}");
+    assert_ne!(cleared["peer"]["callsign"], "quiet-owl", "{cleared}");
+}
+
+#[test]
+fn an_answer_is_addressed_to_the_agent_that_asked_and_reaches_it() {
+    let (_dir, repo) = trusted_git_repo();
+    let asker = Agent::join(
+        &repo,
+        "1d000003-0000-4000-8000-000000000001",
+        json!({"role": "lead"}),
+    );
+    let helper = Agent::join(
+        &repo,
+        "1d000003-0000-4000-8000-000000000002",
+        json!({"callsign": "helper-one"}),
+    );
+    let asked = ask(
+        &repo,
+        &asker,
+        Some("helper-one"),
+        "which-parser",
+        "Which parser stays?",
+    );
+    assert_eq!(asked["to_peer"], helper.peer_id.as_str(), "{asked}");
+    assert_eq!(asked["mailbox"]["deposited"], true, "{asked}");
+    assert_eq!(asked["message"]["to_agent"], helper.peer_id.as_str());
+
+    let answer = json!({"repo_path": repo, "from_agent": "helper-one",
+                        "thread_key": "which-parser", "body": "The new one."});
+    let answered = helper.call("waylode_inbox_answer", answer.clone());
+    assert_eq!(answered["open_ask"], true, "{answered}");
+    assert_eq!(answered["message"]["to_agent"], asker.peer_id.as_str());
+    assert_eq!(answered["mailbox"]["deposited"], true, "{answered}");
+    let read = asker.call(
+        "waylode_agent_inbox",
+        json!({"repo_path": repo, "for_peer": asker.peer_id}),
+    );
+    assert_eq!(bodies(&read), ["The new one."], "{read}");
+
+    let again = helper.call("waylode_inbox_answer", answer);
+    assert_eq!(
+        again["open_ask"], false,
+        "nothing is open any more: {again}"
+    );
+    assert!(again["note"]
+        .as_str()
+        .is_some_and(|n| n.contains("no open ask")));
+}
+
+#[test]
+fn only_the_asker_withdraws_an_ask_and_an_unread_copy_goes_with_it() {
+    let (_dir, repo) = trusted_git_repo();
+    let asker = Agent::join(&repo, "1d000004-0000-4000-8000-000000000001", json!({}));
+    let helper = Agent::join(&repo, "1d000004-0000-4000-8000-000000000002", json!({}));
+    let withdraw = |who: &Agent, thread: &str| {
+        who.try_call(
+            "waylode_inbox_withdraw",
+            json!({"repo_path": repo, "from_agent": who.peer_id, "thread_key": thread,
+                   "reason": "found it"}),
+        )
+    };
+    ask(
+        &repo,
+        &asker,
+        Some(&helper.peer_id),
+        "t-one",
+        "Where is it?",
+    );
+    assert_eq!(helper.pending(), 1);
+
+    let missing = withdraw(&asker, "t-typo").expect_err("no such ask");
+    assert!(missing.contains("ask_not_found:"), "{missing}");
+    let foreign = withdraw(&helper, "t-one").expect_err("not its ask");
+    assert!(foreign.contains("ask_not_yours:"), "{foreign}");
+    assert_eq!(helper.pending(), 1);
+
+    let done = withdraw(&asker, "t-one").expect("its own ask");
+    assert_eq!(done["undelivered_copies_removed"], 1, "{done}");
+    assert_eq!(
+        helper.pending(),
+        0,
+        "nobody is asked for what was taken back"
+    );
+
+    // Once read, the recipient is told instead.
+    ask(&repo, &asker, Some(&helper.peer_id), "t-two", "And this?");
+    helper.call(
+        "waylode_agent_inbox",
+        json!({"repo_path": repo, "for_peer": helper.peer_id, "ack": true}),
+    );
+    let told = withdraw(&asker, "t-two").expect("its own ask");
+    assert_eq!(told["undelivered_copies_removed"], 0, "{told}");
+    assert_eq!(
+        told["deliveries"][0]["mailbox"]["deposited"], true,
+        "{told}"
+    );
+    assert_eq!(helper.pending(), 1, "{told}");
+}
+
+#[test]
+fn a_role_or_job_selector_reaches_its_members_and_never_the_sender() {
+    let (_dir, repo) = trusted_git_repo();
+    let lead = Agent::join(
+        &repo,
+        "1d000005-0000-4000-8000-000000000001",
+        json!({"role": "reviewer", "job_id": "gp-5"}),
+    );
+    let one = Agent::join(
+        &repo,
+        "1d000005-0000-4000-8000-000000000002",
+        json!({"role": "reviewer", "job_id": "gp-5"}),
+    );
+    let two = Agent::join(
+        &repo,
+        "1d000005-0000-4000-8000-000000000003",
+        json!({"role": "builder", "job_id": "gp-5"}),
+    );
+    let send = |to: &str| {
+        lead.try_call(
+            "waylode_agent_send",
+            json!({"repo_path": repo, "from_peer": lead.peer_id, "to_peer": to, "body": to}),
+        )
+    };
+    let by_role = send("role:reviewer").expect("one other reviewer");
+    assert_eq!(by_role["to_peer"], "role:reviewer", "{by_role}");
+    assert_eq!(by_role["delivered_count"], 1, "{by_role}");
+    assert_eq!((one.pending(), two.pending(), lead.pending()), (1, 0, 0));
+    let by_job = send("job:gp-5").expect("two others on the job");
+    assert_eq!(by_job["delivered_count"], 2, "{by_job}");
+    assert_eq!(by_job["failed_count"], 0, "{by_job}");
+    assert_eq!((one.pending(), two.pending(), lead.pending()), (2, 1, 0));
+    send("role:nobody").expect_err("a group with no live member is refused");
+}
+
+#[test]
+fn a_broadcast_counts_only_the_copies_a_mailbox_took() {
+    let (_dir, repo) = trusted_git_repo();
+    let lead = Agent::join(&repo, "1d000006-0000-4000-8000-000000000001", json!({}));
+    let full = Agent::join(&repo, "1d000006-0000-4000-8000-000000000002", json!({}));
+    let open = Agent::join(&repo, "1d000006-0000-4000-8000-000000000003", json!({}));
+    let mut n = 0;
+    let filled = loop {
+        n += 1;
+        assert!(n < 200, "a mailbox has a cap");
+        let sent = lead.call(
+            "waylode_agent_send",
+            json!({"repo_path": repo, "from_peer": lead.peer_id, "to_peer": full.peer_id,
+                   "body": format!("note {n}")}),
+        );
+        if sent["mailbox"]["deposited"] == false {
+            break sent;
+        }
+    };
+    assert_eq!(filled["mailbox"]["reason"], "full", "{filled}");
+    let sent = lead.call(
+        "waylode_agent_send",
+        json!({"repo_path": repo, "from_peer": lead.peer_id, "to_peer": "all",
+               "body": "stand-up in five"}),
+    );
+    assert_eq!(sent["delivered_count"], 1, "{sent}");
+    assert_eq!(sent["failed_count"], 1, "{sent}");
+    assert_eq!(sent["delivery_outcome"], "partial_delivery", "{sent}");
+    assert_eq!(open.pending(), 1);
+}
+
+#[test]
+fn a_message_to_the_id_of_an_ended_session_waits_in_its_mailbox() {
+    let (_dir, repo) = trusted_git_repo();
+    let sid = "1d000007-0000-4000-8000-000000000001";
+    call(
+        "waylode_agent_register",
+        json!({"repo_path": repo, "provider": "claude", "surface": "external_cli",
+               "provider_session_id": sid, "callsign": "night-watch", "pid": 4_000_000_000u32}),
+    );
+    for to in [format!("claude:{sid}"), "night-watch".to_string()] {
+        let sent = send_json(
+            &repo,
+            json!({"from_peer": "agy:lead", "to_peer": to, "body": format!("for {to}")}),
+        )
+        .expect("an exact name is stored for its owner");
+        assert_eq!(sent["liveness"], "exited", "{sent}");
+        assert_eq!(sent["mailbox"]["deposited"], true, "{sent}");
+        assert_eq!(
+            sent["delivery_outcome"], "queued_for_hook_boundary",
+            "{sent}"
+        );
+    }
+    assert_eq!(pending_for(sid), 2);
+}
+
+#[test]
+fn a_post_to_a_name_nobody_has_says_so_and_stays_on_the_bus() {
+    let (_dir, repo) = trusted_git_repo();
+    let lead = Agent::join(&repo, "1d000008-0000-4000-8000-000000000001", json!({}));
+    let posted = ask(&repo, &lead, Some("nobody-here"), "t-lost", "Anyone?");
+    assert_eq!(posted["ok"], true, "{posted}");
+    assert_eq!(posted["delivery_outcome"], "bus_only", "{posted}");
+    assert!(posted["to_peer"].is_null(), "{posted}");
+    assert_eq!(
+        posted["unresolved_target"]["target"], "nobody-here",
+        "{posted}"
+    );
+    assert_eq!(posted["message"]["to_agent"], "nobody-here", "{posted}");
+
+    let group = ask(
+        &repo,
+        &lead,
+        Some("role:reviewer"),
+        "t-group",
+        "All of you?",
+    );
+    assert_eq!(
+        group["unresolved_target"]["reason"], "group_selector",
+        "{group}"
+    );
+
+    let note = lead.call(
+        "waylode_worktree_send_message",
+        json!({"repo_path": repo, "from_agent": lead.peer_id, "body": "for everyone"}),
+    );
+    assert_eq!(note["mailbox"]["reason"], "no_recipient", "{note}");
+}
+
+#[test]
+fn an_inbox_read_says_when_it_cut_the_list_and_when_the_handoffs_are_unreadable() {
+    let (dir, repo) = trusted_git_repo();
+    let lead = Agent::join(&repo, "1d000009-0000-4000-8000-000000000001", json!({}));
+    let helper = Agent::join(
+        &repo,
+        "1d000009-0000-4000-8000-000000000002",
+        json!({"callsign": "reader-two"}),
+    );
+    for thread in ["t-a", "t-b", "t-c"] {
+        ask(&repo, &lead, Some(&helper.peer_id), thread, "Q?");
+    }
+    let read = |extra: Value| {
+        let mut args = json!({"repo_path": repo});
+        merge(&mut args, extra);
+        call("waylode_inbox_read", args)
+    };
+    let cut = read(json!({"limit": 2}));
+    assert_eq!(
+        (
+            &cut["shown"],
+            &cut["total"],
+            &cut["truncated"],
+            &cut["handoffs_ok"]
+        ),
+        (&json!(2), &json!(3), &json!(true), &json!(true)),
+        "{cut}"
+    );
+    let whole = read(json!({}));
+    assert_eq!(
+        (&whole["shown"], &whole["truncated"]),
+        (&json!(3), &json!(false))
+    );
+
+    // What was read under the peer id is read under the callsign as well.
+    helper.call(
+        "waylode_agent_inbox",
+        json!({"repo_path": repo, "for_peer": helper.peer_id, "ack": true}),
+    );
+    for name in [helper.peer_id.as_str(), "reader-two"] {
+        let unread = read(json!({"peer": name, "unread_only": true}));
+        assert_eq!(unread["total"], 0, "{name}: {unread}");
+    }
+
+    std::fs::write(
+        dir.path().join(".git/gitpulse/lanes/handoffs.json"),
+        b"{not json",
+    )
+    .unwrap();
+    let damaged = read(json!({}));
+    assert_eq!(damaged["total"], 3, "the threads are still read: {damaged}");
+    assert_eq!(damaged["handoffs_ok"], false, "{damaged}");
+    assert!(damaged["handoffs_error"].is_string(), "{damaged}");
+}
+
+/// Rows keep the peer id, so a list asked for by callsign or role has to look for that.
+#[test]
+fn every_list_finds_a_peer_by_the_names_it_goes_by() {
+    let (_dir, repo) = trusted_git_repo();
+    let lead = Agent::join(&repo, "1d00000e-0000-4000-8000-000000000001", json!({}));
+    let _hand = Agent::join(
+        &repo,
+        "1d00000e-0000-4000-8000-000000000002",
+        json!({"callsign": "list-hand", "role": "tester"}),
+    );
+    lead.call(
+        "waylode_worktree_send_message",
+        json!({"repo_path": repo, "from_agent": lead.peer_id, "to_agent": "tester",
+               "thread_key": "t-list", "body": "for the tester"}),
+    );
+    lead.call(
+        "waylode_agent_handoff",
+        json!({"repo_path": repo, "action": "offer", "handoff_id": "ho-list",
+               "from_peer": lead.peer_id, "to_peer": "@list-hand", "title": "Look",
+               "acceptance": ["looked"]}),
+    );
+    for name in ["tester", "list-hand"] {
+        let rows = call(
+            "waylode_worktree_inbox",
+            json!({"repo_path": repo, "agent_id": name, "thread_key": "t-list"}),
+        );
+        assert_eq!(bodies(&rows), ["for the tester"], "{name}: {rows}");
+        for key in ["agent_id", "peer"] {
+            let mut args = json!({"repo_path": repo, "thread_key": "t-list"});
+            args[key] = json!(name);
+            let threads = call("waylode_inbox_read", args);
+            assert_eq!(threads["total"], 1, "{key} {name}: {threads}");
+        }
+        let handoffs = call(
+            "waylode_agent_handoff",
+            json!({"repo_path": repo, "action": "list", "peer": name}),
+        );
+        assert_eq!(handoffs["total"], 1, "{name}: {handoffs}");
+    }
+}
+
+/// A coordination message wakes its target, so it counts as a turn of its thread like any other
+/// message: two agents that only use this tool reach the hop limit too. A person's stays hop 0.
+#[test]
+fn a_coordination_message_on_a_thread_takes_the_next_hop_and_a_persons_takes_none() {
+    let (_dir, repo) = trusted_git_repo();
+    let one = Agent::join(&repo, "1d00000f-0000-4000-8000-000000000001", json!({}));
+    let two = Agent::join(&repo, "1d00000f-0000-4000-8000-000000000002", json!({}));
+    let send = |from: &Agent, to: &Agent| {
+        from.call(
+            "waylode_worktree_send_message",
+            json!({"repo_path": repo, "from_agent": from.peer_id, "to_agent": to.peer_id,
+                   "thread_key": "t-pong", "body": "your turn"}),
+        )
+    };
+    for hop in 1..=6u32 {
+        let (from, to) = if hop % 2 == 1 {
+            (&one, &two)
+        } else {
+            (&two, &one)
+        };
+        let sent = send(from, to);
+        assert_eq!(sent["message"]["hop"], hop, "{sent}");
+        let paused = sent["delivery_outcome"] == "paused_hop_limit";
+        assert_eq!(paused, hop == 6, "{sent}");
+    }
+    let from_person = tauri::async_runtime::block_on(crate::commands::cmd_worktree_send_message(
+        repo.clone(),
+        "developer".into(),
+        Some(one.peer_id.clone()),
+        Some("t-pong".into()),
+        None,
+        "go on".into(),
+        None,
+    ));
+    let from_person = from_person.expect("a person is not held by the limit");
+    assert_eq!(from_person.message.hop, Some(0));
+    assert_ne!(
+        from_person.delivery_outcome.as_deref(),
+        Some("paused_hop_limit")
+    );
+}
+
+/// Claims made under a callsign are the peer's own, so a handoff offered by that peer moves them.
+#[test]
+fn a_handoff_moves_the_claims_its_offerer_made_under_a_callsign() {
+    let (_dir, repo) = trusted_git_repo();
+    let lead = Agent::join(
+        &repo,
+        "1d000010-0000-4000-8000-000000000001",
+        json!({"callsign": "claim-lead"}),
+    );
+    let hand = Agent::join(&repo, "1d000010-0000-4000-8000-000000000002", json!({}));
+    lead.call(
+        "waylode_worktree_claim",
+        json!({"repo_path": repo, "agent_id": "claim-lead", "branch": "main",
+               "claimed_files": ["src/moved.rs"]}),
+    );
+    lead.call(
+        "waylode_agent_handoff",
+        json!({"repo_path": repo, "action": "offer", "handoff_id": "ho-claims",
+               "from_peer": "claim-lead", "to_peer": hand.peer_id, "title": "Take it",
+               "acceptance": ["taken"], "files": ["src/moved.rs"],
+               "transfer_claims": true}),
+    );
+    hand.call(
+        "waylode_agent_handoff",
+        json!({"repo_path": repo, "action": "accept", "handoff_id": "ho-claims",
+               "actor_peer": hand.peer_id}),
+    );
+    let lanes = crate::engine::agent_bus::list_lanes(&repo).expect("lanes");
+    let holders: Vec<&str> = lanes
+        .iter()
+        .filter(|lane| lane.claimed_files.iter().any(|f| f == "src/moved.rs"))
+        .map(|lane| lane.agent_id.as_str())
+        .collect();
+    assert_eq!(holders, [hand.peer_id.as_str()], "{lanes:?}");
+}
+
+fn kickoff(repo: &str, from: &Agent, extra: Value) -> Value {
+    let mut args = json!({
+        "repo_path": repo, "from_agent": from.peer_id, "provider": "claude",
+        "isolate_worktree": false, "instructions": "Read the module and report.",
+        "claimed_files": ["src/none.rs"], "force": true,
+    });
+    merge(&mut args, extra);
+    let out = from.call("waylode_kickoff_agent", args);
+    assert_eq!(out["ok"], true, "{out}");
+    out
+}
+
+#[test]
+fn a_kickoff_to_a_peer_that_is_already_there_is_delivered_to_it() {
+    let (_dir, repo) = trusted_git_repo();
+    let lead = Agent::join(&repo, "1d00000a-0000-4000-8000-000000000001", json!({}));
+    let worker = Agent::join(
+        &repo,
+        "1d00000a-0000-4000-8000-000000000002",
+        json!({"callsign": "spare-hand"}),
+    );
+    let out = kickoff(
+        &repo,
+        &lead,
+        json!({"to_agent": "spare-hand", "task_id": "gp-10"}),
+    );
+    assert_eq!(out["to_peer"], worker.peer_id.as_str(), "{out}");
+    assert_eq!(out["mailbox"]["deposited"], true, "{out}");
+    assert_eq!(out["job_id"], "gp-10", "{out}");
+    assert_eq!(out["message"]["job_id"], "gp-10", "{out}");
+    assert_eq!(worker.pending(), 1);
+
+    let to_nobody = kickoff(
+        &repo,
+        &lead,
+        json!({"to_agent": "@not-yet-here", "task_id": "gp-11", "claimed_files": ["src/x.rs"]}),
+    );
+    assert_eq!(to_nobody["delivery_outcome"], "bus_only", "{to_nobody}");
+    assert_eq!(to_nobody["unresolved_target"]["target"], "not-yet-here");
+    assert_eq!(
+        to_nobody["message"]["to_agent"], "not-yet-here",
+        "{to_nobody}"
+    );
+}
+
+#[test]
+fn tasks_whose_keys_read_alike_get_their_own_thread_branch_and_handoff() {
+    let (_dir, repo) = trusted_git_repo();
+    let lead = Agent::join(&repo, "1d00000b-0000-4000-8000-000000000001", json!({}));
+    let dashed = kickoff(
+        &repo,
+        &lead,
+        json!({"to_agent": "hand-one", "task_id": "SEC-12", "claimed_files": ["src/a.rs"]}),
+    );
+    let underscored = kickoff(
+        &repo,
+        &lead,
+        json!({"to_agent": "hand-two", "task_id": "SEC_12", "claimed_files": ["src/b.rs"]}),
+    );
+    assert_eq!(
+        dashed["handoff_id"], "sec-12",
+        "a plain key keeps its id: {dashed}"
+    );
+    for key in ["thread_key", "handoff_id", "branch", "job_id"] {
+        assert_ne!(dashed[key], underscored[key], "{key}: {underscored}");
+    }
+    let id = underscored["handoff_id"].as_str().unwrap();
+    assert!(id.starts_with("sec-12-") && id.len() <= 64, "{id}");
+}
+
+#[test]
+fn a_kicked_off_worker_that_registers_as_told_finds_its_ask_and_can_report() {
+    use super::handoff_tools::{kickoff_prompt, kickoff_slug, KickoffParts};
+    let (_dir, repo) = trusted_git_repo();
+    let lead = Agent::join(&repo, "1d00000c-0000-4000-8000-000000000001", json!({}));
+    let out = kickoff(
+        &repo,
+        &lead,
+        json!({"to_agent": "worker-one", "task_id": "gp-12", "role": "implementer"}),
+    );
+    assert_eq!(out["callsign"], "worker-one", "{out}");
+    assert_eq!(out["role"], "implementer", "{out}");
+
+    let long = "x".repeat(8_192);
+    let mut parts = KickoffParts {
+        repo_path: &repo,
+        from_agent: &lead.peer_id,
+        to_agent: "worker-one",
+        task_id: "gp-12",
+        provider: "claude",
+        branch: "feat/gp-12",
+        worktree_path: None,
+        instructions: "Read the module and report.",
+        claimed_files: &[],
+        claimed_symbols: &[],
+        handoff_id: "gp-12",
+    };
+    let prompt = kickoff_prompt(&parts, Some("implementer"), "gp-12");
+    for told in [
+        "callsign=\"worker-one\"",
+        "role=\"implementer\"",
+        "job_id=\"gp-12\"",
+        "handoff-gp-12",
+        "handoff_id=\"gp-12\"",
+        lead.peer_id.as_str(),
+        "Read the module and report.",
+    ] {
+        assert!(prompt.contains(told), "{told}: {prompt}");
+    }
+    parts.instructions = &long;
+    let cut = kickoff_prompt(&parts, None, "gp-12");
+    assert!(
+        cut.len() <= crate::agent_mailbox::MAX_MESSAGE_BYTES,
+        "{}",
+        cut.len()
+    );
+    assert!(cut.contains("cut here") && cut.contains("handoff_id=\"gp-12\""));
+    parts.to_agent = "claude:worker";
+    assert!(kickoff_prompt(&parts, None, "gp-12").contains("peer_id=\"claude:worker\""));
+    assert_eq!(kickoff_slug(&"A".repeat(120)).len(), 64);
+
+    // The session that starts registers with what the prompt says, and the ask is there.
+    let worker = Agent::join(
+        &repo,
+        "1d00000c-0000-4000-8000-000000000002",
+        json!({"callsign": "worker-one", "role": "implementer", "job_id": "gp-12"}),
+    );
+    let read = worker.call(
+        "waylode_agent_inbox",
+        json!({"repo_path": repo, "for_peer": worker.peer_id}),
+    );
+    assert_eq!(read["messages"][0]["thread_key"], "handoff-gp-12", "{read}");
+    let reported = worker.call(
+        "waylode_agent_result",
+        json!({"repo_path": repo, "from_peer": worker.peer_id, "handoff_id": "gp-12",
+               "status": "blocked", "summary": "Needs a decision."}),
+    );
+    assert_eq!(reported["to_peer"], lead.peer_id.as_str(), "{reported}");
+    assert_eq!(reported["mailbox"]["deposited"], true, "{reported}");
+}
+
+/// What a person writes in the app reaches the agent it names, as a peer message: it carries no
+/// more authority than the same words from another agent.
+#[test]
+fn a_post_or_an_answer_from_the_app_reaches_the_agent() {
+    use crate::commands::{cmd_inbox_answer, cmd_inbox_post};
+    let (_dir, repo) = trusted_git_repo();
+    let worker = Agent::join(
+        &repo,
+        "1d00000d-0000-4000-8000-000000000001",
+        json!({"callsign": "app-worker"}),
+    );
+    let post = |to: &str| {
+        tauri::async_runtime::block_on(cmd_inbox_post(
+            repo.clone(),
+            "developer".into(),
+            Some(to.into()),
+            "from-app".into(),
+            Some("note".into()),
+            None,
+            "please look".into(),
+            None,
+        ))
+        .expect("post")
+    };
+    let posted = post("app-worker");
+    assert_eq!(
+        posted.message.to_agent.as_deref(),
+        Some(worker.peer_id.as_str())
+    );
+    assert_eq!(posted.note, None);
+    assert_eq!(worker.pending(), 1);
+    let lost = post("nobody-here");
+    assert_eq!(lost.delivery_outcome.as_deref(), Some("bus_only"));
+    assert!(lost.note.is_some_and(|n| n.contains("peer_not_found")));
+
+    ask(&repo, &worker, None, "for-a-person", "May I?");
+    let answered = tauri::async_runtime::block_on(cmd_inbox_answer(
+        repo.clone(),
+        "developer".into(),
+        "for-a-person".into(),
+        "Yes.".into(),
+    ))
+    .expect("answer");
+    assert_eq!(
+        answered.message.to_agent.as_deref(),
+        Some(worker.peer_id.as_str())
+    );
+    assert_eq!(answered.note, None);
+    assert_eq!(worker.pending(), 2);
+}

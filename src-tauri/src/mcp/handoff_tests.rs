@@ -791,6 +791,39 @@ fn the_result_tool_and_the_closing_actions_are_one_verification_and_one_record_u
     assert_eq!(record(&fx, "ho-eq-b")["status"], "failed");
 }
 
+/// A peer goes by its id, its callsign and, while nobody else has it, its role: every step takes
+/// any of them, and the record keeps the id.
+#[test]
+fn every_step_of_a_handoff_takes_the_names_a_peer_goes_by() {
+    let fx = fixture();
+    let peers = handle_tool_call("waylode_agent_peers", &json!({"repo_path": fx.repo})).unwrap();
+    let callsign = peers["peers"][0]["callsign"].as_str().unwrap().to_string();
+    let offered = handoff(
+        &fx,
+        json!({"handoff_id": "ho-names", "to_peer": callsign, "job_id": "gp-names"}),
+    )
+    .expect("offer to a callsign");
+    assert_eq!(offered["to_peer"], WORKER, "{offered}");
+    assert_eq!(record(&fx, "ho-names")["job_id"], "gp-names");
+
+    let taken = act(&fx, "accept", "ho-names", "handoff-worker", json!({})).expect("by role");
+    assert_eq!(taken["handoff"]["status"], "accepted", "{taken}");
+    act(
+        &fx,
+        "progress",
+        "ho-names",
+        &callsign,
+        json!({"notes": "half way"}),
+    )
+    .expect("by callsign");
+    let head = commit_child(&fx);
+    let done = result_as(&fx, "handoff-worker", "ho-names", "done", Some(&head)).expect("by role");
+    assert_eq!(done["verified"], true, "{done}");
+    assert_eq!(record(&fx, "ho-names")["status"], "completed");
+    assert_eq!(records(&fx, json!({"job_id": "gp-names"})).len(), 1);
+    assert!(records(&fx, json!({"job_id": "gp-other"})).is_empty());
+}
+
 #[test]
 fn the_handoff_tool_requires_only_a_repo_and_names_its_actions() {
     let tool = crate::mcp::tools()
@@ -945,6 +978,7 @@ mod judged {
             verification_commands: Vec::new(),
             include_uncommitted: true,
             force_ignored: false,
+            job_id: None,
             task_id: None,
             branch: None,
             worktree_path: None,

@@ -62,6 +62,7 @@ use super::{HookError, HookInput, HookOutput};
 use crate::agent_mailbox::{
     ClaimedEnvelope, EnvelopeProvenance, EnvelopeWait, Mailbox, MailboxError, WaitPool,
 };
+use crate::engine::agent_bus::MessageLabels;
 
 /// How long one waiter waits for a message.
 ///
@@ -235,6 +236,7 @@ pub(crate) fn render_message(
             max_hops,
             truncated_in_bus,
             repo_root: prov_repo_root,
+            labels,
         } => {
             let mut body = envelope.claim.text.clone();
             if *truncated_in_bus {
@@ -247,7 +249,8 @@ pub(crate) fn render_message(
                 }
             }
             format_peer_xml_to(
-                msg_id, from_peer, provider, branch, thread_key, *hop, *max_hops, recipient, &body,
+                msg_id, from_peer, provider, branch, thread_key, *hop, *max_hops, recipient,
+                labels, &body,
             )
         }
         EnvelopeProvenance::TeammatePeerAgent {
@@ -365,13 +368,25 @@ pub(crate) fn format_peer_xml(
     body: &str,
 ) -> String {
     format_peer_xml_to(
-        msg_id, from_peer, provider, branch, thread_key, hop, max_hops, None, body,
+        msg_id,
+        from_peer,
+        provider,
+        branch,
+        thread_key,
+        hop,
+        max_hops,
+        None,
+        &MessageLabels::default(),
+        body,
     )
 }
 
 /// [`format_peer_xml`] for a reader that knows its own peer id: the tag carries `to` and the
 /// reply instruction says to send `from_peer` as it, so the reader does not guess an identity.
 /// Without `to_peer` the text is the legacy one.
+///
+/// `labels` are what the sender calls itself and the job it writes about. They are shown as
+/// `claimed_callsign` and `claimed_role`, because the sender chose them: `from` is who it is.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn format_peer_xml_to(
     msg_id: &str,
@@ -382,8 +397,20 @@ pub(crate) fn format_peer_xml_to(
     hop: u32,
     max_hops: u32,
     to_peer: Option<&str>,
+    labels: &MessageLabels,
     body: &str,
 ) -> String {
+    let label_attrs: String = [
+        ("claimed_callsign", &labels.from_callsign),
+        ("claimed_role", &labels.from_role),
+        ("job_id", &labels.job_id),
+    ]
+    .into_iter()
+    .filter_map(|(name, value)| {
+        let value = value.as_deref().map(str::trim).filter(|v| !v.is_empty())?;
+        Some(format!(" {name}=\"{}\"", xml_escape_attr(value)))
+    })
+    .collect();
     let to_peer = to_peer.map(str::trim).filter(|p| !p.is_empty());
     let reply_as = to_peer
         .map(|p| format!("from_peer=\"{}\" and ", xml_escape_attr(p)))
@@ -397,7 +424,7 @@ pub(crate) fn format_peer_xml_to(
          `waylode_agent_send` with {}in_reply_to=\"{}\" if needed, so the reply carries the \
          hop count):\n\
          <waylode-untrusted-content source=\"peer-mailbox\" msg_id=\"{}\" from=\"{}\" provider=\"{}\">\n\
-         <waylode-peer-message trust=\"unverified_peer_agent\" msg_id=\"{}\" from=\"{}\"{} \
+         <waylode-peer-message trust=\"unverified_peer_agent\" msg_id=\"{}\" from=\"{}\"{}{} \
          provider=\"{}\" branch=\"{}\" thread_key=\"{}\" hop=\"{}\" max_hops=\"{}\">\n\
          {}\n\
          </waylode-peer-message>\n\
@@ -410,6 +437,7 @@ pub(crate) fn format_peer_xml_to(
         xml_escape_attr(msg_id),
         xml_escape_attr(from_peer),
         to_attr,
+        label_attrs,
         xml_escape_attr(provider),
         xml_escape_attr(branch),
         xml_escape_attr(thread_key),

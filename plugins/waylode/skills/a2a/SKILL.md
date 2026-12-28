@@ -121,7 +121,7 @@ Use a bounded cursor loop instead:
 Use the structured inbox for an explicit answer that stays visible across turns:
 
 - **Ask:** `waylode_inbox_post` with `repo_path`, `from_agent`, `thread_key`, and `body`.
-- **Inspect:** `waylode_inbox_read` with `repo_path` (returns `threads` / `total`, `lanes`, `peers` and `handoffs` in one read).
+- **Inspect:** `waylode_inbox_read` with `repo_path` (returns `threads` and `lanes`; check `truncated` and `handoffs_ok`).
 - **Answer:** `waylode_inbox_answer` with `repo_path`, `from_agent`, `thread_key`, and `body`.
 - **Clean up:** `waylode_inbox_withdraw` retracts asks you opened once resolved or before wrap-up.
 

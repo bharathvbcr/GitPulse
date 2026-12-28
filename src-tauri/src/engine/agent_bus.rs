@@ -41,15 +41,17 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+mod asks;
 mod extras;
 pub mod identity;
 pub(crate) mod restack_hold;
 pub mod split_groups;
 
+pub use asks::{answer_open_ask, withdraw_open_ask, AskAnswer, AskWithdrawal};
 use identity::{
-    answers_to_callsign, answers_to_id, callsign_from, derived_callsign, fill_callsigns,
-    first_free, fitted_peer_id, identity_token, job_id_from, name_clash, reserved_selector, HeldAs,
-    NameUse, MAX_FORMER_IDS, MAX_ROLE_LEN,
+    acts_for, answers_to_callsign, answers_to_id, callsign_from, derived_callsign, fill_callsigns,
+    first_free, fitted_peer_id, identity_token, job_id_from, name_clash, names_on_rows,
+    reserved_selector, HeldAs, NameUse, MAX_FORMER_IDS, MAX_ROLE_LEN,
 };
 pub use identity::{
     is_group_selector, job_id_for_task, live_peers_except, resolve_peer_class, selector_class_of,
@@ -775,7 +777,22 @@ pub struct InboxThreadFilter {
     pub peer: Option<String>,
     /// Only threads with a message on this job.
     pub job_id: Option<String>,
+    pub thread_key: Option<String>,
+    /// Only threads with a message somebody else wrote that this reader has not read. Blank is
+    /// any reader: a message nobody has read.
+    pub unread_by: Option<String>,
     pub limit: Option<usize>,
+}
+
+/// What [`list_inbox_threads_reporting`] found.
+#[derive(Debug, Clone, Default)]
+pub struct InboxThreadListing {
+    pub threads: Vec<AgentInboxThread>,
+    /// How many threads matched before `limit` cut the list.
+    pub total: usize,
+    /// Why the handoff records could not be read. The threads of handoffs are then given the
+    /// standing their last row has, which may not be where the handoff stands.
+    pub handoffs_error: Option<String>,
 }
 
 /// Filter options for [`list_work_handoffs_filtered`].
@@ -3578,6 +3595,7 @@ pub fn post_labelled_message(
 }
 
 /// Validates and prepares a bus message payload before acquiring `.bus.lock`.
+#[derive(Clone)]
 struct PreparedBusMessage {
     origin: MessageOrigin,
     from: String,
@@ -3795,7 +3813,16 @@ fn append_bus_message_in_lock(
             if existing.body != prepared.trimmed_body {
                 differs.push("body");
             }
-            if existing.from_agent != prepared.from {
+            // Earlier builds stored the role or callsign a sender gave, and no labels beside it.
+            // The same sender's retry now carries its peer id.
+            let labels = &prepared.labels;
+            let same_sender = existing.from_agent == prepared.from
+                || (existing.from_callsign.is_none()
+                    && existing.from_role.is_none()
+                    && [&labels.from_role, &labels.from_callsign]
+                        .iter()
+                        .any(|name| name.as_deref() == Some(existing.from_agent.as_str())));
+            if !same_sender {
                 differs.push("from_agent");
             }
             if existing.to_agent != prepared.to {
@@ -3956,12 +3983,15 @@ fn post_message_locked(
     with_bus_lock(&lanes_dir, true, || {
         append_bus_message_in_lock(&lanes_dir, prepared)
     })
-    .inspect(|persisted| {
-        #[cfg(all(not(test), feature = "gui"))]
-        crate::workbench::notifications::sync_graft_inbox_message(persisted);
-        #[cfg(any(test, not(feature = "gui")))]
-        let _ = persisted;
-    })
+    .inspect(show_in_app_inbox)
+}
+
+/// Adds a stored row to the app's own inbox: an ask opens an entry and what ends it removes one.
+fn show_in_app_inbox(persisted: &AgentBusMessage) {
+    #[cfg(all(not(test), feature = "gui"))]
+    crate::workbench::notifications::sync_graft_inbox_message(persisted);
+    #[cfg(any(test, not(feature = "gui")))]
+    let _ = persisted;
 }
 
 /// Reads `messages.json` for a path that cannot repair it. An over-cap or corrupt file is
@@ -4763,7 +4793,7 @@ pub fn get_delivery_receipts(
             read_json_bounded(&lanes_dir.join(PEERS_FILE), 4 * 1024 * 1024)?;
         let peer_aliases = peer_filter
             .as_ref()
-            .map(|p| expand_peer_aliases(std::slice::from_ref(p), &peers_state.peers));
+            .map(|p| names_on_rows(&peers_state.peers, p));
         let mut out: Vec<PeerDeliveryReceipt> = state
             .receipts
             .into_iter()
@@ -4808,18 +4838,47 @@ pub fn read_messages_for_peer(
     include_broadcasts: bool,
     unread_only: bool,
 ) -> Result<AgentInboxPage, CommandError> {
-    let raw_aliases: Vec<String> = peer_aliases
-        .iter()
-        .map(|s| s.trim().to_string())
-        .filter(|s| !s.is_empty())
-        .collect();
+    read_messages_addressed_to(
+        repo_path,
+        peer_aliases,
+        peer_aliases,
+        since_seq,
+        thread_key,
+        include_broadcasts,
+        unread_only,
+    )
+}
+
+/// [`read_messages_for_peer`] for a reader that is also addressed by names it shares.
+///
+/// `addressed` is every name its mail may carry, a role included. `own` is only what names this
+/// one peer: it decides which rows the reader wrote or read itself, and a role would answer that
+/// for everyone who holds it, hiding one reviewer's message from the other.
+pub fn read_messages_addressed_to(
+    repo_path: &str,
+    addressed: &[String],
+    own: &[String],
+    since_seq: u64,
+    thread_key: Option<&str>,
+    include_broadcasts: bool,
+    unread_only: bool,
+) -> Result<AgentInboxPage, CommandError> {
+    let clean = |names: &[String]| -> Vec<String> {
+        names
+            .iter()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .collect()
+    };
+    let (addressed, own) = (clean(addressed), clean(own));
     let t_filter = thread_key.map(str::trim).filter(|s| !s.is_empty());
     let (_repo, lanes_dir) = lanes_dir_for_repo(repo_path)?;
     with_bus_lock(&lanes_dir, false, || {
         let state: MessagesState = read_messages_readonly(&lanes_dir.join(MESSAGES_FILE))?;
         let peers_state: PeersState =
             read_json_bounded(&lanes_dir.join(PEERS_FILE), 4 * 1024 * 1024)?;
-        let aliases = expand_peer_aliases(&raw_aliases, &peers_state.peers);
+        let aliases = expand_peer_aliases(&addressed, &peers_state.peers);
+        let own = expand_peer_aliases(&own, &peers_state.peers);
         let latest_seq = state.next_seq;
         let filtered: Vec<AgentBusMessage> = state
             .messages
@@ -4829,8 +4888,8 @@ pub fn read_messages_for_peer(
                 Some(tk) => m.thread_key.as_deref() == Some(tk),
                 None => true,
             })
-            .filter(|m| !alias_matches_set(&m.from_agent, &aliases))
-            .filter(|m| !unread_only || !m.read_by.iter().any(|r| alias_matches_set(r, &aliases)))
+            .filter(|m| !alias_matches_set(&m.from_agent, &own))
+            .filter(|m| !unread_only || !m.read_by.iter().any(|r| alias_matches_set(r, &own)))
             .filter(|m| match &m.to_agent {
                 Some(to) => aliases.is_empty() || alias_matches_set(to, &aliases),
                 None => {
@@ -7092,6 +7151,14 @@ pub fn read_thread_messages(
     let (_repo, lanes_dir) = lanes_dir_for_repo_git_safe(repo_path)?;
     with_bus_lock(&lanes_dir, false, || {
         let state: MessagesState = read_messages_readonly(&lanes_dir.join(MESSAGES_FILE))?;
+        let aliases = match &target_filter {
+            Some(name) => {
+                let peers: PeersState =
+                    read_json_bounded(&lanes_dir.join(PEERS_FILE), STATE_FILE_CAP)?;
+                Some(names_on_rows(&peers.peers, name))
+            }
+            None => None,
+        };
         let latest_seq = state.next_seq;
         let filtered: Vec<AgentBusMessage> = state
             .messages
@@ -7101,10 +7168,12 @@ pub fn read_thread_messages(
                 Some(tk) => m.thread_key.as_deref() == Some(*tk),
                 None => true,
             })
-            .filter(|m| match (&target_filter, &m.to_agent) {
+            .filter(|m| match (&aliases, &m.to_agent) {
                 (None, _) => true,
                 (Some(_), None) => true, // broadcast reaches every agent
-                (Some(want), Some(to)) => want == to || &m.from_agent == want,
+                (Some(own), Some(to)) => {
+                    alias_matches_set(to, own) || alias_matches_set(&m.from_agent, own)
+                }
             })
             .collect();
 
@@ -7131,7 +7200,7 @@ pub fn read_messages(
     read_thread_messages(repo_path, None, agent_id, since_seq)
 }
 
-/// Withdraws an open structured ask under `thread_key`.
+/// [`withdraw_open_ask`] for a caller that only wants the stored row.
 pub fn withdraw_ask(
     repo_path: &str,
     origin: MessageOrigin,
@@ -7139,28 +7208,19 @@ pub fn withdraw_ask(
     thread_key: &str,
     reason: &str,
 ) -> Result<AgentBusMessage, CommandError> {
-    let clean_thread_key = sanitize_token("thread_key", thread_key, 80)?;
-    let clean_reason = sanitize_token("reason", reason, 600)?;
-    let body = serde_json::json!({
-        "status": "withdrawn",
-        "reason": clean_reason,
-    })
-    .to_string();
-    post_thread_message(
+    withdraw_open_ask(
         repo_path,
         origin,
         from_agent,
-        None,
-        Some(&clean_thread_key),
-        "withdraw",
-        &body,
-        None,
+        thread_key,
+        reason,
+        MessageLabels::default(),
     )
+    .map(|done| done.message)
 }
 
-/// Posts a developer or agent reply/answer to a thread or structured ask under `thread_key`. An
-/// agent's answer is a turn of the thread, so its hop is derived like any other reply's: two
-/// agents that answer each other reach the thread's ceiling.
+/// [`answer_open_ask`] for a caller that only wants the stored row: the first, when several
+/// agents had asked.
 pub fn answer_ask(
     repo_path: &str,
     origin: MessageOrigin,
@@ -7168,20 +7228,18 @@ pub fn answer_ask(
     thread_key: &str,
     answer_body: &str,
 ) -> Result<AgentBusMessage, CommandError> {
-    let clean_thread_key = sanitize_token("thread_key", thread_key, 80)?;
-    post_peer_message(
+    answer_open_ask(
         repo_path,
         origin,
         from_agent,
-        None,
-        Some(&clean_thread_key),
-        "reply",
+        thread_key,
         answer_body,
-        None,
-        None,
-        1,
-        DEFAULT_MAX_HOPS,
-    )
+        MessageLabels::default(),
+    )?
+    .messages
+    .into_iter()
+    .next()
+    .ok_or_else(|| CommandError::from("the answer was not stored"))
 }
 
 fn sanitize_optional_list(
@@ -7805,9 +7863,8 @@ fn authorize_handoff_actor(
     actor: &str,
     next: HandoffStatus,
 ) -> Result<(), CommandError> {
-    let aliases = expand_peer_aliases(&[actor.to_string()], peers);
-    let is_addressee = alias_matches_set(&handoff.to_peer, &aliases);
-    let is_offerer = alias_matches_set(&handoff.from_peer, &aliases);
+    let is_addressee = acts_for(peers, &handoff.to_peer, actor);
+    let is_offerer = acts_for(peers, &handoff.from_peer, actor);
     if next == HandoffStatus::Cancelled && is_offerer && !is_addressee {
         if !handoff.status.is_open() {
             return Err(CommandError::from(format!(
@@ -8023,7 +8080,7 @@ pub fn list_work_handoffs_filtered(
             read_json_bounded(&lanes_dir.join(PEERS_FILE), 4 * 1024 * 1024)?;
         let peer_aliases = clean_peer
             .as_ref()
-            .map(|p| expand_peer_aliases(std::slice::from_ref(p), &peers_state.peers));
+            .map(|p| names_on_rows(&peers_state.peers, p));
         let now = now_epoch_ms();
         let mut out: Vec<AgentWorkHandoff> = state
             .handoffs
@@ -8068,11 +8125,19 @@ pub fn list_inbox_threads(
     )
 }
 
-/// [`list_inbox_threads`] with `status`, `kind`, `peer`, `job_id` and `limit` filters.
+/// [`list_inbox_threads`] with every filter of [`InboxThreadFilter`].
 pub fn list_inbox_threads_filtered(
     repo_path: &str,
     filter: InboxThreadFilter,
 ) -> Result<Vec<AgentInboxThread>, CommandError> {
+    list_inbox_threads_reporting(repo_path, filter).map(|listing| listing.threads)
+}
+
+/// [`list_inbox_threads_filtered`], with what the list leaves out.
+pub fn list_inbox_threads_reporting(
+    repo_path: &str,
+    filter: InboxThreadFilter,
+) -> Result<InboxThreadListing, CommandError> {
     let target_filter = match filter
         .agent_id
         .as_deref()
@@ -8104,6 +8169,11 @@ pub fn list_inbox_threads_filtered(
         .filter(|s| !s.is_empty() && *s != "all")
         .map(str::to_string);
     let clean_job = filter.job_id.as_deref().and_then(job_id_for_task);
+    let unread_by = match filter.unread_by.as_deref().map(str::trim) {
+        Some("") => Some(None),
+        Some(reader) => Some(Some(sanitize_token("agent_id", reader, 128)?)),
+        None => None,
+    };
 
     let (_repo, lanes_dir) = lanes_dir_for_repo_git_safe(repo_path)?;
     with_bus_lock(&lanes_dir, false, || {
@@ -8112,18 +8182,31 @@ pub fn list_inbox_threads_filtered(
             read_json_bounded(&lanes_dir.join(PEERS_FILE), 4 * 1024 * 1024)?;
         // A handoff thread's standing is its record's, not the last row's: a blocked result is
         // still an open handoff, and an update row says nothing about how it ended.
-        let handoff_status_by_thread: HashMap<String, HandoffStatus> =
-            read_json_bounded::<HandoffsState>(&lanes_dir.join(HANDOFFS_FILE), 4 * 1024 * 1024)
-                .map(|s| {
-                    s.handoffs
+        let records =
+            read_json_bounded::<HandoffsState>(&lanes_dir.join(HANDOFFS_FILE), STATE_FILE_CAP);
+        let (handoff_status_by_thread, handoffs_error): (HashMap<String, HandoffStatus>, _) =
+            match records {
+                Ok(state) => (
+                    state
+                        .handoffs
                         .into_iter()
                         .map(|h| (h.thread_key, h.status))
-                        .collect()
-                })
-                .unwrap_or_default();
+                        .collect(),
+                    None,
+                ),
+                Err(error) => (HashMap::new(), Some(error.into_message())),
+            };
+        let unread_aliases = unread_by.as_ref().map(|reader| {
+            reader
+                .as_ref()
+                .map(|name| names_on_rows(&peers_state.peers, name))
+        });
+        let target_aliases = target_filter
+            .as_ref()
+            .map(|name| names_on_rows(&peers_state.peers, name));
         let peer_aliases = peer_filter
             .as_ref()
-            .map(|p| expand_peer_aliases(std::slice::from_ref(p), &peers_state.peers));
+            .map(|p| names_on_rows(&peers_state.peers, p));
 
         let mut thread_map: HashMap<String, Vec<AgentBusMessage>> = HashMap::new();
         for msg in state.messages {
@@ -8136,13 +8219,28 @@ pub fn list_inbox_threads_filtered(
 
         let mut threads = Vec::new();
         for (key, mut msgs) in thread_map {
+            if filter.thread_key.as_ref().is_some_and(|want| *want != key) {
+                continue;
+            }
             msgs.sort_by_key(|m| m.seq);
+            let unread = |m: &AgentBusMessage| match &unread_aliases {
+                None => true,
+                Some(None) => m.read_by.is_empty(),
+                Some(Some(own)) => {
+                    !alias_matches_set(&m.from_agent, own)
+                        && !m.read_by.iter().any(|r| alias_matches_set(r, own))
+                }
+            };
+            if !msgs.iter().any(unread) {
+                continue;
+            }
 
-            if let Some(want) = &target_filter {
+            if let Some(aliases) = &target_aliases {
                 let touches_agent = msgs.iter().any(|m| {
-                    &m.from_agent == want
-                        || m.to_agent.as_deref() == Some(want.as_str())
-                        || m.to_agent.is_none()
+                    alias_matches_set(&m.from_agent, aliases)
+                        || m.to_agent
+                            .as_deref()
+                            .is_none_or(|to| alias_matches_set(to, aliases))
                 });
                 if !touches_agent {
                     continue;
@@ -8298,10 +8396,15 @@ pub fn list_inbox_threads_filtered(
         }
 
         threads.sort_by_key(|t| std::cmp::Reverse((t.updated_at_ms, t.latest_msg.seq)));
+        let total = threads.len();
         if let Some(limit) = filter.limit {
             threads.truncate(limit.clamp(1, 256));
         }
-        Ok(threads)
+        Ok(InboxThreadListing {
+            threads,
+            total,
+            handoffs_error,
+        })
     })
 }
 
@@ -9884,6 +9987,7 @@ pub mod watchdog {
                 hop: bus_msg.hop.unwrap_or(1),
                 max_hops: bus_msg.max_hops.unwrap_or(DEFAULT_MAX_HOPS),
                 truncated_in_bus: false,
+                labels: Default::default(),
                 repo_root: repo.to_string_lossy().into_owned(),
             };
             let _ = crate::mcp::a2a::deliver_agent_or_mailbox_fallback(

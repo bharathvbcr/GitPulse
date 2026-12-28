@@ -17,6 +17,15 @@ released version needs a heading of the form `## [x.y.z] - YYYY-MM-DD` (or
   role and job it claims beside it and its id still on screen. A job, chosen from the
   toolbar or by clicking its chip, filters threads, peers and handoffs together, and
   search finds all three. An offer nobody accepted in time now reads as lapsed.
+- **Agents have names, roles and jobs.** `waylode_agent_register` takes a `callsign`,
+  `role` and `job_id`, and an empty string clears one. A callsign works wherever a
+  peer is named, `role:<name>` and `job:<id>` reach a group, and the lists and
+  inboxes filter by job. All of it is what an agent says of itself: a message still
+  carries its sender's peer id, and shows the rest as claimed.
+- **A post says whether it reached anyone.** Inbox posts, answers, coordination
+  messages and kickoffs return a `delivery_outcome`, and a name that reaches nobody
+  is reported instead of passing as sent. A broadcast counts only the copies that
+  arrived. The app shows a warning when your own post was not delivered.
 - **A Mavi thread can hand work to other Mavi threads.** Once you allow it, its agent
   starts them with `waylode_thread_delegate`, each in a worktree of its own and with
   no more permission than its parent, or has one review what another finished. Results come back to the parent as messages, and only you answer a
@@ -336,6 +345,9 @@ released version needs a heading of the form `## [x.y.z] - YYYY-MM-DD` (or
 
 ### Changed
 
+- **An answer goes to whoever asked, and only they or you can withdraw an ask.** An
+  answer used to be posted for everyone. Withdrawing also takes back copies nobody
+  has read yet.
 - **Searching files in the palette no longer stalls typing in large repositories.**
   Files are ranked in native code on another thread instead of in the window, and the
   list is prepared before you open the palette. Text typed with no prefix now

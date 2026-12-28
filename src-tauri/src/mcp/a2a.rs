@@ -14,12 +14,14 @@
 //!   `agent-mailbox` when no desktop owner is reachable).
 
 use crate::agent_mailbox::{EnvelopeProvenance, Mailbox, MailboxError, PeerDeposit};
-use crate::engine::agent_bus::identity::{answers_to_name, provider_session_key};
+use crate::engine::agent_bus::identity::{
+    answers_to_callsign, answers_to_name, provider_session_key,
+};
 use crate::engine::agent_bus::split_groups::{self, SplitLookup};
 use crate::engine::agent_bus::{
     self, AgentBusMessage, ClaimConflict, ClaimTransferRequest, PeerCapabilities,
     PeerDeliveryReceipt, PeerPresence, PeerRecord, PeerResolutionError, PeerRichUpsert, PeerUpsert,
-    PeerWriter, ReconciledPeer,
+    PeerWriter, ReconciledPeer, SelectorClass,
 };
 use crate::ipc_error::CommandError;
 use notify::{Config, RecommendedWatcher, RecursiveMode, Watcher};
@@ -611,7 +613,12 @@ pub(crate) fn handle_agent_register(a: super::AgentRegisterArgs) -> Result<Value
     if let Some(ref explicit_id) = a.peer_id {
         agent_bus::require_agent_sender(explicit_id).map_err(CommandError::into_message)?;
     }
-    if let Some(ref explicit_role) = a.role {
+    let named_role = a
+        .role
+        .as_deref()
+        .map(str::trim)
+        .filter(|role| !role.is_empty());
+    if let Some(explicit_role) = named_role {
         agent_bus::require_role_not_steward(explicit_role).map_err(CommandError::into_message)?;
     }
 
@@ -786,7 +793,7 @@ pub(crate) fn handle_agent_register(a: super::AgentRegisterArgs) -> Result<Value
                     .or_else(|| stamp.map(|stamp| stamp.start_ns));
             }
             if let Some(ref prov) = resolved_provider {
-                if let Some(ref role) = a.role {
+                if let Some(role) = named_role {
                     peer_id = Some(format!("{prov}:{role}"));
                 } else {
                     peer_id = Some(format!("{prov}:{}", branch.as_deref().unwrap_or("main")));
@@ -830,7 +837,9 @@ pub(crate) fn handle_agent_register(a: super::AgentRegisterArgs) -> Result<Value
             run_id: a.run_id.clone(),
             worktree_path,
             branch: branch.clone(),
-            role: a.role,
+            role: a.role.clone(),
+            callsign: a.callsign.clone(),
+            job_id: a.job_id.clone(),
             turn_state: Some("running".to_string()),
             auto_wake,
             pid,
@@ -1155,6 +1164,20 @@ pub(crate) fn handle_agent_peers(a: super::AgentPeersArgs) -> Result<Value, Stri
     if let Some(ref wanted) = capability {
         peers.retain(|p| p.record.skills.iter().any(|c| c == wanted));
     }
+    let role = a.role.as_deref().map(str::trim).filter(|r| !r.is_empty());
+    if let Some(wanted) = role {
+        peers.retain(|p| {
+            p.record
+                .role
+                .as_deref()
+                .is_some_and(|r| r.eq_ignore_ascii_case(wanted))
+        });
+    }
+    // The job as an id, so a task key finds the peers that named the task instead.
+    let job = a.job_id.as_deref().and_then(agent_bus::job_id_for_task);
+    if let Some(ref wanted) = job {
+        peers.retain(|p| agent_bus::identity::is_on_job(&p.record, wanted));
+    }
     // `split: "mine"`: only peers registered from the other panes of the caller's split group.
     // An unknown split empties the list and fails the answer, never reads as "no peers".
     let split = a.split.as_ref().map(|_| {
@@ -1206,6 +1229,17 @@ pub(crate) fn handle_agent_peers(a: super::AgentPeersArgs) -> Result<Value, Stri
             hints.push(json!(format!(
                 "{dormant_hidden} dormant IDE conversation(s) and {stale_resumable_hidden} resumable session(s) idle for over a day are hidden; pass include_exited=true to list them."
             )));
+        }
+    }
+    if peers.is_empty() && !known.is_empty() {
+        if let Some(hints) = discovery["hints"].as_array_mut() {
+            for (what, value) in [("role", role), ("job", job.as_deref())] {
+                if let Some(value) = value {
+                    hints.push(json!(format!(
+                        "The listing is limited to {what} '{value}'; peers set their {what} through waylode_agent_register."
+                    )));
+                }
+            }
         }
     }
     // A listing that could not ask git for the worktrees is a best effort, so it is not `ok`: a
@@ -1507,22 +1541,28 @@ pub(super) struct SendTarget {
     liveness: String,
 }
 
-pub(super) fn resolve_send_target(repo_path: &str, selector: &str) -> Result<SendTarget, String> {
-    match agent_bus::resolve_target_peer(repo_path, selector) {
-        Ok(peer) => Ok(SendTarget {
+impl From<ReconciledPeer> for SendTarget {
+    fn from(peer: ReconciledPeer) -> Self {
+        Self {
             peer_id: peer.record.peer_id,
             branch: peer.record.branch,
             session_id: peer.record.provider_session_id,
             liveness: peer.liveness,
-        }),
+        }
+    }
+}
+
+pub(super) fn resolve_send_target(repo_path: &str, selector: &str) -> Result<SendTarget, String> {
+    match agent_bus::resolve_target_peer(repo_path, selector) {
+        Ok(peer) => Ok(peer.into()),
+        // An exact id or callsign whose session has ended, or could not be judged, still names
+        // one peer and its mailbox: a session that is resumed reads what waits there. The
+        // liveness rides along, so the outcome never claims that somebody is reading.
+        Err(PeerResolutionError::Unreachable { peer, .. }) => Ok((*peer).into()),
         // A sender that never registered cannot be found as a peer, but a reply to it must
-        // still work: the message it sent is on the bus under that exact identity. So must one
-        // to a sender whose session has ended since, which the bus row reaches if it comes
-        // back. Only an exact match counts, and an ambiguous peer stays an error.
-        Err(
-            unreached @ (agent_bus::PeerResolutionError::NotFound { .. }
-            | agent_bus::PeerResolutionError::Unreachable { .. }),
-        ) => {
+        // still work: the message it sent is on the bus under that exact identity. Only an
+        // exact match counts, and an ambiguous peer stays an error.
+        Err(unknown @ PeerResolutionError::NotFound { .. }) => {
             match agent_bus::find_bus_sender(repo_path, selector)
                 .map_err(CommandError::into_message)?
             {
@@ -1532,11 +1572,217 @@ pub(super) fn resolve_send_target(repo_path: &str, selector: &str) -> Result<Sen
                     session_id: None,
                     liveness: "unregistered".to_string(),
                 }),
-                None => Err(unreached.into_command_error().into_message()),
+                None => Err(unknown.into_command_error().into_message()),
             }
         }
         Err(e) => Err(e.into_command_error().into_message()),
     }
+}
+
+/// Where the row of a post that may name nobody goes, and why it could not be handed over.
+/// Unlike a send, a post is kept when its recipient is unknown: an agent that registers later
+/// finds it on the bus.
+pub(crate) struct Recipient {
+    /// What the row stores: the peer id when the name is one peer's, else the name as given.
+    pub(crate) stored: Option<String>,
+    given: Option<String>,
+    target: Result<Option<SendTarget>, String>,
+}
+
+pub(crate) fn recipient_of(repo_path: &str, to_agent: Option<&str>) -> Recipient {
+    let given = to_agent.map(str::trim).filter(|s| !s.is_empty());
+    let target = match given {
+        None => Ok(None),
+        Some(name) if agent_bus::is_group_selector(name) || split_groups::is_split_selector(name) => {
+            Err(format!(
+                "group_selector: '{name}' names a group and this call reaches one peer; waylode_agent_send reaches each member"
+            ))
+        }
+        Some(name) => resolve_send_target(repo_path, name).map(Some),
+    };
+    let stored = match &target {
+        Ok(Some(target)) => Some(target.peer_id.clone()),
+        _ => given.map(str::to_string),
+    };
+    Recipient {
+        stored,
+        given: given.map(str::to_string),
+        target,
+    }
+}
+
+/// Hands a stored row to `recipient` and says what became of it. The answer always has the same
+/// keys, so a post that reached nobody does not look like one that did.
+pub(crate) fn deliver_to_recipient(
+    repo_path: &str,
+    recipient: &Recipient,
+    message: &AgentBusMessage,
+) -> Value {
+    let not_deposited = |reason: &str, detail: &str| {
+        json!({
+            "deposited": false,
+            "reason": reason,
+            "detail": detail,
+            "duplicate": false,
+            "overflow_notice": false,
+        })
+    };
+    let bus_only = |mailbox: Value, unresolved: Value| {
+        notify_in_process_waiters();
+        json!({
+            "to_peer": Value::Null,
+            "to_given": recipient.given,
+            "liveness": Value::Null,
+            "delivery_outcome": "bus_only",
+            "mailbox": mailbox,
+            "unresolved_target": unresolved,
+        })
+    };
+    match &recipient.target {
+        Ok(None) => bus_only(
+            not_deposited(
+                "no_recipient",
+                "The message names no recipient, so it is on the bus for whoever reads it there; waylode_agent_send with to_peer='all' reaches every live peer.",
+            ),
+            Value::Null,
+        ),
+        Err(why) => bus_only(
+            not_deposited(
+                "unresolved_target",
+                "The recipient names no peer that can be reached, so the message is on the bus only.",
+            ),
+            json!({
+                "target": recipient.given,
+                "reason": why.split_once(':').map_or("unresolved", |(code, _)| code),
+                "detail": why,
+            }),
+        ),
+        Ok(Some(target)) => {
+            let root_repo = root_repo_of(repo_path);
+            let sent = deliver_existing_bus_message_to_target(
+                repo_path,
+                &root_repo,
+                target,
+                message,
+                message.hop.unwrap_or(1),
+                message.max_hops.unwrap_or(agent_bus::DEFAULT_MAX_HOPS),
+            );
+            json!({
+                "to_peer": target.peer_id,
+                "to_given": recipient.given,
+                "liveness": target.liveness,
+                "delivery_outcome": sent["delivery_outcome"],
+                "mailbox": sent["mailbox"],
+                "unresolved_target": Value::Null,
+            })
+        }
+    }
+}
+
+/// [`deliver_to_recipient`] for a row that already names its recipient.
+pub(crate) fn deliver_posted_message(repo_path: &str, message: &AgentBusMessage) -> Value {
+    let recipient = recipient_of(repo_path, message.to_agent.as_deref());
+    deliver_to_recipient(repo_path, &recipient, message)
+}
+
+/// Delivers every row of an answer. The first row's outcome is the answer's own; `deliveries`
+/// has each one when several agents had asked.
+pub(crate) fn deliver_answer(repo_path: &str, answer: &agent_bus::AskAnswer) -> Value {
+    let mut each: Vec<Value> = answer
+        .messages
+        .iter()
+        .map(|message| deliver_posted_message(repo_path, message))
+        .collect();
+    let mut out = each.first().cloned().unwrap_or_else(|| json!({}));
+    if !answer.open_ask {
+        out["note"] = json!(
+            "The thread has no open ask: it was answered or withdrawn before, or the thread_key names another thread. The answer is posted on it."
+        );
+    }
+    out["open_ask"] = json!(answer.open_ask);
+    for (row, message) in each.iter_mut().zip(&answer.messages) {
+        row["msg_id"] = json!(message.msg_id);
+    }
+    out["deliveries"] = json!(each);
+    out
+}
+
+/// Takes the withdrawn asks back from every mailbox they still wait in. A recipient that has
+/// already read one is told of the withdrawal; one that has not never sees either.
+pub(crate) fn retract_withdrawn_asks(repo_path: &str, done: &agent_bus::AskWithdrawal) -> Value {
+    let receipts = agent_bus::get_delivery_receipts(repo_path, None, None).unwrap_or_default();
+    let stored = agent_bus::list_stored_peers(repo_path).unwrap_or_default();
+    let mailbox = Mailbox::at_default().ok();
+    let mut taken_back = 0usize;
+    let mut errors: Vec<String> = Vec::new();
+    let mut told: Vec<Value> = Vec::new();
+    for ask in &done.withdrawn {
+        let id = ask
+            .msg_id
+            .clone()
+            .unwrap_or_else(|| format!("msg-{}", ask.seq));
+        let mut recipients: BTreeSet<String> = receipts
+            .iter()
+            .filter(|r| r.msg_id == id)
+            .map(|r| r.recipient_peer.clone())
+            .collect();
+        recipients.extend(ask.to_agent.clone());
+        for peer in recipients {
+            let session = status_recipient_session(&peer, &stored);
+            if let (Some(mb), Some(sid)) = (&mailbox, &session) {
+                match mb.withdraw_pending(sid, &id) {
+                    Ok(true) => {
+                        taken_back += 1;
+                        continue;
+                    }
+                    Ok(false) => {
+                        // Read from the mailbox, or handed over by the app without one.
+                        let shown = mb.status(sid, &id) == crate::agent_mailbox::Delivery::Claimed
+                            || receipts.iter().any(|r| {
+                                r.msg_id == id
+                                    && r.recipient_peer == peer
+                                    && !r.mailbox_deposited
+                                    && !matches!(
+                                        r.delivery_outcome.as_str(),
+                                        "bus_only" | "paused_hop_limit"
+                                    )
+                            });
+                        if !shown {
+                            continue;
+                        }
+                    }
+                    Err(e) => {
+                        errors.push(format!("{peer}: {e}"));
+                        continue;
+                    }
+                }
+                told.push(deliver_to_recipient(
+                    repo_path,
+                    &recipient_of(repo_path, Some(&peer)),
+                    &done.message,
+                ));
+            }
+        }
+    }
+    notify_in_process_waiters();
+    let outcome = if !told.is_empty() {
+        told[0]["delivery_outcome"].clone()
+    } else {
+        json!("bus_only")
+    };
+    json!({
+        "withdrawn_msg_ids": done.withdrawn.iter().map(|ask| ask.msg_id.clone()).collect::<Vec<_>>(),
+        "undelivered_copies_removed": taken_back,
+        "deliveries": told,
+        "delivery_outcome": outcome,
+        "mailbox_error": (!errors.is_empty()).then(|| errors.join("; ")),
+    })
+}
+
+fn root_repo_of(repo_path: &str) -> String {
+    crate::engine::git_cli::find_git_root(Path::new(repo_path))
+        .map(|p| p.to_string_lossy().into_owned())
+        .unwrap_or_else(|| repo_path.to_string())
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1572,6 +1818,7 @@ pub(super) fn deliver_existing_bus_message_to_target(
         hop,
         max_hops,
         truncated_in_bus: truncated_in_mailbox,
+        labels: agent_bus::MessageLabels::on(message),
         repo_root: root_repo.to_string(),
     };
     let at_limit = hop >= max_hops;
@@ -1703,7 +1950,9 @@ pub(super) fn deliver_existing_bus_message_to_target(
         "ok": true,
         "repo_path": repo_path,
         "msg_id": msg_id,
+        "from_peer": message.from_agent,
         "to_peer": target.peer_id,
+        "job_id": message.job_id,
         "liveness": target.liveness,
         "delivery_outcome": delivery_outcome,
         "replayed": replayed,
@@ -1716,39 +1965,70 @@ pub(super) fn deliver_existing_bus_message_to_target(
     })
 }
 
-#[allow(clippy::too_many_arguments)]
-fn deliver_to_target(
-    repo_path: &str,
-    root_repo: &str,
-    from_peer: &str,
-    target: SendTarget,
-    body: &str,
-    kind: &str,
-    thread_key: Option<&str>,
-    msg_id_arg: Option<&str>,
-    in_reply_to: Option<&str>,
+/// What every copy of one send has in common.
+struct Outgoing<'a> {
+    repo_path: &'a str,
+    root_repo: &'a str,
+    from_peer: &'a str,
+    body: &'a str,
+    kind: &'a str,
+    thread_key: Option<&'a str>,
+    in_reply_to: Option<&'a str>,
     hop: u32,
     max_hops: u32,
-) -> Result<Value, String> {
-    let origin = agent_bus::MessageOrigin::Agent;
-    let message = agent_bus::post_peer_message_in_reply_to(
-        repo_path,
-        origin,
-        from_peer,
-        Some(&target.peer_id),
-        thread_key,
-        kind,
-        body,
-        target.branch.as_deref(),
-        msg_id_arg,
-        in_reply_to,
-        hop,
-        max_hops,
-    )
-    .map_err(CommandError::into_message)?;
-    Ok(deliver_existing_bus_message_to_target(
-        repo_path, root_repo, &target, &message, hop, max_hops,
-    ))
+    labels: agent_bus::MessageLabels,
+}
+
+impl Outgoing<'_> {
+    /// Stores one row of the send: to `to_peer`, or to everyone when there is none.
+    fn post(
+        &self,
+        to_peer: Option<&str>,
+        branch: Option<&str>,
+        msg_id: Option<&str>,
+    ) -> Result<AgentBusMessage, String> {
+        // An MCP caller is always an agent: it is never the person using GitPulse, whatever
+        // `from_peer` says. The post refuses the names reserved for a person.
+        agent_bus::post_labelled_message(
+            self.repo_path,
+            agent_bus::MessageOrigin::Agent,
+            self.from_peer,
+            to_peer,
+            self.thread_key,
+            self.kind,
+            self.body,
+            branch,
+            msg_id,
+            self.in_reply_to,
+            self.hop,
+            self.max_hops,
+            self.labels.clone(),
+        )
+        .map_err(CommandError::into_message)
+    }
+
+    fn deliver(&self, target: SendTarget, msg_id: Option<&str>) -> Result<Value, String> {
+        let message = self.post(Some(&target.peer_id), target.branch.as_deref(), msg_id)?;
+        Ok(deliver_existing_bus_message_to_target(
+            self.repo_path,
+            self.root_repo,
+            &target,
+            &message,
+            self.hop,
+            self.max_hops,
+        ))
+    }
+}
+
+/// Whether one copy of a send reached its peer: its mailbox took it, now or on an earlier try,
+/// or the app handed it over itself. A copy that is only on the bus is one nobody is told of.
+fn reached(delivery: &Value) -> bool {
+    delivery["mailbox"]["deposited"] == true
+        || delivery["mailbox"]["reason"] == "already_delivered"
+        || !matches!(
+            delivery["delivery_outcome"].as_str(),
+            None | Some("bus_only" | "paused_hop_limit")
+        )
 }
 
 fn fanout_msg_id(base: Option<&str>, target_peer: &str) -> Option<String> {
@@ -1774,35 +2054,6 @@ pub(crate) fn deposit_outcome_for_liveness(liveness: &str) -> &'static str {
         "resumable" => "requires_resume",
         "dormant" => "queued_for_next_turn",
         _ => "queued_for_hook_boundary",
-    }
-}
-
-/// Deposits a bus message (posted via `waylode_inbox_post`, `waylode_inbox_answer`,
-/// `waylode_worktree_send_message`, or handoffs) into the target live peer's mailbox,
-/// wakes desktop & in-process waiters, and records a delivery receipt.
-pub(crate) fn deliver_bus_message_to_peer_if_live(repo_path: &str, message: &AgentBusMessage) {
-    notify_in_process_waiters();
-    let Some(ref target_sel) = message.to_agent else {
-        return;
-    };
-    deliver_bus_message_to_selector_if_live(repo_path, target_sel, message);
-}
-
-pub(crate) fn deliver_bus_message_to_selector_if_live(
-    repo_path: &str,
-    target_sel: &str,
-    message: &AgentBusMessage,
-) {
-    notify_in_process_waiters();
-    if let Ok(target) = resolve_send_target(repo_path, target_sel) {
-        let root_repo = crate::engine::git_cli::find_git_root(Path::new(repo_path))
-            .map(|p| p.to_string_lossy().into_owned())
-            .unwrap_or_else(|| repo_path.to_string());
-        let hop = message.hop.unwrap_or(1);
-        let max_hops = message.max_hops.unwrap_or(agent_bus::DEFAULT_MAX_HOPS);
-        let _ = deliver_existing_bus_message_to_target(
-            repo_path, &root_repo, &target, message, hop, max_hops,
-        );
     }
 }
 
@@ -1887,14 +2138,79 @@ pub(super) fn require_caller_is(repo_path: &str, from_peer: &str) -> Result<(), 
     refuse_spoofed_sender(&caller, &reconciled, from_peer.trim())
 }
 
+/// Who a call acts as: the peer its name stands for, and what that peer calls itself.
+///
+/// A message or handoff keeps the peer id and not the word the caller used for itself. A role is
+/// shared, so a row from "reviewer" would hide one reviewer's message from the other, and a
+/// reply to it could go to either.
+#[derive(Debug, Clone)]
+pub(super) struct Actor {
+    pub(super) peer_id: String,
+    pub(super) labels: agent_bus::MessageLabels,
+}
+
+/// The peer `name` stands for, once [`refuse_spoofed_sender`] has let the caller use it: the
+/// holder of that id or callsign, or, for a role, the peer the caller is proven to be. A name
+/// that stands for no peer it can be tied to stays as it was given.
+fn actor_among(caller: &CallerIdentity, reconciled: &[ReconciledPeer], name: &str) -> Actor {
+    let proven_sid = proven_caller_session(caller, reconciled);
+    let is_caller = |p: &ReconciledPeer| {
+        (p.liveness == "live" && caller_is_peer_process(caller, p))
+            || (proven_sid.is_some() && p.record.provider_session_id == proven_sid)
+    };
+    let peer = reconciled
+        .iter()
+        .find(|p| p.record.peer_id == name)
+        .or_else(|| {
+            // A process can hold several sessions, and an id one of them shares (a terminal)
+            // is the caller's own first.
+            let mut named = reconciled
+                .iter()
+                .filter(|p| answers_to_name(&p.record, name));
+            let first = named.next()?;
+            if is_caller(first) {
+                Some(first)
+            } else {
+                named.find(|p| is_caller(p)).or(Some(first))
+            }
+        })
+        .or_else(|| {
+            reconciled
+                .iter()
+                .find(|p| p.record.role.as_deref() == Some(name) && is_caller(p))
+        });
+    match peer {
+        Some(p) => Actor {
+            peer_id: p.record.peer_id.clone(),
+            labels: agent_bus::MessageLabels::of(&p.record),
+        },
+        None => Actor {
+            peer_id: name.to_string(),
+            labels: agent_bus::MessageLabels::default(),
+        },
+    }
+}
+
+/// [`require_caller_is`], and who the call then acts as.
+pub(super) fn require_actor(repo_path: &str, name: &str) -> Result<Actor, String> {
+    let caller = resolve_caller_identity();
+    let reconciled =
+        agent_bus::list_reconciled_peers(repo_path).map_err(CommandError::into_message)?;
+    let name = name.trim();
+    refuse_spoofed_sender(&caller, &reconciled, name)?;
+    agent_bus::require_agent_sender(name).map_err(CommandError::into_message)?;
+    Ok(actor_among(&caller, &reconciled, name))
+}
+
 /// [`require_caller_is`] for a call that makes, moves or drops claims.
 ///
 /// A role is a name any peer may give itself, so holding one lets a peer speak in it and
 /// nothing more: claims made under a role belong to the session that made them. While another
 /// running peer holds the role too, only that session may touch them; a claim from before
 /// sessions were recorded, or one not made yet, is then nobody's, and each uses its own
-/// peer id. Returns the caller's session when `agent_id` is a role it holds, to record with
-/// a new claim.
+/// peer id. Returns the caller's session when `agent_id` is a role or callsign it holds, to
+/// record with a new claim: a handoff names its offerer by peer id, and the session is what
+/// ties claims made under another name to that peer.
 pub(super) fn require_claims_owner(
     repo_path: &str,
     agent_id: &str,
@@ -1931,10 +2247,10 @@ pub(super) fn require_claims_owner(
             "role_claims_refused: another running peer holds '{name}' too, and a shared role does not share its claims; claim, release and transfer under your own peer_id"
         ));
     }
-    let holds_role = reconciled
-        .iter()
-        .any(|p| in_role(p) && p.record.provider_session_id == mine);
-    Ok(mine.filter(|_| holds_role))
+    let holds_name = reconciled.iter().any(|p| {
+        (in_role(p) || answers_to_callsign(&p.record, name)) && p.record.provider_session_id == mine
+    });
+    Ok(mine.filter(|_| holds_name))
 }
 
 /// Refuses to give `agent_id` new claims in place of ones a running peer other than the caller
@@ -2031,8 +2347,12 @@ pub(super) fn claims_are_launched(repo_path: &str, agent_id: &str) -> Result<boo
     };
     let page = agent_bus::read_thread_messages(repo_path, None, None, 0)
         .map_err(CommandError::into_message)?;
+    let stored = agent_bus::list_stored_peers(repo_path).map_err(CommandError::into_message)?;
     Ok(page.messages.iter().any(|message| {
-        message.to_agent.as_deref() == Some(name)
+        message
+            .to_agent
+            .as_deref()
+            .is_some_and(|to| is_addressee(&stored, to, name))
             && message.kind == "ask"
             && message.branch.as_deref() == Some(held.branch.as_str())
             && message
@@ -2056,12 +2376,22 @@ pub(super) fn claims_held_by(
         .unwrap_or_default())
 }
 
-/// Whether the caller already made this very kickoff: the same agent, thread and branch, with
-/// the same claims still held. Doing it again changes nothing, so nothing stands in its way.
+/// Whether a kickoff stored for `to` was for `name`: that name, or the peer it stood for.
+fn is_addressee(stored: &[PeerRecord], to: &str, name: &str) -> bool {
+    to == name
+        || stored
+            .iter()
+            .any(|p| p.peer_id == to && answers_to_name(p, name))
+}
+
+/// Whether the caller already made this very kickoff: the same agent, thread, task and branch,
+/// with the same claims still held. Doing it again changes nothing, so nothing stands in its way.
+/// `from_agents` are the caller's names, since earlier builds stored the one it gave.
 pub(super) fn is_repeated_kickoff(
     repo_path: &str,
     thread_key: &str,
-    from_agent: &str,
+    task_id: &str,
+    from_agents: [&str; 2],
     to_agent: &str,
     branch: &str,
     claims: (&[String], &[String]),
@@ -2085,11 +2415,25 @@ pub(super) fn is_repeated_kickoff(
     }
     let page = agent_bus::read_thread_messages(repo_path, Some(thread_key), None, 0)
         .map_err(CommandError::into_message)?;
+    let stored = agent_bus::list_stored_peers(repo_path).map_err(CommandError::into_message)?;
+    // Two task keys could share a thread before their ids were told apart.
+    let same_task = |body: &str| {
+        serde_json::from_str::<Value>(body)
+            .ok()
+            .and_then(|body| body["task_id"].as_str().map(|id| id == task_id))
+            .unwrap_or(true)
+    };
     Ok(page.messages.iter().any(|message| {
-        message.from_agent == from_agent.trim()
-            && message.to_agent.as_deref() == Some(to_agent.trim())
+        from_agents
+            .iter()
+            .any(|from| message.from_agent == from.trim())
+            && message
+                .to_agent
+                .as_deref()
+                .is_some_and(|to| is_addressee(&stored, to, to_agent.trim()))
             && message.kind == "ask"
             && message.branch.as_deref() == Some(branch)
+            && same_task(&message.body)
     }))
 }
 
@@ -2119,6 +2463,24 @@ pub(super) fn refuse_forced_close(repo_path: &str, target: Option<&str>) -> Resu
     }
 }
 
+/// What a send to several peers comes to. `delivered` counts the copies that reached a peer
+/// ([`reached`]), `missed` the rest, of which `errors` were not stored at all: a copy that is on
+/// the bus only is no delivery, so it never makes the whole read as one.
+fn fanout_outcome(
+    delivered: usize,
+    missed: usize,
+    errors: usize,
+    all: &'static str,
+) -> &'static str {
+    match (delivered, missed) {
+        (0, 0) => "delivery_failed",
+        (_, 0) => all,
+        (0, missed) if missed == errors => "delivery_failed",
+        (0, _) => "bus_only",
+        _ => "partial_delivery",
+    }
+}
+
 pub(crate) fn handle_agent_send(a: super::AgentSendArgs) -> Result<Value, String> {
     crate::repository_trust::require(Path::new(&a.repo_path))
         .map_err(CommandError::into_message)?;
@@ -2129,6 +2491,8 @@ pub(crate) fn handle_agent_send(a: super::AgentSendArgs) -> Result<Value, String
         agent_bus::list_reconciled_peers(&a.repo_path).map_err(CommandError::into_message)?;
     let from_clean = a.from_peer.trim();
     refuse_spoofed_sender(&caller, &reconciled, from_clean)?;
+    agent_bus::require_agent_sender(from_clean).map_err(CommandError::into_message)?;
+    let actor = actor_among(&caller, &reconciled, from_clean);
 
     let to_peer_opt = a
         .to_peer
@@ -2146,7 +2510,7 @@ pub(crate) fn handle_agent_send(a: super::AgentSendArgs) -> Result<Value, String
         return Err("ambiguous_target: pass either to_peer or to_peers, not both".to_string());
     }
 
-    let handoff_thread_key = if let Some(hid) = a
+    let handoff = if let Some(hid) = a
         .handoff_id
         .as_deref()
         .map(str::trim)
@@ -2154,16 +2518,28 @@ pub(crate) fn handle_agent_send(a: super::AgentSendArgs) -> Result<Value, String
     {
         let found = agent_bus::get_work_handoff(&a.repo_path, hid)
             .map_err(CommandError::into_message)?
-            .ok_or_else(|| format!("handoff_not_found: no work handoff named '{hid}'"))?;
-        let clean_tk = found.thread_key.trim();
-        if clean_tk.is_empty() {
-            Some(format!("handoff-{hid}"))
-        } else {
-            Some(found.thread_key)
-        }
+            .ok_or_else(|| {
+                let kicked_off = crate::engine::handoff::find_handoff_message(&a.repo_path, hid)
+                    .is_ok_and(|ask| ask.is_some());
+                if kicked_off {
+                    format!(
+                        "handoff_not_found: '{hid}' is a kickoff, which keeps no handoff record; pass thread_key '{}' instead",
+                        crate::engine::handoff::thread_key(hid)
+                    )
+                } else {
+                    format!("handoff_not_found: no work handoff named '{hid}'")
+                }
+            })?;
+        Some((hid, found))
     } else {
         None
     };
+    let handoff_thread_key = handoff
+        .as_ref()
+        .map(|(hid, found)| match found.thread_key.trim() {
+            "" => format!("handoff-{hid}"),
+            _ => found.thread_key.clone(),
+        });
 
     // The message being answered is read first: it supplies the thread and the hop, and a
     // reply to a message that is not on the bus is refused instead of sent unthreaded.
@@ -2196,41 +2572,48 @@ pub(crate) fn handle_agent_send(a: super::AgentSendArgs) -> Result<Value, String
         .or_else(|| answered.as_ref().and_then(|m| m.thread_key.clone()))
         .or(handoff_thread_key);
 
-    // An MCP caller is always an agent: it is never the person using GitPulse, whatever
-    // `from_peer` says. `post_peer_message` refuses the names reserved for a person.
-    let origin = agent_bus::MessageOrigin::Agent;
-    let hop = origin.effective_hop(a.hop.unwrap_or(1).max(1));
+    let hop = agent_bus::MessageOrigin::Agent.effective_hop(a.hop.unwrap_or(1).max(1));
     let max_hops = a.max_hops.unwrap_or(agent_bus::DEFAULT_MAX_HOPS);
     let kind = a.kind.as_deref().unwrap_or("note");
 
-    let root_repo = crate::engine::git_cli::find_git_root(Path::new(&a.repo_path))
-        .map(|p| p.to_string_lossy().into_owned())
-        .unwrap_or_else(|| a.repo_path.clone());
+    let root_repo = root_repo_of(&a.repo_path);
 
-    // `provider:<name>` is a prefix only (peer ids such as `remote:<handle>` contain colons),
-    // and fans out to every live peer of that provider like `all` does to every live peer.
-    let provider_class = to_peer_opt.and_then(agent_bus::provider_class_of);
+    // The job the message is about: the one named, else that of the message or handoff it is
+    // about, else the one its sender is on.
+    let mut labels = actor.labels.clone();
+    labels.job_id = a
+        .job_id
+        .clone()
+        .filter(|j| !j.trim().is_empty())
+        .or_else(|| answered.as_ref().and_then(|m| m.job_id.clone()))
+        .or_else(|| handoff.as_ref().and_then(|(_, h)| h.job_id.clone()))
+        .or(labels.job_id);
+    let send = Outgoing {
+        repo_path: &a.repo_path,
+        root_repo: &root_repo,
+        from_peer: &actor.peer_id,
+        body: &a.body,
+        kind,
+        thread_key: thread_key.as_deref(),
+        in_reply_to: a.in_reply_to.as_deref(),
+        hop,
+        max_hops,
+        labels,
+    };
+
+    // `provider:`, `role:` and `job:` are prefixes only (peer ids such as `remote:<handle>`
+    // contain colons), and fan out to every live peer in the group like `all` does to every
+    // live peer.
+    let class = to_peer_opt.and_then(agent_bus::selector_class_of);
     // `split:mine` fans out to the other panes of the caller's split group. It is matched before
     // the single-peer path, where it could otherwise name a role or branch of that spelling.
     let split_class = to_peer_opt.is_some_and(split_groups::is_split_selector);
 
     // Single peer path (exact legacy behavior & response shape).
     if let Some(selector) = to_peer_opt {
-        if !selector.eq_ignore_ascii_case("all") && provider_class.is_none() && !split_class {
+        if !selector.eq_ignore_ascii_case("all") && class.is_none() && !split_class {
             let target = resolve_send_target(&a.repo_path, selector)?;
-            return deliver_to_target(
-                &a.repo_path,
-                &root_repo,
-                &a.from_peer,
-                target,
-                &a.body,
-                kind,
-                thread_key.as_deref(),
-                a.msg_id.as_deref(),
-                a.in_reply_to.as_deref(),
-                hop,
-                max_hops,
-            );
+            return send.deliver(target, a.msg_id.as_deref());
         }
     }
 
@@ -2239,19 +2622,25 @@ pub(crate) fn handle_agent_send(a: super::AgentSendArgs) -> Result<Value, String
     let mut deliveries: Vec<Value> = Vec::new();
     let mut delivered_count = 0usize;
     let mut failed_count = 0usize;
+    // Copies that could not even be stored. The rest are on the bus, delivered or not.
+    let mut error_count = 0usize;
     let mut first_success: Option<Value> = None;
 
     // The other panes of the caller's split that run no reachable agent, named in the answer.
     let mut split_unreachable: Option<Vec<String>> = None;
-    if is_broadcast || provider_class.is_some() || split_class {
+    if is_broadcast || class.is_some() || split_class {
         let chosen: Vec<ReconciledPeer> = match to_peer_opt
-            .filter(|_| provider_class.is_some() || split_class)
+            .filter(|_| class.is_some() || split_class)
         {
             Some(_) if split_class => {
                 let (tid, lookup) = caller_split(&a.repo_path, &reconciled);
                 let tid = tid.unwrap_or_default();
-                let chosen =
-                    split_groups::resolve_split_targets(&lookup, &tid, from_clean, &reconciled)?;
+                let chosen = split_groups::resolve_split_targets(
+                    &lookup,
+                    &tid,
+                    &actor.peer_id,
+                    &reconciled,
+                )?;
                 if let SplitLookup::InSplit { members, .. } = &lookup {
                     split_unreachable = Some(
                         split_groups::join_members(members, &tid, &reconciled)
@@ -2263,45 +2652,27 @@ pub(crate) fn handle_agent_send(a: super::AgentSendArgs) -> Result<Value, String
                 }
                 chosen
             }
-            Some(selector) => crate::engine::research_runtime::resolve_a2a_provider_class(
-                &a.repo_path,
-                &reconciled,
-                selector,
-                from_clean,
-                &a.body,
-            )
-            .map_err(|e| e.into_command_error().into_message())?,
-            None => agent_bus::live_peers_except(&reconciled, from_clean),
+            Some(selector) if matches!(class, Some(SelectorClass::Provider(_))) => {
+                crate::engine::research_runtime::resolve_a2a_provider_class(
+                    &a.repo_path,
+                    &reconciled,
+                    selector,
+                    &actor.peer_id,
+                    &a.body,
+                )
+                .map_err(|e| e.into_command_error().into_message())?
+            }
+            Some(selector) => agent_bus::resolve_peer_class(&reconciled, selector, &actor.peer_id)
+                .map_err(|e| e.into_command_error().into_message())?,
+            None => agent_bus::live_peers_except(&reconciled, &actor.peer_id),
         };
-        let targets: Vec<SendTarget> = chosen
-            .into_iter()
-            .map(|p| SendTarget {
-                peer_id: p.record.peer_id,
-                branch: p.record.branch,
-                session_id: p.record.provider_session_id,
-                liveness: p.liveness,
-            })
-            .collect();
+        let targets: Vec<SendTarget> = chosen.into_iter().map(SendTarget::from).collect();
 
         if is_broadcast {
             // Post ONE canonical `to_agent: None` broadcast row onto the bus so late joiners,
             // inbox readers, and bus history do not see N duplicate rows, then fan out mailbox
             // envelopes + desktop wakes + receipts to each live peer.
-            let message = agent_bus::post_peer_message_in_reply_to(
-                &a.repo_path,
-                origin,
-                &a.from_peer,
-                None,
-                thread_key.as_deref(),
-                kind,
-                &a.body,
-                None,
-                a.msg_id.as_deref(),
-                a.in_reply_to.as_deref(),
-                hop,
-                max_hops,
-            )
-            .map_err(CommandError::into_message)?;
+            let message = send.post(None, None, a.msg_id.as_deref())?;
             notify_in_process_waiters();
             let canonical_msg_id = message
                 .msg_id
@@ -2344,9 +2715,13 @@ pub(crate) fn handle_agent_send(a: super::AgentSendArgs) -> Result<Value, String
                     hop,
                     max_hops,
                 );
-                delivered_count += 1;
-                if first_success.is_none() {
-                    first_success = Some(res.clone());
+                if reached(&res) {
+                    delivered_count += 1;
+                    if first_success.is_none() {
+                        first_success = Some(res.clone());
+                    }
+                } else {
+                    failed_count += 1;
                 }
                 deliveries.push(res);
             }
@@ -2359,6 +2734,7 @@ pub(crate) fn handle_agent_send(a: super::AgentSendArgs) -> Result<Value, String
                 .any(|d| d["auto_wake_suppressed"].as_bool().unwrap_or(false));
             let summary_mailbox = first_success
                 .as_ref()
+                .or(deliveries.first())
                 .map(|v| v["mailbox"].clone())
                 .unwrap_or_else(|| json!({"deposited": false}));
             return Ok(json!({
@@ -2367,7 +2743,7 @@ pub(crate) fn handle_agent_send(a: super::AgentSendArgs) -> Result<Value, String
                 "msg_id": canonical_msg_id,
                 "to_peer": "all",
                 "liveness": "broadcast",
-                "delivery_outcome": "broadcast_delivered",
+                "delivery_outcome": fanout_outcome(delivered_count, failed_count, 0, "broadcast_delivered"),
                 "replayed": false,
                 "hop": message.hop.unwrap_or(hop),
                 "max_hops": message.max_hops.unwrap_or(max_hops),
@@ -2377,28 +2753,14 @@ pub(crate) fn handle_agent_send(a: super::AgentSendArgs) -> Result<Value, String
                 "message": message,
                 "broadcast": true,
                 "delivered_count": delivered_count,
-                "failed_count": 0,
+                "failed_count": failed_count,
                 "deliveries": deliveries,
             }));
         }
 
         if targets.is_empty() {
             // Still record a broadcast row on the bus so late joiners or inbox readers see it.
-            let message = agent_bus::post_peer_message_in_reply_to(
-                &a.repo_path,
-                origin,
-                &a.from_peer,
-                None,
-                thread_key.as_deref(),
-                kind,
-                &a.body,
-                None,
-                a.msg_id.as_deref(),
-                a.in_reply_to.as_deref(),
-                hop,
-                max_hops,
-            )
-            .map_err(CommandError::into_message)?;
+            let message = send.post(None, None, a.msg_id.as_deref())?;
             notify_in_process_waiters();
             let msg_id = message
                 .msg_id
@@ -2433,28 +2795,21 @@ pub(crate) fn handle_agent_send(a: super::AgentSendArgs) -> Result<Value, String
         for target in targets {
             let peer_name = target.peer_id.clone();
             let sub_msg_id = fanout_msg_id(a.msg_id.as_deref(), &target.peer_id);
-            match deliver_to_target(
-                &a.repo_path,
-                &root_repo,
-                &a.from_peer,
-                target,
-                &a.body,
-                kind,
-                thread_key.as_deref(),
-                sub_msg_id.as_deref(),
-                a.in_reply_to.as_deref(),
-                hop,
-                max_hops,
-            ) {
+            match send.deliver(target, sub_msg_id.as_deref()) {
                 Ok(res) => {
-                    delivered_count += 1;
-                    if first_success.is_none() {
-                        first_success = Some(res.clone());
+                    if reached(&res) {
+                        delivered_count += 1;
+                        if first_success.is_none() {
+                            first_success = Some(res.clone());
+                        }
+                    } else {
+                        failed_count += 1;
                     }
                     deliveries.push(res);
                 }
                 Err(err) => {
                     failed_count += 1;
+                    error_count += 1;
                     deliveries.push(json!({
                         "ok": false,
                         "to_peer": peer_name,
@@ -2479,30 +2834,23 @@ pub(crate) fn handle_agent_send(a: super::AgentSendArgs) -> Result<Value, String
         for selector in unique_selectors {
             let res = resolve_send_target(&a.repo_path, &selector).and_then(|target| {
                 let sub_msg_id = fanout_msg_id(a.msg_id.as_deref(), &target.peer_id);
-                deliver_to_target(
-                    &a.repo_path,
-                    &root_repo,
-                    &a.from_peer,
-                    target,
-                    &a.body,
-                    kind,
-                    thread_key.as_deref(),
-                    sub_msg_id.as_deref(),
-                    a.in_reply_to.as_deref(),
-                    hop,
-                    max_hops,
-                )
+                send.deliver(target, sub_msg_id.as_deref())
             });
             match res {
                 Ok(val) => {
-                    delivered_count += 1;
-                    if first_success.is_none() {
-                        first_success = Some(val.clone());
+                    if reached(&val) {
+                        delivered_count += 1;
+                        if first_success.is_none() {
+                            first_success = Some(val.clone());
+                        }
+                    } else {
+                        failed_count += 1;
                     }
                     deliveries.push(val);
                 }
                 Err(err) => {
                     failed_count += 1;
+                    error_count += 1;
                     deliveries.push(json!({
                         "ok": false,
                         "to_peer": selector,
@@ -2517,11 +2865,22 @@ pub(crate) fn handle_agent_send(a: super::AgentSendArgs) -> Result<Value, String
         "all".to_string()
     } else if split_class {
         split_groups::SPLIT_SELECTOR.to_string()
-    } else if let Some(provider) = &provider_class {
-        format!("provider:{provider}")
+    } else if let Some(class) = &class {
+        match class {
+            SelectorClass::Provider(provider) => format!("provider:{provider}"),
+            SelectorClass::Role(role) => format!("role:{role}"),
+            SelectorClass::Job(job) => format!("job:{job}"),
+        }
     } else {
-        format!("peers:{delivered_count}")
+        format!("peers:{}", deliveries.len() - error_count)
     };
+    // A send that reached nobody still has rows on the bus: the first of those speaks for it.
+    let first_success = first_success.or_else(|| {
+        deliveries
+            .iter()
+            .find(|d| d["message"].is_object())
+            .cloned()
+    });
     let summary_msg_id = first_success
         .as_ref()
         .and_then(|v| v["msg_id"].as_str())
@@ -2560,24 +2919,19 @@ pub(crate) fn handle_agent_send(a: super::AgentSendArgs) -> Result<Value, String
                 "overflow_notice": false,
             })
         });
-    let summary_outcome = if delivered_count > 0 && failed_count == 0 {
-        if is_broadcast {
-            "broadcast_delivered"
-        } else {
-            "fanout_delivered"
-        }
-    } else if delivered_count > 0 {
-        "partial_delivery"
-    } else {
-        "delivery_failed"
-    };
+    let summary_outcome = fanout_outcome(
+        delivered_count,
+        failed_count,
+        error_count,
+        "fanout_delivered",
+    );
 
     Ok(json!({
-        "ok": failed_count == 0 && delivered_count > 0,
+        "ok": error_count == 0 && !deliveries.is_empty(),
         "repo_path": a.repo_path,
         "msg_id": summary_msg_id,
         "to_peer": summary_target,
-        "liveness": if is_broadcast { "broadcast" } else { "fanout" },
+        "liveness": "fanout",
         "delivery_outcome": summary_outcome,
         "replayed": false,
         "hop": summary_hop,
@@ -2586,7 +2940,7 @@ pub(crate) fn handle_agent_send(a: super::AgentSendArgs) -> Result<Value, String
         "truncated_in_mailbox": summary_truncated,
         "mailbox": summary_mailbox,
         "message": summary_message,
-        "broadcast": is_broadcast,
+        "broadcast": false,
         "delivered_count": delivered_count,
         "failed_count": failed_count,
         "deliveries": deliveries,
@@ -2617,7 +2971,11 @@ struct DedupedInboxResult {
 /// canonical peer id and mailbox session, and every spelling of a `from_peer` filter. A wait
 /// resolves it once, then polls only the bus file and the mailbox.
 struct InboxReader {
+    /// Every name mail for the reader may carry, its role included.
     aliases: BTreeSet<String>,
+    /// The names that are the reader's alone. They tell which messages it wrote or read itself;
+    /// a role would answer that for everyone who holds it.
+    own: BTreeSet<String>,
     canonical_reader: String,
     session_id: Option<String>,
     from_aliases: Option<BTreeSet<String>>,
@@ -2694,6 +3052,7 @@ fn resolve_inbox_reader(
     }
 
     let mut aliases = BTreeSet::new();
+    let mut shared_role: Option<String> = None;
     aliases.insert(clean_peer.to_string());
     let mut canonical_reader = clean_peer.to_string();
     let mut resolved_session_id = explicit_session_id.and_then(|s| provider_session_key(s, None));
@@ -2738,8 +3097,18 @@ fn resolve_inbox_reader(
                     resolved_session_id = Some(sid.clone());
                 }
             }
+            // Asks may be addressed to the name an agent was launched as.
+            aliases.extend(m.callsign.clone());
             if let Some(ref role) = m.role {
                 aliases.insert(role.clone());
+                // Earlier builds stored the role as the sender. While nobody else holds it, such
+                // a row is this reader's own.
+                shared_role = reconciled
+                    .iter()
+                    .any(|p| {
+                        p.record.peer_id != m.peer_id && p.record.role.as_deref() == Some(role)
+                    })
+                    .then(|| role.clone());
             }
             if let Some(ref tid) = m.terminal_session_id {
                 aliases.insert(tid.clone());
@@ -2751,6 +3120,10 @@ fn resolve_inbox_reader(
     }
     if let Some(ref sid) = resolved_session_id {
         aliases.insert(sid.clone());
+    }
+    let mut own = aliases.clone();
+    if let Some(ref role) = shared_role {
+        own.remove(role);
     }
 
     let from_aliases = from_peer_filter
@@ -2782,6 +3155,7 @@ fn resolve_inbox_reader(
     );
     Ok(InboxReader {
         aliases,
+        own,
         canonical_reader,
         session_id: resolved_session_id,
         from_aliases,
@@ -2799,11 +3173,13 @@ fn collect_deduped_peer_inbox(
     include_broadcasts: bool,
     kinds_filter: Option<&[String]>,
     reply_to_filter: Option<&str>,
+    job_filter: Option<&str>,
     ack: bool,
     limit: usize,
 ) -> Result<DedupedInboxResult, String> {
     let InboxReader {
         aliases,
+        own,
         canonical_reader,
         session_id: resolved_session_id,
         from_aliases,
@@ -2813,9 +3189,11 @@ fn collect_deduped_peer_inbox(
     // claiming and acknowledging paths below.
     let ack = ack && caller_may_acknowledge.is_ok();
     let alias_vec: Vec<String> = aliases.iter().cloned().collect();
-    let bus_page = agent_bus::read_messages_for_peer(
+    let own_vec: Vec<String> = own.iter().cloned().collect();
+    let bus_page = agent_bus::read_messages_addressed_to(
         repo_path,
         &alias_vec,
+        &own_vec,
         since_seq,
         thread_key,
         include_broadcasts,
@@ -2894,6 +3272,10 @@ fn collect_deduped_peer_inbox(
                 now_ms
             };
             if !seen_ids.contains(&env_id) {
+                let sender_labels = match &env.provenance {
+                    EnvelopeProvenance::PeerAgent { labels, .. } => labels.clone(),
+                    _ => agent_bus::MessageLabels::default(),
+                };
                 let (synthesized, from_bus, has_bus_seq) = match env.provenance {
                     EnvelopeProvenance::PeerAgent {
                         ref msg_id,
@@ -2932,9 +3314,9 @@ fn collect_deduped_peer_inbox(
                                     read_by: Vec::new(),
                                     hop: Some(hop),
                                     max_hops: Some(max_hops),
-                                    job_id: None,
-                                    from_role: None,
-                                    from_callsign: None,
+                                    job_id: sender_labels.job_id,
+                                    from_role: sender_labels.from_role,
+                                    from_callsign: sender_labels.from_callsign,
                                 },
                                 false,
                                 false,
@@ -3005,7 +3387,7 @@ fn collect_deduped_peer_inbox(
                 if synthesized.msg_id.is_none() {
                     synthesized.msg_id = Some(env_id.clone());
                 }
-                if from_bus && synthesized.read_by.iter().any(|r| aliases.contains(r)) {
+                if from_bus && synthesized.read_by.iter().any(|r| own.contains(r)) {
                     if ack {
                         if let Err(e) = mb.mark_claimed_by_id(sid, &env.claim.request_id, now) {
                             ack_errors.push(format!("mailbox claim {}: {e}", env.claim.request_id));
@@ -3065,6 +3447,9 @@ fn collect_deduped_peer_inbox(
         if !wanted.is_empty() {
             combined.retain(|m| wanted.iter().any(|k| m.kind.eq_ignore_ascii_case(k)));
         }
+    }
+    if let Some(job) = job_filter.and_then(agent_bus::job_id_for_task) {
+        combined.retain(|m| m.job_id.as_deref() == Some(job.as_str()));
     }
     if let Some(from_aliases) = from_aliases {
         combined.retain(|m| {
@@ -3336,6 +3721,7 @@ fn post_expired_delivery_notices(mb: &Mailbox, repo_path: &str, now: SystemTime)
                                 hop: limit,
                                 max_hops: limit,
                                 truncated_in_bus: false,
+                                labels: Default::default(),
                                 repo_root: repo_root.to_string(),
                             },
                             now,
@@ -3413,6 +3799,7 @@ pub(crate) fn handle_agent_inbox(a: super::AgentInboxArgs) -> Result<Value, Stri
         a.include_broadcasts.unwrap_or(false),
         None,
         None,
+        a.job_id.as_deref(),
         ack,
         limit,
     )?;
@@ -3452,6 +3839,7 @@ pub(crate) fn handle_agent_peek(a: super::AgentPeekArgs) -> Result<Value, String
         a.include_broadcasts.unwrap_or(false),
         None,
         None,
+        a.job_id.as_deref(),
         false,
         limit,
     )?;
@@ -3706,6 +4094,7 @@ pub(crate) fn handle_agent_wait_with_counter(
             include_broadcasts,
             a.kinds.as_deref(),
             a.reply_to.as_deref(),
+            a.job_id.as_deref(),
             ack,
             limit,
         )
@@ -4145,6 +4534,7 @@ mod unit_tests {
         )];
         let reader = InboxReader {
             aliases: BTreeSet::new(),
+            own: BTreeSet::new(),
             canonical_reader: "claude:owner".into(),
             session_id: None,
             from_aliases: None,
@@ -4247,6 +4637,7 @@ mod unit_tests {
             hop: None,
             max_hops: None,
             handoff_id: None,
+            job_id: None,
         })
         .unwrap();
         assert_eq!(resp["ok"], true);
@@ -4346,6 +4737,7 @@ mod unit_tests {
             hop: None,
             max_hops: None,
             handoff_id: None,
+            job_id: None,
         })
         .expect_err("baseline agent_send must refuse spoofed caller");
         assert!(

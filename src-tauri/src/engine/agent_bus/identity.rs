@@ -21,8 +21,9 @@ use super::{
     ReconciledPeer, MAX_FANOUT_TARGETS,
 };
 use crate::ipc_error::CommandError;
+use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use std::collections::HashSet;
+use std::collections::{BTreeSet, HashSet};
 
 /// Longest callsign, in bytes.
 pub const MAX_CALLSIGN_LEN: usize = 32;
@@ -181,7 +182,7 @@ pub fn job_id_for_task(task_key: &str) -> Option<String> {
 
 /// Twelve hex characters of the SHA-256 of `value`: enough that two keys of one repository do
 /// not meet by accident. Not a secret and not proof of anything.
-fn short_hash(value: &str) -> String {
+pub(crate) fn short_hash(value: &str) -> String {
     Sha256::digest(value.as_bytes())
         .iter()
         .take(6)
@@ -246,7 +247,7 @@ pub(super) fn spelled_callsign(target: &str) -> Option<String> {
 }
 
 /// Whether `target` is this peer's callsign, with or without `@`.
-pub(super) fn answers_to_callsign(p: &PeerRecord, target: &str) -> bool {
+pub(crate) fn answers_to_callsign(p: &PeerRecord, target: &str) -> bool {
     p.callsign.is_some() && p.callsign == spelled_callsign(target)
 }
 
@@ -254,6 +255,64 @@ pub(super) fn answers_to_callsign(p: &PeerRecord, target: &str) -> bool {
 /// branch that others may have too.
 pub(crate) fn answers_to_name(p: &PeerRecord, name: &str) -> bool {
     answers_to_id(p, name) || answers_to_callsign(p, name)
+}
+
+/// The one registered peer `name` stands for: the holder of that exact id, then of that callsign,
+/// else the only peer in that role. A role several peers hold names none of them.
+pub(super) fn peer_named<'a>(peers: &'a [PeerRecord], name: &str) -> Option<&'a PeerRecord> {
+    let name = name.trim();
+    if name.is_empty() {
+        return None;
+    }
+    peers
+        .iter()
+        .find(|p| answers_to_id(p, name))
+        .or_else(|| peers.iter().find(|p| answers_to_callsign(p, name)))
+        .or_else(|| {
+            let mut holders = peers.iter().filter(|p| p.role.as_deref() == Some(name));
+            let first = holders.next()?;
+            holders.next().is_none().then_some(first)
+        })
+}
+
+/// Every name a stored row may carry for the peer `name` stands for: what a list limited to one
+/// agent matches. Rows keep the peer id, so asking for a callsign, or for a role one peer holds,
+/// has to find those; a role several hold finds only the rows that say that word.
+pub(super) fn names_on_rows(peers: &[PeerRecord], name: &str) -> BTreeSet<String> {
+    let mut names = super::expand_peer_aliases(&[name.to_string()], peers);
+    if let Some(peer) = peer_named(peers, name) {
+        names.extend(super::expand_peer_aliases(
+            std::slice::from_ref(&peer.peer_id),
+            peers,
+        ));
+        names.extend(peer.callsign.clone());
+    }
+    names
+}
+
+/// Whether `actor` is who `stored` names on a message or a handoff. A stored name may be any the
+/// peer answers to, the role it holds included: a sender could always address a role, and
+/// whoever holds one may answer for it. `actor` has to name one peer.
+pub(crate) fn acts_for(peers: &[PeerRecord], stored: &str, actor: &str) -> bool {
+    let (stored, actor) = (stored.trim(), actor.trim());
+    if stored == actor {
+        return true;
+    }
+    if peer_named(peers, actor)
+        .is_some_and(|p| answers_to_name(p, stored) || p.role.as_deref() == Some(stored))
+    {
+        return true;
+    }
+    // One session, spelled one way on the row and another by the actor.
+    super::alias_matches_set(
+        stored,
+        &super::expand_peer_aliases(&[actor.to_string()], peers),
+    )
+}
+
+/// `raw` as a callsign, or `None` when it cannot be one.
+pub(crate) fn as_callsign(raw: &str) -> Option<String> {
+    callsign_from(raw).ok()
 }
 
 /// What a new name is going to be.
@@ -428,7 +487,7 @@ pub fn is_group_selector(target: &str) -> bool {
 }
 
 /// Whether a peer is on `job`: the job it named, else the task it named, as a job id.
-fn is_on_job(p: &PeerRecord, job: &str) -> bool {
+pub(crate) fn is_on_job(p: &PeerRecord, job: &str) -> bool {
     match p.job_id.as_deref() {
         Some(id) => id == job,
         None => p
@@ -518,14 +577,32 @@ pub fn resolve_peer_class(
 
 /// What a message says about its sender and its work, beside the sender's peer id. All of it is
 /// the sender's own claim.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct MessageLabels {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub job_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub from_role: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub from_callsign: Option<String>,
 }
 
 impl MessageLabels {
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.job_id.is_none() && self.from_role.is_none() && self.from_callsign.is_none()
+    }
+
+    /// The labels a stored message carries.
+    #[must_use]
+    pub fn on(message: &super::AgentBusMessage) -> Self {
+        Self {
+            job_id: message.job_id.clone(),
+            from_role: message.from_role.clone(),
+            from_callsign: message.from_callsign.clone(),
+        }
+    }
+
     /// The labels a peer's own record gives its messages.
     #[must_use]
     pub fn of(peer: &PeerRecord) -> Self {

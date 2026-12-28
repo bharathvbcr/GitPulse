@@ -143,6 +143,7 @@ pub(crate) fn downgraded_peer_provenance(request_id: &str) -> EnvelopeProvenance
         hop: 0,
         max_hops: 1,
         truncated_in_bus: false,
+        labels: Default::default(),
         repo_root: String::new(),
     }
 }
@@ -370,6 +371,13 @@ pub(crate) enum EnvelopeProvenance {
         truncated_in_bus: bool,
         #[serde(default)]
         repo_root: String,
+        /// What the sender calls itself and the job it wrote about, as the bus row carries them:
+        /// its own claims. Left out when there are none, so an older build reads the file.
+        #[serde(
+            default,
+            skip_serializing_if = "crate::engine::agent_bus::MessageLabels::is_empty"
+        )]
+        labels: crate::engine::agent_bus::MessageLabels,
     },
     /// Cross-teammate Cloud A2A envelope received over Waylode Labs relay.
     /// Never promotable to `HumanConfirmed` or `SystemSteward`.
@@ -1625,6 +1633,7 @@ impl Mailbox {
             hop: 0,
             max_hops,
             truncated_in_bus: false,
+            labels: Default::default(),
             repo_root,
         };
         Ok(PeerDeposit::Overflowed {
@@ -1945,6 +1954,43 @@ impl Mailbox {
                     return rename_to_claimed(&dir, &name, now);
                 }
             }
+        }
+        Ok(false)
+    }
+
+    /// Takes back a message nobody has read: its pending file and provenance are deleted, and the
+    /// sender is sent no expiry notice, since it is the one that withdrew it. `false` when the
+    /// message is not pending, so it was read, has expired or never arrived.
+    pub(crate) fn withdraw_pending(
+        &self,
+        session: &str,
+        request_id: &str,
+    ) -> Result<bool, MailboxError> {
+        if !valid_request_id(request_id) {
+            return Err(MailboxError::Invalid(
+                "A request id is 1 to 64 letters, digits, - or _.".into(),
+            ));
+        }
+        let key = session_key(session)?;
+        let dir = self.root.join(&key);
+        match std::fs::symlink_metadata(&dir) {
+            Ok(_) => private_dir(&dir)?,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+            Err(e) => return Err(io("could not look at the session's mailbox", &e)),
+        }
+        let _session_lock = self.lock_session(&key)?;
+        for (name, _) in regular_files(&dir) {
+            if !matches!(parse_message_name(&name), Some(('p', _, id)) if id == request_id) {
+                continue;
+            }
+            return match std::fs::remove_file(dir.join(&name)) {
+                Ok(()) => {
+                    self.remove_provenance(&key, request_id);
+                    Ok(true)
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
+                Err(e) => Err(io("could not take back a message", &e)),
+            };
         }
         Ok(false)
     }

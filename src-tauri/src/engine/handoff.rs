@@ -882,17 +882,23 @@ pub fn done_gate(
 /// Who may answer a stored handoff, and who hears the answer. The addressee may report any
 /// status; the delegator may only cancel; anyone else is refused. `from_peer` is self-asserted
 /// on this bus, so this stops a wrong or careless peer, not a determined impostor.
+///
+/// `peers` says which names are one peer's: a handoff may name the callsign or role its worker
+/// was launched as, and the worker answers under its peer id.
 pub fn authorize_result(
     ask: &AgentBusMessage,
+    peers: &[agent_bus::PeerRecord],
     from_peer: &str,
     status: ResultStatus,
 ) -> Result<String, String> {
     let from = from_peer.trim();
     let to = ask.to_agent.as_deref();
-    if to == Some(from) {
+    if to.is_some_and(|to| agent_bus::identity::acts_for(peers, to, from)) {
         return Ok(ask.from_agent.clone());
     }
-    if status == ResultStatus::Cancelled && ask.from_agent == from {
+    if status == ResultStatus::Cancelled
+        && agent_bus::identity::acts_for(peers, &ask.from_agent, from)
+    {
         if let Some(worker) = to {
             return Ok(worker.to_string());
         }

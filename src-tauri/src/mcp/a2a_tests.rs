@@ -12,7 +12,7 @@ use serde_json::json;
 use std::sync::atomic::AtomicUsize;
 use std::time::{Duration, Instant, SystemTime};
 
-fn trusted_git_repo() -> (tempfile::TempDir, String) {
+pub(super) fn trusted_git_repo() -> (tempfile::TempDir, String) {
     use crate::procguard::LockedSpawn;
     let dir = tempfile::tempdir().expect("tempdir");
     let path = dir.path().to_string_lossy().into_owned();
@@ -349,6 +349,7 @@ fn wait_clamps_timeout_wakes_on_filesystem_write_and_enforces_slot_ceiling() {
     }
     let fifth = handle_agent_wait_with_counter(
         AgentWaitArgs {
+            job_id: None,
             repo_path: "/tmp".into(),
             for_peer: "p".into(),
             provider_session_id: None,
@@ -384,6 +385,7 @@ fn wait_clamps_timeout_wakes_on_filesystem_write_and_enforces_slot_ceiling() {
 
     let saturated = handle_agent_wait_with_counter(
         AgentWaitArgs {
+            job_id: None,
             repo_path: repo.clone(),
             for_peer: "waiter-target".into(),
             provider_session_id: Some(sid.into()),
@@ -438,6 +440,7 @@ fn wait_clamps_timeout_wakes_on_filesystem_write_and_enforces_slot_ceiling() {
     let started = Instant::now();
     let woken = handle_agent_wait_with_counter(
         AgentWaitArgs {
+            job_id: None,
             repo_path: repo.clone(),
             for_peer: "waiter-target".into(),
             provider_session_id: Some(sid.into()),
@@ -950,7 +953,7 @@ fn an_mcp_send_is_always_a_peer_message_at_a_non_zero_hop_that_the_limit_pauses(
     );
 }
 
-fn send_json(repo: &str, extra: serde_json::Value) -> Result<serde_json::Value, String> {
+pub(super) fn send_json(repo: &str, extra: serde_json::Value) -> Result<serde_json::Value, String> {
     let mut args = json!({ "repo_path": repo, "max_hops": 32 });
     for (k, v) in extra.as_object().expect("object") {
         args[k] = v.clone();
@@ -1244,6 +1247,7 @@ fn an_inbox_never_shows_or_consumes_an_agents_message_from_another_repository() 
         hop: 1,
         max_hops: 6,
         truncated_in_bus: false,
+        labels: Default::default(),
         repo_root: repo_a.clone(),
     };
     let teammate = |msg_id: &str| EnvelopeProvenance::TeammatePeerAgent {
@@ -1638,6 +1642,7 @@ fn a_wait_reports_has_more_and_dropped_before_seq_like_the_inbox() {
     let wait = |timeout_ms: u64, limit: u32| {
         handle_agent_wait_with_counter(
             AgentWaitArgs {
+                job_id: None,
                 repo_path: repo.clone(),
                 for_peer: "wait-owner".into(),
                 provider_session_id: Some(sid.into()),
@@ -1807,6 +1812,7 @@ fn an_inbox_and_a_wait_list_only_the_returned_rows_below_dropped_before_seq() {
     let counter = AtomicUsize::new(0);
     let wait = handle_agent_wait_with_counter(
         AgentWaitArgs {
+            job_id: None,
             repo_path: repo.clone(),
             for_peer: "pin-owner".into(),
             provider_session_id: Some(sid.into()),
@@ -2499,6 +2505,7 @@ fn paging_terminates_when_a_mailbox_envelope_names_a_bus_row_outside_the_page_re
                 hop: 1,
                 max_hops: 6,
                 truncated_in_bus: false,
+                labels: Default::default(),
                 repo_root: repo.clone(),
             },
             SystemTime::now(),
@@ -3062,7 +3069,7 @@ fn register_agy_peer(repo: &str, sid: &str, role: &str, surface: &str) {
     .expect("register agy peer");
 }
 
-fn pending_for(sid: &str) -> usize {
+pub(super) fn pending_for(sid: &str) -> usize {
     Mailbox::at_default()
         .expect("mailbox")
         .peek_pending(sid, 16, SystemTime::now())
@@ -3704,6 +3711,7 @@ fn an_idle_two_second_wait_starts_at_most_one_worktree_listing() {
     let started = Instant::now();
     let waited = handle_agent_wait_with_counter(
         AgentWaitArgs {
+            job_id: None,
             repo_path: repo.clone(),
             for_peer: "idle-waiter".into(),
             provider_session_id: Some(sid.into()),
@@ -4068,6 +4076,7 @@ fn deliver_agent_or_mailbox_fallback_deposits_to_mailbox_when_no_desktop_owner_r
         hop: 0,
         max_hops: crate::engine::agent_bus::DEFAULT_MAX_HOPS,
         truncated_in_bus: false,
+        labels: Default::default(),
         repo_root: repo.clone(),
     };
     let outcome = super::a2a::deliver_agent_or_mailbox_fallback(
@@ -4226,13 +4235,14 @@ fn a_message_to_the_id_of_an_ended_peer_never_goes_to_one_with_that_role() {
         "pid": 2_000_000_000u32, "proc_start_ns": 1,
     }));
     std::fs::write(&path, serde_json::to_vec(&state).unwrap()).unwrap();
-    let refused = send_json(
+    let sent = send_json(
         &repo,
         json!({ "from_peer": "agy:lead", "to_peer": "claude:ended", "body": "for you alone" }),
     )
-    .expect_err("nobody else may get it");
-    assert!(refused.contains("peer_unreachable:"), "{refused}");
-    assert_eq!(pending_for(sid), 0);
+    .expect("the bus keeps it for the one it names");
+    assert_eq!(sent["to_peer"], "claude:ended", "{sent}");
+    assert_eq!(sent["delivery_outcome"], "bus_only", "{sent}");
+    assert_eq!(pending_for(sid), 0, "nobody else may get it");
 }
 
 #[test]

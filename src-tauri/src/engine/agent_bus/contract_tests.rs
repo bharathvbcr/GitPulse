@@ -1132,3 +1132,91 @@ fn a_full_registry_drops_a_dead_peer_before_a_live_one() {
     assert_eq!(all_live.len(), MAX_PEER_RECORDS - 1);
     assert_eq!(probes.get(), MAX_PRUNE_PROBES);
 }
+
+fn ask_on(bus: &Bus, from: &str, thread: &str) -> AgentBusMessage {
+    post_peer_message(
+        bus.repo(),
+        MessageOrigin::Agent,
+        from,
+        None,
+        Some(thread),
+        "ask",
+        "which one?",
+        None,
+        None,
+        1,
+        DEFAULT_MAX_HOPS,
+    )
+    .unwrap()
+}
+
+fn answer_on(bus: &Bus, from: &str, thread: &str) -> AskAnswer {
+    answer_open_ask(
+        bus.repo(),
+        MessageOrigin::Agent,
+        from,
+        thread,
+        "this one",
+        MessageLabels::default(),
+    )
+    .unwrap()
+}
+
+#[test]
+fn an_answer_goes_to_every_agent_whose_ask_is_open_as_one_turn() {
+    let bus = Bus::new();
+    ask_on(&bus, "claude:one", "t");
+    ask_on(&bus, "claude:two", "t");
+    ask_on(&bus, "claude:one", "t");
+    let answer = answer_on(&bus, "claude:three", "t");
+    assert!(answer.open_ask);
+    let mut to: Vec<&str> = answer
+        .messages
+        .iter()
+        .filter_map(|m| m.to_agent.as_deref())
+        .collect();
+    to.sort_unstable();
+    assert_eq!(to, ["claude:one", "claude:two"]);
+    let hops: Vec<_> = answer.messages.iter().map(|m| m.hop).collect();
+    assert_eq!(hops[0], hops[1], "the copies are one turn of the thread");
+    // Each answered ask is closed, and a later answer still goes to whoever asked last.
+    let late = answer_on(&bus, "claude:three", "t");
+    assert!(!late.open_ask);
+    assert_eq!(late.messages[0].to_agent.as_deref(), Some("claude:one"));
+}
+
+#[test]
+fn an_answer_on_a_thread_nobody_asked_on_says_there_was_no_ask() {
+    let bus = Bus::new();
+    let answer = answer_on(&bus, "claude:three", "t-typo");
+    assert!(!answer.open_ask);
+    assert_eq!(answer.messages.len(), 1);
+    assert_eq!(answer.messages[0].to_agent, None);
+}
+
+#[test]
+fn a_person_may_withdraw_any_ask_and_an_answered_one_cannot_be_withdrawn() {
+    let bus = Bus::new();
+    let withdraw = |origin: MessageOrigin, from: &str| {
+        withdraw_open_ask(
+            bus.repo(),
+            origin,
+            from,
+            "t",
+            "done",
+            MessageLabels::default(),
+        )
+    };
+    ask_on(&bus, "claude:one", "t");
+    let refused = withdraw(MessageOrigin::Agent, "claude:two").unwrap_err();
+    assert!(refused.message().contains("ask_not_yours:"), "{refused:?}");
+    let done = withdraw(MessageOrigin::Person, "user").unwrap();
+    assert_eq!(done.withdrawn.len(), 1);
+    ask_on(&bus, "claude:one", "t");
+    answer_on(&bus, "claude:two", "t");
+    let before = read_messages(bus.repo(), None, 0).unwrap().messages.len();
+    let gone = withdraw(MessageOrigin::Agent, "claude:one").unwrap_err();
+    assert!(gone.message().contains("ask_not_found:"), "{gone:?}");
+    let after = read_messages(bus.repo(), None, 0).unwrap().messages.len();
+    assert_eq!(before, after, "a refusal stores nothing");
+}

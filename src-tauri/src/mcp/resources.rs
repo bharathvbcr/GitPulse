@@ -750,15 +750,20 @@ pub(super) fn repo_facet(facet: &str, repo: &str) -> Result<Value, ReadError> {
             }))
         }
         "threads" => {
-            let threads = crate::engine::agent_bus::list_inbox_threads(repo, None, None)
-                .map_err(|error| ReadError::Internal(error.into_message()))?;
+            let listing =
+                crate::engine::agent_bus::list_inbox_threads_reporting(repo, Default::default())
+                    .map_err(|error| ReadError::Internal(error.into_message()))?;
             let lanes = crate::engine::agent_bus::list_lanes(repo)
                 .map_err(|error| ReadError::Internal(error.into_message()))?;
             Ok(json!({
                 "repo_path": repo,
-                "total": threads.len(),
-                "threads": threads,
+                "shown": listing.threads.len(),
+                "truncated": listing.total > listing.threads.len(),
+                "total": listing.total,
+                "threads": listing.threads,
                 "lanes": lanes,
+                "handoffs_ok": listing.handoffs_error.is_none(),
+                "handoffs_error": listing.handoffs_error,
             }))
         }
         "handoffs" => {

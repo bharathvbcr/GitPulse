@@ -1667,6 +1667,11 @@ tool_args! {
             128,
         ),
         branch: Option<String> = Spec::bytes("Optional branch name", 1, 256),
+        job_id: Option<String> = Spec::bytes(
+            "Optional job this message is about (letters, digits, '.', '_', '-'); the sender's own job when omitted",
+            1,
+            crate::engine::agent_bus::identity::MAX_JOB_ID_LEN,
+        ),
     }
 }
 
@@ -1681,6 +1686,11 @@ tool_args! {
         unread_only: Option<bool> = Spec::flag("When true, keep only threads containing unread messages for agent_id/peer"),
         include_messages: Option<bool> = Spec::flag("Include full message timeline in each thread (default true)"),
         limit: Option<u32> = Spec::int("Maximum number of threads to return (default 100)", 1, 256),
+        job_id: Option<String> = Spec::bytes(
+            "Optional job filter: only threads with a message on this job",
+            1,
+            crate::engine::agent_bus::identity::MAX_JOB_ID_LEN,
+        ),
     }
 }
 
@@ -1707,7 +1717,7 @@ tool_args! {
 }
 
 const KICKOFF_PROVIDERS: &[&str] = &["claude", "agy", "codex"];
-const PEER_PROVIDERS: &[&str] = &["claude", "agy", "antigravity", "codex", "cursor"];
+const PEER_PROVIDERS: &[&str] = &["claude", "agy", "antigravity", "codex", "cursor", "grok"];
 const KICKOFF_SPAWN_SURFACES: &[&str] = &["terminal", "managed"];
 const KICKOFF_PERMISSION_MODES: &[&str] = &["edit", "auto_review", "preapproved", "ask", "inspect"];
 const PEER_SURFACES: &[&str] = &["terminal", "managed", "external_cli", "ide"];
@@ -1718,7 +1728,7 @@ tool_args! {
     struct KickoffAgentArgs {
         repo_path: String = repo_spec(),
         from_agent: String = Spec::bytes("Orchestrator or sender agent identifier", 1, 128),
-        to_agent: String = Spec::bytes("Target worker agent identifier to kick off", 1, 128),
+        to_agent: String = Spec::bytes("Name of the worker to kick off. An existing peer (peer_id, callsign, role) is sent the ask when no spawn is requested; a new worker is told to register with this name as its callsign", 1, 128),
         task_id: String = task_ref_spec("Board task or subtask id to delegate to the target agent"),
         provider: Option<String> = Spec::one_of(
             "Agent harness provider ('claude', 'agy', or 'codex')",
@@ -1729,7 +1739,7 @@ tool_args! {
             KICKOFF_SPAWN_SURFACES,
         ),
         branch: Option<String> = Spec::bytes(
-            "Target branch for the worker lane (defaults to feat/<task_id>)",
+            "Target branch for the worker lane (defaults to feat/ and the task id as a slug, with a short hash when the slug alone could name another task)",
             1,
             256,
         ),
@@ -1757,6 +1767,16 @@ tool_args! {
         ),
         force: Option<bool> = Spec::flag(
             "Override the 3-layer preflight conflict gate when true (default false refuses on conflict without mutating worktrees or task state)",
+        ),
+        role: Option<String> = Spec::bytes(
+            "Role the worker is told to register with (e.g. 'reviewer')",
+            1,
+            64,
+        ),
+        job_id: Option<String> = Spec::bytes(
+            "Job this work belongs to (letters, digits, '.', '_', '-'); derived from task_id when omitted",
+            1,
+            crate::engine::agent_bus::identity::MAX_JOB_ID_LEN,
         ),
     }
 }
@@ -1786,7 +1806,7 @@ tool_args! {
             128,
         ),
         provider: Option<String> = Spec::one_of(
-            "Agent runtime provider ('claude', 'agy', 'antigravity', 'codex', or 'cursor'; inferred from existing session when omitted)",
+            "Agent runtime provider ('claude', 'agy', 'antigravity', 'codex', 'cursor', or 'grok'; inferred from existing session when omitted)",
             PEER_PROVIDERS,
         ),
         surface: Option<String> = Spec::one_of(
@@ -1809,9 +1829,19 @@ tool_args! {
             128,
         ),
         role: Option<String> = Spec::bytes(
-            "Peer role label for addressing (e.g. 'reviewer', 'implementer', 'planner')",
-            1,
+            "Peer role label for addressing (e.g. 'reviewer', 'implementer', 'planner'). Several peers may hold one role, and 'role:<name>' reaches them all; an empty string clears it",
+            0,
             64,
+        ),
+        callsign: Option<String> = Spec::bytes(
+            "Unique short name for this peer (2-32 characters: a letter, then letters, digits or '-'). A name another peer holds is refused with name_taken. One is derived from the peer id when none was chosen, and an empty string goes back to that",
+            0,
+            crate::engine::agent_bus::identity::MAX_CALLSIGN_LEN,
+        ),
+        job_id: Option<String> = Spec::bytes(
+            "Job this peer is on (letters, digits, '.', '_', '-'), so 'job:<id>' reaches everyone working on it; an empty string clears it",
+            0,
+            crate::engine::agent_bus::identity::MAX_JOB_ID_LEN,
         ),
         branch: Option<String> = Spec::bytes(
             "Branch this peer is working on (defaults to current worktree HEAD branch)",
@@ -1858,13 +1888,13 @@ tool_args! {
             16,
         ),
         current_task_id: Option<String> = Spec::bytes(
-            "Optional task identifier currently owned by this peer",
-            1,
+            "Optional task identifier currently owned by this peer; an empty string clears it",
+            0,
             128,
         ),
         current_task_summary: Option<String> = Spec::bytes(
-            "Optional short summary of current task work",
-            1,
+            "Optional short summary of current task work; an empty string clears it",
+            0,
             512,
         ),
         capabilities: Option<Vec<String>> = Spec::bytes_array(
@@ -1884,7 +1914,7 @@ tool_args! {
     pub(crate) struct AgentPeersArgs {
         repo_path: String = repo_spec(),
         provider: Option<String> = Spec::one_of(
-            "Optional provider filter ('claude', 'agy', 'antigravity', 'codex', or 'cursor')",
+            "Optional provider filter ('claude', 'agy', 'antigravity', 'codex', 'cursor', or 'grok')",
             PEER_PROVIDERS,
         ),
         include_exited: Option<bool> = Spec::flag(
@@ -1898,6 +1928,16 @@ tool_args! {
         split: Option<String> = Spec::one_of(
             "Optional scope 'mine': only peers registered from the other panes of the caller's own terminal split group in the Waylode app (the caller is identified by WAYLODE_TERMINAL_SESSION, else by its agent process). The answer gains a split object: state in_split, not_in_split or unknown, the group, and every pane with the live peers registered from it (a pane with none runs no reachable agent). unknown (the app is not running, never published, or cannot vouch for the pane) sets ok false. Split membership is the app's claim, no more private than 'all'",
             PEER_SPLIT_SCOPES,
+        ),
+        role: Option<String> = Spec::bytes(
+            "Optional role filter: only peers registered with this role, in any case",
+            1,
+            64,
+        ),
+        job_id: Option<String> = Spec::bytes(
+            "Optional job filter: only peers on this job, by job_id or by the task they registered",
+            1,
+            crate::engine::agent_bus::identity::MAX_JOB_ID_LEN,
         ),
     }
 }
@@ -1985,7 +2025,7 @@ tool_args! {
             80,
         ),
         for_peer: Option<String> = Spec::bytes(
-            "Optional recipient filter: peer_id, role, or session id of one recipient",
+            "Optional recipient filter: peer_id, callsign, role, or session id of one recipient",
             1,
             128,
         ),
@@ -2011,7 +2051,7 @@ tool_args! {
         repo_path: String = repo_spec(),
         from_peer: String = Spec::bytes("Sender peer or agent identifier", 1, 128),
         to_peer: Option<String> = Spec::bytes(
-            "Target peer selector (peer_id, provider_session_id, terminal_session_id, run_id, role, branch, bare provider when unambiguous, or 'all' to broadcast to all live peers except from_peer). A single selector that matches both a live and a dormant or exited peer picks the live one (live, then dormant, then resumable). 'provider:<name>' (a prefix, so peer ids containing a colon are unaffected) fans out to every live peer of that provider except the sender, at most 32 and live peers only; no live peer, or more than 32, is refused. 'split:mine' fans out to every live peer registered from another pane of the caller's own terminal split group in the Waylode app, never the caller's own pane, at most 32; split_unknown, not_in_split and no_live_split_peers are refused, never a silent empty send. Provide either to_peer or to_peers",
+            "Target peer selector (peer_id, provider_session_id, terminal_session_id, run_id, callsign with or without '@', role, branch, bare provider when unambiguous, or 'all' to broadcast to all live peers except from_peer). An exact id or callsign is always that peer: a message to one that has exited waits in its mailbox. A role, branch or provider picks a live peer first, then a dormant, then a resumable one. 'role:<name>' and 'job:<id>' reach every live peer with that role or on that job except the sender, with the same limits as provider: below. 'provider:<name>' (a prefix, so peer ids containing a colon are unaffected) fans out to every live peer of that provider except the sender, at most 32 and live peers only; no live peer, or more than 32, is refused. 'split:mine' fans out to every live peer registered from another pane of the caller's own terminal split group in the Waylode app, never the caller's own pane, at most 32; split_unknown, not_in_split and no_live_split_peers are refused, never a silent empty send. Provide either to_peer or to_peers",
             1,
             128,
         ),
@@ -2060,6 +2100,11 @@ tool_args! {
             1,
             64,
         ),
+        job_id: Option<String> = Spec::bytes(
+            "Optional job this message is about (letters, digits, '.', '_', '-'). When omitted it is the job of the in_reply_to message, else of the handoff, else the sender's own",
+            1,
+            crate::engine::agent_bus::identity::MAX_JOB_ID_LEN,
+        ),
     }
 }
 
@@ -2085,7 +2130,7 @@ tool_args! {
             128,
         ),
         to_peer: Option<String> = Spec::bytes(
-            "Receiving peer selector (required for 'offer'): peer_id, provider_session_id, role, branch, or a bare provider when unambiguous. A handoff goes to exactly one peer, and a single selector prefers a live peer over a dormant or resumable one; use waylode_agent_send to reach several",
+            "Receiving peer selector (required for 'offer'): peer_id, callsign, provider_session_id, role, branch, or a bare provider when unambiguous. A handoff goes to exactly one peer, and a single selector prefers a live peer over a dormant or resumable one; use waylode_agent_send to reach several",
             1,
             128,
         ),
@@ -2173,6 +2218,11 @@ tool_args! {
         transfer_claims: Option<bool> = Spec::flag(
             "On 'offer', move the listed files' and symbols' claims from from_peer to to_peer when the handoff is accepted",
         ),
+        job_id: Option<String> = Spec::bytes(
+            "Job this handoff belongs to (letters, digits, '.', '_', '-'); on 'offer' it is derived from task_id when omitted, and on 'list' it filters by job",
+            1,
+            crate::engine::agent_bus::identity::MAX_JOB_ID_LEN,
+        ),
     }
 }
 
@@ -2210,7 +2260,7 @@ tool_args! {
     pub(crate) struct AgentInboxArgs {
         repo_path: String = repo_spec(),
         for_peer: String = Spec::bytes(
-            "Recipient peer_id, role, or agent identifier reading its inbox",
+            "Recipient peer_id, callsign, role, or agent identifier reading its inbox",
             1,
             128,
         ),
@@ -2241,6 +2291,11 @@ tool_args! {
             "Acknowledge returned messages across agent_bus and agent_mailbox (default false: a read only peeks, so reading never consumes the owner's messages)",
         ),
         limit: Option<u32> = Spec::int("Maximum messages to return (default 50)", 1, 256),
+        job_id: Option<String> = Spec::bytes(
+            "Optional job filter: only messages about this job",
+            1,
+            crate::engine::agent_bus::identity::MAX_JOB_ID_LEN,
+        ),
     }
 }
 
@@ -2248,7 +2303,7 @@ tool_args! {
     pub(crate) struct AgentPeekArgs {
         repo_path: String = repo_spec(),
         for_peer: String = Spec::bytes(
-            "Recipient peer_id, role, or agent identifier whose inbox to peek without acknowledging",
+            "Recipient peer_id, callsign, role, or agent identifier whose inbox to peek without acknowledging",
             1,
             128,
         ),
@@ -2276,6 +2331,11 @@ tool_args! {
             "Include broadcast coordination messages where to_agent is null (default false)",
         ),
         limit: Option<u32> = Spec::int("Maximum messages to return (default 50)", 1, 256),
+        job_id: Option<String> = Spec::bytes(
+            "Optional job filter: only messages about this job",
+            1,
+            crate::engine::agent_bus::identity::MAX_JOB_ID_LEN,
+        ),
     }
 }
 
@@ -2283,7 +2343,7 @@ tool_args! {
     pub(crate) struct AgentWaitArgs {
         repo_path: String = repo_spec(),
         for_peer: String = Spec::bytes(
-            "Recipient peer_id, role, or agent identifier waiting for a peer message",
+            "Recipient peer_id, callsign, role, or agent identifier waiting for a peer message",
             1,
             128,
         ),
@@ -2324,7 +2384,7 @@ tool_args! {
             64,
         ),
         from_peer: Option<String> = Spec::bytes(
-            "Optional sender peer filter (peer_id, role, or session id)",
+            "Optional sender peer filter (peer_id, callsign, role, or session id)",
             1,
             128,
         ),
@@ -2334,6 +2394,11 @@ tool_args! {
             64,
         ),
         limit: Option<u32> = Spec::int("Maximum messages to return on wake (default 20)", 1, 256),
+        job_id: Option<String> = Spec::bytes(
+            "Optional job filter: only messages about this job",
+            1,
+            crate::engine::agent_bus::identity::MAX_JOB_ID_LEN,
+        ),
     }
 }
 
@@ -4448,7 +4513,7 @@ fn build_tools() -> Vec<Value> {
             &WorktreeSendMessageArgs::required(),
             json!({
                 "type": "object",
-                "properties": {
+                "properties": with_delivery_properties(json!({
                     "ok": { "type": "boolean" },
                     "message": {
                         "type": "object",
@@ -4466,8 +4531,8 @@ fn build_tools() -> Vec<Value> {
                             "branch", "created_at_ms"
                         ]
                     }
-                },
-                "required": ["ok", "message"]
+                })),
+                "required": ["ok", "message", "delivery_outcome"]
             }),
             false,
         ),
@@ -4816,17 +4881,17 @@ fn build_tools() -> Vec<Value> {
         mutating_tool(
             "waylode_inbox_post",
             "Post message or ask to agent inbox thread",
-            "Post a structured ask (decide, do, answer, review) or update message to a persistent inbox thread",
+            "Post a structured ask (decide, do, answer, review) or update message to a persistent inbox thread. With to_agent it is delivered to that peer, and unresolved_target says so when the name reaches nobody; without it the message is on the bus only",
             InboxPostArgs::properties(),
             &InboxPostArgs::required(),
             json!({
                 "type": "object",
-                "properties": {
+                "properties": with_delivery_properties(json!({
                     "ok": { "type": "boolean" },
                     "thread_key": { "type": "string" },
                     "message": { "type": "object" }
-                },
-                "required": ["ok", "thread_key", "message"]
+                })),
+                "required": ["ok", "thread_key", "message", "delivery_outcome"]
             }),
             false,
         ),
@@ -4843,15 +4908,19 @@ fn build_tools() -> Vec<Value> {
                     "repo_path": { "type": "string" },
                     "threads": { "type": "array" },
                     "lanes": { "type": "array" },
-                    "total": { "type": "integer", "minimum": 0 }
+                    "total": { "type": "integer", "minimum": 0, "description": "How many threads matched, before limit cut the list" },
+                    "shown": { "type": "integer", "minimum": 0 },
+                    "truncated": { "type": "boolean", "description": "Whether limit left threads out" },
+                    "handoffs_ok": { "type": "boolean", "description": "False when the handoff records could not be read: a handoff thread's status is then a guess from its last row" },
+                    "handoffs_error": { "type": ["string", "null"] }
                 },
-                "required": ["ok", "repo_path", "threads", "lanes", "total"]
+                "required": ["ok", "repo_path", "threads", "lanes", "total", "shown", "truncated", "handoffs_ok", "handoffs_error"]
             }),
         ),
         mutating_tool(
             "waylode_inbox_withdraw",
             "Withdraw open agent ask",
-            "Cancel or withdraw an outstanding structured ask when resolved independently",
+            "Take back your own open ask on a thread. Copies nobody has read are removed from the mailboxes they wait in, and a recipient that has read it is told. Refused when the thread has no open ask (ask_not_found) or it is another agent's (ask_not_yours)",
             InboxWithdrawArgs::properties(),
             &InboxWithdrawArgs::required(),
             json!({
@@ -4859,38 +4928,46 @@ fn build_tools() -> Vec<Value> {
                 "properties": {
                     "ok": { "type": "boolean" },
                     "thread_key": { "type": "string" },
-                    "message": { "type": "object" }
+                    "message": { "type": "object" },
+                    "withdrawn_msg_ids": { "type": "array", "items": { "type": ["string", "null"] } },
+                    "undelivered_copies_removed": { "type": "integer", "minimum": 0, "description": "Mailbox copies of the ask nobody had read, taken back" },
+                    "delivery_outcome": { "type": "string", "description": DELIVERY_OUTCOME_DESCRIPTION },
+                    "deliveries": { "type": "array", "description": "What became of the notice to each recipient that had already read the ask" },
+                    "mailbox_error": { "type": ["string", "null"] }
                 },
-                "required": ["ok", "thread_key", "message"]
+                "required": ["ok", "thread_key", "message", "delivery_outcome"]
             }),
             false,
         ),
         mutating_tool(
             "waylode_inbox_answer",
             "Answer an open agent inbox ask",
-            "Post a reply answering an open structured ask in a persistent inbox thread (wraps agent_bus::answer_ask)",
+            "Post a reply answering the ask open on an inbox thread. It is addressed and delivered to whoever asked (one copy each when several agents did); open_ask is false when the thread had none",
             InboxAnswerArgs::properties(),
             &InboxAnswerArgs::required(),
             json!({
                 "type": "object",
-                "properties": {
+                "properties": with_delivery_properties(json!({
                     "ok": { "type": "boolean" },
                     "thread_key": { "type": "string" },
-                    "message": { "type": "object" }
-                },
-                "required": ["ok", "thread_key", "message"]
+                    "message": { "type": "object" },
+                    "open_ask": { "type": "boolean", "description": "False when the thread had no open ask to answer: see note" },
+                    "note": { "type": "string" },
+                    "deliveries": { "type": "array", "description": "One entry per agent answered" }
+                })),
+                "required": ["ok", "thread_key", "message", "open_ask", "delivery_outcome"]
             }),
             false,
         ),
         mutating_tool(
             "waylode_kickoff_agent",
             "Kick off or delegate a task to another agent lane",
-            "Delegate a task or decomposed subtask to another agent (claude, agy, or codex), provisioning or reusing an isolated worktree for the target branch by default (isolate_worktree: true), moving the board task to in_progress if present, registering pre-edit lane claims with the isolated worktree_path, posting a handoff-shaped message thread (no handoff record), and optionally launching an unattended terminal or managed run (default permission_mode: 'edit')",
+            "Delegate a task or decomposed subtask to another agent (claude, agy, or codex), provisioning or reusing an isolated worktree for the target branch by default (isolate_worktree: true), moving the board task to in_progress if present, registering pre-edit lane claims with the isolated worktree_path, posting a handoff-shaped message thread (no handoff record) and, without spawn, delivering it to the peer to_agent names, and optionally launching an unattended terminal or managed run (default permission_mode: 'edit')",
             KickoffAgentArgs::properties(),
             &KickoffAgentArgs::required(),
             json!({
                 "type": "object",
-                "properties": {
+                "properties": with_kickoff_properties(json!({
                     "ok": { "type": "boolean" },
                     "task_id": { "type": "string" },
                     "task_updated": { "type": "boolean" },
@@ -4968,7 +5045,7 @@ fn build_tools() -> Vec<Value> {
                         "type": ["string", "null"],
                         "description": "What the Waylode app answered to the spawn request, null when no spawn was requested: spawn_requested (a terminal tab was asked to spawn; it has not answered), queued_for_main_wake (the main window is being woken to spawn it), launch_scheduled (a managed run launches on a worker), owner_offline_queued (a desktop build did not answer and nothing is recorded), or no_desktop_on_host (a headless build where no desktop exists to spawn it and nothing was queued). None of these proves a process is running; check waylode_terminal_list or waylode_agent_peers, and see started"
                     }
-                },
+                })),
                 "required": [
                     "ok", "task_id", "task_updated", "to_agent", "branch"
                 ]
@@ -4978,7 +5055,7 @@ fn build_tools() -> Vec<Value> {
         mutating_tool(
             "waylode_agent_register",
             "Register live peer agent identity and wake mode",
-            "Register or update a live coding agent session (claude, agy, codex, or cursor) in peers.json with role, wake_mode ('boundary' or 'auto'), and optional pre-edit lane claims",
+            "Register or update a live coding agent session (claude, agy, codex, cursor or grok) in peers.json with callsign, role, job_id, wake_mode ('boundary' or 'auto'), and optional pre-edit lane claims",
             AgentRegisterArgs::properties(),
             &AgentRegisterArgs::required(),
             json!({
@@ -5107,7 +5184,9 @@ fn build_tools() -> Vec<Value> {
                     "ok": { "type": "boolean" },
                     "repo_path": { "type": "string" },
                     "msg_id": { "type": "string" },
+                    "from_peer": { "type": "string", "description": "The peer id the message is stored under, whichever name from_peer was given as" },
                     "to_peer": { "type": "string" },
+                    "job_id": { "type": ["string", "null"], "description": "The job the message is about" },
                     "liveness": { "type": "string" },
                     "delivery_outcome": {
                         "type": "string",
@@ -5123,15 +5202,15 @@ fn build_tools() -> Vec<Value> {
                     },
                     "mailbox": {
                         "type": "object",
-                        "description": "Whether the envelope was deposited in the recipient's mailbox. reason is null when deposited, else one of no_session, unavailable, full, refused, no_live_peers, failed, hop_limit (a message past the thread's hop limit: on the bus only, not deposited), or already_delivered (an exact retry that was not deposited again). A message exactly at its hop limit is still deposited and shown at the recipient's next hook boundary, but never wakes anyone: see auto_wake_suppressed"
+                        "description": "Whether the envelope was deposited in the recipient's mailbox. reason is null when deposited, else one of no_session, unavailable, full, refused, no_live_peers, no_recipient, unresolved_target, failed, hop_limit (a message past the thread's hop limit: on the bus only, not deposited), or already_delivered (an exact retry that was not deposited again). A message exactly at its hop limit is still deposited and shown at the recipient's next hook boundary, but never wakes anyone: see auto_wake_suppressed"
                     },
                     "hop": { "type": "integer", "minimum": 0 },
                     "max_hops": { "type": "integer", "minimum": 1 },
                     "truncated_in_mailbox": { "type": "boolean" },
                     "message": { "type": "object" },
                     "broadcast": { "type": "boolean" },
-                    "delivered_count": { "type": "integer", "minimum": 0 },
-                    "failed_count": { "type": "integer", "minimum": 0 },
+                    "delivered_count": { "type": "integer", "minimum": 0, "description": "Copies a mailbox or the app took" },
+                    "failed_count": { "type": "integer", "minimum": 0, "description": "Copies that reached nobody: refused, or on the bus only" },
                     "deliveries": { "type": "array" }
                 },
                 "required": [
@@ -5174,7 +5253,9 @@ fn build_tools() -> Vec<Value> {
                     "truncated_in_mailbox": { "type": "boolean" },
                     "envelope": { "type": "object" },
                     "msg_id": { "type": "string" },
-                    "to_peer": { "type": "string" },
+                    "to_peer": { "type": ["string", "null"] },
+                    "from_peer": { "type": "string" },
+                    "job_id": { "type": ["string", "null"] },
                     "delivery_outcome": { "type": "string", "description": DELIVERY_OUTCOME_DESCRIPTION },
                     "mailbox": { "type": "object" },
                     "message": { "type": ["object", "null"] }
@@ -6407,7 +6488,7 @@ fn discover_result(modern: bool) -> Value {
             json!({
                 "supportedVersions": [PROTOCOL_VERSION],
                 "capabilities": capabilities(),
-                "instructions": "Waylode control plane (105 canonical tools listed by default: 92 waylode_* + 13 devmap_*, and five waylode_thread_* once delegation is on; set WAYLODE_MCP_NO_DEVMAP=1 when standalone `devmap mcp` is loaded). Read tools (readOnlyHint: true) never mutate git or task state: waylode_insights, waylode_sessions, waylode_status, waylode_active_changes, waylode_collision_risk, waylode_merge_conflicts, waylode_merge_queue_plan, waylode_change_context, waylode_ledger_events, waylode_turn_checkpoints, waylode_task_view, waylode_list_tasks, waylode_get_task, waylode_terminal_list, waylode_terminal_wait, waylode_terminal_read, waylode_thread_status, waylode_thread_wait, waylode_worktree_inbox, waylode_inbox_read, waylode_agent_peers, waylode_agent_peek, waylode_agent_status, waylode_worktree_radar, waylode_campaign_audit, waylode_host_load, waylode_awake_status, waylode_stack_info, waylode_stack_restack (a proposal; the person restacks), waylode_codeintel_*, waylode_provenance, waylode_landed, waylode_pr_list, waylode_pr_view, waylode_pr_checks, waylode_pr_preflight, waylode_pr_order, waylode_pr_triage, waylode_pr_list_refs, waylode_pr_cluster, waylode_pr_plan_dry_run, waylode_best_of_n_list, waylode_best_of_n_compare (a person starts and decides races in Waylode), and devmap_*. Writes are policy-gated (repository trust + harness::guard_command) across: task board (waylode_add_task, waylode_import_tasks, waylode_set_task_symbols, waylode_complete_task, waylode_delete_task, waylode_merge_tasks), worktrees & landing/stacks/checkpoints (waylode_worktree_create, waylode_worktree_switch, waylode_worktree_isolate, waylode_worktree_prune, waylode_worktree_merge, waylode_worktree_merge_batch, waylode_worktree_commit, waylode_worktree_claim, waylode_worktree_release, waylode_worktree_send_message, waylode_worktree_overlay_sync, waylode_land_proposals, waylode_checkpoint_restore), pull requests (waylode_pr_create, waylode_pr_review, waylode_pr_merge, waylode_pr_sync, waylode_pr_execute_plan), inbox/A2A/handoffs/claims/kickoff (waylode_inbox_post, waylode_inbox_withdraw, waylode_inbox_answer, waylode_kickoff_agent, waylode_agent_register, waylode_agent_deregister, waylode_agent_send, waylode_agent_inbox, waylode_agent_wait, waylode_agent_handoff, waylode_agent_result, waylode_claim_transfer), and desktop terminal/browser/teardown (waylode_browser_open, waylode_terminal_spawn, waylode_terminal_exec, waylode_terminal_open_file, waylode_terminal_send, waylode_terminal_close, waylode_session_teardown), and work a Mavi thread hands to other Mavi threads (waylode_thread_delegate, waylode_thread_message, waylode_thread_stop; from a Mavi thread only, and results arrive on their own, so do not poll; the waylode_thread_* tools are listed and accepted only once the person turns on the delegation tool family (\"mcp\": {\"delegation\": true} in tools.json), which starts off). Host Keep Awake on macOS (waylode_awake_session) is a host-wide write with no repository-trust gate: it reaches only the running app's own session over its mailbox, and it is refused until the person turns on the awake tool family (\"mcp\": {\"awake\": true} in tools.json), which starts off. Start with waylode_insights and waylode_host_load before fanning out parallel lanes; use waylode_change_context, waylode_collision_risk, waylode_merge_queue_plan, waylode_worktree_claim, waylode_worktree_radar, and waylode_agent_* / waylode_claim_transfer for multi-agent coordination; land cleanly with waylode_worktree_commit, waylode_worktree_merge_batch, waylode_land_proposals, waylode_stack_restack, waylode_pr_preflight, waylode_pr_order, waylode_pr_sync, waylode_pr_cluster, waylode_pr_plan_dry_run, waylode_pr_execute_plan, and waylode_pr_merge; wrap up with waylode_agent_deregister, waylode_worktree_release, waylode_session_teardown, and waylode_complete_task. Views are also addressable as waylode://<facet>{+repo_path} resources; waylode://server/manifest describes the full catalog. Pass absolute repo_path on every repository-scoped call.",
+                "instructions": "Waylode control plane (105 canonical tools listed by default: 92 waylode_* + 13 devmap_*, and five waylode_thread_* once delegation is on; set WAYLODE_MCP_NO_DEVMAP=1 when standalone `devmap mcp` is loaded). Read tools (readOnlyHint: true) never mutate git or task state: waylode_insights, waylode_sessions, waylode_status, waylode_active_changes, waylode_collision_risk, waylode_merge_conflicts, waylode_merge_queue_plan, waylode_change_context, waylode_ledger_events, waylode_turn_checkpoints, waylode_task_view, waylode_list_tasks, waylode_get_task, waylode_terminal_list, waylode_terminal_wait, waylode_terminal_read, waylode_thread_status, waylode_thread_wait, waylode_worktree_inbox, waylode_inbox_read, waylode_agent_peers, waylode_agent_peek, waylode_agent_status, waylode_worktree_radar, waylode_campaign_audit, waylode_host_load, waylode_awake_status, waylode_stack_info, waylode_stack_restack (a proposal; the person restacks), waylode_codeintel_*, waylode_provenance, waylode_landed, waylode_pr_list, waylode_pr_view, waylode_pr_checks, waylode_pr_preflight, waylode_pr_order, waylode_pr_triage, waylode_pr_list_refs, waylode_pr_cluster, waylode_pr_plan_dry_run, waylode_best_of_n_list, waylode_best_of_n_compare (a person starts and decides races in Waylode), and devmap_*. Writes are policy-gated (repository trust + harness::guard_command) across: task board (waylode_add_task, waylode_import_tasks, waylode_set_task_symbols, waylode_complete_task, waylode_delete_task, waylode_merge_tasks), worktrees & landing/stacks/checkpoints (waylode_worktree_create, waylode_worktree_switch, waylode_worktree_isolate, waylode_worktree_prune, waylode_worktree_merge, waylode_worktree_merge_batch, waylode_worktree_commit, waylode_worktree_claim, waylode_worktree_release, waylode_worktree_send_message, waylode_worktree_overlay_sync, waylode_land_proposals, waylode_checkpoint_restore), pull requests (waylode_pr_create, waylode_pr_review, waylode_pr_merge, waylode_pr_sync, waylode_pr_execute_plan), inbox/A2A/handoffs/claims/kickoff (waylode_inbox_post, waylode_inbox_withdraw, waylode_inbox_answer, waylode_kickoff_agent, waylode_agent_register, waylode_agent_deregister, waylode_agent_send, waylode_agent_inbox, waylode_agent_wait, waylode_agent_handoff, waylode_agent_result, waylode_claim_transfer), and desktop terminal/browser/teardown (waylode_browser_open, waylode_terminal_spawn, waylode_terminal_exec, waylode_terminal_open_file, waylode_terminal_send, waylode_terminal_close, waylode_terminal_adopt_pool, waylode_session_teardown), and work a Mavi thread hands to other Mavi threads (waylode_thread_delegate, waylode_thread_message, waylode_thread_stop; from a Mavi thread only, and results arrive on their own, so do not poll; the waylode_thread_* tools are listed and accepted only once the person turns on the delegation tool family (\"mcp\": {\"delegation\": true} in tools.json), which starts off). Host Keep Awake on macOS (waylode_awake_session) is a host-wide write with no repository-trust gate: it reaches only the running app's own session over its mailbox, and it is refused until the person turns on the awake tool family (\"mcp\": {\"awake\": true} in tools.json), which starts off. Start with waylode_insights and waylode_host_load before fanning out parallel lanes; use waylode_change_context, waylode_collision_risk, waylode_merge_queue_plan, waylode_worktree_claim, waylode_worktree_radar, and waylode_agent_* / waylode_claim_transfer for multi-agent coordination; land cleanly with waylode_worktree_commit, waylode_worktree_merge_batch, waylode_land_proposals, waylode_stack_restack, waylode_pr_preflight, waylode_pr_order, waylode_pr_sync, waylode_pr_cluster, waylode_pr_plan_dry_run, waylode_pr_execute_plan, and waylode_pr_merge; wrap up with waylode_agent_deregister, waylode_worktree_release, waylode_session_teardown, and waylode_complete_task. Views are also addressable as waylode://<facet>{+repo_path} resources; waylode://server/manifest describes the full catalog. Pass absolute repo_path on every repository-scoped call.",
             }),
         ),
         DISCOVER_TTL_MS,
@@ -6569,9 +6650,55 @@ fn with_sessions_run_lookup<T>(f: impl FnOnce(&dyn Fn(&str) -> Option<String>) -
     f(&lookup)
 }
 
-/// The values of `delivery_outcome` on `waylode_agent_send`, `waylode_agent_handoff` and
-/// `waylode_agent_result`: one wording, so the three schemas cannot drift apart.
-const DELIVERY_OUTCOME_DESCRIPTION: &str = "What happened to the wake. woken_immediately: a waiting listener or a managed run answered, so a live recipient was reached. queued_for_next_turn: a managed run took it for its next turn, or the recipient is a dormant IDE conversation that reads it on its next human turn. queued_for_hook_boundary: deposited; the recipient reads it at its next hook boundary or inbox read (also the default for a live recipient nothing is waiting on, and for an exited or unknown one). wake_scheduled: an agy tab has an auto-wake scheduled (it fires only if the tab is mounted, idle and agy is in the foreground). awaiting_banner_confirm: an agy tab was shown a banner and waits for a person's confirmation. queued_for_main_wake: the main window is hibernated and is being woken to deliver it. requires_resume: the recipient is resumable, not live. paused_hop_limit: at or past the hop limit, so it never auto-wakes anyone (auto_wake_suppressed true); a message exactly at the limit is deposited, one past it is on the bus only (mailbox reason hop_limit). bus_only: on the bus but not in a mailbox. already_delivered: an exact retry. broadcast_delivered, fanout_delivered, partial_delivery or delivery_failed: the summary of a broadcast or fan-out (to_peers or provider:<name>)";
+/// Adds what became of a stored message to the answer of the call that stored it.
+fn with_delivery(mut answer: Value, delivery: Value) -> Value {
+    if let (Some(answer), Value::Object(delivery)) = (answer.as_object_mut(), delivery) {
+        answer.extend(delivery);
+    }
+    answer
+}
+
+/// The output properties [`with_delivery`] adds to `own`.
+fn with_delivery_properties(mut own: Value) -> Value {
+    if let (Some(own), Value::Object(added)) = (
+        own.as_object_mut(),
+        json!({
+            "to_peer": { "type": ["string", "null"], "description": "The peer the recipient name stands for, or null when it stands for none" },
+            "to_given": { "type": ["string", "null"], "description": "The recipient name as it was given" },
+            "liveness": { "type": ["string", "null"] },
+            "delivery_outcome": { "type": "string", "description": DELIVERY_OUTCOME_DESCRIPTION },
+            "mailbox": { "type": "object", "description": "Whether the recipient's mailbox took the message, and why not when it did not" },
+            "unresolved_target": {
+                "type": ["object", "null"],
+                "description": "Why the recipient name reaches nobody (target, reason, detail): unknown, or shared by several peers. The message is then on the bus only"
+            }
+        }),
+    ) {
+        own.extend(added);
+    }
+    own
+}
+
+/// The output properties of a kickoff that say who the worker is and, without a spawn, what became
+/// of the ask. Kept apart from the rest, which one `json!` cannot nest any deeper.
+fn with_kickoff_properties(own: Value) -> Value {
+    let mut all = with_delivery_properties(own);
+    if let (Some(all), Value::Object(added)) = (
+        all.as_object_mut(),
+        json!({
+            "callsign": { "type": ["string", "null"], "description": "to_agent as the callsign a spawned worker is told to register with, or null when it cannot be one" },
+            "role": { "type": ["string", "null"] },
+            "job_id": { "type": "string" }
+        }),
+    ) {
+        all.extend(added);
+    }
+    all
+}
+
+/// The values of `delivery_outcome` on every tool that stores a message for somebody: one wording,
+/// so the schemas cannot drift apart.
+const DELIVERY_OUTCOME_DESCRIPTION: &str = "What happened to the wake. woken_immediately: a waiting listener or a managed run answered, so a live recipient was reached. queued_for_next_turn: a managed run took it for its next turn, or the recipient is a dormant IDE conversation that reads it on its next human turn. queued_for_hook_boundary: deposited; the recipient reads it at its next hook boundary or inbox read (also the default for a live recipient nothing is waiting on, and for an exited or unknown one). wake_scheduled: an agy tab has an auto-wake scheduled (it fires only if the tab is mounted, idle and agy is in the foreground). awaiting_banner_confirm: an agy tab was shown a banner and waits for a person's confirmation. queued_for_main_wake: the main window is hibernated and is being woken to deliver it. requires_resume: the recipient is resumable, not live. paused_hop_limit: at or past the hop limit, so it never auto-wakes anyone (auto_wake_suppressed true); a message exactly at the limit is deposited, one past it is on the bus only (mailbox reason hop_limit). bus_only: on the bus but not in a mailbox. already_delivered: an exact retry. broadcast_delivered, fanout_delivered, partial_delivery or delivery_failed: the summary of a broadcast or fan-out (to_peers, provider:<name>, role:<name>, job:<id> or split:mine). It counts copies a mailbox or the app took: partial_delivery when some reached nobody, bus_only when none did";
 
 #[cfg(not(test))]
 fn task_profile_path() -> Result<std::path::PathBuf, String> {
@@ -7814,24 +7941,33 @@ pub(crate) fn handle_tool_call(requested: &str, arguments: &Value) -> Result<Val
             crate::repository_trust::require(std::path::Path::new(&a.repo_path))
                 .map_err(CommandError::into_message)?;
             crate::harness::guard_command(&a.repo_path, &["git", "worktree", "list"])?;
-            a2a::require_caller_is(&a.repo_path, &a.from_agent)?;
+            let actor = a2a::require_actor(&a.repo_path, &a.from_agent)?;
             let kind = a.kind.as_deref().unwrap_or("note");
-            let message = crate::engine::agent_bus::post_thread_message(
+            let recipient = a2a::recipient_of(&a.repo_path, a.to_agent.as_deref());
+            // It is handed to a live peer like an inbox post, so it is a turn of its thread too.
+            let message = crate::engine::agent_bus::post_labelled_message(
                 &a.repo_path,
                 crate::engine::agent_bus::MessageOrigin::Agent,
-                &a.from_agent,
-                a.to_agent.as_deref(),
+                &actor.peer_id,
+                recipient.stored.as_deref(),
                 a.thread_key.as_deref(),
                 kind,
                 &a.body,
                 a.branch.as_deref(),
+                None,
+                None,
+                1,
+                crate::engine::agent_bus::DEFAULT_MAX_HOPS,
+                actor.labels,
             )
             .map_err(CommandError::into_message)?;
-            a2a::deliver_bus_message_to_peer_if_live(&a.repo_path, &message);
-            Ok(json!({
-                "ok": true,
-                "message": message
-            }))
+            Ok(with_delivery(
+                json!({
+                    "ok": true,
+                    "message": message
+                }),
+                a2a::deliver_to_recipient(&a.repo_path, &recipient, &message),
+            ))
         }
         "waylode_browser_open" => {
             let a: BrowserOpenArgs = parse(name, arguments)?;
@@ -8163,7 +8299,10 @@ pub(crate) fn handle_tool_call(requested: &str, arguments: &Value) -> Result<Val
             crate::repository_trust::require(std::path::Path::new(&a.repo_path))
                 .map_err(CommandError::into_message)?;
             crate::harness::guard_command(&a.repo_path, &["git", "worktree", "list"])?;
-            a2a::require_caller_is(&a.repo_path, &a.from_agent)?;
+            let actor = a2a::require_actor(&a.repo_path, &a.from_agent)?;
+            let recipient = a2a::recipient_of(&a.repo_path, a.to_agent.as_deref());
+            let mut labels = actor.labels;
+            labels.job_id = a.job_id.clone().or(labels.job_id);
             let kind = a.kind.as_deref().unwrap_or("ask");
             let effective_body =
                 if let Some(title) = a.title.as_deref().map(str::trim).filter(|t| !t.is_empty()) {
@@ -8188,60 +8327,54 @@ pub(crate) fn handle_tool_call(requested: &str, arguments: &Value) -> Result<Val
                 };
             // It is delivered to a live peer, so it is a turn of the thread: a flat post here
             // would let two agents wake each other without ever reaching the hop limit.
-            let message = crate::engine::agent_bus::post_peer_message(
+            let message = crate::engine::agent_bus::post_labelled_message(
                 &a.repo_path,
                 crate::engine::agent_bus::MessageOrigin::Agent,
-                &a.from_agent,
-                a.to_agent.as_deref(),
+                &actor.peer_id,
+                recipient.stored.as_deref(),
                 Some(&a.thread_key),
                 kind,
                 &effective_body,
                 a.branch.as_deref(),
                 None,
+                None,
                 1,
                 crate::engine::agent_bus::DEFAULT_MAX_HOPS,
+                labels,
             )
             .map_err(CommandError::into_message)?;
-            a2a::deliver_bus_message_to_peer_if_live(&a.repo_path, &message);
-            Ok(json!({
-                "ok": true,
-                "thread_key": a.thread_key,
-                "message": message
-            }))
+            Ok(with_delivery(
+                json!({
+                    "ok": true,
+                    "thread_key": a.thread_key,
+                    "message": message
+                }),
+                a2a::deliver_to_recipient(&a.repo_path, &recipient, &message),
+            ))
         }
         "waylode_inbox_read" => {
             let a: InboxReadArgs = parse(name, arguments)?;
-            let mut threads = crate::engine::agent_bus::list_inbox_threads_filtered(
+            let reader = a.peer.as_deref().or(a.agent_id.as_deref());
+            let listing = crate::engine::agent_bus::list_inbox_threads_reporting(
                 &a.repo_path,
                 crate::engine::agent_bus::InboxThreadFilter {
                     agent_id: a.agent_id.clone(),
                     status: a.status.clone(),
                     kind: a.kind.clone(),
                     peer: a.peer.clone(),
-                    limit: None,
-                    ..Default::default()
+                    job_id: a.job_id.clone(),
+                    thread_key: a.thread_key.clone(),
+                    unread_by: a
+                        .unread_only
+                        .unwrap_or(false)
+                        .then(|| reader.unwrap_or_default().to_string()),
+                    limit: Some(a.limit.map_or(100, |l| l as usize)),
                 },
             )
             .map_err(CommandError::into_message)?;
-            if let Some(ref tk) = a.thread_key {
-                threads.retain(|t| &t.thread_key == tk);
-            }
-            if a.unread_only.unwrap_or(false) {
-                let reader_filter = a.peer.as_deref().or(a.agent_id.as_deref());
-                threads.retain(|t| {
-                    t.messages.iter().any(|m| match reader_filter {
-                        Some(reader) => !m.read_by.iter().any(|r| r == reader),
-                        None => m.read_by.is_empty(),
-                    })
-                });
-            }
+            let mut threads = listing.threads;
             let lanes = crate::engine::agent_bus::list_lanes(&a.repo_path)
                 .map_err(CommandError::into_message)?;
-            let total = threads.len();
-            let cap = a.limit.map(|l| l as usize).unwrap_or(100);
-            if threads.len() > cap {
-                threads.truncate(cap);
-            }
             if a.include_messages == Some(false) {
                 for t in &mut threads {
                     t.messages.clear();
@@ -8250,9 +8383,13 @@ pub(crate) fn handle_tool_call(requested: &str, arguments: &Value) -> Result<Val
             Ok(json!({
                 "ok": true,
                 "repo_path": a.repo_path,
+                "shown": threads.len(),
+                "truncated": listing.total > threads.len(),
                 "threads": threads,
                 "lanes": lanes,
-                "total": total
+                "total": listing.total,
+                "handoffs_ok": listing.handoffs_error.is_none(),
+                "handoffs_error": listing.handoffs_error
             }))
         }
         "waylode_inbox_withdraw" => {
@@ -8260,63 +8397,48 @@ pub(crate) fn handle_tool_call(requested: &str, arguments: &Value) -> Result<Val
             crate::repository_trust::require(std::path::Path::new(&a.repo_path))
                 .map_err(CommandError::into_message)?;
             crate::harness::guard_command(&a.repo_path, &["git", "worktree", "list"])?;
-            a2a::require_caller_is(&a.repo_path, &a.from_agent)?;
-            let message = crate::engine::agent_bus::withdraw_ask(
+            let actor = a2a::require_actor(&a.repo_path, &a.from_agent)?;
+            let done = crate::engine::agent_bus::withdraw_open_ask(
                 &a.repo_path,
                 crate::engine::agent_bus::MessageOrigin::Agent,
-                &a.from_agent,
+                &actor.peer_id,
                 &a.thread_key,
                 &a.reason,
+                actor.labels,
             )
             .map_err(CommandError::into_message)?;
-            Ok(json!({
-                "ok": true,
-                "thread_key": a.thread_key,
-                "message": message
-            }))
+            Ok(with_delivery(
+                json!({
+                    "ok": true,
+                    "thread_key": a.thread_key,
+                    "message": done.message
+                }),
+                a2a::retract_withdrawn_asks(&a.repo_path, &done),
+            ))
         }
         "waylode_inbox_answer" => {
             let a: InboxAnswerArgs = parse(name, arguments)?;
             crate::repository_trust::require(std::path::Path::new(&a.repo_path))
                 .map_err(CommandError::into_message)?;
             crate::harness::guard_command(&a.repo_path, &["git", "worktree", "list"])?;
-            a2a::require_caller_is(&a.repo_path, &a.from_agent)?;
-            let message = crate::engine::agent_bus::answer_ask(
+            let actor = a2a::require_actor(&a.repo_path, &a.from_agent)?;
+            let answer = crate::engine::agent_bus::answer_open_ask(
                 &a.repo_path,
                 crate::engine::agent_bus::MessageOrigin::Agent,
-                &a.from_agent,
+                &actor.peer_id,
                 &a.thread_key,
                 &a.body,
+                actor.labels,
             )
             .map_err(CommandError::into_message)?;
-            if message.to_agent.is_some() {
-                a2a::deliver_bus_message_to_peer_if_live(&a.repo_path, &message);
-            } else {
-                a2a::notify_in_process_waiters();
-                if let Ok(threads) = crate::engine::agent_bus::list_inbox_threads(
-                    &a.repo_path,
-                    None,
-                    Some(&a.thread_key),
-                ) {
-                    if let Some(asker) = threads.into_iter().find_map(|t| {
-                        t.messages
-                            .into_iter()
-                            .find(|m| m.kind == "ask" && m.from_agent != a.from_agent)
-                            .map(|m| m.from_agent)
-                    }) {
-                        a2a::deliver_bus_message_to_selector_if_live(
-                            &a.repo_path,
-                            &asker,
-                            &message,
-                        );
-                    }
-                }
-            }
-            Ok(json!({
-                "ok": true,
-                "thread_key": a.thread_key,
-                "message": message
-            }))
+            Ok(with_delivery(
+                json!({
+                    "ok": true,
+                    "thread_key": a.thread_key,
+                    "message": answer.messages.first()
+                }),
+                a2a::deliver_answer(&a.repo_path, &answer),
+            ))
         }
         "waylode_kickoff_agent" => {
             let mut a: KickoffAgentArgs = parse(name, arguments)?;
@@ -8325,38 +8447,68 @@ pub(crate) fn handle_tool_call(requested: &str, arguments: &Value) -> Result<Val
             ))
             .map_err(CommandError::into_message)?;
             crate::harness::guard_command(&a.repo_path, &["git", "worktree", "list"])?;
-            a2a::require_caller_is(&a.repo_path, &a.from_agent)?;
+            // A callsign may be written with its '@'. The worker registers without one, and the
+            // name stored here is what its inbox looks for.
+            if let Some(callsign) = a.to_agent.trim().strip_prefix('@') {
+                a.to_agent = callsign.to_string();
+            }
             // Refuse before the lane claim, worktree creation, and task update below:
             // a kickoff that is refused at the post must not leave them behind.
-            crate::engine::agent_bus::require_agent_sender(&a.from_agent)
-                .map_err(CommandError::into_message)?;
-            let provider = a.provider.as_deref().unwrap_or("claude");
-            let branch = a
-                .branch
-                .clone()
-                .unwrap_or_else(|| format!("feat/{}", ft::slugify(&a.task_id)));
-            let mut slug = ft::slugify(&a.task_id);
-            if slug.len() > 64 {
-                slug.truncate(64);
+            let actor = a2a::require_actor(&a.repo_path, &a.from_agent)?;
+            let given_from = std::mem::replace(&mut a.from_agent, actor.peer_id);
+            let mut labels = actor.labels;
+            let job_id = match a.job_id.as_deref().map(str::trim).filter(|j| !j.is_empty()) {
+                Some(job) if crate::engine::agent_bus::identity::is_valid_job_id(job) => {
+                    job.to_string()
+                }
+                Some(job) => {
+                    return Err(format!(
+                        "job_id_invalid: '{job}' is no job id; use letters, digits, '.', '_' and '-', starting with a letter or digit"
+                    ))
+                }
+                None => crate::engine::agent_bus::job_id_for_task(&a.task_id).unwrap_or_default(),
+            };
+            labels.job_id = Some(job_id.clone());
+            if let Some(role) = a.role.as_deref() {
+                crate::engine::agent_bus::require_role_not_steward(role)
+                    .map_err(CommandError::into_message)?;
             }
-            let thread_key = format!("handoff-{slug}");
+            let provider = a.provider.as_deref().unwrap_or("claude");
+            let mut slug = handoff_tools::kickoff_slug(&a.task_id);
+            let mut branch = a.branch.clone().unwrap_or_else(|| format!("feat/{slug}"));
+            let mut thread_key = crate::engine::handoff::thread_key(&slug);
             let names_none = |list: &Option<Vec<String>>| list.as_ref().is_none_or(Vec::is_empty);
             if names_none(&a.claimed_files) && names_none(&a.claimed_symbols) {
                 let (files, symbols) = a2a::claims_held_by(&a.repo_path, &a.to_agent)?;
                 a.claimed_files = Some(files);
                 a.claimed_symbols = Some(symbols);
             }
-            let repeated = a2a::is_repeated_kickoff(
-                &a.repo_path,
-                &thread_key,
-                &a.from_agent,
-                &a.to_agent,
-                &branch,
-                (
-                    a.claimed_files.as_deref().unwrap_or(&[]),
-                    a.claimed_symbols.as_deref().unwrap_or(&[]),
-                ),
-            )?;
+            let is_repeated = |thread_key: &str, branch: &str| {
+                a2a::is_repeated_kickoff(
+                    &a.repo_path,
+                    thread_key,
+                    &a.task_id,
+                    [&a.from_agent, &given_from],
+                    &a.to_agent,
+                    branch,
+                    (
+                        a.claimed_files.as_deref().unwrap_or(&[]),
+                        a.claimed_symbols.as_deref().unwrap_or(&[]),
+                    ),
+                )
+            };
+            let mut repeated = is_repeated(&thread_key, &branch)?;
+            // A kickoff made before ids carried a hash runs under the plain slug: asking for it
+            // again is still the same kickoff, on the thread its worker is answering.
+            let plain = ft::slugify(&a.task_id);
+            if !repeated && plain != slug {
+                let plain_key = crate::engine::handoff::thread_key(&plain);
+                let plain_branch = a.branch.clone().unwrap_or_else(|| format!("feat/{plain}"));
+                if is_repeated(&plain_key, &plain_branch)? {
+                    (slug, branch, thread_key) = (plain, plain_branch, plain_key);
+                    repeated = true;
+                }
+            }
             if !repeated {
                 a2a::refuse_replacing_claims(&a.repo_path, &a.to_agent)?;
             }
@@ -8532,36 +8684,55 @@ pub(crate) fn handle_tool_call(requested: &str, arguments: &Value) -> Result<Val
             #[cfg(feature = "research-watchdog")]
             maybe_trigger_claim_collision_push(&a.repo_path);
 
-            let kickoff = handoff_tools::kickoff_body(&handoff_tools::KickoffParts {
+            let lane_path = worktree_path.clone();
+            let parts = handoff_tools::KickoffParts {
                 repo_path: &a.repo_path,
                 from_agent: &a.from_agent,
                 to_agent: &a.to_agent,
                 task_id: &a.task_id,
                 provider,
                 branch: &branch,
-                worktree_path: worktree_path.as_deref(),
+                worktree_path: lane_path.as_deref(),
                 instructions,
                 claimed_files: &claim.claimed_files,
                 claimed_symbols: &claim.claimed_symbols,
                 handoff_id: &slug,
-            })?;
-            let message = crate::engine::agent_bus::post_thread_message(
+            };
+            let kickoff = handoff_tools::kickoff_body(&parts)?;
+            // With a spawn the ask is for the session that is about to start, which its prompt
+            // brings it to. Without one it is for a peer that is already there, if one is.
+            let recipient = a
+                .spawn
+                .is_none()
+                .then(|| a2a::recipient_of(&a.repo_path, Some(&a.to_agent)));
+            let message = crate::engine::agent_bus::post_labelled_message(
                 &a.repo_path,
                 crate::engine::agent_bus::MessageOrigin::Agent,
                 &a.from_agent,
-                Some(&a.to_agent),
+                Some(
+                    recipient
+                        .as_ref()
+                        .and_then(|r| r.stored.as_deref())
+                        .unwrap_or(&a.to_agent),
+                ),
                 Some(&thread_key),
                 "ask",
                 &kickoff.body,
                 Some(&branch),
+                None,
+                None,
+                1,
+                crate::engine::agent_bus::DEFAULT_MAX_HOPS,
+                labels,
             )
             .map_err(CommandError::into_message)?;
+            let delivery = recipient
+                .as_ref()
+                .map(|r| a2a::deliver_to_recipient(&a.repo_path, r, &message));
 
             let (spawn_outcome, run_id) = if let Some(ref mode) = a.spawn {
-                let kickoff_prompt = format!(
-                    "Delegated task {} on branch {}: {}",
-                    a.task_id, branch, instructions
-                );
+                let kickoff_prompt =
+                    handoff_tools::kickoff_prompt(&parts, a.role.as_deref(), &job_id);
                 let msg_id = message
                     .msg_id
                     .clone()
@@ -8595,6 +8766,9 @@ pub(crate) fn handle_tool_call(requested: &str, arguments: &Value) -> Result<Val
                 "task_updated": task_updated,
                 "provider": provider,
                 "to_agent": a.to_agent,
+                "callsign": crate::engine::agent_bus::identity::as_callsign(&a.to_agent),
+                "role": a.role,
+                "job_id": job_id,
                 "branch": branch,
                 "worktree_path": worktree_path,
                 "run_id": run_id,
@@ -8607,6 +8781,9 @@ pub(crate) fn handle_tool_call(requested: &str, arguments: &Value) -> Result<Val
                 "spawn_outcome": spawn_outcome,
                 "started": spawn.started,
             });
+            if let Some(delivery) = delivery {
+                result = with_delivery(result, delivery);
+            }
             if let Some(warning) = spawn.warning {
                 result["warning"] = json!(warning);
             }
@@ -11878,6 +12055,54 @@ mod tests {
             .contains("waylode_insights"));
     }
 
+    /// The instructions are the first thing a client reads, and it looks for no tool they leave
+    /// out. Only the two families they name with a `*` may go unlisted.
+    #[test]
+    fn the_server_instructions_name_every_offered_tool_and_no_other() {
+        let result = modern_call("server/discover", json!({}));
+        let text = result["instructions"].as_str().unwrap();
+        let named: std::collections::BTreeSet<&str> = text
+            .split(|c: char| {
+                !(c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_' || c == '*')
+            })
+            .filter(|word| word.starts_with("waylode_") || word.starts_with("devmap_"))
+            .collect();
+        let offered = offered_tools();
+        let offered: Vec<&str> = offered
+            .iter()
+            .map(|tool| tool["name"].as_str().unwrap())
+            .filter(|name| !name.starts_with(TOOL_ALIAS_PREFIX))
+            // Offered only by a build and a flag of their own, which this text does not know.
+            .filter(|name| *name != "waylode_watchdog_status")
+            .collect();
+        let families = ["waylode_codeintel_", "devmap_"];
+        for family in families {
+            assert!(named.contains(format!("{family}*").as_str()), "{family}*");
+        }
+        let missing: Vec<&str> = offered
+            .iter()
+            .copied()
+            .filter(|name| !named.contains(name) && !families.iter().any(|f| name.starts_with(f)))
+            .collect();
+        assert!(missing.is_empty(), "the instructions leave out {missing:?}");
+        let known = tools();
+        let unknown: Vec<&str> = named
+            .iter()
+            .copied()
+            .filter(|word| !word.ends_with('*'))
+            .filter(|word| !known.iter().any(|tool| tool["name"] == *word))
+            .collect();
+        assert!(unknown.is_empty(), "the instructions name {unknown:?}");
+        let count = |prefix: &str| offered.iter().filter(|n| n.starts_with(prefix)).count();
+        let counts = format!(
+            "{} canonical tools listed by default: {} waylode_* + {} devmap_*",
+            offered.len(),
+            count("waylode_"),
+            count("devmap_")
+        );
+        assert!(text.contains(&counts), "the counts are now: {counts}");
+    }
+
     #[test]
     fn discover_advertises_every_capability_the_server_actually_answers() {
         // The drift this catches is a capability declared and not implemented,
@@ -13388,14 +13613,6 @@ mod tests {
             "one coordination message receipt, no list",
         ),
         ("waylode_inbox_post", "one inbox post receipt, no list"),
-        (
-            "waylode_inbox_withdraw",
-            "one inbox ask withdrawal receipt, no list",
-        ),
-        (
-            "waylode_inbox_answer",
-            "one inbox ask answer receipt, no list",
-        ),
         (
             "waylode_worktree_overlay_sync",
             "one worktree overlay sync report, no list",
@@ -24036,6 +24253,9 @@ mod ledger_brief_adv_tests;
 
 #[cfg(test)]
 mod a2a_tests;
+
+#[cfg(test)]
+mod a2a_identity_tests;
 
 #[cfg(test)]
 mod orchestrate_identity_tests;

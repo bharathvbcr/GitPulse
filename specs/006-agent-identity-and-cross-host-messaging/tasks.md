@@ -20,13 +20,13 @@ A box is ticked only when the change and its test are on the branch. Finding ids
 - [x] [T-15] Peers proven dead are pruned before live ones are evicted at the cap (BUS-3)
 
 ## Phase 3: MCP surface
-- [ ] [T-20] Register, peers, send, inbox, peek, wait, handoff and kickoff take and return callsign, role and job
-- [ ] [T-21] The sender is stored as its proven peer id (ID-2); handoff tools accept the same names at every step (ID-3)
-- [ ] [T-22] A kicked-off worker is told its name, job, thread and handoff id, and its mail reaches it (ID-1); colliding task keys get distinct threads and branches (ID-10, MCP-6)
-- [ ] [T-23] Answers are addressed to the asker, and answering or withdrawing an ask that does not exist says so (MCP-4)
-- [ ] [T-24] Every send says what was delivered, and a broadcast counts only deposited copies (MCP-5)
-- [ ] [T-25] `waylode_inbox_read` says when it cut the list and when handoffs could not be read (MCP-9)
-- [ ] [T-26] Messages show who sent them: callsign, role and job, marked as claimed (ID-11)
+- [x] [T-20] Register, peers, send, inbox, peek, wait, handoff and kickoff take and return callsign, role and job
+- [x] [T-21] The sender is stored as its proven peer id (ID-2); handoff tools accept the same names at every step (ID-3)
+- [x] [T-22] A kicked-off worker is told its name, job, thread and handoff id, and its mail reaches it (ID-1); colliding task keys get distinct threads and branches (ID-10, MCP-6)
+- [x] [T-23] Answers are addressed to the asker, and answering or withdrawing an ask that does not exist says so (MCP-4)
+- [x] [T-24] Every send says what was delivered, and a broadcast counts only deposited copies (MCP-5)
+- [x] [T-25] `waylode_inbox_read` says when it cut the list and when handoffs could not be read (MCP-9)
+- [x] [T-26] Messages show who sent them: callsign, role and job, marked as claimed (ID-11)
 
 ## Phase 4: Across hosts
 - [ ] [T-30] `wl a2a host`, `export` and `import`, with a replay ledger (CLOUD-1, MCP-1, BUS-10)

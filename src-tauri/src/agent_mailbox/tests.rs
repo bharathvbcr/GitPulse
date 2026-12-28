@@ -173,6 +173,23 @@ fn an_unclaimed_message_expires_and_a_claimed_one_is_forgotten_after_its_window(
 }
 
 #[test]
+fn a_withdrawn_message_is_gone_until_somebody_has_read_it() {
+    let (_dir, mailbox) = mailbox();
+    let now = SystemTime::now();
+    mailbox.deposit(SESSION, "ask-1", "one", now).unwrap();
+    mailbox.deposit(SESSION, "ask-2", "two", now).unwrap();
+    assert!(mailbox.withdraw_pending(SESSION, "ask-1").unwrap());
+    assert!(!mailbox.withdraw_pending(SESSION, "ask-1").unwrap());
+    let read = mailbox.try_claim_batch(SESSION, 4, now).unwrap();
+    assert_eq!(read.len(), 1);
+    assert_eq!(read[0].claim.text, "two");
+    assert!(
+        !mailbox.withdraw_pending(SESSION, "ask-2").unwrap(),
+        "a message that was read cannot be taken back"
+    );
+}
+
+#[test]
 fn the_caps_on_size_pending_count_and_sessions_are_enforced() {
     let (_dir, mailbox) = mailbox();
     let now = SystemTime::now();
@@ -735,6 +752,7 @@ fn peer_provenance_and_large_preview_pointers_round_trip_without_spoofing_human_
         hop: 2,
         max_hops: DEFAULT_MAX_HOPS,
         truncated_in_bus: truncated,
+        labels: Default::default(),
         repo_root: "/tmp/repo".into(),
     };
     mailbox
@@ -845,6 +863,7 @@ fn mark_claimed_by_id_and_hop_filter_preserve_exact_delivery_invariants() {
                 hop: 6,
                 max_hops: 6,
                 truncated_in_bus: false,
+                labels: Default::default(),
                 repo_root: String::new(),
             },
             now,
@@ -884,6 +903,7 @@ fn a_waiter_claims_through_its_filter_so_a_hop_limited_message_stays_pending() {
         hop,
         max_hops: 6,
         truncated_in_bus: false,
+        labels: Default::default(),
         repo_root: "/tmp/repo".into(),
     };
     // The oldest envelope has lost its sidecar, so the claim drops it (an unreadable origin is
@@ -945,6 +965,7 @@ fn a_lost_provenance_sidecar_never_reads_as_human_confirmed() {
         hop: 1,
         max_hops: DEFAULT_MAX_HOPS,
         truncated_in_bus: false,
+        labels: Default::default(),
         repo_root: "/tmp/repo".into(),
     };
     mailbox
@@ -976,6 +997,7 @@ fn peer_provenance(id: &str, hop: u32, max_hops: u32) -> EnvelopeProvenance {
         hop,
         max_hops,
         truncated_in_bus: false,
+        labels: Default::default(),
         repo_root: "/tmp/repo".into(),
     }
 }
@@ -1288,6 +1310,7 @@ fn peer(msg_id: &str, repo: &str) -> EnvelopeProvenance {
         hop: 1,
         max_hops: DEFAULT_MAX_HOPS,
         truncated_in_bus: false,
+        labels: Default::default(),
         repo_root: repo.to_owned(),
     }
 }
@@ -1998,6 +2021,7 @@ fn the_overflow_notice_names_the_paging_arguments_that_lose_nothing() {
         hop: 1,
         max_hops: DEFAULT_MAX_HOPS,
         truncated_in_bus: false,
+        labels: Default::default(),
         repo_root: "/repo".into(),
     };
     for i in 0..MAX_PEER_PENDING {
@@ -2155,6 +2179,7 @@ fn an_unread_peer_message_that_expires_leaves_one_record_for_its_sender_and_a_hu
         hop: 2,
         max_hops: 6,
         truncated_in_bus: false,
+        labels: Default::default(),
         repo_root: "/tmp/repo".into(),
     };
     mailbox

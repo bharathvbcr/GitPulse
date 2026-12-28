@@ -175,7 +175,9 @@ export interface InboxSnapshot {
   peers?: ReconciledPeer[];
   peers_hidden?: HiddenPeerCounts;
   handoffs?: AgentWorkHandoff[];
+  /** How many threads matched; `truncated` says the list holds fewer. */
   total: number;
+  truncated?: boolean;
 }
 
 /** How many peers the default listing left out, by why (Rust `HiddenPeerCounts`). */
@@ -204,6 +206,10 @@ export interface InboxMessageReceipt {
   ok: boolean;
   thread_key: string | null;
   message: AgentBusMessage;
+  /** What became of the message, in the words of `waylode_agent_send`: `bus_only` reached nobody. */
+  delivery_outcome?: string;
+  /** What the person should know about it, when there is something. */
+  note?: string;
 }
 
 export interface InboxDecomposeSubtask {
