@@ -61,6 +61,8 @@ mod terminal_launch;
 #[cfg(feature = "gui")]
 pub(crate) use terminal_launch::checkout;
 pub(crate) mod auto_verify;
+mod worker_rule;
+use worker_rule::ModelChoice;
 #[cfg(feature = "gui")]
 pub(crate) mod terminal_run;
 pub(crate) mod verification_driver;
@@ -194,28 +196,6 @@ impl Drop for ReadonlyStoreGuard {
         let mut pool = crate::supervisor::lock_or_recover(&self.inner.readonly_pool);
         if !self.inner.closed.load(Ordering::Acquire) && pool.len() < MAX_READONLY_POOL {
             pool.push(entry);
-        }
-    }
-}
-
-/// What Manvi's choice means for the worker a check goes to.
-#[derive(Debug, Clone, PartialEq, Eq)]
-enum ModelChoice {
-    NotLocal,
-    /// `None` is a local choice no worker can be started on.
-    Local(Option<crate::harness::sidecar::ModelSelection>),
-    /// The choice could not be asked for under load.
-    Unknown,
-}
-
-impl ModelChoice {
-    fn of(status: Option<&crate::harness::manvi_use::ManviStatus>) -> Self {
-        match status {
-            None => Self::Unknown,
-            Some(status) if status.state == "ready" && status.mode == "local" => {
-                Self::Local(status.typed.clone())
-            }
-            Some(_) => Self::NotLocal,
         }
     }
 }
@@ -1274,7 +1254,10 @@ impl WorkbenchState {
         params: Value,
         selection: Option<crate::harness::sidecar::ModelSelection>,
     ) -> Result<Value, WorkbenchError> {
-        let worker = self.worker(selection)?;
+        let worker = match selection {
+            Some(selection) => self.worker(Some(selection))?,
+            None => self.unnamed_worker(self.model_choice())?,
+        };
         self.call_worker(worker, method, params)
     }
 
@@ -1466,61 +1449,41 @@ impl WorkbenchState {
         params: Value,
         by: auto_verify::StartedBy,
     ) -> Result<Value, WorkbenchError> {
-        auto_verify::check(by)?;
-        let worker = self.verification_worker(self.model_choice())?;
+        let answer = crate::tool_config::auto_verify();
+        let cached = crate::harness::manvi_use::read_cached;
+        let fresh = crate::harness::manvi_use::read_fresh;
+        // A state with a test-supplied profile never reads this machine's
+        // choice of model.
+        let worker = if self.0.path.is_some() {
+            auto_verify::judge(by, answer, cached, fresh)?;
+            self.current_worker()?
+        } else {
+            self.verification_target(by, answer, cached, fresh)?
+        };
         self.call_worker(worker, "work.verify.task", params)
     }
 
-    /// Whether the person's Manvi choice is a local model. A state with a
-    /// test-supplied profile never reads this machine's choice.
-    fn model_choice(&self) -> ModelChoice {
-        if self.0.path.is_some() {
-            return ModelChoice::NotLocal;
-        }
-        ModelChoice::of(crate::harness::manvi_use::read_cached().as_ref())
+    /// The worker for a check, on the same read of Manvi's choice that let it
+    /// be sent.
+    fn verification_target(
+        &self,
+        by: auto_verify::StartedBy,
+        answer: Result<Option<bool>, String>,
+        cached: impl FnOnce() -> Option<crate::harness::manvi_use::ManviStatus>,
+        fresh: impl FnOnce() -> crate::harness::manvi_use::ManviStatus,
+    ) -> Result<Arc<crate::harness::sidecar::ProfileConnection>, WorkbenchError> {
+        let manvi = auto_verify::judge(by, answer, cached, fresh)?;
+        self.verification_worker(ModelChoice::of(manvi.as_ref()))
     }
 
-    /// The worker a check may be sent to. With a local model chosen that is
-    /// only one started on it: a worker keeps the model it was started with.
-    fn verification_worker(
-        &self,
-        choice: ModelChoice,
-    ) -> Result<Arc<crate::harness::sidecar::ProfileConnection>, WorkbenchError> {
-        let local =
-            match choice {
-                ModelChoice::NotLocal => return self.current_worker(),
-                ModelChoice::Local(Some(local)) => local,
-                ModelChoice::Local(None) => return Err(WorkbenchError::new(
-                    auto_verify::NOT_SENT,
-                    "Waylode can't start Manvi on the local model you chose, so nothing was sent.",
-                )),
-                ModelChoice::Unknown => {
-                    return Err(WorkbenchError::new(
-                        auto_verify::NOT_SENT,
-                        "Couldn't read which model Manvi uses. Try again.",
-                    ))
-                }
+    fn model_choice(&self) -> ModelChoice {
+        if self.0.path.is_some() {
+            return ModelChoice::Default {
+                record: None,
+                accepts_named: true,
             };
-        let live = {
-            let guard = crate::supervisor::lock_or_recover(&self.0.worker);
-            guard
-                .as_ref()
-                .map(|(fingerprint, worker)| (fingerprint.clone(), Arc::clone(worker)))
-        };
-        if let Some((fingerprint, worker)) = live {
-            if fingerprint.as_ref() == Some(&local) {
-                return Ok(worker);
-            }
-            // Replacing it would take its runs with it. A worker too busy to
-            // say what it hosts is kept for the same reason.
-            if !worker.hosted_runs().is_some_and(|runs| runs.is_empty()) {
-                return Err(WorkbenchError::new(
-                    auto_verify::OTHER_MODEL,
-                    "Manvi is busy on another model, so nothing was sent. Try again when its runs have ended.",
-                ));
-            }
         }
-        self.worker(Some(local))
+        ModelChoice::of(crate::harness::manvi_use::read_cached().as_ref())
     }
 
     /// Why the card's check is waiting, if it is.
@@ -1558,12 +1521,9 @@ impl WorkbenchState {
         };
         match live {
             Some(worker) => Ok(worker),
-            // Started on the local model when that is the choice, so that the
-            // runs it goes on to host do not keep a check from it.
-            None => match self.model_choice() {
-                ModelChoice::Local(Some(local)) => self.worker(Some(local)),
-                _ => self.worker(None),
-            },
+            // Started for Manvi's choice, so that the runs it goes on to host
+            // do not keep a check from it.
+            None => self.unnamed_worker(self.model_choice()),
         }
     }
 
@@ -1613,43 +1573,13 @@ impl WorkbenchState {
         &self,
         selection: Option<crate::harness::sidecar::ModelSelection>,
     ) -> Result<Arc<crate::harness::sidecar::ProfileConnection>, WorkbenchError> {
-        self.check_open()?;
-        let path = self.profile_path()?;
-        let fingerprint: WorkerFingerprint = selection.clone();
-        let worker = {
-            let mut guard = crate::supervisor::lock_or_recover(&self.0.worker);
-            let rebuild = match guard.as_ref() {
-                Some((fp, _)) => *fp != fingerprint,
-                None => true,
-            };
-            if rebuild {
-                if let Some((_, previous)) = guard.take() {
-                    if !previous.retire() {
-                        log::warn!(target: "workbench", "profile worker retire could not acquire the active request; prior generation may remain unresolved");
-                    }
-                }
-                // Only the app's own profile hosts its agent runtime outside
-                // this process (and only when the person chose that); a state
-                // with a test-supplied profile never reads the machine's
-                // settings, like its run limit.
-                let hosting = if self.0.path.is_none() {
-                    crate::harness::hosted::HostPlan::from_settings()
-                } else {
-                    None
-                };
-                let connection = crate::harness::sidecar::ProfileConnection::new_hosting(
-                    path.clone(),
-                    selection,
-                    hosting,
-                )
-                .map_err(|error| worker_error(&path, error))?;
-                let connection = Arc::new(connection);
-                reconcile::watch_lost_runs(self, &connection);
-                *guard = Some((fingerprint, connection));
-            }
-            Arc::clone(&guard.as_ref().expect("worker slot just ensured").1)
-        };
-        Ok(worker)
+        let wanted: WorkerFingerprint = selection.clone();
+        self.slot(
+            selection,
+            None,
+            |fingerprint, _| *fingerprint == wanted,
+            None,
+        )
     }
 
     fn register(
@@ -2308,10 +2238,7 @@ mod profile_owner_tests;
 
 #[cfg(test)]
 mod tests {
-    use super::{
-        auto_verify, generation_input, worker_error, Inner, ModelChoice, WorkbenchState,
-        MAX_IN_FLIGHT, MAX_QUEUED,
-    };
+    use super::{generation_input, worker_error, Inner, WorkbenchState, MAX_IN_FLIGHT, MAX_QUEUED};
 
     /// The default profile's directory is this edition's folder of the Waylode
     /// profile; resolving the path makes it `0700` even when it already exists
@@ -2637,62 +2564,6 @@ done
                 "{input}"
             );
         }
-    }
-
-    #[test]
-    fn a_local_choice_replaces_a_worker_started_before_it() {
-        use crate::harness::sidecar::ModelSelection;
-        let dir = tempfile::tempdir().unwrap();
-        let host = WorkbenchState::bench_for_profile(&dir.path().join("workbench.sqlite"));
-        let claude = ModelSelection::Claude {
-            model: "claude-sonnet-5".into(),
-        };
-        let local = ModelSelection::Local {
-            base_url: "http://127.0.0.1:11434".into(),
-            model: "m".into(),
-        };
-        // No process is started until a call is made.
-        for started in [Some(claude), None] {
-            let before = host.worker(started).unwrap();
-            let used = host
-                .verification_worker(ModelChoice::Local(Some(local.clone())))
-                .unwrap();
-            assert!(!Arc::ptr_eq(&before, &used));
-            assert!(matches!(
-                &*crate::supervisor::lock_or_recover(&host.0.worker),
-                Some((Some(on), _)) if *on == local
-            ));
-        }
-        for choice in [ModelChoice::Local(None), ModelChoice::Unknown] {
-            assert_eq!(
-                host.verification_worker(choice).err().map(|e| e.code),
-                Some(auto_verify::NOT_SENT.to_string())
-            );
-        }
-    }
-
-    #[test]
-    fn only_a_ready_local_choice_holds_a_check_to_a_local_worker() {
-        use crate::harness::manvi_use::ManviStatus;
-        use crate::harness::sidecar::ModelSelection;
-        let local = ModelSelection::Local {
-            base_url: "http://127.0.0.1:11434".into(),
-            model: "m".into(),
-        };
-        let status = |state: &str, mode: &str, typed: Option<ModelSelection>| ManviStatus {
-            state: state.into(),
-            mode: mode.into(),
-            typed,
-            ..ManviStatus::default()
-        };
-        let of = |status: ManviStatus| ModelChoice::of(Some(&status));
-        assert_eq!(
-            of(status("ready", "local", Some(local.clone()))),
-            ModelChoice::Local(Some(local))
-        );
-        assert_eq!(of(status("ready", "local", None)), ModelChoice::Local(None));
-        assert_eq!(of(status("ready", "cloud", None)), ModelChoice::NotLocal);
-        assert_eq!(ModelChoice::of(None), ModelChoice::Unknown);
     }
 
     #[test]

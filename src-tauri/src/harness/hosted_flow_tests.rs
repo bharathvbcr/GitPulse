@@ -194,7 +194,11 @@ fn plan_in(dir: &Path, launches: Option<Arc<Mutex<Option<FakeServer>>>>) -> host
         }),
         None => Arc::new(|_, _| panic!("nothing may be started in this test")),
     };
-    hosted::HostPlan { paths, launch }
+    hosted::HostPlan {
+        paths,
+        launch,
+        default_use: None,
+    }
 }
 
 /// Resets what a quit chose and what was last observed, whatever the test did.
@@ -843,7 +847,11 @@ fn a_fresh_server_that_cannot_be_used_is_ended_before_the_fallback() {
             start_us,
         })
     });
-    let plan = hosted::HostPlan { paths, launch };
+    let plan = hosted::HostPlan {
+        paths,
+        launch,
+        default_use: None,
+    };
     let (connection, _) = connection(dir.path(), plan.clone(), None);
 
     // The fallback is the stdio child, which this binary is not; what matters is
@@ -897,7 +905,11 @@ fn a_fresh_server_that_is_not_the_process_just_started_is_not_recorded() {
             start_us: 0,
         })
     });
-    let plan = hosted::HostPlan { paths, launch };
+    let plan = hosted::HostPlan {
+        paths,
+        launch,
+        default_use: None,
+    };
     let (connection, _) = connection(dir.path(), plan.clone(), None);
 
     // The fallback is the stdio child, which this binary is not; what matters

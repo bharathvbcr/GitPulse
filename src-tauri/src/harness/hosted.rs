@@ -757,9 +757,22 @@ pub(crate) type Launcher =
 pub(crate) struct HostPlan {
     pub paths: HostPaths,
     pub launch: Launcher,
+    /// Manvi's choice as read for a server that names no model.
+    #[cfg_attr(not(unix), allow(dead_code))]
+    pub default_use: Option<String>,
 }
 
 impl HostPlan {
+    /// `wanted`, with what a server that names no model was started under, so
+    /// that one started under another choice is not taken for it.
+    #[cfg(unix)]
+    pub(crate) fn tell_apart(&self, selection: Option<&ModelSelection>, wanted: String) -> String {
+        match (selection, &self.default_use) {
+            (None, Some(record)) => wanted.replacen("default", &format!("default|use={record}"), 1),
+            _ => wanted,
+        }
+    }
+
     /// The plan the app runs under when the person has chosen to keep agents
     /// running, or `None`: no choice, or nowhere to keep a server.
     pub(crate) fn from_settings() -> Option<Self> {
@@ -788,6 +801,7 @@ impl HostPlan {
         Self {
             paths,
             launch: Arc::new(launch_detached),
+            default_use: None,
         }
     }
 }

@@ -17,7 +17,8 @@ pub(crate) const OTHER_MODEL: &str = "verification_model_busy";
 /// The code of a person's Verify that has to ask them first.
 pub(crate) const NEEDS_ANSWER: &str = "verification_needs_answer";
 
-const UNREADABLE_MODEL: &str = "Couldn't read which model Manvi uses. Try again.";
+pub(super) const UNREADABLE_MODEL: &str = "Couldn't read which model Manvi uses. Try again.";
+pub(super) const NOT_INSTALLED: &str = "Manvi is not installed, so nothing was sent.";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Permit {
@@ -84,59 +85,53 @@ fn unanswered(manvi: &ManviStatus) -> Permit {
     }
 }
 
-fn judge(
+/// Whether `by` may send, and the read of Manvi's choice that the worker has
+/// to be picked by: a press asks Manvi anew, anything else takes the cached
+/// answer. `None` from that is a read deferred under load.
+pub(crate) fn judge(
     by: StartedBy,
     answer: Result<Option<bool>, String>,
     cached: impl FnOnce() -> Option<ManviStatus>,
     fresh: impl FnOnce() -> ManviStatus,
-) -> Result<(), WorkbenchError> {
+) -> Result<Option<ManviStatus>, WorkbenchError> {
     let refused = |message: &str| Err(WorkbenchError::new(NOT_SENT, message));
-    match by {
-        StartedBy::Automatic => match decide(answer, cached) {
-            Permit::Send => Ok(()),
-            Permit::Off => refused("Automatic verification is off, so nothing was sent."),
-            Permit::Ask => {
-                refused("Checking finished tasks needs your answer first, so nothing was sent.")
-            }
-            Permit::Unreadable | Permit::Busy => refused(UNREADABLE_MODEL),
-        },
-        // A press sends on a stored yes or a model the person chose, also
-        // while automatic checks are off.
-        StartedBy::Person => match answer {
-            Err(_) => refused("Couldn't read your settings, so nothing was sent."),
-            Ok(Some(true)) => Ok(()),
-            Ok(_) => {
-                let manvi = fresh();
-                // Without Manvi nothing can be sent, and the start says so.
-                if manvi.state == "not_installed" {
-                    return Ok(());
-                }
-                match unanswered(&manvi) {
-                    Permit::Send => Ok(()),
-                    Permit::Ask => Err(WorkbenchError::new(
-                        NEEDS_ANSWER,
-                        "Checking this task needs your answer first, so nothing was sent.",
-                    )),
-                    _ => refused(UNREADABLE_MODEL),
-                }
-            }
-        },
+    let automatic = by == StartedBy::Automatic;
+    match answer {
+        Err(_) => return refused("Couldn't read your settings, so nothing was sent."),
+        Ok(Some(false)) if automatic => {
+            return refused("Automatic verification is off, so nothing was sent.")
+        }
+        Ok(_) => {}
+    }
+    let manvi = if automatic { cached() } else { Some(fresh()) };
+    // A stored yes is left to the worker rule, which also reads the choice.
+    if answer == Ok(Some(true)) {
+        return Ok(manvi);
+    }
+    let Some(status) = &manvi else {
+        return refused(UNREADABLE_MODEL);
+    };
+    if status.state == "not_installed" {
+        return refused(NOT_INSTALLED);
+    }
+    // A press sends on a model the person chose, also while automatic checks
+    // are off.
+    match unanswered(status) {
+        Permit::Send => Ok(manvi),
+        Permit::Ask if automatic => {
+            refused("Checking finished tasks needs your answer first, so nothing was sent.")
+        }
+        Permit::Ask => Err(WorkbenchError::new(
+            NEEDS_ANSWER,
+            "Checking this task needs your answer first, so nothing was sent.",
+        )),
+        _ => refused(UNREADABLE_MODEL),
     }
 }
 
 /// What automatic verification may do now.
 pub(crate) fn permit() -> Permit {
     decide(crate::tool_config::auto_verify(), manvi_use::read_cached)
-}
-
-/// Refuses a check nothing may be sent for.
-pub(crate) fn check(by: StartedBy) -> Result<(), WorkbenchError> {
-    judge(
-        by,
-        crate::tool_config::auto_verify(),
-        manvi_use::read_cached,
-        manvi_use::read,
-    )
 }
 
 /// What the app's window shows: the stored answer and what would happen now.
@@ -155,11 +150,8 @@ pub struct AutoVerifyView {
 #[cfg(feature = "gui")]
 pub(crate) fn view() -> Result<AutoVerifyView, String> {
     let answer = crate::tool_config::auto_verify()?;
-    let manvi = if answer == Some(true) {
-        None
-    } else {
-        manvi_use::read_cached()
-    };
+    // Read also with a stored yes, so that a wave's first check finds it.
+    let manvi = manvi_use::read_cached();
     let ask = manvi.as_ref().and_then(|manvi| match unanswered(manvi) {
         Permit::Ask => Some(true),
         Permit::Send => Some(false),
@@ -192,7 +184,7 @@ mod tests {
     }
 
     fn unread() -> Option<ManviStatus> {
-        panic!("a stored answer does not read Manvi")
+        panic!("Manvi's cached choice is not read")
     }
 
     fn not_asked() -> ManviStatus {
@@ -223,7 +215,9 @@ mod tests {
     #[test]
     fn a_press_asks_again_over_a_stored_no_and_sends_to_a_chosen_model() {
         let press = |answer: Option<bool>, status: ManviStatus| {
-            judge(StartedBy::Person, Ok(answer), unread, || status).map_err(|e| e.code)
+            judge(StartedBy::Person, Ok(answer), unread, || status)
+                .map(|_| ())
+                .map_err(|e| e.code)
         };
         for answer in [None, Some(false)] {
             assert_eq!(
@@ -232,20 +226,28 @@ mod tests {
                 "{answer:?}"
             );
             assert_eq!(press(answer, manvi("ready", "config")), Ok(()));
-            assert_eq!(press(answer, manvi("not_installed", "")), Ok(()));
+            assert_eq!(
+                press(answer, manvi("not_installed", "")),
+                Err(NOT_SENT.to_string())
+            );
             assert_eq!(
                 press(answer, manvi("failed", "")),
                 Err(NOT_SENT.to_string())
             );
         }
-        assert!(judge(StartedBy::Person, Ok(Some(true)), unread, not_asked).is_ok());
+        let stored = judge(StartedBy::Person, Ok(Some(true)), unread, || {
+            manvi("ready", "local")
+        });
+        assert_eq!(stored.ok().flatten().map(|m| m.state), Some("ready".into()));
         assert!(judge(StartedBy::Person, Err("x".into()), unread, not_asked).is_err());
     }
 
     #[test]
     fn nothing_automatic_is_sent_while_off_or_unanswered() {
         let automatic = |answer, status: ManviStatus| {
-            judge(StartedBy::Automatic, answer, || Some(status), not_asked).map_err(|e| e.code)
+            judge(StartedBy::Automatic, answer, || Some(status), not_asked)
+                .map(|_| ())
+                .map_err(|e| e.code)
         };
         let refused = Err(NOT_SENT.to_string());
         assert_eq!(

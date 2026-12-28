@@ -318,6 +318,13 @@ fn with_use_cache<T>(f: impl FnOnce(&mut UseCache) -> T) -> T {
     f(slot.get_or_insert_with(UseCache::default))
 }
 
+/// [`read`], kept for the readers that ask after it.
+pub(crate) fn read_fresh() -> ManviStatus {
+    let status = read();
+    with_use_cache(|cache| cache.keep(Instant::now(), status.clone()));
+    status
+}
+
 /// Manvi's choice for a reader that asks often: at most one `manvi use` a
 /// minute. See [`UseCache::get`] for `None`.
 pub(crate) fn read_cached() -> Option<ManviStatus> {

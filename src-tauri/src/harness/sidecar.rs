@@ -2624,6 +2624,7 @@ fn spawn_hosted(
         || super::anthropic_account::credential_label(&super::anthropic_account::detect()),
         caps.as_ref(),
     );
+    let wanted = plan.tell_apart(selection, wanted);
     let binary = resolve_binary();
     // Twice: the second pass starts the server that replaced one which held
     // nothing and was out of date.
@@ -3500,12 +3501,9 @@ fn call_in_slot(
         // them rather than quietly running on the wrong one; once they have
         // ended, the server is replaced here and the call goes on.
         #[cfg(unix)]
-        // A check is held to a local choice too: it is not for a server that
-        // still runs another model.
-        if MODEL_BOUND_OPS.contains(&op)
-            || (op == "work.verify.task"
-                && matches!(guard.selection, Some(ModelSelection::Local { .. })))
-        {
+        // A check waits too: it is not for a server that still runs another
+        // model.
+        if MODEL_BOUND_OPS.contains(&op) || op == "work.verify.task" {
             if let Some(why) = sidecar.model_pending() {
                 if sidecar.hosted_job_count()? == 0 {
                     guard.drop_sidecar().notify();
@@ -3626,6 +3624,9 @@ fn record_fault(
 /// harness. Older Manvi binaries can refuse this optional session independently.
 pub(crate) struct ProfileConnection {
     slot: Mutex<Slot>,
+    /// What Manvi's choice read as when this worker was made, for one that
+    /// names no model.
+    default_use: Option<String>,
     closing: std::sync::atomic::AtomicBool,
 }
 
@@ -3664,7 +3665,17 @@ impl ProfileConnection {
                 runs_lost: None,
             }),
             closing: std::sync::atomic::AtomicBool::new(false),
+            default_use: None,
         })
+    }
+
+    pub(crate) fn started_for(mut self, default_use: Option<String>) -> Self {
+        self.default_use = default_use;
+        self
+    }
+
+    pub(crate) fn default_use(&self) -> Option<&str> {
+        self.default_use.as_deref()
     }
 
     pub(crate) fn call(&self, op: &str, params: Value) -> Result<Value, HarnessError> {
