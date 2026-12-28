@@ -238,6 +238,26 @@ fn untracked_files_enter_unless_ignored_env_or_flagged_and_the_omissions_are_cou
 }
 
 #[test]
+fn an_untracked_utf16_file_with_a_secret_is_left_out() {
+    use crate::leak_scan::tests::utf16;
+    let dir = init();
+    let root = dir.path();
+    let leak = format!("\u{feff}first\r\ntoken = {}\r\n", secret());
+    std::fs::write(root.join("le.txt"), utf16(&leak, false)).unwrap();
+    std::fs::write(root.join("be.txt"), utf16(&leak, true)).unwrap();
+    let plain = "\u{feff}first\r\nnothing to hide\r\n";
+    std::fs::write(root.join("plain.txt"), utf16(plain, false)).unwrap();
+
+    let rig = rig(1_000_000);
+    let result = take(&dir, &rig.cfg);
+    assert_eq!(result.outcome, CaptureOutcome::Captured, "{result:?}");
+    let names = tree_names(root, &result.commit.clone().unwrap());
+    assert_eq!(names, ["plain.txt", "tracked.txt"]);
+    assert_eq!(result.omissions.secret_flagged, 2);
+    assert_eq!(result.omissions.untracked_admitted, 1);
+}
+
+#[test]
 fn a_scanner_that_fails_admits_no_untracked_file_but_still_captures_tracked_changes() {
     let dir = init();
     let root = dir.path();

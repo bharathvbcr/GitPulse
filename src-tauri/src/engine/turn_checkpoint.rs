@@ -384,9 +384,10 @@ impl CaptureConfig {
     }
 }
 
-/// The repository's one credential detector, over raw bytes.
+/// The repository's one credential detector, over raw bytes read the way the
+/// commit gate reads them, UTF-16 text included.
 fn scan_for_secrets(bytes: &[u8]) -> Result<bool, String> {
-    Ok(dc_redact::contains_secret(&String::from_utf8_lossy(bytes)))
+    Ok(crate::leak_scan::contains_secret(bytes))
 }
 
 enum Stop {
