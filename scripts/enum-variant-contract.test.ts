@@ -462,10 +462,6 @@ const NO_TS_MIRROR = new Map<string, string>([
     "StoreKind",
     "which store an entry of a workspace migration archive holds (workspace/migrate.rs); written to and read from the archive's manifest by the `workspace` CLI, never sent over IPC",
   ],
-  [
-    "NotesSyncDirection",
-    "direction of `GitWriter::sync_provenance_notes` and the `wl provenance sync` CLI report (engine/git_writer.rs); no Tauri command or event carries it and the frontend has no consumer",
-  ],
 ]);
 
 /** serde's rename_all, for the rules this repo uses. */

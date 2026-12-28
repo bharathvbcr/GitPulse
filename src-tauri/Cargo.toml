@@ -861,11 +861,6 @@ required-features = ["gui"]
 name = "session_provenance_wiring"
 required-features = ["gui"]
 
-# Calls waylode_lib::commands::{cmd_pull, cmd_set_repo_config}, which the headless build omits.
-[[test]]
-name = "provenance_notes_sync_and_wrapper"
-required-features = ["gui"]
-
 [[test]]
 name = "hook_gate_bench"
 required-features = ["gui"]
