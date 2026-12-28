@@ -254,6 +254,8 @@ describe("install rung labels", () => {
     expect(detail).toContain("Source step");
     expect(detail).toContain("WAYLODE_DEVCOUNCIL_ROOT");
     expect(detail).toContain("WAYLODE_MANVI_ROOT");
+    expect(detail).toContain("Waylode itself has to see the variable");
+    expect(detail).toContain("Dock");
     expect(detail).not.toContain("sibling");
   });
 });

@@ -514,7 +514,14 @@ fn metadata_target_on(base: &Path, raw: &str, windows: bool) -> Result<PathBuf, 
         return Err("Invalid Git directory pointer".into());
     }
     if windows && names_share_or_device(raw) {
-        return Err("The Git directory pointer names a network share or a device".into());
+        return Err(
+            "The Git directory pointer names a network share or a device, and Waylode does not \
+             follow it. For a linked worktree, run `git worktree repair --relative-paths` in the \
+             main checkout (Git 2.48 or newer; an older Git can then no longer open the \
+             repository). Where no relative path leads from one to the other, the pointer has \
+             to name a drive letter."
+                .into(),
+        );
     }
     let path = Path::new(raw);
     Ok(if path.is_absolute() {
@@ -3455,7 +3462,15 @@ mod tests {
         ] {
             assert!(names_share_or_device(raw), "{raw:?}");
             let error = metadata_target_on(base, raw, true).expect_err(raw);
-            assert!(error.message().contains("network share"), "{raw:?}");
+            for part in [
+                "network share",
+                "`git worktree repair --relative-paths`",
+                "Git 2.48",
+                "an older Git can then no longer open",
+                "drive letter",
+            ] {
+                assert!(error.message().contains(part), "{part} missing: {error:?}");
+            }
         }
     }
 

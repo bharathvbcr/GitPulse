@@ -178,7 +178,7 @@ export const RUNG_LABELS: Record<InstallRung, { title: string; detail: string }>
   local_checkout: {
     title: "Build from local checkout",
     detail:
-      "Builds from the source folder you set. If none is set, clone one in the Source step, or set WAYLODE_DEVCOUNCIL_ROOT or WAYLODE_MANVI_ROOT to its folder",
+      "Builds from the source folder you set. If none is set, clone one in the Source step, or set WAYLODE_DEVCOUNCIL_ROOT or WAYLODE_MANVI_ROOT to its folder. Waylode itself has to see the variable: on macOS, an app started from the Dock does not see one from a shell profile",
   },
 };
 

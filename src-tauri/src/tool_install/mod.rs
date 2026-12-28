@@ -572,6 +572,19 @@ fn search_roots() -> Vec<PathBuf> {
     roots
 }
 
+/// What to know before setting [`ExternalTool::env_root`]: it is read from this process's
+/// own environment. Of the login shell the app reads only `PATH`.
+fn env_root_hint(tool: ExternalTool) -> String {
+    if cfg!(target_os = "macos") {
+        format!(
+            "Waylode itself has to see the variable, and an app started from the Dock does not see one from a shell profile: run `launchctl setenv {} <folder>` and restart Waylode (it lasts until you log out)",
+            tool.env_root()
+        )
+    } else {
+        "Waylode itself has to see the variable, so restart it afterwards".into()
+    }
+}
+
 /// Source root: env → saved config → in a development build, the sibling walk.
 pub fn resolve_source_root(tool: ExternalTool) -> Result<PathBuf, String> {
     resolve_source_root_from(tool, cfg!(debug_assertions), &search_roots())
@@ -609,15 +622,17 @@ fn resolve_source_root_from(
     }
     if let Some(problem) = tool_config::saved_source_root_problem(tool) {
         return Err(format!(
-            "the saved {} source folder {problem}: clone it again in the Source step of Set up optional tools, or set {} to its folder",
+            "the saved {} source folder {problem}: clone it again in the Source step of Set up optional tools, or set {} to its folder; {}",
             tool.sibling_names()[0],
-            tool.env_root()
+            tool.env_root(),
+            env_root_hint(tool)
         ));
     }
     Err(format!(
-        "no {} source folder is set: clone it in the Source step of Set up optional tools, or set {} to its folder",
+        "no {} source folder is set: clone it in the Source step of Set up optional tools, or set {} to its folder; {}",
         tool.sibling_names()[0],
-        tool.env_root()
+        tool.env_root(),
+        env_root_hint(tool)
     ))
 }
 
@@ -817,18 +832,20 @@ fn no_source_block(tool: ExternalTool) -> String {
     if tool.env_root_override().is_none() {
         if let Some(problem) = tool_config::saved_source_root_problem(tool) {
             return format!(
-                "the saved source folder {problem} (clone {} again in the Source step of Set up optional tools, or set {} / {} to its folder)",
+                "the saved source folder {problem} (clone {} again in the Source step of Set up optional tools, or set {} / {} to its folder; {})",
                 tool.public_git(),
                 tool.env_root(),
                 tool.legacy_env_root(),
+                env_root_hint(tool),
             );
         }
     }
     format!(
-        "no local checkout (clone {} in the Source step of Set up optional tools, or set {} / {} to its folder)",
+        "no local checkout (clone {} in the Source step of Set up optional tools, or set {} / {} to its folder; {})",
         tool.public_git(),
         tool.env_root(),
         tool.legacy_env_root(),
+        env_root_hint(tool),
     )
 }
 
@@ -3329,6 +3346,15 @@ mod tests {
         "GITPULSE_MANVI_ROOT",
     ];
 
+    fn assert_says_who_reads_the_variable(text: &str, root_env: &str) {
+        assert!(text.contains("Waylode itself has to see"), "{text}");
+        if cfg!(target_os = "macos") {
+            let command = format!("`launchctl setenv {root_env} <folder>`");
+            assert!(text.contains("Dock"), "{text}");
+            assert!(text.contains(&command), "{text}");
+        }
+    }
+
     #[test]
     fn only_a_development_build_looks_for_source_above_its_own_folder() {
         let serial = crate::test_support::env::env_serial();
@@ -3359,6 +3385,8 @@ mod tests {
             for step in [name, "Source step", root_env] {
                 assert!(reason.contains(step), "{step} missing: {reason}");
             }
+            assert_says_who_reads_the_variable(&reason, root_env);
+            assert_says_who_reads_the_variable(&no_source_block(tool), root_env);
         }
     }
 
@@ -3429,6 +3457,7 @@ mod tests {
             for part in [name, saved, "no longer there", "Source step", root_env] {
                 assert!(reason.contains(part), "{part} missing: {reason}");
             }
+            assert_says_who_reads_the_variable(&reason, root_env);
             assert!(!reason.contains("is set:"), "{reason}");
 
             // What Setup shows, for a build that found no other source.
@@ -3436,6 +3465,7 @@ mod tests {
             for part in [saved, "no longer there", "Source step", root_env] {
                 assert!(block.contains(part), "{part} missing: {block}");
             }
+            assert_says_who_reads_the_variable(&block, root_env);
 
             // Something else is at that place now: it is not gone, and not usable.
             fs::write(&gone, "").unwrap();

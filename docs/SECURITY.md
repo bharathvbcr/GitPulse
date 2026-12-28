@@ -128,13 +128,17 @@ flowchart TD
   or a device is refused by its text, before the file system is asked about it.
   That includes `\\server\share` and `\\wsl.localhost`. A linked worktree,
   submodule or separate Git directory that is reached through such a path does
-  not open; relative paths and drive letters work. This covers the paths written
-  in those files, not a `.git` that is itself a link.
+  not open; relative paths and drive letters work. For a linked worktree,
+  `git worktree repair --relative-paths` in the main checkout (Git 2.48 or newer)
+  makes the paths relative; a Git older than that no longer opens the repository
+  afterwards. This covers the paths written in those files, not a `.git` that is
+  itself a link.
 - **Source builds of DevCouncil and Manvi.** An installed Waylode builds these
   tools only from a folder you chose: one named in `WAYLODE_DEVCOUNCIL_ROOT` or
   `WAYLODE_MANVI_ROOT`, or one cloned in the Source step of **Set up optional
-  tools**. It does not search the folders above its own. Only a development
-  build does.
+  tools**. Waylode reads those variables from its own environment; from your login
+  shell it takes only `PATH`. It does not search the folders above its own. Only a
+  development build does.
 - Revocation reaches the whole repository, including approvals recorded
   separately for its other working trees, so it is never partial. If the
   checkout has already been deleted it can no longer name its repository, so
