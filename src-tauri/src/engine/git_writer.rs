@@ -19008,7 +19008,9 @@ mod move_path_leftovers {
                 let judged =
                     crate::repository_trust::inert_config_allowed(section, None, name, Some(value));
                 if *key == PROVENANCE_NOTES_SYNC_CONFIG_KEY && value == "true" {
-                    let why = judged.expect_err("sharing notes asks a person first");
+                    let why = judged
+                        .expect_err("sharing notes asks a person first")
+                        .to_string();
                     assert!(why.contains("sends notes"), "{why}");
                     continue;
                 }
