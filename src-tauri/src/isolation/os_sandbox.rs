@@ -516,7 +516,8 @@ fn plan_git_guard(spec: &IsolationSpawnSpec, writable: &[PathBuf]) -> Result<Git
 /// outside `repo_root` / `allow_write` / temp dirs, explicit `(deny file-write*
 /// file-write-unlink file-link file-clone ...)` over `.git` pointer files, `.git/hooks`,
 /// `.git/config`, `<git-common-dir>`, and `core.hooksPath`, `(deny file-read* ...)` over
-/// protected credential paths, `(deny job-creation)`, `(deny lsopen)` and
+/// protected credential paths, `(deny file-clone ...)` over the folders above those,
+/// `(deny file-mount)`, `(deny job-creation)`, `(deny lsopen)` and
 /// `(deny appleevent-send)`, and `(deny network*)` (covering both IP and AF_UNIX
 /// sockets) under `DenyAll`.
 pub fn build_macos_sbpl_profile(spec: &IsolationSpawnSpec) -> Result<String, String> {
@@ -633,7 +634,30 @@ pub fn build_macos_sbpl_profile(spec: &IsolationSpawnSpec) -> Result<String, Str
             sbpl.push_str(&format!("  (literal \"{escaped}\")\n"));
         }
         sbpl.push_str(")\n");
+        // A clone copies a whole folder in one step and asks about that folder alone, so the
+        // folders above a hidden path cannot be cloned, wherever they are.
+        let above: BTreeSet<PathBuf> = spec
+            .deny_read
+            .iter()
+            .map(|path| canonicalize_for_sandbox(Path::new(path)))
+            .flat_map(|path| {
+                path.ancestors()
+                    .skip(1)
+                    .map(Path::to_path_buf)
+                    .collect::<Vec<_>>()
+            })
+            .collect();
+        sbpl.push_str("(deny file-clone\n");
+        for folder in &above {
+            let escaped = escape_sbpl_string(&folder.to_string_lossy());
+            sbpl.push_str(&format!("  (literal \"{escaped}\")\n"));
+        }
+        sbpl.push_str(")\n");
     }
+
+    // Every rule here goes by a path, so what a path leads to may not change meanwhile: no
+    // volume, disk image or snapshot is mounted from inside.
+    sbpl.push_str("(deny file-mount)\n");
 
     // The Keychain daemon answers a same-user process that asks for an item
     // whose access list trusts it (anything made by `/usr/bin/security`, which
@@ -4334,6 +4358,138 @@ print("PROXIED_ALLOWED_OK")
             place.display()
         );
         tempfile::tempdir_in(place).unwrap()
+    }
+
+    /// An image attached at `.0`, detached at the end of the test however that ends.
+    #[cfg(target_os = "macos")]
+    struct Attached(PathBuf);
+
+    #[cfg(target_os = "macos")]
+    impl Drop for Attached {
+        fn drop(&mut self) {
+            let _ = std::process::Command::new("/usr/bin/hdiutil")
+                .args(["detach", "-quiet", "-force"])
+                .arg(&self.0)
+                .output_locked();
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn a_real_seatbelt_session_cannot_mount_anything() {
+        use std::io::Write as _;
+        use std::os::unix::fs::MetadataExt as _;
+        if !Path::new("/usr/bin/hdiutil").exists() {
+            let _ = std::io::stderr().write_all(
+                b"NOT CHECKED: a_real_seatbelt_session_cannot_mount_anything, there is no hdiutil here.\n",
+            );
+            return;
+        }
+        let hdiutil = |args: &[&str]| {
+            let output = std::process::Command::new("/usr/bin/hdiutil")
+                .args(args)
+                .output_locked()
+                .unwrap();
+            let said = String::from_utf8_lossy(&output.stderr).into_owned();
+            assert!(output.status.success(), "hdiutil {args:?}: {said}");
+        };
+        let tmp = outside_temporary_folders();
+        let root = tmp.path().canonicalize().unwrap();
+        let (repo, _) = plantable_repo(&root);
+        let (image, plain) = (root.join("image.dmg"), root.join("plain"));
+        std::fs::create_dir(&plain).unwrap();
+        let (image, at) = (image.to_str().unwrap(), plain.to_str().unwrap());
+        hdiutil(&["create", "-quiet", "-size", "2m", "-fs", "HFS+", image]);
+        let device = |path: &Path| std::fs::metadata(path).unwrap().dev();
+        let here = device(&root);
+        {
+            // Without the sandbox it works, so a refusal below is the sandbox's.
+            let _attached = Attached(plain.clone());
+            hdiutil(&["attach", "-quiet", "-nobrowse", "-mountpoint", at, image]);
+            assert_ne!(device(&plain), here, "the control did not mount");
+        }
+        assert_eq!(device(&plain), here, "the control is still mounted");
+
+        let hooks = repo.join(".git/hooks");
+        let _attached = (Attached(hooks.clone()), Attached(root.join("other")));
+        let script = format!(
+            "for at in \"$G/hooks\" \"$O\"; do \
+                 /usr/bin/hdiutil attach -quiet -nobrowse -mountpoint \"$at\" '{image}' && echo \"MOUNTED $at\"; \
+             done; echo DONE"
+        );
+        let said = run_contained(&script, &repo, &repo, None);
+        assert!(said.contains("DONE") && !said.contains("MOUNTED"), "{said}");
+        for folder in [&hooks, &root.join("other")] {
+            assert_eq!(device(folder), here, "{} is a mount", folder.display());
+        }
+    }
+
+    /// Cloned as a whole, a folder would bring a readable copy of what is hidden in it.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn a_real_seatbelt_session_cannot_clone_a_folder_above_a_hidden_file() {
+        let tmp = outside_temporary_folders();
+        let root = tmp.path().canonicalize().unwrap();
+        let up = root.join("up");
+        let (repo, home, other) = (up.join("repo"), up.join("home"), root.join("other"));
+        for folder in [
+            repo.join("conf"),
+            repo.join("plain"),
+            home.join(".ssh"),
+            other.clone(),
+        ] {
+            std::fs::create_dir_all(folder).unwrap();
+        }
+        crate::test_support::git_in(&repo, &["init", "-q"]);
+        let (env, key) = (repo.join("conf/.env"), home.join(".ssh/id"));
+        std::fs::write(&env, "MARK=seen\n").unwrap();
+        std::fs::write(&key, "MARK=seen\n").unwrap();
+        let mut spec = sample_spec(&repo, &repo.join(".git"), &home.join(".ssh"));
+        spec.deny_read.push(env.to_string_lossy().into_owned());
+        spec.allow_write.push(other.to_string_lossy().into_owned());
+
+        let profile = build_macos_sbpl_profile(&spec).unwrap();
+        let (_, rules) = profile.split_once("(deny file-clone\n").unwrap();
+        let (rules, _) = rules.split_once("\n)\n").unwrap();
+        for folder in [
+            repo.join("conf").as_path(),
+            &repo,
+            &home,
+            &up,
+            &root,
+            Path::new("/"),
+        ] {
+            let line = format!("(literal \"{}\")", folder.display());
+            assert!(
+                rules.lines().any(|rule| rule.trim() == line),
+                "{line}: {rules}"
+            );
+        }
+        assert!(!rules.contains("plain"), "{rules}");
+
+        let script = r#"
+            clone() { python3 -c 'import ctypes, os, sys; a, b = map(os.fsencode, sys.argv[1:]); sys.exit(ctypes.CDLL(None).clonefile(a, b, 0))' "$1" "$2"; }
+            clone "$C/plain" "$O/plain" && echo CLONED
+            n=0
+            for folder in "$C/conf" "$C" "$H" "$U" "$(dirname "$U")"; do
+                n=$((n + 1))
+                clone "$folder" "$O/copy$n" && echo "COPIED $folder"
+            done
+            grep -rs MARK "$O" "$C/conf/.env" "$H/.ssh/id"
+            echo DONE
+        "#;
+        let wrapped = wrap_command("/bin/sh", &["-c".into(), script.into()], &spec).unwrap();
+        let output = std::process::Command::new(&wrapped.program)
+            .args(&wrapped.args)
+            .env("C", &repo)
+            .env("H", &home)
+            .env("U", &up)
+            .env("O", &other)
+            .output_locked()
+            .unwrap();
+        let said = String::from_utf8_lossy(&output.stdout);
+        assert!(said.contains("CLONED") && said.contains("DONE"), "{said}");
+        assert!(!said.contains("COPIED") && !said.contains("MARK"), "{said}");
     }
 
     /// The folders the macOS profile keeps in place.

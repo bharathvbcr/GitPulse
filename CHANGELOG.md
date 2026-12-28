@@ -1185,8 +1185,12 @@ released version needs a heading of the form `## [x.y.z] - YYYY-MM-DD` (or
   what is not, including your own terminal.
 - **A Contained session does not start in a bare repository opened directly.** Open one of
   its worktrees instead.
-- **A file hidden from a contained session stays hidden for the whole session.** On macOS
-  the folders above it keep their place until the session ends.
+- **On macOS, a contained session of Grok or a raw shell cannot mount volumes or disk
+  images.** Building a DMG inside one fails.
+- **On macOS, a file hidden from such a session stays hidden until the session ends.** The
+  folders above it cannot be renamed, removed or cloned as a whole. On Linux, a file that is
+  replaced from outside while the session runs, as many editors do when they save, becomes
+  readable in it.
 - **Waylode notices nested repositories that a contained session left.** If the index,
   or the branch you go to, lists a new or changed one, Waylode does not run Git in that
   checkout until you trust the repository again. The prompt says how many there are and
