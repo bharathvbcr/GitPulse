@@ -35,6 +35,17 @@ pub(super) fn guard(
     crate::harness::guard_command(repo_path, argv)
 }
 
+/// Evaluates one command line with a signed single-use approval ticket,
+/// refusing the action when a rule fires or ticket verification fails.
+pub(super) fn guard_with_ticket(
+    repo_path: &str,
+    argv: &[&str],
+    ticket: &crate::harness::approval_ticket::ApprovalTicket,
+) -> Result<crate::harness::PolicyVerdict, String> {
+    crate::engine::process::mark_user_action(repo_path);
+    crate::harness::guard_command_with_ticket(repo_path, argv, ticket)
+}
+
 /// Proof that a person acted in the desktop app. Only this layer makes one, and
 /// only the app's own window reaches this layer: phones, runners, MCP and the
 /// hooks each have their own way in. It lets a command Waylode built be marked
@@ -42,6 +53,11 @@ pub(super) fn guard(
 /// guessed dependencies ([`crate::github::orchestrate::RequestedDependencyPolicy`]).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct AppAction(());
+
+/// Proof token for desktop-confirmed actions in this command layer.
+pub(super) fn app_action() -> AppAction {
+    AppAction(())
+}
 
 /// The route of a command run because a person clicked something.
 pub(super) fn app_route() -> crate::harness::HostRoute {
@@ -128,6 +144,8 @@ pub(crate) fn no_git_verdict() -> crate::harness::PolicyVerdict {
         task_id: String::new(),
         detail: "no git command was required".to_string(),
         detail_code: "no_mutation".to_string(),
+        ticket_id: String::new(),
+        key_id: String::new(),
     }
 }
 

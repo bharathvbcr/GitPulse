@@ -566,6 +566,8 @@ fn verdict(status: crate::harness::PolicyStatus) -> crate::harness::PolicyVerdic
         degraded: Vec::new(),
         detail: String::new(),
         detail_code: String::new(),
+        ticket_id: String::new(),
+        key_id: String::new(),
     }
 }
 

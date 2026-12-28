@@ -467,6 +467,12 @@ pub struct RawDecision {
     /// map is not the same decision as one reached with it.
     #[serde(default)]
     pub degraded: Vec<String>,
+    /// Non-empty when a signed approval ticket cleared a remote PR mutation block.
+    #[serde(default)]
+    pub ticket_id: String,
+    /// Key fingerprint of the Ed25519 key that signed `ticket_id`.
+    #[serde(default)]
+    pub key_id: String,
 }
 
 /// A model's discovered dimensions, and where each answer came from.
