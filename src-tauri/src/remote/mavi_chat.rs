@@ -8,6 +8,14 @@
 //! event through [`MaviChatGate::admit`] before it acts on it, and each event it
 //! is about to send through [`MaviChatGate::may_send`]. The phone hides the chat
 //! while the switch is off, but that is a courtesy: this is the check.
+//!
+//! The switch alone does not make a host ready. Before one calls this gate it
+//! also has to check, for every request: the repository's trust and the
+//! requested model and resume target at a start; the thread's own mode at an
+//! answer; the limits the desktop puts on a message's text; how the thread's
+//! session rules apply; the device, its revocation, replay, rate and the
+//! thread it is bound to; and the switch itself, read again each time, where a
+//! config that cannot be read counts as off.
 
 use super::config::RemoteControlConfig;
 use waylode_protocol::wire::ControlPlaneEvent;
@@ -69,7 +77,36 @@ impl MaviChatGate {
             | E::MaviStartReq { .. }
             | E::MaviSendReq { .. } => MaviAdmission::Proceed,
             E::MaviAnswerReq { .. } => MaviAdmission::VerifySignature,
-            _ => return Ok(MaviAdmission::NotMavi),
+            // Named one by one, so that a new event does not compile until
+            // someone has decided whether this gate covers it.
+            E::InboxSnapshot { .. }
+            | E::SessionDelta { .. }
+            | E::ApprovalCreated { .. }
+            | E::ApprovalDecide { .. }
+            | E::ApprovalResolved { .. }
+            | E::SteeringPreviewReq { .. }
+            | E::SteeringPreviewResp { .. }
+            | E::SteeringConfirmReq { .. }
+            | E::SteeringConfirmResp { .. }
+            | E::SteeringExpired { .. }
+            | E::CursorGap { .. }
+            | E::SnapshotResyncReq { .. }
+            | E::PtyOutput { .. }
+            | E::PtyInput { .. }
+            | E::PtyConsentGranted { .. }
+            | E::PtyConsentRevoked { .. }
+            | E::RevocationListUpdate { .. }
+            | E::MaviListResp { .. }
+            | E::MaviStartResp { .. }
+            | E::MaviEventsResp { .. }
+            | E::MaviEventBatch { .. }
+            | E::MaviStatusUpdate { .. }
+            | E::MaviSendResp { .. }
+            | E::MaviInterruptResp { .. }
+            | E::MaviAnswerResp { .. }
+            | E::MaviFileDiffResp { .. }
+            | E::Ping { .. }
+            | E::Pong { .. } => return Ok(MaviAdmission::NotMavi),
         };
         if !self.on {
             return Err("Mavi chat from the phone is turned off on this computer.");
@@ -111,7 +148,35 @@ impl MaviChatGate {
                 E::InboxSnapshot {
                     mavi_chat_enabled, ..
                 } => !mavi_chat_enabled,
-                _ => true,
+                // Named one by one, as in `admit`.
+                E::SessionDelta { .. }
+                | E::ApprovalCreated { .. }
+                | E::ApprovalDecide { .. }
+                | E::ApprovalResolved { .. }
+                | E::SteeringPreviewReq { .. }
+                | E::SteeringPreviewResp { .. }
+                | E::SteeringConfirmReq { .. }
+                | E::SteeringConfirmResp { .. }
+                | E::SteeringExpired { .. }
+                | E::CursorGap { .. }
+                | E::SnapshotResyncReq { .. }
+                | E::PtyOutput { .. }
+                | E::PtyInput { .. }
+                | E::PtyConsentGranted { .. }
+                | E::PtyConsentRevoked { .. }
+                | E::RevocationListUpdate { .. }
+                | E::MaviListReq { .. }
+                | E::MaviStartReq { .. }
+                | E::MaviEventsReq { .. }
+                | E::MaviSendReq { .. }
+                | E::MaviInterruptReq { .. }
+                | E::MaviAnswerReq { .. }
+                | E::MaviFileDiffReq { .. }
+                | E::MaviSendResp { .. }
+                | E::MaviInterruptResp { .. }
+                | E::MaviAnswerResp { .. }
+                | E::Ping { .. }
+                | E::Pong { .. } => true,
             }
     }
 }
