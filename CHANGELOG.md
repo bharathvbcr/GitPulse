@@ -17,7 +17,7 @@ released version needs a heading of the form `## [x.y.z] - YYYY-MM-DD` (or
 
 - **The DevMap store moves one way from schema 29 to schema 48.** The reader
   floor is 30, so a `devmap` CLI or `waylode-mcp` that reads only schema 29
-  (including the beta.1 builds) cannot read an index beta.2 writes. After
+  (including the beta.1 builds) cannot read an index that beta.2 writes. After
   updating the app, update a separately installed `devmap` CLI too. Run
   **Settings → Agents → Connect your agent** again so agents start the
   `waylode-mcp` that ships with this version.
@@ -1157,7 +1157,7 @@ released version needs a heading of the form `## [x.y.z] - YYYY-MM-DD` (or
   and peers reads now apply the same default listing as `waylode_agent_peers`
   (exited, dormant and resumable-but-idle-over-a-day sessions are left out and
   counted; **Show them** in the Peers panel lists every peer, so an exited one
-  that still holds claims can be named), the strip chips only live peers with a "N not live" count that opens
+  that still holds claims can be named), the strip shows chips for live peers only, with a "N not live" count that opens
   the panel, and the panel lists live peers first, then the rest. Thread
   selection, "Select visible" (now a select-all box that shows a partial
   selection), checklist steps and "Transfer claims with handoff" are checkboxes
