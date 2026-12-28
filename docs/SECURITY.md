@@ -1447,7 +1447,9 @@ run), stays running without a window: it waits, with no time limit of its own,
 for an answer that does not come. Links and files still open, and no data is
 read or changed. No zbus 5 release has the fix (6.9.0 has it), and
 `tauri-plugin-opener` and `tauri-plugin-single-instance` still require zbus 5.
-The exception is removed when both accept zbus 6.9. The three
+The exception is removed when both accept zbus 6.9; look again by 2027-03-27.
+`scripts/advisory-lockfile-contract.test.ts` fails after that date, and fails if
+any other crate in that lockfile starts to need zbus 5. The three
 `crates/waylode-gpui-*` prototype lockfiles also hold a zbus 6 that an update
 fixes, so they carry no OSV ignore for it and stay reported.
 
