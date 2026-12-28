@@ -40,6 +40,9 @@ describe("maviClient", () => {
     await maviClient.answer("s", "r1", "allow");
     await maviClient.answer("s", "r2", "deny", "no");
     await maviClient.answer("s", answerHandle({ requestId: "r3", ask: 4 }), "allow");
+    await maviClient.answer("s", answerHandle({ requestId: "r4", ask: 5 }), "allow_session");
+    await maviClient.revokeRule("s", "rule-1");
+    await maviClient.clearRules("s");
     await maviClient.setMode("s", "edit");
     await maviClient.setMode("s", "bypass", true);
     await maviClient.setModel("s", "opus");
@@ -56,6 +59,12 @@ describe("maviClient", () => {
     await maviClient.sshProbe("gpu", "~/x");
     await maviClient.conversationCheck("/r", "c");
     await maviClient.listCommands("/r");
+    await maviClient.mcpAction("s", "reload_plugins");
+    await maviClient.mcpAction("s", "reconnect", "github");
+    await maviClient.mcpContext("/r");
+    await maviClient.discoverSessions({ repoPath: "/r", backend: "codex", limit: 25 });
+    await maviClient.searchSessions({ query: "deadlock", repoPath: "/r", limit: 10 });
+    await maviClient.deleteSessionIndex();
     expect(calls.invoke).toEqual([
       ["cmd_mavi_start", { request }],
       ["cmd_mavi_send", { id: "s", text: "hi" }],
@@ -67,6 +76,9 @@ describe("maviClient", () => {
       ["cmd_mavi_answer", { id: "s", requestId: "r1", decision: "allow", message: null }],
       ["cmd_mavi_answer", { id: "s", requestId: "r2", decision: "deny", message: "no" }],
       ["cmd_mavi_answer", { id: "s", requestId: "r3", ask: 4, decision: "allow", message: null }],
+      ["cmd_mavi_answer", { id: "s", requestId: "r4", ask: 5, decision: "allow_session", message: null }],
+      ["cmd_mavi_revoke_rule", { id: "s", ruleId: "rule-1" }],
+      ["cmd_mavi_clear_rules", { id: "s" }],
       ["cmd_mavi_set_mode", { id: "s", mode: "edit", acknowledged: false }],
       ["cmd_mavi_set_mode", { id: "s", mode: "bypass", acknowledged: true }],
       ["cmd_mavi_set_model", { id: "s", model: "opus" }],
@@ -83,6 +95,12 @@ describe("maviClient", () => {
       ["cmd_mavi_ssh_probe", { host: "gpu", dir: "~/x" }],
       ["cmd_mavi_conversation_check", { repoPath: "/r", conversationId: "c" }],
       ["cmd_mavi_list_commands", { repoPath: "/r" }],
+      ["cmd_mavi_mcp_action", { id: "s", action: "reload_plugins", serverName: null }],
+      ["cmd_mavi_mcp_action", { id: "s", action: "reconnect", serverName: "github" }],
+      ["cmd_mavi_mcp_context", { repoPath: "/r" }],
+      ["cmd_mavi_discover_sessions", { request: { repoPath: "/r", backend: "codex", limit: 25 } }],
+      ["cmd_mavi_search_sessions", { request: { query: "deadlock", repoPath: "/r", limit: 10 } }],
+      ["cmd_mavi_delete_session_index", undefined],
     ]);
   });
 

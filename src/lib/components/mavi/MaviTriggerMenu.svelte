@@ -14,6 +14,7 @@
   import FileDiff from "@lucide/svelte/icons/file-diff";
   import GitBranch from "@lucide/svelte/icons/git-branch";
   import Minimize2 from "@lucide/svelte/icons/minimize-2";
+  import Plug from "@lucide/svelte/icons/plug";
   import Plus from "@lucide/svelte/icons/plus";
   import Power from "@lucide/svelte/icons/power";
   import RefreshCw from "@lucide/svelte/icons/refresh-cw";
@@ -27,10 +28,13 @@
   import { LAYERS } from "../../ui/layers";
   import MaviProviderIcon from "./MaviProviderIcon.svelte";
   import {
+    slashCommandGroupOf,
     triggerOptionId,
     type ActiveTrigger,
     type AgentModelOption,
+    type SlashCommandGroup,
     type SlashCommandItem,
+    type SlashCommandOrigin,
   } from "../../mavi/composerTriggers";
 
   let {
@@ -81,6 +85,7 @@
   const COMMAND_ICONS: Record<string, typeof Sparkles> = {
     new: Plus,
     changes: FileDiff,
+    mcp: Plug,
     terminal: Terminal,
     handoff: ArrowUpRight,
     delegate: CornerDownRight,
@@ -94,6 +99,19 @@
     fix: Wrench,
     refactor: RefreshCw,
     compact: Minimize2,
+  };
+
+  const GROUP_LABEL: Record<SlashCommandGroup, string> = {
+    actions: "Built-in Actions",
+    commands: "Project Commands",
+    skills: "Skills",
+  };
+
+  const ORIGIN_LABEL: Record<SlashCommandOrigin, string> = {
+    repo: "Repo",
+    user: "User",
+    plugin: "Plugin",
+    runtime: "Runtime",
   };
 
   let categoryTitle = $derived(
@@ -207,7 +225,18 @@
           <div class="px-2.5 py-2 text-meta text-textMuted">No matching commands</div>
         {:else}
           {#each commands as cmd, i (cmd.id)}
+            {@const group = slashCommandGroupOf(cmd)}
+            {@const showGroup = i === 0 || slashCommandGroupOf(commands[i - 1]!) !== group}
             {@const Icon = COMMAND_ICONS[cmd.id] ?? Sparkles}
+            {#if showGroup}
+              <div
+                class="px-2.5 pt-1.5 pb-0.5 text-micro font-medium text-textMuted"
+                role="presentation"
+                data-testid={`mavi-trigger-group-${group}`}
+              >
+                {GROUP_LABEL[group]}
+              </div>
+            {/if}
             <button
               type="button"
               id={triggerOptionId(listboxId, i)}
@@ -226,6 +255,16 @@
                 <span class="text-xs font-medium text-textPrimary shrink-0">{cmd.label}</span>
               {/if}
               <span class="text-meta text-textMuted truncate flex-1 min-w-0">{cmd.description}</span>
+              {#if cmd.kind === "agent" && cmd.origin}
+                <span
+                  class="gp-chip shrink-0"
+                  data-kind="label"
+                  data-tone="neutral"
+                  data-origin={cmd.origin}
+                >
+                  {ORIGIN_LABEL[cmd.origin]}
+                </span>
+              {/if}
               <span
                 class="gp-chip shrink-0"
                 data-kind="label"

@@ -1307,6 +1307,11 @@ impl CampaignNodeLauncher for MaviCampaignLauncher {
             None,
             &req.consent,
             req.role == NodeRole::Author,
+        )
+        .one_of_run(
+            crate::engine::agent_bus::run_siblings::RunSiblings::Campaign(req.campaign_id.clone()),
+            &req.node_id,
+            &req.prompt,
         );
         let session = match self.mavi.start_with_options(start, emit, None, None) {
             Ok(summary) => summary.id,

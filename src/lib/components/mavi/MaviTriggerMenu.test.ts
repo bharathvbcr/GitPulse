@@ -306,3 +306,49 @@ describe("keyboard focus in Mavi's portalled dialogs", () => {
     expect(source.match(/openPopover = null;\s*restoreFocusTo\(agentTriggerEl\);/g)).toHaveLength(3);
   });
 });
+
+describe("MaviTriggerMenu grouped sections and origin badges", () => {
+  it("renders Built-in Actions, Project Commands, and Skills sections with origin badges", async () => {
+    const { filterSlashCommands, orderSlashCommandsForMenu } = await import("../../mavi/composerTriggers");
+    const agentItems = agentSlashCommands(
+      [
+        { name: "deploy", description: "Deploy to prod", skill: false, source: "repo" },
+        { name: "review-pr", description: "Review PR", skill: true, source: "user" },
+      ],
+      {
+        slashCommands: ["deploy"],
+        skills: ["playwright:browse"],
+        plugins: [{ name: "playwright", source: null, version: null }],
+      },
+    );
+    const commands = orderSlashCommandsForMenu(
+      filterSlashCommands("", { inThread: true, working: false }, agentItems),
+    );
+    const html = render(MaviTriggerMenu, {
+      props: {
+        listboxId: "menu",
+        trigger: { kind: "/", query: "", start: 0, end: 1 },
+        commands,
+        files: [],
+        agentModels: [],
+        selectedIndex: 0,
+        onSelectCommand: vi.fn(),
+        onSelectFile: vi.fn(),
+        onSelectAgentModel: vi.fn(),
+        onHoverIndex: vi.fn(),
+        onClose: vi.fn(),
+      },
+    }).body;
+
+    expect(html).toContain('data-testid="mavi-trigger-group-actions"');
+    expect(html).toContain("Built-in Actions");
+    expect(html).toContain('data-testid="mavi-trigger-group-commands"');
+    expect(html).toContain("Project Commands");
+    expect(html).toContain('data-testid="mavi-trigger-group-skills"');
+    expect(html).toContain("Skills");
+    expect(html).toContain("/mcp");
+    expect(html).toContain('data-origin="repo"');
+    expect(html).toContain('data-origin="user"');
+    expect(html).toContain('data-origin="plugin"');
+  });
+});

@@ -8,7 +8,7 @@ The three [comparison tables](#comparison-agent-workbenches) are drawn from the 
 
 Waylode (also called "Whale") is built for the agentic era. It gives the same information and the same tools to the people and to the agents doing the work.
 
-Most agent apps are organised around a chat transcript: one agent, one conversation, and you scroll to find out what happened. Waylode is organised around the work itself: repositories, worktrees, tasks, sessions, code and machine load. It shows that state to you in the UI, and to your agents through the same facts over MCP (110 tools: 97 `waylode_*` and 13 `devmap_*`, or 97 with `WAYLODE_MCP_NO_DEVMAP=1`, plus 4 prompts and 12 resources: 10 facets, a manifest and a health document; beta.1 ships 66 tools under `gitpulse_*` names). Git-backed reads work in any MCP client for repositories you have trusted or whose own Git setup runs nothing (beta.1: only repositories you trusted in the desktop app); the MCP binary ships inside the app. Five of them, `waylode_thread_*`, are listed only once delegation by agents is turned on, which is off by default.
+Most agent apps are organised around a chat transcript: one agent, one conversation, and you scroll to find out what happened. Waylode is organised around the work itself: repositories, worktrees, tasks, sessions, code and machine load. It shows that state to you in the UI, and to your agents through the same facts over MCP (112 tools: 99 `waylode_*` and 13 `devmap_*`, or 99 with `WAYLODE_MCP_NO_DEVMAP=1`, plus 4 prompts and 12 resources: 10 facets, a manifest and a health document; beta.1 ships 66 tools under `gitpulse_*` names). Git-backed reads work in any MCP client for repositories you have trusted or whose own Git setup runs nothing (beta.1: only repositories you trusted in the desktop app); the MCP binary ships inside the app. Five of them, `waylode_thread_*`, are listed only once delegation by agents is turned on, which is off by default.
 
 | Chat-centred agent apps | Waylode |
 |---|---|
@@ -125,7 +125,7 @@ On speed, Waylode is behind. We measured it on Linux against Sublime Merge and l
 |  | Search the repository | ✅ | ✅ | ✅ | ✅ | ✅ | ? | ? | ? | ✅ |
 |  | Edit files | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ? | ✅ |
 |  | Serves its data over MCP | ✅ | ✅ | ? | ✅ | ? | ? | ? | ✅ | ◐ |
-| **Accessibility and keyboard** | Screen reader support | ◐ | ✅ | ? | ? | ? | ? | ? | ? | ✅ |
+| **Accessibility and keyboard** | Screen reader support | ◐† | ✅ | ? | ? | ? | ? | ? | ? | ✅ |
 |  | Rebind shortcuts | ◐† | ✅ | ✅ | ✅ | ✅ | ? | ✅ | ◐ | ✅ |
 | **Platforms and moving in** | macOS | ◐ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ |
 |  | Windows | ❌ | ✅ | ✅ | ❌ | ✅ | ✅ | ✅ | ✅ | ✅ |
@@ -171,7 +171,7 @@ On speed, Waylode is behind. We measured it on Linux against Sublime Merge and l
 |  | Scroll frame rate | ◐ | ? | ? | ? | ✅ | ? | ✅ |
 |  | Status refresh | ◐ | ? | ? | ? | ✅ | ? | ◐ |
 |  | Memory | ◐ | ? | ? | ? | ◐ | ? | ✅ |
-| **Accessibility and keyboard** | Screen reader support | ◐ | ? | ? | ? | ? | ✅ | ? |
+| **Accessibility and keyboard** | Screen reader support | ◐† | ? | ? | ? | ? | ✅ | ? |
 |  | Rebind shortcuts | ◐† | ? | ◐ | ? | ✅ | ? | ✅ |
 | **Platforms and moving in** | macOS | ◐ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ |
 |  | Windows | ❌ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ |
@@ -229,7 +229,7 @@ On speed, Waylode is behind. We measured it on Linux against Sublime Merge and l
 |  | Search the repository | ✅ | ✅ | ✅ |
 |  | Edit files | ✅ | ✅ | ✅ |
 |  | Serves its data over MCP | ✅ | ? | ? |
-| **Accessibility and keyboard** | Screen reader support | ◐ | ✅ | ✅ |
+| **Accessibility and keyboard** | Screen reader support | ◐† | ✅ | ✅ |
 |  | Rebind shortcuts | ◐† | ✅ | ✅ |
 | **Platforms and moving in** | macOS | ◐ | ✅ | ✅ |
 |  | Windows | ❌ | ✅ | ✅ |

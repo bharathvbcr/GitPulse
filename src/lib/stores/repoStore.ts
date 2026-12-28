@@ -11,6 +11,7 @@ import { interfaceStore } from "./interfaceStore";
 import { applyFeatureClamp } from "../features/clamp";
 import { featureStore } from "../features/featureStore";
 import { formatErrorRaw } from "../ui/formatError";
+import { announcePolite } from "../ui/announcer";
 import { describeError, mirrorUserFacingError } from "../ui/copy/describeFailure";
 import { diagnostics } from "../diagnostics/diagnostics";
 import { harnessStore, type Guarded } from "./harnessStore";
@@ -915,7 +916,10 @@ export function createRepoStore(deps: RepoStoreDeps = {}) {
         (path) => invokeFn("cmd_change_index", { repoPath: path, filePaths, action: kind }),
         { session, trackActivity: false, ...WORKTREE_ONLY },
       );
-      if (!outcome.ok) {
+      if (outcome.ok) {
+        const verb = kind === "stage" ? "Staged" : "Unstaged";
+        announcePolite(`${verb} ${files.length} ${files.length === 1 ? "file" : "files"}`);
+      } else {
         await refresh(session.path, "status");
         applyToSession(session.id, session.generation, {
           error: outcome.error ?? "Index update failed",
@@ -970,13 +974,16 @@ export function createRepoStore(deps: RepoStoreDeps = {}) {
       flushPersist(true);
     },
     ...viewNav,
-    stageFile: async (filePath: string) =>
-      runMutating(
+    stageFile: async (filePath: string) => {
+      const outcome = await runMutating(
         "stage",
         filePath,
         (path) => invokeFn("cmd_stage_file", { repoPath: path, filePath }),
         WORKTREE_ONLY,
-      ),
+      );
+      if (outcome.ok) announcePolite(`Staged ${filePath}`);
+      return outcome;
+    },
     unstageFile: async (filePath: string) => {
       const session = activeSession();
       if (!session) return { ok: false, error: "No active repository" };
@@ -984,7 +991,7 @@ export function createRepoStore(deps: RepoStoreDeps = {}) {
         (entry) => entry.path === filePath && entry.is_staged,
       );
       const filePaths = file ? indexSelectionPaths([file], "unstage") : [filePath];
-      return runMutating(
+      const outcome = await runMutating(
         "unstage",
         filePath,
         (path) =>
@@ -993,6 +1000,8 @@ export function createRepoStore(deps: RepoStoreDeps = {}) {
             : invokeFn("cmd_unstage_file", { repoPath: path, filePath }),
         { session, ...WORKTREE_ONLY },
       );
+      if (outcome.ok) announcePolite(`Unstaged ${filePath}`);
+      return outcome;
     },
     stageSelectivePatch: async (filePatch: FilePatch, isStaging: boolean, indexId: string) => {
       if (isStaging) {
@@ -1155,7 +1164,7 @@ export function createRepoStore(deps: RepoStoreDeps = {}) {
             : amend
               ? "amend (--no-edit)"
               : "";
-      return runMutating("commit", label, (path) =>
+      const outcome = await runMutating("commit", label, (path) =>
         invokeFn("cmd_commit", {
           repoPath: path,
           message,
@@ -1168,6 +1177,10 @@ export function createRepoStore(deps: RepoStoreDeps = {}) {
           ...commitOptionArgs(options),
         }),
       );
+      if (outcome.ok) {
+        announcePolite(label ? `Committed: ${label}` : "Commit created");
+      }
+      return outcome;
     },
     quickCommit: async (
       message: string,
@@ -1175,8 +1188,9 @@ export function createRepoStore(deps: RepoStoreDeps = {}) {
       noVerify: boolean = false,
       sessionContext?: CommitSessionContext | null,
       options?: CommitOptions | null,
-    ) =>
-      runMutating("commit", message.split("\n")[0].slice(0, 80), (path) =>
+    ) => {
+      const label = message.split("\n")[0].slice(0, 80);
+      const outcome = await runMutating("commit", label, (path) =>
         invokeFn("cmd_quick_commit", {
           repoPath: path,
           message,
@@ -1185,7 +1199,12 @@ export function createRepoStore(deps: RepoStoreDeps = {}) {
           ...(sessionContext ? { sessionContext } : {}),
           ...commitOptionArgs(options),
         }),
-      ),
+      );
+      if (outcome.ok) {
+        announcePolite(label ? `Committed: ${label}` : "Commit created");
+      }
+      return outcome;
+    },
     checkoutBranch: async (branchName: string) =>
       runMutating("checkout", branchName, (path) =>
         invokeFn("cmd_checkout_branch", { repoPath: path, branchName }),

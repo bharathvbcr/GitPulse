@@ -13,6 +13,25 @@ released version needs a heading of the form `## [x.y.z] - YYYY-MM-DD` (or
 
 ### Added
 
+- **Screen reader mode.** **Settings → Terminal → Screen reader mode** is Auto, On or
+  Off, and replaces **Terminal screen reader support**. Auto, the default, turns the
+  accessible terminal tree on while VoiceOver runs. Plain shells then also get a
+  command field that a screen reader can review and edit. Staging, committing and
+  saving a conflict resolution are announced. See
+  [Terminal](docs/TERMINAL.md#screen-reader-support).
+- **Allow matching requests in a Mavi thread.** A permission request can offer
+  **Allow matching in session**, with the rule it would save: one build, test or
+  read-only Git command, or one editing tool in one folder. No rule exists until you
+  choose it. Waylode still checks each matching request, asks you when a check has
+  anything to say, and drops the rules when the thread ends. **Rules** in the
+  thread's header lists and revokes them. Not over SSH.
+- **MCP servers and plugins in Mavi.** `/mcp` opens a panel with the servers a Claude
+  Code thread reported, their status and errors, and the ones the repository declares.
+  **Settings → Agents → Reconnect MCP servers from Mavi**, off by default, lets it
+  reconnect a server or reload plugins in the running agent.
+- **Your own commands in Mavi's `/` menu.** The menu is now grouped and says where each
+  entry comes from. **Settings → Agents → List your own commands and skills in Mavi**,
+  off by default, adds the ones in your home folder's `.claude`.
 - **Stop agents at your spend caps.** The spend circuit breakers only turned an
   indicator red. **Settings → Agents → Stop agents at these caps**, off by default,
   now refuses new agent runs and follow-ups, and an agent's commands and file edits,
@@ -21,9 +40,27 @@ released version needs a heading of the form `## [x.y.z] - YYYY-MM-DD` (or
   usage read so far. While it is on, Waylode reads the usage once a minute, also with
   its window hidden. The caps can also be changed with no repository open. While it
   is on, Manvi is also given the caps for its own Claude calls.
+- **Plan parallel lanes before starting them.** Two read-only agent tools,
+  `waylode_launch_preflight` and `waylode_plan_wave_batch` (`preflight` and
+  `plan-wave` in the `waylode-worktree` command), check a planned launch against the
+  other lanes and sort up to 20 tasks into waves that do not touch the same files.
+  Creating a worktree makes the same check for the files, symbols or task it is given
+  and reports the finding. It refuses on a finding only when asked to, with
+  `require_preflight` or `--require-preflight`.
+- **Check races, campaigns and Codex threads.** **Settings → Agents → Check races,
+  campaigns and Codex threads against other agents' work**, off by default, holds
+  them to the checks a Claude thread has. A race or campaign agent does not start
+  while someone else holds the files its prompt names, and its conflicting edits are
+  refused. A Codex thread in Mavi says when an edit it asks about is claimed.
 - **Agents that start agents.** Waylode tells you when an agent starts another one,
   by kickoff or in a terminal, that may do more than it can. **Settings → Agents →
   Hold agents that agents start to the same permissions**, off by default, refuses it.
+- **Import in four steps.** **Settings → Workspace & MCP Importer** now goes through
+  sources, repositories, MCP servers and a receipt. Tower, Fork, Conductor and T3 Code
+  are new sources; Waylode reads them only when you pick one, and their import has not
+  been tried on real files yet. MCP definitions you select are only stored in
+  `tools.json`: Waylode does not start them or pass them to an agent. Values that look
+  like credentials are masked in the preview and refused when saving.
 - **Limits on agents that agents start.** **Settings → Agents → Limit how many agents
   agents can start**, off by default, limits kickoffs to 6 a minute, 8 for one task and
   2 levels deep, and automatic verification to 3 checks for one card.
@@ -35,9 +72,39 @@ released version needs a heading of the form `## [x.y.z] - YYYY-MM-DD` (or
   off by default, lets Waylode's Cursor plugin judge each shell command and refuse it
   or ask you. Update the plugin from **Connect your agent** after you turn it on.
   The same page now lists which agents have the command check, as their files say.
+- **Block commands of your own choosing.** **Settings → Agents → Command deny rules**,
+  empty at first, holds commands Waylode refuses wherever its command check runs, in
+  every permission mode. A rule matches a command's text, so it helps against mistakes
+  and is not a security boundary. If the rules cannot be read, Waylode says so.
+- **A Mavi thread refused under memory pressure can be tried again.** The refusal now
+  offers **Try again** and **Admit anyway**, which asks you in a system dialog.
+- **File overlaps on agent tabs.** Antigravity, Gemini CLI and OpenCode tabs, whose
+  agents have no check before an edit, show when another agent holds the same files.
+- **The session on commits from agent terminals.** **Settings → Agents → Record the
+  session on commits from agent terminals**, off by default, gives each commit an agent
+  makes in one of Waylode's terminals a local git note naming the session. The commit
+  and its message are not changed.
+- **Provenance notes shared with your team.** `wl provenance sync` fetches, merges and
+  pushes Waylode's session and verification notes. `wl provenance config --notes-sync
+  true`, off by default, does it with each fetch and branch push of that repository.
+  Notes are scanned for secrets before they are sent, and local transcript paths are
+  left out.
+- **Find conversations you started outside Waylode.** **Settings → Agents → Index
+  saved agent conversations**, off by default, lists the Claude Code and Codex
+  conversations saved for the open repository in Mavi, and searches them with the
+  thread filter. They are read when you open the list, and a redacted copy is kept in
+  a private file that **Delete index**, or turning the setting off, deletes. Opening
+  one starts no agent. Mavi's list also keeps up to 500 threads instead of 60.
 - **CI news for Mavi threads.** **Settings → Agents → Tell me when CI finishes on a
   Mavi thread's branch**, off by default, notifies you when a GitHub Actions run
   settles on a recent thread's `mavi/` branch. It asks GitHub through `gh`.
+- **Settings sync through a folder you choose.** Pick the same folder on each computer
+  in **Settings → Profiles & Sync**, such as one your sync app keeps or a dotfiles
+  repository, and appearance, layout, features and shortcuts stay in step. There is no
+  account and no server. A setting changed on two computers is shown for you to choose,
+  never overwritten. Shortcuts, and features the folder would turn back on, always ask
+  first. Secrets, trust and approvals are never in the file. See
+  [Customization](docs/CUSTOMIZATION.md#sync-settings-through-a-folder).
 - **A Mavi thread can hand work to other Mavi threads.** Once you allow it, its agent
   starts them with `waylode_thread_delegate`, each in a worktree of its own and with
   no more permission than its parent, or has one review what another finished. Results come back to the parent as messages, and only you answer a
@@ -566,6 +633,9 @@ released version needs a heading of the form `## [x.y.z] - YYYY-MM-DD` (or
   its log folder, it made one that belonged to root, and the app could not write
   there. Run as root among another user's files, Waylode now keeps no log file and
   no crash record.
+- **Deleted worktree folders no longer block a launch.** A worktree whose folder was
+  deleted, and that is not locked, no longer counts as one the launch check and the
+  collision radar could not read.
 - **A Mavi agent you stopped could be shown as failed.** If it ended while the
   stop was still under way, its exit was not yet known to be yours.
 - **`install.sh` no longer names a winget package that does not exist.** On Windows it

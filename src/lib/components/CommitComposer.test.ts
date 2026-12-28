@@ -45,7 +45,12 @@ describe("CommitComposer", () => {
     // renders can't show a clash; assert the id is derived, not a literal.
     expect(source).toContain("const instanceId = $props.id();");
     expect(source).toContain("`${instanceId}-commit-message-keys`");
-    expect(source).toContain("aria-describedby={keysId}");
+    // The chords describe the box in every state; an amend note only joins them.
+    expect(source).toContain("aria-describedby={describedBy}");
+    const start = source.indexOf("const describedBy = $derived(");
+    const branches = source.slice(start, source.indexOf("\n  );", start)).match(/^\s+[?:] [`k].*$/gm) ?? [];
+    expect(branches).toHaveLength(3);
+    for (const branch of branches) expect(branch).toMatch(/(?:\$\{keysId\} |: keysId,)/);
     expect(source).toContain("<span id={keysId}");
     expect(source).not.toContain('id="commit-message-keys"');
     expect(source).not.toContain('aria-describedby="commit-message-keys"');
@@ -56,6 +61,9 @@ describe("CommitComposer", () => {
     expect(ai.slice(0, ai.indexOf("{/if}"))).toContain('<div role="alert"');
     const commit = source.slice(source.indexOf("{:else if commitError}"));
     expect(commit.slice(0, commit.indexOf("{:else if lastVerdict}"))).not.toContain("role=");
+    // The secret scan's refusal is a commit error too, so the toast already says it.
+    const refusal = source.slice(source.indexOf("<div data-secret-scan-blocked"));
+    expect(refusal.slice(0, refusal.indexOf(">"))).not.toContain("role=");
   });
 
   it("returns focus to the message box when the identity prompt goes away", () => {

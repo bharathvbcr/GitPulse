@@ -58,6 +58,18 @@ Open **Mavi** in the header (⌥⌘4 on macOS, Ctrl+Shift+4 elsewhere).
   repository's `.claude` folder, and what the running agent said it has. They
   are only read and listed; picking one types its name, and nothing runs until
   you send. For a thread on an SSH host the list is what its agent named.
+  Commands the agent says need a terminal of their own are left out. **Settings →
+  Agents → List your own commands and skills in Mavi**, off by default, adds the
+  ones in your home folder's `.claude`.
+- **The MCP panel** (`/mcp`, for Claude Code threads): the MCP servers the agent
+  reported with their status, and the ones the repository's `.mcp.json` declares.
+  Those are only listed: the agent decides whether one may run. The header shows
+  **MCP** when a server failed or needs you to sign in. **Settings → Agents →
+  Reconnect MCP servers from Mavi**, off by default, lets the panel reconnect a
+  server or reload the plugins, which starts their programs. The host checks that
+  setting and, for a local thread, that the repository is still trusted; it
+  reconnects only a server the agent reported and that is not turned off. If the
+  agent cannot do it, the panel offers to restart the agent between turns.
 - **Threads & spawned child terminal tabs**: Threads can be renamed in place (the pencil, or a double-click on the
   title). Local threads pass `threadKey` on start, setting `WAYLODE_ORCHESTRATE_CALLER` (and legacy `GITPULSE_ORCHESTRATE_CALLER`) to `ext-mavi-<uuid>` so `waylode-mcp` and `waylode-hook` keep stable ownership across resumed turns and render live spawned terminal tabs as cards inside the thread (`MaviChildTabs.svelte`, `mavi-child-state` events including `needs_input`, `cleared`, `done`, and `ended`). Removing/forgetting a thread asks first, says that its agent ends, gives the
   conversation id that still resumes it in a terminal, and invokes `cmd_mavi_close_thread_children({ threadKey })` to stop unprotected child terminals owned by that thread while skipping and counting protected tabs.
@@ -105,6 +117,15 @@ start an Auto thread.
 When Codex asks to run a command or change a file, you answer in the thread. Mavi
 does not show any other kind of request from it: a thread waiting on one stays at
 Working until you stop it.
+
+**Settings → Agents → Check races, campaigns and Codex threads against other
+agents' work** is off by default. With it on, a Codex thread tells you when an edit
+it asks about is claimed by another agent, or could not be checked, and its pushes
+pass the check a Codex terminal's pass. Codex asks only about edits its sandbox does
+not allow by itself, so most edits in the worktree are not announced this way. The
+agents of races and campaigns are checked before they start, and what nobody can
+answer for them is refused. Agents of the same race or campaign do not count against
+each other.
 
 An ACP agent applies its own rules for when to ask. Waylode runs its process at
 your isolation level, and refuses to start it if it cannot.
@@ -310,9 +331,31 @@ are read with the bounds and redaction above (`cmd_mavi_search_messages`). Only
 your prompts and the agent's answers are searched, not tool output or thinking.
 A search shows the three newest matches of a thread, stops after five seconds or
 128 MiB, and says so when it stopped early. It keeps no index and writes
-nothing. Threads on SSH hosts, and Codex or ACP threads that are not loaded, are
+nothing; the index below is a separate choice. Threads on SSH hosts, and Codex or ACP threads that are not loaded, are
 counted as not searched. Choosing a match opens the thread with its find field
 on the same words.
+
+**Saved sessions.** **Settings → Agents → Index saved agent conversations**, off
+by default, adds a list of the Claude Code and Codex conversations saved for the
+open repository, those you started in a terminal included. They are read when you
+open the list, never at start or while you type: Claude Code's from `~/.claude`
+(or `CLAUDE_CONFIG_DIR`; other account folders are left out) and Codex's from its
+sessions folder, where the first line of each file is read to tell which
+repository it is of. Waylode keeps a redacted copy of your prompts and the
+agents' answers, up to 512 KB a conversation, in
+`mavi-transcript-index.sqlite` in its state folder, which only you can read. A
+pass stops after 30 seconds and says when there is more. The thread filter's
+**Search messages** then also finds conversations in that copy, as it was when you
+last opened the list. The host refuses both commands
+(`cmd_mavi_discover_sessions`, `cmd_mavi_search_sessions`) while the setting is
+off. Turning it off in Settings, or **Delete index**, deletes the copy. If you turn
+it off by editing `tools.json` yourself, the copy stays, unread, until you press
+**Delete index**.
+
+Opening a saved session makes it a stopped thread and starts no agent; **Resume**
+does, in **Ask first**. Codex's earlier turns are not shown. End the conversation
+where it ran before you resume it: Waylode refuses while one of its own Claude Code
+tabs runs it, but does not see a terminal outside Waylode.
 
 A transcript shared into another thread, or given to the work summary, is cut
 at 24,000 characters. A longer one keeps its first message and its newest
@@ -485,7 +528,8 @@ Mavi view (Svelte)                       Rust host (src-tauri/src/mavi)
   (`cmd_mavi_events`) and then follows live.
 - **Slimming and redaction.** Before a line reaches the page or the ring, the
   host drops what the page never reads (the 35 KB tool catalogue `init`
-  repeats every turn, but for the names of its commands and skills, an edit's whole `originalFile`, a Read's duplicate
+  repeats every turn, but for the names of its commands, skills and plugins and the names, status and
+  errors of its MCP servers, sent again only when they change; how a server is started; an edit's whole `originalFile`, a Read's duplicate
   content), cuts tool output at 32 KiB, and redacts credential shapes with the
   same detector the commit leak scan uses.
 - **Status without replay.** The host keeps a summary per thread (phase,
@@ -520,12 +564,23 @@ Mavi view (Svelte)                       Rust host (src-tauri/src/mavi)
   reports counts too. An SSH thread is held only to the per-session cap, by that
   cost, and says that the daily cap isn't checked. A Codex or ACP agent may report
   no cost.
-- **Answers are the host's.** The page sends a request id and allow or deny.
-  The host echoes back the input the agent proposed, from the request it
-  received, so what was shown is what runs. There is no "allow for the session":
-  the rule Claude Code suggests with a request can raise the whole session's mode
-  (an Edit suggests `acceptEdits`), and that choice belongs to the thread's
-  mode.
+- **Answers are the host's.** The page sends a request id and an answer: allow,
+  allow matching requests in this session, or deny. The host echoes back the
+  input the agent proposed, from the request it received, so what was shown is
+  what runs. The rule Claude Code suggests with a request is never used: it can
+  be wider than the call or raise the whole session's mode (an Edit suggests
+  `acceptEdits`), and that choice belongs to the thread's mode.
+- **Session rules.** **Allow matching in session** on a request saves the rule
+  shown there (`mavi/allowlist.rs`): a build, test or read-only Git command, or a
+  script the project names, with ordinary options; or one editing tool in one
+  folder. There are none until you choose one, they are kept in memory, and they
+  end with the thread. **Rules** in the thread's header lists and revokes them. A
+  request a rule matches still goes through Waylode's own checks, for every
+  agent, and the rule answers only what they pass; otherwise you are asked, as you
+  are when Claude Code asks because of a rule, a hook or a safety check, or when
+  Codex gives a reason with a command. Rules
+  leave out compound commands, other folders, links and dot files, and do not
+  apply in **Plan only** or over SSH.
 - **Files other agents hold.** A local Claude thread runs the same collision
   guard as an agent terminal before each file edit. When another worktree holds
   the file, **Plan only**, **Ask first** and **Edit files** ask you in the thread.

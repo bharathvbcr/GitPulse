@@ -277,8 +277,23 @@
         deny_read: [], deny_write: [], writable_roots: [], allow_devcontainer: false, break_glass_devcontainer: false,
       };
       window.__gpPolicy = { state: new URL(location.href).searchParams.get("policy") ?? "unmanaged" };
+      // settings_folder.rs: a folder whose file another computer already wrote.
+      const sync = { folder: null, base: null, text: JSON.stringify({ schema: "waylode-settings/1", settings: { density: "spacious", tabWidth: 2 } }) };
+      window.__gpSync = sync;
+      const settingsSync = (cmd, args) => {
+        const status = () => ({ folder: sync.folder, base: sync.base, computer: "here", problem: null,
+          text: sync.folder && sync.text, revision: sync.folder && sync.text });
+        if (cmd === "cmd_settings_folder_choose") sync.folder = "/home/dev/Sync/waylode";
+        if (cmd === "cmd_settings_folder_stop") sync.folder = sync.base = null;
+        if (cmd !== "cmd_settings_folder_commit") return status();
+        if (args.revision !== sync.text) return { stale: true, status: status() };
+        if (args.text !== null) sync.text = args.text;
+        sync.base = args.base;
+        return { stale: false, status: status() };
+      };
       window.__TAURI_INTERNALS__ = {
         invoke: async (cmd, args) => {
+          if (cmd.startsWith("cmd_settings_folder_")) return settingsSync(cmd, args);
           if (cmd === "cmd_agent_defaults") return agentView();
           if (cmd === "cmd_agent_models") {
             window.__gpModelCalls.push({ ...args });
@@ -1337,9 +1352,45 @@
           check("a search for one Terminal card shows only that card", !panel("terminal").hidden
             && [...panel("terminal").querySelectorAll("[data-setting]")].filter((el) => !el.hidden).map((el) => el.dataset.setting).join() === "terminal-input");
           await typeSearch("");
+          {
+            const srRow = panel("terminal").querySelector('[data-setting="terminal-input"]');
+            const srGroup = srRow?.querySelector('[aria-label="Screen reader mode"]');
+            const srBtn = (label) => [...(srGroup?.querySelectorAll("button") ?? [])].find((b) => b.textContent?.trim() === label);
+            const srAuto = srBtn("Auto");
+            const srOn = srBtn("On");
+            const srOff = srBtn("Off");
+            const srStatus = () => srRow?.querySelector('[data-testid="screen-reader-effective-status"]')?.textContent?.trim() ?? "";
+            check("Terminal exposes Screen reader mode with Auto, On, and Off options", Boolean(srGroup && srAuto && srOn && srOff));
+            srOn?.click();
+            await wait(60);
+            check("selecting Screen reader mode On updates interfaceStore and shows Active status", get(interfaceStore).screenReaderMode === "on" && srOn?.getAttribute("aria-pressed") === "true" && srStatus() === "Active", srStatus());
+            srOff?.click();
+            await wait(60);
+            check("selecting Screen reader mode Off updates interfaceStore and shows Inactive status", get(interfaceStore).screenReaderMode === "off" && srOff?.getAttribute("aria-pressed") === "true" && srStatus() === "Inactive", srStatus());
+            srAuto?.click();
+            await wait(60);
+            check("selecting Screen reader mode Auto restores automatic OS detection", get(interfaceStore).screenReaderMode === "auto" && srAuto?.getAttribute("aria-pressed") === "true");
+          }
           tab("profiles").click();
           await wait(400);
-          check("Profiles has a pill per card", pills().map((b) => b.textContent.trim()).join("|") === "Workspace presets|Export & import");
+          check("Profiles has a pill per card", pills().map((b) => b.textContent.trim()).join("|") === "Workspace presets|Sync through a folder|Export & import");
+          const syncCard = () => panel("profiles").querySelector('[data-setting="profiles-folder"] .gp-card');
+          const syncButton = (label) => [...(syncCard()?.querySelectorAll("button") ?? [])].find((b) => b.textContent.trim() === label);
+          const theirs = () => JSON.parse(window.__gpSync.text).settings;
+          await until(() => syncButton("Choose folder…"));
+          const [density, tabWidth] = [get(interfaceStore).density, get(interfaceStore).tabWidth];
+          syncButton("Choose folder…").click();
+          check("a folder that already has settings asks before either side changes", await until(() => syncCard().querySelectorAll("[data-conflict]").length === 2)
+            && get(interfaceStore).density === density && theirs().density === "spacious");
+          check("the settings folder card does not scroll sideways", syncCard().scrollWidth <= syncCard().clientWidth);
+          const inConflict = (key, label) => [...syncCard().querySelectorAll(`[data-conflict="${key}"] button`)].find((b) => b.textContent.trim() === label);
+          inConflict("density", "Use the folder's").click();
+          check("using the folder's value sets it here", await until(() => get(interfaceStore).density === "spacious" && !syncCard().querySelector('[data-conflict="density"]')));
+          inConflict("tabWidth", "Keep this computer's").click();
+          check("keeping this computer's value writes it to the file", await until(() => theirs().tabWidth === tabWidth && syncCard().textContent.includes("In step with the folder")));
+          syncButton("Stop syncing").click();
+          check("stopping leaves the file and the settings", await until(() => syncButton("Choose folder…")) && theirs().tabWidth === tabWidth && get(interfaceStore).density === "spacious");
+          interfaceStore.applySettingsPatch({ density });
           tab("agents").click();
           await wait(60);
           await wait(1500);

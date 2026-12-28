@@ -534,8 +534,17 @@ describe("annotated but unregistered commands", { timeout: 30_000 }, () => {
     // 631 with cmd_mavi_manvi_status (whether Manvi can run a thread, and on which model).
     // 634 with cmd_github_pr_commits, _pr_compare and _pr_file_content (a pull request's
     // commits, one commit range, and a file's text for context lines).
-    // 636 with cmd_auto_verify_status and cmd_auto_verify_save (automatic verification).
-    expect(found.size).toBe(636);
+    // 638 with cmd_settings_folder_* (settings kept in step through a folder).
+    // 640 with cmd_mavi_revoke_rule and cmd_mavi_clear_rules (a thread's session rules).
+    // 642 with cmd_mavi_mcp_action and cmd_mavi_mcp_context (the MCP panel of a Mavi thread).
+    // 643 with cmd_workspace_import_apply (batch repository validation and MCP import).
+    // 646 with cmd_mavi_discover_sessions, cmd_mavi_search_sessions and
+    // cmd_mavi_delete_session_index (the index of saved conversations, off by default).
+    // 648 with cmd_auto_verify_status and cmd_auto_verify_save (automatic verification).
+    expect(found.size).toBe(648);
+    expect(found.has("cmd_mavi_mcp_action")).toBe(true);
+    expect(found.has("cmd_mavi_mcp_context")).toBe(true);
+    expect(found.has("cmd_workspace_import_apply")).toBe(true);
     expect(found.has("cmd_set_task_planned_symbols")).toBe(true);
     expect(found.has("cmd_list_conflict_proposals")).toBe(true);
     expect(found.has("cmd_worktree_merge_queue_plan")).toBe(true);
@@ -594,6 +603,9 @@ describe("annotated but unregistered commands", { timeout: 30_000 }, () => {
     expect(found.has("cmd_mavi_set_mode")).toBe(true);
     expect(found.has("cmd_mavi_set_model")).toBe(true);
     expect(found.has("cmd_mavi_summarize")).toBe(true);
+    expect(found.has("cmd_mavi_discover_sessions")).toBe(true);
+    expect(found.has("cmd_mavi_search_sessions")).toBe(true);
+    expect(found.has("cmd_mavi_delete_session_index")).toBe(true);
     expect(found.has("cmd_terminal_set_title")).toBe(true);
     for (const steward of ["status", "save", "set_repo", "run_now"]) {
       expect(found.has(`cmd_manvi_steward_${steward}`)).toBe(true);

@@ -12,22 +12,30 @@ import type { EffortLevel } from "../terminal/agentDefaults";
 import { readAnswerHandle } from "./answerHandle";
 import type { MessageSearchRequest } from "./messageSearch";
 import type {
+  MaviApprovalDecision,
   MaviAttachmentInfo,
   MaviAttachmentInput,
   MaviBackend,
   MaviConversationCheck,
+  MaviDiscoveredSessions,
+  MaviDiscoverSessionsRequest,
   MaviEntry,
   MaviEventPayload,
   MaviFileDiff,
   MaviHistory,
   MaviHistoryRequest,
   MaviManviStatus,
+  MaviMcpActionResult,
+  MaviMcpContext,
   MaviMessageSearch,
   MaviProbe,
   MaviProjectCommand,
   MaviReplay,
+  MaviSearchSessionsRequest,
+  MaviSessionSearchHit,
   MaviSummary,
   MaviWorkSummary,
+  SessionRule,
   SummarizeRequest,
 } from "./types";
 
@@ -95,10 +103,13 @@ export const maviClient = {
   inspectAttachments: (paths: readonly string[]) =>
     invoke<MaviAttachmentInfo[]>("cmd_mavi_inspect_attachments", { paths }),
   /** `handle` is an `answerHandle`, or a bare request id. */
-  answer: (id: string, handle: string, decision: "allow" | "deny", message?: string) => {
+  answer: (id: string, handle: string, decision: MaviApprovalDecision, message?: string) => {
     const { requestId, ask } = readAnswerHandle(handle);
     return invoke<void>("cmd_mavi_answer", { id, requestId, ask, decision, message: message ?? null });
   },
+  revokeRule: (id: string, ruleId: string) =>
+    invoke<SessionRule[]>("cmd_mavi_revoke_rule", { id, ruleId }),
+  clearRules: (id: string) => invoke<SessionRule[]>("cmd_mavi_clear_rules", { id }),
   setMode: (id: string, mode: MaviModeId, acknowledged = false) =>
     invoke<MaviSummary>("cmd_mavi_set_mode", { id, mode, acknowledged }),
   /** `null` is the agent's own default. */
@@ -119,7 +130,19 @@ export const maviClient = {
   conversationCheck: (repoPath: string, conversationId: string) =>
     invoke<MaviConversationCheck>("cmd_mavi_conversation_check", { repoPath, conversationId }),
   listCommands: (repoPath: string) => invoke<MaviProjectCommand[]>("cmd_mavi_list_commands", { repoPath }),
+  mcpAction: (id: string, action: "reconnect" | "reload_plugins", serverName?: string | null) =>
+    invoke<MaviMcpActionResult>("cmd_mavi_mcp_action", {
+      id,
+      action,
+      serverName: serverName ?? null,
+    }),
+  mcpContext: (repoPath: string | null) => invoke<MaviMcpContext>("cmd_mavi_mcp_context", { repoPath }),
   summarize: (request: SummarizeRequest) => invoke<MaviWorkSummary>("cmd_mavi_summarize", { request }),
+  discoverSessions: (request: MaviDiscoverSessionsRequest) =>
+    invoke<MaviDiscoveredSessions>("cmd_mavi_discover_sessions", { request }),
+  searchSessions: (request: MaviSearchSessionsRequest) =>
+    invoke<MaviSessionSearchHit[]>("cmd_mavi_search_sessions", { request }),
+  deleteSessionIndex: () => invoke<boolean>("cmd_mavi_delete_session_index"),
 };
 
 export function onMaviEvents(handler: (id: string, entries: MaviEntry[]) => void): Promise<UnlistenFn> {

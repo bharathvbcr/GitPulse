@@ -150,12 +150,42 @@ export interface MaviMessageSearch {
   readonly partial: boolean;
 }
 
-/** `MaviProjectCommand` in mavi/commands.rs: a command or skill the repository keeps for Claude Code. */
+/** `MaviProjectCommand` in mavi/commands.rs: a command or skill kept in the repository or, when turned on, the home folder. */
 export interface MaviProjectCommand {
   /** What is typed after the slash. */
   readonly name: string;
   readonly description: string;
   readonly skill: boolean;
+  /** Where it is kept: the repository or the home folder. Absent reads as "repo". */
+  readonly source?: "repo" | "user";
+}
+
+/** One installed plugin reported by Claude Code on `system/init`. */
+export interface MaviPluginInfo {
+  readonly name: string;
+  readonly source: string | null;
+  readonly version: string | null;
+}
+
+/** One workspace MCP server declared in `.mcp.json` or `mcp.json` (`mavi/mcp.rs`). */
+export interface MaviMcpWorkspaceServer {
+  readonly name: string;
+  readonly configFile: string;
+  readonly transport: string;
+}
+
+/** What the MCP panel shows beside the agent's own report (`cmd_mavi_mcp_context`). */
+export interface MaviMcpContext {
+  /** Whether reconnecting and reloading are turned on; the host checks again. */
+  readonly actionsAllowed: boolean;
+  readonly workspaceServers: readonly MaviMcpWorkspaceServer[];
+}
+
+/** Outcome of `cmd_mavi_mcp_action`. */
+export interface MaviMcpActionResult {
+  readonly ok: boolean;
+  readonly requiresRestart: boolean;
+  readonly message: string;
 }
 
 /** `MaviHistoryStatus` in mavi/mod.rs: whether a stopped thread's transcript could be read. */
@@ -198,6 +228,23 @@ export type ToolStatus = "running" | "ok" | "error" | "denied" | "interrupted";
 
 export type ApprovalState = "open" | "allowed" | "denied" | "void";
 
+export type MaviApprovalDecision = "allow" | "allow_session" | "deny";
+
+export type SessionRuleKind = "bash_prefix" | "path_prefix";
+
+/** Host-derived candidate session rule preview attached to an open permission request. */
+export interface SessionRulePreview {
+  readonly tool: string;
+  readonly kind: SessionRuleKind;
+  readonly pattern: string;
+  readonly label: string;
+}
+
+/** One active session-scoped allowlist rule on the host (`SessionRule` in allowlist.rs). */
+export interface SessionRule extends SessionRulePreview {
+  readonly id: string;
+}
+
 export type MaviAttachmentKind = "image" | "file" | "directory";
 
 export interface MaviAttachmentInput {
@@ -232,10 +279,15 @@ export interface MaviAttachmentDraft {
   readonly warning?: string | null;
 }
 
+/** One MCP server Claude Code reported on `system/init` or in a `mavi_mcp_update`. */
 export interface MaviMcpServer {
   readonly name: string;
-  /** The agent's own word: `connected`, `failed`, `needs-auth`, `pending`. */
+  /** The agent's own word: `connected`, `failed`, `needs-auth`, `pending`, `disabled`. */
   readonly status: string;
+  /** Where its definition came from, when the agent said. */
+  readonly source?: string;
+  /** Why it failed, redacted by the host. */
+  readonly error?: string;
 }
 
 export interface UserItem {
@@ -297,6 +349,14 @@ export interface ToolItem {
     hiddenBytes?: number;
     /** What Waylode's own checks said (Codex and ACP threads); absent until they answer. */
     policy?: { outcome: "passed" | "noted" | "refused"; text: string };
+    /** Host-derived candidate rule preview when eligible for session allowlisting. */
+    rulePreview?: SessionRulePreview;
+    /** How this approval was resolved when annotated by the host. */
+    source?: "manual" | "allow_session" | "session_rule";
+    /** Matched or recorded session rule id, if any. */
+    ruleId?: string;
+    /** Human-readable label of the matched or recorded session rule. */
+    ruleLabel?: string;
   } | null;
   /** Running in the background after its call returned. */
   background: boolean;
@@ -407,7 +467,9 @@ export interface ThreadState {
   agentVersion: string | null;
   /** Names Claude Code listed at its last turn, without the slash; the skills can be in both. */
   slashCommands: string[];
+  terminalSlashCommands: string[];
   skills: string[];
+  plugins: MaviPluginInfo[];
   /** The MCP servers Claude Code listed at its last turn. */
   mcpServers: MaviMcpServer[];
   /** The agent's one-line account of what it is doing now. */
@@ -423,6 +485,8 @@ export interface ThreadState {
   backgroundTasks: BackgroundTask[];
   /** The agent's plan, in its order; replaced whole. Empty when it keeps none. */
   plan: PlanStep[];
+  /** Active host-side session allowlist rules for this live thread. */
+  sessionRules: SessionRule[];
   /** The host's receive time of the line being applied; null when unknown. Read while applying only. */
   lineAt: number | null;
   turnFiles: Record<number, TurnFiles>;
@@ -460,4 +524,46 @@ export interface ThreadWorkSummary {
   readonly createdAt: number;
   readonly truncated?: boolean;
   readonly warnings?: readonly string[];
+}
+
+/** `MaviDiscoverSessionsRequest` in `src-tauri/src/mavi/transcript_index.rs`. */
+export interface MaviDiscoverSessionsRequest {
+  readonly repoPath: string;
+  readonly backend?: MaviBackend;
+  readonly limit?: number;
+  /** Read new and changed transcripts first; left out, only the index is asked. */
+  readonly refresh?: boolean;
+}
+
+/** `MaviSearchSessionsRequest` in `src-tauri/src/mavi/transcript_index.rs`. */
+export interface MaviSearchSessionsRequest {
+  readonly query: string;
+  readonly repoPath: string;
+  readonly backend?: MaviBackend;
+  readonly limit?: number;
+}
+
+/** `MaviDiscoveredSession` in `src-tauri/src/mavi/transcript_index.rs`. */
+export interface MaviDiscoveredSession {
+  readonly resumeId: string;
+  readonly backend: MaviBackend;
+  readonly repoRoot: string | null;
+  readonly title: string;
+  readonly sourcePath: string;
+  readonly updatedAtMs: number;
+  readonly turnCount: number;
+  readonly model: string | null;
+}
+
+/** `MaviDiscoveredSessions` in `src-tauri/src/mavi/transcript_index.rs`. */
+export interface MaviDiscoveredSessions {
+  readonly sessions: MaviDiscoveredSession[];
+  /** Not every transcript was read: there may be more. */
+  readonly partial: boolean;
+}
+
+/** `MaviSessionSearchHit` in `src-tauri/src/mavi/transcript_index.rs`. */
+export interface MaviSessionSearchHit extends MaviDiscoveredSession {
+  readonly snippet: string;
+  readonly score: number;
 }

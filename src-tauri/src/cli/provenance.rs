@@ -6,8 +6,14 @@
 //! Backs:
 //! - `wl provenance <commit> [--base <ref>] [--repo <path>] [--json]`
 //! - `wl provenance hydrate [--max-commits <n>] [--repo <path>] [--json]`
+//! - `wl provenance config [--trailers <true|false>] [--notes-sync <true|false>] [--repo <path>] [--json]`
+//! - `wl provenance sync [fetch|push] [--remote <name>] [--repo <path>] [--json]`
 //! - `wl landed <commit> [--base <ref>] [--repo <path>] [--json]`
 
+use crate::engine::git_writer::{
+    GitWriter, NotesSyncDirection, NotesSyncReport, ProvenanceConfig,
+    PROVENANCE_NOTES_SYNC_CONFIG_KEY, PROVENANCE_TRAILERS_CONFIG_KEY,
+};
 use crate::engine::provenance::{
     compute_freshness, hydrate_trailer_session_notes, landed, Landed, ProvenanceFreshness,
     TrailerHydrationReport,
@@ -24,27 +30,42 @@ use std::path::{Path, PathBuf};
 const EXIT_INCOMPLETE: i32 = 3;
 
 pub const PROVENANCE_USAGE: &str = "\
-wl provenance — Inspect commit verification freshness and agent attribution, or hydrate trailer notes
+wl provenance — Inspect commit verification freshness and agent attribution, configure provenance, or sync/hydrate notes
 
 USAGE:
     wl provenance <commit> [--base <ref>] [--repo <path>] [--json]
     wl provenance hydrate [--max-commits <n>] [--repo <path>] [--json]
+    wl provenance config [--trailers <true|false>] [--notes-sync <true|false>] [--repo <path>] [--json]
+    wl provenance sync [fetch|push] [--remote <name>] [--repo <path>] [--json]
 
 SUBCOMMANDS:
     hydrate    Materialize Waylode-Session commit trailers into local refs/notes/gitpulse/sessions
+    config     Inspect or update local waylode.provenanceTrailers and waylode.provenanceNotesSync
+    sync       Fetch, union-merge (cat_sort_uniq), and/or push refs/notes/gitpulse/* with a remote
 
 OPTIONS:
-    --base <ref>         Base branch ref to measure freshness against (default: repository default branch)
-    --max-commits <n>    Maximum number of trailer-bearing commits to scan during hydrate
-    --repo <path>        Repository path (defaults to current git checkout)
-    --json               Emit machine-readable JSON matching waylode_provenance
-    -h, --help           Print this help message
+    --base <ref>             Base branch ref to measure freshness against (default: repository default branch)
+    --max-commits <n>        Maximum number of trailer-bearing commits to scan during hydrate
+    --trailers <true|false>  Enable or disable waylode.provenanceTrailers (for `config`)
+    --notes-sync <true|false> Enable or disable waylode.provenanceNotesSync (for `config`)
+    --remote <name>          Remote name for `sync` (default: branch tracking remote or origin)
+    --repo <path>            Repository path (defaults to current git checkout)
+    --json                   Emit machine-readable JSON
+    -h, --help               Print this help message
+
+NOTES SYNC:
+    Off unless `--notes-sync true` is set or `sync` is run. When on, each fetch from and
+    each branch push to the repository's own remote (the branch's upstream, else origin)
+    also syncs the notes there. The push is a second `git push`, so a pre-push hook runs
+    again. Notes are scanned for secrets first, and local transcript paths are left out.
+    Fetched notes count like your own: anyone who can push notes to that remote can say
+    that a commit passed.
 
 EXIT STATUS:
-    0  the commit's provenance was read (it may still be unverified: see `verified`)
+    0  the command succeeded (for inspect, the commit may still be unverified: see `verified`)
     1  failure
     2  usage error, or the repository is not trusted
-    3  part of it could not be established; the reason is printed
+    3  part of the answer could not be established or notes sync degraded; the reason is printed
 ";
 
 pub const LANDED_USAGE: &str = "\
@@ -79,6 +100,18 @@ pub enum ProvenanceCommand {
         repo: Option<String>,
         json: bool,
     },
+    Config {
+        trailers: Option<bool>,
+        notes_sync: Option<bool>,
+        repo: Option<String>,
+        json: bool,
+    },
+    Sync {
+        direction: NotesSyncDirection,
+        remote: Option<String>,
+        repo: Option<String>,
+        json: bool,
+    },
     Help(&'static str),
 }
 
@@ -97,13 +130,16 @@ pub enum LandedCommand {
 pub fn parse_provenance(args: &[OsString]) -> Result<ProvenanceCommand, String> {
     if args.is_empty() {
         return Err(
-            "`wl provenance` requires a <commit> argument or `hydrate` subcommand (run `wl provenance --help`)"
+            "`wl provenance` requires a <commit> argument or `hydrate`/`config`/`sync` subcommand (run `wl provenance --help`)"
                 .to_string(),
         );
     }
 
-    if let Some("hydrate") = args.first().and_then(|a| a.to_str()) {
-        return parse_provenance_hydrate(&args[1..]);
+    match args.first().and_then(|a| a.to_str()) {
+        Some("hydrate") => return parse_provenance_hydrate(&args[1..]),
+        Some("config") => return parse_provenance_config(&args[1..]),
+        Some("sync") => return parse_provenance_sync(&args[1..]),
+        _ => {}
     }
 
     let mut commit: Option<String> = None;
@@ -232,6 +268,200 @@ fn parse_provenance_hydrate(args: &[OsString]) -> Result<ProvenanceCommand, Stri
 
     Ok(ProvenanceCommand::Hydrate {
         max_commits,
+        repo,
+        json,
+    })
+}
+
+fn parse_bool_flag(raw: &str, flag: &str) -> Result<bool, String> {
+    match raw.trim() {
+        "true" => Ok(true),
+        "false" => Ok(false),
+        other => Err(format!("`{flag}` must be `true` or `false`, got `{other}`")),
+    }
+}
+
+fn parse_provenance_config(args: &[OsString]) -> Result<ProvenanceCommand, String> {
+    let mut trailers: Option<bool> = None;
+    let mut notes_sync: Option<bool> = None;
+    let mut repo: Option<String> = None;
+    let mut json = false;
+    let mut positionals: Vec<&str> = Vec::new();
+    let mut i = 0usize;
+
+    while i < args.len() {
+        let arg = args[i]
+            .to_str()
+            .ok_or_else(|| "non-UTF-8 argument to `wl provenance config`".to_string())?;
+        match arg {
+            "-h" | "--help" => return Ok(ProvenanceCommand::Help(PROVENANCE_USAGE)),
+            "--json" => json = true,
+            "--trailers" => {
+                let val = args
+                    .get(i + 1)
+                    .and_then(|v| v.to_str())
+                    .ok_or_else(|| "`--trailers` requires `true` or `false`".to_string())?;
+                trailers = Some(parse_bool_flag(val, "--trailers")?);
+                i += 1;
+            }
+            _ if arg.starts_with("--trailers=") => {
+                let val = &arg["--trailers=".len()..];
+                trailers = Some(parse_bool_flag(val, "--trailers=")?);
+            }
+            "--notes-sync" => {
+                let val = args
+                    .get(i + 1)
+                    .and_then(|v| v.to_str())
+                    .ok_or_else(|| "`--notes-sync` requires `true` or `false`".to_string())?;
+                notes_sync = Some(parse_bool_flag(val, "--notes-sync")?);
+                i += 1;
+            }
+            _ if arg.starts_with("--notes-sync=") => {
+                let val = &arg["--notes-sync=".len()..];
+                notes_sync = Some(parse_bool_flag(val, "--notes-sync=")?);
+            }
+            "--repo" => {
+                let val = args
+                    .get(i + 1)
+                    .and_then(|v| v.to_str())
+                    .ok_or_else(|| "`--repo` requires a path argument".to_string())?;
+                if val.is_empty() {
+                    return Err("`--repo` requires a non-empty path".to_string());
+                }
+                repo = Some(val.to_string());
+                i += 1;
+            }
+            _ if arg.starts_with("--repo=") => {
+                let val = &arg["--repo=".len()..];
+                if val.is_empty() {
+                    return Err("`--repo=` requires a non-empty path".to_string());
+                }
+                repo = Some(val.to_string());
+            }
+            other if other.starts_with('-') => {
+                return Err(format!(
+                    "unknown option `{other}` for `wl provenance config`"
+                ));
+            }
+            other => positionals.push(other),
+        }
+        i += 1;
+    }
+
+    match positionals.as_slice() {
+        [] => {}
+        [key, val] => {
+            if key.eq_ignore_ascii_case(PROVENANCE_TRAILERS_CONFIG_KEY)
+                || key.eq_ignore_ascii_case("trailers")
+            {
+                trailers = Some(parse_bool_flag(val, key)?);
+            } else if key.eq_ignore_ascii_case(PROVENANCE_NOTES_SYNC_CONFIG_KEY)
+                || key.eq_ignore_ascii_case("notes-sync")
+                || key.eq_ignore_ascii_case("notes_sync")
+            {
+                notes_sync = Some(parse_bool_flag(val, key)?);
+            } else {
+                return Err(format!(
+                    "unknown provenance config key `{key}`; expected `{PROVENANCE_TRAILERS_CONFIG_KEY}` or `{PROVENANCE_NOTES_SYNC_CONFIG_KEY}`"
+                ));
+            }
+        }
+        _ => {
+            return Err(
+                "`wl provenance config` accepts optional `--trailers <true|false>` / `--notes-sync <true|false>` or `<key> <true|false>`"
+                    .to_string(),
+            );
+        }
+    }
+
+    Ok(ProvenanceCommand::Config {
+        trailers,
+        notes_sync,
+        repo,
+        json,
+    })
+}
+
+fn parse_provenance_sync(args: &[OsString]) -> Result<ProvenanceCommand, String> {
+    let mut direction: Option<NotesSyncDirection> = None;
+    let mut remote: Option<String> = None;
+    let mut repo: Option<String> = None;
+    let mut json = false;
+    let mut i = 0usize;
+
+    while i < args.len() {
+        let arg = args[i]
+            .to_str()
+            .ok_or_else(|| "non-UTF-8 argument to `wl provenance sync`".to_string())?;
+        match arg {
+            "-h" | "--help" => return Ok(ProvenanceCommand::Help(PROVENANCE_USAGE)),
+            "--json" => json = true,
+            "--remote" => {
+                let val = args
+                    .get(i + 1)
+                    .and_then(|v| v.to_str())
+                    .ok_or_else(|| "`--remote` requires a remote name".to_string())?;
+                if val.is_empty() {
+                    return Err("`--remote` requires a non-empty remote name".to_string());
+                }
+                remote = Some(val.to_string());
+                i += 1;
+            }
+            _ if arg.starts_with("--remote=") => {
+                let val = &arg["--remote=".len()..];
+                if val.is_empty() {
+                    return Err("`--remote=` requires a non-empty remote name".to_string());
+                }
+                remote = Some(val.to_string());
+            }
+            "--repo" => {
+                let val = args
+                    .get(i + 1)
+                    .and_then(|v| v.to_str())
+                    .ok_or_else(|| "`--repo` requires a path argument".to_string())?;
+                if val.is_empty() {
+                    return Err("`--repo` requires a non-empty path".to_string());
+                }
+                repo = Some(val.to_string());
+                i += 1;
+            }
+            _ if arg.starts_with("--repo=") => {
+                let val = &arg["--repo=".len()..];
+                if val.is_empty() {
+                    return Err("`--repo=` requires a non-empty path".to_string());
+                }
+                repo = Some(val.to_string());
+            }
+            "fetch" => {
+                if direction.is_some() {
+                    return Err(
+                        "`wl provenance sync` accepts at most one direction (`fetch` or `push`)"
+                            .to_string(),
+                    );
+                }
+                direction = Some(NotesSyncDirection::Fetch);
+            }
+            "push" => {
+                if direction.is_some() {
+                    return Err(
+                        "`wl provenance sync` accepts at most one direction (`fetch` or `push`)"
+                            .to_string(),
+                    );
+                }
+                direction = Some(NotesSyncDirection::Push);
+            }
+            other => {
+                return Err(format!(
+                    "unknown argument `{other}` for `wl provenance sync` (expected `fetch` or `push`)"
+                ));
+            }
+        }
+        i += 1;
+    }
+
+    Ok(ProvenanceCommand::Sync {
+        direction: direction.unwrap_or(NotesSyncDirection::Both),
+        remote,
         repo,
         json,
     })
@@ -449,6 +679,43 @@ fn write_hydration_human(r: &TrailerHydrationReport) {
     );
 }
 
+fn write_config_human(c: &ProvenanceConfig) {
+    let mut out = std::io::stdout().lock();
+    let _ = writeln!(
+        out,
+        "{PROVENANCE_TRAILERS_CONFIG_KEY}: {}",
+        c.provenance_trailers
+    );
+    let _ = writeln!(
+        out,
+        "{PROVENANCE_NOTES_SYNC_CONFIG_KEY}: {}",
+        c.provenance_notes_sync
+    );
+}
+
+fn write_sync_human(r: &NotesSyncReport) {
+    let mut out = std::io::stdout().lock();
+    let dir = match r.direction {
+        NotesSyncDirection::Fetch => "fetch",
+        NotesSyncDirection::Push => "push",
+        NotesSyncDirection::Both => "both",
+    };
+    let _ = writeln!(out, "remote: {}  direction: {dir}  ok: {}", r.remote, r.ok);
+    for entry in &r.refs {
+        let _ = writeln!(
+            out,
+            "  {}: fetched={} merged={} pushed={}",
+            entry.notes_ref, entry.fetched, entry.merged, entry.pushed
+        );
+        if let Some(ref w) = entry.warning {
+            let _ = writeln!(out, "    warning: {w}");
+        }
+    }
+    for w in &r.warnings {
+        let _ = writeln!(out, "warning: {w}");
+    }
+}
+
 fn write_landed_human(l: &Landed) {
     let mut out = std::io::stdout().lock();
     let _ = writeln!(out, "commit: {}", l.commit);
@@ -533,6 +800,117 @@ pub fn run_provenance(cmd: ProvenanceCommand) -> i32 {
                     let _ = writeln!(
                         std::io::stderr().lock(),
                         "wl provenance hydrate: {}",
+                        err.into_message()
+                    );
+                    code
+                }
+            }
+        }
+        ProvenanceCommand::Config {
+            trailers,
+            notes_sync,
+            repo,
+            json,
+        } => {
+            let repo_path = match resolve_repo_path(repo.as_deref()) {
+                Ok(p) => p,
+                Err(err) => {
+                    let _ = writeln!(std::io::stderr().lock(), "wl provenance config: {err}");
+                    return 2;
+                }
+            };
+            if let Some(enabled) = trailers {
+                let value = if enabled { "true" } else { "false" };
+                if let Err(err) = GitWriter::set_repo_config_value(
+                    &repo_path,
+                    PROVENANCE_TRAILERS_CONFIG_KEY,
+                    value,
+                ) {
+                    let code = match err.kind() {
+                        IpcErrorKind::RepositoryTrustRequired => 2,
+                        _ => 1,
+                    };
+                    let _ = writeln!(
+                        std::io::stderr().lock(),
+                        "wl provenance config: {}",
+                        err.into_message()
+                    );
+                    return code;
+                }
+            }
+            if let Some(enabled) = notes_sync {
+                let value = if enabled { "true" } else { "false" };
+                if let Err(err) = GitWriter::set_repo_config_value(
+                    &repo_path,
+                    PROVENANCE_NOTES_SYNC_CONFIG_KEY,
+                    value,
+                ) {
+                    let code = match err.kind() {
+                        IpcErrorKind::RepositoryTrustRequired => 2,
+                        _ => 1,
+                    };
+                    let _ = writeln!(
+                        std::io::stderr().lock(),
+                        "wl provenance config: {}",
+                        err.into_message()
+                    );
+                    return code;
+                }
+            }
+            match GitWriter::provenance_config(&repo_path) {
+                Ok(config) => {
+                    if json {
+                        write_json(&config)
+                    } else {
+                        write_config_human(&config);
+                        0
+                    }
+                }
+                Err(err) => {
+                    let code = match err.kind() {
+                        IpcErrorKind::RepositoryTrustRequired => 2,
+                        _ => 1,
+                    };
+                    let _ = writeln!(
+                        std::io::stderr().lock(),
+                        "wl provenance config: {}",
+                        err.into_message()
+                    );
+                    code
+                }
+            }
+        }
+        ProvenanceCommand::Sync {
+            direction,
+            remote,
+            repo,
+            json,
+        } => {
+            let repo_path = match resolve_repo_path(repo.as_deref()) {
+                Ok(p) => p,
+                Err(err) => {
+                    let _ = writeln!(std::io::stderr().lock(), "wl provenance sync: {err}");
+                    return 2;
+                }
+            };
+            match GitWriter::sync_provenance_notes(&repo_path, remote.as_deref(), direction) {
+                Ok(report) => {
+                    let exit = if report.ok { 0 } else { EXIT_INCOMPLETE };
+                    if json {
+                        write_json_exit(&report, exit)
+                    } else {
+                        write_sync_human(&report);
+                        exit
+                    }
+                }
+                Err(err) => {
+                    let code = match err.kind() {
+                        IpcErrorKind::RepositoryTrustRequired => 2,
+                        _ => 1,
+                    };
+                    let _ = writeln!(
+                        std::io::stderr().lock(),
+                        "wl provenance sync: {}",
                         err.into_message()
                     );
                     code
@@ -637,6 +1015,78 @@ mod tests {
         assert!(parse_provenance(&os(&["hydrate", "--max-commits", "0"])).is_err());
         assert!(parse_provenance(&os(&["hydrate", "--max-commits", "abc"])).is_err());
         assert!(parse_provenance(&os(&["hydrate", "--bogus"])).is_err());
+    }
+
+    #[test]
+    fn parses_provenance_config_flags() {
+        assert_eq!(
+            parse_provenance(&os(&["config", "--repo", "/tmp/r", "--json"])),
+            Ok(ProvenanceCommand::Config {
+                trailers: None,
+                notes_sync: None,
+                repo: Some("/tmp/r".into()),
+                json: true,
+            })
+        );
+        assert_eq!(
+            parse_provenance(&os(&[
+                "config",
+                "--trailers",
+                "true",
+                "--notes-sync=false",
+                "--repo=/tmp/r",
+            ])),
+            Ok(ProvenanceCommand::Config {
+                trailers: Some(true),
+                notes_sync: Some(false),
+                repo: Some("/tmp/r".into()),
+                json: false,
+            })
+        );
+        assert_eq!(
+            parse_provenance(&os(&["config", "waylode.provenanceNotesSync", "true"])),
+            Ok(ProvenanceCommand::Config {
+                trailers: None,
+                notes_sync: Some(true),
+                repo: None,
+                json: false,
+            })
+        );
+        assert!(parse_provenance(&os(&["config", "--trailers", "maybe"])).is_err());
+        assert!(parse_provenance(&os(&["config", "unknown.key", "true"])).is_err());
+    }
+
+    #[test]
+    fn parses_provenance_sync_flags() {
+        assert_eq!(
+            parse_provenance(&os(&["sync", "--repo", "/tmp/r", "--json"])),
+            Ok(ProvenanceCommand::Sync {
+                direction: NotesSyncDirection::Both,
+                remote: None,
+                repo: Some("/tmp/r".into()),
+                json: true,
+            })
+        );
+        assert_eq!(
+            parse_provenance(&os(&["sync", "fetch", "--remote", "upstream"])),
+            Ok(ProvenanceCommand::Sync {
+                direction: NotesSyncDirection::Fetch,
+                remote: Some("upstream".into()),
+                repo: None,
+                json: false,
+            })
+        );
+        assert_eq!(
+            parse_provenance(&os(&["sync", "push", "--remote=origin", "--repo=/tmp/r"])),
+            Ok(ProvenanceCommand::Sync {
+                direction: NotesSyncDirection::Push,
+                remote: Some("origin".into()),
+                repo: Some("/tmp/r".into()),
+                json: false,
+            })
+        );
+        assert!(parse_provenance(&os(&["sync", "fetch", "push"])).is_err());
+        assert!(parse_provenance(&os(&["sync", "bogus"])).is_err());
     }
 
     #[test]

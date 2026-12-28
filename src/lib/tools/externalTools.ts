@@ -166,14 +166,24 @@ export interface ToolConfigView {
     ci_watch?: { mavi_branches?: boolean };
     /** Whether Waylode's Cursor plugin judges shell commands; absent is off. */
     cursor_command_gate?: boolean;
+    /** Whether races, campaigns and Codex threads are checked against other agents' work; absent is off. */
+    launch_guard?: boolean;
     /** What agents may start on their own; absent is off. Read with `agentStarts`. */
     agent_starts?: AgentStartsBlock;
     /** Whether pull requests offer a review by Manvi; absent is off. */
     manvi_pr_review?: boolean;
     /** Whether a Mavi thread continues by itself after a usage limit; absent is off. */
     continue_after_usage_limit?: boolean;
+    /** Whether saved agent conversations are read into a searchable index; absent is off. */
+    mavi_conversation_index?: boolean;
     /** Whether Mavi offers threads that Manvi runs; absent is off. */
     mavi_manvi_threads?: boolean;
+    /** Whether a commit in an agent terminal gets a local session note; absent is off. */
+    agent_git_wrapper?: boolean;
+    /** Whether Mavi may reconnect MCP servers and reload plugins; absent is off. */
+    mavi_mcp_actions?: boolean;
+    /** Whether Mavi's `/` menu lists the home folder's commands and skills; absent is off. */
+    mavi_user_commands?: boolean;
     /** Which tool families agents are given; the page changes only `delegation`. */
     mcp?: { delegation?: boolean; [family: string]: boolean | undefined };
     land_queue?: {

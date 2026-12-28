@@ -159,6 +159,62 @@ impl CodexLaunchConfig {
             person_reviews: true,
         }
     }
+
+    /// Attaches environment overrides and session-scoped `GIT_CONFIG_*` entries
+    /// (such as `core.hooksPath` for `LocalPrePushGate`) onto `self.env`,
+    /// preserving any `GIT_CONFIG_*` entries already present.
+    pub fn apply_env_and_git_config(
+        &mut self,
+        env_overrides: &[(String, String)],
+        git_config_entries: &[(String, String)],
+    ) {
+        for (key, value) in env_overrides {
+            if let Some((_, existing)) = self.env.iter_mut().find(|(k, _)| k == key.as_str()) {
+                *existing = OsString::from(value);
+            } else {
+                self.env.push((OsString::from(key), OsString::from(value)));
+            }
+        }
+        if git_config_entries.is_empty() {
+            return;
+        }
+        let mut count: usize = self
+            .env
+            .iter()
+            .rev()
+            .find(|(k, _)| k == "GIT_CONFIG_COUNT")
+            .map(|(_, v)| v.clone())
+            // Inherited settings are numbered too, and stay.
+            .or_else(|| {
+                (!self
+                    .env_remove
+                    .iter()
+                    .any(|name| name == "GIT_CONFIG_COUNT"))
+                .then(|| std::env::var_os("GIT_CONFIG_COUNT"))
+                .flatten()
+            })
+            .and_then(|count| count.to_str()?.parse().ok())
+            .unwrap_or(0);
+        for (key, value) in git_config_entries {
+            self.env.push((
+                OsString::from(format!("GIT_CONFIG_KEY_{count}")),
+                OsString::from(key),
+            ));
+            self.env.push((
+                OsString::from(format!("GIT_CONFIG_VALUE_{count}")),
+                OsString::from(value),
+            ));
+            count += 1;
+        }
+        if let Some((_, existing)) = self.env.iter_mut().find(|(k, _)| k == "GIT_CONFIG_COUNT") {
+            *existing = OsString::from(count.to_string());
+        } else {
+            self.env.push((
+                OsString::from("GIT_CONFIG_COUNT"),
+                OsString::from(count.to_string()),
+            ));
+        }
+    }
 }
 
 /// Pending item-ID-bound approval request pushed by `codex app-server`.

@@ -141,6 +141,12 @@ export function isWatchScope(value: unknown): value is WatchScope {
   return value === "narrow" || value === "whole";
 }
 
+export type ScreenReaderMode = "auto" | "on" | "off";
+
+function isScreenReaderMode(value: unknown): value is ScreenReaderMode {
+  return value === "auto" || value === "on" || value === "off";
+}
+
 export interface InterfacePrefs extends AppearancePrefs {
   /**
    * Which accent tint the window wears. Applied as an inline `--c-accent`
@@ -403,17 +409,18 @@ export interface InterfacePrefs extends AppearancePrefs {
   terminalScrollback: number;
   terminalAgentScrollback: number;
   /**
-   * Builds xterm's accessibility tree — a row list plus a live region that
-   * announces new output — so VoiceOver and other assistive technology can
-   * read the terminal at all. Without it the grid is a canvas of glyphs with
-   * no accessible text behind it.
-   *
-   * Opt-in rather than always on because the tree is rebuilt as output
-   * arrives, which is a real cost on a session that prints continuously, and
-   * the web gives no reliable signal that a screen reader is running. It does
-   * NOT make the shell's current input line an editable accessible field:
-   * xterm's focused textarea stays empty by design, so tools that expand text
-   * by reading and rewriting the focused field still cannot act here.
+   * App-wide screen reader mode:
+   * - `"auto"`: activates automatically when a native OS screen reader (e.g.,
+   *   macOS VoiceOver) is detected by `accessibility.rs`.
+   * - `"on"`: always enables screen reader mode (including xterm's accessibility
+   *   tree and the accessible terminal command input bar).
+   * - `"off"`: disables screen reader mode even when an OS screen reader is active.
+   */
+  screenReaderMode: ScreenReaderMode;
+  /**
+   * Legacy boolean mirror for `screenReaderMode === "on"`. Kept for existing
+   * preference readers and tests; prefer `screenReaderMode` and
+   * `screenReaderActive` from `src/lib/ui/screenReader.ts`.
    */
   terminalScreenReader: boolean;
   /**
@@ -563,6 +570,13 @@ export interface InterfacePrefs extends AppearancePrefs {
   statusBarWidgets: Record<StatusBarWidgetId, boolean>;
   /** Active workspace preset/profile id, or null when customized freely. */
   activeProfileId: string | null;
+  /**
+   * This computer's name in the settings folder these preferences were last
+   * synced with (`src/lib/settings/folderSync.ts`). It is kept beside them so
+   * that it is lost with them: without it, what is here may be the defaults
+   * and not the person's choices, and is not sent out unasked.
+   */
+  settingsFolderComputer: string;
   /** User-saved portable workspace profiles (`waylode-profile/1`). */
   savedProfiles: SavedInterfaceProfile[];
 }
@@ -778,6 +792,7 @@ const DEFAULTS: InterfacePrefs = {
   terminalFontSize: TERMINAL_FONT_DEFAULT,
   terminalScrollback: TERMINAL_SCROLLBACK_DEFAULT,
   terminalAgentScrollback: TERMINAL_AGENT_SCROLLBACK_DEFAULT,
+  screenReaderMode: "auto",
   terminalScreenReader: false,
   terminalOptionAsMeta: true,
   terminalSmoothWheel: true,
@@ -809,6 +824,7 @@ const DEFAULTS: InterfacePrefs = {
   zenMode: false,
   statusBarWidgets: { ...DEFAULT_STATUS_BAR_WIDGETS },
   activeProfileId: null,
+  settingsFolderComputer: "",
   savedProfiles: [],
 };
 
@@ -1065,6 +1081,11 @@ function readPrefs(): InterfacePrefs {
         parsed.terminalAgentScrollback,
         TERMINAL_AGENT_SCROLLBACK_DEFAULT,
       ),
+      screenReaderMode: isScreenReaderMode(parsed.screenReaderMode)
+        ? parsed.screenReaderMode
+        : parsed.terminalScreenReader === true
+          ? "on"
+          : DEFAULTS.screenReaderMode,
       terminalScreenReader: bool(parsed.terminalScreenReader, DEFAULTS.terminalScreenReader),
       terminalOptionAsMeta: bool(parsed.terminalOptionAsMeta, DEFAULTS.terminalOptionAsMeta),
       terminalSmoothWheel: bool(parsed.terminalSmoothWheel, DEFAULTS.terminalSmoothWheel),
@@ -1135,6 +1156,10 @@ function readPrefs(): InterfacePrefs {
         typeof parsed.activeProfileId === "string" && parsed.activeProfileId.length > 0
           ? parsed.activeProfileId
           : null,
+      settingsFolderComputer:
+        typeof parsed.settingsFolderComputer === "string" && parsed.settingsFolderComputer.length <= 64
+          ? parsed.settingsFolderComputer
+          : "",
       savedProfiles: sanitizeSavedProfiles(parsed.savedProfiles),
     };
   } catch {
@@ -1143,8 +1168,9 @@ function readPrefs(): InterfacePrefs {
   }
 }
 
-function persist(prefs: InterfacePrefs) {
-  if (typeof window === "undefined" || !window.localStorage) return;
+/** Whether the preferences are now in storage. */
+function persist(prefs: InterfacePrefs): boolean {
+  if (typeof window === "undefined" || !window.localStorage) return false;
   try {
     const payload = {
       ...preservedUnknownKeys,
@@ -1152,8 +1178,10 @@ function persist(prefs: InterfacePrefs) {
       schemaVersion: Math.max(INTERFACE_PREFS_SCHEMA_VERSION, preservedSchemaVersion),
     };
     window.localStorage.setItem(STORAGE_KEY, JSON.stringify(payload));
+    return true;
   } catch {
-    /* ignore quota / private-mode failures */
+    /* quota or private mode: the preferences last until the page closes */
+    return false;
   }
 }
 
@@ -1171,7 +1199,11 @@ function createInterfaceStore() {
   setSignalledAsksForReader(current.bellAsksForReader);
   syncBrandLogoStore(current.logoStyle, current.logoPalette);
   const { subscribe, set } = writable<InterfacePrefs>(current);
-  const pendingSave = createDeferredWrite(() => persist(current), INTERFACE_PERSIST_DELAY_MS);
+  let saved = false;
+  const save = () => {
+    saved = persist(current);
+  };
+  const pendingSave = createDeferredWrite(save, INTERFACE_PERSIST_DELAY_MS);
   flushOnPageHide(() => pendingSave.flush());
 
   if (typeof window !== "undefined" && typeof window.addEventListener === "function") {
@@ -1188,7 +1220,7 @@ function createInterfaceStore() {
   function commit(next: InterfacePrefs) {
     pendingSave.cancel();
     current = next;
-    persist(next);
+    save();
     setSignalledAsksForReader(next.bellAsksForReader);
     syncBrandLogoStore(next.logoStyle, next.logoPalette);
     set(next);
@@ -1224,8 +1256,15 @@ function createInterfaceStore() {
 
   return {
     subscribe,
-    /** Saves a pending change now; the page-hide handler does the same. */
-    flush: () => pendingSave.flush(),
+    /**
+     * Saves a pending change now, as the page-hide handler does, and tries
+     * again one that failed. False when the preferences could not be saved.
+     */
+    flush: (): boolean => {
+      pendingSave.flush();
+      if (!saved) save();
+      return saved;
+    },
     setAccent: (accent: AccentId) => patch({ accent, customAccent: "" }),
     /** A custom accent (`#rrggbb`); the contrast guard decides what it becomes. `""` returns to the preset. */
     setCustomAccent: (hex: string) => patch({ customAccent: hex }),
@@ -1467,7 +1506,16 @@ function createInterfaceStore() {
       patch({ terminalScrollback: clampTerminalScrollback(rows, TERMINAL_SCROLLBACK_DEFAULT) }),
     setTerminalAgentScrollback: (rows: number) =>
       patch({ terminalAgentScrollback: clampTerminalScrollback(rows, TERMINAL_AGENT_SCROLLBACK_DEFAULT) }),
-    setTerminalScreenReader: (on: boolean) => patch({ terminalScreenReader: on }),
+    setScreenReaderMode: (mode: ScreenReaderMode) =>
+      patch({
+        screenReaderMode: isScreenReaderMode(mode) ? mode : DEFAULTS.screenReaderMode,
+        terminalScreenReader: mode === "on",
+      }),
+    setTerminalScreenReader: (on: boolean) =>
+      patch({
+        terminalScreenReader: on,
+        screenReaderMode: on ? "on" : "off",
+      }),
     setTerminalOptionAsMeta: (on: boolean) => patch({ terminalOptionAsMeta: on }),
     setTerminalSmoothWheel: (on: boolean) => patch({ terminalSmoothWheel: on }),
     setTerminalGpu: (on: boolean) => patch({ terminalGpu: on }),
@@ -1575,6 +1623,7 @@ function createInterfaceStore() {
         savedThemes: [...current.savedThemes],
         taskBoards: { ...current.taskBoards },
         savedProfiles: [...current.savedProfiles],
+        settingsFolderComputer: current.settingsFolderComputer,
       });
     },
     reset: () => {

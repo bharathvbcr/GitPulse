@@ -25,7 +25,9 @@
   import {
     BYPASS_MODE,
     PERMISSION_LABELS,
+    commandDenyRuleProblem,
     isPermissionMode,
+    withCommandDenyRules,
     type PermissionMode,
   } from "../terminal/agentDefaults";
   import { launcherLabel, type LauncherKind } from "../terminal/tabs";
@@ -36,6 +38,7 @@
   let busy = $state(false);
   let error = $state("");
   let loaded = false;
+  let newDenyRule = $state("");
 
   const view = $derived($agentDefaultsStore);
 
@@ -87,6 +90,41 @@
   const bypassing = $derived(
     view.launchers.filter((launcher) => view.defaults.permission[launcher] === BYPASS_MODE),
   );
+
+  const denyRules = $derived(view.defaults.command_deny_rules ?? []);
+
+  async function addDenyRule() {
+    if (busy) return;
+    const problem = commandDenyRuleProblem(newDenyRule, denyRules);
+    if (problem) {
+      error = problem;
+      return;
+    }
+    const next = [...denyRules, newDenyRule.trim()];
+    busy = true;
+    error = "";
+    try {
+      await saveAgentDefaults(withCommandDenyRules(view.defaults, next));
+      newDenyRule = "";
+    } catch (err) {
+      error = formatError(err);
+    } finally {
+      busy = false;
+    }
+  }
+
+  async function removeDenyRule(rule: string) {
+    const next = denyRules.filter((item) => item !== rule);
+    busy = true;
+    error = "";
+    try {
+      await saveAgentDefaults(withCommandDenyRules(view.defaults, next));
+    } catch (err) {
+      error = formatError(err);
+    } finally {
+      busy = false;
+    }
+  }
 </script>
 
 <div data-setting="agent-defaults">
@@ -147,4 +185,65 @@
       </span>
     </div>
   {/if}
+
+  <div class="mt-4" data-testid="command-deny-rules">
+    <h4 class="gp-label mb-1">Command deny rules</h4>
+    <p class="text-textMuted text-micro leading-snug mb-2">
+      Waylode refuses an agent's shell command that matches one of these, in every permission mode, wherever its
+      command check runs: Claude Code with Waylode's plugin, Mavi threads, Codex once you trust the plugin's hooks, and
+      Cursor once <strong>Check Cursor's shell commands</strong> is on. A rule matches the start of a command's text,
+      word by word; <code>*</code> stands for anything. This helps against mistakes and is not a security boundary.
+    </p>
+    <div class="flex items-center gap-1.5 mb-2">
+      <input
+        type="text"
+        class="gp-field text-meta flex-1 min-w-0 font-mono"
+        data-size="sm"
+        data-testid="command-deny-rule-input"
+        aria-label="Command to block"
+        placeholder="e.g. rm -rf * or git push --force"
+        disabled={busy}
+        bind:value={newDenyRule}
+        onkeydown={(event) => {
+          if (event.key === "Enter") {
+            event.preventDefault();
+            void addDenyRule();
+          }
+        }}
+      />
+      <button
+        type="button"
+        class="gp-btn shrink-0"
+        data-size="sm"
+        data-testid="command-deny-rule-add"
+        disabled={busy || !newDenyRule.trim()}
+        onclick={() => void addDenyRule()}
+      >
+        Add rule
+      </button>
+    </div>
+    {#if denyRules.length > 0}
+      <ul class="space-y-1" data-testid="command-deny-rule-list">
+        {#each denyRules as rule (rule)}
+          <li class="flex items-center justify-between gap-2 rounded bg-surface/60 px-2 py-1 text-micro">
+            <code class="font-mono text-textPrimary truncate">{rule}</code>
+            <button
+              type="button"
+              class="gp-btn shrink-0"
+              data-size="sm"
+              data-testid="command-deny-rule-remove"
+              disabled={busy}
+              onclick={() => void removeDenyRule(rule)}
+            >
+              Remove
+            </button>
+          </li>
+        {/each}
+      </ul>
+    {:else}
+      <p class="text-textMuted text-micro" data-testid="command-deny-rule-empty">
+        No deny rules.
+      </p>
+    {/if}
+  </div>
 </div>

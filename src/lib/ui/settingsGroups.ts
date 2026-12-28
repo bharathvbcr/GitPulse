@@ -76,6 +76,7 @@ export const SETTINGS_GROUPS: readonly SettingsGroup[] = [
   { section: "terminal", label: "Input & rendering", settings: ["terminal-input"] },
   { section: "terminal", label: "Browser", settings: ["terminal-browser"] },
   { section: "profiles", label: "Workspace presets", settings: ["profiles-presets"] },
+  { section: "profiles", label: "Sync through a folder", settings: ["profiles-folder"] },
   { section: "profiles", label: "Export & import", settings: ["profiles-portable"] },
 
   { section: "keybindings", label: "Keybindings", settings: ["keybindings-editor"] },
@@ -94,12 +95,12 @@ export const SETTINGS_GROUPS: readonly SettingsGroup[] = [
   {
     section: "agents",
     label: "Agent safety and checkpoints",
-    settings: ["turn-checkpoints", "claim-guards"],
+    settings: ["turn-checkpoints", "claim-guards", "launch-guard"],
   },
   {
     section: "agents",
     label: "Sessions and limits",
-    settings: ["agent-live-runs", "terminal-sessions", "keep-terminals", "agent-shell-reads", "agent-delegation", "mavi-manvi-threads", "usage-limit-resume", "agent-starts", "compiler-cache", "spend-breakers"],
+    settings: ["agent-live-runs", "terminal-sessions", "keep-terminals", "agent-shell-reads", "agent-delegation", "mavi-manvi-threads", "mavi-claude", "usage-limit-resume", "conversation-index", "agent-starts", "compiler-cache", "spend-breakers"],
   },
   { section: "agents", label: "Notifications", settings: ["session-alerts", "bell-asks", "mavi-ci-watch"] },
   { section: "agents", label: "Settings files and models", settings: ["agent-setting-sources", "agent-models"] },
@@ -124,7 +125,7 @@ export const SETTINGS_GROUPS: readonly SettingsGroup[] = [
       "watch-scope",
     ],
   },
-  { section: "agents", label: "Trust and plugins", settings: ["trusted-folders", "mcp-plugin", "cursor-command-gate"] },
+  { section: "agents", label: "Trust and plugins", settings: ["trusted-folders", "mcp-plugin", "cursor-command-gate", "agent-git-wrapper"] },
   { section: "agents", label: "DevMap and Manvi", settings: ["external-tools", "manvi-pr-review"] },
 
   { section: "integrations", label: "Git forges", settings: ["integration-gitlab", "integration-bitbucket"] },

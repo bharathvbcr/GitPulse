@@ -709,18 +709,43 @@ it: always in this format, without a Return, and without text the file could cho
 
 ## Screen reader support
 
-**Settings → Terminal → Terminal screen reader support** builds xterm's
-accessible row tree and announces new output. It is off by default because the
-tree is rebuilt as output arrives, which costs time on a session that prints
-continuously; turning it on applies to sessions already running.
+**Settings → Terminal → Screen reader mode** offers three settings: **Auto**
+(default), **On**, and **Off**. In **Auto**, Waylode queries macOS AppKit
+(`NSWorkspace.isVoiceOverEnabled`) and activates app-wide screen reader mode
+automatically when VoiceOver is running. A change to VoiceOver is picked up when
+the window next gets focus. The GPUI shell does not report VoiceOver, so choose
+**On** there. **On** forces screen reader mode on any
+platform, and **Off** keeps it disabled even when an OS screen reader is active.
 
-It does not make the shell's input line an editable accessible field. The
-focused element in a terminal is xterm's helper textarea, whose value is empty
-by design — what you type goes straight to the PTY and is painted as grid
-cells. Text-expansion utilities that work by reading the focused field and
-rewriting it therefore cannot act inside the terminal, and will report that the
-text they expected to find is not there. They work normally in **Console** and
-in the rest of the application, which use ordinary input fields.
+When screen reader mode is active:
+
+* Live terminal sessions switch from the Rust WebGL canvas engine to `xterm.js`
+  with `screenReaderMode: true`, building `xterm.js`'s accessible row tree and
+  announcing new terminal output. Turning the mode on applies to sessions
+  already running.
+* Plain shell sessions display an **accessible command input bar** (`Shell command
+  input`) paired with the `xterm.js` output viewport. Because `xterm.js`'s own
+  helper textarea stays empty by design, this real `<input>` control lets
+  VoiceOver cursor navigation and text-expansion utilities review, edit, and
+  submit shell commands (with `Up`/`Down` command history and `Enter` to send
+  to the PTY). While an agent started inside that shell is waiting for an
+  answer, the bar keeps the text and does not send it.
+* Agent sessions and saved launchers do not get the command bar. For an agent,
+  turn on **Prompt box under agent terminals** in the same card: that field also
+  waits while the agent is asking a question.
+* Type passwords with **Direct input**, not in the command bar. The bar shows
+  what you type and remembers it for `Up`, in memory, for as long as the pane
+  is open. A line that starts with a space is not remembered.
+* Full-screen interactive PTY programs (such as `vim`, `less`, `htop`, or
+  interactive prompts) remain usable via the **Direct input** toggle or by
+  pressing `Escape` inside the command input bar, which hands focus directly to
+  `xterm.js` so raw keystrokes go straight to the PTY. Full-screen TUI cell
+  grids still depend on `xterm.js`'s row tree rather than native form controls.
+
+With the mode on or off, staging, unstaging, committing and saving a conflict
+resolution are announced through the app's shared live regions, and a Mavi
+thread announces its own changes of state (working, waiting for your answer,
+finished). Neither narrates terminal output or streamed tokens.
 
 ## Frontend verification
 

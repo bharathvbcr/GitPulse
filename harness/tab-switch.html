@@ -136,12 +136,12 @@
         cmd_get_file_history: () => ({ entries: [], has_more: false, revision: null }),
         // Settings → Features as a fresh install reads it: everything on. The
         // header and its guide cards count sections against this list.
-        cmd_features: () => ({ disabled: [], unreadable: false, error: null, knownBackground: [] }),
+        cmd_features: () => ({ disabled: [], managed: [], unreadable: false, error: null, knownBackground: [] }),
         cmd_boot_snapshot: () => ({
           safeMode: { ok: true, data: { active: false, reason: null }, error: null },
           pendingOpen: { ok: true, data: null, error: null },
           toolConfig: { ok: true, data: null, error: null },
-          features: { ok: true, data: { disabled: [], unreadable: false, error: null, knownBackground: ["bg:ci-watch", "bg:devmap-live-refresh"] }, error: null },
+          features: { ok: true, data: { disabled: [], managed: [], unreadable: false, error: null, knownBackground: ["bg:ci-watch", "bg:devmap-live-refresh"] }, error: null },
           windowState: {
             ok: true,
             data: {
@@ -249,7 +249,7 @@
         cmd_devmap_integration_survey: () => [],
         // Settings -> Features as the backend reads an untouched tools.json: nothing turned off,
         // and the background features this build knows (tool_config::KNOWN_BACKGROUND_FEATURES).
-        cmd_features: () => ({ disabled: [], unreadable: false, error: null, knownBackground: ["bg:ci-watch", "bg:devmap-live-refresh"] }),
+        cmd_features: () => ({ disabled: [], managed: [], unreadable: false, error: null, knownBackground: ["bg:ci-watch", "bg:devmap-live-refresh"] }),
         // No mods installed, Safe Mode off (mods::registry::ModsSnapshot, camelCase on the wire).
         cmd_mods_list: () => ({ safeMode: false, safeModeReason: null, modsDir: "/fixture/home/.waylode/mods", stateError: null, mods: [] }),
         // The terminal dock and the agents surface read the A2A peer listing: no peers, no handoffs.

@@ -9,7 +9,7 @@
  */
 import { readFileSync } from "node:fs";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import type { MaviAttachmentDraft, MaviAttachmentInput, MaviEntry, MaviSummary } from "./types";
+import type { MaviAttachmentDraft, MaviAttachmentInput, MaviDiscoveredSession, MaviEntry, MaviSummary } from "./types";
 import { MAX_SHARED_CONTEXTS as MAX_SHARES } from "./sharedContext";
 
 /** Mirrors `MAX_MAVI_PANES`; the store module is imported fresh per test, so the constant is restated. */
@@ -35,6 +35,10 @@ const host = vi.hoisted(() => {
     setModeError: null as Error | null,
     setModels: [] as { id: string; model: string | null }[],
     setModelError: null as Error | null,
+    discovered: [] as unknown[],
+    discoverPartial: false,
+    discoverError: null as Error | null,
+    discoverCalls: [] as unknown[],
   };
   return state;
 });
@@ -97,6 +101,11 @@ vi.mock("./client", () => ({
     scheduleResume: vi.fn(async (id: string) => summary(id, { resume: { at_ms: 9, attempt: 1, max: 3 } })),
     cancelResume: vi.fn(async (id: string) => summary(id)),
     stop: vi.fn(async () => {}),
+    discoverSessions: vi.fn(async (request: unknown) => {
+      host.discoverCalls.push(request);
+      if (host.discoverError) throw host.discoverError;
+      return { sessions: host.discovered, partial: host.discoverPartial };
+    }),
   },
 }));
 
@@ -1674,5 +1683,88 @@ describe("panes and the shell facade", () => {
     await opening;
     expect(store.historyStatus.old).toBeUndefined();
     expect(store.timelines.old!.items).toMatchObject([{ kind: "user", text: "From the session" }]);
+  });
+});
+
+describe("saved sessions", () => {
+  const saved = (over: Partial<MaviDiscoveredSession> = {}): MaviDiscoveredSession => ({
+    resumeId: "11111111-2222-3333-4444-555555555555",
+    backend: "claude",
+    repoRoot: "/repo",
+    title: "Add retry backoff",
+    sourcePath: "/home/.claude/projects/-repo/1.jsonl",
+    updatedAtMs: 5_000,
+    turnCount: 4,
+    model: null,
+    ...over,
+  });
+  beforeEach(() => {
+    host.discovered = [];
+    host.discoverPartial = false;
+    host.discoverError = null;
+    host.discoverCalls = [];
+  });
+
+  it("reads none at start, and none at all while the index is off", async () => {
+    const store = await freshStore();
+    expect(store.conversationIndex).toBe(false);
+    await store.listSaved("/repo");
+    store.setConversationIndex(true);
+    expect(host.discoverCalls).toEqual([]);
+  });
+
+  it("lists them when asked, says when some were not read, and forgets them when turned off", async () => {
+    const store = await freshStore();
+    store.setConversationIndex(true);
+    host.discovered = [saved()];
+    host.discoverPartial = true;
+    await store.listSaved("/repo");
+    expect(host.discoverCalls).toEqual([{ repoPath: "/repo", refresh: true }]);
+    expect(store.savedSessions).toHaveLength(1);
+    expect(store.savedState).toBe("partial");
+    host.discoverError = new Error("The conversation index is off.");
+    await store.listSaved("/repo");
+    expect(store).toMatchObject({ savedState: "failed", savedError: "The conversation index is off.", savedSessions: [] });
+    store.setConversationIndex(false);
+    expect(store).toMatchObject({ savedFor: null, savedState: "ready", savedError: null });
+  });
+
+  it("shows one as a stopped thread without starting an agent, which only Resume does", async () => {
+    const store = await freshStore();
+    const started = host.started.length;
+    const key = store.threadForSaved(saved())!;
+    await store.open(key);
+    expect(host.started).toHaveLength(started);
+    expect(host.historyCalls.at(-1)).toEqual({ conversationId: saved().resumeId, repoPath: "/repo" });
+    expect(store.record(key)).toMatchObject({ sessionId: null, title: "Add retry backoff", mode: "ask", conversationId: saved().resumeId });
+    // The same conversation again is the same thread.
+    expect(store.threadForSaved(saved({ title: "Later title" }))).toBe(key);
+    await store.resume(key);
+    expect(host.started).toHaveLength(started + 1);
+    expect(host.started.at(-1)).toMatchObject({ repoPath: "/repo", mode: "ask", resume: saved().resumeId });
+  });
+
+  it("keeps a Codex one with its own id beyond 60 stored threads, without dropping history", async () => {
+    const { THREADS_STORAGE_KEY, readThreadRecords } = await import("./threads");
+    const seeded = Array.from({ length: 65 }, (_, i) => ({
+      key: `existing-${i}`,
+      sessionId: null,
+      title: `Existing thread ${i}`,
+      target: { kind: "local", root: "/repo" },
+      mode: "ask",
+      model: null,
+      conversationId: `00000000-0000-4000-8000-${String(i).padStart(12, "0")}`,
+      createdAt: i + 1,
+      lastActivityAt: i + 1,
+      seenAt: i + 1,
+      movedToTerminalAt: null,
+    }));
+    storage.setItem(THREADS_STORAGE_KEY, JSON.stringify(seeded));
+    const store = await freshStore();
+    expect(store.records).toHaveLength(65);
+    const key = store.threadForSaved(saved({ backend: "codex", resumeId: "codex-rollout-2026-01" }))!;
+    const persisted = readThreadRecords(storage);
+    expect(persisted).toHaveLength(66);
+    expect(persisted.find((r) => r.key === key)).toMatchObject({ backend: "codex", conversationId: "codex-rollout-2026-01" });
   });
 });

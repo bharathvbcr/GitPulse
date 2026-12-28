@@ -48,6 +48,7 @@
     filterRepoFiles,
     filterSlashCommands,
     formatAgentCatalogError,
+    orderSlashCommandsForMenu,
     triggerOptionId,
     type AgentModelOption,
     type MaviAgentKind,
@@ -58,6 +59,8 @@
   import { MANVI_MODE_NOTE, confirmManviStart, describeManviTarget, isManviMode } from "../../mavi/manviThread";
   import { attachmentsNote, newThreadProviders, providerLabel } from "../../mavi/providers";
   import { isTauri } from "../../platform";
+  import { ipcErrorKind } from "../../ipc/invoke";
+  import { admitAnyway, HOST_PRESSURE_REFUSAL } from "../../stores/hostLoadStore";
   import { terminalDropZones } from "../../terminal/dropZoneRegistry";
   import { currentRepoPath, repoStore } from "../../stores/repoStore";
   import {
@@ -399,10 +402,12 @@
   });
   let slashCommands = $derived(
     activeTrigger?.kind === "/"
-      ? filterSlashCommands(
-          activeTrigger.query,
-          { inThread: false, working: false },
-          leadingSlash ? agentCommands : [],
+      ? orderSlashCommandsForMenu(
+          filterSlashCommands(
+            activeTrigger.query,
+            { inThread: false, working: false },
+            leadingSlash ? agentCommands : [],
+          ),
         )
       : [],
   );
@@ -570,6 +575,7 @@
 
   let starting = $state(false);
   let error = $state<string | null>(null);
+  let refusedByPressure = $state(false);
 
   function fit() {
     if (!promptEl) return;
@@ -913,6 +919,7 @@
     if (!ready || starting) return;
     starting = true;
     error = null;
+    refusedByPressure = false;
     // Everything the start is made from is read now. Making a worktree takes a
     // while, and the pane can be refilled meanwhile, or another repository's
     // draft, with its attachments and permission mode, take over this form.
@@ -992,10 +999,25 @@
       settleDraft(startedDraft, finalMessage, files);
       onStarted(key);
     } catch (e) {
+      refusedByPressure = ipcErrorKind(e) === HOST_PRESSURE_REFUSAL;
       error = e instanceof Error ? e.message : String(e);
     } finally {
       starting = false;
     }
+  }
+
+  async function admitAndRetry() {
+    if (starting) return;
+    starting = true;
+    try {
+      await admitAnyway();
+    } catch (e) {
+      error = e instanceof Error ? e.message : String(e);
+      starting = false;
+      return;
+    }
+    starting = false;
+    await start();
   }
 
   /**
@@ -1565,7 +1587,15 @@
     </p>
   {/if}
   {#if error}
-    <p class="gp-notice gp-notice-error text-meta w-full mx-0" role="alert">{error}</p>
+    <div class="gp-notice gp-notice-error text-meta w-full mx-0 flex flex-col gap-2" role="alert">
+      <p>{error}</p>
+      {#if refusedByPressure}
+        <div class="flex items-center gap-2">
+          <button type="button" class="gp-btn" data-size="sm" disabled={starting} onclick={() => void start()}>Try again</button>
+          <button type="button" class="gp-btn" data-size="sm" disabled={starting} onclick={() => void admitAndRetry()}>Admit anyway</button>
+        </div>
+      {/if}
+    </div>
   {/if}
 
   {#if where === "ssh" && agent === "claude"}

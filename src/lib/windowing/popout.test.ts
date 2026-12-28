@@ -207,6 +207,7 @@ describe("popout window grants", () => {
       "allow-cmd-runner-approval-grant",
       "allow-cmd-terminal-grant-to-parent",
       "allow-cmd-updater-apply",
+      "allow-cmd-workspace-import-apply",
     ]) {
       expect(granted.has(permission), permission).toBe(false);
     }

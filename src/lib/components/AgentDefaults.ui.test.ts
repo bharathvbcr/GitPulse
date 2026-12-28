@@ -216,3 +216,19 @@ describe("the terminal session's bypass gate", () => {
     expect(session).toContain('role="alertdialog"');
   });
 });
+
+describe("command deny rules", () => {
+  it("shows why a rule is refused and keeps what was typed", () => {
+    const add = panel.slice(panel.indexOf("async function addDenyRule()"), panel.indexOf("async function removeDenyRule("));
+    const refused = add.indexOf("commandDenyRuleProblem(newDenyRule, denyRules)");
+    expect(refused).toBeGreaterThan(0);
+    expect(add).toContain("error = problem;\n      return;");
+    expect(refused).toBeLessThan(add.indexOf("saveAgentDefaults("));
+  });
+
+  it("says where the rules apply and that they are no security boundary", () => {
+    const text = panel.replace(/\s+/g, " ");
+    expect(text).toContain("Cursor once <strong>Check Cursor's shell commands</strong> is on");
+    expect(text).toContain("is not a security boundary");
+  });
+});

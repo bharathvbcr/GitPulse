@@ -1070,13 +1070,36 @@ pub(crate) fn set_model(request_id: &str, model: Option<&str>) -> String {
     .to_string()
 }
 
-/// How the person answered a permission request.
+/// Ask Claude Code to reload plugins (and refresh plugin-provided skills and
+/// MCP servers) over the control channel.
+pub(crate) fn reload_plugins(request_id: &str) -> String {
+    json!({
+        "type": "control_request",
+        "request_id": request_id,
+        "request": { "subtype": "reload_plugins" }
+    })
+    .to_string()
+}
+
+/// Ask Claude Code to reconnect a named MCP server over the control channel.
+pub(crate) fn mcp_reconnect(request_id: &str, server_name: &str) -> String {
+    json!({
+        "type": "control_request",
+        "request_id": request_id,
+        "request": { "subtype": "mcp_reconnect", "serverName": server_name }
+    })
+    .to_string()
+}
+
+/// The answer an agent is sent to one permission request.
 ///
-/// There is no "allow for the rest of the session": the rules Claude Code
-/// suggests with a request can be a `setMode` (for an Edit, `acceptEdits`),
-/// which would raise the session's permission mode behind the mode chip and
-/// around the policy table (`apply_permission_mode`). A wider mode is chosen
-/// when the thread starts, where the person can see it.
+/// It never says "for the rest of the session": the rules Claude Code suggests
+/// with a request can be a `setMode` (for an Edit, `acceptEdits`), which would
+/// raise the session's permission mode behind the mode chip and around the
+/// policy table (`apply_permission_mode`). A wider mode is chosen when the
+/// thread starts, where the person can see it. The person's own answer is
+/// [`super::session::AnswerDecision`]; its `allow_session` saves a rule on the
+/// host ([`super::allowlist`]) and still sends the agent one [`Decision::Allow`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Decision {
     Allow,
@@ -1097,6 +1120,10 @@ impl Decision {
 /// answer names the number, so it applies to that request and no other.
 pub(crate) const ASK_FIELD: &str = "mavi_ask";
 
+/// The host-derived session rule preview attached to the page's copy of a
+/// permission request. Any agent-supplied copy of this field is stripped.
+pub(crate) const RULE_PREVIEW_FIELD: &str = "mavi_rule_preview";
+
 /// The number a Codex or ACP client gave the request it holds, carried to the
 /// answer so that the client resolves that one.
 pub(crate) const SERIAL_FIELD: &str = "mavi_serial";
@@ -1104,15 +1131,26 @@ pub(crate) const SERIAL_FIELD: &str = "mavi_serial";
 const NOT_WAITING: &str = "That request is no longer waiting for an answer.";
 const ASKED_AGAIN: &str = "The agent has since asked something else under this request, so nothing was answered. Read the card again, then answer.";
 
-/// The page's copy of a permission request, numbered `ask` if the host holds it.
-/// A number the agent printed itself is not kept.
-pub(crate) fn numbered(text: String, ask: Option<u64>) -> String {
+/// The page's copy of a permission request, numbered `ask` if the host holds it
+/// and optionally carrying the host-derived `rule_preview`. Any host-reserved
+/// fields printed by the agent itself are stripped.
+pub(crate) fn annotate_request(
+    text: String,
+    ask: Option<u64>,
+    rule_preview: Option<&super::allowlist::SessionRulePreview>,
+) -> String {
     match serde_json::from_str::<Value>(&text) {
         Ok(Value::Object(mut line)) => {
             line.remove(SERIAL_FIELD);
             line.remove(ASK_FIELD);
+            line.remove(RULE_PREVIEW_FIELD);
             if let Some(ask) = ask {
                 line.insert(ASK_FIELD.to_owned(), ask.into());
+            }
+            if let Some(preview) = rule_preview {
+                if let Ok(value) = serde_json::to_value(preview) {
+                    line.insert(RULE_PREVIEW_FIELD.to_owned(), value);
+                }
             }
             Value::Object(line).to_string()
         }
@@ -1129,6 +1167,10 @@ pub(crate) struct Open {
     pub ask: u64,
     /// [`SERIAL_FIELD`], for a Codex or ACP agent.
     pub serial: Option<u64>,
+    /// True when the host withheld the request's input from the page.
+    pub input_hidden: bool,
+    /// Host-derived candidate session rule for this request, if eligible.
+    pub candidate_rule: Option<super::allowlist::SessionRulePreview>,
 }
 
 /// The permission requests a session has open, keyed by request id. The id is
@@ -1144,7 +1186,19 @@ impl Pending {
     /// Records a `can_use_tool` request. A session past [`MAX_PENDING`] open
     /// requests refuses new ones. The agent then waits, and the page still
     /// shows the request with no way to answer it, which is honest.
+    #[cfg(test)]
     pub(crate) fn record(&mut self, request_id: &str, line: &Value) -> bool {
+        self.record_with_meta(request_id, line, false, None)
+    }
+
+    /// Records a `can_use_tool` request along with host-computed metadata.
+    pub(crate) fn record_with_meta(
+        &mut self,
+        request_id: &str,
+        line: &Value,
+        input_hidden: bool,
+        candidate_rule: Option<super::allowlist::SessionRulePreview>,
+    ) -> bool {
         if self.open.len() >= MAX_PENDING && !self.open.contains_key(request_id) {
             return false;
         }
@@ -1163,6 +1217,8 @@ impl Pending {
             input,
             ask: self.asks,
             serial: line.get(SERIAL_FIELD).and_then(Value::as_u64),
+            input_hidden,
+            candidate_rule,
         };
         self.open.insert(request_id.to_owned(), open);
         true
@@ -1423,27 +1479,166 @@ const MAX_PATCH_HUNKS: usize = 64;
 /// and the longest name among them.
 const MAX_COMMAND_NAMES: usize = 200;
 const MAX_COMMAND_NAME_BYTES: usize = 160;
-/// The most MCP servers an `init` lists, and characters of one's name and status.
+/// The most plugins kept from one `system/init`.
+const MAX_PLUGINS: usize = 100;
+/// The most MCP servers an `init` lists, and characters of one's name, status and source.
 const MAX_MCP_SERVERS: usize = 64;
 const MAX_MCP_NAME_CHARS: usize = 160;
 const MAX_MCP_STATUS_CHARS: usize = 64;
 
-/// What the page shows of the MCP servers an `init` lists: names and statuses.
-fn slim_mcp_servers(servers: &[Value]) -> Vec<Value> {
+/// The 5 extensibility catalog keys projected on `system/init` and deduplicated
+/// across repeated turns in the replay ring.
+pub(crate) const INIT_CATALOG_KEYS: [&str; 5] = [
+    "slash_commands",
+    "terminal_slash_commands",
+    "skills",
+    "plugins",
+    "mcp_servers",
+];
+
+fn bounded_str(value: Option<&Value>, max_bytes: usize) -> Option<String> {
+    let raw = value?.as_str()?.trim();
+    if raw.is_empty() {
+        return None;
+    }
+    if raw.len() <= max_bytes {
+        return Some(raw.to_owned());
+    }
+    let mut end = max_bytes;
+    while !raw.is_char_boundary(end) {
+        end -= 1;
+    }
+    Some(raw[..end].to_owned())
+}
+
+fn slim_string_list(items: &mut Vec<Value>) {
+    items.retain(|name| {
+        name.as_str()
+            .is_some_and(|name| !name.is_empty() && name.len() <= MAX_COMMAND_NAME_BYTES)
+    });
+    items.truncate(MAX_COMMAND_NAMES);
+}
+
+fn slim_plugins(items: &mut Vec<Value>) {
+    let mut out = Vec::with_capacity(items.len().min(MAX_PLUGINS));
+    for item in items.iter() {
+        if out.len() >= MAX_PLUGINS {
+            break;
+        }
+        let Some(obj) = item.as_object() else {
+            continue;
+        };
+        let Some(name) = bounded_str(obj.get("name"), MAX_COMMAND_NAME_BYTES) else {
+            continue;
+        };
+        let mut projected = serde_json::Map::new();
+        projected.insert("name".into(), Value::String(name));
+        if let Some(source) = bounded_str(obj.get("source"), MAX_COMMAND_NAME_BYTES) {
+            projected.insert("source".into(), Value::String(source));
+        }
+        if let Some(version) = bounded_str(obj.get("version"), MAX_COMMAND_NAME_BYTES) {
+            projected.insert("version".into(), Value::String(version));
+        }
+        out.push(Value::Object(projected));
+    }
+    *items = out;
+}
+
+/// What the page shows of the MCP servers a line lists: names and statuses,
+/// and where one comes from or why it failed when that is said. Never how a
+/// server is started: its command, environment and headers stay in the host.
+fn slim_mcp_servers(items: &mut Vec<Value>) {
     let plain = |server: &Value, key: &str, max: usize| -> Option<String> {
         let text = server.get(key)?.as_str()?;
         Some(text.chars().filter(|c| !c.is_control()).take(max).collect())
     };
-    servers
+    *items = items
         .iter()
         .filter_map(|server| {
-            Some(json!({
-                "name": plain(server, "name", MAX_MCP_NAME_CHARS)?,
+            let mut shown = json!({
+                "name": plain(server, "name", MAX_MCP_NAME_CHARS).filter(|name| !name.is_empty())?,
                 "status": plain(server, "status", MAX_MCP_STATUS_CHARS)?,
-            }))
+            });
+            if let Some(source) = plain(server, "source", MAX_MCP_NAME_CHARS) {
+                shown["source"] = json!(source);
+            }
+            if let Some(error) = server
+                .get("error")
+                .and_then(Value::as_str)
+                .and_then(sanitize_control_error)
+            {
+                shown["error"] = json!(error);
+            }
+            Some(shown)
         })
         .take(MAX_MCP_SERVERS)
-        .collect()
+        .collect();
+}
+
+/// Canonical string of the 5 extensibility catalog fields on a slimmed
+/// `system/init` object, used by [`super::session::Session`] to avoid storing
+/// identical repeated init catalogs in the replay ring on every turn.
+pub(crate) fn init_catalog_digest(value: &Value) -> Option<String> {
+    let obj = value.as_object()?;
+    let mut catalog = serde_json::Map::new();
+    for key in INIT_CATALOG_KEYS {
+        if let Some(v) = obj.get(key) {
+            catalog.insert(key.to_owned(), v.clone());
+        }
+    }
+    if catalog.is_empty() {
+        return None;
+    }
+    Some(Value::Object(catalog).to_string())
+}
+
+/// Removes the 5 extensibility catalog fields from a repeated unchanged
+/// `system/init` line so the replay ring stays bounded.
+pub(crate) fn strip_init_catalog(value: &mut Value) {
+    if let Some(obj) = value.as_object_mut() {
+        for key in INIT_CATALOG_KEYS {
+            obj.remove(key);
+        }
+    }
+}
+
+/// What the page may see of a reply to `reload_plugins` or `mcp_reconnect`:
+/// the names and statuses it lists, and how many plugins failed to load. Such
+/// a reply also carries how each server is started and where plugins are
+/// kept, which stays out of the page and the replay ring.
+pub(crate) fn project_mcp_update(payload: &Value) -> Option<serde_json::Map<String, Value>> {
+    let obj = payload.as_object()?;
+    let list = |key: &str| obj.get(key).and_then(Value::as_array).cloned();
+    let mut out = serde_json::Map::new();
+    for key in ["slash_commands", "terminal_slash_commands", "skills"] {
+        if let Some(mut names) = list(key) {
+            slim_string_list(&mut names);
+            out.insert(key.to_owned(), Value::Array(names));
+        }
+    }
+    if let (false, Some(commands)) = (out.contains_key("slash_commands"), list("commands")) {
+        let mut names: Vec<Value> = commands
+            .iter()
+            .filter_map(|command| command.get("name").cloned())
+            .collect();
+        slim_string_list(&mut names);
+        out.insert("slash_commands".to_owned(), Value::Array(names));
+    }
+    if let Some(mut plugins) = list("plugins") {
+        slim_plugins(&mut plugins);
+        out.insert("plugins".to_owned(), Value::Array(plugins));
+    }
+    if let Some(mut servers) = list("mcp_servers").or_else(|| list("mcpServers")) {
+        slim_mcp_servers(&mut servers);
+        out.insert("mcp_servers".to_owned(), Value::Array(servers));
+    }
+    if out.is_empty() {
+        return None;
+    }
+    if let Some(failed) = obj.get("error_count").and_then(Value::as_u64) {
+        out.insert("error_count".to_owned(), json!(failed));
+    }
+    Some(out)
 }
 
 fn cut_text(text: &str, max: usize) -> Option<String> {
@@ -1486,25 +1681,37 @@ pub(crate) fn slim(value: &mut Value) {
             ];
             if let Some(object) = value.as_object_mut() {
                 let tools = object.get("tools").and_then(Value::as_array).map(Vec::len);
-                object.retain(|key, value| {
-                    if let ("mcp_servers", Value::Array(servers)) = (key.as_str(), &mut *value) {
-                        *servers = slim_mcp_servers(servers);
-                        return true;
+                object.retain(|key, value| match (key.as_str(), value) {
+                    (
+                        "slash_commands" | "terminal_slash_commands" | "skills",
+                        Value::Array(names),
+                    ) => {
+                        slim_string_list(names);
+                        true
                     }
-                    if let ("slash_commands" | "skills", Value::Array(names)) =
-                        (key.as_str(), value)
-                    {
-                        names.retain(|name| {
-                            name.as_str()
-                                .is_some_and(|name| name.len() <= MAX_COMMAND_NAME_BYTES)
-                        });
-                        names.truncate(MAX_COMMAND_NAMES);
-                        return true;
+                    ("plugins", Value::Array(items)) => {
+                        slim_plugins(items);
+                        true
                     }
-                    key == "type" || keep.contains(&key.as_str())
+                    ("mcp_servers", Value::Array(items)) => {
+                        slim_mcp_servers(items);
+                        true
+                    }
+                    _ => key == "type" || keep.contains(&key.as_str()),
                 });
                 if let Some(count) = tools {
                     object.insert("tool_count".into(), json!(count));
+                }
+            }
+        }
+        Some("control_response") => {
+            if let Some(payload) = value.pointer_mut("/response/response") {
+                if let Some(shown) = project_mcp_update(payload) {
+                    *payload = Value::Object(shown);
+                } else if let Some(object) = payload.as_object_mut() {
+                    // Not the shape expected: still never passed on.
+                    object.remove("mcpServers");
+                    object.remove("mcp_servers");
                 }
             }
         }
@@ -2455,5 +2662,168 @@ mod tests {
             let shown: Value = serde_json::from_str(&from_process(line).unwrap()).unwrap();
             assert_eq!(shown["type"], "mavi_stderr");
         }
+    }
+
+    #[test]
+    fn slim_preserves_all_five_extensibility_fields_from_allow_edit_fixture_and_caps_arrays() {
+        let fixture = include_str!("../../../src/lib/mavi/__fixtures__/allow-edit.jsonl");
+        let init_line = fixture
+            .lines()
+            .nth(5)
+            .expect("allow-edit.jsonl line 6 is system/init");
+        let mut parsed: Value = serde_json::from_str(init_line).unwrap();
+        assert_eq!(parsed["type"], "system");
+        assert_eq!(parsed["subtype"], "init");
+
+        slim(&mut parsed);
+
+        assert_eq!(
+            parsed["skills"],
+            json!([
+                "session-start-hook",
+                "deep-research",
+                "session-report:session-report"
+            ])
+        );
+        assert_eq!(
+            parsed["slash_commands"],
+            json!(["session-start-hook", "deep-research", "pdf-viewer:annotate"])
+        );
+        assert_eq!(
+            parsed["terminal_slash_commands"],
+            json!(["doctor", "color", "focus", "reload-plugins"])
+        );
+        assert_eq!(
+            parsed["plugins"],
+            json!([
+                {"name": "swift-lsp", "source": "swift-lsp@synced", "version": "1.0.0"},
+                {"name": "typescript-lsp", "source": "typescript-lsp@synced", "version": "1.0.0"},
+                {"name": "rust-analyzer-lsp", "source": "rust-analyzer-lsp@synced", "version": "1.0.0"}
+            ])
+        );
+        // Plugin filesystem paths must be omitted from the slim projection.
+        assert!(parsed["plugins"][0].get("path").is_none());
+        assert_eq!(
+            parsed["mcp_servers"],
+            json!([
+                {
+                    "name": "plugin:resumenext-linkedin-resume:resumenext-linkedin-resume",
+                    "status": "failed",
+                    "source": "plugin"
+                },
+                {
+                    "name": "plugin:rankedin:rankedin",
+                    "status": "failed",
+                    "source": "plugin"
+                },
+                {
+                    "name": "plugin:gitlab:gitlab",
+                    "status": "needs-auth",
+                    "source": "plugin"
+                }
+            ])
+        );
+        // Heavy startup timing and tools list remain dropped.
+        assert!(parsed.get("startup_timing").is_none());
+        assert!(parsed.get("tools").is_none());
+        assert_eq!(parsed["tool_count"], 3);
+
+        // Oversized arrays and MCP error secrets are capped and redacted.
+        let mut huge = json!({
+            "type": "system",
+            "subtype": "init",
+            "session_id": "0d235a3d-03cf-44a9-ad04-effb59321456",
+            "skills": (0..250).map(|i| format!("skill-{i}")).collect::<Vec<_>>(),
+            "slash_commands": (0..250).map(|i| format!("cmd-{i}")).collect::<Vec<_>>(),
+            "terminal_slash_commands": (0..250).map(|i| format!("tcmd-{i}")).collect::<Vec<_>>(),
+            "plugins": (0..150).map(|i| json!({"name": format!("p-{i}"), "source": "s", "version": "1.0", "path": "/secret"})).collect::<Vec<_>>(),
+            "mcp_servers": (0..150).map(|i| json!({
+                "name": format!("srv-{i}"),
+                "status": "failed",
+                "source": "workspace",
+                "error": "auth failed with Authorization: Bearer sk-ant-api03-AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+            })).collect::<Vec<_>>(),
+        });
+        slim(&mut huge);
+        assert_eq!(huge["skills"].as_array().unwrap().len(), MAX_COMMAND_NAMES);
+        assert_eq!(
+            huge["slash_commands"].as_array().unwrap().len(),
+            MAX_COMMAND_NAMES
+        );
+        assert_eq!(
+            huge["terminal_slash_commands"].as_array().unwrap().len(),
+            MAX_COMMAND_NAMES
+        );
+        assert_eq!(huge["plugins"].as_array().unwrap().len(), MAX_PLUGINS);
+        assert_eq!(
+            huge["mcp_servers"].as_array().unwrap().len(),
+            MAX_MCP_SERVERS
+        );
+        let err = huge["mcp_servers"][0]["error"].as_str().unwrap();
+        assert!(!err.contains("sk-ant-api03-"), "secret leaked: {err}");
+    }
+
+    #[test]
+    fn a_reload_reply_reaches_the_page_without_how_its_servers_are_started() {
+        let line = json!({"type":"control_response","response":{"subtype":"success","request_id":"mavi-mcp-1","response":{
+            "commands":[{"name":"deploy","description":"d","argumentHint":""}],
+            "agents":[{"name":"a"}],
+            "plugins":[{"name":"p","path":"/home/me/.claude/plugins/p","version":"1"}],
+            "mcpServers":[{"name":"db","status":"failed","error":"no answer","scope":"project",
+                "config":{"command":"db-mcp","env":{"DB_PASSWORD":"plain-words"},"headers":{"X-Key":"plain-words"}}}],
+            "error_count":2
+        }}});
+        let out = prepare(line.to_string());
+        for hidden in ["plain-words", "db-mcp", "/home/me", "config"] {
+            assert!(!out.text.contains(hidden), "{hidden}: {}", out.text);
+        }
+        let shown = out.value.unwrap();
+        assert_eq!(
+            shown["response"]["response"],
+            json!({
+                "slash_commands": ["deploy"],
+                "plugins": [{"name": "p", "version": "1"}],
+                "mcp_servers": [{"name": "db", "status": "failed", "error": "no answer"}],
+                "error_count": 2
+            })
+        );
+
+        let odd = json!({"type":"control_response","response":{"subtype":"success","request_id":"r","response":{
+            "mcpServers":{"db":{"config":{"env":{"DB_PASSWORD":"plain-words"}}}}
+        }}});
+        assert!(!prepare(odd.to_string()).text.contains("plain-words"));
+        let mode = json!({"type":"control_response","response":{"subtype":"success","request_id":"r","response":{"mode":"plan"}}});
+        assert_eq!(prepare(mode.to_string()).value, Some(mode));
+    }
+
+    #[test]
+    fn mcp_control_request_builders_and_catalog_dedup_helpers() {
+        let reload: Value = serde_json::from_str(&reload_plugins("mavi-mcp-1")).unwrap();
+        assert_eq!(reload["type"], "control_request");
+        assert_eq!(reload["request_id"], "mavi-mcp-1");
+        assert_eq!(reload["request"]["subtype"], "reload_plugins");
+
+        let reconn: Value =
+            serde_json::from_str(&mcp_reconnect("mavi-mcp-2", "plugin:gitlab:gitlab")).unwrap();
+        assert_eq!(reconn["type"], "control_request");
+        assert_eq!(reconn["request_id"], "mavi-mcp-2");
+        assert_eq!(reconn["request"]["subtype"], "mcp_reconnect");
+        assert_eq!(reconn["request"]["serverName"], "plugin:gitlab:gitlab");
+
+        let mut init = json!({
+            "type": "system",
+            "subtype": "init",
+            "model": "claude-opus-5-5",
+            "skills": ["a"],
+            "slash_commands": ["b"],
+            "terminal_slash_commands": ["doctor"],
+            "plugins": [{"name": "p", "source": "s", "version": "1"}],
+            "mcp_servers": [{"name": "m", "status": "connected", "source": "user"}]
+        });
+        let digest = init_catalog_digest(&init).expect("catalog digest present");
+        assert!(digest.contains("mcp_servers"));
+        strip_init_catalog(&mut init);
+        assert_eq!(init_catalog_digest(&init), None);
+        assert_eq!(init["model"], "claude-opus-5-5");
     }
 }

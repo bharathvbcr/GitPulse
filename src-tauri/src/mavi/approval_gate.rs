@@ -47,6 +47,23 @@ enum Asked {
     Unreadable(&'static str),
 }
 
+/// All a request asks for, when it was read whole.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum Plain {
+    Command(String),
+    Files(Vec<String>),
+}
+
+/// `None` for a request that asks for more than one of these, or that was read
+/// only in part.
+pub(crate) fn plain(tool: &str, input: &Value) -> Option<Plain> {
+    match asked(tool, input) {
+        Asked::Command(line) => Some(Plain::Command(line)),
+        Asked::Files(files) => Some(Plain::Files(files)),
+        _ => None,
+    }
+}
+
 /// Judges one request by a local agent working in `root`. Blocks for as long as
 /// the hooks' budgets allow.
 pub(crate) fn judge(root: &str, tool: &str, input: &Value) -> ApprovalVerdict {

@@ -16,6 +16,7 @@
 //! The ring is memory only. It is never written to disk or logged: tool
 //! results are the agent's view of the person's files.
 
+use super::allowlist::{SessionRule, SessionRuleKind};
 use super::usage_limit::{self, MaviResume};
 use super::wire::{self, Signal};
 use super::worktree::{self, Fingerprint};
@@ -266,13 +267,102 @@ impl PendingSwitch {
     }
 }
 
+/// How the person answered a permission request at the IPC boundary.
+///
+/// `AllowSession` records the host-derived candidate rule into `Core::allowlist`
+/// and still answers the backend with a one-shot [`wire::Decision::Allow`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum AnswerDecision {
+    Allow,
+    AllowSession,
+    Deny,
+}
+
+impl AnswerDecision {
+    pub(crate) fn parse(text: &str) -> Option<Self> {
+        match text {
+            "allow_session" => Some(Self::AllowSession),
+            other => wire::Decision::parse(other).map(Self::from),
+        }
+    }
+
+    fn wire_decision(self) -> wire::Decision {
+        match self {
+            Self::Allow | Self::AllowSession => wire::Decision::Allow,
+            Self::Deny => wire::Decision::Deny,
+        }
+    }
+}
+
+impl From<wire::Decision> for AnswerDecision {
+    fn from(decision: wire::Decision) -> Self {
+        match decision {
+            wire::Decision::Allow => Self::Allow,
+            wire::Decision::Deny => Self::Deny,
+        }
+    }
+}
+
+/// Action requested against a running session's MCP servers or plugins.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum McpAction {
+    Reconnect,
+    ReloadPlugins,
+}
+
+impl McpAction {
+    pub fn parse(raw: &str) -> Result<Self, String> {
+        match raw.trim() {
+            "reconnect" => Ok(Self::Reconnect),
+            "reload_plugins" => Ok(Self::ReloadPlugins),
+            other => Err(format!("Unsupported MCP action: {other}")),
+        }
+    }
+
+    fn label(self) -> &'static str {
+        match self {
+            Self::Reconnect => "MCP reconnect",
+            Self::ReloadPlugins => "plugin reload",
+        }
+    }
+}
+
+/// Outcome returned by `cmd_mavi_mcp_action`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MaviMcpActionResult {
+    pub ok: bool,
+    /// True when the agent rejected or does not support live recovery and a
+    /// clean `--resume` restart is recommended.
+    pub requires_restart: bool,
+    pub message: String,
+}
+
+type McpReply = mpsc::SyncSender<Result<MaviMcpActionResult, String>>;
+
+struct PendingMcp {
+    request_id: String,
+    action: McpAction,
+    tx: McpReply,
+}
+
+impl PendingMcp {
+    fn agent_ended(self) {
+        let what = self.action.label();
+        let _ = self.tx.send(Err(format!(
+            "The agent ended before confirming the {what}."
+        )));
+    }
+}
+
 struct LineOutcome {
     entry: MaviEntry,
-    /// The `mavi_mode` or `mavi_model` entry of a change this line confirmed.
+    /// The `mavi_mode`, `mavi_model`, or `mavi_mcp_update` entry produced by this line.
     switch_entry: Option<MaviEntry>,
     dirty: bool,
     turn_ended: Option<(Option<Fingerprint>, u32)>,
     switch_reply: Option<(SummaryReply, Result<MaviSummary, String>)>,
+    mcp_reply: Option<(McpReply, Result<MaviMcpActionResult, String>)>,
     gate: Option<GateJob>,
 }
 
@@ -291,6 +381,8 @@ struct Gate {
     ticket: u64,
     /// `None` while it is being judged.
     verdict: Option<ApprovalVerdict>,
+    /// The session rule that allows the request if the check passes it.
+    rule: Option<SessionRule>,
 }
 
 /// Judges a request in place of [`super::approval_gate::judge`].
@@ -305,6 +397,7 @@ struct Core {
     ring_bytes: usize,
     next_seq: u64,
     pending: wire::Pending,
+    allowlist: super::allowlist::SessionAllowlist,
     /// The check of each open request that has one, by request id.
     gates: HashMap<String, Gate>,
     gate_tickets: u64,
@@ -329,6 +422,12 @@ struct Core {
     interrupts: u64,
     switch_requests: u64,
     pending_switch: Option<PendingSwitch>,
+    pending_mcp: Option<PendingMcp>,
+    /// Name and status of each MCP server the agent last reported.
+    mcp_servers: Vec<(String, String)>,
+    /// `(seq, canonical catalog JSON)` of the last full `system/init` catalog
+    /// stored in the replay ring, used to strip unchanged repeats.
+    last_init_catalog: Option<(u64, String)>,
     /// A model change that timed out, by its request id: a late confirmation
     /// still counts.
     late_model: Option<(String, Option<String>)>,
@@ -492,6 +591,11 @@ impl Core {
     fn close_requests(&mut self) {
         self.pending.clear();
         self.gates.clear();
+    }
+
+    /// Whether session rules may answer now: not in a mode that only plans.
+    fn rules_apply(&self) -> bool {
+        self.phase != MaviPhase::Ended && !matches!(self.mode.as_str(), "inspect" | "plan")
     }
 }
 
@@ -1224,6 +1328,7 @@ impl Session {
                 ring_bytes: 0,
                 next_seq: 1,
                 pending: wire::Pending::default(),
+                allowlist: super::allowlist::SessionAllowlist::default(),
                 gates: HashMap::new(),
                 gate_tickets: 0,
                 phase: MaviPhase::Ready,
@@ -1241,6 +1346,9 @@ impl Session {
                 interrupts: 0,
                 switch_requests: 0,
                 pending_switch: None,
+                pending_mcp: None,
+                mcp_servers: Vec::new(),
+                last_init_catalog: None,
                 late_model: None,
                 late_modes: Vec::new(),
                 chosen_mode: None,
@@ -1300,6 +1408,8 @@ impl Session {
     }
 
     /// Starts a Mavi session backed by `CodexAppServerClient` (`MaviBackend::Codex`).
+    ///
+    /// `permit` is the proof that this start passed [`crate::launch_guard`].
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn spawn_codex(
         id: String,
@@ -1307,6 +1417,7 @@ impl Session {
         mode: String,
         model: Option<String>,
         config: crate::remote::codex_app_server::CodexLaunchConfig,
+        permit: &crate::launch_guard::LaunchPermit,
         emit: Emit,
         resumed: Option<String>,
         ties: ThreadTies,
@@ -1324,12 +1435,20 @@ impl Session {
             ctrl_tx,
             ties,
         )?;
-        super::codex::spawn_codex_driver(config, model, resumed, msg_tx, ctrl_rx)?;
+        super::codex::spawn_codex_driver(
+            config,
+            model,
+            resumed,
+            permit.codex_claim_check(),
+            msg_tx,
+            ctrl_rx,
+        )?;
         Ok(session)
     }
 
     /// Starts a Mavi session backed by `AcpClient` (`MaviBackend::Acp`).
-    /// `guidance` goes with the first turn.
+    /// `guidance` goes with the first turn, and `_permit` is the proof that this
+    /// start passed [`crate::launch_guard`].
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn spawn_acp(
         id: String,
@@ -1337,6 +1456,7 @@ impl Session {
         mode: String,
         model: Option<String>,
         config: crate::acp::AcpLaunchConfig,
+        _permit: &crate::launch_guard::LaunchPermit,
         cwd: String,
         guidance: Option<String>,
         emit: Emit,
@@ -1399,6 +1519,7 @@ impl Session {
                 ring_bytes: 0,
                 next_seq: 1,
                 pending: wire::Pending::default(),
+                allowlist: super::allowlist::SessionAllowlist::default(),
                 gates: HashMap::new(),
                 gate_tickets: 0,
                 phase: MaviPhase::Ready,
@@ -1416,6 +1537,9 @@ impl Session {
                 interrupts: 0,
                 switch_requests: 0,
                 pending_switch: None,
+                pending_mcp: None,
+                mcp_servers: Vec::new(),
+                last_init_catalog: None,
                 late_model: None,
                 late_modes: Vec::new(),
                 chosen_mode: None,
@@ -1780,7 +1904,16 @@ impl Session {
 
     /// Entries after `after`, oldest first, plus the next sequence number.
     pub(crate) fn replay(&self, after: u64) -> (Vec<MaviEntry>, u64) {
-        let core = self.core.lock().unwrap_or_else(|p| p.into_inner());
+        let mut core = self.core.lock().unwrap_or_else(|p| p.into_inner());
+        // A long thread's ring drops its oldest lines. The active rules are said
+        // again then, or a page that reloads could neither show nor revoke them.
+        let rules = core.allowlist.rules();
+        if after == 0 && !rules.is_empty() {
+            let line = wire::synthetic("mavi_rules", json!({"rules": rules}));
+            if !core.ring.iter().any(|entry| entry.line == line) {
+                Self::push(&mut core, line, true);
+            }
+        }
         let entries = core
             .ring
             .iter()
@@ -2429,7 +2562,7 @@ impl Session {
     pub(crate) fn answer(
         &self,
         request_id: &str,
-        decision: wire::Decision,
+        decision: impl Into<AnswerDecision>,
         message: Option<&str>,
     ) -> Result<(), String> {
         let ask = self
@@ -2449,41 +2582,81 @@ impl Session {
         &self,
         request_id: &str,
         ask: u64,
-        decision: wire::Decision,
+        decision: impl Into<AnswerDecision>,
         message: Option<&str>,
     ) -> Result<(), String> {
-        let (line, open, gate) = {
+        self.answer_as(request_id, ask, decision.into(), message, None)
+    }
+
+    /// [`Session::answer_asked`], by the person or, with `by_rule`, by a session
+    /// rule that is still active.
+    fn answer_as(
+        &self,
+        request_id: &str,
+        ask: u64,
+        answer_decision: AnswerDecision,
+        message: Option<&str>,
+        by_rule: Option<&SessionRule>,
+    ) -> Result<(), String> {
+        let wire_decision = answer_decision.wire_decision();
+        let (line, open, gate, saved) = {
             let mut core = self.core.lock().unwrap_or_else(|p| p.into_inner());
             // Before the wait: an answer to another request waits for no check.
             core.pending.admits(request_id, ask)?;
-            if decision == wire::Decision::Allow {
+            if wire_decision == wire::Decision::Allow {
                 core = self.await_gate(core, request_id)?;
             }
             // Again: the wait lets go of the lock.
             core.pending.admits(request_id, ask)?;
+            if by_rule.is_some_and(|rule| !core.rules_apply() || !core.allowlist.holds(rule)) {
+                return Err("That session rule no longer applies.".into());
+            }
             let (tool, input) = core
                 .pending
                 .peek(request_id)
                 .ok_or("That request is no longer waiting for an answer.")?;
             // Built before the request closes: an answer the host refuses (a
             // question allowed without answers) leaves it open and answerable.
-            let line = wire::Pending::respond(request_id, &tool, &input, decision, message)?;
+            let line = wire::Pending::respond(request_id, &tool, &input, wire_decision, message)?;
             let open = core
                 .pending
                 .take(request_id)
                 .ok_or("That request is no longer waiting for an answer.")?;
+            if answer_decision == AnswerDecision::AllowSession
+                && (open.tool == "AskUserQuestion"
+                    || open.input_hidden
+                    || open.candidate_rule.is_none())
+            {
+                core.pending.restore(request_id, open);
+                return Err(
+                    "This request cannot be saved as a session rule. Use Allow once instead."
+                        .into(),
+                );
+            }
             let gate = core.gates.remove(request_id);
             if core.pending.len() == 0 && core.phase == MaviPhase::Approval {
                 core.phase = MaviPhase::Working;
             }
-            (line, open, gate)
+            // Before the answer goes out: the agent's next request can follow
+            // it at once. The flag says whether the rule is new.
+            let saved = match (&open.candidate_rule, answer_decision) {
+                (Some(preview), AnswerDecision::AllowSession) => {
+                    let before = core.allowlist.rules().len();
+                    let rule = core.allowlist.add(preview.clone());
+                    let rules = core.allowlist.rules();
+                    let new = rules.len() > before;
+                    Some((rule, rules, new))
+                }
+                _ => None,
+            };
+            (line, open, gate, saved)
         };
         let answered = open.ask;
         let deliver = if self.has_backend_ctrl() {
             self.send_backend(super::codex::BackendControl::Answer {
                 request_id: request_id.to_owned(),
                 serial: open.serial,
-                decision,
+                decision: wire_decision,
             })
         } else {
             self.write(line)
@@ -2491,6 +2664,9 @@ impl Session {
         if let Err(e) = deliver {
             // Not delivered: the request is still open, and still answerable.
             let mut core = self.core.lock().unwrap_or_else(|p| p.into_inner());
+            if let Some((rule, _, true)) = &saved {
+                core.allowlist.revoke(&rule.id);
+            }
             if core.pending.restore(request_id, open) {
                 if let Some(gate) = gate {
                     core.gates.insert(request_id.to_owned(), gate);
@@ -2501,16 +2677,79 @@ impl Session {
             }
             return Err(e);
         }
-        let decision = match decision {
+        let decision_text = match wire_decision {
             wire::Decision::Allow => "allow",
             wire::Decision::Deny => "deny",
         };
-        self.note(
-            "mavi_answered",
-            json!({"request_id": request_id, "ask": answered, "decision": decision}),
-        );
+        let source = if by_rule.is_some() {
+            "session_rule"
+        } else {
+            "allow_session"
+        };
+        let rule = match &saved {
+            Some((rule, rules, _)) => {
+                self.note("mavi_rules", json!({"rules": rules}));
+                Some(rule)
+            }
+            None => by_rule,
+        };
+        if let Some(rule) = rule {
+            self.note(
+                "mavi_answered",
+                json!({
+                    "request_id": request_id,
+                    "ask": answered,
+                    "decision": decision_text,
+                    "source": source,
+                    "rule_id": rule.id,
+                    "rule_label": rule.label,
+                }),
+            );
+        } else {
+            self.note(
+                "mavi_answered",
+                json!({"request_id": request_id, "ask": answered, "decision": decision_text}),
+            );
+        }
         self.emit_status();
         Ok(())
+    }
+
+    /// Revokes one active session allowlist rule and notifies the timeline.
+    pub(crate) fn revoke_rule(&self, rule_id: &str) -> Vec<SessionRule> {
+        let (removed, rules) = {
+            let mut core = self.core.lock().unwrap_or_else(|p| p.into_inner());
+            let removed = core.allowlist.revoke(rule_id);
+            (removed, core.allowlist.rules())
+        };
+        if removed {
+            self.note("mavi_rules", json!({"rules": rules}));
+        }
+        rules
+    }
+
+    /// Clears all active session allowlist rules and notifies the timeline.
+    pub(crate) fn clear_rules(&self) -> Vec<SessionRule> {
+        let (had_any, rules) = {
+            let mut core = self.core.lock().unwrap_or_else(|p| p.into_inner());
+            let had_any = !core.allowlist.rules().is_empty();
+            core.allowlist.clear();
+            (had_any, core.allowlist.rules())
+        };
+        if had_any {
+            self.note("mavi_rules", json!({"rules": rules}));
+        }
+        rules
+    }
+
+    /// The active session rules. Only tests for Unix read them.
+    #[cfg(all(test, unix))]
+    pub(crate) fn active_rules(&self) -> Vec<SessionRule> {
+        self.core
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .allowlist
+            .rules()
     }
 
     /// Waits for the check of `request_id`, if it has one, and refuses when the
@@ -2588,6 +2827,14 @@ impl Session {
     /// Takes in a check's answer: shown on the request, and sent as the denial
     /// when it is a refusal. A request answered or voided meanwhile has none.
     fn settle_gate(&self, request_id: &str, ticket: u64, verdict: ApprovalVerdict) {
+        // A Claude request is only checked for a session rule. Its own hook let
+        // it reach the person, so here the check decides who answers, no more.
+        let verdict = match verdict {
+            ApprovalVerdict::Refused(text) if self.backend == MaviBackend::Claude => {
+                ApprovalVerdict::Noted(text)
+            }
+            verdict => verdict,
+        };
         let (outcome, text) = match &verdict {
             ApprovalVerdict::Passed => ("passed", None),
             ApprovalVerdict::Noted(text) => ("noted", Some(text)),
@@ -2605,14 +2852,15 @@ impl Session {
             (verdict, _) => verdict,
         };
         // The number of the request this check is of, while it is open.
-        let ask = {
+        let (ask, rule) = {
             let mut core = self.core.lock().unwrap_or_else(|p| p.into_inner());
             match core.gates.get_mut(request_id) {
                 Some(gate) if gate.ticket == ticket => {
                     gate.verdict = Some(verdict);
-                    core.pending.ask_of(request_id)
+                    let rule = gate.rule.clone();
+                    (core.pending.ask_of(request_id), rule)
                 }
-                _ => None,
+                _ => (None, None),
             }
         };
         self.gated.notify_all();
@@ -2626,7 +2874,29 @@ impl Session {
             if let Err(error) = denied {
                 log::warn!(target: "mavi", "a refused request could not be denied: {error}");
             }
+        } else if let Some(rule) = rule {
+            // A rule stands in for the person only where the check had nothing
+            // to say.
+            let allowed = outcome == "passed"
+                && self
+                    .answer_as(request_id, ask, AnswerDecision::Allow, None, Some(&rule))
+                    .is_ok();
+            if !allowed {
+                self.leave_to_person(request_id, ask);
+            }
         }
+    }
+
+    /// Puts to the person a request that a session rule did not answer.
+    fn leave_to_person(&self, request_id: &str, ask: u64) {
+        {
+            let mut core = self.core.lock().unwrap_or_else(|p| p.into_inner());
+            if core.phase == MaviPhase::Ended || core.pending.admits(request_id, ask).is_err() {
+                return;
+            }
+            core.phase = MaviPhase::Approval;
+        }
+        self.emit_status();
     }
 
     /// Asks the agent to stop the running turn. Open permission requests are
@@ -2709,6 +2979,128 @@ impl Session {
             return Err("This thread's agent cannot change model while running.".into());
         }
         self.switch(Change::Model(model), timeout)
+    }
+
+    /// Sends a host-initiated MCP recovery `control_request` (`reload_plugins`
+    /// or `mcp_reconnect`) to a running Claude Code session and waits for its
+    /// `control_response`.
+    pub(crate) fn mcp_action(
+        &self,
+        action: McpAction,
+        server_name: Option<String>,
+    ) -> Result<MaviMcpActionResult, String> {
+        self.mcp_action_with_timeout(action, server_name, CONTROL_TIMEOUT)
+    }
+
+    pub(super) fn mcp_action_with_timeout(
+        &self,
+        action: McpAction,
+        server_name: Option<String>,
+        timeout: Duration,
+    ) -> Result<MaviMcpActionResult, String> {
+        if self.has_backend_ctrl() {
+            return Ok(MaviMcpActionResult {
+                ok: false,
+                requires_restart: false,
+                message: "Only a Claude Code thread can reconnect MCP servers or reload plugins."
+                    .into(),
+            });
+        }
+        let target_server = match action {
+            McpAction::Reconnect => {
+                let name = server_name
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty() && s.len() <= 160)
+                    .ok_or_else(|| "MCP reconnect requires a valid server name.".to_owned())?;
+                Some(name.to_owned())
+            }
+            McpAction::ReloadPlugins => None,
+        };
+        let what = action.label();
+        let (request_id, line, rx) = {
+            let mut core = self.core.lock().unwrap_or_else(|p| p.into_inner());
+            if core.phase == MaviPhase::Ended {
+                return Ok(MaviMcpActionResult {
+                    ok: false,
+                    requires_restart: true,
+                    message: "The agent has ended. Resume the thread to reconnect MCP servers."
+                        .into(),
+                });
+            }
+            if core.reconnecting {
+                return Err(RECONNECTING.into());
+            }
+            if core.pending_mcp.is_some() {
+                return Err("An MCP recovery action is already in progress.".into());
+            }
+            if let Some(name) = target_server.as_deref() {
+                // Only one the agent reported, and not one that was turned off
+                // or is still being decided on or connected.
+                let status = core
+                    .mcp_servers
+                    .iter()
+                    .find(|(known, _)| known == name)
+                    .map(|(_, status)| status.as_str());
+                match status {
+                    Some("connected" | "failed" | "needs-auth") => {}
+                    Some(other) => {
+                        return Err(format!("{name} is {other}, so it was not reconnected."));
+                    }
+                    None => {
+                        return Err(format!(
+                            "This thread's agent did not report an MCP server named {name}."
+                        ));
+                    }
+                }
+            }
+            core.switch_requests += 1;
+            let request_id = format!("mavi-mcp-{}", core.switch_requests);
+            let line = match action {
+                McpAction::ReloadPlugins => wire::reload_plugins(&request_id),
+                McpAction::Reconnect => {
+                    wire::mcp_reconnect(&request_id, target_server.as_deref().unwrap_or_default())
+                }
+            };
+            let (tx, rx) = mpsc::sync_channel(1);
+            core.pending_mcp = Some(PendingMcp {
+                request_id: request_id.clone(),
+                action,
+                tx,
+            });
+            (request_id, line, rx)
+        };
+        let clear_if_matching = || {
+            let mut core = self.core.lock().unwrap_or_else(|p| p.into_inner());
+            if core
+                .pending_mcp
+                .as_ref()
+                .is_some_and(|pending| pending.request_id == request_id)
+            {
+                core.pending_mcp.take();
+            }
+        };
+        if let Err(e) = self.write(line) {
+            clear_if_matching();
+            return Err(e);
+        }
+        match rx.recv_timeout(timeout) {
+            Ok(outcome) => outcome,
+            Err(RecvTimeoutError::Timeout) => {
+                clear_if_matching();
+                Ok(MaviMcpActionResult {
+                    ok: false,
+                    requires_restart: true,
+                    message: format!(
+                        "The agent did not answer the {what} request in time. Restart it to start its MCP servers again."
+                    ),
+                })
+            }
+            Err(RecvTimeoutError::Disconnected) => {
+                clear_if_matching();
+                Err(format!("The agent ended before confirming the {what}."))
+            }
+        }
     }
 
     /// Asks the agent for `change` and waits for the processor thread to apply
@@ -3142,8 +3534,9 @@ impl Session {
                 Some(Msg::Line(line)) => {
                     let outcome = self.take_line(line);
                     batch.push(outcome.entry);
-                    let flush_now =
-                        outcome.switch_entry.is_some() || outcome.switch_reply.is_some();
+                    let flush_now = outcome.switch_entry.is_some()
+                        || outcome.switch_reply.is_some()
+                        || outcome.mcp_reply.is_some();
                     if let Some(switch_entry) = outcome.switch_entry {
                         batch.push(switch_entry);
                     }
@@ -3160,6 +3553,9 @@ impl Session {
                         window_opened = None;
                     }
                     if let Some((tx, reply)) = outcome.switch_reply {
+                        let _ = tx.send(reply);
+                    }
+                    if let Some((tx, reply)) = outcome.mcp_reply {
                         let _ = tx.send(reply);
                     }
                 }
@@ -3209,6 +3605,12 @@ impl Session {
                             let _ = pending.tx.send(Err(format!(
                                 "The connection dropped before the {} change was confirmed.",
                                 pending.change.short()
+                            )));
+                        }
+                        if let Some(pending) = core.pending_mcp.take() {
+                            let _ = pending.tx.send(Err(format!(
+                                "The connection dropped before the {} was confirmed.",
+                                pending.action.label()
                             )));
                         }
                         Self::drop_turn(&mut core)
@@ -3289,6 +3691,7 @@ impl Session {
                         core.phase = MaviPhase::Ended;
                         core.limit.clear();
                         core.close_requests();
+                        core.allowlist.clear();
                         // The turn it died in did not end well, whatever the one
                         // before it did.
                         if cut_short {
@@ -3297,6 +3700,9 @@ impl Session {
                                 Some(if wanted { "interrupted" } else { "failed" }.to_owned());
                         }
                         if let Some(pending) = core.pending_switch.take() {
+                            pending.agent_ended();
+                        }
+                        if let Some(pending) = core.pending_mcp.take() {
                             pending.agent_ended();
                         }
                         core.exit = Some(exit.clone());
@@ -3367,6 +3773,9 @@ impl Session {
             if let Some(pending) = core.pending_switch.take() {
                 pending.agent_ended();
             }
+            if let Some(pending) = core.pending_mcp.take() {
+                pending.agent_ended();
+            }
         }
         self.flush(&mut batch, &mut status_dirty);
     }
@@ -3428,14 +3837,29 @@ impl Session {
     /// Opens the check of a request just recorded. Only a local thread of
     /// another agent than Claude Code has one: a local Claude agent's own hook has already judged what
     /// it asks about, and a remote agent's paths mean nothing here.
-    fn gate_request(&self, core: &mut Core, request_id: &str) -> Option<GateJob> {
-        if self.backend == MaviBackend::Claude {
+    ///
+    /// One that a session `rule` matches is judged for every agent: the rule may
+    /// answer only what the checks pass.
+    fn gate_request(
+        &self,
+        core: &mut Core,
+        request_id: &str,
+        rule: Option<SessionRule>,
+    ) -> Option<GateJob> {
+        if self.backend == MaviBackend::Claude && rule.is_none() {
             return None;
         }
         let MaviTarget::Local { root } = &self.target else {
             return None;
         };
-        let (tool, input) = core.pending.peek(request_id)?;
+        let (mut tool, input) = core.pending.peek(request_id)?;
+        if rule
+            .as_ref()
+            .is_some_and(|rule| rule.kind == SessionRuleKind::PathPrefix)
+        {
+            // The check knows every editing tool by this name.
+            tool = "Edit".to_owned();
+        }
         core.gate_tickets += 1;
         let ticket = core.gate_tickets;
         core.gates.insert(
@@ -3443,6 +3867,7 @@ impl Session {
             Gate {
                 ticket,
                 verdict: None,
+                rule,
             },
         );
         Some(GateJob {
@@ -3471,23 +3896,57 @@ impl Session {
         let mut chosen_mode: Option<String> = None;
         let mut pending_reply: Option<(SummaryReply, Result<(), String>)> = None;
         let mut switch_reply = None;
+        let mut mcp_reply: Option<(McpReply, Result<MaviMcpActionResult, String>)> = None;
+        let mut mcp_update: Option<serde_json::Map<String, Value>> = None;
+        let mut init_catalog_digest: Option<String> = None;
+        let mut dedup_init_catalog = false;
         let mut gate = None;
         let mut ask = None;
+        let mut rule_preview = None;
+        let mut by_rule = false;
         match &prepared.signal {
             Signal::PermissionRequest { request_id } => {
                 // The input is recorded as the agent sent it, before the page
                 // copy was slimmed or redacted: Allow echoes what the agent
                 // asked to run, never a copy with `[REDACTED]` in it.
+                let input_hidden = prepared
+                    .value
+                    .as_ref()
+                    .and_then(|v| v.pointer("/request/input/mavi_input_hidden"))
+                    .is_some();
+                // An id used again is a new request, and has none of the old
+                // one's check.
+                core.gates.remove(request_id);
+                self.gated.notify_all();
                 if let Some(value) = prepared.raw.as_ref().or(prepared.value.as_ref()) {
-                    if core.pending.record(request_id, value) {
+                    let mut rule = None;
+                    if core.rules_apply() {
+                        rule = core.allowlist.match_line(value, &self.target, input_hidden);
+                        rule_preview = super::allowlist::derive_candidate_rule(
+                            value,
+                            &self.target,
+                            input_hidden,
+                        );
+                    }
+                    if core.pending.record_with_meta(
+                        request_id,
+                        value,
+                        input_hidden,
+                        rule_preview.clone(),
+                    ) {
                         ask = core.pending.ask_of(request_id);
-                        gate = self.gate_request(&mut core, request_id);
+                        by_rule = rule.is_some();
+                        gate = self.gate_request(&mut core, request_id, rule);
                     }
                 }
-                if core.phase != MaviPhase::Ended {
-                    core.phase = MaviPhase::Approval;
+                // One a rule may answer waits for its check first, and is the
+                // person's if that has anything to say.
+                if !(by_rule && gate.is_some()) {
+                    if core.phase != MaviPhase::Ended {
+                        core.phase = MaviPhase::Approval;
+                    }
+                    dirty = true;
                 }
-                dirty = true;
             }
             Signal::TurnEnded => {
                 core.turn_ends += 1;
@@ -3545,6 +4004,23 @@ impl Session {
                     core.conversation_id = Some(session_id.clone());
                     dirty = true;
                 }
+                if let Some(value) = &prepared.value {
+                    Self::note_mcp_servers(&mut core, value.get("mcp_servers"));
+                }
+                if let Some(digest) = prepared.value.as_ref().and_then(wire::init_catalog_digest) {
+                    let ring_still_holds_prev =
+                        core.last_init_catalog
+                            .as_ref()
+                            .is_some_and(|(prev_seq, prev_digest)| {
+                                prev_digest == &digest
+                                    && core.ring.front().is_some_and(|e| e.seq <= *prev_seq)
+                            });
+                    if ring_still_holds_prev {
+                        dedup_init_catalog = true;
+                    } else {
+                        init_catalog_digest = Some(digest);
+                    }
+                }
             }
             Signal::ControlResponse {
                 request_id,
@@ -3571,7 +4047,79 @@ impl Session {
                     .iter()
                     .position(|(id, _)| id == request_id)
                     .map(|at| core.late_modes.remove(at).1);
-                if *ok {
+                let mcp_waiter = if core
+                    .pending_mcp
+                    .as_ref()
+                    .is_some_and(|pending| pending.request_id == *request_id)
+                {
+                    core.pending_mcp.take()
+                } else {
+                    None
+                };
+                if let Some(pending) = mcp_waiter {
+                    if *ok {
+                        let mut fields = prepared
+                            .value
+                            .as_ref()
+                            .and_then(|v| v.pointer("/response/response"))
+                            .and_then(wire::project_mcp_update)
+                            .unwrap_or_default();
+                        let failed = fields
+                            .remove("error_count")
+                            .and_then(|count| count.as_u64())
+                            .unwrap_or(0);
+                        let msg = match pending.action {
+                            McpAction::Reconnect if fields.contains_key("mcp_servers") => {
+                                "MCP server reconnected.".to_owned()
+                            }
+                            // The agent confirms a reconnect without saying how
+                            // the server is now.
+                            McpAction::Reconnect => {
+                                "MCP server reconnected. Its status here is updated at the agent's next turn."
+                                    .to_owned()
+                            }
+                            McpAction::ReloadPlugins if failed > 0 => {
+                                format!("Plugins reloaded, with {failed} loading error(s).")
+                            }
+                            McpAction::ReloadPlugins => "Plugins reloaded.".to_owned(),
+                        };
+                        if !fields.is_empty() {
+                            Self::note_mcp_servers(&mut core, fields.get("mcp_servers"));
+                            fields.insert("at".into(), json!(now_ms()));
+                            mcp_update = Some(fields);
+                            core.last_init_catalog = None;
+                        }
+                        mcp_reply = Some((
+                            pending.tx,
+                            Ok(MaviMcpActionResult {
+                                ok: true,
+                                requires_restart: false,
+                                message: msg,
+                            }),
+                        ));
+                    } else {
+                        let reason = error
+                            .clone()
+                            .filter(|e| !e.trim().is_empty())
+                            .unwrap_or_else(|| {
+                                format!("Claude refused the {}.", pending.action.label())
+                            });
+                        let lower = reason.to_ascii_lowercase();
+                        let requires_restart = lower.contains("unknown")
+                            || lower.contains("unsupported")
+                            || lower.contains("not supported")
+                            || lower.contains("restart")
+                            || lower.contains("busy");
+                        mcp_reply = Some((
+                            pending.tx,
+                            Ok(MaviMcpActionResult {
+                                ok: false,
+                                requires_restart,
+                                message: reason,
+                            }),
+                        ));
+                    }
+                } else if *ok {
                     match waiter {
                         Some(PendingSwitch {
                             change: Change::Mode { requested, wire },
@@ -3673,17 +4221,37 @@ impl Session {
             .and_then(|value| value.get("type"))
             .is_some_and(|kind| kind == "control_request");
         let text = if request {
-            wire::numbered(prepared.text, ask)
+            wire::annotate_request(prepared.text, ask, rule_preview.as_ref())
+        } else if dedup_init_catalog {
+            if let Some(mut slimmed) = prepared.value.clone() {
+                wire::strip_init_catalog(&mut slimmed);
+                slimmed.to_string()
+            } else {
+                prepared.text
+            }
         } else {
             prepared.text
         };
         let entry = Self::push(&mut core, text, prepared.keep);
+        if let Some(digest) = init_catalog_digest {
+            core.last_init_catalog = Some((entry.seq, digest));
+        }
+        // After its reply, as every later line: the page skips a line numbered
+        // below one it already has.
+        let mcp_update_entry = mcp_update.map(|fields| {
+            Self::push(
+                &mut core,
+                wire::synthetic("mavi_mcp_update", Value::Object(fields)),
+                true,
+            )
+        });
         let switch_entry = confirmed_mode
             .as_deref()
             .and_then(|mode| Self::apply_confirmed_mode(&mut core, mode))
             .or_else(|| {
                 confirmed_model.and_then(|model| Self::apply_confirmed_model(&mut core, model))
-            });
+            })
+            .or(mcp_update_entry);
         if switch_entry.is_some() {
             dirty = true;
         }
@@ -3703,8 +4271,21 @@ impl Session {
             dirty,
             turn_ended,
             switch_reply,
+            mcp_reply,
             gate,
         }
+    }
+
+    /// Keeps the MCP servers `listed` names; no list leaves them as they were.
+    fn note_mcp_servers(core: &mut Core, listed: Option<&Value>) {
+        let Some(servers) = listed.and_then(Value::as_array) else {
+            return;
+        };
+        let text = |server: &Value, key: &str| Some(server.get(key)?.as_str()?.to_owned());
+        core.mcp_servers = servers
+            .iter()
+            .filter_map(|server| Some((text(server, "name")?, text(server, "status")?)))
+            .collect();
     }
 
     /// Updates touched files and background tasks from one line.
@@ -4124,6 +4705,24 @@ mod signing_tests {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_answer_is_a_wire_decision_or_allow_for_the_session() {
+        for (text, decision) in [
+            ("allow", Some(AnswerDecision::Allow)),
+            ("allow_session", Some(AnswerDecision::AllowSession)),
+            ("deny", Some(AnswerDecision::Deny)),
+            ("", None),
+            ("Allow", None),
+            ("allow ", None),
+        ] {
+            assert_eq!(AnswerDecision::parse(text), decision, "{text:?}");
+        }
+        assert_eq!(
+            AnswerDecision::AllowSession.wire_decision(),
+            wire::Decision::Allow
+        );
+    }
 
     #[test]
     fn a_turn_outside_git_has_no_baseline_and_no_warning() {
@@ -7302,6 +7901,274 @@ read never
         assert!(summary.conversation_id.is_some());
         session.stop();
     }
+
+    /// Approving request 1 with `AllowSession` auto-approves matching requests
+    /// 2 and 3 without entering `MaviPhase::Approval`, emits audited
+    /// `mavi_answered` entries (`source: "session_rule"`), and resumes manual
+    /// prompting on request 4 after `revoke_rule`.
+    #[cfg(unix)]
+    #[test]
+    fn session_allowlist_auto_approves_matching_calls_and_revokes() {
+        let dir = tempfile::tempdir().unwrap();
+        let answers_log = dir.path().join("answers.jsonl");
+        let gate_file = dir.path().join("send_req4");
+        let script = dir.path().join("agent.sh");
+        let body = format!(
+            r#"#!/bin/sh
+IFS= read -r _turn
+echo '{{"type":"control_request","request_id":"r1","request":{{"subtype":"can_use_tool","tool_name":"Bash","tool_use_id":"t1","input":{{"command":"cargo test mavi::session"}}}}}}'
+IFS= read -r ans1
+printf '%s\n' "$ans1" >> '{log}'
+echo '{{"type":"control_request","request_id":"r2","request":{{"subtype":"can_use_tool","tool_name":"Bash","tool_use_id":"t2","input":{{"command":"cargo test mavi::wire"}}}}}}'
+IFS= read -r ans2
+printf '%s\n' "$ans2" >> '{log}'
+echo '{{"type":"control_request","request_id":"r3","request":{{"subtype":"can_use_tool","tool_name":"Bash","tool_use_id":"t3","input":{{"command":"cargo test"}}}}}}'
+IFS= read -r ans3
+printf '%s\n' "$ans3" >> '{log}'
+while [ ! -f '{gate}' ]; do sleep 0.02; done
+echo '{{"type":"control_request","request_id":"r4","request":{{"subtype":"can_use_tool","tool_name":"Bash","tool_use_id":"t4","input":{{"command":"cargo test"}}}}}}'
+IFS= read -r ans4
+printf '%s\n' "$ans4" >> '{log}'
+echo '{{"type":"result","subtype":"success","is_error":false}}'
+"#,
+            log = answers_log.display(),
+            gate = gate_file.display(),
+        );
+        std::fs::write(&script, body).unwrap();
+        let (emit, seen) = collector();
+        let mut command = Command::new("/bin/sh");
+        command.arg(&script);
+        let session = Session::spawn(
+            "allowlist-seq".into(),
+            MaviTarget::Local {
+                root: dir.path().to_string_lossy().into_owned(),
+            },
+            "ask".into(),
+            None,
+            command,
+            emit,
+            super::super::history::History::default(),
+        )
+        .unwrap();
+
+        session.send("run tests").unwrap();
+        // Request 1 pauses for manual approval and exposes a host-derived rule preview.
+        wait_for(&seen, |s| {
+            s.iter()
+                .any(|(n, v)| *n == STATUS_EVENT && v["phase"] == "approval")
+        });
+        assert_eq!(session.summary().phase, MaviPhase::Approval);
+
+        // Approve request 1 with AllowSession -> creates rule-1 and auto-approves r2 and r3.
+        session
+            .answer("r1", AnswerDecision::AllowSession, None)
+            .unwrap();
+        assert_eq!(session.active_rules().len(), 1);
+        let rule_id = session.active_rules()[0].id.clone();
+        assert_eq!(session.active_rules()[0].pattern, "cargo test");
+
+        // Wait until r2 and r3 are both auto-answered via session_rule without entering Approval.
+        wait_for(&seen, |_| {
+            let (entries, _) = session.replay(0);
+            let auto_ids: Vec<String> = entries
+                .iter()
+                .filter_map(|e| serde_json::from_str::<Value>(&e.line).ok())
+                .filter(|v| {
+                    v.get("type").and_then(Value::as_str) == Some("mavi_answered")
+                        && v.get("source").and_then(Value::as_str) == Some("session_rule")
+                })
+                .filter_map(|v| {
+                    v.get("request_id")
+                        .and_then(Value::as_str)
+                        .map(str::to_owned)
+                })
+                .collect();
+            auto_ids.contains(&"r2".to_owned()) && auto_ids.contains(&"r3".to_owned())
+        });
+
+        // Confirm r2 and r3 carried the matched rule_id and did not leave session in Approval.
+        let (entries, _) = session.replay(0);
+        let auto_answered: Vec<Value> = entries
+            .iter()
+            .filter_map(|e| serde_json::from_str::<Value>(&e.line).ok())
+            .filter(|v| {
+                v.get("type").and_then(Value::as_str) == Some("mavi_answered")
+                    && v.get("source").and_then(Value::as_str) == Some("session_rule")
+            })
+            .collect();
+        assert_eq!(auto_answered.len(), 2);
+        for ev in &auto_answered {
+            assert_eq!(ev["rule_id"], rule_id);
+            assert_eq!(ev["decision"], "allow");
+        }
+        assert_ne!(session.summary().phase, MaviPhase::Approval);
+
+        // Revoke the rule, then trigger request 4: it must pause in MaviPhase::Approval again.
+        let remaining = session.revoke_rule(&rule_id);
+        assert!(remaining.is_empty());
+        std::fs::write(&gate_file, "go").unwrap();
+        wait_for(&seen, |_| {
+            session.summary().phase == MaviPhase::Approval && session.summary().pending == 1
+        });
+        assert_eq!(session.summary().phase, MaviPhase::Approval);
+
+        // Manually approve r4 to finish cleanly.
+        session.answer("r4", AnswerDecision::Allow, None).unwrap();
+        wait_for(&seen, |_| session.summary().phase == MaviPhase::Ended);
+        assert!(session.active_rules().is_empty());
+    }
+
+    /// What a rule matches still goes to Waylode's checks, for every agent.
+    #[cfg(unix)]
+    #[test]
+    fn a_session_rule_allows_only_what_the_checks_pass() {
+        for backend in [MaviBackend::Codex, MaviBackend::Acp, MaviBackend::Claude] {
+            let (session, lines, mut answers, seen) =
+                backend_thread(backend, local(), |_, _, input| {
+                    match input["command"].as_str().unwrap() {
+                        "cargo test bad" => ApprovalVerdict::Refused("no".into()),
+                        "cargo test odd" => ApprovalVerdict::Noted("not checked".into()),
+                        _ => ApprovalVerdict::Passed,
+                    }
+                });
+            session.core.lock().unwrap().allowlist.add(
+                super::super::allowlist::SessionRulePreview::bash_prefix("cargo test".into()),
+            );
+            ask(&lines, "r1", "cargo test odd");
+            wait_for(&seen, |events| {
+                session.summary().phase == MaviPhase::Approval && !policy_lines(events).is_empty()
+            });
+            assert_eq!(policy_lines(&seen.lock().unwrap())[0]["outcome"], "noted");
+            assert!(answers.try_recv().is_err());
+            ask(&lines, "r2", "cargo test bad");
+            if backend == MaviBackend::Claude {
+                // Its own hook let the request through: the person decides.
+                wait_for(&seen, |events| policy_lines(events).len() == 2);
+                assert_eq!(session.summary().pending, 2);
+            } else {
+                assert_eq!(next_answer(&mut answers), ("r2".to_owned(), false));
+                ask(&lines, "r3", "cargo test good");
+                assert_eq!(next_answer(&mut answers), ("r3".to_owned(), true));
+            }
+            lines.send(Msg::Exit(("ended".into(), true))).unwrap();
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_rule_revoked_during_the_check_allows_nothing() {
+        let (release, held) = mpsc::channel::<()>();
+        let held = Mutex::new(held);
+        let (session, lines, mut answers, seen) =
+            backend_thread(MaviBackend::Codex, local(), move |_, _, _| {
+                held.lock().unwrap().recv().unwrap();
+                ApprovalVerdict::Passed
+            });
+        session.core.lock().unwrap().allowlist.add(
+            super::super::allowlist::SessionRulePreview::bash_prefix("cargo test".into()),
+        );
+        ask(&lines, "r1", "cargo test");
+        wait_for(&seen, |_| session.summary().pending == 1);
+        assert_ne!(session.summary().phase, MaviPhase::Approval);
+        assert!(session.clear_rules().is_empty());
+        release.send(()).unwrap();
+        wait_for(&seen, |_| session.summary().phase == MaviPhase::Approval);
+        assert_eq!(session.summary().pending, 1);
+        assert!(answers.try_recv().is_err());
+        lines.send(Msg::Exit(("ended".into(), true))).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_plan_only_thread_uses_no_session_rule_and_a_reload_still_lists_them() {
+        let (session, lines, mut answers, seen) =
+            backend_thread(MaviBackend::Codex, local(), |_, _, _| {
+                ApprovalVerdict::Passed
+            });
+        {
+            let mut core = session.core.lock().unwrap();
+            core.mode = "inspect".into();
+            core.allowlist
+                .add(super::super::allowlist::SessionRulePreview::bash_prefix(
+                    "cargo test".into(),
+                ));
+        }
+        let listed = |entries: Vec<MaviEntry>| {
+            entries
+                .iter()
+                .filter(|entry| entry.line.contains("mavi_rules"))
+                .count()
+        };
+        assert_eq!(listed(session.replay(0).0), 1);
+        assert_eq!(listed(session.replay(0).0), 1);
+        ask(&lines, "r1", "cargo test");
+        wait_for(&seen, |_| session.summary().phase == MaviPhase::Approval);
+        assert!(answers.try_recv().is_err());
+        lines.send(Msg::Exit(("ended".into(), true))).unwrap();
+    }
+
+    /// A `Bash` prefix rule for `cargo test` refuses to auto-approve compound
+    /// shell commands like `cargo test && rm -rf /tmp/x`, and `setMode`
+    /// suggestions on incoming permission requests are ignored.
+    #[cfg(unix)]
+    #[test]
+    fn session_allowlist_rejects_compound_bash_and_ignores_set_mode() {
+        let dir = tempfile::tempdir().unwrap();
+        let script = dir.path().join("agent_guard.sh");
+        let body = r#"#!/bin/sh
+IFS= read -r _turn
+echo '{"type":"control_request","request_id":"r1","request":{"subtype":"can_use_tool","tool_name":"Bash","tool_use_id":"t1","input":{"command":"cargo test"},"permission_suggestions":[{"type":"setMode","mode":"bypassPermissions","destination":"session"}]}}'
+IFS= read -r _ans1
+echo '{"type":"control_request","request_id":"r2","request":{"subtype":"can_use_tool","tool_name":"Bash","tool_use_id":"t2","input":{"command":"cargo test && rm -rf /tmp/x"}}}'
+IFS= read -r _ans2
+echo '{"type":"result","subtype":"success","is_error":false}'
+"#;
+        std::fs::write(&script, body).unwrap();
+        let (emit, seen) = collector();
+        let mut command = Command::new("/bin/sh");
+        command.arg(&script);
+        let session = Session::spawn(
+            "allowlist-guard".into(),
+            MaviTarget::Local {
+                root: dir.path().to_string_lossy().into_owned(),
+            },
+            "ask".into(),
+            None,
+            command,
+            emit,
+            super::super::history::History::default(),
+        )
+        .unwrap();
+
+        session.send("check guard").unwrap();
+        wait_for(&seen, |_| session.summary().phase == MaviPhase::Approval);
+        // Mode must never be mutated by `setMode` permission_suggestions.
+        assert_eq!(session.summary().mode, "ask");
+
+        session
+            .answer("r1", AnswerDecision::AllowSession, None)
+            .unwrap();
+        assert_eq!(session.summary().mode, "ask");
+        assert_eq!(session.active_rules().len(), 1);
+
+        // Request 2 (`cargo test && rm -rf /tmp/x`) MUST NOT auto-approve.
+        wait_for(&seen, |_| {
+            let (entries, _) = session.replay(0);
+            entries
+                .iter()
+                .any(|e| e.line.contains(r#""request_id":"r2""#))
+                && session.summary().phase == MaviPhase::Approval
+        });
+        assert_eq!(session.summary().phase, MaviPhase::Approval);
+        // Compound command cannot itself be saved as a session rule.
+        assert!(session
+            .answer("r2", AnswerDecision::AllowSession, None)
+            .is_err());
+
+        session.answer("r2", AnswerDecision::Deny, None).unwrap();
+        wait_for(&seen, |_| session.summary().phase == MaviPhase::Ended);
+        assert!(session.active_rules().is_empty());
+    }
 }
 
 // Unix-only like its one test, which runs the agent through the same
@@ -7556,6 +8423,7 @@ done
             rpc_timeout: Duration::from_secs(5),
             ..CodexLaunchConfig::default_for_repo(&root)
         };
+        let permit = unchecked_permit(&root);
         let (emit, seen) = collector();
         let session = Session::spawn_codex(
             "mavi-codex-test".into(),
@@ -7565,6 +8433,7 @@ done
             "ask".into(),
             Some("gpt-5-codex".into()),
             cfg,
+            &permit,
             emit,
             None,
             ThreadTies::default(),
@@ -7623,6 +8492,25 @@ done
             Duration::from_secs(5),
             || { session.summary().phase == MaviPhase::Ended }
         ));
+    }
+
+    /// A permit for an agent that is not checked, as a Codex thread's is by
+    /// default. The machine's own load does not decide.
+    fn unchecked_permit(root: &std::path::Path) -> crate::launch_guard::LaunchPermit {
+        use crate::launch_guard::{prepare, CollisionPolicy, LaunchGuardRequest};
+        use crate::sysload::{inject_governor, GovernorInput, Level, Site};
+        let _calm = inject_governor(GovernorInput::test_pressure(Level::Normal));
+        prepare(LaunchGuardRequest {
+            trusted_repo: crate::repository_trust::TrustedRepoRoot::require(root).unwrap(),
+            provider: "codex",
+            preflight: None,
+            collision_policy: CollisionPolicy::Disabled,
+            run: None,
+            hook: None,
+        })
+        .unwrap()
+        .admit(Site::AgentSpawn, &root.to_string_lossy())
+        .unwrap()
     }
 
     /// One turn that edits a file, in a thread whose settings file holds
@@ -7684,6 +8572,7 @@ done
             rpc_timeout: Duration::from_secs(5),
             ..CodexLaunchConfig::default_for_repo(&root)
         };
+        let permit = unchecked_permit(&root);
         let (emit, _seen) = collector();
         let session = Session::spawn_codex(
             "mavi-checkpoints".into(),
@@ -7693,6 +8582,7 @@ done
             "ask".into(),
             None,
             cfg,
+            &permit,
             emit,
             None,
             ThreadTies::default(),
@@ -8085,5 +8975,123 @@ mod thread_isolation_tests {
             "{:?}",
             entries.iter().map(|entry| &entry.line).collect::<Vec<_>>()
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn repeated_unchanged_system_init_catalogs_are_deduplicated_and_mcp_control_updates_state() {
+        let dir = tempfile::tempdir().unwrap();
+        let script = r#"
+sid="0d235a3d-03cf-44a9-ad04-effb59321456"
+init1='{"type":"system","subtype":"init","session_id":"0d235a3d-03cf-44a9-ad04-effb59321456","model":"claude-opus-5-5","skills":["deep-research"],"slash_commands":["deep-research"],"terminal_slash_commands":["doctor"],"plugins":[{"name":"gitlab","source":"gitlab@synced","version":"1.0.0"}],"mcp_servers":[{"name":"plugin:gitlab:gitlab","status":"failed","source":"plugin"},{"name":"off","status":"disabled"}]}'
+printf '%s\n' "$init1"
+printf '%s\n' "$init1"
+while IFS= read -r line; do
+  case "$line" in
+    *'"subtype":"mcp_reconnect"'*)
+      req_id=$(printf '%s' "$line" | sed -n 's/.*"request_id":"\([^"]*\)".*/\1/p')
+      printf '{"type":"control_response","response":{"subtype":"success","request_id":"%s","response":{"mcp_servers":[{"name":"plugin:gitlab:gitlab","status":"connected","source":"plugin"}]}}}\n' "$req_id"
+      ;;
+    *'"subtype":"reload_plugins"'*)
+      req_id=$(printf '%s' "$line" | sed -n 's/.*"request_id":"\([^"]*\)".*/\1/p')
+      printf '{"type":"control_response","response":{"subtype":"success","request_id":"%s","response":{"plugins":[{"name":"gitlab","source":"gitlab@synced","version":"1.0.1"}]}}}\n' "$req_id"
+      ;;
+  esac
+done
+"#;
+        let emitted = Arc::new(Mutex::new(Vec::<u64>::new()));
+        let seen = Arc::clone(&emitted);
+        let mut cmd = Command::new("sh");
+        cmd.arg("-c").arg(script);
+        let session = Session::spawn(
+            "mcp-test".into(),
+            MaviTarget::Local {
+                root: dir.path().to_string_lossy().into_owned(),
+            },
+            "ask".into(),
+            None,
+            cmd,
+            Arc::new(move |event, payload| {
+                if event == EVENT {
+                    let entries = payload["entries"].as_array().cloned().unwrap_or_default();
+                    seen.lock()
+                        .unwrap()
+                        .extend(entries.iter().filter_map(|entry| entry["seq"].as_u64()));
+                }
+            }),
+            super::super::history::History::default(),
+        )
+        .unwrap();
+
+        // Wait for both init lines to be processed.
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        loop {
+            let (entries, _) = session.replay(0);
+            if entries.len() >= 2 {
+                let first: Value = serde_json::from_str(&entries[0].line).unwrap();
+                let second: Value = serde_json::from_str(&entries[1].line).unwrap();
+                assert!(
+                    first.get("mcp_servers").is_some(),
+                    "first init keeps catalog"
+                );
+                assert!(
+                    second.get("mcp_servers").is_none(),
+                    "second identical init strips unchanged catalog"
+                );
+                assert!(second.get("skills").is_none());
+                assert!(entries[1].line.len() < entries[0].line.len());
+                break;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "timed out waiting for init lines"
+            );
+            std::thread::sleep(Duration::from_millis(20));
+        }
+
+        // Only a server the agent reported, and not one that was turned off.
+        for name in ["never-reported", "off"] {
+            let refused = session.mcp_action_with_timeout(
+                McpAction::Reconnect,
+                Some(name.into()),
+                Duration::from_secs(5),
+            );
+            assert!(refused.is_err(), "{name}: {refused:?}");
+        }
+
+        let reconn = session
+            .mcp_action_with_timeout(
+                McpAction::Reconnect,
+                Some("plugin:gitlab:gitlab".into()),
+                Duration::from_secs(5),
+            )
+            .unwrap();
+        assert!(reconn.ok, "{reconn:?}");
+        assert!(!reconn.requires_restart);
+
+        let reload = session
+            .mcp_action_with_timeout(McpAction::ReloadPlugins, None, Duration::from_secs(5))
+            .unwrap();
+        assert!(reload.ok, "{reload:?}");
+
+        let (entries, _) = session.replay(0);
+        let updates: Vec<Value> = entries
+            .iter()
+            .filter_map(|e| serde_json::from_str::<Value>(&e.line).ok())
+            .filter(|v| v.get("type").and_then(Value::as_str) == Some("mavi_mcp_update"))
+            .collect();
+        assert_eq!(
+            updates.len(),
+            2,
+            "expected 2 mavi_mcp_update events: {updates:?}"
+        );
+        assert_eq!(updates[0]["mcp_servers"][0]["status"], "connected");
+        assert_eq!(updates[1]["plugins"][0]["version"], "1.0.1");
+        // The page skips a line numbered below one it already has.
+        let order = emitted.lock().unwrap().clone();
+        assert!(order.len() >= 6, "{order:?}");
+        assert!(order.windows(2).all(|pair| pair[0] < pair[1]), "{order:?}");
+
+        session.stop();
     }
 }

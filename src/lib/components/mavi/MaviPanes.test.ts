@@ -207,4 +207,39 @@ describe("MaviView split panes", () => {
     expect(html).not.toContain("The conversation starts with your first message.");
     expect(html).toContain('data-testid="mavi-find-btn"');
   });
+
+  it("renders the MCP status pill with health tone reflecting connected, needs-auth, and failed servers", () => {
+    const thread = emptyThread();
+    applyLine(
+      thread,
+      JSON.stringify({
+        type: "system",
+        subtype: "init",
+        mcp_servers: [
+          { name: "github", status: "connected" },
+          { name: "linear", status: "needs-auth" },
+        ],
+      }),
+    );
+    maviStore.timelines = { a: thread };
+    maviStore.panes = [{ id: "p1", key: "a" }];
+    maviStore.focusedPaneId = "p1";
+
+    let html = render(MaviView).body;
+    expect(html).toContain('data-testid="mavi-mcp-pill"');
+    expect(html).toContain('data-mcp-tone="warn"');
+
+    applyLine(
+      thread,
+      JSON.stringify({
+        type: "mavi_mcp_update",
+        mcp_servers: [
+          { name: "github", status: "connected" },
+          { name: "linear", status: "failed", error: "connection refused" },
+        ],
+      }),
+    );
+    html = render(MaviView).body;
+    expect(html).toContain('data-mcp-tone="danger"');
+  });
 });

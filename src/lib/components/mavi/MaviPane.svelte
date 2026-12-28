@@ -34,6 +34,7 @@
   import PanelRightOpen from "@lucide/svelte/icons/panel-right-open";
   import Paperclip from "@lucide/svelte/icons/paperclip";
   import Play from "@lucide/svelte/icons/play";
+  import Plug from "@lucide/svelte/icons/plug";
   import RotateCcw from "@lucide/svelte/icons/rotate-ccw";
   import Server from "@lucide/svelte/icons/server";
   import Shuffle from "@lucide/svelte/icons/shuffle";
@@ -81,6 +82,7 @@
   import MaviNewThread from "./MaviNewThread.svelte";
   import MaviModePicker from "./MaviModePicker.svelte";
   import MaviMcpStatus from "./MaviMcpStatus.svelte";
+  import MaviSessionRulesPopover from "./MaviSessionRulesPopover.svelte";
   import MaviShareContext from "./MaviShareContext.svelte";
   import MaviSharedContextBar from "./MaviSharedContextBar.svelte";
   import Checkbox from "../Checkbox.svelte";
@@ -94,6 +96,7 @@
     showRailToggle = false,
     railOpen = true,
     changesOpen = false,
+    mcpOpen = false,
     headerExtra,
     onFocus,
     onToggleRail,
@@ -101,6 +104,8 @@
     onClose,
     onShowChanges,
     onToggleChanges,
+    onOpenMcp,
+    onToggleMcp,
     onShowFile,
     onShowTurn,
     onOpenCustomize,
@@ -118,6 +123,7 @@
     showRailToggle?: boolean;
     railOpen?: boolean;
     changesOpen?: boolean;
+    mcpOpen?: boolean;
     /** Header controls the page renders once, in the rightmost pane (the customize popover). */
     headerExtra?: Snippet;
     onFocus: () => void;
@@ -126,6 +132,8 @@
     onClose: () => void;
     onShowChanges: () => void;
     onToggleChanges: () => void;
+    onOpenMcp?: () => void;
+    onToggleMcp?: () => void;
     onShowFile: (path: string) => void;
     onShowTurn: (turn: number) => void;
     onOpenCustomize: () => void;
@@ -311,6 +319,9 @@
         break;
       case "changes":
         onToggleChanges();
+        break;
+      case "mcp":
+        onOpenMcp?.();
         break;
       case "terminal":
         void shellHere();
@@ -537,6 +548,34 @@
   let replayError = $derived(record ? (maviStore.replayErrors[record.key] ?? null) : null);
   let hasChanges = $derived(thread ? hasAnyChange(thread) : false);
   let changedFileCount = $derived(thread ? collectChanges(thread, root, { kind: "thread" }).length : 0);
+  let mcpServers = $derived(thread?.mcpServers ?? []);
+  let mcpFailedCount = $derived(
+    mcpServers.filter((s) => {
+      const st = s.status.toLowerCase();
+      return st === "failed" || st === "error" || st === "disconnected";
+    }).length,
+  );
+  let mcpNeedsAuthCount = $derived(
+    mcpServers.filter((s) => {
+      const st = s.status.toLowerCase();
+      return st === "needs-auth" || st === "needs_auth";
+    }).length,
+  );
+  let mcpTone = $derived<"danger" | "warn" | "ok" | "neutral">(
+    mcpFailedCount > 0 ? "danger" : mcpNeedsAuthCount > 0 ? "warn" : mcpServers.length > 0 ? "ok" : "neutral",
+  );
+  let mcpTitle = $derived(
+    mcpFailedCount > 0
+      ? `MCP servers: ${mcpFailedCount} failed`
+      : mcpNeedsAuthCount > 0
+        ? `MCP servers: ${mcpNeedsAuthCount} need you to sign in`
+        : "MCP servers",
+  );
+  // Healthy servers take no room in the header, unless the person asked for
+  // their status there (`showMcpStatus`), which opens the panel itself.
+  let showMcpPill = $derived(
+    runsClaude && !maviPrefs.showMcpStatus && (mcpFailedCount > 0 || mcpNeedsAuthCount > 0 || (focused && mcpOpen)),
+  );
   let canSummarizeEnded = $derived(
     !!record &&
       !record.workSummary &&
@@ -807,6 +846,13 @@
               </button>
             {/if}
           {/if}
+          {#if running && (thread?.sessionRules.length ?? 0) > 0}
+            <MaviSessionRulesPopover
+              rules={thread!.sessionRules}
+              onRevoke={(ruleId) => maviStore.revokeRule(record.key, ruleId)}
+              onClearAll={() => maviStore.clearRules(record.key)}
+            />
+          {/if}
           {#if running}
             <button
               class="mavi-head-extra gp-btn"
@@ -824,6 +870,27 @@
         <div class="flex-1 text-xs font-medium text-textPrimary">Mavi</div>
       {/if}
       <div class="flex items-center gap-1.5 shrink-0">
+        {#if record && !showNew && showMcpPill}
+          <button
+            type="button"
+            class="gp-btn"
+            data-variant="ghost"
+            data-size="sm"
+            aria-label={`MCP servers (${mcpServers.length})`}
+            aria-pressed={focused && mcpOpen}
+            title={mcpTitle}
+            data-testid="mavi-mcp-pill"
+            data-mcp-tone={mcpTone}
+            onclick={() => {
+              onFocus();
+              onToggleMcp?.();
+            }}
+          >
+            <Plug size={12} aria-hidden="true" />
+            <span class="mavi-head-label">MCP</span>
+            <span class="gp-chip" data-kind="count" data-tone={mcpTone}>{mcpServers.length}</span>
+          </button>
+        {/if}
         {#if focused && !changesOpen && record && !showNew}
           {#if changedFileCount > 0}
             <button
@@ -856,7 +923,15 @@
           >
             <Search size={14} aria-hidden="true" />
           </button>
-          {#if maviPrefs.showMcpStatus && thread}<MaviMcpStatus servers={thread.mcpServers} />{/if}
+          {#if maviPrefs.showMcpStatus && thread}<MaviMcpStatus
+              servers={thread.mcpServers}
+              onOpenPanel={runsClaude && onOpenMcp
+                ? () => {
+                    onFocus();
+                    onOpenMcp?.();
+                  }
+                : undefined}
+            />{/if}
           <MaviShareContext targetKey={record.key} disabledReason={running ? null : "Resume this thread to share context into it."} />
         {/if}
         <button

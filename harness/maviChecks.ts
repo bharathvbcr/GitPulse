@@ -11,6 +11,7 @@
  */
 import { mount, unmount } from "svelte";
 import MaviAgentsTable from "../src/lib/components/mavi/MaviAgentsTable.svelte";
+import MaviApproval from "../src/lib/components/mavi/MaviApproval.svelte";
 import { createChecks } from "./checks.ts";
 import { maviStore } from "../src/lib/mavi/store.svelte.ts";
 import { repoStore } from "../src/lib/stores/repoStore.ts";
@@ -277,6 +278,54 @@ export async function runMaviChecks({ calls, host, report }: Fixture): Promise<v
     await sleep(50);
     const started = await start();
     check("Switching repositories never starts Codex with the other one's model", () => started.backend === "codex" && started.model === "codex-model");
+
+    // ---- MaviApproval ARIA structure and live-region announcements ------------
+    {
+      const target = document.body.appendChild(document.createElement("div"));
+      const approval = mount(MaviApproval, {
+        target,
+        props: {
+          tool: {
+            kind: "tool",
+            id: "t-a11y",
+            turn: 1,
+            name: "Bash",
+            input: { command: "npm test" },
+            partialInput: "",
+            status: "running",
+            result: "",
+            patch: null,
+            parentId: null,
+            approval: { requestId: "req-a11y", ask: 1, state: "open", reason: null },
+            background: false,
+            startedAt: null,
+          },
+          root: ROOT,
+          onAnswer: async () => {},
+        },
+      });
+      try {
+        await sleep(30);
+        const region = target.querySelector<HTMLElement>("section.mavi-approval");
+        const headingId = region?.getAttribute("aria-labelledby");
+        const heading = headingId ? document.getElementById(headingId) : null;
+        const allowBtn = target.querySelector<HTMLButtonElement>('button[aria-label="Allow Bash"]');
+        const denyBtn = target.querySelector<HTMLButtonElement>('button[aria-label="Deny Bash"]');
+        const keycapsHidden = [...target.querySelectorAll(".gp-keycap")].every((el) => el.getAttribute("aria-hidden") === "true");
+        check("MaviApproval links its region to an h3 heading with tool-scoped Allow/Deny labels and hidden keycaps", () =>
+          Boolean(region && heading?.tagName === "H3" && allowBtn?.type === "button" && denyBtn?.type === "button" && keycapsHidden));
+        denyBtn?.click();
+        await sleep(30);
+        const confirmDenyBtn = target.querySelector<HTMLButtonElement>('button[aria-label="Confirm deny Bash"]');
+        check("MaviApproval deny confirmation exposes a tool-scoped button label", () => confirmDenyBtn?.type === "button");
+      } finally {
+        await unmount(approval);
+        target.remove();
+      }
+      const politeRegion = document.querySelector('[data-testid="sr-announcer-polite"]');
+      check("Mavi screen reader polite live region is mounted", () => politeRegion?.getAttribute("aria-live") === "polite");
+    }
+
     check(`No browser runtime errors${calls.errors.length ? ` (${calls.errors.join(" | ")})` : ""}`, () => calls.errors.length === 0);
   } catch (error) {
     stopped(error);

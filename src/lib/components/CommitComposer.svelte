@@ -128,6 +128,14 @@
     quickCommit ? dirtyCount === 0 : stagedFiles.length === 0 && !isAmending,
   );
   let isTrailerOnlyAmend = $derived(isAmending && isCoAuthorTrailerOnly(commitMessage));
+  /** What describes the message box: its chords always, and the amend note under it when one shows. */
+  const describedBy = $derived(
+    isAmending && !commitMessage.trim()
+      ? `${keysId} ${keysId}-amend-hint`
+      : isTrailerOnlyAmend
+        ? `${keysId} ${keysId}-amend-warn`
+        : keysId,
+  );
   let uneditedTemplate = $derived(isUneditedTemplate(commitTemplate, commitMessage));
   let commitDisabled = $derived(
     commitRunning ||
@@ -403,6 +411,8 @@
      surface step mark it off the list above (no rule), and the sidebar's own
      rounded edge clips its bottom. -->
 <div
+  role="region"
+  aria-label="Commit changes"
   class="rounded-t-xl p-3 bg-surface flex flex-col gap-2 shrink-0"
   onfocusin={() => ensureHarnessProbed()}
 >
@@ -607,7 +617,7 @@
     oninput={(e) => commitDraft.set((e.currentTarget as HTMLTextAreaElement).value)}
     onkeydown={onMessageKeydown}
     aria-label="Commit message"
-    aria-describedby={keysId}
+    aria-describedby={describedBy}
     placeholder={commitTarget
       ? commitTarget.kind === "fixup"
         ? "Optional note (leave empty for automatic fixup! message)…"
@@ -621,12 +631,12 @@
   <span id={keysId} class="sr-only">Cmd/Ctrl Enter commits staged files. Cmd/Ctrl Shift Enter stages everything and commits.</span>
 
   {#if isAmending && !commitMessage.trim()}
-    <p class="text-micro text-textMuted" data-testid="amend-no-edit-hint">
+    <p id="{keysId}-amend-hint" class="text-micro text-textMuted" data-testid="amend-no-edit-hint">
       Keep existing message (<code class="font-mono">--no-edit</code>), or type a new message.
     </p>
   {:else if isTrailerOnlyAmend}
-    <p class="text-micro text-warn flex items-start gap-1" data-testid="amend-trailer-only-warning">
-      <AlertTriangle size={11} class="mt-px shrink-0" />
+    <p id="{keysId}-amend-warn" role="alert" class="text-micro text-warn flex items-start gap-1" data-testid="amend-trailer-only-warning">
+      <AlertTriangle size={11} class="mt-px shrink-0" aria-hidden="true" />
       <span>Add a commit subject above the Co-authored-by: trailer, or clear the box to keep the existing message.</span>
     </p>
   {/if}

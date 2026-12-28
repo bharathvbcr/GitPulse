@@ -48,6 +48,8 @@ use std::time::{Duration, Instant};
 
 pub const VERIFICATION_NOTES_REF: &str = "refs/notes/gitpulse/verification";
 pub const SESSION_NOTES_REF: &str = "refs/notes/gitpulse/sessions";
+/// All Waylode provenance Git notes refs synced with remotes.
+pub const PROVENANCE_NOTES_REFS: [&str; 2] = [SESSION_NOTES_REF, VERIFICATION_NOTES_REF];
 /// [`SessionEpisodeNote::attribution`] of a session Waylode itself tied to the commit.
 pub(crate) const ATTRIBUTION_RECORDED: &str = "recorded";
 /// [`SessionEpisodeNote::attribution`] of a session only the commit message
@@ -296,7 +298,7 @@ fn write_note(
 /// The third case used to be folded into the second. A commit whose note could
 /// not be read is *unexamined*, not *unverified*, and answering `None` for it
 /// puts a confident "no verification" badge on a commit that carries one.
-fn read_note<T: DeserializeOwned>(
+fn read_note<T: StoredNote>(
     repo: &Path,
     notes_ref: &str,
     commit_sha: &str,
@@ -332,18 +334,287 @@ fn read_note<T: DeserializeOwned>(
     decode_note(notes_ref, commit_sha, &run.stdout)
 }
 
+/// A note that can share its commit with others of its kind: a union merge of
+/// two notes refs (`cat_sort_uniq`) keeps one line for each.
+trait StoredNote: DeserializeOwned {
+    /// What decides between them, the greater one winning: when it was written,
+    /// then whether it is the one to believe at the same moment.
+    fn precedence(&self) -> (i64, u8);
+}
+
+impl StoredNote for VerificationNote {
+    /// At the same moment, what is not a full pass wins.
+    fn precedence(&self) -> (i64, u8) {
+        (self.verified_at, u8::from(!self.passed_in_full()))
+    }
+}
+
+impl StoredNote for SessionEpisodeNote {
+    /// At the same moment, a recorded session wins over a claimed one, and then
+    /// the note that still names its transcript over the copy that was shared.
+    fn precedence(&self) -> (i64, u8) {
+        let recorded = u8::from(!self.is_trailer_claim());
+        let located = u8::from(self.transcript_path.is_some());
+        (self.created_at, 2 * recorded + located)
+    }
+}
+
 /// A note's bytes as this app's JSON. One owner for `notes show` and for a
 /// blob read in a batch, so the two can never disagree about a note.
-fn decode_note<T: DeserializeOwned>(
+///
+/// Where a merge left several notes on the commit, one on each line, the newest
+/// counts ([`StoredNote::precedence`]); the order of the lines says nothing,
+/// because the merge sorts them by their bytes. A line that does not decode is
+/// an error, as it could be the one that counts.
+fn decode_note<T: StoredNote>(
     notes_ref: &str,
     commit_sha: &str,
     bytes: &[u8],
 ) -> Result<Option<T>, CommandError> {
     let text = String::from_utf8_lossy(bytes);
-    serde_json::from_str::<T>(text.trim())
-        .map(Some)
-        .map_err(|e| format!("the note on {notes_ref} for {commit_sha} did not decode: {e}"))
-        .map_err(CommandError::from)
+    let whole = match serde_json::from_str::<T>(text.trim()) {
+        Ok(note) => return Ok(Some(note)),
+        Err(error) => error,
+    };
+    let undecoded = |error: serde_json::Error| {
+        CommandError::from(format!(
+            "the note on {notes_ref} for {commit_sha} did not decode: {error}"
+        ))
+    };
+    let lines: Vec<&str> = text
+        .lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty())
+        .collect();
+    if lines.len() < 2 {
+        return Err(undecoded(whole));
+    }
+    let mut newest: Option<T> = None;
+    for line in lines {
+        let note = serde_json::from_str::<T>(line).map_err(undecoded)?;
+        if newest
+            .as_ref()
+            .is_none_or(|kept| note.precedence() > kept.precedence())
+        {
+            newest = Some(note);
+        }
+    }
+    Ok(newest)
+}
+
+/// [`decode_note`] for a session note another reader took from the object store.
+pub(crate) fn decode_session_note(
+    commit_sha: &str,
+    bytes: &[u8],
+) -> Result<Option<SessionEpisodeNote>, CommandError> {
+    decode_note(SESSION_NOTES_REF, commit_sha, bytes)
+}
+
+/// Where [`outgoing_notes`] keeps the commit a push is about to send.
+const OUTGOING_NOTES_PREFIX: &str = "refs/gitpulse/outgoing-notes/";
+
+fn outgoing_notes_ref(notes_ref: &str) -> String {
+    let name = notes_ref.rsplit('/').next().unwrap_or(notes_ref);
+    format!("{OUTGOING_NOTES_PREFIX}{name}")
+}
+
+/// `line` without the path of a transcript on this computer, which names the
+/// person's folders and is of no use anywhere else.
+fn without_local_path(line: &str) -> String {
+    match serde_json::from_str::<serde_json::Value>(line) {
+        Ok(serde_json::Value::Object(mut note))
+            if note
+                .get("transcript_path")
+                .is_some_and(|path| !path.is_null()) =>
+        {
+            note.insert("transcript_path".into(), serde_json::Value::Null);
+            serde_json::Value::Object(note).to_string()
+        }
+        _ => line.to_string(),
+    }
+}
+
+/// What of one note is shared. A note that several others were merged into
+/// keeps one line for each, sorted and without repeats, as the merge leaves
+/// them, so that a note already shared compares equal.
+fn shareable_note(bytes: &[u8]) -> String {
+    let text = String::from_utf8_lossy(bytes);
+    let whole = text.trim();
+    let is_json = |text: &str| serde_json::from_str::<serde_json::Value>(text).is_ok();
+    if is_json(whole) {
+        return without_local_path(whole);
+    }
+    let mut lines: Vec<String> = whole
+        .lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty())
+        .map(without_local_path)
+        .collect();
+    if lines.iter().all(|line| is_json(line)) {
+        lines.sort();
+        lines.dedup();
+    }
+    lines.join("\n")
+}
+
+/// The note blob of every commit noted in the notes commit `tip`.
+fn note_blobs_at(repo: &Path, tip: &str) -> Result<HashMap<String, String>, CommandError> {
+    let listed = crate::engine::git_cli::git_text(repo, &["ls-tree", "-r", tip])?;
+    Ok(listed
+        .lines()
+        .filter_map(|line| {
+            let (meta, path) = line.split_once('\t')?;
+            // Git spreads many notes over folders: `ab/cdef...` notes `abcdef...`.
+            let commit = path.replace('/', "");
+            let blob = meta.split(' ').nth(2)?;
+            is_object_id(&commit).then(|| (commit, blob.to_string()))
+        })
+        .collect())
+}
+
+/// Which of `shas` are commits this repository has.
+fn known_commits(
+    repo: &Path,
+    shas: &[&String],
+) -> Result<std::collections::HashSet<String>, CommandError> {
+    let request: String = shas.iter().map(|sha| format!("{sha}\n")).collect();
+    let run = crate::engine::git_cli::without_lazy_fetch(|| {
+        git_captured_with_stdin(
+            repo,
+            &["cat-file", "--batch-check=%(objectname) %(objecttype)"],
+            request.as_bytes(),
+        )
+    })?
+    .require_complete("git cat-file")?;
+    if !run.success {
+        return Err(format!(
+            "git could not look up the noted commits: {}",
+            String::from_utf8_lossy(&run.stderr).trim()
+        )
+        .into());
+    }
+    Ok(String::from_utf8_lossy(&run.stdout)
+        .lines()
+        .filter_map(|line| line.strip_suffix(" commit").map(str::to_string))
+        .collect())
+}
+
+/// Prepares what a push of `notes_ref` sends: one commit on top of
+/// `remote_has`, with the notes the remote does not have as they are here, and
+/// `None` when it has them all.
+///
+/// Never the local ref itself. Its history also holds every note that was
+/// replaced since, and its notes can name a transcript on this computer
+/// ([`without_local_path`]). Neither is changed here. A note on a commit this
+/// repository no longer has is not sent.
+///
+/// Call it with the repository lock held, and [`forget_outgoing_notes`] after.
+pub(crate) fn outgoing_notes(
+    repo: &Path,
+    notes_ref: &str,
+    remote_has: Option<&str>,
+) -> Result<Option<String>, CommandError> {
+    let Some(tip) = read_exact_ref(repo, notes_ref)? else {
+        return Ok(None);
+    };
+    let ours = note_blobs_at(repo, &tip)?;
+    let theirs = match remote_has {
+        Some(commit) => note_blobs_at(repo, commit)?,
+        None => HashMap::new(),
+    };
+    let mut changed: Vec<&String> = ours
+        .iter()
+        .filter(|(sha, blob)| theirs.get(*sha) != Some(*blob))
+        .map(|(sha, _)| sha)
+        .collect();
+    changed.sort();
+    if changed.is_empty() {
+        return Ok(None);
+    }
+    let known = known_commits(repo, &changed)?;
+    changed.retain(|sha| known.contains(*sha));
+    if changed.is_empty() {
+        return Ok(None);
+    }
+    let wanted: Vec<String> = changed
+        .iter()
+        .flat_map(|sha| [ours.get(*sha), theirs.get(*sha)])
+        .flatten()
+        .cloned()
+        .collect();
+    let blobs = read_note_blobs(repo, &wanted);
+    let shareable = |blob: &String| match blobs.get(blob) {
+        Some(Ok(bytes)) => Ok(shareable_note(bytes)),
+        Some(Err(reason)) => Err(CommandError::from(format!(
+            "a note on {notes_ref} could not be read: {reason}"
+        ))),
+        None => Err(CommandError::from(format!(
+            "a note on {notes_ref} was not read"
+        ))),
+    };
+
+    let outgoing = outgoing_notes_ref(notes_ref);
+    let committer = crate::engine::git_cli::git_text(repo, &["var", "GIT_COMMITTER_IDENT"])
+        .unwrap_or_else(|_| {
+            let now = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |since| since.as_secs());
+            format!("Waylode <waylode@local> {now} +0000")
+        });
+    let words = "Notes shared by Waylode\n";
+    let mut stream = format!(
+        "commit {outgoing}\ncommitter {}\ndata {}\n{words}",
+        committer.trim(),
+        words.len()
+    );
+    if let Some(parent) = remote_has {
+        stream.push_str(&format!("from {parent}\n"));
+    }
+    let mut written = 0usize;
+    for sha in changed {
+        let Some(blob) = ours.get(sha) else {
+            continue;
+        };
+        let note = shareable(blob)?;
+        // The remote may hold a note as someone wrote it by hand: only what
+        // would be sent is compared, and what it has is not rewritten.
+        if let Some(blob) = theirs.get(sha) {
+            if shareable(blob)? == note {
+                continue;
+            }
+        }
+        stream.push_str(&format!("N inline {sha}\ndata {}\n{note}\n", note.len()));
+        written += 1;
+    }
+    if written == 0 {
+        return Ok(None);
+    }
+    // `--force`: what an interrupted push left on the ref is replaced.
+    let run = git_captured_with_stdin(
+        repo,
+        &["fast-import", "--quiet", "--force", "--date-format=raw"],
+        stream.as_bytes(),
+    )?
+    .require_complete("git fast-import")?;
+    if !run.success {
+        return Err(format!(
+            "git fast-import of shared notes failed: {}",
+            String::from_utf8_lossy(&run.stderr).trim()
+        )
+        .into());
+    }
+    match read_exact_ref(repo, &outgoing)? {
+        Some(commit) => Ok(Some(commit)),
+        None => Err("git fast-import left no commit of the shared notes".into()),
+    }
+}
+
+/// Lets go of what [`outgoing_notes`] prepared, sent or not.
+pub(crate) fn forget_outgoing_notes(repo: &Path, notes_ref: &str) {
+    let outgoing = outgoing_notes_ref(notes_ref);
+    if let Err(error) = git(repo, &["update-ref", "-d", &outgoing]) {
+        log::debug!(target: "provenance", "{outgoing} was not removed: {error:?}");
+    }
 }
 
 /// What [`read_note_blobs`] expects at each id it is asked for.
@@ -3292,7 +3563,7 @@ impl NoteSource {
         }
     }
 
-    fn read<T: DeserializeOwned>(
+    fn read<T: StoredNote>(
         &self,
         repo: &Path,
         notes_ref: &str,
@@ -4057,6 +4328,75 @@ mod batch_tests {
             "the batch must say why, got {:?}",
             batched.unmeasured_reason
         );
+    }
+
+    /// Two notes on one commit, merged by git's own union: its lines are in the
+    /// order of their bytes, where `failed` comes before `passed`.
+    #[test]
+    fn the_newest_of_two_merged_notes_counts_and_a_failure_wins_a_tie() {
+        let note = |verdict: &str, verified_at: i64| VerificationNote {
+            verdict: verdict.into(),
+            verified_at,
+            checked_by: "ci".into(),
+            task_id: None,
+            details: None,
+            tree_oid: None,
+        };
+        for (ours, theirs, counts) in [
+            (note("failed", 200), note("passed", 100), "failed"),
+            (note("passed", 300), note("failed", 200), "passed"),
+            (note("passed", 200), note("failed", 200), "failed"),
+        ] {
+            // A repository of its own: a merge compares with the one before.
+            let repo = Repo::new(1);
+            let sha = repo.rev("HEAD");
+            let theirs = serde_json::to_string(&theirs).unwrap();
+            let other = "refs/notes/remotes/origin/gitpulse/verification";
+            write_note(repo.path(), other, &sha, &theirs).expect("their note");
+            write_verification_note(repo.as_str(), &sha, &ours).expect("our note");
+            repo.git(&[
+                "notes",
+                "--ref=refs/notes/gitpulse/verification",
+                "merge",
+                "-q",
+                "-s",
+                "cat_sort_uniq",
+                other,
+            ]);
+            let read = read_verification_note(repo.as_str(), &sha)
+                .expect("both lines decode")
+                .expect("a note");
+            assert_eq!(read.verdict, counts, "ours {ours:?}, theirs {theirs}");
+            let row = freshness_batch(repo.as_str(), std::slice::from_ref(&sha), Some("main"))
+                .pop()
+                .expect("one");
+            assert_eq!(row.verified, counts == "passed", "{row:?}");
+        }
+    }
+
+    /// A line nobody can read could be the newer failure, so what is left is
+    /// not an answer.
+    #[test]
+    fn a_merged_note_with_a_line_that_does_not_decode_is_unreadable() {
+        let passed = r#"{"verdict":"passed","verified_at":100,"checked_by":"ci","task_id":null,"details":null}"#;
+        let bytes = format!("not json\n{passed}\n");
+        let read = decode_note::<VerificationNote>(VERIFICATION_NOTES_REF, "abc", bytes.as_bytes());
+        assert!(read.unwrap_err().contains("did not decode"));
+    }
+
+    /// A session only the commit message claims does not hide a recorded one.
+    #[test]
+    fn a_recorded_session_wins_over_a_claimed_one_of_the_same_moment() {
+        let line = |session: &str, attribution: &str| {
+            format!(
+                r#"{{"session_id":"{session}","actor_kind":"agent","transcript_path":null,"created_at":5,"summary":null,"attribution":"{attribution}"}}"#
+            )
+        };
+        let recorded = line("a", ATTRIBUTION_RECORDED);
+        let claimed = line("b", ATTRIBUTION_TRAILER);
+        let bytes = format!("{recorded}\n{claimed}\n");
+        let read = decode_session_note("abc", bytes.as_bytes()).unwrap();
+        assert_eq!(read.expect("a note").session_id, "a");
     }
 
     /// The resolution cap is exercised at a size a test can build, and rows

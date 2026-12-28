@@ -4,6 +4,7 @@
 import { displayName, identityKey, isCaseInsensitiveFs, type PathIdentityOptions } from "../repos/paths";
 import { launcherLabel, type TabKind } from "./tabs";
 import type { EffectiveIsolation } from "../isolation/types";
+import type { CollisionRisk, FileClaim } from "../insights/types";
 import type { AgentOscStatus } from "./commandBlocks";
 
 export interface DockAgentStatus {
@@ -380,5 +381,88 @@ export function isolationReducedBadge(isolation: EffectiveIsolation | null | und
   return {
     label: ISOLATION_REDUCED_LABEL,
     title: `This session runs with less isolation than your settings ask for. ${reason}`,
+  };
+}
+
+function normalizeProviderKey(provider: string, customLauncherLabel?: string | null): string {
+  const raw = (provider === "shell" && customLauncherLabel ? customLauncherLabel : provider)
+    .trim()
+    .toLowerCase();
+  if (raw === "antigravity" || raw === "agy") return "agy";
+  if (raw === "gemini" || raw === "gemini-cli" || raw === "gemini cli") return "gemini";
+  if (raw === "opencode" || raw === "open code" || raw === "open-code") return "opencode";
+  return raw;
+}
+
+/**
+ * Providers that lack a blocking pre-edit hook and therefore rely on Waylode's
+ * local pre-push gate plus live tab-level file-overlap warnings.
+ */
+export function providerLacksPreEditHook(
+  launcher: TabKind | string,
+  customLauncherLabel?: string | null,
+): boolean {
+  const key = normalizeProviderKey(launcher, customLauncherLabel);
+  return key === "agy" || key === "gemini" || key === "opencode";
+}
+
+/** What a tab is known by in file claims, so its own claims do not warn it. */
+export interface TabClaimIdentity {
+  /** The task attempt the tab runs. */
+  runId?: string | null;
+  /** Session ids the tab's agent may claim under. */
+  sessionIds?: readonly (string | null | undefined)[];
+}
+
+/**
+ * Whether `claim` is known to be another agent's. A lane's claim names an agent
+ * id that no tab carries, so it cannot be told from the tab's own and does not
+ * count: no badge is better than a guessed one.
+ */
+function isAnotherAgentsClaim(claim: FileClaim, own: TabClaimIdentity): boolean {
+  if (claim.run_id?.startsWith("lane:")) return false;
+  if (claim.run_id && claim.run_id === own.runId) return false;
+  return !(claim.session_id && own.sessionIds?.includes(claim.session_id));
+}
+
+/**
+ * Live file-overlap warning badge for providers without blocking pre-edit hooks
+ * (Antigravity, Gemini CLI, OpenCode). Returns null when no other agent claims
+ * or edits overlapping files, or when the provider runs a native pre-edit hook.
+ */
+export function tabOverlapWarningBadge(
+  launcher: TabKind | string,
+  collision: CollisionRisk | null | undefined,
+  customLauncherLabel?: string | null,
+  own: TabClaimIdentity = {},
+): GatePostureBadge | null {
+  if (!collision || !providerLacksPreEditHook(launcher, customLauncherLabel)) return null;
+  const paths: string[] = [];
+  const pushUnique = (path: string) => {
+    const trimmed = path.trim();
+    if (trimmed && !paths.includes(trimmed)) paths.push(trimmed);
+  };
+  for (const item of collision.items ?? []) pushUnique(item.path);
+  for (const shared of collision.shared_worktrees ?? []) {
+    for (const file of shared.files ?? []) pushUnique(file);
+  }
+  for (const claim of collision.file_claims ?? []) {
+    if (isAnotherAgentsClaim(claim, own)) pushUnique(claim.path);
+  }
+
+  const count = Math.max(
+    paths.length,
+    collision.overlapping_files ?? 0,
+    collision.shared_worktree_files ?? 0,
+  );
+  if (count <= 0) return null;
+
+  const label = count === 1 ? "1 file overlap" : `${count} file overlaps`;
+  const preview = paths.slice(0, 5).join(", ");
+  const more = paths.length > 5 ? ` (+${paths.length - 5} more)` : "";
+  const detail = preview ? ` Overlapping/claimed files: ${preview}${more}.` : "";
+  return {
+    label,
+    title: `Another agent is editing or claiming files in this repository.${detail} This agent has no check before an edit; Waylode's local pre-push gate, where installed, checks before a push.`,
   };
 }

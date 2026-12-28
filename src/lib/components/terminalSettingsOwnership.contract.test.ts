@@ -33,6 +33,7 @@ const TERMINAL_PREF_FIELDS = [
   "terminalSmoothWheel",
   "terminalGpu",
   "terminalRustEngine",
+  "screenReaderMode",
   "terminalScreenReader",
 ] as const;
 
@@ -45,12 +46,12 @@ const CONSOLIDATED_SETTERS = [
   "setTerminalSmoothWheel",
   "setTerminalGpu",
   "setTerminalRustEngine",
-  "setTerminalScreenReader",
+  "setScreenReaderMode",
 ] as const;
 
-/** Extracts `interfaceStore.setTerminal*` calls from a Svelte source file. */
+/** Extracts `interfaceStore.setTerminal*` and `setScreenReaderMode` calls from a Svelte source file. */
 function boundTerminalSetters(source: string): string[] {
-  return [...new Set([...source.matchAll(/interfaceStore\.(setTerminal[A-Za-z0-9_]*)\b/g)].map((m) => m[1]))].sort();
+  return [...new Set([...source.matchAll(/interfaceStore\.(setTerminal[A-Za-z0-9_]*|setScreenReaderMode)\b/g)].map((m) => m[1]))].sort();
 }
 
 /** Extracts `terminal*` preference field reads from a Svelte source file. */
@@ -94,7 +95,7 @@ describe("terminal settings single-owner contract", () => {
       "Smooth mouse-wheel scrolling in terminals",
       "GPU terminal rendering",
       "Rust terminal engine",
-      "Terminal screen reader support",
+      "Screen reader mode",
     ]) {
       expect(inputBody, `missing toggle aria-label "${ariaLabel}"`).toContain(`aria-label="${ariaLabel}"`);
     }

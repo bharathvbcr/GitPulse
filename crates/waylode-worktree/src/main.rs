@@ -29,10 +29,11 @@ use waylode_lib::codeintel::{
     sync_worktree_overlay,
 };
 use waylode_lib::engine::agent_bus::{
-    list_lanes, post_message, read_messages, register_or_update_lane,
+    list_lanes, plan_wave_batch, post_message, read_messages, register_or_update_lane,
     register_or_update_lane_with_file_symbols, release_lane,
-    scan_parallel_agent_radar_with_peer_refs, MessageOrigin, RadarGateDecision, RadarGateVerdict,
-    RadarLayerCounts,
+    scan_parallel_agent_radar_with_peer_refs, LaunchPreflightRequest, MessageOrigin,
+    RadarGateDecision, RadarGateVerdict, RadarLayerCounts, WaveBatchCandidate,
+    WaveBatchPlanRequest, MAX_WAVE_PLANNER_CANDIDATES,
 };
 use waylode_lib::engine::cow_clone::{clone_ignored_caches, CacheSelection};
 use waylode_lib::engine::git_reader::compute_default_base;
@@ -51,6 +52,10 @@ use waylode_lib::github::{
     DEFAULT_RADAR_CHECK_NAME,
 };
 use waylode_lib::ipc_error::CommandError;
+use waylode_lib::preflight_policy::{
+    LaunchCoordinator, LaunchGateRefusal, LaunchGateRequest, NewWorktreeCheck, PreflightScopeSource,
+};
+use waylode_lib::repository_trust::TrustedRepoRoot;
 use waylode_worktree::build_cache::{
     inspect_or_prune_cache, resolve_build_cache_dir, resolve_repo_build_cache_dir,
     resolve_waylode_rustc_bin, ENV_BUILD_CACHE_DIR, ENV_WORKTREE_ROOT, LEGACY_ENV_BUILD_CACHE_DIR,
@@ -85,6 +90,21 @@ SUBCOMMANDS:
       --no-cache         Skip Copy-on-Write ignored build cache cloning
       --exec <cmd>       Guard and run a post-create command (60s timeout)
       --agent <id>       Register the lane in <git-common-dir>/gitpulse/lanes/claims.json
+      --files <f1,f2>    Comma-separated repo-relative files/dirs the lane will touch
+      --symbols <s1,s2>  Comma-separated symbol names the lane will touch
+      --task-id <id>     Optional task ID whose declared files and symbols count too
+      --require-preflight Refuse on a preflight finding instead of reporting it
+      --force            With --require-preflight: create in spite of the finding (audited)
+      --override-reason <text> Reason recorded when --force overrides a finding
+
+      With --files, --symbols or --task-id the lane is checked against the other
+      lanes before it is created. The finding is advice: `preflight` in the
+      answer carries it and the worktree is created. With --require-preflight
+      (which counts --sparse as scope when --files is absent) a finding refuses,
+      leaves no worktree or branch behind, and exits 10 on a conflict or 3 when
+      the check could not finish or had no scope, or the branch is being
+      restacked: that last one --force does not lift, so try again in a moment.
+      Claims held by --agent itself are not a conflict.
 
       A copied DevMap store is refreshed inline before create returns. The answer
       carries devmap_refresh {kind: built|fresh|deferred|cooled_down|busy|failed,
@@ -93,9 +113,11 @@ SUBCOMMANDS:
       exits 3 (done but incomplete, the status waylode-mcp uses for an
       incomplete answer); the worktree still exists and its path is in the
       answer. Exit codes: 0 success, 1 failure, 2 usage error, 3 created but
-      the index is not current. Exit 1 means nothing was created, except when
-      the --exec command itself fails: it is judged before anything is created
-      and runs after, so read the state back (`status`) before retrying.
+      the index is not current (or, with --require-preflight, refused because
+      the check was incomplete), 10 refused by --require-preflight on a
+      conflict. Exit 1 means nothing was created, except when the --exec command
+      itself fails: it is judged before anything is created and runs after, so
+      read the state back (`status`) before retrying.
       Without --target the worktree goes next to the repository. That is the
       place Waylode vouches for; with Manvi installed, --target is refused,
       and so is a --base that is an expression such as main~1.
@@ -113,6 +135,25 @@ SUBCOMMANDS:
       --base <rev>       Base revision when creating
       --zero-copy        Provision stacked/zero-copy DevMap when creating
       --devmap-mode <m>  DevMap provisioning mode when creating: copy, stacked, zero-copy, or none
+      --files, --symbols, --task-id, --require-preflight, --force, --override-reason
+                         With --create: the preflight options of `create`
+
+    preflight            Check a planned launch against the other lanes; changes nothing
+      --repo <path>      Repository checkout path (required)
+      --checkout <dir>   Optional checkout or worktree path (defaults to --repo)
+      --branch <name>    Optional target branch name
+      --files <f1,f2>    Comma-separated repo-relative files or directories
+      --symbols <s1,s2>  Comma-separated symbol names
+      --isolate          Evaluate as an isolated worktree launch
+      --prompt <text>    Optional task prompt or description for local scope inference
+      --task-id <id>     Optional task ID for local scope inference
+
+    plan-wave            Partition up to 20 candidate tasks into conflict-free parallel waves
+                         (--candidates or --candidates-file is required)
+      --repo <path>      Repository checkout path (required)
+      --max-batch-size <n> Maximum candidates per wave (default: 4, clamped 1..=20)
+      --candidates <json> Inline JSON array of WaveBatchCandidate objects
+      --candidates-file <path> Path to JSON file of WaveBatchCandidate objects (or `-` for stdin)
 
     isolate              Provision CoW caches and DevMap state into an existing worktree
       --repo <path>      Repository checkout path (required)
@@ -379,6 +420,12 @@ enum Subcommand {
         share_cache: bool,
         exec: Option<String>,
         agent: Option<String>,
+        files: Vec<String>,
+        symbols: Vec<String>,
+        task_id: Option<String>,
+        require_preflight: bool,
+        force: bool,
+        override_reason: Option<String>,
     },
     Switch {
         repo: String,
@@ -387,6 +434,28 @@ enum Subcommand {
         base: Option<String>,
         zero_copy: bool,
         devmap_mode: Option<CliDevmapMode>,
+        files: Vec<String>,
+        symbols: Vec<String>,
+        task_id: Option<String>,
+        require_preflight: bool,
+        force: bool,
+        override_reason: Option<String>,
+    },
+    Preflight {
+        repo: String,
+        checkout: Option<String>,
+        branch: Option<String>,
+        files: Vec<String>,
+        symbols: Vec<String>,
+        isolate: bool,
+        prompt: Option<String>,
+        task_id: Option<String>,
+    },
+    PlanWave {
+        repo: String,
+        max_batch_size: usize,
+        candidates_file: Option<String>,
+        candidates_json: Option<String>,
     },
     Isolate {
         repo: String,
@@ -617,6 +686,12 @@ fn parse_cli(argv: &[String]) -> Result<Invocation, (bool, String)> {
             let mut share_cache = true;
             let mut exec = None;
             let mut agent = None;
+            let mut files = Vec::new();
+            let mut symbols = Vec::new();
+            let mut task_id = None;
+            let mut require_preflight = false;
+            let mut force = false;
+            let mut override_reason = None;
             let mut i = 0;
             while i < rest.len() {
                 match rest[i].as_str() {
@@ -640,6 +715,23 @@ fn parse_cli(argv: &[String]) -> Result<Invocation, (bool, String)> {
                     "--no-cache" => share_cache = false,
                     "--exec" => exec = Some(take_val(rest, &mut i, "--exec").map_err(map_err)?),
                     "--agent" => agent = Some(take_val(rest, &mut i, "--agent").map_err(map_err)?),
+                    "--files" | "--file" => {
+                        let v = take_val(rest, &mut i, "--files").map_err(map_err)?;
+                        split_csv_into(&v, &mut files).map_err(map_err)?;
+                    }
+                    "--symbols" | "--symbol" => {
+                        let v = take_val(rest, &mut i, "--symbols").map_err(map_err)?;
+                        split_csv_into(&v, &mut symbols).map_err(map_err)?;
+                    }
+                    "--task-id" => {
+                        task_id = Some(take_val(rest, &mut i, "--task-id").map_err(map_err)?)
+                    }
+                    "--require-preflight" => require_preflight = true,
+                    "--force" => force = true,
+                    "--override-reason" => {
+                        override_reason =
+                            Some(take_val(rest, &mut i, "--override-reason").map_err(map_err)?)
+                    }
                     other => return Err((json_mode, format!("unknown flag for create: {other}"))),
                 }
                 i += 1;
@@ -655,6 +747,12 @@ fn parse_cli(argv: &[String]) -> Result<Invocation, (bool, String)> {
                 share_cache,
                 exec,
                 agent,
+                files,
+                symbols,
+                task_id,
+                require_preflight,
+                force,
+                override_reason,
             }
         }
         "switch" => {
@@ -664,6 +762,12 @@ fn parse_cli(argv: &[String]) -> Result<Invocation, (bool, String)> {
             let mut base = None;
             let mut zero_copy = false;
             let mut devmap_mode = None;
+            let mut files = Vec::new();
+            let mut symbols = Vec::new();
+            let mut task_id = None;
+            let mut require_preflight = false;
+            let mut force = false;
+            let mut override_reason = None;
             let mut i = 0;
             while i < rest.len() {
                 match rest[i].as_str() {
@@ -678,6 +782,23 @@ fn parse_cli(argv: &[String]) -> Result<Invocation, (bool, String)> {
                         let v = take_val(rest, &mut i, "--devmap-mode").map_err(map_err)?;
                         devmap_mode = Some(CliDevmapMode::parse(&v).map_err(map_err)?);
                     }
+                    "--files" | "--file" => {
+                        let v = take_val(rest, &mut i, "--files").map_err(map_err)?;
+                        split_csv_into(&v, &mut files).map_err(map_err)?;
+                    }
+                    "--symbols" | "--symbol" => {
+                        let v = take_val(rest, &mut i, "--symbols").map_err(map_err)?;
+                        split_csv_into(&v, &mut symbols).map_err(map_err)?;
+                    }
+                    "--task-id" => {
+                        task_id = Some(take_val(rest, &mut i, "--task-id").map_err(map_err)?)
+                    }
+                    "--require-preflight" => require_preflight = true,
+                    "--force" => force = true,
+                    "--override-reason" => {
+                        override_reason =
+                            Some(take_val(rest, &mut i, "--override-reason").map_err(map_err)?)
+                    }
                     other => return Err((json_mode, format!("unknown flag for switch: {other}"))),
                 }
                 i += 1;
@@ -689,6 +810,122 @@ fn parse_cli(argv: &[String]) -> Result<Invocation, (bool, String)> {
                 base,
                 zero_copy,
                 devmap_mode,
+                files,
+                symbols,
+                task_id,
+                require_preflight,
+                force,
+                override_reason,
+            }
+        }
+        "preflight" => {
+            let mut repo = None;
+            let mut checkout = None;
+            let mut branch = None;
+            let mut files = Vec::new();
+            let mut symbols = Vec::new();
+            let mut isolate = false;
+            let mut prompt = None;
+            let mut task_id = None;
+            let mut i = 0;
+            while i < rest.len() {
+                match rest[i].as_str() {
+                    "--repo" => repo = Some(take_val(rest, &mut i, "--repo").map_err(map_err)?),
+                    "--checkout" => {
+                        checkout = Some(take_val(rest, &mut i, "--checkout").map_err(map_err)?)
+                    }
+                    "--branch" => {
+                        branch = Some(take_val(rest, &mut i, "--branch").map_err(map_err)?)
+                    }
+                    "--files" | "--file" => {
+                        let v = take_val(rest, &mut i, "--files").map_err(map_err)?;
+                        split_csv_into(&v, &mut files).map_err(map_err)?;
+                    }
+                    "--symbols" | "--symbol" => {
+                        let v = take_val(rest, &mut i, "--symbols").map_err(map_err)?;
+                        split_csv_into(&v, &mut symbols).map_err(map_err)?;
+                    }
+                    "--isolate" => isolate = true,
+                    "--prompt" => {
+                        prompt = Some(take_val(rest, &mut i, "--prompt").map_err(map_err)?)
+                    }
+                    "--task-id" => {
+                        task_id = Some(take_val(rest, &mut i, "--task-id").map_err(map_err)?)
+                    }
+                    other => {
+                        return Err((json_mode, format!("unknown flag for preflight: {other}")))
+                    }
+                }
+                i += 1;
+            }
+            Subcommand::Preflight {
+                repo: require_flag(repo, "--repo", "preflight").map_err(map_err)?,
+                checkout,
+                branch,
+                files,
+                symbols,
+                isolate,
+                prompt,
+                task_id,
+            }
+        }
+        "plan-wave" => {
+            let mut repo = None;
+            let mut max_batch_size: usize = 4;
+            let mut candidates_file = None;
+            let mut candidates_json = None;
+            let mut i = 0;
+            while i < rest.len() {
+                match rest[i].as_str() {
+                    "--repo" => repo = Some(take_val(rest, &mut i, "--repo").map_err(map_err)?),
+                    "--max-batch-size" => {
+                        let v = take_val(rest, &mut i, "--max-batch-size").map_err(map_err)?;
+                        let parsed = v.parse::<usize>().map_err(|_| {
+                            (json_mode, format!("invalid --max-batch-size value: {v}"))
+                        })?;
+                        if parsed == 0 || parsed > MAX_WAVE_PLANNER_CANDIDATES {
+                            return Err((
+                                json_mode,
+                                format!(
+                                    "--max-batch-size must be between 1 and {MAX_WAVE_PLANNER_CANDIDATES}"
+                                ),
+                            ));
+                        }
+                        max_batch_size = parsed;
+                    }
+                    "--candidates-file" => {
+                        candidates_file =
+                            Some(take_val(rest, &mut i, "--candidates-file").map_err(map_err)?)
+                    }
+                    "--candidates" => {
+                        candidates_json =
+                            Some(take_val(rest, &mut i, "--candidates").map_err(map_err)?)
+                    }
+                    other => {
+                        return Err((json_mode, format!("unknown flag for plan-wave: {other}")))
+                    }
+                }
+                i += 1;
+            }
+            if candidates_file.is_some() && candidates_json.is_some() {
+                return Err((
+                    json_mode,
+                    "plan-wave accepts either --candidates or --candidates-file, not both"
+                        .to_string(),
+                ));
+            }
+            // An empty plan would read as "nothing collides".
+            if candidates_file.is_none() && candidates_json.is_none() {
+                return Err((
+                    json_mode,
+                    "plan-wave requires --candidates or --candidates-file".to_string(),
+                ));
+            }
+            Subcommand::PlanWave {
+                repo: require_flag(repo, "--repo", "plan-wave").map_err(map_err)?,
+                max_batch_size,
+                candidates_file,
+                candidates_json,
             }
         }
         "isolate" => {
@@ -1567,6 +1804,34 @@ fn worktree_stays(merged: &WorktreeMergeResult) -> Option<String> {
     Some(said)
 }
 
+/// Whether a preflight refusal says that the check has no answer, not that it
+/// found a conflict: nothing was named, it could not finish, or the branch is
+/// being restacked right now.
+fn preflight_has_no_answer(code: &str) -> bool {
+    matches!(
+        code,
+        "preflight_degraded" | "preflight_error" | "branch_held"
+    )
+}
+
+fn preflight_refusal_json(repo: &str, branch: &str, refusal: Box<LaunchGateRefusal>) -> Value {
+    let collision = refusal.code == "preflight_conflict";
+    let incomplete = preflight_has_no_answer(&refusal.code);
+    json!({
+        "ok": false,
+        "refused": true,
+        "code": refusal.code,
+        "reason": refusal.reason,
+        "repo_path": repo,
+        "branch": branch,
+        "collision": collision,
+        "incomplete": incomplete,
+        "policy": refusal.policy,
+        "inferred_scope": refusal.inferred_scope,
+        "preflight": refusal.verdict,
+    })
+}
+
 fn execute_subcommand(cmd: Subcommand) -> Result<Value, String> {
     match cmd {
         Subcommand::Create {
@@ -1580,9 +1845,15 @@ fn execute_subcommand(cmd: Subcommand) -> Result<Value, String> {
             share_cache,
             exec,
             agent,
+            files,
+            symbols,
+            task_id,
+            require_preflight,
+            force,
+            override_reason,
         } => {
-            waylode_lib::repository_trust::require(Path::new(&repo))
-                .map_err(CommandError::into_message)?;
+            let trusted =
+                TrustedRepoRoot::require(Path::new(&repo)).map_err(CommandError::into_message)?;
             #[cfg(unix)]
             let exec_argv = exec.as_deref().map(|cmd| ["sh", "-c", cmd]);
             #[cfg(windows)]
@@ -1592,6 +1863,29 @@ fn execute_subcommand(cmd: Subcommand) -> Result<Value, String> {
             if let Some(argv) = &exec_argv {
                 waylode_lib::harness::guard_command(&repo, argv)?;
             }
+            // Before anything exists, so a required check that refuses leaves no
+            // worktree and no branch behind.
+            let preflight = match LaunchCoordinator::for_repo(&repo).check_new_worktree(
+                &trusted,
+                NewWorktreeCheck {
+                    repo_path: repo.clone(),
+                    branch: branch.clone(),
+                    files: files.clone(),
+                    symbols: symbols.clone(),
+                    task_id,
+                    sparse_paths: sparse.clone(),
+                    agent_id: agent.clone(),
+                    session_id: None,
+                    required: require_preflight,
+                    force,
+                    override_reason,
+                    caller: "cli.waylode_worktree.create".to_string(),
+                },
+            ) {
+                Ok(preflight) => preflight,
+                Err(refusal) => return Ok(preflight_refusal_json(&repo, &branch, refusal)),
+            };
+            let claimed_files = if files.is_empty() { &sparse } else { &files };
             let asked = |contents| NewWorktree {
                 repo: &repo,
                 branch: &branch,
@@ -1704,8 +1998,8 @@ fn execute_subcommand(cmd: Subcommand) -> Result<Value, String> {
                         &branch,
                         Some(&worktree_path),
                         &cone_vec,
-                        &sparse,
-                        &[],
+                        claimed_files,
+                        &symbols,
                     )
                     .map_err(CommandError::into_message)?,
                 )
@@ -1759,6 +2053,7 @@ fn execute_subcommand(cmd: Subcommand) -> Result<Value, String> {
                 "zero_copy_refused": zero_copy_refused,
                 "sparse_cone": sparse_cone,
                 "lane_claim": lane_claim,
+                "preflight": preflight,
                 "command_output": cmd_out,
             })))
         }
@@ -1769,9 +2064,15 @@ fn execute_subcommand(cmd: Subcommand) -> Result<Value, String> {
             base,
             zero_copy,
             devmap_mode,
+            files,
+            symbols,
+            task_id,
+            require_preflight,
+            force,
+            override_reason,
         } => {
-            waylode_lib::repository_trust::require(Path::new(&repo))
-                .map_err(CommandError::into_message)?;
+            let trusted =
+                TrustedRepoRoot::require(Path::new(&repo)).map_err(CommandError::into_message)?;
             let worktrees = list_worktrees(&repo).map_err(CommandError::into_message)?;
             if let Some(wt) = worktrees
                 .iter()
@@ -1789,6 +2090,26 @@ fn execute_subcommand(cmd: Subcommand) -> Result<Value, String> {
                 }));
             }
             if create {
+                let preflight = match LaunchCoordinator::for_repo(&repo).check_new_worktree(
+                    &trusted,
+                    NewWorktreeCheck {
+                        repo_path: repo.clone(),
+                        branch: branch.clone(),
+                        files,
+                        symbols,
+                        task_id,
+                        sparse_paths: Vec::new(),
+                        agent_id: None,
+                        session_id: None,
+                        required: require_preflight,
+                        force,
+                        override_reason,
+                        caller: "cli.waylode_worktree.switch".to_string(),
+                    },
+                ) {
+                    Ok(preflight) => preflight,
+                    Err(refusal) => return Ok(preflight_refusal_json(&repo, &branch, refusal)),
+                };
                 let effective_mode = CliDevmapMode::resolve(zero_copy, devmap_mode);
                 let created = create_worktree(&NewWorktree {
                     repo: &repo,
@@ -1810,11 +2131,108 @@ fn execute_subcommand(cmd: Subcommand) -> Result<Value, String> {
                     "branch": branch,
                     "worktree_path": created.path,
                     "created": true,
+                    "preflight": preflight,
                     "devmap_seeded": devmap_seeded,
                     "devmap_refresh": refresh.map(|r| r.report),
                 })));
             }
             Err(format!("worktree for branch {branch:?} does not exist"))
+        }
+        Subcommand::Preflight {
+            repo,
+            checkout,
+            branch,
+            files,
+            symbols,
+            isolate,
+            prompt,
+            task_id,
+        } => {
+            let coordinator = LaunchCoordinator::for_repo(&repo);
+            let extra_text = prompt
+                .filter(|p| !p.trim().is_empty())
+                .into_iter()
+                .collect();
+            let target_label = branch.clone().unwrap_or_else(|| repo.clone());
+            let gate_req = LaunchGateRequest {
+                preflight: LaunchPreflightRequest {
+                    repo_path: repo.clone(),
+                    checkout_path: checkout,
+                    target_branch: branch,
+                    candidate_files: files,
+                    candidate_symbols: symbols,
+                    candidate_file_symbols: BTreeMap::new(),
+                    scope_source: PreflightScopeSource::default(),
+                    exclude_agent_id: None,
+                    exclude_session_id: None,
+                    exclude_run_id: None,
+                    isolate_worktree: isolate,
+                },
+                task_id,
+                task_title: None,
+                task_description: None,
+                extra_text,
+                override_conflicts: false,
+                override_reason: None,
+                caller: "cli.waylode_worktree.preflight".to_string(),
+                target_label,
+            };
+            let verdict = coordinator
+                .evaluate_launch(gate_req)
+                .map_err(CommandError::into_message)?;
+            let collision = verdict.blocked;
+            let incomplete = !verdict.ok && !verdict.blocked;
+            let mut val = serde_json::to_value(&verdict)
+                .map_err(|e| format!("serialize preflight verdict: {e}"))?;
+            if let Some(obj) = val.as_object_mut() {
+                obj.insert("collision".to_string(), json!(collision));
+                obj.insert("incomplete".to_string(), json!(incomplete));
+            }
+            Ok(val)
+        }
+        Subcommand::PlanWave {
+            repo,
+            max_batch_size,
+            candidates_file,
+            candidates_json,
+        } => {
+            let raw_json = if let Some(inline) = candidates_json {
+                inline
+            } else if let Some(path) = candidates_file {
+                if path == "-" {
+                    use std::io::Read as _;
+                    let mut buf = String::new();
+                    io::stdin()
+                        .read_to_string(&mut buf)
+                        .map_err(|e| format!("failed to read candidates from stdin: {e}"))?;
+                    buf
+                } else {
+                    std::fs::read_to_string(&path)
+                        .map_err(|e| format!("failed to read candidates file {path:?}: {e}"))?
+                }
+            } else {
+                "[]".to_string()
+            };
+            let candidates: Vec<WaveBatchCandidate> = serde_json::from_str(&raw_json)
+                .map_err(|e| format!("invalid candidates JSON: {e}"))?;
+            if candidates.len() > MAX_WAVE_PLANNER_CANDIDATES {
+                return Err(format!(
+                    "plan-wave accepts at most {MAX_WAVE_PLANNER_CANDIDATES} candidates (got {})",
+                    candidates.len()
+                ));
+            }
+            let req = WaveBatchPlanRequest {
+                repo_path: repo,
+                max_batch_size,
+                candidates,
+            };
+            let plan = plan_wave_batch(&req).map_err(CommandError::into_message)?;
+            let mut val = serde_json::to_value(&plan)
+                .map_err(|e| format!("serialize wave batch plan: {e}"))?;
+            if let Some(obj) = val.as_object_mut() {
+                obj.insert("ok".to_string(), json!(true));
+            }
+            Ok(val)
         }
         Subcommand::Isolate {
             repo,
@@ -3731,11 +4149,12 @@ fn exit_code_for_value(emitted: bool, val: &Value) -> i32 {
     if succeeded {
         return 0;
     }
-    if val["collision"] == json!(true) {
+    if val["collision"] == json!(true) || val["code"] == json!("preflight_conflict") {
         return EXIT_COLLISION;
     }
-    let incomplete =
-        val["incomplete"] == json!(true) || val["devmap_refresh"]["index_current"] == json!(false);
+    let incomplete = val["incomplete"] == json!(true)
+        || val["devmap_refresh"]["index_current"] == json!(false)
+        || val["code"].as_str().is_some_and(preflight_has_no_answer);
     if incomplete {
         EXIT_INCOMPLETE
     } else {
@@ -3876,6 +4295,12 @@ mod tests {
                     share_cache: true,
                     exec: None,
                     agent: Some("claude-1".to_string()),
+                    files: Vec::new(),
+                    symbols: Vec::new(),
+                    task_id: None,
+                    require_preflight: false,
+                    force: false,
+                    override_reason: None,
                 }
             }
         );
@@ -3908,6 +4333,12 @@ mod tests {
                     share_cache: true,
                     exec: None,
                     agent: None,
+                    files: Vec::new(),
+                    symbols: Vec::new(),
+                    task_id: None,
+                    require_preflight: false,
+                    force: false,
+                    override_reason: None,
                 }
             }
         );
@@ -3934,6 +4365,12 @@ mod tests {
                     base: None,
                     zero_copy: false,
                     devmap_mode: Some(CliDevmapMode::None),
+                    files: Vec::new(),
+                    symbols: Vec::new(),
+                    task_id: None,
+                    require_preflight: false,
+                    force: false,
+                    override_reason: None,
                 }
             }
         );
@@ -4005,6 +4442,10 @@ mod tests {
         ]))
         .expect_err("invalid u64 must fail");
         assert!(err_bad_seq.1.contains("--since-seq"));
+
+        let err_no_candidates = parse_cli(&vec_str(&["plan-wave", "--repo", "/tmp/repo"]))
+            .expect_err("a wave plan without candidates must fail");
+        assert!(err_no_candidates.1.contains("--candidates-file"));
 
         let err_unknown = parse_cli(&vec_str(&["radar", "--repo", "/tmp/r", "--bogus"]))
             .expect_err("unknown flag must fail");
@@ -5141,6 +5582,12 @@ mod tests {
                 "printf 'PNPM=%s\\nUV=%s\\n' \"$PNPM_STORE_DIR\" \"$UV_CACHE_DIR\"".to_string(),
             ),
             agent: None,
+            files: Vec::new(),
+            symbols: Vec::new(),
+            task_id: None,
+            require_preflight: false,
+            force: false,
+            override_reason: None,
         })
         .expect("create --exec");
         let cmd_out = out["command_output"].as_str().unwrap_or("");

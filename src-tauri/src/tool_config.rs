@@ -133,6 +133,12 @@ pub struct AgentDefaults {
     /// at runtime. Absent means the launcher's `models` entry, unchanged.
     #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
     pub commit_models: std::collections::BTreeMap<String, ModelChoice>,
+    /// The person's own command deny rules, checked by `waylode-hook
+    /// command-gate` (in Cursor once [`cursor_command_gate`] is on) and Mavi's
+    /// approval gate ahead of Manvi's answer. A match on the command's text:
+    /// the same command, a prefix that ends at a word, or `*` wildcards.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub command_deny_rules: Vec<String>,
     /// Unknown keys from newer builds, preserved across round-trips.
     #[serde(flatten, default)]
     pub extra: serde_json::Map<String, serde_json::Value>,
@@ -182,6 +188,60 @@ impl ModelChoice {
 
 /// The most launchers a model map may name; there are four today.
 const MAX_MODEL_ENTRIES: usize = 16;
+
+/// Bounds on user-defined command deny rules stored in `tools.json`.
+pub const MAX_COMMAND_DENY_RULES: usize = 128;
+pub const MAX_COMMAND_DENY_RULE_LEN: usize = 512;
+
+/// Normalizes and validates user-defined command deny rules: trimmed, non-empty,
+/// free of ASCII control characters, bounded in count and length, and deduplicated
+/// in insertion order.
+pub fn canonical_command_deny_rules(rules: &[String]) -> Result<Vec<String>, String> {
+    if rules.len() > MAX_COMMAND_DENY_RULES {
+        return Err(format!(
+            "Too many command deny rules (at most {MAX_COMMAND_DENY_RULES})"
+        ));
+    }
+    let mut out = Vec::with_capacity(rules.len());
+    for raw in rules {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            return Err("Command deny rules cannot be empty".into());
+        }
+        if trimmed.len() > MAX_COMMAND_DENY_RULE_LEN {
+            return Err(format!(
+                "Command deny rule exceeds {MAX_COMMAND_DENY_RULE_LEN} bytes"
+            ));
+        }
+        if trimmed.chars().any(|c| c.is_control()) {
+            return Err("Command deny rules cannot contain control characters".into());
+        }
+        if !out.iter().any(|existing| existing == trimmed) {
+            out.push(trimmed.to_owned());
+        }
+    }
+    Ok(out)
+}
+
+/// The stored deny rules this build can apply, without duplicates, and the
+/// entries it cannot: not a rule, or past the count it checks.
+fn split_deny_rules(stored: Vec<serde_json::Value>) -> (Vec<String>, Vec<serde_json::Value>) {
+    let mut rules: Vec<String> = Vec::new();
+    let mut unread = Vec::new();
+    for entry in stored {
+        let one = entry
+            .as_str()
+            .map(str::to_owned)
+            .and_then(|text| canonical_command_deny_rules(&[text]).ok())
+            .and_then(|mut rule| rule.pop());
+        match one {
+            Some(rule) if rules.contains(&rule) => {}
+            Some(rule) if rules.len() < MAX_COMMAND_DENY_RULES => rules.push(rule),
+            _ => unread.push(entry),
+        }
+    }
+    (rules, unread)
+}
 
 /// Terminal sessions open at once when nothing is stored.
 pub const DEFAULT_TERMINAL_SESSIONS: u32 = crate::terminal::DEFAULT_PTY_SESSIONS as u32;
@@ -299,6 +359,7 @@ impl AgentDefaults {
         for (launcher, choice) in &self.commit_models {
             crate::workbench::terminal_command::validate_model_choice(launcher, choice)?;
         }
+        canonical_command_deny_rules(&self.command_deny_rules)?;
         Ok(())
     }
 
@@ -393,6 +454,10 @@ pub struct StoredAgentLaunch {
     pub models: std::collections::BTreeMap<String, ModelChoice>,
     #[serde(skip_serializing_if = "std::collections::BTreeMap::is_empty")]
     pub commit_models: std::collections::BTreeMap<String, ModelChoice>,
+    /// Kept as stored, entries this build cannot read included, so that they
+    /// are reported ([`command_deny_rules`]) and a later save does not drop them.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub command_deny_rules: Vec<serde_json::Value>,
 }
 
 /// A model map (`agent_launch.models` or `agent_launch.commit_models`, named
@@ -472,6 +537,11 @@ impl<'de> Deserialize<'de> for StoredAgentLaunch {
             allow_agent_shell_reads: field(&fields, "allow_agent_shell_reads"),
             models: lenient_models("models", fields.get("models")),
             commit_models: lenient_models("commit_models", fields.get("commit_models")),
+            command_deny_rules: match fields.get("command_deny_rules") {
+                None | Some(serde_json::Value::Null) => Vec::new(),
+                Some(serde_json::Value::Array(rules)) => rules.clone(),
+                Some(other) => vec![other.clone()],
+            },
         })
     }
 }
@@ -2307,6 +2377,9 @@ where
 #[serde(rename_all = "camelCase")]
 pub struct FeaturesView {
     pub disabled: Vec<String>,
+    /// Those in `disabled` that only the organization policy turned off. They
+    /// are not the person's choice, so nothing may pass them on as one.
+    pub managed: Vec<String>,
     pub unreadable: bool,
     pub error: Option<String>,
     pub known_background: Vec<String>,
@@ -2865,6 +2938,15 @@ pub struct ToolConfig {
         skip_serializing_if = "std::ops::Not::not"
     )]
     pub cursor_command_gate: bool,
+    /// Whether the agents of a race or campaign, and Codex threads, are checked
+    /// against other agents' work as a Claude thread is. Off by default, as it
+    /// refuses starts, edits and pushes; only a real `true` turns it on.
+    #[serde(
+        default,
+        deserialize_with = "lenient_opt_in",
+        skip_serializing_if = "std::ops::Not::not"
+    )]
+    pub launch_guard: bool,
     /// What an agent may start on its own. Off by default.
     #[serde(
         default,
@@ -2889,6 +2971,15 @@ pub struct ToolConfig {
         skip_serializing_if = "std::ops::Not::not"
     )]
     pub continue_after_usage_limit: bool,
+    /// Whether Waylode reads the conversations agents saved for a checkout and
+    /// keeps a searchable copy of them. Off by default; only a real `true` turns
+    /// it on.
+    #[serde(
+        default,
+        deserialize_with = "lenient_opt_in",
+        skip_serializing_if = "std::ops::Not::not"
+    )]
+    pub mavi_conversation_index: bool,
     /// Whether Mavi offers threads that Manvi runs, on the model it is set to
     /// use. Off by default; only a real `true` turns it on.
     #[serde(
@@ -2897,6 +2988,32 @@ pub struct ToolConfig {
         skip_serializing_if = "std::ops::Not::not"
     )]
     pub mavi_manvi_threads: bool,
+    /// Whether `git commit` in an agent terminal records the session as a local
+    /// note, through a `git` wrapper first on that terminal's `PATH`
+    /// (`hooks::git_wrapper`). Off by default; only a real `true` turns it on.
+    #[serde(
+        default,
+        deserialize_with = "lenient_opt_in",
+        skip_serializing_if = "std::ops::Not::not"
+    )]
+    pub agent_git_wrapper: bool,
+    /// Whether a running Mavi thread's MCP servers may be reconnected and its
+    /// plugins reloaded, which starts their programs. Off by default; only a
+    /// real `true` turns it on.
+    #[serde(
+        default,
+        deserialize_with = "lenient_opt_in",
+        skip_serializing_if = "std::ops::Not::not"
+    )]
+    pub mavi_mcp_actions: bool,
+    /// Whether Mavi's `/` menu also lists the commands and skills in the home
+    /// folder's `.claude`. Off by default; only a real `true` turns it on.
+    #[serde(
+        default,
+        deserialize_with = "lenient_opt_in",
+        skip_serializing_if = "std::ops::Not::not"
+    )]
+    pub mavi_user_commands: bool,
     /// Whether an agent attempt's merge needs a recorded review.
     #[serde(
         default,
@@ -3205,10 +3322,15 @@ impl Default for ToolConfig {
             commit_trailers: CommitTrailerSettings::default(),
             ci_watch: CiWatchSettings::default(),
             cursor_command_gate: false,
+            launch_guard: false,
             agent_starts: AgentStartSettings::default(),
             manvi_pr_review: false,
             continue_after_usage_limit: false,
+            mavi_conversation_index: false,
             mavi_manvi_threads: false,
+            agent_git_wrapper: false,
+            mavi_mcp_actions: false,
+            mavi_user_commands: false,
             review_gate: ReviewGateSettings::default(),
             ai_review_ended_runs: std::collections::BTreeMap::new(),
             features: FeatureSettings::default(),
@@ -3755,6 +3877,7 @@ fn is_volatile_profile_entry(rel_depth: usize, parent_name: Option<&str>, name: 
         return matches!(
             name,
             "lease-bin"
+                | "git-bin"
                 | "spawn-budget.v2"
                 | "host-load.v1"
                 | "host-load.v1.json"
@@ -4113,6 +4236,7 @@ const HELPER_ENTRIES: &[&str] = &[
     "agent-mailbox",
     "agy-workspaces",
     "bin",
+    "git-bin",
     "host-load.v1",
     "host-load.v1.json",
     "lease-bin",
@@ -4786,7 +4910,12 @@ fn while_policy_unknown(own: ToolConfig) -> ToolConfig {
         features: own.features,
         turn_checkpoints: own.turn_checkpoints,
         cursor_command_gate: own.cursor_command_gate,
+        launch_guard: own.launch_guard,
         agent_starts: own.agent_starts,
+        agent_launch: StoredAgentLaunch {
+            command_deny_rules: own.agent_launch.command_deny_rules,
+            ..StoredAgentLaunch::default()
+        },
         ..ToolConfig::default()
     };
     cfg.mcp.devmap &= own.mcp.devmap;
@@ -4906,6 +5035,8 @@ const TOOL_FAMILIES: &[(&str, &[McpFamily])] = &[
     ("waylode_merge_tasks", &[Tasks]),
     ("waylode_task_view", &[Tasks]),
     ("waylode_insights", &[Insights]),
+    ("waylode_launch_preflight", &[Insights]),
+    ("waylode_plan_wave_batch", &[Insights]),
     ("waylode_active_changes", &[Insights]),
     ("waylode_collision_risk", &[Insights]),
     ("waylode_merge_conflicts", &[Insights]),
@@ -5497,8 +5628,20 @@ pub fn save_confirmed_from(
             if next.continue_after_usage_limit == base.continue_after_usage_limit {
                 next.continue_after_usage_limit = own.continue_after_usage_limit;
             }
+            if next.mavi_conversation_index == base.mavi_conversation_index {
+                next.mavi_conversation_index = own.mavi_conversation_index;
+            }
             if next.mavi_manvi_threads == base.mavi_manvi_threads {
                 next.mavi_manvi_threads = own.mavi_manvi_threads;
+            }
+            if next.agent_git_wrapper == base.agent_git_wrapper {
+                next.agent_git_wrapper = own.agent_git_wrapper;
+            }
+            if next.mavi_mcp_actions == base.mavi_mcp_actions {
+                next.mavi_mcp_actions = own.mavi_mcp_actions;
+            }
+            if next.mavi_user_commands == base.mavi_user_commands {
+                next.mavi_user_commands = own.mavi_user_commands;
             }
             policy_locks::ActiveLocks::keep_unedited(next, base, own);
         }
@@ -5876,6 +6019,7 @@ pub fn agent_defaults() -> AgentDefaults {
         allow_agent_shell_reads: cfg.agent_launch.allow_agent_shell_reads,
         models: cfg.agent_launch.models,
         commit_models: cfg.agent_launch.commit_models,
+        command_deny_rules: split_deny_rules(cfg.agent_launch.command_deny_rules).0,
         extra: cfg.agent_defaults.extra,
     };
     retain_valid_models("models", &mut defaults.models);
@@ -5962,12 +6106,17 @@ pub fn set_agent_defaults(next: AgentDefaults) -> Result<(), String> {
         Some(sources) => canonical_setting_sources(sources)?,
         None => None,
     };
+    let command_deny_rules = canonical_command_deny_rules(&next.command_deny_rules)?;
     update(|cfg| {
         let preserved_extra = if next.extra.is_empty() {
             std::mem::take(&mut cfg.agent_defaults.extra)
         } else {
             next.extra
         };
+        // Entries this build could not read were never shown to the caller, so
+        // it cannot mean to remove them.
+        let (_, unread) =
+            split_deny_rules(std::mem::take(&mut cfg.agent_launch.command_deny_rules));
         cfg.agent_defaults = StoredAgentPermissions {
             permission: next.permission,
             extra: preserved_extra,
@@ -5980,9 +6129,43 @@ pub fn set_agent_defaults(next: AgentDefaults) -> Result<(), String> {
             allow_agent_shell_reads: next.allow_agent_shell_reads,
             models: replace_models(&cfg.agent_launch.models, next.models),
             commit_models: replace_models(&cfg.agent_launch.commit_models, next.commit_models),
+            command_deny_rules: command_deny_rules
+                .into_iter()
+                .map(serde_json::Value::String)
+                .chain(unread)
+                .collect(),
         };
         Ok(())
     })
+}
+
+/// The command deny rules to check, and what keeps the list from being whole.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct CommandDenyRules {
+    pub rules: Vec<String>,
+    /// Why some or all of the stored rules are not in `rules`. A caller must
+    /// say it: an unread rule is not a rule that did not match.
+    pub problem: Option<String>,
+}
+
+/// The person's command deny rules. Those that can be read are returned also
+/// while the rest of the settings, or the organization policy, cannot be
+/// applied.
+pub fn command_deny_rules() -> CommandDenyRules {
+    let (cfg, failed) = match load() {
+        Ok(cfg) => (cfg, None),
+        Err(why) => (load_or_default(), Some(why)),
+    };
+    let (rules, unread) = split_deny_rules(cfg.agent_launch.command_deny_rules);
+    let problem = failed.or_else(|| {
+        (!unread.is_empty()).then(|| {
+            format!(
+                "{} of the entries in agent_launch.command_deny_rules of tools.json cannot be used",
+                unread.len()
+            )
+        })
+    });
+    CommandDenyRules { rules, problem }
 }
 
 pub fn set_session_alerts(next: SessionAlertSettings) -> Result<(), String> {
@@ -6021,6 +6204,14 @@ pub fn cursor_command_gate() -> bool {
     load_or_default().cursor_command_gate
 }
 
+/// Whether races, campaigns and Codex threads are checked against other agents'
+/// work ([`crate::mavi`] starts them). Off on any read error, as an unreadable
+/// file must not start refusing anything; a value the organization policy locks
+/// holds either way.
+pub fn launch_guard() -> bool {
+    load_or_default().launch_guard
+}
+
 /// What agents may start on their own. A `tools.json` that is missing or cannot
 /// be read restricts nothing; a value the organization policy locks holds either
 /// way.
@@ -6049,10 +6240,34 @@ pub fn continue_after_usage_limit() -> bool {
     load().is_ok_and(|cfg| cfg.continue_after_usage_limit)
 }
 
+/// Whether saved conversations may be read into the index of
+/// `mavi::transcript_index`. A file that cannot be read is "no".
+pub fn mavi_conversation_index() -> bool {
+    load().is_ok_and(|cfg| cfg.mavi_conversation_index)
+}
+
 /// Whether Mavi offers threads that Manvi runs. A file that cannot be read is
 /// "no".
 pub fn mavi_manvi_threads() -> bool {
     load().is_ok_and(|cfg| cfg.mavi_manvi_threads)
+}
+
+/// Whether agent terminals run `git` through Waylode's wrapper. A file that
+/// cannot be read is "no". Read by the wrapper itself too, at each commit.
+pub fn agent_git_wrapper() -> bool {
+    load().is_ok_and(|cfg| cfg.agent_git_wrapper)
+}
+
+/// Whether a running Mavi thread's MCP servers may be reconnected and its
+/// plugins reloaded. A file that cannot be read is "no".
+pub fn mavi_mcp_actions() -> bool {
+    load().is_ok_and(|cfg| cfg.mavi_mcp_actions)
+}
+
+/// Whether Mavi's `/` menu reads the home folder's commands and skills. A file
+/// that cannot be read is "no".
+pub fn mavi_user_commands() -> bool {
+    load().is_ok_and(|cfg| cfg.mavi_user_commands)
 }
 
 /// Whether the agent-output review gate applies to the repository whose
@@ -6144,6 +6359,7 @@ pub fn features_view() -> FeaturesView {
     match load() {
         Ok(cfg) if cfg.features.unreadable => FeaturesView {
             disabled: Vec::new(),
+            managed: Vec::new(),
             unreadable: true,
             error: Some(
                 "the features block in tools.json could not be read; every feature stays enabled until it is fixed"
@@ -6151,20 +6367,30 @@ pub fn features_view() -> FeaturesView {
             ),
             known_background,
         },
-        Ok(cfg) => FeaturesView {
-            disabled: cfg
+        Ok(cfg) => {
+            let own = load_own().unwrap_or_default().features.disabled;
+            let disabled: Vec<String> = cfg
                 .features
                 .disabled
                 .into_iter()
                 .filter(|id| !PINNED_FEATURES.contains(&id.as_str()))
-                .collect(),
-            unreadable: false,
-            error: None,
-            known_background,
-        },
+                .collect();
+            FeaturesView {
+                managed: disabled
+                    .iter()
+                    .filter(|id| !own.contains(id))
+                    .cloned()
+                    .collect(),
+                disabled,
+                unreadable: false,
+                error: None,
+                known_background,
+            }
+        }
         Err(error) => FeaturesView {
             // Only what the organization policy turns off, if anything.
             disabled: load_or_default().features.disabled,
+            managed: Vec::new(),
             unreadable: true,
             error: Some(error),
             known_background,
@@ -7414,6 +7640,52 @@ mod tests {
     }
 
     #[test]
+    fn the_git_wrapper_is_on_only_for_a_real_true() {
+        with_temp_config(|path| {
+            assert!(!agent_git_wrapper(), "off by default");
+            for (raw, on) in [
+                (r#"{"version":1,"agent_git_wrapper":true}"#, true),
+                (r#"{"version":1,"agent_git_wrapper":1}"#, false),
+                (r#"{"version":1,"agent_git_wrapper":true"#, false),
+            ] {
+                write_raw(path, raw);
+                assert_eq!(agent_git_wrapper(), on, "{raw}");
+            }
+            // Another setting saved from a page read while this was on.
+            write_raw(path, r#"{"version":1,"agent_git_wrapper":true}"#);
+            let base = load().unwrap();
+            write_raw(path, r#"{"version":1}"#);
+            let mut next = base.clone();
+            next.cursor_command_gate = true;
+            save_confirmed_from(&next, Some(&base), &|_, _| true).unwrap();
+            assert!(!agent_git_wrapper(), "an old copy turned it on");
+        });
+    }
+
+    #[test]
+    fn conversations_are_indexed_only_for_a_real_true() {
+        with_temp_config(|path| {
+            assert!(!mavi_conversation_index());
+            for (raw, on) in [
+                (r#"{"version":1,"mavi_conversation_index":true}"#, true),
+                (r#"{"version":1,"mavi_conversation_index":"yes"}"#, false),
+                (r#"{"version":1,"mavi_conversation_index":true"#, false),
+            ] {
+                write_raw(path, raw);
+                assert_eq!(mavi_conversation_index(), on, "{raw}");
+            }
+            // Another setting saved from a page read while this was on.
+            write_raw(path, r#"{"version":1,"mavi_conversation_index":true}"#);
+            let base = load().unwrap();
+            write_raw(path, r#"{"version":1}"#);
+            let mut next = base.clone();
+            next.cursor_command_gate = true;
+            save_confirmed_from(&next, Some(&base), &|_, _| true).unwrap();
+            assert!(!mavi_conversation_index(), "an old copy turned it on");
+        });
+    }
+
+    #[test]
     fn mavi_offers_manvi_threads_only_for_a_real_true() {
         with_temp_config(|path| {
             assert!(!mavi_manvi_threads());
@@ -7433,6 +7705,37 @@ mod tests {
             next.cursor_command_gate = true;
             save_confirmed_from(&next, Some(&base), &|_, _| true).unwrap();
             assert!(!mavi_manvi_threads(), "an old copy turned it on");
+        });
+    }
+
+    #[test]
+    fn mavi_mcp_actions_and_user_commands_need_a_real_true() {
+        with_temp_config(|path| {
+            let both = || (mavi_mcp_actions(), mavi_user_commands());
+            assert_eq!(both(), (false, false));
+            for (raw, on) in [
+                (r#"{"version":1,"mavi_mcp_actions":true}"#, (true, false)),
+                (r#"{"version":1,"mavi_user_commands":true}"#, (false, true)),
+                (
+                    r#"{"version":1,"mavi_mcp_actions":1,"mavi_user_commands":"yes"}"#,
+                    (false, false),
+                ),
+                (r#"{"version":1,"mavi_mcp_actions":true"#, (false, false)),
+            ] {
+                write_raw(path, raw);
+                assert_eq!(both(), on, "{raw}");
+            }
+            // Another setting saved from a page read while these were on.
+            write_raw(
+                path,
+                r#"{"version":1,"mavi_mcp_actions":true,"mavi_user_commands":true}"#,
+            );
+            let base = load().unwrap();
+            write_raw(path, r#"{"version":1}"#);
+            let mut next = base.clone();
+            next.cursor_command_gate = true;
+            save_confirmed_from(&next, Some(&base), &|_, _| true).unwrap();
+            assert_eq!(both(), (false, false), "an old copy turned them on");
         });
     }
 
@@ -7720,6 +8023,21 @@ mod tests {
         // Off is not written, so nobody's file grows a block they never set.
         let plain = serde_json::to_value(ToolConfig::default()).unwrap();
         assert!(plain.get("ci_watch").is_none());
+    }
+
+    #[test]
+    fn the_launch_guard_is_on_only_for_a_real_true() {
+        for (field, on) in [
+            ("", false),
+            (r#","launch_guard":true"#, true),
+            (r#","launch_guard":false"#, false),
+            (r#","launch_guard":"yes""#, false),
+        ] {
+            let cfg = parse_config(&format!(r#"{{"version":1{field}}}"#)).unwrap();
+            assert_eq!(cfg.launch_guard, on, "{field}");
+        }
+        let plain = serde_json::to_value(ToolConfig::default()).unwrap();
+        assert!(plain.get("launch_guard").is_none());
     }
 
     #[test]
@@ -9571,6 +9889,43 @@ mod model_setting_tests {
         });
     }
 
+    #[test]
+    fn unreadable_deny_rules_are_reported_and_outlive_a_save() {
+        with_temp_config(|path| {
+            assert_eq!(command_deny_rules(), CommandDenyRules::default());
+            write_raw(
+                path,
+                r#"{"version":1,"agent_launch":{"command_deny_rules":[" rm -rf / ",42,"rm -rf /"]}}"#,
+            );
+            let read = command_deny_rules();
+            assert_eq!(read.rules, ["rm -rf /"]);
+            assert!(read.problem.is_some_and(|why| why.starts_with("1 of")));
+
+            let mut next = agent_defaults();
+            next.command_deny_rules.push("git push --force".into());
+            set_agent_defaults(next).unwrap();
+            assert_eq!(
+                read_json(path)["agent_launch"]["command_deny_rules"],
+                serde_json::json!(["rm -rf /", "git push --force", 42])
+            );
+
+            write_raw(path, r#"{"version":1,"agent_launch":"#);
+            let read = command_deny_rules();
+            assert!(read.rules.is_empty());
+            assert!(read.problem.is_some());
+        });
+    }
+
+    #[test]
+    fn the_deny_rules_hold_while_the_policy_cannot_be_applied() {
+        let mut own = ToolConfig::default();
+        own.agent_launch.command_deny_rules = vec![serde_json::json!("rm -rf /")];
+        own.agent_launch.max_live_runs = Some(3);
+        let held = while_policy_unknown(own).agent_launch;
+        assert_eq!(held.command_deny_rules, [serde_json::json!("rm -rf /")]);
+        assert_eq!(held.max_live_runs, None);
+    }
+
     /// An empty choice is "the CLI's own model", which is no entry at all.
     #[test]
     fn an_empty_choice_is_stored_as_absence() {
@@ -11202,6 +11557,8 @@ mod model_setting_tests {
         .unwrap();
         fs::write(legacy.join("host-load.v1.json"), "{}").unwrap();
         fs::write(legacy.join("lease-bin/cargo"), "shim").unwrap();
+        fs::create_dir_all(legacy.join("git-bin")).unwrap();
+        fs::write(legacy.join("git-bin/git"), "shim").unwrap();
 
         // Create a real WAL-mode SQLite database with data written in WAL.
         let src_db = legacy.join("task-sidecar.sqlite");
@@ -11224,6 +11581,7 @@ mod model_setting_tests {
         fs::create_dir_all(target.join("pty-host/receipts")).unwrap();
         fs::create_dir_all(target.join("pty-host/transcripts")).unwrap();
         fs::create_dir_all(target.join("lease-bin")).unwrap();
+        fs::create_dir_all(target.join("git-bin")).unwrap();
         fs::write(target.join("spawn-budget.v2"), "budget").unwrap();
         fs::write(target.join("host-load.v1.json"), "{}").unwrap();
         fs::write(target.join("mcp-install-v2.json"), "{\"version\":2}").unwrap();
@@ -11244,6 +11602,7 @@ mod model_setting_tests {
         // Path-bound/volatile files were skipped; mcp-install-v2.json preserved.
         assert!(!target.join("manvi-host/host.json").exists());
         assert!(!target.join("lease-bin/cargo").exists());
+        assert!(!target.join("git-bin/git").exists());
         assert_eq!(
             fs::read_to_string(target.join("mcp-install-v2.json")).unwrap(),
             "{\"version\":2}"

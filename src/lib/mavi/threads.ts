@@ -15,7 +15,23 @@ import { isEffortLevel, isPermissionMode, type EffortLevel } from "../terminal/a
 import type { MaviBackend, MaviPhase, MaviSummary, MaviTarget, ThreadState, ThreadWorkSummary, TimelineItem } from "./types";
 
 export const THREADS_STORAGE_KEY = "gitpulse.mavi.threads.v1";
-export const MAX_THREAD_RECORDS = 60;
+export const MAX_THREAD_RECORDS = 500;
+/** How many of them keep their work summary, the one long field: page storage is small. */
+const MAX_STORED_SUMMARIES = 60;
+
+const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+const EXTERNAL_SESSION_ID_RE = /^[0-9a-zA-Z._:@/-]{6,160}$/;
+
+function parseConversationId(value: unknown, backend: MaviBackend | undefined): string | null {
+  if (typeof value !== "string") return null;
+  const trimmed = value.trim();
+  if (UUID_RE.test(trimmed)) return trimmed;
+  // Other agents may name a conversation by something that is not a UUID; Claude Code conversations are always canonical UUIDs.
+  if (backend && backend !== "claude" && EXTERNAL_SESSION_ID_RE.test(trimmed)) {
+    return trimmed;
+  }
+  return null;
+}
 
 export interface ThreadRecord {
   /** Stable across resumes; the host's session id changes on each start. */
@@ -137,7 +153,7 @@ export function readThreadRecords(storage: StorageLike | null): ThreadRecord[] {
         mode: typeof r.mode === "string" && isPermissionMode(r.mode) ? r.mode : "ask",
         model: typeof r.model === "string" ? r.model : null,
         ...(isEffortLevel(r.effort) ? { effort: r.effort } : {}),
-        conversationId: typeof r.conversationId === "string" && /^[0-9a-f-]{36}$/i.test(r.conversationId) ? r.conversationId : null,
+        conversationId: parseConversationId(r.conversationId, provider.backend),
         createdAt: typeof r.createdAt === "number" ? r.createdAt : 0,
         lastActivityAt: typeof r.lastActivityAt === "number" ? r.lastActivityAt : 0,
         seenAt: typeof r.seenAt === "number" ? r.seenAt : 0,
@@ -189,7 +205,10 @@ export function boundedRecords(records: readonly ThreadRecord[], max = MAX_THREA
 export function writeThreadRecords(storage: StorageLike | null, records: readonly ThreadRecord[]): void {
   if (!storage) return;
   try {
-    storage.setItem(THREADS_STORAGE_KEY, JSON.stringify(boundedRecords(records)));
+    const kept = boundedRecords(records).map((record, i) =>
+      i < MAX_STORED_SUMMARIES ? record : { ...record, workSummary: undefined },
+    );
+    storage.setItem(THREADS_STORAGE_KEY, JSON.stringify(kept));
   } catch {
     /* storage full or disabled: the rail still works for this run */
   }

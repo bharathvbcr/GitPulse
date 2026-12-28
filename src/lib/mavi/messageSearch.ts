@@ -8,8 +8,9 @@
  * host, or another agent's thread that is not loaded, has nothing here that can
  * be read, and is counted rather than left out in silence.
  */
+import { isSavedAs } from "./rail";
 import { backendOf, type ThreadRecord } from "./threads";
-import type { MaviMessageHit, MaviMessageSearch, ThreadState } from "./types";
+import type { MaviMessageHit, MaviMessageSearch, MaviSearchSessionsRequest, MaviSessionSearchHit, ThreadState } from "./types";
 
 export const MIN_SEARCH_CHARS = 2;
 export const MAX_SEARCH_CHARS = 200;
@@ -100,4 +101,18 @@ export async function searchMessages(
   }
   hits.sort((a, b) => (b.at ?? 0) - (a.at ?? 0));
   return { hits: hits.slice(0, MAX_HITS), skipped, partial };
+}
+
+/**
+ * The same words in the index of saved conversations, which the person has to
+ * turn on. A conversation that is a thread already was searched as one.
+ */
+export async function searchSaved(
+  query: string,
+  repoPath: string,
+  records: readonly ThreadRecord[],
+  askHost: (request: MaviSearchSessionsRequest) => Promise<MaviSessionSearchHit[]>,
+): Promise<MaviSessionSearchHit[]> {
+  const hits = await askHost({ query: query.trim(), repoPath });
+  return hits.filter((hit) => !records.some((record) => isSavedAs(record, hit)));
 }

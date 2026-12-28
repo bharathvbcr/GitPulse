@@ -3718,6 +3718,11 @@ impl CandidateLauncher for MaviCandidateLauncher {
             backend,
             req.model.clone(),
             &req.consent,
+        )
+        .one_of_run(
+            crate::engine::agent_bus::run_siblings::RunSiblings::Race(req.race_id.clone()),
+            &req.candidate_id,
+            &req.prompt,
         );
         let summary = self.mavi.start_with_options(
             start_req,

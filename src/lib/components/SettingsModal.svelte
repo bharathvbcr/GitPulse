@@ -59,6 +59,7 @@
   const loadTerminalSection = () => import("./settings/TerminalSettingsSection.svelte");
   const loadBrowserSection = () => import("./settings/BrowserSettingsSection.svelte");
   const loadProfilesSection = () => import("./settings/ProfilesSettingsSection.svelte");
+  const loadFolderSyncSection = () => import("./settings/FolderSyncSection.svelte");
   import { getMcpInfo } from "../insights/client";
   import type { McpInfo } from "../insights/types";
   import { copyText } from "../desktop/clipboard";
@@ -185,10 +186,14 @@
   import KeepTerminalsSetting from "./KeepTerminalsSetting.svelte";
   import AgentShellReadsSetting from "./AgentShellReadsSetting.svelte";
   import AgentDelegationSetting from "./AgentDelegationSetting.svelte";
+  import MaviClaudeSettings from "./MaviClaudeSettings.svelte";
   import MaviManviSetting from "./MaviManviSetting.svelte";
   import UsageLimitResumeSetting from "./UsageLimitResumeSetting.svelte";
+  import ConversationIndexSetting from "./ConversationIndexSetting.svelte";
   import AgentStartSettings from "./AgentStartSettings.svelte";
+  import AgentGitWrapperSetting from "./AgentGitWrapperSetting.svelte";
   import CursorCommandGateSetting from "./CursorCommandGateSetting.svelte";
+  import LaunchGuardSetting from "./LaunchGuardSetting.svelte";
   import MaviCiWatchSetting from "./MaviCiWatchSetting.svelte";
   import SpendBreakerSettings from "./SpendBreakerSettings.svelte";
   import ManviPrReviewSetting from "./ManviPrReviewSetting.svelte";
@@ -1866,6 +1871,11 @@
                       <LazyMount load={loadProfilesSection} name="Profiles & sync" props={{ part: "presets" }} />
                     {/if}
                   </div>
+                  <div data-setting="profiles-folder" hidden={!shown("profiles-folder")}>
+                    {#if isOpen && activeSection === "profiles"}
+                      <LazyMount load={loadFolderSyncSection} name="Settings sync" />
+                    {/if}
+                  </div>
                   <div data-setting="profiles-portable" hidden={!shown("profiles-portable")}>
                     {#if isOpen && activeSection === "profiles"}
                       <LazyMount load={loadProfilesSection} name="Profiles & sync" props={{ part: "portable" }} />
@@ -2167,7 +2177,7 @@
                     />
                   </div>
                 </section>
-                <section class="gp-card p-4 flex flex-col gap-4" hidden={!any(["turn-checkpoints", "claim-guards"])}>
+                <section class="gp-card p-4 flex flex-col gap-4" hidden={!any(["turn-checkpoints", "claim-guards", "launch-guard"])}>
                   <h3 class="gp-label">Agent safety and checkpoints</h3>
                   <div data-setting="turn-checkpoints" hidden={!shown("turn-checkpoints")}>
                     <TurnCheckpointsSetting active={isOpen && activeSection === "agents"} />
@@ -2175,8 +2185,11 @@
                   <div data-setting="claim-guards" hidden={!shown("claim-guards")}>
                     <ClaimGuardSettings active={isOpen && activeSection === "agents"} />
                   </div>
+                  <div data-setting="launch-guard" hidden={!shown("launch-guard")}>
+                    <LaunchGuardSetting active={isOpen && activeSection === "agents"} />
+                  </div>
                 </section>
-                <section class="gp-card p-4 flex flex-col gap-4" hidden={!any(["agent-live-runs", "terminal-sessions", "keep-terminals", "agent-shell-reads", "agent-delegation", "usage-limit-resume", "mavi-manvi-threads", "agent-starts", "compiler-cache", "spend-breakers"])}>
+                <section class="gp-card p-4 flex flex-col gap-4" hidden={!any(["agent-live-runs", "terminal-sessions", "keep-terminals", "agent-shell-reads", "agent-delegation", "usage-limit-resume", "conversation-index", "mavi-manvi-threads", "mavi-claude", "agent-starts", "compiler-cache", "spend-breakers"])}>
                   <h3 class="gp-label">Sessions and limits</h3>
                   <div data-setting="agent-live-runs" hidden={!shown("agent-live-runs")}>
                     <AgentLimitSetting
@@ -2217,8 +2230,14 @@
                   <div data-setting="mavi-manvi-threads" hidden={!shown("mavi-manvi-threads")}>
                     <MaviManviSetting active={isOpen && activeSection === "agents"} />
                   </div>
+                  <div data-setting="mavi-claude" hidden={!shown("mavi-claude")}>
+                    <MaviClaudeSettings active={isOpen && activeSection === "agents"} />
+                  </div>
                   <div data-setting="usage-limit-resume" hidden={!shown("usage-limit-resume")}>
                     <UsageLimitResumeSetting active={isOpen && activeSection === "agents"} />
+                  </div>
+                  <div data-setting="conversation-index" hidden={!shown("conversation-index")}>
+                    <ConversationIndexSetting active={isOpen && activeSection === "agents"} />
                   </div>
                   <div data-setting="agent-starts" hidden={!shown("agent-starts")}>
                     <AgentStartSettings active={isOpen && activeSection === "agents"} />
@@ -2272,7 +2291,7 @@
                     <div>
                       <h4 class="gp-label">Workspace &amp; MCP Importer</h4>
                       <p class="text-micro text-textMuted">
-                        Preview and import repositories and MCP servers from Cursor, VS Code, GitKraken, GitHub Desktop, Sublime Merge, Claude Code, or Codex.
+                        Preview and import repositories and MCP servers from Cursor, VS Code, GitKraken, GitHub Desktop, Sublime Merge, Claude Code, Codex, and others.
                       </p>
                     </div>
                     <button
@@ -2394,7 +2413,7 @@
                     <TrustedFoldersSetting active={isOpen && activeSection === "agents"} />
                   </div>
                 </section>
-                <section class="gp-card p-4 flex flex-col gap-3" hidden={!any(["mcp-plugin", "cursor-command-gate"])}>
+                <section class="gp-card p-4 flex flex-col gap-3" hidden={!any(["mcp-plugin", "cursor-command-gate", "agent-git-wrapper"])}>
                   <h3 class="gp-label">MCP plugin</h3>
                   <div data-setting="mcp-plugin" hidden={!shown("mcp-plugin")}>
                     <p class="text-textMuted text-micro mb-2">
@@ -2549,6 +2568,9 @@
                       active={isOpen && activeSection === "agents"}
                       onsaved={() => (cursorGateSaves += 1)}
                     />
+                  </div>
+                  <div data-setting="agent-git-wrapper" hidden={!shown("agent-git-wrapper")}>
+                    <AgentGitWrapperSetting active={isOpen && activeSection === "agents"} />
                   </div>
                 </section>
                 <section class="gp-card p-4 flex flex-col gap-3" hidden={!any(["external-tools", "manvi-pr-review"])}>

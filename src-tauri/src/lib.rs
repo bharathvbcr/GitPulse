@@ -77,6 +77,8 @@ pub mod ipc_error;
 pub mod isolation;
 pub mod keybindings;
 pub mod lappi;
+#[cfg(feature = "gui")]
+pub(crate) mod launch_guard;
 pub mod leak_scan;
 pub mod ledger;
 pub mod limits;
@@ -117,6 +119,7 @@ pub(crate) mod secitem;
 #[cfg(all(unix, not(target_os = "macos")))]
 pub(crate) mod secret_tool;
 pub mod secrets;
+pub mod settings_folder;
 pub mod singleflight;
 pub mod stack;
 pub mod startup;
@@ -454,6 +457,9 @@ fn install_lease_links() {
     }
     if let Err(error) = sysload::lease::ensure_links(&config, &hook) {
         log::warn!(target: "leases", "build lease links not installed: {error}");
+    }
+    if let Err(error) = hooks::git_wrapper::ensure_link(&config, &hook) {
+        log::warn!(target: "provenance", "git wrapper link not installed: {error}");
     }
 }
 
@@ -1020,6 +1026,8 @@ pub fn run_with_extension<E: core_extension::DesktopExtensionHook>(extension: &E
             mavi::cmd_mavi_pick_files,
             mavi::cmd_mavi_inspect_attachments,
             mavi::cmd_mavi_answer,
+            mavi::cmd_mavi_revoke_rule,
+            mavi::cmd_mavi_clear_rules,
             mavi::cmd_mavi_interrupt,
             mavi::cmd_mavi_schedule_resume,
             mavi::cmd_mavi_cancel_resume,
@@ -1042,7 +1050,12 @@ pub fn run_with_extension<E: core_extension::DesktopExtensionHook>(extension: &E
             mavi::cmd_mavi_ssh_probe,
             mavi::cmd_mavi_conversation_check,
             mavi::cmd_mavi_list_commands,
+            mavi::cmd_mavi_mcp_action,
+            mavi::cmd_mavi_mcp_context,
             mavi::cmd_mavi_summarize,
+            mavi::cmd_mavi_discover_sessions,
+            mavi::cmd_mavi_search_sessions,
+            mavi::cmd_mavi_delete_session_index,
             commands::cmd_workbench_request,
             workbench::cmd_workbench_register_repository,
             workbench::cmd_workbench_relink_repository,
@@ -1565,6 +1578,10 @@ pub fn run_with_extension<E: core_extension::DesktopExtensionHook>(extension: &E
             cmd_vscode_extensions_uninstall,
             cmd_config_export,
             cmd_config_import,
+            cmd_settings_folder_status,
+            cmd_settings_folder_choose,
+            cmd_settings_folder_stop,
+            cmd_settings_folder_commit,
             cmd_keybindings_read,
             cmd_keybindings_write,
             cmd_keybindings_validate,
@@ -1626,6 +1643,7 @@ pub fn run_with_extension<E: core_extension::DesktopExtensionHook>(extension: &E
             ledger::transcript_fts::cmd_transcript_fts_search,
             mcp::inspector::cmd_mcp_inspector_recent,
             workspace::importers::cmd_workspace_import_preview,
+            workspace::importers::cmd_workspace_import_apply,
             desktop::diagnostics::cmd_export_diagnostics_bundle,
             cmd_isolation_probe_backends,
             cmd_isolation_audit_devcontainer,

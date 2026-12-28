@@ -623,6 +623,17 @@ fn bare_path(item: &str) -> Option<String> {
     (!path.is_empty() && !path.contains(char::is_whitespace)).then(|| path.to_string())
 }
 
+/// A task's structured scope from DevCouncil's store. Needs an approved
+/// repository, as every read of the task board does, and writes nothing: the
+/// read-only launch checks come through here.
+fn declared_scopes(repo_path: &str, task_id: &str) -> Result<Vec<crate::tasks::TaskScope>, String> {
+    crate::repository_trust::require(std::path::Path::new(repo_path))
+        .map_err(|error| error.into_message())?;
+    let address = crate::ledger::bindings::repository_address_readonly(repo_path)
+        .map_err(|error| error.to_string())?;
+    crate::tasks::scopes(&address.anchor, &[task_id.to_string()])
+}
+
 /// The paths a run declares claims for: the structured scope the wave planner
 /// reads (`TaskScope.planned_files` and what an executor appended to it) when
 /// DevCouncil's store has one, and otherwise the card's `## Planned files`
@@ -630,10 +641,7 @@ fn bare_path(item: &str) -> Option<String> {
 /// card filed over MCP keeps its planned files only there. A scope that cannot
 /// be read is logged and falls back; it is never an empty claim list.
 pub(crate) fn declared_paths(repo_path: &str, task_id: &str, description: &str) -> Vec<String> {
-    let scope = crate::ledger::bindings::repository_address(repo_path)
-        .map_err(|error| error.to_string())
-        .and_then(|address| crate::tasks::scopes(&address.anchor, &[task_id.to_string()]));
-    match scope {
+    match declared_scopes(repo_path, task_id) {
         Ok(found) => {
             let mut paths = Vec::new();
             for scope in found {
@@ -666,10 +674,7 @@ pub(crate) fn declared_paths(repo_path: &str, task_id: &str, description: &str) 
 /// `TaskScope.agent_appended_symbols` when DevCouncil's store has them.
 /// Deduplicated and capped at 64 entries.
 pub(crate) fn declared_symbols(repo_path: &str, task_id: &str) -> Vec<String> {
-    let scope = crate::ledger::bindings::repository_address(repo_path)
-        .map_err(|error| error.to_string())
-        .and_then(|address| crate::tasks::scopes(&address.anchor, &[task_id.to_string()]));
-    match scope {
+    match declared_scopes(repo_path, task_id) {
         Ok(found) => {
             let mut symbols = Vec::new();
             for scope in found {

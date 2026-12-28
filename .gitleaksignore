@@ -35,3 +35,6 @@ fd0533ec125ead8824070391b8ff12c1905009ad:src-tauri/src/mcp/mod.rs:generic-api-ke
 
 # A made-up key in the test for the Linux keyring. The source has changed since.
 2d61b3eecc62d38c7eb72a502d22f5c73cfc67a1:src-tauri/src/harness/claude_key.rs:generic-api-key:1217
+
+# A made-up key, one character repeated, in the test for hiding MCP server errors.
+db53e009bf1f68f345017b9ab81386ab2cd808e8:src-tauri/src/mavi/wire.rs:anthropic-api-key:2609

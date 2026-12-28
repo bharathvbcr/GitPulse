@@ -12,7 +12,7 @@
 
   const uid = $props.id();
 
-  let { servers }: { servers: readonly MaviMcpServer[] } = $props();
+  let { servers, onOpenPanel }: { servers: readonly MaviMcpServer[]; onOpenPanel?: () => void } = $props();
 
   let open = $state(false);
   let triggerEl: HTMLButtonElement | undefined = $state();
@@ -68,6 +68,23 @@
             </li>
           {/each}
         </ul>
+        {#if onOpenPanel}
+          <div class="px-2.5 pb-2.5">
+            <button
+              type="button"
+              class="gp-btn"
+              data-variant="ghost"
+              data-size="sm"
+              data-testid="mavi-mcp-open-panel"
+              onclick={() => {
+                open = false;
+                onOpenPanel();
+              }}
+            >
+              Open the MCP panel
+            </button>
+          </div>
+        {/if}
       </div>
     {/if}
   </div>

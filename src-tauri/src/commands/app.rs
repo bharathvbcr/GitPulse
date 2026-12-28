@@ -162,11 +162,16 @@ pub async fn cmd_tool_config_save(
     base: Option<crate::tool_config::ToolConfig>,
 ) -> Result<crate::tool_config::ToolConfigView, IpcError> {
     off_thread(move || {
+        let indexed = crate::tool_config::mavi_conversation_index();
         crate::tool_config::save_confirmed_from(
             &config,
             base.as_ref(),
             &crate::desktop::confirm::native,
         )?;
+        // Turning the conversation index off keeps no copy behind.
+        if indexed && !crate::tool_config::mavi_conversation_index() {
+            crate::mavi::transcript_index::delete_index()?;
+        }
         crate::tool_config::view().map_err(CommandError::from)
     })
     .await
