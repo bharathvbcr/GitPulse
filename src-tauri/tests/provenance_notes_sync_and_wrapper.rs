@@ -2,7 +2,8 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
 //! Regression and acceptance tests for:
-//! - Bidirectional Git notes sync (`wl provenance sync fetch|push`, `cat_sort_uniq` merge)
+//! - Bidirectional Git notes sync (`wl provenance sync fetch|push`): what is sent, what
+//!   a fetched note may say, and that only an opted-in repository syncs, with its own remote
 //! - Non-fatal degradation when a remote rejects `refs/notes/gitpulse/*` pushes
 //! - Automatic `Waylode-Session` trailer hydration on `cmd_pull`
 //! - PATH `git` wrapper in `waylode-hook` recording deterministic session notes on
@@ -104,6 +105,12 @@ fn init_bare_and_two_clones() -> (tempfile::TempDir, PathBuf, PathBuf, PathBuf) 
     (tmp, bare, clone_a, clone_b)
 }
 
+fn turn_on_sync(repo: &Path) {
+    let path = repo.to_str().expect("repo path is UTF-8");
+    GitWriter::set_repo_config_value(path, PROVENANCE_NOTES_SYNC_CONFIG_KEY, "true")
+        .expect("enable provenanceNotesSync");
+}
+
 fn os(words: &[&str]) -> Vec<OsString> {
     words.iter().map(OsString::from).collect()
 }
@@ -113,6 +120,8 @@ fn wl_provenance_sync_push_and_fetch_transfers_and_merges_concurrent_notes() {
     let (_tmp, _bare, clone_a, clone_b) = init_bare_and_two_clones();
     let a_path = clone_a.to_str().unwrap();
     let b_path = clone_b.to_str().unwrap();
+    turn_on_sync(&clone_a);
+    turn_on_sync(&clone_b);
 
     // Commit 1 on clone_a with both session and verification notes.
     std::fs::write(clone_a.join("a1.txt"), "one\n").expect("write a1");
@@ -244,7 +253,7 @@ fn wl_provenance_sync_push_and_fetch_transfers_and_merges_concurrent_notes() {
     )
     .expect("write verification note on sha_b1");
 
-    // Clone B pushes notes — must fetch + cat_sort_uniq merge before pushing so A's notes are preserved.
+    // Clone B pushes notes — must fetch and merge before pushing so A's notes are preserved.
     let push_b =
         parse_provenance(&os(&["sync", "push", "--repo", b_path])).expect("parse sync push for b");
     assert_eq!(
@@ -412,6 +421,8 @@ fn a_token_in_a_note_keeps_the_notes_back_and_not_the_branch() {
 fn a_transcript_path_stays_on_this_computer_and_a_second_sync_sends_nothing() {
     let (_tmp, bare, clone_a, clone_b) = init_bare_and_two_clones();
     let (a_path, b_path) = (clone_a.to_str().unwrap(), clone_b.to_str().unwrap());
+    turn_on_sync(&clone_a);
+    turn_on_sync(&clone_b);
     let sha = git(&clone_a, &["rev-parse", "HEAD"]).trim().to_string();
     let note = SessionEpisodeNote {
         session_id: "sess-path".to_string(),
@@ -468,8 +479,11 @@ fn a_fetch_merges_notes_from_the_repositorys_own_remote_only() {
         git(clone, &["remote", "add", "fork", fork.to_str().unwrap()]);
     }
     write_verification_note(b_path, &sha, &verification("passed", 10, None)).expect("write note");
-    GitWriter::sync_provenance_notes(b_path, Some("fork"), NotesSyncDirection::Push)
-        .expect("push the note to the fork");
+    // Waylode does not send notes there, so plain git does.
+    git(
+        &clone_b,
+        &["push", "-q", "fork", "refs/notes/gitpulse/verification"],
+    );
     assert!(notes_on(&fork).contains("passed"));
 
     GitWriter::set_repo_config_value(a_path, PROVENANCE_NOTES_SYNC_CONFIG_KEY, "true")
@@ -482,10 +496,182 @@ fn a_fetch_merges_notes_from_the_repositorys_own_remote_only() {
             "a fetch of {remote:?} took the fork's word for a pass"
         );
     }
+    turn_on_sync(&clone_b);
     GitWriter::sync_provenance_notes(b_path, None, NotesSyncDirection::Push)
         .expect("push the note to origin");
     GitWriter::fetch(a_path, None).expect("fetch");
     assert!(read_verification_note(a_path, &sha).unwrap().is_some());
+}
+
+#[test]
+fn notes_are_sent_only_for_commits_the_remote_has() {
+    let (_tmp, bare, clone_a, _clone_b) = init_bare_and_two_clones();
+    let a_path = clone_a.to_str().unwrap();
+    turn_on_sync(&clone_a);
+    let public = git(&clone_a, &["rev-parse", "HEAD"]).trim().to_string();
+    git(&clone_a, &["checkout", "-q", "-b", "not-pushed"]);
+    git(
+        &clone_a,
+        &["commit", "-q", "--allow-empty", "-m", "feat: not pushed"],
+    );
+    let private = git(&clone_a, &["rev-parse", "HEAD"]).trim().to_string();
+    for sha in [&public, &private] {
+        write_verification_note(a_path, sha, &verification("passed", 10, None)).expect("note");
+    }
+    // Notes are stored by commit id, possibly spread over folders.
+    let sent = || {
+        git(
+            &bare,
+            &[
+                "ls-tree",
+                "-r",
+                "--name-only",
+                "refs/notes/gitpulse/verification",
+            ],
+        )
+        .replace('/', "")
+    };
+    let sync = || {
+        let report = GitWriter::sync_provenance_notes(a_path, None, NotesSyncDirection::Push)
+            .expect("sync push");
+        assert!(report.ok, "{report:?}");
+    };
+
+    sync();
+    assert_eq!(sent().trim(), public);
+
+    // The branch sync that goes with a push of another branch keeps it too.
+    GitWriter::push(a_path, Some("origin"), Some("main"), false).expect("push main");
+    assert_eq!(sent().trim(), public);
+
+    // Once the commit is there, so is what was said about it.
+    git(&clone_a, &["push", "-q", "-u", "origin", "not-pushed"]);
+    sync();
+    let mut both = [public, private];
+    both.sort();
+    assert_eq!(sent().lines().collect::<Vec<_>>(), both);
+}
+
+#[test]
+fn sync_needs_the_setting_and_the_repositorys_own_remote_in_either_direction() {
+    let (tmp, bare, clone_a, _clone_b) = init_bare_and_two_clones();
+    let a_path = clone_a.to_str().unwrap();
+    let sha = git(&clone_a, &["rev-parse", "HEAD"]).trim().to_string();
+    write_verification_note(a_path, &sha, &verification("passed", 10, None)).expect("note");
+    let other = tmp.path().join("other.git");
+    git(
+        tmp.path(),
+        &["init", "--bare", "-q", other.to_str().unwrap()],
+    );
+    git(
+        &clone_a,
+        &["remote", "add", "other", other.to_str().unwrap()],
+    );
+    git(&clone_a, &["push", "-q", "other", "main"]);
+    let run = |words: &[&str]| {
+        let mut args = vec!["sync"];
+        args.extend_from_slice(words);
+        args.extend_from_slice(&["--repo", a_path, "--json"]);
+        run_provenance(parse_provenance(&os(&args)).expect("parse sync"))
+    };
+    let nothing_sent = || {
+        for remote in [&bare, &other] {
+            assert_eq!(git(remote, &["for-each-ref", "refs/notes"]), "");
+        }
+    };
+
+    for direction in [&["push"][..], &["fetch"], &[]] {
+        assert_eq!(run(direction), 1, "off: {direction:?}");
+    }
+    nothing_sent();
+
+    turn_on_sync(&clone_a);
+    for remote in ["other", other.to_str().unwrap(), "no-such-remote"] {
+        for direction in ["push", "fetch"] {
+            assert_eq!(run(&[direction, "--remote", remote]), 1, "{remote}");
+        }
+    }
+    nothing_sent();
+
+    assert_eq!(run(&["push", "--remote", "origin"]), 0);
+    assert!(notes_on(&bare).contains("passed"));
+}
+
+/// The gate records every line it judges, with a Manvi installed or without.
+#[test]
+fn the_sync_and_its_setting_pass_the_command_gate() {
+    let (_tmp, _bare, clone_a, _clone_b) = init_bare_and_two_clones();
+    let root = clone_a.canonicalize().expect("canonical clone");
+    let a_path = root.to_str().unwrap();
+    let sha = git(&clone_a, &["rev-parse", "HEAD"]).trim().to_string();
+    write_verification_note(a_path, &sha, &verification("passed", 10, None)).expect("note");
+    let before = waylode_lib::ledger::latest_cursor(a_path).expect("cursor");
+    for args in [
+        &["config", "--notes-sync", "true", "--repo", a_path][..],
+        &["sync", "push", "--repo", a_path],
+    ] {
+        assert_eq!(run_provenance(parse_provenance(&os(args)).unwrap()), 0);
+    }
+    let judged: Vec<String> = waylode_lib::ledger::tail(a_path, before, 100)
+        .expect("tail")
+        .into_iter()
+        .filter(|row| row.verdict_json.is_some())
+        .filter_map(|row| row.argv_json)
+        .collect();
+    for (verb, names) in [
+        ("config", PROVENANCE_NOTES_SYNC_CONFIG_KEY),
+        ("fetch", "refs/notes/gitpulse/*"),
+        ("push", "refs/notes/gitpulse/verification"),
+    ] {
+        assert!(
+            judged
+                .iter()
+                .any(|argv| argv.starts_with(&format!("[\"git\",\"{verb}\""))
+                    && argv.contains(names)),
+            "git {verb} was not judged: {judged:?}"
+        );
+    }
+}
+
+#[test]
+fn a_failure_recorded_here_survives_a_fetched_pass_until_a_run_here_passes() {
+    let (_tmp, bare, clone_a, clone_b) = init_bare_and_two_clones();
+    let (a_path, b_path) = (clone_a.to_str().unwrap(), clone_b.to_str().unwrap());
+    turn_on_sync(&clone_a);
+    turn_on_sync(&clone_b);
+    let sha = git(&clone_a, &["rev-parse", "HEAD"]).trim().to_string();
+    let sync = |path: &str, direction| {
+        let report = GitWriter::sync_provenance_notes(path, None, direction).expect("sync");
+        assert!(report.ok, "{report:?}");
+    };
+    let verdict = |path: &str| {
+        read_verification_note(path, &sha)
+            .expect("readable")
+            .map(|note| note.verdict)
+    };
+
+    write_verification_note(a_path, &sha, &verification("failed", 10, None)).expect("note");
+    sync(a_path, NotesSyncDirection::Push);
+    write_verification_note(b_path, &sha, &verification("passed", 20, None)).expect("note");
+    sync(b_path, NotesSyncDirection::Push);
+
+    // Twice: a second fetch does not make the remote's word this computer's.
+    for _ in 0..2 {
+        sync(a_path, NotesSyncDirection::Both);
+        assert_eq!(verdict(a_path).as_deref(), Some("failed"));
+    }
+    assert!(!notes_on(&bare).contains("fetched"), "the mark was sent");
+
+    write_verification_note(a_path, &sha, &verification("passed", 30, None)).expect("note");
+    sync(a_path, NotesSyncDirection::Both);
+    assert_eq!(verdict(a_path).as_deref(), Some("passed"));
+
+    // A date that has not come yet does not count, here or there.
+    let ahead = verification("failed", 9_999_999_999, None);
+    write_verification_note(b_path, &sha, &ahead).expect("note");
+    sync(b_path, NotesSyncDirection::Push);
+    sync(a_path, NotesSyncDirection::Fetch);
+    assert_eq!(verdict(a_path).as_deref(), Some("passed"));
 }
 
 #[cfg(feature = "gui")]

@@ -90,8 +90,10 @@ released version needs a heading of the form `## [x.y.z] - YYYY-MM-DD` (or
 - **Provenance notes shared with your team.** `wl provenance sync` fetches, merges and
   pushes Waylode's session and verification notes. `wl provenance config --notes-sync
   true`, off by default, does it with each fetch and branch push of that repository.
-  Notes are scanned for secrets before they are sent, and local transcript paths are
-  left out.
+  Both use the repository's own remote only. Notes are sent only for commits that
+  remote has, and are scanned for secrets first; local transcript paths are left out. A
+  failure recorded on your computer counts over a fetched pass, and agents get text
+  from notes marked as untrusted.
 - **Find conversations you started outside Waylode.** **Settings → Agents → Index
   saved agent conversations**, off by default, lists the Claude Code and Codex
   conversations saved for the open repository in Mavi, and searches them with the

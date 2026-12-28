@@ -9128,7 +9128,8 @@ pub(crate) fn handle_tool_call(requested: &str, arguments: &Value) -> Result<Val
                 &a.repo_path,
                 &a.commit_sha,
                 a.base_branch.as_deref()
-            )))
+            )
+            .for_agent()))
         }
         "waylode_landed" => {
             let a: LandedArgs = parse(name, arguments)?;
