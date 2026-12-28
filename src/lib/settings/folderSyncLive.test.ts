@@ -96,16 +96,16 @@ describe("what is synced", () => {
     await folderSync.sync();
     const written = Object.keys(JSON.parse(shared!).settings);
     for (const key of [...others, "zenMode"]) expect(written, key).not.toContain(key);
-    expect(shared).not.toMatch(/token|secret|password|trust|consent|claude_allowed|protection|recipe|\/config|\/shared/i);
+    expect(shared).not.toMatch(/token|secret|password|trust|consent|claude_allowed|auto_?verify|protection|recipe|\/config|\/shared/i);
   });
 
   it("cannot be used to set anything outside the allow-list", async () => {
     const before = canonical(get(interfaceStore));
     const { refused: skipped } = await applySyncedSettings({
-      checkForUpdates: true, autoScanGithubAlerts: true, zenMode: true, claude_allowed: true, density: "enormous", fontUi: "x;}body{",
+      checkForUpdates: true, autoScanGithubAlerts: true, zenMode: true, claude_allowed: true, auto_verify: true, density: "enormous", fontUi: "x;}body{",
     });
     expect(canonical(get(interfaceStore))).toBe(before);
-    expect(skipped).toEqual(expect.arrayContaining(["checkForUpdates", "claude_allowed", "density", "fontUi"]));
+    expect(skipped).toEqual(expect.arrayContaining(["checkForUpdates", "claude_allowed", "auto_verify", "density", "fontUi"]));
     expect(invoke).not.toHaveBeenCalled();
   });
 

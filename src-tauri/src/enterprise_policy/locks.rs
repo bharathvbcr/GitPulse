@@ -583,7 +583,27 @@ impl Parsed {
                 }
             }
         }
+        parsed.withhold_consents();
         parsed
+    }
+
+    /// An administrator may forbid what needs a person's yes, and may not give
+    /// that yes for them.
+    fn withhold_consents(&mut self) {
+        let mut withheld = Vec::new();
+        if self.overlay.get("auto_verify").is_some_and(|v| *v != false) {
+            self.overlay.remove("auto_verify");
+            withheld.push("auto_verify");
+        }
+        if let Some(Value::Object(steward)) = self.overlay.get_mut("manvi_steward") {
+            if steward.get("claude_allowed").is_some_and(|v| *v != false) {
+                steward.remove("claude_allowed");
+                withheld.push("manvi_steward.claude_allowed");
+            }
+        }
+        self.problems.extend(withheld.into_iter().map(|path| {
+            format!("locked_tool_config: \"{path}\" can only be false: the yes is the person's")
+        }));
     }
 
     /// Takes one entry; `false` when `path` is not in [`LOCKABLE`].
