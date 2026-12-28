@@ -1379,7 +1379,7 @@ tool_args! {
             &crate::terminal::orchestrate::CHILD_PERMISSION_MODES,
         ),
         settings: Option<String> = Spec::bytes(
-            "Optional path, relative to repo_path, of an existing settings file for the agent ('claude' or 'agy' only; passed as --settings). Use it to pre-approve the exact command shapes your brief mandates; the file must resolve inside the repository",
+            "Optional path, relative to repo_path, of an existing settings file for the agent ('claude' or 'agy' only; passed as --settings). For 'claude' it may choose models, set a few display switches and add permissions.deny and permissions.ask rules; allow rules and every other key are refused. The file must resolve inside the repository",
             1,
             1024,
         ),

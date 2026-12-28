@@ -808,16 +808,44 @@ fn caller_settings_at(args: &[String]) -> Option<usize> {
     args[..end].iter().position(|arg| arg == "--settings")
 }
 
+/// Puts the `deny` and `ask` rules of the caller's `permissions` in front of
+/// those in `ours`: they only take away. In front, because a rule with `!`
+/// reaches the rules before it, and none of the caller's may reach ours.
+fn keep_caller_rules(caller: Option<&serde_json::Value>, ours: &mut serde_json::Value) {
+    let Some(ours) = ours.as_object_mut() else {
+        return;
+    };
+    for list in ["deny", "ask"] {
+        let given = caller
+            .and_then(|permissions| permissions.get(list))
+            .and_then(serde_json::Value::as_array);
+        if let Some(given) = given {
+            let mut rules: Vec<serde_json::Value> = given
+                .iter()
+                .filter(|rule| rule.is_string())
+                .cloned()
+                .collect();
+            if let Some(own) = ours.get(list).and_then(serde_json::Value::as_array) {
+                rules.extend_from_slice(own);
+            }
+            ours.insert(list.to_owned(), rules.into());
+        }
+    }
+}
+
 /// Inserts `(key, value)` into an existing `--settings` JSON flag inside `args`,
 /// or inserts a new `--settings` pair before `--` (or `--prompt-interactive`) if absent.
 ///
 /// Fails closed if `--settings=...` is used, if multiple `--settings` flags appear before
 /// `--`, or if `--settings` was provided as a non-JSON path/invalid JSON so a Contained
 /// Claude Code launch never silently proceeds without sandbox/permission rules.
+///
+/// `value` replaces what the caller has under `key`, except that the caller's
+/// `permissions.deny` and `permissions.ask` rules stay (see [`keep_caller_rules`]).
 fn merge_settings_value_into_args(
     args: &mut Vec<String>,
     key: &str,
-    value: serde_json::Value,
+    mut value: serde_json::Value,
 ) -> Result<(), String> {
     let end = args
         .iter()
@@ -853,6 +881,9 @@ fn merge_settings_value_into_args(
                 "cannot add Waylode's Claude Code settings: caller --settings must be a JSON object rather than a file path or invalid JSON"
                     .to_owned()
             })?;
+        if key == "permissions" {
+            keep_caller_rules(obj.get(key), &mut value);
+        }
         obj.insert(key.to_owned(), value);
         args[at + 1] = serde_json::Value::Object(obj).to_string();
         return Ok(());
@@ -4717,6 +4748,59 @@ mod hook_launch_tests {
         assert!(super::super::claude_hook::for_launch("agy")
             .binary()
             .is_none());
+    }
+
+    /// The caller's `deny` and `ask` rules hold beside Waylode's, and nothing
+    /// else of its `permissions` does. They come first: a rule with `!` reaches
+    /// only the rules before it, so none of Waylode's.
+    #[cfg(not(windows))]
+    #[test]
+    fn a_contained_claude_launch_keeps_the_rules_its_caller_gave() {
+        use crate::isolation::policy::{IsolationPolicy, IsolationPosture};
+
+        let dir = tempfile::tempdir().unwrap();
+        let policy = IsolationPolicy {
+            posture: IsolationPosture::Contained,
+            ..Default::default()
+        };
+        let permissions = |given: &str| {
+            let args = ["--settings", given, "--", "hi"]
+                .map(str::to_owned)
+                .to_vec();
+            let (args, _) = super::apply_isolation_posture(
+                Some("claude"),
+                Some("ask"),
+                dir.path(),
+                &policy,
+                Some(args),
+            )
+            .unwrap();
+            let settings: serde_json::Value = serde_json::from_str(&args.unwrap()[1]).unwrap();
+            assert_eq!(settings["sandbox"]["enabled"], true, "{settings}");
+            settings["permissions"].clone()
+        };
+        let own = permissions("{}");
+        let own_deny = own["deny"].as_array().unwrap();
+        assert!(!own_deny.is_empty(), "{own}");
+        assert!(own.get("ask").is_none(), "{own}");
+
+        let kept = permissions(
+            r#"{"permissions":{
+                "deny": ["WebSearch", 7, "Read(*.env)", "Read(!sample.env)"],
+                "ask": ["Bash(ls *)"],
+                "allow": ["Bash(make *)"],
+                "defaultMode": "acceptEdits",
+                "disableBypassPermissionsMode": "enable"
+            }}"#,
+        );
+        let deny = kept["deny"].as_array().unwrap();
+        assert_eq!(deny[..3], ["WebSearch", "Read(*.env)", "Read(!sample.env)"]);
+        assert_eq!(deny[3..], own_deny[..]);
+        assert_eq!(kept["ask"], serde_json::json!(["Bash(ls *)"]));
+        assert_eq!(kept["disableBypassPermissionsMode"], "disable");
+        for gone in ["allow", "defaultMode"] {
+            assert!(kept.get(gone).is_none(), "{gone}: {kept}");
+        }
     }
 
     #[test]

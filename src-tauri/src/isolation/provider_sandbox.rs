@@ -267,6 +267,34 @@ fn windows_rule_path(path: &str) -> Result<String, String> {
     }
 }
 
+/// `dir` as the start of a Claude Code rule's path: `Read(/x)` meant from `dir`
+/// is `Read(<this>/x)`.
+///
+/// An `Err` says why no rule can name the folder. A character that is part of
+/// the pattern syntax would make the rule name something else.
+pub(crate) fn claude_rule_folder(dir: &Path) -> Result<String, String> {
+    let unusable = |why: &str| format!("the folder {} {why}", dir.display());
+    let text = dir
+        .to_str()
+        .ok_or_else(|| unusable("has a name that is not Unicode text"))?;
+    let path = claude_rule_path(text)?;
+    if text.trim() != text
+        || path.contains(['*', '?', '[', '\\'])
+        || path.contains(char::is_control)
+    {
+        return Err(unusable(
+            "has a character in its name that means something else in a Claude Code rule",
+        ));
+    }
+    let pattern = claude_permission_path_pattern(&path);
+    // The root itself: the rule's own `/` makes the second one.
+    Ok(if pattern.is_empty() {
+        "/".to_owned()
+    } else {
+        pattern
+    })
+}
+
 /// Whether a deny rule also names `norm` itself (a file), not only what is
 /// under it. `norm` is the rule's spelling; `native` is the path as the host
 /// spells it, the one a filesystem check can open.

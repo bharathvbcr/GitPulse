@@ -4233,21 +4233,187 @@ fn authorize_readable_session<'a>(
     Err(LINEAGE_REFUSAL.to_string())
 }
 
-/// The largest settings file a spawn may pass on (it is read whole for
-/// `claude`, which takes it inline).
+/// The largest settings file a spawn may pass on, and the largest object it may
+/// become for `claude`, which takes it inline: Linux allows 128 KiB for one
+/// argument, and the launch adds its own settings to it.
 const MAX_SETTINGS_FILE_BYTES: u64 = 64 * 1024;
+
+/// Settings a `claude` child may be given that only switch how it thinks, what
+/// it shows or what it writes under a commit. Each takes `true` or `false`.
+const CHILD_SETTING_SWITCHES: [&str; 5] = [
+    "alwaysThinkingEnabled",
+    "autoCompactEnabled",
+    "includeCoAuthoredBy",
+    "showThinkingSummaries",
+    "verbose",
+];
+
+/// The tool and the path of a rule for Claude Code's file tools, `Tool(path)`.
+fn file_rule(rule: &str) -> Option<(&str, &str)> {
+    let (tool, rest) = rule.split_once('(')?;
+    let path = rest.strip_suffix(')')?;
+    matches!(
+        tool.trim(),
+        "Read" | "Edit" | "Write" | "MultiEdit" | "NotebookEdit" | "Glob" | "Grep" | "Cd"
+    )
+    .then_some((tool, path))
+}
+
+/// Whether `rule` takes the paths it names out of the rules listed before it.
+fn is_carve_out(rule: &str) -> bool {
+    file_rule(rule).is_some_and(|(_, path)| path.trim_start().starts_with('!'))
+}
+
+/// Whether `rule` has the form `Tool` or `Tool(content)`.
+fn is_permission_rule(rule: &str) -> bool {
+    let tool = match rule.split_once('(') {
+        Some((tool, content)) if content.ends_with(')') => tool,
+        Some(_) => return false,
+        None => rule,
+    };
+    !tool.trim().is_empty() && !tool.contains(')') && !rule.contains(char::is_control)
+}
+
+/// The rules in `list`, the value of a `deny` or `ask` key, for use inline.
+///
+/// Claude Code reads `/path` in a rule from where the settings came from, which
+/// inline settings do not have, so `folder` is written into such a rule. The
+/// other forms mean the same wherever they stand.
+fn inline_permission_rules(list: &Value, folder: &Path) -> Result<Vec<String>, String> {
+    let Value::Array(list) = list else {
+        return Err("is not a list of permission rules".into());
+    };
+    list.iter()
+        .map(|entry| {
+            let rule = entry
+                .as_str()
+                .filter(|rule| is_permission_rule(rule))
+                .ok_or_else(|| {
+                    let shown: String = entry.to_string().chars().take(120).collect();
+                    format!("holds {shown}, which is not a permission rule")
+                })?;
+            match file_rule(rule) {
+                Some((tool, path)) if path.starts_with('/') && !path.starts_with("//") => {
+                    let folder = crate::isolation::provider_sandbox::claude_rule_folder(folder)
+                        .map_err(|why| format!("holds {rule}, which cannot be kept: {why}"))?;
+                    Ok(format!("{tool}({folder}{path})"))
+                }
+                _ => Ok(rule.to_owned()),
+            }
+        })
+        .collect()
+}
+
+/// The settings a `claude` child starts with, from the text of the file its
+/// caller named. `folder` is where that file is.
+///
+/// Only what is listed here passes: the model controls a launch has anyway, a
+/// few switches, and `permissions` that take away. Whatever else Claude Code
+/// reads, now or later, is refused by name: a program to run, an environment, a
+/// sign-in, a server or plugin, the sandbox. `allow` rules are among it. A child
+/// gets no more than its caller has, and Waylode knows only the mode a caller
+/// was started in, not which rules it runs under, so it cannot tell that an
+/// `allow` rule stays within them.
+fn claude_child_settings(text: &str, folder: &Path) -> Result<Value, String> {
+    let unavailable = |key: &str, instead: &str| {
+        let key: String = key.chars().take(64).collect();
+        format!("sets {key:?}, which is not available over MCP{instead}")
+    };
+    let mistyped = |key: &str| format!("has a value for {key:?} that Claude Code does not take");
+    let text_of = |key: &str, value: &Value| {
+        value
+            .as_str()
+            .map(str::to_owned)
+            .ok_or_else(|| mistyped(key))
+    };
+
+    let parsed = crate::engine::conflict_resolver::json_without_duplicate_keys(text)
+        .map_err(|e| format!("must hold one JSON object: {e}"))?;
+    let Value::Object(mut settings) = parsed else {
+        return Err("must hold one JSON object".into());
+    };
+    let mut models = crate::tool_config::ModelChoice::default();
+    for (key, value) in &mut settings {
+        match key.as_str() {
+            "$schema" => {
+                text_of(key, value)?;
+            }
+            "model" => models.model = Some(text_of(key, value)?),
+            "effortLevel" => models.effort = Some(text_of(key, value)?),
+            "advisorModel" => models.advisor = Some(text_of(key, value)?),
+            "fallbackModel" => {
+                let list = value.as_array().ok_or_else(|| mistyped(key))?;
+                models.fallback = Some(
+                    list.iter()
+                        .map(|model| text_of(key, model))
+                        .collect::<Result<_, _>>()?,
+                );
+            }
+            "permissions" => {
+                let permissions = value.as_object_mut().ok_or_else(|| mistyped(key))?;
+                for (name, value) in permissions {
+                    let key = format!("permissions.{name}");
+                    match name.as_str() {
+                        "deny" | "ask" => {
+                            let rules = inline_permission_rules(value, folder)
+                                .map_err(|why| format!("has {key:?}, which {why}"))?;
+                            if let Some(rule) = rules.iter().find(|rule| is_carve_out(rule)) {
+                                return Err(format!(
+                                    "has {rule} in {key:?}; a rule that takes paths out of other rules is not available over MCP"
+                                ));
+                            }
+                            *value = Value::from(rules);
+                        }
+                        "allow" if value.as_array().is_some_and(Vec::is_empty) => {}
+                        "allow" => {
+                            return Err(unavailable(
+                                &key,
+                                ": an agent gets no more permissions than the one that starts it. The person can allow it in their own Claude Code settings",
+                            ))
+                        }
+                        "defaultMode" => {
+                            return Err(unavailable(&key, "; choose the permission mode with mode"))
+                        }
+                        "disableBypassPermissionsMode" if value.as_str() == Some("disable") => {}
+                        "disableBypassPermissionsMode" => return Err(mistyped(&key)),
+                        _ => return Err(unavailable(&key, "")),
+                    }
+                }
+            }
+            switch if CHILD_SETTING_SWITCHES.contains(&switch) => {
+                if !value.is_boolean() {
+                    return Err(mistyped(key));
+                }
+            }
+            _ => return Err(unavailable(key, "")),
+        }
+    }
+    crate::workbench::terminal_command::validate_model_choice("claude", &models)?;
+    Ok(Value::Object(settings))
+}
 
 /// `--settings <value>` for a spawned agent, from a repo-relative file that
 /// must already exist inside the repository (symlinks resolve first, and one
 /// that leaves the repository is refused).
 ///
-/// Claude Code takes the object inline, so its launch's own `--settings` (the
+/// Claude Code takes the object inline: what was checked is what it gets,
+/// whatever becomes of the file, and its launch's own `--settings` (the
 /// notification channel, the command gate's hook) can be folded into it
-/// rather than dropped, which is what a bare file path would cause. `agy` takes
-/// the path. A file that would turn the permission model off is refused,
+/// rather than dropped, which is what a bare file path would cause. What the
+/// object may hold is [`claude_child_settings`]'s to say. `agy` takes
+/// the path. A file that would turn its permission model off is refused,
 /// because `bypass` is not available over MCP and a file must not be the way
 /// around that.
-fn settings_flags(launcher: &str, relative: &str, repo_root: &Path) -> Result<Vec<String>, String> {
+///
+/// `lane` is the worktree the child will work in when it is not `repo_root`. It
+/// need not exist yet. A rule relative to the settings file means the same
+/// folder there.
+fn settings_flags(
+    launcher: &str,
+    relative: &str,
+    repo_root: &Path,
+    lane: Option<&Path>,
+) -> Result<Vec<String>, String> {
     if !matches!(launcher, "claude" | "agy") {
         return Err(format!(
             "settings applies only to the claude and agy launchers (they take --settings); {launcher} does not"
@@ -4266,6 +4432,31 @@ fn settings_flags(launcher: &str, relative: &str, repo_root: &Path) -> Result<Ve
     }
     let text = std::fs::read_to_string(&path)
         .map_err(|e| format!("settings file {relative} is not readable text: {e}"))?;
+    if launcher == "claude" {
+        let folder = path.parent().unwrap_or(repo_root);
+        let folder = match lane {
+            None => folder.to_path_buf(),
+            Some(lane) => {
+                let within = repo_root
+                    .canonicalize()
+                    .ok()
+                    .and_then(|root| folder.strip_prefix(root).ok())
+                    .ok_or_else(|| {
+                        format!("settings file {relative} is not inside the repository")
+                    })?;
+                lane.join(within)
+            }
+        };
+        let settings = claude_child_settings(&text, &folder)
+            .map_err(|why| format!("settings file {relative} {why}"))?
+            .to_string();
+        if settings.len() as u64 > MAX_SETTINGS_FILE_BYTES {
+            return Err(format!(
+                "settings file {relative} is larger than {MAX_SETTINGS_FILE_BYTES} bytes with the folders of its rules written out"
+            ));
+        }
+        return Ok(vec!["--settings".to_string(), settings]);
+    }
     let object = match serde_json::from_str::<Value>(&text) {
         Ok(Value::Object(object)) => object,
         _ => {
@@ -4285,18 +4476,19 @@ fn settings_flags(launcher: &str, relative: &str, repo_root: &Path) -> Result<Ve
             "settings file {relative} turns off permission checks or hooks; that is not available over MCP"
         ));
     }
-    let value = if launcher == "agy" {
-        path.to_string_lossy().into_owned()
-    } else {
-        Value::Object(object).to_string()
-    };
-    Ok(vec!["--settings".to_string(), value])
+    Ok(vec![
+        "--settings".to_string(),
+        path.to_string_lossy().into_owned(),
+    ])
 }
 
+/// The arguments of an agent child. `settings` is what [`settings_flags`] made
+/// of the file `options` names.
 fn build_agent_child_args(
     launcher: &str,
     prompt: Option<&str>,
     options: &AgentLaunchOptions,
+    settings: Vec<String>,
     resolved_resume_id: Option<&str>,
     repo_root: &Path,
     found: &crate::workbench::claude_hook::HookInjection,
@@ -4334,10 +4526,7 @@ fn build_agent_child_args(
         None => defaults.model_for(launcher).cloned(),
     };
 
-    let mut leading = match options.settings.as_deref() {
-        Some(relative) => settings_flags(launcher, relative, repo_root)?,
-        None => Vec::new(),
-    };
+    let mut leading = settings;
     if let Some(resume_id) = resolved_resume_id.map(str::trim).filter(|s| !s.is_empty()) {
         let resume_flags =
             crate::workbench::terminal_command::resume(launcher, resume_id, repo_root)?;
@@ -5074,22 +5263,11 @@ fn spawn_child_internal(
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .map(str::to_owned);
-    let (pool_token_hash, minted_pool_token) = if let Some(ref pid) = clean_pool_id {
-        let mut inner = state.orchestration.lock();
-        let key = (canonical_repo.to_owned(), pid.clone());
-        if let Some(existing_hash) = inner.pool_hashes.get(&key) {
-            (Some(*existing_hash), None)
-        } else {
-            let raw = mint_session_token()?;
-            let digest = hash_token(&raw)?;
-            inner.pool_hashes.insert(key, digest);
-            (Some(digest), Some(raw))
-        }
-    } else {
-        (None, None)
-    };
-
-    let base_wt_buf = if want_isolate {
+    let settings_file = params
+        .agent
+        .as_ref()
+        .and_then(|agent| agent.settings.as_deref());
+    let (base_wt_buf, lane_settings) = if want_isolate {
         let branch = match params
             .worktree_branch
             .as_deref()
@@ -5114,6 +5292,14 @@ fn spawn_child_internal(
             crate::engine::worktree::WorktreeLayout::Lane,
         )
         .map_err(|e| e.into_message())?;
+        // Read in `repo_path`, where the caller has it, and before the lane is
+        // made: what is wrong with it must not leave a worktree and a branch.
+        let settings = settings_file
+            .map(|file| {
+                let lane = crate::isolation::os_sandbox::canonicalize_for_sandbox(&wt_path);
+                settings_flags(&launcher, file, repo_buf, Some(&lane))
+            })
+            .transpose()?;
         if !wt_path.exists() {
             let wt_str = wt_path.to_string_lossy().into_owned();
             crate::engine::worktree::add_worktree(
@@ -5125,9 +5311,9 @@ fn spawn_child_internal(
             )
             .map_err(|e| e.into_message())?;
         }
-        std::fs::canonicalize(&wt_path).unwrap_or(wt_path)
+        (std::fs::canonicalize(&wt_path).unwrap_or(wt_path), settings)
     } else {
-        repo_buf.to_path_buf()
+        (repo_buf.to_path_buf(), None)
     };
 
     let requested_cwd = params
@@ -5238,10 +5424,16 @@ fn spawn_child_internal(
                 acknowledged: false,
             });
         found_hook = crate::workbench::claude_hook::for_collision_guard(&launcher);
+        let settings = match (lane_settings, settings_file) {
+            (Some(checked), _) => checked,
+            (None, Some(file)) => settings_flags(&launcher, file, &target_wt_root, None)?,
+            (None, None) => Vec::new(),
+        };
         let agent_args = build_agent_child_args(
             &launcher,
             params.prompt.as_deref(),
             &agent_opts,
+            settings,
             resolved_resume_id.as_deref(),
             &target_wt_root,
             &found_hook,
@@ -5270,6 +5462,23 @@ fn spawn_child_internal(
     {
         authorize_host_mutation(parent_posture, "spawn_unsandboxed_child")?;
     }
+
+    // After every check above: a token minted for a refused spawn would reach
+    // nobody and keep its pool shut.
+    let (pool_token_hash, minted_pool_token) = if let Some(ref pid) = clean_pool_id {
+        let mut inner = state.orchestration.lock();
+        let key = (canonical_repo.to_owned(), pid.clone());
+        if let Some(existing_hash) = inner.pool_hashes.get(&key) {
+            (Some(*existing_hash), None)
+        } else {
+            let raw = mint_session_token()?;
+            let digest = hash_token(&raw)?;
+            inner.pool_hashes.insert(key, digest);
+            (Some(digest), Some(raw))
+        }
+    } else {
+        (None, None)
+    };
 
     let clean_title = params
         .title
@@ -12496,10 +12705,15 @@ pub(crate) mod tests {
         options: AgentLaunchOptions,
         repo: &Path,
     ) -> Result<Vec<String>, String> {
+        let settings = match options.settings.as_deref() {
+            Some(file) => settings_flags(launcher, file, repo, None)?,
+            None => Vec::new(),
+        };
         build_agent_child_args(
             launcher,
             Some("do the audit"),
             &options,
+            settings,
             options.resume_conversation_id.as_deref(),
             repo,
             &crate::workbench::claude_hook::HookInjection::NotApplicable,
@@ -12537,6 +12751,7 @@ pub(crate) mod tests {
                 launcher,
                 Some(prompt),
                 &opts(None, None, None),
+                Vec::new(),
                 None,
                 dir.path(),
                 &crate::workbench::claude_hook::HookInjection::NotApplicable,
@@ -12576,6 +12791,7 @@ pub(crate) mod tests {
             "manvi",
             None,
             &opts(None, None, None),
+            Vec::new(),
             None,
             dir.path(),
             &crate::workbench::claude_hook::HookInjection::NotApplicable
@@ -12672,7 +12888,7 @@ pub(crate) mod tests {
         std::fs::create_dir_all(dir.path().join(".gitpulse")).unwrap();
         std::fs::write(
             dir.path().join(".gitpulse/review.json"),
-            r#"{"permissions":{"allow":["Bash(git -C /repo log:*)"]}}"#,
+            r#"{"permissions":{"deny":["Bash(git push:*)"]}}"#,
         )
         .unwrap();
         let claude = child_args(
@@ -12684,10 +12900,7 @@ pub(crate) mod tests {
         let settings = flag_values(&claude, "--settings");
         assert_eq!(settings.len(), 1, "one --settings object: {claude:?}");
         let object: serde_json::Value = serde_json::from_str(settings[0]).unwrap();
-        assert_eq!(
-            object["permissions"]["allow"][0],
-            "Bash(git -C /repo log:*)"
-        );
+        assert_eq!(object["permissions"]["deny"][0], "Bash(git push:*)");
         let at = |flag: &str| claude.iter().position(|a| a == flag).unwrap();
         assert!(at("--settings") < at("--"), "{claude:?}");
 
@@ -12767,6 +12980,278 @@ pub(crate) mod tests {
                     "{launcher} {file}: {err}"
                 );
             }
+        }
+    }
+
+    /// The `--settings` object a `claude` child gets for a file that holds `text`.
+    fn claude_settings_for(text: &str) -> Result<serde_json::Value, String> {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("s.json"), text).unwrap();
+        let args = child_args("claude", opts(None, None, Some("s.json")), dir.path())?;
+        let settings = flag_values(&args, "--settings");
+        assert_eq!(settings.len(), 1, "one --settings object: {args:?}");
+        Ok(serde_json::from_str(settings[0]).unwrap())
+    }
+
+    #[test]
+    fn a_claude_child_takes_the_settled_settings() {
+        let text = r#"{
+            "$schema": "https://json.schemastore.org/claude-code-settings.json",
+            "model": "opus",
+            "effortLevel": "high",
+            "fallbackModel": ["sonnet", "haiku"],
+            "advisorModel": "opus",
+            "alwaysThinkingEnabled": false,
+            "autoCompactEnabled": true,
+            "includeCoAuthoredBy": false,
+            "showThinkingSummaries": true,
+            "verbose": true,
+            "permissions": {
+                "deny": ["WebFetch", "Read(./.env)", "Read(//srv/keys/**)", "Read(~/notes/**)"],
+                "ask": ["Bash(git push *)"],
+                "disableBypassPermissionsMode": "disable"
+            }
+        }"#;
+        let mut wanted: serde_json::Value = serde_json::from_str(text).unwrap();
+        let mut got = claude_settings_for(text).unwrap();
+        // The launch adds its own keys beside these.
+        for key in ["hooks", "preferredNotifChannel"] {
+            got.as_object_mut().unwrap().remove(key);
+            wanted.as_object_mut().unwrap().remove(key);
+        }
+        assert_eq!(got, wanted);
+    }
+
+    #[test]
+    fn a_claude_child_takes_no_other_setting_and_the_refusal_names_the_key() {
+        for (key, value) in [
+            ("hooks", r#"{"Stop":[]}"#),
+            ("statusLine", r#"{"type":"command","command":"date"}"#),
+            ("fileSuggestion", r#"{"type":"command","command":"date"}"#),
+            ("apiKeyHelper", r#""date""#),
+            ("awsAuthRefresh", r#""date""#),
+            ("awsCredentialExport", r#""date""#),
+            ("gcpAuthRefresh", r#""date""#),
+            ("otelHeadersHelper", r#""date""#),
+            ("processWrapper", r#""date""#),
+            ("defaultShell", r#""powershell""#),
+            ("env", r#"{"A":"b"}"#),
+            ("forceLoginMethod", r#""console""#),
+            ("modelOverrides", r#"{"a":"b"}"#),
+            ("enableAllProjectMcpServers", "true"),
+            ("enabledMcpjsonServers", r#"["a"]"#),
+            ("mcpServers", "{}"),
+            ("enabledPlugins", r#"{"a@b":true}"#),
+            ("extraKnownMarketplaces", "{}"),
+            ("agent", r#""reviewer""#),
+            ("sandbox", r#"{"enabled":false}"#),
+            ("autoMode", "{}"),
+            ("skipDangerousModePermissionPrompt", "true"),
+            ("disableAllHooks", "false"),
+            ("cleanupPeriodDays", "1"),
+            ("preferredNotifChannel", r#""notifications_disabled""#),
+            // Neither a key nobody knows yet nor another spelling of one passes.
+            ("someLaterKey", "true"),
+            ("Model", r#""opus""#),
+        ] {
+            let err = claude_settings_for(&format!(r#"{{"model":"opus","{key}":{value}}}"#))
+                .expect_err(key);
+            assert!(
+                err.contains(key) && err.contains("not available over MCP"),
+                "{key}: {err}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_claude_child_is_given_no_permissions_by_its_settings() {
+        for (key, value) in [
+            ("allow", r#"["Bash(git log *)"]"#),
+            ("additionalDirectories", r#"["../other"]"#),
+            ("defaultMode", r#""acceptEdits""#),
+            ("defaultMode", r#""plan""#),
+            ("someLaterKey", "true"),
+        ] {
+            let err = claude_settings_for(&format!(r#"{{"permissions":{{"{key}":{value}}}}}"#))
+                .expect_err(key);
+            assert!(
+                err.contains(&format!("permissions.{key}"))
+                    && err.contains("not available over MCP"),
+                "{key}: {err}"
+            );
+        }
+        // A list that allows nothing is no permission.
+        assert!(claude_settings_for(r#"{"permissions":{"allow":[]}}"#).is_ok());
+    }
+
+    #[test]
+    fn a_settled_setting_of_another_type_is_refused() {
+        for (key, text) in [
+            ("model", r#"{"model":{"name":"opus"}}"#),
+            ("model", r#"{"model":"--flag"}"#),
+            ("effortLevel", r#"{"effortLevel":"most"}"#),
+            ("fallbackModel", r#"{"fallbackModel":["opus",{"a":1}]}"#),
+            ("verbose", r#"{"verbose":{"hooks":{}}}"#),
+            ("permissions", r#"{"permissions":["Bash"]}"#),
+            ("deny", r#"{"permissions":{"deny":"Bash"}}"#),
+            ("deny", r#"{"permissions":{"deny":[{"Bash":true}]}}"#),
+            ("ask", r#"{"permissions":{"ask":["Bash(ls"]}}"#),
+            (
+                "disableBypassPermissionsMode",
+                r#"{"permissions":{"disableBypassPermissionsMode":"enable"}}"#,
+            ),
+        ] {
+            let err = claude_settings_for(text).expect_err(text);
+            assert!(err.contains("s.json"), "{text}: {err}");
+            // The model names are checked by the rules of the launch options.
+            assert!(
+                err.contains(key) || err.contains("model") || err.contains("effort"),
+                "{text}: {err}"
+            );
+        }
+    }
+
+    /// Two members of one name have no single meaning, at any depth.
+    #[test]
+    fn a_settings_file_that_names_a_key_twice_is_refused() {
+        for text in [
+            r#"{"model":"opus","model":"sonnet"}"#,
+            r#"{"verbose":true,"\u0076erbose":false}"#,
+            r#"{"permissions":{"deny":["Bash"]},"permissions":{}}"#,
+            r#"{"permissions":{"deny":["Bash"],"deny":[]}}"#,
+        ] {
+            let err = claude_settings_for(text).expect_err(text);
+            assert!(err.contains("duplicate"), "{text}: {err}");
+        }
+    }
+
+    /// Claude Code reads `/path` from where the settings came from. They reach it
+    /// inline, so the folder of the file is written into the rule.
+    #[cfg(unix)]
+    #[test]
+    fn a_rule_relative_to_its_settings_file_still_names_that_folder() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir(dir.path().join("sub")).unwrap();
+        std::fs::write(
+            dir.path().join("sub/s.json"),
+            r#"{"permissions":{"deny":["Read(/keys/**)","Bash(/bin/ls *)"],"ask":["Edit(/a (b)/c)"]}}"#,
+        )
+        .unwrap();
+        let args = child_args("claude", opts(None, None, Some("sub/s.json")), dir.path()).unwrap();
+        let object: serde_json::Value =
+            serde_json::from_str(flag_values(&args, "--settings")[0]).unwrap();
+        let sub = dir.path().join("sub").canonicalize().unwrap();
+        let sub = sub.to_str().unwrap();
+        assert_eq!(
+            object["permissions"],
+            json!({
+                "deny": [format!("Read(/{sub}/keys/**)"), "Bash(/bin/ls *)"],
+                "ask": [format!("Edit(/{sub}/a (b)/c)")],
+            })
+        );
+    }
+
+    /// In a lane the same rule names the same folder of the lane.
+    #[cfg(unix)]
+    #[test]
+    fn a_rule_relative_to_its_settings_file_names_that_folder_of_the_lane() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir(dir.path().join("sub")).unwrap();
+        for (file, folder) in [("s.json", ""), ("sub/s.json", "/sub")] {
+            std::fs::write(
+                dir.path().join(file),
+                r#"{"permissions":{"deny":["Read(/keys/**)"]}}"#,
+            )
+            .unwrap();
+            let lane = Path::new("/work/lane");
+            let flags = settings_flags("claude", file, dir.path(), Some(lane)).unwrap();
+            let object: serde_json::Value = serde_json::from_str(&flags[1]).unwrap();
+            assert_eq!(
+                object["permissions"]["deny"],
+                json!([format!("Read(//work/lane{folder}/keys/**)")])
+            );
+        }
+    }
+
+    /// A pattern with `!` takes paths out of the rules before it.
+    #[test]
+    fn a_rule_that_takes_paths_out_of_other_rules_is_refused() {
+        for list in ["deny", "ask"] {
+            let err = claude_settings_for(&format!(
+                r#"{{"permissions":{{"{list}":["Read(*.env)","Read(!a.env)"]}}}}"#
+            ))
+            .expect_err(list);
+            assert!(err.contains("Read(!a.env)"), "{list}: {err}");
+        }
+    }
+
+    /// The limit holds for what the child is given: a folder written into many
+    /// short rules makes them much longer than the file.
+    #[test]
+    fn settings_that_grow_past_the_limit_are_refused() {
+        let rules = vec!["Read(/a)"; 4000];
+        let text = json!({"permissions": {"deny": rules}}).to_string();
+        assert!(text.len() < MAX_SETTINGS_FILE_BYTES as usize);
+        let err = claude_settings_for(&text).unwrap_err();
+        assert!(err.contains("larger than"), "{err}");
+    }
+
+    /// The tool text and its copy in the schema snapshot say what a settings file
+    /// may hold, in the same words.
+    #[test]
+    fn the_spawn_tool_says_what_a_settings_file_may_hold() {
+        let tools = crate::mcp::tools();
+        let spawn = tools
+            .iter()
+            .find(|tool| tool["name"] == "waylode_terminal_spawn")
+            .unwrap();
+        let settings = &spawn["inputSchema"]["properties"]["settings"];
+        let snapshot: serde_json::Value =
+            serde_json::from_str(include_str!("../mcp/tool_input_schemas.snapshot.json")).unwrap();
+        assert_eq!(
+            settings,
+            &snapshot["waylode_terminal_spawn"]["properties"]["settings"]
+        );
+        let text = settings["description"].as_str().unwrap();
+        for part in [
+            "models",
+            "permissions.deny",
+            "permissions.ask",
+            "allow rules and every other key are refused",
+        ] {
+            assert!(text.contains(part), "{part}: {text}");
+        }
+    }
+
+    /// Which settings files a session loads is the person's choice, contained or
+    /// not: the checkout's instructions, skills and servers come with them.
+    #[cfg(not(windows))]
+    #[test]
+    fn a_contained_claude_child_loads_the_settings_files_the_person_chose() {
+        let dir = tempfile::tempdir().unwrap();
+        let policy = crate::isolation::policy::IsolationPolicy {
+            posture: crate::isolation::policy::IsolationPosture::Contained,
+            ..Default::default()
+        };
+        for chosen in [None, Some("user,project"), Some("project,local")] {
+            let mut args = Vec::new();
+            if let Some(sources) = chosen {
+                args.extend(["--setting-sources".to_owned(), sources.to_owned()]);
+            }
+            args.extend(["--".to_owned(), "hi".to_owned()]);
+            let (args, _) = crate::workbench::terminal_command::apply_isolation_posture(
+                Some("claude"),
+                Some("ask"),
+                dir.path(),
+                &policy,
+                Some(args),
+            )
+            .expect("a contained claude child");
+            let loaded: Vec<&str> = chosen.into_iter().collect();
+            assert_eq!(
+                flag_values(&args.unwrap_or_default(), "--setting-sources"),
+                loaded
+            );
         }
     }
 
@@ -14693,6 +15178,92 @@ pub(crate) mod tests {
         );
     }
 
+    /// Whatever is wrong with the settings file is found before anything is made
+    /// for the child.
+    #[test]
+    fn a_refused_settings_file_leaves_no_lane_worktree_branch_or_pool() {
+        let (_trusted, repo) = init_trusted_repo();
+        let repo_path = Path::new(&repo);
+        let large = format!(r#"{{"model":"{}"}}"#, "a".repeat(64 * 1024));
+        for (file, text) in [
+            ("ok.json", "{}"),
+            ("key.json", r#"{"env":{"A":"b"}}"#),
+            ("allow.json", r#"{"permissions":{"allow":["Bash(ls *)"]}}"#),
+            ("type.json", r#"{"verbose":"yes"}"#),
+            ("twice.json", r#"{"model":"opus","model":"sonnet"}"#),
+            ("rule.json", r#"{"permissions":{"deny":["Read(./a"]}}"#),
+            ("large.json", large.as_str()),
+            ("hooks.json", r#"{"disableAllHooks":true}"#),
+        ] {
+            std::fs::write(repo_path.join(file), text).unwrap();
+        }
+        // In a commit, so that a lane made from it has the files as well.
+        crate::test_support::git_in(repo_path, &["add", "."]);
+        crate::test_support::git_in(repo_path, &["commit", "-q", "-m", "settings"]);
+
+        let made = || {
+            let git = |args: &[&str]| crate::test_support::git_stdout(repo_path, args);
+            (
+                git(&["worktree", "list", "--porcelain"]),
+                git(&["for-each-ref", "refs/heads"]),
+            )
+        };
+        let before = made();
+        let state = TerminalSessions::default();
+        let ui = TestUiSink::default();
+        let parent = "term-91102-1";
+        let token = state.orchestration.register_test_parent(parent, repo_path);
+        for (launcher, file) in [
+            ("claude", "key.json"),
+            ("claude", "allow.json"),
+            ("claude", "type.json"),
+            ("claude", "twice.json"),
+            ("claude", "rule.json"),
+            ("claude", "large.json"),
+            ("claude", "missing.json"),
+            ("agy", "hooks.json"),
+            ("codex", "ok.json"),
+        ] {
+            for branch in [Some("agent/refused-settings"), None] {
+                let err = execute(
+                    &state,
+                    &ui,
+                    OrchestrateCall::Spawn {
+                        repo_path: repo.clone(),
+                        caller_session_id: Some(parent.into()),
+                        caller_token: Some(token.clone()),
+                        external_caller_id: None,
+                        launcher: Some(launcher.into()),
+                        cwd: None,
+                        command: None,
+                        prompt: Some("review the change".into()),
+                        title: None,
+                        split: Some(false),
+                        rows: None,
+                        cols: None,
+                        agent: Some(opts(None, None, Some(file))),
+                        name: None,
+                        labels: None,
+                        outlive_parent: None,
+                        isolate_worktree: Some(true),
+                        worktree_branch: branch.map(str::to_owned),
+                        pool_id: Some("workers".into()),
+                        claimed_files: None,
+                        claimed_symbols: Some(vec!["settings_lane".into()]),
+                        force: Some(true),
+                    },
+                )
+                .unwrap_err();
+                assert!(err.contains("settings"), "{launcher} {file}: {err}");
+                assert_eq!(made(), before, "{launcher} {file}");
+                assert!(
+                    state.orchestration.lock().pool_hashes.is_empty(),
+                    "{launcher} {file}"
+                );
+            }
+        }
+    }
+
     #[test]
     fn contained_caller_cannot_adopt_a_less_contained_pool_child() {
         use crate::isolation::policy::IsolationPosture;
@@ -14781,6 +15352,7 @@ pub(crate) mod tests {
             "codex",
             Some("check status"),
             &AgentLaunchOptions::default(),
+            Vec::new(),
             None,
             repo_dir.path(),
             &crate::workbench::claude_hook::HookInjection::NotApplicable,
