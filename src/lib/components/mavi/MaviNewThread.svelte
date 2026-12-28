@@ -69,7 +69,8 @@
     maviNewThreadDraftKey,
     type MaviNewThreadDraft,
   } from "../../stores/composerDraftStore";
-  import { agentDefaults, agentDefaultsStore, saveAgentDefaults } from "../../stores/agentDefaultsStore";
+  import { agentDefaults, agentDefaultsStore, saveAgyModelDefault } from "../../stores/agentDefaultsStore";
+  import { explainError } from "../../workbench/client";
   import { EFFORT_LEVELS, effectiveMode, modelChoiceOf, type EffortLevel } from "../../terminal/agentDefaults";
   import { agentModelCatalogs, loadAgentModels } from "../../terminal/agentModelCatalog";
   import { terminalLaunchRequests } from "../../terminal/launchRequests";
@@ -757,24 +758,6 @@
     }
   }
 
-  async function persistAgyModelDefault(nextModel: string) {
-    const currentDefaults = agentDefaults().defaults;
-    const nextModels = { ...(currentDefaults.models ?? {}) };
-    const trimmed = nextModel.trim();
-    if (trimmed) {
-      nextModels.agy = { ...(nextModels.agy ?? {}), model: trimmed };
-    } else {
-      const existingAgy = { ...(nextModels.agy ?? {}) };
-      delete existingAgy.model;
-      if (Object.keys(existingAgy).length > 0) nextModels.agy = existingAgy;
-      else delete nextModels.agy;
-    }
-    await saveAgentDefaults({
-      ...currentDefaults,
-      models: nextModels,
-    });
-  }
-
   function mergeIncomingAttachments(incoming: readonly MaviAttachmentDraft[], preSkipped = 0) {
     if (incoming.length === 0) {
       if (preSkipped > 0) {
@@ -951,7 +934,12 @@
         let repoPath = startedRepo;
         if (!repoPath) return;
         if (chosen.keepAgyModel) {
-          await persistAgyModelDefault(chosen.model ?? "");
+          // A default that could not be saved does not stop the thread.
+          try {
+            await saveAgyModelDefault(chosen.model ?? "");
+          } catch (cause) {
+            toastStore.warning(explainError(cause));
+          }
         }
         if (chosen.newWorktree) {
           repoPath = await createWorktree(repoPath, branchFrom, startedTarget);
