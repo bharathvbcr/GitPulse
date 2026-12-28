@@ -604,20 +604,27 @@ fn sync_needs_the_setting_and_the_repositorys_own_remote_in_either_direction() {
 /// the line as Waylode's own (`only_a_click_marks_the_offered_settings_and_no_other_line`).
 #[test]
 fn the_sync_and_its_setting_pass_the_command_gate() {
-    let gates = tempfile::tempdir().expect("gates tempdir");
-    let absent = gates.path().join("no-manvi");
-    setting_and_sync_are_judged_by(&absent, false);
     #[cfg(unix)]
     {
+        let gates = tempfile::tempdir().expect("gates tempdir");
+        let absent = gates.path().join("no-manvi");
+        setting_and_sync_are_judged_by(Some(&absent), false);
         let allows = manvi_gate::stand_in(gates.path(), "allows", None);
-        setting_and_sync_are_judged_by(&allows, false);
+        setting_and_sync_are_judged_by(Some(&allows), false);
         let refuses = manvi_gate::stand_in(gates.path(), "refuses", Some("git config"));
-        setting_and_sync_are_judged_by(&refuses, true);
+        setting_and_sync_are_judged_by(Some(&refuses), true);
+    }
+    // Elsewhere `trust_repo` trusts the clones for this process alone, so a `wl`
+    // started from here would refuse them.
+    #[cfg(not(unix))]
+    if manvi_gate::runs_without_manvi("the_sync_and_its_setting_pass_the_command_gate") {
+        setting_and_sync_are_judged_by(None, false);
     }
 }
 
-/// Runs `wl` in a process of its own, because a program keeps the Manvi it started.
-fn setting_and_sync_are_judged_by(manvi: &Path, refuses_config: bool) {
+/// Runs `wl` with `manvi` in a process of its own, because a program keeps the
+/// Manvi it started. Without one, runs the same commands in this process.
+fn setting_and_sync_are_judged_by(manvi: Option<&Path>, refuses_config: bool) {
     let (_tmp, bare, clone_a, _clone_b) = init_bare_and_two_clones();
     let root = clone_a.canonicalize().expect("canonical clone");
     let a_path = root.to_str().unwrap();
@@ -626,6 +633,11 @@ fn setting_and_sync_are_judged_by(manvi: &Path, refuses_config: bool) {
     let before = waylode_lib::ledger::latest_cursor(a_path).expect("cursor");
     let logs = tempfile::tempdir().expect("logs tempdir");
     let wl = |args: &[&str]| {
+        let Some(manvi) = manvi else {
+            let args = [args, &["--repo", a_path]].concat();
+            let code = run_provenance(parse_provenance(&os(&args)).expect("parse"));
+            return (Some(code), String::new());
+        };
         let out = Command::new(env!("CARGO_BIN_EXE_wl"))
             .arg("provenance")
             .args(args)
