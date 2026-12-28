@@ -1199,8 +1199,12 @@ fn codex_resume_id_from_filename(path: &Path) -> Option<String> {
     let stem = path.file_stem()?.to_str()?;
     // rollout-2026-11-20T10-00-00-<uuid>
     if let Some(rest) = stem.strip_prefix("rollout-") {
-        if rest.len() >= 36 {
-            let candidate = &rest[rest.len() - 36..];
+        // `get`, not a slice: the name is any file's, and the cut can fall inside a character.
+        if let Some(candidate) = rest
+            .len()
+            .checked_sub(36)
+            .and_then(|start| rest.get(start..))
+        {
             if super::ssh::is_uuid(candidate) {
                 return Some(candidate.to_ascii_lowercase());
             }
@@ -1470,6 +1474,16 @@ mod tests {
             .collect();
         states.sort();
         states
+    }
+
+    #[test]
+    fn a_codex_file_name_is_not_cut_inside_a_character() {
+        let id = |name: &str| codex_resume_id_from_filename(Path::new(name));
+        let named = format!("rollout-2026-11-20T10-00-00-{CODEX_ID}.jsonl");
+        assert_eq!(id(&named).as_deref(), Some(CODEX_ID));
+        // The 36th byte from the end is the second byte of the character.
+        let accented = format!("\u{e9}{}", "a".repeat(35));
+        assert_eq!(id(&format!("rollout-{accented}.jsonl")), Some(accented));
     }
 
     #[test]
