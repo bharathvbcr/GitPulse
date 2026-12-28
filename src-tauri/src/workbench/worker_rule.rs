@@ -5,7 +5,7 @@
 //! worker keeps the model it was started with, so what counts is the live one
 //! and not only what Manvi says now.
 
-use super::auto_verify::{NOT_INSTALLED, NOT_SENT, OTHER_MODEL, UNREADABLE_MODEL};
+use super::auto_verify::{NOT_INSTALLED, NOT_SENT, OTHER_MODEL, OUTDATED, UNREADABLE_MODEL};
 use super::{reconcile, WorkbenchError, WorkbenchState, WorkerFingerprint};
 use crate::harness::manvi_use::ManviStatus;
 use crate::harness::sidecar::{ModelSelection, ProfileConnection};
@@ -37,6 +37,7 @@ impl ModelChoice {
         match manvi.state.as_str() {
             "ready" | "not_chosen" => {}
             "not_installed" => return Self::Unknown(NOT_INSTALLED),
+            "needs_update" => return Self::Unknown(OUTDATED),
             _ => return Self::Unknown(UNREADABLE_MODEL),
         }
         if manvi.state == "ready" && manvi.mode == "local" {
@@ -269,13 +270,14 @@ done
                 "{state} {mode}"
             );
         }
-        for state in ["failed", "needs_update", ""] {
+        for state in ["failed", ""] {
             assert_eq!(
                 of(state, "", None),
                 ModelChoice::Unknown(UNREADABLE_MODEL),
                 "{state}"
             );
         }
+        assert_eq!(of("needs_update", "", None), ModelChoice::Unknown(OUTDATED));
         assert_eq!(
             of("not_installed", "", None),
             ModelChoice::Unknown(NOT_INSTALLED)

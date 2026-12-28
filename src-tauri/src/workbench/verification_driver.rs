@@ -51,7 +51,7 @@
 //!   default), a card gets only so many automatic checks for as long as the app
 //!   runs. The next claim is recorded as `could_not_run`; Verify is not limited.
 
-use super::auto_verify::{Permit, StartedBy, NOT_SENT, OTHER_MODEL};
+use super::auto_verify::{Permit, StartedBy, NOT_INSTALLED, NOT_SENT, OTHER_MODEL, OUTDATED};
 use super::intake::{self, HELD_MARKER};
 use super::store_probe::FileId;
 use super::verification_gate::{
@@ -996,6 +996,8 @@ pub(crate) fn judge_candidate_with(
                 // the same limit while the person's answer still allows it.
                 Err(error)
                     if [NOT_SENT, OTHER_MODEL, "model_pending"].contains(&error.code.as_str())
+                        // Waiting does not install or update Manvi.
+                        && ![NOT_INSTALLED, OUTDATED].contains(&error.message.as_str())
                         && matches!(backend.permit(), Permit::Send | Permit::Busy)
                         && backend.now() < deadline => {}
                 Err(error) => return Err(error.message),

@@ -262,7 +262,7 @@ export async function waveDeps(repositoryId: string, persist: WaveDeps["persist"
           await bounded(startVerification(taskId, post?.base), undefined, undefined, signal);
           break;
         } catch (cause) {
-          if (!(cause instanceof WorkbenchError) || !UNSENT_FOR_NOW.has(cause.code) || Date.now() > until) throw cause;
+          if (!(cause instanceof WorkbenchError) || !UNSENT_FOR_NOW.has(cause.code) || CANNOT_WAIT.has(cause.message) || Date.now() > until) throw cause;
           const { state } = await bounded(autoVerifyStatus(), undefined, undefined, signal);
           if (state !== "send" && state !== "busy") throw cause;
           await sleep(VERIFY_POLL_MS, signal);
@@ -382,6 +382,12 @@ export class WaveChecksRefused extends Error {
 
 /** Codes of a check nothing was sent for, which a later try may get past. */
 const UNSENT_FOR_NOW: ReadonlySet<string> = new Set(["verification_not_sent", "verification_model_busy", "model_pending"]);
+
+/** Refusals that waiting cannot change: `auto_verify.rs`'s texts. */
+const CANNOT_WAIT: ReadonlySet<string> = new Set([
+  "Manvi is not installed, so nothing was sent.",
+  "This Manvi is too old to say which model it uses, so nothing was sent. Update Manvi.",
+]);
 
 async function requireChecks(): Promise<void> {
   const { state } = await autoVerifyStatus();

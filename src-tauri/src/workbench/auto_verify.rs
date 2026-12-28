@@ -18,7 +18,9 @@ pub(crate) const OTHER_MODEL: &str = "verification_model_busy";
 pub(crate) const NEEDS_ANSWER: &str = "verification_needs_answer";
 
 pub(super) const UNREADABLE_MODEL: &str = "Couldn't read which model Manvi uses. Try again.";
-pub(super) const NOT_INSTALLED: &str = "Manvi is not installed, so nothing was sent.";
+pub(crate) const NOT_INSTALLED: &str = "Manvi is not installed, so nothing was sent.";
+pub(crate) const OUTDATED: &str =
+    "This Manvi is too old to say which model it uses, so nothing was sent. Update Manvi.";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Permit {
@@ -111,8 +113,10 @@ pub(crate) fn judge(
     let Some(status) = &manvi else {
         return refused(UNREADABLE_MODEL);
     };
-    if status.state == "not_installed" {
-        return refused(NOT_INSTALLED);
+    match status.state.as_str() {
+        "not_installed" => return refused(NOT_INSTALLED),
+        "needs_update" => return refused(OUTDATED),
+        _ => {}
     }
     // A press sends on a model the person chose, also while automatic checks
     // are off.

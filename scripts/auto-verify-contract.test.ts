@@ -24,3 +24,13 @@ describe("who can record the answer about automatic verification", () => {
     expect(files.filter((file) => /worker_call_current\("work\.verify\.task"/.test(shipped(file)))).toEqual([]);
   });
 });
+
+describe("the refusals a wave does not wait out", () => {
+  it("are spelled as the host spells them", () => {
+    const rust = shipped("workbench/auto_verify.rs");
+    const host = ["NOT_INSTALLED", "OUTDATED"].map((name) => new RegExp(`const ${name}: &str =\\s*"([^"]+)";`).exec(rust)?.[1]);
+    const wave = readFileSync(new URL("../src/lib/workbench/waveHost.ts", import.meta.url), "utf8");
+    const listed = /const CANNOT_WAIT[^\[]*\[([\s\S]*?)\]\);/.exec(wave)?.[1] ?? "";
+    expect([...listed.matchAll(/"([^"]+)"/g)].map((match) => match[1])).toEqual(host);
+  });
+});
