@@ -597,11 +597,12 @@ pub(crate) fn mark_restart(paths: &HostPaths) -> Result<(), String> {
     }
 }
 
-/// [`mark_restart`] for a Claude key that was replaced or removed.
+/// [`mark_restart`] for a Claude key that was replaced or removed. A server on
+/// a local model holds no key and is left as it is.
 #[cfg(unix)]
 pub(crate) fn mark_key_changed(paths: &HostPaths) -> Result<(), String> {
     match read_record(paths)? {
-        Some(mut record) if !record.key_changed => {
+        Some(mut record) if !record.key_changed && !record.selection.starts_with("local|") => {
             record.restart = true;
             record.key_changed = true;
             write_record(paths, &record)

@@ -27,12 +27,14 @@
     type UnifiedPatchFileState,
   } from "../../diff/unifiedPatch";
   import {
+    contextLinesOf,
+    moveDraftNote,
+    settledDraftNote,
     buildRemoteFileDiffModel,
     buildRemoteFileRail,
     DEFAULT_REMOTE_DIFF_CACHE_LIMIT,
     LruCache,
     REMOTE_CONTEXT_EXPAND_STEP,
-    splitRemoteFileLines,
     type RemoteDiffLine,
     type RemoteFileDiffModel,
     type RemoteHunkMeta,
@@ -291,11 +293,12 @@
           expandError = `Could not load ${meta.filePath} from GitHub for context expansion.`;
           return;
         }
-        if (fetched.is_binary) {
-          expandError = `${meta.filePath} is binary and cannot expand text context.`;
+        const context = contextLinesOf(meta.filePath, fetched);
+        if ("error" in context) {
+          expandError = context.error;
           return;
         }
-        contentCache.set(meta.filePath, splitRemoteFileLines(fetched.content));
+        contentCache.set(meta.filePath, context.lines);
         contentVersion += 1;
       }
       if (direction === "above") {
@@ -327,9 +330,8 @@
         return;
       }
       blobPreviewCache.set(file.path, loaded);
-      if (!loaded.is_binary) {
-        contentCache.set(file.path, splitRemoteFileLines(loaded.content));
-      }
+      const context = contextLinesOf(file.path, loaded);
+      if ("lines" in context) contentCache.set(file.path, context.lines);
       contentVersion += 1;
     } catch (error) {
       if (epoch === readEpoch) blobError = error instanceof Error ? error.message : String(error);
@@ -403,8 +405,17 @@
 
   const dragging = $derived(dragSelection !== null);
 
+  /** Reads the note already stored for the lines the selection now rests on. */
+  function settleDraftRange(): void {
+    const key = anchorDraftKey(draftAnchor);
+    if (!key || hydratedDraftKey === key) return;
+    hydratedDraftKey = key;
+    draftNote = settledDraftNote(draftNote, composerDraftStore.get<DiffCommentDraft>(key)?.note ?? "");
+  }
+
   function endLineDrag(): void {
     if (dragSelection?.moved) {
+      settleDraftRange();
       // The click that ends a drag comes right after this event, if at all.
       suppressNextClick = true;
       setTimeout(() => (suppressNextClick = false), 0);
@@ -441,8 +452,7 @@
       scopeKey: draftScopeKey,
     };
     const nextKey = anchorDraftKey(next);
-    if (prevKey && prevKey !== nextKey && composerDraftStore.has(prevKey)) composerDraftStore.delete(prevKey);
-    hydratedDraftKey = nextKey;
+    hydratedDraftKey = moveDraftNote(composerDraftStore, prevKey, nextKey, hydratedDraftKey);
     draftAnchor = next;
   }
 
@@ -467,6 +477,7 @@
       if (at.hunk !== draftAnchor.hunk) return;
       if (isCompatibleDiffSide(draftAnchor.side, at.side)) {
         applyRangeUpdate(filePath, draftAnchor, at.line);
+        settleDraftRange();
         return;
       }
     }
@@ -1091,6 +1102,9 @@
                     Binary file ({formatByteCount(activeBlobPreview.size)}).
                   </div>
                 {:else}
+                  {#if activeBlobPreview.truncated}
+                    <div class="text-warn" data-testid="pr-diff-blob-cut">Cut at 2 MB: the rest of the file is not shown.</div>
+                  {/if}
                   <pre class="max-h-96 overflow-auto rounded border border-border bg-surface/40 p-2 font-mono text-micro text-textPrimary">{activeBlobPreview.content}</pre>
                 {/if}
               {/if}
