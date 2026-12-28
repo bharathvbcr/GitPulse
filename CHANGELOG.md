@@ -647,7 +647,8 @@ released version needs a heading of the form `## [x.y.z] - YYYY-MM-DD` (or
   `permissions.deny` and `permissions.ask` rules. `allow` rules and every other key are
   refused by name; a person can allow commands in their own Claude Code settings. With a
   lane worktree the file is read in the repository the agent named, before the worktree
-  is made, so a refused file leaves no worktree or branch behind.
+  is made, so a refused file leaves no worktree or branch behind. `settings` no longer
+  applies to `agy`; choose its model with `model` and its permission mode with `mode`.
 - **Worktree hooks and agents.** When an agent creates, switches to, merges or removes a
   worktree and the isolation level is not Native, the repository's approved worktree hooks
   no longer run, and the answer says why. Creating and merging still work. A worktree with

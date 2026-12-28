@@ -2397,7 +2397,7 @@ pub struct AgentLaunchOptions {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub mode: Option<String>,
     /// Repo-relative path of an existing settings file (`--settings`), for
-    /// `claude` and `agy` only.
+    /// `claude` only.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub settings: Option<String>,
     /// Canonical native conversation UUID to resume (`claude --resume <uuid>`
@@ -4400,10 +4400,9 @@ fn claude_child_settings(text: &str, folder: &Path) -> Result<Value, String> {
 /// whatever becomes of the file, and its launch's own `--settings` (the
 /// notification channel, the command gate's hook) can be folded into it
 /// rather than dropped, which is what a bare file path would cause. What the
-/// object may hold is [`claude_child_settings`]'s to say. `agy` takes
-/// the path. A file that would turn its permission model off is refused,
-/// because `bypass` is not available over MCP and a file must not be the way
-/// around that.
+/// object may hold is [`claude_child_settings`]'s to say. No other agent gets a
+/// settings file: what one may change there has not been settled, and `model`
+/// and `mode` choose what a caller may.
 ///
 /// `lane` is the worktree the child will work in when it is not `repo_root`. It
 /// need not exist yet. A rule relative to the settings file means the same
@@ -4414,9 +4413,15 @@ fn settings_flags(
     repo_root: &Path,
     lane: Option<&Path>,
 ) -> Result<Vec<String>, String> {
-    if !matches!(launcher, "claude" | "agy") {
+    if launcher != "claude" {
+        let instead = match launcher {
+            "agy" | "codex" | "grok" => {
+                "; choose its model with model and its permission mode with mode"
+            }
+            _ => "",
+        };
         return Err(format!(
-            "settings applies only to the claude and agy launchers (they take --settings); {launcher} does not"
+            "settings applies only to the claude launcher, not to {launcher}{instead}"
         ));
     }
     let path = sandbox_join_canonical(repo_root, relative.trim())?;
@@ -4432,54 +4437,27 @@ fn settings_flags(
     }
     let text = std::fs::read_to_string(&path)
         .map_err(|e| format!("settings file {relative} is not readable text: {e}"))?;
-    if launcher == "claude" {
-        let folder = path.parent().unwrap_or(repo_root);
-        let folder = match lane {
-            None => folder.to_path_buf(),
-            Some(lane) => {
-                let within = repo_root
-                    .canonicalize()
-                    .ok()
-                    .and_then(|root| folder.strip_prefix(root).ok())
-                    .ok_or_else(|| {
-                        format!("settings file {relative} is not inside the repository")
-                    })?;
-                lane.join(within)
-            }
-        };
-        let settings = claude_child_settings(&text, &folder)
-            .map_err(|why| format!("settings file {relative} {why}"))?
-            .to_string();
-        if settings.len() as u64 > MAX_SETTINGS_FILE_BYTES {
-            return Err(format!(
-                "settings file {relative} is larger than {MAX_SETTINGS_FILE_BYTES} bytes with the folders of its rules written out"
-            ));
-        }
-        return Ok(vec!["--settings".to_string(), settings]);
-    }
-    let object = match serde_json::from_str::<Value>(&text) {
-        Ok(Value::Object(object)) => object,
-        _ => {
-            return Err(format!(
-                "settings file {relative} must hold one JSON object"
-            ))
+    let folder = path.parent().unwrap_or(repo_root);
+    let folder = match lane {
+        None => folder.to_path_buf(),
+        Some(lane) => {
+            let within = repo_root
+                .canonicalize()
+                .ok()
+                .and_then(|root| folder.strip_prefix(root).ok())
+                .ok_or_else(|| format!("settings file {relative} is not inside the repository"))?;
+            lane.join(within)
         }
     };
-    let default_mode = object
-        .get("permissions")
-        .and_then(|p| p.get("defaultMode"))
-        .and_then(Value::as_str);
-    if default_mode == Some("bypassPermissions")
-        || object.get("disableAllHooks").and_then(Value::as_bool) == Some(true)
-    {
+    let settings = claude_child_settings(&text, &folder)
+        .map_err(|why| format!("settings file {relative} {why}"))?
+        .to_string();
+    if settings.len() as u64 > MAX_SETTINGS_FILE_BYTES {
         return Err(format!(
-            "settings file {relative} turns off permission checks or hooks; that is not available over MCP"
+            "settings file {relative} is larger than {MAX_SETTINGS_FILE_BYTES} bytes with the folders of its rules written out"
         ));
     }
-    Ok(vec![
-        "--settings".to_string(),
-        path.to_string_lossy().into_owned(),
-    ])
+    Ok(vec!["--settings".to_string(), settings])
 }
 
 /// The arguments of an agent child. `settings` is what [`settings_flags`] made
@@ -12883,7 +12861,7 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn a_settings_file_inside_the_repo_reaches_claude_and_agy() {
+    fn a_settings_file_inside_the_repo_reaches_claude() {
         let dir = tempfile::tempdir().unwrap();
         std::fs::create_dir_all(dir.path().join(".gitpulse")).unwrap();
         std::fs::write(
@@ -12903,18 +12881,48 @@ pub(crate) mod tests {
         assert_eq!(object["permissions"]["deny"][0], "Bash(git push:*)");
         let at = |flag: &str| claude.iter().position(|a| a == flag).unwrap();
         assert!(at("--settings") < at("--"), "{claude:?}");
+    }
 
-        let agy = child_args(
+    /// What `agy` may be given is its model and its mode; a settings file is refused
+    /// whatever it holds, and so is one written out in place of a path.
+    #[test]
+    fn an_agy_child_takes_no_settings_file() {
+        let dir = tempfile::tempdir().unwrap();
+        for (file, text) in [
+            ("empty.json", "{}"),
+            ("model.json", r#"{"model":"gemini-3-pro"}"#),
+            (
+                "mode.json",
+                r#"{"permissions":{"defaultMode":"bypassPermissions"}}"#,
+            ),
+        ] {
+            std::fs::write(dir.path().join(file), text).unwrap();
+        }
+        for settings in [
+            "empty.json",
+            "model.json",
+            "mode.json",
+            "missing.json",
+            "{}",
+        ] {
+            let err = child_args("agy", opts(None, None, Some(settings)), dir.path())
+                .expect_err(settings);
+            for part in [
+                "settings applies only to the claude launcher",
+                "model",
+                "mode",
+            ] {
+                assert!(err.contains(part), "{settings}: {err}");
+            }
+        }
+        let args = child_args(
             "agy",
-            opts(None, None, Some(".gitpulse/review.json")),
+            opts(Some("gemini-3-pro"), Some("inspect"), None),
             dir.path(),
         )
         .unwrap();
-        let canonical = std::fs::canonicalize(dir.path().join(".gitpulse/review.json")).unwrap();
-        assert_eq!(
-            flag_values(&agy, "--settings"),
-            [canonical.to_str().unwrap()]
-        );
+        assert_eq!(flag_values(&args, "--model"), ["gemini-3-pro"]);
+        assert!(flag_values(&args, "--settings").is_empty(), "{args:?}");
     }
 
     #[test]
@@ -12936,7 +12944,7 @@ pub(crate) mod tests {
             try_settings("claude", "array.json").is_err(),
             "claude needs a JSON object"
         );
-        for launcher in ["codex", "grok", "manvi"] {
+        for launcher in ["agy", "codex", "grok", "manvi"] {
             let err = try_settings(launcher, "ok.json").unwrap_err();
             assert!(
                 err.contains("--settings") || err.contains("settings"),
@@ -12949,10 +12957,6 @@ pub(crate) mod tests {
                 .unwrap();
             assert!(
                 try_settings("claude", "link.json").is_err(),
-                "symlink out of the repo"
-            );
-            assert!(
-                try_settings("agy", "link.json").is_err(),
                 "symlink out of the repo"
             );
         }
@@ -12972,14 +12976,9 @@ pub(crate) mod tests {
         )
         .unwrap();
         for file in ["bypass.json", "nohooks.json"] {
-            for launcher in ["claude", "agy"] {
-                let err =
-                    child_args(launcher, opts(None, None, Some(file)), dir.path()).expect_err(file);
-                assert!(
-                    err.contains("not available over MCP"),
-                    "{launcher} {file}: {err}"
-                );
-            }
+            let err =
+                child_args("claude", opts(None, None, Some(file)), dir.path()).expect_err(file);
+            assert!(err.contains("not available over MCP"), "{file}: {err}");
         }
     }
 
@@ -15221,7 +15220,7 @@ pub(crate) mod tests {
             ("claude", "rule.json"),
             ("claude", "large.json"),
             ("claude", "missing.json"),
-            ("agy", "hooks.json"),
+            ("agy", "ok.json"),
             ("codex", "ok.json"),
         ] {
             for branch in [Some("agent/refused-settings"), None] {

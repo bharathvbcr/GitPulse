@@ -4545,7 +4545,7 @@
         "type": "integer"
       },
       "settings": {
-        "description": "Optional path, relative to repo_path, of an existing settings file for the agent ('claude' or 'agy' only; passed as --settings). For 'claude' it may choose models, set a few display switches and add permissions.deny and permissions.ask rules; allow rules and every other key are refused. The file must resolve inside the repository (at most 1024 bytes, UTF-8)",
+        "description": "Optional path, relative to repo_path, of an existing settings file for the agent ('claude' only; passed as --settings; for another agent use model and mode). It may choose models, set a few display switches and add permissions.deny and permissions.ask rules; allow rules and every other key are refused. The file must resolve inside the repository (at most 1024 bytes, UTF-8)",
         "maxLength": 1024,
         "minLength": 1,
         "type": "string"
