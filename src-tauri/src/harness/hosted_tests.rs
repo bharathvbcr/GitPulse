@@ -399,3 +399,31 @@ fn a_socket_path_longer_than_manvi_accepts_is_refused_before_it_is_started() {
         "nothing was created for a path that cannot be used"
     );
 }
+
+#[test]
+fn a_changed_claude_key_leaves_a_server_on_a_local_model_alone() {
+    let tmp = dir();
+    let paths = HostPaths::under(&tmp.path().join("h"));
+    paths.prepare().unwrap();
+    let local = ModelSelection::Local {
+        base_url: "http://127.0.0.1:1234".into(),
+        model: "m".into(),
+    };
+    let claude = ModelSelection::Claude { model: "c".into() };
+    for (selection, marked) in [(Some(local), false), (Some(claude), true), (None, true)] {
+        let record = Record::new(
+            &paths,
+            &status("manvi-7-1-ab", 7, 1),
+            &fingerprint(selection.as_ref()),
+            Path::new("/p"),
+        );
+        write_record(&paths, &record).unwrap();
+        mark_key_changed(&paths).unwrap();
+        let kept = read_record(&paths).unwrap().unwrap();
+        assert_eq!(
+            (kept.restart, kept.key_changed),
+            (marked, marked),
+            "{selection:?}"
+        );
+    }
+}
