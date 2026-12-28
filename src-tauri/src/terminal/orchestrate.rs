@@ -5338,7 +5338,7 @@ fn spawn_child_internal(
         }
         if params.agent.is_some() {
             return Err(
-                "model, mode and settings apply only to an agent launcher; use launcher claude, agy, codex or grok instead of shell"
+                "model and mode apply only to an agent launcher, and settings only to claude; use launcher claude, agy, codex or grok instead of shell"
                     .into(),
             );
         }
@@ -13270,6 +13270,7 @@ pub(crate) mod tests {
             }
             let err = execute(&state, &ui, call).expect_err("shell takes no agent options");
             assert!(err.contains("agent launcher"), "{err}");
+            assert!(err.contains("settings only to claude"), "{err}");
         }
         assert!(crate::terminal::list_sessions(&state).unwrap().is_empty());
     }

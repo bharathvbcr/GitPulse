@@ -67,7 +67,7 @@ Use when launching directly from a Waylode board card (accepts both internal `ft
 
 Use when spawning custom worker slices (implementer, adversarial tester, reviewer) from inside a Waylode terminal:
 
-- Pass `launcher` (`"claude"` | `"agy"` | `"codex"` | `"manvi"` | `"grok"`), `cwd` (the worker's worktree path), `prompt` (refused for `"manvi"`, whose terminal takes no opening prompt; a prompt for any other launcher is passed after `--` or as a flag value, never as a bare option), `model` (note: `model` is refused for `"manvi"`), `mode` (`"edit"` | `"ask"` | `"inspect"` — `"bypass"` is refused over MCP), optional repo-relative `settings`, and `title`.
+- Pass `launcher` (`"claude"` | `"agy"` | `"codex"` | `"manvi"` | `"grok"`), `cwd` (the worker's worktree path), `prompt` (refused for `"manvi"`, whose terminal takes no opening prompt; a prompt for any other launcher is passed after `--` or as a flag value, never as a bare option), `model` and `mode` (both refused for `"manvi"`; `mode` is `"edit"` | `"ask"` | `"inspect"` — `"bypass"` is refused over MCP), for `"claude"` only an optional repo-relative `settings` file (see `waylode:terminal`), and `title`.
 - **Mandatory Guideline 1a (`waylode:terminal`):** NEVER spawn `launcher: "shell"` and hand-run `agy`, `claude`, or `codex` as a shell command. Always use the dedicated agent `launcher` so Waylode tracks session identity, launch policy, and `needs_input` prompts.
 
 ### Path C — Delegated Manvi thread (`waylode_thread_delegate`)
