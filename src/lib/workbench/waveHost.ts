@@ -255,8 +255,20 @@ export async function waveDeps(repositoryId: string, persist: WaveDeps["persist"
       catch (cause) { if (cause instanceof WorkbenchError && cause.code === "not_found") return null; throw cause; }
     },
     verify: async (taskId, signal, post) => {
-      await bounded(startVerification(taskId, post?.base), undefined, undefined, signal);
       const until = Date.now() + VERIFY_WAIT_MS;
+      // Asked again while nothing was sent and the person's answer still allows it: one refusal does not hold the member for good.
+      for (;;) {
+        try {
+          await bounded(startVerification(taskId, post?.base), undefined, undefined, signal);
+          break;
+        } catch (cause) {
+          if (!(cause instanceof WorkbenchError) || !UNSENT_FOR_NOW.has(cause.code) || Date.now() > until) throw cause;
+          const { state } = await bounded(autoVerifyStatus(), undefined, undefined, signal);
+          if (state !== "send" && state !== "busy") throw cause;
+          await sleep(VERIFY_POLL_MS, signal);
+          if (signal.aborted) throw new Error("The wave was stopped while waiting for verification.");
+        }
+      }
       for (;;) {
         const verdict = await bounded(getVerification(taskId), undefined, undefined, signal);
         // After a merge the task's newest record may still be the earlier one: a verdict is waited for only once it is for the tip asked about.
@@ -368,10 +380,14 @@ export class WaveChecksRefused extends Error {
   }
 }
 
-/** A read deferred under load is not a refusal: each check is decided again when it is sent. */
+/** Codes of a check nothing was sent for, which a later try may get past. */
+const UNSENT_FOR_NOW: ReadonlySet<string> = new Set(["verification_not_sent", "verification_model_busy", "model_pending"]);
+
 async function requireChecks(): Promise<void> {
   const { state } = await autoVerifyStatus();
-  if (state === "send" || state === "busy") return;
+  if (state === "send") return;
+  // Under load Manvi was not asked, so there may still be a question to answer.
+  if (state === "busy") throw new WaveChecksRefused("unreadable", "This machine is too busy to read which model Manvi uses, so no agent was started. Try again.");
   if (state === "off") throw new WaveChecksRefused(state, WAVE_CHECKS_OFF);
   if (state === "ask") throw new WaveChecksRefused(state, "Checking finished tasks needs your answer first, so no agent was started.");
   throw new WaveChecksRefused("unreadable", "Couldn't read which model Manvi uses, so no agent was started. Try again.");

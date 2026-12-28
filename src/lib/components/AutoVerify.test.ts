@@ -101,6 +101,57 @@ describe("the question before Claude checks a finished task", () => {
     expect(saves()).toEqual([]);
     expect(byId(target, "auto-verify-consent")).not.toBeNull();
   });
+
+  it("is announced, takes the focus on a press and gives it back", async () => {
+    const target = render(TaskVerification, { taskId: "t1", revision: 1 });
+    await settle();
+    byId(target, "task-verify")!.click();
+    await settle();
+    const question = byId(target, "auto-verify-consent")!;
+    expect(question.getAttribute("role")).toBe("group");
+    expect(document.getElementById(question.getAttribute("aria-labelledby")!)?.textContent).toBe(AUTO_VERIFY_QUESTION.title);
+    expect(document.activeElement).toBe(question);
+    byId(target, "auto-verify-keep-off")!.click();
+    await settle();
+    expect(document.activeElement).toBe(byId(target, "task-verify"));
+  });
+
+  it("does not start a second check for a card the host will start", async () => {
+    waiting = "ask";
+    const target = render(TaskVerification, { taskId: "t1", revision: 1 });
+    await settle();
+    byId(target, "task-verify")!.click();
+    await settle();
+    byId(target, "auto-verify-allow")!.click();
+    await settle();
+    expect(runs()).toHaveLength(1);
+  });
+
+  it("is read again before the switch gives up on turning checks on", async () => {
+    let reads = 0;
+    invoke.mockImplementation(async (command: string) => {
+      if (command === "cmd_auto_verify_status") return { answer: false, state: "off", ask: reads++ === 0 ? null : true };
+      return null;
+    });
+    const target = render(AutoVerifySettings, {});
+    await settle();
+    target.querySelector<HTMLElement>('[role="switch"]')!.click();
+    await settle();
+    expect(byId(target, "auto-verify-consent")).not.toBeNull();
+    expect(saves()).toEqual([]);
+  });
+
+  it("can be kept off while the machine is too busy to read Manvi", async () => {
+    invoke.mockImplementation(async (command: string) => {
+      if (command === "cmd_auto_verify_status") return { answer: null, state: "busy", ask: null };
+      return { answer: false, state: "off", ask: null };
+    });
+    const target = render(AutoVerifySettings, {});
+    await settle();
+    byId(target, "auto-verify-busy-keep-off")!.click();
+    await settle();
+    expect(saves()).toEqual([{ enabled: false }]);
+  });
 });
 
 describe("a check that waits", () => {

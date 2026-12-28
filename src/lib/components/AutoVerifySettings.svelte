@@ -4,7 +4,7 @@
 <script lang="ts">
   /** Settings -> Agents: the switch for checking finished tasks automatically. */
   import { explainError } from "../workbench/client";
-  import { autoVerifyStatus, saveAutoVerify, type AutoVerifyView } from "../workbench/autoVerify";
+  import { AUTO_VERIFY_QUESTION, autoVerifyStatus, saveAutoVerify, type AutoVerifyView } from "../workbench/autoVerify";
   import AutoVerifyQuestion from "./AutoVerifyQuestion.svelte";
   import SettingToggle from "./SettingToggle.svelte";
 
@@ -22,6 +22,9 @@
   async function toggle(next: boolean) {
     if (busy || !view) return;
     if (next && view.answer !== true) {
+      // Not knowing whether there is a question is asked about again first.
+      if (view.ask === null) await load();
+      if (!view) return;
       // Turning it on must not stand for an answer to a question not shown.
       if (view.ask === null) { error = "Couldn't read which model Manvi uses, so it was not turned on. Try again."; return; }
       if (view.ask) { asking = true; return; }
@@ -52,6 +55,9 @@
     <AutoVerifyQuestion onanswered={answered} />
   {:else if view?.state === "unreadable"}
     <p class="text-textMuted text-micro" role="status">Couldn't read which model Manvi uses, so nothing is sent.</p>
+  {:else if view?.state === "busy"}
+    <p class="text-textMuted text-micro" role="status">This machine is too busy to read which model Manvi uses, so nothing is sent yet.</p>
+    <button type="button" class="gp-btn self-start" data-size="sm" data-testid="auto-verify-busy-keep-off" disabled={busy} onclick={() => void toggle(false)}>{AUTO_VERIFY_QUESTION.keepOff}</button>
   {/if}
   {#if error}<p class="text-micro" role="alert">{error}</p>{/if}
 </div>

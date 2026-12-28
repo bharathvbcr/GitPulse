@@ -17,7 +17,7 @@ This notice explains both what Waylode **never transmits** off your machine and 
   - When a repository opens, Waylode asks GitHub for its security alerts (Settings → Analysis → Check GitHub alerts on launch).
   - The commit graph loads authors' profile pictures from GitHub (Settings → Commit graph → GitHub profile pictures).
   - While a task's agent works on its own branch, Waylode asks GitHub how CI went there (Settings → Features → CI watch).
-  - When an agent reports a task done, Manvi's model is sent the task's title and acceptance criteria, the changed paths, part of the diff, the results of local checks and the names of related tests, and can read other files in that worktree, to check the work. Claude, Manvi's default, is used only after you allow it (Settings → Agents → Verify finished tasks automatically).
+  - When an agent reports a task done, Manvi's model is sent the task's title and acceptance criteria, the changed paths, part of the diff, the results of local checks and the names of related tests, and can read other files in that worktree, to check the work. Claude, Manvi's default, is used only after you allow it (Settings → Agents → Verify finished tasks automatically) or choose Claude for Manvi yourself.
   - When a task's title or description is saved and a model has been chosen, the task is sent to that model for a clearer wording (Tasks → Auto → Stop automatic suggestions).
   - If you allow the steward to use Claude, or choose Claude for Manvi yourself, Claude is sent memory, processor and disk figures while the machine is under load and an agent is active (Settings → Agents → Manvi system steward).
 

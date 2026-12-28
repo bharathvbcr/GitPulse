@@ -9,7 +9,13 @@
   import { explainError } from "../workbench/client";
   import { AUTO_VERIFY_QUESTION, saveAutoVerify } from "../workbench/autoVerify";
 
-  let { onanswered }: { onanswered: (allowed: boolean) => void } = $props();
+  let { onanswered, focus = false }: { onanswered: (allowed: boolean) => void; focus?: boolean } = $props();
+  const titleId = $props.id();
+  let group: HTMLElement | undefined = $state();
+  // Asked in answer to a press, so the press lands on it.
+  $effect(() => {
+    if (focus) group?.focus();
+  });
   let busy = $state(false);
   let error = $state("");
 
@@ -23,8 +29,8 @@
   }
 </script>
 
-<div class="gp-notice ask" data-tone="unknown" data-testid="auto-verify-consent" data-waylode-protected="true">
-  <div class="font-medium">{AUTO_VERIFY_QUESTION.title}</div>
+<div class="gp-notice ask" data-tone="unknown" data-testid="auto-verify-consent" data-waylode-protected="true" role="group" aria-labelledby={titleId} tabindex="-1" bind:this={group}>
+  <div class="font-medium" id={titleId}>{AUTO_VERIFY_QUESTION.title}</div>
   <p class="text-textMuted text-micro leading-relaxed">{AUTO_VERIFY_QUESTION.body}</p>
   <div class="actions">
     <button type="button" class="gp-btn" data-size="sm" data-testid="auto-verify-allow" disabled={busy} onclick={() => void answer(true)}>{AUTO_VERIFY_QUESTION.allow}</button>

@@ -32,8 +32,14 @@ describe("a wave whose checks could not be sent", () => {
     expect(io.resumeWave).not.toHaveBeenCalled();
   });
 
-  it.each(["send", "busy"] as const)("goes on to the board when the permit is %s", async (state) => {
-    io.status.mockResolvedValue({ answer: null, state, ask: null });
+  it("is refused while Manvi could not be asked under load, as there may be a question", async () => {
+    io.status.mockResolvedValue({ answer: null, state: "busy", ask: null });
+    for (const act of [start, resume]) await expect(act()).rejects.toThrow("too busy");
+    expect(io.findActiveWave).not.toHaveBeenCalled();
+  });
+
+  it("goes on to the board when checks can be sent", async () => {
+    io.status.mockResolvedValue({ answer: null, state: "send", ask: null });
     for (const act of [start, resume]) await expect(act()).rejects.toThrow("the board was read");
   });
 });

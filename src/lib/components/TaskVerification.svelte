@@ -9,7 +9,7 @@
    */
   import { elsewhereNotice, readWriteTarget } from "../github/prActions";
   import type { GitHubWriteTarget } from "../github/types";
-  import { onMount } from "svelte";
+  import { onMount, tick } from "svelte";
   import { createAdaptiveTimer } from "../runtime/adaptiveTimer";
   import { explainError, WorkbenchError } from "../workbench/client";
   import { getVerification, runVerification, type Verification } from "../workbench/verification";
@@ -40,6 +40,7 @@
   /** Answered here; the card may still say it waits until the next sweep. */
   let answered = $state(false);
   const asks = $derived(pressAsks || (!answered && verification?.waiting === "ask"));
+  let verifyButton: HTMLButtonElement | undefined = $state();
   let activeTask = "";
   let activeRepo = "";
 
@@ -70,9 +71,10 @@
   async function onAnswer(allowed: boolean) {
     const pressed = pressAsks;
     pressAsks = false; answered = true;
-    // "Keep off" runs nothing.
-    if (pressed && allowed) await verify();
+    // "Keep off" runs nothing. A card that waits is started by the host, and a second start would collide with it.
+    if (pressed && allowed && !verification?.waiting) await verify();
     else await refresh();
+    if (pressed) { await tick(); verifyButton?.focus(); }
   }
   async function readOptIn(path: string) {
     optedIn = null; optInError = "";
@@ -150,7 +152,7 @@
 
 <section class="verification" data-testid="task-verification">
   {#if verification}<VerificationChip {verification} />{/if}
-  <button type="button" class="gp-btn" data-testid="task-verify" disabled={busy || verification?.state === "running"} onclick={() => void verify()}>
+  <button type="button" class="gp-btn" data-testid="task-verify" bind:this={verifyButton} disabled={busy || verification?.state === "running"} onclick={() => void verify()}>
     {busy ? "Starting…" : "Verify"}
   </button>
   <button type="button" class="gp-btn" data-testid="task-verify-post" disabled={!availability.allowed || posting || savingOptIn} title={availability.allowed ? "Post the latest verdict to GitHub as a commit status" : availability.reason} onclick={() => void post()}>
@@ -183,7 +185,7 @@
     {#if optInError}<div class="gp-notice" data-tone="unknown" role="status" data-testid="task-verify-post-note">{availability.reason}</div>
     {:else}<p class="note" data-testid="task-verify-post-note">{availability.reason}</p>{/if}
   {/if}
-  {#if asks}<AutoVerifyQuestion onanswered={(allowed) => void onAnswer(allowed)} />{/if}
+  {#if asks}<AutoVerifyQuestion focus={pressAsks} onanswered={(allowed) => void onAnswer(allowed)} />{/if}
   {#if posted}<div class="gp-notice" data-tone="ok" role="status" data-testid="task-verify-posted">{posted}</div>{/if}
   {#if error}<div class="gp-notice" data-tone="danger" role="alert" data-testid="task-verify-error">{error}</div>{/if}
 </section>
