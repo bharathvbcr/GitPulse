@@ -88,8 +88,9 @@ pub struct AgentDefaults {
     ///
     /// Leaving out `project` and `local` stops a repository's own
     /// `.claude/settings*.json` from widening the permissions of an agent
-    /// working in it, and also drops that project's allow-lists and hooks,
-    /// which is why it is a choice and not a default. The managed lane always
+    /// working in it, and also drops that project's permission rules, hooks,
+    /// `CLAUDE.md`, rules, skills, subagents, commands and MCP servers, which
+    /// is why it is a choice and not a default. The managed lane always
     /// runs with `user` only; that is Manvi's decision, not this one.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub claude_setting_sources: Option<Vec<String>>,

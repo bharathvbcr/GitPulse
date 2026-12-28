@@ -97,6 +97,14 @@ describe("Claude settings files", () => {
     expect(panel).not.toContain("claude_setting_sources");
   });
 
+  it("names all that goes with the repository's sources, its CLAUDE.md included", () => {
+    const note = /data-testid="agent-setting-sources-note">([\s\S]*?)<\/p>/.exec(sources)?.[1]?.replace(/\s+/g, " ") ?? "";
+    expect(note).toContain(
+      "It also drops that repository's allow, deny and ask rules, hooks, CLAUDE.md, rules, skills, subagents, commands and MCP servers.",
+    );
+    expect(note).not.toContain("either way");
+  });
+
   it("offers the sources the backend knows and stores every-source as absence", () => {
     // The list is the mirrored constant, never a literal here.
     expect(sources).toContain("{#each CLAUDE_SETTING_SOURCES as source (source)}");
