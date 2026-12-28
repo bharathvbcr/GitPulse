@@ -9,6 +9,7 @@ pub mod campaign_formal;
 pub mod churn_store;
 pub mod commit_signature;
 pub mod conflict_resolver;
+pub mod conflict_service;
 pub mod content_search;
 pub mod cow_clone;
 pub mod dcgrep;

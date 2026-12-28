@@ -838,7 +838,7 @@ pub struct SweepReport {
 
 // ── Quarantined Git Plumbing Helpers ─────────────────────────────────────────
 
-fn quarantine_alternates(repo: &Path) -> Result<std::ffi::OsString, CommandError> {
+pub(crate) fn quarantine_alternates(repo: &Path) -> Result<std::ffi::OsString, CommandError> {
     let objects = resolve_git_common_dir(repo)?.join("objects");
     if !objects.is_absolute() || !objects.is_dir() {
         return Err(format!(
@@ -1557,7 +1557,7 @@ pub fn drop_proposal_by_ref(repo: &Path, ref_name: &str) -> Result<bool, Command
 /// none there, so the ref is read again right before it. Another process could
 /// still move it between the two; once Manvi knows a form with the old value,
 /// this should use it.
-pub(crate) fn drop_proposal_with_gate(
+pub fn drop_proposal_with_gate(
     repo: &Path,
     ref_name: &str,
     gate: &mut dyn FnMut(&GateArgv<'_>) -> Result<(), CommandError>,
@@ -1913,26 +1913,46 @@ pub(crate) fn inspect_merge_conflicts_in_quarantine(
     ours_commit: &str,
     theirs_commit: &str,
 ) -> Result<QuarantinedMergeInspection, CommandError> {
+    inspect_merge_conflicts_in_quarantine_with_base(
+        repo,
+        quarantine,
+        alternates,
+        ours_commit,
+        theirs_commit,
+        None,
+    )
+}
+
+/// Inspects a 3-way merge `(ours_commit, theirs_commit)` inside an existing
+/// [`ObjectQuarantine`], optionally overriding the merge base via
+/// `--merge-base=<base_commit>` (used for 3-way cherry-pick / restack replay).
+pub(crate) fn inspect_merge_conflicts_in_quarantine_with_base(
+    repo: &Path,
+    quarantine: &ObjectQuarantine,
+    alternates: &OsStr,
+    ours_commit: &str,
+    theirs_commit: &str,
+    merge_base_override: Option<&str>,
+) -> Result<QuarantinedMergeInspection, CommandError> {
     if !is_full_oid(ours_commit) || !is_full_oid(theirs_commit) {
         return Err("Merge operands must be full commit OIDs".into());
     }
+    if let Some(base) = merge_base_override {
+        if !is_full_oid(base) {
+            return Err("Merge base override must be a full commit OID".into());
+        }
+    }
     let deadline = Instant::now() + DEFAULT_TIMEOUT;
+    let merge_base_flag = merge_base_override.map(|b| format!("--merge-base={b}"));
+    let mut args: Vec<&str> = vec!["merge-tree", "--write-tree", "--messages", "-z"];
+    if let Some(ref flag) = merge_base_flag {
+        args.push(flag.as_str());
+    }
+    args.push(ours_commit);
+    args.push(theirs_commit);
 
-    let run = without_lazy_fetch(|| {
-        quarantine.run(
-            repo,
-            &[
-                "merge-tree",
-                "--write-tree",
-                "--messages",
-                "-z",
-                ours_commit,
-                theirs_commit,
-            ],
-            deadline,
-        )
-    })
-    .map_err(|e| CommandError::plain(e.to_string()))?;
+    let run = without_lazy_fetch(|| quarantine.run(repo, &args, deadline))
+        .map_err(|e| CommandError::plain(e.to_string()))?;
 
     if !matches!(run.status_code, 0 | 1) {
         return Err(format!(
@@ -2271,6 +2291,193 @@ pub(crate) fn materialize_resolved_tree_in_quarantine(
         Some(base_merged_tree_oid),
         &root_patch,
     )
+}
+
+/// Materializes a resolved candidate tree directly in `repo`'s ODB by
+/// replacing the specified conflicted paths in `base_merged_tree_oid` with
+/// their verified, marker-free resolved blobs. Every ODB write (`hash-object`,
+/// `mktree`) is gated through `gate`, and neither `.git/index` nor the working
+/// tree is touched.
+pub(crate) fn materialize_resolved_tree_in_repo(
+    repo: &Path,
+    base_merged_tree_oid: &str,
+    resolved_files: &[ProposedFileInput],
+    gate: &mut dyn FnMut(&GateArgv<'_>) -> Result<(), CommandError>,
+) -> Result<String, CommandError> {
+    if !is_full_lowercase_oid(base_merged_tree_oid) {
+        return Err(format!("Invalid base merged tree OID: {base_merged_tree_oid:?}").into());
+    }
+    if resolved_files.is_empty() {
+        return Ok(base_merged_tree_oid.to_string());
+    }
+    for file in resolved_files {
+        refuse_conflict_markers(repo, &file.path, &file.mode, &file.bytes)?;
+    }
+
+    #[derive(Default)]
+    struct TreePatch {
+        files: BTreeMap<String, (String, String)>,
+        dirs: BTreeMap<String, TreePatch>,
+    }
+
+    fn insert_patch(
+        node: &mut TreePatch,
+        segments: &[&str],
+        mode: String,
+        blob_oid: String,
+        full_path: &str,
+    ) -> Result<(), CommandError> {
+        let Some((head, tail)) = segments.split_first() else {
+            return Err(format!("Empty path segments for {full_path:?}").into());
+        };
+        if tail.is_empty() {
+            if node.dirs.contains_key(*head) || node.files.contains_key(*head) {
+                return Err(format!("Duplicate or colliding resolved path: {full_path:?}").into());
+            }
+            node.files.insert((*head).to_string(), (mode, blob_oid));
+            Ok(())
+        } else {
+            if node.files.contains_key(*head) {
+                return Err(
+                    format!("File/directory collision in resolved path: {full_path:?}").into(),
+                );
+            }
+            let child = node.dirs.entry((*head).to_string()).or_default();
+            insert_patch(child, tail, mode, blob_oid, full_path)
+        }
+    }
+
+    fn apply_patch_in_repo(
+        repo: &Path,
+        base_tree_oid: Option<&str>,
+        patch: &TreePatch,
+        gate: &mut dyn FnMut(&GateArgv<'_>) -> Result<(), CommandError>,
+    ) -> Result<String, CommandError> {
+        let mut entries: BTreeMap<String, (String, String, String)> = BTreeMap::new();
+        if let Some(tree_oid) = base_tree_oid {
+            let ls = without_lazy_fetch(|| {
+                crate::engine::git_cli::git_captured(repo, &["ls-tree", "-z", tree_oid])
+            })?
+            .require_complete("git ls-tree")?;
+            if !ls.success {
+                return Err(format!(
+                    "ls-tree failed for {tree_oid}: {}",
+                    String::from_utf8_lossy(&ls.stderr).trim()
+                )
+                .into());
+            }
+            for record in ls.stdout.split(|&b| b == 0) {
+                if record.is_empty() {
+                    continue;
+                }
+                let Some(tab) = record.iter().position(|&b| b == b'\t') else {
+                    return Err("Malformed ls-tree record while materializing resolved tree".into());
+                };
+                let meta = std::str::from_utf8(&record[..tab])
+                    .map_err(|e| format!("Invalid UTF-8 in ls-tree header: {e}"))?;
+                let name = std::str::from_utf8(&record[tab + 1..])
+                    .map_err(|e| format!("Invalid UTF-8 in ls-tree name: {e}"))?;
+                let mut parts = meta.split_whitespace();
+                let mode = parts.next().unwrap_or_default().to_string();
+                let obj_type = parts.next().unwrap_or_default().to_string();
+                let oid = parts.next().unwrap_or_default().to_string();
+                if mode.is_empty() || obj_type.is_empty() || !is_full_lowercase_oid(&oid) {
+                    return Err(format!("Invalid ls-tree entry: {meta}").into());
+                }
+                entries.insert(name.to_string(), (mode, obj_type, oid));
+            }
+        }
+
+        for (name, (mode, blob_oid)) in &patch.files {
+            entries.insert(
+                name.clone(),
+                (mode.clone(), "blob".to_string(), blob_oid.clone()),
+            );
+        }
+
+        for (dir_name, sub_patch) in &patch.dirs {
+            let existing_subtree_oid = entries
+                .get(dir_name)
+                .filter(|(_, obj_type, _)| obj_type == "tree")
+                .map(|(_, _, oid)| oid.as_str());
+            let new_subtree_oid = apply_patch_in_repo(repo, existing_subtree_oid, sub_patch, gate)?;
+            entries.insert(
+                dir_name.clone(),
+                ("040000".to_string(), "tree".to_string(), new_subtree_oid),
+            );
+        }
+
+        let mut mktree_input = Vec::new();
+        for (name, (mode, obj_type, oid)) in &entries {
+            mktree_input.extend_from_slice(format!("{mode} {obj_type} {oid}\t{name}\0").as_bytes());
+        }
+        let mktree_cmd = HostCommand::git(["mktree", "-z"]);
+        gate(&mktree_cmd.line())?;
+        let out = crate::engine::git_cli::git_captured_with_stdin_timeout(
+            repo,
+            &["mktree", "-z"],
+            &mktree_input,
+            DEFAULT_TIMEOUT,
+        )?
+        .require_complete("git mktree")?;
+        if !out.success {
+            return Err(format!(
+                "git mktree failed: {}",
+                String::from_utf8_lossy(&out.stderr).trim()
+            )
+            .into());
+        }
+        let new_tree_oid = String::from_utf8_lossy(&out.stdout).trim().to_string();
+        if !is_full_lowercase_oid(&new_tree_oid) {
+            return Err(format!("mktree returned invalid tree OID: {new_tree_oid:?}").into());
+        }
+        Ok(new_tree_oid)
+    }
+
+    let mut root_patch = TreePatch::default();
+    let hash_cmd = HostCommand::git(["hash-object", "-w", "--stdin"]);
+    for file in resolved_files {
+        if !matches!(file.mode.as_str(), "100644" | "100755" | "120000") {
+            return Err(format!("Invalid Git mode {:?} for {}", file.mode, file.path).into());
+        }
+        if file.bytes.len() > MAX_PROPOSAL_FILE_BYTES {
+            return Err(format!(
+                "Resolved blob for {} exceeds {MAX_PROPOSAL_FILE_BYTES} bytes",
+                file.path
+            )
+            .into());
+        }
+        let segments = validate_proposed_path(&file.path)?;
+        gate(&hash_cmd.line())?;
+        let out = crate::engine::git_cli::git_captured_with_stdin_timeout(
+            repo,
+            &["hash-object", "-w", "--stdin"],
+            &file.bytes,
+            DEFAULT_TIMEOUT,
+        )?
+        .require_complete("git hash-object")?;
+        if !out.success {
+            return Err(format!(
+                "git hash-object failed for {}: {}",
+                file.path,
+                String::from_utf8_lossy(&out.stderr).trim()
+            )
+            .into());
+        }
+        let blob_oid = String::from_utf8_lossy(&out.stdout).trim().to_string();
+        if !is_full_lowercase_oid(&blob_oid) {
+            return Err(format!("hash-object returned invalid blob OID: {blob_oid:?}").into());
+        }
+        insert_patch(
+            &mut root_patch,
+            &segments,
+            file.mode.clone(),
+            blob_oid,
+            &file.path,
+        )?;
+    }
+
+    apply_patch_in_repo(repo, Some(base_merged_tree_oid), &root_patch, gate)
 }
 
 fn read_blob_from_quarantined_tree(

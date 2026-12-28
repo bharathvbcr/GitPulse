@@ -280,12 +280,37 @@ pub(crate) fn prepare_with_message(
             paths,
             paths_total,
         } => {
-            return Err(IntegrateFailure::Conflict {
-                message: conflict_message(branch, target, &paths, paths_total),
-                paths,
-                total: paths_total,
-                candidate: tree,
-            });
+            let mut budget = crate::engine::conflict_resolver::DevMapFallbackBudget::per_landing();
+            match crate::engine::conflict_service::resolve_odb_merge_conflicts_into_repo(
+                repo,
+                target_sha,
+                branch_sha,
+                None,
+                Some(&tree),
+                &mut budget,
+                gate,
+            ) {
+                Ok(crate::engine::conflict_service::OdbConflictResolutionOutcome::Clean {
+                    tree_oid,
+                })
+                | Ok(
+                    crate::engine::conflict_service::OdbConflictResolutionOutcome::AutoResolved {
+                        resolved_tree_oid: tree_oid,
+                        ..
+                    },
+                ) => tree_oid,
+                Ok(crate::engine::conflict_service::OdbConflictResolutionOutcome::Unresolved {
+                    ..
+                })
+                | Err(_) => {
+                    return Err(IntegrateFailure::Conflict {
+                        message: conflict_message(branch, target, &paths, paths_total),
+                        paths,
+                        total: paths_total,
+                        candidate: tree,
+                    });
+                }
+            }
         }
     };
 
@@ -2232,6 +2257,122 @@ mod cache_policy_tests {
         assert!(
             !fn_body.contains("unbounded_for_tests"),
             "prepare_pooled_worktree must not opt out of the cache budget"
+        );
+    }
+
+    #[test]
+    fn prepare_with_message_auto_resolves_disjoint_imports_and_fails_closed_on_overlap() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let repo = dir.path();
+        let run_git = |args: &[&str]| {
+            use crate::procguard::LockedSpawn as _;
+            let out = std::process::Command::new("git")
+                .current_dir(repo)
+                .args(args)
+                .output_locked()
+                .expect("git");
+            assert!(
+                out.status.success(),
+                "git {:?} failed: {}",
+                args,
+                String::from_utf8_lossy(&out.stderr)
+            );
+            String::from_utf8_lossy(&out.stdout).trim().to_string()
+        };
+
+        run_git(&["init", "-b", "main"]);
+        run_git(&["config", "user.name", "Waylode Test"]);
+        run_git(&["config", "user.email", "test@waylode.local"]);
+
+        // Base commit
+        std::fs::write(
+            repo.join("src.rs"),
+            "use std::fmt;\n\nfn main() {\n    println!(\"hello\");\n}\n",
+        )
+        .expect("write base");
+        std::fs::write(
+            repo.join("body.rs"),
+            "fn greet() {\n    println!(\"hello\");\n}\n",
+        )
+        .expect("write base body");
+        run_git(&["add", "src.rs", "body.rs"]);
+        run_git(&["commit", "-m", "base"]);
+
+        // Feature branch 1: pure disjoint import addition
+        run_git(&["checkout", "-b", "feat/imports"]);
+        std::fs::write(
+            repo.join("src.rs"),
+            "use std::fmt;\nuse std::io;\n\nfn main() {\n    println!(\"hello\");\n}\n",
+        )
+        .expect("write feat/imports");
+        run_git(&["add", "src.rs"]);
+        run_git(&["commit", "-m", "feat: add std::io"]);
+        let imports_sha = run_git(&["rev-parse", "HEAD"]);
+
+        // Feature branch 2: overlapping body edit
+        run_git(&["checkout", "main"]);
+        run_git(&["checkout", "-b", "feat/overlap"]);
+        std::fs::write(
+            repo.join("body.rs"),
+            "fn greet() {\n    println!(\"from feat\");\n}\n",
+        )
+        .expect("write feat/overlap");
+        run_git(&["add", "body.rs"]);
+        run_git(&["commit", "-m", "feat: overlap"]);
+        let overlap_sha = run_git(&["rev-parse", "HEAD"]);
+
+        // Advance main with disjoint import in src.rs AND overlapping body change in body.rs
+        run_git(&["checkout", "main"]);
+        std::fs::write(
+            repo.join("src.rs"),
+            "use std::fmt;\nuse std::fs;\n\nfn main() {\n    println!(\"hello\");\n}\n",
+        )
+        .expect("write main");
+        std::fs::write(
+            repo.join("body.rs"),
+            "fn greet() {\n    println!(\"from main\");\n}\n",
+        )
+        .expect("write main body");
+        run_git(&["add", "src.rs", "body.rs"]);
+        run_git(&["commit", "-m", "main: add std::fs and edit body"]);
+        let main_sha = run_git(&["rev-parse", "HEAD"]);
+
+        // 1. Disjoint import conflict resolves deterministically into a clean merge commit
+        let mut scan = None;
+        let resolved_commit = prepare_with_message(
+            repo,
+            "feat/imports",
+            "main",
+            &main_sha,
+            &imports_sha,
+            true,
+            None,
+            &mut scan,
+            &mut |_| Ok(()),
+        )
+        .expect("disjoint import conflict should auto-resolve deterministically");
+        let merged_content = run_git(&["show", &format!("{resolved_commit}:src.rs")]);
+        assert!(merged_content.contains("use std::fs;"));
+        assert!(merged_content.contains("use std::io;"));
+        assert!(!merged_content.contains("<<<<<<<"));
+
+        // 2. Overlapping edit fails closed with IntegrateFailure::Conflict
+        let mut scan2 = None;
+        let err = prepare_with_message(
+            repo,
+            "feat/overlap",
+            "main",
+            &main_sha,
+            &overlap_sha,
+            true,
+            None,
+            &mut scan2,
+            &mut |_| Ok(()),
+        )
+        .expect_err("overlapping body edit must fail closed");
+        assert!(
+            matches!(err, IntegrateFailure::Conflict { .. }),
+            "expected IntegrateFailure::Conflict, got {err:?}"
         );
     }
 }

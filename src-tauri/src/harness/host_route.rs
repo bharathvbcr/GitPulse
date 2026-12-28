@@ -85,6 +85,7 @@ pub(crate) enum McpTool {
     WorktreeMerge,
     WorktreeMergeBatch,
     LandProposals,
+    ResolveConflicts,
     CheckpointRestore,
     AgentHandoff,
 }
@@ -93,6 +94,8 @@ pub(crate) enum McpTool {
 /// and the scratch worktree the candidate is checked in.
 const LANDING: &[&str] = &[
     "merge-tree *",
+    "hash-object *",
+    "mktree -z",
     "commit-tree",
     "hook list",
     "update-index -q --refresh",
@@ -148,6 +151,11 @@ const TOOLS: &[(McpTool, &str, &[&str])] = &[
             "worktree add *",
             "worktree remove --force",
         ],
+    ),
+    (
+        McpTool::ResolveConflicts,
+        "waylode_resolve_conflicts",
+        &["hash-object *", "update-index -z --index-info"],
     ),
     (
         McpTool::CheckpointRestore,

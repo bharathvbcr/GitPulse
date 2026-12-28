@@ -5776,6 +5776,115 @@ Unset the local override with `git config --local --unset-all user.name` and \
         }
     }
 
+    /// Fallback commit-by-commit ODB replay for a single linear branch when
+    /// `git replay` reports a conflict. Uses the shared deterministic conflict
+    /// resolver (`resolve_odb_merge_conflicts_into_repo`) with a per-landing
+    /// `DevMapFallbackBudget` and fails closed to `BranchReplay::Conflict` on
+    /// any unresolved file, merge commit, or non-linear history. Writes objects
+    /// only; mutates no refs, index, or working tree.
+    pub(crate) fn replay_branch_with_deterministic_resolution(
+        repo_canon: &Path,
+        onto_oid: &str,
+        base_oid: &str,
+        branch: &str,
+        old_tip: &str,
+        gate: &mut dyn FnMut(&GateArgv<'_>) -> Result<(), CommandError>,
+    ) -> Result<BranchReplay, CommandError> {
+        Self::refuse_fixture_identity(repo_canon, false)?;
+        let range = format!("{base_oid}..{old_tip}");
+        let rev_list = git_text(repo_canon, &["rev-list", "--reverse", &range, "--"])?;
+        let commits: Vec<&str> = rev_list
+            .lines()
+            .map(str::trim)
+            .filter(|line| !line.is_empty())
+            .collect();
+        if commits.is_empty() {
+            return Err(format!("git replay found no commits of '{branch}' to copy").into());
+        }
+
+        let mut current_onto = onto_oid.to_string();
+        let mut budget = crate::engine::conflict_resolver::DevMapFallbackBudget::per_landing();
+
+        for commit_oid in commits {
+            // Only replay linear single-parent commits; fail closed on merges or roots.
+            let parents_line = git_text(repo_canon, &["show", "-s", "--format=%P", commit_oid])?;
+            let parents: Vec<&str> = parents_line.split_whitespace().collect();
+            if parents.len() != 1 {
+                return Ok(BranchReplay::Conflict);
+            }
+            let parent_oid = parents[0];
+
+            let tree_oid = match crate::engine::conflict_service::resolve_odb_merge_conflicts_into_repo(
+                repo_canon,
+                &current_onto,
+                commit_oid,
+                Some(parent_oid),
+                None,
+                &mut budget,
+                gate,
+            )? {
+                crate::engine::conflict_service::OdbConflictResolutionOutcome::Clean { tree_oid }
+                | crate::engine::conflict_service::OdbConflictResolutionOutcome::AutoResolved {
+                    resolved_tree_oid: tree_oid,
+                    ..
+                } => tree_oid,
+                crate::engine::conflict_service::OdbConflictResolutionOutcome::Unresolved { .. } => {
+                    return Ok(BranchReplay::Conflict);
+                }
+            };
+
+            let meta = git_text(
+                repo_canon,
+                &["show", "-s", "--format=%an%x00%ae%x00%aI%x00%B", commit_oid],
+            )?;
+            let mut parts = meta.splitn(4, '\0');
+            let author_name = parts.next().unwrap_or_default().trim();
+            let author_email = parts.next().unwrap_or_default().trim();
+            let author_date = parts.next().unwrap_or_default().trim();
+            let message = parts.next().unwrap_or_default();
+
+            let commit_cmd = HostCommand::git(["commit-tree"])
+                .oid(&tree_oid)
+                .word("-p")
+                .oid(&current_onto)
+                .text_for("-m", message);
+            gate(&commit_cmd.args())?;
+
+            let mut env: Vec<(&str, &str)> = Vec::new();
+            if !author_name.is_empty() {
+                env.push(("GIT_AUTHOR_NAME", author_name));
+            }
+            if !author_email.is_empty() {
+                env.push(("GIT_AUTHOR_EMAIL", author_email));
+            }
+            if !author_date.is_empty() {
+                env.push(("GIT_AUTHOR_DATE", author_date));
+            }
+            let run = crate::engine::git_cli::git_captured_with_env(
+                repo_canon,
+                &commit_cmd.args(),
+                std::time::Duration::from_secs(30),
+                &env,
+            )?
+            .require_complete("git commit-tree")?;
+            if run.status_code != 0 {
+                let stderr = String::from_utf8_lossy(&run.stderr).trim().to_string();
+                return Err(CommandError::plain(format!(
+                    "git commit-tree failed during deterministic restack of '{branch}': {stderr}"
+                )));
+            }
+            let new_oid = String::from_utf8_lossy(&run.stdout).trim().to_string();
+            if new_oid.len() < 40 || !new_oid.chars().all(|c| c.is_ascii_hexdigit()) {
+                return Err(CommandError::plain(format!(
+                    "git commit-tree returned invalid commit OID '{new_oid}'"
+                )));
+            }
+            current_onto = new_oid;
+        }
+
+        Ok(BranchReplay::NewTip(current_onto))
+    }
+
     /// What a restack from `old_tip` to `new_tip` that was stopped has written into
     /// `checkout`. Somebody can have changed the same files since, so it does not say
     /// that they can go.

@@ -1,6 +1,7 @@
 // SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
+import type { ResolutionTier } from "../diff/conflictSession";
 import type { ForgeRepoRef } from "../forge/client";
 import type { IssueInfo, ReleaseInfo } from "../ops/model";
 
@@ -561,6 +562,7 @@ export type PrDependencyPolicy = "strict" | "stacked_only";
 /** Mirrors `PrPlanActionKind` in src-tauri/src/github/orchestrate.rs. */
 export type PrPlanActionKind =
   | "merge"
+  | "auto_resolve"
   | "close_duplicate"
   | "skip_conflict"
   | "skip_dependency"
@@ -683,6 +685,7 @@ export interface PrPlanAction {
   patch_id: string;
   has_conflicts: boolean;
   conflict_files: string[];
+  auto_resolve_tiers?: ResolutionTier[];
   is_locked_in: boolean;
   delete_branch: boolean;
   reason: string;

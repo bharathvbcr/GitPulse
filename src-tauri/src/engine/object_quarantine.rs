@@ -226,6 +226,11 @@ impl ObjectQuarantine {
         &self.dir
     }
 
+    /// The `GIT_ALTERNATE_OBJECT_DIRECTORIES` value used by this quarantine.
+    pub(crate) fn alternates(&self) -> &std::ffi::OsStr {
+        &self.alternates
+    }
+
     /// Runs `git <args>` in `repo` with its object writes redirected here.
     /// Exit status is the caller's to interpret; only a spawn failure, a
     /// deadline or a truncated stream is an error.

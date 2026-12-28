@@ -732,10 +732,24 @@ pub(crate) fn apply(
             match copied {
                 BranchReplay::NewTip(tip) => tip,
                 BranchReplay::Conflict => {
-                    return Err(plan.refused(format!(
-                        "the commits of '{}' conflict with '{}'",
-                        step.branch, plan.onto
-                    )))
+                    match GitWriter::replay_branch_with_deterministic_resolution(
+                        repo,
+                        &below_new,
+                        &below,
+                        &step.branch,
+                        &step.old_tip,
+                        &mut |argv| checks.ask(argv),
+                    )
+                    .map_err(|error| failed(&step.branch, error))?
+                    {
+                        BranchReplay::NewTip(tip) => tip,
+                        BranchReplay::Conflict => {
+                            return Err(plan.refused(format!(
+                                "the commits of '{}' conflict with '{}'",
+                                step.branch, plan.onto
+                            )))
+                        }
+                    }
                 }
             }
         };

@@ -823,12 +823,24 @@ fn rewrite(
             .map_err(failed)?
         {
             BranchReplay::NewTip(tip) => tip,
-            BranchReplay::Conflict => {
-                return Err(Stopped {
-                    status: RestackStatus::Conflict,
-                    why: format!("its commits conflict with '{onto}'"),
-                })
-            }
+            BranchReplay::Conflict => match GitWriter::replay_branch_with_deterministic_resolution(
+                repo,
+                onto_oid,
+                &fork_point,
+                &branch,
+                &old_tip,
+                &mut |argv| checks.ask(argv),
+            )
+            .map_err(failed)?
+            {
+                BranchReplay::NewTip(tip) => tip,
+                BranchReplay::Conflict => {
+                    return Err(Stopped {
+                        status: RestackStatus::Conflict,
+                        why: format!("its commits conflict with '{onto}'"),
+                    })
+                }
+            },
         }
     };
     if new_tip != old_tip {
