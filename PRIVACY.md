@@ -46,7 +46,7 @@ These are the paths known to use the network. Five are on by default and can run
 ## 3. Data Retention & User Control
 
 - **Complete Local Control:** Repository trust grants, task databases (`.devcouncil/` / `.gitpulse/`), DevMap stores (`.devmap/`), and app settings live on your machine and can be deleted or revoked at any time via **Settings** or filesystem removal.
-- **Settings Sync Through a Folder (off until you choose a folder):** Waylode writes appearance, layout, feature and shortcut settings to `waylode-settings.json` in the folder you choose and sends nothing itself. If a sync app or Git remote carries that folder, that service receives the file. It never holds secrets, trust grants, approvals, protection modes or repository paths.
+- **Settings Sync Through a Folder (off until you choose a folder):** Waylode writes appearance, layout, feature and shortcut settings to `waylode-settings.json` in the folder you choose and sends nothing itself. If a sync app or Git remote carries that folder, that service receives the file. Waylode never puts secrets, trust grants, approvals, protection modes or repository paths in it. What someone else added to the file is kept there, so look through a file you did not start before you publish the folder.
 - **No Accounts Required on `main`:** Waylode Primary requires no sign-in, email address, or cloud account.
 - **Third-Party Services You Connect:** When you connect Git remotes, `gh`, `firebase`, or your own LLM API keys/relay URL, your use of those endpoints is governed by those providers' respective privacy policies.
 

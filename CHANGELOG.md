@@ -103,7 +103,8 @@ released version needs a heading of the form `## [x.y.z] - YYYY-MM-DD` (or
   repository, and appearance, layout, features and shortcuts stay in step. There is no
   account and no server. A setting changed on two computers is shown for you to choose,
   never overwritten. Shortcuts, and features the folder would turn back on, always ask
-  first. Secrets, trust and approvals are never in the file. See
+  first. Waylode never puts secrets, trust or approvals in the file. The light or dark
+  theme is still set on each computer. See
   [Customization](docs/CUSTOMIZATION.md#sync-settings-through-a-folder).
 - **A Mavi thread can hand work to other Mavi threads.** Once you allow it, its agent
   starts them with `waylode_thread_delegate`, each in a worktree of its own and with

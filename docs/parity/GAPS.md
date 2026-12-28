@@ -35,7 +35,7 @@ Where the [matrix](MATRIX.md) of 2026-12-25 shows Waylode behind, or the code sh
 
 ### P4. Settings move between machines by hand
 
-- **Status:** closed 2026-12-27 in [#2519](https://github.com/bharathvbcr/GitPulse/pull/2519), with its done test met. Appearance, layout, features and shortcuts sync through a folder the user picks. The matrix cell stays ◐ on purpose: Waylode does not carry the file between machines itself, and terminal recipes, alerts and the editor choice still move by export and import.
+- **Status:** closed 2026-12-27 in [#2519](https://github.com/bharathvbcr/GitPulse/pull/2519), with its done test met. Most appearance settings, layout, features and shortcuts sync through a folder the user picks. The matrix cell stays ◐ on purpose: Waylode does not carry the file between machines itself; terminal recipes, notification routing and the editor choice still move by export and import; and the light or dark theme and the session alert settings (sound, quiet hours) are set again on each machine.
 - **Evidence (2026-12-25):** profiles export and import as JSON. Warp documents real sync; GitKraken, Tower, T3 Code, Orca, Conductor and Cursor are partial.
 - **Spec:** a settings file in a folder the user chooses (their own synced folder or dotfiles repository), read at start and written on change, with a conflict shown rather than overwritten. No account and no server, which keeps the app local-first. Hosted sync is a Labs feature and is not part of this.
 - **Done when:** two profiles pointed at one folder converge, a conflicting edit is shown, and secrets and trust grants are never written to the file.
