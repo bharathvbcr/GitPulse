@@ -230,3 +230,26 @@ export async function fillStackTables(
   }
   return { updated, failed };
 }
+
+/**
+ * Puts the checkout back on the branch it was on before a sync checked others
+ * out. Returns null once it is there, and otherwise what to tell the person.
+ */
+export async function returnToStartBranch(
+  start: string | null,
+  repo: {
+    /** Whether the repository the sync ran in is still the one on screen. */
+    isShown(): boolean;
+    current(): string | null;
+    checkout(branch: string): Promise<{ ok: boolean; error?: string | null }>;
+  },
+): Promise<string | null> {
+  const from = start ? `${start}, where you were` : "where you were";
+  if (!repo.isShown()) return `The repository on screen changed, so the one you synced was not switched back to ${from}.`;
+  const now = repo.current();
+  if (now === start) return null;
+  const left = now ? `${now} is still checked out` : "the checkout was not switched back";
+  if (!start) return `No branch was checked out when the sync started, so ${left}.`;
+  const outcome = await repo.checkout(start);
+  return outcome.ok ? null : `Couldn't switch back to ${start} (${outcome.error ?? "the checkout did not complete"}), so ${left}.`;
+}

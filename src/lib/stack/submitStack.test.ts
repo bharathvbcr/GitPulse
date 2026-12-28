@@ -1,8 +1,10 @@
 // SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
+import { readFileSync } from "node:fs";
 import { describe, expect, it, vi } from "vitest";
 import {
+  returnToStartBranch,
   buildStackNavigationTable,
   createdPullRequest,
   fillStackTables,
@@ -186,5 +188,49 @@ describe("stackReadNote", () => {
   it("reports a thrown read and a truncated one", () => {
     expect(stackReadNote(null, "offline")).toContain("offline");
     expect(stackReadNote({ ...read, prs_truncated: true })).toContain("there are more");
+  });
+});
+
+describe("after a stack sync checked out other branches", () => {
+  function checkoutOf(now: string | null, ok = true, shown = true) {
+    const calls: string[] = [];
+    let current = now;
+    return {
+      calls,
+      repo: {
+        isShown: () => shown,
+        current: () => current,
+        checkout: async (branch: string) => {
+          calls.push(branch);
+          if (ok) current = branch;
+          return { ok, error: ok ? null : "local changes would be overwritten" };
+        },
+      },
+    };
+  }
+
+  it("goes back to the branch the person was on", async () => {
+    const { repo, calls } = checkoutOf("feat/top");
+    expect(await returnToStartBranch("work", repo)).toBeNull();
+    expect(calls).toEqual(["work"]);
+  });
+
+  it("says where it is when it cannot", async () => {
+    expect(await returnToStartBranch("work", checkoutOf("feat/top", false).repo)).toBe(
+      "Couldn't switch back to work (local changes would be overwritten), so feat/top is still checked out.",
+    );
+    const detached = checkoutOf("feat/top");
+    expect(await returnToStartBranch(null, detached.repo)).toContain("feat/top is still checked out");
+    const elsewhere = checkoutOf("main", true, false);
+    expect(await returnToStartBranch("work", elsewhere.repo)).toContain("was not switched back to work");
+    expect([...detached.calls, ...elsewhere.calls]).toEqual([]);
+  });
+
+  it("is what a sync does on every way out", () => {
+    const viewer = readFileSync(new URL("../components/CodeStackViewer.svelte", import.meta.url), "utf8");
+    const sync = viewer.slice(viewer.indexOf("async function executeSubmitStack"), viewer.indexOf("async function loadStack"));
+    expect(sync.indexOf("switched = true;")).toBeLessThan(sync.indexOf("repoStore.checkoutBranch(item.branch)"));
+    expect(sync.slice(sync.indexOf("} finally {"))).toContain("await returnToStartBranch(startBranch, {");
+    expect(sync).not.toContain("force");
   });
 });

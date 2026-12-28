@@ -41,6 +41,7 @@ pub async fn cmd_undo_post_land_restack(
 ) -> Result<Guarded<RestackRecord>, IpcError> {
     let workbench = workbench.inner().clone();
     off_thread(move || {
+        post_land_restack::validate_record_id(&id)?;
         let repo = crate::engine::validate_repo(&repo_path)?;
         let fold = VerdictFold::default();
         let checks = Checks {
@@ -63,6 +64,7 @@ pub async fn cmd_acknowledge_post_land_restack(
     id: String,
 ) -> Result<(), IpcError> {
     off_thread(move || {
+        post_land_restack::validate_record_id(&id)?;
         post_land_restack::acknowledge(&crate::engine::validate_repo(&repo_path)?, &id)
     })
     .await

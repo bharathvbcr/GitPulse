@@ -26,6 +26,7 @@
 
 use crate::analyzer::deps::npm_program;
 use crate::engine::git_cli::{git_text, validate_repo};
+use crate::engine::git_writer::is_full_oid;
 use crate::engine::process::{capture_project_step, CapturedOutput};
 use crate::ipc_error::CommandError;
 use serde::{Deserialize, Serialize};
@@ -1133,6 +1134,10 @@ pub(crate) fn redefined_checks(
     commit: Option<&str>,
 ) -> Result<Vec<String>, String> {
     let plain = CommandError::into_message;
+    // Only a full commit id goes to Git from a record.
+    if !is_full_oid(base) || commit.is_some_and(|commit| !is_full_oid(commit)) {
+        return Err("the recorded commits are not full commit ids".to_string());
+    }
     let mut diff = vec!["diff", "--no-renames", "--name-status", "-z", base];
     diff.extend(commit);
     let mut changes = git_text(root, &diff).map_err(plain)?;

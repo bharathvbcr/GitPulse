@@ -522,6 +522,16 @@ fn a_campaign_that_changes_the_checks_does_not_land_by_them() {
 }
 
 #[test]
+fn a_recorded_commit_that_is_not_a_full_id_never_reaches_git() {
+    let f = Fixture::new();
+    let root = Path::new(&f.repo);
+    let head = head(&f.repo);
+    redefined_checks(root, "HEAD", Some(&head)).expect_err("base");
+    redefined_checks(root, &head, Some("HEAD")).expect_err("commit");
+    redefined_checks(root, "HEAD", None).expect_err("base of a checkout");
+}
+
+#[test]
 fn which_changes_redefine_the_checks() {
     let f = Fixture::new();
     let root = Path::new(&f.repo);

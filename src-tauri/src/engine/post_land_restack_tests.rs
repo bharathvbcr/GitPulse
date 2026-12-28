@@ -2417,3 +2417,243 @@ fn an_interrupted_restack_is_reported_and_never_continued() {
     std::fs::write(store.dir.join("0-broken.json"), b"{").unwrap();
     records(repo.path()).expect_err("an unreadable record is not an empty list");
 }
+
+#[test]
+fn a_record_id_is_one_file_name() {
+    let repo = Repo::new();
+    let child_tip = repo.child("feat/child", "feat/parent");
+    let fork = repo.tip("feat/parent");
+    let store = Store::open(repo.path()).unwrap();
+
+    let other_dir = tempfile::tempdir().unwrap();
+    let absolute = other_dir.path().join("beside");
+    let absolute_str = absolute.to_string_lossy().into_owned();
+    let overlong = "a".repeat(MAX_RECORD_ID_LEN + 1);
+    std::fs::create_dir_all(&store.dir).unwrap();
+    let beside = store.dir.join("../kept.json");
+    std::fs::write(&beside, b"{}").unwrap();
+    store.remove("../kept");
+    assert!(beside.exists(), "Store::remove stays inside the store");
+    std::fs::remove_file(&beside).unwrap();
+
+    for bad_id in [
+        "../../beside",
+        "/tmp/beside",
+        absolute_str.as_str(),
+        "",
+        "dir/child",
+        "bad.id",
+        overlong.as_str(),
+    ] {
+        let bad_record = RestackRecord {
+            id: bad_id.to_string(),
+            created_at_ms: 1,
+            target_branch: "main".to_string(),
+            snapshot_ref: "refs/gitpulse/ops/1".to_string(),
+            finished: true,
+            undone: false,
+            by_hand: false,
+            undo_held: false,
+            undo_left: Vec::new(),
+            stack_before: Vec::new(),
+            interrupted: false,
+            steps: vec![PostLandRestackStep {
+                branch: "feat/child".to_string(),
+                onto: "main".to_string(),
+                fork_point: fork.clone(),
+                old_tip: child_tip.clone(),
+                new_tip: None,
+                status: RestackStatus::Suggested,
+                note: None,
+            }],
+        };
+        store
+            .write(&bad_record)
+            .expect_err(&format!("Store::write must reject id '{bad_id}'"));
+        store.remove(bad_id);
+        acknowledge(repo.path(), bad_id)
+            .expect_err(&format!("acknowledge must reject id '{bad_id}'"));
+        undo(repo.arg(), repo.path(), bad_id, &FREE)
+            .expect_err(&format!("undo must reject id '{bad_id}'"));
+    }
+
+    assert!(!store.dir.join("../../beside.json").exists());
+    assert!(!other_dir.path().join("beside.json").exists());
+}
+
+#[test]
+fn only_full_commit_ids_of_a_record_reach_git() {
+    let repo = Repo::new();
+    let old_tip = repo.child("feat/child", "feat/parent");
+    let fork = repo.tip("feat/parent");
+    let at = repo.worktree("feat/child");
+    let at = at.to_str().unwrap();
+
+    for (commit, between) in [
+        (old_tip.as_str(), (old_tip.as_str(), "HEAD")),
+        (old_tip.as_str(), ("HEAD", old_tip.as_str())),
+        ("HEAD", (old_tip.as_str(), old_tip.as_str())),
+    ] {
+        shows(at, commit, between).expect_err("a name is not a commit id");
+    }
+    staged_is(at, "HEAD").expect_err("a name is not a commit id");
+
+    // Nor is a record in the store read when one of its commits is not.
+    let store = Store::open(repo.path()).unwrap();
+    std::fs::create_dir_all(&store.dir).unwrap();
+    let stored = Stored {
+        record: RestackRecord {
+            id: "1700000000000-1".to_string(),
+            created_at_ms: 1_700_000_000_000,
+            target_branch: "main".to_string(),
+            snapshot_ref: "refs/gitpulse/ops/1".to_string(),
+            finished: true,
+            undone: false,
+            by_hand: false,
+            undo_held: false,
+            undo_left: Vec::new(),
+            stack_before: Vec::new(),
+            interrupted: false,
+            steps: vec![PostLandRestackStep {
+                branch: "feat/child".to_string(),
+                onto: "main".to_string(),
+                fork_point: fork,
+                old_tip,
+                new_tip: Some("HEAD".to_string()),
+                status: RestackStatus::Restacked,
+                note: None,
+            }],
+        },
+        stack_before: Vec::new(),
+        pid: std::process::id(),
+        pid_start_ns: None,
+        pid_identity: None,
+    };
+    std::fs::write(
+        store.dir.join(format!("{}.json", stored.record.id)),
+        serde_json::to_vec_pretty(&stored).unwrap(),
+    )
+    .unwrap();
+    let error = undo(repo.arg(), repo.path(), &stored.record.id, &FREE)
+        .expect_err("undo must not use the record");
+    assert!(
+        error.message().contains("cannot read"),
+        "{}",
+        error.message()
+    );
+}
+
+#[test]
+fn a_record_with_a_bad_field_is_neither_written_nor_read() {
+    let repo = Repo::new();
+    let old_tip = repo.child("feat/child", "feat/parent");
+    let fork = repo.tip("feat/parent");
+    let store = Store::open(repo.path()).unwrap();
+    std::fs::create_dir_all(&store.dir).unwrap();
+
+    let valid = RestackRecord {
+        id: "1700000000000-7".to_string(),
+        created_at_ms: 1_700_000_000_000,
+        target_branch: "main".to_string(),
+        snapshot_ref: "refs/gitpulse/ops/7".to_string(),
+        finished: true,
+        undone: false,
+        by_hand: true,
+        undo_held: false,
+        undo_left: Vec::new(),
+        stack_before: vec![StackBefore {
+            branch: "feat/child".to_string(),
+            parent: "feat/parent".to_string(),
+            base: Some(fork.clone()),
+            one_of_several: false,
+        }],
+        interrupted: false,
+        steps: vec![PostLandRestackStep {
+            branch: "feat/child".to_string(),
+            onto: "main".to_string(),
+            fork_point: fork.clone(),
+            old_tip: old_tip.clone(),
+            new_tip: Some(old_tip.clone()),
+            status: RestackStatus::Restacked,
+            note: None,
+        }],
+    };
+    store.write(&valid).expect("valid record must write");
+    assert_eq!(store.read_all().unwrap().len(), 1);
+
+    // Mismatched file stem on disk must be rejected by read_record.
+    let wrong_stem = store.dir.join("1700000000000-999.json");
+    std::fs::copy(store.dir.join(format!("{}.json", valid.id)), &wrong_stem).unwrap();
+    read_record(&wrong_stem).expect_err("read_record must reject file stem mismatch");
+    std::fs::remove_file(&wrong_stem).unwrap();
+
+    // Mutate each validated field into an invalid value and assert both Store::write and read_record reject it.
+    let cases: Vec<(&str, RestackRecord)> = vec![
+        ("bad target_branch", {
+            let mut r = valid.clone();
+            r.target_branch = "-main".to_string();
+            r
+        }),
+        ("bad snapshot_ref prefix", {
+            let mut r = valid.clone();
+            r.snapshot_ref = "refs/heads/main".to_string();
+            r
+        }),
+        ("bad step.branch", {
+            let mut r = valid.clone();
+            r.steps[0].branch = "refs/heads/feat/child".to_string();
+            r
+        }),
+        ("bad step.onto", {
+            let mut r = valid.clone();
+            r.steps[0].onto = "../main".to_string();
+            r
+        }),
+        ("short step.fork_point", {
+            let mut r = valid.clone();
+            r.steps[0].fork_point = "abcdef12".to_string();
+            r
+        }),
+        ("short step.old_tip", {
+            let mut r = valid.clone();
+            r.steps[0].old_tip = "HEAD".to_string();
+            r
+        }),
+        ("short step.new_tip", {
+            let mut r = valid.clone();
+            r.steps[0].new_tip = Some("deadbeef".to_string());
+            r
+        }),
+        ("bad stack_before.branch", {
+            let mut r = valid.clone();
+            r.stack_before[0].branch = "-name".to_string();
+            r
+        }),
+        ("bad stack_before.parent", {
+            let mut r = valid.clone();
+            r.stack_before[0].parent = "refs/gitpulse/ops/1".to_string();
+            r
+        }),
+        ("short stack_before.base", {
+            let mut r = valid.clone();
+            r.stack_before[0].base = Some("1234567".to_string());
+            r
+        }),
+    ];
+
+    for (label, bad) in cases {
+        store
+            .write(&bad)
+            .expect_err(&format!("Store::write must reject {label}"));
+        let raw_path = store.dir.join(format!("{}.json", bad.id));
+        let stored = Stored {
+            record: bad.clone(),
+            stack_before: bad.stack_before.clone(),
+            pid: std::process::id(),
+            pid_start_ns: None,
+            pid_identity: None,
+        };
+        std::fs::write(&raw_path, serde_json::to_vec(&stored).unwrap()).unwrap();
+        read_record(&raw_path).expect_err(&format!("read_record must reject {label}"));
+    }
+}
