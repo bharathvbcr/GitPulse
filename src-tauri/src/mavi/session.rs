@@ -2550,6 +2550,10 @@ impl Session {
     /// then kills the group if it is still there after [`STOP_GRACE`].
     pub(crate) fn stop(self: &Arc<Self>) {
         self.note_descendants();
+        // Before anything that can end the agent, so its exit is known as asked for.
+        if !self.has_exited() {
+            self.core.lock().unwrap_or_else(|p| p.into_inner()).stopped = true;
+        }
         self.stopped
             .store(true, std::sync::atomic::Ordering::Release);
         self.stdin.lock().unwrap_or_else(|p| p.into_inner()).take();
@@ -2567,7 +2571,6 @@ impl Session {
         if self.has_exited() {
             return;
         }
-        self.core.lock().unwrap_or_else(|p| p.into_inner()).stopped = true;
         if self.has_backend_ctrl() {
             return;
         }
@@ -5127,8 +5130,40 @@ read change; echo 'Connection reset by peer' >&2; exit 255"#,
         session.stop();
     }
 
+    /// The agent can end as soon as its input closes: that is still the person's
+    /// stop.
+    #[cfg(unix)]
+    #[test]
+    fn an_agent_that_ends_while_it_is_being_stopped_was_stopped() {
+        let dir = tempfile::tempdir().unwrap();
+        let (session, _seen) = flapping(
+            dir.path(),
+            "read a; read hold",
+            "exit 1",
+            Duration::from_millis(10),
+        );
+        session.set_remote_end(Box::new(|_| Ok(())));
+        session.begin_turn(None, None, None).unwrap();
+        // Holds the stop just after it closed the agent's input.
+        let held = session.remote_end.lock().unwrap();
+        let stopping = {
+            let session = Arc::clone(&session);
+            std::thread::spawn(move || session.stop())
+        };
+        let ended = crate::test_support::wait_until(Duration::from_secs(10), || {
+            session.summary().phase == MaviPhase::Ended
+        });
+        let summary = session.summary();
+        drop(held);
+        stopping.join().unwrap();
+        assert!(ended);
+        assert!(summary.exit_ok);
+        assert_eq!(summary.last_turn.as_deref(), Some("interrupted"));
+    }
+
     /// Ending the local ssh is not ending the agent on the host. A stop asks
-    /// the host once, and says so when it could not be confirmed there.
+    /// the host once while a request is under way, and again only if the host
+    /// did not confirm; it says so when it could not be confirmed there.
     #[cfg(unix)]
     #[test]
     fn a_stop_the_host_does_not_confirm_is_not_shown_as_a_clean_end() {
@@ -5147,32 +5182,41 @@ read change; echo 'Connection reset by peer' >&2; exit 255"#,
                 Duration::from_millis(10),
             );
             let asked = Arc::new(AtomicUsize::new(0));
-            // The host answers after both stops: once it has refused, a further
-            // stop is right to ask again.
-            let (stopped_twice, both_stops) = std::sync::mpsc::channel::<()>();
+            let (release, gate) = std::sync::mpsc::channel::<()>();
+            let gate = Mutex::new(gate);
             session.set_remote_end({
                 let asked = Arc::clone(&asked);
                 let answer = answer.clone();
-                let both_stops = Mutex::new(both_stops);
                 Box::new(move |_| {
                     asked.fetch_add(1, Ordering::SeqCst);
-                    let _ = both_stops
-                        .lock()
-                        .unwrap()
-                        .recv_timeout(Duration::from_secs(10));
+                    // The host answers once the sender is dropped.
+                    let _ = gate.lock().unwrap_or_else(|p| p.into_inner()).recv();
                     answer.clone()
                 })
             });
             if sent {
-                session.send("work").unwrap();
+                session.begin_turn(None, None, None).unwrap(); // no real ssh
             }
             session.stop();
             session.stop();
-            stopped_twice.send(()).unwrap();
+            // The exit is processed too, so nobody is left to ask while the
+            // host is silent.
             assert!(crate::test_support::wait_until(
                 Duration::from_secs(10),
-                || asked.load(Ordering::SeqCst) == 1
+                || asked.load(Ordering::SeqCst) >= 1 && session.at_work.load(Ordering::SeqCst) == 0
             ));
+            drop(release);
+            // Nobody holds the call but the session: no request is under way.
+            let settled = || {
+                let held = session.remote_end.lock().unwrap();
+                let held = held.as_ref().unwrap();
+                !held.asking && Arc::strong_count(&held.call) == 1
+            };
+            assert!(crate::test_support::wait_until(
+                Duration::from_secs(10),
+                settled
+            ));
+            assert_eq!(asked.load(Ordering::SeqCst), 1);
             if warned {
                 wait_for(&seen, |s| {
                     s.last()
@@ -5187,12 +5231,19 @@ read change; echo 'Connection reset by peer' >&2; exit 255"#,
                     "{lines:?}"
                 );
             } else {
-                std::thread::sleep(Duration::from_millis(200));
                 assert!(!saw(&seen, "mavi_notice"));
                 assert!(session.summary().exit_ok);
             }
             assert_eq!(session.summary().phase, MaviPhase::Ended);
-            assert_eq!(asked.load(Ordering::SeqCst), 1);
+            session.stop();
+            assert!(crate::test_support::wait_until(
+                Duration::from_secs(10),
+                settled
+            ));
+            assert_eq!(
+                asked.load(Ordering::SeqCst),
+                if answer.is_ok() { 1 } else { 2 }
+            );
         }
     }
 

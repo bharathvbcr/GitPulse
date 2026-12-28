@@ -18,6 +18,7 @@ import {
   MAX_PARTIAL_LINE_CHARS,
   type HydrationTerminal,
 } from "./endedHydration";
+import { boundRepeats, repeatLimit } from "./repeatBound";
 import type { FoundTranscript, SavedTranscript, TranscriptReadOptions } from "./savedTranscript";
 import { createScrollbackSnapshots } from "./scrollbackSnapshot";
 
@@ -39,6 +40,7 @@ const { Terminal } = require("@xterm/xterm") as {
     writeln(data: string, callback?: () => void): void;
     dispose(): void;
     onData(listener: (data: string) => void): unknown;
+    onScroll(listener: () => void): unknown;
     registerMarker(offset?: number): { readonly isDisposed: boolean; readonly line: number } | undefined;
     parser: { registerOscHandler(ident: number, handler: (payload: string) => boolean): unknown };
   };
@@ -275,6 +277,33 @@ describe("endedHydration", () => {
       expect(spyTerm.reset).not.toHaveBeenCalled();
       expect(spyTerm.write).not.toHaveBeenCalled();
       expect(spyTerm.writeln).not.toHaveBeenCalled();
+    } finally {
+      term.dispose();
+    }
+  });
+
+  // The bound stands on the terminal and not on the live output, which a replay does not come through (#2411).
+  it.each(["transcript", "snapshot", "tail"] as const)("replays a %s that repeats a character 99999 times within the bound", async (kind) => {
+    const term = new Terminal({ cols: 80, rows: 24, scrollback: 5000, allowProposedApi: true });
+    const flood = "漢\u001b[99999b".repeat(3), tabId = `tab-flood-${kind}`;
+    const snapshots = { take: () => kind === "snapshot" ? flood : null, forget: vi.fn() };
+    const hydrator = createEndedHydrator({
+      snapshots,
+      readTranscript: async () => kind === "transcript" ? foundTranscript(flood) : { kind: "missing" },
+      getEndedTail: () => flood,
+    });
+    try {
+      expect(boundRepeats(term as unknown as Parameters<typeof boundRepeats>[0])).toBe(true);
+      let scrolls = 0;
+      term.onScroll(() => { scrolls += 1; });
+      const result = await hydrator.restore({
+        tabId, term, sessionId: "term-flood", runId: null, exitBanner: formatSessionClosedBanner("exit 0"), isActive: () => true,
+      });
+      await flushTerm(term);
+      expect(result).toEqual({ kind });
+      // Each is a row printed: 7476 without the bound.
+      expect(scrolls).toBeLessThanOrEqual((3 * (1 + repeatLimit(80, 24))) / 40);
+      expect(retainedOutput(term)).toContain("[session closed — exit 0]");
     } finally {
       term.dispose();
     }

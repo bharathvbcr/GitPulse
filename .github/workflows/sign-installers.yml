@@ -11,19 +11,64 @@
 # Both, and the OS signing jobs here, read their keys ONLY as
 # secrets of the `release-signing` ENVIRONMENT, never as repository secrets:
 # any workflow on any branch can read a repository secret, but a job in an
-# environment runs only where the environment's deployment rules allow (main
-# and the v* / nightly-* refs, set by the owner in repository settings; a
-# workflow cannot set that). So there is no `secrets:` mapping in this
-# workflow's call and none in its callers; see docs/RELEASE_CHANNELS.md for the
-# owner's checklist. The token is read-only: the build matrix has no secret in
-# reach and the publish jobs have a write token but no key, so no one job can
-# both sign and rewrite a release. The key reaches the CLI through the
-# environment only. Losing the updater key strands every installed app, since
-# each trusts only the public key in its own config.
+# environment runs only where the environment's deployment rules allow (only v*
+# tags, set by the owner in repository settings; a workflow cannot set that).
+# nightly.yml cannot sign until the owner decides otherwise: it only runs on
+# main, and the environment admits only v* tags. main is never added as a
+# routine step. GitHub hands an environment secret to a called workflow only
+# when the caller passes that name, and an unpassed one is empty, with no error.
+# So release.yml's and nightly.yml's `sign` jobs pass each name read here, one
+# by one and never `inherit`, which would hand over every repository secret as
+# well. The value comes from the environment, in the job that declares it.
+# `required: true` below only makes a caller pass the name: GitHub does not
+# check that it has a value, so the signing steps refuse a run that lacks a
+# value it cannot do without. See docs/RELEASE_CHANNELS.md for the owner's
+# checklist. The token is read-only: the build matrix has no secret in reach and
+# the publish jobs have a write token but no key, so no one job can both sign
+# and rewrite a release. The key reaches the CLI through the environment only.
+# Losing the updater key strands every installed app, since each trusts only the
+# public key in its own config.
 name: Sign Installers
 
 on:
   workflow_call:
+    secrets:
+      APPLE_CERTIFICATE:
+        required: true
+      APPLE_CERTIFICATE_PASSWORD:
+        required: true
+      APPLE_SIGNING_IDENTITY:
+        required: true
+      APPLE_INSTALLER_IDENTITY:
+        required: true
+      APPLE_INSTALLER_CERTIFICATE:
+        required: true
+      APPLE_INSTALLER_CERTIFICATE_PASSWORD:
+        required: true
+      APPLE_API_KEY:
+        required: true
+      APPLE_API_KEY_ID:
+        required: true
+      APPLE_API_ISSUER:
+        required: true
+      APPLE_ID:
+        required: true
+      APPLE_PASSWORD:
+        required: true
+      APPLE_TEAM_ID:
+        required: true
+      WINDOWS_SIGNING_CERT_BASE64:
+        required: true
+      WINDOWS_SIGNING_CERT_PASSWORD:
+        required: true
+      GPG_PRIVATE_KEY:
+        required: true
+      GPG_PASSPHRASE:
+        required: true
+      TAURI_SIGNING_PRIVATE_KEY:
+        required: true
+      TAURI_SIGNING_PRIVATE_KEY_PASSWORD:
+        required: true
     outputs:
       windows_authenticode:
         description: 'Windows signing mode resolved from the release-signing environment variable WINDOWS_AUTHENTICODE: empty (installers Authenticode-signed and verified) or "unsigned" (declared unsigned and verified to carry no signature).'
@@ -41,6 +86,11 @@ on:
         description: 'Release tag (its annotation lines, Waylode-Min-Supported and Waylode-Critical, go into the signed metadata)'
         required: true
         type: string
+      retention-days:
+        description: 'Days the signed artifacts are kept; a later "Re-run failed jobs" downloads them again'
+        required: false
+        type: number
+        default: 1
 
 permissions:
   contents: read
@@ -49,7 +99,8 @@ jobs:
   sign-macos:
     name: Sign & Notarize macOS Installers
     runs-on: macos-latest
-    timeout-minutes: 30
+    # Three notarizations of up to 30 minutes each (NOTARY_WAIT), and the signing around them.
+    timeout-minutes: 120
     environment: release-signing
     permissions:
       contents: read
@@ -146,12 +197,27 @@ jobs:
           fi
 
           # One notarytool invocation for every artifact, whichever credentials are in use.
+          # Each wait has its own limit (three artifacts, inside the job's timeout), and
+          # only a reported "Accepted" passes: the exit status alone does not say so.
+          NOTARY_WAIT=30m
           notarize() {
+            local name="${1##*/}" result status code=0
             if [ "$NOTARY_MODE" = "api" ]; then
-              xcrun notarytool submit "$1" --key "$API_KEY_PATH" --key-id "$APPLE_API_KEY_ID" --issuer "$APPLE_API_ISSUER" --wait
+              result=$(xcrun notarytool submit "$1" --key "$API_KEY_PATH" --key-id "$APPLE_API_KEY_ID" --issuer "$APPLE_API_ISSUER" --wait --timeout "$NOTARY_WAIT" --output-format json) || code=$?
             else
-              xcrun notarytool submit "$1" --apple-id "$APPLE_ID" --password "$APPLE_PASSWORD" --team-id "$APPLE_TEAM_ID" --wait
+              result=$(xcrun notarytool submit "$1" --apple-id "$APPLE_ID" --password "$APPLE_PASSWORD" --team-id "$APPLE_TEAM_ID" --wait --timeout "$NOTARY_WAIT" --output-format json) || code=$?
             fi
+            printf '%s\n' "$result"
+            status=$(printf '%s' "$result" | node -p 'JSON.parse(require("fs").readFileSync(0, "utf8")).status' 2>/dev/null) || status=""
+            case "$status" in
+              Accepted) if [ "$code" -eq 0 ]; then return 0; fi ;;
+              Invalid | Rejected)
+                echo "::error::Apple did not accept $name for notarization (status $status). Read why with: xcrun notarytool log <submission id above>"
+                return 1
+                ;;
+            esac
+            echo "::error::No notarization verdict for $name (status '${status:-unknown}', notarytool exit $code): the request failed or the $NOTARY_WAIT wait ran out. Apple may still be processing it; check: xcrun notarytool history"
+            return 1
           }
 
           printf '%s' "$APPLE_CERTIFICATE" | base64 --decode > "$CERT_P12"
@@ -178,7 +244,9 @@ jobs:
           fi
 
           # Sign nested helper binaries first, then the outer .app bundle with Hardened Runtime.
-          find "$APP_PATH/Contents/MacOS" -type f -perm +111 -print0 | while IFS= read -r -d '' bin; do
+          # The main program is left to the bundle's own signature: codesign takes it for the
+          # bundle and refuses while any helper beside it is still unsigned.
+          find "$APP_PATH/Contents/MacOS" -type f -perm +111 ! -name waylode -print0 | while IFS= read -r -d '' bin; do
             codesign --force --options runtime --timestamp --sign "$APPLE_SIGNING_IDENTITY" "$bin"
           done
           codesign --force --deep --options runtime --timestamp --sign "$APPLE_SIGNING_IDENTITY" "$APP_PATH"
@@ -189,7 +257,8 @@ jobs:
           ditto -c -k --keepParent "$APP_PATH" "$APP_ZIP"
           notarize "$APP_ZIP"
           xcrun stapler staple "$APP_PATH"
-          tar -czf "$OUT_DIR/$TAR_NAME" -C "$WORK_DIR" "Waylode.app"
+          # COPYFILE_DISABLE keeps ._ (AppleDouble) entries out; unpacked as files they break the seal.
+          COPYFILE_DISABLE=1 tar -czf "$OUT_DIR/$TAR_NAME" -C "$WORK_DIR" "Waylode.app"
 
           # Build, sign, notarize, and staple the universal DMG.
           DMG_STAGING="$WORK_DIR/dmg-staging"
@@ -227,7 +296,7 @@ jobs:
           name: release-assets-signed-macos
           path: ${{ runner.temp }}/macos-signed/*
           if-no-files-found: error
-          retention-days: 1
+          retention-days: ${{ inputs.retention-days }}
 
   sign-windows:
     name: Sign Windows Installers (Authenticode)
@@ -344,7 +413,7 @@ jobs:
           name: release-assets-signed-windows
           path: ${{ runner.temp }}\windows-signed\*
           if-no-files-found: error
-          retention-days: 1
+          retention-days: ${{ inputs.retention-days }}
 
   sign:
     name: Sign Linux GPG & Updater Payloads
@@ -352,7 +421,7 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 15
     # The keys live in this environment's secrets and nowhere else. The owner
-    # restricts the environment to main and the v* / nightly-* refs.
+    # restricts the environment to v* tags.
     environment: release-signing
     permissions:
       contents: read
@@ -477,7 +546,7 @@ jobs:
             ${{ runner.temp }}/release-assets/Waylode_*_update-meta.json
             ${{ runner.temp }}/release-assets/*.asc
           if-no-files-found: error
-          retention-days: 1
+          retention-days: ${{ inputs.retention-days }}
 
       - name: Upload Signed OS Installers
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
@@ -485,4 +554,4 @@ jobs:
           name: release-signed-installers
           path: ${{ runner.temp }}/signed-installers/*
           if-no-files-found: error
-          retention-days: 1
+          retention-days: ${{ inputs.retention-days }}

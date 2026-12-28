@@ -40,3 +40,8 @@ slow-timeout = { period = "120s", terminate-after = 5 }
 
 [profile.ci.junit]
 path = "junit.xml"
+
+# What a start costs, in the log of every run and not only of a red one.
+[[profile.ci.overrides]]
+filter = "binary(process_spawn_timing)"
+success-output = "immediate"

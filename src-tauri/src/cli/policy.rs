@@ -4,7 +4,8 @@
 //! `waylode policy status` and `waylode policy check`: what an organization's
 //! managed files decide on this machine, and whether a policy file is valid
 //! before it is rolled out. `waylode policy console` serves the page to write one.
-//! All are local and change nothing.
+//! `waylode policy install` puts one in place. All are local, and only `install`
+//! changes anything.
 
 use crate::enterprise_policy::{
     check_policy,
@@ -22,6 +23,7 @@ use std::path::{Path, PathBuf};
 pub enum PolicyCommand {
     Status { json: bool },
     Check { file: PathBuf, json: bool },
+    Install { file: PathBuf },
     Console,
     Help,
 }
@@ -32,6 +34,7 @@ waylode policy — Show and check the organization policy (policy.json)
 USAGE:
     waylode policy status [--json]
     waylode policy check <file> [--json]
+    waylode policy install <file>
     waylode policy console
 
 SUBCOMMANDS:
@@ -39,6 +42,9 @@ SUBCOMMANDS:
                      policy entry that is not in force
     check <file>     Validate a policy file before installing it. File ownership is
                      not checked, since the file is not installed yet
+    install <file>   Check a policy file and install it on this machine. Run it as an
+                     administrator, or with sudo. One that would be rejected is
+                     not installed, and a folder that others can change is refused
     console          Serve a page on this machine to write a policy file in a
                      browser. It changes nothing, and stops when unused
 
@@ -47,9 +53,10 @@ OPTIONS:
     -h, --help       Print this help message
 
 EXIT STATUS:
-    0  no policy or isolation floor, or all of it is in force
-    1  the policy is rejected, part of it is not in force, or the isolation
-       floor cannot be verified
+    0  no policy or isolation floor, or all of it is in force (after `install`:
+       of what was installed)
+    1  the policy is rejected or ignored, part of it is not in force, or the
+       isolation floor is ignored or cannot be verified, or nothing was installed
     2  wrong arguments
 
 SETTINGS A POLICY CAN LOCK (locked_tool_config):
@@ -75,15 +82,30 @@ pub fn parse(args: &[OsString]) -> Result<PolicyCommand, String> {
         [sub] if *sub == "console" => {
             Err("`--json` does not apply to `waylode policy console`".into())
         }
-        [sub] if *sub == "check" => Err("`waylode policy check` requires a <file>".into()),
+        [sub] if *sub == "check" || *sub == "install" => Err(format!(
+            "`waylode policy {}` requires a <file>",
+            sub.to_string_lossy()
+        )),
+        [sub, _] if *sub == "install" && json => {
+            Err("`--json` does not apply to `waylode policy install`".into())
+        }
+        [sub, file] if *sub == "install" => Ok(PolicyCommand::Install {
+            file: PathBuf::from(file),
+        }),
         [sub, file] if *sub == "check" => Ok(PolicyCommand::Check {
             file: PathBuf::from(file),
             json,
         }),
-        [sub, ..] if *sub == "status" || *sub == "check" || *sub == "console" => Err(format!(
-            "too many arguments for `waylode policy {}`",
-            sub.to_string_lossy()
-        )),
+        [sub, ..]
+            if ["status", "check", "install", "console"]
+                .iter()
+                .any(|s| *sub == *s) =>
+        {
+            Err(format!(
+                "too many arguments for `waylode policy {}`",
+                sub.to_string_lossy()
+            ))
+        }
         [sub, ..] => Err(format!(
             "unknown subcommand `{}` for `waylode policy`",
             sub.to_string_lossy()
@@ -239,6 +261,18 @@ pub fn run(command: PolicyCommand) -> i32 {
             emit(&check, json, render_check);
             check.ok
         }
+        PolicyCommand::Install { file } => match crate::enterprise_install::install(&file) {
+            Ok(installed) => {
+                let mut out = format!("Installed {}\n", installed.path.display());
+                push_list(&mut out, "NOT in force", installed.problems.iter().cloned());
+                let _ = std::io::stdout().lock().write_all(out.as_bytes());
+                installed.problems.is_empty()
+            }
+            Err(error) => {
+                eprintln!("{error}");
+                false
+            }
+        },
     };
     i32::from(!ok)
 }
@@ -265,6 +299,12 @@ mod tests {
             })
         );
         assert_eq!(parsed(&["console"]), Ok(PolicyCommand::Console));
+        assert_eq!(
+            parsed(&["install", "p.json"]),
+            Ok(PolicyCommand::Install {
+                file: "p.json".into()
+            })
+        );
         assert_eq!(parsed(&[]), Ok(PolicyCommand::Help));
         for bad in [
             &["check"][..],
@@ -273,6 +313,9 @@ mod tests {
             &["console", "extra"],
             &["console", "--json"],
             &["status", "--yaml"],
+            &["install"],
+            &["install", "a", "b"],
+            &["install", "p.json", "--json"],
         ] {
             assert!(parsed(bad).is_err(), "{bad:?}");
         }

@@ -623,10 +623,20 @@ pub(super) fn next_poll_backoff(current: Duration) -> Duration {
     current.saturating_mul(2).min(POLL_BACKOFF_MAX)
 }
 
+/// The step the poll loop starts at: [`POLL_BACKOFF_START`], or the one a
+/// test set for this thread (`with_first_poll_step`).
+fn first_poll_step() -> Duration {
+    #[cfg(test)]
+    if let Some(step) = FIRST_POLL_STEP.get() {
+        return step;
+    }
+    POLL_BACKOFF_START
+}
+
 /// Waits up to `limit` for `child` to exit, returning as soon as it has.
 ///
 /// The poll loop's Windows wait. Unix waits on the child's pipes, which close
-/// when it exits; Windows drains them on threads, and a plain sleep there
+/// as it exits, and starts its ramp again when they do; Windows drains them on threads, and a plain sleep there
 /// slept out its whole backoff step after the child had gone. With the ramp
 /// doubling each step, a command that exits just after one poll was seen a
 /// whole step later: up to the command's own run time again (CI run
@@ -1276,10 +1286,31 @@ thread_local! {
     #[cfg(test)]
     static SPAWN_LABELS: std::cell::RefCell<Vec<String>> =
         const { std::cell::RefCell::new(Vec::new()) };
+    /// Each wait the poll loop asked for on this thread: whether a pipe was
+    /// still open, and the backoff step, for [`poll_waits_during`].
+    #[cfg(all(test, unix))]
+    static POLL_WAITS: std::cell::RefCell<Vec<(bool, Duration)>> =
+        const { std::cell::RefCell::new(Vec::new()) };
     /// Fails only the spawns on this thread whose arguments include this one.
     #[cfg(test)]
     static FORCED_FAILURE_ARG: std::cell::RefCell<Option<String>> =
         const { std::cell::RefCell::new(None) };
+    /// The first step of the poll loop, for [`with_first_poll_step`].
+    #[cfg(test)]
+    static FIRST_POLL_STEP: Cell<Option<Duration>> = const { Cell::new(None) };
+}
+
+/// Every run on this thread inside `body` starts its poll loop at `step`
+/// instead of [`POLL_BACKOFF_START`]. With a step far longer than the child
+/// lives, a loop that sleeps its step out and one that wakes at the exit are
+/// told apart by the step, not by milliseconds. Later steps are the normal
+/// ones: [`next_poll_backoff`] caps them.
+#[cfg(test)]
+pub(super) fn with_first_poll_step<T>(step: Duration, body: impl FnOnce() -> T) -> T {
+    let _restore = std::mem::DropGuard::new(FIRST_POLL_STEP.replace(Some(step)), |prev| {
+        FIRST_POLL_STEP.set(prev);
+    });
+    body()
 }
 
 /// Child processes on this thread that produced no answer at all: refused or
@@ -1472,6 +1503,17 @@ pub(crate) fn spawn_labels_during<R>(body: impl FnOnce() -> R) -> (R, Vec<String
     SPAWN_LABELS.with(|labels| labels.borrow_mut().clear());
     let result = body();
     let seen = SPAWN_LABELS.with(|labels| std::mem::take(&mut *labels.borrow_mut()));
+    (result, seen)
+}
+
+/// Runs `body` and returns every wait its poll loops asked for: whether a pipe
+/// was still open, and the backoff step. A loaded machine can change how many
+/// there are, not their sizes.
+#[cfg(all(test, unix))]
+pub(super) fn poll_waits_during<R>(body: impl FnOnce() -> R) -> (R, Vec<(bool, Duration)>) {
+    POLL_WAITS.with(|waits| waits.borrow_mut().clear());
+    let result = body();
+    let seen = POLL_WAITS.with(|waits| std::mem::take(&mut *waits.borrow_mut()));
     (result, seen)
 }
 
@@ -1902,7 +1944,9 @@ fn run_admitted_inner(
         }
     };
 
-    let mut backoff = POLL_BACKOFF_START;
+    let mut backoff = first_poll_step();
+    #[cfg(unix)]
+    let mut pipes_closed = false;
     let mut cursors = [0; 2];
     enum Halt {
         Exited(std::process::ExitStatus, bool),
@@ -1919,6 +1963,16 @@ fn run_admitted_inner(
         output.drain_ready();
         #[cfg(unix)]
         input.pump();
+        // The last pipe closes a moment before the child can be reaped, and
+        // from then on nothing can end a wait early. Start the ramp again, so
+        // a poll that lands in that moment does not sleep out a step grown
+        // over the whole run. Once per child: one that closes its output and
+        // keeps running climbs back to the ceiling.
+        #[cfg(unix)]
+        if !pipes_closed && output.at_eof() && input.is_closed() {
+            pipes_closed = true;
+            backoff = POLL_BACKOFF_START;
+        }
         output.observe(observer, &mut cursors);
         if observer.cancelled() {
             // Asked first: git removes its own `.git/index.lock` when asked and
@@ -1957,6 +2011,12 @@ fn run_admitted_inner(
                     .ok();
                     break Halt::Deadline(message);
                 }
+                #[cfg(all(test, unix))]
+                POLL_WAITS.with(|waits| {
+                    waits
+                        .borrow_mut()
+                        .push((!(output.at_eof() && input.is_closed()), backoff));
+                });
                 #[cfg(unix)]
                 if let Err(error) = output.wait_with_input(
                     backoff.min(deadline.saturating_duration_since(Instant::now())),
