@@ -97,7 +97,7 @@
   ] as const;
 
   const SCREEN_READER_OPTIONS: readonly { value: ScreenReaderMode; label: string; title: string }[] = [
-    { value: "auto", label: "Auto", title: "Follow the operating system screen reader state (e.g. macOS VoiceOver)" },
+    { value: "auto", label: "Auto", title: "Follow the operating system screen reader state" },
     { value: "on", label: "On", title: "Always enable screen reader mode, xterm accessibility tree, and accessible terminal command input" },
     { value: "off", label: "Off", title: "Keep screen reader mode off even if an OS screen reader is active" },
   ];
@@ -760,7 +760,7 @@
         onselect={(mode) => interfaceStore.setScreenReaderMode(mode)}
       />
       <p class="text-micro text-textMuted">
-        Auto detects macOS VoiceOver when running. When active, terminals switch to xterm's accessible row tree
+        Auto follows the operating system screen reader when detected. When active, terminals switch to xterm's accessible row tree
         and show an editable command input bar beside the terminal output, with a direct-input bypass for
         full-screen terminal programs.
       </p>

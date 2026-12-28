@@ -125,8 +125,7 @@ On speed, Waylode is behind. We measured it on Linux against Sublime Merge and l
 |  | Search the repository | ✅ | ✅ | ✅ | ✅ | ✅ | ? | ? | ? | ✅ |
 |  | Edit files | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ? | ✅ |
 |  | Serves its data over MCP | ✅ | ✅ | ? | ✅ | ? | ? | ? | ✅ | ◐ |
-| **Accessibility and keyboard** | Screen reader support | ◐ | ✅ | ? | ? | ? | ? | ? | ? | ✅ |
-|  | Rebind shortcuts | ◐† | ✅ | ✅ | ✅ | ✅ | ? | ✅ | ◐ | ✅ |
+| **Accessibility and keyboard** | Rebind shortcuts | ◐† | ✅ | ✅ | ✅ | ✅ | ? | ✅ | ◐ | ✅ |
 | **Platforms and moving in** | macOS | ◐ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ |
 |  | Windows | ❌ | ✅ | ✅ | ❌ | ✅ | ✅ | ✅ | ✅ | ✅ |
 |  | Linux | ❌ | ✅ | ✅ | ❌ | ✅ | ◐ | ◐ | ✅ | ✅ |
@@ -171,8 +170,7 @@ On speed, Waylode is behind. We measured it on Linux against Sublime Merge and l
 |  | Scroll frame rate | ◐ | ? | ? | ? | ✅ | ? | ✅ |
 |  | Status refresh | ◐ | ? | ? | ? | ✅ | ? | ◐ |
 |  | Memory | ◐ | ? | ? | ? | ◐ | ? | ✅ |
-| **Accessibility and keyboard** | Screen reader support | ◐ | ? | ? | ? | ? | ✅ | ? |
-|  | Rebind shortcuts | ◐† | ? | ◐ | ? | ✅ | ? | ✅ |
+| **Accessibility and keyboard** | Rebind shortcuts | ◐† | ? | ◐ | ? | ✅ | ? | ✅ |
 | **Platforms and moving in** | macOS | ◐ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ |
 |  | Windows | ❌ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ |
 |  | Linux | ❌ | ✅ | ❌ | ❌ | ✅ | ❌ | ✅ |
@@ -229,8 +227,7 @@ On speed, Waylode is behind. We measured it on Linux against Sublime Merge and l
 |  | Search the repository | ✅ | ✅ | ✅ |
 |  | Edit files | ✅ | ✅ | ✅ |
 |  | Serves its data over MCP | ✅ | ? | ? |
-| **Accessibility and keyboard** | Screen reader support | ◐ | ✅ | ✅ |
-|  | Rebind shortcuts | ◐† | ✅ | ✅ |
+| **Accessibility and keyboard** | Rebind shortcuts | ◐† | ✅ | ✅ |
 | **Platforms and moving in** | macOS | ◐ | ✅ | ✅ |
 |  | Windows | ❌ | ✅ | ✅ |
 |  | Linux | ❌ | ✅ | ✅ |

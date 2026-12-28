@@ -45,7 +45,7 @@ describe("CommitComposer", () => {
     // renders can't show a clash; assert the id is derived, not a literal.
     expect(source).toContain("const instanceId = $props.id();");
     expect(source).toContain("`${instanceId}-commit-message-keys`");
-    expect(source).toContain("aria-describedby={keysId}");
+    expect(source).toMatch(/aria-describedby=\{[^}]*keysId/);
     expect(source).toContain("<span id={keysId}");
     expect(source).not.toContain('id="commit-message-keys"');
     expect(source).not.toContain('aria-describedby="commit-message-keys"');

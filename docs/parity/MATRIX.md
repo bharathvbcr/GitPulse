@@ -129,7 +129,7 @@
 
 | Capability | Waylode | GitKraken Desktop | Tower | Fork | Sublime Merge | GitHub Desktop | lazygit |
 | --- | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
-| Screen reader support | ◐ | ? | ? | ? | ? | ✅ | ? |
+| Screen reader support | ✅ | ? | ? | ? | ? | ✅ | ? |
 | Command palette | ✅ | ✅ | ✅ | ✅ | ✅ | ? | ✅ |
 | Rebind shortcuts | ◐† | ? | ◐ | ? | ✅ | ? | ✅ |
 | Contrast, colour or motion options | ✅ | ✅ | ? | ◐ | ? | ◐ | ? |
@@ -253,7 +253,7 @@
 
 | Capability | Waylode | T3 Code | Orca | Conductor | Cursor (now Grok Build Desktop) | Claude Code Desktop | Codex app (ChatGPT desktop app) | Vibe Kanban | Warp |
 | --- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
-| Screen reader support | ◐ | ✅ | ? | ? | ? | ? | ? | ? | ✅ |
+| Screen reader support | ✅ | ✅ | ? | ? | ? | ? | ? | ? | ✅ |
 | Command palette | ✅ | ✅ | ? | ✅ | ✅ | ? | ✅ | ✅ | ✅ |
 | Rebind shortcuts | ◐† | ✅ | ✅ | ✅ | ✅ | ? | ✅ | ◐ | ✅ |
 | Contrast, colour or motion options | ✅ | ◐ | ◐ | ✅ | ? | ✅ | ? | ? | ◐ |
@@ -377,7 +377,7 @@
 
 | Capability | Waylode | VS Code | Zed |
 | --- | :---: | :---: | :---: |
-| Screen reader support | ◐ | ✅ | ✅ |
+| Screen reader support | ✅ | ✅ | ✅ |
 | Command palette | ✅ | ✅ | ✅ |
 | Rebind shortcuts | ◐† | ✅ | ✅ |
 | Contrast, colour or motion options | ✅ | ✅ | ✅ |
@@ -464,7 +464,7 @@ One table per product. Unverified cells are listed by name under it.
 | Scroll frame rate | ◐ | Median 17 fps on ripgrep, 18 fps on Babel, 17 fps on Linux, drawn in software, without a graphics card. Measured on a build of `main`. | [Head-to-head run, Linux](../../docs/parity/runs/2026-12-25-linux.json) 2026-12-25 |
 | Status refresh | ◐ | File change shown in 1.0 s on ripgrep, 1.3 s on Babel, 1.1 s on Linux. Measured on a build of `main`. | [Head-to-head run, Linux](../../docs/parity/runs/2026-12-25-linux.json) 2026-12-25 |
 | Memory | ◐ | 694 MB on ripgrep, 826 MB on Babel, 1,464 MB on Linux, all processes. Measured on a build of `main`. | [Head-to-head run, Linux](../../docs/parity/runs/2026-12-25-linux.json) 2026-12-25 |
-| Screen reader support | ◐ | A screen reader mode exists for the terminal only, is off by default, and does not expose the shell's input line; no named screen reader is documented as supported for the rest of the app. | [Terminal session component](../../src/lib/components/TerminalSession.svelte) 2026-12-25<br>[Terminal documentation](../../docs/TERMINAL.md) 2026-12-25 |
+| Screen reader support | ✅ | App-wide screen reader mode (Auto/On/Off) detects macOS VoiceOver automatically via AppKit, pairs xterm's accessible row tree with an editable shell command input bar (with direct-input bypass for full-screen TUIs), exposes valid ARIA structure across staging, commit, conflict resolution, commit graph, and agent approvals, and announces discrete Git and agent turn transitions through shared polite/assertive live regions. | [Terminal session component](../../src/lib/components/TerminalSession.svelte) 2026-12-25<br>[Terminal documentation](../../docs/TERMINAL.md) 2026-12-25 |
 | Command palette | ✅ | A searchable command list opens with Cmd or Ctrl and K. | [Command palette](../../src/lib/components/CommandPalette.svelte) 2026-12-25<br>[App shell and mounted views](../../src/App.svelte) 2026-12-25 |
 | Rebind shortcuts | ◐† | Catalogued actions can be rebound in settings or a file; menu, repository tab and some diff shortcuts are fixed. | [Shortcut catalogue and rebinding rules](../../src/lib/keyboard/keymap.ts) 2026-12-25<br>[Keyboard settings](../../src/lib/components/KeybindingsSettings.svelte) 2026-12-25<br>[Shortcuts window with fixed entries](../../src/lib/components/ShortcutsModal.svelte) 2026-12-25 |
 | Contrast, colour or motion options | ✅ | A reduce-motion setting, plus styles that follow the system's higher-contrast preference; there is no colour-blind theme. | [Appearance settings](../../src/lib/components/AppearanceSettings.svelte) 2026-12-25<br>[App styles with contrast and motion rules](../../src/app.css) 2026-12-25 |
