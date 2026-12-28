@@ -26,7 +26,17 @@ use std::time::{Duration, Instant};
 const VERSION: u32 = 2;
 /// The oldest policy version this build still reads (and migrates).
 const OLDEST_READABLE_VERSION: u64 = 1;
+/// The most `Cleaner::update` writes. It drops the oldest finished runs to
+/// stay under it.
 const MAX_STATE_BYTES: u64 = 1024 * 1024;
+/// The most `Cleaner::read` takes from the cleaner's own file. A file above
+/// [`MAX_STATE_BYTES`] still opens, so the settings in it are kept and the next
+/// change writes it back under that limit. A full history (20 runs of
+/// [`MAX_RUN_ITEMS`] rows and [`MAX_RUN_ISSUES`] issues) comes to about 2 MiB
+/// at the usual message lengths; twice that leaves room for longer ones, and
+/// anything larger is refused unread. An earlier build's file keeps the lower
+/// limit.
+const MAX_OWN_STATE_READ_BYTES: u64 = 4 * MAX_STATE_BYTES;
 /// Pauses before asking a shed check again within one run.
 #[cfg(not(test))]
 const DEFERRAL_BACKOFF: [Duration; 3] = [
@@ -1083,14 +1093,16 @@ impl Cleaner {
                 return Ok(Saved::default());
             }
             Err(e) => return Err(e.to_string().into()),
-            Ok(m) if !m.is_file() || m.len() > MAX_STATE_BYTES => {
+            Ok(m) if !m.is_file() || m.len() > MAX_OWN_STATE_READ_BYTES => {
                 return Err("Cleaner state is not a bounded regular file".into());
             }
             Ok(_) => {}
         }
         tree::no_symlinks(&path)?;
-        parse_saved(&read_bounded(&path)?)
+        parse_saved(&read_bounded(&path, MAX_OWN_STATE_READ_BYTES)?)
     }
+    /// Applies `edit` to the saved state and writes it back within
+    /// [`MAX_STATE_BYTES`], with fewer finished runs when it needs the room.
     fn update<T>(
         &self,
         edit: impl FnOnce(&mut Saved) -> Result<T, CommandError>,
@@ -1098,10 +1110,7 @@ impl Cleaner {
         let _lock = self.lock("state.lock")?;
         let mut saved = self.read()?;
         let result = edit(&mut saved)?;
-        let bytes = serde_json::to_vec_pretty(&saved).map_err(|e| e.to_string())?;
-        if bytes.len() as u64 > MAX_STATE_BYTES {
-            return Err("Cleaner state exceeded its budget".into());
-        }
+        let bytes = encode_within_budget(&mut saved)?;
         devmap_query::write_atomic(&self.dir.join("state.json"), &bytes)
             .map_err(|e| e.to_string())?;
         Ok(result)
@@ -2607,15 +2616,42 @@ impl AgentPass<'_> {
     }
 }
 
-/// Reads `path` (already checked to be a regular file) up to the state budget.
-fn read_bounded(path: &Path) -> Result<Vec<u8>, CommandError> {
+/// Encodes `saved` for writing, dropping the oldest finished runs until it is
+/// within [`MAX_STATE_BYTES`]. The history is newest first. A run in progress,
+/// the newest finished run and everything outside the history always stay;
+/// when those alone are too large, nothing is written and the error says so.
+fn encode_within_budget(saved: &mut Saved) -> Result<Vec<u8>, CommandError> {
+    loop {
+        let bytes = serde_json::to_vec_pretty(&*saved).map_err(|e| e.to_string())?;
+        if bytes.len() as u64 <= MAX_STATE_BYTES {
+            return Ok(bytes);
+        }
+        let mut finished = saved
+            .history
+            .iter()
+            .enumerate()
+            .filter(|(_, run)| run.finished_at != 0)
+            .map(|(index, _)| index);
+        let (Some(_newest), Some(oldest)) = (finished.next(), finished.next_back()) else {
+            return Err(format!(
+                "Cleaner state was not saved: it is {} bytes without its older runs, and the limit is {MAX_STATE_BYTES}",
+                bytes.len()
+            )
+            .into());
+        };
+        saved.history.remove(oldest);
+    }
+}
+
+/// Reads `path` (already checked to be a regular file) up to `limit` bytes.
+fn read_bounded(path: &Path, limit: u64) -> Result<Vec<u8>, CommandError> {
     let mut bytes = vec![];
     File::open(path)
         .map_err(|e| e.to_string())?
-        .take(MAX_STATE_BYTES + 1)
+        .take(limit + 1)
         .read_to_end(&mut bytes)
         .map_err(|e| e.to_string())?;
-    if bytes.len() as u64 > MAX_STATE_BYTES {
+    if bytes.len() as u64 > limit {
         return Err("Cleaner state exceeded its budget".into());
     }
     Ok(bytes)
@@ -2685,7 +2721,7 @@ fn earlier_policy(dir: &Path) -> Result<Option<Saved>, CommandError> {
             Ok(_) => {}
         }
         tree::no_symlinks(&path)?;
-        parse_saved(&read_bounded(&path)?).map(Some)
+        parse_saved(&read_bounded(&path, MAX_STATE_BYTES)?).map(Some)
     };
     read().map_err(|error| {
         error.wrap(|error| {

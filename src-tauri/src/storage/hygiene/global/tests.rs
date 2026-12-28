@@ -2,7 +2,8 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
 use super::{
-    eligible_candidates, Cleaner, CleanerCandidate, CleanerConfig, CleanerRun, Saved, VERSION,
+    eligible_candidates, Cleaner, CleanerCandidate, CleanerConfig, CleanerItem, CleanerRun, Saved,
+    MAX_OWN_STATE_READ_BYTES, MAX_STATE_BYTES, VERSION,
 };
 #[cfg(unix)]
 use crate::procguard::LockedSpawn;
@@ -113,7 +114,8 @@ fn stale_settings_cannot_erase_another_windows_policy() {
 fn corrupt_future_and_oversized_state_never_enable_a_default_schedule() {
     let (_temp, cleaner, _root) = fixture();
     cleaner.ensure_dir().unwrap();
-    for bytes in [b"garbage".to_vec(), vec![b'x'; 1024 * 1024 + 1]] {
+    let oversized = usize::try_from(MAX_OWN_STATE_READ_BYTES).unwrap() + 1;
+    for bytes in [b"garbage".to_vec(), vec![b'x'; oversized]] {
         fs::write(cleaner.dir.join("state.json"), bytes).unwrap();
         assert!(cleaner.state().is_err());
     }
@@ -518,6 +520,172 @@ fn manual_runs_keep_bounded_history_and_never_enable_scheduling() {
         );
     }
     assert_eq!(cleaner.state().unwrap().history.len(), 20);
+}
+
+/// A run with `rows` rows, each with a message of `message` bytes.
+fn run_with_rows(id: &str, finished_at: u64, rows: usize, message: usize) -> CleanerRun {
+    let item = |i: usize| CleanerItem {
+        repo_path: "/code/repo".into(),
+        path: format!("/code/repo/.worktrees/lane-{i:02}"),
+        status: "skipped".into(),
+        message: "m".repeat(message),
+        bytes_before: 0,
+        bytes_after: None,
+    };
+    CleanerRun {
+        id: id.into(),
+        trigger: "scheduled".into(),
+        started_at: 1,
+        finished_at,
+        status: if finished_at == 0 {
+            "running"
+        } else {
+            "completed_with_skips"
+        }
+        .into(),
+        repositories: 1,
+        partial: false,
+        issues: vec![],
+        items: (0..rows).map(item).collect(),
+        unlisted: 0,
+        unexamined: 0,
+    }
+}
+/// Writes `saved` as it is, whatever its size, and returns that size.
+fn write_state(cleaner: &Cleaner, saved: &Saved) -> u64 {
+    cleaner.ensure_dir().unwrap();
+    let bytes = serde_json::to_vec_pretty(saved).unwrap();
+    fs::write(cleaner.dir.join("state.json"), &bytes).unwrap();
+    bytes.len() as u64
+}
+fn state_len(cleaner: &Cleaner) -> u64 {
+    fs::metadata(cleaner.dir.join("state.json")).unwrap().len()
+}
+fn run_ids(runs: &[CleanerRun]) -> Vec<&str> {
+    runs.iter().map(|r| r.id.as_str()).collect()
+}
+
+#[test]
+fn many_runs_with_long_rows_stay_under_the_state_limit_and_the_newest_stay() {
+    let (_temp, cleaner, root) = fixture();
+    let settings = cleaner.save(config(&cleaner, &root)).unwrap().config;
+    for n in 1..=30u64 {
+        cleaner
+            .update(|saved| {
+                saved
+                    .history
+                    .insert(0, run_with_rows(&format!("run-{n}"), n, 80, 600));
+                saved.history.truncate(20);
+                Ok(())
+            })
+            .unwrap_or_else(|e| panic!("run {n} is saved: {e:?}"));
+        assert!(state_len(&cleaner) <= MAX_STATE_BYTES, "after run {n}");
+    }
+    let saved = cleaner.read().unwrap();
+    let kept = saved.history.len() as u64;
+    assert!((2..20).contains(&kept), "the limit decided: {kept} runs");
+    let newest: Vec<String> = (0..kept).map(|i| format!("run-{}", 30 - i)).collect();
+    assert_eq!(run_ids(&saved.history), newest);
+    // Only what had to go went: one more run of this size would not fit.
+    assert!(state_len(&cleaner) + state_len(&cleaner) / kept > MAX_STATE_BYTES);
+    assert_eq!(saved.config, settings);
+}
+
+#[cfg(unix)]
+#[test]
+fn a_state_over_the_limit_opens_and_the_next_run_brings_it_back_under() {
+    let (_temp, cleaner, root) = fixture();
+    let mut wanted = config(&cleaner, &root);
+    wanted.retention_days = 45;
+    let settings = cleaner.save(wanted).unwrap().config;
+    let mut saved = cleaner.read().unwrap();
+    saved.history = (0..20u64)
+        .map(|i| run_with_rows(&format!("old-{i}"), 100 - i, 80, 600))
+        .collect();
+    assert!(write_state(&cleaner, &saved) > MAX_STATE_BYTES);
+
+    let opened = cleaner.state().unwrap();
+    assert_eq!(opened.config, settings);
+    assert_eq!(opened.history.len(), 20);
+
+    cleaner
+        .start(false, settings.revision, crate::storage::hygiene::now())
+        .unwrap();
+    let done = wait(&cleaner);
+    assert!(state_len(&cleaner) <= MAX_STATE_BYTES);
+    assert_eq!(done.history[0].status, "completed", "{:?}", done.history[0]);
+    let kept = done.history.len();
+    assert!((3..20).contains(&kept), "{kept} runs");
+    let newest: Vec<String> = (0..kept - 1).map(|i| format!("old-{i}")).collect();
+    assert_eq!(run_ids(&done.history[1..]), newest);
+    assert_eq!(done.config, settings);
+}
+
+#[test]
+fn making_room_keeps_a_running_run_and_the_newest_finished_one() {
+    let (_temp, cleaner, _root) = fixture();
+    // The unfinished run is last, where the oldest one is looked for.
+    let mut saved = Saved {
+        history: (0..18u64)
+            .map(|i| run_with_rows(&format!("old-{i}"), 100 - i, 80, 600))
+            .collect(),
+        ..Saved::default()
+    };
+    saved.history.push(run_with_rows("running", 0, 80, 600));
+    assert!(write_state(&cleaner, &saved) > MAX_STATE_BYTES);
+    cleaner.update(|_| Ok(())).unwrap();
+    let after = cleaner.read().unwrap();
+    assert!(state_len(&cleaner) <= MAX_STATE_BYTES);
+    let ids = run_ids(&after.history);
+    assert_eq!((ids[0], ids[ids.len() - 1]), ("old-0", "running"));
+    assert_eq!(after.history[ids.len() - 1].items.len(), 80);
+
+    // Nothing but those two is left to drop and they do not fit: the change is
+    // refused with the reason and the file stays as it was.
+    saved.history = vec![
+        run_with_rows("running", 0, 80, 7000),
+        run_with_rows("newest", 9, 80, 7000),
+    ];
+    assert!(write_state(&cleaner, &saved) > MAX_STATE_BYTES);
+    let before = fs::read(cleaner.dir.join("state.json")).unwrap();
+    let said = cleaner.update(|_| Ok(())).unwrap_err().into_message();
+    assert!(
+        said.contains("was not saved") && said.contains("the limit is 1048576"),
+        "{said}"
+    );
+    assert_eq!(
+        fs::read(cleaner.dir.join("state.json")).unwrap(),
+        before,
+        "the file is untouched"
+    );
+}
+
+/// The files are valid apart from their size, padded with trailing spaces.
+#[test]
+fn a_state_file_is_read_up_to_its_read_limit_and_no_further() {
+    let (_temp, cleaner, root) = fixture();
+    cleaner.ensure_dir().unwrap();
+    let padded = |len: u64| {
+        let mut bytes = legacy_state_bytes(u64::from(VERSION));
+        bytes.resize(usize::try_from(len).unwrap(), b' ');
+        bytes
+    };
+    let own = cleaner.dir.join("state.json");
+    fs::write(&own, padded(MAX_OWN_STATE_READ_BYTES)).unwrap();
+    assert_eq!(cleaner.read().unwrap().config.interval_hours, 6);
+    fs::write(&own, padded(MAX_OWN_STATE_READ_BYTES + 1)).unwrap();
+    assert!(cleaner.read().is_err());
+    assert!(cleaner.update(|_| Ok(())).is_err());
+    assert_eq!(state_len(&cleaner), MAX_OWN_STATE_READ_BYTES + 1);
+
+    // An earlier build's file is held to the limit every build writes within.
+    let earlier = root.join("GitPulse");
+    fs::create_dir_all(&earlier).unwrap();
+    let cleaner = Cleaner::with_earlier(root.join("fresh"), vec![earlier.clone()]);
+    fs::write(earlier.join("state.json"), padded(MAX_STATE_BYTES)).unwrap();
+    assert_eq!(cleaner.read().unwrap().config.interval_hours, 6);
+    fs::write(earlier.join("state.json"), padded(MAX_STATE_BYTES + 1)).unwrap();
+    assert!(cleaner.read().is_err());
 }
 
 #[cfg(unix)]
