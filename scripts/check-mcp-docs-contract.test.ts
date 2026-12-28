@@ -7,9 +7,11 @@ import path from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
 import {
   checkRelativeLinksInFile,
+  checkStaleResourceCounts,
   checkStaleToolCounts,
   checkToolCoverage,
   hasWholeToken,
+  loadResourceCounts,
   runMcpDocsContract,
 } from "./check-mcp-docs-contract.mjs";
 
@@ -36,6 +38,9 @@ describe("check-mcp-docs-contract", () => {
     expect(result.staleCounts).toEqual([]);
     expect(result.brokenLinks).toEqual([]);
     expect(result.ok).toBe(true);
+    expect(result.staleResourceCounts).toEqual([]);
+    expect(result.resources?.facets.length).toBeGreaterThan(0);
+    expect(result.resources?.serverDocs).toEqual(["manifest", "health"]);
     expect(result.counts.total).toBeGreaterThan(0);
     expect(result.counts.waylodeCount + result.counts.devmapCount).toBe(result.counts.total);
   });
@@ -114,6 +119,39 @@ describe("check-mcp-docs-contract", () => {
 
     expect(issues.length).toBeGreaterThanOrEqual(3);
     expect(issues.every((item) => item.line === 1)).toBe(true);
+  });
+
+  it("counts facets and server documents from resources.rs, and refuses a source it cannot read", () => {
+    const root = makeTempRepo();
+    const file = path.join(root, "resources.rs");
+    const facet = (name: string) => `    Facet {\n        name: "${name}",\n        title: "T",\n        description: "has a name: \\"decoy\\" in it",\n    },\n`;
+    writeFileSync(
+      file,
+      `struct Facet { name: &'static str }\nconst FACETS: &[Facet] = &[\n${facet("status")}${facet("peers")}];\nconst SERVER_DOCS: &[Facet] = &[\n${facet("manifest")}];\nconst AFTER: &[Facet] = &[\n${facet("not-counted")}];\n`,
+    );
+    expect(loadResourceCounts(file)).toEqual({ facets: ["status", "peers"], serverDocs: ["manifest"], total: 3 });
+    // A renamed table must fail the gate rather than count nothing.
+    writeFileSync(file, "const OTHER: &[Facet] = &[];\n");
+    expect(() => loadResourceCounts(file)).toThrow(/FACETS/);
+  });
+
+  it("flags a stale resource or facet count, across a wrapped line and in a do-not-say row", () => {
+    const root = makeTempRepo();
+    writeFileSync(
+      path.join(root, "README.md"),
+      [
+        "4 prompts and 12 `waylode://`",
+        "  resources (10 facets, a manifest and a health document).",
+        "| 77 or 87 MCP tools | 4 prompts, 12 resources (10 facets, a manifest and a health document) |",
+        "Now 17 resources (15 facets, a manifest and a health document).",
+        "The insights snapshot reports 7 facets ok.",
+      ].join("\n"),
+    );
+    const issues = checkStaleResourceCounts({ rootDir: root, trackedFiles: ["README.md"], total: 17, facetCount: 15 });
+    expect(issues.map((issue) => [issue.line, issue.expected])).toEqual([
+      [1, "17 resources (15 facets"],
+      [3, "17 resources (15 facets"],
+    ]);
   });
 
   it("checks relative links, skips fenced code blocks, and URL-decodes spaces", () => {

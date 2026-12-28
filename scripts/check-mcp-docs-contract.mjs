@@ -12,7 +12,8 @@
  *   2. Every canonical MCP tool is surfaced in at least one agent skill/instruction
  *      file (AGENTS.md, CLAUDE.md, .agents/**, .claude/**, .claude-plugin/**, plugins/**).
  *   3. No tracked documentation file states a stale total, waylode_*, or devmap_*
- *      tool count (while preserving historical v0.2.0-beta.1 66-tool gitpulse_* notes).
+ *      tool count (while preserving historical v0.2.0-beta.1 66-tool gitpulse_* notes),
+ *      or a stale resource or facet count (src-tauri/src/mcp/resources.rs).
  *   4. Every relative Markdown link across README.md, docs/**\/*.md, and wiki/**\/*.md
  *      resolves to an existing file (skipping fenced code blocks and inline code spans,
  *      and URL-decoding encoded spaces such as %20).
@@ -32,6 +33,8 @@ export const DEFAULT_SNAPSHOT_REL = path.join(
   "mcp",
   "tool_input_schemas.snapshot.json",
 );
+
+export const DEFAULT_RESOURCES_REL = path.join("src-tauri", "src", "mcp", "resources.rs");
 
 export const DEFAULT_USER_DOC_ENTRIES = ["README.md", "docs", "wiki"];
 
@@ -93,6 +96,30 @@ export function loadCanonicalTools(snapshotPath) {
     waylodeCount: waylodeTools.length,
     devmapCount: devmapTools.length,
   };
+}
+
+/**
+ * Read the advertised resources from the two tables in resources.rs: one URI
+ * template per facet, and the server documents that need no repository.
+ *
+ * Throws when a table is missing or empty: a renamed table must fail this gate,
+ * not count zero.
+ *
+ * @param {string} resourcesPath
+ */
+export function loadResourceCounts(resourcesPath) {
+  const source = readFileSync(resourcesPath, "utf8");
+  /** @param {string} table */
+  const names = (table) => {
+    const body = source.match(new RegExp(`^const ${table}: &\\[Facet\\] = &\\[\\n([\\s\\S]*?)^\\];`, "m"))?.[1] ?? "";
+    // `name:` at the start of its line: a description may quote one.
+    const found = [...body.matchAll(/^\s*name: "([^"]+)"/gm)].map((match) => match[1]);
+    if (found.length === 0) throw new Error(`no ${table} table found in ${resourcesPath}`);
+    return found;
+  };
+  const facets = names("FACETS");
+  const serverDocs = names("SERVER_DOCS");
+  return { facets, serverDocs, total: facets.length + serverDocs.length };
 }
 
 /**
@@ -388,11 +415,42 @@ export function checkStaleToolCounts({
 }
 
 /**
+ * Detect stale "<N> resources (<F> facets" counts in tracked documentation files.
+ *
+ * Matched over the whole text, because the phrase wraps across lines, and in every
+ * row: no published build is described with a count of its own, so there is no
+ * historical number to preserve.
+ *
+ * @param {{ rootDir: string, trackedFiles: string[], total: number, facetCount: number }} input
+ * @returns {Array<{ file: string, line: number, found: string, expected: string }>}
+ */
+export function checkStaleResourceCounts({ rootDir, trackedFiles, total, facetCount }) {
+  /** @type {Array<{ file: string, line: number, found: string, expected: string }>} */
+  const issues = [];
+  for (const relPath of trackedFiles) {
+    const absPath = path.join(rootDir, relPath);
+    if (!existsSync(absPath)) continue;
+    const text = maskFencedCodeLines(readFileSync(absPath, "utf8")).join("\n");
+    for (const m of text.matchAll(/\b(\d+)\s+(?:`?waylode:\/\/`?\s+)?resources\s+\((\d+)\s+facets\b/g)) {
+      if (Number(m[1]) === total && Number(m[2]) === facetCount) continue;
+      issues.push({
+        file: relPath,
+        line: text.slice(0, m.index).split("\n").length,
+        found: m[0].replace(/\s+/g, " "),
+        expected: `${total} resources (${facetCount} facets`,
+      });
+    }
+  }
+  return issues;
+}
+
+/**
  * Run the full MCP documentation & links contract check.
  */
 export function runMcpDocsContract({
   rootDir = DEFAULT_ROOT,
   snapshotPath = path.join(rootDir, DEFAULT_SNAPSHOT_REL),
+  resourcesPath = path.join(rootDir, DEFAULT_RESOURCES_REL),
   userDocEntries = DEFAULT_USER_DOC_ENTRIES,
   skillEntries = DEFAULT_SKILL_ENTRIES,
   countTrackedFiles = DEFAULT_COUNT_TRACKED_FILES,
@@ -421,6 +479,17 @@ export function runMcpDocsContract({
     devmapCount: counts.devmapCount,
   });
 
+  // Absent only in a synthetic fixture: the live-repository test pins that this ran.
+  const resources = existsSync(resourcesPath) ? loadResourceCounts(resourcesPath) : null;
+  const staleResourceCounts = resources
+    ? checkStaleResourceCounts({
+        rootDir,
+        trackedFiles: countTrackedFiles,
+        total: resources.total,
+        facetCount: resources.facets.length,
+      })
+    : [];
+
   const brokenLinks = [];
   for (const rec of userDocRecords) {
     brokenLinks.push(
@@ -436,6 +505,7 @@ export function runMcpDocsContract({
     missingInDocs.length === 0 &&
     missingInSkills.length === 0 &&
     staleCounts.length === 0 &&
+    staleResourceCounts.length === 0 &&
     brokenLinks.length === 0;
 
   return {
@@ -444,16 +514,22 @@ export function runMcpDocsContract({
     missingInDocs,
     missingInSkills,
     staleCounts,
+    resources,
+    staleResourceCounts,
     brokenLinks,
   };
 }
 
 function main() {
   const result = runMcpDocsContract();
+  if (!result.resources) {
+    console.error(`FAIL: ${DEFAULT_RESOURCES_REL} not found, so the resource counts were not checked.`);
+    process.exit(1);
+  }
 
   if (result.ok) {
     console.log(
-      `OK: ${result.counts.total} MCP tools (${result.counts.waylodeCount} waylode_* + ${result.counts.devmapCount} devmap_*) documented in docs & skills, 0 stale counts, 0 broken relative links.`,
+      `OK: ${result.counts.total} MCP tools (${result.counts.waylodeCount} waylode_* + ${result.counts.devmapCount} devmap_*) and ${result.resources.total} resources documented in docs & skills, 0 stale counts, 0 broken relative links.`,
     );
     return;
   }
@@ -479,6 +555,15 @@ function main() {
   if (result.staleCounts.length > 0) {
     console.error(`FAIL: ${result.staleCounts.length} stale MCP tool count(s) found:`);
     for (const item of result.staleCounts) {
+      console.error(
+        `  - ${item.file}:${item.line} found "${item.found}" (expected "${item.expected}")`,
+      );
+    }
+  }
+
+  if (result.staleResourceCounts.length > 0) {
+    console.error(`FAIL: ${result.staleResourceCounts.length} stale MCP resource count(s) found:`);
+    for (const item of result.staleResourceCounts) {
       console.error(
         `  - ${item.file}:${item.line} found "${item.found}" (expected "${item.expected}")`,
       );
