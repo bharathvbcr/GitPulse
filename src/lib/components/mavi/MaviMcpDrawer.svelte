@@ -48,6 +48,7 @@
   let isRemote = $derived(record.target.kind === "ssh");
   let localRoot = $derived(record.target.kind === "local" ? record.target.root : null);
 
+  // Justified: only the first value is wanted; the drawer reads the context itself when it opens.
   // svelte-ignore state_referenced_locally
   let context = $state<MaviMcpContext | null>(initialContext);
   let contextLoading = $state(false);

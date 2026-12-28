@@ -915,7 +915,9 @@ else {
       expect(run.calls.every((call) => call.prompt === "1")).toBe(true);
     });
 
-    it("retries a transient failure after removing that name's partial asset", () => {
+    // Starts a process for each of some thirty requests, which takes over five
+    // seconds on a busy machine.
+    it("retries a transient failure after removing that name's partial asset", { timeout: 30_000 }, () => {
       const transient: Reply[] = [{ status: 503, leaves: true }, { status: 429 }, { status: 408, leaves: true }, { leaves: true }, { signal: true, leaves: true }];
       const run = publish({
         posts: {
