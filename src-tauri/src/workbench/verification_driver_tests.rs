@@ -9,7 +9,7 @@ use super::gate_tests::{head_of, record, store_record};
 use super::tests::{filed, live, person_edits, profile};
 use super::{complete_task, resolve};
 use crate::ipc_error::CommandError;
-use crate::workbench::auto_verify::{Permit, StartedBy, NOT_SENT};
+use crate::workbench::auto_verify::{Permit, StartedBy, NOT_SENT, OTHER_MODEL};
 use crate::workbench::verification_driver::{
     base_from_parent_read, decide, judge_candidate_with, run_at, run_now, status, status_batch,
     target_of, verdict_covers, verification_base, Backend, Driver, Facts, Report, Step, Target,
@@ -42,6 +42,7 @@ struct Fake {
     /// When set, `start` refuses with [`NOT_SENT`], as the gate does when the
     /// answer changes after the permit was read.
     refuses: Cell<bool>,
+    other_model: Cell<bool>,
     waiting: RefCell<std::collections::BTreeMap<String, &'static str>>,
 }
 
@@ -60,6 +61,7 @@ impl Fake {
             permit: Cell::new(Permit::Send),
             asked: Cell::new(0),
             refuses: Cell::new(false),
+            other_model: Cell::new(false),
             waiting: RefCell::default(),
         }
     }
@@ -74,6 +76,9 @@ impl Backend for Fake {
         self.waiting.borrow().get(id).copied()
     }
     fn start(&self, params: Value, _by: StartedBy) -> Result<Value, WorkbenchError> {
+        if self.other_model.get() {
+            return Err(WorkbenchError::new(OTHER_MODEL, "busy"));
+        }
         if self.refuses.get() {
             return Err(WorkbenchError::new(NOT_SENT, "not sent"));
         }
@@ -2525,5 +2530,18 @@ fn a_card_that_was_waiting_does_not_become_could_not_run() {
     let report = driver.sweep(&store, &fake);
     assert_eq!(report.could_not_run, 0);
     assert_eq!(driver.waiting.get(&id).copied(), Some("off"));
+    assert!(Memo::new().latest(&store, &id).unwrap().is_none());
+}
+
+#[test]
+fn a_check_held_for_another_model_leaves_the_card_waiting() {
+    let (_d, store, repo, id) = setup();
+    claim(&store, &repo, &id);
+    let fake = Fake::new();
+    fake.other_model.set(true);
+    let mut driver = Driver::default();
+    let report = driver.sweep(&store, &fake);
+    assert_eq!((report.started, report.could_not_run), (0, 0));
+    assert_eq!(driver.waiting.get(&id).copied(), Some("other_model"));
     assert!(Memo::new().latest(&store, &id).unwrap().is_none());
 }
