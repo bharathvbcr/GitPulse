@@ -167,15 +167,15 @@ fn read_workspace_servers(
 fn current_config_dir() -> Option<PathBuf> {
     #[cfg(target_os = "macos")]
     {
-        return std::env::var_os("HOME")
+        std::env::var_os("HOME")
             .filter(|v| !v.is_empty())
-            .map(|h| PathBuf::from(h).join("Library").join("Application Support"));
+            .map(|h| PathBuf::from(h).join("Library").join("Application Support"))
     }
     #[cfg(target_os = "windows")]
     {
-        return std::env::var_os("APPDATA")
+        std::env::var_os("APPDATA")
             .filter(|v| !v.is_empty())
-            .map(PathBuf::from);
+            .map(PathBuf::from)
     }
     #[cfg(not(any(target_os = "macos", target_os = "windows")))]
     {
