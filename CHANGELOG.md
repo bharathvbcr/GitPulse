@@ -531,6 +531,12 @@ released version needs a heading of the form `## [x.y.z] - YYYY-MM-DD` (or
   could stop the whole window, and one line of output was enough. The xterm terminal
   now prints at most a screen of repeats for each sequence, and cuts scroll, line and
   tab counts to the grid ([#2411](https://github.com/bharathvbcr/GitPulse/issues/2411)).
+- **The terminal dock no longer looks clear after an overlap check that stopped short.**
+  With more than 128 worktrees, or more than 2,048 changed files in one, the check
+  leaves some out. With no overlap found, the dock and its Console now say
+  "Collisions unverified" and the tooltip says what was left out. They say so too
+  when the check itself failed. An overlap it did find shows as a minimum,
+  such as "3+ cross-worktree collisions".
 - **The privacy notice names every known use of the network that is on by default.** It listed
   two things and left out four: the pull requests, issues, workflow runs and releases
   the Work view reads from GitHub; the dependency audit that starts when Health is
