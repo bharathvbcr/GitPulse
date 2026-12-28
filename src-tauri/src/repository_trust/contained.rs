@@ -911,25 +911,27 @@ fn is_own_worktree(current: &Identity, dot_git: &Path) -> bool {
 /// Why trusting a folder does not reach the repository `current`: it lies in a checkout that
 /// had a contained session, and that checkout's list does not have it, or not like this. A
 /// checkout above whose Git files cannot be followed is a reason too: nobody can tell then
-/// whether a session ran there.
+/// whether a session ran there. Only a `.git` that is not there says that a folder is no
+/// checkout. Every other error is a reason, also that the folder is not a directory: it was
+/// one when `current` was read, so it changed since.
 pub(super) fn not_covered_by_folder(root: &Path, current: &Identity) -> Option<String> {
     let checkout = &current.checkout.path;
     for above in checkout.ancestors().skip(1) {
-        if fs::symlink_metadata(above.join(".git")).is_err() {
-            continue;
+        let unread = |detail: &str| {
+            Some(format!(
+                "it lies in {}, whose .git cannot be read: {detail}",
+                above.display()
+            ))
+        };
+        match fs::symlink_metadata(above.join(".git")) {
+            Ok(_) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(error) => return unread(&error.to_string()),
         }
         let outer = match above.to_str().map(located) {
             Some(Ok(outer)) => outer,
-            unread => {
-                let detail = match &unread {
-                    Some(Err(error)) => error.message(),
-                    _ => "its path is not UTF-8",
-                };
-                return Some(format!(
-                    "it lies in {}, whose .git cannot be read: {detail}",
-                    above.display()
-                ));
-            }
+            Some(Err(error)) => return unread(error.message()),
+            None => return unread("its path is not UTF-8"),
         };
         if outer.common_dir.path == current.common_dir.path {
             continue;
@@ -1791,6 +1793,40 @@ mod tests {
         // SAFETY: the path is a live NUL-terminated string.
         assert_eq!(unsafe { libc::mkfifo(name.as_ptr(), 0o600) }, 0);
         assert!(why().is_some(), "neither a file nor a directory");
+    }
+
+    /// Gives a folder its mode back when it goes, also when a test fails before that.
+    struct Mode<'a>(&'a Path, fs::Permissions);
+
+    impl Drop for Mode<'_> {
+        fn drop(&mut self) {
+            let _ = fs::set_permissions(self.0, self.1.clone());
+        }
+    }
+
+    #[test]
+    fn a_trusted_folder_does_not_reach_below_a_folder_that_cannot_be_searched() {
+        use std::os::unix::fs::PermissionsExt as _;
+        // SAFETY: `geteuid` takes no arguments and cannot fail.
+        if unsafe { libc::geteuid() } == 0 {
+            eprintln!("skipped: root can search every folder");
+            return;
+        }
+        let tmp = tempfile::tempdir().unwrap();
+        let store = tmp.path().join("store");
+        let above = tmp.path().canonicalize().unwrap().join("above");
+        fs::create_dir(&above).unwrap();
+        nest(&above, "inner");
+        let inner = identity(above.join("inner").to_str().unwrap()).unwrap();
+        assert_eq!(not_covered_by_folder(&store, &inner), None, "no .git above");
+
+        let restore = Mode(&above, fs::metadata(&above).unwrap().permissions());
+        fs::set_permissions(&above, fs::Permissions::from_mode(0o000)).unwrap();
+        let reason = not_covered_by_folder(&store, &inner).expect("a .git may be there");
+        assert!(reason.contains(above.to_str().unwrap()), "{reason}");
+        assert!(reason.contains("Permission denied"), "{reason}");
+        drop(restore);
+        assert_eq!(not_covered_by_folder(&store, &inner), None, "as before");
     }
 
     #[test]
