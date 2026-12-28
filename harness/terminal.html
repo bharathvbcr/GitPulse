@@ -34,6 +34,8 @@ import { adoptOutput, pushOutput, pushedBytes, emitExit } from "./tauriMocks";
       const acks = [];
       /** The dock's first overlap scan fails; a check reads what it says then, and turns this off. */
       let overlapScanFails = true;
+      /** What the host last found: the panel scans again by itself, and has to hear the same as was pushed. */
+      let lastOverlapScan = {};
       const overlapScan = (over) => ({
         ok: true, error: "", overlapping_files: 0, worktrees_involved: 0, scanned_worktrees: 128, unscanned_worktrees: 0,
         failed_worktrees: 0, truncated: false, items: [], shared_worktree_files: 0, shared_worktrees: [], sessions_ok: true, sessions_error: "", ...over,
@@ -216,7 +218,7 @@ import { adoptOutput, pushOutput, pushedBytes, emitExit } from "./tauriMocks";
             return { defaults: { permission: { claude: "bypass" } }, modes: ["inspect", "ask", "edit", "auto_review", "preapproved", "bypass"], launchers: ["claude", "codex", "grok", "agy"] };
           case "cmd_collision_risk":
             if (overlapScanFails) throw new Error("the overlap scan did not start");
-            return overlapScan();
+            return overlapScan(lastOverlapScan);
           case "cmd_terminal_ack":
             acks.push({ sessionId: args.sessionId, bytes: args.bytes });
             if (rings.has(args.sessionId) && detachedIds.has(args.sessionId)) refusedAcks.push(args);
@@ -687,25 +689,28 @@ import { adoptOutput, pushOutput, pushedBytes, emitExit } from "./tauriMocks";
           while (performance.now() < ackDeadline && !acks.some((row) => row.sessionId === "fixture-1" && Number.isInteger(row.bytes) && row.bytes >= 1 && row.bytes <= 4096)) await wait(20);
           // The dock, fed the way the app feeds it: by the backend's event.
           const { emit } = await import("@tauri-apps/api/event");
-          const pushScan = async (over) => {
+          /** Pushes a scan and waits, bounded, until `shown`: a busy machine draws it later than any fixed wait. */
+          const pushScan = async (over, shown) => {
+            lastOverlapScan = over;
             await emit("collision-risk-updated", { repo_path: "/fixture/GitPulse", risk: overlapScan(over) });
-            await wait();
+            await settled(shown, 10_000);
           };
           {
             const chip = () => visible('[data-testid^="terminal-collision-"]').map((el) => `${el.textContent.trim()} | ${el.title}`).join();
-            const scanned = async (over) => {
-              await pushScan(over);
+            const scanned = async (over, want) => {
+              await pushScan(over, () => chip().startsWith(want) && (want !== "" || chip() === ""));
               return chip();
             };
+            await settled(() => chip() !== "", 10_000);
             const failed = chip();
             overlapScanFails = false;
             check("a failed overlap scan does not leave the dock looking clear",
               () => failed.startsWith("Collisions unverified | Collisions unverified — ") && failed.length > 60, () => failed);
             const short = { unscanned_worktrees: 12, truncated: true };
-            const clear = [await scanned(short), await scanned({})];
+            const clear = [await scanned(short, "Collisions unverified | Collisions unverified — 128"), await scanned({}, "")];
             const overlap = await scanned({ ...short, overlapping_files: 1, worktrees_involved: 2,
-              items: [{ path: "src/a.ts", worktrees: [{ path: "/w/a", branch: "a", agent_kind: "claude" }, { path: "/w/b", branch: "b", agent_kind: "claude" }] }] });
-            await scanned({});
+              items: [{ path: "src/a.ts", worktrees: [{ path: "/w/a", branch: "a", agent_kind: "claude" }, { path: "/w/b", branch: "b", agent_kind: "claude" }] }] }, "1+");
+            await scanned({}, "");
             check("an overlap scan that stopped short does not leave the dock looking clear",
               () => clear[0] === "Collisions unverified | Collisions unverified — 128 of 140 worktrees checked" && clear[1] === "", () => JSON.stringify(clear));
             check("and an overlap it did find is named, as a minimum",
@@ -1919,9 +1924,9 @@ import { adoptOutput, pushOutput, pushedBytes, emitExit } from "./tauriMocks";
           check("the console command field has an accessible name", () => !!label("Console command"));
           {
             const chips = () => visible('[data-testid^="dock-console-ctx-collision"]').map((el) => `${el.textContent.trim()} | ${el.title}`).join();
-            await pushScan({ unscanned_worktrees: 12, truncated: true });
+            await pushScan({ unscanned_worktrees: 12, truncated: true }, () => chips() !== "");
             const short = chips();
-            await pushScan({});
+            await pushScan({}, () => chips() === "");
             const clean = chips();
             check("the Console says so too when an overlap scan stopped short",
               () => short === "Collisions unverified | 128 of 140 worktrees checked" && clean === "", () => JSON.stringify([short, clean]));
@@ -2449,43 +2454,6 @@ import { adoptOutput, pushOutput, pushedBytes, emitExit } from "./tauriMocks";
               check("a stopped legacy session leaves the list", () => visible('[data-testid="legacy-sessions"]').length === 0);
             }
           }
-          if (!fallback) {
-            // --- Screen reader mode: accessible command input bar + direct-input bypass ---
-            interfaceStore.setScreenReaderMode("on");
-            try {
-              const barReady = await settled(() => visible('[data-testid="accessible-terminal-bar"]').length > 0 && visible('[data-testid="accessible-terminal-input"]').length > 0, 5000);
-              const srPane = visible("[data-terminal-session]")[0];
-              check("enabling screen reader mode switches the terminal to xterm with the accessible command input bar", () =>
-                barReady && srPane?.dataset.engine === "xterm" && visible('[data-testid="accessible-terminal-input"]').length === 1);
-              const cmdInput = visible('[data-testid="accessible-terminal-input"]')[0];
-              if (cmdInput) {
-                const writesBefore = written.length;
-                cmdInput.focus();
-                cmdInput.value = "echo accessible-ok";
-                cmdInput.dispatchEvent(new Event("input", { bubbles: true }));
-                cmdInput.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", bubbles: true, cancelable: true }));
-                const sent = await settled(() => written.length > writesBefore && written.at(-1) === "echo accessible-ok\r" && cmdInput.value === "", 3000);
-                check("submitting a command from the accessible input bar writes it to the PTY and clears the input", () =>
-                  sent && cmdInput.value === "", () => JSON.stringify({ last: written.at(-1), value: cmdInput.value }));
-                cmdInput.dispatchEvent(new KeyboardEvent("keydown", { key: "ArrowUp", bubbles: true, cancelable: true }));
-                await wait(40);
-                check("ArrowUp in the accessible input bar recalls the previous command", () => cmdInput.value === "echo accessible-ok", () => cmdInput.value);
-                const directToggle = () => visible('[data-testid="accessible-terminal-direct-toggle"]')[0];
-                directToggle()?.click();
-                await wait(60);
-                const barAfterToggle = visible('[data-testid="accessible-terminal-bar"]')[0];
-                check("Direct input bypass toggles off the command input for full-screen TUIs", () =>
-                  barAfterToggle?.dataset.directMode === "true" && directToggle()?.getAttribute("aria-pressed") === "true" && visible('[data-testid="accessible-terminal-input"]').length === 0);
-                directToggle()?.click();
-                await wait(60);
-                check("toggling Direct input off restores the accessible command input", () =>
-                  visible('[data-testid="accessible-terminal-input"]').length === 1);
-              }
-            } finally {
-              interfaceStore.setScreenReaderMode("auto");
-              await settled(() => visible('[data-testid="accessible-terminal-bar"]').length === 0, 5000);
-            }
-          }
           check("no runtime errors", () => report.errors.length === 0);
         } catch (error) {
           stopped(error);
@@ -2498,6 +2466,56 @@ import { adoptOutput, pushOutput, pushedBytes, emitExit } from "./tauriMocks";
         document.querySelector("#result").style.whiteSpace = "pre-wrap";
         document.querySelector("#checks").textContent = results.every((result) => result.pass) ? `${results.length} checks passed` : "Checks FAILED";
         document.querySelector("#stress").disabled = !results.every((result) => result.pass);
+        return results;
+      }
+
+      /** Screen reader mode: the command input bar and its direct-input bypass. Its own section, after those that use
+       * the panes opened so far: the mode moves every open pane to xterm, and turning it off does not move one back. The
+       * two sections after it open their own and check that those run on the Rust engine. */
+      async function runScreenReader() {
+        const { results, check, stopped } = createChecks();
+        try {
+          interfaceStore.setScreenReaderMode("on");
+          try {
+            // The bar comes with the setting, the other engine a little later: it takes over what was printed first.
+            const srEngine = () => visible("[data-terminal-session]")[0]?.dataset.engine;
+            const barReady = await settled(() => visible('[data-testid="accessible-terminal-bar"]').length > 0 && visible('[data-testid="accessible-terminal-input"]').length > 0 && srEngine() === "xterm", 5000);
+            const srPane = visible("[data-terminal-session]")[0];
+            check("enabling screen reader mode switches the terminal to xterm with the accessible command input bar", () =>
+              barReady && srPane?.dataset.engine === "xterm" && visible('[data-testid="accessible-terminal-input"]').length === 1,
+              () => JSON.stringify({ engine: srEngine(), bars: visible('[data-testid="accessible-terminal-bar"]').length, inputs: visible('[data-testid="accessible-terminal-input"]').length }));
+            const cmdInput = visible('[data-testid="accessible-terminal-input"]')[0];
+            if (cmdInput) {
+              const writesBefore = written.length;
+              cmdInput.focus();
+              cmdInput.value = "echo accessible-ok";
+              cmdInput.dispatchEvent(new Event("input", { bubbles: true }));
+              cmdInput.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", bubbles: true, cancelable: true }));
+              const sent = await settled(() => written.length > writesBefore && written.at(-1) === "echo accessible-ok\r" && cmdInput.value === "", 3000);
+              check("submitting a command from the accessible input bar writes it to the PTY and clears the input", () =>
+                sent && cmdInput.value === "", () => JSON.stringify({ last: written.at(-1), value: cmdInput.value }));
+              cmdInput.dispatchEvent(new KeyboardEvent("keydown", { key: "ArrowUp", bubbles: true, cancelable: true }));
+              await wait(40);
+              check("ArrowUp in the accessible input bar recalls the previous command", () => cmdInput.value === "echo accessible-ok", () => cmdInput.value);
+              const directToggle = () => visible('[data-testid="accessible-terminal-direct-toggle"]')[0];
+              directToggle()?.click();
+              await wait(60);
+              const barAfterToggle = visible('[data-testid="accessible-terminal-bar"]')[0];
+              check("Direct input bypass toggles off the command input for full-screen TUIs", () =>
+                barAfterToggle?.dataset.directMode === "true" && directToggle()?.getAttribute("aria-pressed") === "true" && visible('[data-testid="accessible-terminal-input"]').length === 0);
+              directToggle()?.click();
+              await wait(60);
+              check("toggling Direct input off restores the accessible command input", () =>
+                visible('[data-testid="accessible-terminal-input"]').length === 1);
+            }
+          } finally {
+            interfaceStore.setScreenReaderMode("auto");
+            await settled(() => visible('[data-testid="accessible-terminal-bar"]').length === 0, 5000);
+          }
+          check("no runtime errors", () => report.errors.length === 0);
+        } catch (error) {
+          stopped(error);
+        }
         return results;
       }
 
@@ -2551,6 +2569,8 @@ import { adoptOutput, pushOutput, pushedBytes, emitExit } from "./tauriMocks";
             const refused = await terminalLaunchRequests.requestReference(repo, "File: a.ts, lines 1-2\n```\nx\ny\n```", repo).then(() => null, (error) => error.message);
             await wait(100);
             check("a block of lines is refused, with the reason, by a shell that is not in bracketed-paste mode, and nothing is typed", () => /bracketed-paste/.test(refused ?? "") && written.join("") === "");
+            const engineHere = field.closest("[data-engine]")?.dataset.engine;
+            check("the pane under test runs on the engine this page is for", () => engineHere === (rustEngine ? "rust" : "xterm"), () => String(engineHere));
             if (rustEngine) {
               // Brackets go on and off again between the page's last picture and the paste: it must ask after all.
               await output(lastWriteId, "\u001b[?2004h");
@@ -6546,9 +6566,10 @@ import { adoptOutput, pushOutput, pushedBytes, emitExit } from "./tauriMocks";
         const first = composer.length && composer.every((row) => row.pass) ? await timed("first", runFirstCommand) : [];
         const zoom = first.length && first.every((row) => row.pass) ? await timed("winzoom", runWinZoomHosted) : { results: [], errors: [], diagnostics: "" };
         const prompt = zoom.results.length && zoom.results.every((row) => row.pass) ? await timed("prompt", runPromptAndPage) : [];
-        const many = rustEngine && prompt.length && prompt.every((row) => row.pass) ? await timed("many", runManyTerminals) : [];
+        const reader = prompt.length && prompt.every((row) => row.pass) ? await timed("reader", runScreenReader) : [];
+        const many = rustEngine && reader.length && reader.every((row) => row.pass) ? await timed("many", runManyTerminals) : [];
         const loss = many.length && many.every((row) => row.pass) ? await timed("loss", runEngineLoss) : [];
-        const results = [...checks, ...stress, ...fit, ...sync.results, ...bypass, ...splitUx, ...warm, ...adopt, ...drain, ...composer, ...first, ...zoom.results, ...prompt, ...many, ...loss];
+        const results = [...checks, ...stress, ...fit, ...sync.results, ...bypass, ...splitUx, ...warm, ...adopt, ...drain, ...composer, ...first, ...zoom.results, ...prompt, ...reader, ...many, ...loss];
         const diagnostics = `fitDrag ${JSON.stringify(report.fitDrag ?? null)}; sync ${JSON.stringify(sync.numbers)}; skipped in this engine ${JSON.stringify(report.skipped)}; dock churn ${JSON.stringify(report.churn ?? null)}; calm wait ms ${report.calmWaitMs ?? null} (clock moved ${report.calmJumpMs ?? 0} ms); widen ${JSON.stringify(report.widen ?? null)}; section ms ${JSON.stringify(stageMs)}`;
         document.documentElement.dataset.gpResult = encodeURIComponent(JSON.stringify({ results, errors: [...report.errors, ...zoom.errors], diagnostics: `${diagnostics}${zoom.diagnostics ? `; winzoom ${zoom.diagnostics}` : ""}` }));
         await flushProgress();
