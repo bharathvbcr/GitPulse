@@ -18987,10 +18987,11 @@ mod move_path_leftovers {
         }));
     }
 
-    /// Every value the panel can write keeps an inert repository inert, except
-    /// `rerere.enabled`, which names no program but is not on the inert
-    /// allowlist (writing it means the next admission asks a person instead of
-    /// admitting the repository as inert: stricter, never looser).
+    /// Every value the panel can write keeps an inert repository inert, with
+    /// two exceptions, both stricter: after them the next admission asks a
+    /// person instead of admitting the repository as inert. `rerere.enabled`
+    /// names no program but is not on the inert allowlist, and
+    /// `waylode.provenanceNotesSync` turned on sends notes to a remote.
     #[cfg(unix)]
     #[test]
     fn every_editable_repo_config_value_names_no_program() {
@@ -19004,8 +19005,14 @@ mod move_path_leftovers {
                 None => vec!["Ada Lovelace", "ada@example.org"],
             };
             for value in samples {
-                crate::repository_trust::inert_config_allowed(section, None, name, Some(value))
-                    .unwrap_or_else(|e| panic!("{key}={value} is not inert: {e}"));
+                let judged =
+                    crate::repository_trust::inert_config_allowed(section, None, name, Some(value));
+                if *key == PROVENANCE_NOTES_SYNC_CONFIG_KEY && value == "true" {
+                    let why = judged.expect_err("sharing notes asks a person first");
+                    assert!(why.contains("sends notes"), "{why}");
+                    continue;
+                }
+                judged.unwrap_or_else(|e| panic!("{key}={value} is not inert: {e}"));
             }
         }
     }

@@ -646,6 +646,16 @@ released version needs a heading of the form `## [x.y.z] - YYYY-MM-DD` (or
   model right after start could replace your deny rules, permissions and other agent
   defaults with empty ones. Settings that were not read are no longer saved, and a
   save writes only what you changed.
+- **Large files in a pull request.** The viewer no longer shows the missing lines of a
+  large file as blank lines, and says when a file preview is cut.
+- **Viewed, in a commit range.** Looking at a commit range no longer lets you mark a
+  file as viewed for the whole pull request.
+- **Unfinished review comments stay.** An unfinished review comment on several lines is
+  no longer deleted when you select those lines again.
+- **Drafts set to Manvi.** A new-thread draft set to Manvi no longer switches to another
+  agent when you reopen it while the app is running.
+- **Changing the Claude key.** It no longer marks a kept server on a local model for
+  replacement.
 - **Apply suggestion refuses characters nobody can see.** A suggested change in a pull
   request that holds control, format or other unseen characters is shown with them
   written out, such as `\u{202e}`, and can't be applied. Tabs, line ends and the
