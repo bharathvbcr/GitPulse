@@ -358,7 +358,7 @@ function end(stop: () => Promise<void>): Promise<void> {
   return alone("A wave is running or starting here, so nothing was stopped. Look at it again.", stop);
 }
 
-export const WAVE_CHECKS_OFF = "Automatic verification is off, so a wave could not merge anything. Turn it on in Settings → Agents → Verify finished tasks automatically.";
+export const WAVE_CHECKS_OFF = "Automatic verification is off, so a wave couldn't merge anything. Turn it on in Settings → Agents → Verify finished tasks automatically.";
 
 /** A wave whose checks could not be sent is not started: it would launch its agents and then hold every result. */
 export class WaveChecksRefused extends Error {
