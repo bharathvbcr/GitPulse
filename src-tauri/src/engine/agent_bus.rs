@@ -11596,14 +11596,15 @@ mod tests {
     /// them used to do it on the way to finding the code map.
     #[test]
     fn planning_a_launch_or_a_wave_creates_no_ledger() {
+        use crate::engine::process::canonicalize_plain;
         use crate::ledger::{append, ledger_path, ActorKind, Draft, Outcome};
         let repo_dir = crate::test_support::git_repo();
-        let root = repo_dir.path().canonicalize().unwrap();
+        let root = canonicalize_plain(repo_dir.path()).unwrap();
         crate::test_support::write(&root, "a.txt", "a\n");
         git(&root, &["add", "."]);
         git(&root, &["commit", "-q", "-m", "base"]);
         let lanes = tempfile::tempdir().unwrap();
-        let lane = lanes.path().canonicalize().unwrap().join("lane");
+        let lane = canonicalize_plain(lanes.path()).unwrap().join("lane");
         let lane_path = lane.to_str().unwrap().to_string();
         git(&root, &["worktree", "add", "-q", "-b", "lane", &lane_path]);
         crate::test_support::trust_repo(&lane);
