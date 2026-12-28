@@ -923,12 +923,12 @@ fn has_no_settings_of_its_own(git_dir: &Path) -> bool {
 pub(super) fn not_covered_by_folder(root: &Path, current: &Identity) -> Option<String> {
     let checkout = &current.checkout.path;
     let common = &current.common_dir.path;
-    // The second walk ends where the folders are the first one's: an ordinary repository and
-    // a bare one have no second walk.
+    // The second walk begins with the shared Git directory itself, which can be the top of a
+    // checkout too, and ends where the folders are the first one's. A bare repository has no
+    // second walk.
     let of_checkout = checkout.ancestors().skip(1).map(|above| (above, true));
     let of_common = common
         .ancestors()
-        .skip(1)
         .take_while(|above| !checkout.starts_with(above))
         .map(|above| (above, false));
     for (above, holds_checkout) in of_checkout.chain(of_common) {
@@ -1998,6 +1998,54 @@ mod tests {
             resolve_in(&store, &of_bare).unwrap().scope,
             TrustScope::None
         );
+    }
+
+    /// The files of a bare repository can lie right beside the `.git` of a checkout.
+    #[test]
+    fn a_trusted_folder_goes_by_a_shared_directory_that_is_a_checkout_too() {
+        let tmp = tempfile::tempdir().unwrap();
+        let top = tmp.path().canonicalize().unwrap();
+        let store = persistent_root().unwrap();
+        let why = |current: &Identity| not_covered_by_folder(&store, current);
+        // A worktree whose shared Git directory is the top folder of the checkout `name`.
+        let beside = |name: &str| {
+            let checkout = top.join(name);
+            git_in(&checkout, &["clone", "-q", "--bare", ".", "bare"]);
+            let at = top.join(format!("of-{name}"));
+            worktree(&checkout.join("bare"), &at);
+            for entry in fs::read_dir(checkout.join("bare")).unwrap() {
+                let entry = entry.unwrap();
+                fs::rename(entry.path(), checkout.join(entry.file_name())).unwrap();
+            }
+            fs::remove_dir(checkout.join("bare")).unwrap();
+            let git_dir = checkout.join("worktrees").join(at.file_name().unwrap());
+            fs::write(at.join(".git"), format!("gitdir: {}\n", git_dir.display())).unwrap();
+            let current = identity(at.to_str().unwrap()).unwrap();
+            assert_eq!(current.common_dir.path, checkout);
+            current
+        };
+        nest(&top, "quiet");
+        nest(&top, "repo");
+        assert_eq!(why(&beside("quiet")), None, "no session ran there");
+        let repo = top.join("repo");
+        trust_repo(&repo);
+        begin(&repo).unwrap();
+        let reason = why(&beside("repo")).expect("it was made after the list was");
+        let start = format!("its repository lies in {}, where", repo.display());
+        assert!(reason.starts_with(&start), "{reason}");
+
+        // Ordinary layouts have no `.git` in their Git directory and stay covered: a worktree
+        // of the checkout, and worktrees beside a bare repository after a session in one.
+        assert_eq!(why(&worktree(&top.join("quiet"), &top.join("own"))), None);
+        git_in(&top, &["clone", "-q", "--bare", "quiet", "hub"]);
+        let one = worktree(&top.join("hub"), &top.join("one"));
+        let two = worktree(&top.join("hub"), &top.join("two"));
+        trust_repo(&one.checkout.path);
+        begin(&one.checkout.path).unwrap();
+        let hub = identity(top.join("hub").to_str().unwrap()).unwrap();
+        for (current, which) in [(&one, "one"), (&two, "two"), (&hub, "the repository")] {
+            assert_eq!(why(current), None, "{which}");
+        }
     }
 
     /// Git keeps a submodule's directory in `.git/modules`, and that of one in a linked
