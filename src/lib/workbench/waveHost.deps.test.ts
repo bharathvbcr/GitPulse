@@ -55,6 +55,8 @@ vi.mock("./readiness", () => ({ checkTasksReadiness: mocks.checkTasksReadiness }
 vi.mock("../tasks/scopes", () => ({ loadTaskScopes: mocks.loadTaskScopes }));
 vi.mock("./waveStore", () => ({ findActiveWave: mocks.findActiveWave, createWavePersister: mocks.createWavePersister, endWave: mocks.endWave, clearUnreadable: mocks.clearUnreadable, encodeWave: (record: unknown) => JSON.stringify(record) }));
 vi.mock("./waveLaunch", () => ({ startWave: mocks.startWave, resumeWave: mocks.resumeWave, stoppedWave: (record: object) => ({ ...record, state: "cancelled" }) }));
+// Automatic checks are allowed here; `waveChecks.test.ts` covers when they are not.
+vi.mock("./autoVerify", () => ({ autoVerifyStatus: async () => ({ answer: true, state: "send", ask: false }) }));
 vi.mock("./attemptWorktree", () => ({
   mergeVerifiedAttempt: mocks.mergeVerifiedAttempt,
   mergeVerifiedAttemptBatch: mocks.mergeVerifiedAttemptBatch,
@@ -280,6 +282,17 @@ describe("launching a member", () => {
 });
 
 describe("verifying a member", () => {
+  it.each([
+    "Manvi is not installed, so nothing was sent.",
+    "This Manvi is too old to say which model it uses, so nothing was sent. Update Manvi.",
+    "Waylode can't start Manvi on the local model you chose, and a check might not stay on this computer, so nothing was sent. Choose a local model in the Manvi pane.",
+  ])("does not wait out a refusal that waiting cannot change: %s", async (why) => {
+    mocks.runVerification.mockRejectedValue(new WorkbenchError("verification_not_sent", why));
+    const deps = await build();
+    await expect(deps.verify("t1", live())).rejects.toThrow(why);
+    expect(mocks.runVerification).toHaveBeenCalledTimes(1);
+  });
+
   it("starts a plain verification and reports the first settled verdict with its head", async () => {
     mocks.runVerification.mockResolvedValue(undefined);
     mocks.getVerification.mockResolvedValue({ state: "passed", stale: false, record: { head: "h1" } });

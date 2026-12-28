@@ -9,7 +9,7 @@ use crate::diff::conflict_session::{
     self, ConflictSaveOutcome, ConflictSaveRequest, ConflictSnapshot,
 };
 use crate::diff::{ConflictDocument, ConflictResolver, FilePatch, PatchBuilder};
-use crate::engine::file_save::save_file;
+use crate::engine::file_save::{refuse_unseen_change, save_file};
 use crate::engine::git_cli::{
     git_text, sandbox_create, validate_repo, FileWriteError, ResolvedRepo, SavedFile,
 };

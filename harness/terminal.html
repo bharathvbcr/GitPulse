@@ -3957,6 +3957,15 @@ import { adoptOutput, pushOutput, pushedBytes, emitExit } from "./tauriMocks";
         for (const kind of kinds) window.addEventListener(kind, note, { capture: true, passive: true });
         return () => { for (const kind of kinds) window.removeEventListener(kind, note, { capture: true }); return seen; };
       }
+      /** Waits until `el` has kept its place for 30 frames, up to 5 s. */
+      async function atRest(el) {
+        for (let last = "", same = 0, end = performance.now() + 5000; same < 30 && performance.now() < end;) {
+          await new Promise(requestAnimationFrame);
+          const at = JSON.stringify(el.getBoundingClientRect());
+          same = at === last ? same + 1 : 0;
+          last = at;
+        }
+      }
       async function waitFor(predicate, timeoutMs = 2000, stepMs = 40) {
         const deadline = Date.now() + timeoutMs;
         while (Date.now() < deadline) {
@@ -4625,12 +4634,7 @@ import { adoptOutput, pushOutput, pushedBytes, emitExit } from "./tauriMocks";
           // Right-click tab context menu + keyboard focus + Escape dismissal
           // The strip may still bring the moved tab into view, some frames after the drop (dom/stripFollow.ts), and
           // the menu closes when it scrolls.
-          for (let last = "", same = 0, end = performance.now() + 5000; same < 30 && performance.now() < end;) {
-            await new Promise(requestAnimationFrame);
-            const at = JSON.stringify(groupedTabCard.getBoundingClientRect());
-            same = at === last ? same + 1 : 0;
-            last = at;
-          }
+          await atRest(groupedTabCard);
           const menuSpot = groupedTabCard.getBoundingClientRect(), menuEvents = sinceNow();
           groupedTabCard.dispatchEvent(new MouseEvent("contextmenu", { bubbles: true, cancelable: true, clientX: menuSpot.left + 12, clientY: menuSpot.bottom + 2 }));
           const ctxMenu = await waitFor(() => visible('[data-testid="terminal-tab-context-menu"]')[0]);
@@ -4706,8 +4710,10 @@ import { adoptOutput, pushOutput, pushedBytes, emitExit } from "./tauriMocks";
 
           // Pair badge & split pane header right-click menus
           const g4Pair1Badge = visible(`[data-testid="terminal-tab-group"][data-group-id="${group1Id}"] [data-testid="terminal-tab-group-badge"]`)[0];
-          const g4Pair1BadgeRect = g4Pair1Badge?.getBoundingClientRect();
-          if (!g4Pair1Badge || !g4Pair1BadgeRect) throw new Error("Missing Pair 1 badge for G4c");
+          if (!g4Pair1Badge) throw new Error("Missing Pair 1 badge for G4c");
+          // The split was just turned twice, and these menus too close when something scrolls or changes size.
+          await atRest(g4Pair1Badge);
+          const g4Pair1BadgeRect = g4Pair1Badge.getBoundingClientRect(), pairMenuEvents = sinceNow();
           g4Pair1Badge.dispatchEvent(
             new MouseEvent("contextmenu", {
               bubbles: true,
@@ -4723,8 +4729,9 @@ import { adoptOutput, pushOutput, pushedBytes, emitExit } from "./tauriMocks";
           await waitFor(() => visible('[data-testid="terminal-group-context-menu"]').length === 0);
 
           const splitPaneHeader = visible('[data-testid="terminal-split-pane-header"]')[0];
-          const splitHeaderRect = splitPaneHeader?.getBoundingClientRect();
-          if (!splitPaneHeader || !splitHeaderRect) throw new Error("Missing split pane header for G4c");
+          if (!splitPaneHeader) throw new Error("Missing split pane header for G4c");
+          await atRest(splitPaneHeader);
+          const splitHeaderRect = splitPaneHeader.getBoundingClientRect();
           splitPaneHeader.dispatchEvent(
             new MouseEvent("contextmenu", {
               bubbles: true,
@@ -4749,7 +4756,7 @@ import { adoptOutput, pushOutput, pushedBytes, emitExit } from "./tauriMocks";
               headerTabCtxText.includes("Flip Split Orientation") &&
               headerTabCtxText.includes("Swap Split Panes")
             );
-          });
+          }, () => JSON.stringify({ pair: groupCtxMenu ? groupCtxText : null, header: headerTabCtxMenu ? headerTabCtxText : null, pageFocus: document.hasFocus(), events: pairMenuEvents() }));
 
           // Collapsing a 3rd File Explorer split pane into the docked File Explorer sidebar
           {

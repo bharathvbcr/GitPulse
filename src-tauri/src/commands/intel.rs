@@ -578,6 +578,7 @@ mod payload_cap_tests {
             huge,
             None,
             None,
+            None,
         ))
         .expect_err("over the cap");
         assert!(err.message().contains("too large"), "{err}");

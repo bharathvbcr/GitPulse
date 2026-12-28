@@ -11,12 +11,21 @@ This notice explains both what Waylode **never transmits** off your machine and 
 - **No analytics or phone-home SDKs:** no PostHog, Sentry, Google Analytics, Mixpanel, OpenTelemetry collector, or ad/tracking SDK is declared in `src-tauri/Cargo.toml`, `package.json` or `apps/mobile/package.json`, which cover Waylode Desktop, its CLI helpers (`waylode-mcp`, `waylode-hook`, `waylode-ptyd`, `waylode-worktree`) and Mobile. The full network audit that would confirm no other path sends data is still pending.
 - **No hidden CDN requests:** The desktop webview Content Security Policy (`default-src 'self'`; `script-src 'self'`) prohibits remote scripts and third-party trackers.
 - **No Waylode collection server:** Waylode operates no server that receives hardware IDs, MAC addresses, repository names, file paths, or code metrics. Git remotes, GitHub and the providers you configure receive what those tools send, under their own policies.
-- **On by default, and not telemetry:** five things can use the network without being asked. None of them sends anything to Waylode. The first has no setting that turns it off; the others can be turned off where shown. What each sends is in [PRIVACY.md](PRIVACY.md).
+- **On by default, and not telemetry:** eight things can use the network without being asked. None of them sends anything to Waylode. The first has no setting that turns it off; the others can be turned off where shown. What each sends is in [PRIVACY.md](PRIVACY.md).
   - When a repository opens on the Work view, Waylode asks GitHub for its pull requests, issues, workflow runs and releases, through your own `gh`.
   - When Health is open, the audit tools on your machine (such as `npm audit`) check the project's dependencies with their registries and vulnerability databases (Settings → Features → Insights → Health turns off all of Health).
   - When a repository opens, Waylode asks GitHub for its security alerts (Settings → Analysis → Check GitHub alerts on launch).
   - The commit graph loads authors' profile pictures from GitHub (Settings → Commit graph → GitHub profile pictures).
   - While a task's agent works on its own branch, Waylode asks GitHub how CI went there (Settings → Features → CI watch).
+  - When an agent reports a task done, Manvi's model is sent the task's title and acceptance criteria, the changed paths, part of the diff, the results of local checks and the names of related tests, and can read other files in that worktree, to check the work. Claude, Manvi's default, is used only after you allow it (Settings → Agents → Verify finished tasks automatically) or choose Claude for Manvi yourself.
+  - When a task's title or description is saved and a model has been chosen, the task is sent to that model for a clearer wording (Tasks → Auto → Stop automatic suggestions).
+  - If you allow the steward to use Claude, or choose Claude for Manvi yourself, Claude is sent memory, processor and disk figures while the machine is under load and an agent is active (Settings → Agents → Manvi system steward).
+- **Off until you turn it on or ask for it, and not telemetry:** these send nothing to Waylode either. What each sends, and where, is in [PRIVACY.md](PRIVACY.md).
+  - **AI review** sends a diff to the model your AI features use, which is Claude if Manvi is set to it. It runs when you press **Review with AI**, or for finished agent runs in a repository where you turned that on.
+  - **Pull request review by Manvi** sends a pull request's title, description and changes to the model Manvi is set to (Settings → Agents → Review pull requests with Manvi). It asks before each one.
+  - **Provenance notes sharing** sends Waylode's notes about commits that are already there to the repository's own Git remote, once you turn it on for that repository (`wl provenance config --notes-sync true`).
+  - **Continuing after a usage limit** sends "Continue from where you left off." to the thread's own agent, which goes on with its provider (Settings → Agents → Continue Mavi threads after a usage limit resets).
+  - **CI results for Mavi threads** asks GitHub how CI went on a Mavi thread's branch, through your own `gh` (Settings → Agents → Tell me when CI finishes on a Mavi thread's branch). It needs CI watch to be on.
 
 ---
 

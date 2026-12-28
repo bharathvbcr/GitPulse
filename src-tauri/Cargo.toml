@@ -490,6 +490,10 @@ name = "graph_placement"
 required-features = ["gui"]
 
 [[test]]
+name = "provenance_notes_sync_and_wrapper"
+required-features = ["gui"]
+
+[[test]]
 name = "lane_solver_continuity"
 required-features = ["gui"]
 

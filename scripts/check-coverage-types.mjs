@@ -16,8 +16,8 @@
  *   (c) a shared field whose normalized wire type or backend-required
  *       presence no longer agrees.
  *
- * SCOPE: see CONTRACTS below for exactly what is checked — 244 contracts over
- * 669 structs, spanning both wire surfaces: command returns and event payloads.
+ * SCOPE: see CONTRACTS below for exactly what is checked — 247 contracts over
+ * 675 structs, spanning both wire surfaces: command returns and event payloads.
  * Enums are still skipped here and covered separately, by
  * scripts/enum-variant-contract.test.ts. That is most, not all, of the named types crossing the IPC
  * boundary: the ones still missing declare their TypeScript interface inside a
@@ -134,6 +134,7 @@ export const CONTRACTS = Object.freeze([
   { label: "vscode-extensions", rustPath: rust("vscode_ext", "mod.rs"), tsPath: ts("vscode", "types.ts"), structs: ["ExtensionsSnapshot", "InstalledExtensionView"] },
   { label: "lfs", rustPath: rust("engine", "lfs.rs"), tsPath: ts("repos", "lfs.ts"), structs: ["LfsObjectPreview", "RepoTaskProgressEvent"] },
   { label: "attempt-review", rustPath: rust("workbench", "review.rs"), tsPath: ts("workbench", "attemptReview.ts"), structs: ["AttemptReview"] },
+  { label: "auto-verify", rustPath: rust("workbench", "auto_verify.rs"), tsPath: ts("workbench", "autoVerify.ts"), structs: ["AutoVerifyView"] },
   { label: "manvi-pr-review", rustPath: rust("github", "manvi_review.rs"), tsPath: ts("github", "manviReview.ts"), structs: ["ManviReviewTarget", "ManviReviewFinding", "ManviReviewOmission", "ManviReview"] },
   { label: "attempt-ai-review", rustPath: rust("workbench", "attempt_ai_review.rs"), tsPath: ts("workbench", "attemptAiReview.ts"), structs: ["AttemptAiReview"] },
   { label: "ai-review-route", rustPath: rust("tool_config.rs"), tsPath: ts("workbench", "attemptAiReview.ts"), structs: ["AiReviewRoute"] },
@@ -166,7 +167,7 @@ export const CONTRACTS = Object.freeze([
   // Mavi (agent conversations): the host's per-thread summary drives the rail
   // and the Live pulse strip, and the replay is how a page that mounts late
   // catches up. A renamed field here would read as a thread that never ends.
-  { label: "mavi-session", rustPath: rust("mavi", "session.rs"), tsPath: ts("mavi", "types.ts"), structs: ["MaviSummary", "MaviEntry"] },
+  { label: "mavi-session", rustPath: rust("mavi", "session.rs"), tsPath: ts("mavi", "types.ts"), structs: ["MaviSummary", "MaviEntry", "MaviMcpActionResult"] },
   { label: "mavi-resume", rustPath: rust("mavi", "usage_limit.rs"), tsPath: ts("mavi", "types.ts"), structs: ["MaviResume"] },
   { label: "mavi", rustPath: rust("mavi", "mod.rs"), tsPath: ts("mavi", "types.ts"), structs: ["MaviReplay", "MaviFileDiff", "MaviHistory"] },
   { label: "mavi-ssh", rustPath: rust("mavi", "ssh.rs"), tsPath: ts("mavi", "types.ts"), structs: ["MaviProbe"] },
@@ -185,6 +186,8 @@ export const CONTRACTS = Object.freeze([
   // The model a person is asked to agree to pay for before a Manvi thread starts.
   { label: "mavi-manvi", rustPath: rust("mavi", "manvi.rs"), tsPath: ts("mavi", "types.ts"), structs: ["MaviManviStatus"] },
   { label: "mavi-commands", rustPath: rust("mavi", "commands.rs"), tsPath: ts("mavi", "types.ts"), structs: ["MaviProjectCommand"] },
+  { label: "mavi-mcp", rustPath: rust("mavi", "mcp.rs"), tsPath: ts("mavi", "types.ts"), structs: ["MaviMcpContext", "MaviMcpWorkspaceServer"] },
+  { label: "mavi-allowlist", rustPath: rust("mavi", "allowlist.rs"), tsPath: ts("mavi", "types.ts"), structs: ["SessionRulePreview", "SessionRule"] },
   { label: "mavi-summary", rustPath: rust("mavi", "summary.rs"), tsPath: ts("mavi", "types.ts"), structs: ["MaviWorkSummary"] },
   { label: "ledger", rustPath: rust("ledger", "mod.rs"), tsPath: ts("ledger", "types.ts"), structs: ["LedgerEvent", "LedgerStatus", "LedgerAppended", "LedgerSync"], flattenFrom: rust("ledger", "freshness.rs") },
   // Flattened into `LedgerStatus`, and the `ledger_freshness` of a change context.

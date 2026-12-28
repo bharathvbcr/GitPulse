@@ -808,6 +808,23 @@ const OUTSIDE_THE_SEAM: &[(&str, &str, usize, Outside, &str)] = &[
          with `exec`)",
     ),
     (
+        "src/hooks/git_wrapper.rs",
+        ".status_locked(",
+        1,
+        Outside::Passthrough,
+        "`waylode-hook git-wrapper`, off until chosen: runs the `git commit` it stands for with \
+         inherited stdio, waits for it and returns its status, in the terminal's process group",
+    ),
+    (
+        "src/hooks/git_wrapper.rs",
+        ".output_locked(",
+        3,
+        Outside::Passthrough,
+        "the same wrapper's short git calls around that commit (HEAD before and after, and the \
+         session note, once more with a stand-in identity): each is waited for in the terminal's \
+         process group and ends with the command",
+    ),
+    (
         "src/terminal/mod.rs",
         ".spawn_command(",
         1,

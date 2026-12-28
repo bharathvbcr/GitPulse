@@ -59,6 +59,7 @@ fn webview_labeled(label: &str) -> tauri::WebviewWindow<tauri::test::MockRuntime
             waylode_lib::commands::cmd_branch_stats,
             waylode_lib::commands::cmd_get_file_diff,
             waylode_lib::commands::cmd_get_file_content,
+            waylode_lib::commands::cmd_get_file_blob,
             waylode_lib::commands::cmd_write_file_content,
             waylode_lib::commands::cmd_list_tags,
             waylode_lib::commands::cmd_get_commit_details,
@@ -689,6 +690,37 @@ fn non_ascii_content_survives_the_json_boundary_intact() {
         payload,
         "content changed crossing the bridge"
     );
+}
+
+#[test]
+fn text_from_outside_is_checked_for_unseen_characters_across_the_bridge() {
+    let repo = repo_with_change();
+    let root = repo.path().to_string_lossy().into_owned();
+    std::fs::write(repo.path().join("suggested.txt"), "one\ntwo\n").expect("seed the file");
+    let blob = invoke(
+        "cmd_get_file_blob",
+        json!({ "repoPath": root, "filePath": "suggested.txt" }),
+    )
+    .expect("the read succeeds");
+    let save = |content: &str, outside: Option<bool>| {
+        invoke(
+            "cmd_write_file_content",
+            json!({
+                "repoPath": root,
+                "filePath": "suggested.txt",
+                "content": content,
+                "expectedBase": blob["disk_base"],
+                "outsideText": outside,
+            }),
+        )
+    };
+    let hidden = "one\nx\u{202E}y\n";
+    save(hidden, Some(true)).expect_err("an unseen character from outside is refused");
+    assert_eq!(
+        std::fs::read_to_string(repo.path().join("suggested.txt")).expect("read back"),
+        "one\ntwo\n"
+    );
+    save(hidden, None).expect("a person's own edit may hold any text");
 }
 
 #[test]

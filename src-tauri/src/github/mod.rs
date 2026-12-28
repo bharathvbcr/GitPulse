@@ -5385,8 +5385,9 @@ pub fn parse_pr_file_content(
         .map_err(|e| format!("could not parse remote file content: {e}"))?;
     let bytes = match (payload.encoding.as_str(), payload.content.as_deref()) {
         ("base64", Some(encoded)) => decode_github_base64(encoded)?,
-        (_, Some(plain)) => plain.as_bytes().to_vec(),
-        (_, None) => {
+        // Over 1 MB the `contents` answer says "none" and carries empty text.
+        (encoding, Some(plain)) if encoding != "none" => plain.as_bytes().to_vec(),
+        _ => {
             return Err(
                 "GitHub omitted inline content for this file (try loading via git blob SHA)."
                     .to_string(),
@@ -13369,6 +13370,15 @@ mod non_ascii_tail_tests {
         let binary = parse_pr_file_content("logo.png", "main", &bin_raw).unwrap();
         assert!(binary.is_binary);
         assert!(binary.content.is_empty());
+
+        let omitted = serde_json::to_vec(&serde_json::json!({
+            "sha": "cafebabe",
+            "size": 3_000_000,
+            "encoding": "none",
+            "content": ""
+        }))
+        .unwrap();
+        assert!(parse_pr_file_content("big.txt", "main", &omitted).is_err());
     }
 
     #[test]

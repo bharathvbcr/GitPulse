@@ -6,8 +6,9 @@
 //! JSONC + `~/.cursor/mcp.json`), GitKraken recent profiles, GitHub Desktop
 //! (its IndexedDB repository list), Sublime Merge (its session file), Claude
 //! Code (`~/.claude.json`), Codex (`~/.codex/config.toml`), T3 Code (its
-//! project table), Tower, Fork, and Conductor. The last four are read only when
-//! the person picks them: see `ImportSourceFilter::only_when_picked`.
+//! project table), Tower, Fork, and Conductor. GitHub Desktop, Sublime Merge and
+//! the last four are read only when the person picks them: see
+//! `ImportSourceFilter::only_when_picked`.
 //!
 //! Never mutates any external configuration file. Persisting selected MCP
 //! server definitions writes only to Waylode's own `tools.json`.
@@ -126,7 +127,12 @@ impl ImportSourceFilter {
     fn only_when_picked(self) -> bool {
         matches!(
             self,
-            Self::Tower | Self::Fork | Self::Conductor | Self::T3Code
+            Self::GitHubDesktop
+                | Self::SublimeMerge
+                | Self::Tower
+                | Self::Fork
+                | Self::Conductor
+                | Self::T3Code
         )
     }
 
@@ -2914,8 +2920,8 @@ mod tests {
         let recent = |path: &str| {
             serde_json::json!({
                 "path": path,
-                "previous_commit_messages": ["a private message"],
-                "search": { "history": ["a private search"] },
+                "previous_commit_messages": ["a withheld message"],
+                "search": { "history": ["a withheld search"] },
                 "side_bar_visible": true,
             })
         };
@@ -2965,7 +2971,7 @@ mod tests {
         ];
         expected.sort();
         assert_eq!(rows, expected);
-        assert!(!serde_json::to_string(&found).unwrap().contains("private"));
+        assert!(!serde_json::to_string(&found).unwrap().contains("withheld"));
         assert_eq!(preview(Some(&data)), found, "its folder can be named");
         assert_eq!(preview(Some(&file)), found, "and its file");
         assert_eq!(std::fs::read_to_string(&file).unwrap(), text);
@@ -2985,11 +2991,11 @@ mod tests {
         assert!(paths.contains(&entry("café 日本")) && paths.contains(&entry("only-open")));
 
         // An error that quoted the value would show it.
-        std::fs::write(&file, r#"{ "recent": "a private message" }"#).unwrap();
+        std::fs::write(&file, r#"{ "recent": "a withheld message" }"#).unwrap();
         let damaged = preview(None);
         assert!(damaged.repositories.is_empty());
         assert_eq!(damaged.warnings.len(), 1);
-        assert!(!damaged.warnings[0].contains("private"));
+        assert!(!damaged.warnings[0].contains("withheld"));
     }
 
     #[test]
@@ -3246,8 +3252,20 @@ mod tests {
             preview_workspace_imports_with_roots(Some(home.path()), None, filter, None).unwrap()
         };
         let mut preview = scan(ImportSourceFilter::All);
-        // Opening the window scans `All`: these four wait until they are picked.
-        let asked = ["tower", "fork", "conductor", "t3_code"];
+        // Opening the window scans `All`: these six wait until they are picked.
+        let asked = [
+            "github_desktop",
+            "sublime_merge",
+            "tower",
+            "fork",
+            "conductor",
+            "t3_code",
+        ];
+        assert!(
+            preview.scanned_sources.is_empty(),
+            "{:?}",
+            preview.scanned_sources
+        );
         assert!(!preview
             .repositories
             .iter()
@@ -3256,7 +3274,7 @@ mod tests {
             .detected_clients
             .iter()
             .any(|c| asked.contains(&c.id.as_str())));
-        assert_eq!(preview.detected_clients.len(), 7);
+        assert_eq!(preview.detected_clients.len(), 5);
         for source in asked {
             let picked = scan(ImportSourceFilter::parse(Some(source)).unwrap());
             assert_eq!(picked.detected_clients.len(), 1, "{source}");
@@ -3374,7 +3392,7 @@ mod tests {
         std::fs::write(cond_dir.join("config.json"), &big).unwrap();
 
         let mut warnings = Vec::new();
-        for source in ["all", "tower", "fork", "conductor"] {
+        for source in ["all", "github_desktop", "tower", "fork", "conductor"] {
             let filter = ImportSourceFilter::parse(Some(source)).unwrap();
             let found = preview_workspace_imports_with_roots(Some(home.path()), None, filter, None)
                 .unwrap();

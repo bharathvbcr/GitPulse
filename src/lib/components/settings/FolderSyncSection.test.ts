@@ -26,7 +26,7 @@ describe("the settings folder card", () => {
     const body = show({});
     expect(body).toContain("Choose folder…");
     expect(body).not.toContain("Stop syncing");
-    expect(body).toContain("Secrets, trusted repositories, approvals and protection modes are never in it.");
+    expect(body).toContain("Waylode never puts secrets, trusted repositories, approvals or protection modes in it.");
     expect(show({}, false)).toContain("Available in the desktop app.");
   });
 

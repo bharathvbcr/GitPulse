@@ -8,6 +8,7 @@
   import Download from "@lucide/svelte/icons/download";
   import HardDrive from "@lucide/svelte/icons/hard-drive";
   import LogIn from "@lucide/svelte/icons/log-in";
+  import LogOut from "@lucide/svelte/icons/log-out";
   import Pencil from "@lucide/svelte/icons/pencil";
   import Play from "@lucide/svelte/icons/play";
   import Plus from "@lucide/svelte/icons/plus";
@@ -32,6 +33,7 @@
     bringBackRunnerSession,
     cleanupRunnerSession,
     createProvisionedVm,
+    endRunnerSignin,
     formatCentsUsd,
     formatRunnerBytes,
     getCloudVmsConfig,
@@ -505,6 +507,22 @@
     }
   }
 
+  /** Closes the connection a sign-in to the host left open. */
+  async function handleEndSignin(runner: RunnerView) {
+    busyId = `runner-signin-end:${runner.id}`;
+    error = null;
+    notice = null;
+    try {
+      const ended = await endRunnerSignin(runner.id);
+      awaitingSignin = awaitingSignin.filter((id) => id !== runner.id);
+      notice = ended ? `Ended the sign-in to ${runner.label}.` : `No sign-in to ${runner.label} was open.`;
+    } catch (err) {
+      error = formatError(err);
+    } finally {
+      busyId = null;
+    }
+  }
+
   async function handleStopSession(sessionId: string) {
     busyId = `stop:${sessionId}`;
     error = null;
@@ -894,6 +912,22 @@
                       <span>Sign in…</span>
                     </button>
                   {/if}
+                  {#if status?.multiplexing}
+                    <!-- Always there: once a sign-in worked, "Sign in…" is no longer offered. -->
+                    <button
+                      type="button"
+                      class="gp-btn"
+                      data-size="sm"
+                      disabled={busyId === `runner-signin-end:${runner.id}`}
+                      onclick={() => void handleEndSignin(runner)}
+                      aria-label={`End sign-in to ${runner.label}`}
+                      title="Close the connection a sign-in left open. Sessions that use it disconnect; their agents keep running on the host."
+                      data-testid="runner-signin-end-btn"
+                    >
+                      <LogOut size={11} />
+                      <span>End sign-in</span>
+                    </button>
+                  {/if}
                   <button
                     type="button"
                     class="gp-btn"
@@ -933,7 +967,7 @@
               {#if onOpenTerminalTab && offersSignin(runner, reach[runner.id])}
                 <p class="text-micro text-textMuted" id={`runner-signin-note-${runner.id}`}>
                   Sign in opens ssh in a terminal tab so you can answer its prompts. Waylode then reuses that connection
-                  for up to 10 minutes after its last use.
+                  for up to 10 minutes after its last use, or until you choose End sign-in.
                 </p>
               {/if}
               {#if runner.last_probe}

@@ -505,7 +505,7 @@
     },
     "foldersync": {
       "kind": "repo",
-      "title": "Settings sync through a folder",
+      "title": "Settings sync through a folder (added after f6c00e7f)",
       "path": "src/lib/settings/folderSync.ts",
       "checked": "2026-12-27"
     },
@@ -1137,7 +1137,7 @@
     },
     "platform.settings_sync": {
       "status": "partial",
-      "note": "Appearance, layout, features and shortcuts stay in step through a file in a folder the user picks, with conflicts shown. The user brings their own sync app or repository; other settings move by export and import.",
+      "note": "Most appearance settings, layout, features and shortcuts stay in step through a file in a folder the user picks, with conflicts shown. The user brings their own sync app or repository. Some other settings move by export and import; the light or dark theme and session alerts do not.",
       "sources": [
         "foldersync",
         "profiles",
@@ -1147,7 +1147,7 @@
     },
     "platform.import": {
       "status": "yes",
-      "note": "Opens the repositories chosen from those Cursor, VS Code, GitKraken, GitHub Desktop, Sublime Merge, Claude Code and Codex list, and keeps their groups as workspaces. Tower, Fork, Conductor and T3 Code are read only when picked, and have not been tried on real files. MCP definitions can be stored in Waylode's own config, but no agent gets them; no settings or sessions are imported.",
+      "note": "Opens the repositories chosen from those Cursor, VS Code, GitKraken, Claude Code and Codex list, and keeps their groups as workspaces. GitHub Desktop, Sublime Merge, Tower, Fork, Conductor and T3 Code are read only when picked; the last four have not been tried on real files. MCP definitions can be stored in Waylode's own config, but no agent gets them; no settings or sessions are imported.",
       "sources": [
         "importui",
         "importers"

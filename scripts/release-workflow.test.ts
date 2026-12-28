@@ -317,6 +317,19 @@ describe("release workflow contracts", () => {
     expect(headlessSuite).not.toContain("_suite_deps/Manvi/crates/manvi-desktop");
   });
 
+  it("links the C runtime into the Windows archive programs, not through the installer builds", () => {
+    const builds = [job("headless-cli"), job("headless-suite")].flatMap(steps).filter((step) => /^ +cargo build /m.test(step));
+    expect(builds).toHaveLength(4);
+    for (const build of builds) {
+      for (const target of ["X86_64", "AARCH64"]) {
+        expect(build).toContain(`          CARGO_TARGET_${target}_PC_WINDOWS_MSVC_RUSTFLAGS: "-C target-feature=+crt-static"\n`);
+      }
+    }
+    // The app gets its runtime from tauri-build. RUSTFLAGS would replace the flags above.
+    expect(buildWorkflow).not.toContain("crt-static");
+    expect(workflow).not.toMatch(/^\s+(CARGO_ENCODED_)?RUSTFLAGS:/m);
+  });
+
   it("uses exact asset-manifest verification after the matrix completes", () => {
     expect(stateScript).toContain("inspectReleaseAssets({ tag, json: release })");
     expect(workflow).not.toContain("grep -qE");
@@ -915,7 +928,9 @@ else {
       expect(run.calls.every((call) => call.prompt === "1")).toBe(true);
     });
 
-    it("retries a transient failure after removing that name's partial asset", () => {
+    // Starts a process for each of some thirty requests, which takes over five
+    // seconds on a busy machine.
+    it("retries a transient failure after removing that name's partial asset", { timeout: 30_000 }, () => {
       const transient: Reply[] = [{ status: 503, leaves: true }, { status: 429 }, { status: 408, leaves: true }, { leaves: true }, { signal: true, leaves: true }];
       const run = publish({
         posts: {

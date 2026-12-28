@@ -71,11 +71,16 @@ impl Shared {
                     "work.runs.managed.stop",
                     "work.enhancements.generate",
                     "work.enhancements.configuration",
+                    "work.verify.task",
                 ]
                 .into_iter()
                 .filter(|op| Some(*op) != missing)
                 .collect();
-                json!({"protocol": 1, "ops": ops, "posture": "host"})
+                json!({
+                    "protocol": 1, "ops": ops, "posture": "host",
+                    "withholds_provider_credentials": true,
+                    "withheld_provider_env": ["ANTHROPIC_API_KEY"]
+                })
             }
             "serve.stop_all" => {
                 let pending = relock(&self.stubborn).clone();
@@ -194,7 +199,11 @@ fn plan_in(dir: &Path, launches: Option<Arc<Mutex<Option<FakeServer>>>>) -> host
         }),
         None => Arc::new(|_, _| panic!("nothing may be started in this test")),
     };
-    hosted::HostPlan { paths, launch }
+    hosted::HostPlan {
+        paths,
+        launch,
+        default_use: None,
+    }
 }
 
 /// Resets what a quit chose and what was last observed, whatever the test did.
@@ -229,6 +238,7 @@ fn record_for(plan: &hosted::HostPlan, shared: &Shared, profile: &Path, selectio
             selection: selection.to_string(),
             profile: profile.display().to_string(),
             restart: false,
+            key_changed: false,
             start_us: 0,
             origin: Some(from_outside()),
         },
@@ -549,6 +559,12 @@ fn a_model_that_changed_waits_for_the_runs_that_keep_the_server_and_never_signal
         other => panic!("{other:?}"),
     }
 
+    // A check waits for the same reason.
+    match connection.call("work.verify.task", json!({})).unwrap_err() {
+        HarnessError::Refused(WireError { code, .. }) => assert_eq!(code, "model_pending"),
+        other => panic!("{other:?}"),
+    }
+
     // Once the runs have ended the server must be replaced — and this "server"
     // is the test process itself, which is never signalled.
     relock(&server.shared.jobs).clear();
@@ -588,6 +604,7 @@ fn a_server_cannot_be_ended_when_it_holds_runs_or_is_not_the_recorded_process() 
         selection: "default".into(),
         profile: "/p".into(),
         restart: false,
+        key_changed: false,
         start_us: 1,
         origin: None,
     };
@@ -632,6 +649,7 @@ fn a_live_process_that_is_not_the_one_recorded_is_not_signalled() {
         selection: "default".into(),
         profile: "/p".into(),
         restart: false,
+        key_changed: false,
         // Not this process's start time.
         start_us: 1,
         origin: None,
@@ -843,7 +861,11 @@ fn a_fresh_server_that_cannot_be_used_is_ended_before_the_fallback() {
             start_us,
         })
     });
-    let plan = hosted::HostPlan { paths, launch };
+    let plan = hosted::HostPlan {
+        paths,
+        launch,
+        default_use: None,
+    };
     let (connection, _) = connection(dir.path(), plan.clone(), None);
 
     // The fallback is the stdio child, which this binary is not; what matters is
@@ -897,7 +919,11 @@ fn a_fresh_server_that_is_not_the_process_just_started_is_not_recorded() {
             start_us: 0,
         })
     });
-    let plan = hosted::HostPlan { paths, launch };
+    let plan = hosted::HostPlan {
+        paths,
+        launch,
+        default_use: None,
+    };
     let (connection, _) = connection(dir.path(), plan.clone(), None);
 
     // The fallback is the stdio child, which this binary is not; what matters
@@ -1233,5 +1259,42 @@ fn only_runs_that_ended_are_said_to_have_ended() {
     assert_eq!(
         hosted::interrupted_sentence().as_deref(),
         Some("Waylode ended 1 agent run, because its agent runtime was not known to come from outside your projects.")
+    );
+}
+
+/// What a server that names no model and holds a run does with a check.
+fn check_against(recorded: &str, now: &str, key_changed: bool) -> (Result<(), String>, usize) {
+    let dir = short_dir();
+    let mut plan = plan_in(dir.path(), None);
+    plan.default_use = Some(now.into());
+    plan.paths.prepare().unwrap();
+    let server = FakeServer::start(&plan.paths.socket, &[("a", "running")], true);
+    let (connection, profile) = connection(dir.path(), plan.clone(), None);
+    record_for(&plan, &server.shared, &profile, recorded);
+    if key_changed {
+        hosted::mark_key_changed(&plan.paths).unwrap();
+    }
+    let sent = match connection.call("work.verify.task", json!({})) {
+        Ok(_) => Ok(()),
+        Err(HarnessError::Refused(WireError { code, .. })) => Err(code),
+        Err(other) => panic!("{other:?}"),
+    };
+    (sent, server.shared.saw("work.verify.task"))
+}
+
+#[test]
+fn a_check_waits_for_a_server_that_may_send_elsewhere_and_not_between_two_claude_ones() {
+    let _serial = test_serial();
+    let _reset = Reset;
+    let cloud = "cloud|anthropic||m";
+    assert_eq!(
+        check_against(&format!("default|use={cloud}"), "bedrock|bedrock||m", false),
+        (Err("model_pending".to_string()), 0)
+    );
+    assert_eq!(check_against("claude|m|key", cloud, false), (Ok(()), 1));
+    // The server still holds the key that was replaced or removed.
+    assert_eq!(
+        check_against("claude|m|key", cloud, true),
+        (Err("model_pending".to_string()), 0)
     );
 }

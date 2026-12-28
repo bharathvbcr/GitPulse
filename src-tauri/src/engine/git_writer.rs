@@ -18,8 +18,8 @@ use crate::engine::process::{
     OutputStream, ProcessObserver, MAX_OUTPUT_BYTES, NETWORK_TIMEOUT,
 };
 use crate::engine::provenance::{
-    forget_outgoing_notes, outgoing_notes, write_session_note, SessionEpisodeNote,
-    PROVENANCE_NOTES_REFS,
+    forget_outgoing_notes, merge_fetched_notes, outgoing_notes, write_session_note,
+    SessionEpisodeNote, PROVENANCE_NOTES_REFS,
 };
 use crate::engine::remote_error::explain as explain_remote_failure;
 use crate::engine::repo_op::OperationKind;
@@ -1718,16 +1718,9 @@ fn list_configured_remotes(repo: &Path) -> Vec<String> {
         .collect()
 }
 
-fn resolve_notes_sync_remote(
-    repo: &Path,
-    explicit_remote: Option<&str>,
-) -> Result<String, CommandError> {
-    if let Some(remote) = explicit_remote {
-        let trimmed = remote.trim();
-        crate::engine::remotes::require_configured(repo, trimmed)?;
-        validate_ref_name(trimmed)?;
-        return Ok(trimmed.to_string());
-    }
+/// The one configured remote this repository's notes belong to: the branch's
+/// upstream remote, else `origin`, else the only one there is.
+fn notes_sync_remote(repo: &Path) -> Result<String, CommandError> {
     if let Ok(Some(branch)) = crate::engine::git_reader::head_branch(repo) {
         let key = format!("branch.{branch}.remote");
         if let Ok(run) = git_captured(repo, &["config", "--get", &key]) {
@@ -1752,7 +1745,8 @@ fn resolve_notes_sync_remote(
         return Err("No configured remote found for provenance notes sync".into());
     }
     Err(format!(
-        "Multiple remotes configured ({}); pass `--remote <name>` to choose one",
+        "Multiple remotes configured ({}) and none is this branch's upstream or named origin, so \
+         it is unknown which one the notes belong to. Set the branch's upstream first",
         remotes.join(", ")
     )
     .into())
@@ -1771,65 +1765,18 @@ fn rev_parse_ref(repo: &Path, git_ref: &str) -> Option<String> {
     }
 }
 
-fn merge_notes_cat_sort_uniq(
-    repo: &Path,
-    notes_ref: &str,
-    tracking_ref: &str,
-) -> Result<(), String> {
-    let ref_arg = format!("--ref={notes_ref}");
-    let run = git_captured(
-        repo,
-        &[
-            "notes",
-            &ref_arg,
-            "merge",
-            "-s",
-            "cat_sort_uniq",
-            tracking_ref,
-        ],
-    )
-    .map_err(|e| e.into_message())?;
-    if run.success {
-        return Ok(());
-    }
-    let stderr = String::from_utf8_lossy(&run.stderr).trim().to_string();
-    let missing_identity = stderr.contains("Author identity unknown")
-        || stderr.contains("Committer identity unknown")
-        || stderr.contains("unable to auto-detect");
-    if missing_identity {
-        let retry = git_captured(
-            repo,
-            &[
-                "-c",
-                "user.name=Waylode",
-                "-c",
-                "user.email=waylode@local",
-                "notes",
-                &ref_arg,
-                "merge",
-                "-s",
-                "cat_sort_uniq",
-                tracking_ref,
-            ],
-        )
-        .map_err(|e| e.into_message())?;
-        if retry.success {
-            return Ok(());
-        }
-        let retry_err = String::from_utf8_lossy(&retry.stderr).trim().to_string();
-        return Err(if retry_err.is_empty() {
-            format!("git notes merge exited with status {}", retry.status_code)
-        } else {
-            retry_err
-        });
-    }
-    Err(if stderr.is_empty() {
-        format!("git notes merge exited with status {}", run.status_code)
-    } else {
-        stderr
-    })
+/// Asks the command gate about a git command of the notes sync, exactly as it
+/// is about to run: the same gate the app's fetch and push pass.
+fn judge_notes_command(repo: &Path, args: &[&str]) -> Result<(), CommandError> {
+    let mut line = Vec::with_capacity(args.len() + 1);
+    line.push("git");
+    line.extend_from_slice(args);
+    crate::harness::guard_command(&repo.to_string_lossy(), &line)?;
+    Ok(())
 }
 
+/// Fetches `remote`'s notes and adds them to the local ones, marked as the
+/// remote's ([`merge_fetched_notes`]).
 fn sync_provenance_notes_fetch_locked(repo: &Path, remote: &str) -> NotesSyncReport {
     let mut report = NotesSyncReport {
         remote: remote.to_string(),
@@ -1841,17 +1788,16 @@ fn sync_provenance_notes_fetch_locked(repo: &Path, remote: &str) -> NotesSyncRep
     let fetch_refspec = format!("+refs/notes/gitpulse/*:refs/notes/remotes/{remote}/gitpulse/*");
     // Pruned, so that notes the remote no longer has do not pass for sent. The
     // refspec limits that to these notes; tags are kept whatever the config says.
-    if let Err(err) = git_text_network(
-        repo,
-        &[
-            "fetch",
-            "--prune",
-            "--no-prune-tags",
-            "--no-tags",
-            remote,
-            &fetch_refspec,
-        ],
-    ) {
+    let args = [
+        "fetch",
+        "--prune",
+        "--no-prune-tags",
+        "--no-tags",
+        remote,
+        fetch_refspec.as_str(),
+    ];
+    let fetched = judge_notes_command(repo, &args).and_then(|()| git_text_network(repo, &args));
+    if let Err(err) = fetched {
         let msg = format!("failed to fetch provenance notes: {}", err.message());
         report.ok = false;
         report.warnings.push(msg.clone());
@@ -1880,31 +1826,12 @@ fn sync_provenance_notes_fetch_locked(repo: &Path, remote: &str) -> NotesSyncRep
             continue;
         };
 
-        let local_oid = rev_parse_ref(repo, notes_ref);
-        let (merged, warning) = match local_oid {
-            None => match git_captured(repo, &["update-ref", notes_ref, &remote_oid]) {
-                Ok(run) if run.success => (true, None),
-                Ok(run) => {
-                    let stderr = String::from_utf8_lossy(&run.stderr).trim().to_string();
-                    (
-                        false,
-                        Some(if stderr.is_empty() {
-                            format!("failed to create {notes_ref} (exit {})", run.status_code)
-                        } else {
-                            format!("failed to create {notes_ref}: {stderr}")
-                        }),
-                    )
-                }
-                Err(err) => (
-                    false,
-                    Some(format!("failed to create {notes_ref}: {}", err.message())),
-                ),
-            },
-            Some(ref local) if local == &remote_oid => (false, None),
-            Some(_) => match merge_notes_cat_sort_uniq(repo, notes_ref, &tracking_ref) {
-                Ok(()) => (true, None),
-                Err(err) => (false, Some(format!("failed to merge {notes_ref}: {err}"))),
-            },
+        let (merged, warning) = match merge_fetched_notes(repo, notes_ref, &remote_oid) {
+            Ok(merged) => (merged, None),
+            Err(err) => (
+                false,
+                Some(format!("failed to merge {notes_ref}: {}", err.message())),
+            ),
         };
         if let Some(ref w) = warning {
             report.ok = false;
@@ -1929,14 +1856,15 @@ fn notes_tracking_ref(remote: &str, notes_ref: &str) -> String {
     format!("refs/notes/remotes/{remote}/gitpulse/{short}")
 }
 
-/// Sends the notes `remote` does not have, after merging the ones it has.
+/// Sends the notes `remote` does not have, on commits it does have, after
+/// merging the ones it has.
 ///
 /// What is sent is prepared for it ([`outgoing_notes`]), scanned for secrets
 /// like any other push, and pushed by the id that was scanned. A finding keeps
 /// that ref back and leaves the branch push that came before it alone: no
 /// person was shown it, so nothing can let it through here.
 fn sync_provenance_notes_push_locked(repo: &Path, remote: &str) -> NotesSyncReport {
-    // Always fetch and union-merge remote notes before pushing so we never
+    // Always fetch and merge remote notes before pushing so we never
     // force-push or drop concurrent notes written by teammates or CI.
     let mut report = sync_provenance_notes_fetch_locked(repo, remote);
     report.direction = NotesSyncDirection::Push;
@@ -1953,7 +1881,7 @@ fn sync_provenance_notes_push_locked(repo: &Path, remote: &str) -> NotesSyncRepo
             continue;
         }
         let remote_has = rev_parse_ref(repo, &notes_tracking_ref(remote, notes_ref));
-        let commit = match outgoing_notes(repo, notes_ref, remote_has.as_deref()) {
+        let commit = match outgoing_notes(repo, remote, notes_ref, remote_has.as_deref()) {
             Ok(Some(commit)) => commit,
             Ok(None) => continue,
             Err(err) => {
@@ -1984,7 +1912,7 @@ fn sync_provenance_notes_push_locked(repo: &Path, remote: &str) -> NotesSyncRepo
     args.push(remote);
     args.extend(refspecs.iter().map(String::as_str));
 
-    let sent = git_text_network(repo, &args);
+    let sent = judge_notes_command(repo, &args).and_then(|()| git_text_network(repo, &args));
     for notes_ref in &push_refs {
         forget_outgoing_notes(repo, notes_ref);
     }
@@ -2017,7 +1945,7 @@ fn default_push_remote(repo: &Path) -> Option<String> {
 
 /// The notes sync that goes with an app fetch or push, where the repository
 /// opted in. Only with the one remote the repository's notes belong to
-/// ([`resolve_notes_sync_remote`]), and only when the fetch or push itself went
+/// ([`notes_sync_remote`]), and only when the fetch or push itself went
 /// there: notes merged from any other configured remote would count as this
 /// repository's own. `went_to` is `None` for a fetch that named no remote.
 /// Whatever goes wrong is added to `output`; it never fails the caller.
@@ -2030,7 +1958,7 @@ fn sync_notes_alongside(
     if !provenance_notes_sync_enabled(repo) {
         return;
     }
-    let warning = match resolve_notes_sync_remote(repo, None) {
+    let warning = match notes_sync_remote(repo) {
         Ok(home) if went_to.is_some_and(|remote| remote != home) => {
             log::debug!(target: "provenance", "notes are synced with '{home}' only");
             None
@@ -4916,9 +4844,11 @@ Unset the local override with `git config --local --unset-all user.name` and \
     /// Synchronizes `refs/notes/gitpulse/sessions` and
     /// `refs/notes/gitpulse/verification` with a configured remote.
     ///
-    /// Uses standard Git notes fetch, `cat_sort_uniq` merge, and non-force
-    /// push. Pushing always fetches and merges remote notes first so concurrent
-    /// notes are preserved without data loss.
+    /// Only where the repository opted in ([`PROVENANCE_NOTES_SYNC_CONFIG_KEY`]),
+    /// in either direction, and only with the repository's own remote
+    /// ([`notes_sync_remote`]): `remote` may name it and nothing else. Every
+    /// network command passes the command gate first. Pushing always fetches and
+    /// merges remote notes first, and never forces.
     pub fn sync_provenance_notes(
         repo_path: &str,
         remote: Option<&str>,
@@ -4927,7 +4857,21 @@ Unset the local override with `git config --local --unset-all user.name` and \
         let repo = validate_repo(repo_path)?;
         let _repo_lock = repo_mutation_lock(&repo);
         let _guard = _repo_lock.lock()?;
-        let remote_name = resolve_notes_sync_remote(&repo, remote)?;
+        if !provenance_notes_sync_enabled(&repo) {
+            return Err(format!(
+                "notes sync is off for this repository. `wl provenance config --notes-sync true` \
+                 ({PROVENANCE_NOTES_SYNC_CONFIG_KEY}) turns it on"
+            )
+            .into());
+        }
+        let remote_name = notes_sync_remote(&repo)?;
+        if let Some(named) = remote.map(str::trim).filter(|named| *named != remote_name) {
+            return Err(format!(
+                "notes are synced with '{remote_name}' only, this repository's own remote, and \
+                 not with {named:?}"
+            )
+            .into());
+        }
         let report = match direction {
             NotesSyncDirection::Fetch => sync_provenance_notes_fetch_locked(&repo, &remote_name),
             NotesSyncDirection::Push => sync_provenance_notes_push_locked(&repo, &remote_name),
@@ -19043,10 +18987,11 @@ mod move_path_leftovers {
         }));
     }
 
-    /// Every value the panel can write keeps an inert repository inert, except
-    /// `rerere.enabled`, which names no program but is not on the inert
-    /// allowlist (writing it means the next admission asks a person instead of
-    /// admitting the repository as inert: stricter, never looser).
+    /// Every value the panel can write keeps an inert repository inert, with
+    /// two exceptions, both stricter: after them the next admission asks a
+    /// person instead of admitting the repository as inert. `rerere.enabled`
+    /// names no program but is not on the inert allowlist, and
+    /// `waylode.provenanceNotesSync` turned on sends notes to a remote.
     #[cfg(unix)]
     #[test]
     fn every_editable_repo_config_value_names_no_program() {
@@ -19060,8 +19005,16 @@ mod move_path_leftovers {
                 None => vec!["Ada Lovelace", "ada@example.org"],
             };
             for value in samples {
-                crate::repository_trust::inert_config_allowed(section, None, name, Some(value))
-                    .unwrap_or_else(|e| panic!("{key}={value} is not inert: {e}"));
+                let judged =
+                    crate::repository_trust::inert_config_allowed(section, None, name, Some(value));
+                if *key == PROVENANCE_NOTES_SYNC_CONFIG_KEY && value == "true" {
+                    let why = judged
+                        .expect_err("sharing notes asks a person first")
+                        .to_string();
+                    assert!(why.contains("sends notes"), "{why}");
+                    continue;
+                }
+                judged.unwrap_or_else(|e| panic!("{key}={value} is not inert: {e}"));
             }
         }
     }

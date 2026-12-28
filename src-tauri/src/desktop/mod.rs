@@ -1284,8 +1284,8 @@ fn decide_kickoff<R: Runtime>(
                 caller
             }
             Err(why) if hold => return Err(format!("{}: {why}", agent_start::DENIED)),
-            // A tab closed since, or one in another repository, could always
-            // start a kickoff; only a held one must show who it is.
+            // A tab closed since could always start a kickoff; only a held one
+            // must show who it is.
             Err(_) => Caller::default(),
         }
     } else {
@@ -3127,10 +3127,13 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
-    fn by_default_a_kickoff_starts_as_before_and_the_person_is_told_when_it_is_more() {
+    fn with_holding_off_a_kickoff_starts_as_asked_and_the_person_is_told_when_it_is_more() {
         let bench = KickoffBench::new();
         // A tab starts in the person's own default for the agent.
-        bench.set(r#"{"version":1,"agent_defaults":{"permission":{"claude":"preapproved"}}}"#);
+        bench.set(
+            r#"{"version":1,"agent_starts":{"hold_to_caller":false},
+                "agent_defaults":{"permission":{"claude":"preapproved"}}}"#,
+        );
         let checked = bench
             .ask(None, "kickoff-check:terminal:edit", bench.caller())
             .unwrap();
@@ -3152,22 +3155,25 @@ mod tests {
         assert_eq!(told.len(), 1);
         assert_eq!(told[0]["caller_mode"], "inspect");
         assert_eq!(told[0]["mode"], "preapproved");
+        assert_eq!(told[0]["caller_known"], true);
 
-        // A caller nobody can vouch for starts it too, and nobody is told.
+        // A caller nobody can vouch for starts it too, and the person is told.
         let wrong = "0".repeat(bench.token.len());
         for caller in [None, Some((bench.session, wrong.as_str()))] {
             let started = bench.ask(Some("terminal"), "kickoff:edit", caller).unwrap();
-            assert!(started.get("warnings").is_none(), "{started}");
+            assert!(started["warnings"][0].as_str().is_some(), "{started}");
             let (kickoffs, told) = bench.drained();
-            assert_eq!((kickoffs.len(), told.len()), (1, 0));
+            assert_eq!((kickoffs.len(), told.len()), (1, 1));
+            assert_eq!(told[0]["caller_known"], false);
+            assert_eq!(told[0]["mode"], "preapproved");
         }
     }
 
     #[cfg(unix)]
     #[test]
-    fn a_held_kickoff_never_starts_more_than_its_caller() {
+    fn by_default_a_kickoff_never_starts_more_than_its_caller() {
         let bench = KickoffBench::new();
-        bench.set(r#"{"version":1,"agent_starts":{"hold_to_caller":true}}"#);
+        bench.set(r#"{"version":1}"#);
         let checked = bench
             .ask(None, "kickoff-check:managed:preapproved", bench.caller())
             .unwrap();
@@ -3198,6 +3204,27 @@ mod tests {
         assert_eq!((kickoffs.len(), told.len()), (1, 0));
         assert_eq!(kickoffs[0]["permission_mode"], "inspect");
         assert_eq!(kickoffs[0]["hold_mode"], true);
+
+        // A session of another repository is known all the same, and held.
+        let elsewhere = crate::codeintel::tests::repo_with_one_generation();
+        crate::test_support::trust_repo(elsewhere.path());
+        let terminals = bench.app.state::<crate::terminal::TerminalSessions>();
+        let guest = "term-90006-1";
+        let guest_token = terminals
+            .orchestration()
+            .register_test_parent(guest, elsewhere.path());
+        terminals
+            .orchestration()
+            .set_session_launch_mode(guest, Some("inspect".into()));
+        let from_there = Some((guest, guest_token.as_str()));
+        bench
+            .ask(Some("terminal"), "kickoff:inspect", from_there)
+            .unwrap();
+        assert_eq!(bench.drained().0.len(), 1);
+        let refused = bench
+            .ask(Some("terminal"), "kickoff:ask", from_there)
+            .unwrap_err();
+        assert!(refused.contains("'inspect' at most"), "{refused}");
 
         // Nobody it can name counts as ask, and a credential has to be right.
         let refused = bench

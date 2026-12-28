@@ -69,7 +69,7 @@
     maviNewThreadDraftKey,
     type MaviNewThreadDraft,
   } from "../../stores/composerDraftStore";
-  import { agentDefaults, agentDefaultsStore, saveAgentDefaults } from "../../stores/agentDefaultsStore";
+  import { agentDefaults, agentDefaultsStore, saveAgyModelDefault } from "../../stores/agentDefaultsStore";
   import { EFFORT_LEVELS, effectiveMode, modelChoiceOf, type EffortLevel } from "../../terminal/agentDefaults";
   import { agentModelCatalogs, loadAgentModels } from "../../terminal/agentModelCatalog";
   import { terminalLaunchRequests } from "../../terminal/launchRequests";
@@ -551,7 +551,7 @@
         mode,
         attachments: [...attachments],
       });
-      if (agent === "codex" || agent === "acp") newThreadProviders.set(key, { backend: agent, launcherId, model });
+      if (agent === "codex" || agent === "acp" || agent === "manvi") newThreadProviders.set(key, { backend: agent, launcherId, model });
       else newThreadProviders.delete(key);
     } else if (composerDraftStore.has(key)) {
       composerDraftStore.delete(key);
@@ -735,6 +735,11 @@
     if (nextAgent === "manvi" && !isManviMode(mode)) mode = "ask";
   }
 
+  // The form can open or bring a draft back with Manvi already chosen.
+  $effect(() => {
+    if (agent === "manvi") untrack(readManviStatus);
+  });
+
   function readManviStatus() {
     maviClient.manviStatus().then(
       (read) => (manvi = read),
@@ -755,24 +760,6 @@
     } finally {
       probing = false;
     }
-  }
-
-  async function persistAgyModelDefault(nextModel: string) {
-    const currentDefaults = agentDefaults().defaults;
-    const nextModels = { ...(currentDefaults.models ?? {}) };
-    const trimmed = nextModel.trim();
-    if (trimmed) {
-      nextModels.agy = { ...(nextModels.agy ?? {}), model: trimmed };
-    } else {
-      const existingAgy = { ...(nextModels.agy ?? {}) };
-      delete existingAgy.model;
-      if (Object.keys(existingAgy).length > 0) nextModels.agy = existingAgy;
-      else delete nextModels.agy;
-    }
-    await saveAgentDefaults({
-      ...currentDefaults,
-      models: nextModels,
-    });
   }
 
   function mergeIncomingAttachments(incoming: readonly MaviAttachmentDraft[], preSkipped = 0) {
@@ -951,7 +938,9 @@
         let repoPath = startedRepo;
         if (!repoPath) return;
         if (chosen.keepAgyModel) {
-          await persistAgyModelDefault(chosen.model ?? "");
+          // The launch takes the saved default: were the save refused, going on
+          // would send the prompt to the model saved before.
+          await saveAgyModelDefault(chosen.model ?? "");
         }
         if (chosen.newWorktree) {
           repoPath = await createWorktree(repoPath, branchFrom, startedTarget);

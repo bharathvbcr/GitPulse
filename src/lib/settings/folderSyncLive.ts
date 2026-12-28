@@ -17,7 +17,6 @@ import {
   type SettingsFolderCommit,
   type SettingsFolderStatus,
 } from "./folderSync";
-import { reconcileDisabled } from "../features/clamp";
 import {
   PROFILE_FEATURES_KEY,
   PROFILE_KEYBINDINGS_KEY,
@@ -54,7 +53,7 @@ export function readSyncedSettings(): Record<string, unknown> {
   return settings;
 }
 
-const NOT_SAVED = "This computer could not save its settings, so they are not syncing.";
+const NOT_SAVED = "This computer couldn't save its settings, so they are not syncing.";
 
 /**
  * What may be sent out: only what is saved here. Otherwise a restart would
@@ -73,8 +72,8 @@ export async function applySyncedSettings(settings: SettingValues): Promise<Appl
   const wanted = Object.fromEntries(Object.entries(settings).filter(([key]) => key !== "zenMode"));
   const checked = validateProfileImport({ schema: PROFILE_SCHEMA_ID, name: "Settings folder", settings: wanted });
   if (!checked.ok) throw new Error(checked.errors.join("; "));
+  const [interfaceBefore, keymapBefore] = [get(interfaceStore), keymapStore.getState()];
   interfaceStore.applySettingsPatch(checked.patch);
-  if (!interfaceStore.flush()) throw new Error(NOT_SAVED);
   if (checked.keybindings) {
     const { keys, preset, leaderKey } = checked.keybindings;
     // One change, so one save: a half-applied set must not be read back as the
@@ -91,14 +90,24 @@ export async function applySyncedSettings(settings: SettingValues): Promise<Appl
   for (const key of Object.keys(settings)) if (key !== PROFILE_FEATURES_KEY && has(now, key)) values[key] = now[key];
   const refused = [...checked.skippedFields];
   const problems: string[] = [];
+  // Only what is on disk counts as taken. Noted down as agreed without being
+  // saved, the old value would look like a new choice after a restart, and be
+  // sent out over the file's. So what could not be saved is put back.
+  const patched = Object.keys(checked.patch) as (keyof typeof checked.patch & keyof typeof interfaceBefore)[];
+  if (patched.length > 0 && !interfaceStore.flush()) {
+    interfaceStore.applySettingsPatch(Object.fromEntries(patched.map((key) => [key, interfaceBefore[key]])));
+    for (const key of patched) delete values[key];
+    problems.push("Couldn't save the interface settings.");
+  }
   if (checked.keybindings && !(await keymapStore.saved())) {
+    keymapStore.putBack(keymapBefore);
     delete values[PROFILE_KEYBINDINGS_KEY];
     problems.push("Couldn't save the keyboard shortcuts.");
   }
   if (checked.disabledFeatures !== null) {
-    const { managed } = get(featureStore);
     // One save for all of it, so a failure leaves none of it half done.
-    const saved = await featureStore.saveDifference(reconcileDisabled([...checked.disabledFeatures, ...managed]));
+    const saved = await featureStore.saveOwn(checked.disabledFeatures);
+    const { managed } = get(featureStore);
     if (saved) values[PROFILE_FEATURES_KEY] = ownDisabled();
     else problems.push(get(featureStore).error ?? "Couldn't save the feature settings.");
     for (const id of checked.disabledFeatures) {

@@ -18,7 +18,7 @@ use crate::engine::provenance::{
     compute_freshness, hydrate_trailer_session_notes, landed, Landed, ProvenanceFreshness,
     TrailerHydrationReport,
 };
-use crate::ipc_error::IpcErrorKind;
+use crate::ipc_error::{CommandError, IpcErrorKind};
 use std::ffi::OsString;
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -41,25 +41,29 @@ USAGE:
 SUBCOMMANDS:
     hydrate    Materialize Waylode-Session commit trailers into local refs/notes/gitpulse/sessions
     config     Inspect or update local waylode.provenanceTrailers and waylode.provenanceNotesSync
-    sync       Fetch, union-merge (cat_sort_uniq), and/or push refs/notes/gitpulse/* with a remote
+    sync       Fetch and merge, and/or push refs/notes/gitpulse/* with the repository's own remote
 
 OPTIONS:
     --base <ref>             Base branch ref to measure freshness against (default: repository default branch)
     --max-commits <n>        Maximum number of trailer-bearing commits to scan during hydrate
     --trailers <true|false>  Enable or disable waylode.provenanceTrailers (for `config`)
     --notes-sync <true|false> Enable or disable waylode.provenanceNotesSync (for `config`)
-    --remote <name>          Remote name for `sync` (default: branch tracking remote or origin)
+    --remote <name>          For `sync`: must be the repository's own remote (the branch's upstream, else origin)
     --repo <path>            Repository path (defaults to current git checkout)
     --json                   Emit machine-readable JSON
     -h, --help               Print this help message
 
 NOTES SYNC:
-    Off unless `--notes-sync true` is set or `sync` is run. When on, each fetch from and
+    Off until `--notes-sync true` is set, for `sync` too. When on, each fetch from and
     each branch push to the repository's own remote (the branch's upstream, else origin)
-    also syncs the notes there. The push is a second `git push`, so a pre-push hook runs
-    again. Notes are scanned for secrets first, and local transcript paths are left out.
-    Fetched notes count like your own: anyone who can push notes to that remote can say
-    that a commit passed.
+    also syncs the notes there. Each git command passes the same command check as the
+    app's fetch and push. The push is a second `git push`, so a pre-push hook runs again.
+    Only notes written on this computer are sent, and only for commits the remote already
+    has, as its tracking branches here say. They are scanned for secrets first, and local
+    transcript paths are left out.
+    Anyone who can push notes to that remote can say that a commit passed. A failure
+    recorded here counts over that until a run here passes, and a note dated in the
+    future is ignored. Text from notes is printed as untrusted content.
 
 EXIT STATUS:
     0  the command succeeded (for inspect, the commit may still be unverified: see `verified`)
@@ -633,9 +637,10 @@ fn write_freshness_human(f: &ProvenanceFreshness) {
     if let Some(ref v) = f.verification {
         let _ = writeln!(
             out,
-            "verification: {} (checked_by: {}, verified_at: {})",
-            v.verdict, v.checked_by, v.verified_at
+            "verification: {} (verified_at: {})",
+            v.verdict, v.verified_at
         );
+        let _ = writeln!(out, "checked_by: {}", v.checked_by);
     }
     if let Some(d) = f.distance {
         let _ = writeln!(out, "distance: {d}");
@@ -742,6 +747,18 @@ fn write_landed_human(l: &Landed) {
     }
 }
 
+/// Sets one of the provenance settings after the command gate has judged the
+/// exact `git config` line, as the app's own settings write does.
+fn set_config_gated(repo_path: &str, key: &str, enabled: bool) -> Result<(), CommandError> {
+    // First, so that a repository without trust is refused as such.
+    crate::engine::git_cli::validate_repo(repo_path)?;
+    let key = GitWriter::validate_repo_config_key(key)?;
+    let value = if enabled { "true" } else { "false" };
+    let argv = GitWriter::set_repo_config_argv(&key, value);
+    crate::harness::guard_argv(repo_path, &argv.line())?;
+    GitWriter::set_repo_config_value(repo_path, &key, value)
+}
+
 pub fn run_provenance(cmd: ProvenanceCommand) -> i32 {
     match cmd {
         ProvenanceCommand::Help(text) => {
@@ -762,7 +779,7 @@ pub fn run_provenance(cmd: ProvenanceCommand) -> i32 {
                     return 2;
                 }
             };
-            let freshness = compute_freshness(&repo_path, &commit, base.as_deref());
+            let freshness = compute_freshness(&repo_path, &commit, base.as_deref()).for_agent();
             let exit = freshness_exit(&freshness);
             if json {
                 write_json_exit(&freshness, exit)
@@ -819,32 +836,14 @@ pub fn run_provenance(cmd: ProvenanceCommand) -> i32 {
                     return 2;
                 }
             };
-            if let Some(enabled) = trailers {
-                let value = if enabled { "true" } else { "false" };
-                if let Err(err) = GitWriter::set_repo_config_value(
-                    &repo_path,
-                    PROVENANCE_TRAILERS_CONFIG_KEY,
-                    value,
-                ) {
-                    let code = match err.kind() {
-                        IpcErrorKind::RepositoryTrustRequired => 2,
-                        _ => 1,
-                    };
-                    let _ = writeln!(
-                        std::io::stderr().lock(),
-                        "wl provenance config: {}",
-                        err.into_message()
-                    );
-                    return code;
-                }
-            }
-            if let Some(enabled) = notes_sync {
-                let value = if enabled { "true" } else { "false" };
-                if let Err(err) = GitWriter::set_repo_config_value(
-                    &repo_path,
-                    PROVENANCE_NOTES_SYNC_CONFIG_KEY,
-                    value,
-                ) {
+            for (key, enabled) in [
+                (PROVENANCE_TRAILERS_CONFIG_KEY, trailers),
+                (PROVENANCE_NOTES_SYNC_CONFIG_KEY, notes_sync),
+            ] {
+                let Some(enabled) = enabled else {
+                    continue;
+                };
+                if let Err(err) = set_config_gated(&repo_path, key, enabled) {
                     let code = match err.kind() {
                         IpcErrorKind::RepositoryTrustRequired => 2,
                         _ => 1,

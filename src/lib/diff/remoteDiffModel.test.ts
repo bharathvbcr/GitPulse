@@ -1,12 +1,16 @@
 // SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
+import { readFileSync } from "node:fs";
 import { describe, expect, it } from "vitest";
 import {
   annotatedLineNumber,
   annotatedRangeSnippet,
   buildRemoteFileDiffModel,
   buildRemoteFileRail,
+  contextLinesOf,
+  moveDraftNote,
+  settledDraftNote,
   LruCache,
   splitRemoteFileLines,
 } from "./remoteDiffModel";
@@ -212,5 +216,51 @@ describe("the lines a review comment names", () => {
     expect(annotatedRangeSnippet(model.lines, "new", 1, 9)).toBe("+three\n+eight");
     // The split rows are the same objects, so both layouts follow the same rule.
     expect(model.split.rows.filter((row) => row.kind === "code" && row.right === revealed[0])).toHaveLength(1);
+  });
+});
+
+describe("context from a fetched file", () => {
+  const file = { content: "one\ntwo\n", is_binary: false, truncated: false };
+
+  it("is taken only from a whole text file", () => {
+    expect(contextLinesOf("a.txt", file)).toEqual({ lines: ["one", "two"] });
+    expect(contextLinesOf("a.txt", { ...file, truncated: true })).toEqual({
+      error: "a.txt is too large to show more of its lines.",
+    });
+    expect(contextLinesOf("a.png", { ...file, is_binary: true })).toEqual({
+      error: "a.png is binary and cannot expand text context.",
+    });
+  });
+
+  it("is what the viewer uses for both ways in, and a cut preview says so", () => {
+    const viewer = readFileSync(new URL("../components/github/PullRequestDiffViewer.svelte", import.meta.url), "utf8");
+    expect(viewer).not.toContain("splitRemoteFileLines(");
+    expect(viewer.match(/contextLinesOf\(/g)).toHaveLength(2);
+    expect(viewer).toContain("{#if activeBlobPreview.truncated}");
+  });
+});
+
+describe("a review note while its lines are dragged", () => {
+  it("leaves a note stored for other lines where it is, on the way over them and back", () => {
+    const notes = new Map([["5", "typed"], ["5-7", "kept"]]);
+    let loaded = moveDraftNote(notes, "5", "5-7", "5");
+    expect([...notes]).toEqual([["5-7", "kept"]]);
+    expect(loaded).toBeNull();
+    loaded = moveDraftNote(notes, "5-7", "5-9", loaded);
+    expect(notes.get("5-7")).toBe("kept");
+    expect(loaded).toBe("5-9");
+    expect(moveDraftNote(notes, "5-9", "5-9", loaded)).toBe("5-9");
+  });
+
+  it("shows the stored note where the selection rests, keeping what was typed", () => {
+    expect(settledDraftNote("", "kept")).toBe("kept");
+    expect(settledDraftNote("typed", "kept")).toBe("typed\n\nkept");
+    expect(settledDraftNote("kept", "kept")).toBe("kept");
+    expect(settledDraftNote("typed", "")).toBe("typed");
+  });
+
+  it("is read at the end of a drag and after a shift-click", () => {
+    const viewer = readFileSync(new URL("../components/github/PullRequestDiffViewer.svelte", import.meta.url), "utf8");
+    expect(viewer.match(/settleDraftRange\(\);/g)).toHaveLength(2);
   });
 });

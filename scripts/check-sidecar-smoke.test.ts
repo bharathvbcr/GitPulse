@@ -315,8 +315,10 @@ exit 1`,
   test("CLI --manvi-root passes on parity and fails on serve schema or manifest drift", () => {
     const manviRoot = makeTempDir("waylode-manvi-cli-parity-");
     makeMatchingManviContracts(manviRoot);
+    // Nothing on PATH: a devmap installed on this machine may have another schema.
+    const noTools = makeTempDir("waylode-no-tools-");
 
-    const okRes = runScript(["--manvi-root", manviRoot, "--allow-missing-devmap", "--json"]);
+    const okRes = runScript(["--manvi-root", manviRoot, "--allow-missing-devmap", "--json"], noTools);
     expect(okRes.status).toBe(0);
     expect(JSON.parse(okRes.stdout).ok).toBe(true);
 
@@ -325,7 +327,7 @@ exit 1`,
     doc.digest = "f".repeat(64);
     writeFileSync(manifestPath, `${JSON.stringify(doc, null, 2)}\n`, "utf8");
 
-    const failRes = runScript(["--manvi-root", manviRoot, "--allow-missing-devmap", "--json"]);
+    const failRes = runScript(["--manvi-root", manviRoot, "--allow-missing-devmap", "--json"], noTools);
     expect(failRes.status).toBe(1);
     const parsed = JSON.parse(failRes.stdout);
     expect(parsed.ok).toBe(false);

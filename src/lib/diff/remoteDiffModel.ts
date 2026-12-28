@@ -10,6 +10,7 @@
 
 import type { FileRail, RailEntry } from "./fileRail";
 import { diffSideGroup } from "./lineSelection";
+import { parseHunkHeaderNumbers } from "./patchBuilder";
 import type { ReviewCommentSide } from "./reviewComments";
 import { buildSplitRows, type SplitModel } from "./rowModel";
 import type { UnifiedDiffHunk, UnifiedPatchFile } from "./unifiedPatch";
@@ -129,7 +130,7 @@ function hasHiddenLines(file: UnifiedPatchFile): boolean {
   if (file.status === "deleted" || file.hunks[0]?.newStart === 0) return false;
   if (file.status !== "added" || file.hunks.length !== 1) return true;
   const [hunk] = file.hunks;
-  const announced = Number(/ \+\d+(?:,(\d+))? @@/.exec(hunk.header)?.[1] ?? 1);
+  const announced = parseHunkHeaderNumbers(hunk.header).new_lines;
   return hunk.newStart > 1 || hunk.lines.filter((line) => line.newLine !== null).length < announced;
 }
 
@@ -372,4 +373,40 @@ export function annotatedRangeSnippet(
     })
     .map((line) => line.content)
     .join("\n");
+}
+
+/**
+ * The lines of a fetched file that context can be taken from, or why none can.
+ * A file cut at the size cap would show its missing lines as blank ones.
+ */
+export function contextLinesOf(
+  path: string,
+  file: { content: string; is_binary: boolean; truncated: boolean },
+): { lines: string[] } | { error: string } {
+  if (file.is_binary) return { error: `${path} is binary and cannot expand text context.` };
+  if (file.truncated) return { error: `${path} is too large to show more of its lines.` };
+  return { lines: splitRemoteFileLines(file.content) };
+}
+
+/**
+ * Moves the open review note's binding with its selection, and returns the key
+ * whose stored note the box now holds. Only a note the box holds leaves its old
+ * key, and lines with a note of their own are not bound until the selection
+ * rests on them (`settledDraftNote`), so passing over them changes nothing.
+ */
+export function moveDraftNote(
+  notes: { has(key: string): boolean; delete(key: string): unknown },
+  prevKey: string | null,
+  nextKey: string | null,
+  loadedKey: string | null,
+): string | null {
+  if (prevKey === nextKey) return loadedKey;
+  if (prevKey && loadedKey === prevKey && notes.has(prevKey)) notes.delete(prevKey);
+  return nextKey && notes.has(nextKey) ? null : nextKey;
+}
+
+/** The note for lines that already had one: what is typed, what was stored, or both. */
+export function settledDraftNote(typed: string, stored: string): string {
+  if (!typed.trim()) return stored;
+  return !stored || stored === typed ? typed : `${typed}\n\n${stored}`;
 }

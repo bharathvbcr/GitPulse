@@ -3176,6 +3176,15 @@ impl RunnerService {
         Ok(spawner.spawn(&tab)?)
     }
 
+    /// Closes the connection a sign-in to this runner's host left open, so the
+    /// next call has to log in again. `false` when none was open.
+    pub fn end_signin(&self, runner_id: &str) -> Result<bool, RunnerError> {
+        self.gate(false)?;
+        let file = self.load()?;
+        let runner = Self::runner_in(&file, runner_id)?;
+        Ok(ssh::end_shared(&self.env_for(runner), &runner.alias)?)
+    }
+
     /// What the host is right now: the digest of where `ssh -G` says its alias
     /// goes, and the host keys pinned for it. Reads local configuration only,
     /// and connects to nothing. The folder is not read (`remote` is `None`).

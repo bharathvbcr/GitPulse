@@ -1580,6 +1580,7 @@ fn assert_entry_points_refused_off_platform(w: &World, t: &Targets<'_>) {
         "reconnect",
         shown(w.service.reconnect(t.live, &Recorder::new())),
     );
+    check("end_signin", shown(w.service.end_signin(t.runner)));
     check("stop", shown(w.service.stop(t.live)));
     check("stop (pending)", shown(w.service.stop(t.pending)));
     check("bring_back", shown(w.service.bring_back(t.live)));
@@ -7419,6 +7420,47 @@ fn a_sign_in_is_refused_where_it_would_help_nothing() {
         Code::UnknownRunner
     );
     assert_eq!(spawner.count(), 0);
+}
+
+#[cfg(unix)]
+#[test]
+fn ending_a_sign_in_closes_its_connection_and_says_when_none_was_open() {
+    let sockets = TempDir::new().unwrap();
+    let w = sharing_world(&sockets);
+    let runner = w.add();
+    let master = w.root().join("runners/mini/master");
+    let before = w.connections();
+    assert!(!w.service.end_signin(&runner.id).unwrap(), "none is open");
+
+    w.machine_file("mini", "master", "");
+    assert!(w.service.end_signin(&runner.id).unwrap());
+    assert!(!master.exists(), "ssh was asked to close it");
+    assert!(!w.service.end_signin(&runner.id).unwrap());
+
+    // One that stays open is never reported as ended.
+    w.machine_file("mini", "master", "");
+    w.machine_file("mini", "stuck", "");
+    let error = w.service.end_signin(&runner.id).unwrap_err();
+    assert!(
+        error.message().contains("still open"),
+        "{}",
+        error.message()
+    );
+    assert!(master.exists());
+
+    assert_eq!(w.connections(), before, "nothing ran on the host");
+    assert_eq!(
+        code_of(w.service.end_signin("r-000000000000")),
+        Code::UnknownRunner
+    );
+    drop(w);
+
+    // Where nothing is shared there is nothing to end, and ssh is not asked.
+    let w = World::new();
+    let runner = w.add();
+    let calls = w.log().len();
+    assert!(!w.service.end_signin(&runner.id).unwrap());
+    assert_eq!(w.log().len(), calls);
 }
 
 #[cfg(unix)]

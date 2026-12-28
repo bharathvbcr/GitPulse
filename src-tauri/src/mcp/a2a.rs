@@ -650,7 +650,8 @@ pub(crate) fn dispatch_kickoff_spawn(
         .unwrap_or_else(|| worktree_path.to_string());
     let encoded_peer = match permission_mode.map(str::trim).filter(|s| !s.is_empty()) {
         Some(pm) => format!("kickoff:{pm}"),
-        None => "kickoff:edit".to_string(),
+        // The app's own default, or less if the caller may do less.
+        None => "kickoff:".to_string(),
     };
     let ask = |caller: &DeliverCaller| {
         reach_desktop_agent_deliver_as(

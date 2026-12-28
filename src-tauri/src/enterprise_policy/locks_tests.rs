@@ -49,6 +49,8 @@ fn sample(path: &str) -> Value {
         "shared_checkout_guard" | "cross_worktree_claim_guard" => json!("enforce"),
         "land_queue.post_land_restack" => json!("off"),
         "lappi.record_caller_data" | "manvi_pr_review" | "ai_review_ended_runs" => json!(false),
+        // On unless the file says otherwise, so the change is turning it off.
+        "agent_starts.hold_to_caller" => json!(false),
         // This family starts off, and a change to it here is turning it on.
         on if on.starts_with("mcp.") && on != "mcp.awake" => json!(false),
         _ => json!(true),

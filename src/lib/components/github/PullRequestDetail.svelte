@@ -2184,7 +2184,7 @@
           onApplySuggestion={applySuggestion}
           viewedPaths={viewedFiles?.viewed}
           changedSinceViewed={viewedFiles?.changed}
-          onToggleViewed={(path, viewed, sha) => viewedSync?.toggle(path, viewed, sha)}
+          onToggleViewed={rangeFiles ? undefined : (path, viewed, sha) => viewedSync?.toggle(path, viewed, sha)}
           onSendThread={sendThreadToAgent}
           sendingThread={sendingThread}
           threadsRepoPath={repoPath}

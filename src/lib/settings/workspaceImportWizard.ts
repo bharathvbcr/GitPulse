@@ -39,10 +39,10 @@ export interface ImportSourceOption {
  * (`ImportSourceFilter::only_when_picked` in importers.rs).
  */
 export const PICKED_SOURCES_NOTE =
-  "Tower, Fork, Conductor and T3 Code are read only when you pick them. Their import has not been tried on real files yet.";
+  "GitHub Desktop, Sublime Merge, Tower, Fork, Conductor and T3 Code are read only when you pick them. The import from Tower, Fork, Conductor and T3 Code has not been tried on real files yet.";
 
 export const IMPORT_SOURCE_OPTIONS: readonly ImportSourceOption[] = [
-  { value: "", label: "All sources (7 tools)" },
+  { value: "", label: "All sources (5 tools)" },
   { value: "cursor", label: "Cursor" },
   { value: "vscode", label: "VS Code (.code-workspace)" },
   { value: "gitkraken", label: "GitKraken" },

@@ -60,6 +60,9 @@ pub mod terminal_command;
 mod terminal_launch;
 #[cfg(feature = "gui")]
 pub(crate) use terminal_launch::checkout;
+pub(crate) mod auto_verify;
+mod worker_rule;
+use worker_rule::ModelChoice;
 #[cfg(feature = "gui")]
 pub(crate) mod terminal_run;
 pub(crate) mod verification_driver;
@@ -223,6 +226,9 @@ struct Inner {
             Arc<crate::harness::sidecar::ProfileConnection>,
         )>,
     >,
+    /// Cards held for a check that may not be sent, with why, as the last
+    /// sweep of the verification driver left them.
+    verify_waiting: Mutex<std::collections::BTreeMap<String, &'static str>>,
     /// Attempts whose launch is in flight, per lane (see `in_flight.rs`).
     managed_launches: in_flight::Attempts,
     terminal_launches: in_flight::Attempts,
@@ -514,6 +520,20 @@ impl WorkbenchState {
     /// spawns one with whatever key is saved now. A worker on a local model
     /// holds no key and is left alone.
     pub(crate) fn retire_claude_worker(&self) {
+        // Also a server nothing here is connected to may hold the old key. A
+        // state with a test-supplied profile has none of its own.
+        #[cfg(unix)]
+        if self.0.path.is_none() {
+            let marked = crate::harness::hosted::HostPaths::for_app()
+                .and_then(|paths| crate::harness::hosted::mark_key_changed(&paths));
+            if let Err(why) = marked {
+                log::warn!(target: "workbench", "could not mark the hosted Manvi's Claude key as changed: {why}");
+            }
+        }
+        self.drop_claude_worker();
+    }
+
+    fn drop_claude_worker(&self) {
         let previous = {
             let mut guard = crate::supervisor::lock_or_recover(&self.0.worker);
             match guard.as_ref() {
@@ -544,7 +564,7 @@ impl WorkbenchState {
             log::info!(target: "workbench", "Manvi holds runs; it gets the new spend caps when it is next started");
             return;
         }
-        self.retire_claude_worker();
+        self.drop_claude_worker();
     }
 
     /// Resolves a board task for `waylode_kickoff_agent(spawn: "managed")` by
@@ -1045,7 +1065,7 @@ impl WorkbenchState {
         // the stored record), so a down sidecar cannot block or fake a verdict.
         if method == "verifications.start" {
             let params = verification_gate::start_params(input)?;
-            return self.worker_call_current("work.verify.task", params);
+            return self.start_verification(params, auto_verify::StartedBy::Automatic);
         }
         if method == "verifications.get" {
             let params = verification_gate::get_params(input)?;
@@ -1111,7 +1131,14 @@ impl WorkbenchState {
                         ))
                     }
                 };
-                verification_driver::run_now(&store, &backend, id, base)
+                // Only the card's Verify button says it was pressed: a wave
+                // calls this too, and counts as automatic.
+                let by = if parsed["pressed"] == true {
+                    auto_verify::StartedBy::Person
+                } else {
+                    auto_verify::StartedBy::Automatic
+                };
+                verification_driver::run_now(&store, &backend, id, base, by)
             };
         }
         // Manvi proposes; these only start, read or stop a scan, and file or
@@ -1241,7 +1268,10 @@ impl WorkbenchState {
         params: Value,
         selection: Option<crate::harness::sidecar::ModelSelection>,
     ) -> Result<Value, WorkbenchError> {
-        let worker = self.worker(selection)?;
+        let worker = match selection {
+            Some(selection) => self.worker(Some(selection))?,
+            None => self.unnamed_worker(self.model_choice())?,
+        };
         self.call_worker(worker, method, params)
     }
 
@@ -1427,6 +1457,65 @@ impl WorkbenchState {
         }
     }
 
+    /// The one place a task is sent to be checked.
+    fn start_verification(
+        &self,
+        params: Value,
+        by: auto_verify::StartedBy,
+    ) -> Result<Value, WorkbenchError> {
+        let answer = crate::tool_config::auto_verify();
+        let cached = crate::harness::manvi_use::read_for_check;
+        let fresh = crate::harness::manvi_use::read_fresh;
+        // A state with a test-supplied profile never reads this machine's
+        // choice of model.
+        let worker = if self.0.path.is_some() {
+            auto_verify::judge(by, answer, cached, fresh)?;
+            self.current_worker()?
+        } else {
+            self.verification_target(by, answer, cached, fresh)?
+        };
+        self.call_worker(worker, "work.verify.task", params)
+    }
+
+    /// The worker for a check, on the same read of Manvi's choice that let it
+    /// be sent.
+    fn verification_target(
+        &self,
+        by: auto_verify::StartedBy,
+        answer: Result<Option<bool>, String>,
+        cached: impl FnOnce() -> Option<crate::harness::manvi_use::ManviStatus>,
+        fresh: impl FnOnce() -> crate::harness::manvi_use::ManviStatus,
+    ) -> Result<Arc<crate::harness::sidecar::ProfileConnection>, WorkbenchError> {
+        let manvi = auto_verify::judge(by, answer, cached, fresh)?;
+        self.verification_worker(ModelChoice::of(manvi.as_ref()))
+    }
+
+    fn model_choice(&self) -> ModelChoice {
+        if self.0.path.is_some() {
+            return ModelChoice::Default {
+                record: None,
+                accepts_named: true,
+                keeps_claude: false,
+            };
+        }
+        ModelChoice::of(crate::harness::manvi_use::read_cached().as_ref())
+    }
+
+    /// Why the card's check is waiting, if it is.
+    fn verify_waiting(&self, id: &str) -> Option<&'static str> {
+        crate::supervisor::lock_or_recover(&self.0.verify_waiting)
+            .get(id)
+            .copied()
+    }
+
+    /// Replaces the waiting cards and says whether that changed anything.
+    fn set_verify_waiting(&self, next: std::collections::BTreeMap<String, &'static str>) -> bool {
+        let mut held = crate::supervisor::lock_or_recover(&self.0.verify_waiting);
+        let changed = *held != next;
+        *held = next;
+        changed
+    }
+
     /// A call that has no model of its own (verify, scan, suggest, managed run
     /// control): it uses whatever worker is live, whatever its fingerprint, and
     /// builds the default one only when none is. Going through [`Self::worker`]
@@ -1447,7 +1536,9 @@ impl WorkbenchState {
         };
         match live {
             Some(worker) => Ok(worker),
-            None => self.worker(None),
+            // Started for Manvi's choice, so that the runs it goes on to host
+            // do not keep a check from it.
+            None => self.unnamed_worker(self.model_choice()),
         }
     }
 
@@ -1497,43 +1588,13 @@ impl WorkbenchState {
         &self,
         selection: Option<crate::harness::sidecar::ModelSelection>,
     ) -> Result<Arc<crate::harness::sidecar::ProfileConnection>, WorkbenchError> {
-        self.check_open()?;
-        let path = self.profile_path()?;
-        let fingerprint: WorkerFingerprint = selection.clone();
-        let worker = {
-            let mut guard = crate::supervisor::lock_or_recover(&self.0.worker);
-            let rebuild = match guard.as_ref() {
-                Some((fp, _)) => *fp != fingerprint,
-                None => true,
-            };
-            if rebuild {
-                if let Some((_, previous)) = guard.take() {
-                    if !previous.retire() {
-                        log::warn!(target: "workbench", "profile worker retire could not acquire the active request; prior generation may remain unresolved");
-                    }
-                }
-                // Only the app's own profile hosts its agent runtime outside
-                // this process (and only when the person chose that); a state
-                // with a test-supplied profile never reads the machine's
-                // settings, like its run limit.
-                let hosting = if self.0.path.is_none() {
-                    crate::harness::hosted::HostPlan::from_settings()
-                } else {
-                    None
-                };
-                let connection = crate::harness::sidecar::ProfileConnection::new_hosting(
-                    path.clone(),
-                    selection,
-                    hosting,
-                )
-                .map_err(|error| worker_error(&path, error))?;
-                let connection = Arc::new(connection);
-                reconcile::watch_lost_runs(self, &connection);
-                *guard = Some((fingerprint, connection));
-            }
-            Arc::clone(&guard.as_ref().expect("worker slot just ensured").1)
-        };
-        Ok(worker)
+        let wanted: WorkerFingerprint = selection.clone();
+        self.slot(
+            selection,
+            None,
+            |fingerprint, _| *fingerprint == wanted,
+            None,
+        )
     }
 
     fn register(

@@ -277,10 +277,11 @@ pub async fn cmd_agent_models(
 pub async fn cmd_agent_defaults_save(
     terminals: State<'_, crate::terminal::TerminalSessions>,
     defaults: crate::tool_config::AgentDefaults,
+    base: Option<crate::tool_config::AgentDefaults>,
 ) -> Result<AgentDefaultsView, IpcError> {
     let terminals = terminals.inner().clone();
     off_thread(move || {
-        crate::tool_config::set_agent_defaults(defaults)?;
+        crate::tool_config::set_agent_defaults_from(defaults, base)?;
         // Applied to the live registry here, so the next session obeys the
         // saved limit without a restart. Read back rather than taken from
         // the input, so the registry holds exactly what was stored.
@@ -740,6 +741,26 @@ pub async fn cmd_compiler_cache_clear() -> Result<crate::build_cache::CompilerCa
         let dir = crate::build_cache::default_build_cache_dir().map_err(CommandError::from)?;
         crate::build_cache::clear(&dir).map_err(CommandError::from)?;
         compiler_cache_status()
+    })
+    .await
+}
+
+/// Whether finished tasks may be checked automatically, and the stored answer.
+#[tauri::command(async)]
+pub async fn cmd_auto_verify_status(
+) -> Result<crate::workbench::auto_verify::AutoVerifyView, IpcError> {
+    off_thread(|| Ok(crate::workbench::auto_verify::view()?)).await
+}
+
+/// Records the person's answer. A desktop command for the app's window: no MCP
+/// tool or workbench method reaches it.
+#[tauri::command(async)]
+pub async fn cmd_auto_verify_save(
+    enabled: bool,
+) -> Result<crate::workbench::auto_verify::AutoVerifyView, IpcError> {
+    off_thread(move || {
+        crate::tool_config::set_auto_verify(enabled)?;
+        Ok(crate::workbench::auto_verify::view()?)
     })
     .await
 }

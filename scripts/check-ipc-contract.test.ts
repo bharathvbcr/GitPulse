@@ -540,10 +540,16 @@ describe("annotated but unregistered commands", { timeout: 30_000 }, () => {
     // 643 with cmd_workspace_import_apply (batch repository validation and MCP import).
     // 646 with cmd_mavi_discover_sessions, cmd_mavi_search_sessions and
     // cmd_mavi_delete_session_index (the index of saved conversations, off by default).
-    expect(found.size).toBe(646);
+    // 649 with cmd_runner_signin_end (closes the connection a sign-in left open),
+    // cmd_auto_verify_status and cmd_auto_verify_save (automatic verification).
+    expect(found.size).toBe(649);
+    expect(found.has("cmd_runner_signin_end")).toBe(true);
     expect(found.has("cmd_mavi_mcp_action")).toBe(true);
     expect(found.has("cmd_mavi_mcp_context")).toBe(true);
     expect(found.has("cmd_workspace_import_apply")).toBe(true);
+    expect(found.has("cmd_github_pr_commits")).toBe(true);
+    expect(found.has("cmd_github_pr_compare")).toBe(true);
+    expect(found.has("cmd_github_pr_file_content")).toBe(true);
     expect(found.has("cmd_set_task_planned_symbols")).toBe(true);
     expect(found.has("cmd_list_conflict_proposals")).toBe(true);
     expect(found.has("cmd_worktree_merge_queue_plan")).toBe(true);

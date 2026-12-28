@@ -53,7 +53,7 @@ the agent can read it back with `waylode_get_task`.
 **Done means verified.** When the agent calls `waylode_complete_task` with `done`, the card moves to Done
 only if Manvi's verification passed for the head the agent's worktree is still on. Otherwise the card
 moves to Review with the reason (`held_for_review`), and no argument changes that. An agent never reopens
-a card that is already Done.
+a card that is already Done. With no model chosen in Manvi, Waylode asks before it sends the first task to be checked (**Settings → Agents → Verify finished tasks automatically**).
 
 You can run several attempts at once. The limit is **Settings → Agents → Agents running at once**, from 1
 to 64 (8 until you change it); terminal sessions are capped separately, 32 across repositories by default.
@@ -218,11 +218,11 @@ Two agents editing one file in different worktrees is the case Waylode warns abo
    checkout another live session's claim from the last 5 minutes asks by default; `enforce` denies even in `bypassPermissions` and `off` is advisory (Claude Code collision hook only; on `main`, not in beta.1).
    `waylode_kickoff_agent` registers a subtask's file claims before any edit and posts a handoff thread for a `claude`, `agy` or `codex` lane; with its `spawn` argument it also starts the lane in a Waylode terminal, and without `spawn` it starts no agent.
 
-   An agent can start another one, this way or with `waylode_terminal_spawn`, that may do more than it can. Waylode then
-   tells you, and names both permission modes. **Settings → Agents → Hold agents that agents start to the same
-   permissions** (`"agent_starts": {"hold_to_caller": true}` in `tools.json`, off by default) refuses it instead, before a
-   worktree or a claim is made, with a reason that starts with `kickoff_permission_denied` and names the most the agent
-   may ask for. A start that names no mode then gets the most it may have, up to its usual default. An agent Waylode
+   An agent can't start another one, this way or with `waylode_terminal_spawn`, that may do more than it can. Waylode
+   refuses it, normally before a worktree or a claim is made, with a reason that starts with `kickoff_permission_denied` and names
+   the most the agent may ask for. A start that names no mode then gets the most it may have, up to its usual default.
+   **Settings → Agents → Hold agents that agents start to the same permissions** (`agent_starts.hold_to_caller` in
+   `tools.json`) is on by default. Turned off (`false`), Waylode lets the agent start and only tells you. An agent Waylode
    cannot identify, or whose mode it did not record, counts as `ask`: a session outside Waylode's terminals, a managed
    run, a task attempt, and a child terminal after Waylode restarts. The mode compared is the one the agent was started
    in, not one changed later inside it.

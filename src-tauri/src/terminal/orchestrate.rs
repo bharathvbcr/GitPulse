@@ -4100,19 +4100,28 @@ fn authorize_caller(
 }
 
 /// The terminal session a kickoff says asked for it, once its token is checked.
+/// The session may belong to another repository than the one it starts an agent
+/// in: this is about who asks and what they may do, not about access to a child.
 pub(crate) fn kickoff_caller(
     state: &TerminalSessions,
     repo_path: &str,
     caller_session_id: Option<&str>,
     caller_token: Option<&str>,
 ) -> Result<crate::agent_start::Caller, String> {
-    let repo_buf = canonical_trusted_repo(repo_path)?;
+    canonical_trusted_repo(repo_path)?;
+    let own_repo = {
+        let inner = state.orchestration.lock();
+        caller_session_id
+            .and_then(|id| inner.sessions.get(id))
+            .map(|record| record.repo_path.clone())
+            .unwrap_or_default()
+    };
     let caller = authorize_caller(
         &state.orchestration,
         caller_session_id,
         caller_token,
         None,
-        &repo_buf.to_string_lossy(),
+        &own_repo,
     )?;
     Ok(session_caller(state, caller.parent_key()))
 }
@@ -8505,7 +8514,7 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn a_child_agent_starts_as_asked_unless_agents_are_held_to_their_caller() {
+    fn a_child_agent_is_held_to_its_caller_unless_the_person_turned_that_off() {
         let (_dir, repo) = init_trusted_repo();
         let state = TerminalSessions::default();
         let ui = TestUiSink::default();
@@ -8528,7 +8537,10 @@ pub(crate) mod tests {
         };
 
         {
-            let _env = with_settings(&settings, r#"{"version":1}"#);
+            let _env = with_settings(
+                &settings,
+                r#"{"version":1,"agent_starts":{"hold_to_caller":false}}"#,
+            );
             let (mode, beyond) = decide(&caller, "claude", Some("edit")).unwrap();
             assert_eq!(mode.as_deref(), Some("edit"));
             assert_eq!(beyond.unwrap().caller_mode, "inspect");
@@ -8536,12 +8548,16 @@ pub(crate) mod tests {
             let (mode, beyond) = decide(&caller, "claude", None).unwrap();
             assert_eq!(mode, None, "left to the launch");
             assert_eq!(beyond.unwrap().mode, "ask");
+            // A caller with no terminal of its own starts it too, and is told of.
+            let outside = CallerIdentity::External("mcp-123".into());
+            let (mode, beyond) = decide(&outside, "claude", Some("edit")).unwrap();
+            assert_eq!(mode.as_deref(), Some("edit"));
+            assert!(!beyond.unwrap().caller_known);
+            assert_eq!(decide(&outside, "claude", None).unwrap(), (None, None));
         }
 
-        let _env = with_settings(
-            &settings,
-            r#"{"version":1,"agent_starts":{"hold_to_caller":true}}"#,
-        );
+        // Nothing set: held.
+        let _env = with_settings(&settings, r#"{"version":1}"#);
         let refused = decide(&caller, "claude", Some("edit")).unwrap_err();
         assert!(refused.contains("'inspect' at most"), "{refused}");
         assert_eq!(

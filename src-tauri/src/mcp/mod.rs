@@ -141,12 +141,69 @@ pub const NO_DEVMAP_ENV: &str = "WAYLODE_MCP_NO_DEVMAP";
 /// Legacy spelling for [`NO_DEVMAP_ENV`].
 pub const LEGACY_NO_DEVMAP_ENV: &str = "GITPULSE_MCP_NO_DEVMAP";
 
+/// The two flags that decide which tools and prompts are listed.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct ListingFlags {
+    pub(crate) expose_legacy: bool,
+    pub(crate) no_devmap: bool,
+}
+
+impl ListingFlags {
+    fn from_env() -> Self {
+        Self {
+            expose_legacy: crate::env_compat::is_truthy_compat(
+                EXPOSE_LEGACY_ENV,
+                LEGACY_EXPOSE_LEGACY_ENV,
+            ),
+            no_devmap: crate::env_compat::is_truthy_compat(NO_DEVMAP_ENV, LEGACY_NO_DEVMAP_ENV),
+        }
+    }
+}
+
+#[cfg(not(test))]
+fn listing_flags() -> ListingFlags {
+    ListingFlags::from_env()
+}
+
+// A test lists what its own thread asked for, both flags off to begin with.
+// Many tests read the list, and one that set the process's environment for a
+// moment took tools away from whichever of them ran beside it.
+#[cfg(test)]
+thread_local! {
+    static LISTING_FLAGS: std::cell::Cell<ListingFlags> = const {
+        std::cell::Cell::new(ListingFlags { expose_legacy: false, no_devmap: false })
+    };
+}
+
+#[cfg(test)]
+fn listing_flags() -> ListingFlags {
+    LISTING_FLAGS.get()
+}
+
+/// Puts the calling thread's flags back when dropped.
+#[cfg(test)]
+pub(crate) struct ListingFlagsGuard(ListingFlags);
+
+#[cfg(test)]
+impl Drop for ListingFlagsGuard {
+    fn drop(&mut self) {
+        LISTING_FLAGS.set(self.0);
+    }
+}
+
+/// Lists with `flags` on the calling thread until the guard is dropped.
+#[cfg(test)]
+#[must_use]
+pub(crate) fn listing_flags_for_test(flags: ListingFlags) -> ListingFlagsGuard {
+    ListingFlagsGuard(LISTING_FLAGS.replace(flags))
+}
+
 pub(crate) fn expose_legacy_aliases() -> bool {
-    crate::env_compat::is_truthy_compat(EXPOSE_LEGACY_ENV, LEGACY_EXPOSE_LEGACY_ENV)
+    listing_flags().expose_legacy
 }
 
 pub(crate) fn suppress_devmap_tools() -> bool {
-    crate::env_compat::is_truthy_compat(NO_DEVMAP_ENV, LEGACY_NO_DEVMAP_ENV)
+    listing_flags().no_devmap
 }
 
 /// Legacy handshake-based revisions this binary still answers, newest first.
@@ -1318,7 +1375,7 @@ tool_args! {
             crate::workbench::terminal_command::MAX_MODEL_ID_LEN,
         ),
         mode: Option<String> = Spec::one_of(
-            "Optional permission mode for an agent launcher (default 'ask'; 'bypass' is never available over MCP). 'inspect' plans without editing, 'edit' accepts edits, 'preapproved' accepts edits and never asks, 'auto_review' lets the agent review its own actions",
+            "Optional permission mode for an agent launcher (default 'ask', at most what the caller has unless the person turned that off; 'bypass' is never available over MCP). 'inspect' plans without editing, 'edit' accepts edits, 'preapproved' accepts edits and never asks, 'auto_review' lets the agent review its own actions",
             &crate::terminal::orchestrate::CHILD_PERMISSION_MODES,
         ),
         settings: Option<String> = Spec::bytes(
@@ -1808,7 +1865,7 @@ tool_args! {
             256,
         ),
         permission_mode: Option<String> = Spec::one_of(
-            "Permission mode for managed kickoff ('edit', 'auto_review', 'preapproved', 'ask', or 'inspect'; default 'edit'). While the person holds agents to the one that starts them, a mode above the caller's is refused, and leaving it out takes the most allowed up to 'edit'",
+            "Permission mode for managed kickoff ('edit', 'auto_review', 'preapproved', 'ask', or 'inspect'; default 'edit'). Agents are held to the one that starts them unless the person turned that off: a mode above the caller's is refused, and leaving it out takes the most allowed up to 'edit'",
             KICKOFF_PERMISSION_MODES,
         ),
         caller_session_id: Option<String> = Spec::bytes(
@@ -4968,7 +5025,7 @@ fn build_tools() -> Vec<Value> {
         mutating_tool(
             "waylode_kickoff_agent",
             "Kick off or delegate a task to another agent lane",
-            "Delegate a task or decomposed subtask to another agent (claude, agy, or codex), provisioning or reusing an isolated worktree for the target branch by default (isolate_worktree: true), moving the board task to in_progress if present, registering pre-edit lane claims with the isolated worktree_path, posting a handoff-shaped message thread (no handoff record), and optionally launching an unattended terminal or managed run (default permission_mode: 'edit')",
+            "Delegate a task or decomposed subtask to another agent (claude, agy, or codex), provisioning or reusing an isolated worktree for the target branch by default (isolate_worktree: true), moving the board task to in_progress if present, registering pre-edit lane claims with the isolated worktree_path, posting a handoff-shaped message thread (no handoff record), and optionally launching an unattended terminal or managed run (default permission_mode: 'edit', or less if the caller may do less)",
             KickoffAgentArgs::properties(),
             &KickoffAgentArgs::required(),
             json!({
@@ -8578,6 +8635,7 @@ pub(crate) fn handle_tool_call(requested: &str, arguments: &Value) -> Result<Val
                 .unwrap_or_else(|| format!("feat/{}", ft::slugify(&a.task_id)));
             // Asked first too: the app decides whether this agent may start that one.
             let mut spawn_caller = a2a::DeliverCaller::default();
+            let mut lowered = None;
             if let Some(surface) = a.spawn.as_deref() {
                 spawn_caller = a2a::kickoff_caller(
                     &a.repo_path,
@@ -8593,7 +8651,13 @@ pub(crate) fn handle_tool_call(requested: &str, arguments: &Value) -> Result<Val
                     &spawn_caller,
                 ) {
                     a2a::KickoffCheck::NotChecked | a2a::KickoffCheck::Allowed { mode: None } => {}
-                    a2a::KickoffCheck::Allowed { mode } => a.permission_mode = mode,
+                    a2a::KickoffCheck::Allowed { mode } => {
+                        let wanted = a.permission_mode.as_deref().unwrap_or("edit");
+                        lowered = mode.as_deref().filter(|mode| *mode != wanted).map(|mode| {
+                            format!("The agent starts in '{mode}', not in '{wanted}': that is the most it may have here.")
+                        });
+                        a.permission_mode = mode;
+                    }
                     a2a::KickoffCheck::Refused(why) => {
                         return Ok(json!({
                             "ok": false,
@@ -8832,6 +8896,7 @@ pub(crate) fn handle_tool_call(requested: &str, arguments: &Value) -> Result<Val
             .map_err(CommandError::into_message)?;
 
             let mut warnings = kickoff.warnings;
+            warnings.extend(lowered);
             let (spawn_outcome, run_id) = if let Some(ref mode) = a.spawn {
                 let kickoff_prompt = format!(
                     "Delegated task {} on branch {}: {}",
@@ -9128,7 +9193,8 @@ pub(crate) fn handle_tool_call(requested: &str, arguments: &Value) -> Result<Val
                 &a.repo_path,
                 &a.commit_sha,
                 a.base_branch.as_deref()
-            )))
+            )
+            .for_agent()))
         }
         "waylode_landed" => {
             let a: LandedArgs = parse(name, arguments)?;

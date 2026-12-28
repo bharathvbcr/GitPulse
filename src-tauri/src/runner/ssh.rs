@@ -51,7 +51,8 @@ const CONTROL_HASH_LEN: usize = 40;
 /// While it binds, ssh names the socket `<path>.` plus 16 random characters.
 const SSH_TEMP_SUFFIX: usize = 17;
 
-/// How long the local sharing socket may take to answer [`is_shared`].
+/// How long the local sharing socket may take to answer [`is_shared`] and
+/// [`end_shared`].
 const CONTROL_CHECK_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// What a stderr tail in an error can hold.
@@ -284,11 +285,11 @@ pub fn signin_argv(env: &SshEnv, alias: &str) -> Result<Vec<String>, RunnerRefus
     Ok(args)
 }
 
-/// `ssh -O check`: whether a shared connection to `alias` is open. Asks the
-/// local socket only.
-fn control_check_argv(env: &SshEnv, alias: &str) -> Result<Vec<String>, RunnerRefusal> {
+/// `ssh -O <request>` about the shared connection to `alias`: `check` asks
+/// whether it is open, `exit` closes it. Asks the local socket only.
+fn control_argv(env: &SshEnv, alias: &str, request: &str) -> Result<Vec<String>, RunnerRefusal> {
     let mut args = common_options(env, true)?;
-    args.extend(["-O".into(), "check".into()]);
+    args.extend(["-O".into(), request.into()]);
     args.extend(["--".into(), alias.into()]);
     Ok(args)
 }
@@ -296,10 +297,35 @@ fn control_check_argv(env: &SshEnv, alias: &str) -> Result<Vec<String>, RunnerRe
 /// Whether a shared connection to `alias` is open now. `false` when it could
 /// not be asked.
 pub fn is_shared(env: &SshEnv, alias: &str) -> bool {
-    env.control_dir.is_some()
-        && control_check_argv(env, alias)
-            .and_then(|argv| run(env, &argv, None, CONTROL_CHECK_TIMEOUT, MAX_OUTPUT))
-            .is_ok_and(|run| run.status == 0)
+    env.control_dir.is_some() && control(env, alias, "check").is_ok_and(|run| run.status == 0)
+}
+
+fn control(env: &SshEnv, alias: &str, request: &str) -> Result<Run, RunnerRefusal> {
+    let argv = control_argv(env, alias, request)?;
+    run(env, &argv, None, CONTROL_CHECK_TIMEOUT, MAX_OUTPUT)
+}
+
+/// Closes the shared connection to `alias`, with everything that still uses it.
+/// `false` when none was open. One that could not be closed is an error, and so
+/// is not being able to ask.
+pub fn end_shared(env: &SshEnv, alias: &str) -> Result<bool, RunnerRefusal> {
+    if env.control_dir.is_none() {
+        return Ok(false);
+    }
+    let asked = control(env, alias, "exit")?;
+    if asked.status == 0 {
+        return Ok(true);
+    }
+    if control(env, alias, "check")?.status == 0 {
+        return Err(RunnerRefusal::new(
+            Code::RemoteFailed,
+            format!(
+                "The sign-in is still open: ssh did not close it. {}",
+                asked.stderr
+            ),
+        ));
+    }
+    Ok(false)
 }
 
 /// `ssh -G`: what the alias resolves to, without connecting.
@@ -1120,7 +1146,8 @@ mod tests {
                 stream_argv(&e, "mini", "'true'").unwrap(),
                 shared_stream_argv(&e, "mini", "'true'").unwrap(),
                 signin_argv(&e, "mini").unwrap(),
-                control_check_argv(&e, "mini").unwrap(),
+                control_argv(&e, "mini", "check").unwrap(),
+                control_argv(&e, "mini", "exit").unwrap(),
                 config_argv(&e, "mini").unwrap(),
             ];
             for argv in all {

@@ -1,0 +1,155 @@
+{
+  "comment": "Lines of text somebody else wrote and the first character in each that must stop them from going into a file, as hexadecimal, or null. Read by src/lib/text/unseenCharacters.test.ts and src-tauri/src/alerts/text_tests.rs.",
+  "cases": [
+    {
+      "name": "plain code",
+      "line": "\tconst x = 3;",
+      "first": null
+    },
+    {
+      "name": "empty line",
+      "line": "",
+      "first": null
+    },
+    {
+      "name": "a no-break space, an accent and right-to-left letters",
+      "line": "'\u00a0e\u0301 \u05e9\u05dc\u05d5\u05dd",
+      "first": null
+    },
+    {
+      "name": "a family joined",
+      "line": "\ud83d\udc69\u200d\ud83d\udc69\u200d\ud83d\udc67",
+      "first": null
+    },
+    {
+      "name": "a joined pair with skin tones",
+      "line": "\ud83d\udc69\ud83c\udffd\u200d\ud83d\ude80",
+      "first": null
+    },
+    {
+      "name": "a heart on fire",
+      "line": "\u2764\ufe0f\u200d\ud83d\udd25",
+      "first": null
+    },
+    {
+      "name": "a text style selector",
+      "line": "\u2714\ufe0e",
+      "first": null
+    },
+    {
+      "name": "a keycap",
+      "line": "1\ufe0f\u20e3",
+      "first": null
+    },
+    {
+      "name": "a joiner between letters",
+      "line": "a\u200db",
+      "first": "200D"
+    },
+    {
+      "name": "a joiner after an emoji with nothing to join",
+      "line": "\ud83d\udc69\u200da",
+      "first": "200D"
+    },
+    {
+      "name": "a joiner before an emoji",
+      "line": "a\u200d\ud83d\udc69",
+      "first": "200D"
+    },
+    {
+      "name": "two joiners",
+      "line": "\ud83d\udc69\u200d\u200d\ud83d\udc67",
+      "first": "200D"
+    },
+    {
+      "name": "a non-joiner",
+      "line": "a\u200cb",
+      "first": "200C"
+    },
+    {
+      "name": "a second selector",
+      "line": "\u2764\ufe0f\ufe0f",
+      "first": "FE0F"
+    },
+    {
+      "name": "a selector after a letter",
+      "line": "a\ufe0f",
+      "first": "FE0F"
+    },
+    {
+      "name": "a digit with a selector and no keycap",
+      "line": "1\ufe0f",
+      "first": "FE0F"
+    },
+    {
+      "name": "a supplementary selector",
+      "line": "a\udb40\udd01",
+      "first": "E0101"
+    },
+    {
+      "name": "a reordering character",
+      "line": "a\u202eb",
+      "first": "202E"
+    },
+    {
+      "name": "an isolate",
+      "line": "\u2066a\u2069",
+      "first": "2066"
+    },
+    {
+      "name": "a zero-width space",
+      "line": "a\u200b",
+      "first": "200B"
+    },
+    {
+      "name": "a byte-order mark",
+      "line": "\ufeffa",
+      "first": "FEFF"
+    },
+    {
+      "name": "a soft hyphen",
+      "line": "a\u00adb",
+      "first": "00AD"
+    },
+    {
+      "name": "a tag after a flag",
+      "line": "\ud83c\udff4\udb40\udc67",
+      "first": "E0067"
+    },
+    {
+      "name": "a private use character",
+      "line": "\ue000",
+      "first": "E000"
+    },
+    {
+      "name": "a filler that shows as nothing",
+      "line": "\u3164",
+      "first": "3164"
+    },
+    {
+      "name": "a null",
+      "line": "a\u0000",
+      "first": "0000"
+    },
+    {
+      "name": "an escape",
+      "line": "\u001b[31m",
+      "first": "001B"
+    },
+    {
+      "name": "a carriage return inside a line",
+      "line": "a\rb",
+      "first": "000D"
+    },
+    {
+      "name": "a next-line control",
+      "line": "\u0085",
+      "first": "0085"
+    },
+    {
+      "name": "a line separator",
+      "line": "a\u2028b",
+      "first": "2028"
+    }
+  ]
+}

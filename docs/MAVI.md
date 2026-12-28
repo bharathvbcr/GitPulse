@@ -122,7 +122,8 @@ Working until you stop it.
 agents' work** is off by default. With it on, a Codex thread tells you when an edit
 it asks about is claimed by another agent, or could not be checked, and its pushes
 pass the check a Codex terminal's pass. Codex asks only about edits its sandbox does
-not allow by itself, so most edits in the worktree are not announced this way. The
+not allow by itself, so most edits in the worktree are not announced this way, and
+it may not name the files of an edit it asks about: that edit is then not checked. The
 agents of races and campaigns are checked before they start, and what nobody can
 answer for them is refused. Agents of the same race or campaign do not count against
 each other.

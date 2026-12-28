@@ -717,6 +717,12 @@ export const SETTINGS_CATALOG: readonly SettingEntry[] = [
     keywords: "local model servers ollama lm studio llama.cpp vllm endpoint scan discover pick pin select model manvi claude anthropic api key keychain loopback chat completion tools context window",
   },
   {
+    id: "auto-verify",
+    section: "agents",
+    label: "Verify finished tasks automatically",
+    keywords: "verify verification finished done tasks automatically check claude manvi model diff acceptance criteria privacy consent off wave",
+  },
+  {
     id: "manvi-steward",
     section: "agents",
     label: "Manvi system steward",

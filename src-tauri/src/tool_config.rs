@@ -26,6 +26,10 @@ fn is_false(v: &bool) -> bool {
     !*v
 }
 
+fn is_true(v: &bool) -> bool {
+    *v
+}
+
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
 pub struct ToolPaths {
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1048,6 +1052,19 @@ fn lenient_opt_out<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<
     Ok(value.as_bool().unwrap_or(true))
 }
 
+/// A person's stored answer. One that is there but is not a boolean reads as
+/// "no": it must not become "unanswered", which can send.
+fn lenient_answer<'de, D>(deserializer: D) -> Result<Option<bool>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let value = serde_json::Value::deserialize(deserializer)?;
+    if !value.is_boolean() {
+        log::warn!("tools.json: auto_verify is not true or false, so it reads as off");
+    }
+    Ok(Some(value.as_bool() == Some(true)))
+}
+
 /// An opt-in switch read leniently: anything but a real `true` is "no", and
 /// costs nothing else in the file (a bad value must neither opt anyone in nor
 /// discard the whole configuration).
@@ -2030,16 +2047,17 @@ where
 }
 
 /// What an agent may start on its own, by a kickoff or in a child terminal
-/// (`agent_starts` in `tools.json`). Off unless turned on.
+/// (`agent_starts` in `tools.json`). Agents are held to their caller unless the
+/// person turned that off; the limits are off unless turned on.
 ///
-/// A file without the block, or one that cannot be read at all, is off. A block
-/// that is there and cannot be read counts as on: a person who wrote it meant to
-/// restrict something. Like [`ReviewGateSettings`] it is then written back as it
-/// was.
-#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+/// A block that is there and cannot be read counts as on in both: a person who
+/// wrote it meant to restrict something. Like [`ReviewGateSettings`] it is then
+/// written back as it was.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct AgentStartSettings {
-    /// Refuse an agent that starts one which may do more than it can.
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    /// Refuse an agent that starts one which may do more than it can. On unless
+    /// the file says `false`, which is therefore the value that is written.
+    #[serde(default = "bool_true", skip_serializing_if = "is_true")]
     pub hold_to_caller: bool,
     /// Limit how many agents agents start, and how often a card is verified by
     /// itself. The numbers below only count while this is on.
@@ -2071,6 +2089,22 @@ pub struct StartLimits {
     pub per_task: u32,
     /// How many kickoffs deep an agent may be.
     pub depth: u32,
+}
+
+impl Default for AgentStartSettings {
+    fn default() -> Self {
+        Self {
+            hold_to_caller: true,
+            limits: false,
+            per_minute: None,
+            per_task: None,
+            depth: None,
+            checks_per_card: None,
+            extra: serde_json::Map::new(),
+            unreadable: false,
+            raw: None,
+        }
+    }
 }
 
 impl AgentStartSettings {
@@ -2934,7 +2968,8 @@ pub struct ToolConfig {
         skip_serializing_if = "std::ops::Not::not"
     )]
     pub launch_guard: bool,
-    /// What an agent may start on its own. Off by default.
+    /// What an agent may start on its own. By default nothing that may do more
+    /// than it can.
     #[serde(
         default,
         deserialize_with = "lenient_agent_starts",
@@ -3141,6 +3176,14 @@ pub struct ToolConfig {
         skip_serializing_if = "std::ops::Not::not"
     )]
     pub compiler_cache_off: bool,
+    /// The person's answer to checking finished tasks automatically. Absent
+    /// until they give one; only [`set_auto_verify`] records it.
+    #[serde(
+        default,
+        deserialize_with = "lenient_answer",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub auto_verify: Option<bool>,
     /// Periodic Manvi system steward settings (host-wide and per-repository).
     #[serde(
         default,
@@ -3327,6 +3370,7 @@ impl Default for ToolConfig {
             host_load_supervisor: SupervisorMode::default(),
             host_load_supervisor_terminate: false,
             compiler_cache_off: false,
+            auto_verify: None,
             manvi_steward: ManviStewardSettings::default(),
             idle_memory_mode: IdleMemoryMode::default(),
             shared_checkout_guard: SharedCheckoutGuardMode::default(),
@@ -5577,18 +5621,113 @@ pub fn save_confirmed(
     save_confirmed_from(config, None, confirm)
 }
 
+/// `cfg` as JSON with every block written out, each in the form it has in the
+/// file. The file leaves out a block that holds only defaults, and a block that
+/// is missing could not be compared field by field. Blocks with a writer of
+/// their own go through it: read back in another form, a value that follows the
+/// machine would become a fixed one. A new block of settings belongs in here.
+fn spelled_out(cfg: &ToolConfig) -> Result<serde_json::Map<String, serde_json::Value>, String> {
+    use serde_json::value::Serializer as ToJson;
+    let failed = |e: serde_json::Error| format!("failed to compare the settings: {e}");
+    let serde_json::Value::Object(mut all) = serde_json::to_value(cfg).map_err(failed)? else {
+        return Err("failed to compare the settings: not an object".into());
+    };
+    macro_rules! blocks {
+        ($($name:ident = $written:expr),+ $(,)?) => {
+            $(if !all.contains_key(stringify!($name)) {
+                all.insert(stringify!($name).to_owned(), $written.map_err(failed)?);
+            })+
+        };
+    }
+    blocks!(
+        agent_launch = serde_json::to_value(&cfg.agent_launch),
+        lappi = serde_json::to_value(&cfg.lappi),
+        commit_trailers = serde_json::to_value(&cfg.commit_trailers),
+        ci_watch = serde_json::to_value(&cfg.ci_watch),
+        agent_starts = write_agent_starts(&cfg.agent_starts, ToJson),
+        review_gate = serde_json::to_value(&cfg.review_gate),
+        features = serde_json::to_value(&cfg.features),
+        verify_status = serde_json::to_value(&cfg.verify_status),
+        host_load = write_host_load(&cfg.host_load, ToJson),
+        host_load_thresholds = write_thresholds(&cfg.host_load_thresholds, ToJson),
+        host_load_disk_guard = write_disk_guard(&cfg.host_load_disk_guard, ToJson),
+        turn_checkpoints = serde_json::to_value(&cfg.turn_checkpoints),
+        host_load_leases = write_leases(&cfg.host_load_leases, ToJson),
+        host_load_idle = write_idle(&cfg.host_load_idle, ToJson),
+        host_load_sessions = serde_json::to_value(&cfg.host_load_sessions),
+        fleet_limits = write_fleet_limits(&cfg.fleet_limits, ToJson),
+        manvi_steward = serde_json::to_value(&cfg.manvi_steward),
+        browser = serde_json::to_value(cfg.browser),
+        awake = serde_json::to_value(&cfg.awake),
+        land_queue = serde_json::to_value(&cfg.land_queue),
+    );
+    Ok(all)
+}
+
+/// The value to write for one setting: the one on disk, unless the page changed
+/// it. Blocks are compared field by field; a list counts as one value.
+fn unless_edited(
+    next: Option<&serde_json::Value>,
+    base: Option<&serde_json::Value>,
+    own: Option<&serde_json::Value>,
+) -> Option<serde_json::Value> {
+    use serde_json::Value::Object;
+    if next == base {
+        return own.cloned();
+    }
+    let (Some(Object(next)), Some(Object(base)), Some(Object(own))) = (next, base, own) else {
+        return next.cloned();
+    };
+    let mut merged = serde_json::Map::new();
+    let new = next.keys().filter(|key| !own.contains_key(*key));
+    for key in own.keys().chain(new) {
+        if let Some(value) = unless_edited(next.get(key), base.get(key), own.get(key)) {
+            merged.insert(key.clone(), value);
+        }
+    }
+    Some(Object(merged))
+}
+
+/// `next` with the value from `own`, the file, wherever it says the same as
+/// `base`, the copy the page read. So a page saves the settings it changed and
+/// no others: its copy may be old, and must not bring back an access, a sender
+/// or a missing rule that the person has changed since.
+fn keep_unedited_values(
+    next: &ToolConfig,
+    base: &ToolConfig,
+    own: &ToolConfig,
+) -> Result<ToolConfig, String> {
+    let [next, base, own] = [next, base, own].map(spelled_out);
+    let merged = unless_edited(
+        Some(&serde_json::Value::Object(next?)),
+        Some(&serde_json::Value::Object(base?)),
+        Some(&serde_json::Value::Object(own?)),
+    );
+    serde_json::from_value(merged.unwrap_or_default())
+        .map_err(|e| format!("failed to compare the settings: {e}"))
+}
+
 /// [`save_confirmed`] for a page that sends back the whole config it read as
-/// `base`: lockable settings it did not change keep the person's own value.
+/// `base`: every setting it did not change keeps the person's own value.
 pub fn save_confirmed_from(
     config: &ToolConfig,
     base: Option<&ToolConfig>,
     confirm: &dyn Fn(&str, &str) -> bool,
 ) -> Result<PathBuf, String> {
-    let current = load().unwrap_or_default();
-    confirm_executable_changes(&current, config, confirm)?;
+    // Ask only about what the page changed: not about what its copy is behind on,
+    // nor about where an organization policy differs from the person's file.
+    let (current, asked) = match base {
+        Some(base) => {
+            let own = read_disk(&config_path()?)?;
+            let asked = keep_unedited_values(config, base, &own)?;
+            (own, asked)
+        }
+        None => (load().unwrap_or_default(), config.clone()),
+    };
+    confirm_executable_changes(&current, &asked, confirm)?;
     if !confirm_automatic_restack(
         current.land_queue.post_land_restack,
-        config.land_queue.post_land_restack,
+        asked.land_queue.post_land_restack,
         confirm,
     ) {
         return Err("Automatic restacking was not turned on: the change was not confirmed".into());
@@ -5599,28 +5738,7 @@ pub fn save_confirmed_from(
             // Without the person's file, a value a policy enforced when `base`
             // was read cannot be told from their own.
             let own = own.as_ref().map_err(Clone::clone)?;
-            // An old copy must not start captures that were turned off since.
-            if next.turn_checkpoints == base.turn_checkpoints {
-                next.turn_checkpoints = own.turn_checkpoints.clone();
-            }
-            if next.continue_after_usage_limit == base.continue_after_usage_limit {
-                next.continue_after_usage_limit = own.continue_after_usage_limit;
-            }
-            if next.mavi_conversation_index == base.mavi_conversation_index {
-                next.mavi_conversation_index = own.mavi_conversation_index;
-            }
-            if next.mavi_manvi_threads == base.mavi_manvi_threads {
-                next.mavi_manvi_threads = own.mavi_manvi_threads;
-            }
-            if next.agent_git_wrapper == base.agent_git_wrapper {
-                next.agent_git_wrapper = own.agent_git_wrapper;
-            }
-            if next.mavi_mcp_actions == base.mavi_mcp_actions {
-                next.mavi_mcp_actions = own.mavi_mcp_actions;
-            }
-            if next.mavi_user_commands == base.mavi_user_commands {
-                next.mavi_user_commands = own.mavi_user_commands;
-            }
+            *next = keep_unedited_values(next, base, own)?;
             policy_locks::ActiveLocks::keep_unedited(next, base, own);
         }
         next.manvi_steward.claude_allowed = own
@@ -5747,6 +5865,9 @@ fn save_with(
     let _cross_process = FileLock::acquire(&path)?;
     let mut next = config.clone();
     prepare(&path, &mut next)?;
+    // No whole config records the answer about automatic verification: it stays
+    // as the file has it, and is "no" when the file cannot be read.
+    next.auto_verify = read_disk(&path).map_or(Some(false), |own| own.auto_verify);
     // A whole config is sent back by a page that may have read it before the
     // policy changed, so its locked settings are put back rather than refused.
     // Which ones a refused policy locks is not known, so nothing is saved then.
@@ -5982,9 +6103,11 @@ fn retain_valid_models(label: &str, models: &mut std::collections::BTreeMap<Stri
 /// Invalid entries are dropped individually so one bad key cannot discard the
 /// rest, and the drop is logged rather than silent.
 pub fn agent_defaults() -> AgentDefaults {
-    let Ok(cfg) = load() else {
-        return AgentDefaults::default();
-    };
+    load().map(agent_defaults_of).unwrap_or_default()
+}
+
+/// The defaults `cfg` holds, without what this build cannot apply.
+fn agent_defaults_of(cfg: ToolConfig) -> AgentDefaults {
     let mut defaults = AgentDefaults {
         permission: cfg.agent_defaults.permission,
         max_live_runs: cfg.agent_launch.max_live_runs,
@@ -6076,6 +6199,16 @@ fn replace_models(
 }
 
 pub fn set_agent_defaults(next: AgentDefaults) -> Result<(), String> {
+    set_agent_defaults_from(next, None)
+}
+
+/// [`set_agent_defaults`] for a page that read the defaults as `base`: what it
+/// did not change keeps the file's value, so an old copy does not take back an
+/// edit made since. A deny rule added to the file since is kept in any case.
+pub fn set_agent_defaults_from(
+    next: AgentDefaults,
+    base: Option<AgentDefaults>,
+) -> Result<(), String> {
     next.validate()?;
     let sources = match &next.claude_setting_sources {
         Some(sources) => canonical_setting_sources(sources)?,
@@ -6083,6 +6216,20 @@ pub fn set_agent_defaults(next: AgentDefaults) -> Result<(), String> {
     };
     let command_deny_rules = canonical_command_deny_rules(&next.command_deny_rules)?;
     update(|cfg| {
+        let (next, sources, command_deny_rules) = match &base {
+            Some(base) => {
+                let own = agent_defaults_of(cfg.clone());
+                let merged = keep_unedited_defaults(&next, base, &own)?;
+                merged.validate()?;
+                let rules = canonical_command_deny_rules(&merged.command_deny_rules)?;
+                let sources = match &merged.claude_setting_sources {
+                    Some(sources) => canonical_setting_sources(sources)?,
+                    None => None,
+                };
+                (merged, sources, rules)
+            }
+            None => (next, sources, command_deny_rules),
+        };
         let preserved_extra = if next.extra.is_empty() {
             std::mem::take(&mut cfg.agent_defaults.extra)
         } else {
@@ -6112,6 +6259,41 @@ pub fn set_agent_defaults(next: AgentDefaults) -> Result<(), String> {
         };
         Ok(())
     })
+}
+
+/// `next`, with the file's value for everything that says what `base` said.
+fn keep_unedited_defaults(
+    next: &AgentDefaults,
+    base: &AgentDefaults,
+    own: &AgentDefaults,
+) -> Result<AgentDefaults, String> {
+    let failed = |e: serde_json::Error| format!("failed to compare the settings: {e}");
+    // An empty map is left out of the JSON, and a map that is missing could not
+    // be compared entry by entry.
+    let spelled = |defaults: &AgentDefaults| -> Result<serde_json::Value, String> {
+        let mut all = serde_json::to_value(defaults).map_err(failed)?;
+        if let Some(all) = all.as_object_mut() {
+            for map in ["permission", "models", "commit_models"] {
+                all.entry(map)
+                    .or_insert_with(|| serde_json::Value::Object(Default::default()));
+            }
+        }
+        Ok(all)
+    };
+    let merged = unless_edited(
+        Some(&spelled(next)?),
+        Some(&spelled(base)?),
+        Some(&spelled(own)?),
+    );
+    let mut merged: AgentDefaults =
+        serde_json::from_value(merged.unwrap_or_default()).map_err(failed)?;
+    // A rule the page never read is not one it can have meant to remove.
+    for rule in &own.command_deny_rules {
+        if !base.command_deny_rules.contains(rule) && !merged.command_deny_rules.contains(rule) {
+            merged.command_deny_rules.push(rule.clone());
+        }
+    }
+    Ok(merged)
 }
 
 /// The command deny rules to check, and what keeps the list from being whole.
@@ -6619,6 +6801,20 @@ pub fn compiler_cache_enabled_at(path: &std::path::Path) -> bool {
 pub fn set_compiler_cache_enabled(enabled: bool) -> Result<(), String> {
     update(|cfg| {
         cfg.compiler_cache_off = !enabled;
+        Ok(())
+    })
+}
+
+/// The person's answer to checking finished tasks automatically; `None` until
+/// they give one. A config that cannot be read is an error, never "unanswered".
+pub fn auto_verify() -> Result<Option<bool>, String> {
+    load().map(|cfg| cfg.auto_verify)
+}
+
+/// Records the person's answer. Only the app's own command calls this.
+pub fn set_auto_verify(enabled: bool) -> Result<(), String> {
+    update(|cfg| {
+        cfg.auto_verify = Some(enabled);
         Ok(())
     })
 }
@@ -7353,6 +7549,56 @@ mod tests {
         invalidate_cache();
     }
 
+    /// A page's copy of the defaults is as old as its last read.
+    #[test]
+    fn a_save_from_an_old_copy_keeps_what_was_added_to_the_file_since() {
+        let serial = crate::test_support::env::env_serial();
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("tools.json");
+        let _env = crate::test_support::env::bind_env(&serial)
+            .set(TOOL_CONFIG_ENV, &path)
+            .invalidating(invalidate_cache);
+        let rules = |names: &[&str]| AgentDefaults {
+            command_deny_rules: names.iter().map(|name| (*name).to_string()).collect(),
+            ..AgentDefaults::default()
+        };
+        set_agent_defaults(rules(&["git push"])).unwrap();
+        let read = agent_defaults();
+        // By hand, after the page read it.
+        set_agent_defaults(rules(&["git push", "rm -rf"])).unwrap();
+
+        let mut limit = read.clone();
+        limit.max_terminal_sessions = Some(3);
+        set_agent_defaults_from(limit, Some(read.clone())).unwrap();
+        assert_eq!(agent_defaults().command_deny_rules, ["git push", "rm -rf"]);
+        assert_eq!(agent_defaults().max_terminal_sessions, Some(3));
+
+        // The page takes its own rule away and adds one.
+        set_agent_defaults_from(rules(&["sudo"]), Some(read)).unwrap();
+        assert_eq!(agent_defaults().command_deny_rules, ["sudo", "rm -rf"]);
+
+        // The model maps, when the page had none and when it takes its last one.
+        let models = |names: &[&str]| -> AgentDefaults {
+            let models: serde_json::Map<_, _> = names
+                .iter()
+                .map(|name| ((*name).to_string(), serde_json::json!({ "model": "m1" })))
+                .collect();
+            serde_json::from_value(serde_json::json!({ "models": models })).unwrap()
+        };
+        let launchers = || agent_defaults().models.into_keys().collect::<Vec<_>>();
+        set_agent_defaults(models(&[])).unwrap();
+        let read = agent_defaults();
+        set_agent_defaults(models(&["claude"])).unwrap();
+        set_agent_defaults_from(models(&["agy"]), Some(read)).unwrap();
+        assert_eq!(launchers(), ["agy", "claude"]);
+
+        set_agent_defaults(models(&["agy"])).unwrap();
+        let read = agent_defaults();
+        set_agent_defaults(models(&["agy", "claude"])).unwrap();
+        set_agent_defaults_from(models(&[]), Some(read)).unwrap();
+        assert_eq!(launchers(), ["claude"]);
+    }
+
     /// Saving the turn-checkpoint switch keeps keys a newer build stored in the
     /// same block, and changes nothing but `enabled`.
     #[test]
@@ -7597,6 +7843,149 @@ mod tests {
             next.continue_after_usage_limit = true;
             save_confirmed_from(&next, Some(&base), &|_, _| true).unwrap();
             assert!(continue_after_usage_limit());
+        });
+    }
+
+    #[test]
+    fn a_page_saves_only_what_it_changed() {
+        with_temp_config(|path| {
+            // What the person set since the page read its copy, one per kind.
+            let since = [
+                r#""agent_launch":{"command_deny_rules":["rm -rf /"]}"#,
+                r#""agent_defaults":{"permission":{"codex":"ask"}}"#,
+                r#""ci_watch":{"mavi_branches":false}"#,
+                r#""manvi_steward":{"enabled":false,"clean_critical":false}"#,
+                r#""verify_status":{"repositories":[]}"#,
+                r#""agent_starts":{"hold_to_caller":true}"#,
+                r#""host_load":{"enabled":false}"#,
+                r#""mcp":{"terminal":false,"delegation":false}"#,
+                r#""agent_git_wrapper":false"#,
+            ];
+            // The page's copy: older, with all of that the other way round.
+            let old = r#"{"version":1,
+                "agent_defaults":{"permission":{"codex":"bypass"}},
+                "agent_starts":{"hold_to_caller":false},
+                "ci_watch":{"mavi_branches":true},
+                "manvi_steward":{"enabled":true,"clean_critical":true},
+                "verify_status":{"repositories":["/work/app"]},
+                "mcp":{"terminal":true,"delegation":true},
+                "agent_git_wrapper":true}"#;
+            write_raw(path, old);
+            let base = load().unwrap();
+            for setting in since {
+                write_raw(path, &format!(r#"{{"version":1,{setting}}}"#));
+                let own = read_disk(path).unwrap();
+                let mut next = base.clone();
+                next.cursor_command_gate = true;
+                save_confirmed_from(&next, Some(&base), &|_, _| true).unwrap();
+                let mut expected = own;
+                expected.cursor_command_gate = true;
+                assert_eq!(read_disk(path).unwrap(), expected, "{setting}");
+            }
+        });
+    }
+
+    #[test]
+    fn a_page_that_changes_one_field_of_a_block_leaves_the_others_as_they_are_on_disk() {
+        with_temp_config(|path| {
+            // The page read the defaults, so its copy has no such block at all.
+            write_raw(path, r#"{"version":1}"#);
+            let base = load().unwrap();
+            write_raw(
+                path,
+                r#"{"version":1,"mcp":{"terminal":false},
+                    "agent_starts":{"hold_to_caller":false,"per_minute":3},
+                    "agent_launch":{"command_deny_rules":["rm -rf /"]}}"#,
+            );
+            let mut next = base.clone();
+            next.mcp.delegation = !base.mcp.delegation;
+            next.agent_starts.limits = !base.agent_starts.limits;
+            next.agent_launch.max_live_runs = Some(4);
+            save_confirmed_from(&next, Some(&base), &|_, _| true).unwrap();
+            let saved = read_disk(path).unwrap();
+            assert_eq!(saved.mcp.delegation, next.mcp.delegation);
+            assert!(!saved.mcp.terminal);
+            assert_eq!(saved.agent_starts.limits, next.agent_starts.limits);
+            assert!(!saved.agent_starts.hold_to_caller);
+            assert_eq!(saved.agent_starts.per_minute, Some(3));
+            assert_eq!(saved.agent_launch.max_live_runs, Some(4));
+            assert_eq!(saved.agent_launch.command_deny_rules.len(), 1);
+        });
+    }
+
+    #[test]
+    fn comparing_settings_changes_none_of_them() {
+        let default = ToolConfig::default();
+        assert_eq!(
+            keep_unedited_values(&default, &default, &default).unwrap(),
+            default
+        );
+        with_temp_config(|path| {
+            write_raw(path, r#"{"version":1}"#);
+            let base = load().unwrap();
+            let mut next = base.clone();
+            next.cursor_command_gate = true;
+            save_confirmed_from(&next, Some(&base), &|_, _| true).unwrap();
+            // The disk limits still follow the machine: none was written down.
+            assert!(read_disk(path).unwrap().host_load_thresholds.disk_auto);
+            let stored: serde_json::Value =
+                serde_json::from_str(&std::fs::read_to_string(path).unwrap()).unwrap();
+            assert!(stored.get("host_load_thresholds").is_none(), "{stored}");
+        });
+    }
+
+    #[test]
+    fn a_page_that_changes_one_field_of_a_block_written_sparsely_keeps_the_others() {
+        with_temp_config(|path| {
+            write_raw(path, r#"{"version":1}"#);
+            let base = load().unwrap();
+            write_raw(path, r#"{"version":1,"host_load_leases":{"mode":"off"}}"#);
+            let own = read_disk(path).unwrap();
+            let mut next = base.clone();
+            next.host_load_leases.slots += 1;
+            save_confirmed_from(&next, Some(&base), &|_, _| true).unwrap();
+            let saved = read_disk(path).unwrap().host_load_leases;
+            assert_eq!(saved.slots, next.host_load_leases.slots);
+            assert_eq!(saved.mode, own.host_load_leases.mode);
+            assert_ne!(saved.mode, base.host_load_leases.mode, "it was turned off");
+        });
+    }
+
+    #[test]
+    fn a_page_can_still_turn_a_setting_back_to_its_default() {
+        with_temp_config(|path| {
+            write_raw(
+                path,
+                r#"{"version":1,"agent_git_wrapper":true,"ci_watch":{"mavi_branches":true},
+                    "a_newer_setting":7}"#,
+            );
+            let base = load().unwrap();
+            let mut next = base.clone();
+            next.agent_git_wrapper = false;
+            next.ci_watch = CiWatchSettings::default();
+            save_confirmed_from(&next, Some(&base), &|_, _| true).unwrap();
+            let saved = read_disk(path).unwrap();
+            assert!(!saved.agent_git_wrapper);
+            assert!(!saved.ci_watch.mavi_branches);
+            assert_eq!(saved.unknown["a_newer_setting"], 7, "kept as it was");
+        });
+    }
+
+    #[test]
+    fn an_old_copy_asks_about_nothing_the_page_did_not_change() {
+        with_temp_config(|path| {
+            write_raw(
+                path,
+                r#"{"version":1,"land_queue":{"post_land_restack":"auto"}}"#,
+            );
+            let base = load().unwrap();
+            write_raw(path, r#"{"version":1}"#);
+            let mut next = base.clone();
+            next.cursor_command_gate = true;
+            save_confirmed_from(&next, Some(&base), &|title, _| panic!("asked: {title}")).unwrap();
+            let saved = read_disk(path).unwrap();
+            assert!(saved.cursor_command_gate);
+            assert_eq!(saved.land_queue, LandQueueSettings::default());
         });
     }
 
@@ -8018,11 +8407,12 @@ mod tests {
     }
 
     #[test]
-    fn agent_starts_are_held_only_when_the_block_says_so_or_cannot_be_read() {
+    fn agent_starts_are_held_unless_the_file_says_false() {
         for (field, held) in [
-            ("", false),
-            (r#","agent_starts":null"#, false),
-            (r#","agent_starts":{}"#, false),
+            ("", true),
+            (r#","agent_starts":null"#, true),
+            (r#","agent_starts":{}"#, true),
+            (r#","agent_starts":{"limits":true}"#, true),
             (r#","agent_starts":{"hold_to_caller":false}"#, false),
             (r#","agent_starts":{"hold_to_caller":true}"#, true),
             // There, and not readable: the person meant to restrict something.
@@ -8053,9 +8443,19 @@ mod tests {
         let plain = serde_json::to_value(ToolConfig::default()).unwrap();
         assert!(plain.get("agent_starts").is_none());
         with_temp_config(|path| {
-            assert!(!agent_starts().holds_to_caller(), "no file");
+            assert!(agent_starts().holds_to_caller(), "no file");
             write_raw(path, "{ not json");
-            assert!(!agent_starts().holds_to_caller(), "a file nobody can read");
+            assert!(agent_starts().holds_to_caller(), "a file nobody can read");
+            // The person's "off" outlives a save of something else.
+            write_raw(
+                path,
+                r#"{"version":1,"agent_starts":{"hold_to_caller":false}}"#,
+            );
+            set_turn_checkpoints_enabled(true).unwrap();
+            assert!(!agent_starts().holds_to_caller(), "still off");
+            let stored: serde_json::Value =
+                serde_json::from_str(&std::fs::read_to_string(path).unwrap()).unwrap();
+            assert_eq!(stored["agent_starts"]["hold_to_caller"], false);
             // An unrelated save leaves a block nobody could read as it was.
             write_raw(
                 path,
@@ -10444,6 +10844,38 @@ mod model_setting_tests {
             stale.manvi_steward.claude_allowed = false;
             save_confirmed_from(&stale, None, &|_, _| true).unwrap();
             assert!(saved(), "nor does it take a yes back");
+        });
+    }
+
+    #[test]
+    fn the_answer_about_automatic_verification_is_only_recorded_by_its_own_setter() {
+        with_temp_config(|path| {
+            let on_disk = || std::fs::read_to_string(path).unwrap();
+            set_compiler_cache_enabled(false).unwrap();
+            assert_eq!(auto_verify(), Ok(None), "unanswered");
+            assert!(
+                !on_disk().contains("auto_verify"),
+                "nothing is written for no answer"
+            );
+
+            let mut stale = load().unwrap();
+            stale.auto_verify = Some(true);
+            save_confirmed_from(&stale, None, &|_, _| true).unwrap();
+            assert_eq!(auto_verify(), Ok(None), "a whole config is not an answer");
+
+            set_auto_verify(false).unwrap();
+            save_confirmed_from(&stale, None, &|_, _| true).unwrap();
+            save(&ToolConfig::default()).unwrap();
+            assert_eq!(auto_verify(), Ok(Some(false)), "nor does it take a no back");
+
+            for bad in [r#""yes""#, "1", "null"] {
+                std::fs::write(path, format!(r#"{{"version":1,"auto_verify":{bad}}}"#)).unwrap();
+                invalidate_cache();
+                assert_eq!(auto_verify(), Ok(Some(false)), "{bad}");
+            }
+            std::fs::write(path, "not settings").unwrap();
+            invalidate_cache();
+            assert!(auto_verify().is_err(), "unreadable is not unanswered");
         });
     }
 

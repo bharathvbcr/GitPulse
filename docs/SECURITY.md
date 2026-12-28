@@ -17,7 +17,7 @@ flowchart TD
     subgraph Boundary["Security & Isolation Boundary"]
         direction TB
         Webview["Tauri Webview<br/>(Strict CSP: default-src 'self')"]
-        IPCBoundary["Tauri IPC Seam<br/>(465 Registered cmd_* Handlers)"]
+        IPCBoundary["Tauri IPC Seam<br/>(649 Registered cmd_* Handlers)"]
         LocalEngine["Rust Core Engine<br/>(Validated paths, git sandbox & policy gates)"]
         
         Webview -->|Typed IPC Only| IPCBoundary
@@ -52,10 +52,12 @@ flowchart TD
 
 ### Telemetry Posture & Network Behavior
 - Waylode is local-first with no centralized backend and no analytics dependency added (a full network audit is pending). Opt-in remote mobile control is off by default and is built to connect only to a user-configured relay over end-to-end encrypted Noise `IK` tunnels (`GPTF` v1) and `https://`/`wss://` (loopback-only cleartext for local testing); its relay runtime is not yet wired into a running daemon (see *Remote Control & Mobile Transport Hardening* below). See [PRIVACY.md](../PRIVACY.md) and [TELEMETRY.md](../TELEMETRY.md).
-- Network-capable features run through user actions or explicitly enabled settings,
-  including scheduled release checks, automatic task suggestions, and the
-  default-on GitHub alert scan (Dependabot and code scanning via the local `gh`
-  CLI when a repository opens). A failed GitHub check does not toast.
+- Network-capable features run through user actions, settings you turn on (such as
+  scheduled release checks) or uses that are on by default, among them automatic
+  task verification, automatic task suggestions and the GitHub alert scan
+  (Dependabot and code scanning via the local `gh` CLI when a repository opens).
+  [PRIVACY.md](../PRIVACY.md) lists the known ones. A failed GitHub check does not
+  toast.
 - Firebase App Hosting listings are user-action only, never automatic, because
   they can enable an API on your Google Cloud project. See *Local `firebase`
   Credential Safety* below.
@@ -224,12 +226,14 @@ flowchart TD
   - **Best-of-N races.** A race starts several agents, so a person consents to each
     one in the app. No MCP tool, daemon method or `wl` command starts, verifies,
     promotes, cancels or records a run of a race, whatever consent the call claims.
-  - **Agents that start agents.** By default an agent can start another one that
-    may do more than it can, and you are told. **Hold agents that agents start to
-    the same permissions** refuses it. It compares permission modes, not what an
+  - **Agents that start agents.** By default an agent can't start another one
+    that may do more than it can. With **Hold agents that agents start to the same
+    permissions** turned off it can, and you are told. An agent whose permission
+    mode Waylode does not know counts as `ask`. The rule compares permission modes, not what an
     agent does: a command typed into a plain child shell is judged by the command
-    check alone, and an agent that writes `tools.json` can change the setting, as
-    it can any other. A terminal session proves itself with its token. A Mavi
+    check alone. The guard refuses a guarded agent's writes to `tools.json`
+    within the limits given under **Waylode's own settings**; an agent without
+    the guard is not held. A terminal session proves itself with its token. A Mavi
     thread only names itself, so it counts as `edit` at most, and only while it
     runs in the same repository and may start other threads.
   - **Agents that edit without asking.** After that consent, or a campaign's,
@@ -976,7 +980,7 @@ opening it, so a preview cannot reach outside the repository or the opened folde
 
 ### Spend Caps That Stop Agents
 - Off until the person turns on **Settings → Agents → Stop agents at these caps** (`enforce` in `spend-breakers.json`); a file saved before that switch existed, or one that cannot be parsed, never turns it on.
-- On, `insights/spend.rs` is asked before an agent run is prepared, before a follow-up to a managed run or a requested terminal agent, and by the `command-gate` and `collision-guard` hooks. A reached cap refuses (`spend_breaker_tripped`), also in bypass mode. Caps or a usage ledger that cannot be read refuse too (`spend_breaker_unreadable`) and name the way out. A repository nobody trusted is let through with a notice.
+- On, `insights/spend.rs` is asked before an agent run is prepared, before a follow-up to a managed run or a requested terminal agent, and by the `command-gate` and `collision-guard` hooks. A reached cap refuses (`spend_breaker_tripped`), also in bypass mode. Caps that are not valid, or a usage ledger that cannot be read, refuse too (`spend_breaker_unreadable`) and name the way out. A settings file that cannot be read applies no limit. A repository nobody trusted is let through with a notice.
 - While on, the app process reads agents' usage into the ledger once a minute (`insights/spend_refresh.rs`), whatever its windows are doing: for each trusted repository that is open in the app, or that a terminal, a live Mavi thread on this computer or an agent process seen by the host-load scan is in. It does not run while the app is closed.
 - It is a brake, not a budget: costs are list-price estimates from usage already read into the ledger, a session started without Waylode's hooks is stopped only at a launch or follow-up, and read-only tools are not held.
 - While on, and only when Claude is Manvi's model, `manvi serve` is started with the caps (`MANVI_BUDGET_DAILY_USD`, `MANVI_BUDGET_RUN_USD`, `MANVI_BUDGET_LEDGER`). A lower limit set in the shell stays. Whether Manvi holds to them is Manvi's own doing, and an older one may ignore them; its count is separate from Waylode's.
@@ -1328,6 +1332,19 @@ is built to have no way back in:
 Once the page has keyboard focus it receives keystrokes, as any browser does;
 nothing typed there reaches Waylode.
 
+### Remote Runners: Signing In to a Host
+
+**Sign in…** on a runner's row opens ssh in a terminal tab, and you answer the host's prompts there. ssh keeps that
+connection open so the calls after it need no new sign-in.
+
+- **How long:** it can be reused for up to 10 minutes after its last use, and stays open while a session uses it.
+- **Who can use it:** your user account. Its socket is in a folder that must belong to you and be closed to every
+  other account; otherwise no connection is shared and no sign-in tab is opened.
+- **Ending it:** **End sign-in** on the same row closes the connection at once. Sessions that use it disconnect, and
+  their agents keep running on the host. The next sign-in asks again.
+- **What it carries:** host keys are checked as strictly as for every other call, and no agent, port or X11 is
+  forwarded.
+
 ### Remote Runners: The Mac Sign-In Token
 
 A remote runner can use the Mac's Claude sign-in, per approved host, behind a switch that is off by default.
@@ -1369,6 +1386,7 @@ Waylode Primary (`main`) includes an opt-in remote mobile control plane that is 
 
 - **Mandatory Noise `IK` E2EE + Ed25519 signing:** `apps/mobile/src/client/noiseRelayTransport.ts` and `@waylode/core` (`ControlPlaneClient`) wrap all relay frames in `Noise_IK_25519_ChaChaPoly_SHA256` (`noise_ik_gptf_v1`, `GPTF` v1) ciphertext and sign every relay HTTP/WebSocket request with per-device Ed25519 headers (`X-GitPulse-Device`, `X-GitPulse-Timestamp`, `X-GitPulse-Signature`). There is no plaintext WebSocket transport fallback on remote relays.
 - **Stream binding (`src-tauri/crates/waylode-protocol`):** the Noise prologue binds every tunnel to `<host_id>:<host_epoch>`, and each frame number is accepted once. The phone also refuses an outer frame whose stream or sender is not the paired host's. Waylode Primary contains no desktop relay host: `wayloded --relay` refuses to start.
+- **Mavi chat from a phone is off by default and checked on the host:** `mavi_chat_enabled` in `remote-control.json` is separate from `remote_control_enabled`, and has no effect in Waylode Primary, whose edition has no remote control. `MaviChatGate` (`src-tauri/src/remote/mavi_chat.rs`) refuses every chat request and withholds every transcript, summary and diff while it is off. While it is on, a phone can start and write to threads only in `inspect`, `ask` and `plan`, and an answer to a permission request may be applied only after its P-256 signature was verified for that request's input. Transcript lines and diffs are redacted by the desktop before they are kept, and streaming fragments, which are not redacted one by one, are never sent. No relay host calls the gate yet. The text of a message a phone sends is authenticated by the tunnel, not signed on its own.
 - **Revocation cannot be rolled back by the relay while the app runs:** the phone passes the newest revocation list version it has verified to native code, which refuses an older one. The mark is not yet stored, so it starts again from zero when the app restarts.
 - **Loopback-Only Cleartext URL Guard:** Both desktop remote clients and mobile/core relay clients enforce `https://` / `wss://` for any non-loopback host, admitting cleartext `http://` / `ws://` strictly for local loopback testing (`127.0.0.1`, `localhost`, `[::1]`).
 - **Two-Key Mobile Hardware Isolation (Planned / Unshipped Native Binding):** The design places non-exportable P-256 hardware approval/steering keys in iOS Secure Enclave / Android StrongBox requiring biometric verification, and Ed25519/X25519 identity keys in native Keychain/Keystore behind `src-tauri/crates/waylode-protocol`. Native UniFFI/JNI bindings and `wayloded --relay` runtime wiring remain unshipped and gated off in the current build (the mobile app tests run against JS transport/keystore mocks). See [apps/mobile/README.md](../apps/mobile/README.md).
@@ -1512,6 +1530,12 @@ for the commit it names and a clean worktree at that commit; anything not establ
 `error`, and a verdict that cannot be tied to the commit posts nothing. The content is a
 fixed vocabulary, counts and criterion numbers: no command output, environment, diff hunks
 or free text. The request is `gh api`; Waylode never reads, stores or logs the token.
+
+Without a model chosen in Manvi, Waylode sends a finished task to Claude to be checked only
+after you allow it, and only the app's window records that answer: no MCP tool, workbench
+method or config import does. The command gate refuses an agent's `manvi use cloud`,
+`local` or `bedrock` and its writes to `tools.json` and Manvi's user config. A process that
+does not pass through that gate can still change either file.
 
 ## macOS Keep Awake & Lid-Closed Power Boundary
 

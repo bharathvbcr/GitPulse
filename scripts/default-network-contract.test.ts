@@ -15,8 +15,8 @@ import { SETTINGS_SECTIONS } from "../src/lib/ui/settingsSections";
  * off. Every on-by-default switch is listed below, as one or the other. A new
  * one fails here until a person says which it is.
  *
- * What uses the network as part of a view, with no switch of its own, is in
- * `WITH_A_VIEW`, by hand: nothing here finds a new one.
+ * What starts by itself with no such switch, as part of a view or in the
+ * background, is in `BY_ITSELF`, by hand: nothing here finds a new one.
  *
  * Covered: the app's preferences, Mavi's, the background features, and the
  * `Default` blocks of tools.json. Not covered: a default that is not a plain
@@ -45,18 +45,24 @@ function featurePath(id: string): string {
   return `Settings → Features → ${feature.label}`;
 }
 
+const STEWARD: Networked = { row: "Manvi System Steward", off: settingPath("manvi-steward"), unasked: true };
+
 const NETWORK: Readonly<Record<string, Networked>> = {
   "interface showGithubAvatars": { row: "GitHub Profile Pictures", off: settingPath("github-avatars"), unasked: true },
   "interface autoScanGithubAlerts": { row: "GitHub Alert Check", off: settingPath("auto-github-alerts"), unasked: true },
   "interface offerCrashReports": { row: "Crash Report (after a crash)", off: settingPath("crash-reports"), unasked: false },
   "feature bg:ci-watch": { row: "CI Watch", off: featurePath("bg:ci-watch"), unasked: true },
+  "tools ManviStewardSettings.enabled": STEWARD,
+  // With nobody to message, an automatic check does not call a cloud model.
+  "tools ManviStewardSettings.message_agents": STEWARD,
 };
 
 /**
- * Started by opening a view: PRIVACY.md's row, the code that starts it, and the
- * feature that turns the view off, or null where nothing can.
+ * Started by itself with no switch above: PRIVACY.md's row, the code that starts
+ * it, and the feature that turns it off, or null where no feature does. `off`
+ * names a control that turns it off elsewhere.
  */
-const WITH_A_VIEW: readonly { row: string; telemetry: string; feature: string | null; file: string; starts: string }[] = [
+const BY_ITSELF: readonly { row: string; telemetry: string; feature: string | null; off?: string; file: string; starts: string }[] = [
   {
     row: "Work View GitHub Lists",
     telemetry: "When a repository opens on the Work view",
@@ -70,6 +76,22 @@ const WITH_A_VIEW: readonly { row: string; telemetry: string; feature: string | 
     feature: sectionFeatureId("insights", "health"),
     file: "src/lib/components/HealthPanel.svelte",
     starts: "scheduleAutoScan({",
+  },
+  {
+    row: "Automatic Task Verification",
+    telemetry: "When an agent reports a task done",
+    feature: null,
+    off: settingPath("auto-verify"),
+    file: "src-tauri/src/lib.rs",
+    starts: "workbench::verification_driver::install(",
+  },
+  {
+    row: "Automatic Task Suggestions",
+    telemetry: "When a task's title or description is saved",
+    feature: null,
+    off: "Stop automatic suggestions",
+    file: "src-tauri/vendored/dc-store/src/workbench/automation.sql",
+    starts: '"enabled":true',
   },
 ];
 
@@ -100,12 +122,9 @@ const LOCAL: readonly string[] = [
   "mavi autoScroll",
   "mavi showThinking",
   "mavi showTurnMeta",
+  "tools AgentStartSettings.hold_to_caller",
   "tools HostLoadSettings.enabled",
   "tools HostLoadSettings.govern_launches",
-  // The steward asks no cloud model until the person chooses one for Manvi or
-  // turns on `claude_allowed`, which is off (`claude_is_not_asked_until_the_person_allows_it`).
-  "tools ManviStewardSettings.enabled",
-  "tools ManviStewardSettings.message_agents",
   "tools NotificationPreferences.desktop_banners",
   "tools NotificationPreferences.sound",
   "tools SessionAlertSettings.configure_agents",
@@ -165,21 +184,21 @@ function disclosureProblems(privacyPage: string, telemetryPage: string): string[
     if (!state.includes(off)) problems.push(`PRIVACY.md does not say that "${row}" is turned off in ${off}`);
     if (unasked && !telemetryPage.includes(off)) problems.push(`TELEMETRY.md does not name ${off}`);
   }
-  for (const { row, telemetry: words, feature } of WITH_A_VIEW) {
+  for (const { row, telemetry: words, feature, off: control } of BY_ITSELF) {
     const state = states.get(row);
-    const off = feature === null ? "with no setting to turn it off" : featurePath(feature);
+    const off = control ?? (feature === null ? "with no setting to turn it off" : featurePath(feature));
     if (state === undefined) problems.push(`PRIVACY.md has no row "${row}"`);
     else if (!state.startsWith("**On**") || !state.includes(off)) {
       problems.push(`PRIVACY.md does not say that "${row}" is on, and "${off}"`);
     }
     if (!telemetryPage.includes(words)) problems.push(`TELEMETRY.md does not name "${row}"`);
-    if (feature !== null && !telemetryPage.includes(off)) problems.push(`TELEMETRY.md does not name ${off}`);
+    if ((feature !== null || control !== undefined) && !telemetryPage.includes(off)) problems.push(`TELEMETRY.md does not name ${off}`);
   }
-  const known = new Set([...Object.values(NETWORK), ...WITH_A_VIEW].map(({ row }) => row));
+  const known = new Set([...Object.values(NETWORK), ...BY_ITSELF].map(({ row }) => row));
   for (const [row, state] of states) {
     if (state.startsWith("**On**") && !known.has(row)) problems.push(`PRIVACY.md says "${row}" is on, and nothing listed here is`);
   }
-  const unasked = new Set([...Object.values(NETWORK).filter((entry) => entry.unasked), ...WITH_A_VIEW].map(({ row }) => row)).size;
+  const unasked = new Set([...Object.values(NETWORK).filter((entry) => entry.unasked), ...BY_ITSELF].map(({ row }) => row)).size;
   const word = ["None", "One", "Two", "Three", "Four", "Five", "Six", "Seven", "Eight", "Nine"][unasked];
   if (!privacyPage.includes(`${word} are on by default and can run without being asked`)) {
     problems.push(`PRIVACY.md does not say that ${unasked} run without being asked`);
@@ -197,7 +216,7 @@ describe("preferences that are on by default", () => {
     expect(disclosureProblems(privacy, telemetry)).toEqual([]);
   });
 
-  it.each(WITH_A_VIEW)("still starts $row by itself", ({ file, starts }) => {
+  it.each(BY_ITSELF)("still starts $row by itself", ({ file, starts }) => {
     expect(read(file)).toContain(starts);
   });
 
@@ -205,7 +224,7 @@ describe("preferences that are on by default", () => {
     expect(isPinned("view:work")).toBe(true);
   });
 
-  it.each([...new Set([...Object.values(NETWORK), ...WITH_A_VIEW].map(({ row }) => row))])("misses the row %s when it is taken out", (row) => {
+  it.each([...new Set([...Object.values(NETWORK), ...BY_ITSELF].map(({ row }) => row))])("misses the row %s when it is taken out", (row) => {
     const without = privacy.split("\n").filter((line) => !line.startsWith(`| **${row}** |`)).join("\n");
     expect(disclosureProblems(without, telemetry)).toEqual([`PRIVACY.md has no row "${row}"`]);
   });

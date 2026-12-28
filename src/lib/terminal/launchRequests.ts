@@ -556,7 +556,8 @@ export const AGENT_START_BEYOND_EVENT = "agent-start-beyond-caller";
 export const AGENT_START_LIMITED_EVENT = "agent-start-limited";
 
 /**
- * Says when an agent started one that may do more than it can
+ * Says when an agent started one that may do more than it can, or than an agent
+ * whose permission mode Waylode doesn't know counts as
  * (`agent_start::Beyond`), and when a limit refused a start (`admission::Refusal`).
  */
 export async function installAgentStartNotices(): Promise<UnlistenFn> {
@@ -566,7 +567,7 @@ export async function installAgentStartNotices(): Promise<UnlistenFn> {
     if (typeof reason === "string" && reason) toastStore.warning(`An agent couldn't start another agent. ${reason}`);
   });
   const stopBeyond = await listen(AGENT_START_BEYOND_EVENT, (event) => {
-    const start = event.payload as { caller_mode?: unknown; agent?: unknown; mode?: unknown } | null;
+    const start = event.payload as { caller_mode?: unknown; caller_known?: unknown; agent?: unknown; mode?: unknown } | null;
     const label = (value: unknown) => {
       const mode = PERMISSION_MODES.find((known) => known === value);
       return mode && PERMISSION_LABELS[mode].label;
@@ -574,6 +575,10 @@ export async function installAgentStartNotices(): Promise<UnlistenFn> {
     const from = label(start?.caller_mode);
     const to = label(start?.mode);
     if (!from || !to || !isPromptLauncher(start?.agent)) return;
+    if (start.caller_known === false) {
+      toastStore.warning(`An agent whose permissions Waylode doesn't know started ${launcherLabel(start.agent)} in ${to}.`);
+      return;
+    }
     toastStore.warning(`An agent in ${from} started ${launcherLabel(start.agent)} in ${to}, which can do more.`);
   });
   return () => {

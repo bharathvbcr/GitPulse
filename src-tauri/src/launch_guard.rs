@@ -289,7 +289,9 @@ mod tests {
             .set("WAYLODE_STATE_DIR", root.join("state"));
         let repo = repo(&root);
         let claim = |agent: &str, branch: &str, worktree: &str| {
+            // A claim counts while its worktree is there.
             let worktree = root.join(worktree).to_string_lossy().into_owned();
+            git_in(&repo, &["worktree", "add", "-q", "-b", branch, &worktree]);
             register_or_update_lane(
                 &repo.to_string_lossy(),
                 agent,

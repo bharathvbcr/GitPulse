@@ -178,7 +178,7 @@ export interface MaviMcpWorkspaceServer {
 export interface MaviMcpContext {
   /** Whether reconnecting and reloading are turned on; the host checks again. */
   readonly actionsAllowed: boolean;
-  readonly workspaceServers: readonly MaviMcpWorkspaceServer[];
+  readonly workspaceServers: MaviMcpWorkspaceServer[];
 }
 
 /** Outcome of `cmd_mavi_mcp_action`. */
