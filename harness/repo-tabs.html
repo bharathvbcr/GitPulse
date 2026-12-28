@@ -756,6 +756,10 @@
           };
           await repoStore.openRepo(LONG, { activate: false });
           await settle();
+          // Svelte starts the entrance only once an empty animation before it has finished,
+          // which a slow machine reports late. Keep recording until it is there.
+          const entered = () => played.some((call) => call.duration === 140 && call.id !== null && call.id === shellOf(LONG)?.getAttribute("data-tab-id"));
+          for (let i = 0; i < 150 && !entered(); i += 1) await wait(20);
           Element.prototype.animate = nativeAnimate;
           const entrance = played.filter((call) => call.id !== null && call.id === shellOf(LONG)?.getAttribute("data-tab-id"));
           const entranceProps = entrance.flatMap((call) => (Array.isArray(call.keyframes) ? call.keyframes.flatMap((k) => Object.keys(k)) : Object.keys(call.keyframes ?? {})));
