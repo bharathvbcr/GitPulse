@@ -336,6 +336,13 @@
           warnings: [],
         };
       }
+      // The real command never answers null. Conversation index off, as by default.
+      case "cmd_tool_config_get":
+        return {
+          config: { version: 1, devmap: {}, manvi: {}, onboarding: { skipped_tools: [], dismissed: true }, mavi_conversation_index: false },
+          path: "/fixture/tools.json",
+          stale: [],
+        };
       case "cmd_agent_defaults":
         return agentDefaultsView();
       case "cmd_agent_defaults_save":
