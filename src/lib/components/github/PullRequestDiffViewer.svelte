@@ -28,6 +28,8 @@
   } from "../../diff/unifiedPatch";
   import {
     contextLinesOf,
+    moveDraftNote,
+    settledDraftNote,
     buildRemoteFileDiffModel,
     buildRemoteFileRail,
     DEFAULT_REMOTE_DIFF_CACHE_LIMIT,
@@ -403,8 +405,17 @@
 
   const dragging = $derived(dragSelection !== null);
 
+  /** Reads the note already stored for the lines the selection now rests on. */
+  function settleDraftRange(): void {
+    const key = anchorDraftKey(draftAnchor);
+    if (!key || hydratedDraftKey === key) return;
+    hydratedDraftKey = key;
+    draftNote = settledDraftNote(draftNote, composerDraftStore.get<DiffCommentDraft>(key)?.note ?? "");
+  }
+
   function endLineDrag(): void {
     if (dragSelection?.moved) {
+      settleDraftRange();
       // The click that ends a drag comes right after this event, if at all.
       suppressNextClick = true;
       setTimeout(() => (suppressNextClick = false), 0);
@@ -441,8 +452,7 @@
       scopeKey: draftScopeKey,
     };
     const nextKey = anchorDraftKey(next);
-    if (prevKey && prevKey !== nextKey && composerDraftStore.has(prevKey)) composerDraftStore.delete(prevKey);
-    hydratedDraftKey = nextKey;
+    hydratedDraftKey = moveDraftNote(composerDraftStore, prevKey, nextKey, hydratedDraftKey);
     draftAnchor = next;
   }
 
@@ -467,6 +477,7 @@
       if (at.hunk !== draftAnchor.hunk) return;
       if (isCompatibleDiffSide(draftAnchor.side, at.side)) {
         applyRangeUpdate(filePath, draftAnchor, at.line);
+        settleDraftRange();
         return;
       }
     }

@@ -386,3 +386,26 @@ export function contextLinesOf(
   if (file.truncated) return { error: `${path} is too large to show more of its lines.` };
   return { lines: splitRemoteFileLines(file.content) };
 }
+
+/**
+ * Moves the open review note's binding with its selection, and returns the key
+ * whose stored note the box now holds. Only a note the box holds leaves its old
+ * key, and lines with a note of their own are not bound until the selection
+ * rests on them (`settledDraftNote`), so passing over them changes nothing.
+ */
+export function moveDraftNote(
+  notes: { has(key: string): boolean; delete(key: string): unknown },
+  prevKey: string | null,
+  nextKey: string | null,
+  loadedKey: string | null,
+): string | null {
+  if (prevKey === nextKey) return loadedKey;
+  if (prevKey && loadedKey === prevKey && notes.has(prevKey)) notes.delete(prevKey);
+  return nextKey && notes.has(nextKey) ? null : nextKey;
+}
+
+/** The note for lines that already had one: what is typed, what was stored, or both. */
+export function settledDraftNote(typed: string, stored: string): string {
+  if (!typed.trim()) return stored;
+  return !stored || stored === typed ? typed : `${typed}\n\n${stored}`;
+}
