@@ -95,6 +95,12 @@ released version needs a heading of the form `## [x.y.z] - YYYY-MM-DD` (or
   thread filter. They are read when you open the list, and a redacted copy is kept in
   a private file that **Delete index**, or turning the setting off, deletes. Opening
   one starts no agent. Mavi's list also keeps up to 500 threads instead of 60.
+- **Mavi chat in the mobile app (not reachable yet).** The app has a screen to read a
+  Mavi thread, start one, write to it, stop it, and review and answer its permission
+  requests. It is off by default and stays off in this edition, which has no relay
+  host. A host that has one must turn it on by itself, apart from remote control. A
+  phone can start and write to threads only in the modes that ask first, and an
+  answer counts only with the phone's hardware signature.
 - **CI news for Mavi threads.** **Settings → Agents → Tell me when CI finishes on a
   Mavi thread's branch**, off by default, notifies you when a GitHub Actions run
   settles on a recent thread's `mavi/` branch. It asks GitHub through `gh`.

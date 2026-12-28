@@ -26,6 +26,7 @@ export default function RootLayout() {
             options={{ title: "Approval Request", presentation: "modal" }}
           />
           <Stack.Screen name="sessions/[key]" options={{ title: "Session Detail" }} />
+          <Stack.Screen name="mavi/[threadId]" options={{ title: "Mavi Chat" }} />
           <Stack.Screen name="pair" options={{ title: "QR Pairing & Devices" }} />
           <Stack.Screen
             name="pty/[sessionKey]"
