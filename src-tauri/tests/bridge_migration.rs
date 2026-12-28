@@ -7,8 +7,8 @@ use std::fs;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use waylode_lib::desktop::bridge_migration::{
-    classify_codesign_authority, run_bridge_handoff_in, write_bridge_receipt, KeychainProbeOutcome,
-    KNOWN_KEYCHAIN_SERVICES, MIGRATION_STATE_FILE, UNIFIED_WAYLODE_DOWNLOAD_URL,
+    classify_codesign_authority, run_bridge_handoff_in, write_bridge_receipt, MIGRATION_STATE_FILE,
+    UNIFIED_WAYLODE_DOWNLOAD_URL,
 };
 use waylode_lib::startup::{run_deferred_startup, PreWebViewCounters, StartupPhases};
 
@@ -25,14 +25,8 @@ fn bridge_receipt_writes_0600_preserves_config_is_replay_safe_and_refuses_symlin
     fs::write(&keys_path, r#"{"version":2}"#).unwrap();
     fs::write(&channel_path, r#"{"channel":"preview"}"#).unwrap();
 
-    let receipt = write_bridge_receipt(config_dir, "0.2.0-beta.2", "ad-hoc", &|service| {
-        if service == "com.gitpulse.remote.signing" {
-            KeychainProbeOutcome::Readable
-        } else {
-            KeychainProbeOutcome::NotFound
-        }
-    })
-    .expect("bridge receipt should write");
+    let receipt = write_bridge_receipt(config_dir, "0.2.0-beta.2", "ad-hoc")
+        .expect("bridge receipt should write");
 
     assert_eq!(receipt.schema_version, 1);
     assert_eq!(receipt.source_app_version, "0.2.0-beta.2");
@@ -42,14 +36,6 @@ fn bridge_receipt_writes_0600_preserves_config_is_replay_safe_and_refuses_symlin
     assert!(receipt.config_checksums.contains_key("ui.json"));
     assert!(receipt.config_checksums.contains_key("keys.json"));
     assert!(receipt.config_checksums.contains_key("channel.json"));
-    assert!(receipt
-        .keychain_services
-        .iter()
-        .any(|s| s.service == "com.gitpulse.remote.signing" && s.status == "readable"));
-    assert!(receipt
-        .keychain_services
-        .iter()
-        .any(|s| s.service == "dev.vbcr.waylode.account-session"));
 
     // Existing config files must never be deleted or modified.
     assert_eq!(
@@ -72,10 +58,8 @@ fn bridge_receipt_writes_0600_preserves_config_is_replay_safe_and_refuses_symlin
     }
 
     // Replay safety: second call preserves original receipt without clobbering.
-    let replayed = write_bridge_receipt(config_dir, "0.2.0-beta.2", "ad-hoc", &|_| {
-        KeychainProbeOutcome::NotFound
-    })
-    .expect("replay should succeed");
+    let replayed =
+        write_bridge_receipt(config_dir, "0.2.0-beta.2", "ad-hoc").expect("replay should succeed");
     assert_eq!(replayed.created_at_unix, receipt.created_at_unix);
     assert_eq!(replayed.config_checksums, receipt.config_checksums);
 
@@ -86,13 +70,75 @@ fn bridge_receipt_writes_0600_preserves_config_is_replay_safe_and_refuses_symlin
         let target = sym_dir.path().join("target.json");
         fs::write(&target, "{}").unwrap();
         std::os::unix::fs::symlink(&target, sym_dir.path().join(MIGRATION_STATE_FILE)).unwrap();
+        assert!(write_bridge_receipt(sym_dir.path(), "0.2.0-beta.2", "ad-hoc").is_err());
+    }
+}
+
+/// The unified release parses this receipt with `keychain_services` required, so
+/// the key must stay in the file, and it must name no service.
+#[test]
+fn new_receipt_keeps_an_empty_keychain_list_and_names_no_keychain_service() {
+    common::unmetered_spawns();
+    let dir = tempfile::tempdir().unwrap();
+    run_bridge_handoff_in(dir.path(), "0.2.0-beta.2", || "ad-hoc").unwrap();
+    let raw = fs::read_to_string(dir.path().join(MIGRATION_STATE_FILE)).unwrap();
+    let doc: serde_json::Value = serde_json::from_str(&raw).unwrap();
+    assert_eq!(doc["keychain_services"], serde_json::json!([]));
+    assert!(!raw.contains("dev.vbcr."), "{raw}");
+}
+
+/// A receipt written while the inventory existed is kept as it is, records and
+/// all: the handoff is written once.
+#[test]
+fn receipt_with_recorded_keychain_services_is_still_read_and_left_unchanged() {
+    common::unmetered_spawns();
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join(MIGRATION_STATE_FILE);
+    let old = r#"{
+  "schema_version": 1,
+  "created_at_unix": 1790000000,
+  "source_app_version": "0.2.0-beta.1",
+  "source_signing_mode": "ad-hoc",
+  "target_download_url": "https://example.invalid/releases",
+  "handoff_notice": "old",
+  "config_checksums": {},
+  "keychain_services": [
+    { "service": "example.service", "status": "acl_mismatch", "detail": "denied" }
+  ]
+}
+"#;
+    fs::write(&path, old).unwrap();
+    let receipt = run_bridge_handoff_in(dir.path(), "0.2.0-beta.2", || {
+        panic!("an existing receipt must short-circuit the handoff")
+    })
+    .unwrap();
+    assert_eq!(receipt.keychain_services.len(), 1);
+    assert_eq!(receipt.keychain_services[0].status, "acl_mismatch");
+    assert_eq!(fs::read_to_string(&path).unwrap(), old);
+}
+
+/// First launch happens before any sign-in, so nothing here may reach the
+/// keychain, by a system tool or by one of the app's own clients.
+#[test]
+fn the_handoff_source_never_reaches_the_keychain() {
+    let src = include_str!("../src/desktop/bridge_migration.rs");
+    for needle in [
+        "bin/security",
+        "find-generic-password",
+        "secitem",
+        "SecItem",
+        "claude_key",
+        "Keychain::",
+        "keychain::",
+    ] {
         assert!(
-            write_bridge_receipt(sym_dir.path(), "0.2.0-beta.2", "ad-hoc", &|_| {
-                KeychainProbeOutcome::NotFound
-            })
-            .is_err()
+            !src.contains(needle),
+            "bridge_migration.rs contains {needle}"
         );
     }
+    let probes: Vec<&str> = src.split("system_probe(\"").skip(1).collect();
+    assert_eq!(probes.len(), 1, "one system tool is run");
+    assert!(probes[0].starts_with("/usr/bin/codesign\""));
 }
 
 #[test]
@@ -119,47 +165,22 @@ fn warm_launch_skips_detect_signing_mode_when_receipt_exists() {
     fs::write(config_dir.join("ui.json"), r#"{"theme":"midnight"}"#).unwrap();
 
     let signing_calls = AtomicUsize::new(0);
-    let probe_calls = AtomicUsize::new(0);
 
-    let first = run_bridge_handoff_in(
-        config_dir,
-        "0.2.0-beta.2",
-        || {
-            signing_calls.fetch_add(1, Ordering::SeqCst);
-            "ad-hoc"
-        },
-        &|_| {
-            probe_calls.fetch_add(1, Ordering::SeqCst);
-            KeychainProbeOutcome::NotFound
-        },
-    )
+    let first = run_bridge_handoff_in(config_dir, "0.2.0-beta.2", || {
+        signing_calls.fetch_add(1, Ordering::SeqCst);
+        "ad-hoc"
+    })
     .expect("first-launch handoff should succeed");
 
     assert_eq!(signing_calls.load(Ordering::SeqCst), 1);
-    assert_eq!(
-        probe_calls.load(Ordering::SeqCst),
-        KNOWN_KEYCHAIN_SERVICES.len()
-    );
 
-    let warm = run_bridge_handoff_in(
-        config_dir,
-        "0.2.0-beta.2",
-        || {
-            signing_calls.fetch_add(1, Ordering::SeqCst);
-            "developer-id"
-        },
-        &|_| {
-            probe_calls.fetch_add(1, Ordering::SeqCst);
-            KeychainProbeOutcome::Readable
-        },
-    )
+    let warm = run_bridge_handoff_in(config_dir, "0.2.0-beta.2", || {
+        signing_calls.fetch_add(1, Ordering::SeqCst);
+        "developer-id"
+    })
     .expect("warm-launch handoff should succeed");
 
     assert_eq!(signing_calls.load(Ordering::SeqCst), 1);
-    assert_eq!(
-        probe_calls.load(Ordering::SeqCst),
-        KNOWN_KEYCHAIN_SERVICES.len()
-    );
     assert_eq!(warm, first);
 }
 

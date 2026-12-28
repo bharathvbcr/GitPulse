@@ -522,6 +522,9 @@ released version needs a heading of the form `## [x.y.z] - YYYY-MM-DD` (or
 
 ### Fixed
 
+- **The upgrade note written on first launch no longer checks the macOS Keychain.**
+  It used to record whether six Waylode items existed. It read no values, and
+  nothing used the answer.
 - **A Mavi agent you stopped could be shown as failed.** If it ended while the
   stop was still under way, its exit was not yet known to be yours.
 - **`install.sh` no longer names a winget package that does not exist.** On Windows it
