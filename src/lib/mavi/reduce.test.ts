@@ -357,6 +357,7 @@ describe("changes helpers", () => {
     expect(hunksFromInput({ name: "Read", input: {} })).toEqual([]);
     const kept = hunksFromInput({ name: "Edit", input: { old_string: "a\nb\nz\n", new_string: "a\nB\nC\nz\n" } });
     expect(kept[0]!.lines).toEqual([" a", "-b", "+B", "+C", " z"]);
+    expect(kept[0]).not.toHaveProperty("endBreak");
   });
 
   it("describes porcelain codes in words", () => {

@@ -222,6 +222,10 @@ export interface MaviHunk {
   readonly newLines: number;
   /** Each line starts with " ", "-" or "+". */
   readonly lines: readonly string[];
+  /** How many lines of each kind the hunk has beyond the ones in `lines`. */
+  readonly dropped?: { readonly context: number; readonly removed: number; readonly added: number };
+  /** The change also adds or removes the line break at the end of its text. */
+  readonly endBreak?: "added" | "removed";
 }
 
 export type ToolStatus = "running" | "ok" | "error" | "denied" | "interrupted";

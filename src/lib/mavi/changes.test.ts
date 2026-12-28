@@ -2,8 +2,43 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
 import { describe, expect, it } from "vitest";
-import { allTurnTotals, changedTurns, collectChanges, describeCode, hasAnyChange, parsePatch } from "./changes";
+import { allTurnTotals, changedTurns, collectChanges, countLines, describeCode, hasAnyChange, hunksFromInput, parsePatch } from "./changes";
 import { applyLine, emptyThread } from "./reduce";
+
+describe("hunksFromInput", () => {
+  const edit = (old_string: string, new_string: string) => hunksFromInput({ name: "Edit", input: { old_string, new_string } })[0]!;
+  const numbered = (count: number, name = "line") => Array.from({ length: count }, (_, i) => `${name} ${i}\n`).join("");
+
+  it("says when an edit adds or removes the line break at the end", () => {
+    expect(edit("# note\n", "# note")).toMatchObject({ lines: [" # note"], endBreak: "removed" });
+    expect(edit("# note", "# note\n")).toMatchObject({ lines: [" # note"], endBreak: "added" });
+    expect(edit("a\r\n", "a").endBreak).toBe("removed");
+    // Beside another change as well.
+    expect(edit("a\nb\n", "a\nc")).toMatchObject({ lines: [" a", "-b", "+c"], endBreak: "removed" });
+    for (const [from, to] of [["a\n", "b\n"], ["a", "b"], ["", "a\n"], ["a\n", ""]] as const) {
+      expect(edit(from, to), JSON.stringify([from, to])).not.toHaveProperty("endBreak");
+    }
+  });
+
+  it("carries how many lines it left out, and none at its limit", () => {
+    const write = (count: number) => hunksFromInput({ name: "Write", input: { content: numbered(count) } })[0]!;
+    expect(write(400).lines).toHaveLength(400);
+    expect(write(400)).not.toHaveProperty("dropped");
+    expect(write(401).lines).toHaveLength(400);
+    expect(write(401).dropped).toEqual({ context: 0, removed: 0, added: 1 });
+    expect(countLines([write(5000)])).toEqual({ added: 5000, removed: 0 });
+  });
+
+  it("counts what it left out of each part of an edit", () => {
+    const hunk = edit(
+      numbered(410, "head") + numbered(500, "old") + numbered(405, "tail"),
+      numbered(410, "head") + numbered(600, "new") + numbered(405, "tail"),
+    );
+    expect(hunk.lines).toHaveLength(1600);
+    expect(hunk.dropped).toEqual({ context: 15, removed: 100, added: 200 });
+    expect(countLines([hunk])).toEqual({ added: 600, removed: 500 });
+  });
+});
 
 describe("parsePatch", () => {
   it("reads hunks, default line counts and binary markers from git's output", () => {

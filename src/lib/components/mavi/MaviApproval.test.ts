@@ -76,6 +76,13 @@ describe("MaviApproval shows the whole request", () => {
     expect(read(body)).toContain("too large to show safely");
   });
 
+  it("counts all lines of a long file it does not draw, and names a changed last line break", () => {
+    const write = card("Write", { file_path: "/repo/a", content: "x\n".repeat(5000) });
+    expect(read(write)).toContain("4,800 more lines not shown");
+    const edit = card("Edit", { file_path: "/repo/a.sh", old_string: "# note\n", new_string: "# note" });
+    expect(read(edit)).toContain("Removes the line break at the end of this text.");
+  });
+
   it("says when an edit names no file", () => {
     expect(card("Edit", codexEdit({}))).toContain("data-files-unknown");
     expect(card("Edit", { file_path: "/repo/a.txt", old_string: "a", new_string: "b" })).not.toContain("data-files-unknown");

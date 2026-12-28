@@ -8,7 +8,8 @@
    * a request has none yet, and says so in its header instead of inventing
    * them. Signs are printed, so the diff never relies on colour alone.
    * A character nobody can see is written out, with one warning above, unless
-   * the owner of the diff warns for all of what it shows.
+   * the owner of the diff warns for all of what it shows. Lines not drawn are
+   * counted, the ones a hunk was built without included.
    */
   import type { MaviHunk } from "../../mavi/types";
   import { unseenNotice, withoutLineEnd, writtenOut } from "../../text/unseenCharacters";
@@ -30,11 +31,12 @@
   let blocks = $derived.by(() => {
     let budget = maxLines;
     let hidden = 0;
-    const out: { header: string; lines: Line[] }[] = [];
+    const out: { header: string; lines: Line[]; endBreak: MaviHunk["endBreak"] }[] = [];
     for (const hunk of hunks) {
       let o = hunk.oldStart;
       let n = hunk.newStart;
       const lines: Line[] = [];
+      if (hunk.dropped) hidden += hunk.dropped.context + hunk.dropped.removed + hunk.dropped.added;
       for (const raw of hunk.lines) {
         const sign = (raw[0] === "+" || raw[0] === "-" ? raw[0] : " ") as Line["sign"];
         const text = withoutLineEnd(raw.length ? raw.slice(1) : "");
@@ -56,7 +58,7 @@
       const header = numbered
         ? `@@ −${hunk.oldStart},${hunk.oldLines} +${hunk.newStart},${hunk.newLines}`
         : "Proposed: line numbers are known once it is applied";
-      if (lines.length) out.push({ header, lines });
+      if (lines.length) out.push({ header, lines, endBreak: hunk.endBreak });
     }
     return { out, hidden };
   });
@@ -116,12 +118,19 @@
               <td class="mavi-code whitespace-pre-wrap break-all text-textPrimary">{writtenOut(line.text) || " "}</td>
             </tr>
           {/each}
+          {#if block.endBreak}
+            <tr data-end-break={block.endBreak}>
+              <td colspan={numbered ? 4 : 2} class="px-2.5 py-1 font-sans text-meta text-warn select-none">
+                {block.endBreak === "added" ? "Adds a line break at the end of this text." : "Removes the line break at the end of this text."}
+              </td>
+            </tr>
+          {/if}
         </tbody>
       {/each}
     </table>
   {/if}
   {#if blocks.hidden > 0}
-    <p class="m-0 px-2.5 py-1.5 text-micro text-textMuted">{blocks.hidden} more lines not shown</p>
+    <p class="m-0 px-2.5 py-1.5 text-micro text-textMuted">{blocks.hidden.toLocaleString()} more {blocks.hidden === 1 ? "line" : "lines"} not shown</p>
   {/if}
 </div>
 

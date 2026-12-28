@@ -5,6 +5,7 @@ import { describe, expect, it } from "vitest";
 import { render } from "svelte/server";
 import MaviHunks from "./MaviHunks.svelte";
 import type { MaviHunk } from "../../mavi/types";
+import { hunksFromInput } from "../../mavi/changes";
 
 const sampleHunks: MaviHunk[] = [
   {
@@ -190,6 +191,29 @@ describe("MaviHunks", () => {
     expect(body.split("data-unseen-warning")).toHaveLength(2);
     expect(body).toContain("(U+200B, U+202E)");
     expect(render(MaviHunks, { props: { hunks: sampleHunks } }).body).not.toContain("data-unseen-warning");
+  });
+
+  it("counts every line it does not draw, in one hunk or several", () => {
+    const text = (count: number) => Array.from({ length: count }, (_, i) => `line ${i}`).join("\n");
+    const note = (hunks: MaviHunk[], maxLines: number) =>
+      />([^<]*) not shown</.exec(render(MaviHunks, { props: { hunks, numbered: false, maxLines } }).body)?.[1] ?? null;
+    const write = (count: number) => hunksFromInput({ name: "Write", input: { content: text(count) } });
+    expect(note(write(5000), 200)).toBe("4,800 more lines");
+    expect(note(write(5000), 40)).toBe("4,960 more lines");
+    expect(note(write(400), 400)).toBeNull();
+    expect(note(write(401), 400)).toBe("1 more line");
+    expect(note(hunksFromInput({ name: "Edit", input: { old_string: text(500), new_string: "x" } }), 200)).toBe("301 more lines");
+    const edits = [600, 700].map((count) => ({ old_string: "", new_string: text(count) }));
+    expect(note(hunksFromInput({ name: "MultiEdit", input: { edits } }), 200)).toBe("1,100 more lines");
+  });
+
+  it("says when a change adds or removes the last line break, also where its lines are cut", () => {
+    const draw = (old_string: string, new_string: string, maxLines = 200) =>
+      render(MaviHunks, { props: { hunks: hunksFromInput({ name: "Edit", input: { old_string, new_string } }), numbered: false, maxLines } }).body;
+    expect(draw("# note\n", "# note")).toContain("Removes the line break at the end of this text.");
+    expect(draw("# note", "# note\n")).toContain("Adds a line break at the end of this text.");
+    expect(draw("a\nb\nc\n", "a\nb\nd", 1)).toContain('data-end-break="removed"');
+    expect(draw("a\n", "b\n")).not.toContain("data-end-break");
   });
 
   it("skips rendering the table and headers when there are no visible hunks", () => {
