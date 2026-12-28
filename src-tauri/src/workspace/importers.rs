@@ -1685,8 +1685,6 @@ enum PlistValue {
     Dict(Vec<(String, PlistValue)>),
     Array(Vec<PlistValue>),
     String(String),
-    Integer(i64),
-    Bool(bool),
     Other,
 }
 
@@ -1864,16 +1862,7 @@ impl<'a> XmlPlistParser<'a> {
                     Ok(PlistValue::String(self.read_text_until_close("string")?))
                 }
             }
-            "integer" => {
-                if is_self_closing {
-                    Ok(PlistValue::Integer(0))
-                } else {
-                    let raw = self.read_text_until_close("integer")?;
-                    Ok(PlistValue::Integer(raw.trim().parse::<i64>().unwrap_or(0)))
-                }
-            }
-            "true" => Ok(PlistValue::Bool(true)),
-            "false" => Ok(PlistValue::Bool(false)),
+            "true" | "false" => Ok(PlistValue::Other),
             other => {
                 if !is_self_closing {
                     let _ = self.read_text_until_close(other)?;
@@ -1926,9 +1915,7 @@ fn extract_tower_plist_node(
 
             if let Some(raw) = raw_path {
                 let group_id = current_group.map(|g| composite_group_id(file, g));
-                let group = current_group
-                    .zip(group_id.as_deref())
-                    .map(|(g, gid)| (g, gid));
+                let group = current_group.zip(group_id.as_deref());
                 acc.push_repo(raw, name, "tower", group);
             }
 
