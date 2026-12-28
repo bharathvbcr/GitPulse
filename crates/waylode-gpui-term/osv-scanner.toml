@@ -17,3 +17,11 @@ reason = "zbus_names merged into zbus 6 (unmaintained notice, no vulnerability);
 [[IgnoredVulns]]
 id = "RUSTSEC-2026-0372"
 reason = "zvariant_derive merged into zbus 6 (unmaintained notice, no vulnerability); reached only on Linux via gpui_platform 0.3.0 -> gpui_platform_linux 0.3.0, whose accesskit_unix 0.22.1 (atspi 0.29) and ashpd 0.13.13 still require zbus 5"
+
+[[IgnoredVulns]]
+id = "RUSTSEC-2024-0436"
+reason = "paste is unmaintained (notice only, no vulnerability); never compiled here: waylode-gpui-term -> gpui 0.3.0 and gpui_platform 0.3.0 -> image 0.25.10, whose rayon feature names ravif?/threading weakly, so Cargo.lock records ravif 0.13.0 -> rav1e 0.8.1 -> paste although no crate enables image's avif feature"
+
+[[IgnoredVulns]]
+id = "RUSTSEC-2026-0192"
+reason = "ttf-parser is unmaintained (notice only, no vulnerability, no patched release); compiled, through waylode-gpui-term -> gpui 0.3.0, which depends on it directly; on Linux also gpui_platform 0.3.0 -> gpui_platform_linux 0.3.0 -> gpui_renderer_wgpu 0.3.0, which uses it directly and through cosmic-text 0.19.0 -> fontdb 0.23.0"

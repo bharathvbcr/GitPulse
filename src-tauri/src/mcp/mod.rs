@@ -141,12 +141,69 @@ pub const NO_DEVMAP_ENV: &str = "WAYLODE_MCP_NO_DEVMAP";
 /// Legacy spelling for [`NO_DEVMAP_ENV`].
 pub const LEGACY_NO_DEVMAP_ENV: &str = "GITPULSE_MCP_NO_DEVMAP";
 
+/// The two flags that decide which tools and prompts are listed.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct ListingFlags {
+    pub(crate) expose_legacy: bool,
+    pub(crate) no_devmap: bool,
+}
+
+impl ListingFlags {
+    fn from_env() -> Self {
+        Self {
+            expose_legacy: crate::env_compat::is_truthy_compat(
+                EXPOSE_LEGACY_ENV,
+                LEGACY_EXPOSE_LEGACY_ENV,
+            ),
+            no_devmap: crate::env_compat::is_truthy_compat(NO_DEVMAP_ENV, LEGACY_NO_DEVMAP_ENV),
+        }
+    }
+}
+
+#[cfg(not(test))]
+fn listing_flags() -> ListingFlags {
+    ListingFlags::from_env()
+}
+
+// A test lists what its own thread asked for, both flags off to begin with.
+// Many tests read the list, and one that set the process's environment for a
+// moment took tools away from whichever of them ran beside it.
+#[cfg(test)]
+thread_local! {
+    static LISTING_FLAGS: std::cell::Cell<ListingFlags> = const {
+        std::cell::Cell::new(ListingFlags { expose_legacy: false, no_devmap: false })
+    };
+}
+
+#[cfg(test)]
+fn listing_flags() -> ListingFlags {
+    LISTING_FLAGS.get()
+}
+
+/// Puts the calling thread's flags back when dropped.
+#[cfg(test)]
+pub(crate) struct ListingFlagsGuard(ListingFlags);
+
+#[cfg(test)]
+impl Drop for ListingFlagsGuard {
+    fn drop(&mut self) {
+        LISTING_FLAGS.set(self.0);
+    }
+}
+
+/// Lists with `flags` on the calling thread until the guard is dropped.
+#[cfg(test)]
+#[must_use]
+pub(crate) fn listing_flags_for_test(flags: ListingFlags) -> ListingFlagsGuard {
+    ListingFlagsGuard(LISTING_FLAGS.replace(flags))
+}
+
 pub(crate) fn expose_legacy_aliases() -> bool {
-    crate::env_compat::is_truthy_compat(EXPOSE_LEGACY_ENV, LEGACY_EXPOSE_LEGACY_ENV)
+    listing_flags().expose_legacy
 }
 
 pub(crate) fn suppress_devmap_tools() -> bool {
-    crate::env_compat::is_truthy_compat(NO_DEVMAP_ENV, LEGACY_NO_DEVMAP_ENV)
+    listing_flags().no_devmap
 }
 
 /// Legacy handshake-based revisions this binary still answers, newest first.
@@ -15042,10 +15099,12 @@ mod tests {
             .iter()
             .filter_map(|tool| {
                 let name = tool["name"].as_str().expect("name");
-                // Answered by the installed `devmap`: with lists, held to the
-                // budget above, or with a reason and none where it can not.
+                // Only whether the answer holds a list depends on the installed
+                // `devmap`, so this tool is not asked to be probed. What its
+                // schema declares does not depend on it, and stays checked.
                 if name == "devmap_preview" {
-                    return None;
+                    return schema_declares_array(&tool["outputSchema"])
+                        .then(|| format!("{name} declares a list: probe it like the others"));
                 }
                 let in_list =
                     |list: &[(&str, &str)]| list.iter().any(|(exempt, _)| *exempt == name);
