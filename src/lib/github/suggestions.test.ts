@@ -197,6 +197,30 @@ describe("applySuggestionToLocalFile", () => {
     invokeMock.mockReset();
   });
 
+  it("writes nothing when a suggested line holds a character nobody can see", async () => {
+    const apply = (line: string) => {
+      invokeMock.mockReset();
+      invokeMock.mockResolvedValueOnce({ is_binary: false, text: "old\n", invalid_utf8_bytes: 0, disk_base: "sha256:abc" });
+      invokeMock.mockResolvedValueOnce({ output: { disk_base: "sha256:def" }, policy: null });
+      return applySuggestionToLocalFile("/repo", {
+        filePath: "a.ts",
+        startLine: 1,
+        endLine: 1,
+        expectedOriginalLines: ["old"],
+        replacementLines: ["fine", line],
+      });
+    };
+    for (const line of ["a\u202Eb", "a\u200Db", "a\rb", "\u0007"]) {
+      const outcome = await apply(line);
+      expect(outcome.ok, JSON.stringify(line)).toBe(false);
+      expect(outcome.message).toContain("characters that can't be seen");
+      expect(invokeMock.mock.calls.map(([command]) => command)).not.toContain("cmd_write_file_content");
+    }
+    for (const line of ["\tindented", "ends\r", "\u{1F469}\u200D\u{1F467}"]) {
+      expect((await apply(line)).ok, JSON.stringify(line)).toBe(true);
+    }
+  });
+
   it("reads local file, verifies lines, and writes through cmd_write_file_content with expectedBase", async () => {
     invokeMock
       .mockResolvedValueOnce({
@@ -233,6 +257,7 @@ describe("applySuggestionToLocalFile", () => {
       filePath: "src/auth.ts",
       content: "const a = 1;\nconst b = 3;\n",
       expectedBase: "sha256:abc",
+      outsideText: true,
     });
   });
 

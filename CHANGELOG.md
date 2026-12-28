@@ -626,6 +626,10 @@ released version needs a heading of the form `## [x.y.z] - YYYY-MM-DD` (or
 
 ### Fixed
 
+- **Apply suggestion refuses characters nobody can see.** A suggested change in a pull
+  request that holds control, format or other unseen characters is shown with them
+  written out, such as `\u{202e}`, and can't be applied. Tabs, line ends and the
+  characters emoji are joined with are still accepted.
 - **`sudo wl` on macOS no longer stops your own logs.** Run before Waylode had made
   its log folder, it made one that belonged to root, and the app could not write
   there. Run as root among another user's files, Waylode now keeps no log file and

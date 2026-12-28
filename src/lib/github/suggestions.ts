@@ -10,6 +10,7 @@
 import { invoke } from "../ipc/invoke";
 import { harnessStore, type Guarded } from "../stores/harnessStore";
 import type { FileBlob, SavedFile } from "../files/types";
+import { unseenCharacters } from "../text/unseenCharacters";
 import { formatError } from "../ui/formatError";
 
 export type CommentSegment =
@@ -46,7 +47,7 @@ export type ApplySuggestionBufferResult =
   | { readonly ok: true; readonly content: string }
   | {
       readonly ok: false;
-      readonly reason: "invalid_range" | "no_context" | "out_of_range" | "diverged";
+      readonly reason: "invalid_range" | "unseen_characters" | "no_context" | "out_of_range" | "diverged";
       readonly message: string;
     };
 
@@ -251,6 +252,17 @@ export function buildSuggestionDiffLines(
   return diff;
 }
 
+/** Line endings are the file's own, so a suggested line is taken without its carriage return. */
+const withoutLineEnd = (line: string) => line.replace(/\r$/, "");
+
+/** Why the lines of a suggestion must not go into a file, or null when they may. */
+export function suggestionRefusal(replacementLines: readonly string[]): string | null {
+  const found = unseenCharacters(replacementLines.map(withoutLineEnd));
+  if (found.length === 0) return null;
+  const named = found.slice(0, 3).join(", ") + (found.length > 3 ? ` and ${found.length - 3} more` : "");
+  return `This suggestion contains characters that can't be seen or that change how the text reads (${named}), so Waylode won't apply it. If the change is right, type it in yourself.`;
+}
+
 /**
  * Applies a suggestion to an in-memory file buffer, verifying that the target
  * lines still match `expectedOriginalLines` before returning the patched text.
@@ -267,6 +279,8 @@ export function applySuggestionToBuffer(
       message: "Suggestion does not reference a valid line range.",
     };
   }
+  const refusal = suggestionRefusal(target.replacementLines);
+  if (refusal) return { ok: false, reason: "unseen_characters", message: refusal };
   if (!target.expectedOriginalLines || target.expectedOriginalLines.length === 0) {
     return {
       ok: false,
@@ -323,7 +337,7 @@ export function applySuggestionToBuffer(
 
   const nextLines = [
     ...lines.slice(0, sliceStart),
-    ...target.replacementLines.map((line) => line.replace(/\r$/, "")),
+    ...target.replacementLines.map(withoutLineEnd),
     ...lines.slice(target.endLine),
   ];
   const nextBody = nextLines.join(eol);
@@ -394,6 +408,8 @@ export async function applySuggestionToLocalFile(
       filePath: request.filePath,
       content: patched.content,
       expectedBase: blob.disk_base ?? null,
+      // The host checks the change for unseen characters again.
+      outsideText: true,
     });
     harnessStore.recordVerdict(saved.policy, repoPath);
     const range =

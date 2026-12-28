@@ -72,6 +72,7 @@ fn write_file_content_overwrite_replaces_a_mixed_eol_file_byte_exactly() {
             "mine\nonly\n".into(),
             None,
             overwrite,
+            None,
         ))
     };
     assert!(write(None).is_err(), "an ordinary save is refused");
