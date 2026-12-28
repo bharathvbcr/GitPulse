@@ -48,6 +48,8 @@
   import Search from "@lucide/svelte/icons/search";
   import X from "@lucide/svelte/icons/x";
   import ChevronDown from "@lucide/svelte/icons/chevron-down";
+  import Layers from "@lucide/svelte/icons/layers";
+  import { buildPrStackIndex, groupPullRequestsByStack } from "../github/prStackChain";
   import { openExternal as openExternalUrl } from "../desktop/openExternal";
   import PullRequestDetail from "./github/PullRequestDetail.svelte";
   import PullRequestCreate from "./github/PullRequestCreate.svelte";
@@ -433,6 +435,13 @@
           (pr) => cachedTriageFor($currentRepoPath, pr)?.deterministic_risk,
         )
       : filteredPrs,
+  );
+  let groupByStack = $state(false);
+  const prStackIndex = $derived(prState === "open" ? buildPrStackIndex(ctx?.pull_requests ?? []) : null);
+  const displayPrRows = $derived(
+    groupByStack && prState === "open" && !prSearch
+      ? groupPullRequestsByStack(visiblePrs)
+      : visiblePrs.map((pr) => ({ pr, depth: 0, parentNumber: null, stackPosition: 1, stackSize: 1 })),
   );
   const directLookupNumber = $derived(parseDirectPrNumber(prQuery));
   const directLookupAvailable = $derived(
@@ -1529,6 +1538,8 @@
     onCheckedOut={(message) => void checkedOutInPlace(message)}
     onWorktreeOpened={(message) => openedInWorktree(message)}
     onBusyChange={busyReporter(number)}
+    stackContext={prStackIndex?.byNumber.get(number) ?? null}
+    onSelectPr={(target) => void revealPr(target)}
   />
 {/snippet}
 
@@ -1965,6 +1976,21 @@
                   </button>
                 {/each}
               </div>
+              <button
+                type="button"
+                class="gp-btn flex items-center gap-1"
+                data-size="sm"
+                aria-pressed={groupByStack}
+                data-active={groupByStack ? "true" : "false"}
+                data-testid="pr-group-stack-toggle"
+                title={ctx?.prs_truncated
+                  ? "Group stacked pull requests by base/head branch (unloaded PRs remain flat)"
+                  : "Group stacked pull requests by base/head branch"}
+                onclick={() => (groupByStack = !groupByStack)}
+              >
+                <Layers size={12} />
+                <span>Group by stack</span>
+              </button>
             {/if}
             <label class="relative flex-1 min-w-44">
               <Search size={12} class="absolute left-2.5 top-1/2 -translate-y-1/2 text-textMuted pointer-events-none" />
@@ -2070,7 +2096,8 @@
               />
             {:else}
               <div class="space-y-2">
-                {#each visiblePrs as pr (pr.number)}
+                {#each displayPrRows as row (row.pr.number)}
+                  {@const pr = row.pr}
                   {@const orderEntry = orderByPr.get(pr.number) ?? null}
                   {@const rowTriage = cachedTriageFor($currentRepoPath, pr)}
                   {@const rowRisk = rowTriage?.deterministic_risk ?? "unknown"}
@@ -2079,7 +2106,9 @@
                   {@const rowOpen = placement.row?.number === pr.number && placement.pin?.number !== pr.number}
                   <div
                     class="gp-card scroll-mt-2 p-3.5 transition-colors hover:border-accent/35 focus-visible:outline-2 focus-visible:outline-accent"
+                    style:margin-left={row.depth > 0 ? `${Math.min(row.depth, 4) * 1.25}rem` : undefined}
                     data-pr-row={pr.number}
+                    data-stack-depth={row.depth}
                     role="group"
                     aria-label="Pull request #{pr.number}"
                     tabindex="-1"
@@ -2096,6 +2125,16 @@
                           data-tip-pr-repo={$currentRepoPath}
                           onclick={() => togglePr(pr.number)}
                         >#{pr.number} {pr.title}</button>
+                        {#if groupByStack && row.stackSize > 1}
+                          <span
+                            class="gp-chip font-mono"
+                            data-tone="accent"
+                            data-testid="pr-row-stack-pos"
+                            title={row.parentNumber !== null ? `Stacked on #${row.parentNumber}` : "Stack root pull request"}
+                          >
+                            stack {row.stackPosition}/{row.stackSize}{#if row.parentNumber !== null} · ↳ #{row.parentNumber}{/if}
+                          </span>
+                        {/if}
                         {#if pr.is_draft}
                           <span class="gp-chip" data-tone={stateFact(pr.state, true).tone}>{stateFact(pr.state, true).label}</span>
                         {/if}

@@ -815,6 +815,7 @@ export type PrAction =
       title: string;
       body: string;
       base: string;
+      head?: string;
       draft: boolean;
       override_preflight?: boolean;
       override_reason?: string;

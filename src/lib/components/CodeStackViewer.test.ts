@@ -243,6 +243,14 @@ describe("CodeStackViewer stack sync", () => {
     expect(run).toContain('const repository = stackPrTarget?.repository ?? "";');
     expect(send).toContain("harnessStore.recordVerdict(res.policy, repoPath)");
   });
+
+  it("pushes restacked branches with force-with-lease, never checks out branches, and passes explicit head", () => {
+    const run = source.slice(source.indexOf("async function executeSubmitStack"), source.indexOf("async function loadStack"));
+    expect(run).toContain("repoStore.push(undefined, item.branch, true, target)");
+    expect(run).not.toContain("repoStore.push(undefined, item.branch, false");
+    expect(run).not.toContain("checkoutBranch");
+    expect(run).toContain("head: item.branch,");
+  });
 });
 
 describe("CodeStackViewer stack sync without a confirmed repository", () => {
@@ -252,7 +260,8 @@ describe("CodeStackViewer stack sync without a confirmed repository", () => {
     expect(refusal).toBeGreaterThan(-1);
     expect(run.slice(refusal, run.indexOf("}", refusal))).toContain("nothing was pushed or changed");
     expect(refusal).toBeLessThan(run.indexOf("repoStore.push("));
-    expect(refusal).toBeLessThan(run.indexOf("repoStore.checkoutBranch("));
+    expect(refusal).toBeLessThan(run.indexOf("sendPrAction("));
+    expect(run).not.toContain("repoStore.checkoutBranch(");
   });
 });
 

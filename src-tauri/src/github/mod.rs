@@ -5376,12 +5376,17 @@ pub struct PrReviewComment {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum PrAction {
-    /// Opens a pull request from the current branch. `--head` is always
-    /// passed, which makes gh skip its push-or-fork prompt: this never pushes.
+    /// Opens a pull request from `head` (or the current branch when omitted).
+    /// `--head` is always passed, which makes gh skip its push-or-fork prompt:
+    /// this never pushes.
     Create {
         title: String,
         body: String,
         base: String,
+        /// Explicit head branch (or `owner:branch` for a fork) so stacked PRs
+        /// can be created without checking out each branch locally.
+        #[serde(default)]
+        head: Option<String>,
         draft: bool,
         /// Explicit caller override to bypass a blocked local preflight gate.
         /// Defaults to `false` (fail closed).
@@ -6527,6 +6532,7 @@ pub fn pr_action_argv(
             title,
             body,
             base,
+            head: explicit_head,
             draft,
             override_preflight: _,
             override_reason: _,
@@ -6535,8 +6541,12 @@ pub fn pr_action_argv(
             validate_gh_body("Pull request", body)?;
             crate::engine::git_writer::validate_ref_name(base)
                 .map_err(|e| e.wrap(|e| format!("Base branch: {e}")))?;
-            let head =
-                head_branch.ok_or("A pull request is opened from a branch; HEAD is detached")?;
+            let head = explicit_head
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .or(head_branch)
+                .ok_or("A pull request is opened from a branch; HEAD is detached")?;
             // `owner:branch` names a branch of a fork; no ref name holds a `:`.
             let branch = match head.split_once(':') {
                 Some((owner, branch)) if is_valid_repo_component(owner) => branch,
@@ -8613,6 +8623,7 @@ mod tests {
             title: "  Add search ".into(),
             body: "Body\nline".into(),
             base: "main".into(),
+            head: None,
             draft: true,
             override_preflight: false,
             override_reason: None,
@@ -8707,6 +8718,95 @@ mod tests {
                 "1880",
                 "--body",
                 "- [x] Done",
+                "--repo",
+                "acme/gitpulse"
+            ]
+        );
+    }
+
+    #[test]
+    fn pr_action_argv_uses_explicit_head_on_create_and_renders_edit_base_and_body() {
+        let create_explicit = PrAction::Create {
+            title: "Stack part 2".into(),
+            body: "<!-- waylode:stack -->\n<!-- /waylode:stack -->".into(),
+            base: "feat/b1".into(),
+            head: Some("feat/b2".into()),
+            draft: false,
+            override_preflight: false,
+            override_reason: None,
+        };
+        assert_eq!(
+            pr_action_argv(&acme(), &create_explicit, Some("main")).unwrap(),
+            [
+                "gh",
+                "pr",
+                "create",
+                "--title",
+                "Stack part 2",
+                "--body",
+                "<!-- waylode:stack -->\n<!-- /waylode:stack -->",
+                "--base",
+                "feat/b1",
+                "--head",
+                "feat/b2",
+                "--repo",
+                "acme/gitpulse"
+            ]
+        );
+        // Even with detached HEAD (head_branch = None), explicit head succeeds.
+        assert_eq!(
+            pr_action_argv(&acme(), &create_explicit, None).unwrap(),
+            pr_action_argv(&acme(), &create_explicit, Some("main")).unwrap()
+        );
+        // Explicit head is validated against ref rules and base equality.
+        let bad_head = PrAction::Create {
+            head: Some("-evil".into()),
+            ..create_explicit.clone()
+        };
+        assert!(pr_action_argv(&acme(), &bad_head, None).is_err());
+        let same_as_base = PrAction::Create {
+            head: Some("feat/b1".into()),
+            ..create_explicit
+        };
+        assert!(pr_action_argv(&acme(), &same_as_base, None).is_err());
+
+        let edit_base = PrAction::Edit {
+            number: 42,
+            title: None,
+            body: None,
+            expected_body: None,
+            base: Some("feat/b1".into()),
+        };
+        assert_eq!(
+            pr_action_argv(&acme(), &edit_base, None).unwrap(),
+            [
+                "gh",
+                "pr",
+                "edit",
+                "42",
+                "--base",
+                "feat/b1",
+                "--repo",
+                "acme/gitpulse"
+            ]
+        );
+
+        let edit_body = PrAction::Edit {
+            number: 42,
+            title: None,
+            body: Some("<!-- waylode:stack -->\nUpdated\n<!-- /waylode:stack -->".into()),
+            expected_body: Some("old".into()),
+            base: None,
+        };
+        assert_eq!(
+            pr_action_argv(&acme(), &edit_body, None).unwrap(),
+            [
+                "gh",
+                "pr",
+                "edit",
+                "42",
+                "--body",
+                "<!-- waylode:stack -->\nUpdated\n<!-- /waylode:stack -->",
                 "--repo",
                 "acme/gitpulse"
             ]
@@ -8849,6 +8949,7 @@ mod tests {
             title: title.into(),
             body: String::new(),
             base: base.into(),
+            head: None,
             draft: false,
             override_preflight: false,
             override_reason: None,

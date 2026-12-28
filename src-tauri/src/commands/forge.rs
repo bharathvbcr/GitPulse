@@ -614,11 +614,43 @@ pub async fn cmd_github_pr_action(
                 };
                 crate::github::pr_action_argv(&remote, &edit, None)?
             }
-            crate::github::PrAction::Create { .. } => {
-                let head = GitReader::current_branch(&repo_path)?
-                    .map(|branch| crate::github::pull_request_head(&repo_path, &remote, &branch))
-                    .transpose()?;
-                crate::github::pr_action_argv(&remote, &action, head.as_deref())?
+            crate::github::PrAction::Create {
+                title,
+                body,
+                base,
+                head: explicit_head,
+                draft,
+                override_preflight,
+                override_reason,
+            } => {
+                if let Some(explicit) = explicit_head
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                {
+                    let resolved = if explicit.contains(':') {
+                        explicit.to_string()
+                    } else {
+                        crate::github::pull_request_head(&repo_path, &remote, explicit)?
+                    };
+                    let create = crate::github::PrAction::Create {
+                        title: title.clone(),
+                        body: body.clone(),
+                        base: base.clone(),
+                        head: Some(resolved),
+                        draft: *draft,
+                        override_preflight: *override_preflight,
+                        override_reason: override_reason.clone(),
+                    };
+                    crate::github::pr_action_argv(&remote, &create, None)?
+                } else {
+                    let head = GitReader::current_branch(&repo_path)?
+                        .map(|branch| {
+                            crate::github::pull_request_head(&repo_path, &remote, &branch)
+                        })
+                        .transpose()?;
+                    crate::github::pr_action_argv(&remote, &action, head.as_deref())?
+                }
             }
             _ => crate::github::pr_action_argv(&remote, &action, None)?,
         };

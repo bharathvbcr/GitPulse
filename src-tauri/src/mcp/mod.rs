@@ -8984,6 +8984,7 @@ pub(crate) fn handle_tool_call(requested: &str, arguments: &Value) -> Result<Val
                 title: a.title,
                 body: a.body.unwrap_or_default(),
                 base: a.base.clone(),
+                head: None,
                 draft,
                 override_preflight,
                 override_reason: override_reason.clone(),
