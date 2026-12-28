@@ -1589,6 +1589,7 @@ pub fn run_with_extension<E: core_extension::DesktopExtensionHook>(extension: &E
             cmd_runner_add,
             cmd_runner_probe,
             cmd_runner_signin,
+            cmd_runner_signin_end,
             cmd_runner_rename,
             cmd_runner_remove,
             cmd_runner_approval_list,

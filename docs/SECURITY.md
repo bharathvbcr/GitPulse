@@ -1329,6 +1329,19 @@ is built to have no way back in:
 Once the page has keyboard focus it receives keystrokes, as any browser does;
 nothing typed there reaches Waylode.
 
+### Remote Runners: Signing In to a Host
+
+**Sign in…** on a runner's row opens ssh in a terminal tab, and you answer the host's prompts there. ssh keeps that
+connection open so the calls after it need no new sign-in.
+
+- **How long:** it can be reused for up to 10 minutes after its last use, and stays open while a session uses it.
+- **Who can use it:** your user account. Its socket is in a folder that must belong to you and be closed to every
+  other account; otherwise no connection is shared and no sign-in tab is opened.
+- **Ending it:** **End sign-in** on the same row closes the connection at once. Sessions that use it disconnect, and
+  their agents keep running on the host. The next sign-in asks again.
+- **What it carries:** host keys are checked as strictly as for every other call, and no agent, port or X11 is
+  forwarded.
+
 ### Remote Runners: The Mac Sign-In Token
 
 A remote runner can use the Mac's Claude sign-in, per approved host, behind a switch that is off by default.

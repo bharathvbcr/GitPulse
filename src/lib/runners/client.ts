@@ -575,6 +575,11 @@ export async function signinRunner(params: {
   }
 }
 
+/** Closes the connection a sign-in left open. False when none was open. */
+export function endRunnerSignin(runnerId: string): Promise<boolean> {
+  return invoke<boolean>("cmd_runner_signin_end", { runnerId });
+}
+
 export function listRunnerSessions(repoPath?: string | null): Promise<RunnerSession[]> {
   return invoke<RunnerSession[]>("cmd_runner_sessions", {
     repoPath: repoPath?.trim() ? repoPath.trim() : null,
