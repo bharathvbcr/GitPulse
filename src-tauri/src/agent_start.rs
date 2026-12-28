@@ -5,9 +5,10 @@
 //! by a kickoff (`waylode_kickoff_agent`) or in a child terminal
 //! (`waylode_terminal_spawn`).
 //!
-//! By default nothing is refused, and a start that gives the new agent more than
-//! its caller has is only told to the person. `agent_starts.hold_to_caller` in
-//! `tools.json` ([`crate::tool_config::AgentStartSettings`]) refuses it instead.
+//! By default a start that gives the new agent more than its caller has is
+//! refused. Where the person set `agent_starts.hold_to_caller` to `false` in
+//! `tools.json` ([`crate::tool_config::AgentStartSettings`]) nothing is refused,
+//! and such a start is only told to them.
 //!
 //! The caller's mode is the one Waylode started it with; a change made later
 //! inside the agent's own program is not seen.
@@ -23,7 +24,8 @@ pub const DENIED: &str = "kickoff_permission_denied";
 pub const BEYOND_CALLER_EVENT: &str = "agent-start-beyond-caller";
 
 /// What an agent that Waylode cannot identify, or whose mode it never recorded,
-/// counts as while agents are held to their caller.
+/// counts as while agents are held to their caller. In `ask` the new agent has to
+/// ask the person before it acts, so it gains nothing the person did not allow.
 const UNKNOWN_CALLER_MODE: &str = "ask";
 
 /// The most a Mavi thread counts as. A thread is named by an id its agent
@@ -202,7 +204,7 @@ pub fn resolve(
     let mode = match requested {
         Some(mode) if beyond(limit.0, limit.1, agent, mode) => {
             return Err(format!(
-                "{DENIED}: {} may start {agent} in '{}' at most, not in '{mode}'. The person holds agents to the permissions of the agent that starts them (Settings, Agents)",
+                "{DENIED}: {} may start {agent} in '{}' at most, not in '{mode}'. Agents are held to the permissions of the agent that starts them; the person can change that (Settings, Agents)",
                 caller.named(),
                 largest_within(agent, &[limit]),
             ));

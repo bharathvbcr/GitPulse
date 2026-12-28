@@ -3127,10 +3127,13 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
-    fn by_default_a_kickoff_starts_as_before_and_the_person_is_told_when_it_is_more() {
+    fn with_holding_off_a_kickoff_starts_as_asked_and_the_person_is_told_when_it_is_more() {
         let bench = KickoffBench::new();
         // A tab starts in the person's own default for the agent.
-        bench.set(r#"{"version":1,"agent_defaults":{"permission":{"claude":"preapproved"}}}"#);
+        bench.set(
+            r#"{"version":1,"agent_starts":{"hold_to_caller":false},
+                "agent_defaults":{"permission":{"claude":"preapproved"}}}"#,
+        );
         let checked = bench
             .ask(None, "kickoff-check:terminal:edit", bench.caller())
             .unwrap();
@@ -3165,9 +3168,9 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
-    fn a_held_kickoff_never_starts_more_than_its_caller() {
+    fn by_default_a_kickoff_never_starts_more_than_its_caller() {
         let bench = KickoffBench::new();
-        bench.set(r#"{"version":1,"agent_starts":{"hold_to_caller":true}}"#);
+        bench.set(r#"{"version":1}"#);
         let checked = bench
             .ask(None, "kickoff-check:managed:preapproved", bench.caller())
             .unwrap();

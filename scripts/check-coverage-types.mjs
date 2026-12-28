@@ -166,7 +166,7 @@ export const CONTRACTS = Object.freeze([
   // Mavi (agent conversations): the host's per-thread summary drives the rail
   // and the Live pulse strip, and the replay is how a page that mounts late
   // catches up. A renamed field here would read as a thread that never ends.
-  { label: "mavi-session", rustPath: rust("mavi", "session.rs"), tsPath: ts("mavi", "types.ts"), structs: ["MaviSummary", "MaviEntry"] },
+  { label: "mavi-session", rustPath: rust("mavi", "session.rs"), tsPath: ts("mavi", "types.ts"), structs: ["MaviSummary", "MaviEntry", "MaviMcpActionResult"] },
   { label: "mavi-resume", rustPath: rust("mavi", "usage_limit.rs"), tsPath: ts("mavi", "types.ts"), structs: ["MaviResume"] },
   { label: "mavi", rustPath: rust("mavi", "mod.rs"), tsPath: ts("mavi", "types.ts"), structs: ["MaviReplay", "MaviFileDiff", "MaviHistory"] },
   { label: "mavi-ssh", rustPath: rust("mavi", "ssh.rs"), tsPath: ts("mavi", "types.ts"), structs: ["MaviProbe"] },
@@ -185,6 +185,8 @@ export const CONTRACTS = Object.freeze([
   // The model a person is asked to agree to pay for before a Manvi thread starts.
   { label: "mavi-manvi", rustPath: rust("mavi", "manvi.rs"), tsPath: ts("mavi", "types.ts"), structs: ["MaviManviStatus"] },
   { label: "mavi-commands", rustPath: rust("mavi", "commands.rs"), tsPath: ts("mavi", "types.ts"), structs: ["MaviProjectCommand"] },
+  { label: "mavi-mcp", rustPath: rust("mavi", "mcp.rs"), tsPath: ts("mavi", "types.ts"), structs: ["MaviMcpContext", "MaviMcpWorkspaceServer"] },
+  { label: "mavi-allowlist", rustPath: rust("mavi", "allowlist.rs"), tsPath: ts("mavi", "types.ts"), structs: ["SessionRulePreview", "SessionRule"] },
   { label: "mavi-summary", rustPath: rust("mavi", "summary.rs"), tsPath: ts("mavi", "types.ts"), structs: ["MaviWorkSummary"] },
   { label: "ledger", rustPath: rust("ledger", "mod.rs"), tsPath: ts("ledger", "types.ts"), structs: ["LedgerEvent", "LedgerStatus", "LedgerAppended", "LedgerSync"], flattenFrom: rust("ledger", "freshness.rs") },
   // Flattened into `LedgerStatus`, and the `ledger_freshness` of a change context.

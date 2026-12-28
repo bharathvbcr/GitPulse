@@ -18,10 +18,10 @@ describe("AgentStartSettings", () => {
     expect(warnings.filter((w) => w.code !== "css-unused-selector")).toEqual([]);
   });
 
-  it("is off and cannot be changed until the settings are read", () => {
+  it("shows the defaults and cannot be changed until the settings are read", () => {
     const { body } = render(AgentStartSettings, { props: { active: false } });
     expect(body).toContain("Hold agents that agents start to the same permissions");
-    expect(body).toContain('aria-checked="false"');
+    expect([...body.matchAll(/aria-checked="(\w+)"/g)].map((match) => match[1])).toEqual(["true", "false"]);
     expect(body).toContain("disabled");
     const text = body.replace(/<!--.*?-->/g, "").replace(/\s+/g, " ");
     expect(text).toContain("Off, Waylode only tells you.");
@@ -29,19 +29,19 @@ describe("AgentStartSettings", () => {
     expect(text).toContain("at most 6 a minute, 8 for one task, 2 levels deep, and 3 automatic checks for one card");
   });
 
-  it("reads only an explicit true as on", () => {
-    for (const block of [undefined, null, {}, { hold_to_caller: false }]) {
-      expect(read(block)).toMatchObject({ holdToCaller: false, unreadable: false });
+  it("holds agents to their caller unless the file says false", () => {
+    for (const block of [undefined, null, {}, { limits: true }, { hold_to_caller: true }]) {
+      expect(read(block)).toMatchObject({ holdToCaller: true, unreadable: false });
     }
-    expect(read({ hold_to_caller: true })).toMatchObject({ holdToCaller: true, unreadable: false });
-    expect(agentStarts(undefined).holdToCaller).toBe(false);
+    expect(read({ hold_to_caller: false })).toMatchObject({ holdToCaller: false, unreadable: false });
+    expect(agentStarts(undefined).holdToCaller).toBe(true);
   });
 
   it("reads the limits as off until they are turned on, and keeps the numbers in bounds", () => {
     for (const block of [undefined, {}, { limits: false }, { per_minute: 1 }]) expect(read(block).limited).toBe(false);
     expect(read({ limits: true })).toMatchObject({
       limited: true,
-      holdToCaller: false,
+      holdToCaller: true,
       numbers: { per_minute: 6, per_task: 8, depth: 2, checks_per_card: 3 },
     });
     expect(read({ limits: true, per_minute: 0, per_task: 500, depth: null }).numbers).toEqual({

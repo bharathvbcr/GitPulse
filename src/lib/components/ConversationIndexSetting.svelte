@@ -9,7 +9,6 @@
    * copy when it is turned off.
    */
   import { maviClient } from "../mavi/client";
-  import { maviStore } from "../mavi/store.svelte";
   import { getToolConfig, saveToolConfig, type ToolConfigView } from "../tools/externalTools";
   import { formatError } from "../ui/formatError";
   import SettingToggle from "./SettingToggle.svelte";
@@ -25,9 +24,18 @@
   let error = $state("");
   let note = $state("");
 
+  /** Tells an open Mavi view. Loaded on demand: the store is not part of the start of the app. */
+  async function tellMavi(change: (store: typeof import("../mavi/store.svelte").maviStore) => void) {
+    try {
+      change((await import("../mavi/store.svelte")).maviStore);
+    } catch (err) {
+      error = formatError(err);
+    }
+  }
+
   function show(read: ToolConfigView) {
     view = read;
-    maviStore.setConversationIndex(read.config?.mavi_conversation_index === true);
+    void tellMavi((store) => store.setConversationIndex(read.config?.mavi_conversation_index === true));
   }
 
   // Read again each time the section is opened: the file can be edited by hand.
@@ -70,7 +78,7 @@
     note = "";
     try {
       note = (await maviClient.deleteSessionIndex()) ? "Index deleted." : "There is no index.";
-      maviStore.closeSaved();
+      await tellMavi((store) => store.closeSaved());
     } catch (err) {
       error = formatError(err);
     } finally {

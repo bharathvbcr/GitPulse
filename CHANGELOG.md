@@ -52,9 +52,12 @@ released version needs a heading of the form `## [x.y.z] - YYYY-MM-DD` (or
   them to the checks a Claude thread has. A race or campaign agent does not start
   while someone else holds the files its prompt names, and its conflicting edits are
   refused. A Codex thread in Mavi says when an edit it asks about is claimed.
-- **Agents that start agents.** Waylode tells you when an agent starts another one,
-  by kickoff or in a terminal, that may do more than it can. **Settings → Agents →
-  Hold agents that agents start to the same permissions**, off by default, refuses it.
+- **Agents that start agents.** An agent can't start another one, by kickoff or in a
+  terminal, that may do more than it can. An agent Waylode can't identify, such as one
+  in a terminal outside Waylode, can start others only in a mode that asks before it
+  acts, and one in a Mavi thread only while you let agents start other agent threads.
+  This is on for everyone, also after an update. Turn off **Settings → Agents → Hold
+  agents that agents start to the same permissions** and Waylode only tells you instead.
 - **Import in four steps.** **Settings → Workspace & MCP Importer** now goes through
   sources, repositories, MCP servers and a receipt. Tower, Fork, Conductor and T3 Code
   are new sources; Waylode reads them only when you pick one, and their import has not

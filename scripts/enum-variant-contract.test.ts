@@ -37,6 +37,7 @@ const TS_ROOT = fileURLToPath(new URL("../src/", import.meta.url));
  * fine" — if a UI starts comparing these strings, it needs the named type.
  */
 const NO_TS_MIRROR = new Map<string, string>([
+  ["NotesSyncDirection", "written into the report of `wl provenance sync`; no IPC command returns it and the app never reads it"],
   ["NewWorktreeCheckState", "the preflight part of an MCP or CLI worktree answer; agents read it, never the frontend"],
   ["RadarGateDecision", "written into the radar report by `waylode-worktree radar` and read back by `radar-publish`; the app never receives it"],
   [

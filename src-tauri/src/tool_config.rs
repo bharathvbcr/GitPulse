@@ -26,6 +26,10 @@ fn is_false(v: &bool) -> bool {
     !*v
 }
 
+fn is_true(v: &bool) -> bool {
+    *v
+}
+
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
 pub struct ToolPaths {
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -2030,16 +2034,17 @@ where
 }
 
 /// What an agent may start on its own, by a kickoff or in a child terminal
-/// (`agent_starts` in `tools.json`). Off unless turned on.
+/// (`agent_starts` in `tools.json`). Agents are held to their caller unless the
+/// person turned that off; the limits are off unless turned on.
 ///
-/// A file without the block, or one that cannot be read at all, is off. A block
-/// that is there and cannot be read counts as on: a person who wrote it meant to
-/// restrict something. Like [`ReviewGateSettings`] it is then written back as it
-/// was.
-#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+/// A block that is there and cannot be read counts as on in both: a person who
+/// wrote it meant to restrict something. Like [`ReviewGateSettings`] it is then
+/// written back as it was.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct AgentStartSettings {
-    /// Refuse an agent that starts one which may do more than it can.
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    /// Refuse an agent that starts one which may do more than it can. On unless
+    /// the file says `false`, which is therefore the value that is written.
+    #[serde(default = "bool_true", skip_serializing_if = "is_true")]
     pub hold_to_caller: bool,
     /// Limit how many agents agents start, and how often a card is verified by
     /// itself. The numbers below only count while this is on.
@@ -2071,6 +2076,22 @@ pub struct StartLimits {
     pub per_task: u32,
     /// How many kickoffs deep an agent may be.
     pub depth: u32,
+}
+
+impl Default for AgentStartSettings {
+    fn default() -> Self {
+        Self {
+            hold_to_caller: true,
+            limits: false,
+            per_minute: None,
+            per_task: None,
+            depth: None,
+            checks_per_card: None,
+            extra: serde_json::Map::new(),
+            unreadable: false,
+            raw: None,
+        }
+    }
 }
 
 impl AgentStartSettings {
@@ -2934,7 +2955,8 @@ pub struct ToolConfig {
         skip_serializing_if = "std::ops::Not::not"
     )]
     pub launch_guard: bool,
-    /// What an agent may start on its own. Off by default.
+    /// What an agent may start on its own. By default nothing that may do more
+    /// than it can.
     #[serde(
         default,
         deserialize_with = "lenient_agent_starts",
@@ -5577,18 +5599,108 @@ pub fn save_confirmed(
     save_confirmed_from(config, None, confirm)
 }
 
+/// `cfg` as JSON with every block written out. The file leaves out a block that
+/// holds only defaults, and a block that is missing could not be compared field
+/// by field. A new block of settings belongs in this list.
+fn spelled_out(cfg: &ToolConfig) -> Result<serde_json::Map<String, serde_json::Value>, String> {
+    let failed = |e: serde_json::Error| format!("failed to compare the settings: {e}");
+    let serde_json::Value::Object(mut all) = serde_json::to_value(cfg).map_err(failed)? else {
+        return Err("failed to compare the settings: not an object".into());
+    };
+    macro_rules! blocks {
+        ($($name:ident),+ $(,)?) => {
+            $(if !all.contains_key(stringify!($name)) {
+                all.insert(
+                    stringify!($name).to_owned(),
+                    serde_json::to_value(&cfg.$name).map_err(failed)?,
+                );
+            })+
+        };
+    }
+    blocks!(
+        agent_launch,
+        lappi,
+        commit_trailers,
+        ci_watch,
+        agent_starts,
+        review_gate,
+        features,
+        verify_status,
+        host_load,
+        host_load_thresholds,
+        turn_checkpoints,
+        host_load_leases,
+        host_load_idle,
+        host_load_sessions,
+        fleet_limits,
+        manvi_steward,
+        browser,
+        awake,
+        land_queue,
+    );
+    Ok(all)
+}
+
+/// The value to write for one setting: the one on disk, unless the page changed
+/// it. Blocks are compared field by field; a list counts as one value.
+fn unless_edited(
+    next: Option<&serde_json::Value>,
+    base: Option<&serde_json::Value>,
+    own: Option<&serde_json::Value>,
+) -> Option<serde_json::Value> {
+    use serde_json::Value::Object;
+    if next == base {
+        return own.cloned();
+    }
+    let (Some(Object(next)), Some(Object(base)), Some(Object(own))) = (next, base, own) else {
+        return next.cloned();
+    };
+    let mut merged = serde_json::Map::new();
+    let new = next.keys().filter(|key| !own.contains_key(*key));
+    for key in own.keys().chain(new) {
+        if let Some(value) = unless_edited(next.get(key), base.get(key), own.get(key)) {
+            merged.insert(key.clone(), value);
+        }
+    }
+    Some(Object(merged))
+}
+
+/// `next` with the value from `own`, the file, wherever it says the same as
+/// `base`, the copy the page read. So a page saves the settings it changed and
+/// no others: its copy may be old, and must not bring back an access, a sender
+/// or a missing rule that the person has changed since.
+fn keep_unedited_values(
+    next: &ToolConfig,
+    base: &ToolConfig,
+    own: &ToolConfig,
+) -> Result<ToolConfig, String> {
+    let [next, base, own] = [next, base, own].map(spelled_out);
+    let merged = unless_edited(
+        Some(&serde_json::Value::Object(next?)),
+        Some(&serde_json::Value::Object(base?)),
+        Some(&serde_json::Value::Object(own?)),
+    );
+    serde_json::from_value(merged.unwrap_or_default())
+        .map_err(|e| format!("failed to compare the settings: {e}"))
+}
+
 /// [`save_confirmed`] for a page that sends back the whole config it read as
-/// `base`: lockable settings it did not change keep the person's own value.
+/// `base`: every setting it did not change keeps the person's own value.
 pub fn save_confirmed_from(
     config: &ToolConfig,
     base: Option<&ToolConfig>,
     confirm: &dyn Fn(&str, &str) -> bool,
 ) -> Result<PathBuf, String> {
     let current = load().unwrap_or_default();
-    confirm_executable_changes(&current, config, confirm)?;
+    // Ask only about what the page changed, not about what its copy is behind on.
+    let asked = match base {
+        Some(base) => keep_unedited_values(config, base, &read_disk(&config_path()?)?)?,
+        None => config.clone(),
+    };
+    confirm_executable_changes(&current, &asked, confirm)?;
     if !confirm_automatic_restack(
         current.land_queue.post_land_restack,
-        config.land_queue.post_land_restack,
+        asked.land_queue.post_land_restack,
         confirm,
     ) {
         return Err("Automatic restacking was not turned on: the change was not confirmed".into());
@@ -5599,28 +5711,7 @@ pub fn save_confirmed_from(
             // Without the person's file, a value a policy enforced when `base`
             // was read cannot be told from their own.
             let own = own.as_ref().map_err(Clone::clone)?;
-            // An old copy must not start captures that were turned off since.
-            if next.turn_checkpoints == base.turn_checkpoints {
-                next.turn_checkpoints = own.turn_checkpoints.clone();
-            }
-            if next.continue_after_usage_limit == base.continue_after_usage_limit {
-                next.continue_after_usage_limit = own.continue_after_usage_limit;
-            }
-            if next.mavi_conversation_index == base.mavi_conversation_index {
-                next.mavi_conversation_index = own.mavi_conversation_index;
-            }
-            if next.mavi_manvi_threads == base.mavi_manvi_threads {
-                next.mavi_manvi_threads = own.mavi_manvi_threads;
-            }
-            if next.agent_git_wrapper == base.agent_git_wrapper {
-                next.agent_git_wrapper = own.agent_git_wrapper;
-            }
-            if next.mavi_mcp_actions == base.mavi_mcp_actions {
-                next.mavi_mcp_actions = own.mavi_mcp_actions;
-            }
-            if next.mavi_user_commands == base.mavi_user_commands {
-                next.mavi_user_commands = own.mavi_user_commands;
-            }
+            *next = keep_unedited_values(next, base, own)?;
             policy_locks::ActiveLocks::keep_unedited(next, base, own);
         }
         next.manvi_steward.claude_allowed = own
@@ -7601,6 +7692,111 @@ mod tests {
     }
 
     #[test]
+    fn a_page_saves_only_what_it_changed() {
+        with_temp_config(|path| {
+            // What the person set since the page read its copy, one per kind.
+            let since = [
+                r#""agent_launch":{"command_deny_rules":["rm -rf /"]}"#,
+                r#""agent_defaults":{"permission":{"codex":"ask"}}"#,
+                r#""ci_watch":{"mavi_branches":false}"#,
+                r#""manvi_steward":{"enabled":false,"clean_critical":false}"#,
+                r#""verify_status":{"repositories":[]}"#,
+                r#""agent_starts":{"hold_to_caller":true}"#,
+                r#""host_load":{"enabled":false}"#,
+                r#""mcp":{"terminal":false,"delegation":false}"#,
+                r#""agent_git_wrapper":false"#,
+            ];
+            // The page's copy: older, with all of that the other way round.
+            let old = r#"{"version":1,
+                "agent_defaults":{"permission":{"codex":"bypass"}},
+                "agent_starts":{"hold_to_caller":false},
+                "ci_watch":{"mavi_branches":true},
+                "manvi_steward":{"enabled":true,"clean_critical":true},
+                "verify_status":{"repositories":["/work/app"]},
+                "mcp":{"terminal":true,"delegation":true},
+                "agent_git_wrapper":true}"#;
+            write_raw(path, old);
+            let base = load().unwrap();
+            for setting in since {
+                write_raw(path, &format!(r#"{{"version":1,{setting}}}"#));
+                let own = read_disk(path).unwrap();
+                let mut next = base.clone();
+                next.cursor_command_gate = true;
+                save_confirmed_from(&next, Some(&base), &|_, _| true).unwrap();
+                let mut expected = own;
+                expected.cursor_command_gate = true;
+                assert_eq!(read_disk(path).unwrap(), expected, "{setting}");
+            }
+        });
+    }
+
+    #[test]
+    fn a_page_that_changes_one_field_of_a_block_leaves_the_others_as_they_are_on_disk() {
+        with_temp_config(|path| {
+            // The page read the defaults, so its copy has no such block at all.
+            write_raw(path, r#"{"version":1}"#);
+            let base = load().unwrap();
+            write_raw(
+                path,
+                r#"{"version":1,"mcp":{"terminal":false},
+                    "agent_starts":{"hold_to_caller":false,"per_minute":3},
+                    "agent_launch":{"command_deny_rules":["rm -rf /"]}}"#,
+            );
+            let mut next = base.clone();
+            next.mcp.delegation = !base.mcp.delegation;
+            next.agent_starts.limits = !base.agent_starts.limits;
+            next.agent_launch.max_live_runs = Some(4);
+            save_confirmed_from(&next, Some(&base), &|_, _| true).unwrap();
+            let saved = read_disk(path).unwrap();
+            assert_eq!(saved.mcp.delegation, next.mcp.delegation);
+            assert!(!saved.mcp.terminal);
+            assert_eq!(saved.agent_starts.limits, next.agent_starts.limits);
+            assert!(!saved.agent_starts.hold_to_caller);
+            assert_eq!(saved.agent_starts.per_minute, Some(3));
+            assert_eq!(saved.agent_launch.max_live_runs, Some(4));
+            assert_eq!(saved.agent_launch.command_deny_rules.len(), 1);
+        });
+    }
+
+    #[test]
+    fn a_page_can_still_turn_a_setting_back_to_its_default() {
+        with_temp_config(|path| {
+            write_raw(
+                path,
+                r#"{"version":1,"agent_git_wrapper":true,"ci_watch":{"mavi_branches":true},
+                    "a_newer_setting":7}"#,
+            );
+            let base = load().unwrap();
+            let mut next = base.clone();
+            next.agent_git_wrapper = false;
+            next.ci_watch = CiWatchSettings::default();
+            save_confirmed_from(&next, Some(&base), &|_, _| true).unwrap();
+            let saved = read_disk(path).unwrap();
+            assert!(!saved.agent_git_wrapper);
+            assert!(!saved.ci_watch.mavi_branches);
+            assert_eq!(saved.unknown["a_newer_setting"], 7, "kept as it was");
+        });
+    }
+
+    #[test]
+    fn an_old_copy_asks_about_nothing_the_page_did_not_change() {
+        with_temp_config(|path| {
+            write_raw(
+                path,
+                r#"{"version":1,"land_queue":{"post_land_restack":"auto"}}"#,
+            );
+            let base = load().unwrap();
+            write_raw(path, r#"{"version":1}"#);
+            let mut next = base.clone();
+            next.cursor_command_gate = true;
+            save_confirmed_from(&next, Some(&base), &|title, _| panic!("asked: {title}")).unwrap();
+            let saved = read_disk(path).unwrap();
+            assert!(saved.cursor_command_gate);
+            assert_eq!(saved.land_queue, LandQueueSettings::default());
+        });
+    }
+
+    #[test]
     fn the_git_wrapper_is_on_only_for_a_real_true() {
         with_temp_config(|path| {
             assert!(!agent_git_wrapper(), "off by default");
@@ -8018,11 +8214,12 @@ mod tests {
     }
 
     #[test]
-    fn agent_starts_are_held_only_when_the_block_says_so_or_cannot_be_read() {
+    fn agent_starts_are_held_unless_the_file_says_false() {
         for (field, held) in [
-            ("", false),
-            (r#","agent_starts":null"#, false),
-            (r#","agent_starts":{}"#, false),
+            ("", true),
+            (r#","agent_starts":null"#, true),
+            (r#","agent_starts":{}"#, true),
+            (r#","agent_starts":{"limits":true}"#, true),
             (r#","agent_starts":{"hold_to_caller":false}"#, false),
             (r#","agent_starts":{"hold_to_caller":true}"#, true),
             // There, and not readable: the person meant to restrict something.
@@ -8053,9 +8250,19 @@ mod tests {
         let plain = serde_json::to_value(ToolConfig::default()).unwrap();
         assert!(plain.get("agent_starts").is_none());
         with_temp_config(|path| {
-            assert!(!agent_starts().holds_to_caller(), "no file");
+            assert!(agent_starts().holds_to_caller(), "no file");
             write_raw(path, "{ not json");
-            assert!(!agent_starts().holds_to_caller(), "a file nobody can read");
+            assert!(agent_starts().holds_to_caller(), "a file nobody can read");
+            // The person's "off" outlives a save of something else.
+            write_raw(
+                path,
+                r#"{"version":1,"agent_starts":{"hold_to_caller":false}}"#,
+            );
+            set_turn_checkpoints_enabled(true).unwrap();
+            assert!(!agent_starts().holds_to_caller(), "still off");
+            let stored: serde_json::Value =
+                serde_json::from_str(&std::fs::read_to_string(path).unwrap()).unwrap();
+            assert_eq!(stored["agent_starts"]["hold_to_caller"], false);
             // An unrelated save leaves a block nobody could read as it was.
             write_raw(
                 path,
