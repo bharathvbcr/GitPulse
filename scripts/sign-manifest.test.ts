@@ -10,6 +10,7 @@ import {
   SYNTHETIC_PLACEHOLDER_KEY_ID_HEX,
   buildUpdateMeta,
   loadUpdaterConfig,
+  main,
   parseUpdaterPublicKey,
   verifyMinisignBox,
 } from "./sign-manifest.mjs";
@@ -42,6 +43,59 @@ function makeMinisignSignature(payload: Buffer, keyId: Buffer, privateKey: KeyOb
     globalSig.toString("base64"),
   ].join("\n");
 }
+
+// Written by `tauri signer sign --app-version 0.2.6` (tauri-cli 2.13.1) with a key
+// made for this fixture by `tauri signer generate` and then discarded.
+const CLI_PAYLOAD = '{\n  "version": "0.2.6",\n  "channel": "stable"\n}\n';
+const CLI_PUBKEY = "dW50cnVzdGVkIGNvbW1lbnQ6IG1pbmlzaWduIHB1YmxpYyBrZXk6IDJFNzdGNUQ1QkNBQTRDNUEKUldSYVRLcTgxZlYzTGgvc3FqVFJPZXhtZEJWNEsvenczNnM0SENzM1JLdmhvSWJEeUNjWDRZemcK";
+const CLI_SIG = "dW50cnVzdGVkIGNvbW1lbnQ6IHNpZ25hdHVyZSBmcm9tIHRhdXJpIHNlY3JldCBrZXkKUlVSYVRLcTgxZlYzTHZwR2tSblhjZFVHQ2g4djk3NElZL2ZwR2wrcWVpN1pXa21CMUZJQ3RHd3BRK3VJcGJQVXBhNlUrRlEzcTNvNE1HYlpHalVnRDBJTU5GNWR0QlZuTkFjPQp0cnVzdGVkIGNvbW1lbnQ6IHRpbWVzdGFtcDoxNzk4MzYzNTY4CWZpbGU6V2F5bG9kZV8wLjIuNl91cGRhdGUtbWV0YS5qc29uCXZlcnNpb246MC4yLjYKS0pPRzJvRlZTUjQ2c3ZscXFqMnVLRlNXK2VhOWhGUGhkeDBDcGFUa1hRY2lhempTN3RrQjcrOEdwdkx4NTNkNzRPSzlVMncvUlg3bWU0VkZYOU5TQ0E9PQo=";
+
+describe("the .sig file the Tauri CLI writes", () => {
+  const payload = Buffer.from(CLI_PAYLOAD, "utf8");
+
+  it("is one base64 line, and verifies", () => {
+    expect(CLI_SIG).toMatch(/^[A-Za-z0-9+/]+={0,2}$/);
+    const parsed = parseUpdaterPublicKey(CLI_PUBKEY);
+    expect(verifyMinisignBox(payload, CLI_SIG, parsed)).toBe(true);
+    expect(verifyMinisignBox(payload, `${CLI_SIG}\n`, parsed)).toBe(true);
+    expect(verifyMinisignBox(Buffer.from("something else"), CLI_SIG, parsed)).toBe(false);
+  });
+
+  it("verifies through --verify, the way release.yml calls it", () => {
+    const dir = mkdtempSync(path.join(tmpdir(), "waylode-manifest-sig-"));
+    try {
+      const manifest = path.join(dir, "Waylode_0.2.6_update-meta.json");
+      const conf = path.join(dir, "tauri.conf.json");
+      writeFileSync(manifest, payload);
+      writeFileSync(`${manifest}.sig`, CLI_SIG);
+      writeFileSync(conf, JSON.stringify({ plugins: { updater: { pubkey: CLI_PUBKEY, endpoints: ["https://example.invalid/a.json"] } } }));
+      expect(main(["--verify", "--manifest", manifest, "--sig", `${manifest}.sig`, "--tauri-conf", conf])).toBe(0);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("refuses every other shape", () => {
+    const parsed = parseUpdaterPublicKey(CLI_PUBKEY);
+    const box = Buffer.from(CLI_SIG, "base64").toString("utf8").trim();
+    const line = (text: string) => Buffer.from(text, "utf8").toString("base64");
+    const lines = box.split("\n");
+    for (const [what, text] of Object.entries({
+      "empty": "",
+      "not base64": "not a signature",
+      "base64 with stray characters": `${CLI_SIG.slice(0, 40)}!!!!${CLI_SIG.slice(40)}`,
+      "encoded twice": line(CLI_SIG),
+      "encoded text that is no box": line("hello\nworld\n"),
+      "a fifth line": `${box}\nextra`,
+      "a fifth line, encoded": line(`${box}\nextra\n`),
+      "a blank line inside": [lines[0], "", ...lines.slice(1)].join("\n"),
+      "no untrusted comment": ["note:", ...lines.slice(1)].join("\n"),
+      "stray characters on the signature line": [lines[0], `${lines[1]}!`, lines[2], lines[3]].join("\n"),
+    })) {
+      expect(() => verifyMinisignBox(payload, text, parsed), what).toThrow();
+    }
+  });
+});
 
 describe("sign-manifest updater signing and verification", () => {
   it("loads the committed tauri.conf.json updater config and rejects synthetic WAYLODE1 key", () => {

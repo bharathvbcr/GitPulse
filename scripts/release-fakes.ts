@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
 import { createHash, generateKeyPairSync, randomBytes, sign as edSign, type KeyObject } from "node:crypto";
+import { readFileSync } from "node:fs";
 import path from "node:path";
 import { expectedStagedNames, expectedUploadNames, signedInstallerNames, updateMetaName } from "./check-release-assets.mjs";
 import { RELEASE_REPO, ROLLING_TAG, type Gh } from "./publish-channel-manifests.mjs";
@@ -75,8 +76,10 @@ export function fakeGitHub(options: { hook?: (method: string, endpoint: string) 
     if (method === "POST" && (m = /uploads\.github\.com\/repos\/[^/]+\/[^/]+\/releases\/(\d+)\/assets\?name=(.+)$/.exec(endpoint))) {
       const r = byId(Number(m[1]))!;
       const name = decodeURIComponent(m[2]);
+      // The real upload host answers a body piped to `gh` with this.
+      if (opts.inputFile === undefined) return { status: 400, body: "Bad Content-Length" };
       if (r.assets.some((a) => a.name === name)) return { status: 422, body: "" };
-      const asset = { id: nextId++, name, state: "uploaded", bytes: opts.input ?? "" };
+      const asset = { id: nextId++, name, state: "uploaded", bytes: readFileSync(opts.inputFile, "utf8") };
       r.assets.push(asset);
       return ok({ id: asset.id, name }, 201);
     }

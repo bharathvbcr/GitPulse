@@ -60,6 +60,16 @@ updates:
         patterns:
           - "*"
 
+  # The hashed Python tools CI installs (reuse.in and its generated reuse.txt).
+  - package-ecosystem: pip
+    directory: /.github/requirements
+    schedule:
+      interval: weekly
+    groups:
+      ci-python-tools:
+        patterns:
+          - "*"
+
   - package-ecosystem: github-actions
     directory: /
     schedule:

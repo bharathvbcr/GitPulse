@@ -18,6 +18,13 @@ html.macos .xterm .xterm-viewport {
   background-color: transparent;
 }
 
+/* What xterm has a screen reader say stands in a box 1px wide. Text that wraps
+   there is laid out as a line for each word, or for each wide character: a
+   second and more for a million of them (see terminal/repeatBound.ts). */
+.xterm .live-region {
+  white-space: pre;
+}
+
 /* OSC 133 command chip (src/lib/terminal/blockChip.ts). The decoration element
    is xterm's own row-high box, pinned right by inline style on every render; it
    is transparent and click-through, and only the chip inside takes the pointer.

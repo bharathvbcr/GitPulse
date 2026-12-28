@@ -110,6 +110,15 @@ describe("who can grant trust", () => {
   });
 });
 
+describe("what is Developer ID signed", () => {
+  it("is named by artifact, and the headless archives are excluded", () => {
+    const onboarding = read("docs/ONBOARDING.md");
+    expect(onboarding).toContain("the release app, DMG and `.pkg` are Developer ID signed and notarized by Apple.");
+    expect(onboarding).toContain("The macOS programs in the `waylode-cli-*` and `waylode-suite-*` archives are not Developer ID signed.");
+    expect(onboarding).not.toMatch(/Release builds from \S+ on are Developer ID signed/);
+  });
+});
+
 describe("what an inert repository admits", () => {
   const security = read("docs/SECURITY.md");
   const inert = security.slice(security.indexOf("**Inert admission.**"), security.indexOf("**Trusted folder.**"));

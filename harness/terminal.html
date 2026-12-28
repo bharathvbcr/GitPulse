@@ -1427,20 +1427,29 @@ import { adoptOutput, pushOutput, pushedBytes, emitExit } from "./tauriMocks";
               const natural = Math.floor(rootEl.getBoundingClientRect().width);
               const base = natural - 40;
               const steps = 22;
+              const colsAt = async (i, ms) => { rootEl.style.maxWidth = `${base + i}px`; await wait(ms); return gridCols(); };
               const sweep = async (renderer) => {
                 const cols = [];
-                for (let i = 0; i < steps; i++) {
-                  rootEl.style.maxWidth = `${base + i}px`; await wait(200);
-                  cols.push(gridCols());
-                }
+                for (let i = 0; i < steps; i++) cols.push(await colsAt(i, 200));
                 return { renderer: target.dataset.renderer, cols };
+              };
+              // A slow machine can fit the grid after the 200 ms, which reads as one box too many with the old
+              // columns. A box where the two differ is reached and read again with more time, from the box before it,
+              // so with the same columns held. A difference that is real is there again.
+              const readAgain = async (swept, boxes) => {
+                for (const i of boxes) { if (i > 0) await colsAt(i - 1, 1000); swept.cols[i] = await colsAt(i, 1000); }
               };
               rootEl.style.maxWidth = `${base}px`; await wait(500);
               const gl = await sweep("webgl");
               interfaceStore.setTerminalGpu(false); await wait(400);
               rootEl.style.maxWidth = `${base}px`; await wait(500);
               const dom = await sweep("dom");
+              const differ = gl.cols.flatMap((c, i) => (c === dom.cols[i] ? [] : [i]));
+              // More than a few is no late fit, and reading them all again would take minutes.
+              const boxes = differ.length <= 4 ? differ : [];
+              await readAgain(dom, boxes);
               interfaceStore.setTerminalGpu(true); await wait(400);
+              await readAgain(gl, boxes);
               rootEl.style.maxWidth = savedMax; rootEl.style.width = savedWidth;
               await fontFit(12);
               fontsReached("of the width sweep");
@@ -1451,7 +1460,7 @@ import { adoptOutput, pushOutput, pushedBytes, emitExit } from "./tauriMocks";
               // boxes where a DOM cell taken as the CSS cell would stop one column short of WebGL.
               const oddToEven = gl.cols.some((c, i) => i > 0 && gl.cols[i - 1] % 2 === 1 && c === gl.cols[i - 1] + 1);
               const mustDiscriminate = dpr === 2;
-              report.widen = { dpr, base, gl: gl.cols, dom: dom.cols, oddToEven };
+              report.widen = { dpr, base, gl: gl.cols, dom: dom.cols, oddToEven, readAgain: boxes };
               check(`a DOM terminal holding a grid and widened 1 px at a time (${steps} px from ${base}) fits the columns WebGL does, at font 16 and pixel ratio ${dpr}${dpr === 1 ? " (ratio 1: the CSS cell is the device cell, nothing to tell apart)" : ""} (webgl ${gl.renderer} ${JSON.stringify(gl.cols)}, dom ${dom.renderer} ${JSON.stringify(dom.cols)})`,
                 () => gl.renderer === "webgl" && dom.renderer === "dom" && moved >= 1 && gl.cols.every((c) => c > 0) && JSON.stringify(gl.cols) === JSON.stringify(dom.cols));
               check(`the widening sweep can discriminate: at pixel ratio 2 (WebKit) its WebGL column list holds an odd -> even step, else cannot discriminate (ratio ${dpr}${mustDiscriminate ? "" : ", not required here"}; webgl ${JSON.stringify(gl.cols)})`,
@@ -4144,7 +4153,10 @@ import { adoptOutput, pushOutput, pushedBytes, emitExit } from "./tauriMocks";
           document.getElementById(`terminal-tab-${tabB}`).click();
           await waitFor(() => paneBox(tabB)?.getAttribute("data-split-active") === "true");
           await wait(120);
-          check("C4: selecting a pane from the tab strip still focuses its terminal", () => paneBox(tabB).contains(document.activeElement) && document.activeElement.classList.contains("xterm-helper-textarea"));
+          check("C4: selecting a pane from the tab strip still focuses its terminal", () => paneBox(tabB).contains(document.activeElement) && document.activeElement.classList.contains("xterm-helper-textarea"), () => {
+            const at = document.activeElement;
+            return JSON.stringify({ at: `${at?.tagName} ${at?.id} ${at?.className}`, pane: at?.closest("[data-pane-id]")?.getAttribute("data-pane-id"), wanted: tabB, active: paneBox(tabB)?.getAttribute("data-split-active"), textarea: Boolean(paneBox(tabB)?.querySelector("textarea.xterm-helper-textarea")), windowFocused: document.hasFocus() });
+          });
 
           // Broadcast: never into a pane that waits for an answer, and a paste in the form each pane takes.
           document.getElementById(`terminal-tab-${tabA}`).click();

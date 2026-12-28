@@ -1527,7 +1527,8 @@ fn try_linux_ficlone(src: &Path, dst: &Path) -> Result<bool, ()> {
     use std::fs::OpenOptions;
     use std::os::unix::io::AsRawFd;
 
-    const FICLONE: libc::c_ulong = 0x40049409;
+    // `Ioctl` is the request type of the C library in use: glibc and musl differ.
+    const FICLONE: libc::Ioctl = 0x40049409;
 
     let src_file = OpenOptions::new().read(true).open(src).map_err(|_| ())?;
     let dst_file = OpenOptions::new()

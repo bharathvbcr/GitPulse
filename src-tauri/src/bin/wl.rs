@@ -23,6 +23,8 @@ SUBCOMMANDS:\n\
     update apply [--yes] [--json]            Atomically apply verified headless suite updates\n\
     policy status [--json]                   Show the organization policy and what it locks\n\
     policy check <file> [--json]             Validate a policy file before installing it\n\
+    policy install <file>                    Check a policy file and install it (administrator or sudo)\n\
+    policy console                           Serve the page to write a policy in the browser\n\
     open <path>                              Open a repository in the Waylode desktop app\n\
     worktree <args...>                       Delegate to the waylode-worktree engine\n\
     pr <sync|list|cluster|plan|execute>      Orchestrate PR refs, AST dedup, dry-run plans, and landing\n\
