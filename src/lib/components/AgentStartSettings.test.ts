@@ -23,7 +23,7 @@ describe("AgentStartSettings", () => {
     expect(body).toContain("Hold agents that agents start to the same permissions");
     expect([...body.matchAll(/aria-checked="(\w+)"/g)].map((match) => match[1])).toEqual(["true", "false"]);
     expect(body).toContain("disabled");
-    const text = body.replace(/<!--.*?-->/g, "").replace(/\s+/g, " ");
+    const text = body.split(/<!--[^>]*-->/).join("").replace(/\s+/g, " ");
     expect(text).toContain("Off, Waylode only tells you.");
     expect(text).toContain("Limit how many agents agents can start");
     expect(text).toContain("at most 6 a minute, 8 for one task, 2 levels deep, and 3 automatic checks for one card");

@@ -10,7 +10,7 @@ const { default: MaviUsageLimit } = await import("./MaviUsageLimit.svelte");
 
 const none = async () => {};
 const show = (props: { resetsAt: number; resume?: { at_ms: number; attempt: number; max: number } }) =>
-  render(MaviUsageLimit, { props: { ...props, onLater: none, onNow: none, onCancel: none } }).body.replace(/<!--.*?-->/g, "").replace(/\s+/g, " ");
+  render(MaviUsageLimit, { props: { ...props, onLater: none, onNow: none, onCancel: none } }).body.split(/<!--[^>]*-->/).join("").replace(/\s+/g, " ");
 
 describe("MaviUsageLimit", () => {
   const soon = Date.now() + 3_600_000;

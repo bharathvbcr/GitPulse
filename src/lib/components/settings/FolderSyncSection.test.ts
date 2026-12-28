@@ -16,7 +16,7 @@ const OFF: FolderSyncState = {
 };
 const show = (state: Partial<FolderSyncState>, desktop = true) => {
   live.folderSync.subscribe = writable({ ...OFF, ...state }).subscribe;
-  return render(FolderSyncSection, { props: { desktop } }).body.replace(/<!--.*?-->/g, "").replace(/\s+/g, " ");
+  return render(FolderSyncSection, { props: { desktop } }).body.split(/<!--[^>]*-->/).join("").replace(/\s+/g, " ");
 };
 
 describe("the settings folder card", () => {

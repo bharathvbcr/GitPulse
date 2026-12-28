@@ -20,7 +20,7 @@ describe("ConversationIndexSetting", () => {
 
   it("is off until the settings are read, says what is read and kept, and offers to delete it", () => {
     const { body } = render(ConversationIndexSetting, { props: { active: false } });
-    const text = body.replace(/<!--.*?-->/g, "").replace(/\s+/g, " ");
+    const text = body.split(/<!--[^>]*-->/).join("").replace(/\s+/g, " ");
     expect(text).toContain('aria-checked="false"');
     expect(text).toContain("Off by default.");
     expect(text).toContain("CLAUDE_CONFIG_DIR");

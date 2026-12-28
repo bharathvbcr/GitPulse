@@ -84,7 +84,7 @@ describe("the MCP server status", () => {
   });
 
   it("counts the connected servers, and is not there when none was reported", () => {
-    expect(render(MaviMcpStatus, { props: { servers } }).body.replace(/<!--.*?-->/g, "")).toContain("MCP 1/2");
+    expect(render(MaviMcpStatus, { props: { servers } }).body.split(/<!--[^>]*-->/).join("")).toContain("MCP 1/2");
     expect(render(MaviMcpStatus, { props: { servers: [] } }).body).not.toContain("MCP");
   });
 
