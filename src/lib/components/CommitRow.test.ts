@@ -62,8 +62,9 @@ describe("CommitRow accessible graph context", () => {
 
   it("stays a keyboard-operable button", () => {
     const { body } = render(CommitRow, { props: { row } });
-    expect(body).toContain('role="button"');
-    expect(body).toContain('tabindex="0"');
+    expect(body).toContain('role="listitem"');
+    expect(body).toContain('<button type="button"');
+    expect(body).not.toContain('role="button"');
   });
 
   it("has no accessibility compiler warnings", () => {
