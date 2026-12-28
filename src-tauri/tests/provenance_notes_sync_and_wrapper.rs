@@ -740,6 +740,8 @@ fn path_git_wrapper_records_session_note_on_plain_git_commit_no_verify_without_a
     waylode_lib::hooks::git_wrapper::ensure_link(state_dir.path(), &hook_bin)
         .expect("ensure git wrapper symlink");
 
+    // The wrapper is a shipped binary: it logs here, not in the user's log.
+    let logs = state_dir.path().join("logs");
     let settings = state_dir.path().join("tools.json");
     std::fs::write(&settings, r#"{"version":1,"agent_git_wrapper":true}"#).expect("turn it on");
 
@@ -768,6 +770,7 @@ fn path_git_wrapper_records_session_note_on_plain_git_commit_no_verify_without_a
         .env("PATH", &wrapped_path)
         .env(waylode_lib::tool_config::TOOL_CONFIG_ENV, &settings)
         .env(waylode_lib::hooks::git_wrapper::BIN_ENV, &wrapper_bin)
+        .env(waylode_lib::logging::LOG_DIR_ENV, &logs)
         .env(waylode_lib::alerts::bridge::SESSION_ENV, "sess-wrapper-99")
         .env(waylode_lib::hooks::AGENT_KIND_ENV, "claude")
         .env_remove(waylode_lib::hooks::git_wrapper::ACTIVE_ENV)
@@ -809,6 +812,7 @@ fn path_git_wrapper_records_session_note_on_plain_git_commit_no_verify_without_a
         .env("PATH", &wrapped_path)
         .env(waylode_lib::tool_config::TOOL_CONFIG_ENV, &settings)
         .env(waylode_lib::hooks::git_wrapper::BIN_ENV, &wrapper_bin)
+        .env(waylode_lib::logging::LOG_DIR_ENV, &logs)
         .env_remove(waylode_lib::alerts::bridge::SESSION_ENV)
         .env_remove(waylode_lib::alerts::bridge::LEGACY_SESSION_ENV)
         .env_remove(waylode_lib::hooks::git_wrapper::ACTIVE_ENV)
@@ -831,6 +835,7 @@ fn path_git_wrapper_records_session_note_on_plain_git_commit_no_verify_without_a
         .env("PATH", &wrapped_path)
         .env(waylode_lib::tool_config::TOOL_CONFIG_ENV, &settings)
         .env(waylode_lib::hooks::git_wrapper::BIN_ENV, &wrapper_bin)
+        .env(waylode_lib::logging::LOG_DIR_ENV, &logs)
         .env(waylode_lib::alerts::bridge::SESSION_ENV, "sess-wrapper-99")
         .env(waylode_lib::hooks::git_wrapper::ACTIVE_ENV, "1")
         .output_locked()
@@ -852,6 +857,7 @@ fn path_git_wrapper_records_session_note_on_plain_git_commit_no_verify_without_a
             .env("PATH", &wrapped_path)
             .env(waylode_lib::tool_config::TOOL_CONFIG_ENV, &settings)
             .env(waylode_lib::hooks::git_wrapper::BIN_ENV, &wrapper_bin)
+            .env(waylode_lib::logging::LOG_DIR_ENV, &logs)
             .env(waylode_lib::alerts::bridge::SESSION_ENV, "sess-wrapper-99")
             .env_remove(waylode_lib::hooks::git_wrapper::ACTIVE_ENV)
             .output_locked()

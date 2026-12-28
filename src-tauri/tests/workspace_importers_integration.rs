@@ -13,6 +13,7 @@ use waylode_lib::workspace::importers::{
 
 #[test]
 fn scans_the_added_clients_read_only_with_groups_and_redacted_mcps() {
+    common::unmetered_spawns();
     let home = tempfile::tempdir().unwrap();
     let repos = tempfile::tempdir().unwrap();
     let repo_tower = repos.path().join("tower-repo");
@@ -202,6 +203,7 @@ fn scans_the_added_clients_read_only_with_groups_and_redacted_mcps() {
 
 #[test]
 fn degrades_gracefully_on_binary_plist_leveldb_malformed_and_oversized_files() {
+    common::unmetered_spawns();
     let home = tempfile::tempdir().unwrap();
 
     let tower_dir = home
@@ -244,6 +246,7 @@ fn degrades_gracefully_on_binary_plist_leveldb_malformed_and_oversized_files() {
 
 #[test]
 fn apply_workspace_import_persists_mcps_skips_conflicts_and_refuses_raw_secrets() {
+    common::unmetered_spawns();
     assert!(contains_unredacted_secret(
         "sk-proj-secret1234567890abcdefghij"
     ));
