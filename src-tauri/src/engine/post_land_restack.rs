@@ -30,7 +30,10 @@ use serde::{Deserialize, Serialize};
 
 use crate::engine::agent_bus::restack_hold;
 use crate::engine::git_cli::{git_captured, git_text, resolve_git_common_dir};
-use crate::engine::git_writer::{repo_mutation_lock, BranchMoves, BranchReplay, OpAsk};
+use crate::engine::git_writer::{
+    is_full_oid, repo_mutation_lock, validate_ref_name, validate_short_ref_name, BranchMoves,
+    BranchReplay, OpAsk, OP_REF_PREFIX,
+};
 use crate::engine::land_queue::PostLandRestackMode;
 use crate::engine::restack_facts;
 use crate::engine::stack_restack::{marks_the_same, stacked_on};
@@ -40,6 +43,7 @@ use crate::ipc_error::CommandError;
 use crate::stack::StackedBranchNode;
 
 const RECORDS_DIR: &str = "gitpulse/restacks";
+const MAX_RECORD_ID_LEN: usize = 128;
 const RECORD_CAP_BYTES: u64 = 4 * 1024 * 1024;
 /// Finished records kept per repository.
 const MAX_RECORDS: usize = 20;
@@ -957,6 +961,7 @@ pub(crate) fn undo(
     id: &str,
     checks: &Checks<'_>,
 ) -> Result<RestackRecord, CommandError> {
+    validate_record_id(id)?;
     let store = Store::open(repo)?;
     let mut records = store.read_all()?;
     let at = records
@@ -1243,6 +1248,9 @@ fn require_unpushed(repo: &Path, step: &PostLandRestackStep) -> Result<(), Stopp
 /// Whether the checkout at `path` shows `commit` as far as the two commits `between`
 /// differ. Whatever else is staged there says nothing about which one it is on.
 fn shows(path: &str, commit: &str, between: (&str, &str)) -> Result<bool, CommandError> {
+    require_full_oid("commit", commit)?;
+    require_full_oid("between.0", between.0)?;
+    require_full_oid("between.1", between.1)?;
     let names = |args: &[&str]| -> Result<HashSet<String>, CommandError> {
         let run = git_captured(Path::new(path), args)?.require_complete("git diff")?;
         if !run.success {
@@ -1266,6 +1274,7 @@ fn shows(path: &str, commit: &str, between: (&str, &str)) -> Result<bool, Comman
 
 /// Whether exactly the files of `commit` are staged in the checkout at `path`.
 fn staged_is(path: &str, commit: &str) -> Result<bool, CommandError> {
+    require_full_oid("commit", commit)?;
     let run = git_captured(
         Path::new(path),
         &["diff-index", "--cached", "--quiet", commit, "--"],
@@ -1280,6 +1289,7 @@ fn staged_is(path: &str, commit: &str) -> Result<bool, CommandError> {
 /// Marks an interrupted restack as seen, so it is not reported again. Changes no
 /// branch, and it can still be undone.
 pub(crate) fn acknowledge(repo: &Path, id: &str) -> Result<(), CommandError> {
+    validate_record_id(id)?;
     let store = Store::open(repo)?;
     let mut record = records(repo)?
         .into_iter()
@@ -1441,6 +1451,55 @@ impl RestackRecord {
     }
 }
 
+/// A record's id is one file name, so a record is only ever read, written or
+/// removed inside its store.
+pub(crate) fn validate_record_id(id: &str) -> Result<(), CommandError> {
+    if id.is_empty()
+        || id.len() > MAX_RECORD_ID_LEN
+        || !id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+    {
+        return Err("Invalid restack record id".into());
+    }
+    Ok(())
+}
+
+/// Only a full commit id goes to Git from a record.
+fn require_full_oid(field: &str, oid: &str) -> Result<(), CommandError> {
+    if !is_full_oid(oid) {
+        return Err(format!("Invalid {field}: expected a full commit OID").into());
+    }
+    Ok(())
+}
+
+/// Every name and commit of a record, checked before it is written and after it is read.
+fn validate_record(record: &RestackRecord) -> Result<(), CommandError> {
+    validate_record_id(&record.id)?;
+    validate_short_ref_name(&record.target_branch)?;
+    validate_ref_name(&record.snapshot_ref)?;
+    if !record.snapshot_ref.starts_with(OP_REF_PREFIX) {
+        return Err(format!("Invalid snapshot_ref: must start with '{OP_REF_PREFIX}'").into());
+    }
+    for step in &record.steps {
+        validate_short_ref_name(&step.branch)?;
+        validate_short_ref_name(&step.onto)?;
+        require_full_oid("step.fork_point", &step.fork_point)?;
+        require_full_oid("step.old_tip", &step.old_tip)?;
+        if let Some(new_tip) = &step.new_tip {
+            require_full_oid("step.new_tip", new_tip)?;
+        }
+    }
+    for entry in &record.stack_before {
+        validate_short_ref_name(&entry.branch)?;
+        validate_short_ref_name(&entry.parent)?;
+        if let Some(base) = &entry.base {
+            require_full_oid("stack_before.base", base)?;
+        }
+    }
+    Ok(())
+}
+
 /// The records of one repository, a file each, beside its other Waylode state.
 struct Store {
     dir: PathBuf,
@@ -1454,6 +1513,7 @@ impl Store {
     }
 
     fn write(&self, record: &RestackRecord) -> Result<(), CommandError> {
+        validate_record(record)?;
         std::fs::create_dir_all(&self.dir)
             .map_err(|e| format!("cannot create {}: {e}", self.dir.display()))?;
         let pid = std::process::id();
@@ -1482,6 +1542,10 @@ impl Store {
     }
 
     fn remove(&self, id: &str) {
+        if let Err(error) = validate_record_id(id) {
+            log::warn!(target: "restack", "not removing a record: {}", error.message());
+            return;
+        }
         let path = self.dir.join(format!("{id}.json"));
         if let Err(error) = std::fs::remove_file(&path) {
             log::warn!(target: "restack", "cannot remove {}: {error}", path.display());
@@ -1537,6 +1601,11 @@ fn read_record(path: &Path) -> Result<RestackRecord, CommandError> {
         serde_json::from_slice(&bytes).map_err(|e| unreadable(e.to_string()))?;
     stored.record.interrupted = !stored.record.finished && stored.owner_is_gone();
     stored.record.stack_before = stored.stack_before;
+    validate_record(&stored.record).map_err(|e| unreadable(e.message().to_string()))?;
+    let stem = path.file_stem().and_then(|s| s.to_str());
+    if stem != Some(stored.record.id.as_str()) {
+        return Err(unreadable("record id does not match filename".to_string()).into());
+    }
     Ok(stored.record)
 }
 
