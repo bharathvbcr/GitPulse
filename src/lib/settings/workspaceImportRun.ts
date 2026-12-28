@@ -81,6 +81,8 @@ export function importRows(repositories: readonly ImportedRepoEntry[]): ImportRo
       row = { path: repo.path, name: repo.name, exists: repo.exists, sources: [], groups: [] };
       rows.set(repo.path, row);
     }
+    // Most tools only have the folder's name. One that has another was told it.
+    if (row.name === pathParts(row.path).at(-1)) row.name = repo.name;
     if (!row.sources.includes(repo.source)) row.sources.push(repo.source);
     const id = repo.group_id;
     const name = id ? names.get(id) : undefined;

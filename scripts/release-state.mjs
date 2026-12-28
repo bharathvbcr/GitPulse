@@ -59,6 +59,7 @@ export const REQUIRED_WORKFLOW_JOBS = Object.freeze({
     "Rust Lint (ubuntu-latest)",
     "Rust Lint (macos-latest)",
     "Rust Lint (windows-latest)",
+    "Headless Programs Compile (musl)",
     "Rust Tests (Linux, shard 1/3)",
     "Rust Tests (Linux, shard 2/3)",
     "Rust Tests (Linux, shard 3/3)",

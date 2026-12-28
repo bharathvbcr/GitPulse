@@ -229,7 +229,7 @@ if (params.has("check")) {
   check("moving selection clears the inline notice", !root.querySelector("[data-palette-notice]"));
   await type("?"); check("help is filtered by its search text", Boolean(option("Type #")));
   await type("?workspace"); check("help search narrows the mode list", Boolean(option("Type ::")) && !option("Type #"));
-  await key("Escape"); localStorage.setItem(FRECENCY_KEY,"null"); await open(); check("malformed history cannot crash reopening", Boolean(input()));
+  await key("Escape"); await closed(); localStorage.setItem(FRECENCY_KEY,"null"); await open(); check("malformed history cannot crash reopening", Boolean(input()));
   await type("@"); await key("Home"); check("Home highlights the first result", input().getAttribute("aria-activedescendant") === "palette-option-0");
   await key("Tab"); check("Tab stays inside the palette", root.contains(document.activeElement));
   await type("#"); graphStore.showRepo("/fixture/not-current"); await settle();

@@ -1,3 +1,4 @@
+import { readFileSync } from "node:fs";
 import { createHash } from "node:crypto";
 import { spawnSync } from "node:child_process";
 import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
@@ -158,4 +159,12 @@ describe("suite-lock.json contract and validator", () => {
       rmSync(dir, { recursive: true, force: true });
     }
   });
+});
+
+it("is the list the release stages and the installer expects", () => {
+  const read = (file: string) => readFileSync(new URL(`../${file}`, import.meta.url), "utf8");
+  const staged = /expected=\(([^)]+)\)/.exec(read(".github/workflows/release.yml"))?.[1].trim().split(/\s+/);
+  const installed = /^SUITE_BINARIES="([^"$]+)"$/m.exec(read("distribution/install.sh"))?.[1].split(" ");
+  expect(staged).toEqual([...SUITE_BINARIES]);
+  expect(installed).toEqual([...SUITE_BINARIES]);
 });

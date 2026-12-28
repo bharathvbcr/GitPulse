@@ -958,13 +958,20 @@ fn child_path_of(folders: &[PathBuf], path_var: Option<&OsStr>) -> Option<OsStri
     (kept.len() != inherited.len()).then(|| joined(&kept))
 }
 
+/// [`child_path_of`] for a command the runner starts. On Windows an unchanged `PATH` is
+/// written down as well: the runner takes a missing one for one that nobody has judged
+/// ([`default_child_path`]) and would walk every folder of it a second time.
+fn judged_child_path(folders: &[PathBuf], path_var: Option<&OsStr>) -> Option<OsString> {
+    child_path_of(folders, path_var).or_else(|| path_var.map(OsStr::to_os_string))
+}
+
 /// A program from outside the repositories a command is about.
 #[derive(Debug)]
 pub(crate) struct OutsideProgram {
     /// Its path, always absolute. When there is none, one where nothing is; starting that
     /// fails, and [`refused_program_message`] knows what to say.
     pub(crate) program: PathBuf,
-    /// The `PATH` for what it starts, or `None` to let it inherit.
+    /// The `PATH` for what it starts, or `None` where there is none to pass on.
     pub(crate) child_path: Option<OsString>,
 }
 
@@ -994,7 +1001,7 @@ pub(crate) fn git_outside(
     let program = past_xcrun_git_shim_outside(program, roots, home);
     OutsideProgram {
         program,
-        child_path: child_path_of(&folders, path_var),
+        child_path: judged_child_path(&folders, path_var),
     }
 }
 
@@ -1439,7 +1446,7 @@ fn resolve_for_child(
         // Left as it is on Windows, where the resolved program is enough.
         PathSource::Explicit if cfg!(windows) => None,
         PathSource::Explicit => path_var.map(|_| joined(&folders)),
-        PathSource::Inherited => child_path_of(&folders, path_var),
+        PathSource::Inherited => judged_child_path(&folders, path_var),
         PathSource::ForAgent | PathSource::WithProject if cfg!(windows) => {
             path_var.map(OsStr::to_os_string)
         }
@@ -1625,6 +1632,14 @@ pub(super) fn restrict_env_to_allowlist_plus<I>(
             scrubbed_env_allows(name) || also_allowed.iter().any(|n| n == name)
         });
         if allowed && !removed.contains(&key) {
+            // An inherited `PATH` is one that nobody has judged. The runner knows a judged
+            // one by the name in capitals, so on Windows this one keeps the system's.
+            let raw_path = cfg!(windows) && key.eq_ignore_ascii_case("PATH");
+            let key = if raw_path {
+                OsString::from("Path")
+            } else {
+                key
+            };
             cmd.env(key, value);
         }
     }
@@ -1632,6 +1647,9 @@ pub(super) fn restrict_env_to_allowlist_plus<I>(
         cmd.env(HOME_ENV_VAR, home);
     }
     for (key, value) in explicit {
+        // Windows knows a variable in any case and keeps the name it was first set by:
+        // without this, the builder's `PATH` would be stored as the inherited `Path`.
+        cmd.env_remove(&key);
         cmd.env(key, value);
     }
 }

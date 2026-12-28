@@ -105,9 +105,10 @@ jobs:
   # above never resolves it. They are held to the same src-tauri/deny.toml.
   # waylode-protocol, waylode-core-lib and waylode-explorer are members of src-tauri/crates and
   # resolve through that workspace's lockfile.
-  # Not here yet: the three crates/waylode-gpui-* prototypes. Their graphs hold
-  # ttf-parser (RUSTSEC-2026-0192, unmaintained, no fixed release) through gpui
-  # 0.3, so they fail until deny.toml carries a reasoned exception for it.
+  # Not here yet: the three crates/waylode-gpui-* prototypes. deny.toml carries
+  # reasoned exceptions for the two unmaintained crates in their graphs (paste
+  # and ttf-parser, through gpui 0.3), but cargo-deny has not been run on them,
+  # so whether their licences and sources pass is not known.
   cargo-deny-companions:
     name: cargo deny (${{ matrix.manifest }})
     runs-on: ubuntu-latest

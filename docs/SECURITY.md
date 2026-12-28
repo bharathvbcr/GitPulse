@@ -1438,6 +1438,21 @@ fails if either returns to `heapless` 0.8. The same change moves `crates/waylode
 `rustix` to 1.1.6 (RUSTSEC-2026-0486). `chrono` (RUSTSEC-2026-0543, unmaintained)
 has no replacement release and stays.
 
+On 2026-12-27, RUSTSEC-2026-0724 (zbus stops reading from its connection at a
+message with a header field or flag it does not know) is excepted for the app.
+It is a real flaw: on Linux, another program of the same user can cut Waylode
+off from the session bus. Until Waylode is restarted, a second launch does not
+reach the running window and, read from the single-instance plugin's code (not
+run), stays running without a window: it waits, with no time limit of its own,
+for an answer that does not come. Links and files still open, and no data is
+read or changed. No zbus 5 release has the fix (6.9.0 has it), and
+`tauri-plugin-opener` and `tauri-plugin-single-instance` still require zbus 5.
+The exception is removed when both accept zbus 6.9; look again by 2027-03-27.
+`scripts/advisory-lockfile-contract.test.ts` fails after that date, and fails if
+any other crate in that lockfile starts to need zbus 5. The three
+`crates/waylode-gpui-*` prototype lockfiles also hold a zbus 6 that an update
+fixes, so they carry no OSV ignore for it and stay reported.
+
 On 2026-09-12, the pinned revision `ac84b24` passed `cargo audit --deny warnings`
 for 550 Rust dependencies and `npm audit` for 175 npm dependencies, with no
 reported advisories. These are dated advisory-database checks, not exhaustive

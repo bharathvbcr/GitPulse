@@ -175,6 +175,14 @@ fn clamp_to_total(budget: Duration, started: Option<std::time::Instant>) -> Dura
     }
 }
 
+/// `work` on this thread, told when it has to be done: [`BUDGET`] from now, cut to what
+/// is left of [`TOTAL_BUDGET`] since `started`. It is not abandoned then, as
+/// [`within_budget`] does it; only waits that ask for the time end by it.
+fn in_time_left<T>(started: Option<std::time::Instant>, work: impl FnOnce() -> T) -> T {
+    let due = std::time::Instant::now() + clamp_to_total(BUDGET, started);
+    crate::deadline::answer_due(due, work)
+}
+
 pub const MAX_INPUT_BYTES: usize = 4 * 1024 * 1024;
 
 /// Read one complete JSON document, including pretty-printed input. This is
@@ -5366,29 +5374,33 @@ fn maybe_record_git_op(input: &HookInput, output: HookOutput) -> HookOutput {
             attach_op_notice(output, unsnapshotted_notice(&why))
         }
         OpRecordOutcome::TransportFailed(why) => {
-            crate::ledger::record_unsnapshotted_git_op(
-                &root_str,
-                &input.command,
-                session,
-                None,
-                None,
-                &why,
-                request_id,
-                crate::ledger::ids::now_millis(),
-            );
+            in_time_left(STARTED.get().copied(), || {
+                crate::ledger::record_unsnapshotted_git_op(
+                    &root_str,
+                    &input.command,
+                    session,
+                    None,
+                    None,
+                    &why,
+                    request_id,
+                    crate::ledger::ids::now_millis(),
+                )
+            });
             attach_op_notice(output, unsnapshotted_notice(&why))
         }
         OpRecordOutcome::Unknown(why) => {
-            crate::ledger::record_unknown_snapshot_git_op(
-                &root_str,
-                &input.command,
-                session,
-                None,
-                None,
-                &why,
-                request_id,
-                crate::ledger::ids::now_millis(),
-            );
+            in_time_left(STARTED.get().copied(), || {
+                crate::ledger::record_unknown_snapshot_git_op(
+                    &root_str,
+                    &input.command,
+                    session,
+                    None,
+                    None,
+                    &why,
+                    request_id,
+                    crate::ledger::ids::now_millis(),
+                )
+            });
             attach_op_notice(output, unknown_notice(&why))
         }
     }
@@ -8322,6 +8334,7 @@ fn within_budget_typed<T: Send + 'static>(
     work: impl FnOnce() -> T + Send + 'static,
 ) -> Result<T, BudgetMiss> {
     let budget = clamp_to_total(budget, STARTED.get().copied());
+    let due = std::time::Instant::now() + budget;
     let (tx, rx) = mpsc::channel();
     // A send onto a dropped receiver is an error, not a panic, so the worker
     // outliving our patience cannot take the process down with it.
@@ -8330,7 +8343,7 @@ fn within_budget_typed<T: Send + 'static>(
         .spawn(move || {
             #[cfg(test)]
             let started = crate::sysload::try_thread_cpu();
-            let answer = work();
+            let answer = crate::deadline::answer_due(due, work);
             // The CPU the worker spent, handed back beside its answer; `None`
             // where the platform has no thread CPU clock, and then the
             // worker runs exactly as it does in a release build.
@@ -14967,6 +14980,23 @@ done
             "the clamp is what bounds the sum"
         );
         assert!(TOTAL_BUDGET + HOST_TIMEOUT_MARGIN <= Duration::from_secs(10));
+    }
+
+    /// What a check calls can see how long the hook still waits for it, on the worker
+    /// and where the hook records something itself.
+    #[test]
+    fn the_work_of_a_hook_knows_how_long_it_is_waited_for() {
+        use crate::deadline::time_to_answer;
+        let left = within_budget(BUDGET, time_to_answer).flatten();
+        assert!(left.is_some_and(|left| left <= BUDGET), "{left:?}");
+        assert_eq!(time_to_answer(), None, "only on the worker");
+        let left = in_time_left(None, time_to_answer);
+        assert!(left.is_some_and(|left| left <= BUDGET), "{left:?}");
+        let spent = std::time::Instant::now() - TOTAL_BUDGET;
+        assert_eq!(
+            in_time_left(Some(spent), time_to_answer),
+            Some(Duration::ZERO)
+        );
     }
 
     /// collision-guard is registered for exactly the tools it knows how to

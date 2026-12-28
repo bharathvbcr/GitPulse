@@ -1,6 +1,8 @@
 // SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
+import { existsSync, readFileSync, statSync } from "node:fs";
+import path from "node:path";
 import { describe, expect, it } from "vitest";
 import { expectedSignatureNames, signedInstallerNames } from "./check-release-assets.mjs";
 import {
@@ -22,6 +24,57 @@ const run = (g: G, options: Record<string, unknown> = {}, k: TestKey = key) =>
 const add = (g: G, spec: ReleaseSpec, k: TestKey = key) => addSignedRelease(g, k, spec);
 const publish = (g: G, tag: string, extra: Record<string, unknown> = {}) => run(g, { action: "publish", tag, ...extra });
 const NIGHT = "0.2.7-nightly.20261202";
+
+describe("the body of an upload", () => {
+  type Upload = { input?: string; file?: string; bytes?: string; mode?: number; directoryMode?: number };
+
+  /** Publishes while noting how each upload handed over its body, at the time of the call. */
+  function publishWatched(respond?: () => { status: number; body: string }) {
+    const g = setup();
+    add(g, { version: "0.2.6" });
+    const uploads: Upload[] = [];
+    const gh: typeof g.gh = (method, endpoint, opts = {}) => {
+      if (!endpoint.startsWith("https://uploads.github.com/")) return g.gh(method, endpoint, opts);
+      const file = opts.inputFile;
+      uploads.push({
+        input: opts.input, file,
+        ...(file === undefined ? {} : { bytes: readFileSync(file, "utf8"), mode: statSync(file).mode & 0o777, directoryMode: statSync(path.dirname(file)).mode & 0o777 }),
+      });
+      return respond ? respond() : g.gh(method, endpoint, opts);
+    };
+    const go = () => publishChannelManifests({ gh, sleep: noSleep, pubkey: key.pubkey, action: "publish", tag: "v0.2.6" });
+    return { g, uploads, go };
+  }
+
+  const gone = (uploads: Upload[]) => {
+    for (const { file } of uploads) {
+      expect(existsSync(file!)).toBe(false);
+      expect(existsSync(path.dirname(file!))).toBe(false);
+    }
+  };
+
+  it("is a private file, never stdin, and is removed afterwards", () => {
+    const { g, uploads, go } = publishWatched();
+    go();
+    expect(uploads.length).toBeGreaterThan(0);
+    for (const upload of uploads) {
+      expect(upload.input).toBeUndefined();
+      expect(upload.file).toEqual(expect.any(String));
+      if (process.platform !== "win32") expect([upload.mode, upload.directoryMode]).toEqual([0o600, 0o700]);
+    }
+    expect(uploads.map((upload) => JSON.parse(upload.bytes!).version)).toContain("0.2.6");
+    expect(g.channelVersion("stable")).toBe("0.2.6");
+    gone(uploads);
+  });
+
+  it("is removed when every attempt fails", () => {
+    const { uploads, go } = publishWatched(() => ({ status: 500, body: "" }));
+    expect(go).toThrow(/upload /);
+    expect(uploads.length).toBeGreaterThan(1);
+    expect(uploads.every((upload) => upload.file !== undefined)).toBe(true);
+    gone(uploads);
+  });
+});
 
 describe("platform keys", () => {
   it("are installer-suffixed only, name every signed installer including ARM, with the MSI keys on stable releases alone", () => {

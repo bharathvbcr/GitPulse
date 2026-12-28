@@ -79,7 +79,9 @@ pub use not_used::where_it_is_written;
 pub(crate) use not_used::{for_a_person, not_used};
 #[cfg(target_os = "macos")]
 pub(crate) use outside::is_outside;
-pub(crate) use outside::{note_repository, on_new_repository, with_working_folder, NotFound};
+pub(crate) use outside::{
+    known_repositories, note_repository, on_new_repository, with_working_folder, NotFound,
+};
 
 #[cfg(not(test))]
 pub use gate::run_process_with_shared_spawn_budget;
