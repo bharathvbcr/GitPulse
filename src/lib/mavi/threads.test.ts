@@ -80,17 +80,20 @@ describe("thread records in storage", () => {
     expect(other).not.toHaveProperty("effort");
   });
 
-  it("keeps a Codex or ACP thread's backend, and a launcher only on an ACP thread", () => {
+  it("keeps a Codex, Manvi, or ACP thread's backend, and a launcher only on an ACP thread", () => {
     const storage = new MemoryStorage();
     writeThreadRecords(storage, [
-      record("codex", { backend: "codex", launcherId: "stray", lastActivityAt: 4 }),
+      record("codex", { backend: "codex", launcherId: "stray", lastActivityAt: 5 }),
+      record("manvi", { backend: "manvi", launcherId: "stray", model: "qwen2.5-coder:7b", lastActivityAt: 4 }),
       record("acp", { backend: "acp", launcherId: "opencode", lastActivityAt: 3 }),
       record("claude", { backend: "claude", lastActivityAt: 2 }),
       record("odd", { backend: "other" as never, lastActivityAt: 1 }),
     ]);
-    const [codex, acp, claude, odd] = readThreadRecords(storage);
+    const [codex, manvi, acp, claude, odd] = readThreadRecords(storage);
     expect(codex).toMatchObject({ key: "codex", backend: "codex" });
     expect(codex).not.toHaveProperty("launcherId");
+    expect(manvi).toMatchObject({ key: "manvi", backend: "manvi", model: "qwen2.5-coder:7b" });
+    expect(manvi).not.toHaveProperty("launcherId");
     expect(acp).toMatchObject({ key: "acp", backend: "acp", launcherId: "opencode" });
     expect(claude).not.toHaveProperty("backend");
     // Not kept as Claude Code: resuming it would start a different agent.

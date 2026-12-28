@@ -495,6 +495,8 @@ export function buildAgentModelOptions(catalogs: {
   agy?: readonly { id: string; label: string | null }[];
   /** Codex's models; absent leaves Codex out, an empty list offers it with its own default. */
   codex?: readonly { id: string; label: string | null }[];
+  /** Manvi local models; absent leaves Manvi local out, an empty list offers it with its own default. */
+  manvi?: readonly { id: string; label: string | null }[];
   /** Custom launcher profiles in ACP mode. */
   acp?: readonly LauncherName[];
 }): AgentModelOption[] {
@@ -527,6 +529,17 @@ export function buildAgentModelOptions(catalogs: {
       model: null,
       label: "Codex",
       detail: "Use Codex's default model",
+      isAgentDefault: true,
+    });
+  }
+  if (catalogs.manvi) {
+    options.push({
+      id: "manvi",
+      agent: "manvi",
+      agentLabel: "Manvi local",
+      model: null,
+      label: "Manvi local",
+      detail: "Use Manvi's default local model",
       isAgentDefault: true,
     });
   }
@@ -600,6 +613,21 @@ export function buildAgentModelOptions(catalogs: {
       model: entry.id,
       label: cleanLabel ?? entry.id,
       detail: cleanLabel && cleanLabel !== entry.id ? entry.id : "Codex model",
+    });
+  }
+
+  const seenManvi = new Set<string>();
+  for (const entry of catalogs.manvi ?? []) {
+    if (seenManvi.has(entry.id)) continue;
+    seenManvi.add(entry.id);
+    const cleanLabel = entry.label?.trim() || null;
+    options.push({
+      id: `manvi:${entry.id}`,
+      agent: "manvi",
+      agentLabel: "Manvi local",
+      model: entry.id,
+      label: cleanLabel ?? entry.id,
+      detail: cleanLabel && cleanLabel !== entry.id ? entry.id : "Manvi local model",
     });
   }
 

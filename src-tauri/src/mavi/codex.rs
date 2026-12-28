@@ -734,6 +734,10 @@ pub(crate) enum BackendControl {
         serial: Option<u64>,
         decision: super::wire::Decision,
     },
+    SetModel {
+        model: Option<String>,
+        reply: std::sync::mpsc::SyncSender<Result<Option<String>, String>>,
+    },
     Interrupt,
     Stop,
 }
@@ -850,6 +854,7 @@ pub(crate) fn spawn_codex_driver(
                 .to_string(),
             ));
 
+            let mut current_model = model;
             let active_turn_id: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
             let notif_client = Arc::clone(&client);
             let notif_tx = msg_tx.clone();
@@ -900,7 +905,15 @@ pub(crate) fn spawn_codex_driver(
                 };
                 match cmd {
                     BackendControl::SendTurn { text, taken } => {
-                        match client.turn_start(&thread_id, &text, None).await {
+                        match client
+                            .turn_start_with_model(
+                                &thread_id,
+                                &text,
+                                current_model.as_deref(),
+                                None,
+                            )
+                            .await
+                        {
                             Ok(tid) => {
                                 *active_turn_id.lock().unwrap_or_else(|p| p.into_inner()) =
                                     Some(tid);
@@ -955,6 +968,11 @@ pub(crate) fn spawn_codex_driver(
                                 let _ = msg_tx.send(super::session::Msg::Stderr(err.to_string()));
                             }
                         }
+                    }
+                    BackendControl::SetModel { model, reply } => {
+                        current_model =
+                            model.map(|m| m.trim().to_owned()).filter(|m| !m.is_empty());
+                        let _ = reply.send(Ok(current_model.clone()));
                     }
                     BackendControl::Stop => break ("stopped".to_owned(), true),
                 }
@@ -1146,6 +1164,11 @@ pub(crate) fn spawn_acp_driver(
                             }
                             let _ = tx.send(super::session::Msg::Line(line));
                         });
+                    }
+                    BackendControl::SetModel { reply, .. } => {
+                        let _ = reply.send(Err(
+                            "live model switching is not supported for ACP sessions".to_string()
+                        ));
                     }
                     BackendControl::Answer {
                         request_id,

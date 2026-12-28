@@ -272,8 +272,20 @@ describe("MaviComposer model menu", () => {
     expect(typed).toMatch(/<option value="claude-opus-4-1@20250805" selected/);
     expect(typed).toContain('<option value="opus"');
     expect(html({ model: null, onChangeModel })).toMatch(/<option value="" selected[^>]*>Default model/);
-    // Codex and ACP threads have no live switch.
-    expect(paneSource).toContain("onChangeModel={record.backend ? undefined : (next) => maviStore.setModel(record.key, next)}");
+    // Claude Code, Codex, and Manvi local support live model switching; ACP does not.
+    expect(paneSource).toContain(
+      "onChangeModel={supportsLiveModelSwitch(backend) ? (next) => maviStore.setModel(record.key, next) : undefined}",
+    );
+    expect(html({ backend: "codex", model: "o3", onChangeModel })).toMatch(/<option value="o3" selected/);
+    expect(html({ backend: "manvi", model: "qwen2.5-coder:7b", onChangeModel })).toMatch(
+      /<option value="qwen2\.5-coder:7b" selected/,
+    );
+    // Same-provider & picks call maviStore.setModel in place without opening pendingHandoff,
+    // while cross-provider picks or rejected live switches fall back to pendingHandoff.
+    expect(paneSource).toContain(
+      "if (record && running && option.agent === backend && supportsLiveModelSwitch(backend)) {",
+    );
+    expect(paneSource).toContain("void maviStore.setModel(targetKey, requestedModel).catch((e) => {");
   });
 });
 
@@ -318,6 +330,7 @@ describe("MaviNewThread Codex and ACP agents", () => {
   it("offers Codex and the ACP launchers from Settings, and names the backend when starting", () => {
     expect(newThreadSource).toContain("switchAgent(kind, launcher);");
     expect(newThreadSource).toContain('{@render agentChoice("codex", null, "Codex")}');
+    expect(newThreadSource).toContain('{@render agentChoice("manvi", null, "Manvi local")}');
     expect(newThreadSource).toContain("{#each acpLaunchers.profiles as profile (profile.id)}");
     expect(newThreadSource).toContain('{@render agentChoice("acp", profile.id, profile.label, profile.binary)}');
     expect(launchersSource).toContain("(await listCustomLaunchers()) ?? []");
@@ -330,7 +343,7 @@ describe("MaviNewThread Codex and ACP agents", () => {
   it("holds Codex and ACP to what the host accepts: local, text only, and no Mavi mode for ACP", () => {
     expect(newThreadSource).toContain('let supportsSsh = $derived(agent === "claude");');
     expect(newThreadSource).toContain('let supportsAttachments = $derived(agent === "claude" || agent === "agy");');
-    expect(newThreadSource).toContain('let hasModes = $derived(agent === "claude" || agent === "codex");');
+    expect(newThreadSource).toContain('let hasModes = $derived(agent === "claude" || agent === "codex" || agent === "manvi");');
     expect(newThreadSource).toContain('if (nextAgent !== "claude") where = "local";');
     expect(newThreadSource).toContain("disabled={!supportsSsh}");
     expect(newThreadSource).toContain("disabled={!supportsAttachments}");

@@ -32,8 +32,9 @@
   import { terminalDropZones } from "../../terminal/dropZoneRegistry";
   import { extractClipboardImageFiles } from "../../mavi/attachments";
   import { acpLaunchers } from "../../mavi/launchers.svelte";
+  import { loadLocalModels, peekLocalModels, type LocalModelEntry } from "../../mavi/localModels";
   import { maviClient, type MaviModeId } from "../../mavi/client";
-  import type { MaviAttachmentDraft, MaviProjectCommand } from "../../mavi/types";
+  import type { MaviAttachmentDraft, MaviBackend, MaviProjectCommand } from "../../mavi/types";
   import {
     agentSlashCommands,
     applyTriggerReplacement,
@@ -73,8 +74,10 @@
     mode = "ask",
     remote = false,
     onChangeMode,
+    backend = "claude",
     model = null,
     onChangeModel,
+    onModelSwitchFallback,
     placeholder = "Ask for a change… / commands · @ files · & agents",
     sendKey = "enter",
     textSize = "md",
@@ -116,10 +119,14 @@
     /** The thread runs over ssh, so the mode pill offers only the remote modes. */
     remote?: boolean;
     onChangeMode?: (mode: MaviModeId, acknowledged: boolean) => Promise<void>;
+    /** Which backend runs this thread; determines which models the switcher lists. */
+    backend?: MaviBackend;
     /** The thread's model; `null` is the agent's own default. */
     model?: string | null;
     /** Given only for an agent that can change model while running. */
     onChangeModel?: (model: string | null) => Promise<void>;
+    /** Offered when a live model switch is rejected so the user can hand off with the requested model. */
+    onModelSwitchFallback?: (model: string | null) => void;
     placeholder?: string;
     sendKey?: "enter" | "mod_enter";
     textSize?: "sm" | "md" | "lg";
@@ -169,9 +176,9 @@
   // pickable after a switch away from it.
   // svelte-ignore state_referenced_locally
   const startModel = model;
-  let modelChoices = $derived([
-    ...new Set([...(HANDOFF_MODEL_CHOICES.claude?.model ?? []), ...[startModel, model].filter((m) => m !== null)]),
-  ]);
+  let manviModels = $state<readonly LocalModelEntry[]>(peekLocalModels());
+  let requestedCodexModels = false;
+  let requestedManviModels = false;
   let field: HTMLTextAreaElement | undefined = $state();
   let fileInputEl: HTMLInputElement | undefined = $state();
   /** The queued message being rewritten, with the words it held when that began. */
@@ -226,24 +233,49 @@
   );
 
   let claudeCatalogState = $derived($agentModelCatalogs.claude);
+  let codexCatalogState = $derived($agentModelCatalogs.codex);
   let agyCatalogState = $derived($agentModelCatalogs.agy);
+  let claudeCatalogModels = $derived(
+    claudeCatalogState?.status === "ready"
+      ? claudeCatalogState.catalog.models
+      : claudeCatalogState?.previous?.models ?? [],
+  );
+  let codexCatalogModels = $derived(
+    codexCatalogState?.status === "ready"
+      ? codexCatalogState.catalog.models
+      : codexCatalogState?.previous?.models ?? [],
+  );
+  let agyCatalogModels = $derived(
+    agyCatalogState?.status === "ready"
+      ? agyCatalogState.catalog.models
+      : agyCatalogState?.previous?.models ?? [],
+  );
+  let modelChoices = $derived.by(() => {
+    const base =
+      backend === "claude"
+        ? [...(HANDOFF_MODEL_CHOICES.claude?.model ?? []), ...claudeCatalogModels.map((m) => m.id)]
+        : backend === "codex"
+          ? codexCatalogModels.map((m) => m.id)
+          : backend === "manvi"
+            ? manviModels.map((m) => m.id)
+            : [];
+    return [...new Set([...base, ...[startModel, model].filter((m): m is string => m !== null && m.trim() !== "")])];
+  });
   let modelsLoading = $derived(
     claudeCatalogState?.status === "loading" || agyCatalogState?.status === "loading",
   );
   let modelsError = $derived(
     formatAgentCatalogError({ claude: claudeCatalogState, agy: agyCatalogState }),
   );
-  let agentModelOptions = $derived.by(() => {
-    const claudeModels =
-      claudeCatalogState?.status === "ready"
-        ? claudeCatalogState.catalog.models
-        : claudeCatalogState?.previous?.models;
-    const agyModels =
-      agyCatalogState?.status === "ready"
-        ? agyCatalogState.catalog.models
-        : agyCatalogState?.previous?.models;
-    return buildAgentModelOptions({ claude: claudeModels, agy: agyModels, codex: [], acp: acpLaunchers.profiles });
-  });
+  let agentModelOptions = $derived.by(() =>
+    buildAgentModelOptions({
+      claude: claudeCatalogModels,
+      agy: agyCatalogModels,
+      codex: codexCatalogModels,
+      manvi: manviModels,
+      acp: acpLaunchers.profiles,
+    }),
+  );
 
   let agentCommands = $derived(agentSlashCommands(projectCommands, listedCommands));
   // The agent reads a command only at the start of a message.
@@ -305,11 +337,34 @@
   });
 
   $effect(() => {
+    if (backend === "codex" && !requestedCodexModels) {
+      requestedCodexModels = true;
+      void loadAgentModels("codex");
+    }
+    if (backend === "manvi" && !requestedManviModels) {
+      requestedManviModels = true;
+      void loadLocalModels(false).then((outcome) => {
+        manviModels = outcome.models;
+      });
+    }
+  });
+
+  $effect(() => {
     if (activeTrigger?.kind === "&" && !modelsRequested) {
       modelsRequested = true;
       void acpLaunchers.load();
       void loadAgentModels("claude");
       void loadAgentModels("agy");
+      if (!requestedCodexModels) {
+        requestedCodexModels = true;
+        void loadAgentModels("codex");
+      }
+      if (!requestedManviModels) {
+        requestedManviModels = true;
+        void loadLocalModels(false).then((outcome) => {
+          manviModels = outcome.models;
+        });
+      }
     }
   });
 
@@ -627,12 +682,14 @@
 
   async function handleChangeModel(select: HTMLSelectElement) {
     if (!onChangeModel || changingModel) return;
+    const requested = select.value || null;
     changingModel = true;
     error = null;
     try {
-      await onChangeModel(select.value || null);
+      await onChangeModel(requested);
     } catch (e) {
       error = e instanceof Error ? e.message : String(e);
+      onModelSwitchFallback?.(requested);
     } finally {
       // What the agent runs now, which a refusal left as it was.
       select.value = model ?? "";

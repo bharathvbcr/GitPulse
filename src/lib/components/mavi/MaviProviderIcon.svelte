@@ -7,6 +7,7 @@
    * its own, and the dock's fallback glyph means "shell", so it gets a plug.
    * With `label` the glyph is named; without it the name is in text beside it.
    */
+  import Cpu from "@lucide/svelte/icons/cpu";
   import Plug from "@lucide/svelte/icons/plug";
   import type { MaviAgentKind } from "../../mavi/composerTriggers";
   import LauncherIcon from "../LauncherIcon.svelte";
@@ -17,6 +18,8 @@
 <span class="inline-flex shrink-0 items-center" title={label} data-provider={backend}>
   {#if backend === "acp"}
     <Plug {size} class="text-textMuted" aria-hidden="true" />
+  {:else if backend === "manvi"}
+    <Cpu {size} class="text-textMuted" aria-hidden="true" />
   {:else}
     <LauncherIcon kind={backend} {size} />
   {/if}

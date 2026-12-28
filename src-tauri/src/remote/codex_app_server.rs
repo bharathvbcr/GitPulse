@@ -610,6 +610,19 @@ impl CodexAppServerClient {
         prompt: &str,
         remote_extra_params: Option<&Value>,
     ) -> Result<String, CodexError> {
+        self.turn_start_with_model(thread_id, prompt, None, remote_extra_params)
+            .await
+    }
+
+    /// [`Self::turn_start`] with an optional host-selected `model` override for
+    /// this turn (supporting live mid-thread model switching).
+    pub async fn turn_start_with_model(
+        &self,
+        thread_id: &str,
+        prompt: &str,
+        model: Option<&str>,
+        remote_extra_params: Option<&Value>,
+    ) -> Result<String, CodexError> {
         let mut params = serde_json::Map::new();
         if let Some(extra) = remote_extra_params {
             reject_remote_policy_overrides(extra)?;
@@ -621,6 +634,9 @@ impl CodexAppServerClient {
         }
         params.insert("threadId".into(), json!(thread_id));
         params.insert("input".into(), json!([{ "type": "text", "text": prompt }]));
+        if let Some(model) = model.map(str::trim).filter(|s| !s.is_empty()) {
+            params.insert("model".into(), json!(model));
+        }
 
         let result = self.call("turn/start", Value::Object(params)).await?;
         extract_id(&result, &["turnId", "turn_id", "id"])

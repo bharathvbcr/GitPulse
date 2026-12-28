@@ -1173,6 +1173,41 @@ describe("maviStore Codex and ACP threads", () => {
     expect(host.started.at(-1)).toMatchObject({ backend: "acp", launcherId: "opencode" });
     expect(host.started.at(-1)).not.toHaveProperty("resume");
   });
+
+  it("starts a Manvi local thread, persists backend, and switches model live without losing state on error", async () => {
+    const store = await freshStore();
+    const key = await store.create({
+      target: local,
+      backend: "manvi",
+      launcherId: "stray",
+      mode: "ask",
+      model: "qwen2.5-coder:7b",
+      firstMessage: "run manvi",
+    });
+    expect(host.started.at(-1)).toMatchObject({
+      repoPath: "/repo",
+      backend: "manvi",
+      mode: "ask",
+      model: "qwen2.5-coder:7b",
+    });
+    expect(host.started.at(-1)).not.toHaveProperty("launcherId");
+    expect(store.record(key)).toMatchObject({ backend: "manvi", model: "qwen2.5-coder:7b" });
+
+    await store.setModel(key, "deepseek-r1:14b");
+    expect(host.setModels.at(-1)).toEqual({ id: "s1", model: "deepseek-r1:14b" });
+    expect(store.record(key)?.model).toBe("deepseek-r1:14b");
+
+    host.setModelError = new Error("model refused");
+    await expect(store.setModel(key, "bad-model")).rejects.toThrow("model refused");
+    expect(store.record(key)?.model).toBe("deepseek-r1:14b");
+    host.setModelError = null;
+
+    host.status!(summary("s1", { backend: "manvi", model: "deepseek-r1:14b", phase: "ended", exit_ok: true }));
+    const reloaded = await freshStore();
+    expect(reloaded.record(key)).toMatchObject({ backend: "manvi", model: "deepseek-r1:14b" });
+    await reloaded.resume(key);
+    expect(host.started.at(-1)).toMatchObject({ repoPath: "/repo", backend: "manvi", model: "deepseek-r1:14b" });
+  });
 });
 
 describe("maviStore panes and shared context", () => {

@@ -55,6 +55,7 @@
     type TriggerKind,
   } from "../../mavi/composerTriggers";
   import { acpLaunchers } from "../../mavi/launchers.svelte";
+  import { loadLocalModels, peekLocalModels, type LocalModelEntry } from "../../mavi/localModels";
   import { attachmentsNote, newThreadProviders, providerLabel } from "../../mavi/providers";
   import { isTauri } from "../../platform";
   import { terminalDropZones } from "../../terminal/dropZoneRegistry";
@@ -136,8 +137,9 @@
     }
   }
   function seededModelFor(kind: MaviAgentKind): string {
-    // A custom launcher's own configuration names its model.
-    if (kind === "acp") return "";
+    // A custom launcher's own configuration names its model, and Manvi local
+    // models come from local server discovery rather than CLI defaults.
+    if (kind === "acp" || kind === "manvi") return "";
     try {
       return modelChoiceOf(agentDefaults().defaults, kind).model ?? "";
     } catch {
@@ -167,11 +169,11 @@
   let agentChosen = Boolean(untrack(() => initialAgent) || heldProvider || initialDraft?.agent);
   let agent = $state<MaviAgentKind>(firstAgent);
   let launcherId = $state<string | null>(untrack(() => initialLauncherId ?? heldProvider?.launcherId ?? null));
-  // Codex and ACP threads run only in a local worktree and take text alone;
-  // an ACP launcher also brings its own model and its own permission prompts.
+  // Codex, Manvi local, and ACP threads run only in a local worktree and take
+  // text alone; an ACP launcher also brings its own model and permission prompts.
   let supportsSsh = $derived(agent === "claude");
   let supportsAttachments = $derived(agent === "claude" || agent === "agy");
-  let hasModes = $derived(agent === "claude" || agent === "codex");
+  let hasModes = $derived(agent === "claude" || agent === "codex" || agent === "manvi");
   let selectedAcpLauncher = $derived(
     agent === "acp" ? (acpLaunchers.profiles.find((profile) => profile.id === launcherId) ?? null) : null,
   );
@@ -307,6 +309,7 @@
     void acpLaunchers.load();
     void loadAgentModels("claude");
     void loadAgentModels("agy");
+    void ensureManviModels(false);
   }
 
   function retryAgentCatalogs() {
@@ -315,6 +318,7 @@
     for (const launcher of targets) {
       void loadAgentModels(launcher, true);
     }
+    void ensureManviModels(true);
   }
 
   // Codex's list is asked for only once Codex is the agent: until then the
@@ -324,6 +328,28 @@
     if (agent !== "codex" || requestedCodexCatalog) return;
     requestedCodexCatalog = true;
     void loadAgentModels("codex");
+  });
+
+  let manviModels = $state<readonly LocalModelEntry[]>(peekLocalModels());
+  let manviLoading = $state(false);
+  let manviError = $state<string | null>(null);
+  let requestedManviModels = false;
+  async function ensureManviModels(force: boolean) {
+    if (!force && requestedManviModels) return;
+    requestedManviModels = true;
+    manviLoading = true;
+    manviError = null;
+    try {
+      const outcome = await loadLocalModels(force);
+      manviModels = outcome.models;
+      manviError = outcome.error;
+    } finally {
+      manviLoading = false;
+    }
+  }
+  $effect(() => {
+    if (agent !== "manvi" || requestedManviModels) return;
+    void ensureManviModels(false);
   });
 
   let claudeCatalogState = $derived($agentModelCatalogs.claude);
@@ -359,13 +385,21 @@
           ? agyCatalogState
           : undefined,
   );
-  let activeCatalogLoading = $derived(activeCatalogState?.status === "loading");
+  let activeCatalogLoading = $derived(agent === "manvi" ? manviLoading : activeCatalogState?.status === "loading");
   let activeCatalogError = $derived(
-    activeCatalogState?.status === "failed" ? activeCatalogState.message : null,
+    agent === "manvi"
+      ? manviError
+      : activeCatalogState?.status === "failed"
+        ? activeCatalogState.message
+        : null,
   );
 
   function refreshActiveCatalog() {
-    if (agent !== "acp") void loadAgentModels(agent, true);
+    if (agent === "manvi") {
+      void ensureManviModels(true);
+    } else if (agent !== "acp") {
+      void loadAgentModels(agent, true);
+    }
   }
 
   let rawTrigger = $derived(detectTrigger(message, caret));
@@ -410,6 +444,7 @@
       claude: claudeCatalogModels,
       agy: agyCatalogModels,
       codex: codexCatalogModels,
+      manvi: manviModels,
       acp: acpLaunchers.profiles,
     }),
   );
@@ -542,8 +577,9 @@
         mode,
         attachments: [...attachments],
       });
-      if (agent === "codex" || agent === "acp") newThreadProviders.set(key, { backend: agent, launcherId, model });
-      else newThreadProviders.delete(key);
+      if (agent === "codex" || agent === "manvi" || agent === "acp") {
+        newThreadProviders.set(key, { backend: agent, launcherId, model });
+      } else newThreadProviders.delete(key);
     } else if (composerDraftStore.has(key)) {
       composerDraftStore.delete(key);
     }
@@ -1238,6 +1274,7 @@
                 <div class="flex flex-col gap-0.5" role="group" aria-label="Agent">
                   {@render agentChoice("claude", null, "Claude Code")}
                   {@render agentChoice("codex", null, "Codex")}
+                  {@render agentChoice("manvi", null, "Manvi local")}
                   {@render agentChoice("agy", null, "Antigravity")}
                   {#each acpLaunchers.profiles as profile (profile.id)}
                     {@render agentChoice("acp", profile.id, profile.label, profile.binary)}
@@ -1391,7 +1428,7 @@
               aria-label="Where the agent runs"
             >
               <div class="p-2.5 flex flex-col gap-2.5">
-                {#if agent === "codex" || agent === "acp"}
+                {#if agent === "codex" || agent === "manvi" || agent === "acp"}
                   <p class="text-micro text-textMuted px-1">{agentName} threads run on this computer. Only Claude Code runs on an SSH host.</p>
                 {/if}
                 <div class="gp-segmented w-full" data-size="sm" role="group" aria-label="Target environment">

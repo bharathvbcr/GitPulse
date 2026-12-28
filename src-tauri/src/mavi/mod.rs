@@ -40,6 +40,7 @@ pub mod history;
 pub mod session;
 pub mod ssh;
 pub mod summary;
+pub mod supervised;
 pub(crate) mod wire;
 pub(crate) mod worktree;
 
@@ -925,7 +926,7 @@ fn start_inner(
 ) -> Result<MaviSummary, CommandError> {
     if request.backend != MaviBackend::Claude && request.host.is_some() {
         return Err(CommandError::plain(
-            "Codex and ACP Mavi threads currently run only in a local worktree.",
+            "Codex, Manvi, and ACP Mavi threads currently run only in a local worktree.",
         ));
     }
     // Refused rather than dropped: the thread would run at another effort than
@@ -1288,6 +1289,34 @@ fn start_inner(
                 session.notice(&reason);
             }
             session
+        }
+        MaviBackend::Manvi => {
+            // Enforce the same bypass acknowledgement invariant as Codex/Claude.
+            let _ = codex::codex_policy_for_mode(&mode, request.acknowledged)?;
+            let MaviTarget::Local { root } = &target else {
+                return Err(CommandError::plain("Manvi requires a local worktree."));
+            };
+            let start_params = crate::harness::protocol::MaviStartParams {
+                session_id: id.clone(),
+                provider: "manvi".to_owned(),
+                cwd: root.clone(),
+                mode: mode.clone(),
+                model: model.clone(),
+                acknowledge_bypass: request.acknowledged,
+                resume: resume_id.clone(),
+                ..Default::default()
+            };
+            Session::spawn_supervised(
+                id.clone(),
+                MaviBackend::Manvi,
+                target,
+                mode,
+                model,
+                start_params,
+                emit,
+                resume_id,
+                ties,
+            )?
         }
         MaviBackend::Acp => {
             let launcher_id = request

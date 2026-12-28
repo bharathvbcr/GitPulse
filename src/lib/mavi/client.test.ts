@@ -30,8 +30,14 @@ beforeEach(() => {
 describe("maviClient", () => {
   it("sends every command under its cmd_mavi_ name with the host's argument names", async () => {
     const request = { repoPath: "/r", mode: "ask" as const };
+    const codexRequest = { repoPath: "/r", mode: "ask" as const, backend: "codex" as const, model: "o3" };
+    const manviRequest = { repoPath: "/r", mode: "ask" as const, backend: "manvi" as const, model: "qwen2.5-coder:7b" };
+    const acpRequest = { repoPath: "/r", mode: "ask" as const, backend: "acp" as const, launcherId: "opencode" };
     const attachment = { path: "/r/a.png", name: "a.png", kind: "image" as const, mimeType: "image/png", sizeBytes: 42 };
     await maviClient.start(request);
+    await maviClient.start(codexRequest);
+    await maviClient.start(manviRequest);
+    await maviClient.start(acpRequest);
     await maviClient.send("s", "hi");
     await maviClient.send("s", "look", [attachment]);
     await maviClient.pickFiles();
@@ -56,6 +62,9 @@ describe("maviClient", () => {
     await maviClient.listCommands("/r");
     expect(calls.invoke).toEqual([
       ["cmd_mavi_start", { request }],
+      ["cmd_mavi_start", { request: codexRequest }],
+      ["cmd_mavi_start", { request: manviRequest }],
+      ["cmd_mavi_start", { request: acpRequest }],
       ["cmd_mavi_send", { id: "s", text: "hi" }],
       ["cmd_mavi_send", { id: "s", text: "look", attachments: [attachment] }],
       ["cmd_mavi_pick_files", { defaultDir: null }],

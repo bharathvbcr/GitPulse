@@ -348,6 +348,35 @@ describe("buildAgentModelOptions & filterAgentModels", () => {
     ]);
   });
 
+  it("includes Codex and Manvi local default and discovered model options in & menu", () => {
+    const options = buildAgentModelOptions({
+      codex: [
+        { id: "o3", label: "OpenAI o3" },
+        { id: "o3", label: "Duplicate" },
+        { id: "gpt-5-codex", label: null },
+      ],
+      manvi: [
+        { id: "qwen2.5-coder:7b", label: "Qwen 2.5 Coder 7B" },
+        { id: "qwen2.5-coder:7b", label: "Duplicate" },
+        { id: "deepseek-r1:14b", label: null },
+      ],
+    });
+
+    expect(options.some((o) => o.agent === "codex" && o.isAgentDefault && o.model === null)).toBe(true);
+    expect(options.some((o) => o.agent === "manvi" && o.isAgentDefault && o.model === null)).toBe(true);
+    expect(options.filter((o) => o.agent === "codex" && !o.isAgentDefault).map((o) => o.model)).toEqual([
+      "o3",
+      "gpt-5-codex",
+    ]);
+    expect(options.filter((o) => o.agent === "manvi" && !o.isAgentDefault).map((o) => o.model)).toEqual([
+      "qwen2.5-coder:7b",
+      "deepseek-r1:14b",
+    ]);
+    expect(filterAgentModels(options, "manvi").every((o) => o.agent === "manvi")).toBe(true);
+    expect(filterAgentModels(options, "qwen").map((o) => o.id)).toEqual(["manvi:qwen2.5-coder:7b"]);
+    expect(filterAgentModels(options, "codex").every((o) => o.agent === "codex")).toBe(true);
+  });
+
   it("filters across agent, agentLabel, model, label, and detail with default limit 14", () => {
     const options = buildAgentModelOptions({
       agy: Array.from({ length: 16 }, (_, i) => ({ id: `agy-model-${i}`, label: `Model ${i}` })),

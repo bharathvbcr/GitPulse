@@ -43,6 +43,9 @@ use super::protocol::*;
 use super::scratch::{self, ScratchDir};
 use crate::tool_install::ExternalTool;
 
+/// Maximum long-poll wait in milliseconds for `work.mavi.poll`.
+pub const MAX_MAVI_POLL_WAIT_MS: u64 = 100;
+
 /// How long a single request may take before the child is considered wedged.
 pub const DEFAULT_CALL_TIMEOUT: Duration = Duration::from_secs(15);
 /// How long `work.runs.managed.prepare` may take. It starts the provider and
@@ -3021,6 +3024,25 @@ fn hook_slot() -> &'static Mutex<Slot> {
     })
 }
 
+/// Dedicated sidecar slot for supervised Mavi sessions (`work.mavi.*`), kept
+/// separate from [`slot`] and [`hook_slot`] so long-polling never starves
+/// policy checks or workbench calls.
+fn mavi_slot() -> &'static Mutex<Slot> {
+    static SLOT: OnceLock<Mutex<Slot>> = OnceLock::new();
+    SLOT.get_or_init(|| {
+        Mutex::new(Slot {
+            sidecar: None,
+            last_error: None,
+            backoff_until: None,
+            profile: None,
+            selection: None,
+            closed: false,
+            hosting: None,
+            runs_lost: None,
+        })
+    })
+}
+
 /// Which process-wide sidecar a policy verdict is asked of.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Lane {
@@ -3873,6 +3895,135 @@ pub fn reset() {
     let _ = hook.drop_sidecar();
     hook.last_error = None;
     hook.backoff_until = None;
+    drop(hook);
+    let mut mavi = mavi_slot()
+        .lock()
+        .unwrap_or_else(|poisoned| recover_slot_for(mavi_slot(), poisoned));
+    let _ = mavi.drop_sidecar();
+    mavi.last_error = None;
+    mavi.backoff_until = None;
+}
+
+fn call_mavi_typed<T: serde::de::DeserializeOwned>(
+    op: &str,
+    params: Value,
+    timeout: Duration,
+) -> Result<T, HarnessError> {
+    let raw = call_in_slot(mavi_slot(), op, Some(params), Budget::Fixed(timeout), None)?;
+    serde_json::from_value(raw)
+        .map_err(|e| HarnessError::Protocol(format!("could not decode {op} result: {e}")))
+}
+
+/// Returns whether the `mavi_slot()` sidecar advertises `work.mavi.start` and
+/// supports supervised execution for `provider` (`"claude"`, `"codex"`, or `"manvi"`).
+pub fn supports_mavi_supervision(provider: &str) -> bool {
+    let Some(mut guard) = acquire_slot_for(mavi_slot(), Instant::now() + DEFAULT_CALL_TIMEOUT)
+    else {
+        return false;
+    };
+    let Ok(sidecar) = guard.ensure() else {
+        return false;
+    };
+    if !sidecar.hello.ops.iter().any(|op| op == OP_MAVI_START) {
+        return false;
+    }
+    match sidecar.hello.managed_adapter(provider) {
+        ManagedAdapter::Present | ManagedAdapter::Unknown { .. } => true,
+        ManagedAdapter::Absent { .. } => false,
+    }
+}
+
+/// Starts a supervised local Mavi session via `work.mavi.start`.
+pub fn mavi_start(params: &MaviStartParams) -> Result<MaviStartResult, HarnessError> {
+    let val = serde_json::to_value(params)
+        .map_err(|e| HarnessError::Protocol(format!("encode work.mavi.start: {e}")))?;
+    call_mavi_typed(OP_MAVI_START, val, MANAGED_PREPARE_TIMEOUT)
+}
+
+/// Sends a user turn to a supervised Mavi session via `work.mavi.send`.
+pub fn mavi_send(params: &MaviSendParams) -> Result<(), HarnessError> {
+    let val = serde_json::to_value(params)
+        .map_err(|e| HarnessError::Protocol(format!("encode work.mavi.send: {e}")))?;
+    let _ = call_in_slot(
+        mavi_slot(),
+        OP_MAVI_SEND,
+        Some(val),
+        Budget::Fixed(MANAGED_CONTINUE_TIMEOUT),
+        None,
+    )?;
+    Ok(())
+}
+
+/// Polls buffered events from a supervised Mavi session via `work.mavi.poll`.
+/// `wait_ms` is strictly clamped to `1..=MAX_MAVI_POLL_WAIT_MS` (100 ms).
+pub fn mavi_poll(session_id: &str, wait_ms: u64) -> Result<MaviPollResult, HarnessError> {
+    let clamped = wait_ms.clamp(1, MAX_MAVI_POLL_WAIT_MS);
+    let params = MaviPollParams {
+        session_id: session_id.to_string(),
+        wait_ms: Some(clamped),
+    };
+    let val = serde_json::to_value(&params)
+        .map_err(|e| HarnessError::Protocol(format!("encode work.mavi.poll: {e}")))?;
+    call_mavi_typed(OP_MAVI_POLL, val, DEFAULT_CALL_TIMEOUT)
+}
+
+/// Answers an inline approval prompt via `work.mavi.answer`.
+pub fn mavi_answer(params: &MaviAnswerParams) -> Result<(), HarnessError> {
+    let val = serde_json::to_value(params)
+        .map_err(|e| HarnessError::Protocol(format!("encode work.mavi.answer: {e}")))?;
+    let _ = call_in_slot(
+        mavi_slot(),
+        OP_MAVI_ANSWER,
+        Some(val),
+        Budget::Fixed(DEFAULT_CALL_TIMEOUT),
+        None,
+    )?;
+    Ok(())
+}
+
+/// Interrupts a running turn via `work.mavi.interrupt`.
+pub fn mavi_interrupt(session_id: &str) -> Result<(), HarnessError> {
+    let params = MaviControlParams {
+        session_id: session_id.to_string(),
+    };
+    let val = serde_json::to_value(&params)
+        .map_err(|e| HarnessError::Protocol(format!("encode work.mavi.interrupt: {e}")))?;
+    let _ = call_in_slot(
+        mavi_slot(),
+        OP_MAVI_INTERRUPT,
+        Some(val),
+        Budget::Fixed(DEFAULT_CALL_TIMEOUT),
+        None,
+    )?;
+    Ok(())
+}
+
+/// Stops a supervised Mavi session via `work.mavi.stop`.
+pub fn mavi_stop(session_id: &str) -> Result<(), HarnessError> {
+    let params = MaviControlParams {
+        session_id: session_id.to_string(),
+    };
+    let val = serde_json::to_value(&params)
+        .map_err(|e| HarnessError::Protocol(format!("encode work.mavi.stop: {e}")))?;
+    let _ = call_in_slot(
+        mavi_slot(),
+        OP_MAVI_STOP,
+        Some(val),
+        Budget::Fixed(MANAGED_STOP_TIMEOUT),
+        None,
+    )?;
+    Ok(())
+}
+
+/// Switches the active local model on a running `"manvi"` session via `work.mavi.set_model`.
+pub fn mavi_set_model(session_id: &str, model: &str) -> Result<MaviSetModelResult, HarnessError> {
+    let params = MaviSetModelParams {
+        session_id: session_id.to_string(),
+        model: model.to_string(),
+    };
+    let val = serde_json::to_value(&params)
+        .map_err(|e| HarnessError::Protocol(format!("encode work.mavi.set_model: {e}")))?;
+    call_mavi_typed(OP_MAVI_SET_MODEL, val, DEFAULT_CALL_TIMEOUT)
 }
 
 /// True when this build knows how to ask for `op` and the running sidecar
@@ -3899,7 +4050,7 @@ pub fn serves(hello: &HelloResult, op: &str) -> bool {
 /// applies.
 pub fn shutdown() {
     let deadline = Instant::now() + Duration::from_millis(1200);
-    for owner in [slot(), hook_slot()] {
+    for owner in [slot(), hook_slot(), mavi_slot()] {
         drop_on_exit(owner, deadline);
     }
 }
@@ -3911,7 +4062,7 @@ pub fn shutdown() {
 /// A slot a call still holds is left; `procguard::reap_all` takes its child
 /// and the next process's sweep takes its directory.
 pub fn shutdown_for_hook_exit() {
-    for owner in [slot(), hook_slot()] {
+    for owner in [slot(), hook_slot(), mavi_slot()] {
         let sidecar = match owner.try_lock() {
             Ok(mut guard) => guard.sidecar.take(),
             Err(std::sync::TryLockError::Poisoned(poisoned)) => {

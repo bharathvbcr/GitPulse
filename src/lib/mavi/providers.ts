@@ -49,6 +49,7 @@ export function providerLabel(
 ): string {
   if (backend === "claude") return "Claude Code";
   if (backend === "codex") return "Codex";
+  if (backend === "manvi") return "Manvi local";
   // The profile may have been renamed or removed since; its id still says which.
   return launchers.find((l) => l.id === launcherId)?.label || launcherId || "ACP agent";
 }
@@ -59,15 +60,20 @@ export function providerOf(record: Pick<ThreadRecord, "backend" | "launcherId">)
 
 /**
  * The agent chosen in an unsent new-thread form, and its model, by the form's
- * draft key. The draft store saves only the agents it already knew, so a Codex
- * or custom choice is remembered here while the app runs and falls back to the
- * default after.
+ * draft key. The draft store saves only the agents it already knew, so a Codex,
+ * Manvi local, or custom choice is remembered here while the app runs and falls
+ * back to the default after.
  */
 export const newThreadProviders = new Map<string, ProviderChoice & { readonly model: string }>();
 
-/** Claude Code and Codex keep their conversations; an ACP agent's ends with its process. */
+/** Claude Code and Codex keep their conversations; Manvi local and ACP agents end with their session. */
 export function canResumeConversation(backend: MaviBackend): boolean {
-  return backend !== "acp";
+  return backend === "claude" || backend === "codex";
+}
+
+/** Whether a live thread on `backend` supports switching models in place without starting a new thread. */
+export function supportsLiveModelSwitch(backend: MaviBackend): boolean {
+  return backend === "claude" || backend === "codex" || backend === "manvi";
 }
 
 /** Only Claude Code takes files and images; the host refuses them for the others. */
@@ -93,6 +99,8 @@ export function conversationKeptBy(record: Pick<ThreadRecord, "backend" | "conve
       );
     case "codex":
       return "Codex keeps its own record of the conversation" + (record.conversationId ? ` under the id ${record.conversationId}.` : ".");
+    case "manvi":
+      return "Manvi local sessions keep no resumable transcript once ended; the messages stay readable here until removed.";
     default:
       return "This agent keeps no conversation to come back to.";
   }

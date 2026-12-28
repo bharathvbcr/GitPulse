@@ -85,6 +85,7 @@ pub enum MaviBackend {
     #[default]
     Claude,
     Codex,
+    Manvi,
     Acp,
 }
 
@@ -93,7 +94,9 @@ impl From<MaviBackend> for DelegateBackend {
         match backend {
             MaviBackend::Claude => Self::Claude,
             MaviBackend::Codex => Self::Codex,
-            MaviBackend::Acp => Self::Acp,
+            // Manvi local sessions are not delegated via DelegateBackend; map
+            // conservatively to Acp if converted.
+            MaviBackend::Manvi | MaviBackend::Acp => Self::Acp,
         }
     }
 }
@@ -749,6 +752,7 @@ impl EndWatch {
     }
 }
 
+#[derive(Debug)]
 pub(crate) enum Msg {
     Line(String),
     Stderr(String),
@@ -1306,6 +1310,57 @@ impl Session {
             ties,
         )?;
         super::codex::spawn_acp_driver(config, cwd, model, guidance, msg_tx, ctrl_rx)?;
+        Ok(session)
+    }
+
+    /// Starts a Mavi session supervised by Manvi's `work.mavi.*` RPCs (`MaviBackend::Manvi`).
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn spawn_supervised(
+        id: String,
+        backend: MaviBackend,
+        target: MaviTarget,
+        mode: String,
+        model: Option<String>,
+        start_params: crate::harness::protocol::MaviStartParams,
+        emit: Emit,
+        resumed: Option<String>,
+        ties: ThreadTies,
+    ) -> Result<Arc<Session>, String> {
+        let (ctrl_tx, ctrl_rx) =
+            tokio::sync::mpsc::unbounded_channel::<super::codex::BackendControl>();
+        let (session, msg_tx) = Self::new_backend_session(
+            id, backend, target, mode, model, emit, resumed, ctrl_tx, ties,
+        )?;
+        super::supervised::spawn_supervised_driver(start_params, backend, msg_tx, ctrl_rx)?;
+        Ok(session)
+    }
+
+    #[cfg(test)]
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn spawn_supervised_with_transport(
+        id: String,
+        backend: MaviBackend,
+        target: MaviTarget,
+        mode: String,
+        model: Option<String>,
+        start_params: crate::harness::protocol::MaviStartParams,
+        emit: Emit,
+        resumed: Option<String>,
+        ties: ThreadTies,
+        transport: Arc<dyn super::supervised::SupervisedTransport>,
+    ) -> Result<Arc<Session>, String> {
+        let (ctrl_tx, ctrl_rx) =
+            tokio::sync::mpsc::unbounded_channel::<super::codex::BackendControl>();
+        let (session, msg_tx) = Self::new_backend_session(
+            id, backend, target, mode, model, emit, resumed, ctrl_tx, ties,
+        )?;
+        super::supervised::spawn_supervised_driver_with_transport(
+            start_params,
+            backend,
+            msg_tx,
+            ctrl_rx,
+            transport,
+        )?;
         Ok(session)
     }
 
@@ -2414,9 +2469,57 @@ impl Session {
         model: Option<String>,
         timeout: Duration,
     ) -> Result<MaviSummary, String> {
-        // `set_model` is a Claude Code control request too.
+        let model = model.map(|m| m.trim().to_owned()).filter(|m| !m.is_empty());
+        if let Some(m) = model.as_deref() {
+            crate::workbench::terminal_command::validate_model_id("model", m)?;
+        }
         if self.has_backend_ctrl() {
-            return Err("This thread's agent cannot change model while running.".into());
+            if !matches!(self.backend, MaviBackend::Codex | MaviBackend::Manvi) {
+                return Err("This thread's agent cannot change model while running.".into());
+            }
+            {
+                let core = self.core.lock().unwrap_or_else(|p| p.into_inner());
+                if core.phase == MaviPhase::Ended {
+                    return Err(
+                        "The agent has ended. Resume the thread, then choose the model.".into(),
+                    );
+                }
+                if core.model == model {
+                    return Ok(self.summary_of(&core));
+                }
+            }
+            let (reply_tx, reply_rx) = mpsc::sync_channel(1);
+            let sent = {
+                let guard = self.backend_ctrl.lock().unwrap_or_else(|p| p.into_inner());
+                match guard.as_ref() {
+                    Some(tx) => tx
+                        .send(super::codex::BackendControl::SetModel {
+                            model: model.clone(),
+                            reply: reply_tx,
+                        })
+                        .map_err(|_| "The agent has ended.".to_string()),
+                    None => Err("The agent has ended.".into()),
+                }
+            };
+            sent?;
+            let applied = match reply_rx.recv_timeout(timeout) {
+                Ok(Ok(applied)) => applied,
+                Ok(Err(err)) => return Err(err),
+                Err(RecvTimeoutError::Timeout) => {
+                    return Err("The agent did not confirm the model change in time.".into());
+                }
+                Err(RecvTimeoutError::Disconnected) => {
+                    return Err("The agent ended before confirming the model change.".into());
+                }
+            };
+            let summary = {
+                let mut core = self.core.lock().unwrap_or_else(|p| p.into_inner());
+                core.model = applied;
+                core.last_activity_ms = now_ms();
+                self.summary_of(&core)
+            };
+            self.emit_status();
+            return Ok(summary);
         }
         self.switch(Change::Model(model), timeout)
     }
@@ -7124,5 +7227,467 @@ mod thread_isolation_tests {
             "{:?}",
             entries.iter().map(|entry| &entry.line).collect::<Vec<_>>()
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn codex_live_set_model_forwards_updated_model_and_rejects_invalid() {
+        use crate::remote::codex_app_server::{
+            CodexApprovalPolicy, CodexLaunchConfig, CodexSandboxMode,
+        };
+        use std::os::unix::fs::PermissionsExt as _;
+        let dir = tempfile::tempdir().unwrap();
+        let root = std::fs::canonicalize(dir.path()).unwrap();
+        let turns_log = root.join("turns.log");
+        let script = root.join("mock-codex-model.sh");
+        std::fs::write(
+            &script,
+            format!(
+                r#"#!/bin/sh
+n=0
+while IFS= read -r line; do
+  case "$line" in
+    *'"method":"initialize"'*)
+      printf '{{"jsonrpc":"2.0","id":1,"result":{{"serverInfo":{{"name":"mock-codex"}}}}}}\n'
+      ;;
+    *'"method":"thread/start"'*)
+      printf '{{"jsonrpc":"2.0","id":2,"result":{{"threadId":"thr-model-1"}}}}\n'
+      ;;
+    *'"method":"turn/start"'*)
+      n=$((n + 1))
+      printf '%s\n' "$line" >> "{}"
+      req_id=$(printf '%s' "$line" | sed -n 's/.*"id":\([0-9]*\).*/\1/p')
+      printf '{{"jsonrpc":"2.0","id":%s,"result":{{"turnId":"turn-%s"}}}}\n' "$req_id" "$n"
+      printf '{{"jsonrpc":"2.0","method":"turn/started","params":{{"turnId":"turn-%s"}}}}\n' "$n"
+      printf '{{"jsonrpc":"2.0","method":"turn/completed","params":{{"status":"completed"}}}}\n'
+      ;;
+  esac
+done
+"#,
+                turns_log.display()
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let cfg = CodexLaunchConfig {
+            program: script,
+            args: vec![],
+            cwd: root.clone(),
+            approval_policy: CodexApprovalPolicy::OnRequest,
+            sandbox_mode: CodexSandboxMode::WorkspaceWrite,
+            rpc_timeout: Duration::from_secs(5),
+            ..CodexLaunchConfig::default_for_repo(&root)
+        };
+        let emit: Emit = Arc::new(|_, _| {});
+        let session = Session::spawn_codex(
+            "mavi-codex-model".into(),
+            MaviTarget::Local {
+                root: root.to_string_lossy().into_owned(),
+            },
+            "ask".into(),
+            Some("gpt-5-codex".into()),
+            cfg,
+            emit,
+            None,
+            ThreadTies::default(),
+        )
+        .unwrap();
+
+        assert!(crate::test_support::wait_until(
+            Duration::from_secs(5),
+            || session.summary().conversation_id.as_deref() == Some("thr-model-1")
+        ));
+
+        // Invalid model IDs are rejected and preserve the previous model.
+        let bad = session.set_model(Some("-bad-flag".into())).unwrap_err();
+        assert!(bad.contains("dash") || bad.contains("model"), "{bad}");
+        assert_eq!(session.summary().model.as_deref(), Some("gpt-5-codex"));
+
+        // Live model switch updates summary without ending the thread.
+        let updated = session.set_model(Some("o3".into())).unwrap();
+        assert_eq!(updated.model.as_deref(), Some("o3"));
+        assert_eq!(updated.backend, MaviBackend::Codex);
+
+        session.send("Use o3 on this turn").unwrap();
+        assert!(crate::test_support::wait_until(
+            Duration::from_secs(5),
+            || {
+                let s = session.summary();
+                s.phase == MaviPhase::Idle && s.turns == 1
+            }
+        ));
+
+        let logged = std::fs::read_to_string(&turns_log).unwrap();
+        assert!(
+            logged.contains(r#""model":"o3""#),
+            "expected turn/start to carry updated model o3, got: {logged}"
+        );
+        session.stop();
+    }
+
+    #[test]
+    fn manvi_supervised_session_dispatches_work_mavi_and_live_set_model() {
+        use crate::harness::protocol::{
+            MaviAnswerParams, MaviPollResult, MaviSendParams, MaviSetModelResult, MaviStartParams,
+            MaviStartResult, WireError,
+        };
+        use crate::harness::sidecar::HarnessError;
+        use crate::mavi::supervised::SupervisedTransport;
+
+        struct TestManviTransport {
+            model: Mutex<String>,
+            fail_switch: Mutex<bool>,
+        }
+        impl SupervisedTransport for TestManviTransport {
+            fn start(&self, params: &MaviStartParams) -> Result<MaviStartResult, HarnessError> {
+                let model = params
+                    .model
+                    .clone()
+                    .unwrap_or_else(|| self.model.lock().unwrap().clone());
+                *self.model.lock().unwrap() = model.clone();
+                Ok(MaviStartResult {
+                    session_id: params.session_id.clone(),
+                    process_id: 9001,
+                    provider_thread_id: format!("manvi-{}", params.session_id),
+                    model,
+                })
+            }
+            fn send(&self, _params: &MaviSendParams) -> Result<(), HarnessError> {
+                Ok(())
+            }
+            fn poll(
+                &self,
+                _session_id: &str,
+                _wait_ms: u64,
+            ) -> Result<MaviPollResult, HarnessError> {
+                std::thread::sleep(Duration::from_millis(2));
+                Ok(MaviPollResult::default())
+            }
+            fn answer(&self, _params: &MaviAnswerParams) -> Result<(), HarnessError> {
+                Ok(())
+            }
+            fn interrupt(&self, _session_id: &str) -> Result<(), HarnessError> {
+                Ok(())
+            }
+            fn stop(&self, _session_id: &str) -> Result<(), HarnessError> {
+                Ok(())
+            }
+            fn set_model(
+                &self,
+                session_id: &str,
+                model: &str,
+            ) -> Result<MaviSetModelResult, HarnessError> {
+                if *self.fail_switch.lock().unwrap() {
+                    return Err(HarnessError::Refused(WireError {
+                        code: "E_BAD_REQUEST".into(),
+                        message: "model not loaded".into(),
+                        retryable: false,
+                    }));
+                }
+                *self.model.lock().unwrap() = model.to_owned();
+                Ok(MaviSetModelResult {
+                    session_id: session_id.to_owned(),
+                    model: model.to_owned(),
+                })
+            }
+        }
+
+        let transport = Arc::new(TestManviTransport {
+            model: Mutex::new("qwen2.5-coder:7b".into()),
+            fail_switch: Mutex::new(false),
+        });
+        let emit: Emit = Arc::new(|_, _| {});
+        let params = MaviStartParams {
+            session_id: "mavi-manvi-test".into(),
+            provider: "manvi".into(),
+            cwd: "/tmp".into(),
+            mode: "ask".into(),
+            model: Some("qwen2.5-coder:7b".into()),
+            ..Default::default()
+        };
+        let session = Session::spawn_supervised_with_transport(
+            "mavi-manvi-test".into(),
+            MaviBackend::Manvi,
+            MaviTarget::Local {
+                root: "/tmp".into(),
+            },
+            "ask".into(),
+            Some("qwen2.5-coder:7b".into()),
+            params,
+            emit,
+            None,
+            ThreadTies::default(),
+            Arc::clone(&transport) as Arc<dyn SupervisedTransport>,
+        )
+        .unwrap();
+
+        assert!(crate::test_support::wait_until(
+            Duration::from_secs(2),
+            || session.summary().conversation_id.as_deref() == Some("manvi-mavi-manvi-test")
+        ));
+        assert_eq!(session.summary().backend, MaviBackend::Manvi);
+
+        let updated = session.set_model(Some("deepseek-r1:14b".into())).unwrap();
+        assert_eq!(updated.model.as_deref(), Some("deepseek-r1:14b"));
+        assert_eq!(*transport.model.lock().unwrap(), "deepseek-r1:14b");
+
+        // Invalid model ID rejected before transport call.
+        assert!(session.set_model(Some("-invalid".into())).is_err());
+        assert_eq!(session.summary().model.as_deref(), Some("deepseek-r1:14b"));
+
+        // Refused switch preserves previous model in MaviSummary.
+        *transport.fail_switch.lock().unwrap() = true;
+        let err = session.set_model(Some("missing:7b".into())).unwrap_err();
+        assert!(err.contains("model not loaded"), "{err}");
+        assert_eq!(session.summary().model.as_deref(), Some("deepseek-r1:14b"));
+
+        session.stop();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn mavi_backends_start_and_set_model_latency_benchmark() {
+        use crate::harness::protocol::{
+            MaviAnswerParams, MaviPollResult, MaviSendParams, MaviSetModelResult, MaviStartParams,
+            MaviStartResult,
+        };
+        use crate::harness::sidecar::HarnessError;
+        use crate::mavi::supervised::SupervisedTransport;
+        use crate::remote::codex_app_server::{
+            CodexApprovalPolicy, CodexLaunchConfig, CodexSandboxMode,
+        };
+        use std::os::unix::fs::PermissionsExt as _;
+        use std::time::Instant;
+
+        fn stats(samples: &[f64]) -> (f64, f64, f64, f64, f64) {
+            let mut sorted = samples.to_vec();
+            sorted.sort_by(|a, b| a.partial_cmp(b).unwrap());
+            let n = sorted.len();
+            let median = if n % 2 == 1 {
+                sorted[n / 2]
+            } else {
+                (sorted[n / 2 - 1] + sorted[n / 2]) / 2.0
+            };
+            let p25 = sorted[(n - 1) / 4];
+            let p75 = sorted[(3 * (n - 1)) / 4];
+            let p95 = sorted[((n as f64) * 0.95).ceil() as usize - 1];
+            (median, p95, p75 - p25, sorted[0], sorted[n - 1])
+        }
+
+        const RUNS: usize = 10;
+        let dir = tempfile::tempdir().unwrap();
+        let root = std::fs::canonicalize(dir.path()).unwrap();
+
+        // 1. Claude mock
+        let claude_script = root.join("bench-claude.sh");
+        std::fs::write(
+            &claude_script,
+            r#"#!/bin/sh
+printf '{"type":"system","subtype":"init","session_id":"claude-bench","model":"sonnet"}\n'
+while IFS= read -r line; do
+  req_id=$(printf '%s' "$line" | sed -n 's/.*"request_id":"\([^"]*\)".*/\1/p')
+  if [ -n "$req_id" ]; then
+    printf '{"type":"control_response","response":{"subtype":"success","request_id":"%s"}}\n' "$req_id"
+  fi
+done
+"#,
+        )
+        .unwrap();
+        std::fs::set_permissions(&claude_script, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let mut claude_start = Vec::with_capacity(RUNS);
+        let mut claude_switch = Vec::with_capacity(RUNS);
+        for i in 0..RUNS {
+            let mut cmd = Command::new(&claude_script);
+            cmd.current_dir(&root);
+            let emit: Emit = Arc::new(|_, _| {});
+            let t0 = Instant::now();
+            let session = Session::spawn(
+                format!("bench-claude-{i}"),
+                MaviTarget::Local {
+                    root: root.to_string_lossy().into_owned(),
+                },
+                "ask".into(),
+                Some("sonnet".into()),
+                cmd,
+                emit,
+                super::super::history::History::default(),
+            )
+            .unwrap();
+            assert!(crate::test_support::wait_until(
+                Duration::from_secs(5),
+                || session.summary().conversation_id.as_deref() == Some("claude-bench")
+            ));
+            claude_start.push(t0.elapsed().as_secs_f64() * 1000.0);
+
+            let t1 = Instant::now();
+            let updated = session.set_model(Some("opus".into())).unwrap();
+            assert_eq!(updated.model.as_deref(), Some("opus"));
+            claude_switch.push(t1.elapsed().as_secs_f64() * 1000.0);
+            session.stop();
+        }
+
+        // 2. Codex mock
+        let codex_script = root.join("bench-codex.sh");
+        std::fs::write(
+            &codex_script,
+            r#"#!/bin/sh
+while IFS= read -r line; do
+  case "$line" in
+    *'"method":"initialize"'*)
+      printf '{"jsonrpc":"2.0","id":1,"result":{"serverInfo":{"name":"bench-codex"}}}\n'
+      ;;
+    *'"method":"thread/start"'*)
+      printf '{"jsonrpc":"2.0","id":2,"result":{"threadId":"codex-bench"}}\n'
+      ;;
+  esac
+done
+"#,
+        )
+        .unwrap();
+        std::fs::set_permissions(&codex_script, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let mut codex_start = Vec::with_capacity(RUNS);
+        let mut codex_switch = Vec::with_capacity(RUNS);
+        for i in 0..RUNS {
+            let cfg = CodexLaunchConfig {
+                program: codex_script.clone(),
+                args: vec![],
+                cwd: root.clone(),
+                approval_policy: CodexApprovalPolicy::OnRequest,
+                sandbox_mode: CodexSandboxMode::WorkspaceWrite,
+                rpc_timeout: Duration::from_secs(5),
+                ..CodexLaunchConfig::default_for_repo(&root)
+            };
+            let emit: Emit = Arc::new(|_, _| {});
+            let t0 = Instant::now();
+            let session = Session::spawn_codex(
+                format!("bench-codex-{i}"),
+                MaviTarget::Local {
+                    root: root.to_string_lossy().into_owned(),
+                },
+                "ask".into(),
+                Some("gpt-5-codex".into()),
+                cfg,
+                emit,
+                None,
+                ThreadTies::default(),
+            )
+            .unwrap();
+            assert!(crate::test_support::wait_until(
+                Duration::from_secs(5),
+                || session.summary().conversation_id.as_deref() == Some("codex-bench")
+            ));
+            codex_start.push(t0.elapsed().as_secs_f64() * 1000.0);
+
+            let t1 = Instant::now();
+            let updated = session.set_model(Some("o3".into())).unwrap();
+            assert_eq!(updated.model.as_deref(), Some("o3"));
+            codex_switch.push(t1.elapsed().as_secs_f64() * 1000.0);
+            session.stop();
+        }
+
+        // 3. Manvi mock
+        struct BenchManviTransport;
+        impl SupervisedTransport for BenchManviTransport {
+            fn start(&self, params: &MaviStartParams) -> Result<MaviStartResult, HarnessError> {
+                Ok(MaviStartResult {
+                    session_id: params.session_id.clone(),
+                    process_id: 7777,
+                    provider_thread_id: "manvi-bench".into(),
+                    model: params
+                        .model
+                        .clone()
+                        .unwrap_or_else(|| "qwen2.5-coder:7b".into()),
+                })
+            }
+            fn send(&self, _params: &MaviSendParams) -> Result<(), HarnessError> {
+                Ok(())
+            }
+            fn poll(
+                &self,
+                _session_id: &str,
+                _wait_ms: u64,
+            ) -> Result<MaviPollResult, HarnessError> {
+                std::thread::sleep(Duration::from_millis(1));
+                Ok(MaviPollResult::default())
+            }
+            fn answer(&self, _params: &MaviAnswerParams) -> Result<(), HarnessError> {
+                Ok(())
+            }
+            fn interrupt(&self, _session_id: &str) -> Result<(), HarnessError> {
+                Ok(())
+            }
+            fn stop(&self, _session_id: &str) -> Result<(), HarnessError> {
+                Ok(())
+            }
+            fn set_model(
+                &self,
+                session_id: &str,
+                model: &str,
+            ) -> Result<MaviSetModelResult, HarnessError> {
+                Ok(MaviSetModelResult {
+                    session_id: session_id.to_owned(),
+                    model: model.to_owned(),
+                })
+            }
+        }
+
+        let mut manvi_start = Vec::with_capacity(RUNS);
+        let mut manvi_switch = Vec::with_capacity(RUNS);
+        let transport: Arc<dyn SupervisedTransport> = Arc::new(BenchManviTransport);
+        for i in 0..RUNS {
+            let emit: Emit = Arc::new(|_, _| {});
+            let params = MaviStartParams {
+                session_id: format!("bench-manvi-{i}"),
+                provider: "manvi".into(),
+                cwd: root.to_string_lossy().into_owned(),
+                mode: "ask".into(),
+                model: Some("qwen2.5-coder:7b".into()),
+                ..Default::default()
+            };
+            let t0 = Instant::now();
+            let session = Session::spawn_supervised_with_transport(
+                format!("bench-manvi-{i}"),
+                MaviBackend::Manvi,
+                MaviTarget::Local {
+                    root: root.to_string_lossy().into_owned(),
+                },
+                "ask".into(),
+                Some("qwen2.5-coder:7b".into()),
+                params,
+                emit,
+                None,
+                ThreadTies::default(),
+                Arc::clone(&transport),
+            )
+            .unwrap();
+            assert!(crate::test_support::wait_until(
+                Duration::from_secs(5),
+                || session.summary().conversation_id.as_deref() == Some("manvi-bench")
+            ));
+            manvi_start.push(t0.elapsed().as_secs_f64() * 1000.0);
+
+            let t1 = Instant::now();
+            let updated = session.set_model(Some("deepseek-r1:14b".into())).unwrap();
+            assert_eq!(updated.model.as_deref(), Some("deepseek-r1:14b"));
+            manvi_switch.push(t1.elapsed().as_secs_f64() * 1000.0);
+            session.stop();
+        }
+
+        for (label, start, switch) in [
+            ("claude", &claude_start, &claude_switch),
+            ("codex", &codex_start, &codex_switch),
+            ("manvi", &manvi_start, &manvi_switch),
+        ] {
+            let (sm, sp95, siqr, smin, smax) = stats(start);
+            let (mm, mp95, miqr, mmin, mmax) = stats(switch);
+            eprintln!(
+                "BENCH[{label}] n={RUNS} failures=0 start_to_init_ms(med={sm:.2}, p95={sp95:.2}, iqr={siqr:.2}, min={smin:.2}, max={smax:.2}) set_model_ms(med={mm:.2}, p95={mp95:.2}, iqr={miqr:.2}, min={mmin:.2}, max={mmax:.2})"
+            );
+            assert_eq!(start.len(), RUNS);
+            assert_eq!(switch.len(), RUNS);
+        }
     }
 }

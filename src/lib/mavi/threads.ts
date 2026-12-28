@@ -63,6 +63,7 @@ export function backendOf(record: Pick<ThreadRecord, "backend">): MaviBackend {
 function parseProvider(r: Record<string, unknown>): Pick<ThreadRecord, "backend" | "launcherId"> | null {
   if (r.backend === undefined || r.backend === null || r.backend === "claude") return {};
   if (r.backend === "codex") return { backend: "codex" };
+  if (r.backend === "manvi") return { backend: "manvi" };
   if (r.backend === "acp") {
     return { backend: "acp", launcherId: typeof r.launcherId === "string" && r.launcherId ? r.launcherId.slice(0, 64) : null };
   }

@@ -60,7 +60,14 @@
   import { openApprovals } from "../../mavi/reduce";
   import { collectChanges, hasAnyChange } from "../../mavi/changes";
   import { backendOf, STATUS_LABEL, statusTone, targetLabel } from "../../mavi/threads";
-  import { attachmentsNote, canResumeConversation, noResumeNote, providerLabel, takesAttachments } from "../../mavi/providers";
+  import {
+    attachmentsNote,
+    canResumeConversation,
+    noResumeNote,
+    providerLabel,
+    supportsLiveModelSwitch,
+    takesAttachments,
+  } from "../../mavi/providers";
   import { acpLaunchers } from "../../mavi/launchers.svelte";
   import type { AgentModelOption, MaviAgentKind } from "../../mavi/composerTriggers";
   import { reachesReader } from "../../mavi/onScreen";
@@ -334,6 +341,24 @@
   }
 
   function handlePickAgentModel(option: AgentModelOption) {
+    if (record && running && option.agent === backend && supportsLiveModelSwitch(backend)) {
+      const targetKey = record.key;
+      const requestedModel = option.model;
+      const currentBackend = backend;
+      const currentLauncherId = record.launcherId ?? undefined;
+      const currentLabel = agentName;
+      void maviStore.setModel(targetKey, requestedModel).catch((e) => {
+        const message = e instanceof Error ? e.message : String(e);
+        toastStore.error(`Couldn't switch model: ${message}`);
+        pendingHandoff = {
+          agent: currentBackend,
+          launcherId: currentLauncherId,
+          label: currentLabel,
+          model: requestedModel,
+        };
+      });
+      return;
+    }
     pendingHandoff = {
       agent: option.agent,
       launcherId: option.launcherId,
@@ -989,8 +1014,17 @@
             mode={record.mode as MaviModeId}
             remote={record.target.kind === "ssh"}
             onChangeMode={(next, ack) => maviStore.setMode(record.key, next, ack)}
+            {backend}
             model={record.model}
-            onChangeModel={record.backend ? undefined : (next) => maviStore.setModel(record.key, next)}
+            onChangeModel={supportsLiveModelSwitch(backend) ? (next) => maviStore.setModel(record.key, next) : undefined}
+            onModelSwitchFallback={(requestedModel) => {
+              pendingHandoff = {
+                agent: backend,
+                launcherId: record.launcherId ?? undefined,
+                label: agentName,
+                model: requestedModel,
+              };
+            }}
             sendKey={maviPrefs.sendKey}
             textSize={maviPrefs.textSize}
             repoPath={root ?? $currentRepoPath}
