@@ -4,8 +4,8 @@
 //! [`LangFamily::admits`]. This pass runs once after per-file resolution over
 //! the full extraction snapshot and collected project manifests, emitting
 //! `EdgeKind::WiredTo` edges with `Resolution::UniqueNamespaced` (persisted as
-//! `ResolutionKind::UniqueGlobal`, `Confidence::HIGH`) only when a seam
-//! resolves to **exactly one** indexed workspace target:
+//! `ResolutionKind::UniqueGlobal`, `Confidence::HIGH`) when a seam resolves to
+//! **exactly one** indexed workspace target:
 //!
 //! 1. Static process invocations (`exec.Command`, `exec.CommandContext`,
 //!    `Command::new`, `execFileSync`, `subprocess.run`) -> unique workspace
@@ -17,7 +17,12 @@
 //!    client wrappers, Go `http.Get`/`NewRequest`) -> unique workspace
 //!    `ExtractedRoute` node matching normalized path segments and HTTP verb.
 //!
-//! Zero matches or more than one match always abstain.
+//! Zero matches abstain, and so does more than one, with one exception. A Go
+//! invocation through a binary-path field (`c.Binary`) may start any workspace
+//! binary its package names, so a package naming several gets one
+//! `Resolution::Dispatch` edge per binary at `Confidence::LOW`. Names are
+//! counted by the root file they build, so two names for one binary are one
+//! target.
 
 use serde::{Deserialize, Serialize};
 
@@ -77,7 +82,7 @@ impl SeamIndexState {
         self.http_clients.remove(path);
     }
 
-    fn insert_file(&mut self, ext: &Extraction) {
+    pub fn insert_file(&mut self, ext: &Extraction) {
         let is_test = devmap_extract::is_test_path(&ext.file_path);
         if ext.language == "go" && !is_test && !ext.go_binary_hints.is_empty() {
             if let Some(pkg) = go_package_name_of(ext) {
@@ -155,6 +160,13 @@ impl SeamIndexState {
     }
 }
 
+/// Whether an HTTP client call's URL is the marker a secret file's values are
+/// stored as. The marker is not a path: its `<...>` form normalizes to a
+/// wildcard segment, which would match any one-segment route.
+fn url_is_withheld(url: &str) -> bool {
+    url == devmap_extract::secret::WITHHELD_LITERAL_VALUE
+}
+
 fn parent_dir_str(path: &str) -> &str {
     path.rsplit_once('/').map(|(dir, _)| dir).unwrap_or("")
 }
@@ -226,50 +238,20 @@ impl Resolver {
         }
         for (file_path, (go_pkg_key, sites)) in &state.process_invocations {
             for (source_symbol, command_literal, command_expr) in sites {
-                let resolved: Option<(&str, &str)> = if let Some(lit) = command_literal.as_deref() {
-                    unique_binaries
-                        .get(lit)
-                        .copied()
-                        .map(|target| (lit, target))
-                } else if let Some(expr) = command_expr.as_deref() {
-                    if !is_go_binary_path_expr(expr) {
-                        None
-                    } else {
-                        go_pkg_key
-                            .as_ref()
-                            .and_then(|(d, p)| go_package_binaries.get(&(d.as_str(), p.as_str())))
-                            .and_then(|candidates| {
-                                if candidates.len() == 1 {
-                                    let bin_name = *candidates.iter().next()?;
-                                    unique_binaries
-                                        .get(bin_name)
-                                        .copied()
-                                        .map(|target| (bin_name, target))
-                                } else {
-                                    None
-                                }
-                            })
-                    }
-                } else {
-                    None
-                };
-                if let Some((bin_name, target_file)) = resolved {
-                    if target_file == file_path {
-                        continue;
-                    }
-                    edges.push(ResolvedEdge::resolved(
-                        file_path.clone(),
-                        target_file.to_string(),
-                        source_symbol.clone(),
-                        target_file.to_string(),
-                        EdgeKind::WiredTo,
-                        Arc::new(Resolution::UniqueNamespaced {
-                            target_symbol: target_file.to_string(),
-                            target_file: target_file.to_string(),
-                        }),
-                        Some(format!("process_invocation:{bin_name}")),
-                    ));
-                }
+                push_process_invocation_edges(
+                    file_path,
+                    source_symbol,
+                    process_invocation_targets(
+                        &unique_binaries,
+                        command_literal.as_deref(),
+                        command_expr.as_deref(),
+                        || {
+                            let (dir, pkg) = go_pkg_key.as_ref()?;
+                            go_package_binaries.get(&(dir.as_str(), pkg.as_str()))
+                        },
+                    ),
+                    edges,
+                );
             }
         }
     }
@@ -350,6 +332,9 @@ impl Resolver {
         }
         for (file_path, clients) in &state.http_clients {
             for (source_symbol, verb, url) in clients {
+                if url_is_withheld(url) {
+                    continue;
+                }
                 let mut matched: BTreeSet<(&str, &str)> = BTreeSet::new();
                 for (route_file, route_node_id, route_verb, route_path) in &routes {
                     if devmap_extract::seams::paths_match(route_path, url)
@@ -465,53 +450,17 @@ impl Resolver {
             };
 
             for site in &ext.process_invocations {
-                let resolved: Option<(&str, &str)> =
-                    if let Some(lit) = site.command_literal.as_deref() {
-                        unique_binaries
-                            .get(lit)
-                            .copied()
-                            .map(|target| (lit, target))
-                    } else if let Some(expr) = site.command_expr.as_deref() {
-                        if !is_go_binary_path_expr(expr) {
-                            None
-                        } else {
-                            go_pkg_key
-                                .as_ref()
-                                .and_then(|key| go_package_binaries.get(key))
-                                .and_then(|candidates| {
-                                    if candidates.len() == 1 {
-                                        let bin_name = *candidates.iter().next()?;
-                                        unique_binaries
-                                            .get(bin_name)
-                                            .copied()
-                                            .map(|target| (bin_name, target))
-                                    } else {
-                                        None
-                                    }
-                                })
-                        }
-                    } else {
-                        None
-                    };
-
-                if let Some((bin_name, target_file)) = resolved {
-                    if target_file == ext.file_path {
-                        continue;
-                    }
-                    let source_symbol = source_symbol_for(ext, site.enclosing_symbol.as_deref());
-                    edges.push(ResolvedEdge::resolved(
-                        ext.file_path.clone(),
-                        target_file.to_string(),
-                        source_symbol,
-                        target_file.to_string(),
-                        EdgeKind::WiredTo,
-                        Arc::new(Resolution::UniqueNamespaced {
-                            target_symbol: target_file.to_string(),
-                            target_file: target_file.to_string(),
-                        }),
-                        Some(format!("process_invocation:{bin_name}")),
-                    ));
-                }
+                push_process_invocation_edges(
+                    &ext.file_path,
+                    &source_symbol_for(ext, site.enclosing_symbol.as_deref()),
+                    process_invocation_targets(
+                        &unique_binaries,
+                        site.command_literal.as_deref(),
+                        site.command_expr.as_deref(),
+                        || go_package_binaries.get(go_pkg_key.as_ref()?),
+                    ),
+                    edges,
+                );
             }
         }
     }
@@ -596,6 +545,9 @@ impl Resolver {
                 continue;
             }
             for site in &ext.http_client_calls {
+                if url_is_withheld(&site.url) {
+                    continue;
+                }
                 let mut matched: BTreeSet<(&str, &str)> = BTreeSet::new();
                 for (route_file, route_node_id, route_verb, route_path) in &routes {
                     if devmap_extract::seams::paths_match(route_path, &site.url)
@@ -628,6 +580,84 @@ impl Resolver {
                 ));
             }
         }
+    }
+}
+
+/// The workspace binaries one invocation may start, as `(name, root file)`
+/// sorted by root file. Names that build the same root file are one target,
+/// listed under the first of them.
+///
+/// A literal command names its binary. A Go binary-path expression names
+/// whichever binaries `package_binaries` holds for its package.
+fn process_invocation_targets<'a>(
+    unique_binaries: &BTreeMap<&'a str, &'a str>,
+    command_literal: Option<&str>,
+    command_expr: Option<&str>,
+    package_binaries: impl FnOnce() -> Option<&'a BTreeSet<&'a str>>,
+) -> Vec<(&'a str, &'a str)> {
+    if let Some(literal) = command_literal {
+        return unique_binaries
+            .get_key_value(literal)
+            .map(|(name, target)| (*name, *target))
+            .into_iter()
+            .collect();
+    }
+    if !command_expr.is_some_and(is_go_binary_path_expr) {
+        return Vec::new();
+    }
+    let mut by_target: BTreeMap<&str, &str> = BTreeMap::new();
+    for name in package_binaries().into_iter().flatten() {
+        if let Some(target) = unique_binaries.get(name) {
+            by_target.entry(target).or_insert(name);
+        }
+    }
+    by_target
+        .into_iter()
+        .map(|(target, name)| (name, target))
+        .collect()
+}
+
+/// Emit the `WiredTo` edges of one invocation: a unique edge for one target, a
+/// candidate set for several.
+///
+/// A candidate set has no fan-out cap. It holds only binaries this workspace
+/// builds and the package names, and cutting it would leave a binary with no
+/// inbound edge, which a blast walk reads as "nothing runs this".
+fn push_process_invocation_edges(
+    file_path: &str,
+    source_symbol: &str,
+    targets: Vec<(&str, &str)>,
+    edges: &mut Vec<ResolvedEdge>,
+) {
+    let dispatch = (targets.len() > 1).then(|| {
+        Arc::new(Resolution::Dispatch {
+            candidates: targets
+                .iter()
+                .map(|(_, target)| (target.to_string(), target.to_string()))
+                .collect(),
+            via_file: file_path.to_string(),
+            via_symbol: "workspace binaries the package names".to_string(),
+        })
+    });
+    for (bin_name, target_file) in targets {
+        if target_file == file_path {
+            continue;
+        }
+        let resolution = dispatch.clone().unwrap_or_else(|| {
+            Arc::new(Resolution::UniqueNamespaced {
+                target_symbol: target_file.to_string(),
+                target_file: target_file.to_string(),
+            })
+        });
+        edges.push(ResolvedEdge::resolved(
+            file_path.to_string(),
+            target_file.to_string(),
+            source_symbol.to_string(),
+            target_file.to_string(),
+            EdgeKind::WiredTo,
+            resolution,
+            Some(format!("process_invocation:{bin_name}")),
+        ));
     }
 }
 
@@ -667,5 +697,33 @@ fn anchor_relative_path(dir: &str, rel: &str) -> Option<String> {
         None
     } else {
         Some(parts.join("/"))
+    }
+}
+
+#[cfg(all(test, feature = "parse"))]
+mod tests {
+    use super::*;
+    use devmap_extract::extract_file;
+
+    /// The full pass and the pass over carried-forward state both skip a
+    /// withheld URL, and both still wire an ordinary one.
+    #[test]
+    fn a_withheld_url_is_skipped_by_both_passes() {
+        let server = extract_file(
+            "backend/routes.py",
+            "from fastapi import FastAPI\napp = FastAPI()\n\n@app.get(\"/health\")\ndef health():\n    return {}\n",
+        );
+        let source = "export function ping() {\n    return fetch('/health');\n}\n";
+        for (path, wired) in [("frontend/client.ts", 1), ("secrets/client.ts", 0)] {
+            let extractions = [server.clone(), extract_file(path, source)];
+            assert_eq!(extractions[1].http_client_calls.len(), 1, "{path}");
+            let resolver = Resolver::new();
+            let whole = resolver.resolve_cross_language_seams(&extractions);
+            let from_state = resolver.resolve_cross_language_seams_from_state(
+                &SeamIndexState::from_extractions(&extractions),
+            );
+            assert_eq!(whole.len(), wired, "{path}: {whole:?}");
+            assert_eq!(from_state.len(), wired, "{path}: {from_state:?}");
+        }
     }
 }

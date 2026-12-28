@@ -10,7 +10,7 @@
     summarizeVelocity,
   } from "../github/prVelocity";
   import type { WorkflowsReport, GitHubContext, GitHubWriteTarget } from "../github/types";
-  import { pullRequestReads } from "../github/pullRequestReads";
+  import { forgetPullRequests, pullRequestReads, sameCheckoutFamily } from "../github/pullRequestReads";
 
   // Survive the per-tab remount so revisiting the GitHub view renders the
   // last-known context and workflow listing instantly; the fetches then
@@ -23,7 +23,9 @@
   import { keyedList } from "../ui/eachKeys";
   import { SvelteSet } from "svelte/reactivity";
   import { tick, untrack } from "svelte";
+  import { get } from "svelte/store";
   import { currentRepoPath, repoStore } from "../stores/repoStore";
+  import { isCaseInsensitiveFs } from "../repos/paths";
   import { graphStore } from "../stores/graphStore";
   import { interfaceStore } from "../stores/interfaceStore";
   import { filterStore } from "../stores/filterStore";
@@ -831,6 +833,14 @@
     creatingPr = false;
   }
 
+  /** `#12` is another pull request now, here and in linked worktrees, which share the choice. */
+  function forgetRepositoryReads(repo: string) {
+    forgetPullRequests(repo);
+    for (const tab of get(repoStore.openTabs)) {
+      if (sameCheckoutFamily(tab.path, repo, get(repoStore.openTabs), { caseInsensitive: isCaseInsensitiveFs() })) forgetPullRequests(tab.path);
+    }
+  }
+
   /**
    * Drops the rows when `next` is about another repository than they are: the
    * default was changed outside the app (`gh repo set-default`). An action takes
@@ -844,6 +854,9 @@
     // A run poll that began before is about the old repository.
     remoteEpoch += 1;
     dropRemoteRows();
+    // A listing that failed records nothing over what was read before, and
+    // `#12` would go on showing the old repository's pull request.
+    if (next.prs_error) forgetRepositoryReads(repo);
     workflowsCache.clear();
     void loadWorkflowsFor(repo);
   }
@@ -886,7 +899,7 @@
       showContext(repo, next);
       // Somebody asked for the truth: extra pages were read before it, so an
       // open listing starts over from the page that came with it.
-      if (prState === "open") {
+      if (prState === "open" && !next.prs_error) {
         prPageInflight?.cancel();
         prOverride = null;
         prsPageLoading = false;
@@ -924,10 +937,10 @@
       const next = await readGitHubContext<GitHubContext>(repo, { force: false });
       if (epoch !== remoteEpoch) return;
       if ($repoStore.currentPath !== repo || loading) return;
-      // The page in flight continues from the cursor on screen.
-      if (prsPageLoading) return;
       // A read somebody asked for began and landed meanwhile: it is the newer.
       if (asked !== askedReads) return;
+      // The page in flight continues from the cursor on screen.
+      if (prsPageLoading) return;
       if (next.error) {
         backgroundError = `Couldn't refresh GitHub in the background. ${next.error}`;
         return;
@@ -1028,7 +1041,8 @@
   // failed says nothing about who left.
   $effect(() => {
     const listed = listedPrs;
-    if (!ctx || (prState === "open" && !prSearch && ctx.prs_error)) return;
+    // While another state's first page is out there is no list to have left.
+    if (!ctx || prsStateLoading || (prState === "open" && !prSearch && ctx.prs_error)) return;
     untrack(() => {
       placement = settleWithList(placement, listed);
     });
@@ -1446,6 +1460,7 @@
       fileVerdict(result, repo);
       remoteEpoch += 1;
       invalidateGitHubContext(repo);
+      forgetRepositoryReads(repo);
       ctxCache.clear();
       workflowsCache.clear();
       if ($repoStore.currentPath !== repo) return;
@@ -1496,7 +1511,7 @@
 {/snippet}
 
 {#snippet prDetail(number: number, tab: PullRequestTab, repoPath: string, showTitle: boolean)}
-  {@const pr = listedPrs.find((listed) => listed.number === number)}
+  {@const pr = listedPrs.find((listed) => listed.number === number) ?? ctx?.pull_requests.find((listed) => listed.number === number)}
   <PullRequestDetail
     {repoPath}
     {number}
@@ -1747,7 +1762,7 @@
           <div class="flex min-w-0 items-center gap-2">
             <GitPullRequest size={14} class="shrink-0 text-accent" />
             <h3 class="gp-label">Pull request #{pin.number}</h3>
-            {#if ctx && !ctx.error && !(prState === "open" && ctx.prs_error) && !listedPrs.some((pr) => pr.number === pin.number)}
+            {#if ctx && !ctx.error && !prsStateLoading && !(prState === "open" && ctx.prs_error) && !listedPrs.some((pr) => pr.number === pin.number)}
               <span class="truncate text-meta text-textMuted">Not in the {prState} pull requests listed below</span>
             {/if}
           </div>

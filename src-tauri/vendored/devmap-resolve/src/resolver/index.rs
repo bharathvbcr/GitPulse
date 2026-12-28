@@ -10,6 +10,22 @@ pub(super) struct Pass2Universe {
 
 impl Resolver {
     pub fn index_extractions(&mut self, extractions: &[Extraction]) {
+        let _ = self.index_extractions_inner::<std::convert::Infallible, _>(
+            extractions,
+            extractions.len().max(1),
+            None::<fn(std::ops::Range<usize>) -> Result<Vec<Extraction>, std::convert::Infallible>>,
+        );
+    }
+
+    fn index_extractions_inner<E, F>(
+        &mut self,
+        extractions: &[Extraction],
+        chunk_size: usize,
+        mut load_chunk: Option<F>,
+    ) -> Result<(), E>
+    where
+        F: FnMut(std::ops::Range<usize>) -> Result<Vec<Extraction>, E>,
+    {
         // The resolver indexes a complete snapshot. Resetting prevents stale
         // candidates and duplicate bindings when a caller reuses the object
         // for a rebuild.
@@ -59,6 +75,7 @@ impl Resolver {
         self.python_decorated.clear();
         self.python_class_enclosers.clear();
         self.python_dynamic_all.clear();
+        self.imported_names.clear();
         self.python_scoped_import_bindings.clear();
         self.python_ambiguous_scoped_imports.clear();
         self.py_facts_extracted.clear();
@@ -210,8 +227,18 @@ impl Resolver {
         // Pass one establishes the complete file/symbol universe. Import
         // binding resolution must not depend on whether the importer happens
         // to precede its target in the input slice.
-        for ext in extractions {
-            self.index_file_pass1(ext, &mut rust_slice_impl_types);
+        if let Some(ref mut loader) = load_chunk {
+            for start in (0..extractions.len()).step_by(chunk_size) {
+                let end = (start + chunk_size).min(extractions.len());
+                let chunk = loader(start..end)?;
+                for ext in &chunk {
+                    self.index_file_pass1(ext, &mut rust_slice_impl_types);
+                }
+            }
+        } else {
+            for ext in extractions {
+                self.index_file_pass1(ext, &mut rust_slice_impl_types);
+            }
         }
         self.drop_kotlin_aliases_shadowing_a_declaration();
 
@@ -457,8 +484,6 @@ impl Resolver {
             .set(Self::merge_glob_cutoffs(public_cutoff, restricted.cutoff));
         self.rust_module_globs
             .replace(self.compute_rust_module_globs(extractions));
-        self.rust_opaque_publishers
-            .replace(self.compute_rust_opaque_publishers(extractions));
         self.rust_scope_globs
             .replace(self.compute_rust_scope_globs(extractions));
         self.rust_scope_named
@@ -467,109 +492,150 @@ impl Resolver {
         // beside the declaring file, wherever that was loaded from.
         self.rust_crate_macros
             .replace(self.compute_rust_crate_macros(extractions));
+        // After `rust_crate_macros`: whether a file's item macros are all the
+        // std `thread_local!` asks what the crate could have rebound.
+        self.rust_opaque_publishers
+            .replace(self.compute_rust_opaque_publishers(extractions));
         self.apply_rust_macro_facts(extractions);
         self.rust_glob_names
             .replace(self.compute_rust_glob_names(extractions));
 
         // Pass two resolves aliases and receiver hints against the complete
         // universe built above.
-        for ext in extractions {
-            self.index_file_pass2(ext, &pass2_universe, &mut rust_slice_impl_types);
-        }
-        // Swift static-property initializer (`private let m = Mgr.shared`):
-        // resolved after all files' `scoped_receiver_types` and `declared_types`
-        // are indexed so cross-file singletons type their target member (`sw.T4`).
-        for ext in extractions {
-            if LangFamily::from_lang(&ext.language) != LangFamily::Swift {
-                continue;
-            }
-            for reference in &ext.references {
-                if reference.kind != ReferenceKind::Name {
-                    continue;
-                }
-                let Some(local) = reference
-                    .assigned_to
-                    .as_deref()
-                    .filter(|name| !name.is_empty())
-                else {
-                    continue;
-                };
-                let Some(recv) = reference.receiver_expr.as_deref().filter(|r| {
-                    !Self::receiver_is_self(r)
-                        && Self::is_plain_ident(r)
-                        && r.starts_with(|c: char| c.is_ascii_uppercase())
-                }) else {
-                    continue;
-                };
-                let Some(scope) = reference.enclosing_symbol.as_deref() else {
-                    continue;
-                };
-                let Some(type_hits) = self.symbol_index.get(recv) else {
-                    continue;
-                };
-                let mut owner_files: Vec<&str> = type_hits
-                    .iter()
-                    .filter(|(path, kind, family, identity)| {
-                        *family == LangFamily::Swift
-                            && matches!(
-                                kind,
-                                SymbolKind::Class
-                                    | SymbolKind::Struct
-                                    | SymbolKind::Enum
-                                    | SymbolKind::Interface
-                            )
-                            && self.candidate_is_visible_from(
-                                LangFamily::Swift,
-                                &ext.file_path,
-                                path,
-                                identity,
-                            )
-                    })
-                    .map(|(path, _, _, _)| path.as_str())
-                    .collect();
-                owner_files.sort_unstable();
-                owner_files.dedup();
-                if owner_files.len() != 1 {
-                    continue;
-                }
-                let owner_file = owner_files[0];
-                let prop = reference.name.as_str();
-                let prop_type = [
-                    format!("{owner_file}:{owner_file}::{recv}:{prop}"),
-                    format!("{owner_file}:{recv}:{prop}"),
-                ]
-                .into_iter()
-                .find_map(|key| self.scoped_receiver_types.get(&key).cloned())
-                .or_else(|| {
-                    [
-                        format!("{owner_file}:{owner_file}::{recv}:{prop}@type"),
-                        format!("{owner_file}:{recv}:{prop}@type"),
-                    ]
-                    .into_iter()
-                    .find_map(|key| self.declared_types.get(&key))
-                    .and_then(|t| Self::admissible_nominal_type(t))
-                });
-                if let Some(prop_type) = prop_type {
-                    Self::bind_receiver(
-                        &mut self.scoped_receiver_types,
-                        &mut self.poisoned_receiver_keys,
-                        format!("{}:{}:{}", ext.file_path, scope, local),
-                        &prop_type,
-                    );
+        if let Some(ref mut loader) = load_chunk {
+            let has_swift = extractions
+                .iter()
+                .any(|ext| LangFamily::from_lang(&ext.language) == LangFamily::Swift);
+            for start in (0..extractions.len()).step_by(chunk_size) {
+                let end = (start + chunk_size).min(extractions.len());
+                let chunk = loader(start..end)?;
+                for ext in &chunk {
+                    self.index_file_pass2(ext, &pass2_universe, &mut rust_slice_impl_types);
+                    self.index_rust_local_bindings_for_file(ext);
+                    let digest = Self::compute_file_surface_digest(ext);
+                    self.file_surface_digests
+                        .insert(ext.file_path.clone(), digest);
                 }
             }
-        }
-        for ext in extractions {
-            self.index_rust_local_bindings_for_file(ext);
+            if has_swift {
+                for start in (0..extractions.len()).step_by(chunk_size) {
+                    let end = (start + chunk_size).min(extractions.len());
+                    if !extractions[start..end]
+                        .iter()
+                        .any(|ext| LangFamily::from_lang(&ext.language) == LangFamily::Swift)
+                    {
+                        continue;
+                    }
+                    let chunk = loader(start..end)?;
+                    for ext in &chunk {
+                        self.index_swift_static_properties_for_file(ext);
+                    }
+                }
+            }
+        } else {
+            for ext in extractions {
+                self.index_file_pass2(ext, &pass2_universe, &mut rust_slice_impl_types);
+            }
+            // Swift static-property initializer (`private let m = Mgr.shared`):
+            // resolved after all files' `scoped_receiver_types` and `declared_types`
+            // are indexed so cross-file singletons type their target member (`sw.T4`).
+            for ext in extractions {
+                self.index_swift_static_properties_for_file(ext);
+            }
+            for ext in extractions {
+                self.index_rust_local_bindings_for_file(ext);
+            }
+            for ext in extractions {
+                let digest = Self::compute_file_surface_digest(ext);
+                self.file_surface_digests
+                    .insert(ext.file_path.clone(), digest);
+            }
         }
         self.rust_slice_impl_types.set(rust_slice_impl_types);
         self.build_structural_types(extractions);
-        for ext in extractions {
-            let digest = Self::compute_file_surface_digest(ext);
-            self.file_surface_digests
-                .insert(ext.file_path.clone(), digest);
-        }
         self.refresh_bucket_fingerprints();
+        Ok(())
+    }
+
+    fn index_swift_static_properties_for_file(&mut self, ext: &Extraction) {
+        if LangFamily::from_lang(&ext.language) != LangFamily::Swift {
+            return;
+        }
+        for reference in &ext.references {
+            if reference.kind != ReferenceKind::Name {
+                continue;
+            }
+            let Some(local) = reference
+                .assigned_to
+                .as_deref()
+                .filter(|name| !name.is_empty())
+            else {
+                continue;
+            };
+            let Some(recv) = reference.receiver_expr.as_deref().filter(|r| {
+                !Self::receiver_is_self(r)
+                    && Self::is_plain_ident(r)
+                    && r.starts_with(|c: char| c.is_ascii_uppercase())
+            }) else {
+                continue;
+            };
+            let Some(scope) = reference.enclosing_symbol.as_deref() else {
+                continue;
+            };
+            let Some(type_hits) = self.symbol_index.get(recv) else {
+                continue;
+            };
+            let mut owner_files: Vec<&str> = type_hits
+                .iter()
+                .filter(|(path, kind, family, identity)| {
+                    *family == LangFamily::Swift
+                        && matches!(
+                            kind,
+                            SymbolKind::Class
+                                | SymbolKind::Struct
+                                | SymbolKind::Enum
+                                | SymbolKind::Interface
+                        )
+                        && self.candidate_is_visible_from(
+                            LangFamily::Swift,
+                            &ext.file_path,
+                            path,
+                            identity,
+                        )
+                })
+                .map(|(path, _, _, _)| path.as_str())
+                .collect();
+            owner_files.sort_unstable();
+            owner_files.dedup();
+            if owner_files.len() != 1 {
+                continue;
+            }
+            let owner_file = owner_files[0];
+            let prop = reference.name.as_str();
+            let prop_type = [
+                format!("{owner_file}:{owner_file}::{recv}:{prop}"),
+                format!("{owner_file}:{recv}:{prop}"),
+            ]
+            .into_iter()
+            .find_map(|key| self.scoped_receiver_types.get(&key).cloned())
+            .or_else(|| {
+                [
+                    format!("{owner_file}:{owner_file}::{recv}:{prop}@type"),
+                    format!("{owner_file}:{recv}:{prop}@type"),
+                ]
+                .into_iter()
+                .find_map(|key| self.declared_types.get(&key))
+                .and_then(|t| Self::admissible_nominal_type(t))
+            });
+            if let Some(prop_type) = prop_type {
+                Self::bind_receiver(
+                    &mut self.scoped_receiver_types,
+                    &mut self.poisoned_receiver_keys,
+                    format!("{}:{}:{}", ext.file_path, scope, local),
+                    &prop_type,
+                );
+            }
+        }
     }
 
     pub(super) fn build_pass2_universe(&self) -> Pass2Universe {
@@ -851,6 +917,13 @@ impl Resolver {
             }
             self.scope_locals
                 .insert((ext.file_path.clone(), scope.clone(), local.clone()));
+        }
+        // With the scope locals, and before any file's imports are bound: what a
+        // star import takes from this file depends on both.
+        if LangFamily::from_lang(&ext.language) == LangFamily::Python
+            && pytypes::python_all_is_dynamic(ext)
+        {
+            self.python_dynamic_all.insert(ext.file_path.clone());
         }
         if LangFamily::from_lang(&ext.language) == LangFamily::JsTs
             && ext
@@ -1621,11 +1694,17 @@ impl Resolver {
                 // * an indexed source binds the names it declares at file
                 //   level, as Python does — public ones only, and never over
                 //   an explicit import, which `or_insert_with` keeps.
+                //   A module with a literal `__all__` gives the names it lists
+                //   instead, underscored ones included.
                 if alias == Some(STAR_IMPORT) {
                     for file in targets.iter().filter(|file| **file != ext.file_path) {
+                        let listed = self.python_literal_all(file);
                         for symbol in self.file_symbols.get(file).into_iter().flatten() {
-                            if !symbol.starts_with('_') && self.declared_at_file_level(file, symbol)
-                            {
+                            let taken = match &listed {
+                                Some(names) => names.contains(symbol.as_str()),
+                                None => !symbol.starts_with('_'),
+                            };
+                            if taken && self.declared_at_file_level(file, symbol) {
                                 file_bindings
                                     .entry(symbol.clone())
                                     .or_insert_with(|| (file.clone(), symbol.clone()));
@@ -1932,14 +2011,13 @@ impl Resolver {
         }
 
         let family = LangFamily::from_lang(&ext.language);
+        let imported = self.imported_keys(ext);
+        self.imported_names.extend(imported);
         if family == LangFamily::Python {
             let binds = pytypes::python_import_binds(ext);
             if !binds.is_empty() {
                 self.python_import_binds
                     .insert(ext.file_path.clone(), binds);
-            }
-            if pytypes::python_all_is_dynamic(ext) {
-                self.python_dynamic_all.insert(ext.file_path.clone());
             }
             for callable in pytypes::python_decorated_callables(ext) {
                 self.python_decorated
@@ -2126,6 +2204,7 @@ impl Resolver {
         let mut explicit_jsts_annotations: std::collections::HashSet<String> =
             std::collections::HashSet::new();
         let mut jsts_call_assigned_keys: Vec<String> = Vec::new();
+        let calls = CallIndex::new(&ext.calls);
         for reference in &ext.references {
             let Some(raw_receiver) = &reference.assigned_to else {
                 continue;
@@ -2198,13 +2277,16 @@ impl Resolver {
             // initializer for that field, read by `field_initializer_type`.
             if family == LangFamily::Python {
                 if let Some(field) = receiver.strip_prefix("self.") {
-                    self.record_python_field_initializer(ext, reference, field);
+                    match field.strip_suffix(devmap_extract::model::PYTHON_FIELD_TYPE_SLOT) {
+                        Some(field) => self.record_python_field_annotation(ext, reference, field),
+                        None => self.record_python_field_initializer(ext, &calls, reference, field),
+                    }
                     continue;
                 }
             }
             if family == LangFamily::JsTs {
                 if let Some(field) = receiver.strip_prefix("this.") {
-                    self.record_jsts_field_initializer(ext, reference, field);
+                    self.record_jsts_field_initializer(ext, &calls, reference, field);
                     let scope = reference.enclosing_symbol.as_deref();
                     let owner_scope = scope
                         .and_then(|s| self.jsts_enclosing_or_self_class(&ext.file_path, s))
@@ -2299,7 +2381,7 @@ impl Resolver {
             {
                 if let (Some(scope), Some(shape)) = (
                     reference.enclosing_symbol.as_deref(),
-                    reference.initializer_shape(&ext.calls),
+                    reference.initializer_shape(&calls),
                 ) {
                     self.field_initializers
                         .entry(format!("{}:{}:{}", ext.file_path, scope, receiver))
@@ -2475,7 +2557,7 @@ impl Resolver {
                     .receiver_expr
                     .clone()
                     .or_else(|| {
-                        reference.initializer_shape(&ext.calls).and_then(|shape| {
+                        reference.initializer_shape(&calls).and_then(|shape| {
                             shape
                                 .rsplit_once('.')
                                 .map(|(qualifier, _)| qualifier.to_string())
@@ -3069,6 +3151,21 @@ impl Resolver {
         }
     }
 
+    /// [`Self::rust_glob_published`], worked out once per glob while one file is
+    /// resolved ([`super::glob_memo`]). The answer lists every name the glob
+    /// chain publishes, and a file asks it for one name at a time, once for each
+    /// of its use sites. The buckets it read are recorded for each asker.
+    pub(super) fn rust_glob_published_once(
+        &self,
+        importer: &str,
+        glob_site: super::rust_site_scope::Site,
+        file: &str,
+    ) -> std::sync::Arc<super::glob_memo::GlobNames> {
+        super::glob_memo::get_or_compute(importer, glob_site.pos, file, || {
+            self.rust_glob_published(importer, glob_site, file)
+        })
+    }
+
     /// The names a Rust file publishes through its `pub use m::*;` globs, each
     /// with the one file declaring it - or `None` when two declarations in the
     /// chain share the name, which no glob can pick between - and whether the
@@ -3245,6 +3342,14 @@ impl Resolver {
         visited.insert(file.to_string());
         record_explicit_of(file, &mut root_blocked, &mut published, true);
         push_globs_of(file, &mut pending);
+        // A `thread_local!` static is a name of its module the symbol table
+        // does not hold: present, from no declaration this walk can name. One
+        // in the target itself shadows what the target's globs bring.
+        let mut statics: BTreeSet<String> = self
+            .rust_site_scope
+            .get(file)
+            .map(|scope| scope.root_macro_statics().clone())
+            .unwrap_or_default();
 
         while let Some(globbed) = pending.pop() {
             if !visited.insert(globbed.clone()) {
@@ -3282,6 +3387,7 @@ impl Resolver {
                     })
                     .or_insert_with(|| Some(globbed.clone()));
             }
+            statics.extend(globbed_scope.root_macro_statics().iter().cloned());
             let mut sub_blocked = BTreeSet::new();
             let mut sub_explicit = BTreeMap::new();
             record_explicit_of(&globbed, &mut sub_blocked, &mut sub_explicit, true);
@@ -3305,6 +3411,9 @@ impl Resolver {
             }
             push_globs_of(&globbed, &mut pending);
         }
+        for name in statics {
+            published.insert(name, None);
+        }
         (published, complete)
     }
 
@@ -3323,29 +3432,71 @@ impl Resolver {
         &self,
         extractions: &[Extraction],
     ) -> BTreeSet<String> {
-        let mut opaque = BTreeSet::new();
-        for ext in extractions
+        extractions
             .iter()
             .filter(|ext| LangFamily::from_lang(&ext.language) == LangFamily::Rust)
+            .filter(|ext| self.rust_file_is_opaque(ext))
+            .map(|ext| ext.file_path.clone())
+            .collect()
+    }
+
+    /// Whether the Rust file `ext` may publish a name the index does not hold.
+    pub(super) fn rust_file_is_opaque(&self, ext: &Extraction) -> bool {
+        let unseen_glob = ext.exports.iter().any(|export| {
+            export.exported_name == "*"
+                && export.module_specifier.as_deref().is_none_or(|specifier| {
+                    self.resolve_import_path(&ext.file_path, &ext.language, specifier)
+                        .is_none()
+                })
+        });
+        ext.rust_scope_facts.as_ref().is_none_or(|facts| {
+            !facts.item_macros.is_empty()
+                && !self.rust_item_macros_are_std_thread_locals(&ext.file_path, facts)
+        }) || unseen_glob
+            || !matches!(ext.parse_outcome, ParseOutcome::Clean)
+    }
+
+    /// Whether every item-position macro of `file` is the std `thread_local!`,
+    /// which declares the `static`s it names and nothing else
+    /// (`RustFileScope::root_macro_statics` holds them for the glob readers).
+    ///
+    /// Decided from the crate's facts alone, so that it does not move with
+    /// anything a file-scoped update leaves in place: the crate records all its
+    /// macros, defines and imports no `thread_local` of its own, has the std
+    /// prelude, and has no `#[macro_use]` crate. Written with a path, the root
+    /// must be std.
+    fn rust_item_macros_are_std_thread_locals(
+        &self,
+        file: &str,
+        facts: &devmap_extract::model::RustScopeFacts,
+    ) -> bool {
+        const NAME: &str = "thread_local";
+        let key = self.rust_crate_key(file);
+        let Some(env) = self
+            .rust_crate_macros
+            .get(&key)
+            .filter(|env| env.complete && !env.macro_use)
+        else {
+            return false;
+        };
+        if !env.prelude_binds(NAME)
+            || env.no_implicit_prelude
+            || env.defined.contains(NAME)
+            || env.rebound.contains(NAME)
+            || env.use_bound.contains(NAME)
+            || env.externs.iter().any(|item| item.macro_use)
         {
-            let unseen_glob = ext.exports.iter().any(|export| {
-                export.exported_name == "*"
-                    && export.module_specifier.as_deref().is_none_or(|specifier| {
-                        self.resolve_import_path(&ext.file_path, &ext.language, specifier)
-                            .is_none()
-                    })
-            });
-            if ext
-                .rust_scope_facts
-                .as_ref()
-                .is_none_or(|facts| !facts.item_macros.is_empty())
-                || unseen_glob
-                || !matches!(ext.parse_outcome, ParseOutcome::Clean)
-            {
-                opaque.insert(ext.file_path.clone());
-            }
+            return false;
         }
-        opaque
+        facts.item_macros.iter().all(|path| {
+            let mut segments: Vec<&str> = path.split("::").map(str::trim).collect();
+            segments.pop() == Some(NAME)
+                && match segments.as_slice() {
+                    [] => true,
+                    [root] => env.root_owns_macro(NAME, root),
+                    _ => false,
+                }
+        })
     }
 
     /// Every Rust `use m::*;` - private ones too - as `(file, the module file m
@@ -3504,6 +3655,10 @@ impl Resolver {
         use super::rust_site_scope::{rust_crate_key_in, CrateMacros, NO_MANIFEST};
         use devmap_extract::model::RUST_MACRO_FACTS_VERSION;
         const ROOTS: &[&str] = &["std", "core", "alloc", "log", "tracing", "anyhow", "eyre"];
+        // The roots whose crate exports, under the crate's own name, a macro
+        // and no module, type or value: `anyhow::anyhow!`, `eyre::eyre!`,
+        // `log::log!`. (`alloc::alloc` is a module, so it is not one of them.)
+        const ROOT_NAMED_MACROS: &[&str] = &["anyhow", "eyre", "log"];
         let rust_files = || {
             extractions
                 .iter()
@@ -3520,6 +3675,9 @@ impl Resolver {
             .map(String::as_str)
             .collect();
         let mut crates: BTreeMap<String, CrateMacros> = BTreeMap::new();
+        let mut own_macro_imports: Vec<(String, String)> = Vec::new();
+        // `(crate, name)` of a `macro_rules!` with a definition that is not inert.
+        let mut emitting: BTreeSet<(String, String)> = BTreeSet::new();
         for ext in rust_files() {
             let key = rust_crate_key_in(&self.rust_manifest_crates, &ext.file_path);
             let env = crates.entry(key.clone()).or_insert_with(|| CrateMacros {
@@ -3544,6 +3702,21 @@ impl Resolver {
                 continue;
             };
             env.defined.extend(facts.defined.iter().cloned());
+            // Inert only while every file that defines the name says so.
+            for name in &facts.defined {
+                match facts.inert.iter().find(|inert| &inert.name == name) {
+                    Some(inert) if !emitting.contains(&(key.clone(), name.clone())) => {
+                        env.inert
+                            .entry(name.clone())
+                            .or_default()
+                            .extend(inert.invokes.iter().cloned());
+                    }
+                    _ => {
+                        emitting.insert((key.clone(), name.clone()));
+                        env.inert.remove(name);
+                    }
+                }
+            }
             env.macro_use |= facts.macro_use;
             env.no_std |= facts.no_std;
             env.no_implicit_prelude |= facts.no_implicit_prelude;
@@ -3581,10 +3754,9 @@ impl Resolver {
             // What the crate exports by name: every exported item too, which
             // covers a `#[proc_macro]` function. A file the parser could not read
             // whole may hold more.
-            env.parse_gaps |= !matches!(
-                ext.parse_outcome,
-                devmap_extract::model::ParseOutcome::Clean
-            );
+            if !matches!(ext.parse_outcome, ParseOutcome::Clean) {
+                env.parse_gaps.insert(ext.file_path.clone());
+            }
             for symbol in ext.symbols.iter().filter(|symbol| symbol.is_exported) {
                 env.exported_names.insert(symbol.name.clone());
             }
@@ -3621,13 +3793,46 @@ impl Resolver {
                 imp.alias.as_deref() != Some(".")
                     && rust_mod_declaration_name(&imp.raw_import).is_none()
             }) {
-                for local in Self::rust_import_locals(imp) {
+                for (i, imported) in Self::rust_import_pairs(imp) {
+                    let local = Self::rust_import_local_name(imp, i, &imported);
                     if ROOTS.contains(&local.as_str()) {
-                        env.shadowed_roots.insert(local.clone());
+                        // `use anyhow::anyhow;` binds the crate's macro of its
+                        // own name and nothing in the type namespace, so the
+                        // root still stands for the crate. Whether the path
+                        // really starts at that crate needs every `extern
+                        // crate` item of the crate, so it is settled below.
+                        if imported == local
+                            && imp.module_specifier == local
+                            && ROOT_NAMED_MACROS.contains(&local.as_str())
+                        {
+                            own_macro_imports.push((key.clone(), local.clone()));
+                        } else {
+                            env.shadowed_roots.insert(local.clone());
+                        }
+                    }
+                    if !(imp.module_specifier == "crate" && imported == local) {
+                        env.use_bound.insert(local.clone());
                     }
                     // Whether the `use` is public is not told apart here; a
                     // name any `use` binds counts as one the crate may export.
                     env.exported_names.insert(local);
+                }
+            }
+        }
+        // A `use root::root;` leaves the root alone only where the root is, by
+        // every reading of the crate's manifest and `extern crate` items, the
+        // crate that owns a macro of its own name. Anything else may be a module
+        // or a crate re-exported under that name.
+        own_macro_imports.sort();
+        own_macro_imports.dedup();
+        for (key, root) in own_macro_imports {
+            if let Some(env) = crates.get_mut(&key) {
+                let is_owner = env
+                    .root_packages(&root)
+                    .iter()
+                    .all(|package| package.as_deref() == Some(root.as_str()));
+                if !is_owner {
+                    env.shadowed_roots.insert(root);
                 }
             }
         }
@@ -3678,14 +3883,6 @@ impl Resolver {
             };
         }
         imp.imported_names.iter().cloned().enumerate().collect()
-    }
-
-    /// The names `imp` binds in the importing module.
-    fn rust_import_locals(imp: &devmap_extract::model::ExtractedImport) -> Vec<String> {
-        Self::rust_import_pairs(imp)
-            .into_iter()
-            .map(|(i, imported)| Self::rust_import_local_name(imp, i, &imported))
-            .collect()
     }
 
     /// The name the `i`-th imported name of `imp` is bound to in the importing
@@ -3821,7 +4018,12 @@ impl Resolver {
                 }
             }
             // Present, but from a declaration this walk does not name.
-            for name in scope.exports().iter().chain(scope.imported_names()) {
+            for name in scope
+                .exports()
+                .iter()
+                .chain(scope.imported_names())
+                .chain(scope.root_macro_statics())
+            {
                 names.insert(name.clone(), None);
             }
             pending.extend(

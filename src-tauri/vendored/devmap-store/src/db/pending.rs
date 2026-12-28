@@ -414,7 +414,13 @@ impl Store {
             return Ok(());
         }
         let root = Self::normalized_repo_root(root)?;
-        let mut conn = match Self::open_owner_peek(&resolved) {
+        Self::peek_a_still_file(&resolved, || {
+            Self::refuse_a_live_foreign_owner_of(&resolved, &root)
+        })
+    }
+
+    fn refuse_a_live_foreign_owner_of(resolved: &Path, root: &str) -> Result<()> {
+        let mut conn = match Self::open_owner_peek(resolved) {
             Ok(conn) => conn,
             Err(error) if Self::sqlite_error_is_corrupt(&error) => return Err(error),
             Err(_) => return Ok(()),
@@ -430,7 +436,7 @@ impl Store {
         let stamped = match version(&conn) {
             Ok(stamped) => stamped,
             Err(error) if Self::directory_refused_the_wal(&error) => {
-                conn = Self::open_immutable(&resolved)?;
+                conn = Self::open_immutable(resolved)?;
                 version(&conn)?
             }
             Err(error) if Self::sqlite_error_is_corrupt(&error) => return Err(error),
@@ -443,8 +449,8 @@ impl Store {
             return Ok(());
         };
         let owner = Self::stored_repo_root(&conn, owner_schema)?;
-        match Self::classify_owner(owner, &root)? {
-            RepoRootOwner::Live(owner) => Err(Self::live_owner_refusal(&owner, &root)),
+        match Self::classify_owner(owner, root)? {
+            RepoRootOwner::Live(owner) => Err(Self::live_owner_refusal(&owner, root)),
             RepoRootOwner::Unbound | RepoRootOwner::Same | RepoRootOwner::Gone(_) => Ok(()),
         }
     }

@@ -17,7 +17,7 @@ import { UNTRUSTED_GITHUB_BEGIN, UNTRUSTED_GITHUB_END, utf8Length } from "./untr
 const check = { name: "build", workflow_name: "CI" };
 const context = { check, pr: { number: 7, title: "Search" }, branch: "feat/search", headOid: "c".repeat(40) };
 const thread = (body: string, resolved = false): PullRequestReviewThread => ({
-  id: "T1", path: "src/a.ts", line: 3, original_line: 3, start_line: null, diff_side: "RIGHT", is_resolved: resolved, is_outdated: false,
+  id: "T1", path: "src/a.ts", line: 3, original_line: 3, start_line: null, diff_side: "RIGHT", is_resolved: resolved, is_outdated: false, resolved_by: "", diff_hunk: "",
   comments: [{ id: "C1", author: "grace", body, body_truncated: false, path: "src/a.ts", line: 3, created_at: "", url: "" }],
   comments_truncated: false,
 });

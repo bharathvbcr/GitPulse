@@ -7,13 +7,18 @@
 
 use crate::evidence::EvidencePack;
 use crate::model::{
-    AffectedTestsReport, BlastRadius, CloneReport, ExploreReport, IndexState, LayeredImpact,
-    LiteralReport, Neighbors, RecoveryAction, Response, SkeletonReport, SourceFreshness,
+    AffectedTestsReport, BlastRadius, CloneReport, CompletenessReport, ExploreReport, IndexState,
+    LayeredImpact, LiteralReport, Neighbors, NeighborsReport, RecoveryAction, Response,
+    SkeletonReport, SourceFreshness,
 };
 
 pub(super) trait StoreVerdict {
     fn stamp(&mut self, verdict: &SourceFreshness);
     fn stamp_index_health(&mut self, state: IndexState, recovery: Option<&RecoveryAction>);
+}
+
+fn stamp_completeness(report: &mut impl CompletenessReport, verdict: &SourceFreshness) {
+    report.completeness_mut().source_freshness = verdict.clone();
 }
 
 fn apply_health(
@@ -117,6 +122,7 @@ impl StoreVerdict for ExploreReport {
 
 impl StoreVerdict for AffectedTestsReport {
     fn stamp(&mut self, verdict: &SourceFreshness) {
+        stamp_completeness(self, verdict);
         self.tests.stamp(verdict);
         self.blast_radius.stamp(verdict);
     }
@@ -151,6 +157,7 @@ impl StoreVerdict for CloneReport {
 
 impl StoreVerdict for crate::model::BloatReport {
     fn stamp(&mut self, verdict: &SourceFreshness) {
+        stamp_completeness(self, verdict);
         self.oversized_symbols.stamp(verdict);
         self.god_files.stamp(verdict);
     }
@@ -169,6 +176,7 @@ impl StoreVerdict for crate::model::BloatReport {
 
 impl StoreVerdict for crate::model::GraphIntelReport {
     fn stamp(&mut self, verdict: &SourceFreshness) {
+        stamp_completeness(self, verdict);
         self.god_nodes.stamp(verdict);
         self.circular_imports.stamp(verdict);
         self.hotspots.stamp(verdict);
@@ -249,6 +257,7 @@ impl StoreVerdict for EvidencePack {
 
 impl StoreVerdict for crate::model::PreviewReport {
     fn stamp(&mut self, verdict: &SourceFreshness) {
+        stamp_completeness(self, verdict);
         self.broken_callers.stamp(verdict);
     }
 
@@ -280,7 +289,7 @@ impl StoreVerdict for crate::architecture::ArchitectureReport {
 
 impl StoreVerdict for crate::model::DiagnosticsReport {
     fn stamp(&mut self, verdict: &SourceFreshness) {
-        self.source_freshness = verdict.clone();
+        stamp_completeness(self, verdict);
         self.dead.stamp(verdict);
         self.clones.stamp(verdict);
     }
@@ -345,5 +354,52 @@ impl StoreVerdict for crate::merge_queue::MergeQueuePlanReport {
         if !self.index_state.is_ready() {
             self.verified = false;
         }
+    }
+}
+
+impl StoreVerdict for NeighborsReport {
+    fn stamp(&mut self, verdict: &SourceFreshness) {
+        stamp_completeness(self, verdict);
+        self.neighbors.stamp(verdict);
+    }
+
+    fn stamp_index_health(&mut self, state: IndexState, recovery: Option<&RecoveryAction>) {
+        apply_health(
+            &mut self.index_state,
+            &mut self.recovery_action,
+            state,
+            recovery,
+        );
+        self.neighbors.stamp_index_health(state, recovery);
+    }
+}
+
+impl StoreVerdict for crate::arch_check::ArchCheckReport {
+    fn stamp(&mut self, verdict: &SourceFreshness) {
+        stamp_completeness(self, verdict);
+    }
+
+    fn stamp_index_health(&mut self, state: IndexState, recovery: Option<&RecoveryAction>) {
+        apply_health(
+            &mut self.index_state,
+            &mut self.recovery_action,
+            state,
+            recovery,
+        );
+    }
+}
+
+impl StoreVerdict for crate::diff_check::DiffCheckReport {
+    fn stamp(&mut self, verdict: &SourceFreshness) {
+        stamp_completeness(self, verdict);
+    }
+
+    fn stamp_index_health(&mut self, state: IndexState, recovery: Option<&RecoveryAction>) {
+        apply_health(
+            &mut self.index_state,
+            &mut self.recovery_action,
+            state,
+            recovery,
+        );
     }
 }

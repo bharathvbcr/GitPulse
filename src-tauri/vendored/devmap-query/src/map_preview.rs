@@ -1189,8 +1189,7 @@ mod tests {
 
     #[test]
     fn write_map_preview_reports_a_missing_map_rather_than_rendering_nothing() {
-        let dir = std::env::temp_dir().join(format!("devmap-preview-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
+        let dir = crate::testdir::create("map-preview");
         let missing = dir.join("absent.json");
         let out = dir.join("map.html");
         let err = write_map_preview(&missing, &out).unwrap_err().to_string();

@@ -1,0 +1,38 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
+import { render } from "svelte/server";
+import { describe, expect, it } from "vitest";
+import ReviewThreadCard from "./ReviewThreadCard.svelte";
+import type { PullRequestReviewComment, PullRequestReviewThread } from "../../github/types";
+
+const comment: PullRequestReviewComment = {
+  id: "c1", author: "ada", body: "Why?", body_truncated: false, path: "a.rs", line: 1,
+  created_at: "2026-01-01T00:00:00Z", url: "https://github.com/o/r/pull/7#discussion_r1",
+};
+const thread: PullRequestReviewThread = {
+  id: "t1", path: "a.rs", line: 1, original_line: 1, start_line: null, diff_side: "RIGHT",
+  is_resolved: false, is_outdated: false, resolved_by: "", diff_hunk: "", comments: [comment], comments_truncated: false,
+};
+const html = (more: Partial<PullRequestReviewThread>) => render(ReviewThreadCard, { props: { thread: { ...thread, ...more } } }).body;
+
+describe("ReviewThreadCard", () => {
+  it("says how much of a long thread it shows, and offers the rest on GitHub", () => {
+    const long = html({ comments_truncated: true });
+    expect(long).toContain("Only the first 1 comments are shown.");
+    expect(long).toContain("Read the rest on GitHub");
+    expect(html({})).not.toContain("Only the first");
+  });
+
+  it("says so when a thread's comments did not come", () => {
+    expect(html({ comments: [] })).toContain("The comments in this thread");
+  });
+
+  it("spells out characters that would reorder or hide a file's path", () => {
+    const shown = render(ReviewThreadCard, {
+      props: { thread: { ...thread, path: "src/\u202Egnp.exe\u0007" }, showLocation: true },
+    }).body;
+    expect(shown).toContain("src/\\u202egnp.exe\\u0007:1");
+    expect(shown).not.toContain("\u202E");
+  });
+});

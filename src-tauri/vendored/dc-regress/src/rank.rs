@@ -196,6 +196,117 @@ pub fn rank(inputs: Vec<RankInputs>) -> Vec<Suspect> {
     suspects
 }
 
+/// Symptom-file `git blame` recency signal for a commit in the window.
+///
+/// Used by [`rank_fused`] under `DEVMAP_EXP_SUSPECTS_FUSION=1` to combine
+/// static dependency-cone evidence with file-level blame recency when the
+/// static cone is small, ambiguous, or yields zero blamed commits.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BlameRecencyInput {
+    pub commit: String,
+    pub author: String,
+    pub author_time: i64,
+    pub lines: u32,
+}
+
+/// RRF denominator offset for deterministic integer rank fusion.
+const FUSION_RRF_K: u64 = 4;
+/// Graph-evidence RRF weight (outweighs file-level blame recency at equal rank).
+const FUSION_GRAPH_WEIGHT: u64 = 1_500_000;
+/// Symptom-file blame-recency RRF weight.
+const FUSION_BLAME_WEIGHT: u64 = 1_000_000;
+/// Integer bonus for commits with proven body changes in the dependency cone.
+const FUSION_BODY_CHANGED_BONUS: u64 = 150_000;
+/// Integer demotion for commits whose cone touches are pure moves/reformats.
+const FUSION_MOVED_ONLY_PENALTY: u64 = 250_000;
+
+/// Deterministic integer rank-fusion pass combining graph cone distance,
+/// body-change evidence, and symptom-file `git blame` recency.
+///
+/// Every weight uses saturating `u64` integer arithmetic with total tie-breaking
+/// so repeated runs over identical inputs produce identical rankings.
+pub fn rank_fused(
+    graph_inputs: Vec<RankInputs>,
+    blame_recency: Vec<BlameRecencyInput>,
+) -> Vec<Suspect> {
+    use std::collections::BTreeMap;
+
+    let graph_ranked = rank(graph_inputs);
+
+    // Deduplicate and deterministically order blame recency inputs:
+    // most recent author_time first, then lines touched descending, then commit ASC.
+    let mut blame_dedup: BTreeMap<String, BlameRecencyInput> = BTreeMap::new();
+    for item in blame_recency {
+        blame_dedup
+            .entry(item.commit.clone())
+            .and_modify(|held| {
+                if item.author_time > held.author_time {
+                    held.author_time = item.author_time;
+                    held.author = item.author.clone();
+                }
+                held.lines = held.lines.saturating_add(item.lines);
+            })
+            .or_insert(item);
+    }
+    let mut blame_sorted: Vec<BlameRecencyInput> = blame_dedup.into_values().collect();
+    blame_sorted.sort_by(|a, b| {
+        b.author_time
+            .cmp(&a.author_time)
+            .then(b.lines.cmp(&a.lines))
+            .then(a.commit.cmp(&b.commit))
+    });
+
+    let mut combined: BTreeMap<String, Suspect> = BTreeMap::new();
+    for (idx, mut suspect) in graph_ranked.into_iter().enumerate() {
+        let graph_rank = (idx as u64).saturating_add(1);
+        let mut fused = FUSION_GRAPH_WEIGHT / FUSION_RRF_K.saturating_add(graph_rank);
+        match suspect.evidence {
+            EvidenceClass::BodyChanged => {
+                fused = fused.saturating_add(FUSION_BODY_CHANGED_BONUS);
+            }
+            EvidenceClass::MovedOnly => {
+                fused = fused.saturating_sub(FUSION_MOVED_ONLY_PENALTY);
+            }
+            EvidenceClass::Unknown => {}
+        }
+        suspect.score = fused;
+        combined.insert(suspect.commit.clone(), suspect);
+    }
+
+    for (idx, blame) in blame_sorted.into_iter().enumerate() {
+        let blame_rank = (idx as u64).saturating_add(1);
+        let blame_score = FUSION_BLAME_WEIGHT / FUSION_RRF_K.saturating_add(blame_rank);
+        combined
+            .entry(blame.commit.clone())
+            .and_modify(|existing| {
+                existing.score = existing.score.saturating_add(blame_score);
+                if blame.author_time > existing.author_time {
+                    existing.author_time = blame.author_time;
+                }
+            })
+            .or_insert_with(|| Suspect {
+                commit: blame.commit,
+                author: blame.author,
+                author_time: blame.author_time,
+                evidence: EvidenceClass::Unknown,
+                score: blame_score,
+                nearest_distance: u32::MAX,
+                touched: Vec::new(),
+            });
+    }
+
+    let mut suspects: Vec<Suspect> = combined.into_values().collect();
+    suspects.sort_by(|a, b| {
+        b.score
+            .cmp(&a.score)
+            .then(b.evidence.cmp(&a.evidence))
+            .then(a.nearest_distance.cmp(&b.nearest_distance))
+            .then(b.author_time.cmp(&a.author_time))
+            .then(a.commit.cmp(&b.commit))
+    });
+    suspects
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -416,5 +527,76 @@ mod tests {
             .map(|t| t.qualified_name.as_str())
             .collect();
         assert_eq!(order, vec!["near", "mid", "far"]);
+    }
+
+    #[test]
+    fn rank_fused_falls_back_to_blame_recency_when_graph_cone_has_no_blamed_commits() {
+        let blame = vec![
+            BlameRecencyInput {
+                commit: "older".to_string(),
+                author: "ada".to_string(),
+                author_time: 100,
+                lines: 10,
+            },
+            BlameRecencyInput {
+                commit: "newest".to_string(),
+                author: "bob".to_string(),
+                author_time: 300,
+                lines: 2,
+            },
+            BlameRecencyInput {
+                commit: "middle".to_string(),
+                author: "carol".to_string(),
+                author_time: 200,
+                lines: 5,
+            },
+        ];
+        let ranked = rank_fused(Vec::new(), blame);
+        let commits: Vec<&str> = ranked.iter().map(|s| s.commit.as_str()).collect();
+        assert_eq!(commits, vec!["newest", "middle", "older"]);
+    }
+
+    #[test]
+    fn rank_fused_combines_graph_evidence_and_blame_recency_deterministically() {
+        let graph = vec![
+            input("graph_and_blame", 200, vec![touch("a", 0, 5, Some(true))]),
+            input("graph_only", 100, vec![touch("b", 1, 5, Some(true))]),
+            input("reformat_only", 300, vec![touch("c", 0, 50, Some(false))]),
+        ];
+        let blame = vec![
+            BlameRecencyInput {
+                commit: "blame_only_recent".to_string(),
+                author: "dan".to_string(),
+                author_time: 400,
+                lines: 3,
+            },
+            BlameRecencyInput {
+                commit: "graph_and_blame".to_string(),
+                author: "ada".to_string(),
+                author_time: 200,
+                lines: 5,
+            },
+        ];
+        let first = rank_fused(graph.clone(), blame.clone());
+        let mut graph_rev = graph;
+        graph_rev.reverse();
+        let mut blame_rev = blame;
+        blame_rev.reverse();
+        let second = rank_fused(graph_rev, blame_rev);
+        assert_eq!(first, second, "integer rank fusion must be deterministic");
+        assert_eq!(first[0].commit, "graph_and_blame");
+        assert!(
+            first.iter().any(|s| s.commit == "blame_only_recent"),
+            "symptom-file blame recency commit must be surfaced"
+        );
+        let reformat_pos = first
+            .iter()
+            .position(|s| s.commit == "reformat_only")
+            .unwrap();
+        let graph_only_pos = first.iter().position(|s| s.commit == "graph_only").unwrap();
+        assert!(
+            graph_only_pos < reformat_pos,
+            "body-changed graph suspect must outrank moved-only reformat"
+        );
     }
 }

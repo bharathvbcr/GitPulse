@@ -17,6 +17,78 @@
 use devmap_extract::model::{Extraction, SymbolKind, SHINGLE_SKETCH_LEN};
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
+use std::hash::{BuildHasher, Hasher, RandomState};
+use std::sync::OnceLock;
+
+/// Maps from signatures and candidate places. Grouping looks up a dozen of
+/// these for each candidate, and with the standard hasher that is most of what
+/// a clone query does.
+type SignatureMap<K, V> = HashMap<K, V, SignatureState>;
+type SignatureSet<K> = HashSet<K, SignatureState>;
+
+/// Hashes integers by folded multiplication, under a key drawn once a process
+/// so that source text cannot be written to collide.
+#[derive(Debug, Clone, Copy)]
+struct SignatureState([u64; 2]);
+
+impl Default for SignatureState {
+    fn default() -> Self {
+        static KEY: OnceLock<[u64; 2]> = OnceLock::new();
+        Self(*KEY.get_or_init(|| {
+            let random = RandomState::new();
+            // Odd, so that multiplying by it loses nothing.
+            [random.hash_one(0u8), random.hash_one(1u8) | 1]
+        }))
+    }
+}
+
+impl BuildHasher for SignatureState {
+    type Hasher = SignatureHasher;
+
+    fn build_hasher(&self) -> SignatureHasher {
+        SignatureHasher {
+            state: self.0[0],
+            key: self.0[1],
+        }
+    }
+}
+
+struct SignatureHasher {
+    state: u64,
+    key: u64,
+}
+
+impl Hasher for SignatureHasher {
+    fn write(&mut self, bytes: &[u8]) {
+        for chunk in bytes.chunks(8) {
+            let mut word = [0u8; 8];
+            word[..chunk.len()].copy_from_slice(chunk);
+            self.write_u64(u64::from_le_bytes(word));
+        }
+        self.write_u64(bytes.len() as u64);
+    }
+
+    #[inline]
+    fn write_u8(&mut self, value: u8) {
+        self.write_u64(u64::from(value));
+    }
+
+    #[inline]
+    fn write_usize(&mut self, value: usize) {
+        self.write_u64(value as u64);
+    }
+
+    #[inline]
+    fn write_u64(&mut self, value: u64) {
+        let product = u128::from(self.state ^ value) * u128::from(self.key);
+        self.state = (product as u64 ^ (product >> 64) as u64).wrapping_add(self.key);
+    }
+
+    #[inline]
+    fn finish(&self) -> u64 {
+        self.state
+    }
+}
 
 /// Members listed per group.
 ///
@@ -429,8 +501,8 @@ pub fn group_clones_with_options(
     unsigned_symbols: usize,
     options: CloneGroupOptions<'_>,
 ) -> CloneSummary {
-    let mut by_exact: HashMap<(bool, u64), Vec<usize>> = HashMap::new();
-    let mut by_structural: HashMap<(bool, u64), Vec<usize>> = HashMap::new();
+    let mut by_exact: SignatureMap<(bool, u64), Vec<usize>> = SignatureMap::default();
+    let mut by_structural: SignatureMap<(bool, u64), Vec<usize>> = SignatureMap::default();
     for (index, candidate) in candidates.iter().enumerate() {
         by_exact
             .entry((candidate.is_block, candidate.exact))
@@ -473,7 +545,7 @@ pub fn group_clones_with_options(
         let distinct_exact = members
             .iter()
             .map(|&index| candidates[index].exact)
-            .collect::<HashSet<_>>()
+            .collect::<SignatureSet<_>>()
             .len();
         if distinct_exact < 2 {
             continue;
@@ -499,7 +571,7 @@ pub fn group_clones_with_options(
 
     if options.include_near {
         let min_sim = options.min_similarity.clamp(0.0, 1.0);
-        let mut buckets: HashMap<(bool, usize, u64), Vec<usize>> = HashMap::new();
+        let mut buckets: SignatureMap<(bool, usize, u64), Vec<usize>> = SignatureMap::default();
         for (idx, candidate) in candidates.iter().enumerate() {
             if !structurally_comparable(candidate.kind) {
                 continue;
@@ -522,9 +594,9 @@ pub fn group_clones_with_options(
             }
         }
 
-        let mut checked_pairs: HashSet<(usize, usize)> = HashSet::new();
-        let mut adj: HashMap<usize, Vec<(usize, f32)>> = HashMap::new();
-        let mut lsh_affected_set: HashSet<usize> = HashSet::new();
+        let mut similar_pairs: SignatureSet<(usize, usize)> = SignatureSet::default();
+        let mut adj: SignatureMap<usize, Vec<(usize, f32)>> = SignatureMap::default();
+        let mut lsh_affected_set: SignatureSet<usize> = SignatureSet::default();
 
         for indices in buckets.values() {
             if indices.len() < 2 {
@@ -540,9 +612,6 @@ pub fn group_clones_with_options(
                     let i = indices[a_pos];
                     let j = indices[b_pos];
                     let pair = if i < j { (i, j) } else { (j, i) };
-                    if !checked_pairs.insert(pair) {
-                        continue;
-                    }
                     let ca = &candidates[pair.0];
                     let cb = &candidates[pair.1];
                     if ca.is_block != cb.is_block || spans_overlap(ca, cb) {
@@ -552,7 +621,9 @@ pub fn group_clones_with_options(
                         continue;
                     };
                     let sim = sketch_jaccard(sa, sb);
-                    if sim >= min_sim {
+                    // Comparing again costs less than a look into a set of
+                    // every pair compared.
+                    if sim >= min_sim && similar_pairs.insert(pair) {
                         adj.entry(pair.0).or_default().push((pair.1, sim));
                         adj.entry(pair.1).or_default().push((pair.0, sim));
                     }
@@ -649,9 +720,9 @@ pub fn group_clones_with_options(
             members.dedup();
             // Do not re-report a group that is already completely covered by
             // a single Exact or Structural hash.
-            let distinct_exact: HashSet<u64> =
+            let distinct_exact: SignatureSet<u64> =
                 members.iter().map(|&idx| candidates[idx].exact).collect();
-            let distinct_structural: HashSet<u64> = members
+            let distinct_structural: SignatureSet<u64> = members
                 .iter()
                 .map(|&idx| candidates[idx].structural)
                 .collect();
@@ -779,12 +850,9 @@ pub fn group_clones_with_options(
 pub fn clone_signatures_under(
     candidates: &[CloneCandidate],
     under: &str,
-) -> (
-    std::collections::HashSet<u64>,
-    std::collections::HashSet<u64>,
-) {
-    let mut exact = std::collections::HashSet::new();
-    let mut structural = std::collections::HashSet::new();
+) -> (HashSet<u64>, HashSet<u64>) {
+    let mut exact = HashSet::new();
+    let mut structural = HashSet::new();
     for candidate in candidates
         .iter()
         .filter(|candidate| path_is_under(&candidate.file_path, under))
@@ -899,12 +967,12 @@ fn lsh_band_hash(sketch: &[u32; SHINGLE_SKETCH_LEN], band: usize) -> u64 {
 #[derive(Debug, Default)]
 pub struct CloneSignatureFilter {
     include_near: bool,
-    seen_exact: HashSet<(bool, u64)>,
-    dup_exact: HashSet<(bool, u64)>,
-    seen_structural: HashSet<(bool, u64)>,
-    dup_structural: HashSet<(bool, u64)>,
-    seen_lsh: HashSet<(bool, u8, u64)>,
-    dup_lsh: HashSet<(bool, u8, u64)>,
+    seen_exact: SignatureSet<(bool, u64)>,
+    dup_exact: SignatureSet<(bool, u64)>,
+    seen_structural: SignatureSet<(bool, u64)>,
+    dup_structural: SignatureSet<(bool, u64)>,
+    seen_lsh: SignatureSet<(bool, u8, u64)>,
+    dup_lsh: SignatureSet<(bool, u8, u64)>,
 }
 
 impl CloneSignatureFilter {
@@ -967,9 +1035,9 @@ impl CloneSignatureFilter {
     /// Release the first-seen sets once all repositories have been observed,
     /// retaining only duplicated (`count >= 2`) signature keys.
     pub fn finish_counting(mut self) -> Self {
-        self.seen_exact = HashSet::new();
-        self.seen_structural = HashSet::new();
-        self.seen_lsh = HashSet::new();
+        self.seen_exact = SignatureSet::default();
+        self.seen_structural = SignatureSet::default();
+        self.seen_lsh = SignatureSet::default();
         self
     }
 
@@ -1007,10 +1075,10 @@ pub struct StreamingCloneAggregator {
     max_lsh_comparisons_per_shard: usize,
     filter: Option<CloneSignatureFilter>,
     retained: Vec<CloneCandidate>,
-    by_exact: HashMap<(bool, u64), Vec<usize>>,
-    by_structural: HashMap<(bool, u64), Vec<usize>>,
+    by_exact: SignatureMap<(bool, u64), Vec<usize>>,
+    by_structural: SignatureMap<(bool, u64), Vec<usize>>,
     /// Sharded LSH buckets keyed by `(is_block, band) -> (band_hash -> candidate indices)`.
-    lsh_shards: HashMap<(bool, usize), HashMap<u64, Vec<usize>>>,
+    lsh_shards: SignatureMap<(bool, usize), SignatureMap<u64, Vec<usize>>>,
     signed_symbols: usize,
     unsigned_symbols: usize,
     pruned_singleton_candidates: usize,
@@ -1025,9 +1093,9 @@ impl StreamingCloneAggregator {
             max_lsh_comparisons_per_shard: MAX_LSH_COMPARISONS_PER_SHARD,
             filter,
             retained: Vec::new(),
-            by_exact: HashMap::new(),
-            by_structural: HashMap::new(),
-            lsh_shards: HashMap::new(),
+            by_exact: SignatureMap::default(),
+            by_structural: SignatureMap::default(),
+            lsh_shards: SignatureMap::default(),
             signed_symbols: 0,
             unsigned_symbols: 0,
             pruned_singleton_candidates: 0,
@@ -1187,7 +1255,7 @@ impl StreamingCloneAggregator {
             let distinct_exact = members
                 .iter()
                 .map(|&index| candidates[index].exact)
-                .collect::<HashSet<_>>()
+                .collect::<SignatureSet<_>>()
                 .len();
             if distinct_exact < 2 {
                 continue;
@@ -1213,9 +1281,9 @@ impl StreamingCloneAggregator {
 
         if self.include_near && !self.lsh_shards.is_empty() {
             let min_sim = self.min_similarity.clamp(0.0, 1.0);
-            let mut checked_pairs: HashSet<(usize, usize)> = HashSet::new();
-            let mut adj: HashMap<usize, Vec<(usize, f32)>> = HashMap::new();
-            let mut lsh_affected_set: HashSet<usize> = HashSet::new();
+            let mut similar_pairs: SignatureSet<(usize, usize)> = SignatureSet::default();
+            let mut adj: SignatureMap<usize, Vec<(usize, f32)>> = SignatureMap::default();
+            let mut lsh_affected_set: SignatureSet<usize> = SignatureSet::default();
 
             // Deterministic shard order: `(is_block, band)`.
             let mut shard_keys: Vec<(bool, usize)> = self.lsh_shards.keys().copied().collect();
@@ -1254,9 +1322,6 @@ impl StreamingCloneAggregator {
                             let i = indices[a_pos];
                             let j = indices[b_pos];
                             let pair = if i < j { (i, j) } else { (j, i) };
-                            if !checked_pairs.insert(pair) {
-                                continue;
-                            }
                             let ca = &candidates[pair.0];
                             let cb = &candidates[pair.1];
                             if ca.is_block != cb.is_block || spans_overlap(ca, cb) {
@@ -1267,7 +1332,9 @@ impl StreamingCloneAggregator {
                                 continue;
                             };
                             let sim = sketch_jaccard(sa, sb);
-                            if sim >= min_sim {
+                            // Comparing again costs less than a look into a set of
+                            // every pair compared.
+                            if sim >= min_sim && similar_pairs.insert(pair) {
                                 adj.entry(pair.0).or_default().push((pair.1, sim));
                                 adj.entry(pair.1).or_default().push((pair.0, sim));
                             }
@@ -1357,9 +1424,9 @@ impl StreamingCloneAggregator {
                 }
                 members.sort_unstable();
                 members.dedup();
-                let distinct_exact: HashSet<u64> =
+                let distinct_exact: SignatureSet<u64> =
                     members.iter().map(|&idx| candidates[idx].exact).collect();
-                let distinct_structural: HashSet<u64> = members
+                let distinct_structural: SignatureSet<u64> = members
                     .iter()
                     .map(|&idx| candidates[idx].structural)
                     .collect();
@@ -1457,6 +1524,24 @@ impl StreamingCloneAggregator {
 mod ranking_regressions {
     use super::{group_clones, CloneCandidate, MAX_GROUP_MEMBERS};
     use devmap_extract::model::SymbolKind;
+
+    #[test]
+    fn signature_hashes_spread_over_the_bits_a_map_uses() {
+        // Small and regular keys, which are what candidate places are.
+        use std::hash::BuildHasher;
+        let state = super::SignatureState::default();
+        for bits in [0u32, 57] {
+            let mut buckets = vec![0usize; 128];
+            for place in 0..12_800usize {
+                let hash = state.hash_one((place % 7, place));
+                buckets[(hash >> bits) as usize & 127] += 1;
+            }
+            let most = buckets.iter().copied().max().unwrap();
+            assert!(most < 300, "a bucket of 100 on average holds {most}");
+        }
+        assert_eq!(state.hash_one((true, 5u64)), state.hash_one((true, 5u64)));
+        assert_ne!(state.hash_one((true, 5u64)), state.hash_one((false, 5u64)));
+    }
 
     // R4/R7: rank the population before applying the member sample cap.
     #[test]

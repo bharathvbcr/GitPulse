@@ -50,14 +50,40 @@ impl SeedMethod {
     }
 }
 
+/// Canonical SQLite database filename for a DevMap store.
+pub const STORE_FILE_NAME: &str = "devmap.sqlite";
+
 /// The sidecars that follow a store: its CSR graph, the artifact stamp the
-/// manifest writes beside it, and the FTS5 integrity watermark metadata token.
-/// Each describes the one store it sits beside.
-pub const STORE_SIDECARS: [&str; 3] = [".csr", ".artifacts.json", ".fts-watermark"];
+/// manifest writes beside it, the FTS5 integrity watermark metadata token, and
+/// the identities its sources were hashed under. Each describes the one store
+/// it sits beside.
+pub const STORE_SIDECARS: [&str; 4] = [
+    ".csr",
+    ".artifacts.json",
+    ".fts-watermark",
+    crate::source_identities::SOURCE_IDENTITIES_SUFFIX,
+];
 
 /// The SQLite files that follow a store while it is open or after a crash.
 /// A left-over one is replayed into whatever store is next placed beside it.
 pub const SQLITE_SIDECARS: [&str; 3] = ["-wal", "-shm", "-journal"];
+
+/// Return the canonical flat relative filenames required for a local warm-start
+/// snapshot of a DevMap store (`devmap.sqlite`, SQLite sidecars, store
+/// sidecars, and the local resolver snapshot sidecar).
+///
+/// This is the single source of truth shared with `devmap --json status` so
+/// external snapshot caches (such as Go's `SnapshotCache`) automatically pick
+/// up added or renamed store sidecars without duplicating filename allowlists.
+pub fn snapshot_files() -> Vec<String> {
+    let mut files = Vec::with_capacity(2 + SQLITE_SIDECARS.len() + STORE_SIDECARS.len());
+    files.push(STORE_FILE_NAME.to_string());
+    for suffix in SQLITE_SIDECARS.into_iter().chain(STORE_SIDECARS) {
+        files.push(format!("{STORE_FILE_NAME}{suffix}"));
+    }
+    files.push(crate::RESOLVER_SNAPSHOT_SIDECAR_NAME.to_string());
+    files
+}
 
 /// `path` with `suffix` appended to its file name (`devmap.sqlite` + `-wal`).
 pub fn sidecar(path: &Path, suffix: &str) -> PathBuf {
@@ -891,157 +917,6 @@ pub fn verify_staged_integrity(staged: &Path) -> Result<()> {
     Ok(())
 }
 
-/// Scrub indexed string literals, docstrings, signatures, diagnostics, and
-/// raw extraction caches from a private staged snapshot before exporting a
-/// plaintext cache archive (C9).
-///
-/// Runs `PRAGMA secure_delete = ON`, deletes `payload_literals`,
-/// `generation_literals`, `extraction_cache`, and `extraction_cache_v4`, strips
-/// `literals` / `source_code` / `diagnostics` / symbol `docstring` & `signature`
-/// from every `file_payloads.extraction_json` document, and then executes
-/// `VACUUM INTO` a brand-new SQLite file so ZERO residual bytes survive in
-/// freed B-tree pages.
-pub fn strip_staged_literals(staged: &Path) -> Result<()> {
-    let vacuumed = sidecar(staged, ".vacuumed");
-    let _ = std::fs::remove_file(&vacuumed);
-    {
-        let mut conn = Connection::open(staged).with_context(|| {
-            format!(
-                "cannot open staged store {} to strip literals",
-                staged.display()
-            )
-        })?;
-        conn.set_db_config(rusqlite::config::DbConfig::SQLITE_DBCONFIG_DEFENSIVE, true)?;
-        conn.execute_batch("PRAGMA trusted_schema = OFF; PRAGMA secure_delete = ON;")?;
-        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        for table in [
-            "payload_literals",
-            "generation_literals",
-            "extraction_cache",
-            "extraction_cache_v4",
-        ] {
-            let exists: i64 = tx.query_row(
-                "SELECT COUNT(1) FROM sqlite_master WHERE type = 'table' AND name = ?1",
-                [table],
-                |row| row.get(0),
-            )?;
-            if exists > 0 {
-                tx.execute(&format!("DELETE FROM {table}"), [])?;
-            }
-        }
-
-        let has_file_payloads: i64 = tx.query_row(
-            "SELECT COUNT(1) FROM sqlite_master WHERE type = 'table' AND name = 'file_payloads'",
-            [],
-            |row| row.get(0),
-        )?;
-        if has_file_payloads > 0 {
-            let mut updates: Vec<(i64, Vec<u8>, Vec<u8>)> = Vec::new();
-            {
-                let mut stmt = tx.prepare(
-                    "SELECT payload_id, parse_outcome_json, engine_json, extraction_json FROM file_payloads",
-                )?;
-                let mut rows = stmt.query([])?;
-                while let Some(row) = rows.next()? {
-                    let payload_id: i64 = row.get(0)?;
-                    let parse_outcome_json: String = row.get(1)?;
-                    let engine_json: String = row.get(2)?;
-                    let json_cow = crate::payload_codec::decode_value(
-                        row.get_ref(3)?,
-                        "file_payloads.extraction_json",
-                    )?;
-                    let mut doc: serde_json::Value =
-                        serde_json::from_str(json_cow.as_ref()).with_context(|| {
-                            format!("failed to parse file_payloads row {payload_id} during literal scrub")
-                        })?;
-                    if let Some(obj) = doc.as_object_mut() {
-                        obj.remove("source_code");
-                        if let Some(lits) = obj.get_mut("literals") {
-                            *lits = serde_json::Value::Array(Vec::new());
-                        }
-                        if let Some(diags) = obj.get_mut("diagnostics") {
-                            *diags = serde_json::Value::Array(Vec::new());
-                        }
-                        if let Some(syms) = obj.get_mut("symbols").and_then(|v| v.as_array_mut()) {
-                            for sym in syms {
-                                if let Some(sobj) = sym.as_object_mut() {
-                                    sobj.remove("docstring");
-                                    sobj.remove("signature");
-                                }
-                            }
-                        }
-                        // Strip string-literal references emitted by entry_names.rs (`kind == "EntryName"`).
-                        if let Some(refs) = obj.get_mut("references").and_then(|v| v.as_array_mut())
-                        {
-                            refs.retain(|r| {
-                                r.get("kind").and_then(|k| k.as_str()) != Some("EntryName")
-                            });
-                        }
-                        // Strip literal prefixes from dynamic dispatch annotations.
-                        if let Some(dd) = obj
-                            .get_mut("dynamic_dispatch")
-                            .and_then(|v| v.as_array_mut())
-                        {
-                            for entry in dd {
-                                if let Some(dobj) = entry.as_object_mut() {
-                                    dobj.remove("name_prefix");
-                                }
-                            }
-                        }
-                    }
-                    let scrubbed_json = serde_json::to_string(&doc)?;
-                    let digest = crate::db::payload_digest(
-                        &parse_outcome_json,
-                        &engine_json,
-                        &scrubbed_json,
-                    )
-                    .to_vec();
-                    let compressed = crate::payload_codec::compress_document(&scrubbed_json)?;
-                    updates.push((payload_id, compressed, digest));
-                }
-            }
-            let mut upd = tx.prepare(
-                "UPDATE file_payloads SET extraction_json = ?1, payload_digest = ?2 WHERE payload_id = ?3",
-            )?;
-            for (payload_id, compressed, digest) in updates {
-                upd.execute(rusqlite::params![compressed, digest, payload_id])?;
-            }
-        }
-        let has_ask_fts: i64 = tx.query_row(
-            "SELECT COUNT(1) FROM sqlite_master WHERE type = 'table' AND name = 'ask_fts'",
-            [],
-            |row| row.get(0),
-        )?;
-        if has_ask_fts > 0 {
-            tx.execute(
-                "UPDATE ask_fts SET docstring = '' WHERE docstring <> ''",
-                [],
-            )?;
-            tx.execute("INSERT INTO ask_fts(ask_fts) VALUES('optimize')", [])?;
-        }
-        tx.commit()?;
-
-        let target = vacuumed
-            .to_str()
-            .context("vacuumed staged store path is not valid UTF-8")?;
-        conn.execute("VACUUM INTO ?1", [target])
-            .with_context(|| format!("VACUUM INTO {target} failed after literal scrubbing"))?;
-        conn.close().map_err(|(_, error)| error)?;
-    }
-
-    for suffix in SQLITE_SIDECARS {
-        let _ = std::fs::remove_file(sidecar(staged, suffix));
-    }
-    let _ = std::fs::remove_file(staged);
-    std::fs::rename(&vacuumed, staged).with_context(|| {
-        format!(
-            "failed to replace staged store {} with vacuumed copy",
-            staged.display()
-        )
-    })?;
-    Ok(())
-}
-
 /// Convert a staged database into a sidecar-free, read-only (`chmod 0444`)
 /// immutable base snapshot suitable for `?immutable=1` (`OQ1`).
 pub fn prepare_immutable_snapshot(staged: &Path) -> Result<()> {
@@ -1262,20 +1137,9 @@ pub fn csr_generation_of_open_file(file: &std::fs::File) -> Result<u64> {
 mod tests {
     use super::*;
     use crate::Store;
-    use std::sync::atomic::{AtomicU64, Ordering};
 
     fn temp_test_dir(tag: &str) -> PathBuf {
-        static NEXT: AtomicU64 = AtomicU64::new(1);
-        let id = NEXT.fetch_add(1, Ordering::Relaxed);
-        let dir = std::env::temp_dir().join(format!(
-            "devmap-seed-test-{}-{}-{}",
-            tag,
-            std::process::id(),
-            id
-        ));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).expect("create temp test dir");
-        dir
+        crate::testdir::create(&format!("seed-{tag}"))
     }
 
     #[test]
@@ -2128,5 +1992,42 @@ mod tests {
             "a failure is surfaced"
         );
         let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn snapshot_files_lists_canonical_flat_store_and_sidecar_names() {
+        let files = snapshot_files();
+        assert_eq!(files.first().map(String::as_str), Some(STORE_FILE_NAME));
+        assert!(
+            files
+                .iter()
+                .any(|f| f == crate::RESOLVER_SNAPSHOT_SIDECAR_NAME),
+            "snapshot_files must include {}: {files:?}",
+            crate::RESOLVER_SNAPSHOT_SIDECAR_NAME
+        );
+        for suffix in SQLITE_SIDECARS.into_iter().chain(STORE_SIDECARS) {
+            let expected = format!("{STORE_FILE_NAME}{suffix}");
+            assert!(
+                files.iter().any(|f| f == &expected),
+                "snapshot_files missing {expected}: {files:?}"
+            );
+        }
+        let unique: std::collections::BTreeSet<&str> = files.iter().map(String::as_str).collect();
+        assert_eq!(
+            unique.len(),
+            files.len(),
+            "snapshot_files has duplicates: {files:?}"
+        );
+        for name in &files {
+            assert!(
+                !name.is_empty()
+                    && name != "."
+                    && name != ".."
+                    && !name.contains('/')
+                    && !name.contains('\\')
+                    && !name.contains(".."),
+                "snapshot_files entry must be a flat filename, got {name:?}"
+            );
+        }
     }
 }

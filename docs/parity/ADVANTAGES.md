@@ -68,6 +68,7 @@ macOS only: Linux advises and Windows has no sensor.
 | --- | --- |
 | + No new network connection in our Rust without a reviewed reason | `scripts/egress-contract.test.ts` `opens a connection only where this list says, for the reason it gives` |
 | + The app's page can connect only to the app | `scripts/dev-port.test.ts` `lets the shipped page connect only to itself and the app` |
+| + Every on-by-default switch that uses the network is in the privacy notice, with how to turn it off | `scripts/default-network-contract.test.ts` `are in PRIVACY.md with the way to turn them off if they use the network` |
 | + No update check unless the person turned it on | `src/lib/boot/postMountBoot.github.test.ts` `contacts the release server only with the preference on` |
 | + A missing or damaged setting does not turn it on | `src/lib/stores/__tests__/interfaceStore.test.ts` `refuses to opt a user in to %s from a missing or corrupt stored value` |
 | + Another account cannot open the daemon's socket | `src-tauri/tests/best_of_n_daemon_and_snapshots.rs` `daemon_unix_socket_lists_races_and_reports_clear_error_when_unavailable` |
@@ -84,13 +85,6 @@ Found on 2026-12-25 by reading the code; none was reproduced in the running app.
 - **Evidence:** chat threads got the guard on 2026-12-25. `with_collision_guard` in `src-tauri/src/mavi/mod.rs` leaves out best-of-N candidates and campaign steps, which start the same way. A race's candidates change the same files on purpose, so the guard as it is would refuse all but the first. Related to A1 in [Gaps and owners](GAPS.md), where the same threads skip the memory check.
 - **Spec:** tell the guard which worktrees belong to the same race or campaign, and have it look past those only.
 - **Done when:** two candidates of one race can edit the same file, and either is refused a file that a worktree outside the race holds.
-
-### V5. The telemetry page leaves out author pictures
-
-- **Owner:** parity loop.
-- **Evidence:** pictures are on by default (`showGithubAvatars`). Opening the graph of a GitHub repository asks GitHub about its commits' authors and loads pictures from `avatars.githubusercontent.com`. `PRIVACY.md` and `docs/SECURITY.md` say so; `TELEMETRY.md` does not.
-- **Spec:** add it there, with how to turn it off.
-- **Done when:** a test ties every preference that is on by default and uses the network to a line in `PRIVACY.md`.
 
 ### V6. An edit the hook cannot read passes without a word
 

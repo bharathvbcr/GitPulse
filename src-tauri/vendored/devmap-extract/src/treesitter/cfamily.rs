@@ -1789,7 +1789,7 @@ pub(super) fn extract_c_family_call(
     if is_inside_c_attribute(node) {
         return;
     }
-    if node.kind() == "preproc_function_def" {
+    if matches!(node.kind(), "preproc_function_def" | "preproc_def") {
         extract_c_macro_body_calls(lang, node, source, file_symbol_name, calls, references);
         return;
     }
@@ -1885,6 +1885,8 @@ pub(super) fn extract_c_family_call(
         callee_name,
         receiver_expr,
         receiver_chain: None,
+        receiver_kind: None,
+        receiver_dom_type: None,
         span,
     });
 }
@@ -1952,6 +1954,8 @@ fn extract_c_stack_constructors(
             callee_name: callee_name.clone(),
             receiver_expr: receiver_expr.clone(),
             receiver_chain: None,
+            receiver_kind: None,
+            receiver_dom_type: None,
             span: node_span(decl),
         });
     }
@@ -2188,7 +2192,7 @@ pub(crate) const C_MACRO_BODY_MAX_BYTES: usize = 64 * 1024;
 /// Parse a C-family fragment that exists only in memory — a macro body, or a
 /// macro invocation's expansion — with `lang`'s grammar, on this thread's
 /// reused probe parser, against the file's deadline ([`parse_probe`]).
-pub(crate) fn parse_c_probe(lang: &str, text: &str) -> Option<tree_sitter::Tree> {
+pub(crate) fn parse_c_probe(lang: &str, text: &str) -> Option<crate::syntax::Tree> {
     let (grammar, language) = grammar_for(lang)?;
     C_MACRO_PROBE_PARSER.with(|cell| {
         let mut slot = cell.borrow_mut();
@@ -2265,16 +2269,24 @@ pub(super) fn extract_c_macro_body_calls(
         .replace("\\\n", "\n")
         .replace("##", "");
     let mut found: BTreeSet<(String, Option<String>)> = BTreeSet::new();
-    for probe in [
-        body.clone(),
-        format!("void {C_MACRO_PROBE}() {{\n{body}\n}}\n"),
+    for (probe, require_error_free) in [
+        (body.clone(), false),
+        (format!("void {C_MACRO_PROBE}() {{\n{body}\n}}\n"), false),
+        (format!("void {C_MACRO_PROBE}() {{\n{body};\n}}\n"), true),
     ] {
         let Some(tree) = parse_c_probe(lang, &probe) else {
             continue;
         };
+        if require_error_free && tree.root_node().has_error() {
+            continue;
+        }
         collect_c_probe_calls(tree.root_node(), &probe, &parameters, &mut found);
     }
-    let caller = format!("{file_symbol_name}::{name}");
+    let caller = if node.kind() == "preproc_def" {
+        file_symbol_name.to_string()
+    } else {
+        format!("{file_symbol_name}::{name}")
+    };
     let span = node_span(value);
     for (callee, receiver) in found {
         references.push(ExtractedReference {
@@ -2291,6 +2303,8 @@ pub(super) fn extract_c_macro_body_calls(
             callee_name: callee,
             receiver_expr: receiver,
             receiver_chain: None,
+            receiver_kind: None,
+            receiver_dom_type: None,
             span: span.clone(),
         });
     }
@@ -2560,7 +2574,7 @@ pub(super) fn recover_objcpp_cpp_fragments(
         let mut sub_statics = Vec::new();
         let mut sub_cpp_facts = CppUsingExtraction::default();
 
-        let ok = crate::parent_index::with_index(&cpp_tree, deadline, || {
+        let ok = {
             let completed = walk_tree(
                 cpp_tree.root_node(),
                 slice,
@@ -2585,7 +2599,7 @@ pub(super) fn recover_objcpp_cpp_fragments(
                 sub_cpp_facts = collect_cpp_usings_and_namespaces(cpp_tree.root_node(), slice);
             }
             completed
-        });
+        };
         SCOPE_LOCALS.with(|cache| cache.borrow_mut().clear());
         if !ok {
             continue;

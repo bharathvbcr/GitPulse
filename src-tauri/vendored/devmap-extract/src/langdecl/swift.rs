@@ -13,7 +13,10 @@
 //! `App.swift::Person` and `Main.kt::Runner`, both of which then became
 //! dead-code candidates on no evidence about themselves at all.
 
-use tree_sitter::Node;
+use std::cell::RefCell;
+use std::collections::HashMap;
+
+use crate::syntax::{Node, NodeIdBuildHasher};
 
 use crate::model::{SymbolKind, WiringKind};
 use crate::treesitter::{get_child_text, get_node_text};
@@ -173,14 +176,7 @@ fn self_identity(node: Node, source: &str) -> Option<(SymbolKind, String)> {
 /// the type that getter belongs to.
 pub(crate) fn property_declaration_of(node: Node) -> Option<Node> {
     match name_role(node) {
-        Role::Property(raw) => {
-            // SAFETY: the same argument `parent_index::parent` makes. `raw` was
-            // taken from a live `Node` of the tree `node` belongs to (checked by
-            // the tree identity stored beside it in `ROLES`), the cache is
-            // emptied by `reset_roles` before the next file's tree exists, and
-            // no pointer is cast or fabricated.
-            Some(unsafe { Node::from_raw(raw) })
-        }
+        Role::Property(levels) => std::iter::successors(Some(node), Node::parent).nth(levels),
         Role::EnumCase | Role::Other => None,
     }
 }
@@ -188,15 +184,15 @@ pub(crate) fn property_declaration_of(node: Node) -> Option<Node> {
 /// What a `simple_identifier` declares, if anything.
 #[derive(Clone, Copy)]
 enum Role {
-    /// A bound name of a member property; carries its declaration.
-    Property(tree_sitter::ffi::TSNode),
+    /// A bound name of a member property; how many levels up its declaration is.
+    Property(usize),
     /// A name an `enum_entry` declares.
     EnumCase,
     Other,
 }
 
 thread_local! {
-    /// `(tree, role)` by node id, for the file being extracted.
+    /// Role by node id, for the file being extracted.
     ///
     /// Every rule that asks "is this a property name" asks it of the same
     /// identifier several times — the declaration, its owner, its visibility,
@@ -206,12 +202,10 @@ thread_local! {
     /// body of that many children, so the repeated walks were quadratic: 30,000
     /// properties retired 3.2x the instructions of the same file with no
     /// property symbols. One answer per identifier makes it a single walk.
-    static ROLES: std::cell::RefCell<std::collections::HashMap<usize, (*const tree_sitter::ffi::TSTree, Role)>> =
-        std::cell::RefCell::new(std::collections::HashMap::new());
+    static ROLES: RefCell<HashMap<u64, Role, NodeIdBuildHasher>> = RefCell::default();
 }
 
-/// Forget every cached role. Node ids are arena addresses, reused once a tree
-/// is dropped, so the cache must not outlive its file.
+/// Forget every cached role, so the cache does not outlive its file.
 pub(crate) fn reset_roles() {
     ROLES.with(|roles| roles.borrow_mut().clear());
 }
@@ -220,19 +214,12 @@ fn name_role(node: Node) -> Role {
     if node.kind() != "simple_identifier" {
         return Role::Other;
     }
-    let tree = node.into_raw().tree;
     let key = node.id();
-    if let Some(known) = ROLES.with(|roles| {
-        roles
-            .borrow()
-            .get(&key)
-            .filter(|(cached_tree, _)| *cached_tree == tree)
-            .map(|(_, role)| *role)
-    }) {
+    if let Some(known) = ROLES.with(|roles| roles.borrow().get(&key).copied()) {
         return known;
     }
     let role = compute_role(node);
-    ROLES.with(|roles| roles.borrow_mut().insert(key, (tree, role)));
+    ROLES.with(|roles| roles.borrow_mut().insert(key, role));
     role
 }
 
@@ -250,7 +237,9 @@ fn compute_role(node: Node) -> Role {
         };
     }
     match member_property_declaration(node, parent) {
-        Some(declaration) => Role::Property(declaration.into_raw()),
+        Some(declaration) => std::iter::successors(Some(node), Node::parent)
+            .position(|ancestor| ancestor.id() == declaration.id())
+            .map_or(Role::Other, Role::Property),
         None => Role::Other,
     }
 }

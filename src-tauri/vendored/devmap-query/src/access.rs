@@ -18,10 +18,12 @@ pub use filter::{classify_edge, narrow, parse_access_modes, unrecorded_reason, A
 
 use std::collections::{BTreeSet, HashMap, HashSet};
 
-use devmap_extract::model::{AccessMode, ExtractedReference, Extraction, ReferenceKind};
+use devmap_extract::model::{AccessMode, EdgeKind, ExtractedReference, Extraction, ReferenceKind};
+use devmap_resolve::model::{AccessMode as ResolvedAccessMode, ResolvedEdge};
 use devmap_store::StoredEdge;
 use serde::{Deserialize, Serialize};
 
+use crate::cancel::Cancel;
 use crate::engine::traversal::node_id_of;
 
 /// Default maximum number of distinct source files whose `extraction_json`
@@ -157,22 +159,21 @@ fn parse_target_symbol<'a>(
 fn enclosing_matches(
     reference: &ExtractedReference,
     extraction: &Extraction,
-    edge: &StoredEdge,
+    source_file: &str,
+    source_symbol: &str,
 ) -> bool {
     let ref_enclosing = reference
         .enclosing_symbol
         .as_deref()
         .unwrap_or(&extraction.file_path);
-    if ref_enclosing == edge.source_symbol {
+    if ref_enclosing == source_symbol {
         return true;
     }
-    if !edge.source_file.is_empty()
-        && node_id_of(&edge.source_file, ref_enclosing) == edge.source_symbol
-    {
+    if !source_file.is_empty() && node_id_of(source_file, ref_enclosing) == source_symbol {
         return true;
     }
     if !extraction.file_path.is_empty()
-        && node_id_of(&extraction.file_path, ref_enclosing) == edge.source_symbol
+        && node_id_of(&extraction.file_path, ref_enclosing) == source_symbol
     {
         return true;
     }
@@ -216,13 +217,33 @@ fn aggregate_modes<'a>(
 ///   (e.g., a read and a write to `self.count` inside one function) aggregate
 ///   via [`AccessMode::merge`] to [`AccessMode::ReadWrite`].
 /// - Missing `access_mode`, pre-feature cached payloads, non-`References` edges,
-///   or ambiguous multi-receiver matches return `None` (`unrecorded`), never
+///   or multi-receiver matches in which any receiver cannot be attributed to
+///   the target's owner or to a different known type return `None` (`unrecorded`), never
 ///   [`AccessMode::Read`].
 pub fn hydrate_reference_edge(edge: &StoredEdge, extraction: &Extraction) -> Option<AccessMode> {
     if edge.edge_kind != "References" {
         return None;
     }
-    let (target_name, target_owner) = parse_target_symbol(&edge.target_file, &edge.target_symbol);
+    hydrate_reference_fields(
+        &edge.source_file,
+        &edge.source_symbol,
+        &edge.target_file,
+        &edge.target_symbol,
+        extraction,
+    )
+}
+
+/// The join behind [`hydrate_reference_edge`], over the four identity fields a
+/// [`StoredEdge`] and a [`ResolvedEdge`] share. The caller has already checked
+/// that the edge is a `References` edge.
+fn hydrate_reference_fields(
+    source_file: &str,
+    source_symbol: &str,
+    target_file: &str,
+    target_symbol: &str,
+    extraction: &Extraction,
+) -> Option<AccessMode> {
+    let (target_name, target_owner) = parse_target_symbol(target_file, target_symbol);
     if target_name.is_empty() {
         return None;
     }
@@ -238,7 +259,7 @@ pub fn hydrate_reference_edge(edge: &StoredEdge, extraction: &Extraction) -> Opt
                     | ReferenceKind::Heritage
                     | ReferenceKind::HeritageInterface
             ) && r.name == target_name
-                && enclosing_matches(r, extraction, edge)
+                && enclosing_matches(r, extraction, source_file, source_symbol)
         })
         .collect();
 
@@ -266,30 +287,21 @@ pub fn hydrate_reference_edge(edge: &StoredEdge, extraction: &Extraction) -> Opt
         return aggregate_modes(candidates);
     }
 
-    // Multiple distinct receivers in the same enclosing symbol: attempt
-    // deterministic owner-based disambiguation; if any ambiguity remains,
-    // fail closed to `None` (`unrecorded`).
+    // Multiple distinct receivers in the same enclosing symbol: attribute each
+    // one, either by name (`Counter.count`) or by its scoped type annotation
+    // (`c.count` with `c: Counter`). Both spellings count together: a class
+    // write beside an instance read is a read and a write of one field. A
+    // receiver that is neither the owner nor a value of a different known type
+    // fails the whole edge closed to `None` (`unrecorded`), because reporting
+    // only the attributed half would hide the other access.
     let owner = target_owner?;
 
-    // 1. Direct static/qualifier receiver match (e.g., `Counter.count` vs `Other.count`).
-    let direct_matches: Vec<&ExtractedReference> = candidates
-        .iter()
-        .copied()
-        .filter(|r| {
-            r.receiver_expr
-                .as_deref()
-                .is_some_and(|recv| receiver_matches_owner(recv, owner))
-        })
-        .collect();
-    if !direct_matches.is_empty() {
-        return aggregate_modes(direct_matches);
-    }
-
-    // 2. Scoped type-annotation disambiguation: map local variable names to
-    //    their declared type names in this enclosing symbol.
+    // Local variable names to their declared type names in this symbol.
     let mut local_types: HashMap<&str, HashSet<&str>> = HashMap::new();
     for r in &extraction.references {
-        if r.kind == ReferenceKind::Type && enclosing_matches(r, extraction, edge) {
+        if r.kind == ReferenceKind::Type
+            && enclosing_matches(r, extraction, source_file, source_symbol)
+        {
             if let Some(binding) = r.assigned_to.as_deref() {
                 local_types.entry(binding).or_default().insert(&r.name);
             }
@@ -311,7 +323,9 @@ pub fn hydrate_reference_edge(edge: &StoredEdge, extraction: &Extraction) -> Opt
             has_unknown_other = true;
             continue;
         };
-        if let Some(types) = local_types.get(recv) {
+        if receiver_matches_owner(recv, owner) {
+            owner_matched.push(r);
+        } else if let Some(types) = local_types.get(recv) {
             if types.contains(owner_tail) || types.contains(owner) {
                 owner_matched.push(r);
             }
@@ -328,6 +342,117 @@ pub fn hydrate_reference_edge(edge: &StoredEdge, extraction: &Extraction) -> Opt
     None
 }
 
+/// Stored extractions for one hydration pass: each distinct file is loaded at
+/// most once, and at most `max_files` files are loaded at all.
+struct ExtractionCache<F> {
+    load: F,
+    max_files: usize,
+    loaded: HashMap<String, Option<Extraction>>,
+    skipped: BTreeSet<String>,
+}
+
+impl<F> ExtractionCache<F>
+where
+    F: FnMut(&str) -> anyhow::Result<Option<Extraction>>,
+{
+    fn new(max_files: usize, load: F) -> Self {
+        Self {
+            load,
+            max_files,
+            loaded: HashMap::new(),
+            skipped: BTreeSet::new(),
+        }
+    }
+
+    /// The extraction stored for `path`, or `None` when none is stored or the
+    /// file budget is spent. The second case is recorded in `skipped`.
+    fn get(&mut self, path: &str) -> anyhow::Result<Option<&Extraction>> {
+        if !self.loaded.contains_key(path) {
+            if self.loaded.len() >= self.max_files {
+                if !self.skipped.contains(path) {
+                    self.skipped.insert(path.to_string());
+                }
+                return Ok(None);
+            }
+            let extraction = (self.load)(path)?;
+            self.loaded.insert(path.to_string(), extraction);
+        }
+        Ok(self.loaded.get(path).and_then(Option::as_ref))
+    }
+}
+
+/// The resolver's spelling of an extracted access mode.
+const fn resolved_access_mode(mode: AccessMode) -> ResolvedAccessMode {
+    match mode {
+        AccessMode::Read => ResolvedAccessMode::Read,
+        AccessMode::Write => ResolvedAccessMode::Write,
+        AccessMode::ReadWrite => ResolvedAccessMode::ReadWrite,
+    }
+}
+
+/// [`narrow`], after filling in the access mode of each `References` edge from
+/// its source file's stored [`Extraction`].
+///
+/// Edge tables store no access mode, so a stored edge arrives here with none
+/// and `narrow` alone would count every one of them as unrecorded.
+///
+/// With `access_modes` absent nothing is loaded and the edges come back as they
+/// were. Otherwise files are loaded in the order `edges` first names them, so a
+/// caller that may exceed `max_hydrated_files` puts the edges that matter most
+/// first. An edge whose file was over budget, has no stored extraction, or does
+/// not say how it accesses the target stays unrecorded.
+///
+/// The last value is the disclosure for a spent budget; the accounting is
+/// marked truncated whenever it is present.
+pub(crate) fn hydrate_and_narrow<F>(
+    mut edges: Vec<ResolvedEdge>,
+    access_modes: Option<&[ResolvedAccessMode]>,
+    max_hydrated_files: usize,
+    cancel: &Cancel,
+    load_extraction: F,
+) -> anyhow::Result<(Vec<ResolvedEdge>, Option<AccessAccounting>, Option<String>)>
+where
+    F: FnMut(&str) -> anyhow::Result<Option<Extraction>>,
+{
+    if access_modes.is_none() {
+        return Ok((edges, None, None));
+    }
+    let mut extractions = ExtractionCache::new(max_hydrated_files, load_extraction);
+    for edge in &mut edges {
+        // Every edge, not every `CHECK_INTERVAL`th: one edge scans all of its
+        // file's references, cached or not.
+        cancel.check()?;
+        if edge.edge_kind != EdgeKind::References || edge.access_mode.is_some() {
+            continue;
+        }
+        let Some(extraction) = extractions.get(&edge.source_file)? else {
+            continue;
+        };
+        edge.access_mode = hydrate_reference_fields(
+            &edge.source_file,
+            &edge.source_symbol,
+            &edge.target_file,
+            &edge.target_symbol,
+            extraction,
+        )
+        .map(resolved_access_mode);
+    }
+    cancel.check()?;
+
+    let skipped = extractions.skipped.len();
+    let (kept, mut accounting) = narrow(edges, access_modes);
+    if let Some(accounting) = accounting.as_mut() {
+        accounting.truncated = skipped > 0;
+    }
+    let truncation_note = (skipped > 0).then(|| {
+        format!(
+            "access modes were not read for {skipped} source file(s) past the \
+             {max_hydrated_files}-file hydration budget; their reference sites count as unrecorded"
+        )
+    });
+    Ok((kept, accounting, truncation_note))
+}
+
 /// Hydrate a collection of resolved `References` edges by loading each distinct
 /// source file's `extraction_json` at most once up to `options.max_hydrated_files`.
 pub fn hydrate_access_edges<F>(
@@ -335,7 +460,7 @@ pub fn hydrate_access_edges<F>(
     direction: AccessDirection,
     mut edges: Vec<StoredEdge>,
     options: &AccessQueryOptions,
-    mut load_extraction: F,
+    load_extraction: F,
 ) -> anyhow::Result<AccessHydrationReport>
 where
     F: FnMut(&str) -> anyhow::Result<Option<Extraction>>,
@@ -365,26 +490,14 @@ where
         }
     }
 
-    let mut cache: HashMap<String, Option<Extraction>> = HashMap::new();
-    let mut skipped_files: BTreeSet<String> = BTreeSet::new();
-    let mut hydrated_files = 0usize;
+    let mut extractions = ExtractionCache::new(options.max_hydrated_files, load_extraction);
     let mut unrecorded_sites = 0usize;
     let mut hydrated_edges = Vec::with_capacity(deduped.len());
 
     for edge in deduped {
-        let extraction_opt: Option<&Extraction> = if cache.contains_key(&edge.source_file) {
-            cache.get(&edge.source_file).and_then(|v| v.as_ref())
-        } else if hydrated_files < options.max_hydrated_files {
-            let loaded = load_extraction(&edge.source_file)?;
-            hydrated_files += 1;
-            cache.insert(edge.source_file.clone(), loaded);
-            cache.get(&edge.source_file).and_then(|v| v.as_ref())
-        } else {
-            skipped_files.insert(edge.source_file.clone());
-            None
-        };
-
-        let access_mode = extraction_opt.and_then(|ext| hydrate_reference_edge(&edge, ext));
+        let access_mode = extractions
+            .get(&edge.source_file)?
+            .and_then(|ext| hydrate_reference_edge(&edge, ext));
         if access_mode.is_none() {
             unrecorded_sites += 1;
         }
@@ -407,12 +520,12 @@ where
         });
     }
 
-    let truncated_files = skipped_files.len();
+    let truncated_files = extractions.skipped.len();
     Ok(AccessHydrationReport {
         target: target.to_string(),
         direction,
         edges: hydrated_edges,
-        hydrated_files,
+        hydrated_files: extractions.loaded.len(),
         truncated_files,
         truncated: truncated_files > 0,
         unrecorded_sites,
@@ -428,4 +541,93 @@ pub(crate) fn symbol_matches_target(symbol: &str, target: &str) -> bool {
     symbol
         .strip_suffix(target)
         .is_some_and(|prefix| prefix.ends_with("::") || prefix.ends_with('.'))
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+
+    use devmap_resolve::model::Resolution;
+
+    use super::*;
+    use crate::cancel::QueryCancelled;
+
+    fn reference_edge(source_file: &str, name: &str) -> ResolvedEdge {
+        ResolvedEdge::resolved(
+            source_file.to_string(),
+            "src/state.rs".to_string(),
+            format!("{source_file}::{name}"),
+            "src/state.rs::State.count".to_string(),
+            EdgeKind::References,
+            Arc::new(Resolution::SameFile {
+                target_symbol: "src/state.rs::State.count".to_string(),
+                target_file: "src/state.rs".to_string(),
+            }),
+            None,
+        )
+    }
+
+    /// An extraction with nothing in it, built without the parser so these
+    /// tests also run with the `parse` feature off.
+    fn empty_extraction(file_path: &str) -> Extraction {
+        serde_json::from_value(serde_json::json!({
+            "file_path": file_path,
+            "language": "rust",
+            "content_hash": 0,
+            "engine": "ConfigScanner",
+            "parse_outcome": "Clean",
+            "symbols": [],
+            "imports": [],
+            "calls": [],
+            "references": [],
+            "routes": [],
+            "literals": [],
+            "diagnostics": [],
+            "exports": []
+        }))
+        .unwrap()
+    }
+
+    /// A cancellation that lands after the last file load has no loader call
+    /// left to notice it.
+    #[test]
+    fn cancellation_is_observed_on_cached_and_budget_skipped_edges() {
+        for rest in ["src/a.rs", "src/b.rs"] {
+            let edges = vec![
+                reference_edge("src/a.rs", "first"),
+                reference_edge(rest, "second"),
+            ];
+            let cancel = Cancel::new();
+            let mut loads = 0;
+            let error = hydrate_and_narrow(
+                edges,
+                Some(&[ResolvedAccessMode::Write]),
+                1,
+                &cancel,
+                |path| {
+                    loads += 1;
+                    cancel.cancel();
+                    Ok(Some(empty_extraction(path)))
+                },
+            )
+            .expect_err("a cancelled hydration must not answer");
+            assert!(error.downcast_ref::<QueryCancelled>().is_some());
+            assert_eq!(loads, 1);
+        }
+    }
+
+    #[test]
+    fn an_absent_filter_loads_nothing() {
+        let (edges, accounting, note) = hydrate_and_narrow(
+            vec![reference_edge("src/a.rs", "first")],
+            None,
+            DEFAULT_HYDRATION_FILE_BUDGET,
+            &Cancel::new(),
+            |_| panic!("an unfiltered query must not decode an extraction"),
+        )
+        .unwrap();
+        assert_eq!(edges.len(), 1);
+        assert_eq!(edges[0].access_mode, None);
+        assert!(accounting.is_none() && note.is_none());
+    }
 }

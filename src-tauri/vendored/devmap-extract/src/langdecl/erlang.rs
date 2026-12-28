@@ -28,7 +28,7 @@
 //! shape that keeps edges resolving, and it over-approximates in the direction
 //! that cannot propose deleting live code.
 
-use tree_sitter::Node;
+use crate::syntax::Node;
 
 use crate::model::SymbolKind;
 use crate::treesitter::{get_child_text, is_callee_identity};

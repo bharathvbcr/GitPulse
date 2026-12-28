@@ -849,4 +849,77 @@ impl Resolver {
         }
         false
     }
+
+    /// Whether a build plugin may import `target` into `caller` with no
+    /// `import` line. See [`Self::bare_call_module_boundary_out_of_scope`].
+    fn js_auto_import_reaches(caller: &str, target: &str) -> bool {
+        let under = |path: &str, dir: &str| {
+            path.rsplit_once('/')
+                .is_some_and(|(parents, _)| parents.split('/').any(|part| part == dir))
+        };
+        // `utils/` and `stores/` are ordinary names elsewhere, so the caller has
+        // to be a Vue file, a composable or a Nuxt server handler as well.
+        under(target, "composables")
+            || ((caller.ends_with(".vue") || under(caller, "composables"))
+                && (under(target, "utils") || under(target, "stores")))
+            || (under(caller, "server") && under(target, "server") && under(target, "utils"))
+    }
+
+    /// Module- and package-boundary guard for bare `UniqueGlobal` call sites.
+    ///
+    /// - Go has no implicit cross-package bare globals: an unimported bare call
+    ///   cannot cross a package directory boundary unless the caller has a
+    ///   dot-import (`import . "..."`).
+    /// - JS/TS ES modules (`.ts`, `.tsx`, `.mts`, `.cts`, `.mjs`, `.cjs`,
+    ///   `.svelte`, `.vue`, `.astro`) do not expose bare cross-file globals to
+    ///   importing modules unless the target is an ambient `.d.ts`/`.d.mts`/
+    ///   `.d.cts` declaration or HTML `<script>`.
+    /// - Nuxt, and `unplugin-auto-import` in a Vue project, import what is
+    ///   declared under `composables/`, `utils/` and `stores/` without an
+    ///   `import` line, so a call into one of those is not declined for lacking
+    ///   it. Only paths are read, so no other file's edit changes the answer.
+    pub(super) fn bare_call_module_boundary_out_of_scope(
+        &self,
+        ext: &Extraction,
+        family: LangFamily,
+        target_file: &str,
+    ) -> bool {
+        if target_file == ext.file_path {
+            return false;
+        }
+        if family == LangFamily::Go {
+            let same_package = Self::parent_dir(&ext.file_path) == Self::parent_dir(target_file);
+            let has_dot_import = ext
+                .imports
+                .iter()
+                .any(|imp| imp.alias.as_deref() == Some("."));
+            return !same_package && !has_dot_import;
+        }
+        if family == LangFamily::JsTs {
+            let is_ambient_or_html = target_file.ends_with(".d.ts")
+                || target_file.ends_with(".d.mts")
+                || target_file.ends_with(".d.cts")
+                || ext.language == "html"
+                || target_file.ends_with(".html");
+            if !is_ambient_or_html && !ext.imports.is_empty() {
+                let is_module_path = |p: &str| {
+                    p.ends_with(".ts")
+                        || p.ends_with(".tsx")
+                        || p.ends_with(".mts")
+                        || p.ends_with(".cts")
+                        || p.ends_with(".mjs")
+                        || p.ends_with(".cjs")
+                        || p.ends_with(".svelte")
+                        || p.ends_with(".vue")
+                        || p.ends_with(".astro")
+                };
+                if is_module_path(target_file)
+                    && !Self::js_auto_import_reaches(&ext.file_path, target_file)
+                {
+                    return true;
+                }
+            }
+        }
+        false
+    }
 }

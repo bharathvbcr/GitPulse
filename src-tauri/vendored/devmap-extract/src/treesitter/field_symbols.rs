@@ -109,10 +109,24 @@ fn extract_rust_field(
     } else {
         rust_item_is_pub(node, source)
     };
-    let has_derive = rust_attribute_paths(owner_node, source)
+    let owner_attrs = rust_attribute_paths(owner_node, source);
+    let has_repr_c = rust_node_has_abi_repr(owner_node, source);
+    let has_serde = owner_attrs.iter().any(|p| is_serde_attr_path(p))
+        || rust_attribute_paths(node, source)
+            .iter()
+            .any(|p| is_serde_attr_path(p));
+    let has_derive = owner_attrs
         .iter()
         .any(|path| path == "derive" || path.ends_with("::derive"));
-    let signature = has_derive.then_some(crate::model::RUST_DERIVED_FIELD);
+    let signature = if has_repr_c {
+        Some(crate::model::RUST_REPR_C_FIELD)
+    } else if has_serde {
+        Some(crate::model::RUST_SERDE_FIELD)
+    } else if has_derive {
+        Some(crate::model::RUST_DERIVED_FIELD)
+    } else {
+        None
+    };
     push_field_symbol(
         file_symbol_name,
         &owner_name,
@@ -122,6 +136,51 @@ fn extract_rust_field(
         signature,
         symbols,
     );
+}
+
+fn is_serde_attr_path(path: &str) -> bool {
+    path == "serde"
+        || path == "serde_as"
+        || path.ends_with("::serde")
+        || path.ends_with("::serde_as")
+        || path.starts_with("serde::")
+}
+
+/// Whether `owner_node` carries an ABI layout `#[repr(...)]` attribute
+/// (`C`, `transparent`, `packed`) whose fields cannot be removed without
+/// changing the memory layout.
+fn rust_node_has_abi_repr(owner_node: Node, source: &str) -> bool {
+    let mut sibling = owner_node.prev_sibling();
+    while let Some(candidate) = sibling {
+        match candidate.kind() {
+            "line_comment" | "block_comment" => {}
+            "attribute_item" => {
+                let text = get_node_text(candidate, source);
+                if let Some(inner) = text
+                    .strip_prefix("#[")
+                    .and_then(|s| s.strip_suffix(']'))
+                    .map(str::trim)
+                {
+                    if let Some(args) = inner
+                        .strip_prefix("repr")
+                        .map(str::trim)
+                        .and_then(|s| s.strip_prefix('('))
+                        .and_then(|s| s.strip_suffix(')'))
+                    {
+                        if args.split(',').any(|part| {
+                            let token = part.trim().split('(').next().unwrap_or("").trim();
+                            matches!(token, "C" | "transparent" | "packed")
+                        }) {
+                            return true;
+                        }
+                    }
+                }
+            }
+            _ => break,
+        }
+        sibling = candidate.prev_sibling();
+    }
+    false
 }
 
 fn extract_go_field(

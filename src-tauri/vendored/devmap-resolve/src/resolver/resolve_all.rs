@@ -1,5 +1,6 @@
 use serde::{Deserialize, Serialize};
 
+use super::ts_chain_types::TsChainMember;
 use super::*;
 
 /// Identity of the resolver rules that produced a resolution.
@@ -225,7 +226,72 @@ use super::*;
 /// exclusion for derived `Clone::clone`/`clone_from` and external crate types
 /// inherited via `use super::*` or Cargo external roots; stored Rust edges and
 /// unresolved classes are stale.
-pub const RESOLUTION_REUSE_EPOCH: &str = "39";
+/// 40: Rust `UniqueGlobal` scope guards: `rust_blanket_method` requires the
+/// target crate to be the caller's crate or a declared Cargo dependency and the
+/// blanket trait to be in scope; `rust_call_unique_rung_declines` declines
+/// `RustOrigin::Absent` on bare calls (except unowned `include!` fragments);
+/// and `rust_unique_rung_declines` / `rust_type_unique_rung_declines` /
+/// `rust_call_unique_rung_declines` decline `RustOrigin::Glob` when no in-repo
+/// glob import in scope resolves to `target_file`. Stored Rust edges and
+/// unresolved rows are stale.
+/// 41: a Swift name is vetoed as an SDK or prelude name only by a declaration
+/// its file can name, so stored Swift unresolved classes are stale.
+/// 42 (recovered-ports line): a Rust field or return type that several crates declare names the one
+/// its own crate declares (`rust_names_same_type_in_crate`), and a member filed
+/// under the bare name by another crate's type is not this crate's
+/// (`rust_member_is_a_namesakes`), so stored Rust edges and unresolved rows are
+/// stale. The persisted resolver snapshot also changed for Go: neither the
+/// per-file surface digest nor the Go model's function signatures hold byte
+/// spans, so digests and models stored by an earlier epoch are not comparable.
+/// 42 (main line): members a `pnpm-workspace.yaml` lists, and workspace members whose
+/// `package.json` an ignore rule hides, link their package name to a directory,
+/// so imports of them bind; stored JS/TS edges and unresolved classes are stale.
+/// A TypeScript chain looks a method up on the file that declares its type, a
+/// Swift array reaches the tree's array extensions and `Type.member` its type,
+/// and an annotated Python `self.field` types its receiver.
+/// 43: manifest discovery no longer enters the directories source discovery
+/// excludes (`testdata/`, `vendor/`, …), so contracts, modules, workspace
+/// binaries and asset bundles declared there stop feeding resolution. Nothing
+/// else in a stored generation changes with them, so stored contract nodes,
+/// their edges and Go package bindings are stale.
+/// 44: builds after an edit no longer store what a clean build would not. One
+/// that reassembled the graph lost every contract node, a dead verdict or an
+/// unreachable file that another file decides was carried over, and nothing
+/// else in a stored generation says so: an unchanged repository would keep
+/// them.
+/// 45: Enforces Go package boundaries (requiring same-package or dot-import)
+/// and JS/TS ES-module boundaries (declining cross-module bare UniqueGlobal
+/// call leaks unless target is an ambient `.d.ts` or HTML script) in
+/// `bare_call_module_boundary_out_of_scope`. Stored Go and JS/TS edges and
+/// unresolved rows are stale.
+/// 46: Rust `resolve_member_reference` resolves `struct_pattern` and
+/// `Enum::Variant` type-path field references against `type_fields` (against
+/// extraction v149), so stored Rust edges and unresolved rows are stale.
+/// 47: a Rust type name belongs to the crate that wrote it, so bindings that
+/// crossed crates to a namesake are gone, and a Go file's surface digest no
+/// longer covers byte positions, so digests and models saved before it differ.
+/// 48: a Java static import with a comment in it binds in every file, and the
+/// language-server answers saved before extraction v156 name receivers as that
+/// version no longer writes them. Their folder was not keyed by it until now.
+///
+/// 49: a Go package that names several workspace binaries gets a low-confidence
+/// `WiredTo` edge to each, two names for one binary count once, and a C# or PHP
+/// `new T()` binds the type its namespace names in stored extractions too, so
+/// stored seam edges and C# and PHP edges are stale.
+///
+/// 50: v49 together with a change made beside it. A Rust macro that cannot declare a name no longer hides the names beside
+/// it, a glob is read through a file whose only item macro is `thread_local!`,
+/// two inline modules may declare one name, and a value read out of a standard
+/// container has its type (all against extraction v159). `from m import *` takes
+/// what a literal `__all__` lists. A file mounted by a test-only file is a test
+/// file. An update of the edited files alone is refused when it moves a name
+/// another file's index entries were built from, so edges kept to where a
+/// Python package used to lift a name from, to the first of two classes of one
+/// name, or past a private Rust item a child module globs are gone. The surface
+/// digest covers what each of these is read from, and how bucket fingerprints
+/// are summed changed. Stored Rust, Python and JS/TS edges, unresolved rows,
+/// dead verdicts and digests are stale.
+pub const RESOLUTION_REUSE_EPOCH: &str = "50";
 
 /// How the reuse cache's per-file blobs are encoded on disk.
 ///
@@ -507,6 +573,23 @@ impl ResolutionEdgesSnapshot {
             reexport_chains: patch.reexport_chains,
             unresolved: Vec::new(),
         }
+    }
+
+    /// Put back the boundary node of every contract in `contracts`.
+    ///
+    /// A snapshot reassembled from per-file state holds the edges whose
+    /// source is a file and no others. A contract node is its own source, so
+    /// it is in no file's share, and a build that wrote such a snapshot back
+    /// as the whole graph closed every contract node the cold build had
+    /// written. An edge already present is not added twice.
+    pub fn restore_contract_nodes(&mut self, contracts: &[devmap_extract::ContractArtifact]) {
+        if contracts.is_empty() {
+            return;
+        }
+        let mut nodes = super::contracts::contract_node_edges(contracts);
+        nodes.sort_by(edge_order);
+        let held = std::mem::take(&mut self.edges);
+        self.edges = merge_sorted_edges(held.into_iter(), nodes.into_iter());
     }
 
     /// Move `edges` and `unresolved` into `result` after persisting `self`.
@@ -829,6 +912,12 @@ type FileResolution = (
     Vec<(u64, u64)>,
 );
 
+struct StreamPassConfig {
+    limits: ResolutionLimits,
+    degrade: bool,
+    chunk_size: usize,
+}
+
 impl Resolver {
     pub fn resolve_all(
         &self,
@@ -877,14 +966,283 @@ impl Resolver {
         sink: &mut dyn ResolutionChunkSink,
     ) -> Result<StreamedResolutionSummary, StreamedResolutionError> {
         let bounded_chunk = chunk_size.max(1);
-        match self.resolve_streaming_pass(extractions, limits, false, reused, bounded_chunk, sink) {
+        match self.resolve_streaming_pass(
+            extractions,
+            StreamPassConfig {
+                limits,
+                degrade: false,
+                chunk_size: bounded_chunk,
+            },
+            reused,
+            None::<&mut dyn FnMut(std::ops::Range<usize>) -> Result<Vec<Extraction>, String>>,
+            sink,
+        ) {
             Err(StreamedResolutionError::Limit(_)) if limits.on_exceed == LimitPolicy::Degrade => {
                 sink.reset_for_retry()
                     .map_err(StreamedResolutionError::Sink)?;
-                self.resolve_streaming_pass(extractions, limits, true, reused, bounded_chunk, sink)
+                self.resolve_streaming_pass(
+                    extractions,
+                    StreamPassConfig {
+                        limits,
+                        degrade: true,
+                        chunk_size: bounded_chunk,
+                    },
+                    reused,
+                    None::<
+                        &mut dyn FnMut(std::ops::Range<usize>) -> Result<Vec<Extraction>, String>,
+                    >,
+                    sink,
+                )
             }
             outcome => outcome,
         }
+    }
+
+    /// Resolve `total_files` extractions loaded in bounded chunks via
+    /// `load_chunk(start_index, chunk_size)` without requiring the full corpus
+    /// of [`Extraction`] structs to be held in memory at once.
+    ///
+    /// Uses pre-collected [`SeamIndexState`] for cross-language seam edges and
+    /// emits per-file contract edges while each chunk is resident.
+    #[allow(clippy::too_many_arguments)]
+    pub fn resolve_all_streaming_from_chunks_with_limits_reusing<F>(
+        &self,
+        total_files: usize,
+        seam_state: &SeamIndexState,
+        limits: ResolutionLimits,
+        reused: &BTreeMap<String, ReusedFileResolution>,
+        chunk_size: usize,
+        mut load_chunk: F,
+        sink: &mut dyn ResolutionChunkSink,
+    ) -> Result<StreamedResolutionSummary, StreamedResolutionError>
+    where
+        F: FnMut(usize, usize) -> Result<Vec<Extraction>, String>,
+    {
+        let bounded_chunk = chunk_size.max(1);
+        match self.resolve_streaming_pass_from_chunks(
+            total_files,
+            seam_state,
+            limits,
+            false,
+            reused,
+            bounded_chunk,
+            &mut load_chunk,
+            sink,
+        ) {
+            Err(StreamedResolutionError::Limit(_)) if limits.on_exceed == LimitPolicy::Degrade => {
+                sink.reset_for_retry()
+                    .map_err(StreamedResolutionError::Sink)?;
+                self.resolve_streaming_pass_from_chunks(
+                    total_files,
+                    seam_state,
+                    limits,
+                    true,
+                    reused,
+                    bounded_chunk,
+                    &mut load_chunk,
+                    sink,
+                )
+            }
+            outcome => outcome,
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn resolve_streaming_pass_from_chunks<F>(
+        &self,
+        total_files: usize,
+        seam_state: &SeamIndexState,
+        limits: ResolutionLimits,
+        degrade: bool,
+        reused: &BTreeMap<String, ReusedFileResolution>,
+        chunk_size: usize,
+        load_chunk: &mut F,
+        sink: &mut dyn ResolutionChunkSink,
+    ) -> Result<StreamedResolutionSummary, StreamedResolutionError>
+    where
+        F: FnMut(usize, usize) -> Result<Vec<Extraction>, String>,
+    {
+        let global_candidates = Mutex::new(GlobalCandidateCache {
+            degrade,
+            ..Default::default()
+        });
+
+        let mut package_groups: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+        let mut files_resolved = 0usize;
+        let mut chunks_processed = 0usize;
+        let mut max_chunk_files = 0usize;
+        let mut total_edges_streamed = 0usize;
+        let mut total_unresolved_streamed = 0usize;
+        let mut has_budget_gaps = false;
+        let mut contract_edges: Vec<ResolvedEdge> = Vec::new();
+        self.emit_contract_edges(&[], &mut contract_edges);
+
+        let mut offset = 0usize;
+        while offset < total_files {
+            let count = (total_files - offset).min(chunk_size);
+            let chunk_exts = load_chunk(offset, count).map_err(StreamedResolutionError::Sink)?;
+            if chunk_exts.is_empty() {
+                break;
+            }
+            offset += chunk_exts.len();
+
+            self.emit_contract_edges_for_files(&chunk_exts, &mut contract_edges);
+
+            let resolve_one =
+                |ext: &Extraction| -> Result<Option<FileResolution>, ResolutionLimitError> {
+                    if let Some(cached) = reused.get(&ext.file_path) {
+                        if cached.content_hash == ext.content_hash
+                            && self.dependencies_match(&cached.index_deps)
+                        {
+                            return Ok(None);
+                        }
+                    }
+                    self.resolve_single_file(ext, limits, &global_candidates)
+                        .map(Some)
+                };
+            let chunk_res: Vec<Option<FileResolution>> = if degrade {
+                chunk_exts
+                    .iter()
+                    .map(resolve_one)
+                    .collect::<Result<Vec<_>, _>>()?
+            } else {
+                chunk_exts
+                    .par_iter()
+                    .map(resolve_one)
+                    .collect::<Result<Vec<_>, _>>()?
+            };
+
+            chunks_processed += 1;
+            max_chunk_files = max_chunk_files.max(chunk_exts.len());
+
+            let mut chunk_outputs: Vec<ChunkFileOutput<'_>> = Vec::with_capacity(chunk_exts.len());
+            for (ext, per) in chunk_exts.iter().zip(chunk_res) {
+                match per {
+                    None => {
+                        if let Some(cached) = reused.get(&ext.file_path) {
+                            if !has_budget_gaps
+                                && cached.unresolved.iter().any(|u| {
+                                    matches!(u.resolution.as_ref(), Resolution::CappedGlobal { .. })
+                                })
+                            {
+                                has_budget_gaps = true;
+                            }
+                            for (package, files) in &cached.package_groups {
+                                package_groups
+                                    .entry(package.clone())
+                                    .or_default()
+                                    .extend(files.iter().cloned());
+                            }
+                            total_edges_streamed += cached.edges.len();
+                            total_unresolved_streamed += cached.unresolved.len();
+                            chunk_outputs.push(ChunkFileOutput {
+                                file_path: ext.file_path.as_str(),
+                                content_hash: ext.content_hash,
+                                reused: true,
+                                edges: cached.edges.clone(),
+                                unresolved: cached.unresolved.clone(),
+                                package_groups: cached.package_groups.clone(),
+                                index_deps: cached.index_deps.clone(),
+                            });
+                        }
+                    }
+                    Some((file_edges, file_unresolved, file_packages, index_deps)) => {
+                        debug_assert!(
+                            self.dangling_swift_targets(&file_edges).is_empty(),
+                            "an edge targets a spelling that is no indexed symbol: {:?}",
+                            self.dangling_swift_targets(&file_edges)
+                        );
+                        files_resolved += 1;
+                        if !has_budget_gaps
+                            && file_unresolved.iter().any(|u| {
+                                matches!(u.resolution.as_ref(), Resolution::CappedGlobal { .. })
+                            })
+                        {
+                            has_budget_gaps = true;
+                        }
+                        for (package, files) in &file_packages {
+                            package_groups
+                                .entry(package.clone())
+                                .or_default()
+                                .extend(files.iter().cloned());
+                        }
+                        total_edges_streamed += file_edges.len();
+                        total_unresolved_streamed += file_unresolved.len();
+                        chunk_outputs.push(ChunkFileOutput {
+                            file_path: ext.file_path.as_str(),
+                            content_hash: ext.content_hash,
+                            reused: false,
+                            edges: file_edges,
+                            unresolved: file_unresolved,
+                            package_groups: file_packages,
+                            index_deps,
+                        });
+                    }
+                }
+            }
+
+            sink.accept_chunk(chunk_outputs)
+                .map_err(StreamedResolutionError::Sink)?;
+            // In parallel: a chunk's extractions are many small allocations, and
+            // the next chunk waits for them to be freed.
+            chunk_exts.into_par_iter().for_each(drop);
+        }
+
+        let budget = {
+            let cache = global_candidates
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            ResolutionBudgetUsage {
+                visits: cache.visits,
+                retained_bytes: cache.retained_bytes,
+                evidence_bytes: cache.evidence_bytes,
+            }
+        };
+
+        let mut post_pass_edges: Vec<ResolvedEdge> = Vec::new();
+        for (pkg_node, files) in package_groups {
+            let reason = if pkg_node.starts_with("module:") {
+                "Swift module star topology"
+            } else {
+                "Go package star topology"
+            };
+            for file in files {
+                post_pass_edges.push(ResolvedEdge::resolved(
+                    file.clone(),
+                    pkg_node.clone(),
+                    file,
+                    pkg_node.clone(),
+                    EdgeKind::MemberOf,
+                    Arc::new(Resolution::Structural {
+                        target_symbol: pkg_node.clone(),
+                        target_file: pkg_node.clone(),
+                    }),
+                    Some(reason.to_string()),
+                ));
+            }
+        }
+        post_pass_edges.extend(contract_edges);
+        post_pass_edges.extend(self.resolve_cross_language_seams_from_state(seam_state));
+
+        debug_assert!(
+            self.dangling_swift_targets(&post_pass_edges).is_empty(),
+            "a post-pass edge targets a spelling that is no indexed symbol: {:?}",
+            self.dangling_swift_targets(&post_pass_edges)
+        );
+
+        Ok(StreamedResolutionSummary {
+            files_resolved,
+            chunks_processed,
+            max_chunk_files,
+            total_edges_streamed,
+            total_unresolved_streamed,
+            has_budget_gaps,
+            budget,
+            post_pass_edges,
+            inert_values: self.inert_values.as_untracked().clone(),
+            receiver_types: self.receiver_types.as_untracked().clone(),
+            reexport_chains: self.reexport_chains.as_untracked().clone(),
+        })
     }
 
     /// Resolve `extractions`, returning a cached file unchanged when `reused`
@@ -927,15 +1285,22 @@ impl Resolver {
         })
     }
 
-    fn resolve_streaming_pass(
+    fn resolve_streaming_pass<F>(
         &self,
         extractions: &[Extraction],
-        limits: ResolutionLimits,
-        degrade: bool,
+        config: StreamPassConfig,
         reused: &BTreeMap<String, ReusedFileResolution>,
-        chunk_size: usize,
+        mut load_chunk: Option<&mut F>,
         sink: &mut dyn ResolutionChunkSink,
-    ) -> Result<StreamedResolutionSummary, StreamedResolutionError> {
+    ) -> Result<StreamedResolutionSummary, StreamedResolutionError>
+    where
+        F: FnMut(std::ops::Range<usize>) -> Result<Vec<Extraction>, String> + ?Sized,
+    {
+        let StreamPassConfig {
+            limits,
+            degrade,
+            chunk_size,
+        } = config;
         let global_candidates = Mutex::new(GlobalCandidateCache {
             degrade,
             ..Default::default()
@@ -948,6 +1313,17 @@ impl Resolver {
         let mut total_edges_streamed = 0usize;
         let mut total_unresolved_streamed = 0usize;
         let mut has_budget_gaps = false;
+        let contract_matcher = if load_chunk.is_some() {
+            Some(self.contract_matcher())
+        } else {
+            None
+        };
+        let mut streamed_contract_edges: Vec<ResolvedEdge> = Vec::new();
+        if let Some(ref matcher) = contract_matcher {
+            if !matcher.is_empty() {
+                matcher.emit_synthetic_nodes(&mut streamed_contract_edges);
+            }
+        }
 
         // Per-file resolution runs in parallel within each bounded chunk.
         //
@@ -959,7 +1335,21 @@ impl Resolver {
         // ordering across chunks. Under `LimitPolicy::Degrade` serial retry,
         // the caller installs a 1-thread Rayon pool so `global_candidates` is
         // charged in exact deterministic file order regardless of `chunk_size`.
-        for chunk_exts in extractions.chunks(chunk_size) {
+        for start in (0..extractions.len()).step_by(chunk_size) {
+            let end = (start + chunk_size).min(extractions.len());
+            let loaded_chunk: Option<Vec<Extraction>> = match load_chunk.as_deref_mut() {
+                Some(loader) => Some(loader(start..end).map_err(StreamedResolutionError::Sink)?),
+                None => None,
+            };
+            let chunk_exts: &[Extraction] =
+                loaded_chunk.as_deref().unwrap_or(&extractions[start..end]);
+            if let Some(ref matcher) = contract_matcher {
+                if !matcher.is_empty() {
+                    for ext in chunk_exts {
+                        matcher.emit_for_file(ext, &mut streamed_contract_edges);
+                    }
+                }
+            }
             let resolve_one =
                 |ext: &Extraction| -> Result<Option<FileResolution>, ResolutionLimitError> {
                     if let Some(cached) = reused.get(&ext.file_path) {
@@ -1098,7 +1488,11 @@ impl Resolver {
 
         // Synthetic shared protocol/schema contract boundary nodes and
         // deterministic source/test `DependsOn` edges.
-        self.emit_contract_edges(extractions, &mut post_pass_edges);
+        if contract_matcher.is_some() {
+            post_pass_edges.extend(streamed_contract_edges);
+        } else {
+            self.emit_contract_edges(extractions, &mut post_pass_edges);
+        }
 
         // Post-resolution cross-language seam pass (process spawns, embedded
         // asset bundles, and static HTTP client-to-route links).
@@ -1447,6 +1841,7 @@ impl Resolver {
         global_candidates: &Mutex<GlobalCandidateCache>,
     ) -> Result<FileResolution, ResolutionLimitError> {
         let dep_guard = deps::DepRecordGuard::push();
+        let _glob_memo = super::glob_memo::GlobMemoGuard::open();
         let mut local_candidates: BTreeMap<(&str, bool), Arc<GlobalCandidates>> = BTreeMap::new();
         let mut rust_cache = super::rust_site_scope::RustPathCache::default();
         let mut edges: Vec<ResolvedEdge> = Vec::new();
@@ -2011,11 +2406,57 @@ impl Resolver {
                         inner,
                     )
                 });
+                if let Some((file, symbol)) = (family == LangFamily::Swift)
+                    .then(|| {
+                        self.swift_array_extension_method(
+                            &ext.file_path,
+                            recv,
+                            site_binding,
+                            &call.callee_name,
+                        )
+                    })
+                    .flatten()
+                {
+                    resolution = Some(Arc::new(Resolution::ReceiverType {
+                        receiver_type: self
+                            .declaring_type_of(&file, &symbol)
+                            .unwrap_or("Array")
+                            .to_string(),
+                        target_symbol: symbol,
+                        target_file: file,
+                    }));
+                }
+                // A type name two files declare says which only with its file.
+                let ts_member = if family == LangFamily::JsTs {
+                    self.ts_chain_member(
+                        &ext.file_path,
+                        call.caller_symbol.as_deref(),
+                        recv,
+                        site_binding,
+                        &call.callee_name,
+                        false,
+                    )
+                } else {
+                    TsChainMember::NotDecided
+                };
+                if let TsChainMember::Found { file, symbol } = &ts_member {
+                    resolution = Some(Arc::new(Resolution::ReceiverType {
+                        receiver_type: self
+                            .declaring_type_of(file, symbol)
+                            .unwrap_or(recv)
+                            .to_string(),
+                        target_symbol: symbol.clone(),
+                        target_file: file.clone(),
+                    }));
+                }
                 let receiver_chain = call.receiver_chain.as_ref();
                 let is_type_qualifier_chain = receiver_chain.is_some_and(|chain| {
                     chain.kind == devmap_extract::model::ReceiverChainKind::TypeQualifier
                 });
-                if let Some(class_type) = if is_type_qualifier_chain {
+                if let Some(class_type) = if is_type_qualifier_chain
+                    || ts_member != TsChainMember::NotDecided
+                    || resolution.is_some()
+                {
                     None
                 } else if let Some(chain) = receiver_chain {
                     self.resolve_structured_receiver_chain(
@@ -2112,14 +2553,33 @@ impl Resolver {
                         self.inherited_method(family, &class_type, &call.callee_name)
                             .map(|(file, symbol, _)| (file, symbol))
                     })
-                    .flatten();
+                    .flatten()
+                    .filter(|(file, _)| {
+                        family != LangFamily::Rust
+                            || !self.rust_refuses_a_namesakes_member(
+                                ext,
+                                call.caller_symbol.as_deref(),
+                                recv,
+                                site_binding,
+                                &class_type,
+                                file,
+                                call.span.start_byte,
+                            )
+                    });
                     // Failing that, the one a Rust blanket impl
                     // supplies — see `rust_blanket_method` for its tier.
                     let blanket = (family == LangFamily::Rust
                         && own.is_none()
                         && inherited.is_none()
                         && !self.type_methods.contains_key(&key))
-                    .then(|| self.rust_blanket_method(&call.callee_name))
+                    .then(|| {
+                        self.rust_blanket_method(
+                            &ext.file_path,
+                            Some(call.span.start_byte),
+                            call.caller_symbol.as_deref(),
+                            &call.callee_name,
+                        )
+                    })
                     .flatten();
                     // The type is known and declares nothing by that
                     // name: a miss about the member, not the receiver.
@@ -2347,9 +2807,12 @@ impl Resolver {
                         // No impl for the primitive itself: a blanket
                         // impl (`impl<T: Display> Describe for T`) is
                         // the one that can supply it.
-                        if let Some((target_f, target_symbol)) =
-                            self.rust_blanket_method(&call.callee_name)
-                        {
+                        if let Some((target_f, target_symbol)) = self.rust_blanket_method(
+                            &ext.file_path,
+                            Some(call.span.start_byte),
+                            call.caller_symbol.as_deref(),
+                            &call.callee_name,
+                        ) {
                             resolution = Some(Arc::new(Resolution::UniqueGlobal {
                                 target_symbol: target_symbol.clone(),
                                 target_file: target_f.clone(),
@@ -3038,6 +3501,20 @@ impl Resolver {
                                 call.caller_symbol.as_deref(),
                                 &call.callee_name,
                             )
+                            .or_else(|| {
+                                // Two declarations of the name in this file,
+                                // in different modules: the scope walk names
+                                // the one in scope at the call.
+                                (family == LangFamily::Rust)
+                                    .then(|| {
+                                        self.rust_own_identity_at(
+                                            &ext.file_path,
+                                            &call.callee_name,
+                                            Site::of(call.span.start_byte),
+                                        )
+                                    })
+                                    .flatten()
+                            })
                             .filter(|_| {
                                 !self.rust_same_file_rung_declines(
                                     family,
@@ -3812,19 +4289,22 @@ impl Resolver {
                         target_f,
                         target_identity,
                         true,
-                    ) && !self.plain_c_caller_declines_method(
-                        family,
-                        devmap_extract::model::code_language_of(&ext.language, &ext.engine),
-                        &call.callee_name,
-                        target_f,
-                        target_identity,
-                    ) && !self.rust_call_unique_rung_declines(
-                        family,
-                        &ext.file_path,
-                        &call.callee_name,
-                        target_f,
-                        Site::of(call.span.start_byte),
-                    ) {
+                    ) && !self.bare_call_module_boundary_out_of_scope(ext, family, target_f)
+                        && !self.plain_c_caller_declines_method(
+                            family,
+                            devmap_extract::model::code_language_of(&ext.language, &ext.engine),
+                            &call.callee_name,
+                            target_f,
+                            target_identity,
+                        )
+                        && !self.rust_call_unique_rung_declines(
+                            family,
+                            &ext.file_path,
+                            &call.callee_name,
+                            target_f,
+                            Site::of(call.span.start_byte),
+                        )
+                    {
                         match self.rust_item_visible_at(
                             family,
                             &ext.file_path,
@@ -3912,26 +4392,72 @@ impl Resolver {
                     }
                     Resolution::Dispatch {
                         candidates,
+                        via_file,
                         via_symbol,
-                        ..
                     } => {
                         // One edge per implementing method, each carrying
                         // the interface method it was reached through. Past
-                        // the cap: no edges, and one ledger row holding the
-                        // whole candidate list — the interface method's own
-                        // direct edge stays.
+                        // the cap: partition Go `*_test.go` stubs behind
+                        // production implementers so mock-heavy test suites
+                        // do not drop production dispatch edges. When
+                        // production candidates alone exceed the cap, keep
+                        // the zero-edge ledger row; otherwise emit all
+                        // production edges plus remaining-budget stubs and
+                        // record an explicit ledger row for omitted stubs.
                         let via = via_symbol.rsplit("::").next().unwrap_or(via_symbol);
                         if candidates.len() > DISPATCH_FANOUT_CAP {
-                            unresolved.push(UnresolvedReference {
-                                source_file: ext.file_path.clone(),
-                                source_symbol: caller_sym.clone(),
-                                callee_name: call.callee_name.clone(),
-                                kind: UnresolvedKind::Call,
-                                resolution: Arc::clone(resolution),
-                                class: UnresolvedClass::Unresolved,
-                                receiver: call.receiver_expr.clone(),
-                                site: Some(SiteBytes::of(&call.span)),
-                            });
+                            let (prod, test_stubs): (Vec<_>, Vec<_>) = candidates
+                                .iter()
+                                .partition(|(target_f, _)| !target_f.ends_with("_test.go"));
+                            if prod.len() > DISPATCH_FANOUT_CAP {
+                                unresolved.push(UnresolvedReference {
+                                    source_file: ext.file_path.clone(),
+                                    source_symbol: caller_sym.clone(),
+                                    callee_name: call.callee_name.clone(),
+                                    kind: UnresolvedKind::Call,
+                                    resolution: Arc::clone(resolution),
+                                    class: UnresolvedClass::Unresolved,
+                                    receiver: call.receiver_expr.clone(),
+                                    site: Some(SiteBytes::of(&call.span)),
+                                });
+                            } else {
+                                let remaining = DISPATCH_FANOUT_CAP - prod.len();
+                                let (kept_stubs, omitted_stubs) =
+                                    test_stubs.split_at(remaining.min(test_stubs.len()));
+                                for (target_f, target_sym) in
+                                    prod.into_iter().chain(kept_stubs.iter().copied())
+                                {
+                                    edges.push(ResolvedEdge::resolved(
+                                        ext.file_path.clone(),
+                                        target_f.clone(),
+                                        caller_sym.clone(),
+                                        self.qualified_for(target_f, target_sym),
+                                        EdgeKind::Calls,
+                                        Arc::clone(resolution),
+                                        Some(format!("via {via}")),
+                                    ));
+                                }
+                                if !omitted_stubs.is_empty() {
+                                    let omitted: Arc<[(String, String)]> = omitted_stubs
+                                        .iter()
+                                        .map(|(f, s)| (f.clone(), s.clone()))
+                                        .collect();
+                                    unresolved.push(UnresolvedReference {
+                                        source_file: ext.file_path.clone(),
+                                        source_symbol: caller_sym.clone(),
+                                        callee_name: call.callee_name.clone(),
+                                        kind: UnresolvedKind::Call,
+                                        resolution: Arc::new(Resolution::Dispatch {
+                                            candidates: omitted,
+                                            via_file: via_file.clone(),
+                                            via_symbol: via_symbol.clone(),
+                                        }),
+                                        class: UnresolvedClass::Unresolved,
+                                        receiver: call.receiver_expr.clone(),
+                                        site: Some(SiteBytes::of(&call.span)),
+                                    });
+                                }
+                            }
                         } else {
                             for (target_f, target_sym) in candidates.iter() {
                                 edges.push(ResolvedEdge::resolved(
@@ -3993,11 +4519,7 @@ impl Resolver {
                                 &call.callee_name,
                                 call.receiver_expr.as_deref(),
                                 &caller_sym,
-                                UsePosition::value_at(
-                                    ext,
-                                    call.span.start_byte,
-                                    call.receiver_expr.as_deref(),
-                                ),
+                                UsePosition::call_at(ext, call),
                             ) {
                                 // The receiver was typed; only the member was
                                 // not found. A class that explains the miss
@@ -4871,8 +5393,13 @@ pub(super) fn sort_edges(edges: &mut [ResolvedEdge]) {
 
 /// Sorts `resolve_pass`'s unresolved ledger into emission order; see
 /// [`sort_edges`].
-pub(super) fn sort_unresolved(unresolved: &mut [UnresolvedReference]) {
+pub fn sort_unresolved(unresolved: &mut [UnresolvedReference]) {
     unresolved.par_sort_by(unresolved_order);
+}
+
+/// Stably sorts a single file's unresolved references into canonical emission order.
+pub fn sort_file_unresolved(unresolved: &mut [UnresolvedReference]) {
+    unresolved.sort_by(unresolved_order);
 }
 
 /// The emission order of `resolve_pass`'s edges (R4).
