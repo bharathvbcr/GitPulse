@@ -56,11 +56,17 @@ describe("a paste copied into a pane without bracketed paste", () => {
     }
   });
 
-  it("goes in when it is one line; one closing newline goes along, so that pane runs it", () => {
+  it("goes in when it is one line, without its closing newline, so it waits there too", () => {
     expect(broadcastLeavesOut(paste("make test"), false)).toBe(false);
-    // Where it was pasted the line waits for Enter. Here the Return arrives as typed.
-    expect(broadcastLeavesOut(paste("make test\r"), false)).toBe(false);
-    expect(adaptBroadcastInput(paste("make test\r"), false)).toBe("make test\r");
+    // Where it was pasted the line waits for Enter. Sent on with its Return, it
+    // would run here unseen; the Enter typed next reaches every pane at once.
+    for (const closing of ["\r", "\n", "\r\n"]) {
+      expect(broadcastLeavesOut(paste(`make test${closing}`), false)).toBe(false);
+      expect(adaptBroadcastInput(paste(`make test${closing}`), false)).toBe("make test");
+      expect(adaptBroadcastInput(paste(`make test${closing}`), true)).toBe(paste(`make test${closing}`));
+    }
+    // Only a paste is trimmed: what was typed goes as it is.
+    expect(adaptBroadcastInput("ls\r", false)).toBe("ls\r");
   });
 
   it("leaves typing as it was", () => {

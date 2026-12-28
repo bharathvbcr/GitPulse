@@ -3644,7 +3644,7 @@
     };
     const pastePlainText = (raw: string, current: SessionTerminal, tries = 0) => {
       const bracketed = current.modes.bracketedPasteMode;
-      const plan = planPaste(raw, bracketed);
+      const plan = planPaste(raw, bracketed, broadcasting);
       const owner = lifecycle;
       const paste = () => {
         const to = term ?? leaving;

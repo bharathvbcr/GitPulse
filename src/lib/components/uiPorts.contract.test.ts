@@ -81,6 +81,10 @@ describe("split broadcast input", () => {
     expect(between(panel, 'data-testid="terminal-broadcast-banner"', "Turn off")).toContain("{broadcastLeftOut}");
   });
 
+  it("tells the paste question that broadcast is on", () => {
+    expect(read("TerminalSession.svelte")).toContain("const plan = planPaste(raw, bracketed, broadcasting);");
+  });
+
   it("asks who receives an answer before the answered pane stops waiting", () => {
     const typed = between(read("TerminalSession.svelte"), "created.onData((data) => {", "created.onBinary(");
     expect(typed.indexOf("onPtyInput?.(data, false)")).toBeGreaterThan(-1);

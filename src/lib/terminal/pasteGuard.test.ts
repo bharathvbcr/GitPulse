@@ -50,3 +50,19 @@ describe("pastes that run before they are read", () => {
     expect(planPaste(big, false)).toEqual({ text: big, question: null });
   });
 });
+
+describe("the paste question while broadcast is on", () => {
+  const warning = "Broadcast is on, so the other panes get these lines too, each one submitted.";
+
+  it("says that the other panes get the lines, in both questions", () => {
+    for (const [raw, bracketed] of [["a\nb", false], ["a\x03", false], ["a\x1b[201~b", true]] as const) {
+      expect(planPaste(raw, bracketed, true).question?.message.endsWith(` ${warning}`), JSON.stringify(raw)).toBe(true);
+      expect(planPaste(raw, bracketed).question?.message).not.toContain("Broadcast");
+    }
+  });
+
+  it("asks no new question", () => {
+    expect(planPaste("ls", false, true).question).toBeNull();
+    expect(planPaste("a\nb", true, true).question).toBeNull();
+  });
+});
