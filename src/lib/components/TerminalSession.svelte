@@ -3132,7 +3132,9 @@
 
   /** Pieces of output that xterm has not read yet. The modes it answers with are from before them. */
   let unreadOutput = 0;
-  const pasteWait = createPasteWait(() => unreadOutput, () => { syncFrames.flush(); rafWrites.flushSync(); });
+  const pasteWait = createPasteWait(() => unreadOutput, () => { syncFrames.flush(); rafWrites.flushSync(); }, (error) => {
+    diagnostics.error("terminal:input", `Input held behind a paste was not sent: ${describeError(error, "terminal")}`);
+  });
 
   /**
    * Pastes text planned for a program that takes pastes in brackets, or not. Output that xterm has
@@ -3150,7 +3152,7 @@
       if (current.modes.bracketedPasteMode !== bracketed) return answered("refused");
       current.paste(text);
       return "taken";
-    }));
+    })).catch((): PasteEnd => "lost");
   }
 
   /**
@@ -3270,12 +3272,14 @@
     // A pasted block is judged by the mode this pane is in after the output it has not read.
     const unread = !binary && data.includes(PASTE_START) && !(current instanceof RustTerminal) ? current : null;
     // Behind this pane's own paste, if one waits: broadcast input must not overtake it.
-    return pasteWait.inTurn(unread, () => {
+    const sent = pasteWait.inTurn(unread, (): boolean | "left-out" => {
       if (disposed || exited || !lifecycle) return false;
       if (!binary && broadcastLeavesOut(data, (term ?? leaving)?.modes.bracketedPasteMode ?? false)) return "left-out";
       typeRaw(binary ? data : adaptBroadcastInput(data, (term ?? leaving)?.modes.bracketedPasteMode ?? false), binary);
       return true;
     });
+    // Already reported: the pane that sent it is told it was not written.
+    return sent instanceof Promise ? sent.catch(() => false) : sent;
   }
 
   /** What this terminal's fit measured, for the grid a pane beside it would hold; null out of sight. */

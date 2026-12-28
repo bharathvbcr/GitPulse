@@ -14,10 +14,12 @@ function pane() {
     if (data === "on") state.bracketed = true;
     if (data === "off") state.bracketed = false;
   });
+  const failures: unknown[] = [];
   return {
     state,
     buffer,
-    wait: createPasteWait(() => unread, () => {}),
+    failures,
+    wait: createPasteWait(() => unread, () => {}, (error) => failures.push(error)),
     output(data: string) {
       unread += 1;
       buffer.write(data, () => { unread -= 1; });
@@ -64,6 +66,23 @@ describe("what goes into a pane while its paste waits", () => {
     await new Promise<void>((done) => wait.hold(() => { state.sent.push("Return"); done(); }));
     expect(state.sent).toEqual(["planned again", "Return"]);
   });
+
+  it("reports a step that throws, and goes on reading output and letting input in", async () => {
+    const { wait, buffer, state, failures, output } = pane();
+    output("off");
+    const end = wait.inTurn(buffer, () => { throw new Error("paste failed"); });
+    wait.hold(() => { throw new Error("typing failed"); });
+    const queued = wait.inTurn(null, () => { throw new Error("broadcast failed"); });
+    const last = wait.inTurn(null, () => state.sent.push("Return"));
+    await expect(end).rejects.toThrow("paste failed");
+    await expect(queued).rejects.toThrow("broadcast failed");
+    await last;
+    expect(failures.map((error) => (error as Error).message)).toEqual(["paste failed", "typing failed", "broadcast failed"]);
+    output("on");
+    await new Promise<void>((done) => buffer.write("", done));
+    expect(state.bracketed).toBe(true);
+    expect(wait.hold(() => {})).toBe(false);
+  });
 });
 
 /** The component cannot be mounted here: its ways into the shell are read from its source. */
@@ -72,7 +91,7 @@ describe("the ways into a pane go through the wait", () => {
   const from = (start: string, end: string) => session.slice(session.indexOf(start), session.indexOf(end, session.indexOf(start)));
 
   it("holds broadcast input, typing, mouse reports and pastes", () => {
-    expect(from("export function sendRawInput(", "return true;")).toContain("return pasteWait.inTurn(");
+    expect(from("export function sendRawInput(", "return true;")).toContain("const sent = pasteWait.inTurn(");
     expect(from("created.onData(", "lifecycle?.write(data)")).toContain("if (pasteWait.hold(() => created.input(data, false))) return;");
     expect(from("created.onBinary(", "send();")).toContain("if (pasteWait.hold(send)) return;");
     expect(from("function pasteInto(", "\n  }\n")).toContain("pasteWait.inTurn(current,");
