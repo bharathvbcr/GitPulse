@@ -183,6 +183,8 @@ export const COMMAND_DEADLINES_MS: Readonly<Record<string, number>> = {
   cmd_github_pr_search: 60_000,
   cmd_github_issue_texts: 45_000,
   cmd_github_review_requests: 45_000,
+  cmd_github_cross_repo_inbox: 45_000,
+  cmd_github_generate_pr_draft: 60_000,
   cmd_github_runs: 30_000,
   cmd_github_workflows: 30_000,
   cmd_devmap_status: 30_000,

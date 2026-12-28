@@ -8987,6 +8987,11 @@ pub(crate) fn handle_tool_call(requested: &str, arguments: &Value) -> Result<Val
                 draft,
                 override_preflight,
                 override_reason: override_reason.clone(),
+                head: None,
+                reviewers: Vec::new(),
+                labels: Vec::new(),
+                assignees: Vec::new(),
+                push_if_missing: false,
             };
             let argv = crate::github::pr_action_argv(&remote, &action, head.as_deref())
                 .map_err(CommandError::into_message)?;

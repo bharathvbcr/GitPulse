@@ -1474,6 +1474,111 @@ pub fn generate_commit_message_routed(
     generate_commit_message_with(repo_path, route, || discovery::sweep(None))
 }
 
+/// Generates a pull request title and Markdown description for `base..head`
+/// using the routed AI provider when configured, falling back cleanly to the
+/// deterministic commit-log draft with a warning when no AI route is available.
+pub fn generate_pr_draft_routed(
+    repo_path: &str,
+    base: &str,
+    head: &str,
+    route: Result<Route, CommandError>,
+) -> Result<crate::github::PrDraftSuggestion, CommandError> {
+    let mut fallback = crate::github::fill_pr_draft_from_commits(repo_path, base, head)?;
+    let chosen_route = match route {
+        Ok(r) => r,
+        Err(why) => {
+            fallback.fallback = true;
+            fallback.warnings.push(format!(
+                "AI provider unavailable ({}). Filled from local commits instead.",
+                why.message()
+            ));
+            return Ok(fallback);
+        }
+    };
+
+    let diff = crate::engine::git_cli::validate_repo(repo_path)
+        .and_then(|repo| {
+            crate::engine::git_cli::git_text(
+                &repo,
+                &["diff", "--stat", &format!("{base}...{head}")],
+            )
+        })
+        .unwrap_or_default();
+
+    let commits_summary = fallback.body.clone();
+    let outcome = run(Feature::CommitMessage, repo_path, chosen_route, |budget| {
+        let budgeted = prompt::budget_diff(&diff, budget);
+        Ok(Turn {
+            system: "You draft concise, accurate GitHub pull request titles and Markdown descriptions. Return the title on the first line (no markdown heading prefix), followed by a blank line, followed by the Markdown body with a ## Summary section.".to_string(),
+            user: format!(
+                "Draft a pull request from branch `{head}` into `{base}`.\n\nCommits:\n{commits_summary}\n\nDiff stat:\n{}",
+                budgeted.text
+            ),
+            diff: budgeted,
+        })
+    });
+
+    match outcome {
+        Ok(generation) => {
+            let trimmed = generation.text.trim();
+            if trimmed.is_empty() {
+                fallback.fallback = true;
+                fallback.warnings.push(
+                    "AI provider returned an empty draft. Filled from local commits instead."
+                        .into(),
+                );
+                return Ok(fallback);
+            }
+            let (raw_title, raw_body) = match trimmed.split_once("\n\n") {
+                Some((t, b)) => (t.trim(), b.trim()),
+                None => match trimmed.split_once('\n') {
+                    Some((t, b)) => (t.trim(), b.trim()),
+                    None => (trimmed, ""),
+                },
+            };
+            let title = raw_title
+                .trim_start_matches('#')
+                .trim_start_matches("Title:")
+                .trim();
+            let title = if title.is_empty() {
+                fallback.title.clone()
+            } else {
+                title.to_string()
+            };
+            let body = if raw_body.is_empty() {
+                fallback.body.clone()
+            } else {
+                raw_body.to_string()
+            };
+            let mut warnings = generation.warnings;
+            warnings.extend(fallback.warnings);
+            Ok(crate::github::PrDraftSuggestion {
+                title,
+                body,
+                commit_count: fallback.commit_count,
+                provider: if generation.model.is_empty() {
+                    "ai".into()
+                } else {
+                    generation.model
+                },
+                fallback: false,
+                warnings,
+            })
+        }
+        Err(error) if error.kind() == crate::ipc_error::IpcErrorKind::SecretScanBlocked => {
+            Err(error)
+        }
+        Err(error) => {
+            fallback.fallback = true;
+            fallback.warnings.push(format!(
+                "AI provider could not be reached ({}). Filled from local commits instead.",
+                error.message()
+            ));
+            Ok(fallback)
+        }
+    }
+}
+
 /// [`generate_commit_message_routed`] with the discovery sweep injected, so a
 /// test can point it at a server it controls instead of the fixed loopback
 /// ports, and prove a Claude route never calls it.

@@ -56,4 +56,22 @@ describe("PullRequestCreate from a branch that is not on a remote", () => {
     expect(panel).toContain("(!currentBranchInfo.upstream || currentBranchInfo.is_gone)");
     expect(panel).toContain("unpublished={currentUnpublished}");
   });
+
+  it("renders searchable head/base pickers, commit/AI fill buttons, and reviewer/label/assignee inputs", () => {
+    const html = form(false);
+    expect(html).toContain('aria-label="Head branch"');
+    expect(html).toContain('list="pr-create-head-branches"');
+    expect(html).toContain('aria-label="Base branch"');
+    expect(html).toContain('list="pr-create-base-branches"');
+    expect(html).toContain('data-testid="pr-create-fill-commits"');
+    expect(html).toContain('data-testid="pr-create-generate-ai"');
+    expect(html).toContain('data-testid="pr-create-metadata"');
+    expect(html).toContain('aria-label="Reviewers"');
+    expect(html).toContain('aria-label="Labels"');
+    expect(html).toContain('aria-label="Assignees"');
+    expect(source).toContain('"cmd_list_branches"');
+    expect(source).toContain('"cmd_github_pr_templates"');
+    expect(source).toContain('"cmd_github_pr_fill_from_commits"');
+    expect(source).toContain('"cmd_github_generate_pr_draft"');
+  });
 });

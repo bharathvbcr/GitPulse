@@ -252,6 +252,34 @@ pub async fn cmd_github_review_requests(
     off_thread(crate::github::inbox_sync::load_review_requests).await
 }
 
+/// Lists pull request templates in `.github/` and `docs/` for the inline PR composer.
+#[tauri::command(async)]
+pub async fn cmd_github_pr_templates(
+    repo_path: String,
+) -> Result<Vec<crate::github::PrTemplateInfo>, IpcError> {
+    off_thread(move || crate::github::list_pr_templates(&repo_path)).await
+}
+
+/// Builds a deterministic PR title and body from local `base..head` commits.
+#[tauri::command(async)]
+pub async fn cmd_github_pr_fill_from_commits(
+    repo_path: String,
+    base: String,
+    head: String,
+) -> Result<crate::github::PrDraftSuggestion, IpcError> {
+    off_thread(move || crate::github::fill_pr_draft_from_commits(&repo_path, &base, &head)).await
+}
+
+/// Cross-repository open PR inbox backed by `gh search prs` (`author:@me`,
+/// `review-requested:@me`, `involves:@me`), loaded lazily on tab switch.
+#[tauri::command(async)]
+pub async fn cmd_github_cross_repo_inbox(
+    scope: crate::github::CrossRepoInboxScope,
+    limit: Option<usize>,
+) -> Result<crate::github::CrossRepoPrInbox, IpcError> {
+    off_thread(move || crate::github::load_cross_repo_pr_inbox(scope, limit)).await
+}
+
 /// Asks GitHub for the pull requests in `pr_state` that match `search`, when a
 /// person submits one. Read-only and ungated, like [`cmd_github_pr_page`].
 #[tauri::command(async)]
@@ -614,11 +642,17 @@ pub async fn cmd_github_pr_action(
                 };
                 crate::github::pr_action_argv(&remote, &edit, None)?
             }
-            crate::github::PrAction::Create { .. } => {
-                let head = GitReader::current_branch(&repo_path)?
+            crate::github::PrAction::Create { ref head, .. } => {
+                let selected_branch = head
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|h| !h.is_empty())
+                    .map(String::from)
+                    .or(GitReader::current_branch(&repo_path)?);
+                let resolved_head = selected_branch
                     .map(|branch| crate::github::pull_request_head(&repo_path, &remote, &branch))
                     .transpose()?;
-                crate::github::pr_action_argv(&remote, &action, head.as_deref())?
+                crate::github::pr_action_argv(&remote, &action, resolved_head.as_deref())?
             }
             _ => crate::github::pr_action_argv(&remote, &action, None)?,
         };
@@ -667,6 +701,36 @@ pub async fn cmd_github_pr_action(
             | crate::github::PrAction::Reopen { .. }
             | crate::github::PrAction::UpdateBranch { .. }
             | crate::github::PrAction::SetFileViewed { .. } => {}
+        }
+        // When `push_if_missing` is explicitly confirmed and the selected head
+        // branch has no remote-tracking ref on `origin`, push it through the
+        // command guard before invoking `gh pr create`.
+        if let crate::github::PrAction::Create {
+            ref head,
+            push_if_missing: true,
+            ..
+        } = action
+        {
+            let branch = head
+                .as_deref()
+                .map(str::trim)
+                .filter(|h| !h.is_empty())
+                .map(String::from)
+                .or(GitReader::current_branch(&repo_path)?);
+            if let Some(branch) = branch {
+                let plain_branch = branch.split_once(':').map(|(_, b)| b).unwrap_or(&branch);
+                crate::engine::git_writer::validate_ref_name(plain_branch)
+                    .map_err(|e| e.wrap(|e| format!("Head branch: {e}")))?;
+                if !crate::github::has_remote_branch(&repo_path, "origin", plain_branch)? {
+                    let push_words = ["git", "push", "-u", "origin", plain_branch];
+                    let _ = guard(&repo_path, &push_words)?;
+                    let repo = crate::engine::git_cli::validate_repo(&repo_path)?;
+                    crate::engine::git_cli::git_text(
+                        &repo,
+                        &["push", "-u", "origin", plain_branch],
+                    )?;
+                }
+            }
         }
         // Read before the gate is asked, so a head that moved leaves no record
         // of an approval.

@@ -116,6 +116,31 @@ describe("describePrAction", () => {
     expect(review.destructive).toBe(false);
   });
 
+  it("discloses origin, head branch, reviewers, labels, and assignees when push_if_missing is enabled", () => {
+    const confirmation = describePrAction(
+      {
+        kind: "create",
+        title: "Add PR composer",
+        body: "Summary",
+        base: "main",
+        head: "feat/pr-composer",
+        reviewers: ["alice"],
+        labels: ["enhancement"],
+        assignees: ["bharath"],
+        push_if_missing: true,
+        draft: false,
+      },
+      "acme/gitpulse",
+      { headBranch: "feat/pr-composer" },
+    );
+    expect(confirmation.message).toContain("Open a pull request from feat/pr-composer into main?");
+    expect(confirmation.message).toContain("Push target: origin (feat/pr-composer).");
+    expect(confirmation.message).toContain("Reviewers: alice");
+    expect(confirmation.message).toContain("Labels: enhancement");
+    expect(confirmation.message).toContain("Assignees: bharath");
+    expect(confirmation.confirmLabel).toBe("Push and Open Pull Request");
+  });
+
   it("includes inline comment count, repo slug, and pinned short SHA in review confirmation", () => {
     const confirmation = describePrAction(
       {
