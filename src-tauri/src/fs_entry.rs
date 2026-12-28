@@ -323,7 +323,7 @@ pub(crate) struct PinnedDir {
 ///
 /// The two tests mirror `find_git_root` exactly — a `.git` entry, resolved
 /// through a symlink the way `Path::exists` does, or a bare layout of a `HEAD`
-/// file beside an `objects` directory — so a legitimate checkout is never
+/// file or link beside an `objects` directory — so a legitimate checkout is never
 /// classified differently by the two walks.
 #[cfg(unix)]
 pub(crate) fn repository_identity_of_pin(dir: &std::fs::File) -> io::Result<Option<(u64, u64)>> {
@@ -367,24 +367,30 @@ pub(crate) fn repository_identity_of_pin(dir: &std::fs::File) -> io::Result<Opti
 /// Does this directory look like the root of a repository?
 #[cfg(unix)]
 fn holds_a_repository(dir: &std::fs::File) -> bool {
-    if entry_mode(dir, c".git").is_some() {
+    if entry_mode(dir, c".git", 0).is_some() {
         return true;
     }
-    let head = entry_mode(dir, c"HEAD");
-    let objects = entry_mode(dir, c"objects");
-    matches!(head, Some(mode) if mode & libc::S_IFMT == libc::S_IFREG)
-        && matches!(objects, Some(mode) if mode & libc::S_IFMT == libc::S_IFDIR)
+    let is = |name: &std::ffi::CStr, flags: libc::c_int, kind: libc::mode_t| {
+        entry_mode(dir, name, flags).is_some_and(|mode| mode & libc::S_IFMT == kind)
+    };
+    (is(c"HEAD", 0, libc::S_IFREG) || is(c"HEAD", libc::AT_SYMLINK_NOFOLLOW, libc::S_IFLNK))
+        && is(c"objects", 0, libc::S_IFDIR)
 }
 
 /// `st_mode` of one entry under a pinned directory, or `None` when it cannot be
 /// read for any reason — the same answer `Path::exists` gives, so this walk and
-/// `find_git_root` agree on dangling links and unreadable entries too.
+/// `find_git_root` agree on dangling links and unreadable entries too. A link is
+/// followed unless `flags` holds `AT_SYMLINK_NOFOLLOW`.
 #[cfg(unix)]
-fn entry_mode(dir: &std::fs::File, name: &std::ffi::CStr) -> Option<libc::mode_t> {
+fn entry_mode(
+    dir: &std::fs::File,
+    name: &std::ffi::CStr,
+    flags: libc::c_int,
+) -> Option<libc::mode_t> {
     use std::os::fd::AsRawFd;
     let mut status: libc::stat = unsafe { std::mem::zeroed() };
     // SAFETY: live directory descriptor and a NUL-terminated literal name.
-    let rc = unsafe { libc::fstatat(dir.as_raw_fd(), name.as_ptr(), &mut status, 0) };
+    let rc = unsafe { libc::fstatat(dir.as_raw_fd(), name.as_ptr(), &mut status, flags) };
     (rc == 0).then_some(status.st_mode)
 }
 

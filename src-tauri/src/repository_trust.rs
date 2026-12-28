@@ -104,6 +104,8 @@ pub const EXTEND_TRUST_CONTROL: &str = "Extend trust to every worktree";
 /// make, not a decision to take.
 pub const SHARED_DIRECTORY: &str = "REPOSITORY_DIRECTORY_IS_SHARED";
 const MAX_METADATA: u64 = 16 * 1024;
+/// How much of a `HEAD` Git reads to tell whether a directory is a repository.
+const HEAD_READ_BY_GIT: u64 = 255;
 const MAX_RECORD: u64 = 128 * 1024;
 const MAX_SESSION_GRANTS: usize = 4096;
 /// How many directory entries one migration pass examines. The rest are left
@@ -447,6 +449,19 @@ pub(crate) fn bounded_text(path: &Path, limit: u64) -> Result<String, CommandErr
 /// [`bounded_text`] for a file that need not be UTF-8, such as a `HEAD` that
 /// names a branch.
 fn bounded_bytes(path: &Path, limit: u64) -> Result<Vec<u8>, CommandError> {
+    let mut bytes = Vec::new();
+    open_regular(path)?
+        .take(limit + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|e| format!("Cannot read {}: {e}", path.display()))?;
+    if bytes.len() as u64 > limit {
+        return Err(format!("File exceeds {limit} bytes: {}", path.display()).into());
+    }
+    Ok(bytes)
+}
+
+/// Opens a regular file for reading, and refuses anything else.
+fn open_regular(path: &Path) -> Result<File, CommandError> {
     let mut options = OpenOptions::new();
     options.read(true);
     #[cfg(unix)]
@@ -461,14 +476,7 @@ fn bounded_bytes(path: &Path, limit: u64) -> Result<Vec<u8>, CommandError> {
     if !file.metadata().map_err(|e| e.to_string())?.is_file() {
         return Err(format!("Expected a regular file: {}", path.display()).into());
     }
-    let mut bytes = Vec::new();
-    file.take(limit + 1)
-        .read_to_end(&mut bytes)
-        .map_err(|e| format!("Cannot read {}: {e}", path.display()))?;
-    if bytes.len() as u64 > limit {
-        return Err(format!("File exceeds {limit} bytes: {}", path.display()).into());
-    }
-    Ok(bytes)
+    Ok(file)
 }
 
 /// Whether `raw`, read as a Windows path, names a network share or a device: any two
@@ -554,13 +562,20 @@ fn git_opens(current: &Identity) -> bool {
 /// Whether Git accepts the `HEAD` at `path`: a file with `ref:` and a name in `refs/`,
 /// or with an object id, or a symbolic link into `refs/`. Whether that ref exists does
 /// not matter: a new repository has none.
+///
+/// Of a file only its beginning counts, as for Git: a name that starts further on is
+/// none, and what follows a good beginning does not matter.
 fn head_is_valid(path: &Path) -> bool {
     if let Ok(target) = fs::read_link(path) {
         return target.as_os_str().as_encoded_bytes().starts_with(b"refs/");
     }
-    let Ok(head) = bounded_bytes(path, MAX_METADATA) else {
+    let Ok(file) = open_regular(path) else {
         return false;
     };
+    let mut head = Vec::new();
+    if file.take(HEAD_READ_BY_GIT).read_to_end(&mut head).is_err() {
+        return false;
+    }
     if let Some(name) = head.strip_prefix(b"ref:") {
         let blank = |byte: &u8| matches!(byte, b' ' | b'\t' | b'\r' | b'\n');
         let start = name.iter().take_while(|byte| blank(byte)).count();
@@ -3307,7 +3322,26 @@ mod tests {
         let repo = fixture();
         let path = repo.path().to_str().unwrap();
         let git_dir = repo.path().join(".git");
-        let heads: [(&[u8], bool); 11] = [
+        // Git reads the first 255 bytes of a HEAD: 246 blanks leave `refs/` just inside.
+        let padded =
+            |blanks: usize| format!("ref:{}refs/heads/main\n", " ".repeat(blanks)).into_bytes();
+        let (inside, outside, far_outside) = (padded(246), padded(247), padded(300));
+        let long_name = format!("ref: refs/heads/{}\n", "a".repeat(400)).into_bytes();
+        let long_file = format!("ref: refs/heads/main\n{}", "x".repeat(20_000)).into_bytes();
+        let long_after_id = format!("{}{}", "1".repeat(40), "z".repeat(300)).into_bytes();
+        let heads: [(&[u8], bool); 19] = [
+            (&inside, true),
+            (&outside, false),
+            (&far_outside, false),
+            (&long_name, true),
+            (&long_file, true),
+            (&long_after_id, true),
+            // One digit short of a SHA-256 id: Git asks for 40 digits in either format.
+            (
+                b"0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcde\n",
+                true,
+            ),
+            (b"0123456789abcdef0123456789abcdef0123456z\n", false),
             (b"ref: refs/heads/main\n", true),
             (b"ref:refs/heads/main", true),
             (b"ref: \t refs/heads/main\n", true),
@@ -3338,6 +3372,32 @@ mod tests {
             assert!(identity(path).is_err(), "without {part}");
             fs::rename(git_dir.join("away"), git_dir.join(part)).unwrap();
             identity(path).unwrap();
+        }
+    }
+
+    /// What counts is where the link itself points, at whatever length, and not whether
+    /// that branch exists.
+    #[cfg(unix)]
+    #[test]
+    fn a_head_that_is_a_link_is_judged_by_where_it_points() {
+        let dir = tempfile::tempdir().unwrap();
+        let head = dir.path().join("HEAD");
+        fs::write(dir.path().join("other"), "ref: refs/heads/main\n").unwrap();
+        let long = format!("refs/{}", "a/".repeat(300));
+        let inside = dir.path().join("refs/heads/main");
+        for (target, opens) in [
+            ("refs/heads/main", true),
+            ("refs/", true),
+            (long.as_str(), true),
+            ("refs", false),
+            ("./refs/heads/main", false),
+            ("heads/main", false),
+            ("other", false),
+            (inside.to_str().unwrap(), false),
+        ] {
+            std::os::unix::fs::symlink(target, &head).unwrap();
+            assert_eq!(head_is_valid(&head), opens, "{target}");
+            fs::remove_file(&head).unwrap();
         }
     }
 

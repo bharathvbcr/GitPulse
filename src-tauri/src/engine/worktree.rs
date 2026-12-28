@@ -17819,11 +17819,14 @@ some-future-field whatever
         let joiner = std::thread::spawn(move || list_worktrees_scanned(&path, ScanDepth::Full));
         wait_until("the joiner joined", || sharing(&root) == 2);
         // Break the repository while the listing gathers.
+        let head = std::fs::read(root.join(".git/HEAD")).unwrap();
         std::fs::write(root.join(".git/HEAD"), "garbage\n").unwrap();
         let led = leader.join().unwrap();
         let joined = joiner.join().unwrap();
         let led = led.expect_err("the broken repository listed");
         assert_eq!(Err(led), joined.map(|listed| as_json(&listed)));
+        // Only a repository Git would open can be asked about.
+        std::fs::write(root.join(".git/HEAD"), head).unwrap();
         assert!(!gathering(&root));
     }
 

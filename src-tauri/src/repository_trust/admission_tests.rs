@@ -2567,7 +2567,7 @@ fn every_layout_of_a_repository_is_the_one_git_works_with() {
 #[test]
 fn a_git_directory_git_does_not_open_is_not_admitted() {
     type Damage = (&'static str, fn(&Path));
-    let damages: [Damage; 5] = [
+    let damages: [Damage; 6] = [
         ("no refs", |git| {
             fs::remove_dir_all(git.join("refs")).unwrap()
         }),
@@ -2580,6 +2580,10 @@ fn a_git_directory_git_does_not_open_is_not_admitted() {
         }),
         ("a HEAD that names no ref", |git| {
             fs::write(git.join("HEAD"), "ref: elsewhere\n").unwrap()
+        }),
+        ("a HEAD that names its ref past what Git reads", |git| {
+            let head = format!("ref:{}refs/heads/main\n", " ".repeat(300));
+            fs::write(git.join("HEAD"), head).unwrap()
         }),
         ("a HEAD that is a link to a file", |git| {
             fs::rename(git.join("HEAD"), git.join("other")).unwrap();
@@ -2621,6 +2625,51 @@ fn a_git_directory_git_does_not_open_is_not_admitted() {
             let refusal = refusal.unwrap_or_else(|| panic!("admitted with {what}"));
             assert!(!refused(refusal.message()), "{what}: {refusal:?}");
         }
+    }
+}
+
+/// Git takes a folder with a `HEAD` that is a link into `refs/` for a bare repository,
+/// also when that branch does not exist. Such a folder is the one that is judged, and
+/// not the repository around it.
+#[test]
+fn a_bare_folder_whose_head_is_a_link_is_not_passed_over() {
+    use std::os::unix::fs::MetadataExt;
+    let outer = repo();
+    require_git_safe(outer.path()).unwrap();
+    let bare = outer.path().canonicalize().unwrap().join("bare");
+    let below = bare.join("some/folder");
+    for dir in ["objects", "refs", "some/folder"] {
+        fs::create_dir_all(bare.join(dir)).unwrap();
+    }
+    fs::write(bare.join("config"), "[core]\n\tbare = true\n").unwrap();
+    std::os::unix::fs::symlink("refs/heads/main", bare.join("HEAD")).unwrap();
+    let itself = fs::metadata(&bare).unwrap();
+
+    for dir in [&bare, &below] {
+        // The premise, asked of Git itself with nothing holding it back.
+        let mut free = std::process::Command::new(absolute_git());
+        crate::test_support::pin_git(&mut free);
+        free.args(WHICH_GIT_DIR).current_dir(dir);
+        assert_eq!(git_dir_used(free).as_ref(), Some(&bare));
+
+        // By name and by the open folder: admission compares the two answers.
+        assert_eq!(
+            crate::engine::git_cli::find_git_root(dir).as_ref(),
+            Some(&bare)
+        );
+        let open = fs::File::open(dir).unwrap();
+        assert_eq!(
+            crate::fs_entry::repository_identity_of_pin(&open).unwrap(),
+            Some((itself.dev(), itself.ino()))
+        );
+
+        let mut git = std::process::Command::new(absolute_git());
+        git.args(WHICH_GIT_DIR).current_dir(dir);
+        assert!(
+            check_command(&mut git).is_err(),
+            "admitted from {}",
+            dir.display()
+        );
     }
 }
 

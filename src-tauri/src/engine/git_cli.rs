@@ -135,8 +135,14 @@ pub(crate) fn is_git_repository(canonical: &Path) -> bool {
     has_bare_layout(canonical)
 }
 
+/// A `HEAD` that is a link counts wherever it leads: Git takes one into `refs/` whose
+/// branch does not exist, so such a folder is judged and not passed over.
+///
+/// `fs_entry::holds_a_repository` asks the same of an open directory; the two have to
+/// agree.
 fn has_bare_layout(path: &Path) -> bool {
-    path.join("HEAD").is_file() && path.join("objects").is_dir()
+    let head = path.join("HEAD");
+    (head.is_file() || head.is_symlink()) && path.join("objects").is_dir()
 }
 
 /// What the spawn-gate report calls the `rev-parse` launches [`resolve_repo`]
