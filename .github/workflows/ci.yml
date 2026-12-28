@@ -1463,7 +1463,10 @@ jobs:
   rust-test-macos-extras:
     name: Rust Tests (macOS, doctests and one-off checks)
     runs-on: macos-latest
-    timeout-minutes: 120
+    # 76-106 min in the runs that passed. Run 52086346226 found no Rust cache and
+    # used up 120 while still compiling the library's unit tests, 54 min into a
+    # step that otherwise takes 16-38.
+    timeout-minutes: 180
     steps:
       - name: Checkout Repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7

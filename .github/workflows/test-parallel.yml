@@ -41,11 +41,13 @@ jobs:
     # needed more than 60: on 2026-12-07 (run 47947518184) its build took 43
     # minutes and the lib suite was cut off 16 minutes in, and ci.yml documents
     # 51-101 minutes for the same build from a cold cache. A leg cancelled at
-    # its limit reports no verdict at all, so it gets ci.yml's 180 (about 110
-    # minutes on 2026-12-08, run 47968452540). Linux has 90: green runs took 40
-    # minutes on 2026-12-26, and a hung Linux leg should not hold a runner for
-    # three hours.
-    timeout-minutes: ${{ matrix.os == 'macos-latest' && 180 || 90 }}
+    # its limit reports no verdict at all, and 180 was not enough either: runs
+    # that finish take 126-146 minutes, and on 2026-12-27 (run 52148064388) one
+    # without a Rust cache built for 116 and was stopped partway through the
+    # tests, before it could say why some had failed. Linux has 90: green runs
+    # took 40 minutes on 2026-12-26, and a hung Linux leg should not hold a
+    # runner for hours.
+    timeout-minutes: ${{ matrix.os == 'macos-latest' && 240 || 90 }}
     strategy:
       fail-fast: false
       matrix:

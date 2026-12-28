@@ -1427,20 +1427,29 @@ import { adoptOutput, pushOutput, pushedBytes, emitExit } from "./tauriMocks";
               const natural = Math.floor(rootEl.getBoundingClientRect().width);
               const base = natural - 40;
               const steps = 22;
+              const colsAt = async (i, ms) => { rootEl.style.maxWidth = `${base + i}px`; await wait(ms); return gridCols(); };
               const sweep = async (renderer) => {
                 const cols = [];
-                for (let i = 0; i < steps; i++) {
-                  rootEl.style.maxWidth = `${base + i}px`; await wait(200);
-                  cols.push(gridCols());
-                }
+                for (let i = 0; i < steps; i++) cols.push(await colsAt(i, 200));
                 return { renderer: target.dataset.renderer, cols };
+              };
+              // A slow machine can fit the grid after the 200 ms, which reads as one box too many with the old
+              // columns. A box where the two differ is reached and read again with more time, from the box before it,
+              // so with the same columns held. A difference that is real is there again.
+              const readAgain = async (swept, boxes) => {
+                for (const i of boxes) { if (i > 0) await colsAt(i - 1, 1000); swept.cols[i] = await colsAt(i, 1000); }
               };
               rootEl.style.maxWidth = `${base}px`; await wait(500);
               const gl = await sweep("webgl");
               interfaceStore.setTerminalGpu(false); await wait(400);
               rootEl.style.maxWidth = `${base}px`; await wait(500);
               const dom = await sweep("dom");
+              const differ = gl.cols.flatMap((c, i) => (c === dom.cols[i] ? [] : [i]));
+              // More than a few is no late fit, and reading them all again would take minutes.
+              const boxes = differ.length <= 4 ? differ : [];
+              await readAgain(dom, boxes);
               interfaceStore.setTerminalGpu(true); await wait(400);
+              await readAgain(gl, boxes);
               rootEl.style.maxWidth = savedMax; rootEl.style.width = savedWidth;
               await fontFit(12);
               fontsReached("of the width sweep");
@@ -1451,7 +1460,7 @@ import { adoptOutput, pushOutput, pushedBytes, emitExit } from "./tauriMocks";
               // boxes where a DOM cell taken as the CSS cell would stop one column short of WebGL.
               const oddToEven = gl.cols.some((c, i) => i > 0 && gl.cols[i - 1] % 2 === 1 && c === gl.cols[i - 1] + 1);
               const mustDiscriminate = dpr === 2;
-              report.widen = { dpr, base, gl: gl.cols, dom: dom.cols, oddToEven };
+              report.widen = { dpr, base, gl: gl.cols, dom: dom.cols, oddToEven, readAgain: boxes };
               check(`a DOM terminal holding a grid and widened 1 px at a time (${steps} px from ${base}) fits the columns WebGL does, at font 16 and pixel ratio ${dpr}${dpr === 1 ? " (ratio 1: the CSS cell is the device cell, nothing to tell apart)" : ""} (webgl ${gl.renderer} ${JSON.stringify(gl.cols)}, dom ${dom.renderer} ${JSON.stringify(dom.cols)})`,
                 () => gl.renderer === "webgl" && dom.renderer === "dom" && moved >= 1 && gl.cols.every((c) => c > 0) && JSON.stringify(gl.cols) === JSON.stringify(dom.cols));
               check(`the widening sweep can discriminate: at pixel ratio 2 (WebKit) its WebGL column list holds an odd -> even step, else cannot discriminate (ratio ${dpr}${mustDiscriminate ? "" : ", not required here"}; webgl ${JSON.stringify(gl.cols)})`,
@@ -3864,6 +3873,15 @@ import { adoptOutput, pushOutput, pushedBytes, emitExit } from "./tauriMocks";
         for (const kind of kinds) window.addEventListener(kind, note, { capture: true, passive: true });
         return () => { for (const kind of kinds) window.removeEventListener(kind, note, { capture: true }); return seen; };
       }
+      /** Waits until `el` has kept its place for 30 frames, up to 5 s. */
+      async function atRest(el) {
+        for (let last = "", same = 0, end = performance.now() + 5000; same < 30 && performance.now() < end;) {
+          await new Promise(requestAnimationFrame);
+          const at = JSON.stringify(el.getBoundingClientRect());
+          same = at === last ? same + 1 : 0;
+          last = at;
+        }
+      }
       async function waitFor(predicate, timeoutMs = 2000, stepMs = 40) {
         const deadline = Date.now() + timeoutMs;
         while (Date.now() < deadline) {
@@ -4078,7 +4096,10 @@ import { adoptOutput, pushOutput, pushedBytes, emitExit } from "./tauriMocks";
           await waitFor(() => visible('[role="tabpanel"]').length === 1);
 
           pushOutput(ptyB, "\r\nhidden-sibling-line\r\n\u001b]7501;status;blocked;Approve migration\u0007");
-          const hiddenAlertEl = await waitFor(() => visible('[data-testid="terminal-hidden-split-alert"]')[0]);
+          // The alert is up for the unread output first; the engine reads the status out of that output a little later.
+          await waitFor(() => ["hidden-split", "zoomed-hidden"].every((kind) =>
+            (visible(`[data-testid="terminal-${kind}-alert"]`)[0]?.textContent ?? "").includes("Needs input")));
+          const hiddenAlertEl = visible('[data-testid="terminal-hidden-split-alert"]')[0];
 
           check("C1: zoomed pane shows hidden unread badge and Needs input banners for off-screen sibling", () => {
             const panes = visible('[role="tabpanel"]');
@@ -4117,9 +4138,12 @@ import { adoptOutput, pushOutput, pushedBytes, emitExit } from "./tauriMocks";
           const besideTerminal = [...paneBox(tabA).querySelectorAll('[data-testid="terminal-split-pane-header"] button')].find((el) => el.getClientRects().length);
           if (!besideTerminal) throw new Error(`Missing header button on ${tabA}`);
           besideTerminal.focus();
+          // Chromium sends no focus events while its window is not in front, and on a CI machine another window can
+          // take that place. The event is then given here: without it the pane stays inactive and C4 selects nothing.
+          if (!document.hasFocus()) besideTerminal.dispatchEvent(new FocusEvent("focusin", { bubbles: true }));
           await waitFor(() => paneBox(tabA)?.getAttribute("data-split-active") === "true");
           await wait(120);
-          check("C3: focus moved to a control of the other pane activates the pane and stays on the control", () => document.activeElement === besideTerminal);
+          check("C3: focus moved to a control of the other pane activates the pane and stays on the control", () => document.activeElement === besideTerminal && paneBox(tabA)?.getAttribute("data-split-active") === "true", () => JSON.stringify({ active: document.activeElement?.id || document.activeElement?.className, pane: paneBox(tabA)?.getAttribute("data-split-active"), windowFocused: document.hasFocus() }));
           const outside = document.getElementById(`terminal-tab-${tabA}`);
           outside.focus();
           pushOutput(findSessionEntry(get(terminalSessions), tabA)?.sessionId, "\u001b]0;a new title\u0007");
@@ -4526,12 +4550,7 @@ import { adoptOutput, pushOutput, pushedBytes, emitExit } from "./tauriMocks";
           // Right-click tab context menu + keyboard focus + Escape dismissal
           // The strip may still bring the moved tab into view, some frames after the drop (dom/stripFollow.ts), and
           // the menu closes when it scrolls.
-          for (let last = "", same = 0, end = performance.now() + 5000; same < 30 && performance.now() < end;) {
-            await new Promise(requestAnimationFrame);
-            const at = JSON.stringify(groupedTabCard.getBoundingClientRect());
-            same = at === last ? same + 1 : 0;
-            last = at;
-          }
+          await atRest(groupedTabCard);
           const menuSpot = groupedTabCard.getBoundingClientRect(), menuEvents = sinceNow();
           groupedTabCard.dispatchEvent(new MouseEvent("contextmenu", { bubbles: true, cancelable: true, clientX: menuSpot.left + 12, clientY: menuSpot.bottom + 2 }));
           const ctxMenu = await waitFor(() => visible('[data-testid="terminal-tab-context-menu"]')[0]);
@@ -4607,8 +4626,10 @@ import { adoptOutput, pushOutput, pushedBytes, emitExit } from "./tauriMocks";
 
           // Pair badge & split pane header right-click menus
           const g4Pair1Badge = visible(`[data-testid="terminal-tab-group"][data-group-id="${group1Id}"] [data-testid="terminal-tab-group-badge"]`)[0];
-          const g4Pair1BadgeRect = g4Pair1Badge?.getBoundingClientRect();
-          if (!g4Pair1Badge || !g4Pair1BadgeRect) throw new Error("Missing Pair 1 badge for G4c");
+          if (!g4Pair1Badge) throw new Error("Missing Pair 1 badge for G4c");
+          // The split was just turned twice, and these menus too close when something scrolls or changes size.
+          await atRest(g4Pair1Badge);
+          const g4Pair1BadgeRect = g4Pair1Badge.getBoundingClientRect(), pairMenuEvents = sinceNow();
           g4Pair1Badge.dispatchEvent(
             new MouseEvent("contextmenu", {
               bubbles: true,
@@ -4624,8 +4645,9 @@ import { adoptOutput, pushOutput, pushedBytes, emitExit } from "./tauriMocks";
           await waitFor(() => visible('[data-testid="terminal-group-context-menu"]').length === 0);
 
           const splitPaneHeader = visible('[data-testid="terminal-split-pane-header"]')[0];
-          const splitHeaderRect = splitPaneHeader?.getBoundingClientRect();
-          if (!splitPaneHeader || !splitHeaderRect) throw new Error("Missing split pane header for G4c");
+          if (!splitPaneHeader) throw new Error("Missing split pane header for G4c");
+          await atRest(splitPaneHeader);
+          const splitHeaderRect = splitPaneHeader.getBoundingClientRect();
           splitPaneHeader.dispatchEvent(
             new MouseEvent("contextmenu", {
               bubbles: true,
@@ -4639,6 +4661,7 @@ import { adoptOutput, pushOutput, pushedBytes, emitExit } from "./tauriMocks";
           document.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", code: "Escape", bubbles: true, cancelable: true }));
           await waitFor(() => visible('[data-testid="terminal-tab-context-menu"]').length === 0);
 
+          const sincePairMenu = pairMenuEvents();
           check("G4c: right-clicking a pair badge opens group context menu and right-clicking a split pane header opens tab context menu", () => {
             return (
               Boolean(groupCtxMenu) &&
@@ -4650,7 +4673,7 @@ import { adoptOutput, pushOutput, pushedBytes, emitExit } from "./tauriMocks";
               headerTabCtxText.includes("Flip Split Orientation") &&
               headerTabCtxText.includes("Swap Split Panes")
             );
-          });
+          }, () => JSON.stringify({ pair: groupCtxMenu ? groupCtxText : null, header: headerTabCtxMenu ? headerTabCtxText : null, pageFocus: document.hasFocus(), events: sincePairMenu }));
 
           // Collapsing a 3rd File Explorer split pane into the docked File Explorer sidebar
           {
