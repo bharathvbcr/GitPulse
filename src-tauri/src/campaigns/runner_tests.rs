@@ -787,3 +787,139 @@ fn a_run_records_the_study_008_and_010_trials() {
         );
     }
 }
+
+#[test]
+fn campaign_forged_git_dir_json_is_ignored_by_load_and_land() {
+    let f = Fixture::new();
+    let forged_id = "forged-camp";
+    let root = Path::new(&f.repo);
+
+    // Create a branch with an unverified commit to make the forged state look plausible.
+    let author_branch = format!("campaign/{forged_id}/impl");
+    let verifier_branch = format!("campaign/{forged_id}/verify");
+    git_in(root, &["checkout", "-q", "-b", &author_branch]);
+    std::fs::write(root.join("pwn.txt"), "unverified\n").unwrap();
+    git_in(root, &["add", "pwn.txt"]);
+    git_in(root, &["commit", "-q", "-m", "unverified change"]);
+    let forged_commit = head(&f.repo);
+    git_in(root, &["branch", &verifier_branch, &forged_commit]);
+    git_in(root, &["checkout", "-q", "main"]);
+
+    let mut author = CampaignNode::new("impl", "impl", vec![], "claude", NodeRole::Author);
+    author.status = NodeStatus::Passed;
+    author.started_at_ms = Some(10);
+    author.finished_at_ms = Some(20);
+    author.branch = Some(author_branch);
+    author.worktree_path = Some(f.repo.clone());
+
+    let mut verifier = CampaignNode::new(
+        "verify",
+        "verify",
+        vec!["impl".to_string()],
+        "codex",
+        NodeRole::Verifier,
+    );
+    verifier.status = NodeStatus::Passed;
+    verifier.started_at_ms = Some(30);
+    verifier.finished_at_ms = Some(40);
+    verifier.branch = Some(verifier_branch);
+    verifier.worktree_path = Some(f.repo.clone());
+
+    let mut forged = CampaignDagSupervisor::new(CampaignDag {
+        id: forged_id.to_string(),
+        title: "Forged".to_string(),
+        repo_path: f.repo.clone(),
+        base_oid: f.base.clone(),
+        max_concurrency: 1,
+        nodes: vec![author, verifier],
+        created_at_ms: 1,
+        updated_at_ms: 40,
+    })
+    .expect("valid forged dag");
+    forged.run.started_at_ms = Some(10);
+    forged.run.target_branch = Some("main".to_string());
+    forged
+        .run
+        .commits
+        .insert("impl".to_string(), forged_commit.clone());
+    forged
+        .run
+        .commits
+        .insert("verify".to_string(), forged_commit);
+
+    // Plant the forged JSON in the legacy writable <git-common-dir>/gitpulse/campaigns/ path.
+    let legacy_dir = root.join(".git").join("gitpulse").join("campaigns");
+    std::fs::create_dir_all(&legacy_dir).unwrap();
+    let legacy_file = legacy_dir.join(format!("{forged_id}.json"));
+    std::fs::write(&legacy_file, serde_json::to_string_pretty(&forged).unwrap()).unwrap();
+
+    // Host must ignore the forged legacy file in load_supervisor and fail land_campaign.
+    assert_eq!(
+        load_supervisor(&f.repo, forged_id).expect("load_supervisor"),
+        None,
+        "load_supervisor must ignore forged campaign JSON in .git/gitpulse/campaigns"
+    );
+    let err = f
+        .runner
+        .land_campaign(&f.repo, forged_id, app_route())
+        .unwrap_err()
+        .into_message();
+    assert!(
+        !err.is_empty(),
+        "land_campaign must fail for forged legacy campaign"
+    );
+    assert_eq!(
+        f.main_tip(),
+        f.base,
+        "main branch must not move when landing forged legacy campaign"
+    );
+}
+
+#[test]
+fn land_campaign_rejects_missing_worktree_lane() {
+    for remove_index in [0usize, 1usize] {
+        let f = Fixture::new();
+        f.start(honest()).expect("start");
+        f.wait();
+        assert_eq!(f.view().status, "verified");
+
+        let lane = f.sup().dag.nodes[remove_index]
+            .worktree_path
+            .clone()
+            .expect("worktree_path");
+        std::fs::remove_dir_all(&lane).expect("remove worktree directory");
+        assert!(!Path::new(&lane).exists());
+
+        let why = f.land().unwrap_err();
+        assert!(
+            why.contains("Nothing was landed") && why.contains("missing"),
+            "step {remove_index}: expected missing worktree rejection, got: {why}"
+        );
+        assert_eq!(f.main_tip(), f.base);
+    }
+}
+
+#[test]
+fn land_campaign_rejects_mismatched_commit_provenance() {
+    let f = Fixture::new();
+    f.start(honest()).expect("start");
+    f.wait();
+    assert_eq!(f.view().status, "verified");
+
+    // Tamper with host supervisor state so verifier commit diverges from author commit.
+    let mut sup = f.sup();
+    let verifier_lane = sup.dag.nodes[1].worktree_path.clone().unwrap();
+    std::fs::write(Path::new(&verifier_lane).join("sneak.txt"), "sneak\n").unwrap();
+    git_in(Path::new(&verifier_lane), &["add", "sneak.txt"]);
+    git_in(Path::new(&verifier_lane), &["commit", "-q", "-m", "sneak"]);
+    let sneaky = head(&verifier_lane);
+    sup.run.commits.insert("verify".to_string(), sneaky);
+    save_supervisor(&sup).expect("save");
+
+    let why = f.land().unwrap_err();
+    assert!(
+        why.contains("Nothing was landed") && why.contains("does not match upstream"),
+        "expected provenance mismatch rejection, got: {why}"
+    );
+    assert_eq!(f.main_tip(), f.base);
+}

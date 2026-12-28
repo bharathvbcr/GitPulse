@@ -1038,9 +1038,50 @@ impl CampaignRunner {
             None => return Err(refused("The campaign has no steps.".to_string())),
         };
 
-        // Each lane still holds what was checked, and nothing newer.
+        if sup.run.started_at_ms.is_none() {
+            return Err(refused(
+                "This campaign has no host-recorded start timestamp.".to_string(),
+            ));
+        }
+
+        // Each lane still holds what was checked, nothing newer, and the
+        // host-recorded commit provenance chain from base -> author -> verifier is intact.
+        let mut expected_input = sup.dag.base_oid.clone();
         for node in &sup.dag.nodes {
+            if node.started_at_ms.is_none() || node.finished_at_ms.is_none() {
+                return Err(refused(format!(
+                    "Step '{}' is missing host-recorded execution timestamps.",
+                    node.id
+                )));
+            }
             let checked = commit_of(&node.id)?;
+            match node.role {
+                NodeRole::Author => {
+                    if checked == expected_input {
+                        return Err(refused(format!(
+                            "Author step '{}' recorded no commit beyond {}.",
+                            node.id,
+                            short(&expected_input)
+                        )));
+                    }
+                    follows_input(&root, &expected_input, &checked).map_err(|why| {
+                        refused(format!(
+                            "Author step '{}' provenance invalid: {why}",
+                            node.id
+                        ))
+                    })?;
+                }
+                NodeRole::Verifier => {
+                    if checked != expected_input {
+                        return Err(refused(format!(
+                            "Verifier step '{}' recorded commit {}, which does not match upstream {}.",
+                            node.id,
+                            short(&checked),
+                            short(&expected_input)
+                        )));
+                    }
+                }
+            }
             let (Some(branch), Some(lane)) = (&node.branch, &node.worktree_path) else {
                 return Err(refused(format!("Step '{}' has no branch.", node.id)));
             };
@@ -1058,9 +1099,11 @@ impl CampaignRunner {
                     short(&checked)
                 )));
             }
-            if Path::new(lane).exists() {
-                settled_lane(lane, branch, Some(&checked)).map_err(changed)?;
+            if !Path::new(lane).is_dir() {
+                return Err(changed("its worktree directory is missing".to_string()));
             }
+            settled_lane(lane, branch, Some(&checked)).map_err(changed)?;
+            expected_input = checked;
         }
 
         let author = sup

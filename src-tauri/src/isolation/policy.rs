@@ -1167,6 +1167,22 @@ pub fn expand_protected_git_paths(repo_root: &Path, git_common_dir: Option<&Path
                 paths.push(gd_path.join("config"));
                 paths.push(gd_path.join("commondir"));
                 paths.push(gd_path.join("config.worktree"));
+                paths.push(gd_path.join("gitpulse"));
+                if git_common_dir.is_none() {
+                    if let Ok(rel) = std::fs::read_to_string(gd_path.join("commondir")) {
+                        let r = rel.trim();
+                        if !r.is_empty() {
+                            let common_path = if Path::new(r).is_absolute() {
+                                PathBuf::from(r)
+                            } else {
+                                gd_path.join(r)
+                            };
+                            let common_canon =
+                                std::fs::canonicalize(&common_path).unwrap_or(common_path);
+                            paths.push(common_canon.join("gitpulse"));
+                        }
+                    }
+                }
             }
         }
     }
@@ -1176,12 +1192,14 @@ pub fn expand_protected_git_paths(repo_root: &Path, git_common_dir: Option<&Path
     paths.push(dot_git.join("commondir"));
     paths.push(dot_git.join("config.worktree"));
     paths.push(dot_git.join("modules"));
+    paths.push(dot_git.join("gitpulse"));
 
     let worktrees_dir = dot_git.join("worktrees");
     if let Ok(entries) = std::fs::read_dir(&worktrees_dir) {
         for entry in entries.flatten() {
             paths.push(entry.path().join("config.worktree"));
             paths.push(entry.path().join("commondir"));
+            paths.push(entry.path().join("gitpulse"));
         }
     }
 
@@ -1191,10 +1209,12 @@ pub fn expand_protected_git_paths(repo_root: &Path, git_common_dir: Option<&Path
         paths.push(common.join("commondir"));
         paths.push(common.join("config.worktree"));
         paths.push(common.join("modules"));
+        paths.push(common.join("gitpulse"));
         if let Ok(entries) = std::fs::read_dir(common.join("worktrees")) {
             for entry in entries.flatten() {
                 paths.push(entry.path().join("config.worktree"));
                 paths.push(entry.path().join("commondir"));
+                paths.push(entry.path().join("gitpulse"));
             }
         }
     }
@@ -2037,5 +2057,65 @@ mod tests {
         // With no home, `~` could be anywhere.
         assert!(path_conflicts_with_deny_read("/srv/shared", &deny, None));
         assert!(!path_conflicts_with_deny_read("relative", &[], None));
+    }
+
+    #[test]
+    fn expand_protected_git_paths_includes_gitpulse_dirs() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = std::fs::canonicalize(tmp.path()).unwrap();
+        let main_repo = root.join("main");
+        let common_git = main_repo.join(".git");
+        let linked_wt = root.join("linked-wt");
+        let linked_gitdir = common_git.join("worktrees").join("linked-wt");
+
+        std::fs::create_dir_all(&linked_gitdir).unwrap();
+        std::fs::create_dir_all(&linked_wt).unwrap();
+        std::fs::write(
+            linked_wt.join(".git"),
+            format!("gitdir: {}\n", linked_gitdir.display()),
+        )
+        .unwrap();
+        std::fs::write(linked_gitdir.join("commondir"), "../..\n").unwrap();
+
+        // Standard checkout
+        let main_paths = expand_protected_git_paths(&main_repo, Some(&common_git));
+        assert!(
+            main_paths.contains(&main_repo.join(".git").join("gitpulse")),
+            "standard checkout must protect .git/gitpulse: {main_paths:?}"
+        );
+        assert!(
+            main_paths.contains(&common_git.join("gitpulse")),
+            "standard checkout must protect <git-common-dir>/gitpulse: {main_paths:?}"
+        );
+
+        // Linked worktree with explicit common dir
+        let linked_paths = expand_protected_git_paths(&linked_wt, Some(&common_git));
+        assert!(
+            linked_paths.contains(&linked_wt.join(".git").join("gitpulse")),
+            "linked worktree must protect <toplevel>/.git/gitpulse: {linked_paths:?}"
+        );
+        assert!(
+            linked_paths.contains(&common_git.join("gitpulse")),
+            "linked worktree must protect <git-common-dir>/gitpulse: {linked_paths:?}"
+        );
+        assert!(
+            linked_paths.contains(&linked_gitdir.join("gitpulse")),
+            "linked worktree must protect <gitdir>/gitpulse: {linked_paths:?}"
+        );
+
+        // Linked worktree with git_common_dir = None still protects <git-common-dir>/gitpulse
+        let linked_inferred = expand_protected_git_paths(&linked_wt, None);
+        assert!(
+            linked_inferred.contains(&linked_wt.join(".git").join("gitpulse")),
+            "linked worktree (None common) must protect <toplevel>/.git/gitpulse: {linked_inferred:?}"
+        );
+        assert!(
+            linked_inferred.contains(&common_git.join("gitpulse")),
+            "linked worktree (None common) must protect <git-common-dir>/gitpulse: {linked_inferred:?}"
+        );
+        assert!(
+            linked_inferred.contains(&linked_gitdir.join("gitpulse")),
+            "linked worktree (None common) must protect <gitdir>/gitpulse: {linked_inferred:?}"
+        );
     }
 }

@@ -7,7 +7,7 @@
 //! folder a later version writes down is found as well, and a record that
 //! cannot be read is an error, not an answer.
 
-use crate::engine::git_cli::resolve_git_common_dir;
+use crate::campaigns::dag::campaign_store_dir;
 use serde_json::Value;
 use std::path::Path;
 
@@ -25,8 +25,8 @@ pub(crate) enum NamedBy {
 
 /// Asks `names` about every text in the campaign records of `repo`.
 pub(crate) fn named_by(repo: &Path, names: &dyn Fn(&str) -> bool) -> Result<NamedBy, String> {
-    let common = resolve_git_common_dir(repo).map_err(|e| e.into_message())?;
-    let entries = match std::fs::read_dir(common.join("gitpulse").join("campaigns")) {
+    let dir = campaign_store_dir(repo).map_err(|e| e.to_string())?;
+    let entries = match std::fs::read_dir(&dir) {
         Ok(entries) => entries,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(NamedBy::Nothing),
         Err(e) => return Err(format!("the campaigns could not be read: {e}")),
@@ -108,7 +108,7 @@ mod tests {
     fn asked(records: &[(&str, String)]) -> Result<NamedBy, String> {
         let (main, _parent, _) = repo_with_worktrees(0);
         trust_repo(main.path());
-        let dir = main.path().join(".git/gitpulse/campaigns");
+        let dir = campaign_store_dir(main.path()).unwrap();
         std::fs::create_dir_all(&dir).unwrap();
         for (name, text) in records {
             std::fs::write(dir.join(name), text).unwrap();
@@ -170,6 +170,23 @@ mod tests {
         // One that is being written is not a record yet.
         assert_eq!(
             asked(&[("a.json.tmp", "{".to_owned())]),
+            Ok(NamedBy::Nothing)
+        );
+    }
+
+    #[test]
+    fn legacy_git_dir_campaign_records_are_ignored() {
+        let (main, _parent, _) = repo_with_worktrees(0);
+        trust_repo(main.path());
+        let legacy_dir = main.path().join(".git/gitpulse/campaigns");
+        std::fs::create_dir_all(&legacy_dir).unwrap();
+        std::fs::write(
+            legacy_dir.join("forged.json"),
+            campaign(false, &["running"], "/w/lane"),
+        )
+        .unwrap();
+        assert_eq!(
+            named_by(main.path(), &|text| text == "/w/lane"),
             Ok(NamedBy::Nothing)
         );
     }
