@@ -658,6 +658,14 @@ released version needs a heading of the form `## [x.y.z] - YYYY-MM-DD` (or
   replacement.
 - **SSH threads on a Mac.** Resuming a conversation on a Mac you reach over SSH could be
   refused because an agent that had already ended still counted as running.
+- **Saved restack records are checked.** Undo and "Keep as it is" use a restack record
+  only after checking its id, branch names and commit ids.
+- **Campaigns and races compare full commits.** A campaign or race compares against a
+  recorded base only when it is a full commit id.
+- **Stack sync returns to your branch.** Syncing a stack puts you back on the branch you
+  were on, or tells you that it could not.
+- **When Manvi refuses.** If Manvi refuses a change to a pull request or a new issue,
+  Waylode says that nothing was sent and offers the page on GitHub.
 - **Apply suggestion refuses characters nobody can see.** A suggested change in a pull
   request that holds control, format or other unseen characters is shown with them
   written out, such as `\u{202e}`, and can't be applied. Tabs, line ends and the
