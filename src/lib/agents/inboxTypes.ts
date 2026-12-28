@@ -33,6 +33,8 @@ export interface PeerCapabilities {
 
 export interface ReconciledPeer {
   peer_id: string;
+  /** Unique nickname, self-claimed like `role` and `job_id`: shown as the name, never used as the key. */
+  callsign?: string;
   provider: string;
   surface: string;
   provider_session_id?: string;
@@ -41,6 +43,10 @@ export interface ReconciledPeer {
   worktree_path: string;
   branch?: string;
   role?: string;
+  /** The job the peer says it is on; many peers may share one. */
+  job_id?: string;
+  /** Ids it was registered under before a rename, newest last; mail under one is still its own. */
+  former_ids?: string[];
   turn_state: string;
   auto_wake: boolean;
   pid?: number;
@@ -81,8 +87,9 @@ export interface AgentWorkHandoff {
   work_ref?: string;
   work_oid?: string;
   task_id?: string;
+  job_id?: string;
   result_summary?: string;
-  closed_by?: "agent_result" | "person" | "agent_transition";
+  closed_by?: "agent_result" | "person" | "agent_transition" | "ttl";
   verified?: boolean;
   commits_ahead?: number;
   transfer_claims: boolean;
@@ -90,6 +97,8 @@ export interface AgentWorkHandoff {
   created_at_ms: number;
   updated_at_ms: number;
   expires_at_ms?: number;
+  /** Computed on read: nobody accepted the offer in time and the next write closes it. */
+  lapsed?: boolean;
   thread_key: string;
   seq: number;
 }
@@ -127,6 +136,10 @@ export interface ClaimTransferResult {
 export interface AgentBusMessage {
   seq: number;
   from_agent: string;
+  /** What the sender called itself when it sent this. */
+  from_callsign?: string;
+  from_role?: string;
+  job_id?: string;
   to_agent: string | null;
   kind: string;
   body: string;

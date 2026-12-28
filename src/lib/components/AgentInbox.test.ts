@@ -400,6 +400,128 @@ describe("AgentInbox", () => {
     expect(html).toContain("197 not live");
   });
 
+  describe("callsign, role and job", () => {
+    const labelled = (): AgentInboxThread[] => {
+      const threads = structuredClone(mockThreads);
+      const first = threads[0].messages[0];
+      Object.assign(first, { from_callsign: "amber-otter", from_role: "reviewer", job_id: "T-7" });
+      threads[0].latest_msg = first;
+      return threads;
+    };
+    const peers = [
+      {
+        peer_id: "claude:6f1c2d3e",
+        callsign: "brisk-heron",
+        role: "implementer",
+        job_id: "T-7",
+        provider: "claude",
+        surface: "cli",
+        worktree_path: "/repo",
+        turn_state: "idle",
+        auto_wake: false,
+        updated_at_ms: 2,
+        liveness: "live",
+      },
+      {
+        peer_id: "codex:9a8b7c6d",
+        callsign: "calm-lynx",
+        job_id: "T-8",
+        provider: "codex",
+        surface: "cli",
+        worktree_path: "/repo",
+        turn_state: "running",
+        auto_wake: false,
+        updated_at_ms: 1,
+        liveness: "live",
+      },
+    ];
+    /** The markup of one element with this test id, up to `end`. */
+    const region = (html: string, testId: string, end: string) => {
+      const at = html.indexOf(`data-testid="${testId}"`);
+      expect(at, testId).toBeGreaterThan(-1);
+      return html.slice(at, html.indexOf(end, at));
+    };
+
+    it("names a live peer by its callsign, with its id, role and job at hand", () => {
+      const html = render(AgentInbox, { props: { initialThreads: labelled(), initialPeers: peers } }).body;
+      const strip = region(html, "active-lanes-strip", "</div>");
+      expect(strip).toContain(">brisk-heron<");
+      expect(strip).toContain(">implementer<");
+      expect(strip).toContain(">T-7<");
+      expect(strip).toMatch(/title="claude:6f1c2d3e · /);
+      expect(strip).not.toContain(">claude:6f1c2d3e<");
+    });
+
+    it("names the sender by callsign on the card, in the header and in the timeline, and prints the id beside it", () => {
+      const html = render(AgentInbox, { props: { initialThreads: labelled() } }).body;
+      const card = region(html, "thread-card-thread-decide-1", "</button>");
+      expect(card).toContain(">amber-otter<");
+      expect(card).toContain(">reviewer<");
+      expect(card).toContain(">T-7<");
+      expect(card).toContain("Sender agent: claude-worker-1");
+      // The card is a button: a job filter inside it would be a button in a button.
+      expect(card).not.toContain("<button");
+      const timeline = html.slice(html.indexOf('aria-label="Message history"'));
+      expect(timeline).toContain(">amber-otter<");
+      expect(timeline).toMatch(/data-testid="sender-id"[^>]*>claude-worker-1</);
+      // A thread whose sender claimed nothing still reads as before, with no second id.
+      const plain = region(html, "thread-card-thread-do-2", "</button>");
+      expect(plain).toContain(">claude-worker-2<");
+      expect(plain).not.toContain("Role this agent claims");
+    });
+
+    it("marks a role as claimed, so `maintainer` does not read as authority", () => {
+      const threads = labelled();
+      threads[0].messages[0].from_role = "maintainer";
+      const html = render(AgentInbox, { props: { initialThreads: threads } }).body;
+      expect(html).toContain('title="Role this agent claims: maintainer"');
+    });
+
+    it("never draws an agent that calls itself `developer` as the person", () => {
+      const threads = labelled();
+      threads[0].messages[0].from_callsign = "developer";
+      const html = render(AgentInbox, { props: { initialThreads: threads } }).body;
+      const timeline = html.slice(html.indexOf('aria-label="Message history"'), html.indexOf("reply-composer"));
+      expect(timeline).not.toMatch(/timeline-message[^"]* developer/);
+      expect(timeline).not.toContain(">Developer<");
+      expect(timeline).toMatch(/data-testid="sender-id"[^>]*>claude-worker-1</);
+    });
+
+    it("offers the job filter only when something carries a job", () => {
+      expect(render(AgentInbox, { props: { initialThreads: mockThreads } }).body).not.toContain('data-testid="job-filter"');
+      const html = render(AgentInbox, { props: { initialThreads: labelled(), initialPeers: peers } }).body;
+      const select = region(html, "job-filter", "</select>");
+      expect(html).toMatch(/<select[^>]*aria-label="Filter by job"/);
+      expect(select.replace(/<!--.*?-->/g, "").match(/<option[^>]*>[^<]*/g)?.map((o) => o.replace(/^[^>]*>/, ""))).toEqual(["All jobs", "T-7", "T-8"]);
+    });
+
+    it("shows the filtered job on a thread that spans jobs, not its newest one", () => {
+      const threads = labelled();
+      const newer = { ...threads[0].messages[0], seq: 9, kind: "note", body: "next", job_id: "T-8" };
+      threads[0].messages.push(newer);
+      threads[0].latest_msg = newer;
+      const card = (initialJobFilter?: string) =>
+        region(render(AgentInbox, { props: { initialThreads: threads, initialJobFilter } }).body, "thread-card-thread-decide-1", "</button>");
+      expect(card()).toContain('title="Job: T-8"');
+      expect(card("T-7")).toContain('title="Job: T-7"');
+      expect(card("T-7")).not.toContain("T-8");
+    });
+
+    it("filters threads and peers by the chosen job, and says so when nothing matches", () => {
+      const html = render(AgentInbox, { props: { initialThreads: labelled(), initialPeers: peers, initialJobFilter: "T-7" } }).body;
+      expect(html).toContain('data-testid="thread-card-thread-decide-1"');
+      expect(html).not.toContain('data-testid="thread-card-thread-do-2"');
+      const strip = region(html, "active-lanes-strip", "</div>");
+      expect(strip).toContain("Live peers on T-7 (1):");
+      expect(strip).not.toContain("calm-lynx");
+
+      const none = render(AgentInbox, { props: { initialThreads: labelled(), initialPeers: peers, initialJobFilter: "T-99" } }).body;
+      expect(none).toContain("No threads on job T-99");
+      // The filter that hides everything is still there to be cleared.
+      expect(region(none, "job-filter", "</select>")).toContain("T-99");
+    });
+  });
+
   it("selects threads with checkboxes, not switches", () => {
     const html = render(AgentInbox, {
       props: { initialThreads: mockThreads, initialSelectedKeys: ["thread-decide-1"] },

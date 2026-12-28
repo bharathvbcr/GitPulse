@@ -13,6 +13,10 @@ released version needs a heading of the form `## [x.y.z] - YYYY-MM-DD` (or
 
 ### Added
 
+- **The agent inbox names agents.** An agent with a callsign is shown by it, with the
+  role and job it claims beside it and its id still on screen. A job, chosen from the
+  toolbar or by clicking its chip, filters threads, peers and handoffs together, and
+  search finds all three. An offer nobody accepted in time now reads as lapsed.
 - **A Mavi thread can hand work to other Mavi threads.** Once you allow it, its agent
   starts them with `waylode_thread_delegate`, each in a worktree of its own and with
   no more permission than its parent, or has one review what another finished. Results come back to the parent as messages, and only you answer a
@@ -522,6 +526,10 @@ released version needs a heading of the form `## [x.y.z] - YYYY-MM-DD` (or
 
 ### Fixed
 
+- **A cloud session is told which `devmap` it has.** The session hook said that a
+  default install had no install stamp. It now names the release, and says that its
+  match to the repository's pin is unverified. An argument `scripts/cloud/setup.sh`
+  does not know no longer stops the session from starting.
 - **A Mavi agent you stopped could be shown as failed.** If it ended while the
   stop was still under way, its exit was not yet known to be yours.
 - **`install.sh` no longer names a winget package that does not exist.** On Windows it
