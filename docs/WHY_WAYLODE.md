@@ -278,7 +278,7 @@ Each line names a limit the product's own documentation states. None is an opini
 | Cursor | Cloud environments span up to 300 repos; no MCP server mode found | cursor.com/docs/configuration/worktrees, cursor.com/changelog |
 | Conductor | Announced it is joining Meta, then withdrew its shutdown notice (v0.94.2, `2026-11-13`); PostHog analytics; multi-repo workspaces are experimental; warns agents in one workspace can edit the same files | conductor.build/changelog, conductor.build/docs/concepts/parallel-agents (same-file warning) |
 | Codex app | OpenAI agents only; MCP client only (`codex mcp-server` removed); threads capped by `agents.max_concurrent_threads_per_session` | openai.com/index/introducing-the-codex-app, developers.openai.com/codex, learn.chatgpt.com/docs/changelog |
-| Zed | An editor with a Git Graph; PR and CI only as links; hosted AI and collaboration send server-side data | zed.dev/docs/git, /telemetry |
+| Zed | An editor with a Git Graph; creating a pull request opens the host's page, and reviewing one, its checks and merging it are **?** in the [matrix](parity/MATRIX.md#zed) (not found in the pages read); hosted AI and collaboration send server-side data | zed.dev/docs/git, /telemetry |
 | Warp | A terminal; a Code Review panel but no commit graph found; telemetry opt-out | docs.warp.dev/agents/, /platform/harnesses/ |
 | GitKraken | Electron; Conflict Prevention warns about overlap with the target branch or teammates' commits, and a warning between two agents' worktrees was not found | help.gitkraken.com/gitkraken-desktop/ |
 | Tower | No agent launching, task board or guards found; no GitHub Actions UI | git-tower.com/features/all-features |
