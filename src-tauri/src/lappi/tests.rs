@@ -1924,7 +1924,11 @@ fn pr_triage_batch_records_completed_items_skips_budget_exhausted_and_pairs_with
                 name: "app".into(),
             })
         }
-        fn guard(&mut self, _repo_path: &str, _argv: &[&str]) -> Result<(), String> {
+        fn guard(
+            &mut self,
+            _repo_path: &str,
+            _argv: &[&str],
+        ) -> Result<(), crate::ipc_error::CommandError> {
             Ok(())
         }
         fn merge_gate(

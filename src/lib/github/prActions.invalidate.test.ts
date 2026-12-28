@@ -5,7 +5,10 @@ import { beforeEach, describe, expect, it, vi } from "vitest";
 
 const invoke = vi.hoisted(() => vi.fn());
 const confirmed = vi.hoisted(() => ({ value: true }));
-vi.mock("../ipc/invoke", () => ({ invoke: (...args: unknown[]) => invoke(...args) }));
+vi.mock("../ipc/invoke", async (actual) => ({
+  ...(await actual<typeof import("../ipc/invoke")>()),
+  invoke: (...args: unknown[]) => invoke(...args),
+}));
 vi.mock("../stores/modalStore", () => ({ askConfirm: async () => confirmed.value }));
 vi.mock("../stores/harnessStore", () => ({
   harnessStore: { recordVerdict: () => {}, recordAction: () => {} },

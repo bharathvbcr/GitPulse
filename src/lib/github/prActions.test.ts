@@ -20,7 +20,10 @@ import type { PullRequestDetail } from "./types";
 import type { ReviewComment } from "../diff/reviewComments";
 
 const invoke = vi.hoisted(() => vi.fn());
-vi.mock("../ipc/invoke", () => ({ invoke: (...args: unknown[]) => invoke(...args) }));
+vi.mock("../ipc/invoke", async (actual) => ({
+  ...(await actual<typeof import("../ipc/invoke")>()),
+  invoke: (...args: unknown[]) => invoke(...args),
+}));
 
 const pr: PullRequestDetail = {
   number: 7,

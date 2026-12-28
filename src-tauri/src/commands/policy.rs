@@ -35,6 +35,15 @@ pub(super) fn guard(
     crate::harness::guard_command(repo_path, argv)
 }
 
+/// [`guard`] for the pull request and issue actions.
+pub(super) fn guard_naming_rule(
+    repo_path: &str,
+    argv: &[&str],
+) -> Result<crate::harness::PolicyVerdict, crate::ipc_error::CommandError> {
+    crate::engine::process::mark_user_action(repo_path);
+    crate::harness::guard_command_naming_rule(repo_path, argv)
+}
+
 /// Proof that a person acted in the desktop app. Only this layer makes one, and
 /// only the app's own window reaches this layer: phones, runners, MCP and the
 /// hooks each have their own way in. It lets a command Waylode built be marked

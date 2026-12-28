@@ -2,6 +2,8 @@
 <!-- SPDX-License-Identifier: MIT OR Apache-2.0 -->
 
 <script lang="ts">
+  import { compareRef } from "../../github/manviRefusal";
+  import type { GitHubRemoteOption } from "../../github/types";
   import Checkbox from "../Checkbox.svelte";
   /**
    * Opens a pull request from the current branch with `gh pr create`.
@@ -37,6 +39,7 @@
     repository,
     headBranch,
     unpublished = false,
+    remotes,
     defaultBase,
     onCreated,
     onCancel,
@@ -48,6 +51,8 @@
     headBranch: string | null;
     /** The head branch tracks no existing remote branch, so pushing it first is offered. */
     unpublished?: boolean;
+    /** The repositories this checkout names, when more than one. */
+    remotes?: GitHubRemoteOption[];
     defaultBase: string;
     onCreated: (message: string) => void;
     onCancel: () => void;
@@ -288,7 +293,7 @@
           ...(overridePreflight && trimmedReason ? { override_reason: trimmedReason } : {}),
         },
         shownRepository,
-        { headBranch: branch, ...(publishing ? { publish: () => publish(branch, target) } : {}) },
+        { headBranch: branch, compareHead: compareRef(branch, remotes), ...(publishing ? { publish: () => publish(branch, target) } : {}) },
       );
       if (!result) return;
       composerDraftStore.delete(draftKey);

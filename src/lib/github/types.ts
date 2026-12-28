@@ -620,6 +620,7 @@ export type PrRefusalCode =
   | "unpinned_head_sha"
   | "dependency_order_violation"
   | "command_gate_refused"
+  | "manvi_refused"
   | "preflight_gate_refused"
   | "admin_bypass_forbidden"
   | "locked_branch_deletion_forbidden"
