@@ -1,12 +1,14 @@
 // SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
+import { readFileSync } from "node:fs";
 import { describe, expect, it } from "vitest";
 import {
   annotatedLineNumber,
   annotatedRangeSnippet,
   buildRemoteFileDiffModel,
   buildRemoteFileRail,
+  contextLinesOf,
   LruCache,
   splitRemoteFileLines,
 } from "./remoteDiffModel";
@@ -212,5 +214,26 @@ describe("the lines a review comment names", () => {
     expect(annotatedRangeSnippet(model.lines, "new", 1, 9)).toBe("+three\n+eight");
     // The split rows are the same objects, so both layouts follow the same rule.
     expect(model.split.rows.filter((row) => row.kind === "code" && row.right === revealed[0])).toHaveLength(1);
+  });
+});
+
+describe("context from a fetched file", () => {
+  const file = { content: "one\ntwo\n", is_binary: false, truncated: false };
+
+  it("is taken only from a whole text file", () => {
+    expect(contextLinesOf("a.txt", file)).toEqual({ lines: ["one", "two"] });
+    expect(contextLinesOf("a.txt", { ...file, truncated: true })).toEqual({
+      error: "a.txt is too large to show more of its lines.",
+    });
+    expect(contextLinesOf("a.png", { ...file, is_binary: true })).toEqual({
+      error: "a.png is binary and cannot expand text context.",
+    });
+  });
+
+  it("is what the viewer uses for both ways in, and a cut preview says so", () => {
+    const viewer = readFileSync(new URL("../components/github/PullRequestDiffViewer.svelte", import.meta.url), "utf8");
+    expect(viewer).not.toContain("splitRemoteFileLines(");
+    expect(viewer.match(/contextLinesOf\(/g)).toHaveLength(2);
+    expect(viewer).toContain("{#if activeBlobPreview.truncated}");
   });
 });

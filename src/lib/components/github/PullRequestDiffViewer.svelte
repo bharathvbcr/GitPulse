@@ -27,12 +27,12 @@
     type UnifiedPatchFileState,
   } from "../../diff/unifiedPatch";
   import {
+    contextLinesOf,
     buildRemoteFileDiffModel,
     buildRemoteFileRail,
     DEFAULT_REMOTE_DIFF_CACHE_LIMIT,
     LruCache,
     REMOTE_CONTEXT_EXPAND_STEP,
-    splitRemoteFileLines,
     type RemoteDiffLine,
     type RemoteFileDiffModel,
     type RemoteHunkMeta,
@@ -291,11 +291,12 @@
           expandError = `Could not load ${meta.filePath} from GitHub for context expansion.`;
           return;
         }
-        if (fetched.is_binary) {
-          expandError = `${meta.filePath} is binary and cannot expand text context.`;
+        const context = contextLinesOf(meta.filePath, fetched);
+        if ("error" in context) {
+          expandError = context.error;
           return;
         }
-        contentCache.set(meta.filePath, splitRemoteFileLines(fetched.content));
+        contentCache.set(meta.filePath, context.lines);
         contentVersion += 1;
       }
       if (direction === "above") {
@@ -327,9 +328,8 @@
         return;
       }
       blobPreviewCache.set(file.path, loaded);
-      if (!loaded.is_binary) {
-        contentCache.set(file.path, splitRemoteFileLines(loaded.content));
-      }
+      const context = contextLinesOf(file.path, loaded);
+      if ("lines" in context) contentCache.set(file.path, context.lines);
       contentVersion += 1;
     } catch (error) {
       if (epoch === readEpoch) blobError = error instanceof Error ? error.message : String(error);
@@ -1091,6 +1091,9 @@
                     Binary file ({formatByteCount(activeBlobPreview.size)}).
                   </div>
                 {:else}
+                  {#if activeBlobPreview.truncated}
+                    <div class="text-warn" data-testid="pr-diff-blob-cut">Cut at 2 MB: the rest of the file is not shown.</div>
+                  {/if}
                   <pre class="max-h-96 overflow-auto rounded border border-border bg-surface/40 p-2 font-mono text-micro text-textPrimary">{activeBlobPreview.content}</pre>
                 {/if}
               {/if}

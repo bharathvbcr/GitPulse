@@ -373,3 +373,16 @@ export function annotatedRangeSnippet(
     .map((line) => line.content)
     .join("\n");
 }
+
+/**
+ * The lines of a fetched file that context can be taken from, or why none can.
+ * A file cut at the size cap would show its missing lines as blank ones.
+ */
+export function contextLinesOf(
+  path: string,
+  file: { content: string; is_binary: boolean; truncated: boolean },
+): { lines: string[] } | { error: string } {
+  if (file.is_binary) return { error: `${path} is binary and cannot expand text context.` };
+  if (file.truncated) return { error: `${path} is too large to show more of its lines.` };
+  return { lines: splitRemoteFileLines(file.content) };
+}

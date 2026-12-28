@@ -7538,8 +7538,6 @@ mod tests {
         invalidate_cache();
     }
 
-    /// Saving the turn-checkpoint switch keeps keys a newer build stored in the
-    /// same block, and changes nothing but `enabled`.
     /// A page's copy of the defaults is as old as its last read.
     #[test]
     fn a_save_from_an_old_copy_keeps_what_was_added_to_the_file_since() {
@@ -7569,6 +7567,8 @@ mod tests {
         assert_eq!(agent_defaults().command_deny_rules, ["sudo", "rm -rf"]);
     }
 
+    /// Saving the turn-checkpoint switch keeps keys a newer build stored in the
+    /// same block, and changes nothing but `enabled`.
     #[test]
     fn saving_the_turn_checkpoint_switch_keeps_unknown_keys() {
         with_temp_config(|path| {
