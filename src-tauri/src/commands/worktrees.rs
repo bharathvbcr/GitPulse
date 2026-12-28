@@ -2194,6 +2194,16 @@ mod tests {
             devmap_query::paths::store_path(sp_local_wt).is_file(),
             "zero_copy_devmap=false with sparse_paths must provision local devmap.sqlite"
         );
+        remove_after_its_build(sandbox, sp_local_wt);
+    }
+
+    /// Removes `sandbox` once the build that was started in `wt`, a worktree in it, is
+    /// over. A build that still writes leaves the folder behind without its repository.
+    /// It stays known to this process, and then no test finds a tool in a checkout.
+    fn remove_after_its_build(sandbox: tempfile::TempDir, wt: &std::path::Path) {
+        let _no_build = crate::devmap::live::quiesce_for_removal(wt.to_str().expect("utf-8"))
+            .expect("the build ends");
+        sandbox.close().expect("the sandbox is removed");
     }
 
     /// What the Worktrees panel asks for by default: a full checkout whose
@@ -2282,6 +2292,7 @@ mod tests {
             );
             std::thread::sleep(std::time::Duration::from_millis(25));
         }
+        remove_after_its_build(sandbox, &wt);
     }
 
     #[test]
