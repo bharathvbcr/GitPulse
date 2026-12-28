@@ -3,7 +3,7 @@
 
 import { readFileSync } from "node:fs";
 import { describe, expect, it } from "vitest";
-import { decisionNotice, isDecisionExpired, summarizeDecision } from "./decisionPresentation";
+import { decisionNotice, isDecisionExpired, scrollNote, summarizeDecision } from "./decisionPresentation";
 
 const read = (payload: unknown, kind: "permission" | "question" = "permission") =>
   summarizeDecision({ kind, cwd: "/checkout", payload: typeof payload === "string" ? payload : JSON.stringify(payload) });
@@ -127,6 +127,16 @@ describe("summarizeDecision", () => {
   });
 });
 
+describe("scrollNote", () => {
+  it("counts every line of a text longer than ten, empty ones included", () => {
+    expect(scrollNote("a\n".repeat(10))).toBeNull();
+    expect(scrollNote("a\n".repeat(11))).toBe("11 lines. Scroll to read all of them.");
+    expect(scrollNote(`npm test${"\n".repeat(61)}echo done`)).toBe("62 lines. Scroll to read all of them.");
+    expect(scrollNote("a\n".repeat(1200))).toBe("1,200 lines. Scroll to read all of them.");
+    expect(scrollNote("a\n".repeat(30), true)).toBe("The part shown has 30 lines. Scroll to read all of them.");
+  });
+});
+
 describe("AgentDecisions", () => {
   const source = readFileSync(new URL("../components/AgentDecisions.svelte", import.meta.url), "utf8");
 
@@ -154,6 +164,18 @@ describe("AgentDecisions", () => {
     expect(markup.match(/data-unseen-warning/g)).toHaveLength(1);
     // What is sent back is the option as the agent wrote it.
     expect(markup).toContain("[question.id]:option.label}");
+  });
+
+  it("lets the keyboard reach every box that scrolls, and says how long the texts are", () => {
+    const [markup, styles] = source.slice(source.indexOf("</script>")).split("<style>") as [string, string];
+    expect(markup).toMatch(/<MaviScrollText kind="command" label="[^"]+" text=\{writtenOut\(summary\.subject\)\}/);
+    expect(markup).toContain('<div class="changes" tabindex="0" role="group" aria-label="Proposed change">');
+    expect(markup).toContain("payloadNote = scrollNote(item.payload)");
+    expect(markup).toMatch(/<\/textarea>\s*\{#if payloadNote\}<p class="scroll-note">\{payloadNote\}<\/p>/);
+    const scrolling = [...styles.matchAll(/\.([\w-]+)\{[^}]*overflow:auto/g)].map((match) => match[1]);
+    expect(scrolling).toEqual(["changes", "payload"]);
+    const ring = /([^\n{}]*:focus-visible)\{[^}]*var\(--ring-focus\)/.exec(styles)?.[1] ?? "";
+    for (const box of scrolling) expect(ring, box).toContain(`.${box}:focus-visible`);
   });
 
   it("expires at the second named by the request", () => {

@@ -303,6 +303,21 @@ export function jsonText(value: unknown): string {
   }
 }
 
+/** More lines than this may not fit in a box of a request. */
+const LINES_IN_VIEW = 10;
+
+/**
+ * What to say below a scrolling box that holds `text`, or null when it is
+ * short. Empty lines count. `cut` says that the box holds only the start.
+ */
+export function scrollNote(text: string, cut = false): string | null {
+  // A line break at the very end starts no line that a box draws.
+  const lines = text.replace(/\n$/, "").split("\n").length;
+  if (lines <= LINES_IN_VIEW) return null;
+  const count = lines.toLocaleString();
+  return cut ? `The part shown has ${count} lines. Scroll to read all of them.` : `${count} lines. Scroll to read all of them.`;
+}
+
 /** Whether `path` leaves `root`. A relative path stays inside unless it climbs. */
 function leaves(root: string | null, path: string): boolean {
   if (path.split(/[\\/]/).includes("..")) return true;

@@ -1,6 +1,7 @@
 // SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
+import { readFileSync } from "node:fs";
 import { describe, expect, it } from "vitest";
 import { render } from "svelte/server";
 import MaviApproval from "./MaviApproval.svelte";
@@ -83,8 +84,41 @@ describe("MaviApproval shows the whole request", () => {
     expect(read(edit)).toContain("Removes the line break at the end of this text.");
   });
 
+  it("says how many lines a long command or text has, empty ones included", () => {
+    const note = (body: string) => read(body).match(/(?:The part shown has )?[\d,]+ lines\. Scroll to read all of them\./g);
+    expect(note(card("Bash", { command: `npm test${"\n".repeat(61)}echo done` }))).toEqual(["62 lines. Scroll to read all of them."]);
+    expect(note(card("Bash", { command: "a\n".repeat(10) }))).toBeNull();
+    expect(note(card("Bash", { command: "ls", description: "a\n".repeat(11) }))).toEqual(["11 lines. Scroll to read all of them."]);
+    expect(note(card("Bash", { command: "ls", extra: "a\n".repeat(20) }))).toEqual(["20 lines. Scroll to read all of them."]);
+    expect(note(card("Bash", { command: "ls" }, { policy: { outcome: "noted", text: "a\n".repeat(12) } }))).toEqual(["12 lines. Scroll to read all of them."]);
+    const raw = card("mcp__store__set", { list: Array.from({ length: 2000 }, (_, i) => i) });
+    expect(note(raw)?.[0]).toMatch(/^The part shown has \d+ lines\./);
+  });
+
+  it("gives every scrolling box a name and a place in the tab order", () => {
+    const bodies = [
+      card("Bash", { command: "ls", description: "List it", extra: "x" }, { reason: "Outside", policy: { outcome: "noted", text: "Read it" } }),
+      card("Edit", { file_path: "/repo/a", old_string: "a", new_string: "b" }),
+      card("Edit", codexEdit({ changes: [{ path: "a.rs", diff: "+b" }] })),
+      card("mcp__store__set", { key: 1 }),
+    ];
+    const boxes = bodies.map((body) => body.match(/<[a-z]+[^>]*class="mavi-(?:command|text|proposed)(?: [^"]*)?"[^>]*>/g) ?? []);
+    expect(boxes.map((found) => found.length)).toEqual([5, 1, 1, 1]);
+    for (const box of boxes.flat()) {
+      expect(box).toContain('tabindex="0"');
+      expect(box).toContain('role="group"');
+      expect(box).toMatch(/aria-label="[^"]+"/);
+    }
+    for (const file of ["MaviScrollText", "MaviApproval"]) {
+      const styles = readFileSync(new URL(`./${file}.svelte`, import.meta.url), "utf8").split("<style>")[1]!;
+      expect(styles, file).toMatch(/:focus-visible \{[^}]*box-shadow: var\(--ring-focus\)/);
+    }
+  });
+
   it("says when an edit names no file", () => {
-    expect(card("Edit", codexEdit({}))).toContain("data-files-unknown");
+    const unknown = card("Edit", codexEdit({}));
+    expect(unknown).toContain("data-files-unknown");
+    expect(read(unknown)).toContain("Waylode couldn't read which files this request changes, or how. Read the request below.");
     expect(card("Edit", { file_path: "/repo/a.txt", old_string: "a", new_string: "b" })).not.toContain("data-files-unknown");
     expect(card("Bash", { command: "ls" })).not.toContain("data-files-unknown");
   });

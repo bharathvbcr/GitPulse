@@ -39,6 +39,7 @@
   import { KEYMAP_ACTION_EVENT } from "../../stores/keymapStore";
   import { shortcutTextLabel } from "../../ui/platformCopy";
   import MaviHunks from "./MaviHunks.svelte";
+  import MaviScrollText from "./MaviScrollText.svelte";
 
   let {
     tool,
@@ -225,7 +226,7 @@
             {#if field.label}{field.label} {/if}<code class="font-mono text-micro">{writtenOut(field.name)}</code>
           </dt>
           <dd class="m-0">
-            <span class="mavi-value font-mono text-textPrimary select-text">{writtenOut(field.text)}</span>
+            <MaviScrollText class="font-mono text-textPrimary" label="Value of {writtenOut(field.name)}" text={writtenOut(field.text)} cut={field.cutFrom !== null} />
             {#if field.cutFrom !== null}
               <span class="block text-warn">The first {field.text.length.toLocaleString()} of {field.cutFrom.toLocaleString()} characters. The whole request has the rest.</span>
             {/if}
@@ -273,11 +274,13 @@
     {/if}
     {#if tool.approval?.policy}
       {@const policy = tool.approval.policy}
-      <p
-        class="mavi-policy text-meta mb-2 {policy.outcome === 'passed' ? 'text-textMuted' : 'text-warn'}"
-        role="note"
-        data-policy={policy.outcome}
-      >{policy.outcome === "passed" ? "Waylode's checks did not refuse this." : writtenOut(policy.text)}</p>
+      <div class="text-meta mb-2 {policy.outcome === 'passed' ? 'text-textMuted' : 'text-warn'}" role="note" data-policy={policy.outcome}>
+        {#if policy.outcome === "passed"}
+          Waylode's checks did not refuse this.
+        {:else}
+          <MaviScrollText label="What Waylode's checks say" text={writtenOut(policy.text)} />
+        {/if}
+      </div>
     {/if}
     {#if unseen}
       <p id="mavi-approval-unseen-{cardId}" class="text-meta text-warn mb-2" role="note" data-unseen-warning>{unseen}</p>
@@ -294,15 +297,15 @@
       {@render fieldList()}
     {:else}
       {#if tool.approval?.reason && tool.approval.reason !== request.why && tool.approval.reason !== command}
-        <p class="mavi-text text-meta text-textMuted mb-2">{writtenOut(tool.approval.reason)}</p>
+        <MaviScrollText class="text-meta text-textMuted mb-2" label="Why it asks" text={writtenOut(tool.approval.reason)} />
       {/if}
       {#if request.filesUnknown}
-        <p class="text-meta text-warn mb-2" role="note" data-files-unknown>This request does not say which files it changes, or how.</p>
+        <p class="text-meta text-warn mb-2" role="note" data-files-unknown>Waylode couldn't read which files this request changes, or how. Read the request below.</p>
       {/if}
-      {#if request.why}<p class="mavi-text text-meta text-textMuted mb-2">{writtenOut(request.why)}</p>{/if}
+      {#if request.why}<MaviScrollText class="text-meta text-textMuted mb-2" label="What the agent says" text={writtenOut(request.why)} />{/if}
       {#if command}
-        <div class="relative">
-          <pre class="mavi-command mavi-command-bash font-mono text-meta select-text">{writtenOut(command)}</pre>
+        <div class="mavi-command-copy relative">
+          <MaviScrollText kind="command" label="Command" text={writtenOut(command)} />
           <span class="mavi-copy-anchor">
             <button
               type="button"
@@ -322,7 +325,9 @@
         </div>
       {/if}
       {#if request.hunks.length}
-        <div class="mavi-proposed" class:mavi-proposed-compact={compact}>
+        <!-- Justified: a scrollable region must be focusable so the keyboard can scroll it. -->
+        <!-- svelte-ignore a11y_no_noninteractive_tabindex -->
+        <div class="mavi-proposed" class:mavi-proposed-compact={compact} tabindex="0" role="group" aria-label="Proposed change">
           <MaviHunks hunks={request.hunks} numbered={false} maxLines={compact ? 40 : 200} warnUnseen={false} />
         </div>
       {/if}
@@ -334,7 +339,8 @@
             {#if file.outside}<span class="text-warn">Outside this thread's folder.</span>{/if}
           </p>
           {#if file.hunks.length}
-            <div class="mavi-proposed" class:mavi-proposed-compact={compact}>
+            <!-- svelte-ignore a11y_no_noninteractive_tabindex -->
+            <div class="mavi-proposed" class:mavi-proposed-compact={compact} tabindex="0" role="group" aria-label="Proposed change to {writtenOut(shortPath(file.path, root))}">
               <MaviHunks hunks={file.hunks} numbered={false} maxLines={compact ? 40 : 200} warnUnseen={false} />
             </div>
           {:else}
@@ -366,7 +372,13 @@
         </button>
       {/if}
       {#if request.raw || showAllInput}
-        <pre class="mavi-command font-mono text-meta select-text mt-2">{writtenOut(showAllInput ? inputJson : inputJson.slice(0, INPUT_PREVIEW_CHARS))}</pre>
+        <MaviScrollText
+          kind="command"
+          class="mt-2"
+          label="Request as the agent sent it"
+          text={writtenOut(showAllInput ? inputJson : inputJson.slice(0, INPUT_PREVIEW_CHARS))}
+          cut={inputCut && !showAllInput}
+        />
       {/if}
       {#if request.raw && inputCut}
         <p class="text-meta text-warn mt-2 flex flex-wrap items-center gap-2" role="note" data-input-cut>
@@ -471,36 +483,6 @@
   .mavi-approval-body {
     padding: 14px 16px;
   }
-  .mavi-policy {
-    white-space: pre-wrap;
-    overflow-wrap: anywhere;
-    max-height: 9rem;
-    overflow: auto;
-  }
-  .mavi-command {
-    padding: 8px 10px;
-    border-radius: var(--gp-r-sm);
-    background: rgb(var(--c-bg) / 0.65);
-    border: 1px solid var(--gp-edge);
-    white-space: pre-wrap;
-    word-break: break-all;
-    max-height: 14rem;
-    overflow: auto;
-  }
-  .mavi-text,
-  .mavi-value {
-    white-space: pre-wrap;
-    overflow-wrap: anywhere;
-  }
-  .mavi-text {
-    max-height: 9rem;
-    overflow: auto;
-  }
-  .mavi-value {
-    display: block;
-    max-height: 9rem;
-    overflow: auto;
-  }
   .mavi-file {
     margin-top: 8px;
   }
@@ -509,8 +491,8 @@
     display: grid;
     gap: 8px;
   }
-  .mavi-command-bash {
-    padding-right: 36px;
+  .mavi-command-copy {
+    --mavi-command-end: 36px;
   }
   .mavi-copy-anchor {
     position: absolute;
@@ -523,6 +505,11 @@
   }
   .mavi-proposed-compact {
     max-height: 9rem;
+  }
+  .mavi-proposed:focus-visible {
+    /* Transparent, so that forced colours still draw an outline. */
+    outline: 2px solid transparent;
+    box-shadow: var(--ring-focus);
   }
   .mavi-rule-preview {
     padding: 8px 10px;
