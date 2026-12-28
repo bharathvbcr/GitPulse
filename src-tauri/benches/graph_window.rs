@@ -114,10 +114,10 @@ fn wide_merge_history(
     let mut shared_bases: Vec<usize> = vec![0];
     let mut branch_heads: Vec<usize> = vec![0; concurrent_branches];
 
-    for b in 0..concurrent_branches {
+    for head in &mut branch_heads {
         let idx = oldest_first.len();
         oldest_first.push(node(idx + 1, vec![id_of(0)]));
-        branch_heads[b] = idx;
+        *head = idx;
     }
 
     let body_limit = total_commits - (concurrent_branches + 2);
@@ -165,14 +165,14 @@ fn wide_merge_history(
         }
     }
 
-    for b in 0..concurrent_branches {
+    for head in &mut branch_heads {
         if oldest_first.len() >= total_commits - 1 {
             break;
         }
         let idx = oldest_first.len();
-        let p = branch_heads[b];
+        let p = *head;
         oldest_first.push(node(idx + 1, vec![id_of(p)]));
-        branch_heads[b] = idx;
+        *head = idx;
     }
     while oldest_first.len() < total_commits {
         let idx = oldest_first.len();
