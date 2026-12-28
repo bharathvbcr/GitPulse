@@ -374,9 +374,11 @@
 
   $effect(() => {
     const key = activeDraftKey;
+    // Read before the guard: an effect that returns first stops watching the note.
+    const note = draftNote;
     if (!key || hydratedDraftKey !== key) return;
-    if (draftNote !== "") {
-      composerDraftStore.set(key, { kind: "diff-comment", note: draftNote });
+    if (note !== "") {
+      composerDraftStore.set(key, { kind: "diff-comment", note });
     } else if (composerDraftStore.has(key)) {
       composerDraftStore.delete(key);
     }
