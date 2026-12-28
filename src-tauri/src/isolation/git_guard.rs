@@ -819,9 +819,12 @@ mod tests {
             "a folder that lacks only a HEAD is refused"
         );
         std::os::unix::fs::symlink("refs/heads/main", git.join("HEAD")).unwrap();
-        // Waylode itself does not take this for a repository, so it cannot ask git.
-        assert!(guard_for(&repo, writable).place_stand_ins().is_err());
         assert!(!git.join("commondir").exists());
+        // Git takes this for a repository, and so does Waylode: its files are held.
+        let mut guard = guard_for(&repo, writable);
+        guard.place_stand_ins().unwrap();
+        assert!(guard.read_only.contains(&git.join("commondir")));
+        git_in(&repo, &["symbolic-ref", "HEAD"]);
         std::fs::write(git.join("commondir"), "/elsewhere").unwrap();
         let paths = crate::isolation::policy::expand_protected_git_paths(&repo, None);
         assert!(check_commondirs(&paths).is_err());
