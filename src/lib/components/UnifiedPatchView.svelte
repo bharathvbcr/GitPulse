@@ -19,7 +19,11 @@
   import { composeLineSpans, type DiffSpan } from "../diff/highlight";
   import { detectLanguageFromPath, tokenClass, type SupportedLanguage } from "../files/syntaxHighlight";
   import type { AddReviewCommentInput, ReviewComment, ReviewCommentSide } from "../diff/reviewComments";
-  import type { PullRequestReviewThread } from "../github/types";
+  import type {
+    CheckRunAnnotation,
+    PullRequestReviewThread,
+    UnifiedPatchJumpTarget,
+  } from "../github/types";
   import Checkbox from "./Checkbox.svelte";
   import ReviewThreadCard from "./github/ReviewThreadCard.svelte";
   import {
@@ -62,6 +66,10 @@
     sendingThread?: boolean;
     /** The checkout the threads' `#12` references belong to. */
     threadsRepoPath?: string;
+    /** GitHub Check Run annotations to display inline below matching diff lines. */
+    annotations?: readonly CheckRunAnnotation[];
+    /** Optional file + line target to expand and scroll into view. */
+    jumpTarget?: UnifiedPatchJumpTarget | null;
   }
 
   let {
@@ -89,6 +97,8 @@
     onSendThread,
     sendingThread = false,
     threadsRepoPath,
+    annotations = [],
+    jumpTarget = null,
   }: Props = $props();
 
   interface DraftAnchor {
@@ -215,6 +225,69 @@
     return comments.filter((c) => c.filePath === filePath).length;
   }
 
+  const annotationsByFile = $derived.by(() => {
+    const map = new Map<string, CheckRunAnnotation[]>();
+    for (const ann of annotations) {
+      if (!ann.path) continue;
+      const list = map.get(ann.path);
+      if (list) list.push(ann);
+      else map.set(ann.path, [ann]);
+    }
+    return map;
+  });
+
+  function fileAnnotationSummary(filePath: string): { count: number; tone: "danger" | "warn" | "neutral" } | null {
+    const list = annotationsByFile.get(filePath);
+    if (!list || list.length === 0) return null;
+    const hasFailure = list.some((a) => a.annotation_level === "failure");
+    const hasWarning = list.some((a) => a.annotation_level === "warning");
+    return {
+      count: list.length,
+      tone: hasFailure ? "danger" : hasWarning ? "warn" : "neutral",
+    };
+  }
+
+  function annotationsForLine(filePath: string, line: UnifiedDiffLine): CheckRunAnnotation[] {
+    if (line.kind === "del" || !line.newLine) return [];
+    const list = annotationsByFile.get(filePath);
+    if (!list || list.length === 0) return [];
+    return list.filter((ann) => {
+      const start = ann.start_line || 1;
+      const end = Math.max(start, ann.end_line || start);
+      return line.newLine === start || (end > start && line.newLine === end);
+    });
+  }
+
+  function annotationTone(level: string): "danger" | "warn" | "neutral" {
+    if (level === "failure") return "danger";
+    if (level === "warning") return "warn";
+    return "neutral";
+  }
+
+  function targetLineIndexInFile(file: UnifiedPatchFile, targetLine: number): number {
+    let idx = 0;
+    for (const hunk of file.hunks) {
+      for (const line of hunk.lines) {
+        if (line.kind !== "del" && line.newLine === targetLine) {
+          return idx;
+        }
+        idx += 1;
+      }
+    }
+    return -1;
+  }
+
+  function effectiveLineLimit(key: string, file: UnifiedPatchFile): number {
+    let requested = lineLimits[key] ?? MAX_LINES_PER_FILE;
+    if (jumpTarget && jumpTarget.path === file.path && jumpTarget.line > 0) {
+      const targetIdx = targetLineIndexInFile(file, jumpTarget.line);
+      if (targetIdx >= requested) {
+        requested = Math.max(requested, targetIdx + 20);
+      }
+    }
+    return Math.min(requested, MAX_RENDERED_LINES_PER_FILE);
+  }
+
   const files = $derived(fileList ?? splitUnifiedPatch(patch));
   let fileFilter = $state("");
   const indexedFiles = $derived.by(() => {
@@ -318,8 +391,41 @@
     fileFilter = "";
   });
 
+  $effect(() => {
+    const target = jumpTarget;
+    if (!target?.path) return;
+    const idx = files.findIndex((f) => f.path === target.path);
+    if (idx < 0) return;
+    const file = files[idx];
+    const key = `${idx}:${file.path}`;
+    untrack(() => {
+      if (fileFilter && !file.path.toLowerCase().includes(fileFilter.trim().toLowerCase())) {
+        fileFilter = "";
+      }
+      expandedMap = { ...expandedMap, [key]: true };
+      const state = fileStates[file.path];
+      if (state?.missing && !state.loading && !state.error) {
+        onLoadFile?.(file.path);
+      }
+      const targetIdx = targetLineIndexInFile(file, target.line);
+      const currentLimit = lineLimits[key] ?? MAX_LINES_PER_FILE;
+      if (targetIdx >= currentLimit) {
+        lineLimits = {
+          ...lineLimits,
+          [key]: Math.min(MAX_RENDERED_LINES_PER_FILE, targetIdx + 20),
+        };
+      }
+      if (typeof document !== "undefined") {
+        queueMicrotask(() => {
+          document.querySelector('[data-jump-target="true"]')?.scrollIntoView?.({ block: "center" });
+        });
+      }
+    });
+  });
+
   function isExpanded(key: string, path: string): boolean {
     if (key in expandedMap) return expandedMap[key];
+    if (jumpTarget?.path === path) return true;
     if (viewedPaths?.has(path)) return false;
     const sep = key.indexOf(":");
     const index = sep > 0 ? Number(key.slice(0, sep)) : -1;
@@ -465,6 +571,7 @@
         {@const open = isExpanded(key, file.path)}
         {@const fileState = fileStates[file.path]}
         {@const threadCounts = threadPlacement.byFile.get(file.path)}
+        {@const annSummary = fileAnnotationSummary(file.path)}
         <div class="rounded border border-border bg-background overflow-hidden">
           <div class="flex items-center">
           <button
@@ -488,6 +595,11 @@
               </span>
             </span>
             <span class="flex items-center gap-2 shrink-0 font-mono text-micro">
+              {#if annSummary}
+                <span class="gp-chip" data-tone={annSummary.tone} data-testid="unified-file-annotation-count">
+                  {annSummary.count} annotation{annSummary.count === 1 ? "" : "s"}
+                </span>
+              {/if}
               {#if threadCounts}
                 <span class="gp-chip" data-tone={threadCounts.unresolved > 0 ? "warn" : "ok"} data-testid="unified-file-thread-count">
                   {threadCounts.total} thread{threadCounts.total === 1 ? "" : "s"}
@@ -553,8 +665,7 @@
             {:else}
               <!-- Its own derived: a line that read `file` would tokenize again on every key typed in the file filter. -->
               {@const language = detectLanguageFromPath(file.path)}
-              {@const requestedLimit = lineLimits[key] ?? MAX_LINES_PER_FILE}
-              {@const limit = Math.min(requestedLimit, MAX_RENDERED_LINES_PER_FILE)}
+              {@const limit = effectiveLineLimit(key, file)}
               {@const totalLines = file.hunks.reduce((acc, h) => acc + h.lines.length, 0)}
               {@const shownLines = Math.min(limit, totalLines)}
               {@const remaining = Math.max(0, totalLines - shownLines)}
@@ -572,14 +683,19 @@
                       {@const lineNum = side === "old" ? (line.oldLine ?? 0) : (line.newLine ?? line.oldLine ?? 0)}
                       {@const rowKey = `${key}:${hunkIdx}:${lineIdx}`}
                       {@const lineComments = lineNum > 0 ? commentsForLine(file.path, lineNum, side) : []}
+                      {@const lineAnnotations = annotationsForLine(file.path, line)}
+                      {@const isJumpTarget = Boolean(jumpTarget && jumpTarget.path === file.path && line.kind !== "del" && line.newLine === jumpTarget.line)}
                       <div
-                        class="group flex items-stretch whitespace-pre {line.kind === 'add'
-                          ? 'bg-ok/10 text-textPrimary'
-                          : line.kind === 'del'
-                            ? 'bg-danger/10 text-textPrimary'
-                            : line.kind === 'meta'
-                              ? 'text-textMuted italic'
-                              : 'text-textMuted'}"
+                        data-jump-target={isJumpTarget ? "true" : undefined}
+                        class="group flex items-stretch whitespace-pre {isJumpTarget
+                          ? 'bg-warn/20 ring-1 ring-inset ring-warn/50 text-textPrimary'
+                          : line.kind === 'add'
+                            ? 'bg-ok/10 text-textPrimary'
+                            : line.kind === 'del'
+                              ? 'bg-danger/10 text-textPrimary'
+                              : line.kind === 'meta'
+                                ? 'text-textMuted italic'
+                                : 'text-textMuted'}"
                       >
                         {#if onAddComment && lineNum > 0 && line.kind !== "meta"}
                           <button
@@ -605,6 +721,32 @@
                         <span class="w-5 shrink-0 text-center select-none">{line.kind === "add" ? "+" : line.kind === "del" ? "-" : line.kind === "meta" ? "\\" : " "}</span>
                         <span class="px-1.5 flex-1">{#each lineSpans(language, line) as span, spanIdx (spanIdx)}{#if span.token === "text"}{span.text}{:else}<span class={tokenClass(span.token)}>{span.text}</span>{/if}{/each}</span>
                       </div>
+                      {#each lineAnnotations as ann, annIdx (`ann:${rowKey}:${annIdx}`)}
+                        <div
+                          class="mx-4 my-1 rounded border px-2.5 py-1.5 font-sans text-micro text-textPrimary {ann.annotation_level === 'failure'
+                            ? 'border-danger/35 bg-danger/10'
+                            : ann.annotation_level === 'warning'
+                              ? 'border-warn/35 bg-warn/10'
+                              : 'border-edge bg-surface/80'}"
+                          data-testid="unified-inline-annotation"
+                          data-level={ann.annotation_level || "notice"}
+                        >
+                          <div class="flex flex-wrap items-center gap-1.5 font-mono text-meta">
+                            <span class="gp-chip" data-tone={annotationTone(ann.annotation_level)}>
+                              {ann.annotation_level || "notice"}
+                            </span>
+                            {#if ann.title}
+                              <span class="font-medium text-textPrimary">{ann.title}</span>
+                            {/if}
+                            <span class="text-textMuted">
+                              {ann.path}:{ann.start_line}{ann.end_line > ann.start_line ? `-${ann.end_line}` : ""}
+                            </span>
+                          </div>
+                          {#if ann.message}
+                            <p class="mt-0.5 whitespace-pre-wrap break-words text-textPrimary/90">{ann.message}</p>
+                          {/if}
+                        </div>
+                      {/each}
                       {#each threadsForLine(file.path, line) as thread (thread.id)}
                         {@render threadCard(thread, false)}
                       {/each}

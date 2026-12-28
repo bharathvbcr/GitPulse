@@ -1154,6 +1154,8 @@ fn a_checkout_by_number_goes_only_to_the_repository_shown() {
             fx.repo.clone(),
             7,
             "me/app".to_string(),
+            None,
+            None,
         )),
         fx.observe(cmd_github_cancel_run(
             fx.repo.clone(),

@@ -223,9 +223,18 @@ export interface PullRequestCheckRun {
   status: string;
   conclusion: string;
   check_run_id: number | null;
+  workflow_run_id?: number | null;
+  is_actions_job?: boolean;
   details_url: string;
   workflow_name: string;
   bucket: string;
+}
+
+/** Target file and line when jumping from an Overview annotation to the Files diff. */
+export interface UnifiedPatchJumpTarget {
+  path: string;
+  line: number;
+  seq?: number;
 }
 
 /** Mirrors `CheckRunAnnotation` in src-tauri/src/github/mod.rs. */
@@ -253,6 +262,14 @@ export interface FailedCheckStep {
   error_lines: string[];
 }
 
+/** Mirrors `CheckLogStep` in src-tauri/src/github/pr_coordinator.rs. */
+export interface CheckLogStep {
+  name: string;
+  has_error: boolean;
+  lines: string[];
+  truncated?: boolean;
+}
+
 /** Mirrors `CheckRunLogsReport` in src-tauri/src/github/pr_coordinator.rs. */
 export interface CheckRunLogsReport {
   available: boolean;
@@ -260,6 +277,7 @@ export interface CheckRunLogsReport {
   head_oid: string;
   cached: boolean;
   failed_steps: FailedCheckStep[];
+  steps?: CheckLogStep[];
   log_tail: string;
   truncated: boolean;
   total_bytes: number;

@@ -327,13 +327,16 @@ pub async fn cmd_github_pr_check_logs(
     repo_path: String,
     check_run_id: u64,
     head_oid: String,
+    is_actions_job: Option<bool>,
 ) -> crate::github::CheckRunLogsReport {
     let fallback_head = head_oid.clone();
+    let is_actions = is_actions_job.unwrap_or(true);
     off_thread(move || {
         Ok::<_, String>(crate::github::fetch_check_run_logs_cached(
             &repo_path,
             check_run_id,
             &head_oid,
+            is_actions,
         ))
         .map_err(CommandError::from)
     })
@@ -753,19 +756,24 @@ pub async fn cmd_github_trigger_workflow(
     .await
 }
 
-/// Re-runs a workflow run (`gh run rerun <id>`), gated like every action.
+/// Re-runs a workflow run (`gh run rerun <id>`, `--failed`, or `--job <job_id>`),
+/// gated like every action.
 #[tauri::command(async)]
 pub async fn cmd_github_rerun_run(
     repo_path: String,
     run_id: u64,
     repository: String,
+    mode: Option<String>,
+    job_id: Option<u64>,
 ) -> Result<Guarded<String>, IpcError> {
     off_thread(move || {
         let remote = crate::github::shown_github_remote(&repo_path, &repository)?;
-        let argv_owned = crate::github::actions::rerun_run_argv(&remote, run_id)?;
+        let rerun_mode = crate::github::actions::RerunMode::from_ipc(mode.as_deref(), job_id)?;
+        let argv_owned = crate::github::actions::rerun_run_argv(&remote, run_id, rerun_mode)?;
         let refs: Vec<&str> = argv_owned.iter().map(String::as_str).collect();
         let policy = guard(&repo_path, &refs)?;
-        let output = crate::github::actions::rerun_workflow_run(&repo_path, &remote, run_id)?;
+        let output =
+            crate::github::actions::rerun_workflow_run(&repo_path, &remote, run_id, rerun_mode)?;
         Ok(Guarded { policy, output })
     })
     .await

@@ -269,7 +269,7 @@ export const CONTRACTS = Object.freeze([
   { label: "github-pr-preflight", rustPath: rust("github", "pr_preflight.rs"), tsPath: ts("github", "types.ts"), structs: ["PrPreflightCiNote", "PrPreflightMergeability", "PrPreflightReport"] },
   { label: "github-pr-order", rustPath: rust("github", "pr_order.rs"), tsPath: ts("github", "types.ts"), structs: ["PrConflictPair", "PrDependencyEdge", "PrOrderEntry", "PrOrderReport"] },
   { label: "github-pr-orchestrate", rustPath: rust("github", "orchestrate.rs"), tsPath: ts("github", "types.ts"), structs: ["PrExecutionRefusal", "PrSyncResult", "PrRefEntry", "PrListResult", "PrAdvisoryCluster", "PrPatchCluster", "PrClusterResult", "PrPlanAction", "PrDryRunPlan", "PrExecutedAction", "PrExecuteResult"] },
-  { label: "github-pr-coordinator", rustPath: rust("github", "pr_coordinator.rs"), tsPath: ts("github", "types.ts"), structs: ["FailedCheckStep", "CheckRunLogsReport"] },
+  { label: "github-pr-coordinator", rustPath: rust("github", "pr_coordinator.rs"), tsPath: ts("github", "types.ts"), structs: ["FailedCheckStep", "CheckLogStep", "CheckRunLogsReport"] },
   // Firebase deployment state. `RolloutCommit.hash` is the join key to local
   // history, so a rename there would silently stop every commit matching and
   // render as "nothing is deployed" rather than as an error.

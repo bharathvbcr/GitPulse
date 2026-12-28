@@ -53,6 +53,15 @@ const MAX_FAILED_STEPS: usize = 20;
 /// Maximum error lines retained per failed step.
 const MAX_ERROR_LINES_PER_STEP: usize = 15;
 
+/// Maximum structured steps retained from a single job log.
+const MAX_LOG_STEPS: usize = 64;
+
+/// Maximum lines retained per structured step.
+const MAX_LINES_PER_STEP: usize = 200;
+
+/// Maximum bytes retained for a single structured step line.
+const MAX_STEP_LINE_BYTES: usize = 1024;
+
 /// Maximum characters retained for an override reason.
 const MAX_OVERRIDE_REASON_CHARS: usize = 512;
 
@@ -156,6 +165,16 @@ pub struct FailedCheckStep {
     pub error_lines: Vec<String>,
 }
 
+/// One structured step parsed from `##[group]` / `##[endgroup]` markers in a job log.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct CheckLogStep {
+    pub name: String,
+    pub has_error: bool,
+    pub lines: Vec<String>,
+    #[serde(default)]
+    pub truncated: bool,
+}
+
 /// Bounded diagnostic log report for a GitHub Actions Check Run / job.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct CheckRunLogsReport {
@@ -164,6 +183,8 @@ pub struct CheckRunLogsReport {
     pub head_oid: String,
     pub cached: bool,
     pub failed_steps: Vec<FailedCheckStep>,
+    #[serde(default)]
+    pub steps: Vec<CheckLogStep>,
     pub log_tail: String,
     pub truncated: bool,
     pub total_bytes: usize,
@@ -182,6 +203,7 @@ impl CheckRunLogsReport {
             head_oid: head_oid.into(),
             cached: false,
             failed_steps: Vec::new(),
+            steps: Vec::new(),
             log_tail: String::new(),
             truncated: false,
             total_bytes: 0,
@@ -1199,12 +1221,24 @@ impl PrCoordinator {
     }
 
     /// Fetches or serves from cache the bounded Actions job log for `(check_run_id, head_oid)`.
+    ///
+    /// When `is_actions_job` is `false`, returns an explicit unavailable report
+    /// without invoking `gh api` so non-Actions external check runs never emit
+    /// HTTP 404 requests to `/actions/jobs/{id}/logs`.
     pub fn fetch_check_run_logs(
         &self,
         repo_path: &str,
         check_run_id: u64,
         head_oid: &str,
+        is_actions_job: bool,
     ) -> CheckRunLogsReport {
+        if !is_actions_job {
+            return CheckRunLogsReport::unavailable(
+                check_run_id,
+                head_oid,
+                "Job logs are only available for GitHub Actions jobs. Open Details to view external CI logs.",
+            );
+        }
         if check_run_id == 0 {
             return CheckRunLogsReport::unavailable(
                 0,
@@ -1271,7 +1305,15 @@ pub fn fetch_check_run_logs_cached(
     repo_path: &str,
     check_run_id: u64,
     head_oid: &str,
+    is_actions_job: bool,
 ) -> CheckRunLogsReport {
+    if !is_actions_job {
+        return CheckRunLogsReport::unavailable(
+            check_run_id,
+            head_oid,
+            "Job logs are only available for GitHub Actions jobs. Open Details to view external CI logs.",
+        );
+    }
     if check_run_id == 0 {
         return CheckRunLogsReport::unavailable(
             0,
@@ -1279,7 +1321,12 @@ pub fn fetch_check_run_logs_cached(
             "Check lacks a GitHub Actions job ID for log retrieval",
         );
     }
-    PrCoordinator::for_repo(repo_path).fetch_check_run_logs(repo_path, check_run_id, head_oid)
+    PrCoordinator::for_repo(repo_path).fetch_check_run_logs(
+        repo_path,
+        check_run_id,
+        head_oid,
+        is_actions_job,
+    )
 }
 
 // ---------------------------------------------------------------------------
@@ -1335,9 +1382,20 @@ fn is_error_signal_line(line: &str) -> bool {
         || line.contains("panicked at ")
 }
 
-/// Parses a raw GitHub Actions job log, extracting failed step headers from
-/// `##[group]` markers alongside error lines, and retaining a bounded tail of
-/// at most [`MAX_JOB_LOG_BYTES`] bytes.
+fn truncate_step_line(line: &str) -> String {
+    if line.len() <= MAX_STEP_LINE_BYTES {
+        return line.to_string();
+    }
+    let mut end = MAX_STEP_LINE_BYTES;
+    while end > 0 && !line.is_char_boundary(end) {
+        end -= 1;
+    }
+    format!("{}…", &line[..end])
+}
+
+/// Parses a raw GitHub Actions job log, extracting structured steps and failed
+/// step headers from `##[group]` / `##[endgroup]` markers alongside error lines,
+/// and retaining a bounded tail of at most [`MAX_JOB_LOG_BYTES`] bytes.
 pub fn parse_actions_job_log(
     check_run_id: u64,
     head_oid: &str,
@@ -1348,8 +1406,10 @@ pub fn parse_actions_job_log(
 
     let text = String::from_utf8_lossy(raw_bytes);
     let mut current_group: Option<String> = None;
+    let mut current_step_idx: Option<usize> = None;
     let mut failed_steps: Vec<FailedCheckStep> = Vec::new();
     let mut step_index: HashMap<String, usize> = HashMap::new();
+    let mut steps: Vec<CheckLogStep> = Vec::new();
 
     for raw_line in text.lines() {
         let stripped_ansi = strip_ansi(raw_line);
@@ -1359,16 +1419,46 @@ pub fn parse_actions_job_log(
         if let Some(group_name) = trimmed.strip_prefix("##[group]") {
             let name = sanitize_gh_body(group_name.trim());
             if !name.is_empty() {
-                current_group = Some(name);
+                current_group = Some(name.clone());
+                if steps.len() < MAX_LOG_STEPS {
+                    let idx = steps.len();
+                    steps.push(CheckLogStep {
+                        name,
+                        has_error: false,
+                        lines: Vec::new(),
+                        truncated: false,
+                    });
+                    current_step_idx = Some(idx);
+                } else {
+                    current_step_idx = None;
+                }
             }
             continue;
         }
         if trimmed.starts_with("##[endgroup]") {
             current_group = None;
+            current_step_idx = None;
             continue;
         }
 
-        if is_error_signal_line(trimmed) {
+        let is_err = is_error_signal_line(trimmed);
+        let sanitized_line = sanitize_gh_body(line);
+        if let Some(idx) = current_step_idx {
+            if let Some(step) = steps.get_mut(idx) {
+                if is_err {
+                    step.has_error = true;
+                }
+                if !sanitized_line.is_empty() {
+                    if step.lines.len() < MAX_LINES_PER_STEP {
+                        step.lines.push(truncate_step_line(&sanitized_line));
+                    } else {
+                        step.truncated = true;
+                    }
+                }
+            }
+        }
+
+        if is_err {
             let cleaned_err = trimmed
                 .strip_prefix("##[error]")
                 .unwrap_or(trimmed)
@@ -1421,6 +1511,7 @@ pub fn parse_actions_job_log(
         head_oid: head_oid.to_string(),
         cached: false,
         failed_steps,
+        steps,
         log_tail,
         truncated,
         total_bytes,
@@ -1502,6 +1593,8 @@ mod tests {
             status: "COMPLETED".into(),
             conclusion: "FAILURE".into(),
             check_run_id: Some(9001),
+            workflow_run_id: Some(1),
+            is_actions_job: true,
             details_url: "https://github.com/o/r/actions/runs/1/job/9001".into(),
             workflow_name: "CI".into(),
             bucket: "fail".into(),
@@ -1693,6 +1786,8 @@ mod tests {
                 status: "COMPLETED".into(),
                 conclusion: "FAILURE".into(),
                 check_run_id: Some(12),
+                workflow_run_id: None,
+                is_actions_job: false,
                 details_url: String::new(),
                 workflow_name: "CI".into(),
                 bucket: "fail".into(),
@@ -1758,6 +1853,50 @@ mod tests {
         assert!(bounded.truncated);
         assert!(bounded.log_tail.len() <= MAX_JOB_LOG_BYTES);
         assert!(bounded.log_tail.contains("tail failure"));
+    }
+
+    #[test]
+    fn fetch_check_run_logs_skips_gh_api_for_non_actions_check_runs() {
+        let dir = tempfile::tempdir().unwrap();
+        let coord =
+            PrCoordinator::with_cache_dir(dir.path().to_path_buf(), dir.path().join("cache"), 4096);
+        let report = coord.fetch_check_run_logs(
+            "/nonexistent/path/must/not/be/inspected",
+            9001,
+            "head-sha",
+            false,
+        );
+        assert!(!report.available);
+        assert_eq!(report.check_run_id, 9001);
+        assert!(report.steps.is_empty());
+        assert!(report
+            .error
+            .as_deref()
+            .unwrap_or("")
+            .contains("GitHub Actions"));
+    }
+
+    #[test]
+    fn parse_actions_job_log_populates_structured_steps_from_groups() {
+        let raw = concat!(
+            "2026-03-01T12:00:00.0000000Z ##[group]Checkout\n",
+            "2026-03-01T12:00:01.0000000Z \x1b[32mFetching repo\x1b[0m\n",
+            "2026-03-01T12:00:02.0000000Z ##[endgroup]\n",
+            "2026-03-01T12:00:03.0000000Z ##[group]Run cargo test\n",
+            "2026-03-01T12:00:04.0000000Z running 1 test\n",
+            "2026-03-01T12:00:05.0000000Z ##[error]Process completed with exit code 101.\n",
+            "2026-03-01T12:00:06.0000000Z ##[endgroup]\n",
+        );
+        let report = parse_actions_job_log(77, "abc123", raw.as_bytes());
+        assert!(report.available);
+        assert_eq!(report.steps.len(), 2);
+        assert_eq!(report.steps[0].name, "Checkout");
+        assert!(!report.steps[0].has_error);
+        assert_eq!(report.steps[0].lines, vec!["Fetching repo"]);
+        assert_eq!(report.steps[1].name, "Run cargo test");
+        assert!(report.steps[1].has_error);
+        assert_eq!(report.steps[1].lines.len(), 2);
+        assert!(report.steps[1].lines[1].contains("exit code 101"));
     }
 
     #[test]

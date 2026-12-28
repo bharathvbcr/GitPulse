@@ -1518,6 +1518,8 @@ mod tests {
             status: String::new(),
             conclusion: String::new(),
             check_run_id: None,
+            workflow_run_id: None,
+            is_actions_job: false,
             details_url: String::new(),
             workflow_name: String::new(),
         };

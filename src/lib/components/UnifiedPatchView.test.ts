@@ -123,4 +123,41 @@ describe("UnifiedPatchView", () => {
     expect(body).toContain('aria-label="Comment on cut.ts:7"');
     expect(body).not.toContain("No line hunks");
   });
+
+  it("renders inline check annotations, per-file annotation count chips, and expands target file on jumpTarget", () => {
+    const patch = ["a", "b", "c"]
+      .map(
+        (name) =>
+          `diff --git a/src/${name}.ts b/src/${name}.ts\n--- a/src/${name}.ts\n+++ b/src/${name}.ts\n@@ -1,1 +1,2 @@\n const keep = 1;\n+const in_${name} = 2;`,
+      )
+      .join("\n");
+    const annotations = [
+      {
+        path: "src/c.ts",
+        start_line: 2,
+        end_line: 2,
+        annotation_level: "failure",
+        title: "clippy::unwrap_used",
+        message: "avoid unwrap in production code",
+      },
+    ];
+    // Mark src/c.ts as viewed so it would stay folded unless jumpTarget expands it.
+    const body = unhighlight(
+      render(UnifiedPatchView, {
+        props: {
+          patch,
+          viewedPaths: new Set(["src/c.ts"]),
+          annotations,
+          jumpTarget: { path: "src/c.ts", line: 2, seq: 1 },
+        },
+      }).body,
+    );
+    expect(body).toContain('data-testid="unified-file-annotation-count"');
+    expect(body).toContain("1 annotation");
+    expect(body).toContain('data-testid="unified-inline-annotation"');
+    expect(body).toContain("clippy::unwrap_used");
+    expect(body).toContain("avoid unwrap in production code");
+    expect(body).toContain('data-jump-target="true"');
+    expect(body).toContain("const in_c = 2;");
+  });
 });

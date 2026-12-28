@@ -28,7 +28,7 @@
   import Skeleton from "../Skeleton.svelte";
   import PullRequestEditForm from "./PullRequestEditForm.svelte";
   import { createAsyncGuard, type AsyncGuard } from "../../async/guard";
-  import { verdictLabel } from "../../stores/harnessStore";
+  import { harnessStore, verdictLabel, type Guarded } from "../../stores/harnessStore";
   import {
     checkoutPullRequestInPlace,
     confirmAndRunPrAction,
@@ -40,6 +40,7 @@
     withVerdict,
   } from "../../github/prActions";
   import type {
+    CheckRunAnnotation,
     CheckRunAnnotationsReport,
     CheckRunLogsReport,
     PrAction,
@@ -57,6 +58,7 @@
     PullRequestTimelineItem,
     PullRequestTimelinePage,
     PullRequestViewedFiles,
+    UnifiedPatchJumpTarget,
   } from "../../github/types";
   import { createViewedSync, type ViewedFiles, type ViewedSync } from "../../github/prViewedSync";
   import { viewedFilesStore } from "../../diff/viewedFiles";
@@ -194,15 +196,26 @@
   let editing = $state(false);
   let inflight: AsyncGuard | null = null;
 
-  // Per-check annotations & cached Actions job logs (loaded on demand when a failing check is expanded)
+  // Per-check annotations & cached Actions job logs (loaded on demand when any check is expanded)
   let expandedCheckKey = $state<string | null>(null);
   let annotationsByCheck = $state<Record<string, CheckRunAnnotationsReport>>({});
   let annotationsLoading = $state<Record<string, boolean>>({});
   let logsByCheck = $state<Record<string, CheckRunLogsReport>>({});
   let logsLoading = $state<Record<string, boolean>>({});
+  let logSearchByCheck = $state<Record<string, string>>({});
+  let expandedStepsByCheck = $state<Record<string, Record<number, boolean>>>({});
+  let errorCursorByCheck = $state<Record<string, number>>({});
+  let busyCheckAction = $state<string | null>(null);
+  let checkActionNotice = $state<string | null>(null);
+  let checkActionError = $state<string | null>(null);
+  let annotationJumpTarget = $state<UnifiedPatchJumpTarget | null>(null);
+  let annotationJumpSeq = 0;
   /** One pull request's diagnostics; replaced when the detail shows another. */
   let diagnosticsScope = createAsyncGuard();
   let showPassing = $state(false);
+  const loadedAnnotations = $derived(
+    Object.values(annotationsByCheck).flatMap((report) => (report.available ? report.annotations : [])),
+  );
 
   // Local preflight state
   let preflight = $state<PrPreflightReport | null>(null);
@@ -382,15 +395,195 @@
     annotationsLoading[key] = false;
   }
 
+  function checkIsActionsJob(check: PullRequestCheckRun): boolean {
+    return check.is_actions_job === true;
+  }
+
+  function isLogErrorLine(line: string): boolean {
+    const trimmed = line.trim();
+    return (
+      trimmed.startsWith("##[error]") ||
+      (trimmed.includes("Process completed with exit code ") && !trimmed.includes("Process completed with exit code 0")) ||
+      trimmed.startsWith("Error: ") ||
+      trimmed.startsWith("error[E") ||
+      trimmed.startsWith("error:") ||
+      trimmed.startsWith("FAIL ") ||
+      trimmed.includes("panicked at ")
+    );
+  }
+
+  function collectLogErrors(report: CheckRunLogsReport | undefined, query: string): { stepIndex: number; lineIndex: number; text: string }[] {
+    if (!report?.available) return [];
+    const needle = query.trim().toLowerCase();
+    const out: { stepIndex: number; lineIndex: number; text: string }[] = [];
+    const steps = report.steps ?? [];
+    if (steps.length > 0) {
+      steps.forEach((step, stepIndex) => {
+        step.lines.forEach((line, lineIndex) => {
+          if (isLogErrorLine(line) && (!needle || line.toLowerCase().includes(needle))) {
+            out.push({ stepIndex, lineIndex, text: line });
+          }
+        });
+      });
+    } else if (report.log_tail) {
+      report.log_tail.split("\n").forEach((line, lineIndex) => {
+        if (isLogErrorLine(line) && (!needle || line.toLowerCase().includes(needle))) {
+          out.push({ stepIndex: -1, lineIndex, text: line });
+        }
+      });
+    }
+    return out;
+  }
+
+  function stepExpanded(checkKey: string, stepIndex: number, hasError: boolean): boolean {
+    const map = expandedStepsByCheck[checkKey];
+    if (map && stepIndex in map) return map[stepIndex];
+    return hasError;
+  }
+
+  function toggleLogStep(checkKey: string, stepIndex: number, hasError: boolean) {
+    const current = stepExpanded(checkKey, stepIndex, hasError);
+    expandedStepsByCheck = {
+      ...expandedStepsByCheck,
+      [checkKey]: { ...(expandedStepsByCheck[checkKey] ?? {}), [stepIndex]: !current },
+    };
+  }
+
+  function jumpLogError(checkKey: string, report: CheckRunLogsReport | undefined, delta: number) {
+    const matches = collectLogErrors(report, logSearchByCheck[checkKey] ?? "");
+    if (matches.length === 0) return;
+    const prev = errorCursorByCheck[checkKey] ?? -1;
+    const next = prev < 0 ? (delta > 0 ? 0 : matches.length - 1) : (prev + delta + matches.length) % matches.length;
+    errorCursorByCheck = { ...errorCursorByCheck, [checkKey]: next };
+    const hit = matches[next];
+    if (hit.stepIndex >= 0) {
+      expandedStepsByCheck = {
+        ...expandedStepsByCheck,
+        [checkKey]: { ...(expandedStepsByCheck[checkKey] ?? {}), [hit.stepIndex]: true },
+      };
+    }
+  }
+
+  function jumpToAnnotation(ann: CheckRunAnnotation) {
+    if (!ann.path) return;
+    annotationJumpSeq += 1;
+    annotationJumpTarget = { path: ann.path, line: ann.start_line || 1, seq: annotationJumpSeq };
+    selectTab("files");
+  }
+
+  function failedWorkflowRuns(list: readonly PullRequestCheckRun[]): { runId: number; label: string }[] {
+    const seen = new Map<number, string>();
+    for (const check of list) {
+      if (check.bucket === "fail" && checkIsActionsJob(check) && check.workflow_run_id) {
+        if (!seen.has(check.workflow_run_id)) {
+          seen.set(check.workflow_run_id, check.workflow_name || `Run #${check.workflow_run_id}`);
+        }
+      }
+    }
+    return Array.from(seen.entries()).map(([runId, label]) => ({ runId, label }));
+  }
+
+  async function rerunFailedWorkflow(runId: number, label: string) {
+    if (busyCheckAction || busy || locked) return;
+    busyCheckAction = `rerun-failed:${runId}`;
+    checkActionError = null;
+    checkActionNotice = null;
+    try {
+      const result = await invoke<Guarded<string>>("cmd_github_rerun_run", {
+        repoPath,
+        runId,
+        repository: slug,
+        mode: "failed",
+      });
+      harnessStore.recordVerdict(result?.policy ?? null, repoPath);
+      const msg = withVerdict(`Re-running failed jobs for ${label}.`, result?.policy);
+      checkActionNotice = msg;
+      toastStore.success(msg);
+      await load();
+    } catch (error) {
+      checkActionError = failure("re-run failed jobs for", label, error);
+    } finally {
+      busyCheckAction = null;
+    }
+  }
+
+  async function rerunCheckJob(check: PullRequestCheckRun) {
+    if (!check.check_run_id || !checkIsActionsJob(check) || busyCheckAction || busy || locked) return;
+    busyCheckAction = `rerun-job:${check.check_run_id}`;
+    checkActionError = null;
+    checkActionNotice = null;
+    try {
+      const result = await invoke<Guarded<string>>("cmd_github_rerun_run", {
+        repoPath,
+        runId: check.workflow_run_id ?? 0,
+        repository: slug,
+        mode: "job",
+        jobId: check.check_run_id,
+      });
+      harnessStore.recordVerdict(result?.policy ?? null, repoPath);
+      const msg = withVerdict(`Re-running job “${check.name}”.`, result?.policy);
+      checkActionNotice = msg;
+      toastStore.success(msg);
+      await load();
+    } catch (error) {
+      checkActionError = failure("re-run job", check.name, error);
+    } finally {
+      busyCheckAction = null;
+    }
+  }
+
+  async function cancelWorkflowRun(check: PullRequestCheckRun) {
+    if (!check.workflow_run_id || busyCheckAction || busy || locked) return;
+    busyCheckAction = `cancel:${check.workflow_run_id}`;
+    checkActionError = null;
+    checkActionNotice = null;
+    try {
+      const result = await invoke<Guarded<string>>("cmd_github_cancel_run", {
+        repoPath,
+        runId: check.workflow_run_id,
+        repository: slug,
+      });
+      harnessStore.recordVerdict(result?.policy ?? null, repoPath);
+      const msg = withVerdict(`Cancellation requested for “${check.workflow_name || check.name}”.`, result?.policy);
+      checkActionNotice = msg;
+      toastStore.success(msg);
+      await load();
+    } catch (error) {
+      checkActionError = failure("cancel run", check.workflow_name || check.name, error);
+    } finally {
+      busyCheckAction = null;
+    }
+  }
+
   async function loadLogs({ check, key }: CheckRow) {
     const scope = diagnosticsScope;
     const checkRunId = check.check_run_id;
     if (!checkRunId || logsLoading[key]) return;
     const headOid = detail?.head_oid ?? "";
+    if (!checkIsActionsJob(check)) {
+      logsByCheck[key] = {
+        available: false,
+        check_run_id: checkRunId,
+        head_oid: headOid,
+        cached: false,
+        failed_steps: [],
+        steps: [],
+        log_tail: "",
+        truncated: false,
+        total_bytes: 0,
+        error: "Job logs are only available for GitHub Actions jobs. Open Details to view external CI logs.",
+      };
+      return;
+    }
     logsLoading[key] = true;
     let report: CheckRunLogsReport;
     try {
-      report = await invoke<CheckRunLogsReport>("cmd_github_pr_check_logs", { repoPath, checkRunId, headOid });
+      report = await invoke<CheckRunLogsReport>("cmd_github_pr_check_logs", {
+        repoPath,
+        checkRunId,
+        headOid,
+        isActionsJob: true,
+      });
     } catch (error) {
       report = {
         available: false,
@@ -398,6 +591,7 @@
         head_oid: headOid,
         cached: false,
         failed_steps: [],
+        steps: [],
         log_tail: "",
         truncated: false,
         total_bytes: 0,
@@ -1368,16 +1562,39 @@
       <span class="font-mono text-textPrimary truncate flex-1 min-w-0">
         {#if check.workflow_name}<span class="text-textMuted">{check.workflow_name} / </span>{/if}{check.name}
       </span>
-      {#if check.bucket === "fail"}
+      <button
+        type="button"
+        class="gp-btn"
+        data-size="sm"
+        data-testid="pr-check-annotations-toggle"
+        aria-expanded={isExpanded}
+        onclick={() => toggleCheckDiagnostics(row)}
+      >
+        {isExpanded ? "Hide diagnostics" : "Logs & annotations"}
+      </button>
+      {#if checkIsActionsJob(check) && check.check_run_id}
         <button
           type="button"
           class="gp-btn"
           data-size="sm"
-          data-testid="pr-check-annotations-toggle"
-          aria-expanded={isExpanded}
-          onclick={() => toggleCheckDiagnostics(row)}
+          data-testid="pr-check-rerun-job"
+          disabled={Boolean(busyCheckAction) || busy || locked}
+          onclick={() => void rerunCheckJob(check)}
         >
-          {isExpanded ? "Hide diagnostics" : "Logs & annotations"}
+          {busyCheckAction === `rerun-job:${check.check_run_id}` ? "Re-running…" : "Rerun job"}
+        </button>
+      {/if}
+      {#if check.bucket === "pending" && check.workflow_run_id}
+        <button
+          type="button"
+          class="gp-btn"
+          data-variant="danger"
+          data-size="sm"
+          data-testid="pr-check-cancel-run"
+          disabled={Boolean(busyCheckAction) || busy || locked}
+          onclick={() => void cancelWorkflowRun(check)}
+        >
+          {busyCheckAction === `cancel:${check.workflow_run_id}` ? "Cancelling…" : "Cancel run"}
         </button>
       {/if}
       {#if extUrl}
@@ -1435,7 +1652,16 @@
             <div class="rounded bg-surface/60 px-2 py-1 font-mono space-y-0.5">
               <div class="flex items-center gap-2 text-meta">
                 <span class="gp-chip" data-tone={ann.annotation_level === "failure" ? "danger" : "warn"}>{ann.annotation_level || "notice"}</span>
-                <span class="text-textMuted">{ann.path}{ann.start_line ? `:${ann.start_line}` : ""}</span>
+                {#if ann.path}
+                  <button
+                    type="button"
+                    class="text-accent hover:underline font-mono text-left"
+                    data-testid="pr-check-annotation-jump"
+                    onclick={() => jumpToAnnotation(ann)}
+                  >
+                    {ann.path}{ann.start_line ? `:${ann.start_line}` : ""}
+                  </button>
+                {/if}
                 {#if ann.title}<span class="text-textPrimary font-medium">{ann.title}</span>{/if}
               </div>
               {#if ann.message}<div class="whitespace-pre-wrap text-textPrimary/90">{ann.message}</div>{/if}
@@ -1446,14 +1672,28 @@
           {/if}
         {/if}
         {#if check.check_run_id}
+          {@const logQuery = logSearchByCheck[row.key] ?? ""}
+          {@const logQueryLower = logQuery.trim().toLowerCase()}
+          {@const errorMatches = collectLogErrors(logReport, logQuery)}
+          {@const activeErrorIdx = errorCursorByCheck[row.key] ?? -1}
+          {@const activeError = activeErrorIdx >= 0 && activeErrorIdx < errorMatches.length ? errorMatches[activeErrorIdx] : null}
           <div class="pt-1.5 space-y-1.5" data-testid="pr-check-logs">
-            <div class="flex items-center justify-between gap-2 text-meta font-medium text-textPrimary">
+            <div class="flex flex-wrap items-center justify-between gap-2 text-meta font-medium text-textPrimary">
               <span>Job logs</span>
-              {#if logReport?.cached}
-                <span class="gp-chip" data-tone="neutral">cached</span>
-              {/if}
+              <div class="flex items-center gap-1.5">
+                {#if logReport?.cached}
+                  <span class="gp-chip" data-tone="neutral">cached</span>
+                {/if}
+                {#if checkIsActionsJob(check) && !logsLoading[row.key]}
+                  <button type="button" class="gp-btn" data-size="sm" onclick={() => void loadLogs(row)}>Refresh logs</button>
+                {/if}
+              </div>
             </div>
-            {#if logsLoading[row.key]}
+            {#if !checkIsActionsJob(check)}
+              <div class="flex flex-wrap items-center gap-2 text-textMuted" data-testid="pr-check-logs-external">
+                <span class="min-w-0">Job logs are only available for GitHub Actions jobs. Open Details to inspect external CI logs.</span>
+              </div>
+            {:else if logsLoading[row.key]}
               <div class="text-textMuted">Loading Actions job logs…</div>
             {:else if logReport && !logReport.available}
               <div class="flex flex-wrap items-center gap-2 text-warn">
@@ -1461,6 +1701,86 @@
                 <button type="button" class="gp-btn shrink-0" data-size="sm" onclick={() => void loadLogs(row)}>Try again</button>
               </div>
             {:else if logReport}
+              <div class="flex flex-wrap items-center gap-1.5">
+                <input
+                  type="search"
+                  class="gp-field flex-1 min-w-36 text-micro"
+                  placeholder="Search job logs…"
+                  aria-label="Search job logs for {check.name}"
+                  data-testid="pr-check-log-search"
+                  value={logQuery}
+                  oninput={(e) => {
+                    logSearchByCheck = { ...logSearchByCheck, [row.key]: (e.currentTarget as HTMLInputElement).value };
+                    errorCursorByCheck = { ...errorCursorByCheck, [row.key]: -1 };
+                  }}
+                />
+                <button
+                  type="button"
+                  class="gp-btn shrink-0"
+                  data-size="sm"
+                  data-testid="pr-check-log-prev-error"
+                  disabled={errorMatches.length === 0}
+                  onclick={() => jumpLogError(row.key, logReport, -1)}
+                >Prev error</button>
+                <button
+                  type="button"
+                  class="gp-btn shrink-0"
+                  data-size="sm"
+                  data-testid="pr-check-log-next-error"
+                  disabled={errorMatches.length === 0}
+                  onclick={() => jumpLogError(row.key, logReport, 1)}
+                >Next error</button>
+                {#if errorMatches.length > 0}
+                  <span class="font-mono text-meta text-textMuted">
+                    {activeErrorIdx >= 0 ? activeErrorIdx + 1 : 0}/{errorMatches.length}
+                  </span>
+                {/if}
+              </div>
+              {#if (logReport.steps ?? []).length > 0}
+                <div class="space-y-1" data-testid="pr-check-log-steps">
+                  {#each logReport.steps ?? [] as step, sIdx (sIdx)}
+                    {@const filteredLines = logQueryLower
+                      ? step.lines.filter((l) => l.toLowerCase().includes(logQueryLower))
+                      : step.lines}
+                    {@const isStepOpen = stepExpanded(row.key, sIdx, step.has_error)}
+                    {#if !logQueryLower || filteredLines.length > 0 || step.name.toLowerCase().includes(logQueryLower)}
+                      <div class="rounded border border-edge bg-surface/50 overflow-hidden">
+                        <button
+                          type="button"
+                          class="flex w-full items-center justify-between gap-2 px-2 py-1 text-left font-mono text-micro hover:bg-surface/80"
+                          aria-expanded={isStepOpen}
+                          onclick={() => toggleLogStep(row.key, sIdx, step.has_error)}
+                        >
+                          <span class="truncate text-textPrimary">{isStepOpen ? "▾" : "▸"} {step.name}</span>
+                          <span class="flex items-center gap-1.5 shrink-0">
+                            {#if step.has_error}
+                              <span class="gp-chip" data-tone="danger">error</span>
+                            {/if}
+                            <span class="text-textMuted">{filteredLines.length} lines</span>
+                          </span>
+                        </button>
+                        {#if isStepOpen}
+                          <div class="max-h-48 overflow-auto bg-background/90 px-2 py-1 font-mono text-micro space-y-0.5">
+                            {#each filteredLines as line, lIdx (lIdx)}
+                              {@const isCurrentErr = activeError !== null && activeError.stepIndex === sIdx && activeError.text === line}
+                              <div
+                                class="whitespace-pre-wrap break-words {isCurrentErr
+                                  ? 'bg-warn/25 text-textPrimary font-medium rounded px-1'
+                                  : isLogErrorLine(line)
+                                    ? 'text-danger'
+                                    : 'text-textPrimary/90'}"
+                              >{line}</div>
+                            {/each}
+                            {#if step.truncated}
+                              <div class="text-meta text-warn">Step output truncated to bounded line limit.</div>
+                            {/if}
+                          </div>
+                        {/if}
+                      </div>
+                    {/if}
+                  {/each}
+                </div>
+              {/if}
               {#if logReport.failed_steps.length > 0}
                 <div class="space-y-1" data-testid="pr-check-failed-steps">
                   {#each logReport.failed_steps as step, sIdx (sIdx)}
@@ -1474,7 +1794,10 @@
                 </div>
               {/if}
               {#if logReport.log_tail}
-                <pre class="max-h-56 overflow-auto rounded bg-background/90 border border-edge p-2 font-mono text-micro whitespace-pre-wrap text-textPrimary/90" data-testid="pr-check-log-tail">{logReport.log_tail}</pre>
+                {@const filteredTail = logQueryLower
+                  ? logReport.log_tail.split("\n").filter((l) => l.toLowerCase().includes(logQueryLower)).join("\n")
+                  : logReport.log_tail}
+                <pre class="max-h-56 overflow-auto rounded bg-background/90 border border-edge p-2 font-mono text-micro whitespace-pre-wrap text-textPrimary/90" data-testid="pr-check-log-tail">{filteredTail || "No log lines matched the filter."}</pre>
               {:else}
                 <div class="text-textMuted">Job log output was empty.</div>
               {/if}
@@ -1995,6 +2318,8 @@
           onSendThread={sendThreadToAgent}
           sendingThread={sendingThread}
           threadsRepoPath={repoPath}
+          annotations={loadedAnnotations}
+          jumpTarget={annotationJumpTarget}
         />
       {/if}
     {/if}
@@ -2017,11 +2342,32 @@
     {/if}
 
     {#if checks.length > 0}
+      {@const failedRuns = failedWorkflowRuns(checks)}
       <div class="rounded-lg border border-edge bg-surface/40 p-2 space-y-1.5" data-testid="pr-checks-panel">
-        <div class="flex items-center justify-between gap-2 text-meta font-medium text-textPrimary">
+        <div class="flex flex-wrap items-center justify-between gap-2 text-meta font-medium text-textPrimary">
           <span>Checks ({checks.length})</span>
-          <span class="font-normal text-textMuted">{checksSummary(checks)}</span>
+          <div class="flex flex-wrap items-center gap-1.5">
+            <span class="font-normal text-textMuted">{checksSummary(checks)}</span>
+            {#each failedRuns as run (run.runId)}
+              <button
+                type="button"
+                class="gp-btn"
+                data-size="sm"
+                data-testid="pr-check-rerun-failed"
+                disabled={Boolean(busyCheckAction) || busy || locked}
+                onclick={() => void rerunFailedWorkflow(run.runId, run.label)}
+              >
+                {busyCheckAction === `rerun-failed:${run.runId}` ? "Re-running…" : failedRuns.length > 1 ? `Rerun failed (${run.label})` : "Rerun failed"}
+              </button>
+            {/each}
+          </div>
         </div>
+        {#if checkActionNotice}
+          <div class="gp-notice" data-tone="ok" role="status">{checkActionNotice}</div>
+        {/if}
+        {#if checkActionError}
+          <div class="gp-notice" data-tone="danger" role="alert">{checkActionError}</div>
+        {/if}
         <div class="space-y-1">
           {#each checkRows.attention as row (row.key)}{@render checkRow(row)}{/each}
           {#if checkRows.passing.length > 0}
