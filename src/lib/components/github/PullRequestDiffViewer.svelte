@@ -1058,7 +1058,7 @@
           {/if}
 
           {#if activeFileState?.truncated}
-            <div class="px-3 py-1.5 text-micro text-warn" data-testid="pr-diff-file-truncated">
+            <div class="px-3 py-1.5 text-micro text-warn bg-warn/10" data-testid="pr-diff-file-truncated">
               This file's diff was cut{activeFileState.totalBytes ? ` (total size ${formatByteCount(activeFileState.totalBytes)})` : ""}.
             </div>
           {/if}

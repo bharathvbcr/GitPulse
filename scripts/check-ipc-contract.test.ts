@@ -547,6 +547,9 @@ describe("annotated but unregistered commands", { timeout: 30_000 }, () => {
     expect(found.has("cmd_mavi_mcp_action")).toBe(true);
     expect(found.has("cmd_mavi_mcp_context")).toBe(true);
     expect(found.has("cmd_workspace_import_apply")).toBe(true);
+    expect(found.has("cmd_github_pr_commits")).toBe(true);
+    expect(found.has("cmd_github_pr_compare")).toBe(true);
+    expect(found.has("cmd_github_pr_file_content")).toBe(true);
     expect(found.has("cmd_set_task_planned_symbols")).toBe(true);
     expect(found.has("cmd_list_conflict_proposals")).toBe(true);
     expect(found.has("cmd_worktree_merge_queue_plan")).toBe(true);

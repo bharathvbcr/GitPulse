@@ -60,13 +60,6 @@ fn an_alias_reads_as_the_listed_name_and_nothing_else_changes() {
 
 #[test]
 fn every_listed_tool_has_its_alias_and_none_is_listed_by_default() {
-    let serial = crate::test_support::env::env_serial();
-    let _off = crate::test_support::env::bind_env(&serial)
-        .remove(EXPOSE_LEGACY_ENV)
-        .remove(LEGACY_EXPOSE_LEGACY_ENV)
-        .remove(NO_DEVMAP_ENV)
-        .remove(LEGACY_NO_DEVMAP_ENV);
-
     let names = listed();
     let expected_canonical = 99 + devmap_parity::TOOL_NAMES.len();
     assert_eq!(
@@ -94,11 +87,10 @@ fn every_listed_tool_has_its_alias_and_none_is_listed_by_default() {
 
 #[test]
 fn expose_legacy_lists_all_75_deprecated_aliases_beside_canonical_87() {
-    let serial = crate::test_support::env::env_serial();
-    let guard = crate::test_support::env::bind_env(&serial)
-        .remove(NO_DEVMAP_ENV)
-        .remove(LEGACY_NO_DEVMAP_ENV);
-    let _on = guard.set(EXPOSE_LEGACY_ENV, "1");
+    let _on = listing_flags_for_test(ListingFlags {
+        expose_legacy: true,
+        no_devmap: false,
+    });
 
     let names = listed();
     let expected_canonical = 99 + devmap_parity::TOOL_NAMES.len();
@@ -123,13 +115,44 @@ fn expose_legacy_lists_all_75_deprecated_aliases_beside_canonical_87() {
     );
 }
 
+/// The environment is read here only: the tests of the list set the flags for
+/// their own thread, so this one can change the variables beside them.
+#[test]
+fn each_listing_flag_is_read_from_its_own_variable_in_both_spellings() {
+    let serial = crate::test_support::env::env_serial();
+    let read = |set: Option<&str>| {
+        let mut env = crate::test_support::env::bind_env(&serial);
+        for name in [
+            EXPOSE_LEGACY_ENV,
+            LEGACY_EXPOSE_LEGACY_ENV,
+            NO_DEVMAP_ENV,
+            LEGACY_NO_DEVMAP_ENV,
+        ] {
+            env = if set == Some(name) {
+                env.set(name, "1")
+            } else {
+                env.remove(name)
+            };
+        }
+        let flags = ListingFlags::from_env();
+        // The list itself does not follow the variable in a test.
+        assert_eq!(listing_flags(), ListingFlags::default());
+        drop(env);
+        (flags.expose_legacy, flags.no_devmap)
+    };
+    assert_eq!(read(None), (false, false));
+    assert_eq!(read(Some(EXPOSE_LEGACY_ENV)), (true, false));
+    assert_eq!(read(Some(LEGACY_EXPOSE_LEGACY_ENV)), (true, false));
+    assert_eq!(read(Some(NO_DEVMAP_ENV)), (false, true));
+    assert_eq!(read(Some(LEGACY_NO_DEVMAP_ENV)), (false, true));
+}
+
 #[test]
 fn no_devmap_env_suppresses_embedded_devmap_tools() {
-    let serial = crate::test_support::env::env_serial();
-    let _guard = crate::test_support::env::bind_env(&serial)
-        .remove(EXPOSE_LEGACY_ENV)
-        .remove(LEGACY_EXPOSE_LEGACY_ENV)
-        .set(NO_DEVMAP_ENV, "1");
+    let _on = listing_flags_for_test(ListingFlags {
+        expose_legacy: false,
+        no_devmap: true,
+    });
 
     let names = listed();
     assert_eq!(
@@ -145,10 +168,10 @@ fn no_devmap_env_suppresses_embedded_devmap_tools() {
 
 #[test]
 fn no_devmap_and_expose_legacy_combined_lists_150_tools() {
-    let serial = crate::test_support::env::env_serial();
-    let _guard = crate::test_support::env::bind_env(&serial)
-        .set(NO_DEVMAP_ENV, "1")
-        .set(EXPOSE_LEGACY_ENV, "1");
+    let _on = listing_flags_for_test(ListingFlags {
+        expose_legacy: true,
+        no_devmap: true,
+    });
 
     let names = listed();
     assert_eq!(

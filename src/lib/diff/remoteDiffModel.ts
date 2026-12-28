@@ -10,6 +10,7 @@
 
 import type { FileRail, RailEntry } from "./fileRail";
 import { diffSideGroup } from "./lineSelection";
+import { parseHunkHeaderNumbers } from "./patchBuilder";
 import type { ReviewCommentSide } from "./reviewComments";
 import { buildSplitRows, type SplitModel } from "./rowModel";
 import type { UnifiedDiffHunk, UnifiedPatchFile } from "./unifiedPatch";
@@ -129,7 +130,7 @@ function hasHiddenLines(file: UnifiedPatchFile): boolean {
   if (file.status === "deleted" || file.hunks[0]?.newStart === 0) return false;
   if (file.status !== "added" || file.hunks.length !== 1) return true;
   const [hunk] = file.hunks;
-  const announced = Number(/ \+\d+(?:,(\d+))? @@/.exec(hunk.header)?.[1] ?? 1);
+  const announced = parseHunkHeaderNumbers(hunk.header).new_lines;
   return hunk.newStart > 1 || hunk.lines.filter((line) => line.newLine !== null).length < announced;
 }
 

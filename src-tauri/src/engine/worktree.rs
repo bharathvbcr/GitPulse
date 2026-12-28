@@ -25481,7 +25481,8 @@ mod scan_once_adversarial_tests {
     #[test]
     fn trust_revocation_evicts_gix_pool_and_diff_stamp_across_sibling_worktrees() {
         let clock = ManualClock::install();
-        // Other tests of the process fill and evict the shared pool and table.
+        // Its own, so that the entries it expects are not evicted by the other
+        // tests of the process, which fill the shared ones or empty them.
         let _own_pool = crate::engine::gix_pool::own_pool_for_test();
         let _own_table = diff_stamp::own_table_for_test();
         let root = tempfile::tempdir().expect("tempdir");

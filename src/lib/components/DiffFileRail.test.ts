@@ -11,6 +11,7 @@ import CommitGraphRail from "./CommitGraphRail.svelte";
 import { eventMatchesChord } from "../keyboard/keymap";
 import { filterStore } from "../stores/filterStore";
 import { graphStore } from "../stores/graphStore";
+import { keymapStore } from "../stores/keymapStore";
 import { buildFileRail, type RailInput } from "../diff/fileRail";
 import type { VisualCommitRow } from "../canvas/GraphRenderer";
 
@@ -248,6 +249,14 @@ describe("DiffViewer wiring", () => {
     expect(source).toContain('case "diff.toggle_history":');
     const pressed = { key: "˙", code: "KeyH", altKey: true, metaKey: false, ctrlKey: false, shiftKey: false };
     expect(eventMatchesChord(pressed, "Alt+H", "macos")).toBe(true);
+    expect(source).toContain("toggleHistory();");
+    expect(
+      keymapStore.resolve(
+        { key: "˙", code: "KeyH", altKey: true, ctrlKey: false, metaKey: false, shiftKey: false },
+        "diff",
+        true,
+      ),
+    ).toEqual({ kind: "action", action: "diff.toggle_history" });
   });
 });
 

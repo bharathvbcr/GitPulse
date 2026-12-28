@@ -2557,8 +2557,8 @@ impl Session {
     }
 
     /// [`Session::answer_asked`] for the request now open under `request_id`.
-    /// Only tests for Unix answer one.
-    #[cfg(all(test, unix))]
+    /// Only tests answer one this way.
+    #[cfg(test)]
     pub(crate) fn answer(
         &self,
         request_id: &str,
