@@ -102,7 +102,7 @@ because a build that is cut off leaves devmap unavailable.
 ### The stale release fallback
 
 The only Linux release is DevCouncil v0.2.3, x86_64 only, which writes store
-schema 22 while the current schema is 29. `setup.sh` uses it only when you pass
+schema 22 while the current schema is 48 (minimum reader 30). `setup.sh` uses it only when you pass
 `--allow-stale-release` (or `DEVMAP_ALLOW_STALE_RELEASE=1`), after the source
 build failed, and only when the tarball's sha256 equals the value pinned in the
 script (taken from the published `.sha256` and cross-checked against the GitHub
