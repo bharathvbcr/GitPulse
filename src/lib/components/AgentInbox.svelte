@@ -65,6 +65,7 @@
     selectVisibleThreads,
     toggleThreadSelection,
     transferPeerClaims,
+    undeliveredNote,
     visibleSelectionState,
     type KickoffMode,
     type KickoffProvider,
@@ -119,6 +120,7 @@
     initialLanes?: AgentLaneClaim[];
     initialPeers?: ReconciledPeer[];
     initialPeersHidden?: HiddenPeerCounts;
+    initialThreadTotal?: number;
     initialSelectedKeys?: string[];
     initialJobFilter?: string;
     focusThreadKey?: string | null;
@@ -134,6 +136,7 @@
     initialLanes,
     initialPeers,
     initialPeersHidden,
+    initialThreadTotal,
     initialSelectedKeys,
     initialJobFilter,
     focusThreadKey = null,
@@ -182,6 +185,7 @@
       lanes = [];
       peers = [];
       peersHidden = undefined;
+      threadTotal = 0;
       showHiddenPeers = false;
       handoffs = [];
       jobFilter = "";
@@ -234,6 +238,8 @@
   let busy = $state<boolean>(false);
   let error = $state<string>("");
   let notice = $state<string>("");
+  /** The notice that says a post reached nobody. While it is the one shown, it is a warning. */
+  let undelivered = $state<string>("");
 
   // Ask-specific interactive states
   let selectedDecision = $state<string | null>(null);
@@ -250,6 +256,8 @@
   );
   /** What the backend's default listing left out (exited, dormant, resumable idle over a day). */
   let peersHidden = $state<HiddenPeerCounts | undefined>(untrack(() => initialPeersHidden));
+  /** How many threads the repository has, when the backend's list is cut short of that; else 0. */
+  let threadTotal = $state<number>(untrack(() => initialThreadTotal ?? 0));
   /** The person asked for every peer, hidden ones included (claim transfer from an exited peer). */
   let showHiddenPeers = $state(false);
   /** Live peers lead; resumable, dormant and exited sessions are counted, not chipped. */
@@ -334,6 +342,7 @@
 
       if (res?.threads) {
         threads = res.threads;
+        threadTotal = res.truncated ? res.total : 0;
       }
       if (res?.lanes) {
         lanes = res.lanes;
@@ -459,6 +468,7 @@
       const targetKey = targetThread.thread_key;
       const targetAgent = targetThread.from_agent;
       let persistedMsg: BusMessage | null = null;
+      let problem = "";
 
       if (targetRepo) {
         const receipt =
@@ -478,6 +488,7 @@
                 body,
               });
         persistedMsg = receipt?.message ?? null;
+        problem = undeliveredNote(receipt);
       }
 
       notifyInboxChanged();
@@ -503,7 +514,8 @@
       targetThread.messages = [...targetThread.messages, newMsg];
       threads = [...threads];
 
-      notice = "Response sent to agent";
+      undelivered = problem;
+      notice = problem || "Response sent to agent";
     } catch (err: unknown) {
       if (targetRepo === repoPath && startEpoch === refreshEpoch) {
         error = failure("send", "the response", err);
@@ -553,6 +565,7 @@
       const targetKey = targetThread.thread_key;
       const reason = withdrawReason.trim() || "Withdrawn by developer";
       let persistedMsg: BusMessage | null = null;
+      let problem = "";
 
       if (targetRepo) {
         const receipt = await invoke<InboxMessageReceipt>(
@@ -565,6 +578,8 @@
           }
         );
         persistedMsg = receipt?.message ?? null;
+        // A withdrawal is not a message to deliver: only a copy that could not be taken back counts.
+        problem = receipt?.note ? `Ask withdrawn, but a copy may still be delivered: ${receipt.note}` : "";
       }
 
       notifyInboxChanged();
@@ -592,7 +607,8 @@
 
       isWithdrawing = false;
       withdrawReason = "";
-      notice = "Ask withdrawn";
+      undelivered = problem;
+      notice = problem || "Ask withdrawn";
     } catch (err: unknown) {
       if (targetRepo === repoPath && startEpoch === refreshEpoch) {
         error = failure("withdraw", "the ask", err);
@@ -658,8 +674,9 @@
       const toAgent = newAskToAgent.trim() || null;
 
       let expectedEpoch = startEpoch;
+      let problem = "";
       if (targetRepo) {
-        await invoke<InboxMessageReceipt>("cmd_inbox_post", {
+        const receipt = await invoke<InboxMessageReceipt>("cmd_inbox_post", {
           repoPath: targetRepo,
           fromAgent: "developer",
           toAgent: toAgent ?? undefined,
@@ -669,6 +686,7 @@
           body,
           branch: newAskBranch.trim() || undefined,
         });
+        problem = undeliveredNote(receipt);
         notifyInboxChanged();
         if (targetRepo !== repoPath || startEpoch !== refreshEpoch) {
           return;
@@ -714,7 +732,8 @@
       newAskRecommendation = "";
       newAskStepsText = "";
       newAskSummary = "";
-      notice = "Structured ask posted to coordination bus";
+      undelivered = problem;
+      notice = problem || "Structured ask posted to coordination bus";
     } catch (err: unknown) {
       if (targetRepo === repoPath && startEpoch === refreshEpoch) {
         error = failure("post", "the structured ask", err);
@@ -1159,7 +1178,7 @@
      calls itself, not something it was granted. -->
 {#snippet roleChip(role: string)}
   {#if role}
-    <span class="gp-chip claim-chip" data-tone="neutral" data-kind="label" title="Role this agent claims: {role}">
+    <span class="gp-chip claim-cap" data-tone="neutral" data-kind="label" title="Role this agent claims: {role}">
       <span class="claim-text">{role}</span>
     </span>
   {/if}
@@ -1170,7 +1189,7 @@
   {#if jobId && filter}
     <button
       type="button"
-      class="gp-chip claim-chip cursor-pointer"
+      class="gp-chip claim-cap cursor-pointer"
       data-tone={jobFilter === jobId ? "accent" : "info"}
       data-kind="label"
       data-testid="job-chip"
@@ -1183,7 +1202,7 @@
       <span class="claim-text">{jobId}</span>
     </button>
   {:else if jobId}
-    <span class="gp-chip claim-chip" data-tone="info" data-kind="label" title="Job: {jobId}">
+    <span class="gp-chip claim-cap" data-tone="info" data-kind="label" title="Job: {jobId}">
       <Briefcase class="w-3 h-3 shrink-0" />
       <span class="claim-text">{jobId}</span>
     </span>
@@ -1681,8 +1700,12 @@
 
   {#if notice}
     <div class="inbox-alert">
-      <div class="gp-notice" data-tone="ok" role="status">
-        <CheckCircle2 class="w-4 h-4 shrink-0" style="color: var(--gp-notice-ink)" />
+      <div class="gp-notice" data-tone={notice === undelivered ? "warn" : "ok"} role="status">
+        {#if notice === undelivered}
+          <AlertCircle class="w-4 h-4 shrink-0" style="color: var(--gp-notice-ink)" />
+        {:else}
+          <CheckCircle2 class="w-4 h-4 shrink-0" style="color: var(--gp-notice-ink)" />
+        {/if}
         <span class="min-w-0 flex-1">{notice}</span>
         <button type="button" class="gp-icon-btn" data-size="sm" onclick={() => (notice = "")} aria-label="Dismiss notice">
           <X class="w-3.5 h-3.5" />
@@ -1849,6 +1872,11 @@
             </li>
           {/each}
         </ul>
+      {/if}
+      {#if threadTotal > threads.length}
+        <p class="threads-cut text-micro text-textMuted" data-testid="threads-cut-note">
+          Only the newest {threads.length} of {threadTotal} threads are loaded. Older ones are not listed or searched here.
+        </p>
       {/if}
     </aside>
 
@@ -2787,7 +2815,7 @@
 
   /* A role is free text and a job id can be 64 characters: neither may push the
      name or the status chip out of its row, so each is cut with an ellipsis. */
-  .claim-chip {
+  .claim-cap {
     min-width: 0;
     max-width: 160px;
   }
@@ -2869,6 +2897,10 @@
   }
 
   /* Lines the select-all box up over the row boxes (list padding + row inset). */
+  .threads-cut {
+    padding: 4px 12px 8px;
+  }
+
   .threads-pane-tools {
     padding: 4px 12px 0;
     display: flex;

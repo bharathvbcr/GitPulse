@@ -24,6 +24,7 @@ import {
   replyToTaskThread,
   selectVisibleThreads,
   toggleThreadSelection,
+  undeliveredNote,
   visibleSelectionState,
 } from "./collaboration";
 
@@ -932,5 +933,31 @@ describe("hiddenPeerTotal", () => {
   it("sums every reason and is 0 when the backend did not say", () => {
     expect(hiddenPeerTotal(undefined)).toBe(0);
     expect(hiddenPeerTotal({ exited: 43, dormant: 2, stale_resumable: 152 })).toBe(197);
+  });
+});
+
+describe("undeliveredNote", () => {
+  const receipt = (to: string | null, extra: Partial<InboxMessageReceipt>): InboxMessageReceipt => ({
+    ok: true,
+    thread_key: "t",
+    message: { ...makeThread("t", "open").latest_msg, to_agent: to },
+    ...extra,
+  });
+
+  it("names the agent a post did not reach, and why", () => {
+    const note = undeliveredNote(receipt("nobody", { delivery_outcome: "bus_only", note: "peer_not_found: no peer" }));
+    expect(note).toContain("not delivered to nobody");
+    expect(note).toContain("peer_not_found: no peer");
+  });
+
+  it("is silent for a delivered post and for one that named nobody", () => {
+    expect(undeliveredNote(receipt("claude:a", { delivery_outcome: "queued_for_hook_boundary" }))).toBe("");
+    expect(undeliveredNote(receipt(null, { delivery_outcome: "bus_only" }))).toBe("");
+    expect(undeliveredNote(null)).toBe("");
+  });
+
+  it("passes on a note about a delivered answer", () => {
+    const note = "The thread has no open ask";
+    expect(undeliveredNote(receipt("claude:a", { delivery_outcome: "woken_immediately", note }))).toBe(note);
   });
 });

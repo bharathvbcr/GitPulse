@@ -400,6 +400,14 @@ describe("AgentInbox", () => {
     expect(html).toContain("197 not live");
   });
 
+  it("says when the backend cut the thread list, and nothing when it is whole", () => {
+    const at = (initialThreadTotal?: number) =>
+      render(AgentInbox, { props: { initialThreads: mockThreads, initialThreadTotal } }).body.replace(/<!--.*?-->/g, "");
+    expect(at(140)).toContain("Only the newest 3 of 140 threads are loaded");
+    expect(at()).not.toContain("threads-cut-note");
+    expect(at(3)).not.toContain("threads-cut-note");
+  });
+
   describe("callsign, role and job", () => {
     const labelled = (): AgentInboxThread[] => {
       const threads = structuredClone(mockThreads);
