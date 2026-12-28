@@ -11604,7 +11604,8 @@ mod tests {
         git(&root, &["commit", "-q", "-m", "base"]);
         let lanes = tempfile::tempdir().unwrap();
         let lane = lanes.path().canonicalize().unwrap().join("lane");
-        let lane_path = lane.to_str().unwrap().to_string();
+        // Git cannot make a folder at the `\\?\` form Windows gives a canonical path.
+        let lane_path = crate::engine::process::plain_path_text(lane.to_str().unwrap());
         git(&root, &["worktree", "add", "-q", "-b", "lane", &lane_path]);
         crate::test_support::trust_repo(&lane);
         append(Draft {

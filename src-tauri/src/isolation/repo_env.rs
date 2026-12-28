@@ -309,10 +309,12 @@ mod tests {
         let (main, lane) = (tmp.path().join("main"), tmp.path().join("lane"));
         std::fs::create_dir_all(main.join(".git")).unwrap();
         std::fs::create_dir_all(&lane).unwrap();
-        write(&main.join("api/.env"));
+        // Joined part by part: a listed path has the platform's own separators.
+        let nested = main.join("api").join(".env");
+        write(&nested);
         let policy = on();
         let (hidden, _) = with_hidden_env(&policy, &lane, Some(&main.join(".git")));
-        for path in [lane.join(".env"), main.join(".env"), main.join("api/.env")] {
+        for path in [lane.join(".env"), main.join(".env"), nested] {
             let path = path.to_string_lossy().into_owned();
             assert!(hidden.deny_read.contains(&path), "{path}");
         }

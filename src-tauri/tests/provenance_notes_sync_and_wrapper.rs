@@ -14,6 +14,8 @@
 
 #[path = "../src/test_support/env.rs"]
 mod hermetic_env;
+#[path = "common/manvi_gate.rs"]
+mod manvi_gate;
 
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
@@ -597,38 +599,87 @@ fn sync_needs_the_setting_and_the_repositorys_own_remote_in_either_direction() {
     assert!(notes_on(&bare).contains("passed"));
 }
 
-/// The gate records every line it judges, with a Manvi installed or without.
+/// The gate records every line it judges, with a Manvi installed or without. One
+/// that refuses `git config`, as Manvi does, keeps the setting off: nothing marks
+/// the line as Waylode's own (`only_a_click_marks_the_offered_settings_and_no_other_line`).
 #[test]
 fn the_sync_and_its_setting_pass_the_command_gate() {
-    let (_tmp, _bare, clone_a, _clone_b) = init_bare_and_two_clones();
+    let gates = tempfile::tempdir().expect("gates tempdir");
+    let absent = gates.path().join("no-manvi");
+    setting_and_sync_are_judged_by(&absent, false);
+    #[cfg(unix)]
+    {
+        let allows = manvi_gate::stand_in(gates.path(), "allows", None);
+        setting_and_sync_are_judged_by(&allows, false);
+        let refuses = manvi_gate::stand_in(gates.path(), "refuses", Some("git config"));
+        setting_and_sync_are_judged_by(&refuses, true);
+    }
+}
+
+/// Runs `wl` in a process of its own, because a program keeps the Manvi it started.
+fn setting_and_sync_are_judged_by(manvi: &Path, refuses_config: bool) {
+    let (_tmp, bare, clone_a, _clone_b) = init_bare_and_two_clones();
     let root = clone_a.canonicalize().expect("canonical clone");
     let a_path = root.to_str().unwrap();
     let sha = git(&clone_a, &["rev-parse", "HEAD"]).trim().to_string();
     write_verification_note(a_path, &sha, &verification("passed", 10, None)).expect("note");
     let before = waylode_lib::ledger::latest_cursor(a_path).expect("cursor");
-    for args in [
-        &["config", "--notes-sync", "true", "--repo", a_path][..],
-        &["sync", "push", "--repo", a_path],
-    ] {
-        assert_eq!(run_provenance(parse_provenance(&os(args)).unwrap()), 0);
+    let logs = tempfile::tempdir().expect("logs tempdir");
+    let wl = |args: &[&str]| {
+        let out = Command::new(env!("CARGO_BIN_EXE_wl"))
+            .arg("provenance")
+            .args(args)
+            .args(["--repo", a_path])
+            .env(waylode_lib::logging::LOG_DIR_ENV, logs.path())
+            .env("WAYLODE_MANVI_BIN", manvi)
+            .env_remove("GITPULSE_MANVI_BIN")
+            .output_locked()
+            .expect("spawn wl");
+        let stderr = String::from_utf8_lossy(&out.stderr).into_owned();
+        (out.status.code(), stderr)
+    };
+
+    let (code, stderr) = wl(&["config", "--notes-sync", "true"]);
+    let sync_is_on = GitWriter::provenance_config(a_path)
+        .expect("read provenance_config")
+        .provenance_notes_sync;
+    if refuses_config {
+        assert_eq!(code, Some(1), "{stderr}");
+        assert!(stderr.contains(manvi_gate::STAND_IN_REASON), "{stderr}");
+        assert!(!sync_is_on, "a refused setting was written");
+        // The person's own git is not judged.
+        git(
+            &clone_a,
+            &["config", PROVENANCE_NOTES_SYNC_CONFIG_KEY, "true"],
+        );
+    } else {
+        assert_eq!(code, Some(0), "{stderr}");
+        assert!(sync_is_on, "the setting was not written");
     }
-    let judged: Vec<String> = waylode_lib::ledger::tail(a_path, before, 100)
+    let (code, stderr) = wl(&["sync", "push"]);
+    assert_eq!(code, Some(0), "{stderr}");
+    assert!(notes_on(&bare).contains("passed"));
+
+    let judged: Vec<(String, String)> = waylode_lib::ledger::tail(a_path, before, 100)
         .expect("tail")
         .into_iter()
-        .filter(|row| row.verdict_json.is_some())
-        .filter_map(|row| row.argv_json)
+        .filter_map(|row| Some((row.argv_json?, row.verdict_json?)))
         .collect();
     for (verb, names) in [
         ("config", PROVENANCE_NOTES_SYNC_CONFIG_KEY),
         ("fetch", "refs/notes/gitpulse/*"),
         ("push", "refs/notes/gitpulse/verification"),
     ] {
-        assert!(
-            judged
-                .iter()
-                .any(|argv| argv.starts_with(&format!("[\"git\",\"{verb}\""))
-                    && argv.contains(names)),
-            "git {verb} was not judged: {judged:?}"
+        let (_, verdict) = judged
+            .iter()
+            .find(|(argv, _)| {
+                argv.starts_with(&format!("[\"git\",\"{verb}\"")) && argv.contains(names)
+            })
+            .unwrap_or_else(|| panic!("git {verb} was not judged: {judged:?}"));
+        assert_eq!(
+            verdict.contains(manvi_gate::STAND_IN_REASON),
+            refuses_config && verb == "config",
+            "git {verb}: {verdict}"
         );
     }
 }
@@ -737,8 +788,15 @@ fn path_git_wrapper_records_session_note_on_plain_git_commit_no_verify_without_a
         .tempdir()
         .expect("state tempdir");
     let hook_bin = PathBuf::from(env!("CARGO_BIN_EXE_waylode-hook"));
-    waylode_lib::hooks::git_wrapper::ensure_link(state_dir.path(), &hook_bin)
-        .expect("ensure git wrapper symlink");
+    let logs = tempfile::tempdir().expect("logs tempdir");
+    {
+        // This starts the hook too, to ask what it serves, with this process's variables.
+        let serial = hermetic_env::env_serial();
+        let _env =
+            hermetic_env::bind_env(&serial).set(waylode_lib::logging::LOG_DIR_ENV, logs.path());
+        waylode_lib::hooks::git_wrapper::ensure_link(state_dir.path(), &hook_bin)
+            .expect("ensure git wrapper symlink");
+    }
 
     let settings = state_dir.path().join("tools.json");
     std::fs::write(&settings, r#"{"version":1,"agent_git_wrapper":true}"#).expect("turn it on");
@@ -766,6 +824,7 @@ fn path_git_wrapper_records_session_note_on_plain_git_commit_no_verify_without_a
         .current_dir(&clone_a)
         .args(["commit", "--no-verify", "-m", msg])
         .env("PATH", &wrapped_path)
+        .env(waylode_lib::logging::LOG_DIR_ENV, logs.path())
         .env(waylode_lib::tool_config::TOOL_CONFIG_ENV, &settings)
         .env(waylode_lib::hooks::git_wrapper::BIN_ENV, &wrapper_bin)
         .env(waylode_lib::alerts::bridge::SESSION_ENV, "sess-wrapper-99")
@@ -807,6 +866,7 @@ fn path_git_wrapper_records_session_note_on_plain_git_commit_no_verify_without_a
         .current_dir(&clone_a)
         .args(["commit", "--no-verify", "-m", "chore: no session"])
         .env("PATH", &wrapped_path)
+        .env(waylode_lib::logging::LOG_DIR_ENV, logs.path())
         .env(waylode_lib::tool_config::TOOL_CONFIG_ENV, &settings)
         .env(waylode_lib::hooks::git_wrapper::BIN_ENV, &wrapper_bin)
         .env_remove(waylode_lib::alerts::bridge::SESSION_ENV)
@@ -829,6 +889,7 @@ fn path_git_wrapper_records_session_note_on_plain_git_commit_no_verify_without_a
         .current_dir(&clone_a)
         .args(["commit", "--no-verify", "-m", "chore: nested"])
         .env("PATH", &wrapped_path)
+        .env(waylode_lib::logging::LOG_DIR_ENV, logs.path())
         .env(waylode_lib::tool_config::TOOL_CONFIG_ENV, &settings)
         .env(waylode_lib::hooks::git_wrapper::BIN_ENV, &wrapper_bin)
         .env(waylode_lib::alerts::bridge::SESSION_ENV, "sess-wrapper-99")
@@ -850,6 +911,7 @@ fn path_git_wrapper_records_session_note_on_plain_git_commit_no_verify_without_a
             .current_dir(&clone_a)
             .args(["commit", "-q", "-m", file])
             .env("PATH", &wrapped_path)
+            .env(waylode_lib::logging::LOG_DIR_ENV, logs.path())
             .env(waylode_lib::tool_config::TOOL_CONFIG_ENV, &settings)
             .env(waylode_lib::hooks::git_wrapper::BIN_ENV, &wrapper_bin)
             .env(waylode_lib::alerts::bridge::SESSION_ENV, "sess-wrapper-99")
@@ -893,6 +955,12 @@ fn path_git_wrapper_records_session_note_on_plain_git_commit_no_verify_without_a
 #[cfg(feature = "gui")]
 #[test]
 fn cmd_set_repo_config_accepts_provenance_keys_and_rejects_invalid_values() {
+    // Which keys and values are accepted, not what a Manvi says of `git config`.
+    if !manvi_gate::runs_without_manvi(
+        "cmd_set_repo_config_accepts_provenance_keys_and_rejects_invalid_values",
+    ) {
+        return;
+    }
     let (_tmp, _bare, clone_a, _clone_b) = init_bare_and_two_clones();
     let a_path = clone_a.to_str().unwrap().to_string();
     let rt = tokio::runtime::Runtime::new().expect("tokio runtime");
@@ -922,6 +990,12 @@ fn cmd_set_repo_config_accepts_provenance_keys_and_rejects_invalid_values() {
 
 #[test]
 fn repo_config_validation_and_wl_provenance_config_accept_provenance_keys() {
+    // Which keys and values are accepted, not what a Manvi says of `git config`.
+    if !manvi_gate::runs_without_manvi(
+        "repo_config_validation_and_wl_provenance_config_accept_provenance_keys",
+    ) {
+        return;
+    }
     let (_tmp, _bare, clone_a, _clone_b) = init_bare_and_two_clones();
     let a_path = clone_a.to_str().unwrap().to_string();
 
