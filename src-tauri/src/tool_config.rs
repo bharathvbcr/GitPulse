@@ -6103,9 +6103,11 @@ fn retain_valid_models(label: &str, models: &mut std::collections::BTreeMap<Stri
 /// Invalid entries are dropped individually so one bad key cannot discard the
 /// rest, and the drop is logged rather than silent.
 pub fn agent_defaults() -> AgentDefaults {
-    let Ok(cfg) = load() else {
-        return AgentDefaults::default();
-    };
+    load().map(agent_defaults_of).unwrap_or_default()
+}
+
+/// The defaults `cfg` holds, without what this build cannot apply.
+fn agent_defaults_of(cfg: ToolConfig) -> AgentDefaults {
     let mut defaults = AgentDefaults {
         permission: cfg.agent_defaults.permission,
         max_live_runs: cfg.agent_launch.max_live_runs,
@@ -6197,6 +6199,16 @@ fn replace_models(
 }
 
 pub fn set_agent_defaults(next: AgentDefaults) -> Result<(), String> {
+    set_agent_defaults_from(next, None)
+}
+
+/// [`set_agent_defaults`] for a page that read the defaults as `base`: what it
+/// did not change keeps the file's value, so an old copy does not take back an
+/// edit made since. A deny rule added to the file since is kept in any case.
+pub fn set_agent_defaults_from(
+    next: AgentDefaults,
+    base: Option<AgentDefaults>,
+) -> Result<(), String> {
     next.validate()?;
     let sources = match &next.claude_setting_sources {
         Some(sources) => canonical_setting_sources(sources)?,
@@ -6204,6 +6216,20 @@ pub fn set_agent_defaults(next: AgentDefaults) -> Result<(), String> {
     };
     let command_deny_rules = canonical_command_deny_rules(&next.command_deny_rules)?;
     update(|cfg| {
+        let (next, sources, command_deny_rules) = match &base {
+            Some(base) => {
+                let own = agent_defaults_of(cfg.clone());
+                let merged = keep_unedited_defaults(&next, base, &own)?;
+                merged.validate()?;
+                let rules = canonical_command_deny_rules(&merged.command_deny_rules)?;
+                let sources = match &merged.claude_setting_sources {
+                    Some(sources) => canonical_setting_sources(sources)?,
+                    None => None,
+                };
+                (merged, sources, rules)
+            }
+            None => (next, sources, command_deny_rules),
+        };
         let preserved_extra = if next.extra.is_empty() {
             std::mem::take(&mut cfg.agent_defaults.extra)
         } else {
@@ -6233,6 +6259,30 @@ pub fn set_agent_defaults(next: AgentDefaults) -> Result<(), String> {
         };
         Ok(())
     })
+}
+
+/// `next`, with the file's value for everything that says what `base` said.
+fn keep_unedited_defaults(
+    next: &AgentDefaults,
+    base: &AgentDefaults,
+    own: &AgentDefaults,
+) -> Result<AgentDefaults, String> {
+    let failed = |e: serde_json::Error| format!("failed to compare the settings: {e}");
+    let [next_json, base_json, own_json] = [next, base, own].map(serde_json::to_value);
+    let merged = unless_edited(
+        Some(&next_json.map_err(failed)?),
+        Some(&base_json.map_err(failed)?),
+        Some(&own_json.map_err(failed)?),
+    );
+    let mut merged: AgentDefaults =
+        serde_json::from_value(merged.unwrap_or_default()).map_err(failed)?;
+    // A rule the page never read is not one it can have meant to remove.
+    for rule in &own.command_deny_rules {
+        if !base.command_deny_rules.contains(rule) && !merged.command_deny_rules.contains(rule) {
+            merged.command_deny_rules.push(rule.clone());
+        }
+    }
+    Ok(merged)
 }
 
 /// The command deny rules to check, and what keeps the list from being whole.
@@ -7490,6 +7540,35 @@ mod tests {
 
     /// Saving the turn-checkpoint switch keeps keys a newer build stored in the
     /// same block, and changes nothing but `enabled`.
+    /// A page's copy of the defaults is as old as its last read.
+    #[test]
+    fn a_save_from_an_old_copy_keeps_what_was_added_to_the_file_since() {
+        let serial = crate::test_support::env::env_serial();
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("tools.json");
+        let _env = crate::test_support::env::bind_env(&serial)
+            .set(TOOL_CONFIG_ENV, &path)
+            .invalidating(invalidate_cache);
+        let rules = |names: &[&str]| AgentDefaults {
+            command_deny_rules: names.iter().map(|name| (*name).to_string()).collect(),
+            ..AgentDefaults::default()
+        };
+        set_agent_defaults(rules(&["git push"])).unwrap();
+        let read = agent_defaults();
+        // By hand, after the page read it.
+        set_agent_defaults(rules(&["git push", "rm -rf"])).unwrap();
+
+        let mut limit = read.clone();
+        limit.max_terminal_sessions = Some(3);
+        set_agent_defaults_from(limit, Some(read.clone())).unwrap();
+        assert_eq!(agent_defaults().command_deny_rules, ["git push", "rm -rf"]);
+        assert_eq!(agent_defaults().max_terminal_sessions, Some(3));
+
+        // The page takes its own rule away and adds one.
+        set_agent_defaults_from(rules(&["sudo"]), Some(read)).unwrap();
+        assert_eq!(agent_defaults().command_deny_rules, ["sudo", "rm -rf"]);
+    }
+
     #[test]
     fn saving_the_turn_checkpoint_switch_keeps_unknown_keys() {
         with_temp_config(|path| {

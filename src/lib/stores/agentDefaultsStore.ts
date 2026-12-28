@@ -194,10 +194,27 @@ export async function saveAgentDefaults(defaults: AgentDefaults): Promise<AgentD
     store.set(next);
     return next;
   }
-  const view = adopt(await invoke<AgentDefaultsView>("cmd_agent_defaults_save", { defaults }));
+  // What is on screen before a read is this build's empty defaults, and saving
+  // them would replace the person's deny rules, permissions and limits.
+  if (!loaded) throw new Error("Couldn't read your saved agent settings, so nothing was saved.");
+  // `base` is what the caller edited, so that only its changes are written.
+  const view = adopt(await invoke<AgentDefaultsView>("cmd_agent_defaults_save", { defaults, base: current().defaults }));
   store.set(view);
   loaded = true;
   return view;
+}
+
+/** Makes `model` Antigravity's saved default, or none when it is empty. */
+export async function saveAgyModelDefault(model: string): Promise<void> {
+  await loadAgentDefaults();
+  const { defaults } = current();
+  const models = { ...(defaults.models ?? {}) };
+  const agy = { ...(models.agy ?? {}) };
+  if (model.trim()) agy.model = model.trim();
+  else delete agy.model;
+  if (Object.keys(agy).length > 0) models.agy = agy;
+  else delete models.agy;
+  await saveAgentDefaults({ ...defaults, models });
 }
 
 let snapshot: AgentDefaultsState = DEFAULT_AGENT_DEFAULTS_VIEW;

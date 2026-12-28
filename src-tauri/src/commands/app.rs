@@ -277,10 +277,11 @@ pub async fn cmd_agent_models(
 pub async fn cmd_agent_defaults_save(
     terminals: State<'_, crate::terminal::TerminalSessions>,
     defaults: crate::tool_config::AgentDefaults,
+    base: Option<crate::tool_config::AgentDefaults>,
 ) -> Result<AgentDefaultsView, IpcError> {
     let terminals = terminals.inner().clone();
     off_thread(move || {
-        crate::tool_config::set_agent_defaults(defaults)?;
+        crate::tool_config::set_agent_defaults_from(defaults, base)?;
         // Applied to the live registry here, so the next session obeys the
         // saved limit without a restart. Read back rather than taken from
         // the input, so the registry holds exactly what was stored.
