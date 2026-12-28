@@ -2422,7 +2422,7 @@ fn lookup_branch_for_cross_worktree(
         .and_then(|party| party.branch.clone())
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 fn claim_notices(root: &Path, risk: &CollisionRisk, target: &str, session: &str) -> ClaimNotices {
     claim_notices_beside(None, root, risk, target, session)
 }
