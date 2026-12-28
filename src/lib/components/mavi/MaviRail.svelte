@@ -468,7 +468,7 @@
   }
   .mavi-snippet-hit {
     background: rgb(var(--c-accent) / 0.22);
-    color: rgb(var(--c-text-primary));
+    color: rgb(var(--c-text));
     border-radius: var(--gp-r-xs);
     padding: 0 2px;
   }
