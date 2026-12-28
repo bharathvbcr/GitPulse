@@ -1001,14 +1001,20 @@
     // xterm's own focus, cursor, attribute and mouse reports answer the program
     // in this pane; typed into another pane's program they are stray input.
     if (!broadcastInput || !splitRoot || binary || isTerminalReplyOnly(data)) return;
-    const leftOut: string[] = [];
+    const answers: { targetId: string; answer: unknown }[] = [];
     for (const targetId of broadcastRecipients(broadcastTargets, broadcastWaiting, sourceTabId)) {
-      if (sessions[targetId]?.sendRawInput(data, binary) === "left-out") {
-        leftOut.push(`pane ${splitSlotByTabId[targetId] ?? "?"} (${labelOfTabId(targetId)})`);
-      }
+      answers.push({ targetId, answer: sessions[targetId]?.sendRawInput(data, binary) });
     }
     // Typing leaves the last paste's answer standing; the next paste gives its own.
-    if (data.includes(PASTE_START)) broadcastLeftOut = leftOut.length > 0 ? leftOutNote(leftOut) : null;
+    if (!data.includes(PASTE_START)) return;
+    // A pane that reads its output before it takes the paste answers after that.
+    void Promise.all(answers.map((sent) => sent.answer)).then((ends) => {
+      if (!broadcastInput) return;
+      const leftOut = answers
+        .filter((_, index) => ends[index] === "left-out")
+        .map(({ targetId }) => `pane ${splitSlotByTabId[targetId] ?? "?"} (${labelOfTabId(targetId)})`);
+      broadcastLeftOut = leftOut.length > 0 ? leftOutNote(leftOut) : null;
+    });
   }
 
   let recipeBranchSeq = 0;
@@ -2264,11 +2270,9 @@
     if (session) void goToSession(session);
   }
 
-  /** The dock hands over new props on every store write. Derived, so only another repository, or a show, scans again. */
-  const scannedRepo = $derived(visible ? repoPath : null);
   $effect(() => {
-    const here = scannedRepo;
-    if (!here) {
+    const here = repoPath;
+    if (!visible || !here) {
       collisionSummary = null;
       return;
     }

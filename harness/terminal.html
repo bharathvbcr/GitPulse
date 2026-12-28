@@ -36,13 +36,13 @@ import { adoptOutput, pushOutput, pushedBytes, emitExit } from "./tauriMocks";
       let overlapScanFails = true;
       /** What the host last found: the panel scans again by itself, and has to hear the same as was pushed. */
       let lastOverlapScan = {};
-      /** How often the page asked the host for an overlap scan. */
-      let overlapScans = 0;
       const overlapScan = (over) => ({
         ok: true, error: "", overlapping_files: 0, worktrees_involved: 0, scanned_worktrees: 128, unscanned_worktrees: 0,
         failed_worktrees: 0, truncated: false, items: [], shared_worktree_files: 0, shared_worktrees: [], sessions_ok: true, sessions_error: "", ...over,
       });
       let written = [];
+      /** The same writes with the session each went to. */
+      const writeLog = [];
       /** The session the visible terminal last wrote to. */
       let lastWriteId = "";
       /** Next spawn emits a trimmed backlog and a clean exit before it returns an id. */
@@ -219,7 +219,6 @@ import { adoptOutput, pushOutput, pushedBytes, emitExit } from "./tauriMocks";
             if (!bypassDefaults) throw new Error(`Unimplemented fixture: ${cmd}`);
             return { defaults: { permission: { claude: "bypass" } }, modes: ["inspect", "ask", "edit", "auto_review", "preapproved", "bypass"], launchers: ["claude", "codex", "grok", "agy"] };
           case "cmd_collision_risk":
-            overlapScans++;
             if (overlapScanFails) throw new Error("the overlap scan did not start");
             return overlapScan(lastOverlapScan);
           case "cmd_terminal_ack":
@@ -242,6 +241,7 @@ import { adoptOutput, pushOutput, pushedBytes, emitExit } from "./tauriMocks";
             lastWriteId = args.sessionId;
             if (new TextEncoder().encode(args.data).length > 65536) throw new Error("PTY input limit");
             written.push(args.data);
+            writeLog.push([args.sessionId, args.data]);
             showReport(); return output(args.sessionId, args.data === "\r" ? "\r\nsimulated $ " : args.data);
           case "cmd_terminal_resize":
             // Real shells repaint the prompt after SIGWINCH. xterm deliberately
@@ -709,6 +709,10 @@ import { adoptOutput, pushOutput, pushedBytes, emitExit } from "./tauriMocks";
             overlapScanFails = false;
             check("a failed overlap scan does not leave the dock looking clear",
               () => failed.startsWith("Collisions unverified | Collisions unverified — ") && failed.length > 60, () => failed);
+            // Nothing is pushed here: new props from the dock are enough for the panel to ask again.
+            button("Expand the dock").click(); await wait(); button("Restore dock size").click();
+            await settled(() => chip() === "", 10_000);
+            check("a failed overlap scan is tried again, with nothing pushed", () => chip() === "", chip);
             const short = { unscanned_worktrees: 12, truncated: true };
             const clear = [await scanned(short, "Collisions unverified | Collisions unverified — 128"), await scanned({}, "")];
             const overlap = await scanned({ ...short, overlapping_files: 1, worktrees_involved: 2,
@@ -1928,10 +1932,6 @@ import { adoptOutput, pushOutput, pushedBytes, emitExit } from "./tauriMocks";
           {
             const chips = () => visible('[data-testid^="dock-console-ctx-collision"]').map((el) => `${el.textContent.trim()} | ${el.title}`).join();
             await pushScan({ unscanned_worktrees: 12, truncated: true }, () => chips() !== "");
-            // Growing the dock gives the panel new props. What it was pushed about this repository still stands.
-            const scansBefore = overlapScans;
-            button("Expand the dock").click(); await wait(); button("Restore dock size").click(); await wait();
-            check("resizing the dock asks for no new overlap scan", () => overlapScans === scansBefore, () => `${overlapScans - scansBefore} scans; ${chips()}`);
             const short = chips();
             await pushScan({}, () => chips() === "");
             const clean = chips();
@@ -2049,6 +2049,43 @@ import { adoptOutput, pushOutput, pushedBytes, emitExit } from "./tauriMocks";
           const paneScroller = visible('.terminal-panes')[0];
           check("short stacked panes scroll without overlap", () => Math.min(shortPanes[0].bottom, shortPanes[1].bottom) <= Math.max(shortPanes[0].top, shortPanes[1].top) + 1 && paneScroller.scrollHeight > paneScroller.clientHeight);
           button("Close find").click(); interfaceStore.setTerminalDockHeight(400); await wait();
+          // Two panes with broadcast on. Return typed in one, right behind a paste into the other, arrives
+          // behind that paste, also while the other pane has output it has not read.
+          {
+            const writesAtStart = report.writes;
+            const [inA, inB] = visible("[data-terminal-session]").map((pane) => pane.querySelector("textarea"));
+            const enter = (field) => field.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", code: "Enter", keyCode: 13, bubbles: true, cancelable: true }));
+            /** Which session a pane writes to, asked while nothing is broadcast. */
+            const sessionOf = async (field) => {
+              writeLog.length = 0;
+              enter(field);
+              await settled(() => writeLog.length > 0, 5000);
+              return writeLog[0]?.[0];
+            };
+            const idA = await sessionOf(inA), idB = await sessionOf(inB);
+            const toggle = () => visible('[data-testid="terminal-broadcast-toggle"]')[0];
+            toggle().click(); await wait();
+            await output(idA, "\u001b[?2004h");
+            await output(idB, "\u001b[?2004h");
+            await wait();
+            const clipboardData = new DataTransfer();
+            clipboardData.setData("text/plain", "make\nmake install");
+            writeLog.length = 0;
+            void output(idB, "working");
+            inB.dispatchEvent(new ClipboardEvent("paste", { bubbles: true, cancelable: true, clipboardData }));
+            enter(inA);
+            const toB = () => writeLog.filter(([id]) => id === idB).map(([, data]) => data).join("");
+            await settled(() => toB().includes("\r") && toB().includes("\u001b[201~"), 5000);
+            await wait();
+            check("Return broadcast from the other pane arrives behind a paste still on its way",
+              () => Boolean(idA && idB) && idA !== idB && toB() === "\u001b[200~make\rmake install\u001b[201~\r", () => JSON.stringify({ idA, idB, writeLog }));
+            toggle().click();
+            await output(idA, "\u001b[?2004l");
+            await output(idB, "\u001b[?2004l");
+            await wait();
+            // What this block typed on purpose does not count against the controls below.
+            writesBefore += report.writes - writesAtStart;
+          }
           button("Close split view").click(); await wait();
           check("closing split preserves both sessions", () => visible('[role="tabpanel"]').length === 1 && report.killed === 0);
           await dockMenu("terminal-session-count");
