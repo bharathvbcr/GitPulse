@@ -90,7 +90,7 @@ describe("maviAgentRows", () => {
 describe("maviHeadline", () => {
   it("counts threads, running ones and those waiting", () => {
     const rows = maviAgentRows(records, summaryOf, statusOf, { filter: "all", scope: null, sameRepo: same });
-    expect(maviHeadline(rows)).toBe("6 Mavi threads, 3 running, 1 waiting for you");
+    expect(maviHeadline(rows)).toBe("6 Manvi threads, 3 running, 1 waiting for you");
     expect(maviHeadline([])).toBe("");
   });
 });

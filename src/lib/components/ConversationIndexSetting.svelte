@@ -95,7 +95,7 @@
     onchange={(next) => void choose(next)}
   />
   <p class="text-textMuted text-micro leading-snug mt-1">
-    Off by default. Adds <strong>Saved sessions</strong> to Mavi: the Claude Code and Codex conversations of the open
+    Off by default. Adds <strong>Saved sessions</strong> to Manvi: the Claude Code and Codex conversations of the open
     repository, those you started in a terminal included. When you open that list, Waylode reads them from
     <code>~/.claude</code> (or <code>CLAUDE_CONFIG_DIR</code>) and Codex's folder and keeps a copy of the messages, up to
     512 KB each, in a private file in its own state folder. Secrets it recognises are removed first; others can remain.

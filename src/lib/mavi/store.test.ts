@@ -1314,7 +1314,7 @@ describe("maviStore panes and shared context", () => {
     await vi.waitFor(() => expect(store.timelines.b?.items.some((i) => i.kind === "user")).toBe(true));
   });
 
-  it("initMetadata issues zero cmd_mavi_events calls while Mavi is closed and setViewing(true) replays restored panes", async () => {
+  it("initMetadata issues zero cmd_mavi_events calls while Manvi is closed and setViewing(true) replays restored panes", async () => {
     const { THREADS_STORAGE_KEY } = await import("./threads");
     const record = (key: string, sessionId: string) => ({
       key,

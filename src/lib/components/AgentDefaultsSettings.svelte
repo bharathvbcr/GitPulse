@@ -190,7 +190,7 @@
     <h4 class="gp-label mb-1">Command deny rules</h4>
     <p class="text-textMuted text-micro leading-snug mb-2">
       Waylode refuses an agent's shell command that matches one of these, in every permission mode, wherever its
-      command check runs: Claude Code with Waylode's plugin, Mavi threads, Codex once you trust the plugin's hooks, and
+      command check runs: Claude Code with Waylode's plugin, Manvi chat threads, Codex once you trust the plugin's hooks, and
       Cursor once <strong>Check Cursor's shell commands</strong> is on. A rule matches the start of a command's text,
       word by word; <code>*</code> stands for anything. This helps against mistakes and is not a security boundary.
     </p>

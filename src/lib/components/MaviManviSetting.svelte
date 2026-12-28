@@ -54,7 +54,7 @@
 
 <div>
   <SettingToggle
-    label="Run Manvi threads in Mavi (experimental)"
+    label="Let the manvi program run chat threads (experimental)"
     disabled={busy || !view}
     checked={view?.config?.mavi_manvi_threads === true}
     onchange={(next) => void choose(next)}

@@ -205,7 +205,7 @@
     },
     "mavistart": {
       "kind": "repo",
-      "title": "Mavi new-worktree start",
+      "title": "Manvi new-worktree start",
       "path": "src/lib/mavi/worktreeStart.ts",
       "checked": "2026-12-25"
     },
@@ -289,43 +289,43 @@
     },
     "mavitl": {
       "kind": "repo",
-      "title": "Mavi timeline",
+      "title": "Manvi timeline",
       "path": "src/lib/components/mavi/MaviTimeline.svelte",
       "checked": "2026-12-25"
     },
     "maviappr": {
       "kind": "repo",
-      "title": "Mavi approval card",
+      "title": "Manvi approval card",
       "path": "src/lib/components/mavi/MaviApproval.svelte",
       "checked": "2026-12-25"
     },
     "mavicomp": {
       "kind": "repo",
-      "title": "Mavi composer",
+      "title": "Manvi composer",
       "path": "src/lib/components/mavi/MaviComposer.svelte",
       "checked": "2026-12-25"
     },
     "mavinew": {
       "kind": "repo",
-      "title": "Mavi new thread form",
+      "title": "Manvi new thread form",
       "path": "src/lib/components/mavi/MaviNewThread.svelte",
       "checked": "2026-12-25"
     },
     "mavistore": {
       "kind": "repo",
-      "title": "Mavi thread store",
+      "title": "Manvi thread store",
       "path": "src/lib/mavi/store.svelte.ts",
       "checked": "2026-12-25"
     },
     "mavihost": {
       "kind": "repo",
-      "title": "Mavi host",
+      "title": "Manvi host",
       "path": "src-tauri/src/mavi/mod.rs",
       "checked": "2026-12-25"
     },
     "maviwire": {
       "kind": "repo",
-      "title": "Mavi wire format and attachments",
+      "title": "Manvi wire format and attachments",
       "path": "src-tauri/src/mavi/wire.rs",
       "checked": "2026-12-25"
     },
@@ -846,7 +846,7 @@
     },
     "agents.load": {
       "status": "partial",
-      "note": "Terminal and task agent launches are refused by default under critical memory pressure or low disk; structured Mavi threads do not pass this check. The low-disk refusal is on main, not in a published release.",
+      "note": "Terminal and task agent launches are refused by default under critical memory pressure or low disk; structured Manvi threads do not pass this check. The low-disk refusal is on main, not in a published release.",
       "sources": [
         "gov",
         "launch",

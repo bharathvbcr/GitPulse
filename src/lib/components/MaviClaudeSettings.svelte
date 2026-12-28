@@ -56,7 +56,7 @@
 <div class="flex flex-col gap-4">
   <div>
     <SettingToggle
-      label="Reconnect MCP servers from Mavi"
+      label="Reconnect MCP servers from Manvi"
       disabled={busy || !view}
       checked={view?.config?.mavi_mcp_actions === true}
       onchange={(next) => void choose({ mavi_mcp_actions: next })}
@@ -68,7 +68,7 @@
   </div>
   <div>
     <SettingToggle
-      label="List your own commands and skills in Mavi"
+      label="List your own commands and skills in Manvi"
       disabled={busy || !view}
       checked={view?.config?.mavi_user_commands === true}
       onchange={(next) => void choose({ mavi_user_commands: next })}

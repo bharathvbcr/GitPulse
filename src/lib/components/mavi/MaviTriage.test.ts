@@ -204,7 +204,7 @@ describe("MaviRail keyboard navigation", () => {
         onOpen: () => {},
       },
     });
-    expect(body).toContain('aria-label="Mavi threads"');
+    expect(body).toContain('aria-label="Manvi threads"');
 
     const source = readFileSync(new URL("./MaviRail.svelte", import.meta.url), "utf8");
     expect(source).toContain("stepRailThreadKey");

@@ -14,7 +14,7 @@ import {
 } from "./focusPreset";
 
 describe("focusPreset (Agent Focus over viewVisibility)", () => {
-  it("hides secondary views while keeping Work, Mavi, and Terminal dock front and center", () => {
+  it("hides secondary views while keeping Work, Manvi, and Terminal dock front and center", () => {
     const initial = createFocusPresetState({
       hiddenViews: ["insights"],
       activeTab: "code",
@@ -31,7 +31,7 @@ describe("focusPreset (Agent Focus over viewVisibility)", () => {
     expect(visibleIds).toEqual(AGENT_FOCUS_VISIBLE_VIEWS);
   });
 
-  it("keeps Mavi active when entering Agent Focus from Mavi", () => {
+  it("keeps Manvi active when entering Agent Focus from Manvi", () => {
     const initial = createFocusPresetState({ activeTab: "mavi", dockExpanded: true });
     const focused = enterAgentFocus(initial);
     expect(focused.activeTab).toBe("mavi");

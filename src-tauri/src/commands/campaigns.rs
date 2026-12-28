@@ -29,7 +29,7 @@ pub async fn cmd_campaign_start(
         let consent = CampaignConsent::from_acknowledgement(acknowledged)?;
         if mavi.available_slots() == 0 {
             return Err(CommandError::plain(format!(
-                "All {} Mavi agent slots are in use. Stop one, then start the campaign.",
+                "All {} Manvi agent slots are in use. Stop one, then start the campaign.",
                 crate::mavi::MAX_LIVE
             )));
         }

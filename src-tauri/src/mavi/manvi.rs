@@ -50,10 +50,11 @@ const OPS: [&str; 6] = [
     OP_MAVI_STOP,
 ];
 
-const NOT_SUPPORTED: &str = "This Manvi does not support Mavi threads. Update Manvi.";
-const TURNED_OFF: &str = "Manvi threads in Mavi are off. Turn them on in Settings > Agents.";
+const NOT_SUPPORTED: &str =
+    "This version of the manvi program can't run chat threads. Update Manvi.";
+const TURNED_OFF: &str = "Manvi-run threads are off. Turn them on in Settings > Agents.";
 const NOT_NATIVE: &str =
-    "Waylode can't isolate Manvi, and your isolation level asks for it, so Manvi threads don't run.";
+    "Waylode can't isolate Manvi, and your isolation level asks for it, so Manvi-run threads don't start.";
 
 /// How long Manvi may hold a poll of a working thread open.
 const POLL_WAIT_MS: u32 = 250;
@@ -268,23 +269,23 @@ pub(super) fn check(request: &StartRequest) -> Result<(), String> {
         return Err(TURNED_OFF.into());
     }
     if request.manvi.is_none() || request.parent_key.is_some() || request.one_of_many {
-        return Err("Only you can start a Manvi thread, from Mavi's own form.".into());
+        return Err("Only you can start a Manvi-run thread, from the New thread form.".into());
     }
     if request.host.is_some() {
-        return Err("A Manvi thread runs only in a folder on this computer.".into());
+        return Err("A Manvi-run thread runs only in a folder on this computer.".into());
     }
     if request.acknowledged || !WATCHED_MODES.contains(&request.mode.trim()) {
-        return Err("A Manvi thread runs only as Plan only, Ask first or Edit files.".into());
+        return Err("A Manvi-run thread runs only as Plan only, Ask first or Edit files.".into());
     }
     let given = |field: &Option<String>| field.as_deref().is_some_and(|v| !v.trim().is_empty());
     if given(&request.resume) {
-        return Err("Waylode can't resume a Manvi thread. Start a new one.".into());
+        return Err("Waylode can't resume a Manvi-run thread. Start a new one.".into());
     }
     if given(&request.model) {
-        return Err("A Manvi thread runs on the model Manvi is set to use.".into());
+        return Err("A Manvi-run thread runs on the model Manvi is set to use.".into());
     }
     if given(&request.effort) {
-        return Err("A Manvi thread has no thinking effort to set.".into());
+        return Err("A Manvi-run thread has no thinking effort to set.".into());
     }
     if request.manvi_target.is_none() {
         return Err("The model was not confirmed. Nothing was started.".into());

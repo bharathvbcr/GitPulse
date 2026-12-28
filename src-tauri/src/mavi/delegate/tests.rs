@@ -2319,7 +2319,7 @@ fn nothing_is_added_for_a_parent_that_was_just_ended() {
         .ended
         .insert(bench.parent.clone());
     let refused = bench.ask("Look", json!({})).unwrap_err();
-    assert_eq!(refused, "That Mavi thread was ended.");
+    assert_eq!(refused, "That Manvi thread was ended.");
 }
 
 /// The same for one that had finished: nothing would stop it once it ran.
@@ -2334,7 +2334,7 @@ fn a_finished_child_is_not_started_again_for_a_parent_that_was_just_ended() {
         .insert(bench.parent.clone());
     let send = json!({"op": "message", "delegation_id": id, "message": "Go on"});
     let refused = bench.call(send).unwrap_err();
-    assert_eq!(refused, "That Mavi thread was ended.");
+    assert_eq!(refused, "That Manvi thread was ended.");
     assert!(message(&bench.host, &Asker::Person, &id, "Go on", false).is_err());
     assert_eq!(bench.now(&id).status, DelegationStatus::Completed);
     assert_eq!(bench.now(&id).delivery, DelegationDelivery::Pending);

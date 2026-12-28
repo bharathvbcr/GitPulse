@@ -3631,7 +3631,7 @@ impl MaviCandidateLauncher {
             "claude" => Ok(crate::mavi::MaviBackend::Claude),
             "codex" => Ok(crate::mavi::MaviBackend::Codex),
             other => Err(CommandError::plain(format!(
-                "Provider '{other}' is not supported by Mavi structured Best-of-N execution (supported providers: claude, codex)."
+                "Provider '{other}' is not supported by Manvi structured Best-of-N execution (supported providers: claude, codex)."
             ))),
         }
     }
@@ -3647,7 +3647,7 @@ impl CandidateLauncher for MaviCandidateLauncher {
         let backend = Self::resolve_backend(&req.provider)?;
         if self.mavi.available_slots() == 0 {
             return Err(CommandError::plain(format!(
-                "Mavi live session limit ({}) reached; wait for an active session to finish before launching more Best-of-N candidates.",
+                "Manvi live session limit ({}) reached; wait for an active session to finish before launching more Best-of-N candidates.",
                 crate::mavi::MAX_LIVE
             )));
         }
@@ -3700,15 +3700,15 @@ impl CandidateLauncher for MaviCandidateLauncher {
                     match last_turn {
                         Some("ok") => None,
                         Some("interrupted") => {
-                            Some("Candidate Mavi turn was interrupted.".to_string())
+                            Some("Candidate Manvi turn was interrupted.".to_string())
                         }
-                        _ => Some("Candidate Mavi turn failed.".to_string()),
+                        _ => Some("Candidate Manvi turn failed.".to_string()),
                     }
                 } else if turns >= 1 && last_turn == Some("ok") && exit_ok {
                     None
                 } else {
                     Some(exit_reason.map(str::to_owned).unwrap_or_else(|| {
-                        "Candidate Mavi session ended unexpectedly.".to_string()
+                        "Candidate Manvi session ended unexpectedly.".to_string()
                     }))
                 };
 

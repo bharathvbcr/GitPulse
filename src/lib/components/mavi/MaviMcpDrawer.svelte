@@ -203,7 +203,7 @@
     {#if context && !actionsAllowed}
       <p class="text-micro text-textMuted" data-testid="mavi-mcp-actions-off">
         Reconnecting a server and reloading plugins start their programs, so both are off. Turn them on in
-        <strong>Settings → Agents → Reconnect MCP servers from Mavi</strong>.
+        <strong>Settings → Agents → Reconnect MCP servers from Manvi</strong>.
       </p>
     {/if}
 

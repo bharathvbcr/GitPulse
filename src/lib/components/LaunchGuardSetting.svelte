@@ -63,7 +63,7 @@
   <p class="text-textMuted text-micro leading-snug mt-1">
     Off by default. On, a race or campaign agent doesn't start while someone else's work holds the files its prompt
     names, and its edits to files held elsewhere are refused, as nobody is there to answer. Codex asks only about edits
-    its sandbox doesn't allow by itself, and may not name their files: a thread in Mavi then tells you the edit wasn't
+    its sandbox doesn't allow by itself, and may not name their files: a thread in Manvi chat then tells you the edit wasn't
     checked, and a race or campaign refuses it. Codex's pushes are checked as in a terminal. Agents of the same race or
     campaign don't count against each other. Applies to agents started afterwards.
   </p>

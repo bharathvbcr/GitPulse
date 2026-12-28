@@ -46,7 +46,7 @@ Where the [matrix](MATRIX.md) of 2026-12-25 shows Waylode behind, or the code sh
 - **What was wrong:**
   - The remote-approval relay was described as existing. In this build `wayloded --relay` always exits with an error (`src-tauri/src/remote/mod.rs`).
   - Waylode's own Git operations were said to take an undo snapshot. Only force-moving a branch, creating an orphan branch, resolving conflicts in bulk, restacking and restoring a checkpoint do (the callers of `record_op_snapshot`).
-  - Every agent launch was said to be refused under memory pressure. Mavi threads do not go through that check (see A1).
+  - Every agent launch was said to be refused under memory pressure. Manvi threads do not go through that check (see A1).
   - `v0.2.0-beta.2` was described as published (see P1).
   - The other way round: image attachments, the Land Queue button, agents on your own SSH hosts, and Linear and Jira issue import were listed as missing. All are in the app on `main`.
   - The runners panel offered "Cloud VMs (BYOK AWS)" without saying that it needs a `gitpulse-cloud` helper that does not come with Waylode. It now says so above the forms.
@@ -95,10 +95,10 @@ Where the [matrix](MATRIX.md) of 2026-12-25 shows Waylode behind, or the code sh
 
 **Status:** open. No loop for this area was found on 2026-12-25, so nothing here has been handed over.
 
-### A1. Mavi threads skip the memory check
+### A1. Manvi threads skip the memory check
 
 - **Evidence:** `sysload::admit` is called from `src-tauri/src/terminal/mod.rs` and `src-tauri/src/workbench/terminal_launch.rs`. No call was found under `src-tauri/src/mavi`, so a new thread starts under pressure that refuses a terminal agent. This weakens something no other product in the matrix documents.
-- **Spec:** starting or resuming a Mavi thread passes the same check, names the reason when refused, and offers the same person-only override.
+- **Spec:** starting or resuming a Manvi thread passes the same check, names the reason when refused, and offers the same person-only override.
 - **Done when:** a test with critical memory pressure refuses a new thread and a resume, and a thread already running is left alone.
 
 ### A2. Only Claude Code is warned before an edit collides

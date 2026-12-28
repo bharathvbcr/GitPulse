@@ -143,7 +143,7 @@ describe("searchMaviRows", () => {
     makeMavi({ key: "m2", title: "Check deploy", where: "gpu:~/app", root: null, ssh: true, presence: "Waiting for you", attention: "Needs you", status: "needs_you", needsAction: true }),
   ];
 
-  it("filters Mavi rows by multi-word case-insensitive match", () => {
+  it("filters Manvi rows by multi-word case-insensitive match", () => {
     expect(searchMaviRows(rows, "")).toEqual(rows);
     expect(searchMaviRows(rows, "gitpulse auth")).toEqual([rows[0]]);
     expect(searchMaviRows(rows, "gpu:~/app needs")).toEqual([rows[1]]);

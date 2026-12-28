@@ -652,7 +652,7 @@ export function describeReviewCommentDispatch(
     }
     return {
       kind,
-      message: `Placed ${what} in Mavi's message box. Start the thread to send ${result.batchCount <= 1 && result.includedCount > 1 ? "them" : "it"}.${later}${shortened}`,
+      message: `Placed ${what} in Manvi's message box. Start the thread to send ${result.batchCount <= 1 && result.includedCount > 1 ? "them" : "it"}.${later}${shortened}`,
     };
   }
   if (result.batchCount <= 1) {

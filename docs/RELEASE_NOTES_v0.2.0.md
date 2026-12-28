@@ -38,7 +38,7 @@ These are the most important changes. Several of them stop Waylode from removing
 
 ### Working with agents
 
-- **Mavi** is a new view for conversations with Claude Code. You see what the agent changes in each turn, answer its questions in place, and can go on after a restart. It also works on your own SSH hosts.
+- **Manvi** is a new view for conversations with Claude Code. You see what the agent changes in each turn, answer its questions in place, and can go on after a restart. It also works on your own SSH hosts.
 - **Several agents can try the same task.** You compare the results and land the one you want.
 - **Choose how strongly agents are contained.** **Settings → Agents → Runtime isolation level** offers Native, Contained and Container. [Security](SECURITY.md) lists what each level protects and what it does not.
 - **Commits show which AI session they came from.** Waylode says whether it recorded this itself or whether only the commit message claims it. `wl provenance` and `wl landed` give the same answers in a terminal.

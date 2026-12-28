@@ -113,7 +113,7 @@ describe("agentSlashCommands", () => {
     expect(agentSlashCommands([], null)).toEqual([]);
   });
 
-  it("follows Mavi's own commands in the menu, and is found by name or description", () => {
+  it("follows Manvi's own commands in the menu, and is found by name or description", () => {
     const agent = agentSlashCommands(project, null);
     const context = { inThread: true, working: false };
     const all = filterSlashCommands("", context, agent);

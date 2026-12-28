@@ -1953,7 +1953,7 @@ fn ends_with_the_app(
         Some(false) => Ok(()),
         Some(true) => Err(WorkbenchError::new(
             "unavailable",
-            "Manvi threads don't run while agents are kept running after Waylode quits.",
+            "Manvi-run threads don't start while agents are kept running after Waylode quits.",
         )),
         None => Err(WorkbenchError::new("busy", "Manvi is busy. Try again.")),
     }

@@ -75,7 +75,7 @@ describe("reading usage while the caps stop agents", () => {
   });
 });
 
-describe("live HUD from Mavi sessions alone", () => {
+describe("live HUD from Manvi sessions alone", () => {
   it("sums finite session costs and takes the model of the first live session", () => {
     const hud = computeLiveSpendHud({
       maviSummaries: [

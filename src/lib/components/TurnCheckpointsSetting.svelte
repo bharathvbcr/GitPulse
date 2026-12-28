@@ -75,8 +75,8 @@
     </p>
   {/if}
   <SettingToggle
-    label="Also capture Mavi threads"
-    description="Off by default. Saves your working files at the start and end of each local Mavi turn."
+    label="Also capture Manvi threads"
+    description="Off by default. Saves your working files at the start and end of each local Manvi turn."
     checked={settings.enabled && settings.mavi}
     disabled={busy || !settings.supported || !settings.enabled}
     onchange={(next) => void save(() => saveTurnCheckpointMavi(next))}

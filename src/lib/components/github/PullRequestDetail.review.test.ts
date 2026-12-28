@@ -56,7 +56,7 @@ describe("PullRequestDetail & UnifiedPatchView inline review comments", () => {
     expect(body).toContain("Use typed DomainError here");
   });
 
-  it("dispatches anchored PR comments via send_to_agent / Mavi bridge and exposes PR actions", async () => {
+  it("dispatches anchored PR comments via send_to_agent / Manvi bridge and exposes PR actions", async () => {
     const c1 = reviewCommentsStore.add({
       scopeKey: "pr:/repo#42",
       filePath: "src/auth.ts",

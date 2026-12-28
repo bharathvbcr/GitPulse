@@ -32,7 +32,7 @@ describe("AgentsView", () => {
     expect(html).not.toContain("couldn't be read");
   });
 
-  it("says the filter hid the Mavi threads instead of that there is no agent work", () => {
+  it("says the filter hid the Manvi threads instead of that there is no agent work", () => {
     expect(source).toContain('filter !== "all" && rawMaviRows.length === 0 ? maviRowsUnder("all").length : 0');
     const empty = source.slice(source.indexOf('data-testid="agents-empty"'), source.indexOf("<table"));
     const hidden = empty.indexOf("{:else if maviHiddenByFilter > 0}");
@@ -549,7 +549,7 @@ describe("AgentsView F11 attention UX and SSR rendering", () => {
     expect(source).toContain("No agents match");
   });
 
-  it("renders RepoLogo on local Mavi rows, checkout fallback when Checkout hidden, and animated running indicator", () => {
+  it("renders RepoLogo on local Manvi rows, checkout fallback when Checkout hidden, and animated running indicator", () => {
     const rows = [
       {
         key: "m-local",
@@ -598,8 +598,8 @@ describe("AgentsView F11 attention UX and SSR rendering", () => {
         columnVisible: (key) => key !== "checkout",
       },
     }).body;
-    expect(noCheckoutBody).toContain("Mavi thread · GitPulse");
-    expect(noCheckoutBody).toContain("Mavi thread · SSH host · gpu:~/app");
+    expect(noCheckoutBody).toContain("Manvi thread · GitPulse");
+    expect(noCheckoutBody).toContain("Manvi thread · SSH host · gpu:~/app");
   });
 
   it("persists and resets agentsGroupByRepo on interfaceStore", () => {

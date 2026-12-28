@@ -219,7 +219,7 @@ impl MaviState {
             .unwrap_or_else(|p| p.into_inner())
             .get(id)
             .cloned()
-            .ok_or_else(|| CommandError::plain("That Mavi thread is not running in this window."))
+            .ok_or_else(|| CommandError::plain("That Manvi thread is not running in this window."))
     }
 
     fn all(&self) -> Vec<Arc<Session>> {
@@ -1083,7 +1083,7 @@ fn start_inner(
     }
     if request.backend != MaviBackend::Claude && request.host.is_some() {
         return Err(CommandError::plain(
-            "Codex and ACP Mavi threads currently run only in a local worktree.",
+            "Codex and ACP Manvi threads currently run only in a local worktree.",
         ));
     }
     // Refused rather than dropped: the thread would run at another effort than
@@ -1234,7 +1234,7 @@ fn start_inner(
         }
         (None, Some(host)) => {
             let args = claude_command_args.as_ref().ok_or_else(|| {
-                CommandError::plain("SSH is supported only for Claude Mavi threads.")
+                CommandError::plain("SSH is supported only for Claude Manvi threads.")
             })?;
             let dir = request.dir.as_deref().unwrap_or("~").trim().to_owned();
             if !ssh::valid_host(host) {
@@ -1310,7 +1310,7 @@ fn start_inner(
             });
             if busy {
                 return Err(CommandError::plain(
-                    "A Mavi thread is already working in this worktree. Stop it, or start this one in another worktree.",
+                    "A Manvi thread is already working in this worktree. Stop it, or start this one in another worktree.",
                 ));
             }
         }
@@ -1329,13 +1329,13 @@ fn start_inner(
             });
             if open_here {
                 return Err(CommandError::plain(
-                    "This conversation is already open in another Mavi thread.",
+                    "This conversation is already open in another Manvi thread.",
                 ));
             }
         }
         if sessions.values().filter(|s| s.is_live()).count() + starting.len() >= MAX_LIVE {
             return Err(CommandError::plain(format!(
-                "{MAX_LIVE} Mavi threads are already running. Stop one first."
+                "{MAX_LIVE} Manvi threads are already running. Stop one first."
             )));
         }
         for key in &keys {

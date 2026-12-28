@@ -119,13 +119,13 @@ a long command is refused while Manvi's answer is missing.
 catch an agent's own raw `git commit`, unless you put the same scan in the repository's Git hooks (`waylode-hook install-pre-push --secret-scan`, [Security](SECURITY.md#secret-scan-as-git-hooks)). Claude Code's gated git commands record pre-operation snapshots under
 `refs/gitpulse/ops/` (macOS only, best effort: a command is logged as unsnapshotted if the snapshot deadline is missed; Waylode's own UI git operations snapshot too), which you can restore with a checked undo from HEAD moves. Agents can list them over MCP but not undo one. Opt-in turn checkpoints
 under `refs/gitpulse/turns/` capture the working tree (off by default — toggle **Settings → Agents → Agent safety and checkpoints** or click **Enable turn checkpoints** in the Turn checkpoints panel; on Linux and Windows, where the agent's hook writes them itself and skips a repository it can't snapshot in 3 seconds, on `main` only): Claude Code at a turn's start and end,
-Antigravity at a turn's end only, and local Mavi threads at both once you also turn on **Also capture Mavi threads** (on `main`). Capture and the `waylode_turn_checkpoints` MCP tool are in beta.1 and `main`; on `main`, the in-app Turn checkpoints panel lists turns, diffs them, and provides a guarded **Restore** button (with dirty-tree confirmation and a pre-restore `refs/gitpulse/ops/` undo snapshot), alongside the `waylode_checkpoint_restore` MCP tool. Shared-checkout and cross-worktree claim guards (`shared_checkout_guard` and `cross_worktree_claim_guard`, defaulting to `ask`) are also configurable under **Settings → Agents → Agent safety and checkpoints**. Signal Guard (Claude Code only) refuses an agent's `pkill` or `killall` pattern kill that would reach Waylode or an agent session.
+Antigravity at a turn's end only, and local Manvi threads at both once you also turn on **Also capture Manvi threads** (on `main`). Capture and the `waylode_turn_checkpoints` MCP tool are in beta.1 and `main`; on `main`, the in-app Turn checkpoints panel lists turns, diffs them, and provides a guarded **Restore** button (with dirty-tree confirmation and a pre-restore `refs/gitpulse/ops/` undo snapshot), alongside the `waylode_checkpoint_restore` MCP tool. Shared-checkout and cross-worktree claim guards (`shared_checkout_guard` and `cross_worktree_claim_guard`, defaulting to `ask`) are also configurable under **Settings → Agents → Agent safety and checkpoints**. Signal Guard (Claude Code only) refuses an agent's `pkill` or `killall` pattern kill that would reach Waylode or an agent session.
 
 ![A commit from Waylode's composer blocked by the secret scan: nothing was committed, and the finding names the file and line](assets/guard-secret-blocked.webp)
 
 ## Isolation and Keep Awake
 
-**Settings → Agents → Runtime isolation level** (on `main`, not in beta.1) is off the command gate. Native is the gates above, and is not an OS sandbox. Contained uses the provider's own sandbox where it has one, and wraps Grok and a raw shell in `sandbox-exec` (macOS) or `bwrap` (Linux), failing closed when that program is missing. A Contained session can still read the repository's `.env` files, and Claude, Codex and Antigravity inherit your tokens; two switches there, both off, change that. Container runs the lane in an ephemeral OCI container or Apple microVM against a one-commit shallow clone. A managed Manvi run refuses to start while Contained or Container is selected. A Mavi thread on this computer follows the level: it uses the provider's own sandbox or Waylode's, or is refused. The limits, including what an allowlist does not actually block, are in [Security](SECURITY.md#terminal--process-isolation).
+**Settings → Agents → Runtime isolation level** (on `main`, not in beta.1) is off the command gate. Native is the gates above, and is not an OS sandbox. Contained uses the provider's own sandbox where it has one, and wraps Grok and a raw shell in `sandbox-exec` (macOS) or `bwrap` (Linux), failing closed when that program is missing. A Contained session can still read the repository's `.env` files, and Claude, Codex and Antigravity inherit your tokens; two switches there, both off, change that. Container runs the lane in an ephemeral OCI container or Apple microVM against a one-commit shallow clone. A managed Manvi run refuses to start while Contained or Container is selected. A Manvi chat thread on this computer follows the level: it uses the provider's own sandbox or Waylode's, or is refused. The limits, including what an allowlist does not actually block, are in [Security](SECURITY.md#terminal--process-isolation).
 
 **Keep Awake** (macOS, Settings → Keep Awake) holds the machine awake for a chosen time, and can start while agents are running. Lid-closed sleep prevention needs a sudoers rule the person installs; the app never asks for an admin password. `waylode_awake_status` and `waylode_awake_session` do nothing until `"mcp": {"awake": true}` is set in `tools.json`. That switch starts off.
 
@@ -172,9 +172,9 @@ On `main` (not in beta.1), a `messages.json` that is over 32 MiB, or that is dam
 
 ![The Agents inbox with an overlap notice from one agent session to another](assets/agent-inbox.webp)
 
-## Delegating to other Mavi threads
+## Delegating to other Manvi threads
 
-An agent in a Mavi thread can hand work to other Mavi threads. The tools are:
+An agent in a Manvi thread can hand work to other Manvi threads. The tools are:
 
 | Tool | Use |
 | --- | --- |
@@ -187,11 +187,11 @@ An agent in a Mavi thread can hand work to other Mavi threads. The tools are:
 Each delegated thread works in its own new worktree from the parent's last commit, so commit what it needs first; it
 is refused while the files it is for have uncommitted changes, in any worktree. An agent starts only its own agent,
 in a mode that allows nothing more (any agent, from Bypass), and the thread it starts cannot delegate further
-([what a child may do](MAVI.md#what-a-child-may-do)). A custom ACP agent is refused where the mode would be `inspect`
+([what a child may do](MANVI_CHAT.md#what-a-child-may-do)). A custom ACP agent is refused where the mode would be `inspect`
 or `ask`, and for `review_of`. Its questions and permission requests wait for you: no tool
 lets the parent answer them. Its result goes to the parent as a new message, marked as output to check. The
-tools need the running app and work from a Mavi thread only; an agent in a terminal uses `waylode_terminal_spawn`.
-They are **off until you turn them on**: **Settings → Agents → Let agents start other agent threads** (`"mcp": {"delegation": true}` in `tools.json`). There is no money limit: each thread spends on your account until it finishes or you stop it. While off, they are not listed, the app refuses the calls, threads are not told about them, and no result starts a turn by itself; you can still delegate from a thread yourself. They are also off when the `terminal` or the `worktrees` family is off. A guarded agent may read `tools.json` and the other files where Waylode keeps what it may do (trust, approvals, isolation, spend limits, runners) and may not write them. See [Mavi](MAVI.md#delegating-to-other-agents).
+tools need the running app and work from a Manvi thread only; an agent in a terminal uses `waylode_terminal_spawn`.
+They are **off until you turn them on**: **Settings → Agents → Let agents start other agent threads** (`"mcp": {"delegation": true}` in `tools.json`). There is no money limit: each thread spends on your account until it finishes or you stop it. While off, they are not listed, the app refuses the calls, threads are not told about them, and no result starts a turn by itself; you can still delegate from a thread yourself. They are also off when the `terminal` or the `worktrees` family is off. A guarded agent may read `tools.json` and the other files where Waylode keeps what it may do (trust, approvals, isolation, spend limits, runners) and may not write them. See [Manvi](MANVI_CHAT.md#delegating-to-other-agents).
 
 ## The collision workflow
 
@@ -233,7 +233,7 @@ Two agents editing one file in different worktrees is the case Waylode warns abo
    Waylode's automatic verification of a card after 3 checks (`checks_per_card`); **Verify** on the card still runs. Each
    number can be 1 to 100. A kickoff from a managed run or a child terminal counts as the first level.
 4. **Guard (Claude Code only).** The `collision-guard` hook asks the user when another worktree holds uncommitted changes to the
-   file an agent is about to write, unless DevMap shows the edits touch different symbols or the index is stale (then it only informs), and refuses writes outside the bound task scope. In a Mavi thread whose mode acts without approval, bypass included, it refuses instead of asking and tells the agent why ([Mavi](MAVI.md#safety)).
+   file an agent is about to write, unless DevMap shows the edits touch different symbols or the index is stale (then it only informs), and refuses writes outside the bound task scope. In a Manvi thread whose mode acts without approval, bypass included, it refuses instead of asking and tells the agent why ([Manvi](MANVI_CHAT.md#safety)).
 5. **Message.** The agent that finds the overlap messages the other through the peer inbox instead of
    proceeding.
 6. **Predict the merge.** `waylode_merge_conflicts` reports whether the committed work of each pair of worktrees on different commits would merge (up to every pair of 128; needs git 2.38+),

@@ -71,7 +71,7 @@ export function maviAttention(context: AttentionContext): SectionAttention | nul
     return {
       tone: "amber",
       count: waiting,
-      reason: waiting === 1 ? "1 Mavi thread is waiting for your answer" : `${waiting} Mavi threads are waiting for your answer`,
+      reason: waiting === 1 ? "1 Manvi thread is waiting for your answer" : `${waiting} Manvi threads are waiting for your answer`,
     };
   }
   const failed = context.maviFailed ?? 0;
@@ -79,7 +79,7 @@ export function maviAttention(context: AttentionContext): SectionAttention | nul
     return {
       tone: "rose",
       count: null,
-      reason: failed === 1 ? "A Mavi thread failed" : `${failed} Mavi threads failed`,
+      reason: failed === 1 ? "A Manvi thread failed" : `${failed} Manvi threads failed`,
     };
   }
   return null;

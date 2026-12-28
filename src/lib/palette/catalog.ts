@@ -417,12 +417,12 @@ export function buildCommands(state: RepoState, changeMode: (mode: PaletteMode) 
     { id: "fleet", label: "Open Fleet — every repository at a glance", category: "Workspace", icon: LayoutGrid, shortcut: shortcutFor("fleet.open"), action: () => interfaceStore.setFleetOpen(true) },
     { id: "agents", label: "Open Agents — sessions, worktrees, and what needs you", category: "Workspace", icon: Bot, shortcut: shortcutFor("agents.open"), action: () => interfaceStore.setAgentsOpen(true) },
     { id: "terminal-dock", label: "Toggle dock — shell, agents and files under this repository", keywords: "terminal shell console files agents", category: "Workspace", icon: Terminal, shortcut: shortcutFor("terminal.dock"), disabledReason: unavailable, action: () => repoStore.toggleTerminal() },
-    { id: "mavi:new", label: "New Mavi thread — ask an agent in a conversation", category: "Mavi", icon: MessagesSquare, keywords: "agent chat claude conversation", disabledReason: unavailable, action: () => composeMaviThread() },
+    { id: "mavi:new", label: "New Manvi thread — ask an agent in a conversation", category: "Manvi", icon: MessagesSquare, keywords: "agent chat claude conversation", disabledReason: unavailable, action: () => composeMaviThread() },
     {
       id: "mavi:ask-file",
-      label: "Ask about the open file in Mavi",
+      label: "Ask about the open file in Manvi",
       description: state.selectedFilePath ?? undefined,
-      category: "Mavi",
+      category: "Manvi",
       icon: MessagesSquare,
       keywords: "agent chat explain review",
       disabledReason: unavailable ?? (state.selectedFilePath ? undefined : "Open a file in Explorer first."),
@@ -435,9 +435,9 @@ export function buildCommands(state: RepoState, changeMode: (mode: PaletteMode) 
       .slice(0, MAX_PALETTE_THREADS)
       .map((record) => ({
         id: `mavi:thread:${record.key}`,
-        label: `Open Mavi thread: ${record.title}`,
+        label: `Open Manvi thread: ${record.title}`,
         description: targetLabel(record.target),
-        category: "Mavi",
+        category: "Manvi",
         icon: MessagesSquare,
         badge: STATUS_LABEL[maviStore.status(record)],
         action: () => showMaviThread(record.key),

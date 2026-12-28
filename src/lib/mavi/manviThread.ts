@@ -14,7 +14,7 @@ import { maviClient, type MaviModeId } from "./client";
 export const MANVI_MODES: readonly MaviModeId[] = ["inspect", "ask", "edit"];
 
 export const MANVI_MODE_NOTE =
-  "Manvi threads offer Plan only, Ask first and Edit files: Waylode has no check inside Manvi that could stand in for you.";
+  "Manvi-run threads offer Plan only, Ask first and Edit files: Waylode has no check inside Manvi that could stand in for you.";
 
 export function isManviMode(mode: string): mode is MaviModeId {
   return (MANVI_MODES as readonly string[]).includes(mode);
@@ -26,7 +26,7 @@ export function describeManviTarget(target: ManviReviewTarget): string {
 
 export function manviThreadQuestion(target: ManviReviewTarget) {
   return {
-    title: "Start a Manvi thread?",
+    title: "Start a Manvi-run thread?",
     message: `Manvi will run this thread on ${describeManviTarget(target)}. ${
       target.provider === "loopback" ? "" : "It is billed to your account. "
     }This is experimental and has not been tested against a real Manvi.`,
@@ -40,7 +40,7 @@ export function manviThreadQuestion(target: ManviReviewTarget) {
  */
 export async function confirmManviStart(confirm: typeof askConfirm = askConfirm): Promise<ManviReviewTarget | null> {
   const status = await maviClient.manviStatus();
-  if (!status.enabled) throw new Error("Manvi threads are off. Turn them on in Settings → Agents.");
+  if (!status.enabled) throw new Error("Manvi-run threads are off. Turn them on in Settings → Agents.");
   if (!status.ready || !status.target) throw new Error(status.reason ?? "Manvi can't run a thread now.");
   return (await confirm(manviThreadQuestion(status.target))) ? status.target : null;
 }

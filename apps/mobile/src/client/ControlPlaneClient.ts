@@ -617,7 +617,7 @@ export class ControlPlaneClient {
       ...(params.acknowledged !== undefined ? { acknowledged: params.acknowledged } : {}),
     });
     if (resp.error || !resp.thread) {
-      throw new Error(resp.error ?? "Host did not return a started Mavi thread.");
+      throw new Error(resp.error ?? "Host did not return a started Manvi thread.");
     }
     return resp.thread;
   }
@@ -682,7 +682,7 @@ export class ControlPlaneClient {
       text,
     });
     if (!resp.ok) {
-      throw new Error(resp.error ?? "Failed to send Mavi turn.");
+      throw new Error(resp.error ?? "Failed to send Manvi turn.");
     }
     return resp;
   }
@@ -700,7 +700,7 @@ export class ControlPlaneClient {
       },
     );
     if (!resp.ok) {
-      throw new Error(resp.error ?? "Failed to interrupt Mavi turn.");
+      throw new Error(resp.error ?? "Failed to interrupt Manvi turn.");
     }
     return resp;
   }
@@ -718,7 +718,7 @@ export class ControlPlaneClient {
   ): Promise<{ ok: boolean; error?: string }> {
     assertValidSignedApprovalDecision(signedDecision);
     if (signedDecision.expires_at * 1000 <= this.now()) {
-      throw new Error("The signed Mavi permission decision has already expired.");
+      throw new Error("The signed Manvi permission decision has already expired.");
     }
     const ticket = this.state.openTickets.find((t) => t.ticket_id === permissionRequestId);
     if (
@@ -742,7 +742,7 @@ export class ControlPlaneClient {
       },
     );
     if (!resp.ok) {
-      throw new Error(resp.error ?? "Host rejected Mavi permission answer.");
+      throw new Error(resp.error ?? "Host rejected Manvi permission answer.");
     }
     return resp;
   }
@@ -1203,7 +1203,7 @@ export class ControlPlaneClient {
   ): Promise<T> {
     if (this.isOpen() && !this.state.maviChatEnabled) {
       return Promise.reject(
-        new Error("Mavi chat from the phone is turned off on the desktop. Nothing was sent."),
+        new Error("Manvi chat from the phone is turned off on the desktop. Nothing was sent."),
       );
     }
     return this.request<T>(kind, requestId, payload);
@@ -1219,7 +1219,7 @@ export class ControlPlaneClient {
     const inFlight = this.pendingReplies.get(key);
     if (inFlight) return inFlight.promise as Promise<T>;
     if (!this.isOpen()) {
-      const label = kind.startsWith("mavi_") ? "the Mavi request" : "the steering message";
+      const label = kind.startsWith("mavi_") ? "the Manvi request" : "the steering message";
       return Promise.reject(new NotConnectedError(this.state.connectionState, label));
     }
     let resolve!: (value: unknown) => void;

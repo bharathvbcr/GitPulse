@@ -54,7 +54,7 @@ function message(value: unknown, role: "user" | "assistant"): MaviLine | null {
   const own: MaviLine =
     role === "user"
       ? { kind: "user", title: "You", body: "" }
-      : { kind: "assistant", title: "Mavi", body: "" };
+      : { kind: "assistant", title: "Manvi", body: "" };
   if (typeof content === "string") return content ? { ...own, body: content } : null;
   if (!Array.isArray(content)) return null;
   const said: string[] = [];

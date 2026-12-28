@@ -151,7 +151,7 @@
     const ok = await askConfirm({
       title: "Remove this thread",
       message:
-        `Removes “${record.title}” from Mavi's list` +
+        `Removes “${record.title}” from Manvi's list` +
         (live ? " and ends its agent" : "") +
         ". " +
         (delegated > 0
@@ -183,7 +183,7 @@
 <nav
   bind:this={navEl}
   class="mavi-rail flex flex-col min-h-0 h-full"
-  aria-label="Mavi threads"
+  aria-label="Manvi threads"
   onkeydown={handleRailKeydown}
 >
   <div class="mavi-rail-head flex items-center gap-2">

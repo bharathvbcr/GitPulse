@@ -106,7 +106,7 @@ export default function SessionDetailScreen() {
             onPress={() => void handleOpenMaviChat()}
           >
             <Text style={styles.chatBtnText}>
-              {matchingThread ? "Open Mavi Chat" : "Start Mavi Chat"}
+              {matchingThread ? "Open Manvi Chat" : "Start Manvi Chat"}
             </Text>
           </Pressable>
         )}

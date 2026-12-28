@@ -33,7 +33,7 @@ function timeline(root: string | null, items: unknown[], messageStyle: "bubbles"
 
 const user = { kind: "user", id: "u", turn: 1, text: "Look at #12 & <b>#99</b>", at: 1 };
 
-describe("pull requests named in a Mavi thread", () => {
+describe("pull requests named in a Manvi thread", () => {
   it("links them in both message styles, and keeps the rest as text", () => {
     for (const style of ["bubbles", "editorial"] as const) {
       const html = timeline("/repo/app", [user], style);

@@ -661,7 +661,7 @@ pub async fn cmd_mavi_close_thread_children(
     thread_key: String,
 ) -> Result<MaviThreadChildrenClosed, String> {
     let owner = crate::terminal::orchestrate::mavi_owner_key(&thread_key)
-        .ok_or_else(|| "That is not a Mavi thread key.".to_string())?;
+        .ok_or_else(|| "That is not a Manvi thread key.".to_string())?;
     let ui = crate::terminal::orchestrate::AppOrchestrateUiSink::new(app);
     let summary =
         crate::terminal::control_async(&state, "mavi_close_thread_children", move |state| {

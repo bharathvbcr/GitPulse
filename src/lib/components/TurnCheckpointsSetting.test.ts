@@ -28,7 +28,7 @@ describe("TurnCheckpointsSetting", () => {
     expect(body).toContain("refs/gitpulse/turns/");
   });
 
-  it("can be turned on off macOS, and offers Mavi threads only while it is on", () => {
+  it("can be turned on off macOS, and offers Manvi threads only while it is on", () => {
     const switches = (enabled: boolean, mavi: boolean) => {
       const initial = { enabled, supported: true, direct: true, mavi };
       const { body } = render(TurnCheckpointsSetting, { props: { active: false, initial } });

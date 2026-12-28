@@ -940,7 +940,7 @@ pub(crate) fn classify_probe(
     if stdout.contains(PROBE_SCRIPT_MARK_REPO) {
         return (
             MaviProbeKind::NotARepo,
-            "The directory is not in a Git repository. Mavi can still run there, without change tracking.".into(),
+            "The directory is not in a Git repository. Manvi can still run there, without change tracking.".into(),
             None,
         );
     }

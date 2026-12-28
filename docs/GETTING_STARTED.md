@@ -56,7 +56,7 @@ deferred tour or replays a finished one.
 | Question | Go to | Shortcut |
 | --- | --- | --- |
 | What is in flight, blocked, or ready to push? | **Work → Dashboard / Remote / Tasks** | `F10` |
-| How is a coding agent conversation progressing, and what did each turn change? | **Mavi** | `⌥⌘4` / `Ctrl+Shift+4` |
+| How is a coding agent conversation progressing, and what did each turn change? | **Manvi** | `⌥⌘4` / `Ctrl+Shift+4` |
 | Where is this code, and who changed it? | **Code → Explorer** (Search & Blame toggles) · **Map** | `⌥⌘1` / `Ctrl+Shift+1` |
 | What changed in this commit, reflog, or suspect rank? | **History → Graph**, select a commit, then **Diff** | `⌥⌘2` / `Ctrl+Shift+2` |
 | What do the repository's measurements say? | **Insights → Pulse / Coverage / Health / Storage** | `⌥⌘3` / `Ctrl+Shift+3` |

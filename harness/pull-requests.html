@@ -881,9 +881,9 @@
               open.querySelector('[data-testid="pr-check-log-tail"]').textContent.includes("running 3 tests") &&
               !open.querySelector('[data-testid="pr-check-add-task"]').disabled);
             const { maviStore } = await import("../src/lib/mavi/store.svelte");
-            button(open, "Send to Mavi").click();
+            button(open, "Send to Manvi").click();
             await tick();
-            check("Send to Mavi drafts the framed failure and sends nothing", () => {
+            check("Send to Manvi drafts the framed failure and sends nothing", () => {
               const draft = maviStore.composeRequest?.message ?? "";
               return draft.includes("the check CI / build fails on pull request #7") && draft.includes("Step failed: Run tests") &&
                 draft.includes("(at)src/secret.ts") && draft.trimEnd().endsWith("<<<UNTRUSTED_GITHUB_TEXT_END>>>") && sent.length === sentBeforeHandoff;
@@ -927,7 +927,7 @@
             await until(() => !!prompt());
             completePrompt(true);
             await until(() => card("PRRT_1").textContent.includes("reviewer") && !card("PRRT_1").querySelector("textarea"));
-            button(open, "Send to Mavi").click();
+            button(open, "Send to Manvi").click();
             await tick();
             check("after a push and a reply, the threads go to an agent with the commit they were read at", () => {
               const draft = maviStore.composeRequest?.message ?? "";
@@ -1086,9 +1086,9 @@
           {
             // --- to an agent -------------------------------------------------------
             const { maviStore } = await import("../src/lib/mavi/store.svelte");
-            button(open, "Discuss in Mavi").click();
+            button(open, "Discuss in Manvi").click();
             await until(() => maviStore.composeRequest?.message.startsWith("Let's discuss"));
-            check("Discuss in Mavi leaves a draft that fences the description", () =>
+            check("Discuss in Manvi leaves a draft that fences the description", () =>
               maviStore.composeRequest.message.startsWith("Let's discuss pull request #7 of acme/gitpulse") &&
               /```text\nTitle: Add search[^]*Adds \*\*repository search/.test(maviStore.composeRequest.message));
 

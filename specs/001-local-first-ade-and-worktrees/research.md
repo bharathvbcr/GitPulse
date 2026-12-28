@@ -7,11 +7,11 @@
    - *Finding*: Active docs still mixed pre-rename `gitpulse-*` binaries, `GitPulse.app`, `Application Support/GitPulse`, and stale Portfolio path prefixes until Phase 1 resolved 34 tracked docs + 3 gitignored docs and brought `devmap doc-drift --json` to `0` findings in maintained in-scope files.
    - *Intentionally Retained Identifiers*: `gitpulse-menu` (`src-tauri/src/desktop/mod.rs`), `gitpulse-session-attention`, `GITPULSE_TRANSCRIPT_ROOT`, `GITPULSE_CODEX_TRANSCRIPT_ROOT`, `GITPULSE_DISABLE_APPLE_INTELLIGENCE`, `GITPULSE_DEVMAP_BIN`, `GITPULSE_MANVI_BIN`, `.gitpulse/`, `refs/gitpulse/{ops,turns}/*`, `<git-common-dir>/gitpulse/{lanes,build-cache}/`, `gitpulse.lockedBranch`, `gitpulse-theme/1` fallback, and `WAYLODE_MCP_EXPOSE_LEGACY=1`.
 
-2. **5-View + Mavi + Appearance Surface Alignment**:
-   - *Evidence*: `src/lib/views/viewRegistry.ts` registers `5` views (`work`, `mavi`, `code`, `history`, `insights`) and `11` sections (`Mavi` is a single pane with no sub-sections); `src/lib/health/sections.ts` defines `13` Health sub-sections; `brand/waylode-mark.json` + `src/lib/ui/appearance/presets.ts` + `backdrops.ts` define `21` presets (`4` Waylode Brand + `17` existing) and `11` wallpapers.
+2. **5-View + Manvi + Appearance Surface Alignment**:
+   - *Evidence*: `src/lib/views/viewRegistry.ts` registers `5` views (`work`, `mavi`, `code`, `history`, `insights`) and `11` sections (`Manvi` is a single pane with no sub-sections); `src/lib/health/sections.ts` defines `13` Health sub-sections; `brand/waylode-mark.json` + `src/lib/ui/appearance/presets.ts` + `backdrops.ts` define `21` presets (`4` Waylode Brand + `17` existing) and `11` wallpapers.
    - *Finding*: `README.md`, `docs/VIEW_REFERENCE.md`, `wiki/Home.md`, `docs/MACOS_APPEARANCE.md`, and `wiki/Architecture.md` lagged at `4 views` / `17 presets` / `328 handlers` (actual `bun run check:ipc` is `370` handlers across `141` contracts / `372` structs / `2614` fields). All were synchronized and pinned via `documented-counts-contract.test.ts`.
 
-3. **Terminal Host Protocol 5, Port Probe, Spawn Flags & Mavi Safety**:
+3. **Terminal Host Protocol 5, Port Probe, Spawn Flags & Manvi Safety**:
    - *Evidence*: `src-tauri/src/terminal/host/proto.rs:26` (`PROTOCOL = 5`), `compat_v4.rs`, `src-tauri/src/terminal/port_probe.rs`, `src-tauri/src/terminal/orchestrate.rs`, and `src-tauri/src/mavi/` + `src-tauri/src/commands/terminals.rs`.
    - *Design Rationale*: Agent CLIs (`claude`, `codex`, `grok`, `manvi`, `agy`) spawn child shells or hold their own stdio sockets; excluding `AGENT_PROCESS_NAMES` and stopping traversal at `SHELL_PROCESS_NAMES` prevents misattributing unrelated background ports to the terminal dock while keeping dev-server port badges accurate. Refusing `bypass` mode and dangerous `settings` keys on `waylode_terminal_spawn` prevents an AI caller from elevating its child's permission ceiling.
 

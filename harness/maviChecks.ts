@@ -92,7 +92,7 @@ export async function runMaviChecks({ calls, host, report }: Fixture): Promise<v
     const rows = maviAgentRows(maviStore.records, (r) => maviStore.summaryOf(r), (r) => maviStore.status(r), { filter: "all", scope: null, sameRepo: (a, b) => a === b });
     const table = mount(MaviAgentsTable, { target, props: { rows, columnVisible: () => true } });
     try {
-      button(await until(() => target.querySelector(`[data-thread="${key}"]`), `the row of “${title}”`), `End Mavi thread ${title}`)!.click();
+      button(await until(() => target.querySelector(`[data-thread="${key}"]`), `the row of “${title}”`), `End Manvi thread ${title}`)!.click();
       await then();
     } finally {
       await unmount(table);
@@ -323,7 +323,7 @@ export async function runMaviChecks({ calls, host, report }: Fixture): Promise<v
         target.remove();
       }
       const politeRegion = document.querySelector('[data-testid="sr-announcer-polite"]');
-      check("Mavi screen reader polite live region is mounted", () => politeRegion?.getAttribute("aria-live") === "polite");
+      check("Manvi screen reader polite live region is mounted", () => politeRegion?.getAttribute("aria-live") === "polite");
     }
 
     check(`No browser runtime errors${calls.errors.length ? ` (${calls.errors.join(" | ")})` : ""}`, () => calls.errors.length === 0);

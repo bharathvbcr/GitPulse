@@ -70,9 +70,9 @@ Use when spawning custom worker slices (implementer, adversarial tester, reviewe
 - Pass `launcher` (`"claude"` | `"agy"` | `"codex"` | `"manvi"` | `"grok"`), `cwd` (the worker's worktree path), `prompt` (refused for `"manvi"`, whose terminal takes no opening prompt; a prompt for any other launcher is passed after `--` or as a flag value, never as a bare option), `model` (note: `model` is refused for `"manvi"`), `mode` (`"edit"` | `"ask"` | `"inspect"` — `"bypass"` is refused over MCP), optional repo-relative `settings`, and `title`.
 - **Mandatory Guideline 1a (`waylode:terminal`):** NEVER spawn `launcher: "shell"` and hand-run `agy`, `claude`, or `codex` as a shell command. Always use the dedicated agent `launcher` so Waylode tracks session identity, launch policy, and `needs_input` prompts.
 
-### Path C — Delegated Mavi thread (`waylode_thread_delegate`)
+### Path C — Delegated Manvi thread (`waylode_thread_delegate`)
 
-Use when **you run in a Mavi thread**. Anywhere else these tools answer that they work from a Mavi thread only; use Path B there. They are off until the person turns on **Settings → Agents → Let agents start other agent threads**: if they are not listed or are refused, do not work around it; say so to the person. The person sees each delegated thread beside yours, and its result comes back to you as a message.
+Use when **you run in a Manvi thread**. Anywhere else these tools answer that they work from a Manvi thread only; use Path B there. They are off until the person turns on **Settings → Agents → Let agents start other agent threads**: if they are not listed or are refused, do not work around it; say so to the person. The person sees each delegated thread beside yours, and its result comes back to you as a message.
 
 - Pass `repo_path`, `agent` (`"claude"` | `"codex"` | `"acp"` with a `launcher_id`), a `task` that is complete in itself (the thread sees nothing of your conversation), and the `files` it will touch. Optional: `model`, `mode` (the thread may do nothing you cannot; omitted, it takes your mode or the nearest one that fits; `"bypass"` is refused; `"acp"` is refused in `"inspect"` and `"ask"` and for `review_of`), `role`, `title`, `task_id`.
 - The host makes the worktree and branch from your **last commit**. Commit first if the work needs your changes: uncommitted ones are not included, and `scope.warnings` says so. Do not make a worktree yourself (section 3).
@@ -96,7 +96,7 @@ Use when **you run in a Mavi thread**. Anywhere else these tools answer that the
 - **Child PTYs:** call `waylode_terminal_wait` (never `sleep`-poll).
   - If `matched_reason == "needs_input"` (Guideline 1b), call `waylode_terminal_read` to inspect the question/permission prompt and escalate to the user with the tab `title` and `child_session_id`. **Never** approve a permission prompt via `waylode_terminal_send`.
   - When a child finishes (`"ended"` or `"herdr_status": "idle"`/`"done"`), read its summary with `waylode_terminal_read`, verify its commits, and release its slot with `waylode_terminal_close`.
-- **Delegated Mavi threads:** end your turn; results arrive as messages. Check `outcome` (`impact_available: false` means unknown, not none; run the full suite when `run_full_suite` is true) before you land a branch.
+- **Delegated Manvi threads:** end your turn; results arrive as messages. Check `outcome` (`impact_available: false` means unknown, not none; run the full suite when `run_full_suite` is true) before you land a branch.
 - **External / kickoff peers:** use bounded `<= 45s` `waylode_agent_wait` or read-only `waylode_agent_peek` loops (`since_seq`), checking `waylode_sessions` and `waylode_inbox_read` between iterations (see `waylode:a2a`).
 - **Interface changes:** broadcast breaking signatures or shared-contract updates with `waylode_agent_send` (`to_peer: "all"` or `to_peers`) and `waylode_worktree_send_message`.
 

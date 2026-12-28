@@ -158,8 +158,8 @@ function createHarness() {
   };
 }
 
-describe("ControlPlaneClient Mavi chat bridge", () => {
-  it("lists and starts Mavi threads over ControlPlaneEvent", async () => {
+describe("ControlPlaneClient Manvi chat bridge", () => {
+  it("lists and starts Manvi threads over ControlPlaneEvent", async () => {
     const h = createHarness();
     h.client.connect();
     h.openAndSnapshot();
@@ -545,7 +545,7 @@ describe("ControlPlaneContext", () => {
   });
 });
 
-describe("Mavi transcript lines", () => {
+describe("Manvi transcript lines", () => {
   // What the desktop records from a real Claude Code session.
   const fixture = fs
     .readFileSync(
@@ -561,7 +561,7 @@ describe("Mavi transcript lines", () => {
     expect(lines[0]).toMatchObject({ kind: "user", body: expect.stringContaining("Edit tool") });
     expect(lines).toContainEqual({
       kind: "assistant",
-      title: "Mavi",
+      title: "Manvi",
       body: "Done. I added a line `world` to the end of `a.txt`, after the existing `hello` line.",
     });
     expect(lines.some((l) => l.kind === "tool" && l.title === "Edit")).toBe(true);

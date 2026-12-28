@@ -56,7 +56,7 @@
       return;
     }
     if (sessionId.startsWith("mavi-")) {
-      say("That Mavi thread has ended.", 6000);
+      say("That Manvi thread has ended.", 6000);
       return;
     }
     const record = sessionByNativeId($terminalSessions, sessionId);

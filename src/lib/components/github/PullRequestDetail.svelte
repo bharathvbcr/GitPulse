@@ -1559,7 +1559,7 @@
             data-size="sm"
             disabled={handingOver || !failureMessage}
             onclick={() => void handOver(failureMessage, "mavi")}
-          >Send to Mavi</button>
+          >Send to Manvi</button>
         </div>
         {#if annotationsLoading[row.key]}
           <div class="text-textMuted">Loading annotations…</div>
@@ -1657,7 +1657,7 @@
           </span>
         {/if}
         <span class="ml-auto flex flex-wrap items-center gap-1.5">
-          <button type="button" class="gp-btn" data-size="sm" onclick={() => void discussInMavi()}>Discuss in Mavi</button>
+          <button type="button" class="gp-btn" data-size="sm" onclick={() => void discussInMavi()}>Discuss in Manvi</button>
           <button
             type="button"
             class="gp-btn"
@@ -1933,7 +1933,7 @@
             data-size="sm"
             disabled={handingOver || !threadsMessage}
             onclick={() => void handOver(threadsMessage, "mavi")}
-          >Send to Mavi</button>
+          >Send to Manvi</button>
         </div>
       {/if}
       {#if detail.head_oid}
@@ -2013,7 +2013,7 @@
                 data-testid="pr-send-review-comments-mavi"
                 onclick={() => void sendPrCommentsToAgent("mavi")}
               >
-                Send to Mavi
+                Send to Manvi
               </button>
               <button
                 type="button"

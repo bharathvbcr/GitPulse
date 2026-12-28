@@ -948,10 +948,10 @@
           delta,
         );
         if (target) void showMaviThread(target.key);
-        else toastStore.info("No Mavi approvals or questions waiting.");
+        else toastStore.info("No Manvi approvals or questions waiting.");
       } catch (error) {
         diagnostics.error("mavi:triage-jump", error);
-        toastStore.error("Could not jump to Mavi threads: part of the app failed to load.");
+        toastStore.error("Could not jump to Manvi threads: part of the app failed to load.");
       }
     };
 
@@ -1038,7 +1038,7 @@
           )
             return true;
           if (fromLeader) {
-            toastStore.info("No active Mavi permission request.");
+            toastStore.info("No active Manvi permission request.");
             return true;
           }
           return false;
@@ -1922,7 +1922,7 @@
   {/if}
   <NativeNotificationBridge />
   <SessionNotificationBridge />
-  <LazyMount load={loadMaviBridge} name="Mavi bridge" />
+  <LazyMount load={loadMaviBridge} name="Manvi bridge" />
 
   <!-- The repository surface. Hidden, not unmounted, while Fleet is open. -->
   <div class="flex-1 flex flex-col min-h-0" class:hidden={globalSurface !== "repository"} data-popover-page>
@@ -2026,7 +2026,7 @@
                   loadStack={loadCodeStackViewer}
                 />
               {:else if $repoStore.activeTab === "mavi"}
-                <LazyView load={loadMaviView} name="Mavi" />
+                <LazyView load={loadMaviView} name="Manvi" />
               {:else if $repoStore.activeTab === "code"}
                 <LazyView
                   load={loadCodeView}

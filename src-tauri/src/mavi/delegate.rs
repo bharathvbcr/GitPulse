@@ -974,7 +974,7 @@ fn live_parent(state: &MaviState, key: &str) -> Result<MaviSummary, String> {
     let parent = state
         .summary_for_thread(key)
         .filter(|s| s.phase != MaviPhase::Ended)
-        .ok_or("That Mavi thread's agent is not running. Start or resume the thread first.")?;
+        .ok_or("That Manvi thread's agent is not running. Start or resume the thread first.")?;
     if parent.backend == MaviBackend::Manvi {
         return Err("A Manvi thread cannot delegate.".into());
     }
@@ -1224,7 +1224,7 @@ fn delegate(
             return Err(CLOSED.to_owned());
         }
         if inner.ended.contains(&parent.id) {
-            return Err("That Mavi thread was ended.".to_owned());
+            return Err("That Manvi thread was ended.".to_owned());
         }
         has_room(inner, &key)?;
         inner.prune();
@@ -1439,7 +1439,7 @@ fn message(
         }
         // Its threads were stopped with it, and nothing would stop this one.
         if parent_ended && (from_agent || child.is_none()) {
-            return Err("That Mavi thread was ended.".into());
+            return Err("That Manvi thread was ended.".into());
         }
         if let Some(open) = &child {
             // The person opened it again. It takes the message there.

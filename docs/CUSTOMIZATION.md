@@ -8,9 +8,9 @@ Switch modes anytime from **Settings → Profiles & Sync → Workspace Presets**
 
 | Mode | What it enables | Best for |
 | --- | --- | --- |
-| **Full Agentic** | Every view, global surface (**Fleet**, **Tasks**, **Agents**), Mavi, DevMap, Manvi policy badges, full status bar, and background workers (**CI watch**, **Code map live refresh**). | Running multiple coding agents across repositories and worktrees. |
-| **Pure Git** | Worktrees, commits, diffs, and Insights pulse with Mavi and the Agents surface disabled, harness badges off, and a full status bar. | Using Waylode purely as a fast, native Git client without agent planes or AI policy chrome. |
-| **Minimal** | Distraction-free Code Explorer and History graph with a **Minimal** status bar, harness badges off, and Mavi, Insights, Fleet, Agents, CI watch, and Code map live refresh disabled. | Focused coding, diffing, and history review with minimal chrome and paused background polling. |
+| **Full Agentic** | Every view, global surface (**Fleet**, **Tasks**, **Agents**), Manvi chat, DevMap, Manvi policy badges, full status bar, and background workers (**CI watch**, **Code map live refresh**). | Running multiple coding agents across repositories and worktrees. |
+| **Pure Git** | Worktrees, commits, diffs, and Insights pulse with Manvi and the Agents surface disabled, harness badges off, and a full status bar. | Using Waylode purely as a fast, native Git client without agent planes or AI policy chrome. |
+| **Minimal** | Distraction-free Code Explorer and History graph with a **Minimal** status bar, harness badges off, and Manvi, Insights, Fleet, Agents, CI watch, and Code map live refresh disabled. | Focused coding, diffing, and history review with minimal chrome and paused background polling. |
 
 ### Zen Mode & Status Bar Modes
 

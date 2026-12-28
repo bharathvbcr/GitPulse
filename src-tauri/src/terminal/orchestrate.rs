@@ -255,7 +255,7 @@ pub(crate) fn close_owner_children(
     owner_key: &str,
 ) -> Result<OwnerCloseSummary, String> {
     if mavi_thread_of_owner(owner_key).is_none() {
-        return Err("not a Mavi thread owner key".into());
+        return Err("not a Manvi thread owner key".into());
     }
     let targets: Vec<(String, String)> = {
         let inner = state.orchestration.lock();
@@ -535,7 +535,7 @@ impl<R: tauri::Runtime> ChildStateEmitter for AppOrchestrateUiSink<R> {
     fn mavi_child_state(&self, payload: MaviChildStatePayload) {
         use tauri::Emitter as _;
         if let Err(error) = self.app.emit(MAVI_CHILD_STATE_EVENT, payload) {
-            log::warn!(target: "terminal", "could not announce a Mavi child's state: {error}");
+            log::warn!(target: "terminal", "could not announce a Manvi child's state: {error}");
         }
     }
 }

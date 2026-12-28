@@ -785,7 +785,7 @@ where
     Ok(serde_json::from_value(raw).unwrap_or_else(|error| {
         log::warn!(
             target: "tool_config",
-            "ignoring unreadable ci_watch block, Mavi branches are not watched: {error}"
+            "ignoring unreadable ci_watch block, Manvi branches are not watched: {error}"
         );
         CiWatchSettings::default()
     }))

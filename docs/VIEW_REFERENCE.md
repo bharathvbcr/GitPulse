@@ -24,11 +24,11 @@ Waylode has 5 application views with 11 specialized sections. Each view keeps re
 | **[Code](#2-code-code)** | Browse, search and blame files, explore structure | Explorer (with Search and Blame toggles) · Map |
 | **[History](#3-history-history)** | Follow commits, review changes, find recovery points | Graph (commits, HEAD moves — the reflog — or regression suspects) · Diff |
 | **[Insights](#4-insights-insights)** | Inspect activity, coverage, dependencies, secrets, and disk usage | Pulse · Coverage · Health · Storage |
-| **[Mavi](#mavi-mavi)** | Coding agents as conversations, inline approvals, and live per-turn changes (local or SSH) | One pane: threads · conversation · changes |
+| **[Manvi](#manvi-mavi)** | Coding agents as conversations, inline approvals, and live per-turn changes (local or SSH) | One pane: threads · conversation · changes |
 
 Graph's three lists and Diff share the selected commit; Explorer and Blame share the selected file; the Dashboard embeds branch stack hierarchy. Fleet compares repositories across the workspace, Tasks opens global and saved-workspace boards, and the Dock stays available across views. Settings that are not a view — runtime isolation, Keep Awake, which views and features stay on, mods, workspace presets, and custom keybindings — are listed in [Features](FEATURES.md).
 
-Waylode provides 5 application views — **Work**, **Mavi**, **Code**, **History** and **Insights** — all five of them header tabs. Mavi is the one single-pane view: a thread rail, the conversation and its changes, with no sections. Each holds the lenses on one subject as sections rather than as separate destinations, and the terminal is a dock beneath whichever view is on screen.
+Waylode provides 5 application views — **Work**, **Manvi**, **Code**, **History** and **Insights** — all five of them header tabs. Manvi is the one single-pane view: a thread rail, the conversation and its changes, with no sections. Each holds the lenses on one subject as sections rather than as separate destinations, and the terminal is a dock beneath whichever view is on screen.
 
 **Product stack.** DevCouncil is components and modules. Manvi wraps them. Waylode uses Manvi for policy, workbench, and agent hosting, and DevCouncil's `devmap` module for the Code → Map code graph. See [Module integration](MODULE_INTEGRATION.md).
 
@@ -52,7 +52,7 @@ appearance stay in the panel; Open Waylode restores the main window. See the
 flowchart TD
     subgraph ViewGroup["The five views"]
         Work["<b>Work</b> (<code>work</code>)<br/>Dashboard · Remote · Tasks"]
-        Mavi["<b>Mavi</b> (<code>mavi</code>)<br/>Threads · Conversation · Live changes"]
+        Manvi["<b>Manvi</b> (<code>mavi</code>)<br/>Threads · Conversation · Live changes"]
         Code["<b>Code</b> (<code>code</code>)<br/>Explorer (Search and Blame toggles) · Map — files, text search, blame and code/docs map"]
         History["<b>History</b> (<code>history</code>)<br/>Graph (commits, HEAD moves or suspects) · Diff — lenses on commit history"]
         Insights["<b>Insights</b> (<code>insights</code>)<br/>Pulse · Coverage · Health · Storage — four scans of the repository; Health includes secrets"]
@@ -299,7 +299,7 @@ copy limits and the distinction between terminal handoffs and managed runs.
 
 ---
 
-## Mavi (`mavi`)
+## Manvi (`mavi`)
 
 Coding agents as conversations instead of terminals. One pane, no sections:
 a thread rail (grouped by repository or SSH host, each thread with one status:
@@ -308,7 +308,7 @@ conversation (tool runs collapsed by verb, permission requests answered in
 place against the change they propose, a queue while a turn runs), and a
 Changes column showing what a turn or the whole thread changed, including
 paths changed outside the agent's edit tools. ⌘F finds in the conversation. ⌥⌘4 on macOS, Ctrl+Shift+4
-elsewhere. Full write-up: [Mavi](MAVI.md).
+elsewhere. Full write-up: [Manvi](MANVI_CHAT.md).
 
 ## 2. Code (`code`)
 
@@ -827,7 +827,7 @@ stop per checkout.
 | **Code** | `⌥ ⌘ 1` | `Ctrl+Shift+1` |
 | **History** | `⌥ ⌘ 2` | `Ctrl+Shift+2` |
 | **Insights** | `⌥ ⌘ 3` | `Ctrl+Shift+3` |
-| **Mavi** | `⌥ ⌘ 4` | `Ctrl+Shift+4` |
+| **Manvi** | `⌥ ⌘ 4` | `Ctrl+Shift+4` |
 | **Fleet** | `⌘ ⇧ F` | `Ctrl+Shift+F` |
 | **Agents plane** | `⌘ ⇧ A` | `Ctrl+Shift+A` |
 | **Dock** | `⌃ \`` | `Ctrl+\`` |

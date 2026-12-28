@@ -460,7 +460,7 @@ the same way by cards 3 and 4. The two callers are thin:
   (`terminal_launch::prepare_in`), before its capacity check and worktree
   build (`ensure_room`), before an agent CLI's PTY opens
   (`terminal::spawn_session_inner`; the user's own shell is never gated), and
-  before a local agent outside a terminal starts (`mavi::start_inner`: Mavi
+  before a local agent outside a terminal starts (`mavi::start_inner`: Manvi
   threads and best-of-N candidates; a thread on an ssh host is not gated).
   `tests/governor_sites.rs` pins those places by function name.
 - **1c, `sysload::shed`.** Read by the spawn gate (`process::gate::acquire_until`)
@@ -756,7 +756,7 @@ run`, `env`, `mod` or `version`, a nested call (`WAYLODE_LEASE_HELD` / `GITPULSE
 (`MAC_HEAVY_LABEL`), or anything with `host_load_leases.mode` off.
 
 **Who is routed through it.** Every agent the app starts on this computer: an
-agent terminal, and a Mavi thread or best-of-N candidate on Claude Code, Codex
+agent terminal, and a Manvi thread or best-of-N candidate on Claude Code, Codex
 or ACP (`sysload::lease::agent_launch_env`, one rule for all of them). So is
 the Manvi that runs the workbench's work, with the settings in force when it
 starts; the one that only judges commands builds nothing. A plain shell tab is

@@ -142,7 +142,7 @@ export default function MaviChatScreen() {
     return (
       <View style={[styles.screen, styles.content]}>
         <Text style={styles.emptyText}>
-          Mavi chat from the phone is turned off on the desktop, or the desktop has not been heard
+          Manvi chat from the phone is turned off on the desktop, or the desktop has not been heard
           from yet.
         </Text>
       </View>
@@ -263,7 +263,7 @@ export default function MaviChatScreen() {
           style={styles.input}
           value={draft}
           onChangeText={setDraft}
-          placeholder="Message Mavi…"
+          placeholder="Message Manvi…"
           placeholderTextColor={colors.textDim}
           multiline
         />

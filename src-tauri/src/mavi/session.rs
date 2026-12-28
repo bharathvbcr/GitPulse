@@ -1007,7 +1007,7 @@ pub(crate) fn thread_isolation(
 
 fn unsupported_thread_isolation(spec: &crate::isolation::policy::IsolationSpawnSpec) -> String {
     format!(
-        "Mavi local subprocesses do not support isolation posture '{}' with owner '{}'; switch to Contained or Native posture.",
+        "Manvi local subprocesses do not support isolation posture '{}' with owner '{}'; switch to Contained or Native posture.",
         spec.posture.as_str(),
         spec.owner.as_str()
     )
@@ -1061,7 +1061,7 @@ fn sandboxed_thread_start(
     // would run with more network than the policy allows, or with none.
     if spec.starts_egress_proxy() {
         return Err(
-            "A Mavi thread has no egress proxy, so Waylode cannot apply an egress allowlist or credential bindings to it and did not start it. To run it, remove them from the isolation policy."
+            "A Manvi thread has no egress proxy, so Waylode cannot apply an egress allowlist or credential bindings to it and did not start it. To run it, remove them from the isolation policy."
                 .to_owned(),
         );
     }
@@ -1228,7 +1228,8 @@ fn thread_signing_env(
         }
         SessionSigning::Unusable(why) => session_notice(&why),
         SessionSigning::Ready(_) => {
-            "Waylode: Mavi threads cannot sign. Commits that need a signature fail here.".to_owned()
+            "Waylode: Manvi threads cannot sign. Commits that need a signature fail here."
+                .to_owned()
         }
     };
     let program = crate::isolation::git_signing_broker::write_refusing_signer(
@@ -4456,7 +4457,7 @@ impl Session {
                     &CaptureRequest {
                         event,
                         session_id: Some(&conversation),
-                        label: Some(&format!("Mavi turn {turn}")),
+                        label: Some(&format!("Manvi turn {turn}")),
                     },
                     &CaptureConfig {
                         commit_by: Some(commit_by),

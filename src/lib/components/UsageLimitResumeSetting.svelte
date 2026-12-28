@@ -55,7 +55,7 @@
 
 <div>
   <SettingToggle
-    label="Continue Mavi threads after a usage limit resets"
+    label="Continue Manvi threads after a usage limit resets"
     disabled={busy || !view}
     checked={view?.config?.continue_after_usage_limit === true}
     onchange={(next) => void choose(next)}

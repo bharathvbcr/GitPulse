@@ -282,7 +282,7 @@ describe("what a screen reader is told about the trigger menu", () => {
   });
 });
 
-describe("keyboard focus in Mavi's portalled dialogs", () => {
+describe("keyboard focus in Manvi's portalled dialogs", () => {
   const read = (name: string) => readFileSync(new URL(`./${name}.svelte`, import.meta.url), "utf8");
 
   it("moves focus into every dialog popover, onto the current choice where there is one", () => {

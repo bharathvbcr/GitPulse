@@ -22,7 +22,7 @@ use super::session::{MaviPhase, MaviSummary, MaviTarget};
 /// The name the banner's heading leads with.
 /// The page's own name for itself (the view, its notices and its rail all say
 /// Mavi), not the harness the agent runs under.
-pub(crate) const LABEL: &str = "Mavi";
+pub(crate) const LABEL: &str = "Manvi chat";
 
 /// The convention a Mavi notice arrives by, for the hub's status readout.
 pub(crate) const CHANNEL: &str = "mavi";
@@ -473,7 +473,7 @@ mod tests {
         let notice = notice(&status, "permission_prompt").expect("a valid key");
         assert_eq!(notice.key, status.id);
         assert_eq!(notice.place.as_deref(), Some("docs"));
-        assert_eq!(notice.label, "Mavi");
+        assert_eq!(notice.label, "Manvi chat");
         assert_eq!(notice.reason(), Some("needs your permission"));
         assert_eq!(
             notice.provider_session_id.as_deref(),

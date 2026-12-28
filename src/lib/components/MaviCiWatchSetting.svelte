@@ -59,13 +59,13 @@
 
 <div>
   <SettingToggle
-    label="Tell me when CI finishes on a Mavi thread's branch"
+    label="Tell me when CI finishes on a Manvi thread's branch"
     disabled={busy || !view}
     checked={view?.config?.ci_watch?.mavi_branches === true}
     onchange={(next) => void choose(next)}
   />
   <p class="text-textMuted text-micro leading-snug mt-1">
-    Off by default. On, Waylode asks GitHub through your gh sign-in about repositories with a recent Mavi worktree thread,
+    Off by default. On, Waylode asks GitHub through your gh sign-in about repositories with a recent Manvi worktree thread,
     up to every 30 seconds while a run is moving.
   </p>
   {#if watchOff}

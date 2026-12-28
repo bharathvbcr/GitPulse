@@ -51,7 +51,7 @@ describe("discovered CLI sessions and FTS5 snippets", () => {
     ...overrides,
   });
 
-  it("groups discovered sessions by repository and omits sessions already tracked in Mavi", () => {
+  it("groups discovered sessions by repository and omits sessions already tracked in Manvi", () => {
     const existing = [
       rec("tracked", "/code/payments", 50),
     ];

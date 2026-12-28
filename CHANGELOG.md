@@ -19,23 +19,23 @@ released version needs a heading of the form `## [x.y.z] - YYYY-MM-DD` (or
   command field that a screen reader can review and edit. Staging, committing and
   saving a conflict resolution are announced. See
   [Terminal](docs/TERMINAL.md#screen-reader-support).
-- **Allow matching requests in a Mavi thread.** A permission request can offer
+- **Allow matching requests in a Manvi thread.** A permission request can offer
   **Allow matching in session**, with the rule it would save: one build, test or
   read-only Git command, or one editing tool in one folder. No rule exists until you
   choose it. Waylode still checks each matching request, asks you when a check has
   anything to say, and drops the rules when the thread ends. **Rules** in the
   thread's header lists and revokes them. Not over SSH.
-- **MCP servers and plugins in Mavi.** `/mcp` opens a panel with the servers a Claude
+- **MCP servers and plugins in Manvi.** `/mcp` opens a panel with the servers a Claude
   Code thread reported, their status and errors, and the ones the repository declares.
-  **Settings → Agents → Reconnect MCP servers from Mavi**, off by default, lets it
+  **Settings → Agents → Reconnect MCP servers from Manvi**, off by default, lets it
   reconnect a server or reload plugins in the running agent.
-- **Your own commands in Mavi's `/` menu.** The menu is now grouped and says where each
-  entry comes from. **Settings → Agents → List your own commands and skills in Mavi**,
+- **Your own commands in Manvi's `/` menu.** The menu is now grouped and says where each
+  entry comes from. **Settings → Agents → List your own commands and skills in Manvi**,
   off by default, adds the ones in your home folder's `.claude`.
 - **Stop agents at your spend caps.** The spend circuit breakers only turned an
   indicator red. **Settings → Agents → Stop agents at these caps**, off by default,
   now refuses new agent runs and follow-ups, and an agent's commands and file edits,
-  once a cap is reached. Bypass mode does not waive it. A Mavi
+  once a cap is reached. Bypass mode does not waive it. A Manvi chat
   thread takes no further turn then, and says why. Costs are estimates from the
   usage read so far. While it is on, Waylode reads the usage once a minute, also with
   its window hidden. The caps can also be changed with no repository open. While it
@@ -52,11 +52,11 @@ released version needs a heading of the form `## [x.y.z] - YYYY-MM-DD` (or
   it on, a race or campaign agent does not start while someone else holds the files
   its prompt names, and its conflicting edits are refused. Codex asks only about edits
   its sandbox does not allow by itself, and may not name their files. A thread in
-  Mavi then says the edit was not checked, and a race or campaign refuses it.
+  Manvi chat then says the edit was not checked, and a race or campaign refuses it.
 - **Agents that start agents.** An agent can't start another one, by kickoff or in a
   terminal, that may do more than it can. An agent Waylode can't identify, such as one
   in a terminal outside Waylode, can start others only in a mode that asks before it
-  acts, and one in a Mavi thread only while you let agents start other agent threads.
+  acts, and one in a Manvi thread only while you let agents start other agent threads.
   This is on for everyone, also after an update. Turn off **Settings → Agents → Hold
   agents that agents start to the same permissions** and Waylode only tells you instead.
 - **Import in four steps.** **Settings → Workspace & MCP Importer** now goes through
@@ -80,7 +80,7 @@ released version needs a heading of the form `## [x.y.z] - YYYY-MM-DD` (or
   empty at first, holds commands Waylode refuses wherever its command check runs, in
   every permission mode. A rule matches a command's text, so it helps against mistakes
   and is not a security boundary. If the rules cannot be read, Waylode says so.
-- **A Mavi thread refused under memory pressure can be tried again.** The refusal now
+- **A Manvi thread refused under memory pressure can be tried again.** The refusal now
   offers **Try again** and **Admit anyway**, which asks you in a system dialog.
 - **File overlaps on agent tabs.** Antigravity, Gemini CLI and OpenCode tabs, whose
   agents have no check before an edit, show when another agent holds the same files.
@@ -97,18 +97,18 @@ released version needs a heading of the form `## [x.y.z] - YYYY-MM-DD` (or
   from notes marked as untrusted.
 - **Find conversations you started outside Waylode.** **Settings → Agents → Index
   saved agent conversations**, off by default, lists the Claude Code and Codex
-  conversations saved for the open repository in Mavi, and searches them with the
+  conversations saved for the open repository in Manvi, and searches them with the
   thread filter. They are read when you open the list, and a redacted copy is kept in
   a private file that **Delete index**, or turning the setting off, deletes. Opening
-  one starts no agent. Mavi's list also keeps up to 500 threads instead of 60.
-- **Mavi chat in the mobile app (not reachable yet).** The app has a screen to read a
-  Mavi thread, start one, write to it, stop it, and review and answer its permission
+  one starts no agent. Manvi's list also keeps up to 500 threads instead of 60.
+- **Manvi chat in the mobile app (not reachable yet).** The app has a screen to read a
+  Manvi thread, start one, write to it, stop it, and review and answer its permission
   requests. It is off by default and stays off in this edition, which has no relay
   host. A host that has one must turn it on by itself, apart from remote control. A
   phone can start and write to threads only in the modes that ask first, and an
   answer counts only with the phone's hardware signature.
-- **CI news for Mavi threads.** **Settings → Agents → Tell me when CI finishes on a
-  Mavi thread's branch**, off by default, notifies you when a GitHub Actions run
+- **CI news for Manvi threads.** **Settings → Agents → Tell me when CI finishes on a
+  Manvi thread's branch**, off by default, notifies you when a GitHub Actions run
   settles on a recent thread's `mavi/` branch. It asks GitHub through `gh`.
 - **Settings sync through a folder you choose.** Pick the same folder on each computer
   in **Settings → Profiles & Sync**, such as one your sync app keeps or a dotfiles
@@ -118,16 +118,16 @@ released version needs a heading of the form `## [x.y.z] - YYYY-MM-DD` (or
   first. Waylode never puts secrets, trust or approvals in the file. The light or dark
   theme is still set on each computer. See
   [Customization](docs/CUSTOMIZATION.md#sync-settings-through-a-folder).
-- **A Mavi thread can hand work to other Mavi threads.** Once you allow it, its agent
+- **A Manvi thread can hand work to other Manvi threads.** Once you allow it, its agent
   starts them with `waylode_thread_delegate`, each in a worktree of its own and with
   no more permission than its parent, or has one review what another finished. Results come back to the parent as messages, and only you answer a
   delegated thread's questions. The other tools are `waylode_thread_status`,
   `waylode_thread_wait`, `waylode_thread_message` and `waylode_thread_stop`; they
-  need the running app. See [Mavi](docs/MAVI.md#delegating-to-other-agents).
-- **Codex and your custom ACP agents run in Mavi.** Choose the agent when you start
+  need the running app. See [Manvi](docs/MANVI_CHAT.md#delegating-to-other-agents).
+- **Codex and your custom ACP agents run in Manvi.** Choose the agent when you start
   a thread. **Continue with another agent** in a thread's header moves the work to
   a different one in the same worktree, with a recap for its first message. Only
-  Claude Code runs on an SSH host. See [Mavi](docs/MAVI.md#agents-you-can-run).
+  Claude Code runs on an SSH host. See [Manvi](docs/MANVI_CHAT.md#agents-you-can-run).
 - **Review requests from every repository in one list.** **Fleet → Review requests**
   lists the open pull requests that ask for your review, or a team's you are in,
   grouped by repository, with their checks and a link. It makes one GitHub read when
@@ -166,11 +166,11 @@ released version needs a heading of the form `## [x.y.z] - YYYY-MM-DD` (or
 - **A pull request opens in the app from anywhere.** Chips, `#12` in the commit
   view, `#` and a number in the command palette, and the header chip open it
   under **Work → Remote**, merged and closed ones included.
-- `#12`, `owner/name#12` and pull request addresses in Mavi conversations, agent
+- `#12`, `owner/name#12` and pull request addresses in Manvi conversations, agent
   asks, commit messages and pull request text are links to the pull request. A
   bare number is one only when the last read of that conversation's own
   repository lists it; an address is one whenever it names that repository.
-- **Discuss in Mavi** starts a message about a pull request, and **Send to agent**
+- **Discuss in Manvi** starts a message about a pull request, and **Send to agent**
   on a review thread in the **Files** tab places it in an agent's prompt. Neither sends anything by
   itself, and GitHub text is marked as other people's words, never typed into a
   plain terminal.
@@ -299,7 +299,7 @@ released version needs a heading of the form `## [x.y.z] - YYYY-MM-DD` (or
   program or key. A program that changes, such as after `brew upgrade`, has to be
   confirmed again. With signing on, a session that cannot sign says so in its first
   line, and a commit that needs a signature fails there.
-- **Mavi threads check for other agents' work before they edit a file.** A local
+- **Manvi threads check for other agents' work before they edit a file.** A local
   Claude thread now runs the collision guard that agent terminals have. When
   another worktree holds the file, a thread that asks for approvals asks you. One
   that runs without them, Bypass included, refuses the edit and tells the agent
@@ -613,11 +613,11 @@ released version needs a heading of the form `## [x.y.z] - YYYY-MM-DD` (or
   commits since, Waylode asks you to look again.
 - **Pull request actions go to the repository on screen.** Where several remotes
   are set up, the page names the repository it writes to.
-- **Agents start other Mavi threads only once you turn that on**, in **Settings →
+- **Agents start other Manvi threads only once you turn that on**, in **Settings →
   Agents → Let agents start other agent threads**. It is off by default, has no
   money limit, and an organization policy can keep it off. You can still delegate
   from a thread yourself.
-- **A delegated Mavi thread stays within its parent.** An agent starts threads of
+- **A delegated Manvi thread stays within its parent.** An agent starts threads of
   its own agent only, in a mode that allows nothing more, unless it runs in
   Bypass. In the form you can choose another agent, and it says whose settings
   apply.
@@ -625,7 +625,7 @@ released version needs a heading of the form `## [x.y.z] - YYYY-MM-DD` (or
   Codex configuration decides.
 - **Plan only asks before a command in Claude Code**, unless your own settings
   allow it.
-- **Mavi threads that run unattended need the command check.** Without
+- **Manvi threads that run unattended need the command check.** Without
   `waylode-hook`, a local Claude Code thread starts only as Plan only, Ask first
   or Edit files and says so. Best-of-N candidates and campaign steps do not start.
 - **At most two large previews are made at once.** One you have moved away from is
@@ -677,7 +677,7 @@ released version needs a heading of the form `## [x.y.z] - YYYY-MM-DD` (or
 - **Deleted worktree folders no longer block a launch.** A worktree whose folder was
   deleted, and that is not locked, no longer counts as one the launch check and the
   collision radar could not read.
-- **A Mavi agent you stopped could be shown as failed.** If it ended while the
+- **A Manvi agent you stopped could be shown as failed.** If it ended while the
   stop was still under way, its exit was not yet known to be yours.
 - **`install.sh` no longer names a winget package that does not exist.** On Windows it
   points to `distribution/install.ps1` alone.
@@ -723,7 +723,7 @@ released version needs a heading of the form `## [x.y.z] - YYYY-MM-DD` (or
 - **Personal ssh settings no longer change runner connections.** Shared connections
   and `RemoteCommand` from `~/.ssh/config` are turned off for them, and a pinned host
   key follows `HostKeyAlias`.
-- **Mavi over ssh.** Resuming a conversation first ends an agent left running for it
+- **Manvi over ssh.** Resuming a conversation first ends an agent left running for it
   on the host. "Reconnected" shows only once the host has answered, a turn cut off by
   a drop is closed, and a changed host key is told apart from an unknown one.
 - The merge order in **Work → Remote** no longer stays on "Analyzing…" when the
@@ -736,8 +736,8 @@ released version needs a heading of the form `## [x.y.z] - YYYY-MM-DD` (or
   Inline comments can't be submitted against a commit other than the one shown.
 - Submitting a code stack no longer takes a fork's pull request for your branch,
   and its preview says when pull requests couldn't be read.
-- Opening Mavi again no longer brings back a message that was already used, and
-  handing Mavi a message keeps an unsent draft.
+- Opening Manvi again no longer brings back a message that was already used, and
+  handing Manvi a message keeps an unsent draft.
 - Text between two `---` lines is no longer dropped from commit messages and
   conversations.
 - A review comment on a line holding a code fence can no longer run on into the
@@ -879,9 +879,9 @@ released version needs a heading of the form `## [x.y.z] - YYYY-MM-DD` (or
   then deleted with the worktree. Git itself is asked now, right before the removal.
 
 - A mod's CSS can no longer restyle the places where you allow or approve
-  something: Mavi's and agents' requests, the terminal's permission
+  something: Manvi's and agents' requests, the terminal's permission
   acknowledgement, merge reviews and the merge plan approval.
-- Cmd/Ctrl+Enter and Cmd/Ctrl+Backspace no longer answer a Mavi permission
+- Cmd/Ctrl+Enter and Cmd/Ctrl+Backspace no longer answer a Manvi permission
   request while another surface or dialog covers it, and a tool input shown cut
   short says so and offers the rest.
 - Over MCP, `waylode_worktree_create` runs an `execute_command` only when the
@@ -1055,7 +1055,7 @@ released version needs a heading of the form `## [x.y.z] - YYYY-MM-DD` (or
   about 16 ms instead of 33 ms when only a tag did. A branch whose commit cannot be read
   for a moment, or a remote branch that points at a tag, is now listed by git
   instead of being left out or shown with the tagged commit's details.
-- **Stopping or quitting ends a Mavi agent on an SSH host.** Quitting waits at
+- **Stopping or quitting ends a Manvi agent on an SSH host.** Quitting waits at
   most 3 seconds for the hosts. When one cannot confirm it, the thread says the
   agent may still be running there.
 - **Allow answers only the request on the card.** The card shows the newest
@@ -1116,14 +1116,14 @@ released version needs a heading of the form `## [x.y.z] - YYYY-MM-DD` (or
   folders are written as before. A command whose copies and moves bring more
   than 1024 files into folders is refused.
 
-- **Mavi threads on this computer follow the isolation level.** Under Container,
+- **Manvi threads on this computer follow the isolation level.** Under Container,
   Claude Code and Codex threads are refused; under Contained they use their own
   sandbox. A custom ACP agent runs in Waylode's
   sandbox under Contained (macOS and Linux), and is refused where Waylode cannot
   apply the level, including with an egress allowlist. Under Native each starts
   without added containment. A Codex thread under Contained says that Codex's own
   sandbox does not enforce a custom deny_read or an egress allowlist.
-- **Mavi threads show only Waylode's own status lines as Waylode's.**
+- **Manvi threads show only Waylode's own status lines as Waylode's.**
 - Only a person starts or decides a best-of-N race, in the app; over MCP, the daemon and
   `wl best-of-n`, races can only be listed and compared.
 - **Contained sessions of Grok and raw shells protect more of `.git`.** Git's settings,
@@ -1197,7 +1197,7 @@ released version needs a heading of the form `## [x.y.z] - YYYY-MM-DD` (or
   sandbox, with Grok and raw shells in `sandbox-exec` or `bwrap`), and
   Container (an ephemeral OCI container or Apple microVM against a one-commit
   shallow clone, with open, allowlist or offline egress). Managed Manvi runs
-  refuse to start under Contained or Container. Mavi is not covered by the
+  refuse to start under Contained or Container. Manvi is not covered by the
   terminal posture. Limits are in [Security](docs/SECURITY.md).
 - **Keep Awake** on macOS (Settings → Keep Awake): a timed session, optional
   auto-start while agents run, and lid-closed power changes behind a
@@ -1241,7 +1241,7 @@ released version needs a heading of the form `## [x.y.z] - YYYY-MM-DD` (or
   Shift+Return adds a line, and Escape goes back to the terminal. The box has a
   fixed height, so typing never resizes the agent's screen. Off by default.
 
-- **Mavi over SSH lists Other changes and resumes with its history.** A
+- **Manvi over SSH lists Other changes and resumes with its history.** A
   thread running on an SSH host now takes the same turn fingerprint a local
   one does, read over ssh, so files a command, formatter or generator changed
   on the host show as Other changes with their patches. Resuming a remote
@@ -1253,7 +1253,7 @@ released version needs a heading of the form `## [x.y.z] - YYYY-MM-DD` (or
   file under the thread's repository (or its directory outside Git), now also
   by the absolute path the agent's edit tools use; a path that leaves it,
   directly or through a symbolic link to a directory, is refused
-  ([Mavi](docs/MAVI.md)).
+  ([Manvi](docs/MANVI_CHAT.md)).
 
 - **Allowed automatically: repositories whose Git setup runs nothing.** A
   repository whose own Git files name no program to run (no hooks but samples,
@@ -1299,37 +1299,37 @@ released version needs a heading of the form `## [x.y.z] - YYYY-MM-DD` (or
   the switch on or moving a host to another account asks in a native dialog,
   and so does every start that picks an account the host was not confirmed
   for; picking an account for a start never turns the switch on.
-- **Mavi**, a chat-first view for coding agents ([docs/MAVI.md](docs/MAVI.md)).
+- **Manvi**, a chat-first view for coding agents ([docs/MANVI_CHAT.md](docs/MANVI_CHAT.md)).
   Claude Code runs in its structured stream-json mode, here or on an SSH host,
   and its work reads as a timeline: tool runs collapsed by what they did,
   permission requests answered in place against the change they propose, a
   queue for messages written while a turn runs, Stop, and Resume of the
   conversation after a quit. SSH uses the system `ssh` with `BatchMode` and
   strict host keys, and checks a host before starting with a typed answer.
-- **Live changes per turn.** Mavi's Changes column shows, per file, the edit an
+- **Live changes per turn.** Manvi's Changes column shows, per file, the edit an
   agent is asking to make, the exact hunks of each edit it made, and paths that
   changed during the turn outside its edit tools ("Other", from a read-only
   worktree fingerprint at each turn boundary), for one turn or the whole thread.
-- **Mavi is part of the app and the terminal dock.** The Mavi tab carries a
+- **Manvi is part of the app and the terminal dock.** The Manvi tab carries a
   count of threads waiting for you; a thread that starts waiting or fails
   raises a toast with Open; the command palette starts, asks about the open
   file, and opens threads; new threads take Claude's defaults from Settings →
-  Agents and can start in a new worktree. In the dock: New Mavi thread in the
+  Agents and can start in a new worktree. In the dock: New Manvi thread in the
   + menu, live threads in the terminal pill's menu, open file panes reload
-  (and Follow agent works) as a Mavi agent edits, Open a terminal here, and
-  **Continue in terminal / Bring back to Mavi**, which moves a conversation
-  between Mavi and a Claude Code tab without ever running it twice. Running
-  Mavi threads are named in the quit question.
-- **Continue in Mavi, with the conversation's history.** A Claude Code tab's
-  menu moves its conversation into a Mavi thread, checked before the tab ends
+  (and Follow agent works) as a Manvi agent edits, Open a terminal here, and
+  **Continue in terminal / Bring back to Manvi**, which moves a conversation
+  between Manvi and a Claude Code tab without ever running it twice. Running
+  Manvi threads are named in the quit question.
+- **Continue in Manvi, with the conversation's history.** A Claude Code tab's
+  menu moves its conversation into a Manvi thread, checked before the tab ends
   and started only after it has exited. Every resume (after a quit, Bring back
-  to Mavi, Continue in Mavi) now shows the earlier turns, read from Claude
+  to Manvi, Continue in Manvi) now shows the earlier turns, read from Claude
   Code's own transcript and rendered like live ones, edits and their hunks
   included, instead of an empty timeline.
-- **The Agents window lists Mavi threads**, under the plane's rows and in its
+- **The Agents window lists Manvi threads**, under the plane's rows and in its
   columns, counted in the headline, and following its filter and repository
   scope, with Open and End.
-- **Mavi audit pass.** Permission requests: no single-key Allow, a subagent's
+- **Manvi audit pass.** Permission requests: no single-key Allow, a subagent's
   request is always shown, withheld inputs are labelled, and a request closes
   when its tool finishes or is cancelled; the "waiting for you" bar appears only
   when the card is off screen. Per-thread drafts; queued messages survive a
@@ -1339,7 +1339,7 @@ released version needs a heading of the form `## [x.y.z] - YYYY-MM-DD` (or
   in one pass. The host refuses SSH diffs of absolute paths, never shows a
   tracked unchanged file as new, keeps oversized permission requests
   answerable, and reserves a worktree and conversation while a thread starts.
-- **Mavi: the rest of the audit.** Windows paths match their worktree (edit
+- **Manvi: the rest of the audit.** Windows paths match their worktree (edit
   chips, the Changes column, file reloads); a thread is not marked seen under
   an expanded terminal dock; drafts and queued messages survive a quit, and the
   quit question names queued messages; a subagent's streamed output is kept
@@ -1347,7 +1347,7 @@ released version needs a heading of the form `## [x.y.z] - YYYY-MM-DD` (or
   screen-reader announcement per state change; tool groups keep their key (and
   their expanded state) when an answered request joins them.
 - **Live pulse knows which agent is editing.** Explorer's Live pulse shows the
-  Mavi threads working in the repository, badges and lists first the files they
+  Manvi threads working in the repository, badges and lists first the files they
   touched, and warns before discarding a file an agent is editing right now.
 - **Skills for landing work: `gitpulse:commit-and-merge`, `gitpulse:merge-prs`
   and `gitpulse:wrap-up`.**

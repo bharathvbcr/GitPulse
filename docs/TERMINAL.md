@@ -743,7 +743,7 @@ When screen reader mode is active:
   grids still depend on `xterm.js`'s row tree rather than native form controls.
 
 With the mode on or off, staging, unstaging, committing and saving a conflict
-resolution are announced through the app's shared live regions, and a Mavi
+resolution are announced through the app's shared live regions, and a Manvi
 thread announces its own changes of state (working, waiting for your answer,
 finished). Neither narrates terminal output or streamed tokens.
 

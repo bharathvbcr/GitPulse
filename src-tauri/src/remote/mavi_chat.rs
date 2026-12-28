@@ -109,7 +109,7 @@ impl MaviChatGate {
             | E::Pong { .. } => return Ok(MaviAdmission::NotMavi),
         };
         if !self.on {
-            return Err("Mavi chat from the phone is turned off on this computer.");
+            return Err("Manvi chat from the phone is turned off on this computer.");
         }
         match event {
             E::MaviStartReq {

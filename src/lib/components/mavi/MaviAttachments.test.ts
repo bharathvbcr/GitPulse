@@ -345,7 +345,7 @@ describe("MaviNewThread Codex and ACP agents", () => {
     expect(newThreadSource).toMatch(/catch \(e\) \{\n\s+refusedByPressure[^\n]*\n\s+error = e instanceof Error/);
   });
 
-  it("holds the others to what the host accepts: local, text only, and no Mavi mode for ACP", () => {
+  it("holds the others to what the host accepts: local, text only, and no Manvi mode for ACP", () => {
     expect(newThreadSource).toContain('let supportsSsh = $derived(agent === "claude");');
     expect(newThreadSource).toContain('let supportsAttachments = $derived(agent === "claude" || agent === "agy");');
     expect(newThreadSource).toContain('let hasModes = $derived(agent === "claude" || agent === "codex" || agent === "manvi");');

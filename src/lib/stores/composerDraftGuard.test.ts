@@ -37,7 +37,7 @@ describe("composerDraftGuard", () => {
     const pending = guardDraftAction(
       {
         dirty: true,
-        title: "Discard Mavi draft?",
+        title: "Discard Manvi draft?",
         message: "Your unsaved prompt will be discarded.",
         confirmLabel: "Discard draft",
       },
@@ -47,7 +47,7 @@ describe("composerDraftGuard", () => {
     const modal = get(promptState);
     expect(modal).not.toBeNull();
     expect(modal?.options.mode).toBe("confirm");
-    expect(modal?.options.title).toBe("Discard Mavi draft?");
+    expect(modal?.options.title).toBe("Discard Manvi draft?");
     if (modal?.options.mode === "confirm") {
       expect(modal.options.destructive).toBe(true);
     }

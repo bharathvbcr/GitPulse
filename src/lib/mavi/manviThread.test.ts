@@ -29,7 +29,7 @@ describe("a Manvi thread", () => {
   it("asks nothing when it is off or Manvi can't run one, and says why", async () => {
     const asked = vi.fn();
     status.mockResolvedValue({ enabled: false, ready: false, reason: null, target: null });
-    await expect(confirmManviStart(asked)).rejects.toThrow("Manvi threads are off");
+    await expect(confirmManviStart(asked)).rejects.toThrow("Manvi-run threads are off");
     status.mockResolvedValue({ enabled: true, ready: false, reason: "Update Manvi.", target: cloud });
     await expect(confirmManviStart(asked)).rejects.toThrow("Update Manvi.");
     expect(asked).not.toHaveBeenCalled();

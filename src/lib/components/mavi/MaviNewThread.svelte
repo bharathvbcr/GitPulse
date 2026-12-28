@@ -561,7 +561,7 @@
   async function handleCancel() {
     const ok = await confirmDiscardDraft({
       dirty: hasUnsavedDraft(),
-      title: "Discard Mavi draft?",
+      title: "Discard Manvi draft?",
       message: "Your unsaved prompt and attachments will be discarded.",
       confirmLabel: "Discard draft",
     });
@@ -670,7 +670,7 @@
       await applyReplacement("");
       if (busyHere) {
         newWorktree = true;
-        toastStore.info("Another Mavi thread is working in this repository, so a new worktree is required.");
+        toastStore.info("Another Manvi thread is working in this repository, so a new worktree is required.");
       } else {
         newWorktree = !newWorktree;
       }
@@ -1145,7 +1145,7 @@
     e.preventDefault();
     void start();
   }}
-  aria-label="New Mavi thread"
+  aria-label="New Manvi thread"
 >
   <!-- Justified: HTML5 drag-and-drop dropzone on the new-thread composer card; interactive controls sit inside. -->
   <!-- svelte-ignore a11y_no_static_element_interactions -->
@@ -1472,7 +1472,7 @@
                     <Checkbox
                       label="Run in a new worktree"
                       description={busyHere
-                        ? "Another Mavi thread is working in this repository; a thread needs a worktree of its own."
+                        ? "Another Manvi thread is working in this repository; a thread needs a worktree of its own."
                         : "A sibling worktree on a new mavi/ branch, so this thread's changes stay apart."}
                       checked={newWorktree}
                       onchange={(next) => (newWorktree = next)}
@@ -1678,7 +1678,7 @@
   {#if agent === "acp"}
     <p class="text-meta text-textMuted text-center w-full">
       Runs {selectedAcpLauncher ? `${selectedAcpLauncher.label}${selectedAcpLauncher.binary ? ` (${selectedAcpLauncher.binary})` : ""}` : "a custom launcher"} over ACP in this repository.
-      It asks through its own permission requests, Mavi's modes do not apply, and it starts anew when resumed.
+      It asks through its own permission requests, Manvi's modes do not apply, and it starts anew when resumed.
     </p>
   {/if}
 
