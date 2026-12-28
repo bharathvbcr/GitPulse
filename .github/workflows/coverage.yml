@@ -73,7 +73,7 @@ jobs:
       # commit to a v2 commit without one, and every coverage run then failed
       # at `cargo llvm-cov` with "no such command".
       - name: Install cargo-llvm-cov
-        uses: taiki-e/install-action@cb21635faa06ceaf680d847699fdb2eecaf38b39 # v2
+        uses: taiki-e/install-action@f3a5dec8ce3745cc672898b7480dc5425573cb87 # v2
         with:
           tool: cargo-llvm-cov@0.9.2
 
