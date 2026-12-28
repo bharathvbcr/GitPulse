@@ -1199,11 +1199,10 @@ fn codex_resume_id_from_filename(path: &Path) -> Option<String> {
     let stem = path.file_stem()?.to_str()?;
     // rollout-2026-11-20T10-00-00-<uuid>
     if let Some(rest) = stem.strip_prefix("rollout-") {
-        if rest.len() >= 36 {
-            let candidate = &rest[rest.len() - 36..];
-            if super::ssh::is_uuid(candidate) {
-                return Some(candidate.to_ascii_lowercase());
-            }
+        // The file name is not ours: the cut can fall inside a character.
+        let candidate = rest.len().checked_sub(36).and_then(|cut| rest.get(cut..));
+        if let Some(candidate) = candidate.filter(|text| super::ssh::is_uuid(text)) {
+            return Some(candidate.to_ascii_lowercase());
         }
         return Some(rest.to_owned());
     }
@@ -1364,6 +1363,20 @@ mod tests {
 
     const CLAUDE_ID: &str = "11111111-2222-3333-4444-555555555555";
     const CODEX_ID: &str = "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee";
+
+    #[test]
+    fn a_codex_file_name_with_a_character_across_the_cut_is_read_whole() {
+        let id = |name: &str| codex_resume_id_from_filename(Path::new(name));
+        let across = format!("\u{e9}{}", "a".repeat(35));
+        assert_eq!(across.len(), 37);
+        assert_eq!(id(&format!("rollout-{across}.jsonl")), Some(across));
+        let dated = format!(
+            "rollout-2026-11-20T10-00-00-{}.jsonl",
+            CODEX_ID.to_uppercase()
+        );
+        assert_eq!(id(&dated).as_deref(), Some(CODEX_ID));
+        assert_eq!(id("rollout-\u{e9}.jsonl").as_deref(), Some("\u{e9}"));
+    }
 
     fn write_claude_transcript(
         claude_dir: &Path,

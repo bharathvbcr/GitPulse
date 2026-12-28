@@ -4860,7 +4860,8 @@ Unset the local override with `git config --local --unset-all user.name` and \
         if !provenance_notes_sync_enabled(&repo) {
             return Err(format!(
                 "notes sync is off for this repository. `wl provenance config --notes-sync true` \
-                 ({PROVENANCE_NOTES_SYNC_CONFIG_KEY}) turns it on"
+                 turns it on; with Manvi installed, run `git config --local \
+                 {PROVENANCE_NOTES_SYNC_CONFIG_KEY} true` in your own terminal instead"
             )
             .into());
         }

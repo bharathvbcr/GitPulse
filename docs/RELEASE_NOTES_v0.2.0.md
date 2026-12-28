@@ -115,6 +115,18 @@ These are the most important changes. Several of them stop Waylode from removing
 - Waylode remembers that a change failed its tests only within the same batch. If you submit it again, a smaller selection of tests may run. To run all tests every time, set `scratch_verification_policy = "require_full_suite"` under `[land_queue]` in `.waylode/ci.toml`.
 - Automatic conflict resolution cannot see that two edits depend on each other if the text does not show it. Only your tests can find that.
 
+**With Manvi installed**
+
+Manvi refuses these actions, also when you click them. Waylode shows the refusal and changes nothing. Most of them are one Git command that you can run in your own terminal instead.
+
+- **Submodules**: **Add submodule** and **Update from remote**.
+- **Stash**: **Create branch**, and **Apply & remove** with **Restore staged state**. **Apply** with that option works, and so does **Delete** afterwards.
+- **Bisect**: **Start bisect from here…**, **Good**, **Bad** and **Skip**. Ending a bisect works.
+- **Runners**: **Accept onto branch**. The work stays where it was brought back to.
+- **Tags**: **Delete from remote…**.
+- **Commit**: **Skip hooks** and **Don't sign this commit**.
+- **Provenance settings**: `wl provenance config --notes-sync` and `--trailers`, on and off. The message names the `git config` line to run.
+
 **Agents**
 
 - When several agents tried one task, files that Git ignores are not saved with the attempts you did not pick. A program that an agent started and detached can still write after the last check. Stop such programs before you pick a winner or cancel.

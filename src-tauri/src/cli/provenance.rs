@@ -18,6 +18,7 @@ use crate::engine::provenance::{
     compute_freshness, hydrate_trailer_session_notes, landed, Landed, ProvenanceFreshness,
     TrailerHydrationReport,
 };
+use crate::harness::HostRoute;
 use crate::ipc_error::{CommandError, IpcErrorKind};
 use std::ffi::OsString;
 use std::io::Write;
@@ -64,6 +65,12 @@ NOTES SYNC:
     Anyone who can push notes to that remote can say that a commit passed. A failure
     recorded here counts over that until a run here passes, and a note dated in the
     future is ignored. Text from notes is printed as untrusted content.
+
+WITH MANVI:
+    Manvi refuses `config --trailers` and `config --notes-sync`, on and off, because an agent
+    can run them too. Change the setting yourself, in your own terminal in the repository:
+        git config --local waylode.provenanceTrailers <true|false>
+        git config --local waylode.provenanceNotesSync <true|false>
 
 EXIT STATUS:
     0  the command succeeded (for inspect, the commit may still be unverified: see `verified`)
@@ -747,15 +754,39 @@ fn write_landed_human(l: &Landed) {
     }
 }
 
+/// What a refusal of a provenance setting adds. Manvi keeps `git config` from
+/// agents, and an agent can run `wl` too, so the change is left to the person.
+/// Not Waylode's Console: that one asks Manvi as well.
+fn set_by_hand(key: &str, enabled: bool) -> Option<&'static str> {
+    macro_rules! by_hand {
+        ($setting:literal) => {
+            concat!(
+                "To make this change yourself, run `git config --local ",
+                $setting,
+                "` in your own terminal, in this repository."
+            )
+        };
+    }
+    Some(match (key, enabled) {
+        (PROVENANCE_TRAILERS_CONFIG_KEY, true) => by_hand!("waylode.provenanceTrailers true"),
+        (PROVENANCE_TRAILERS_CONFIG_KEY, false) => by_hand!("waylode.provenanceTrailers false"),
+        (PROVENANCE_NOTES_SYNC_CONFIG_KEY, true) => by_hand!("waylode.provenanceNotesSync true"),
+        (PROVENANCE_NOTES_SYNC_CONFIG_KEY, false) => by_hand!("waylode.provenanceNotesSync false"),
+        _ => return None,
+    })
+}
+
 /// Sets one of the provenance settings after the command gate has judged the
-/// exact `git config` line, as the app's own settings write does.
+/// exact `git config` line, as anybody's: a refusal says how a person does it.
 fn set_config_gated(repo_path: &str, key: &str, enabled: bool) -> Result<(), CommandError> {
     // First, so that a repository without trust is refused as such.
     crate::engine::git_cli::validate_repo(repo_path)?;
     let key = GitWriter::validate_repo_config_key(key)?;
     let value = if enabled { "true" } else { "false" };
     let argv = GitWriter::set_repo_config_argv(&key, value);
-    crate::harness::guard_argv(repo_path, &argv.line())?;
+    let by_hand =
+        set_by_hand(&key, enabled).ok_or_else(|| format!("{key} is not a provenance setting"))?;
+    HostRoute::PersonsOwn(by_hand).guard(repo_path, &argv.line())?;
     GitWriter::set_repo_config_value(repo_path, &key, value)
 }
 
@@ -1053,6 +1084,24 @@ mod tests {
         );
         assert!(parse_provenance(&os(&["config", "--trailers", "maybe"])).is_err());
         assert!(parse_provenance(&os(&["config", "unknown.key", "true"])).is_err());
+    }
+
+    #[test]
+    fn a_refused_setting_names_the_line_a_person_runs() {
+        for key in [
+            PROVENANCE_TRAILERS_CONFIG_KEY,
+            PROVENANCE_NOTES_SYNC_CONFIG_KEY,
+        ] {
+            for enabled in [true, false] {
+                let line = GitWriter::set_repo_config_argv(key, &enabled.to_string())
+                    .line()
+                    .full()
+                    .join(" ");
+                let said = set_by_hand(key, enabled).expect("a way out");
+                assert!(said.contains(&format!("`{line}`")), "{said}");
+            }
+        }
+        assert_eq!(set_by_hand("waylode.lockedBranch", true), None);
     }
 
     #[test]

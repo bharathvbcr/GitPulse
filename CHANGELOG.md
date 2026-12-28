@@ -94,7 +94,10 @@ released version needs a heading of the form `## [x.y.z] - YYYY-MM-DD` (or
   provenance sync`. Only the repository's own remote is used. Notes are sent only for commits that
   remote has, and are scanned for secrets first; local transcript paths are left out. A
   failure recorded on your computer counts over a fetched pass, and agents get text
-  from notes marked as untrusted.
+  from notes marked as untrusted. With Manvi installed, `wl provenance config` is
+  refused, on and off, because an agent can run it too: turn the setting on or off
+  yourself with `git config --local waylode.provenanceNotesSync <true|false>` in your
+  own terminal.
 - **Find conversations you started outside Waylode.** **Settings → Agents → Index
   saved agent conversations**, off by default, lists the Claude Code and Codex
   conversations saved for the open repository in Manvi, and searches them with the
@@ -1029,7 +1032,9 @@ released version needs a heading of the form `## [x.y.z] - YYYY-MM-DD` (or
   WorktreeCreate hook, do the same in trusted repositories. Anything forced stays
   refused there; a person can do it in the app. Commands an agent runs itself are
   judged as before, and an organization's rules still win. This needs the Manvi that
-  ships with this version: with another one, Waylode refuses and says why.
+  ships with this version: with another one, Waylode refuses and says why. Some
+  actions are still refused, such as creating a branch from a stash; the release
+  notes list them under "Known limits in beta 2".
 
 - **Undoing an operation from a snapshot no longer stops halfway.** Waylode checks
   everything and asks Manvi about every step before the first change, and takes back

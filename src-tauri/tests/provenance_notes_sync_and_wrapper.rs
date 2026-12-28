@@ -11,9 +11,15 @@
 //! - `cmd_set_repo_config` validation for `waylode.provenanceTrailers` and
 //!   `waylode.provenanceNotesSync`
 //! - `wl provenance config` CLI subcommand
+//!
+//! What a `git config` line may do depends on the Manvi that answers, so each
+//! test about one fixes which: none, a stand-in that refuses it, or the real one.
 
 #[path = "../src/test_support/env.rs"]
 mod hermetic_env;
+
+#[path = "common/manvi_gate.rs"]
+mod manvi_gate;
 
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
@@ -35,8 +41,7 @@ use waylode_lib::procguard::LockedSpawn;
 fn trust_repo(repo: &Path) {
     let path = repo.to_str().expect("repo path is UTF-8");
     let preview = waylode_lib::repository_trust::inspect(path).expect("inspect repo");
-    waylode_lib::repository_trust::grant(path, &preview.identity, cfg!(unix))
-        .expect("approve repo");
+    waylode_lib::repository_trust::grant(path, &preview.identity, true).expect("approve repo");
 }
 
 fn git(dir: &Path, args: &[&str]) -> String {
@@ -109,6 +114,19 @@ fn turn_on_sync(repo: &Path) {
     let path = repo.to_str().expect("repo path is UTF-8");
     GitWriter::set_repo_config_value(path, PROVENANCE_NOTES_SYNC_CONFIG_KEY, "true")
         .expect("enable provenanceNotesSync");
+}
+
+#[cfg(unix)]
+fn turn_off_sync(repo: &Path) {
+    git(
+        repo,
+        &[
+            "config",
+            "--local",
+            PROVENANCE_NOTES_SYNC_CONFIG_KEY,
+            "false",
+        ],
+    );
 }
 
 fn os(words: &[&str]) -> Vec<OsString> {
@@ -597,9 +615,162 @@ fn sync_needs_the_setting_and_the_repositorys_own_remote_in_either_direction() {
     assert!(notes_on(&bare).contains("passed"));
 }
 
-/// The gate records every line it judges, with a Manvi installed or without.
+/// The git lines the gate judged in `repo` since `cursor`, with their verdicts.
+fn judged_since(repo: &str, cursor: i64) -> Vec<(String, String)> {
+    waylode_lib::ledger::tail(repo, cursor, 100)
+        .expect("tail")
+        .into_iter()
+        .filter_map(|row| Some((row.argv_json?, row.verdict_json?)))
+        .collect()
+}
+
+/// `wl provenance config <flag> <value>` in a process of its own, asking the
+/// Manvi `manvi` names, or the one this machine has.
+fn wl_config(repo: &str, flag: &str, value: &str, manvi: Option<&Path>) -> (Option<i32>, String) {
+    let logs = tempfile::tempdir().expect("logs");
+    let mut wl = Command::new(env!("CARGO_BIN_EXE_wl"));
+    wl.args(["provenance", "config", flag, value, "--repo", repo])
+        .env(waylode_lib::logging::LOG_DIR_ENV, logs.path());
+    if let Some(manvi) = manvi {
+        wl.env("WAYLODE_MANVI_BIN", manvi)
+            .env_remove("GITPULSE_MANVI_BIN");
+    }
+    let out = wl.output_locked().expect("spawn wl");
+    (
+        out.status.code(),
+        String::from_utf8_lossy(&out.stderr).into_owned(),
+    )
+}
+
+/// Both settings, turned on from off and off from on: each is refused with
+/// `reason` and the line a person runs, is recorded as refused, and changes nothing.
+fn both_settings_are_refused(clone: &Path, manvi: Option<&Path>, reason: &str) {
+    let root = clone.canonicalize().expect("canonical clone");
+    let repo = root.to_str().unwrap();
+    for (flag, key) in [
+        ("--trailers", PROVENANCE_TRAILERS_CONFIG_KEY),
+        ("--notes-sync", PROVENANCE_NOTES_SYNC_CONFIG_KEY),
+    ] {
+        for (before, wanted) in [("false", "true"), ("true", "false")] {
+            git(clone, &["config", "--local", key, before]);
+            let cursor = waylode_lib::ledger::latest_cursor(repo).expect("cursor");
+            let (code, said) = wl_config(repo, flag, wanted, manvi);
+            let line = format!("git config --local {key} {wanted}");
+            assert_eq!(code, Some(1), "{line}: {said}");
+            assert!(said.contains(reason), "{line}: {said}");
+            assert!(
+                said.contains(&format!("run `{line}` in your own terminal")),
+                "{said}"
+            );
+            assert_eq!(git(clone, &["config", "--get", key]).trim(), before);
+            let judged = judged_since(repo, cursor);
+            assert!(
+                judged.iter().any(|(argv, verdict)| argv.contains(key)
+                    && argv.contains(wanted)
+                    && verdict.contains(r#""status":"blocked""#)),
+                "{line} was not recorded as refused: {judged:?}"
+            );
+        }
+    }
+}
+
+/// Whether this machine has a Manvi to ask; says by name that `test` did not run
+/// when it has none, which `GITPULSE_REQUIRE_MANVI=1` makes a failure. One that is
+/// there and does not answer is a failure anywhere.
+fn real_manvi(test: &str) -> bool {
+    use std::io::Write as _;
+    let status = waylode_lib::harness::HarnessStatus::probe();
+    if status.available {
+        return true;
+    }
+    assert!(
+        status.error_code == "not_installed"
+            && std::env::var("GITPULSE_REQUIRE_MANVI").as_deref() != Ok("1"),
+        "{test} needs a Manvi that answers [{}]: {}",
+        status.error_code,
+        status.error
+    );
+    // Past libtest's capture, which hides what a passing test prints.
+    writeln!(
+        std::io::stderr(),
+        "SKIPPED {test}: no Manvi to ask ({}). This check did not run.",
+        status.error
+    )
+    .expect("write to stderr");
+    false
+}
+
+#[cfg(unix)]
+#[test]
+fn a_manvi_that_refuses_the_setting_leaves_it_and_names_the_way_out() {
+    let (tmp, bare, clone_a, _clone_b) = init_bare_and_two_clones();
+    let a_path = clone_a.to_str().unwrap();
+    let sha = git(&clone_a, &["rev-parse", "HEAD"]).trim().to_string();
+    write_verification_note(a_path, &sha, &verification("passed", 10, None)).expect("note");
+    let refuses = manvi_gate::stand_in(tmp.path(), "refuses", Some("git config --local"));
+
+    both_settings_are_refused(&clone_a, Some(&refuses), manvi_gate::STAND_IN_REASON);
+
+    // Refused from off, so off it stays, and nothing is shared.
+    turn_off_sync(&clone_a);
+    let (code, said) = wl_config(a_path, "--notes-sync", "true", Some(&refuses));
+    assert_eq!(code, Some(1), "{said}");
+    let push = parse_provenance(&os(&["sync", "push", "--repo", a_path])).unwrap();
+    assert_eq!(run_provenance(push), 1);
+    assert_eq!(git(&bare, &["for-each-ref", "refs/notes"]), "");
+}
+
+/// Manvi keeps `git config` from agents, and an agent can run `wl`. Set by hand,
+/// as the refusal says, the sync works with it.
+#[test]
+fn the_real_manvi_refuses_the_setting_and_lets_the_sync_through() {
+    if !real_manvi("the_real_manvi_refuses_the_setting_and_lets_the_sync_through") {
+        return;
+    }
+    let (_tmp, bare, clone_a, _clone_b) = init_bare_and_two_clones();
+    let root = clone_a.canonicalize().expect("canonical clone");
+    let a_path = root.to_str().unwrap();
+    let sha = git(&clone_a, &["rev-parse", "HEAD"]).trim().to_string();
+    write_verification_note(a_path, &sha, &verification("passed", 10, None)).expect("note");
+
+    both_settings_are_refused(&clone_a, None, "command.bypass_flag");
+
+    git(
+        &clone_a,
+        &[
+            "config",
+            "--local",
+            PROVENANCE_NOTES_SYNC_CONFIG_KEY,
+            "true",
+        ],
+    );
+    let cursor = waylode_lib::ledger::latest_cursor(a_path).expect("cursor");
+    let push = parse_provenance(&os(&["sync", "push", "--repo", a_path])).unwrap();
+    assert_eq!(run_provenance(push), 0);
+    assert!(notes_on(&bare).contains("passed"));
+    let judged = judged_since(a_path, cursor);
+    for (verb, names) in [
+        ("fetch", "refs/notes/gitpulse/*"),
+        ("push", "refs/notes/gitpulse/verification"),
+    ] {
+        assert!(
+            judged.iter().any(|(argv, verdict)| {
+                argv.starts_with(&format!("[\"git\",\"{verb}\""))
+                    && argv.contains(names)
+                    && verdict.contains(r#""checked":true"#)
+                    && !verdict.contains(r#""status":"blocked""#)
+            }),
+            "git {verb} was not judged and allowed: {judged:?}"
+        );
+    }
+}
+
+/// The gate records every line it judges, also when there is no Manvi to ask.
 #[test]
 fn the_sync_and_its_setting_pass_the_command_gate() {
+    if !manvi_gate::runs_without_manvi("the_sync_and_its_setting_pass_the_command_gate") {
+        return;
+    }
     let (_tmp, _bare, clone_a, _clone_b) = init_bare_and_two_clones();
     let root = clone_a.canonicalize().expect("canonical clone");
     let a_path = root.to_str().unwrap();
@@ -899,6 +1070,11 @@ fn path_git_wrapper_records_session_note_on_plain_git_commit_no_verify_without_a
 #[cfg(feature = "gui")]
 #[test]
 fn cmd_set_repo_config_accepts_provenance_keys_and_rejects_invalid_values() {
+    if !manvi_gate::runs_without_manvi(
+        "cmd_set_repo_config_accepts_provenance_keys_and_rejects_invalid_values",
+    ) {
+        return;
+    }
     let (_tmp, _bare, clone_a, _clone_b) = init_bare_and_two_clones();
     let a_path = clone_a.to_str().unwrap().to_string();
     let rt = tokio::runtime::Runtime::new().expect("tokio runtime");
@@ -926,8 +1102,46 @@ fn cmd_set_repo_config_accepts_provenance_keys_and_rejects_invalid_values() {
     }
 }
 
+/// Manvi lets the app change the settings its Git panel shows, and these two are
+/// not among them.
+#[cfg(feature = "gui")]
+#[test]
+fn the_real_manvi_refuses_the_provenance_keys_to_the_app_and_not_the_panels() {
+    if !real_manvi("the_real_manvi_refuses_the_provenance_keys_to_the_app_and_not_the_panels") {
+        return;
+    }
+    let (_tmp, _bare, clone_a, _clone_b) = init_bare_and_two_clones();
+    let a_path = clone_a.to_str().unwrap().to_string();
+    let rt = tokio::runtime::Runtime::new().expect("tokio runtime");
+    let set = |key: &str, value: &str| {
+        rt.block_on(cmd_set_repo_config(
+            a_path.clone(),
+            key.to_string(),
+            value.to_string(),
+        ))
+    };
+    set("pull.rebase", "true").expect("a setting of the panel");
+    assert_eq!(git(&clone_a, &["config", "pull.rebase"]).trim(), "true");
+    for key in [
+        PROVENANCE_TRAILERS_CONFIG_KEY,
+        PROVENANCE_NOTES_SYNC_CONFIG_KEY,
+    ] {
+        for (before, wanted) in [("false", "true"), ("true", "false")] {
+            git(&clone_a, &["config", "--local", key, before]);
+            let refused = format!("{:?}", set(key, wanted).map(|_| ()).unwrap_err());
+            assert!(refused.contains("command.bypass_flag"), "{refused}");
+            assert_eq!(git(&clone_a, &["config", "--get", key]).trim(), before);
+        }
+    }
+}
+
 #[test]
 fn repo_config_validation_and_wl_provenance_config_accept_provenance_keys() {
+    if !manvi_gate::runs_without_manvi(
+        "repo_config_validation_and_wl_provenance_config_accept_provenance_keys",
+    ) {
+        return;
+    }
     let (_tmp, _bare, clone_a, _clone_b) = init_bare_and_two_clones();
     let a_path = clone_a.to_str().unwrap().to_string();
 

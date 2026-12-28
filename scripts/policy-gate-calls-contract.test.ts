@@ -59,7 +59,7 @@ const LIST: Record<string, Row[]> = {
     ["finish_run", "guard_command_allowing", 1, "foreign", "The repository's own CI steps, each declared as allowed."],
   ],
   "cli/provenance.rs": [
-    ["set_config_gated", "guard_argv", 1, "unrouted", "git config of a provenance setting. An agent can run `wl` too, so it is judged as anybody's."],
+    ["set_config_gated", "HostRoute::PersonsOwn", 1, "unrouted", "git config of a provenance setting. An agent can run `wl` too, so it is judged as anybody's, and a refusal says how a person sets it."],
   ],
   "commands/analysis.rs": [
     ["cmd_tuning_apply", "guard", 1, "own", "Every planned tuning line has a HostCommand; this arm is for a line that has none."],
@@ -163,6 +163,9 @@ const LIST: Record<string, Row[]> = {
     ["merge_worktree_pipeline", "HostRoute::Unmarked", 1, "unrouted", "For the command line tool's merge, which has no route by decision."],
     ["merge_worktree_pipeline_verified", "guard_command", 2, "own", "git merge, and git branch -d or -D."],
     ["add_sparse_worktree_zero_copy_optional_branch", "plain_args", 2, "own", "git checkout -q HEAD, and git branch -D when the worktree could not be set up."],
+  ],
+  "engine/worktree_tool.rs": [
+    ["route_for", "HostRoute::PersonsOwn", 4, "unrouted", "A place or a base a caller chose, or the worktree tools off: judged as anyone's is, and a refusal says why."],
   ],
   "engine/worktree_hooks.rs": [
     ["run_repo_hooks", "guard_argv", 1, "foreign", "The commands of the repository's own hooks file."],
@@ -294,7 +297,7 @@ const TOOL = crate("crates/waylode-worktree");
 
 /** The names that take plain words, or stand for having no route. */
 const FORMS =
-  /\b(?:guard_command_naming_rule|guard_command_allowing|guard_command|guard_background|judge_command|judge_marked|check_agent_command_in_scope|check_command_in_scope|command_in_scope|check_command_allowing|check_agent_command_on|check_command_on|check_own_command|(?:harness|policy)::check_command|plain_args|plain_line|HostRoute::(?:Unmarked|default))\b/g;
+  /\b(?:guard_command_naming_rule|guard_command_allowing|guard_command|guard_background|judge_command|judge_marked|check_agent_command_in_scope|check_command_in_scope|command_in_scope|check_command_allowing|check_agent_command_on|check_command_on|check_own_command|(?:harness|policy)::check_command|plain_args|plain_line|HostRoute::(?:Unmarked|PersonsOwn|default))\b/g;
 /** `commands/` has a `guard` for plain words, and a `guard_argv` that is on the app's route. */
 const IN_COMMANDS = /(?<![\w.])guard(?=\s*[(,)])|\bharness::guard_argv\b/g;
 /** Everywhere else `guard_argv` is the harness's, which has no route. */
@@ -469,6 +472,7 @@ fn all(repo: &str) {
     gate(&GateArgv::plain_line(&line))?;
     crate::harness::guard_argv(repo, argv)?;
     land(HostRoute::Unmarked);
+    HostRoute::PersonsOwn(text).guard(repo, argv)?;
     harness::check_command_in_scope(lane, repo, line);
     policy::check_command_on(lane, repo, line, None, &[]);
     crate::harness::check_command(repo, line, None);
@@ -477,6 +481,7 @@ fn all(repo: &str) {
 use crate::harness::guard_command as ask;`;
     expect(calls("engine/sample.rs", text).sort()).toEqual([
       "(import) guard_command",
+      "all HostRoute::PersonsOwn",
       "all HostRoute::Unmarked",
       "all check_command",
       "all check_command_in_scope",

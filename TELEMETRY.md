@@ -23,7 +23,7 @@ This notice explains both what Waylode **never transmits** off your machine and 
 - **Off until you turn it on or ask for it, and not telemetry:** these send nothing to Waylode either. What each sends, and where, is in [PRIVACY.md](PRIVACY.md).
   - **AI review** sends a diff to the model your AI features use, which is Claude if Manvi is set to it. It runs when you press **Review with AI**, or for finished agent runs in a repository where you turned that on.
   - **Pull request review by Manvi** sends a pull request's title, description and changes to the model Manvi is set to (Settings → Agents → Review pull requests with Manvi). It asks before each one.
-  - **Provenance notes sharing** sends Waylode's notes about commits that are already there to the repository's own Git remote, once you turn it on for that repository (`wl provenance config --notes-sync true`).
+  - **Provenance notes sharing** sends Waylode's notes about commits that are already there to the repository's own Git remote, once you turn it on for that repository (`wl provenance config --notes-sync true`, or with Manvi installed `git config --local waylode.provenanceNotesSync true` in your own terminal).
   - **Continuing after a usage limit** sends "Continue from where you left off." to the thread's own agent, which goes on with its provider (Settings → Agents → Continue Manvi threads after a usage limit resets).
   - **CI results for Manvi threads** asks GitHub how CI went on a Manvi thread's branch, through your own `gh` (Settings → Agents → Tell me when CI finishes on a Manvi thread's branch). It needs CI watch to be on.
 
