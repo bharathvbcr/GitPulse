@@ -32,6 +32,8 @@ pub const OP_CHAT_FORGET: &str = "chat.forget";
 pub const OP_SERVE_STATUS: &str = "serve.status";
 /// Ends every run a hosted server holds, waiting a bounded time (`wait_ms`).
 pub const OP_SERVE_STOP_ALL: &str = "serve.stop_all";
+/// Runs a metered, multi-persona read-only pull request review in Manvi.
+pub const OP_WORK_REVIEW_PR: &str = "work.review.pr";
 
 #[derive(Debug, Clone, Serialize)]
 pub struct Request {
@@ -616,4 +618,484 @@ pub struct ScanResult {
     /// Whether per-model capabilities were asked for at all.
     #[serde(default)]
     pub capabilities: bool,
+}
+
+fn deserialize_null_default<'de, D, T>(deserializer: D) -> Result<T, D::Error>
+where
+    T: Default + Deserialize<'de>,
+    D: serde::Deserializer<'de>,
+{
+    Ok(Option::<T>::deserialize(deserializer)?.unwrap_or_default())
+}
+
+/// Budget ceiling and optional ledger metadata for `work.review.pr`.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+pub struct PRReviewBudgetEnvelope {
+    pub max_spend_nano_usd: i64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub envelope_token: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ledger_path: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub run_id: Option<String>,
+}
+
+/// Explicit user consent for remote model egress during `work.review.pr`.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+pub struct PRReviewEgressConsent {
+    pub approved: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub provider: Option<String>,
+}
+
+/// Opt-in auto-fix controls for `work.review.pr`.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+pub struct PRReviewAutoFixParams {
+    pub enabled: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub allow_paths: Option<Vec<String>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub is_fork: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_files: Option<i64>,
+}
+
+/// Pre-computed DevMap slice passed to `work.review.pr`.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+pub struct PRReviewDevMapSlice {
+    pub path: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub affected_tests: Option<Vec<String>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub callers: Option<Vec<String>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub impacted_symbols: Option<Vec<String>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub snippet: Option<String>,
+}
+
+/// Reviewer persona configuration for `work.review.pr`.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+pub struct PRReviewPersona {
+    pub id: String,
+    pub persona: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub inference_tier: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_tokens: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub system_prompt: Option<String>,
+}
+
+/// Rubric reference for `work.review.pr`.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+pub struct PRReviewRubric {
+    pub path: String,
+    pub sha256: String,
+}
+
+/// Wire parameters for `work.review.pr`, matching `PRReviewParams` in
+/// `serve.ops.schema.json`.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+pub struct PRReviewParams {
+    pub checkout_path: String,
+    pub base_sha: String,
+    pub head_sha: String,
+    pub budget_envelope: PRReviewBudgetEnvelope,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub acceptance_criterion_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub auto_fix: Option<PRReviewAutoFixParams>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub coverage_path: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub criterion_sha256: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub devmap_slices: Option<Vec<PRReviewDevMapSlice>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub disable_devcouncil: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub disable_devmap: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub disable_lappi: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub egress_consent: Option<PRReviewEgressConsent>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lappi_mode: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lappi_shadow: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lappi_timeout_ms: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_reviewed_sha: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub personas: Option<Vec<PRReviewPersona>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prior_review: Option<Value>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pull_number: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub refresh_devmap_index: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub repository: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub required_checks: Option<Vec<String>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rubric: Option<PRReviewRubric>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub run_affected_tests: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sarif_inputs: Option<Vec<String>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub subject_hash: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub task_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub title: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub verify_findings: Option<bool>,
+}
+
+/// One anchored inline review finding returned by `work.review.pr`.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+pub struct PRReviewComment {
+    #[serde(default)]
+    pub path: String,
+    #[serde(default)]
+    pub line: i64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub side: Option<String>,
+    #[serde(default)]
+    pub body: String,
+    #[serde(default)]
+    pub severity: String,
+    #[serde(default)]
+    pub persona: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub category: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub confidence: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub quote: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source: Option<String>,
+}
+
+/// One degraded-run warning reported by `work.review.pr`.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+pub struct PRReviewDegraded {
+    #[serde(default)]
+    pub code: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub detail: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reviewer_id: Option<String>,
+}
+
+/// One file omitted from a Manvi PR review diff and why.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+pub struct PRReviewFileOmitted {
+    #[serde(default)]
+    pub path: String,
+    #[serde(default)]
+    pub reason: String,
+}
+
+/// Recommendation verdict for a Manvi PR review.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+pub struct PRReviewVerdict {
+    #[serde(default)]
+    pub recommendation: String,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub decided_by: Vec<String>,
+}
+
+/// Per-persona output allowance entry inside [`PRReviewBudget`].
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+pub struct PRReviewReviewerOutput {
+    #[serde(default)]
+    pub persona_id: String,
+    #[serde(default)]
+    pub max_tokens: i64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lowered_for_budget: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub requested: Option<bool>,
+}
+
+/// Metered spend and token usage for a `work.review.pr` run.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+pub struct PRReviewBudget {
+    #[serde(default)]
+    pub ceiling_nano_usd: i64,
+    #[serde(default)]
+    pub settled_nano_usd: i64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub retained_nano_usd: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub review_nano_usd: Option<i64>,
+    #[serde(default)]
+    pub input_tokens: i64,
+    #[serde(default)]
+    pub output_tokens: i64,
+    #[serde(default)]
+    pub settled_calls: i64,
+    #[serde(default)]
+    pub inference_tier: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub duration_ms: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub unpriced: Option<bool>,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub reviewer_output: Vec<PRReviewReviewerOutput>,
+}
+
+/// Signed attestation metadata emitted by `work.review.pr`.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+pub struct PRReviewAttestation {
+    #[serde(default)]
+    pub schema: String,
+    #[serde(default)]
+    pub key_id: String,
+    #[serde(default)]
+    pub signature: String,
+    #[serde(default)]
+    pub record_signature: String,
+    #[serde(default)]
+    pub subject_hash: String,
+    #[serde(default)]
+    pub base_sha: String,
+    #[serde(default)]
+    pub head_sha: String,
+    #[serde(default)]
+    pub merge_base_sha: String,
+    #[serde(default)]
+    pub incremental_from_sha: String,
+    #[serde(default)]
+    pub acceptance_criterion_id: String,
+    #[serde(default)]
+    pub criterion_sha256: String,
+    #[serde(default)]
+    pub pr_gate_outcome: String,
+    #[serde(default)]
+    pub pr_gate_sha256: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub redaction: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub review_kind: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub repository: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pull_number: Option<u64>,
+    #[serde(default)]
+    pub verdict: PRReviewVerdict,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub degraded: Vec<PRReviewDegraded>,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub files_omitted: Vec<PRReviewFileOmitted>,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub files_skipped: Vec<String>,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub unanchored_findings: Vec<String>,
+    #[serde(default)]
+    pub findings_over_cap: i64,
+    #[serde(default)]
+    pub reviewers_at_cap: i64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lappi_first_pass_status: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lappi_first_pass_sha256: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub learnings_path: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub learnings_sha256: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub carried_findings: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub chain_depth: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prior_record_signature: Option<String>,
+}
+
+/// Wire result returned by `work.review.pr`, matching `PRReviewResult` in
+/// `serve.ops.schema.json`.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+pub struct PRReviewResult {
+    #[serde(default)]
+    pub ok: bool,
+    #[serde(default)]
+    pub summary: String,
+    #[serde(default)]
+    pub reviewed_head_sha: String,
+    #[serde(default)]
+    pub budget: PRReviewBudget,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub comments: Vec<PRReviewComment>,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub unanchored_findings: Vec<String>,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub degraded: Vec<PRReviewDegraded>,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub files_omitted: Vec<PRReviewFileOmitted>,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub files_reviewed: Vec<String>,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub files_skipped: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub redaction: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub attestation: Option<PRReviewAttestation>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub verdict: Option<PRReviewVerdict>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub duration_ms: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub findings_over_cap: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reviewers_at_cap: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub review_kind: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub incremental_from_sha: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub signing_public_key: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub store_review_id: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub review_record: Option<Value>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pr_gate: Option<Value>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lappi_first_pass: Option<Value>,
+}
+
+#[cfg(test)]
+mod pr_review_tests {
+    use super::*;
+
+    #[test]
+    fn pr_review_params_serializes_lappi_mode_egress_consent_and_budget_envelope() {
+        let params = PRReviewParams {
+            checkout_path: "/tmp/repo".into(),
+            base_sha: "abc1234".into(),
+            head_sha: "def5678".into(),
+            budget_envelope: PRReviewBudgetEnvelope {
+                max_spend_nano_usd: 500_000_000,
+                ..Default::default()
+            },
+            egress_consent: Some(PRReviewEgressConsent {
+                approved: true,
+                provider: Some("aws_bedrock".into()),
+            }),
+            lappi_mode: Some("shadow".into()),
+            pull_number: Some(42),
+            repository: Some("acme/app".into()),
+            ..Default::default()
+        };
+        let value = serde_json::to_value(&params).expect("PRReviewParams serializes");
+        assert_eq!(value["checkout_path"], "/tmp/repo");
+        assert_eq!(value["base_sha"], "abc1234");
+        assert_eq!(value["head_sha"], "def5678");
+        assert_eq!(value["lappi_mode"], "shadow");
+        assert_eq!(value["egress_consent"]["approved"], true);
+        assert_eq!(value["egress_consent"]["provider"], "aws_bedrock");
+        assert_eq!(value["budget_envelope"]["max_spend_nano_usd"], 500_000_000);
+        assert!(value.get("auto_fix").is_none());
+    }
+
+    #[test]
+    fn pr_review_result_deserializes_findings_banners_and_null_arrays() {
+        let payload = serde_json::json!({
+            "ok": true,
+            "summary": "Found one security issue.",
+            "reviewed_head_sha": "def5678",
+            "redaction": "dcredact",
+            "budget": {
+                "ceiling_nano_usd": 500_000_000,
+                "settled_nano_usd": 12_500_000,
+                "input_tokens": 1200,
+                "output_tokens": 340,
+                "settled_calls": 2,
+                "inference_tier": "flex",
+                "reviewer_output": null
+            },
+            "comments": [{
+                "path": "src/auth.rs",
+                "line": 42,
+                "side": "RIGHT",
+                "body": "Missing signature check.",
+                "severity": "high",
+                "persona": "security"
+            }],
+            "unanchored_findings": ["PR description omits rollback plan"],
+            "degraded": [{
+                "code": "response_format_dropped",
+                "reviewer_id": "correctness",
+                "detail": "fell back to plain text"
+            }],
+            "files_omitted": [{
+                "path": "Cargo.lock",
+                "reason": "lockfile"
+            }],
+            "files_reviewed": null,
+            "files_skipped": null,
+            "verdict": {
+                "recommendation": "changes_required",
+                "decided_by": ["security"]
+            },
+            "attestation": {
+                "schema": "manvi.pr_review.v1",
+                "key_id": "ed25519:abc",
+                "signature": "sig123",
+                "record_signature": "rec123",
+                "subject_hash": "sub123",
+                "base_sha": "abc1234",
+                "head_sha": "def5678",
+                "merge_base_sha": "abc1234",
+                "incremental_from_sha": "",
+                "acceptance_criterion_id": "pr-multi-persona-review",
+                "criterion_sha256": "deadbeef",
+                "pr_gate_outcome": "pass",
+                "pr_gate_sha256": "cafebabe",
+                "redaction": "dcredact",
+                "verdict": {
+                    "recommendation": "changes_required",
+                    "decided_by": ["security"]
+                },
+                "files_omitted": null,
+                "files_skipped": null,
+                "unanchored_findings": null,
+                "findings_over_cap": 0,
+                "reviewers_at_cap": 0
+            }
+        });
+        let result: PRReviewResult =
+            serde_json::from_value(payload).expect("PRReviewResult parses");
+        assert!(result.ok);
+        assert_eq!(result.redaction.as_deref(), Some("dcredact"));
+        assert_eq!(result.comments.len(), 1);
+        assert_eq!(result.comments[0].path, "src/auth.rs");
+        assert_eq!(result.comments[0].line, 42);
+        assert_eq!(
+            result.unanchored_findings,
+            vec!["PR description omits rollback plan"]
+        );
+        assert_eq!(result.degraded.len(), 1);
+        assert_eq!(result.degraded[0].code, "response_format_dropped");
+        assert_eq!(result.files_omitted.len(), 1);
+        assert_eq!(result.files_omitted[0].reason, "lockfile");
+        assert!(result.files_reviewed.is_empty());
+        assert_eq!(
+            result.verdict.as_ref().map(|v| v.recommendation.as_str()),
+            Some("changes_required")
+        );
+        assert_eq!(
+            result.attestation.as_ref().map(|a| a.key_id.as_str()),
+            Some("ed25519:abc")
+        );
+    }
 }

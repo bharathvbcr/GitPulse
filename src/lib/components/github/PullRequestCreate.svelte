@@ -25,6 +25,7 @@
     triageRiskTone,
     type PrTriageReport,
   } from "../../stores/lappiStore";
+  import ManviPrReviewPanel from "./ManviPrReviewPanel.svelte";
   import {
     composerDraftStore,
     confirmDiscardDraft,
@@ -414,6 +415,15 @@
           {/if}
         {/if}
       </div>
+      <ManviPrReviewPanel
+        repoPath={repoPath}
+        baseRef={base.trim()}
+        headRef={headBranch}
+        repository={repository}
+        title={title}
+        description={body}
+        disabled={busy}
+      />
     {/if}
     <div class="flex flex-wrap items-center gap-3">
       <label class="flex items-center gap-1.5 text-meta text-textMuted"><Checkbox ariaLabel="Draft" checked={draft} disabled={busy} onchange={(next) => (draft = next)} /> draft</label>

@@ -20,6 +20,12 @@
   import { detectLanguageFromPath, tokenClass, type SupportedLanguage } from "../files/syntaxHighlight";
   import type { AddReviewCommentInput, ReviewComment, ReviewCommentSide } from "../diff/reviewComments";
   import type { PullRequestReviewThread } from "../github/types";
+  import {
+    manviFindingKey,
+    manviSeverityTone,
+    manviSideToReviewSide,
+    type PRReviewComment,
+  } from "../github/manviReview";
   import Checkbox from "./Checkbox.svelte";
   import ReviewThreadCard from "./github/ReviewThreadCard.svelte";
   import {
@@ -62,6 +68,13 @@
     sendingThread?: boolean;
     /** The checkout the threads' `#12` references belong to. */
     threadsRepoPath?: string;
+    /** Inline Manvi PR review findings anchored by path, line, and side. */
+    manviFindings?: readonly PRReviewComment[];
+    /** Keys of dismissed Manvi findings (via `manviFindingKey`). */
+    dismissedFindingKeys?: ReadonlySet<string>;
+    onDismissFinding?: (key: string) => void;
+    onCopyFinding?: (finding: PRReviewComment) => void;
+    onPromoteFinding?: (finding: PRReviewComment) => void;
   }
 
   let {
@@ -89,6 +102,11 @@
     onSendThread,
     sendingThread = false,
     threadsRepoPath,
+    manviFindings = [],
+    dismissedFindingKeys,
+    onDismissFinding,
+    onCopyFinding,
+    onPromoteFinding,
   }: Props = $props();
 
   interface DraftAnchor {
@@ -194,6 +212,42 @@
     return comments.filter(
       (c) => c.filePath === filePath && c.side === side && lineNumber >= c.startLine && lineNumber <= c.endLine,
     );
+  }
+
+  let severityFilter = $state("all");
+  let personaFilter = $state("all");
+
+  const findingPersonas = $derived.by(() => {
+    const unique = new Set<string>();
+    for (const f of manviFindings) {
+      if (f.persona) unique.add(f.persona);
+    }
+    return [...unique].sort();
+  });
+
+  const visibleFindings = $derived.by(() =>
+    manviFindings.filter((f) => {
+      if (dismissedFindingKeys?.has(manviFindingKey(f))) return false;
+      if (severityFilter !== "all" && f.severity.toLowerCase() !== severityFilter) return false;
+      if (personaFilter !== "all" && f.persona !== personaFilter) return false;
+      return true;
+    }),
+  );
+
+  function findingsForLine(
+    filePath: string,
+    lineNumber: number,
+    side: ReviewCommentSide,
+  ): PRReviewComment[] {
+    return visibleFindings.filter((f) => {
+      if (f.path !== filePath || f.line !== lineNumber) return false;
+      const targetSide = manviSideToReviewSide(f.side);
+      return targetSide === side || (side === "ctx" && targetSide === "new");
+    });
+  }
+
+  function fileFindingCount(filePath: string): number {
+    return visibleFindings.filter((f) => f.path === filePath).length;
   }
 
   // Derived so a change to any other preference does not tokenize every line again.
@@ -447,6 +501,48 @@
       {/if}
     </div>
 
+    {#if manviFindings.length > 0}
+      <div
+        class="flex flex-wrap items-center gap-2 rounded border border-warn/35 bg-warn/5 px-2.5 py-1.5 text-micro text-textMuted"
+        data-testid="unified-manvi-filters"
+      >
+        <span class="font-medium text-textPrimary">
+          Manvi findings ({visibleFindings.length}/{manviFindings.length})
+        </span>
+        <label class="flex items-center gap-1">
+          <span>Severity</span>
+          <select
+            class="gp-select text-micro!"
+            data-size="sm"
+            aria-label="Filter Manvi findings by severity"
+            data-testid="unified-manvi-severity-filter"
+            bind:value={severityFilter}
+          >
+            <option value="all">all</option>
+            <option value="critical">critical</option>
+            <option value="high">high</option>
+            <option value="medium">medium</option>
+            <option value="low">low</option>
+          </select>
+        </label>
+        <label class="flex items-center gap-1">
+          <span>Persona</span>
+          <select
+            class="gp-select text-micro!"
+            data-size="sm"
+            aria-label="Filter Manvi findings by persona"
+            data-testid="unified-manvi-persona-filter"
+            bind:value={personaFilter}
+          >
+            <option value="all">all</option>
+            {#each findingPersonas as persona (persona)}
+              <option value={persona}>{persona}</option>
+            {/each}
+          </select>
+        </label>
+      </div>
+    {/if}
+
     {#if files.length > 4}
       <div class="flex items-center gap-1.5 rounded border border-border/65 bg-background px-2 py-1">
         <Filter size={11} class="shrink-0 text-textMuted" />
@@ -496,6 +592,11 @@
               {#if fileCommentCount(file.path) > 0}
                 <span class="gp-chip" data-tone="accent" data-testid="unified-file-comment-count">
                   {fileCommentCount(file.path)} note{fileCommentCount(file.path) === 1 ? "" : "s"}
+                </span>
+              {/if}
+              {#if fileFindingCount(file.path) > 0}
+                <span class="gp-chip" data-tone="warn" data-testid="unified-file-manvi-count">
+                  {fileFindingCount(file.path)} finding{fileFindingCount(file.path) === 1 ? "" : "s"}
                 </span>
               {/if}
               {#if file.status !== "modified"}
@@ -572,6 +673,7 @@
                       {@const lineNum = side === "old" ? (line.oldLine ?? 0) : (line.newLine ?? line.oldLine ?? 0)}
                       {@const rowKey = `${key}:${hunkIdx}:${lineIdx}`}
                       {@const lineComments = lineNum > 0 ? commentsForLine(file.path, lineNum, side) : []}
+                      {@const lineFindings = lineNum > 0 ? findingsForLine(file.path, lineNum, side) : []}
                       <div
                         class="group flex items-stretch whitespace-pre {line.kind === 'add'
                           ? 'bg-ok/10 text-textPrimary'
@@ -607,6 +709,54 @@
                       </div>
                       {#each threadsForLine(file.path, line) as thread (thread.id)}
                         {@render threadCard(thread, false)}
+                      {/each}
+                      {#each lineFindings as finding (manviFindingKey(finding))}
+                        {@const fKey = manviFindingKey(finding)}
+                        <div
+                          class="mx-4 my-1 flex flex-col gap-1 rounded border border-warn/35 bg-warn/10 px-2.5 py-1.5 font-sans text-micro text-textPrimary"
+                          data-testid="unified-manvi-finding"
+                        >
+                          <div class="flex flex-wrap items-center justify-between gap-2">
+                            <span class="flex flex-wrap items-center gap-1.5">
+                              <span class="gp-chip" data-tone={manviSeverityTone(finding.severity)}>{finding.severity}</span>
+                              <span class="gp-chip" data-tone="neutral">Manvi · {finding.persona}</span>
+                              <span class="font-mono text-textMuted">{finding.path}:{finding.line}</span>
+                            </span>
+                            <span class="flex items-center gap-1 shrink-0">
+                              {#if onCopyFinding}
+                                <button
+                                  type="button"
+                                  class="gp-btn"
+                                  data-size="sm"
+                                  data-variant="ghost"
+                                  data-testid="unified-manvi-copy"
+                                  onclick={() => onCopyFinding?.(finding)}
+                                >Copy</button>
+                              {/if}
+                              {#if onPromoteFinding}
+                                <button
+                                  type="button"
+                                  class="gp-btn"
+                                  data-size="sm"
+                                  data-variant="ghost"
+                                  data-testid="unified-manvi-promote"
+                                  onclick={() => onPromoteFinding?.(finding)}
+                                >Draft comment</button>
+                              {/if}
+                              {#if onDismissFinding}
+                                <button
+                                  type="button"
+                                  class="gp-btn"
+                                  data-size="sm"
+                                  data-variant="ghost"
+                                  data-testid="unified-manvi-dismiss"
+                                  onclick={() => onDismissFinding?.(fKey)}
+                                >Dismiss</button>
+                              {/if}
+                            </span>
+                          </div>
+                          <p class="whitespace-pre-wrap break-words">{finding.body}</p>
+                        </div>
                       {/each}
                       {#each lineComments as c (c.id)}
                         <div class="mx-4 my-1 flex items-start justify-between gap-2 rounded border border-accent/35 bg-accent/10 px-2.5 py-1.5 font-sans text-micro text-textPrimary" data-testid="unified-inline-comment">

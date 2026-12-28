@@ -1220,6 +1220,7 @@ pub fn run_with_extension<E: core_extension::DesktopExtensionHook>(extension: &E
             cmd_github_pr_check_logs,
             cmd_github_run_failed_jobs,
             cmd_github_pr_preflight,
+            cmd_manvi_pr_review,
             cmd_github_pr_order,
             cmd_github_pr_sync_refs,
             cmd_github_pr_cluster,

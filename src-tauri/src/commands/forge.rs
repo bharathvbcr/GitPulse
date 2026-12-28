@@ -359,6 +359,84 @@ pub async fn cmd_github_pr_preflight(
     .await
 }
 
+/// Runs Manvi's read-only AI pull request review (`work.review.pr`) through
+/// the profile worker. Validates the repository checkout path, resolves git
+/// refs to commit SHAs when branch names are passed, and enforces explicit
+/// egress consent before remote model calls.
+#[tauri::command(async)]
+pub async fn cmd_manvi_pr_review(
+    repo_path: String,
+    mut params: crate::harness::protocol::PRReviewParams,
+    workbench: State<'_, crate::workbench::WorkbenchState>,
+) -> Result<crate::harness::protocol::PRReviewResult, IpcError> {
+    let workbench = workbench.inner().clone();
+    off_thread(move || {
+        let trimmed_repo = repo_path.trim();
+        if trimmed_repo.is_empty() {
+            return Err(CommandError::plain(
+                "Repository path is required to run Manvi PR review.",
+            ));
+        }
+        let repo = gix::discover(trimmed_repo).map_err(|error| {
+            CommandError::plain(format!(
+                "Could not open git repository at '{trimmed_repo}': {error}"
+            ))
+        })?;
+        let workdir = repo.workdir().ok_or_else(|| {
+            CommandError::plain("Manvi PR review requires a non-bare repository checkout.")
+        })?;
+        let canonical_root = std::fs::canonicalize(workdir)
+            .unwrap_or_else(|_| workdir.to_path_buf())
+            .to_string_lossy()
+            .into_owned();
+        params.checkout_path = canonical_root;
+
+        let base_ref = params.base_sha.trim();
+        let head_ref = params.head_sha.trim();
+        if base_ref.is_empty() || head_ref.is_empty() {
+            return Err(CommandError::plain(
+                "Both base_sha and head_sha are required to run Manvi PR review.",
+            ));
+        }
+        let resolve_ref = |spec: &str| -> String {
+            if spec == "HEAD" {
+                if let Ok(id) = repo.head_id() {
+                    return id.to_string();
+                }
+            }
+            if let Ok(mut reference) = repo.find_reference(spec) {
+                if let Ok(id) = reference.peel_to_id() {
+                    return id.to_string();
+                }
+            }
+            spec.to_string()
+        };
+        params.base_sha = resolve_ref(base_ref);
+        params.head_sha = resolve_ref(head_ref);
+
+        let local_only = params.lappi_mode.as_deref() == Some("local-only");
+        let egress_approved = params
+            .egress_consent
+            .as_ref()
+            .is_some_and(|consent| consent.approved);
+        if !local_only && !egress_approved {
+            return Err(CommandError::plain(
+                "Explicit egress consent is required before running a remote Manvi PR review.",
+            ));
+        }
+        if params.budget_envelope.max_spend_nano_usd <= 0 {
+            return Err(CommandError::plain(
+                "A positive budget ceiling is required to run Manvi PR review.",
+            ));
+        }
+
+        workbench
+            .call_pr_review(&params)
+            .map_err(|error| CommandError::plain(format!("{}: {}", error.code, error.message)))
+    })
+    .await
+}
+
 /// Cross-PR conflict detection and DevMap topological merge ordering across
 /// open pull requests. Uses per-call staging refs and quarantined `merge-tree`.
 #[tauri::command(async)]

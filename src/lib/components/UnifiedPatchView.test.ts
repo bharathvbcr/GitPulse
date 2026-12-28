@@ -123,4 +123,71 @@ describe("UnifiedPatchView", () => {
     expect(body).toContain('aria-label="Comment on cut.ts:7"');
     expect(body).not.toContain("No line hunks");
   });
+
+  it("renders inline Manvi findings on matching diff lines with filters and actions, distinct from draft comments", () => {
+    const patch = [
+      "diff --git a/src/auth.ts b/src/auth.ts",
+      "--- a/src/auth.ts",
+      "+++ b/src/auth.ts",
+      "@@ -10,2 +10,3 @@",
+      " export function verify(sig: string) {",
+      "-  return sig.length > 0;",
+      "+  const ok = sig.length > 0;",
+      "+  return ok;",
+    ].join("\n");
+    const findings = [
+      {
+        path: "src/auth.ts",
+        line: 11,
+        side: "RIGHT",
+        body: "Use constant-time comparison for signatures.",
+        severity: "high",
+        persona: "security",
+      },
+      {
+        path: "src/auth.ts",
+        line: 11,
+        side: "LEFT",
+        body: "Removed check was too weak.",
+        severity: "medium",
+        persona: "correctness",
+      },
+    ];
+    const body = render(UnifiedPatchView, {
+      props: {
+        patch,
+        manviFindings: findings,
+        onDismissFinding: () => {},
+        onCopyFinding: () => {},
+        onPromoteFinding: () => {},
+      },
+    }).body;
+
+    expect(body).toContain('data-testid="unified-manvi-filters"');
+    expect(body).toContain('data-testid="unified-manvi-severity-filter"');
+    expect(body).toContain('data-testid="unified-manvi-persona-filter"');
+    expect(body).toContain('data-testid="unified-file-manvi-count"');
+    expect(body.match(/data-testid="unified-manvi-finding"/g)).toHaveLength(2);
+    expect(body).toContain("Use constant-time comparison for signatures.");
+    expect(body).toContain("Removed check was too weak.");
+    expect(body).toContain("Manvi · security");
+    expect(body).toContain("Draft comment");
+    expect(body).toContain("Dismiss");
+    expect(body).toContain("Copy");
+    // Visually distinct from user-authored ReviewComment drafts
+    expect(body).not.toContain('data-testid="unified-inline-comment"');
+
+    // Dismissed findings are hidden
+    const dismissedKey =
+      "src/auth.ts:11:RIGHT:security:high:Use constant-time comparison for signatures.";
+    const afterDismiss = render(UnifiedPatchView, {
+      props: {
+        patch,
+        manviFindings: findings,
+        dismissedFindingKeys: new Set([dismissedKey]),
+      },
+    }).body;
+    expect(afterDismiss.match(/data-testid="unified-manvi-finding"/g)).toHaveLength(1);
+    expect(afterDismiss).not.toContain("Use constant-time comparison for signatures.");
+  });
 });

@@ -1348,6 +1348,27 @@ impl WorkbenchState {
         self.call_worker(worker, method, params)
     }
 
+    /// Runs Manvi's metered, read-only pull request review (`work.review.pr`)
+    /// on the profile worker and decodes the typed [`PRReviewResult`].
+    pub(crate) fn call_pr_review(
+        &self,
+        params: &crate::harness::protocol::PRReviewParams,
+    ) -> Result<crate::harness::protocol::PRReviewResult, WorkbenchError> {
+        let payload = serde_json::to_value(params).map_err(|error| {
+            WorkbenchError::new(
+                "invalid_input",
+                format!("Could not encode Manvi PR review request: {error}"),
+            )
+        })?;
+        let raw = self.worker_call_current(crate::harness::protocol::OP_WORK_REVIEW_PR, payload)?;
+        serde_json::from_value(raw).map_err(|error| {
+            WorkbenchError::new(
+                "protocol_error",
+                format!("Could not decode Manvi PR review result: {error}"),
+            )
+        })
+    }
+
     fn current_worker(
         &self,
     ) -> Result<Arc<crate::harness::sidecar::ProfileConnection>, WorkbenchError> {

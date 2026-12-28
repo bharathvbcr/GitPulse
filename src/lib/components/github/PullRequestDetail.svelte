@@ -102,6 +102,12 @@
   import PullRequestBody from "./PullRequestBody.svelte";
   import PullRequestByline from "./PullRequestByline.svelte";
   import ReviewThreadCard from "./ReviewThreadCard.svelte";
+  import ManviPrReviewPanel from "./ManviPrReviewPanel.svelte";
+  import {
+    findingToDraftComment,
+    type PRReviewComment,
+    type PRReviewResult,
+  } from "../../github/manviReview";
   import { onDestroy, tick, untrack } from "svelte";
   import { SvelteSet } from "svelte/reactivity";
   import { crossfade } from "svelte/transition";
@@ -785,6 +791,27 @@
   let triageLoading = $state(false);
   let triageError = $state<string | null>(null);
   let triageGuard: AsyncGuard | null = null;
+
+  let manviReview = $state<PRReviewResult | null>(null);
+  let dismissedManviFindings = new SvelteSet<string>();
+
+  function handleManviResult(next: PRReviewResult) {
+    manviReview = next;
+    dismissedManviFindings.clear();
+  }
+
+  function copyManviFinding(finding: PRReviewComment) {
+    const text = `[Manvi · ${finding.persona} · ${finding.severity}] ${finding.path}:${finding.line}\n${finding.body}`;
+    if (typeof navigator !== "undefined" && navigator.clipboard?.writeText) {
+      void navigator.clipboard.writeText(text);
+    }
+    toastStore.info("Copied Manvi finding to clipboard.");
+  }
+
+  function promoteManviFinding(finding: PRReviewComment) {
+    addPrComment(findingToDraftComment(finding));
+    toastStore.info("Added Manvi finding as a local draft review comment.");
+  }
 
   async function refreshTriage() {
     if (!detail) return;
@@ -1993,6 +2020,11 @@
           changedSinceViewed={viewedFiles?.changed}
           onToggleViewed={(path, viewed) => viewedSync?.toggle(path, viewed)}
           onSendThread={sendThreadToAgent}
+          manviFindings={manviReview?.comments ?? []}
+          dismissedFindingKeys={dismissedManviFindings}
+          onDismissFinding={(key) => dismissedManviFindings.add(key)}
+          onCopyFinding={copyManviFinding}
+          onPromoteFinding={patchHead === "other" || diffLoading ? undefined : promoteManviFinding}
           sendingThread={sendingThread}
           threadsRepoPath={repoPath}
         />
@@ -2243,6 +2275,25 @@
         </p>
       {/if}
     </div>
+
+    <ManviPrReviewPanel
+      repoPath={repoPath}
+      baseRef={detail.base_ref}
+      headRef={detail.head_oid}
+      pullNumber={number}
+      repository={slug}
+      title={detail.title}
+      description={detail.body}
+      disabled={busy || locked}
+      result={manviReview}
+      onResult={handleManviResult}
+      onCopyText={(text) => {
+        if (typeof navigator !== "undefined" && navigator.clipboard?.writeText) {
+          void navigator.clipboard.writeText(text);
+        }
+        toastStore.info("Copied unanchored finding to clipboard.");
+      }}
+    />
 
     {#if open}
       <div class="space-y-1.5">
