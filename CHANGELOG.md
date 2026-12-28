@@ -509,7 +509,7 @@ released version needs a heading of the form `## [x.y.z] - YYYY-MM-DD` (or
 - **Landing several branches keeps a worktree that somebody works in by then.** It was
   only looked at before the landing in the app, and only for agents through MCP.
 - **The DevMap store moves one way to schema 48.** Waylode now reads and expects
-  the DevMap at DevCouncil `da38ade3`. A repository's index is rebuilt once. The
+  the DevMap at DevCouncil `0f40db7d`. A repository's index is rebuilt once. The
   reader floor stays 30, so an earlier Waylode still reads the new index, but an
   earlier `devmap` refuses to write it: update a separately installed `devmap`
   with the app. Manvi moves to the version that expects the same DevMap.
