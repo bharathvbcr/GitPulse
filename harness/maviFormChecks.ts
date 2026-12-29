@@ -47,6 +47,8 @@ export async function maviFormChecks(page: {
       case "cmd_mavi_send": sends.push(args); return 1;
       case "cmd_mavi_ssh_probe": return { kind: "ok", message: "Ready.", root: "/home/me/app", millis: 1 };
       case "cmd_runner_list": return savedHosts;
+      case "cmd_runner_add": return { id: `r-${args.alias}`, label: String(args.alias), alias: args.alias, container: false };
+      case "cmd_runner_probe": throw new Error("the host refused the sign-in");
       case "cmd_runner_approval_list": return {
         approvals: savedHosts.map((r) => ({ id: `a-${r.id}`, runner_id: r.id, use_mac_signin: true })),
         ended: [], refused: 0, truncated: false, mac_signin_token_saved: true,
@@ -316,6 +318,12 @@ export async function maviFormChecks(page: {
   check("and then takes the host's key", () => Boolean(part("mavi-ssh-hostkey-recovery")));
   await change(hostBox(), "other");
   check("another host is asked about again", () => !part("mavi-ssh-hostkey-recovery"));
+  part("mavi-ssh-save-host")!.click();
+  await settle();
+  [...part("mavi-ssh-hostkey-recovery")!.querySelectorAll("button")].find((b) => b.textContent?.includes("Save host"))!.click();
+  for (let i = 0; i < 50 && !stage.textContent!.includes("the host refused the sign-in"); i++) await settle();
+  check("a host saved before its check failed is not offered to be saved again", () =>
+    stage.textContent!.includes("the host refused the sign-in") && !part("mavi-ssh-hostkey-recovery") && !part("mavi-ssh-save-host"));
   await unmount(form);
 
   composerDraftStore.clear();
