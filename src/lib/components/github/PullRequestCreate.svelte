@@ -125,6 +125,7 @@
   let fillingCommits = $state(false);
   let generatingAi = $state(false);
   let draftNotice = $state<string | null>(null);
+  const LATE_DRAFT_NOTICE = "The branch or the text changed while this was being drafted, so the draft was not used.";
 
   const headListId = "pr-create-head-branches";
   const baseListId = "pr-create-base-branches";
@@ -205,11 +206,28 @@
     });
   }
 
+  /**
+   * What a draft is asked for: the branches, and the text it would replace.
+   * The answer to a request belongs to this form only while the returned
+   * check still holds. A template that loaded meanwhile is nobody's edit.
+   */
+  function captureDraftRequest(): () => boolean {
+    const asked = { key: draftKey, head: effectiveHead, base: base.trim(), title, body, edited: userEditedBody };
+    return () =>
+      asked.key === draftKey &&
+      asked.head === effectiveHead &&
+      asked.base === base.trim() &&
+      asked.title === title &&
+      asked.edited === userEditedBody &&
+      (asked.body === body || (!userEditedBody && asked.body.trim() === ""));
+  }
+
   async function fillFromCommits() {
     const targetHead = effectiveHead;
     const targetBase = base.trim();
     if (!targetHead || !targetBase || targetHead === targetBase || fillingCommits || generatingAi || busy) return;
-    if (!(await confirmOverwriteDraft("Fill from commits"))) return;
+    const stillAsked = captureDraftRequest();
+    if (!(await confirmOverwriteDraft("Fill from commits")) || !stillAsked()) return;
     fillingCommits = true;
     draftNotice = null;
     error = null;
@@ -219,11 +237,16 @@
         base: targetBase,
         head: targetHead,
       });
+      if (!stillAsked()) {
+        draftNotice = LATE_DRAFT_NOTICE;
+        return;
+      }
       title = suggestion.title;
       body = suggestion.body;
       userEditedBody = true;
       draftNotice = `Filled from ${suggestion.commit_count} local commit${suggestion.commit_count === 1 ? "" : "s"}.`;
     } catch (err) {
+      if (!stillAsked()) return;
       const copy = describeFailure({ verb: "fill", object: "from local commits" }, err);
       error = copy.detail ? `${copy.headline} ${copy.detail}` : copy.headline;
     } finally {
@@ -235,7 +258,8 @@
     const targetHead = effectiveHead;
     const targetBase = base.trim();
     if (!targetHead || !targetBase || targetHead === targetBase || generatingAi || fillingCommits || busy) return;
-    if (!(await confirmOverwriteDraft("Generate with AI"))) return;
+    const stillAsked = captureDraftRequest();
+    if (!(await confirmOverwriteDraft("Generate with AI")) || !stillAsked()) return;
     generatingAi = true;
     draftNotice = null;
     error = null;
@@ -247,6 +271,10 @@
         baseUrl: null,
         model: null,
       });
+      if (!stillAsked()) {
+        draftNotice = LATE_DRAFT_NOTICE;
+        return;
+      }
       title = suggestion.title;
       body = suggestion.body;
       userEditedBody = true;
@@ -256,6 +284,7 @@
         draftNotice = `Draft generated with ${suggestion.provider} from ${suggestion.commit_count} commit${suggestion.commit_count === 1 ? "" : "s"}.`;
       }
     } catch (err) {
+      if (!stillAsked()) return;
       const copy = describeFailure({ verb: "generate", object: "pull request draft with AI" }, err);
       error = copy.detail ? `${copy.headline} ${copy.detail}` : copy.headline;
     } finally {

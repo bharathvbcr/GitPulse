@@ -946,6 +946,8 @@ released version needs a heading of the form `## [x.y.z] - YYYY-MM-DD` (or
   no longer deleted when you select those lines again.
 - **Enter in the pull request list.** Pressing Enter on a button or link of an open pull
   request runs it. It no longer closes the pull request instead.
+- **Drafting a pull request.** A title and description drafted from commits or by AI are
+  not filled in if you changed the branch or the text while they were being written.
 - **Drafts set to Manvi.** A new-thread draft set to Manvi no longer switches to another
   agent when you reopen it while the app is running.
 - **Changing the Claude key.** It no longer marks a kept server on a local model for
