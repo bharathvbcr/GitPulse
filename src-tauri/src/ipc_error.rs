@@ -115,12 +115,16 @@ pub enum IpcErrorKind {
     /// A worktree was kept because the repository's `pre_remove` hook failed.
     /// The Worktrees panel offers to remove it anyway, which only force does.
     PreRemoveHookFailed,
+    /// An agent launch was refused by the host load governor under memory or
+    /// host pressure (`sysload::REFUSAL_CODE`). The frontend offers Retry and
+    /// a human-only "Admit anyway" backed by the native confirmation dialog.
+    HostPressure,
 }
 
 impl IpcErrorKind {
     /// Every kind, in wire spelling order. The round-trip tests walk this so a
     /// new kind cannot be added without being serialised and read back.
-    pub const ALL: [Self; 17] = [
+    pub const ALL: [Self; 18] = [
         Self::Unclassified,
         Self::DeferredUnderLoad,
         Self::RepositoryTrustRequired,
@@ -138,6 +142,7 @@ impl IpcErrorKind {
         Self::RemoteCancelled,
         Self::NotAGitRepository,
         Self::PreRemoveHookFailed,
+        Self::HostPressure,
     ];
 }
 
@@ -247,6 +252,11 @@ impl CommandError {
     /// The text a person reads.
     pub fn message(&self) -> &str {
         &self.message
+    }
+
+    /// The structured detail of a typed error.
+    pub(crate) fn detail(&self) -> Option<&serde_json::Value> {
+        self.origin.as_ref().and_then(|(_, detail)| detail.as_ref())
     }
 
     /// The text alone, for a caller outside any command (a log line, an MCP

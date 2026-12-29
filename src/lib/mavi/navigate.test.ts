@@ -14,7 +14,7 @@ vi.mock("./store.svelte", () => ({ maviStore: { requestCompose: vi.fn(), placeIn
 beforeEach(() => { vi.clearAllMocks(); });
 
 describe("composeMaviThread", () => {
-  it("shows the Mavi page of the repository and seeds the new-thread form", () => {
+  it("shows the Manvi page of the repository and seeds the new-thread form", () => {
     composeMaviThread("@src/a.ts ", { newWorktree: true });
     expect(interfaceStore.setGlobalSurface).toHaveBeenCalledWith("repository");
     expect(repoStore.setActiveTab).toHaveBeenCalledWith("mavi");

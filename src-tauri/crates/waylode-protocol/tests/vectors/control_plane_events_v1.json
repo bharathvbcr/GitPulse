@@ -40,6 +40,7 @@
         "generated_at_ms": 1800000005000,
         "host_epoch": 9,
         "host_id": "dev_host_01",
+        "mavi_chat_enabled": true,
         "open_approvals": [
           {
             "channel": "presence_gated_hook",
@@ -417,6 +418,252 @@
         "type": "pong"
       },
       "name": "pong"
+    },
+    {
+      "direction": "phone_to_host",
+      "event": {
+        "request_id": "mavi_list_1",
+        "type": "mavi_list_req"
+      },
+      "name": "mavi_list_req"
+    },
+    {
+      "direction": "host_to_phone",
+      "event": {
+        "request_id": "mavi_list_1",
+        "threads": [
+          {
+            "backend": "claude",
+            "background_tasks": 0,
+            "conversation_id": "conv_1",
+            "cost_usd": 0.12,
+            "exit_ok": false,
+            "id": "mavi-1",
+            "last_activity_ms": 1800000005000,
+            "mode": "ask",
+            "model": "claude-sonnet-4-6",
+            "pending": 1,
+            "phase": "approval",
+            "started_at_ms": 1800000000000,
+            "target": {
+              "kind": "local",
+              "root": "/repo"
+            },
+            "thread_key": "tk_1",
+            "touched": [
+              "src/main.rs"
+            ],
+            "turns": 2
+          }
+        ],
+        "type": "mavi_list_resp"
+      },
+      "name": "mavi_list_resp"
+    },
+    {
+      "direction": "phone_to_host",
+      "event": {
+        "acknowledged": false,
+        "backend": "claude",
+        "mode": "ask",
+        "repo_path": "/repo",
+        "request_id": "mavi_start_1",
+        "type": "mavi_start_req"
+      },
+      "name": "mavi_start_req"
+    },
+    {
+      "direction": "host_to_phone",
+      "event": {
+        "request_id": "mavi_start_1",
+        "thread": {
+          "backend": "claude",
+          "background_tasks": 0,
+          "cost_usd": 0.0,
+          "exit_ok": false,
+          "id": "mavi-2",
+          "last_activity_ms": 1800000005000,
+          "mode": "ask",
+          "pending": 0,
+          "phase": "ready",
+          "started_at_ms": 1800000005000,
+          "target": {
+            "kind": "local",
+            "root": "/repo"
+          },
+          "touched": [],
+          "turns": 0
+        },
+        "type": "mavi_start_resp"
+      },
+      "name": "mavi_start_resp"
+    },
+    {
+      "direction": "phone_to_host",
+      "event": {
+        "after_seq": 0,
+        "request_id": "mavi_ev_1",
+        "thread_id": "mavi-1",
+        "type": "mavi_events_req"
+      },
+      "name": "mavi_events_req"
+    },
+    {
+      "direction": "host_to_phone",
+      "event": {
+        "entries": [
+          {
+            "at_ms": 1800000001000,
+            "line": "{\"type\":\"mavi_user\",\"text\":\"fix tests\"}",
+            "seq": 1
+          }
+        ],
+        "has_more": false,
+        "next_seq": 2,
+        "request_id": "mavi_ev_1",
+        "thread_id": "mavi-1",
+        "type": "mavi_events_resp"
+      },
+      "name": "mavi_events_resp"
+    },
+    {
+      "direction": "host_to_phone",
+      "event": {
+        "entries": [
+          {
+            "at_ms": 1800000002000,
+            "line": "{\"type\":\"assistant\",\"message\":{\"content\":[{\"type\":\"text\",\"text\":\"Working on it\"}]}}",
+            "seq": 2
+          }
+        ],
+        "thread_id": "mavi-1",
+        "type": "mavi_event_batch"
+      },
+      "name": "mavi_event_batch"
+    },
+    {
+      "direction": "host_to_phone",
+      "event": {
+        "summary": {
+          "backend": "claude",
+          "background_tasks": 0,
+          "cost_usd": 0.15,
+          "exit_ok": false,
+          "id": "mavi-1",
+          "last_activity_ms": 1800000006000,
+          "mode": "ask",
+          "pending": 0,
+          "phase": "working",
+          "started_at_ms": 1800000000000,
+          "target": {
+            "kind": "local",
+            "root": "/repo"
+          },
+          "touched": [
+            "src/main.rs"
+          ],
+          "turns": 2
+        },
+        "type": "mavi_status_update"
+      },
+      "name": "mavi_status_update"
+    },
+    {
+      "direction": "phone_to_host",
+      "event": {
+        "request_id": "mavi_send_1",
+        "text": "Run cargo test",
+        "thread_id": "mavi-1",
+        "type": "mavi_send_req"
+      },
+      "name": "mavi_send_req"
+    },
+    {
+      "direction": "host_to_phone",
+      "event": {
+        "ok": true,
+        "request_id": "mavi_send_1",
+        "seq": 3,
+        "thread_id": "mavi-1",
+        "type": "mavi_send_resp"
+      },
+      "name": "mavi_send_resp"
+    },
+    {
+      "direction": "phone_to_host",
+      "event": {
+        "request_id": "mavi_int_1",
+        "thread_id": "mavi-1",
+        "type": "mavi_interrupt_req"
+      },
+      "name": "mavi_interrupt_req"
+    },
+    {
+      "direction": "host_to_phone",
+      "event": {
+        "ok": true,
+        "request_id": "mavi_int_1",
+        "thread_id": "mavi-1",
+        "type": "mavi_interrupt_resp"
+      },
+      "name": "mavi_interrupt_resp"
+    },
+    {
+      "direction": "phone_to_host",
+      "event": {
+        "decision": {
+          "decision": "allow_once",
+          "device_id": "dev_phone_01",
+          "expires_at": 1800001800,
+          "host_id": "dev_host_01",
+          "input_sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+          "issued_at": 1800000000,
+          "nonce": "nonce_mavi_1",
+          "sig_p256_der_b64": "MEUCIQAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAIgAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA==",
+          "ticket_id": "perm_1"
+        },
+        "permission_request_id": "perm_1",
+        "request_id": "mavi_ans_1",
+        "thread_id": "mavi-1",
+        "type": "mavi_answer_req"
+      },
+      "name": "mavi_answer_req"
+    },
+    {
+      "direction": "host_to_phone",
+      "event": {
+        "ok": true,
+        "permission_request_id": "perm_1",
+        "request_id": "mavi_ans_1",
+        "thread_id": "mavi-1",
+        "type": "mavi_answer_resp"
+      },
+      "name": "mavi_answer_resp"
+    },
+    {
+      "direction": "phone_to_host",
+      "event": {
+        "chunk_index": 0,
+        "path": "src/main.rs",
+        "request_id": "mavi_diff_1",
+        "thread_id": "mavi-1",
+        "type": "mavi_file_diff_req"
+      },
+      "name": "mavi_file_diff_req"
+    },
+    {
+      "direction": "host_to_phone",
+      "event": {
+        "chunk_index": 0,
+        "patch": "@@ -1 +1 @@\n-old\n+new\n",
+        "path": "src/main.rs",
+        "request_id": "mavi_diff_1",
+        "thread_id": "mavi-1",
+        "total_chunks": 1,
+        "truncated": false,
+        "type": "mavi_file_diff_resp"
+      },
+      "name": "mavi_file_diff_resp"
     }
   ],
   "note": "Every ControlPlaneEvent as wire.rs encodes it. Decoded by kat_tests.rs, packages/waylode-core and apps/mobile; change wire.rs first.",

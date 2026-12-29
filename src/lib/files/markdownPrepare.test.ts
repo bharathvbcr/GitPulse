@@ -281,6 +281,17 @@ describe("prepareRenderedMarkdown", () => {
     expect(frames.map((frame) => frame.querySelector("pre")?.textContent)).toEqual(["a < b", "plain"]);
   });
 
+  it("names the whole language of a fence, signs included", () => {
+    const named = (className: string) =>
+      parse(prepare(`<pre><code class="${className}">x</code></pre>`)).querySelector(".gp-md-code")!.getAttribute("data-language");
+    expect(["language-c++", "language-c#", "language-objective-c", "language-rust,no_run"].map(named)).toEqual([
+      "c++",
+      "c#",
+      "objective-c",
+      "rust",
+    ]);
+  });
+
   it("replaces a picture that would resolve against the app, and says why it is missing", () => {
     const page = parse(
       prepare(

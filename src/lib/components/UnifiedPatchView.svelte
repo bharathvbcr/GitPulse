@@ -19,7 +19,15 @@
   import { composeLineSpans, type DiffSpan } from "../diff/highlight";
   import { detectLanguageFromPath, tokenClass, type SupportedLanguage } from "../files/syntaxHighlight";
   import type { AddReviewCommentInput, ReviewComment, ReviewCommentSide } from "../diff/reviewComments";
+  import {
+    buildRangeSnippet,
+    computeLineRange,
+    formatLineRange,
+    isCompatibleDiffSide,
+    lineNumberForSide,
+  } from "../diff/lineSelection";
   import type { PullRequestReviewThread } from "../github/types";
+  import type { ApplyLocalSuggestionOutcome, ApplySuggestionRequest } from "../github/suggestions";
   import Checkbox from "./Checkbox.svelte";
   import ReviewThreadCard from "./github/ReviewThreadCard.svelte";
   import {
@@ -51,6 +59,8 @@
     threadDraftKey?: (threadId: string) => string;
     onReplyThread?: (threadId: string, body: string) => Promise<boolean>;
     onResolveThread?: (threadId: string, resolved: boolean) => Promise<boolean>;
+    /** Applies a fenced suggestion block in a review thread to the local checkout. */
+    onApplySuggestion?: (request: ApplySuggestionRequest) => Promise<ApplyLocalSuggestionOutcome>;
     /** Files the reader has marked viewed; they start folded. */
     viewedPaths?: ReadonlySet<string>;
     /** Files that changed after the reader marked them viewed. */
@@ -83,6 +93,7 @@
     threadDraftKey,
     onReplyThread,
     onResolveThread,
+    onApplySuggestion,
     viewedPaths,
     changedSinceViewed,
     onToggleViewed,
@@ -93,17 +104,31 @@
 
   interface DraftAnchor {
     filePath: string;
-    lineNumber: number;
+    startLine: number;
+    endLine: number;
+    /** The line where the current single- or multi-line selection started. */
+    anchorLine: number;
     side: ReviewCommentSide;
     snippet: string;
+    /** Row key for the bottom line of the range, where the composer renders. */
     rowKey: string;
     /** `draftScopeKey` when it was opened: its line number means nothing in another. */
     scopeKey: string | undefined;
   }
 
+  interface DragSelectionState {
+    filePath: string;
+    fileKey: string;
+    anchorLine: number;
+    side: ReviewCommentSide;
+    moved: boolean;
+  }
+
   let draftAnchor = $state<DraftAnchor | null>(null);
   let draftNote = $state("");
   let hydratedDraftKey: string | null = null;
+  let dragSelection: DragSelectionState | null = null;
+  let suppressNextClick = false;
 
   function anchorDraftKey(anchor: DraftAnchor | null): string | null {
     if (!anchor?.scopeKey) return null;
@@ -111,8 +136,8 @@
       anchor.scopeKey,
       anchor.filePath,
       anchor.side,
-      anchor.lineNumber,
-      anchor.lineNumber,
+      anchor.startLine,
+      anchor.endLine,
     );
   }
 
@@ -128,9 +153,96 @@
     }
   });
 
-  async function openDraftAnchor(opened: Omit<DraftAnchor, "scopeKey">): Promise<void> {
-    const next: DraftAnchor = { ...opened, scopeKey: draftScopeKey };
-    if (draftAnchor?.rowKey === next.rowKey) return;
+  function endLineDrag(): void {
+    if (!dragSelection) return;
+    if (dragSelection.moved) {
+      // The click that ends a drag comes right after this event, if at all.
+      suppressNextClick = true;
+      setTimeout(() => (suppressNextClick = false), 0);
+    }
+    dragSelection = null;
+  }
+
+  /** Finds the bottom-most rendered rowKey matching `endLine` on `side` within `file`. */
+  function findRowKeyForLine(
+    file: UnifiedPatchFile,
+    fileKey: string,
+    side: ReviewCommentSide,
+    targetLine: number,
+  ): string | null {
+    let found: string | null = null;
+    for (let hunkIdx = 0; hunkIdx < file.hunks.length; hunkIdx += 1) {
+      const hunk = file.hunks[hunkIdx];
+      for (let lineIdx = 0; lineIdx < hunk.lines.length; lineIdx += 1) {
+        if (lineNumberForSide(hunk.lines[lineIdx], side) === targetLine) {
+          found = `${fileKey}:${hunkIdx}:${lineIdx}`;
+        }
+      }
+    }
+    return found;
+  }
+
+  function applyRangeUpdate(
+    file: UnifiedPatchFile,
+    fileKey: string,
+    anchorLine: number,
+    targetLine: number,
+    side: ReviewCommentSide,
+    fallbackRowKey: string,
+  ): void {
+    const { startLine, endLine } = computeLineRange(anchorLine, targetLine);
+    const allLines = file.hunks.flatMap((h) => h.lines);
+    const snippet = buildRangeSnippet(allLines, side, startLine, endLine);
+    const rowKey = findRowKeyForLine(file, fileKey, side, endLine) ?? fallbackRowKey;
+    const prevKey = anchorDraftKey(draftAnchor);
+    const next: DraftAnchor = {
+      filePath: file.path,
+      startLine,
+      endLine,
+      anchorLine,
+      side,
+      snippet,
+      rowKey,
+      scopeKey: draftScopeKey,
+    };
+    const nextKey = anchorDraftKey(next);
+    if (prevKey && nextKey && prevKey !== nextKey && composerDraftStore.has(prevKey)) {
+      composerDraftStore.delete(prevKey);
+    }
+    hydratedDraftKey = nextKey;
+    draftAnchor = next;
+  }
+
+  async function openDraftAnchor(
+    file: UnifiedPatchFile,
+    fileKey: string,
+    lineNumber: number,
+    side: ReviewCommentSide,
+    snippet: string,
+    rowKey: string,
+    extendRange: boolean,
+  ): Promise<void> {
+    if (
+      extendRange &&
+      draftAnchor &&
+      draftAnchor.filePath === file.path &&
+      isCompatibleDiffSide(draftAnchor.side, side)
+    ) {
+      applyRangeUpdate(file, fileKey, draftAnchor.anchorLine, lineNumber, draftAnchor.side, rowKey);
+      return;
+    }
+
+    const next: DraftAnchor = {
+      filePath: file.path,
+      startLine: lineNumber,
+      endLine: lineNumber,
+      anchorLine: lineNumber,
+      side,
+      snippet,
+      rowKey,
+      scopeKey: draftScopeKey,
+    };
+    if (draftAnchor?.rowKey === next.rowKey && draftAnchor.startLine === draftAnchor.endLine) return;
     if (draftAnchor && draftNote.trim().length > 0) {
       const ok = await confirmDiscardDraft({
         dirty: true,
@@ -146,6 +258,43 @@
     hydratedDraftKey = nextKey;
     draftAnchor = next;
     draftNote = nextKey ? (composerDraftStore.get<DiffCommentDraft>(nextKey)?.note ?? "") : "";
+  }
+
+  function startLineDrag(
+    event: PointerEvent,
+    file: UnifiedPatchFile,
+    fileKey: string,
+    lineNumber: number,
+    side: ReviewCommentSide,
+  ): void {
+    if (event.button !== 0 || event.shiftKey || !onAddComment) return;
+    dragSelection = {
+      filePath: file.path,
+      fileKey,
+      anchorLine: lineNumber,
+      side,
+      moved: false,
+    };
+  }
+
+  function extendLineDrag(
+    file: UnifiedPatchFile,
+    fileKey: string,
+    lineNumber: number,
+    side: ReviewCommentSide,
+    rowKey: string,
+  ): void {
+    if (!dragSelection || dragSelection.filePath !== file.path || dragSelection.fileKey !== fileKey) return;
+    if (!isCompatibleDiffSide(dragSelection.side, side)) return;
+    if (lineNumber === dragSelection.anchorLine && !dragSelection.moved) return;
+    dragSelection.moved = true;
+    applyRangeUpdate(file, fileKey, dragSelection.anchorLine, lineNumber, dragSelection.side, rowKey);
+  }
+
+  function isLineInDraftRange(filePath: string, lineNumber: number, side: ReviewCommentSide): boolean {
+    if (!draftAnchor || draftAnchor.filePath !== filePath || lineNumber <= 0) return false;
+    if (!isCompatibleDiffSide(draftAnchor.side, side)) return false;
+    return lineNumber >= draftAnchor.startLine && lineNumber <= draftAnchor.endLine;
   }
 
   $effect(() => {
@@ -178,8 +327,8 @@
     const key = activeDraftKey;
     onAddComment({
       filePath: draftAnchor.filePath,
-      startLine: draftAnchor.lineNumber,
-      endLine: draftAnchor.lineNumber,
+      startLine: draftAnchor.startLine,
+      endLine: draftAnchor.endLine,
       side: draftAnchor.side,
       snippet: draftAnchor.snippet,
       note: draftNote.trim(),
@@ -192,7 +341,7 @@
 
   function commentsForLine(filePath: string, lineNumber: number, side: ReviewCommentSide): ReviewComment[] {
     return comments.filter(
-      (c) => c.filePath === filePath && c.side === side && lineNumber >= c.startLine && lineNumber <= c.endLine,
+      (c) => c.filePath === filePath && isCompatibleDiffSide(c.side, side) && lineNumber === c.endLine,
     );
   }
 
@@ -361,6 +510,8 @@
   }
 </script>
 
+<svelte:window onpointerup={endLineDrag} onpointercancel={endLineDrag} />
+
 {#snippet threadCard(thread: PullRequestReviewThread, showLocation: boolean)}
   <ReviewThreadCard
     {thread}
@@ -369,6 +520,7 @@
     draftKey={threadDraftKey?.(thread.id)}
     onReply={onReplyThread}
     onResolve={onResolveThread}
+    onApplySuggestion={onApplySuggestion}
     onSend={onSendThread}
     sending={sendingThread}
     repoPath={threadsRepoPath}
@@ -572,30 +724,48 @@
                       {@const lineNum = side === "old" ? (line.oldLine ?? 0) : (line.newLine ?? line.oldLine ?? 0)}
                       {@const rowKey = `${key}:${hunkIdx}:${lineIdx}`}
                       {@const lineComments = lineNum > 0 ? commentsForLine(file.path, lineNum, side) : []}
+                      {@const selectedInRange = isLineInDraftRange(file.path, lineNum, side)}
                       <div
-                        class="group flex items-stretch whitespace-pre {line.kind === 'add'
-                          ? 'bg-ok/10 text-textPrimary'
-                          : line.kind === 'del'
-                            ? 'bg-danger/10 text-textPrimary'
-                            : line.kind === 'meta'
-                              ? 'text-textMuted italic'
-                              : 'text-textMuted'}"
+                        role="presentation"
+                        class="group flex items-stretch whitespace-pre {selectedInRange
+                          ? 'bg-accent/15 text-textPrimary'
+                          : line.kind === 'add'
+                            ? 'bg-ok/10 text-textPrimary'
+                            : line.kind === 'del'
+                              ? 'bg-danger/10 text-textPrimary'
+                              : line.kind === 'meta'
+                                ? 'text-textMuted italic'
+                                : 'text-textMuted'}"
+                        data-selected-range={selectedInRange ? "true" : undefined}
+                        onpointerenter={() => {
+                          if (lineNum > 0 && line.kind !== "meta") {
+                            extendLineDrag(file, key, lineNum, side, rowKey);
+                          }
+                        }}
                       >
                         {#if onAddComment && lineNum > 0 && line.kind !== "meta"}
                           <button
                             type="button"
                             class="w-5 shrink-0 flex items-center justify-center opacity-0 group-hover:opacity-100 focus:opacity-100 text-accent hover:bg-accent/15"
                             aria-label={`Comment on ${file.path}:${lineNum}`}
-                            title={`Add review comment at ${file.path}:${lineNum}`}
+                            title={`Add review comment at ${file.path}:${lineNum} (Shift-click or drag to select multiple lines)`}
                             data-testid="unified-line-comment-btn"
-                            onclick={() =>
-                              void openDraftAnchor({
-                                filePath: file.path,
-                                lineNumber: lineNum,
+                            onpointerdown={(e) => startLineDrag(e, file, key, lineNum, side)}
+                            onclick={(e) => {
+                              if (suppressNextClick) {
+                                suppressNextClick = false;
+                                return;
+                              }
+                              void openDraftAnchor(
+                                file,
+                                key,
+                                lineNum,
                                 side,
-                                snippet: `${line.kind === "add" ? "+" : line.kind === "del" ? "-" : " "} ${line.text}`,
+                                `${line.kind === "add" ? "+" : line.kind === "del" ? "-" : " "} ${line.text}`,
                                 rowKey,
-                              })}
+                                e.shiftKey,
+                              );
+                            }}
                           >
                             <MessageSquarePlus size={11} />
                           </button>
@@ -628,14 +798,15 @@
                         </div>
                       {/each}
                       {#if draftAnchor?.rowKey === rowKey}
+                        {@const rangeLabel = formatLineRange(draftAnchor.filePath, draftAnchor.startLine, draftAnchor.endLine)}
                         <div class="mx-4 my-1 rounded border border-accent/35 bg-surface p-2 font-sans space-y-1.5" data-testid="unified-comment-composer">
-                          <div class="text-micro font-mono text-textMuted">
-                            Comment on {draftAnchor.filePath}:{draftAnchor.lineNumber}
+                          <div class="text-micro font-mono text-textMuted" data-testid="unified-comment-range-label">
+                            Comment on {rangeLabel}
                           </div>
                           <textarea
                             class="gp-field-multi w-full min-h-12 text-xs"
                             placeholder="Write a review comment…"
-                            aria-label={`Review note for ${draftAnchor.filePath}:${draftAnchor.lineNumber}`}
+                            aria-label={`Review note for ${rangeLabel}`}
                             bind:value={draftNote}
                             onkeydown={(e) => {
                               if ((e.metaKey || e.ctrlKey) && e.key === "Enter") {

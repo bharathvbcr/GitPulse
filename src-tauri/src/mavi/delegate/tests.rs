@@ -1150,7 +1150,7 @@ fn a_codex_parent_resumed_lower_stops_its_codex_child() {
     let d = bench.working(&id);
     assert_eq!(bench.mode(d.session_id.as_ref().unwrap()), "edit");
     parent.stop();
-    assert!(wait_until(LIMIT, || !parent.is_live()));
+    bench.until_ended(&parent);
     open("ask");
     let stopped = bench.settled(&id);
     assert_eq!(stopped.status, DelegationStatus::Stopped);
@@ -1830,7 +1830,7 @@ fn results_the_parent_did_not_take_stay_undelivered() {
         bench.state.summary(&bench.parent).unwrap().phase == MaviPhase::Idle
     });
     parent.stop();
-    wait_until(LIMIT, || !parent.is_live());
+    bench.until_ended(&parent);
     let gone = send_results(
         &bench.host,
         &bench.parent,
@@ -2071,7 +2071,7 @@ fn results_are_held_when_the_parents_agent_is_gone() {
     // It ends by itself: its threads go on.
     let parent = bench.state.get(&bench.parent).unwrap();
     parent.stop();
-    wait_until(LIMIT, || !parent.is_live());
+    bench.until_ended(&parent);
     bench.release();
     bench.until(&id, |d| d.delivery == DelegationDelivery::Held);
     let refused = deliver(&bench.host, &id).unwrap_err();
@@ -2319,7 +2319,7 @@ fn nothing_is_added_for_a_parent_that_was_just_ended() {
         .ended
         .insert(bench.parent.clone());
     let refused = bench.ask("Look", json!({})).unwrap_err();
-    assert_eq!(refused, "That Mavi thread was ended.");
+    assert_eq!(refused, "That Manvi thread was ended.");
 }
 
 /// The same for one that had finished: nothing would stop it once it ran.
@@ -2334,7 +2334,7 @@ fn a_finished_child_is_not_started_again_for_a_parent_that_was_just_ended() {
         .insert(bench.parent.clone());
     let send = json!({"op": "message", "delegation_id": id, "message": "Go on"});
     let refused = bench.call(send).unwrap_err();
-    assert_eq!(refused, "That Mavi thread was ended.");
+    assert_eq!(refused, "That Manvi thread was ended.");
     assert!(message(&bench.host, &Asker::Person, &id, "Go on", false).is_err());
     assert_eq!(bench.now(&id).status, DelegationStatus::Completed);
     assert_eq!(bench.now(&id).delivery, DelegationDelivery::Pending);

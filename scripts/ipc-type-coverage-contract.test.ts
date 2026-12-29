@@ -113,6 +113,8 @@ const UNCHECKED = new Map<string, { reason: string; orphanCommand?: string }>([
   ["LadderAssessment", { reason: "mirrored in src/lib/tools/externalTools.ts — pending CONTRACTS row" }],
   ["LiveRefreshOutcome", { reason: "devmap live refresh; pending CONTRACTS row" }],
   ["MaviAttachmentInfo", { reason: "camelCase wire struct (`rename_all`), which the struct checker refuses by design; mirrored in src/lib/mavi/types.ts and built field by field in src-tauri/src/mavi/wire.rs" }],
+  ["MaviDiscoveredSessions", { reason: "camelCase wire struct (`rename_all`), which the struct checker refuses by design; mirrored in src/lib/mavi/types.ts" }],
+  ["MaviSessionSearchHit", { reason: "camelCase wire struct (`rename_all`), which the struct checker refuses by design; mirrored in src/lib/mavi/types.ts" }],
   ["FeaturesView", { reason: "camelCase wire struct (`rename_all`), which the struct checker refuses by design; mirrored in src/lib/features/featureStore.ts and read field by field in adopt(), pinned by featureStore.test.ts and the Rust tool_config features_* tests" }],
   ["ManviStatus", { reason: "`manvi use --json` read-out; carries a serde(skip) typed selection and a nested selection union a field-for-field row cannot express" }],
   ["MergeQueuePlanReport", { reason: "declared in the vendored devmap-query crate (merge_queue.rs), not in src-tauri/src; the MergeQueuePlanReport in src/lib/workbench/attemptWorktree.ts is a deliberate subset that leaves out the freshness envelope, conflict_matrix and advisory_links the panel does not read, which a field-for-field row reports as drift" }],

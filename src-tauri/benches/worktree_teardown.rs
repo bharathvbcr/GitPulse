@@ -145,7 +145,13 @@ fn main() {
     // Git-process counters, each from an untimed pass over a small lane.
     let (_, remove_procs) = count_git_processes(|| {
         let lane = make_lane(&repo, &root, &next("count-rm"), 1);
-        remove_worktree(repo.path(), path_text(&lane), true).expect("remove");
+        remove_worktree(
+            repo.path(),
+            path_text(&lane),
+            true,
+            waylode_lib::engine::HookCaller::Person,
+        )
+        .expect("remove");
     });
     let (_, merge_procs) = count_git_processes(|| {
         let lane = make_lane(&repo, &root, &next("count-mg"), 1);
@@ -178,10 +184,16 @@ fn main() {
         // called is when the lock-held span ends. A removal done in place
         // never calls it, and its span is the whole call.
         let mut released = None;
-        let removal = remove_worktree_with(repo.path(), path_text(&lane), true, &mut |aside| {
-            released = Some(started.elapsed());
-            std::fs::remove_dir_all(aside)
-        })
+        let removal = remove_worktree_with(
+            repo.path(),
+            path_text(&lane),
+            true,
+            waylode_lib::engine::HookCaller::Person,
+            &mut |aside| {
+                released = Some(started.elapsed());
+                std::fs::remove_dir_all(aside)
+            },
+        )
         .expect("remove_worktree");
         let total = started.elapsed();
         assert_eq!(

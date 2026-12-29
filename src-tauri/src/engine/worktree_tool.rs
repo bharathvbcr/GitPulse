@@ -14,6 +14,7 @@ use super::worktree::{
     add_sparse_worktree_zero_copy, add_worktree, add_worktree_argv, add_worktree_with_devmap,
     resolve_worktree_path_for_branch, DevmapMode, DevmapOutcome,
 };
+use super::worktree_hooks::HookCaller;
 use crate::harness::host_route::{CommandLineRoute, HostRoute};
 use crate::harness::GateArgv;
 use crate::ipc_error::CommandError;
@@ -57,6 +58,8 @@ pub struct NewWorktree<'a> {
     /// `None` for Waylode's own place, which is the only one it vouches for.
     pub target: Option<&'a str>,
     pub contents: Contents<'a>,
+    /// Who asks. The command line cannot tell, so it says an agent does.
+    pub caller: HookCaller,
 }
 
 /// What goes into it besides the checkout.
@@ -91,6 +94,8 @@ pub struct Made {
     pub sparse_cone: Option<Vec<String>>,
     /// The worktree is there, but an approved `post_create` hook failed in it.
     pub hook_error: Option<String>,
+    /// The repository lists `post_create` hooks that did not run, and why.
+    pub hook_notice: Option<String>,
 }
 
 /// Makes `asked`, once the command gate has allowed it. A refusal leaves no
@@ -118,7 +123,7 @@ pub fn create_worktree(asked: &NewWorktree<'_>) -> Result<Made, CommandError> {
             base,
             false,
             caches.as_ref(),
-            true,
+            Some(asked.caller),
             devmap,
         )
         .map(|made| Made {
@@ -127,6 +132,7 @@ pub fn create_worktree(asked: &NewWorktree<'_>) -> Result<Made, CommandError> {
             zero_copy_devmap: false,
             sparse_cone: None,
             hook_error: made.hook_error,
+            hook_notice: made.hook_notice,
         })
     };
     match asked.contents {
@@ -137,6 +143,7 @@ pub fn create_worktree(asked: &NewWorktree<'_>) -> Result<Made, CommandError> {
                 zero_copy_devmap: false,
                 sparse_cone: None,
                 hook_error: None,
+                hook_notice: None,
             })
         }
         Contents::Sparse {
@@ -164,6 +171,7 @@ pub fn create_worktree(asked: &NewWorktree<'_>) -> Result<Made, CommandError> {
                 zero_copy_devmap: made.zero_copy_devmap,
                 sparse_cone: Some(made.materialized_cone_dirs),
                 hook_error: None,
+                hook_notice: None,
             })
         }
         Contents::Seeded {

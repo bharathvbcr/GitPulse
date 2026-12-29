@@ -72,6 +72,7 @@ fn write_file_content_overwrite_replaces_a_mixed_eol_file_byte_exactly() {
             "mine\nonly\n".into(),
             None,
             overwrite,
+            None,
         ))
     };
     assert!(write(None).is_err(), "an ordinary save is refused");
@@ -440,6 +441,7 @@ fn a_commit_graph_walk_shed_on_its_helper_thread_reaches_the_frontend_as_a_defer
     let _pressed = crate::sysload::inject_governor(GovernorInput::test_pressure(Level::Critical));
     let error = tauri::async_runtime::block_on(cmd_get_commit_graph(
         root, 100, None, None, None, None, None, None, None, None, None, None, None, None, None,
+        None, None,
     ))
     .err()
     .expect("the history walk is shed");
@@ -1162,6 +1164,8 @@ fn an_empty_repository_graph_is_a_notice_not_a_fault() {
             None,
             None,
             None,
+            None,
+            None,
         ))
         .expect("empty repository graph must load"),
     );
@@ -1213,6 +1217,8 @@ fn an_unreadable_head_in_a_repository_with_commits_is_a_warning_not_no_commits()
             None,
             None,
             None,
+            None,
+            None,
         ))
         .expect("a degraded HEAD must not fail the load"),
     );
@@ -1245,6 +1251,8 @@ fn an_orphan_branch_in_a_repository_with_commits_is_still_unborn() {
         tauri::async_runtime::block_on(cmd_get_commit_graph(
             repo.path().to_string_lossy().into_owned(),
             100,
+            None,
+            None,
             None,
             None,
             None,
@@ -2700,6 +2708,7 @@ fn a_person_in_the_app_may_ignore_guessed_dependencies() {
 fn every_sync_command_is_in_memory_work_on_an_explicit_list() {
     const SYNC_ALLOWED: &[(&str, &str, &str)] = &[
         ("commands/app.rs", "cmd_external_tool_install_cancel", "sets an atomic cancel flag"),
+        ("commands/app.rs", "cmd_runtime_dep_install_cancel", "sets an atomic cancel flag"),
         ("commands/app.rs", "cmd_tool_capability_refresh", "clears two in-memory caches; neither holds its lock across a probe"),
         ("commands/conflict.rs", "cmd_preview_conflict", "renders an in-memory document"),
         ("commands/inspect.rs", "cmd_cancel_read", "signals an in-memory cancel token"),

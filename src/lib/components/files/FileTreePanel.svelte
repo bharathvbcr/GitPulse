@@ -65,6 +65,7 @@
     resolvePathTarget,
     setExplorerBrowseFolder,
     syncBrowseFolderWithRepo,
+    allowBrowseFolderEdits,
     type ResolvedPathTarget,
   } from "../../files/explorerFolder";
   import { displayName, isCaseInsensitiveFs, sameRepo } from "../../repos/paths";
@@ -389,7 +390,24 @@
   let pathOpening = $state(false);
   let pathActionError = $state<string | null>(null);
 
+  let allowingEdits = $state(false);
+  let allowEditsError = $state<string | null>(null);
+
+  async function allowFolderEdits() {
+    const folder = activeBrowseFolder?.folderPath;
+    allowingEdits = true;
+    allowEditsError = null;
+    try {
+      await allowBrowseFolderEdits();
+    } catch (err: unknown) {
+      if (activeBrowseFolder?.folderPath === folder) allowEditsError = formatError(err);
+    } finally {
+      allowingEdits = false;
+    }
+  }
+
   function exitBrowseFolder() {
+    allowEditsError = null;
     pathOpenGuard?.cancel();
     pathOpenGuard = null;
     pathOpening = false;
@@ -1841,31 +1859,50 @@
   {#if activeBrowseFolder}
     <div
       data-testid="explorer-browse-banner"
-      class="mx-2 mt-1 px-2 py-1 rounded-lg border border-edge bg-surface/80 flex items-center justify-between gap-1.5 shrink-0 min-w-0"
+      data-waylode-protected="true"
+      class="mx-2 mt-1 px-2 py-1 rounded-lg border border-edge bg-surface/80 shrink-0 min-w-0"
     >
-      <div class="flex items-center gap-1.5 min-w-0" title={activeBrowseFolder.folderPath}>
-        <FolderOpen size={12} class="text-warn shrink-0" />
-        <span class="font-medium text-textPrimary truncate">{displayName(activeBrowseFolder.folderPath)}</span>
-        <span class="px-1 py-0.2 rounded bg-background border border-edge text-micro text-textMuted shrink-0">Folder</span>
-        {#if activeBrowseFolder.truncated}
-          <span
-            class="px-1 py-0.2 rounded bg-warn/15 text-warn text-micro font-medium shrink-0"
-            title="Folder listing hit its file or depth limit; showing partial results"
-            data-testid="explorer-browse-truncated"
-          >Partial</span>
-        {/if}
-      </div>
-      {#if baseRepoPath}
+      <div class="flex items-center justify-between gap-1.5 min-w-0">
+        <div class="flex items-center gap-1.5 min-w-0" title={activeBrowseFolder.folderPath}>
+          <FolderOpen size={12} class="text-warn shrink-0" />
+          <span class="font-medium text-textPrimary truncate">{displayName(activeBrowseFolder.folderPath)}</span>
+          <span class="px-1 py-0.2 rounded bg-background border border-edge text-micro text-textMuted shrink-0">Folder</span>
+          {#if activeBrowseFolder.truncated}
+            <span
+              class="px-1 py-0.2 rounded bg-warn/15 text-warn text-micro font-medium shrink-0"
+              title="Folder listing hit its file or depth limit; showing partial results"
+              data-testid="explorer-browse-truncated"
+            >Partial</span>
+          {/if}
+        </div>
         <button
           type="button"
           data-testid="explorer-browse-back"
           onclick={exitBrowseFolder}
           class="inline-flex items-center gap-1 px-1.5 py-0.5 rounded text-micro text-accent hover:bg-accent/15 transition-colors shrink-0"
-          title="Return to active repository"
+          title={baseRepoPath ? "Return to active repository" : "Close this folder. Unsaved text is kept."}
         >
-          <ArrowLeft size={11} />
-          <span>Back to repository</span>
+          {#if baseRepoPath}<ArrowLeft size={11} />{:else}<X size={11} />{/if}
+          <span>{baseRepoPath ? "Back to repository" : "Close folder"}</span>
         </button>
+      </div>
+      <div class="mt-1 flex flex-wrap items-center gap-1.5 text-micro text-textMuted">
+        {#if activeBrowseFolder.writable}
+          <span data-testid="explorer-browse-writable">Editing allowed until Waylode quits</span>
+        {:else}
+          <span data-testid="explorer-browse-readonly">Read-only</span>
+          <button
+            type="button"
+            data-testid="explorer-browse-allow-edits"
+            onclick={() => void allowFolderEdits()}
+            disabled={allowingEdits}
+            class="gp-btn px-1.5! text-micro" data-size="sm"
+            title="Let the editor save files in this folder until Waylode quits. You are asked first."
+          >Allow editing…</button>
+        {/if}
+      </div>
+      {#if allowEditsError}
+        <p role="alert" class="mt-1 text-micro text-danger wrap-break-word">{allowEditsError}</p>
       {/if}
     </div>
   {/if}

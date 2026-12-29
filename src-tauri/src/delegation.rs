@@ -47,7 +47,7 @@ pub const MODES: [&str; 6] = [
 
 /// What an agent that is not a Mavi thread is told.
 pub const NOT_A_MAVI_THREAD: &str =
-    "These tools work from a Mavi thread; use waylode_terminal_spawn.";
+    "These tools work from a Manvi thread; use waylode_terminal_spawn.";
 
 /// The agent runtime of a delegated thread. The same names as
 /// `mavi::MaviBackend`, which this build may not have.

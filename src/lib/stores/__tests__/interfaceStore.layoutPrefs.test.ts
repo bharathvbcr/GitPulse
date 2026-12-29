@@ -4,10 +4,12 @@
 import { describe, it, expect, beforeEach, vi } from "vitest";
 import { get } from "svelte/store";
 import {
+  DEFAULT_INTERFACE_PREFS,
   interfaceStore,
   type SavedInterfaceProfile,
   type SidebarSide,
   type TerminalDockPosition,
+  type TerminalReopenSplits,
 } from "../interfaceStore";
 import { memoryStorage, VIEW_TABS, type ViewTab } from "../../repos/persist";
 import type { GlobalSurfaceName } from "../../features/catalog";
@@ -67,6 +69,15 @@ describe("interfaceStore layout, section and profile preferences", () => {
     expect(get(interfaceStore).terminalDockPosition).toBe("bottom");
   });
 
+  it("offers splits lost in a restart, and reopens shells by itself only when chosen", () => {
+    interfaceStore.setTerminalReopenSplits("agents" as unknown as TerminalReopenSplits);
+    expect(get(interfaceStore).terminalReopenSplits).toBe("ask");
+    interfaceStore.setTerminalReopenSplits("shells");
+    expect(get(interfaceStore).terminalReopenSplits).toBe("shells");
+    interfaceStore.setTerminalReopenSplits("ask");
+    expect(DEFAULT_INTERFACE_PREFS.terminalReopenSplits).toBe("ask");
+  });
+
   it("has no dock width until one is chosen, then holds it inside its bounds", () => {
     expect(get(interfaceStore).terminalDockWidth).toBeNull();
     interfaceStore.setTerminalDockWidth(540);
@@ -98,7 +109,7 @@ describe("interfaceStore layout, section and profile preferences", () => {
           keymapOverrides: {
             "palette.open": "CmdOrCtrl+J",
             "dock.toggle": "CmdOrCtrl+Shift+`",
-            "surface.fleet": "CmdOrCtrl+Shift+O",
+            "surface.fleet": "CmdOrCtrl+Alt+J",
           },
         }),
       });
@@ -116,7 +127,7 @@ describe("interfaceStore layout, section and profile preferences", () => {
       expect("keymapOverrides" in get(freshIface)).toBe(false);
       expect(freshKeymap.chordForAction("palette.open")).toBe("CmdOrCtrl+J");
       expect(freshKeymap.chordForAction("terminal.dock")).toBe("CmdOrCtrl+Shift+`");
-      expect(freshKeymap.chordForAction("fleet.open")).toBe("CmdOrCtrl+Shift+O");
+      expect(freshKeymap.chordForAction("fleet.open")).toBe("CmdOrCtrl+Alt+J");
     } finally {
       if (restore) Object.defineProperty(globalThis, "window", restore);
       else Reflect.deleteProperty(globalThis, "window");
@@ -192,6 +203,14 @@ describe("interfaceStore layout, section and profile preferences", () => {
     expect(prefs.savedProfiles.map((p) => p.id)).toEqual(["keep"]);
     interfaceStore.reset();
     expect(get(interfaceStore).savedProfiles).toEqual([]);
+  });
+
+  it("holds the bars' contrast only when asked, and Reset appearance lets go", () => {
+    expect(get(interfaceStore).holdChromeContrast).toBe(false);
+    interfaceStore.setHoldChromeContrast(true);
+    expect(get(interfaceStore).holdChromeContrast).toBe(true);
+    interfaceStore.resetAppearance();
+    expect(get(interfaceStore).holdChromeContrast).toBe(false);
   });
 
   it("sets the UI font, field hue and wallpaper motion", () => {

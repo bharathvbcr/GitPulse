@@ -16,6 +16,19 @@ pub(crate) fn aws_key_id() -> String {
     format!("AKIA{}", "Q3ZT7KXR2M5NWB8D")
 }
 
+/// `text` as UTF-16 without a byte order mark.
+pub(crate) fn utf16(text: &str, big_endian: bool) -> Vec<u8> {
+    text.encode_utf16()
+        .flat_map(|unit| {
+            if big_endian {
+                unit.to_be_bytes()
+            } else {
+                unit.to_le_bytes()
+            }
+        })
+        .collect()
+}
+
 /// The override a person gives by going on past `refused`: its own detail,
 /// through the wire, as the app hands it back.
 pub(crate) fn go_on_past(refused: crate::ipc_error::CommandError) -> staged::Policy {
@@ -180,6 +193,127 @@ fn where_a_stream_is_cut_never_changes_the_verdict() {
         }
         lines.finish();
         assert_eq!(pieces, whole);
+    }
+}
+
+#[test]
+fn a_token_in_utf16_text_is_found_at_its_line() {
+    let token = github_pat();
+    for big_endian in [false, true] {
+        for mark in ["", "\u{feff}"] {
+            // Letters outside ASCII directly before and after the token, whose
+            // code units have no zero byte.
+            let text = format!("{mark}first\r\n\u{43a}\u{434}{token}\u{434}\r\nlast\r\n");
+            let mut tally = Tally::default();
+            tally.scan_blob("notes.txt", &utf16(&text, big_endian));
+            assert_eq!(
+                tally.hits_total, 1,
+                "big endian {big_endian}, mark {mark:?}"
+            );
+            assert_eq!(tally.hits[0].path, "notes.txt");
+            assert_eq!(tally.hits[0].line, 2);
+            assert_eq!(tally.lines_scanned, 4, "three lines and the tail");
+        }
+    }
+}
+
+#[test]
+fn utf16_text_with_an_odd_number_of_bytes_is_read_to_its_last_letter() {
+    let token = github_pat();
+    let whole = utf16(&token, false);
+    let cut = whole[..whole.len() - 1].to_vec();
+    let mut long = utf16(&token, true);
+    long.push(0);
+    for (name, bytes) in [("cut", cut), ("long", long)] {
+        assert_eq!(bytes.len() % 2, 1);
+        let mut tally = Tally::default();
+        tally.scan_blob("odd.txt", &bytes);
+        assert_eq!(tally.hits_total, 1, "{name}");
+    }
+}
+
+#[test]
+fn a_utf16_token_across_a_window_edge_is_found_once() {
+    // The token is 80 bytes. The plain bytes before it put its start at an
+    // even and an odd offset on both sides of the first window's edge.
+    for before in [0, 1, 40, 41, 80, 81, 82, 83] {
+        for big_endian in [false, true] {
+            let mut blob = vec![b'.'; LINE_WINDOW - before];
+            blob.extend(utf16(&format!(" {} ", github_pat()), big_endian));
+            blob.extend(utf16(&" ".repeat(LINE_WINDOW), big_endian));
+            let mut tally = Tally::default();
+            tally.scan_blob("long.txt", &blob);
+            assert_eq!(tally.hits_total, 1, "{before} big endian {big_endian}");
+            assert_eq!(tally.lines_scanned, 1);
+            assert_eq!(tally.bytes_scanned as usize, blob.len());
+        }
+    }
+}
+
+#[test]
+fn a_file_that_mixes_utf8_and_utf16_is_read_in_both() {
+    for big_endian in [false, true] {
+        let line = format!("k={}\n", github_pat());
+        let mut blob = b"plain\n".to_vec();
+        blob.extend(utf16(&line, big_endian));
+        blob.extend_from_slice(line.as_bytes());
+        // UTF-16 text that follows UTF-8 text on one line.
+        blob.extend_from_slice(b"mixed ");
+        blob.extend(utf16(&line, big_endian));
+        let mut tally = Tally::default();
+        tally.scan_blob("log.txt", &blob);
+        let lines: Vec<u32> = tally.hits.iter().map(|h| h.line).collect();
+        assert_eq!(lines, [2, 3, 4], "big endian {big_endian}");
+    }
+}
+
+#[test]
+fn ordinary_binary_data_is_not_a_finding() {
+    let mut state: u64 = 0x9E37_79B9_7F4A_7C15;
+    let mut next = || {
+        state ^= state << 13;
+        state ^= state >> 7;
+        state ^= state << 17;
+        state
+    };
+    let noise: Vec<u8> = (0..256 * 1024).map(|_| (next() >> 32) as u8).collect();
+    // Small numbers in wide fields, as tables and sound samples have them.
+    let table = |next: &mut dyn FnMut() -> u64, width: usize| -> Vec<u8> {
+        (0..64 * 1024)
+            .flat_map(|_| {
+                let field = ((next() >> 32) & 0x01ff).to_le_bytes();
+                field[..width].to_vec()
+            })
+            .collect()
+    };
+    let shorts = table(&mut next, 2);
+    let longs = table(&mut next, 4);
+    let ramp: Vec<u8> = (0..=u16::MAX).flat_map(u16::to_be_bytes).collect();
+    // String tables: separate strings stay separate, in either width.
+    let token = github_pat();
+    let (prefix, body) = token.split_at(4);
+    let strings = [
+        "GetProcAddress",
+        prefix,
+        body,
+        "C:\\Program Files\\Example\\run.exe",
+        "Copyright (C) Example",
+    ]
+    .join("\0");
+    let wide = |big_endian| utf16(&strings, big_endian);
+    for (name, bytes) in [
+        ("noise", noise),
+        ("shorts", shorts),
+        ("longs", longs),
+        ("ramp", ramp),
+        ("zeros", vec![0; LINE_WINDOW * 3]),
+        ("strings", strings.clone().into_bytes()),
+        ("wide strings", wide(false)),
+        ("wide strings, big endian", wide(true)),
+    ] {
+        let mut tally = Tally::default();
+        tally.scan_blob(name, &bytes);
+        assert!(tally.is_clean(), "{name}: {:?}", tally.hits);
     }
 }
 

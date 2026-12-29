@@ -83,17 +83,24 @@ use std::ffi::{OsStr, OsString};
 /// itself. `std::sync::ReentrantLock` is unstable, so the depth count is the
 /// reentrancy. Not `Send`: ownership is the thread's.
 pub(crate) struct EnvGuard {
-    /// `None` for a re-entry: the outermost guard on this thread owns the
-    /// mutex and is what releases it.
-    outer: Option<std::sync::MutexGuard<'static, ()>>,
     _not_send: std::marker::PhantomData<*const ()>,
 }
 
-static ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
-static ENV_OWNER: std::sync::Mutex<Option<(std::thread::ThreadId, usize)>> =
-    std::sync::Mutex::new(None);
+/// Who has the lock, and since when.
+struct EnvOwner {
+    thread: std::thread::Thread,
+    depth: usize,
+    since: std::time::Instant,
+}
 
-fn env_owner() -> std::sync::MutexGuard<'static, Option<(std::thread::ThreadId, usize)>> {
+static ENV_OWNER: std::sync::Mutex<Option<EnvOwner>> = std::sync::Mutex::new(None);
+static ENV_RELEASED: std::sync::Condvar = std::sync::Condvar::new();
+
+/// How long a thread waits for one owner. A test that holds the lock while it waits
+/// for a thread that needs it would otherwise block the whole run without a word.
+const ENV_WAIT: std::time::Duration = std::time::Duration::from_secs(10 * 60);
+
+fn env_owner() -> std::sync::MutexGuard<'static, Option<EnvOwner>> {
     ENV_OWNER
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -101,30 +108,49 @@ fn env_owner() -> std::sync::MutexGuard<'static, Option<(std::thread::ThreadId, 
 
 /// The one lock every test that reads or writes a process-global environment
 /// variable takes. Poison-tolerant: a panicking test must not wedge every later
-/// one, and the data behind the lock is the emptiness of `()`.
+/// one, and what is behind the lock only says who has it.
 pub(crate) fn env_serial() -> EnvGuard {
-    let me = std::thread::current().id();
-    {
-        let mut owner = env_owner();
-        if let Some((thread, depth)) = owner.as_mut() {
-            if *thread == me {
-                *depth += 1;
-                return EnvGuard {
-                    outer: None,
-                    _not_send: std::marker::PhantomData,
-                };
-            }
+    env_serial_within(ENV_WAIT)
+}
+
+/// [`env_serial`], which panics when one owner keeps the lock for longer than `limit`
+/// while this thread waits. The panic is on the thread the owner waits for, if there is
+/// one, so the owner's test goes on and fails instead of hanging.
+pub(crate) fn env_serial_within(limit: std::time::Duration) -> EnvGuard {
+    let me = std::thread::current();
+    let asked = std::time::Instant::now();
+    let mut owner = env_owner();
+    while let Some(held) = owner.as_mut() {
+        if held.thread.id() == me.id() {
+            held.depth += 1;
+            return EnvGuard {
+                _not_send: std::marker::PhantomData,
+            };
         }
+        let left = limit.saturating_sub(held.since.max(asked).elapsed());
+        if left.is_zero() {
+            let holder = held
+                .thread
+                .name()
+                .unwrap_or("a thread without a name")
+                .to_string();
+            drop(owner);
+            panic!(
+                "'{holder}' has held the environment lock for more than {limit:?}. A test that \
+                 holds it must not wait for another thread that needs it: see `lend_test_serial`"
+            );
+        }
+        owner = ENV_RELEASED
+            .wait_timeout(owner, left)
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .0;
     }
-    // Not the owner: block for the real lock, then claim it. Ownership is
-    // recorded only after acquisition, so no other thread can mistake itself
-    // for the owner in the window between the two.
-    let guard = ENV_LOCK
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
-    *env_owner() = Some((me, 1));
+    *owner = Some(EnvOwner {
+        thread: me,
+        depth: 1,
+        since: std::time::Instant::now(),
+    });
     EnvGuard {
-        outer: Some(guard),
         _not_send: std::marker::PhantomData,
     }
 }
@@ -132,16 +158,13 @@ pub(crate) fn env_serial() -> EnvGuard {
 impl Drop for EnvGuard {
     fn drop(&mut self) {
         let mut owner = env_owner();
-        if let Some((_, depth)) = owner.as_mut() {
-            *depth -= 1;
-            if *depth == 0 {
+        if let Some(held) = owner.as_mut() {
+            held.depth -= 1;
+            if held.depth == 0 {
                 *owner = None;
+                ENV_RELEASED.notify_one();
             }
         }
-        // Ownership is cleared while the mutex is still held, so the next
-        // thread in cannot observe a stale owner: `self.outer` releases the
-        // mutex after this scope ends.
-        drop(owner);
     }
 }
 

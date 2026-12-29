@@ -3,7 +3,7 @@
 
 import { describe, expect, it, vi } from "vitest";
 import {
-  CONTEXT_UNKNOWN, closeQuestion, contextReadOf, foregroundName, isProvablyIdle, parseTerminalContext, readSessionContext, startDirFrom,
+  CONTEXT_NOT_CONNECTED, CONTEXT_STARTING, CONTEXT_TIMED_OUT, CONTEXT_UNKNOWN, closeQuestion, contextReadOf, foregroundName, isProvablyIdle, parseTerminalContext, readSessionContext, startDirFrom,
   type ContextRead, type SessionVantage, type TerminalContext,
 } from "./sessionContext";
 import { terminalDeadline } from "./inputQueue";
@@ -136,6 +136,16 @@ describe("closing when it cannot be told whether anything is running", () => {
     expect(closeQuestion(CONTEXT_UNKNOWN, "Shell")).toEqual(COULD_NOT_TELL);
   });
 
+  // The report of 2026-12-27: a blank tab that said only "couldn't tell", with
+  // nothing about why. Each cause the tab knows is named, and each still asks.
+  it("says why it could not tell when the tab knows", () => {
+    const messages = [CONTEXT_STARTING, CONTEXT_TIMED_OUT, CONTEXT_NOT_CONNECTED].map((read) => closeQuestion(read, "Shell")?.message);
+    expect(messages[0]).toContain("still starting");
+    expect(messages[1]).toContain("didn't answer in time");
+    expect(messages[2]).toContain("isn't connected");
+    expect(startDirFrom(CONTEXT_NOT_CONNECTED)).toBeNull();
+  });
+
   it("asks when the host answered but the foreground or the job list was unreadable", () => {
     for (const patch of [{ busy: null }, { jobs: null }, { jobs: undefined }, { busy: null, jobs: null }]) {
       const context = { ...idle, ...patch } as TerminalContext;
@@ -188,7 +198,7 @@ describe("reading a session's context", () => {
       const never = new Promise<unknown>(() => {});
       const pending = readSessionContext(live, () => terminalDeadline(never, 5_000, "Reading terminal context"));
       await vi.advanceTimersByTimeAsync(5_500);
-      expect(await pending).toEqual(CONTEXT_UNKNOWN);
+      expect(await pending).toEqual(CONTEXT_TIMED_OUT);
     } finally {
       vi.useRealTimers();
     }
@@ -197,7 +207,7 @@ describe("reading a session's context", () => {
   it("does not ask the host when the tab cannot vouch for the session, and does not say nothing is running", async () => {
     const read = vi.fn(answers(idle));
     expect(await readSessionContext({ ...live, current: false }, read)).toEqual(CONTEXT_UNKNOWN);
-    expect(await readSessionContext({ ...live, sessionId: "", spawning: true }, read)).toEqual(CONTEXT_UNKNOWN);
+    expect(await readSessionContext({ ...live, sessionId: "", spawning: true }, read)).toEqual(CONTEXT_STARTING);
     expect(read).not.toHaveBeenCalled();
   });
 

@@ -1,6 +1,6 @@
 # Feature: 001 - Local-First ADE, Git Client & Worktree Orchestration
 
-> **Status (2026-11-26)**: Implemented on `main` (`5fcea3dbc`) with Waylode Phases 1–4 brand/runtime rename, Cobalt Way-Arc brand & 21 presets, 5 views / 11 sections (`Work`, `Mavi`, `Code`, `History`, `Insights`), parallel worktree orchestration, `waylode-ptyd` protocol 5, `waylode-mcp` (66 tools + `WAYLODE_MCP_EXPOSE_LEGACY=1`), and host-load governor/steward. Canonical owner: **Waylode** (this repository).
+> **Status (2026-11-26)**: Implemented on `main` (`5fcea3dbc`) with Waylode Phases 1–4 brand/runtime rename, Cobalt Way-Arc brand & 21 presets, 5 views / 11 sections (`Work`, `Manvi`, `Code`, `History`, `Insights`), parallel worktree orchestration, `waylode-ptyd` protocol 5, `waylode-mcp` (66 tools + `WAYLODE_MCP_EXPOSE_LEGACY=1`), and host-load governor/steward. Canonical owner: **Waylode** (this repository).
 
 ## 1. Problem Statement & Motivation
 
@@ -12,7 +12,7 @@ This specification establishes Waylode's owned product boundary within the three
 
 | Boundary | Surfaces & Responsibilities | Source of Truth |
 | --- | --- | --- |
-| **Owns** | Tauri 2 desktop shell, Svelte 5 routerless 5-view/11-section UI (`Work`, `Mavi`, `Code`, `History`, `Insights`) + global `Fleet`, `Tasks`, `Agents`, Terminal Dock; Cobalt Way-Arc brand mark & 21 theme presets (`waylode-theme/1`); Git CLI/diff/graph sandbox (`src-tauri/src/engine/`, `src-tauri/src/graph/`); zero-copy worktree lifecycle, `.gitpulse/worktrees/` lanes, `<git-common-dir>/gitpulse/lanes/` coordination bus, and `crates/waylode-worktree` (`waylode-worktree`, `waylode-rustc`); `waylode-ptyd` (protocol 5, `compat_v4`, `port_probe`); `waylode-mcp` (55 `waylode_*` tools + 11 `devmap_*` parity tools, `WAYLODE_MCP_EXPOSE_LEGACY=1`); `waylode-hook`, `wayloded`; Mavi UI/session bridge (`src-tauri/src/mavi/`); `sysload` host sensor, leases & pressure relief; repository trust & local `secrets` / `analyzer` / `storage/hygiene` execution | this repository (`src/`, `src-tauri/`, `crates/waylode-worktree/`) |
+| **Owns** | Tauri 2 desktop shell, Svelte 5 routerless 5-view/11-section UI (`Work`, `Manvi`, `Code`, `History`, `Insights`) + global `Fleet`, `Tasks`, `Agents`, Terminal Dock; Cobalt Way-Arc brand mark & 21 theme presets (`waylode-theme/1`); Git CLI/diff/graph sandbox (`src-tauri/src/engine/`, `src-tauri/src/graph/`); zero-copy worktree lifecycle, `.gitpulse/worktrees/` lanes, `<git-common-dir>/gitpulse/lanes/` coordination bus, and `crates/waylode-worktree` (`waylode-worktree`, `waylode-rustc`); `waylode-ptyd` (protocol 5, `compat_v4`, `port_probe`); `waylode-mcp` (55 `waylode_*` tools + 11 `devmap_*` parity tools, `WAYLODE_MCP_EXPOSE_LEGACY=1`); `waylode-hook`, `wayloded`; Manvi UI/session bridge (`src-tauri/src/mavi/`); `sysload` host sensor, leases & pressure relief; repository trust & local `secrets` / `analyzer` / `storage/hygiene` execution | this repository (`src/`, `src-tauri/`, `crates/waylode-worktree/`) |
 | **Delegates To** | Code-graph indexing, `StackedStore`, `devmap seed`, CSR/SQLite query logic, and `devmap_*` schema/semantics → **DevCouncil** (`devmap` CLI + vendored `devmap-*`/`dc-*` crates). Policy decision evaluation (`allow`/`warn`/`deny`), `dc-store` task/run state mutations, and managed agent runtime (`manvi serve`) → **Manvi**. Markdown fragment parsing & highlighting → **MarkDev** (`src-tauri/vendored/markdev-*`). | Upstream `DevCouncil`, `Manvi`, `MarkDev` |
 | **Non-Goals / Forbidden Overlaps** | Never fork or diverge vendored `src-tauri/vendored/*` crates locally; never add an alternate SQLite task/run database bypassing `dc-store` / `manvi serve`; never declare policy verdicts as authoritative without Manvi evaluation (`Unchecked` must stay visible); never write repository-tracked `AGENTS.md`/`CLAUDE.md` files on tab open without explicit user confirmation; never silently run `devmap build` or policy overrides on untrusted checkouts; never gate local ADE or BYOK workflows behind sign-in or paywalls. | Cross-repo contract (`specs/002-host-integration-and-cross-repo-seams/`, `DevCouncil/specs/003-stack-boundaries-and-non-overlap/`) |
 
@@ -29,13 +29,13 @@ This specification establishes Waylode's owned product boundary within the three
 
 ### US1: Routerless 5-View ADE, Cobalt Brand & Truthful Failure Surfaces (Priority: P1)
 As a developer managing multiple repositories in Waylode,
-I want five unified views (`Work`, `Mavi`, `Code`, `History`, `Insights`) plus workspace-scoped `Fleet`, `Tasks`, `Agents`, and `Terminal` dock with Cobalt Way-Arc theming and fail-closed indicators,
+I want five unified views (`Work`, `Manvi`, `Code`, `History`, `Insights`) plus workspace-scoped `Fleet`, `Tasks`, `Agents`, and `Terminal` dock with Cobalt Way-Arc theming and fail-closed indicators,
 So that switching views or repositories preserves running terminals and missing/unchecked signals never appear clean or zero.
 
 **Acceptance Scenarios**:
 - **Scenario 1: View Switching, Fleet Preservation & Contrast-Guarded Presets**
   - **Given** a repository tab with an active terminal session and `VIEW_REGISTRY` (`src/lib/views/viewRegistry.ts`) defining `5` views and `11` sections (with `13` Health sub-sections in `src/lib/health/sections.ts`)
-  - **When** the user switches between `Work`, `Mavi`, `Code`, `History`, `Insights`, toggles `Fleet`, or selects one of the `21` presets / `11` wallpapers (`src/lib/ui/appearance/presets.ts`, `brand/waylode-mark.json`)
+  - **When** the user switches between `Work`, `Manvi`, `Code`, `History`, `Insights`, toggles `Fleet`, or selects one of the `21` presets / `11` wallpapers (`src/lib/ui/appearance/presets.ts`, `brand/waylode-mark.json`)
   - **Then** `Fleet` hides rather than unmounts the active PTY subtree, appearance presets validate against WCAG contrast floors under `waylode-theme/1` (and legacy `gitpulse-theme/1`), and any unreadable coverage/audit/policy check renders explicit `not scanned`, `could not read`, or `unchecked` status.
 
 ### US2: Zero-Copy Worktrees, 3-Layer Collision Radar & `waylode-rustc` Cache (Priority: P1)
@@ -49,15 +49,15 @@ So that concurrent lanes start quickly and warn before merge or edit collisions 
   - **When** Waylode provisions a task lane, syncs build caches via `cow_clone.rs`, or evaluates `waylode_worktree_radar` / `waylode_collision_risk`
   - **Then** manual worktree creation inside `.gitpulse/worktrees/` is refused (`refuse_gitpulse_lane_target`), `<git-common-dir>/gitpulse/lanes/` serializes claims under `flock(2)` on `.bus.lock`, and `waylode-rustc` verifies `.d` dependencies and `# env-dep:` variables before reusing Stage-2 artifacts.
 
-### US3: Persistent `waylode-ptyd` Protocol 5, Spawn Hardening & Mavi Thread Control (Priority: P1)
-As a developer supervising interactive shells, hooked coding CLIs, and structured Mavi threads,
-I want PTY sessions to survive app restarts via `waylode-ptyd` (protocol 5), prompt notifications and child port probes to stay accurate, terminal launches to constrain permission modes, and Mavi threads to handle questions and child cleanup safely,
+### US3: Persistent `waylode-ptyd` Protocol 5, Spawn Hardening & Manvi Thread Control (Priority: P1)
+As a developer supervising interactive shells, hooked coding CLIs, and structured Manvi threads,
+I want PTY sessions to survive app restarts via `waylode-ptyd` (protocol 5), prompt notifications and child port probes to stay accurate, terminal launches to constrain permission modes, and Manvi threads to handle questions and child cleanup safely,
 So that unattended agents cannot silently escalate permissions, stall undetected on prompts, or leave stray confirmation assumptions.
 
 **Acceptance Scenarios**:
-- **Scenario 1: Protocol 5 Prompts, Shell-Scoped Port Probes, Spawn Constraints & Mavi Consent**
-  - **Given** a Unix host running `waylode-ptyd` (`src-tauri/src/terminal/host/proto.rs` `PROTOCOL = 5`), `waylode-hook`, or an active `Mavi` session (`src-tauri/src/mavi/`)
-  - **When** a hooked or `agy` agent emits `permission_prompt` / screen prompt notices, `waylode_terminal_spawn` validates `model`/`mode`/`settings`, `port_probe.rs` inspects child ports, or a Mavi `AskUserQuestion` is declined/unanswered or a thread is forgotten
+- **Scenario 1: Protocol 5 Prompts, Shell-Scoped Port Probes, Spawn Constraints & Manvi Consent**
+  - **Given** a Unix host running `waylode-ptyd` (`src-tauri/src/terminal/host/proto.rs` `PROTOCOL = 5`), `waylode-hook`, or an active `Manvi` session (`src-tauri/src/mavi/`)
+  - **When** a hooked or `agy` agent emits `permission_prompt` / screen prompt notices, `waylode_terminal_spawn` validates `model`/`mode`/`settings`, `port_probe.rs` inspects child ports, or a Manvi `AskUserQuestion` is declined/unanswered or a thread is forgotten
   - **Then** protocol 5 relays the `screen` notice channel (`compat_v4.rs` downgrades protocol-4 hosts to read/stop-only until idle), `note_prompt_notice` wakes `waylode_terminal_wait` with `matched_reason: "needs_input"`, `port_probe.rs` excludes `AGENT_PROCESS_NAMES` and stops at `SHELL_PROCESS_NAMES`, `waylode_terminal_spawn` rejects `bypass` mode and unsafe `settings`, unanswered/declined `AskUserQuestion` sends `QUESTION_DECLINED` + `AGENT_GUIDANCE`, and `cmd_mavi_close_thread_children` closes unprotected child tabs.
 
 ### US4: Host-Load Governor, Build Leases & `waylode-mcp` Control Plane (Priority: P2)

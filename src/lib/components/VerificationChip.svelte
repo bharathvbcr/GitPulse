@@ -6,7 +6,7 @@
    * The verdict on a task, with each criterion's result one fold away.
    * Presentational: the state arrives as a prop and nothing here reads the host.
    */
-  import { VERDICT_HINTS, VERDICT_LABELS, type Verification } from "../workbench/verification";
+  import { VERDICT_HINTS, VERDICT_LABELS, WAITING_LABELS, type Verification } from "../workbench/verification";
 
   let { verification }: { verification: Verification } = $props();
   const state = $derived(verification.state);
@@ -23,11 +23,15 @@
 </script>
 
 <div class="verdict" data-testid="verification" data-state={state}>
+  {#if verification.waiting}
+    <span class="gp-chip" data-tone="neutral" data-testid="verification-waiting" data-waiting={verification.waiting}>{WAITING_LABELS[verification.waiting]}</span>
+  {:else}
   <span class="gp-chip font-semibold {state === 'could_not_run' ? 'border-dashed' : ''}" data-tone={tone} data-testid="verification-chip" data-state={state}>{VERDICT_LABELS[state]}</span>
   {#if verification.stale && state !== "none"}
     <span class="text-xs text-textMuted" data-testid="verification-stale">for an earlier commit</span>
   {/if}
   <span class="text-xs text-textMuted">{VERDICT_HINTS[state]}</span>
+  {/if}
   {#if record && (record.criteria.length || record.degraded.length)}
     <details class="detail" data-testid="verification-detail">
       <summary>{record.criteria.length} criteri{record.criteria.length === 1 ? "on" : "a"}{unmet ? `, ${unmet} not met` : ""}</summary>

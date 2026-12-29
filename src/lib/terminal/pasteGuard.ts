@@ -45,7 +45,8 @@ function plural(count: number, one: string, many: string): string {
   return `${count} ${count === 1 ? one : many}`;
 }
 
-export function planPaste(raw: string, bracketed: boolean): PastePlan {
+/** `broadcasting`: split broadcast is on for this pane, so a paste reaches the others too. */
+export function planPaste(raw: string, bracketed: boolean, broadcasting = false): PastePlan {
   const text = stripPasteMarkers(raw);
   const injected = text !== raw;
   const controls = text.match(CONTROL)?.length ?? 0;
@@ -58,15 +59,17 @@ export function planPaste(raw: string, bracketed: boolean): PastePlan {
     if (controls > 0) parts.push(`It holds ${plural(controls, "control character", "control characters")}, which act on the shell rather than type into it.`);
     return {
       text,
-      question: { title: "Paste text with control characters?", message: `${parts.join(" ")} Paste only if you trust where this came from.` },
+      question: { title: "Paste text with control characters?", message: `${parts.join(" ")} Paste only if you trust where this came from.${broadcasting ? " Broadcast is on, so the other panes get this too." : ""}` },
     };
   }
   if (!bracketed && lines > 1) {
+    // Sent without paste markers, so every pane takes each line as typed.
+    const others = broadcasting ? " Broadcast is on, so the other panes get these lines too, each one submitted." : "";
     return {
       text,
       question: {
         title: `Paste ${plural(lines, "line", "lines")}?`,
-        message: "This shell is not in bracketed-paste mode, so each line runs as a command the moment it arrives.",
+        message: `This shell is not in bracketed-paste mode, so each line runs as a command the moment it arrives.${others}`,
       },
     };
   }

@@ -35,6 +35,15 @@ non-withdrawn releases, and a channel never moves to a lower version than the fi
 (or its staged `<channel>.json.next`) already holds: a rerun, a late older release
 or a wrong tag cannot roll a channel back. Only `withdraw` may lower one.
 
+**Labs builds are offered only from a private repository.** Before it writes anything,
+the publisher asks GitHub whether the target repository is private. Unless it is, a
+Labs build (a `labs-*` release, or any whose signed metadata names an edition other than
+`oss`) cannot be published, resumed or widened there, and is never picked as a
+channel's head when another release is published. If GitHub does not answer, the run
+fails without writing. `halt` and `withdraw` are allowed everywhere; `halt` does not ask,
+so it is the one to use when GitHub cannot say. A repository that is made public while a
+channel holds a Labs build refuses to publish until that build is withdrawn. A nightly built from this repository is not a Labs build and is unaffected.
+
 **A channel file can be briefly absent.** A write stages `<channel>.json.next`,
 deletes the old asset, renames the staged one into place and reads it back, so a
 client that fetches in that window gets a 404. A client must treat a 404 on a

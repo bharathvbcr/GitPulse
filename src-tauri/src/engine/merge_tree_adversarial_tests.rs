@@ -54,7 +54,7 @@ fn fixture() -> (tempfile::TempDir, tempfile::TempDir) {
         None,
         false,
         false,
-        false,
+        None,
     )
     .unwrap();
     crate::test_support::trust_repo(lane.path());
@@ -372,6 +372,7 @@ fn wave(dir: &Path, lane: &Path) -> Result<(), MergeTeardownError> {
         Some("main"),
         false,
         None,
+        crate::engine::HookCaller::Person,
         true,
         &mut |_: &GateArgv<'_>| Ok(()),
     )
@@ -677,7 +678,7 @@ fn apfs_case_collision_with_staged_file_refuses_without_overwriting() {
         None,
         false,
         false,
-        false,
+        None,
     )
     .unwrap();
     crate::test_support::trust_repo(lane.path());
@@ -756,7 +757,7 @@ fn gitignored_file_collision_refuses_without_overwriting() {
         None,
         false,
         false,
-        false,
+        None,
     )
     .unwrap();
     crate::test_support::trust_repo(lane.path());
@@ -844,7 +845,7 @@ fn submodule_advance_on_dirty_holder_refuses(gitmodules: Option<&str>) {
         None,
         false,
         false,
-        false,
+        None,
     )
     .unwrap();
     crate::test_support::trust_repo(lane.path());
@@ -1109,7 +1110,7 @@ fn parked_op_on_linked_holder_and_prefix_ancestry_both_refuse() {
             None,
             false,
             false,
-            false,
+            None,
         )
         .unwrap();
         crate::test_support::trust_repo(lane.path());

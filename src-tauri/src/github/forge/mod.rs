@@ -131,6 +131,11 @@ impl From<ForgePullRequest> for PullRequestInfo {
             deletions: None,
             changed_files: None,
             assignees: Vec::new(),
+            labels: Vec::new(),
+            checks_passed: 0,
+            checks_failed: 0,
+            checks_pending: 0,
+            checks_total: 0,
         }
     }
 }

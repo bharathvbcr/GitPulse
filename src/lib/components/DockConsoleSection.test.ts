@@ -229,7 +229,7 @@ describe("DockConsoleSection SSR & contracts", () => {
     expect(body).toContain('data-testid="dock-console-file-ref"');
     expect(body).toContain("src/lib/demo.ts:14");
     expect(body).toContain('data-testid="dock-console-ask-mavi"');
-    expect(body).toContain("Ask Mavi");
+    expect(body).toContain("Ask in Manvi chat");
     expect(body).toContain('data-testid="dock-console-retry-longer"');
     expect(body).toContain("Try again (15m)");
     expect(body).toContain('data-testid="dock-console-followup"');
@@ -275,7 +275,7 @@ describe("DockConsoleSection source & TerminalPanel wiring invariants", () => {
     expect(source).toContain("history[historyIndex]");
   });
 
-  it("wires DockConsoleSection into TerminalPanel with shell, Mavi, CodeView, and snippet split callbacks", () => {
+  it("wires DockConsoleSection into TerminalPanel with shell, Manvi, CodeView, and snippet split callbacks", () => {
     expect(panelSource).toContain("<DockConsoleSection");
     expect(panelSource).toContain("onOpenInShell={openCommandInShell}");
     expect(panelSource).toContain("onOpenSnippetSplit={openConsoleSnippetSplit}");

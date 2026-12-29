@@ -19,6 +19,9 @@ use waylode_lib::github::pr_preflight::{
     PrPreflightCiNote, PrPreflightCollisionRadar, PrPreflightDevmapBlast, PrPreflightMergeability,
     PrPreflightReport,
 };
+use waylode_lib::github::{
+    pr_action_argv, GitHubRepoRef, PrAction, PrBranchProtectionSummary, PrMergeMethod,
+};
 use waylode_lib::ipc_error::CommandError;
 use waylode_lib::preflight_policy::{
     evaluate_launch_gate_policy, InferredLaunchScope, LaunchCoordinator, LaunchGatePolicy,
@@ -105,6 +108,11 @@ fn sample_clean_pr_report() -> PrPreflightReport {
         ci_status: "pass".into(),
         failing_checks: Vec::new(),
         pending_checks: Vec::new(),
+        merge_state: "CLEAN".into(),
+        review_decision: "APPROVED".into(),
+        branch_protection: None,
+        auto_merge_allowed: false,
+        merge_gate_passes: false,
         warnings: Vec::new(),
         blockers: Vec::new(),
     }
@@ -188,6 +196,200 @@ fn pr_coordinator_fails_closed_on_empty_head_oid_unknown_mergeability_and_unknow
         err.contains("blocked"),
         "blocked verdict catch-all must fail closed: {err}"
     );
+}
+
+#[test]
+fn pr_coordinator_blocks_branch_protection_review_decision_codeowners_and_unresolved_threads() {
+    common::unmetered_spawns();
+    let policy = PrGatePolicy::default();
+    let merge_action = PrGateAction::Merge {
+        number: 42,
+        expected_head_oid: "1111111111111111111111111111111111111111".into(),
+    };
+
+    // Clean merge-tree and passing CI, but BLOCKED + REVIEW_REQUIRED + missing CODEOWNERS + 1 unresolved thread.
+    let mut blocked = sample_clean_pr_report();
+    blocked.merge_state = "BLOCKED".into();
+    blocked.review_decision = "REVIEW_REQUIRED".into();
+    blocked.branch_protection = Some(PrBranchProtectionSummary {
+        available: true,
+        required_checks: vec!["ci/test".into()],
+        required_approving_review_count: Some(2),
+        approving_review_count: 1,
+        requires_code_owner_reviews: Some(true),
+        code_owner_approval_satisfied: Some(false),
+        requires_conversation_resolution: Some(true),
+        unresolved_thread_count: 1,
+        unresolved_threads_truncated: false,
+        fallback_notice: None,
+    });
+
+    let err = evaluate_preflight_gate(&blocked, &policy, &merge_action, false, None)
+        .unwrap_err()
+        .into_message();
+    assert!(err.contains("BLOCKED"), "expected BLOCKED blocker: {err}");
+    assert!(
+        err.contains("REVIEW_REQUIRED"),
+        "expected REVIEW_REQUIRED blocker: {err}"
+    );
+    assert!(
+        err.contains("CODEOWNERS"),
+        "expected CODEOWNERS blocker: {err}"
+    );
+    assert!(
+        err.contains("1 unresolved review thread"),
+        "expected unresolved thread blocker: {err}"
+    );
+
+    // Explicitly overriding preflight allows the merge and records the reason.
+    let overridden = evaluate_preflight_gate(
+        &blocked,
+        &policy,
+        &merge_action,
+        true,
+        Some("Maintainer override"),
+    )
+    .unwrap();
+    assert!(overridden.allowed);
+    assert!(overridden.overridden);
+    assert_eq!(
+        overridden.override_reason.as_deref(),
+        Some("Maintainer override")
+    );
+
+    // Graceful fallback: when GraphQL ruleset data is unavailable, BEHIND and CHANGES_REQUESTED still block.
+    let mut degraded = sample_clean_pr_report();
+    degraded.merge_state = "BEHIND".into();
+    degraded.review_decision = "CHANGES_REQUESTED".into();
+    degraded.branch_protection = Some(PrBranchProtectionSummary {
+        available: false,
+        fallback_notice: Some("GraphQL unavailable".into()),
+        ..PrBranchProtectionSummary::default()
+    });
+    let err = evaluate_preflight_gate(&degraded, &policy, &merge_action, false, None)
+        .unwrap_err()
+        .into_message();
+    assert!(err.contains("BEHIND"), "expected BEHIND blocker: {err}");
+    assert!(
+        err.contains("CHANGES_REQUESTED"),
+        "expected CHANGES_REQUESTED blocker: {err}"
+    );
+}
+
+#[test]
+fn pr_action_argv_supports_all_seven_pr_lifecycle_actions() {
+    common::unmetered_spawns();
+    let remote = GitHubRepoRef {
+        host: "github.com".into(),
+        owner: "acme".into(),
+        name: "app".into(),
+    };
+    let sha = "a".repeat(40);
+    let cases = vec![
+        (
+            PrAction::Ready {
+                number: 12,
+                undo: false,
+            },
+            vec!["gh", "pr", "ready", "12", "--repo", "acme/app"],
+        ),
+        (
+            PrAction::Ready {
+                number: 12,
+                undo: true,
+            },
+            vec!["gh", "pr", "ready", "12", "--undo", "--repo", "acme/app"],
+        ),
+        (
+            PrAction::UpdateBranch {
+                number: 12,
+                rebase: false,
+            },
+            vec!["gh", "pr", "update-branch", "12", "--repo", "acme/app"],
+        ),
+        (
+            PrAction::UpdateBranch {
+                number: 12,
+                rebase: true,
+            },
+            vec![
+                "gh",
+                "pr",
+                "update-branch",
+                "12",
+                "--rebase",
+                "--repo",
+                "acme/app",
+            ],
+        ),
+        (
+            PrAction::EnableAutoMerge {
+                number: 12,
+                method: PrMergeMethod::Squash,
+                head_oid: sha.clone(),
+                override_preflight: false,
+                override_reason: None,
+            },
+            vec![
+                "gh",
+                "pr",
+                "merge",
+                "12",
+                "--auto",
+                "--squash",
+                "--match-head-commit",
+                sha.as_str(),
+                "--repo",
+                "acme/app",
+            ],
+        ),
+        (
+            PrAction::DisableAutoMerge { number: 12 },
+            vec![
+                "gh",
+                "pr",
+                "merge",
+                "12",
+                "--disable-auto",
+                "--repo",
+                "acme/app",
+            ],
+        ),
+        (
+            PrAction::Close { number: 12 },
+            vec!["gh", "pr", "close", "12", "--repo", "acme/app"],
+        ),
+        (
+            PrAction::Reopen { number: 12 },
+            vec!["gh", "pr", "reopen", "12", "--repo", "acme/app"],
+        ),
+        (
+            PrAction::Edit {
+                number: 12,
+                title: Some("New title".into()),
+                body: None,
+                expected_body: None,
+                base: Some("release".into()),
+            },
+            vec![
+                "gh",
+                "pr",
+                "edit",
+                "12",
+                "--title",
+                "New title",
+                "--base",
+                "release",
+                "--repo",
+                "acme/app",
+            ],
+        ),
+    ];
+
+    for (action, expected) in cases {
+        let got = pr_action_argv(&remote, &action, None).expect("expected valid gh pr argv");
+        assert_eq!(got, expected);
+    }
 }
 
 #[test]

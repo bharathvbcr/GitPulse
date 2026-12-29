@@ -65,7 +65,7 @@ describe("reviewThreadsMessage", () => {
 });
 
 describe("handToAgent", () => {
-  it("uses the send that refuses a plain terminal, or a Mavi draft, and nothing for empty text", async () => {
+  it("uses the send that refuses a plain terminal, or a Manvi draft, and nothing for empty text", async () => {
     await expect(handToAgent("text", "terminal", "/repo")).resolves.toBe(true);
     expect(outside).toHaveBeenCalledWith("text", "/repo");
     await expect(handToAgent("text", "mavi", "/repo")).resolves.toBe(true);

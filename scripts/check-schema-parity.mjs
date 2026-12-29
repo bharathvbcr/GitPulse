@@ -31,6 +31,10 @@
  *   GitPulse keeps a copy it builds its side of the seam against. That row
  *   compares the two files byte for byte.
  *
+ * - Manvi keeps a mirror of DevCouncil's `devmap.mcp.schema.json`. That row
+ *   compares it, at Manvi's checked-out commit, with the file at the DevCouncil
+ *   commit Manvi pins, both read from Git objects.
+ *
  * - GitPulse serves 13 `devmap_*` tools through gitpulse-mcp without vendoring
  *   devmap-serve, so no Rust test can see upstream's `TOOL_NAMES`. That row
  *   asserts GitPulse's names are a subset of devmap-serve's at the vendored
@@ -46,7 +50,9 @@
  * - `unverifiable`: it is there but could not say.
  * - `absent`: it is not installed or not checked out here.
  *
- * Only `match` and `absent` pass. A row that could not be checked never
+ * Only `match` and `absent` pass. The Manvi mirror row is `absent` only under
+ * `--source-only` with no Manvi checkout found or named. A row that could not
+ * be checked never
  * reads as one that matched, and the summary names absent rows rather than
  * folding them into a pass. `MIN_READER_SCHEMA_VERSION` is the oldest store
  * the writer still opens; it is not a tolerance for an old reader. A reader
@@ -860,13 +866,109 @@ export function pinnedContractRow(spec) {
 }
 
 /**
- * Verify all five cross-repo pinned contracts across GitPulse and Manvi
- * against their canonical producers in Manvi and DevCouncil.
+ * The blob at `rev:file` in the repository at `repo`. `null` means the commit
+ * holds nothing at that path; anything that stops the question being answered
+ * throws.
  *
- * @param {{ gitpulseRoot: string, devcouncilRoot: string | null, manviRoot: string | null }} roots
+ * @param {string} repo
+ * @param {string} rev a full commit id
+ * @param {string} file the path within the repository, with `/` separators
+ * @returns {Buffer | null}
+ */
+function blobAt(repo, rev, file) {
+  const git = (/** @type {string[]} */ ...args) => {
+    const out = spawnSync("git", ["--no-replace-objects", ...args], { cwd: repo, timeout: 15_000 });
+    if (out.error) throw new Error(`git ${args[0]} in ${repo} failed: ${out.error.message}`);
+    if (out.status !== 0) throw new Error(`git ${args[0]} in ${repo} failed: ${String(out.stderr).trim()}`);
+    return out.stdout;
+  };
+  const entry = String(git("ls-tree", "--full-tree", rev, "--", file)).trim();
+  if (entry === "") return null;
+  const [mode, type, oid] = entry.split(/\s+/);
+  if (type !== "blob" || (mode !== "100644" && mode !== "100755")) {
+    throw new Error(`${rev.slice(0, 8)}:${file} is not a regular file`);
+  }
+  return git("cat-file", "blob", oid);
+}
+
+/**
+ * The full id of the commit `rev` names in `repo`, or a throw.
+ *
+ * @param {string} repo
+ * @param {string} rev
+ * @param {string} label
+ */
+function commitAt(repo, rev, label) {
+  const out = spawnSync("git", ["--no-replace-objects", "rev-parse", "--verify", "--quiet", `${rev}^{commit}`], { cwd: repo, encoding: "utf8", timeout: 15_000 });
+  if (out.error) throw new Error(`git rev-parse in ${label} failed: ${out.error.message}`);
+  if (out.status !== 0) throw new Error(`${label} has no commit ${rev} here; fetch it to check this row`);
+  return String(out.stdout).trim();
+}
+
+/**
+ * Manvi keeps a mirror of DevCouncil's `devmap.mcp.schema.json` and no package
+ * of it: what holds the two together is the DevCouncil commit Manvi pins. So the
+ * mirror at Manvi's checked-out commit is compared, byte for byte, with the
+ * producer file at the DevCouncil commit that same Manvi commit names in
+ * `scripts/module-pins.txt`. Both are read from Git objects, never from a
+ * working copy.
+ *
+ * Should Manvi come to hold a contract lockfile, this row no longer says enough
+ * on its own (nothing here would check the lockfile against the mirror), so it
+ * turns `unverifiable` until it is changed to read it.
+ *
+ * A comparison that could not be made is `unverifiable`, with one exception:
+ * under `--source-only`, with no Manvi checkout found and none named, the row
+ * is `absent` like the other Manvi rows (hosted CI has no Manvi checkout).
+ *
+ * @param {{ manviRoot: string | null, devcouncilRoot: string | null, sourceOnly?: boolean, manviNamed?: string }} roots
+ *   `manviNamed` is the checkout path the caller was told to use, if any
+ * @returns {Row}
+ */
+export function manviMirrorRow({ manviRoot, devcouncilRoot, sourceOnly = false, manviNamed }) {
+  const reader = "Manvi mirror of DevCouncil's devmap.mcp.schema.json, at the commit Manvi pins";
+  const mirror = "contracts/devmap.mcp.schema.json";
+  const producer = "backend/contracts/devmap.mcp.schema.json";
+  const unverifiable = (/** @type {string} */ detail) => /** @type {Row} */ ({ reader, verdict: "unverifiable", detail });
+  if (manviRoot === null) {
+    if (manviNamed !== undefined) return unverifiable(`no Manvi checkout at ${JSON.stringify(manviNamed)}, the path named for it`);
+    if (sourceOnly) return { reader, verdict: "absent", detail: "no Manvi checkout found" };
+    return unverifiable("no Manvi checkout found, so the mirror was not compared: set WAYLODE_MANVI_ROOT, or use --source-only for a check without the companion programs");
+  }
+  if (devcouncilRoot === null) return unverifiable("no DevCouncil checkout found, so the mirror was not compared");
+  try {
+    const manviRev = commitAt(manviRoot, "HEAD", "Manvi");
+    const at = `Manvi ${manviRev.slice(0, 8)}`;
+    if (blobAt(manviRoot, manviRev, LOCKFILE_REL.split(path.sep).join("/")) !== null) {
+      return unverifiable(`${at} holds ${LOCKFILE_REL}, which this row does not read; change the row to check it`);
+    }
+    const pins = blobAt(manviRoot, manviRev, "scripts/module-pins.txt");
+    if (pins === null) return unverifiable(`${at} has no scripts/module-pins.txt`);
+    const pin = manviPin(pins.toString("utf8"));
+    if (pin === null) return unverifiable(`${at}: scripts/module-pins.txt names no DevCouncil commit`);
+    const ours = blobAt(manviRoot, manviRev, mirror);
+    if (ours === null) return unverifiable(`${at} has no ${mirror}`);
+    const devcouncilRev = commitAt(devcouncilRoot, pin, "DevCouncil");
+    const theirs = blobAt(devcouncilRoot, devcouncilRev, producer);
+    if (theirs === null) return unverifiable(`DevCouncil ${devcouncilRev.slice(0, 8)} has no ${producer}`);
+    const where = `${at}:${mirror} and DevCouncil ${devcouncilRev.slice(0, 8)}:${producer}`;
+    return ours.equals(theirs)
+      ? { reader, verdict: "match", detail: `${where} are identical` }
+      : { reader, verdict: "stale", detail: `${where} differ` };
+  } catch (err) {
+    return unverifiable(err instanceof Error ? err.message : String(err));
+  }
+}
+
+/**
+ * Verify all five cross-repo contracts across GitPulse and Manvi against their
+ * canonical producers in Manvi and DevCouncil: four through the consumer's
+ * pinned package, and Manvi's mirror through Manvi's DevCouncil pin.
+ *
+ * @param {{ gitpulseRoot: string, devcouncilRoot: string | null, manviRoot: string | null, sourceOnly?: boolean, manviNamed?: string }} roots
  * @returns {Row[]}
  */
-export function pinnedContractRows({ gitpulseRoot, devcouncilRoot, manviRoot }) {
+export function pinnedContractRows({ gitpulseRoot, devcouncilRoot, manviRoot, sourceOnly, manviNamed }) {
   return [
     pinnedContractRow({
       reader: "GitPulse pinned @bharathvbcr/manvi-contracts (serve.ops.schema.json)",
@@ -888,16 +990,7 @@ export function pinnedContractRows({ gitpulseRoot, devcouncilRoot, manviRoot }) 
       producerRoot: devcouncilRoot,
       producerPath: path.join("backend", "contracts", "devmap.mcp.schema.json"),
     }),
-    pinnedContractRow({
-      reader: "Manvi pinned @bharathvbcr/devcouncil-contracts (devmap.mcp.schema.json)",
-      consumerRoot: manviRoot,
-      consumerLabel: "Manvi",
-      pkgName: "@bharathvbcr/devcouncil-contracts",
-      pkgFile: "contracts/devmap.mcp.schema.json",
-      consumerPath: path.join("contracts", "devmap.mcp.schema.json"),
-      producerRoot: devcouncilRoot,
-      producerPath: path.join("backend", "contracts", "devmap.mcp.schema.json"),
-    }),
+    manviMirrorRow({ manviRoot, devcouncilRoot, sourceOnly, manviNamed }),
     pinnedContractRow({
       reader: "GitPulse pinned @bharathvbcr/devcouncil-contracts (protocols/isolation/v1.schema.json)",
       consumerRoot: gitpulseRoot,
@@ -1154,7 +1247,8 @@ export async function collect({ app, timeoutMs, sourceOnly = false, env = proces
       ));
     }
   }
-  const manvi = checkout("Manvi", env.WAYLODE_MANVI_ROOT ?? env.GITPULSE_MANVI_ROOT);
+  const manviNamed = env.WAYLODE_MANVI_ROOT ?? env.GITPULSE_MANVI_ROOT;
+  const manvi = checkout("Manvi", manviNamed);
   readings.push(pinReading("Manvi pin (scripts/module-pins.txt)", devcouncil, head, manvi, path.join("scripts", "module-pins.txt"), manviPin));
   readings.push(pinReading("Jarvis pin (upstream.lock.json)", devcouncil, head, checkout("Jarvis", env.WAYLODE_JARVIS_ROOT ?? env.GITPULSE_JARVIS_ROOT), "upstream.lock.json", jarvisPin));
 
@@ -1164,7 +1258,7 @@ export async function collect({ app, timeoutMs, sourceOnly = false, env = proces
   rows.push(manifestFormatsRow(devcouncil, REPO_ROOT));
   rows.push(...sharedContractRows({ DevCouncil: devcouncil, Manvi: manvi, GitPulse: REPO_ROOT }));
   rows.push(contractRow("Waylode copy of DevCouncil's sidecar manifest golden fixture", path.join(REPO_ROOT, SIDECAR_MANIFEST_GOLDEN), devcouncil, SIDECAR_MANIFEST_GOLDEN));
-  rows.push(...pinnedContractRows({ gitpulseRoot: REPO_ROOT, devcouncilRoot: devcouncil, manviRoot: manvi }));
+  rows.push(...pinnedContractRows({ gitpulseRoot: REPO_ROOT, devcouncilRoot: devcouncil, manviRoot: manvi, sourceOnly, manviNamed }));
   rows.push(localChecksumsRow(REPO_ROOT));
   rows.push(toolNamesRowAt(devcouncil, vendoredDevmapRev()));
   return { owner, ownerError: null, devcouncil, rows };

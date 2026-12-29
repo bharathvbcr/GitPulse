@@ -7,7 +7,7 @@ import { enabledViews } from "./clamp";
 import { createFeatureStore, type FeaturesView } from "./featureStore";
 import { REGISTERED_VIEWS } from "../views/viewRegistry";
 
-const answer = (disabled: string[]): FeaturesView => ({ disabled, unreadable: false, error: null, knownBackground: [] });
+const answer = (disabled: string[]): FeaturesView => ({ disabled, managed: [], unreadable: false, error: null, knownBackground: [] });
 
 describe("enabledViews", () => {
   it("lists the views that are on, in the header's order", () => {

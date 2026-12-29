@@ -6,7 +6,7 @@
   import { sectionShortcutRows, viewShortcutRows } from "../views/viewShortcuts";
   import { featureStore } from "../features/featureStore";
   import { featureReason } from "../features/clamp";
-  import { UNIFIED_ACTION_CATALOG, type KeybindingSpec } from "../keyboard/keymap";
+  import { FIXED_SHORTCUT_CATALOG, UNIFIED_ACTION_CATALOG, type KeybindingSpec } from "../keyboard/keymap";
   import { validateScopedRebind } from "../keyboard/keymapEditing";
   import {
     canonicalAction,
@@ -113,6 +113,8 @@
   interface ShortcutItem {
     keys: string[];
     description: string;
+    /** Present when this binding is intentionally fixed (OS-reserved, recovery, or ARIA roving). */
+    fixed?: string;
   }
 
   interface ShortcutCategory {
@@ -127,8 +129,14 @@
     "fleet.open": "Open the Fleet dashboard",
     "agents.open": "Open the Agents plane",
     "search.find": "Search commits (switches to History). In Code it searches the open file; in History → Diff, the diff.",
+    "appearance.toggle_theme": "Toggle dark / light appearance",
     "git.pull": "Pull from remote",
     "git.push": "Push to remote",
+    "diff.find": "Find in this diff",
+    "diff.find_next": "Next match (⇧F3 for previous)",
+    "diff.toggle_history": "Commit history in the file rail, and back to the files",
+    "diff.next_hunk": "Previous / next block of changes",
+    "diff.rail_next_file": "Previous / next file in this change",
   };
 
   function liveRowsForCategories(
@@ -152,6 +160,40 @@
   }
 
   const VIEW_ACTION_IDS = new Set(["view.work", "view.code", "view.history", "view.insights", "view.mavi"]);
+  const WORKSPACE_TAB_ACTION_IDS = new Set([
+    "repo.open",
+    "repo.open_tab",
+    "repo.clone",
+    "repo.close_tab",
+    "repo.reopen_tab",
+    "repo.next_tab",
+    "repo.prev_tab",
+    "repo.tab_1",
+    "repo.tab_2",
+    "repo.tab_3",
+    "repo.tab_4",
+    "repo.tab_5",
+    "repo.tab_6",
+    "repo.tab_7",
+    "repo.tab_8",
+    "repo.tab_9",
+    "repo.move_tab_left",
+    "repo.move_tab_right",
+    "git.refresh",
+  ]);
+  const NAV_EXCLUDE_IDS = new Set([...VIEW_ACTION_IDS, ...WORKSPACE_TAB_ACTION_IDS]);
+
+  function liveRowForAction(actionId: string, os: HostOS, fallbackDescription?: string): ShortcutItem | null {
+    const spec = UNIFIED_ACTION_CATALOG.find((entry) => entry.id === actionId);
+    if (!spec) return null;
+    if (spec.feature && featureReason(spec.feature, $featureStore.disabled) !== undefined) return null;
+    const tokens = keymapStore.chordTokensForAction(spec.id, os, scopeFor(spec));
+    if (!tokens || tokens.length === 0) return null;
+    return {
+      keys: tokens,
+      description: shortcutTextLabel(fallbackDescription ?? SHEET_DESCRIPTIONS[spec.id] ?? spec.description ?? spec.label, os),
+    };
+  }
 
   // Managed categories are generated live from the unified keymapStore so custom
   // rebinds and unbinds appear immediately; static entries cover only surface-local
@@ -167,38 +209,68 @@
       description: shortcutTextLabel(row.description, os),
     }));
     const navAndWorkspaceRows = [
-      ...liveRowsForCategories(["Navigation", "Workspace", "Views", "Appearance"], os, VIEW_ACTION_IDS),
+      ...liveRowsForCategories(["Navigation", "Workspace", "Views", "Appearance"], os, NAV_EXCLUDE_IDS),
       ...derivedViewRows,
       ...sectionShortcutRows($featureStore.disabled).map((row) => ({
         keys: shortcutKeyLabels(row.keys, os),
         description: shortcutTextLabel(row.description, os),
       })),
-      {
-        keys: shortcutKeyLabels(["⌘", "⇧", "T"], os),
-        description: "Toggle dark / light appearance",
-      },
     ];
     const gitRows = [
       ...liveRowsForCategories(["Git"], os),
       // The Repository menu binds Push on macOS only (`macos_only_accel` in menu.rs).
-      ...(os === "macos"
+      ...(os === "macos" && !keymapStore.isActionOverridden("git.push", os)
         ? [{ keys: shortcutKeyLabels(["⌘", "⇧", "U"], os), description: "Push to remote (Repository menu)" }]
         : []),
     ];
-    const diffRows = [
-      ...liveRowsForCategories(["Diff"], os),
-      ...[
-        { keys: ["⌘", "F"], description: "Find in this diff" },
-        { keys: ["F3"], description: "Next match (⇧F3 for previous)" },
-        { keys: ["Esc"], description: "Close the find bar" },
-        { keys: ["Alt", "↑ / ↓"], description: "Previous / next file in this change" },
-        { keys: ["Alt", "PgUp / PgDn"], description: "Previous / next block of changes" },
-        { keys: ["Alt", "H"], description: "Commit history in the file rail, and back to the files" },
-      ].map((item) => ({
-        keys: shortcutKeyLabels(item.keys, os),
-        description: shortcutTextLabel(item.description, os),
+    const diffRows: ShortcutItem[] = [
+      ...liveRowsForCategories(["Diff"], os).map((row) => ({
+        ...row,
+        description: shortcutTextLabel(row.description, os),
       })),
+      { keys: ["Esc"], description: "Close the find bar", fixed: "OS-reserved" },
     ];
+    const workspaceTabRows: ShortcutItem[] = [
+      liveRowForAction("repo.open", os, "Open Repository…"),
+      liveRowForAction("repo.open_tab", os, "Open Repository… (new tab)"),
+      liveRowForAction("repo.clone", os, "Clone repository…"),
+      liveRowForAction("git.refresh", os, "Refresh repository"),
+      liveRowForAction("repo.close_tab", os, "Close active repository tab"),
+      liveRowForAction("repo.reopen_tab", os, "Reopen closed repository tab"),
+      liveRowForAction("repo.next_tab", os, "Cycle to next repository tab"),
+      liveRowForAction("repo.prev_tab", os, "Cycle to previous repository tab"),
+    ].filter((row): row is ShortcutItem => row !== null);
+    const anyRepoTabOverridden = [1, 2, 3, 4, 5, 6, 7, 8, 9].some((n) =>
+      keymapStore.isActionOverridden(`repo.tab_${n}`, os),
+    );
+    if (!anyRepoTabOverridden) {
+      const defaultTabRange = { keys: ["⌘", "1–9"], description: "Jump to a repository tab; 9 is the last one" };
+      workspaceTabRows.push({
+        keys: shortcutKeyLabels(defaultTabRange.keys, os),
+        description: shortcutTextLabel(defaultTabRange.description, os),
+      });
+    } else {
+      for (const n of [1, 2, 3, 4, 5, 6, 7, 8, 9]) {
+        const row = liveRowForAction(`repo.tab_${n}`, os);
+        if (row) workspaceTabRows.push(row);
+      }
+    }
+    const moveLeft = liveRowForAction("repo.move_tab_left", os);
+    const moveRight = liveRowForAction("repo.move_tab_right", os);
+    if (!keymapStore.isActionOverridden("repo.move_tab_left", os) && !keymapStore.isActionOverridden("repo.move_tab_right", os)) {
+      workspaceTabRows.push({
+        keys: shortcutKeyLabels(["Ctrl", "⇧", "← / →"], os),
+        description: shortcutTextLabel("Move the focused repository tab left or right", os),
+      });
+    } else {
+      if (moveLeft) workspaceTabRows.push(moveLeft);
+      if (moveRight) workspaceTabRows.push(moveRight);
+    }
+    const fixedRows: ShortcutItem[] = FIXED_SHORTCUT_CATALOG.map((entry) => ({
+      keys: [...(os === "macos" ? entry.keysMac : entry.keysOther)],
+      description: entry.label,
+      fixed: entry.reason,
+    }));
     const editorRows = [
       { keys: ["⌘", "\\"], description: "Split the editor to the right" },
       { keys: ["Alt", "⇧", "G"], description: "Go to the next editor group" },
@@ -225,20 +297,7 @@
       {
         title: "Workspace & Tabs",
         icon: LayoutGrid,
-        shortcuts: [
-          { keys: ["⌘", "O"], description: "Open Repository…" },
-          { keys: ["⌘", "T"], description: "Open Repository… (new tab)" },
-          { keys: ["⌘", "⇧", "O"], description: "Clone repository…" },
-          { keys: ["⌘", "⇧", "W"], description: "Close active repository tab" },
-          { keys: ["⌘", "⇧", "Y"], description: "Reopen closed repository tab" },
-          { keys: ["Ctrl", "Tab"], description: "Cycle to next repository tab" },
-          { keys: ["Ctrl", "⇧", "Tab"], description: "Cycle to previous repository tab" },
-          { keys: ["⌘", "1–9"], description: "Jump to a repository tab; 9 is the last one" },
-          { keys: ["Ctrl", "⇧", "← / →"], description: "Move the focused repository tab left or right" },
-        ].map((item) => ({
-          keys: shortcutKeyLabels(item.keys, os),
-          description: shortcutTextLabel(item.description, os),
-        })),
+        shortcuts: workspaceTabRows,
       },
       {
         title: "Navigation, Views & Appearance",
@@ -322,15 +381,20 @@
           ].map((item) => ({ keys: shortcutKeyLabels(item.keys, os), description: item.description })),
         ],
       },
+      {
+        title: "System & Fixed",
+        icon: Keyboard,
+        shortcuts: fixedRows,
+      },
     ].filter((cat) => cat.shortcuts.length > 0);
   }
 
-  let platformCategories = $derived([
+  let platformCategories: ShortcutCategory[] = $derived([
     ...shortcutCategories($hostPlatform.os),
     {
       title: "Terminal",
       icon: SquareTerminal,
-      shortcuts: terminalGuideShortcuts($hostPlatform.os),
+      shortcuts: terminalGuideShortcuts($hostPlatform.os) as ShortcutItem[],
     },
   ]);
 
@@ -458,7 +522,18 @@
             <div class="grid grid-cols-1 sm:grid-cols-2 gap-2">
               {#each category.shortcuts as item}
                 <div class="flex items-center justify-between gap-3 p-2 rounded-xl bg-background/50 border border-edge hover:border-border transition-colors">
-                  <span data-shortcut-description class="min-w-0 text-xs text-textMuted leading-snug text-pretty">{item.description}</span>
+                  <div class="min-w-0 flex items-center gap-1.5 flex-wrap">
+                    <span data-shortcut-description class="min-w-0 text-xs text-textMuted leading-snug text-pretty">{item.description}</span>
+                    {#if item.fixed}
+                      <span
+                        data-fixed-shortcut
+                        title={item.fixed}
+                        class="rounded-sm border border-border bg-surfaceHover/60 text-micro font-medium px-1.5 py-0.5 text-textMuted shrink-0"
+                      >
+                        Fixed · {item.fixed}
+                      </span>
+                    {/if}
+                  </div>
                   <div class="flex items-center gap-1 shrink-0">
                     {#each item.keys as key}
                       <kbd class="gp-keycap text-meta font-sans font-medium px-1.5 py-0.5">{key}</kbd>
@@ -526,6 +601,17 @@
                       onclick={() => { recordError = null; recordingAction = binding.id; }}
                     >
                       {binding.chord}
+                    </button>
+                  {/if}
+                  {#if binding.chord !== "Unbound" && !recording}
+                    <button
+                      type="button"
+                      class="text-micro text-textMuted hover:text-textPrimary px-1"
+                      title="Unbind {binding.label}"
+                      aria-label="Unbind {binding.label}"
+                      onclick={() => keymapStore.unbindAction(scopeFor(binding), binding.id)}
+                    >
+                      ×
                     </button>
                   {/if}
                   {#if binding.overridden}

@@ -211,6 +211,18 @@ describe("interfaceStore", () => {
     expect(get(interfaceStore).autoRunCoverage).toBe(false);
   });
 
+  it("leaves terminal programming font ligatures opt-in by default and resets cleanly", () => {
+    interfaceStore.reset();
+    expect(get(interfaceStore).terminalLigatures).toBe(false);
+    interfaceStore.setTerminalLigatures(true);
+    expect(get(interfaceStore).terminalLigatures).toBe(true);
+    interfaceStore.setTerminalLigatures(false);
+    expect(get(interfaceStore).terminalLigatures).toBe(false);
+    interfaceStore.setTerminalLigatures(true);
+    interfaceStore.reset();
+    expect(get(interfaceStore).terminalLigatures).toBe(false);
+  });
+
   it("checks GitHub alerts on launch by default", () => {
     interfaceStore.reset();
     expect(get(interfaceStore).autoScanGithubAlerts).toBe(true);

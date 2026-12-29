@@ -29,6 +29,15 @@ import {
   type ToolInstallProgress,
   type VerifyReport,
 } from "./externalTools";
+import {
+  cancelRuntimeDepInstall,
+  getRuntimeDeps,
+  isRuntimeDepId,
+  runRuntimeDepInstall,
+  withStatus,
+  type RuntimeDepId,
+  type RuntimeDepsPreflightReport,
+} from "./onboardingPreflight";
 
 import { getDevcouncilSuite } from "../codeintel/client";
 import type { SuiteReport } from "../codeintel/types";
@@ -58,6 +67,26 @@ export interface SetupWizardState {
   /** DevCouncil component subset. Ignored when `tool` is `manvi`. */
   preset: DevcouncilPreset;
 }
+
+/** One install of a program in "Other tools Waylode can use". */
+export interface RuntimeInstallState {
+  /** The program last installed, whose row shows the rest. */
+  dep: RuntimeDepId | null;
+  active: boolean;
+  /** The installer's newest output line. */
+  line: string | null;
+  /** How the last one ended, when there is something to say. */
+  message: string | null;
+  failed: boolean;
+}
+
+const NO_RUNTIME_INSTALL: RuntimeInstallState = {
+  dep: null,
+  active: false,
+  line: null,
+  message: null,
+  failed: false,
+};
 
 const wizard = writable<SetupWizardState>({
   open: false,
@@ -97,6 +126,12 @@ const verifying = writable<boolean>(false);
  */
 const actionError = writable<string | null>(null);
 
+/** Null until "Other tools Waylode can use" is opened: nothing is probed before. */
+const runtimeDeps = writable<RuntimeDepsPreflightReport | null>(null);
+const runtimeDepsLoading = writable<boolean>(false);
+const runtimeDepsError = writable<string | null>(null);
+const runtimeInstall = writable<RuntimeInstallState>(NO_RUNTIME_INSTALL);
+
 // Single in-flight/settled registration: concurrent callers share one
 // listen() so a second open before the first await resolves cannot leak.
 let progressListener: Promise<UnlistenFn> | null = null;
@@ -120,6 +155,10 @@ export const onboardingStore = {
   verify,
   verifying,
   actionError,
+  runtimeDeps,
+  runtimeDepsLoading,
+  runtimeDepsError,
+  runtimeInstall,
   /** True when either tool is missing and onboarding was not dismissed. */
   showFirstRunCard: derived([status, config], ([$status, $config]) => {
     if (!$status || !$config) return false;
@@ -269,7 +308,13 @@ async function loadLadderAndPreflight(tool: ExternalTool) {
 function ensureProgressListener(): Promise<UnlistenFn> {
   if (!progressListener) {
     progressListener = listen<ToolInstallProgress>("tool-install-progress", (event) => {
-      progressLine.set(event.payload.line);
+      const { tool, line } = event.payload;
+      if (isRuntimeDepId(tool)) {
+        // Every window hears every line: one that isn't about the install shown here is dropped.
+        runtimeInstall.update((state) => (state.active && state.dep === tool ? { ...state, line } : state));
+        return;
+      }
+      progressLine.set(line);
     }).catch((e) => {
       // A failed registration must be retryable, not cached forever.
       progressListener = null;
@@ -449,6 +494,51 @@ export async function cancelInstall() {
     await cancelExternalToolInstall();
   } catch (e) {
     actionError.set(`Couldn't cancel the install. ${formatError(e)}`);
+  }
+}
+
+/** Looks for the ordinary programs Waylode can use. Called when the person opens the list. */
+export async function loadRuntimeDeps(): Promise<void> {
+  if (get(runtimeDepsLoading)) return;
+  runtimeDepsLoading.set(true);
+  runtimeDepsError.set(null);
+  try {
+    runtimeDeps.set(await getRuntimeDeps());
+  } catch (e) {
+    runtimeDepsError.set(describeError(e, "setup"));
+  } finally {
+    runtimeDepsLoading.set(false);
+  }
+}
+
+/** Installs one of them. The backend asks first, in a dialog the system draws. */
+export async function runRuntimeInstall(dep: RuntimeDepId): Promise<void> {
+  if (get(runtimeInstall).active || get(installing) || get(stackInstall).active) return;
+  runtimeInstall.set({ ...NO_RUNTIME_INSTALL, dep, active: true });
+  await ensureProgressListener().catch(() => {});
+  try {
+    const outcome = await runRuntimeDepInstall(dep);
+    runtimeDeps.update((report) => withStatus(report, outcome.status));
+    runtimeInstall.set({
+      ...NO_RUNTIME_INSTALL,
+      dep,
+      message: outcome.reason,
+      failed: outcome.result === "failed",
+    });
+  } catch (e) {
+    runtimeInstall.set({ ...NO_RUNTIME_INSTALL, dep, message: describeError(e, "setup"), failed: true });
+  }
+}
+
+export async function cancelRuntimeInstall(): Promise<void> {
+  try {
+    await cancelRuntimeDepInstall();
+  } catch (e) {
+    runtimeInstall.update((state) => ({
+      ...state,
+      message: `Couldn't cancel the install. ${formatError(e)}`,
+      failed: true,
+    }));
   }
 }
 

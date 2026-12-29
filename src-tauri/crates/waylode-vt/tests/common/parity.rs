@@ -117,10 +117,13 @@ pub fn oracle_rows(rows: usize, cols: usize, bytes: &[u8]) -> Vec<(String, bool)
             .rows(0, width)
             .enumerate()
             .map(|(r, t)| {
-                (
-                    t.trim_end_matches(' ').to_string(),
-                    screen.row_wrapped(r as u16),
-                )
+                let wrapped = screen.row_wrapped(r as u16);
+                let text = if wrapped {
+                    t
+                } else {
+                    t.trim_end_matches(' ').to_string()
+                };
+                (text, wrapped)
             })
             .collect();
         let take = window.len().saturating_sub(skip);
@@ -210,7 +213,14 @@ pub fn ours_rows(rows: usize, cols: usize, bytes: &[u8]) -> Vec<(String, bool)> 
     let core = run_ours_core(rows, cols, bytes);
     super::independent_rows(core.term())
         .into_iter()
-        .map(|(t, w)| (t.trim_end_matches(' ').to_string(), w))
+        .map(|(t, w)| {
+            let text = if w {
+                t
+            } else {
+                t.trim_end_matches(' ').to_string()
+            };
+            (text, w)
+        })
         .collect()
 }
 

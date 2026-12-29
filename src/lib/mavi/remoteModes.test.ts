@@ -14,7 +14,7 @@ import { MAVI_MODES, MAVI_SSH_MODE_NOTE, MAVI_SSH_MODES, maviModesFor } from "./
 const here = dirname(fileURLToPath(import.meta.url));
 const read = (...parts: string[]) => readFileSync(join(here, ...parts), "utf8");
 
-describe("remote Mavi threads offer only the remote modes (spec 004 T-06)", () => {
+describe("remote Manvi threads offer only the remote modes (spec 004 T-06)", () => {
   it("offers Plan only, Ask first and Edit files over ssh, and every mode on this Mac", () => {
     expect(maviModesFor(true).map((m) => m.id)).toEqual(["inspect", "ask", "edit"]);
     expect(maviModesFor(false)).toBe(MAVI_MODES);

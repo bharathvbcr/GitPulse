@@ -22,7 +22,7 @@
    * column, the customize popover and the end-agent dialog stay with the page
    * (`MaviView`), which points them at the focused pane.
    */
-  import { onMount, tick, type Snippet } from "svelte";
+  import { onMount, tick, untrack, type Snippet } from "svelte";
   import ArrowRightLeft from "@lucide/svelte/icons/arrow-right-left";
   import CircleAlert from "@lucide/svelte/icons/circle-alert";
   import Columns2 from "@lucide/svelte/icons/columns-2";
@@ -34,6 +34,7 @@
   import PanelRightOpen from "@lucide/svelte/icons/panel-right-open";
   import Paperclip from "@lucide/svelte/icons/paperclip";
   import Play from "@lucide/svelte/icons/play";
+  import Plug from "@lucide/svelte/icons/plug";
   import RotateCcw from "@lucide/svelte/icons/rotate-ccw";
   import Server from "@lucide/svelte/icons/server";
   import Shuffle from "@lucide/svelte/icons/shuffle";
@@ -60,9 +61,10 @@
   import { openApprovals } from "../../mavi/reduce";
   import { collectChanges, hasAnyChange } from "../../mavi/changes";
   import { backendOf, STATUS_LABEL, statusTone, targetLabel } from "../../mavi/threads";
+  import { MANVI_MODE_NOTE } from "../../mavi/manviThread";
   import { attachmentsNote, canResumeConversation, noResumeNote, providerLabel, takesAttachments } from "../../mavi/providers";
   import { acpLaunchers } from "../../mavi/launchers.svelte";
-  import type { AgentModelOption, MaviAgentKind } from "../../mavi/composerTriggers";
+  import type { AgentModelOption, MaviAgentKind, RemoteFileTarget } from "../../mavi/composerTriggers";
   import { reachesReader } from "../../mavi/onScreen";
   import { maviPrefs } from "../../mavi/prefs.svelte";
   import { hostPlatform } from "../../stores/platformStore";
@@ -76,8 +78,11 @@
   import type { DelegateFormRequest } from "./MaviDelegateForm.svelte";
   import MaviProviderIcon from "./MaviProviderIcon.svelte";
   import MaviProgress from "./MaviProgress.svelte";
+  import MaviUsageLimit from "./MaviUsageLimit.svelte";
   import MaviNewThread from "./MaviNewThread.svelte";
   import MaviModePicker from "./MaviModePicker.svelte";
+  import MaviMcpStatus from "./MaviMcpStatus.svelte";
+  import MaviSessionRulesPopover from "./MaviSessionRulesPopover.svelte";
   import MaviShareContext from "./MaviShareContext.svelte";
   import MaviSharedContextBar from "./MaviSharedContextBar.svelte";
   import Checkbox from "../Checkbox.svelte";
@@ -91,6 +96,7 @@
     showRailToggle = false,
     railOpen = true,
     changesOpen = false,
+    mcpOpen = false,
     headerExtra,
     onFocus,
     onToggleRail,
@@ -98,6 +104,8 @@
     onClose,
     onShowChanges,
     onToggleChanges,
+    onOpenMcp,
+    onToggleMcp,
     onShowFile,
     onShowTurn,
     onOpenCustomize,
@@ -115,6 +123,7 @@
     showRailToggle?: boolean;
     railOpen?: boolean;
     changesOpen?: boolean;
+    mcpOpen?: boolean;
     /** Header controls the page renders once, in the rightmost pane (the customize popover). */
     headerExtra?: Snippet;
     onFocus: () => void;
@@ -123,6 +132,8 @@
     onClose: () => void;
     onShowChanges: () => void;
     onToggleChanges: () => void;
+    onOpenMcp?: () => void;
+    onToggleMcp?: () => void;
     onShowFile: (path: string) => void;
     onShowTurn: (turn: number) => void;
     onOpenCustomize: () => void;
@@ -246,9 +257,9 @@
       title: "Continue in a terminal",
       message:
         `Moves this conversation to a Claude Code tab in the terminal dock, in ${targetLabel(record.target)}. ` +
-        "Mavi's agent for it ends first; the terminal resumes the same conversation with the same permission mode" +
+        "Manvi's agent for it ends first; the terminal resumes the same conversation with the same permission mode" +
         (bypass ? " (Bypass: the tab will ask you to acknowledge it again)." : ".") +
-        " You can bring it back to Mavi once the terminal session ends.",
+        " You can bring it back to Manvi once the terminal session ends.",
       confirmLabel: "Move to terminal",
     });
     if (!ok) return;
@@ -281,7 +292,7 @@
   async function showTerminalTab() {
     const holder = record?.conversationId ? terminalHolding(record.conversationId) : null;
     if (holder) await focusTerminalSession(holder);
-    else toastStore.info("No terminal tab is running this conversation now; bring it back to Mavi to continue.");
+    else toastStore.info("No terminal tab is running this conversation now; bring it back to Manvi to continue.");
   }
 
   async function shellHere() {
@@ -308,6 +319,9 @@
         break;
       case "changes":
         onToggleChanges();
+        break;
+      case "mcp":
+        onOpenMcp?.();
         break;
       case "terminal":
         void shellHere();
@@ -515,6 +529,11 @@
   let summary = $derived(record ? maviStore.summaryOf(record) : null);
   let thread = $derived(record ? maviStore.timelines[record.key] : undefined);
   let root = $derived(record?.target.kind === "local" ? record.target.root : null);
+  let remoteTarget = $derived<RemoteFileTarget | null>(
+    record?.target.kind === "ssh"
+      ? { host: record.target.host, dir: record.target.dir, runnerId: record.target.runner_id ?? null }
+      : null,
+  );
   let backend = $derived(record ? backendOf(record) : "claude");
   let agentName = $derived(providerLabel(backend, record?.launcherId, acpLaunchers.profiles));
   /** Why this thread's agent takes no files, or null when it does. */
@@ -534,6 +553,34 @@
   let replayError = $derived(record ? (maviStore.replayErrors[record.key] ?? null) : null);
   let hasChanges = $derived(thread ? hasAnyChange(thread) : false);
   let changedFileCount = $derived(thread ? collectChanges(thread, root, { kind: "thread" }).length : 0);
+  let mcpServers = $derived(thread?.mcpServers ?? []);
+  let mcpFailedCount = $derived(
+    mcpServers.filter((s) => {
+      const st = s.status.toLowerCase();
+      return st === "failed" || st === "error" || st === "disconnected";
+    }).length,
+  );
+  let mcpNeedsAuthCount = $derived(
+    mcpServers.filter((s) => {
+      const st = s.status.toLowerCase();
+      return st === "needs-auth" || st === "needs_auth";
+    }).length,
+  );
+  let mcpTone = $derived<"danger" | "warn" | "ok" | "neutral">(
+    mcpFailedCount > 0 ? "danger" : mcpNeedsAuthCount > 0 ? "warn" : mcpServers.length > 0 ? "ok" : "neutral",
+  );
+  let mcpTitle = $derived(
+    mcpFailedCount > 0
+      ? `MCP servers: ${mcpFailedCount} failed`
+      : mcpNeedsAuthCount > 0
+        ? `MCP servers: ${mcpNeedsAuthCount} need you to sign in`
+        : "MCP servers",
+  );
+  // Healthy servers take no room in the header, unless the person asked for
+  // their status there (`showMcpStatus`), which opens the panel itself.
+  let showMcpPill = $derived(
+    runsClaude && !maviPrefs.showMcpStatus && (mcpFailedCount > 0 || mcpNeedsAuthCount > 0 || (focused && mcpOpen)),
+  );
   let canSummarizeEnded = $derived(
     !!record &&
       !record.workSummary &&
@@ -670,6 +717,18 @@
     timelineRef.openFind();
   }
 
+  // The message search opened this thread: its find field starts on the words,
+  // once, when the conversation is there to look in.
+  $effect(() => {
+    const find = maviStore.pendingFind;
+    if (!find || !focused || showNew || find.key !== record?.key || !timelineRef) return;
+    const timeline = timelineRef;
+    untrack(() => {
+      maviStore.pendingFind = null;
+      timeline.openFind(find.query);
+    });
+  });
+
   onMount(() => {
     document.addEventListener("keydown", onFindChord);
     return () => document.removeEventListener("keydown", onFindChord);
@@ -792,6 +851,13 @@
               </button>
             {/if}
           {/if}
+          {#if running && (thread?.sessionRules.length ?? 0) > 0}
+            <MaviSessionRulesPopover
+              rules={thread!.sessionRules}
+              onRevoke={(ruleId) => maviStore.revokeRule(record.key, ruleId)}
+              onClearAll={() => maviStore.clearRules(record.key)}
+            />
+          {/if}
           {#if running}
             <button
               class="mavi-head-extra gp-btn"
@@ -806,9 +872,30 @@
           {/if}
         </div>
       {:else}
-        <div class="flex-1 text-xs font-medium text-textPrimary">Mavi</div>
+        <div class="flex-1 text-xs font-medium text-textPrimary">Manvi</div>
       {/if}
       <div class="flex items-center gap-1.5 shrink-0">
+        {#if record && !showNew && showMcpPill}
+          <button
+            type="button"
+            class="gp-btn"
+            data-variant="ghost"
+            data-size="sm"
+            aria-label={`MCP servers (${mcpServers.length})`}
+            aria-pressed={focused && mcpOpen}
+            title={mcpTitle}
+            data-testid="mavi-mcp-pill"
+            data-mcp-tone={mcpTone}
+            onclick={() => {
+              onFocus();
+              onToggleMcp?.();
+            }}
+          >
+            <Plug size={12} aria-hidden="true" />
+            <span class="mavi-head-label">MCP</span>
+            <span class="gp-chip" data-kind="count" data-tone={mcpTone}>{mcpServers.length}</span>
+          </button>
+        {/if}
         {#if focused && !changesOpen && record && !showNew}
           {#if changedFileCount > 0}
             <button
@@ -841,6 +928,15 @@
           >
             <Search size={14} aria-hidden="true" />
           </button>
+          {#if maviPrefs.showMcpStatus && thread}<MaviMcpStatus
+              servers={thread.mcpServers}
+              onOpenPanel={runsClaude && onOpenMcp
+                ? () => {
+                    onFocus();
+                    onOpenMcp?.();
+                  }
+                : undefined}
+            />{/if}
           <MaviShareContext targetKey={record.key} disabledReason={running ? null : "Resume this thread to share context into it."} />
         {/if}
         <button
@@ -963,13 +1059,26 @@
         <MaviProgress {thread} />
       {/if}
       <MaviChildTabs threadKey={record.key} onAsk={(text) => maviStore.send(record.key, text)} />
-      <MaviDelegates
-        threadKey={record.key}
-        {running}
-        onOpen={onOpenChild}
-        onReview={(id) => onDelegate({ parentKey: record.key, task: "", reviewOf: id })}
-      />
+      {#if backend !== "manvi"}
+        <MaviDelegates
+          threadKey={record.key}
+          {running}
+          onOpen={onOpenChild}
+          onReview={(id) => onDelegate({ parentKey: record.key, task: "", reviewOf: id })}
+        />
+      {/if}
       {#if running}
+        {#if summary?.limit_resets_at_ms}
+          {#key summary.limit_resets_at_ms}
+            <MaviUsageLimit
+              resetsAt={summary.limit_resets_at_ms}
+              resume={summary.resume}
+              onLater={() => maviStore.setResume(record.key, true)}
+              onNow={() => maviStore.send(record.key, "Continue from where you left off.")}
+              onCancel={() => maviStore.setResume(record.key, false)}
+            />
+          {/key}
+        {/if}
         <MaviSharedContextBar threadKey={record.key} />
         {#key record.key}
           <MaviComposer
@@ -993,7 +1102,8 @@
             onChangeModel={record.backend ? undefined : (next) => maviStore.setModel(record.key, next)}
             sendKey={maviPrefs.sendKey}
             textSize={maviPrefs.textSize}
-            repoPath={root ?? $currentRepoPath}
+            repoPath={root}
+            remoteTarget={remoteTarget}
             commandRoot={runsClaude ? root : null}
             listedCommands={runsClaude ? (thread ?? null) : null}
             touchedFiles={summary?.touched ?? []}
@@ -1025,6 +1135,7 @@
                   place="above"
                   requireBypassAck={false}
                   remote={record.target.kind === "ssh"}
+                  limitNote={backend === "manvi" ? MANVI_MODE_NOTE : undefined}
                   disabled={moving || resuming}
                   testId="mavi-moved-mode-pill"
                   onSelect={(next) => {
@@ -1040,7 +1151,7 @@
                   <Checkbox label="Bypass: run everything without asking" checked={resumeAck} onchange={(next) => (resumeAck = next)} />
                 {/if}
                 <button class="gp-btn" data-variant="primary" disabled={moving || (record.mode === "bypass" && !resumeAck)} onclick={bringBack}>
-                  <ArrowRightLeft size={12} aria-hidden="true" /> Bring back to Mavi
+                  <ArrowRightLeft size={12} aria-hidden="true" /> Bring back to Manvi
                 </button>
                 {#if resumeError}<span class="w-full text-center text-danger" role="alert">{resumeError}</span>{/if}
               </div>
@@ -1073,6 +1184,7 @@
                   place="above"
                   requireBypassAck={false}
                   remote={record.target.kind === "ssh"}
+                  limitNote={backend === "manvi" ? MANVI_MODE_NOTE : undefined}
                   disabled={moving || resuming}
                   testId="mavi-resume-mode-pill"
                   onSelect={(next) => {

@@ -218,6 +218,27 @@ pub fn runtime_dir() -> Option<PathBuf> {
     }
 }
 
+/// The folders under [`state_dir`] that hold the records of each repository.
+pub(crate) const CAMPAIGN_RECORDS: &str = "campaigns";
+pub(crate) const RESTACK_RECORDS: &str = "restacks";
+
+/// `<state_dir>/<kind>/<key of the repository>`: where the records of `kind` for the
+/// repository with this shared Git directory are, out of reach of a contained agent.
+///
+/// The one owner of the key: SHA-256 of the canonical path. A folder that cannot be
+/// resolved is an error, because a key made from another spelling of it would name an
+/// empty folder, and records that are there would look as if they were gone. A repository
+/// that is moved on disk gets a new key.
+pub(crate) fn repo_records_dir(kind: &str, git_common_dir: &Path) -> Result<PathBuf, String> {
+    let state = state_dir().ok_or(
+        "Waylode has no state directory for its records; set HOME or WAYLODE_STATE_DIR to a full path",
+    )?;
+    let canonical = crate::engine::process::canonicalize_plain(git_common_dir)
+        .map_err(|e| format!("cannot resolve {}: {e}", git_common_dir.display()))?;
+    let key = Sha256::digest(canonical.as_os_str().as_encoded_bytes());
+    Ok(state.join(kind).join(format!("{key:x}")))
+}
+
 /// Where the locks live that let one process at a time own a profile: the
 /// app's, the daemon's and the terminal host's.
 ///
@@ -894,6 +915,35 @@ mod tests {
         let short = PathBuf::from("/tmp/wl-ok");
         let normal = validated_socket_path_in(&short, "agent-notify.sock");
         assert_eq!(normal, short.join("agent-notify.sock"));
+    }
+
+    #[test]
+    fn a_repository_has_one_records_folder_and_an_unknown_one_has_none() {
+        let serial = env_serial();
+        let root = tempfile::tempdir().expect("tempdir");
+        let state = root.path().join("state");
+        let common = root.path().join("repo/.git");
+        fs::create_dir_all(&common).unwrap();
+        let env = bind_env(&serial)
+            .remove(WAYLODE_HOME_ENV)
+            .set(WAYLODE_STATE_DIR_ENV, &state);
+
+        let campaigns = repo_records_dir(CAMPAIGN_RECORDS, &common).unwrap();
+        assert_eq!(campaigns.parent(), Some(state.join("campaigns").as_path()));
+        let spelled = root.path().join("repo/../repo/.git");
+        assert_eq!(
+            repo_records_dir(CAMPAIGN_RECORDS, &spelled).as_deref(),
+            Ok(campaigns.as_path())
+        );
+        let restacks = repo_records_dir(RESTACK_RECORDS, &common).unwrap();
+        assert_eq!(restacks.file_name(), campaigns.file_name());
+        // Not a key made from the spelling, whose folder would be empty.
+        let error = repo_records_dir(CAMPAIGN_RECORDS, &root.path().join("gone")).unwrap_err();
+        assert!(error.contains("cannot resolve"), "{error}");
+
+        let _env = env.set(WAYLODE_STATE_DIR_ENV, "relative/state");
+        let error = repo_records_dir(CAMPAIGN_RECORDS, &common).unwrap_err();
+        assert!(error.contains("state directory"), "{error}");
     }
 
     #[test]

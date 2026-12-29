@@ -683,6 +683,78 @@ describe("the material floor follows the palette in force", () => {
   });
 });
 
+describe("hold title and status bar contrast", () => {
+  const TIER_VARS = ["--gp-material-chrome", "--gp-material-sidebar", "--gp-material-glass", "--gp-material-plate"];
+  const violet = exportTheme({ name: "Violet", appearance: "dark", colors: { base: "#14101f", accent: "#c08cff" } });
+  if (!violet.ok) throw new Error("fixture invalid");
+  const looks: Partial<AppearancePrefs>[] = [{}, { customTheme: violet.theme }, { fieldHue: 140 }, { fieldLevel: "off" }];
+
+  it("is off unless it was turned on, and then writes nothing of its own", () => {
+    expect(APPEARANCE_DEFAULTS.holdChromeContrast).toBe(false);
+    for (const junk of [undefined, 1, "true", {}]) {
+      expect(sanitizeAppearance({ holdChromeContrast: junk }).holdChromeContrast).toBe(false);
+    }
+    expect(sanitizeAppearance({ holdChromeContrast: true }).holdChromeContrast).toBe(true);
+    for (const look of looks) {
+      for (const context of [mac, macLight]) {
+        const plan = planAppearance(prefs(look), context);
+        for (const name of TIER_VARS) expect(plan.vars).not.toHaveProperty(name);
+        expect(plan.attributes).not.toHaveProperty("data-chrome-contrast");
+        expect(plan.heldChrome).toBeNull();
+      }
+    }
+    // Only an applied theme moves the floor while the setting is off.
+    expect(planAppearance(prefs({ fieldHue: 140 }), macLight).materialFloor).toBe(MATERIAL_FLOOR.light);
+  });
+
+  it("holds each tier, never thinner than the same look without it", () => {
+    for (const look of looks) {
+      for (const context of [mac, macLight]) {
+        const off = planAppearance(prefs(look), context);
+        const on = planAppearance(prefs({ ...look, holdChromeContrast: true }), context);
+        const before = Number(off.vars["--gp-material"] ?? 0);
+        expect(on.attributes["data-chrome-contrast"]).toBe("held");
+        expect(Number(on.vars["--gp-material"] ?? 0)).toBeGreaterThanOrEqual(before);
+        expect(on.materialFloor).toBeGreaterThanOrEqual(off.materialFloor);
+        for (const name of TIER_VARS) expect(Number(on.vars[name])).toBeGreaterThanOrEqual(before);
+        expect(on.heldChrome).toBe(Number(on.vars["--gp-material-chrome"]));
+        expect(on.heldChrome).toBeGreaterThan(0);
+        // Everything else is the same look.
+        const rest = Object.entries(on.vars).filter(([name]) => !name.startsWith("--gp-material"));
+        expect(Object.fromEntries(rest)).toEqual(
+          Object.fromEntries(Object.entries(off.vars).filter(([name]) => !name.startsWith("--gp-material"))),
+        );
+      }
+    }
+  });
+
+  it("measures over the hue in force, and takes a higher intensity as asked", () => {
+    const at = (fieldHue: number) =>
+      TIER_VARS.map((name) => planAppearance(prefs({ holdChromeContrast: true, fieldHue }), mac).vars[name]);
+    const turns = new Set([0, 60, 120, 180, 240, 300].map((hue) => at(hue).join(" ")));
+    expect(turns.size).toBeGreaterThan(1);
+    const full = planAppearance(prefs({ holdChromeContrast: true, materialIntensity: both(1) }), mac);
+    for (const name of TIER_VARS) expect(full.vars[name]).toBe("1");
+  });
+
+  it("does nothing where the window has no native material", () => {
+    const plan = planAppearance(prefs({ holdChromeContrast: true }), elsewhere);
+    expect(plan.vars).toEqual({});
+    expect(plan.heldChrome).toBeNull();
+    expect(plan.attributes).not.toHaveProperty("data-chrome-contrast");
+  });
+
+  it("leaves nothing behind when it is turned off", () => {
+    const root = new FakeRoot();
+    writeAppearance(planAppearance(prefs({ holdChromeContrast: true }), mac), root);
+    expect(TIER_VARS.every((name) => root.values.has(name))).toBe(true);
+    expect(root.attributes.get("data-chrome-contrast")).toBe("held");
+    writeAppearance(planAppearance(prefs(), mac), root);
+    expect(TIER_VARS.some((name) => root.values.has(name))).toBe(false);
+    expect(root.attributes.has("data-chrome-contrast")).toBe(false);
+  });
+});
+
 describe("brand logo style & palette appearance tokens", () => {
   it("sanitizes unknown logoStyle and logoPalette values back to defaults", () => {
     const clean = sanitizeAppearance({ logoStyle: "compass", logoPalette: "neon" });

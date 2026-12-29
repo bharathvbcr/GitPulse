@@ -8,6 +8,7 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { afterEach, describe, expect, it } from "vitest";
 import {
+  buildDenylistJson,
   checkLabsDenylistCoverage,
   checkLicenseBoundary,
   checkLocalContractChecksum,
@@ -21,7 +22,10 @@ import {
   checkSiblingInstallerParity,
   collect,
   computeLabsOnlyPaths,
+  deniedPathsIn,
+  hashBoundaryPath,
   parseArgs,
+  readDenylist,
   summarize,
 } from "./check-edition-parity.mjs";
 import {
@@ -69,10 +73,7 @@ describe("check-edition-parity (GitPulse Primary)", () => {
     writeFile(
       repo,
       "contracts/public-boundary-denylist.json",
-      JSON.stringify({
-        schema_version: 1,
-        denied_paths: ["cloud", "src-tauri/src/commands/labs.rs"],
-      }),
+      buildDenylistJson(["cloud", "src-tauri/src/commands/labs.rs"]),
     );
     writeFile(repo, "src-tauri/src/commands/labs.rs", "// leaked labs command\n");
 
@@ -86,10 +87,7 @@ describe("check-edition-parity (GitPulse Primary)", () => {
     writeFile(
       repo,
       "contracts/public-boundary-denylist.json",
-      JSON.stringify({
-        schema_version: 1,
-        denied_paths: ["cloud", "src-tauri/src/commands/labs.rs"],
-      }),
+      buildDenylistJson(["cloud", "src-tauri/src/commands/labs.rs"]),
     );
 
     const row = checkPublicBoundaryDenylist(repo);
@@ -106,7 +104,7 @@ describe("check-edition-parity (GitPulse Primary)", () => {
   it("fails when public-boundary-denylist.json checksum mismatches contracts/CHECKSUMS", () => {
     const repo = makeTempDir("primary-deny-sum-");
     const contract = '{"schema_version":1}\n';
-    const denylist = '{"schema_version":1,"denied_paths":["cloud"]}\n';
+    const denylist = buildDenylistJson(["cloud"]);
     writeFile(repo, "contracts/edition-boundary.schema.json", contract);
     writeFile(repo, "specs/003-primary-and-labs-editions/contracts/edition-boundary.schema.json", contract);
     writeFile(repo, "contracts/public-boundary-denylist.json", denylist);
@@ -301,28 +299,58 @@ describe("check-edition-parity (GitPulse Primary)", () => {
     });
   });
 
-  it("omits nonexistent src-tauri/src/commands/labs.rs and covers previously unprotected Labs paths", () => {
+  it("covers everything under labs/ and the proprietary license, and omits the nonexistent commands/labs.rs", () => {
+    const list = readDenylist(fileURLToPath(new URL("..", import.meta.url)));
+    if (!("denied" in list)) throw new Error(list.detail);
+    expect(deniedPathsIn(["src-tauri/src/commands/labs.rs"], list.denied)).toEqual([]);
+    expect(deniedPathsIn(["labs/crates/any/src/lib.rs", "labs/src/any.svelte"], list.denied)).toEqual(["labs"]);
+    expect(deniedPathsIn(["LICENSES/LicenseRef-Waylode-Proprietary.txt"], list.denied)).toHaveLength(1);
+  });
+
+  it("publishes no path name: the committed denylist holds sorted, unique hashes and prose that names no file", () => {
     const raw = readFileSync(fileURLToPath(new URL("../contracts/public-boundary-denylist.json", import.meta.url)), "utf8");
-    const doc = JSON.parse(raw) as { denied_paths: string[] };
-    const denied = doc.denied_paths;
-    expect(denied).not.toContain("src-tauri/src/commands/labs.rs");
-    const isCovered = (rel: string) => denied.some((entry) => rel === entry || rel.startsWith(`${entry}/`));
-    for (const sample of [
-      "labs/crates/waylode-mobile-ssh",
-      "labs/crates/waylode-ptyd-client",
-      "labs/crates/waylode-ptyd-proto",
-      "labs/src-tauri/src/team",
-      "labs/src-tauri/src/vault",
-      "labs/src-tauri/src/commands/vault.rs",
-      "labs/src-tauri/src/commands/mobile_pair.rs",
-      "labs/src-tauri/src/remote/session_relay.rs",
-      "labs/src-tauri/src/remote/tunnel.rs",
-      "labs/src/lib/team",
-      "labs/src/lib/components/PhonePairingCard.svelte",
-      "LICENSES/LicenseRef-Waylode-Proprietary.txt",
-    ]) {
-      expect(isCovered(sample), `expected ${sample} to be covered by denylist`).toBe(true);
-    }
+    const doc = JSON.parse(raw) as Record<string, unknown>;
+    expect(Object.keys(doc)).toEqual(["$schema", "schema_version", "description", "denied_path_sha256"]);
+    const hashes = doc.denied_path_sha256 as string[];
+    expect(hashes.length).toBeGreaterThan(0);
+    for (const hash of hashes) expect(hash).toMatch(/^[0-9a-f]{64}$/);
+    expect(hashes).toEqual([...new Set(hashes)].sort());
+    expect(doc.description).toBe(JSON.parse(buildDenylistJson(["x"])).description);
+  });
+
+  it("refuses a denylist it cannot check instead of reporting its paths absent", () => {
+    const repo = makeTempDir("primary-deny-shape-");
+    writeFile(repo, "src/main.ts", "export {};\n");
+    const verdict = (doc: unknown) => {
+      writeFile(repo, "contracts/public-boundary-denylist.json", typeof doc === "string" ? doc : JSON.stringify(doc));
+      return checkPublicBoundaryDenylist(repo).verdict;
+    };
+    const hash = hashBoundaryPath("cloud");
+    // The old shape, alone or beside the hashes, would publish the names again.
+    expect(verdict({ schema_version: 1, denied_paths: ["cloud"] })).toBe("stale");
+    expect(verdict({ schema_version: 2, denied_path_sha256: [hash], denied_paths: ["cloud"] })).toBe("stale");
+    expect(verdict({ schema_version: 2, denied_path_sha256: [hash, hash] })).toBe("stale");
+    expect(verdict({ schema_version: 2, denied_path_sha256: ["cloud"] })).toBe("unverifiable");
+    expect(verdict({ schema_version: 2, denied_path_sha256: [hash.toUpperCase()] })).toBe("unverifiable");
+    expect(verdict({ schema_version: 2, denied_path_sha256: [] })).toBe("unverifiable");
+    expect(verdict({ schema_version: 3, denied_path_sha256: [hash] })).toBe("unverifiable");
+    expect(verdict("null")).toBe("unverifiable");
+    expect(verdict("{")).toBe("unverifiable");
+    expect(verdict({ schema_version: 2, denied_path_sha256: [hash] })).toBe("match");
+  });
+
+  it("finds a denied file, a file below a denied directory, and not a path that only starts with the same letters", () => {
+    const denied = new Set(["cloud", "src/a.ts"].map(hashBoundaryPath));
+    expect(deniedPathsIn(["cloud/x/y.go", "cloud/z.go", "src/a.ts"], denied)).toEqual(["cloud", "src/a.ts"]);
+    expect(deniedPathsIn(["cloudy/x.go", "docs/cloud/x.md", "src/a.tsx", "src/b.ts"], denied)).toEqual([]);
+    expect(deniedPathsIn(["Cloud/x.go", "src/A.ts"], denied)).toEqual(["Cloud", "src/A.ts"]);
+  });
+
+  it("finds a denied directory that holds only build output when the tree has no Git to ignore it", () => {
+    const repo = makeTempDir("primary-deny-dist-");
+    writeFile(repo, "contracts/public-boundary-denylist.json", buildDenylistJson(["cloud"]));
+    writeFile(repo, "cloud/dist/a.js", "export {};\n");
+    expect(checkPublicBoundaryDenylist(repo)).toMatchObject({ verdict: "stale", detail: expect.stringContaining("cloud") });
   });
 
   it("fails closed when a new Labs-only source file or crate is placed outside labs/ even if listed in denylist", () => {
@@ -340,10 +368,7 @@ describe("check-edition-parity (GitPulse Primary)", () => {
     writeFile(
       labs,
       "contracts/public-boundary-denylist.json",
-      JSON.stringify({
-        schema_version: 1,
-        denied_paths: ["crates/waylode-secret-crate", "labs", "src-tauri/src/remote/leaked_remote.rs"],
-      }),
+      buildDenylistJson(["crates/waylode-secret-crate", "labs", "src-tauri/src/remote/leaked_remote.rs"]),
     );
 
     const row = checkLabsDenylistCoverage(labs, primary, { requireSibling: true });
@@ -418,7 +443,7 @@ describe("check-edition-parity (GitPulse Primary)", () => {
     writeFile(
       labs,
       "contracts/public-boundary-denylist.json",
-      JSON.stringify({ schema_version: 1, denied_paths: ["cloud", "src/labs-only.ts", "contracts/public-boundary-denylist.json"] }),
+      buildDenylistJson(["cloud", "src/labs-only.ts", "contracts/public-boundary-denylist.json"]),
     );
     writeFile(primary, "contracts/public-boundary-denylist.json", "{}");
     // Now contracts/public-boundary-denylist.json is shared -> stale (exists in Primary)
@@ -428,9 +453,16 @@ describe("check-edition-parity (GitPulse Primary)", () => {
     writeFile(
       labs,
       "contracts/public-boundary-denylist.json",
-      JSON.stringify({ schema_version: 1, denied_paths: ["cloud", "src/labs-only.ts"] }),
+      buildDenylistJson(["cloud", "src/labs-only.ts"]),
     );
     expect(checkLabsDenylistCoverage(labs, primary).verdict).toBe("match");
+
+    // An entry for a path Labs no longer has cannot be named, only shown by its hash
+    writeFile(labs, "contracts/public-boundary-denylist.json", buildDenylistJson(["cloud", "src/labs-only.ts", "src/gone.ts"]));
+    const goneRow = checkLabsDenylistCoverage(labs, primary);
+    expect(goneRow.verdict).toBe("stale");
+    expect(goneRow.detail).toContain(`${hashBoundaryPath("src/gone.ts").slice(0, 12)} (missing in Labs)`);
+    writeFile(labs, "contracts/public-boundary-denylist.json", buildDenylistJson(["cloud", "src/labs-only.ts"]));
 
     // Unlisted new Labs-only file causes stale verdict
     writeFile(labs, "src/unlisted.ts", "export {};\n");
@@ -472,14 +504,10 @@ describe("check-edition-parity (GitPulse Primary)", () => {
     expect(testsJob).toContain("run: bun run check:edition-parity -- --mode primary");
   });
 
-  it("rejects any file placed under labs/ using the repository denylist and omits nonexistent labs.rs", () => {
-    const denylistPath = fileURLToPath(new URL("../contracts/public-boundary-denylist.json", import.meta.url));
-    const doc = JSON.parse(readFileSync(denylistPath, "utf8"));
-    expect(doc.denied_paths).toContain("labs");
-    expect(doc.denied_paths).not.toContain("src-tauri/src/commands/labs.rs");
-
+  it("rejects any file placed under labs/ using the repository denylist", () => {
+    const raw = readFileSync(fileURLToPath(new URL("../contracts/public-boundary-denylist.json", import.meta.url)), "utf8");
     const repo = makeTempDir("primary-labs-prefix-");
-    writeFile(repo, "contracts/public-boundary-denylist.json", JSON.stringify(doc));
+    writeFile(repo, "contracts/public-boundary-denylist.json", raw);
     writeFile(repo, "labs/src/lib/secret.ts", "export const secret = true;\n");
     const row = checkPublicBoundaryDenylist(repo);
     expect(row.verdict).toBe("stale");

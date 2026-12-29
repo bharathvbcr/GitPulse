@@ -202,10 +202,12 @@ describe("popout window grants", () => {
       "core:webview:allow-create-webview-window",
       "allow-cmd-open-popout-window",
       "allow-cmd-features-save",
+      "allow-cmd-auto-verify-save",
       "allow-cmd-grant-trusted-folder",
       "allow-cmd-runner-approval-grant",
       "allow-cmd-terminal-grant-to-parent",
       "allow-cmd-updater-apply",
+      "allow-cmd-workspace-import-apply",
     ]) {
       expect(granted.has(permission), permission).toBe(false);
     }

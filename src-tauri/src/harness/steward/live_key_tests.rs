@@ -20,6 +20,7 @@
 //! fixture repository's trust grant included, stays hermetic.
 
 use super::*;
+use crate::harness::sidecar::ModelSelection;
 use crate::harness::sidecar::{bind_test_binary, test_serial};
 use crate::test_support::env::{bind_env, env_serial, hermetic};
 use crate::workbench::WorkbenchState;
@@ -96,6 +97,10 @@ fn a_refused_key_reads_rejected_everywhere_and_a_fixed_account_recovers_live() {
         "Manvi is not usable; run `manvi use` to see why"
     );
     assert_eq!(manvi.mode, "cloud", "run `manvi use cloud` first");
+    assert!(
+        !is_claude_by_default(&manvi),
+        "Claude is only Manvi's default here; run `manvi use cloud` first"
+    );
     let selection = manvi.typed.clone().expect("a cloud model selection");
     let ModelSelection::Claude { model } = &selection else {
         panic!("`manvi use` cloud did not name a Claude model: {selection:?}");
@@ -143,7 +148,7 @@ fn a_refused_key_reads_rejected_everywhere_and_a_fixed_account_recovers_live() {
     };
     let status = || build_status(runtime(), ManviStewardSettings::default(), &manvi, None);
     let evaluate = cleanup_evaluator(&model, |system, user, max_tokens| {
-        deps.call_manvi_assist_checked(&selection, system, user, max_tokens, true)
+        deps.call_manvi_assist_checked(&manvi, system, user, max_tokens, true)
     });
 
     // --- A key Anthropic refuses ---
@@ -177,7 +182,7 @@ fn a_refused_key_reads_rejected_everywhere_and_a_fixed_account_recovers_live() {
     // The steward's directive call reads the same code.
     worker_running(&host, &selection);
     let directive = deps
-        .manvi_complete(&selection, SYSTEM, USER, 16)
+        .manvi_complete(&manvi, SYSTEM, USER, 16)
         .expect_err("a refused key wrote a directive");
     assert!(directive.credential_rejected, "{directive}");
 
@@ -231,7 +236,7 @@ fn a_refused_key_reads_rejected_everywhere_and_a_fixed_account_recovers_live() {
     );
 
     worker_running(&host, &selection);
-    deps.manvi_complete(&selection, SYSTEM, USER, 16)
+    deps.manvi_complete(&manvi, SYSTEM, USER, 16)
         .expect("a working key wrote a directive");
     take_key_answers_noted_here();
     evaluate(SYSTEM, USER, 16).expect("a working key answered the cleanup selection");

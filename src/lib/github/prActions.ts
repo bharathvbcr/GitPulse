@@ -1,6 +1,7 @@
 // SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
+import { changePage, explainRefusal } from "./manviRefusal";
 import type { GitHubWriteTarget, PrAction, PrReviewComment, PrReviewCommentSide, PullRequestDetail } from "./types";
 import type { ReviewComment, ReviewCommentSide } from "../diff/reviewComments";
 import { shortHash } from "../format";
@@ -101,6 +102,8 @@ export interface PrActionContext {
   /** The detail the reader looked at, for a review or merge. */
   pr?: PullRequestDetail | null;
   headBranch?: string | null;
+  /** For a create: the branch as GitHub's compare page names it, when that is known. */
+  compareHead?: string | null;
   /**
    * For a create from a branch that tracks no existing remote branch: pushes it, once
    * the person has confirmed. Resolves false when the push did not happen, which
@@ -150,8 +153,23 @@ export async function setPullRequestFileViewed(
     harnessStore.recordAction({ repoPath, kind: `pr-${action.kind}`, label, ok: true });
   } catch (error) {
     harnessStore.recordAction({ repoPath, kind: `pr-${action.kind}`, label, ok: false });
-    throw error;
+    throw explainRefusal(error, changePage(repository, action));
   }
+}
+
+/**
+ * Asks the host whether this pull request may be opened, and sends nothing.
+ * Rejects with the refusal. Asked before its branch is pushed: a refusal after
+ * the push would leave the branch published. `basePushed` is for a base that is
+ * pushed in the same go, as in a stack.
+ */
+export async function checkPullRequestCreate(
+  repoPath: string,
+  repository: string,
+  action: Extract<PrAction, { kind: "create" }>,
+  basePushed = false,
+): Promise<void> {
+  await invoke<void>("cmd_github_pr_create_check", { repoPath, action, repository, baseIsPushed: basePushed });
 }
 
 /**
@@ -169,17 +187,20 @@ export async function confirmAndRunPrAction(
   const confirmation = describePrAction(action, repository, context);
   const confirmed = await askConfirm(confirmation);
   if (!confirmed) return null;
-  // Only after the yes: that dialog is where the person agreed to the push.
-  if (context.publish && !(await context.publish())) return null;
   const label = action.kind === "create" ? `pr create ${action.base}` : `pr ${action.kind} #${action.number}`;
   try {
+    if (action.kind === "create" && context.publish) {
+      // Only after the yes: that dialog is where the person agreed to the push.
+      await checkPullRequestCreate(repoPath, repository, action);
+      if (!(await context.publish())) return null;
+    }
     const result = await invoke<Guarded<string>>("cmd_github_pr_action", { repoPath, action, repository });
     harnessStore.recordVerdict(result.policy, repoPath);
     harnessStore.recordAction({ repoPath, kind: `pr-${action.kind}`, label, ok: true });
     return result;
   } catch (error) {
     harnessStore.recordAction({ repoPath, kind: `pr-${action.kind}`, label, ok: false });
-    throw error;
+    throw explainRefusal(error, changePage(repository, action.kind === "create" ? { ...action, head: context.compareHead } : action));
   } finally {
     // Merged, closed or created: every reader of the shared GitHub context
     // (Work, the GitHub panel, the MANVI panel) must see it, not a read taken
@@ -244,6 +265,10 @@ export function prActionFailure(action: PublishedPrAction): { verb: string; obje
       return { verb: "reopen", object: `#${action.number}` };
     case "update_branch":
       return { verb: "update", object: `the branch of #${action.number}` };
+    case "enable_auto_merge":
+      return { verb: "enable auto-merge on", object: `#${action.number}` };
+    case "disable_auto_merge":
+      return { verb: "disable auto-merge on", object: `#${action.number}` };
   }
 }
 
@@ -319,20 +344,29 @@ export function describePrAction(
 ): PrActionConfirmation {
   const published = `This is published on GitHub (${slug}) under your account.`;
   switch (action.kind) {
-    case "create":
+    case "create": {
+      const headName = action.head?.trim() || context.headBranch || "the current branch";
+      const willPush = Boolean(context.publish);
+      const lines = [
+        `Open ${action.draft ? "a draft" : "a"} pull request from ${headName} into ${action.base}?`,
+        `Title: ${action.title.trim()}`,
+      ];
+      if (action.reviewers?.length) lines.push(`Reviewers: ${action.reviewers.join(", ")}`);
+      if (action.labels?.length) lines.push(`Labels: ${action.labels.join(", ")}`);
+      if (action.assignees?.length) lines.push(`Assignees: ${action.assignees.join(", ")}`);
+      lines.push(
+        willPush
+          ? `${headName} does not track an existing remote branch, so Waylode pushes it first.`
+          : "Waylode does not push: the branch must already be on GitHub, or gh refuses.",
+      );
+      lines.push(published);
       return {
         title: "Open Pull Request",
-        message: [
-          `Open ${action.draft ? "a draft" : "a"} pull request from ${context.headBranch ?? "the current branch"} into ${action.base}?`,
-          `Title: ${action.title.trim()}`,
-          context.publish
-            ? `${context.headBranch ?? "The branch"} does not track an existing remote branch, so Waylode pushes it first.`
-            : "Waylode does not push: the branch must already be on GitHub, or gh refuses.",
-          published,
-        ].join("\n\n"),
-        confirmLabel: context.publish ? "Push and Open Pull Request" : "Open Pull Request",
+        message: lines.join("\n\n"),
+        confirmLabel: willPush ? "Push and Open Pull Request" : "Open Pull Request",
         destructive: false,
       };
+    }
     case "review": {
       const subject = context.pr ? `#${action.number} ${context.pr.title}` : `#${action.number}`;
       const inlineCount = action.comments?.length ?? 0;
@@ -500,6 +534,30 @@ export function describePrAction(
         ].join("\n\n"),
         confirmLabel: action.rebase ? "Rebase Branch" : "Update Branch",
         destructive: action.rebase === true,
+      };
+    }
+    case "enable_auto_merge": {
+      const pr = context.pr;
+      return {
+        title: "Enable Auto-Merge",
+        message: [
+          `Enable auto-merge on #${action.number}${pr ? ` ${pr.title} from ${prHeadLabel(pr)} into ${pr.base_ref}` : ""} as ${METHOD_LABEL[action.method]}?`,
+          "GitHub then merges it by itself once the base branch's requirements are met. If they are met already, it may merge right away.",
+          `Turned on only if its head is still ${shortHash(action.head_oid)}. Commits pushed later are merged with it.`,
+          "Waylode does not delete the branch.",
+          `${published} A merge cannot be undone from here.`,
+        ].join("\n\n"),
+        confirmLabel: "Enable Auto-Merge",
+        destructive: true,
+      };
+    }
+    case "disable_auto_merge": {
+      const subject = context.pr ? `#${action.number} ${context.pr.title}` : `#${action.number}`;
+      return {
+        title: "Disable Auto-Merge",
+        message: [`Disable auto-merge on ${subject}?`, published].join("\n\n"),
+        confirmLabel: "Disable Auto-Merge",
+        destructive: false,
       };
     }
   }

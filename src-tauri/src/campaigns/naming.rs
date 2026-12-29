@@ -7,11 +7,9 @@
 //! folder a later version writes down is found as well, and a record that
 //! cannot be read is an error, not an answer.
 
-use crate::engine::git_cli::resolve_git_common_dir;
+use crate::campaigns::dag::{campaign_store_dir, old_record_files, record_files, MAX_RECORD_BYTES};
 use serde_json::Value;
 use std::path::Path;
-
-const MAX_RECORD_BYTES: u64 = 16 * 1024 * 1024;
 
 /// What the campaigns of a repository have to do with a folder.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -23,22 +21,15 @@ pub(crate) enum NamedBy {
     Finished(String),
 }
 
-/// Asks `names` about every text in the campaign records of `repo`.
+/// Asks `names` about every text in the campaign records of `repo`, those that only an
+/// earlier version wrote included: their worktrees are found by their folders too.
 pub(crate) fn named_by(repo: &Path, names: &dyn Fn(&str) -> bool) -> Result<NamedBy, String> {
-    let common = resolve_git_common_dir(repo).map_err(|e| e.into_message())?;
-    let entries = match std::fs::read_dir(common.join("gitpulse").join("campaigns")) {
-        Ok(entries) => entries,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(NamedBy::Nothing),
-        Err(e) => return Err(format!("the campaigns could not be read: {e}")),
-    };
+    let mut files = campaign_store_dir(repo)
+        .and_then(|dir| record_files(&dir))
+        .map_err(|e| e.to_string())?;
+    files.extend(old_record_files(repo, &files).map_err(|e| e.to_string())?);
     let mut found = NamedBy::Nothing;
-    for entry in entries {
-        let path = entry
-            .map_err(|e| format!("the campaigns could not be read: {e}"))?
-            .path();
-        if path.extension().and_then(|e| e.to_str()) != Some("json") {
-            continue;
-        }
+    for path in files {
         let record = read(&path)
             .map_err(|e| format!("the campaign record {} is unreadable: {e}", path.display()))?;
         if !mentions(&record, names) {
@@ -54,12 +45,9 @@ pub(crate) fn named_by(repo: &Path, names: &dyn Fn(&str) -> bool) -> Result<Name
 }
 
 fn read(path: &Path) -> Result<Value, String> {
-    let size = std::fs::metadata(path).map_err(|e| e.to_string())?.len();
-    if size > MAX_RECORD_BYTES {
-        return Err(format!("it is larger than {MAX_RECORD_BYTES} bytes"));
-    }
-    let text = std::fs::read_to_string(path).map_err(|e| e.to_string())?;
-    serde_json::from_str(&text).map_err(|e| e.to_string())
+    let bytes = crate::fs_entry::read_bounded_nofollow(path, MAX_RECORD_BYTES)
+        .map_err(|e| e.to_string())?;
+    serde_json::from_slice(&bytes).map_err(|e| e.to_string())
 }
 
 fn mentions(value: &Value, names: &dyn Fn(&str) -> bool) -> bool {
@@ -108,7 +96,7 @@ mod tests {
     fn asked(records: &[(&str, String)]) -> Result<NamedBy, String> {
         let (main, _parent, _) = repo_with_worktrees(0);
         trust_repo(main.path());
-        let dir = main.path().join(".git/gitpulse/campaigns");
+        let dir = campaign_store_dir(main.path()).unwrap();
         std::fs::create_dir_all(&dir).unwrap();
         for (name, text) in records {
             std::fs::write(dir.join(name), text).unwrap();
@@ -172,5 +160,35 @@ mod tests {
             asked(&[("a.json.tmp", "{".to_owned())]),
             Ok(NamedBy::Nothing)
         );
+    }
+
+    /// Where versions up to 0.2.0-beta.2 kept the records.
+    #[test]
+    fn a_campaign_of_an_earlier_version_still_holds_its_folder() {
+        let (main, _parent, _) = repo_with_worktrees(0);
+        trust_repo(main.path());
+        let old = main.path().join(".git/gitpulse/campaigns");
+        std::fs::create_dir_all(&old).unwrap();
+        let ask = || named_by(main.path(), &|text| text == "/w/lane");
+        let running = campaign(false, &["running"], "/w/lane");
+        std::fs::write(old.join("c-1.json"), running).unwrap();
+        assert_eq!(ask(), Ok(NamedBy::Unfinished("Port".to_owned())));
+
+        // The record in the state folder is the newer one.
+        let new = campaign_store_dir(main.path()).unwrap();
+        std::fs::create_dir_all(&new).unwrap();
+        let over = campaign(false, &["cancelled"], "/w/lane");
+        std::fs::write(new.join("c-1.json"), over).unwrap();
+        assert_eq!(ask(), Ok(NamedBy::Finished("Port".to_owned())));
+
+        std::fs::write(old.join("c-2.json"), "{").unwrap();
+        let error = ask().unwrap_err();
+        assert!(error.contains("c-2.json"), "{error}");
+        #[cfg(unix)]
+        {
+            std::fs::remove_file(old.join("c-2.json")).unwrap();
+            std::os::unix::fs::symlink(new.join("c-1.json"), old.join("c-2.json")).unwrap();
+            ask().expect_err("a link is not a record");
+        }
     }
 }

@@ -10,6 +10,7 @@
 //! thread, because that override is thread-local.
 
 use super::*;
+use crate::graph::{GraphOrder, LaneLayout, HEAD_COLUMN, MAINLINE_COLUMN};
 use crate::ipc_error::CommandError;
 
 fn graph_token_repo() -> tempfile::TempDir {
@@ -838,4 +839,271 @@ fn a_windowed_load_of_a_long_history_is_condensed_in_auto() {
         collapsed < full,
         "Collapse linear runs: Auto drew {collapsed} rows"
     );
+}
+
+/// `main` and HEAD one commit above the root, and a newer unmerged branch of
+/// 61 commits: the shape in which topological order lists `main` last.
+fn long_side_branch_repo() -> tempfile::TempDir {
+    let repo = crate::test_support::git_repo();
+    let dir = repo.path();
+    let commit = |message: &str, epoch: i64| {
+        crate::test_support::commit_at(dir, message, epoch, "test@example.com");
+    };
+    commit("root", 1_700_000_000);
+    crate::test_support::git_in(dir, &["checkout", "-q", "-b", "side"]);
+    for n in 0..61 {
+        commit(&format!("side {n}"), 1_700_001_000 + n);
+    }
+    crate::test_support::git_in(dir, &["checkout", "-q", "main"]);
+    commit("main tip", 1_700_000_500);
+    repo
+}
+
+fn ordered(root: &str, max: usize, known: Option<&str>, order: GraphOrder) -> CommitGraphPayload {
+    super::commit_graph::commit_graph_page_arranged(root, max, None, known, Some(order), None)
+        .expect("ordered load")
+}
+
+fn summaries(payload: &CommitGraphPayload) -> Vec<&str> {
+    payload.rows.iter().map(|r| r.summary.as_str()).collect()
+}
+
+/// The three orders, over one history. A request that names none is the
+/// topological one, row for row.
+#[test]
+fn a_long_unmerged_branch_buries_main_unless_main_first_is_asked_for() {
+    crate::engine::ref_cache::eager(|| {
+        let repo = long_side_branch_repo();
+        let root = repo.path().to_string_lossy().into_owned();
+        let main_at = |payload: &CommitGraphPayload| {
+            summaries(payload)
+                .iter()
+                .position(|s| *s == "main tip")
+                .expect("main is drawn")
+        };
+
+        let unasked = page(&root, 100, None).unwrap();
+        assert_eq!(unasked.rows.len(), 63);
+        assert!(main_at(&unasked) >= 60, "row {}", main_at(&unasked));
+        let topo = ordered(&root, 100, None, GraphOrder::Topo);
+        assert_eq!(topo.rows, unasked.rows);
+
+        let main_first = ordered(&root, 100, None, GraphOrder::MainlineFirst);
+        assert_eq!(main_at(&main_first), 0);
+        assert_eq!(summaries(&main_first)[1], "side 60");
+        assert_eq!(summaries(&main_first)[62], "root");
+        assert_eq!(main_first.mainline_name.as_deref(), Some("main"));
+        assert!(main_first.notices.is_empty(), "{:?}", main_first.notices);
+
+        let by_date = ordered(&root, 100, None, GraphOrder::Date);
+        let times: Vec<i64> = by_date.rows.iter().map(|r| r.timestamp).collect();
+        assert!(times.windows(2).all(|pair| pair[0] >= pair[1]));
+    });
+}
+
+/// The row past the cap says there is more history. It must not be moved into
+/// the page, nor a drawn row out of it.
+#[test]
+fn main_first_keeps_the_has_more_row_out_of_the_page() {
+    crate::engine::ref_cache::eager(|| {
+        let repo = long_side_branch_repo();
+        let root = repo.path().to_string_lossy().into_owned();
+
+        let without_main = ordered(&root, 10, None, GraphOrder::MainlineFirst);
+        assert_eq!(without_main.rows.len(), 10);
+        assert!(without_main.has_more);
+        assert_eq!(summaries(&without_main)[9], "side 51");
+        assert_eq!(
+            without_main.notices,
+            ["main is outside the loaded window; load more to reach it."]
+        );
+        assert!(
+            ordered(&root, 10, None, GraphOrder::Topo)
+                .notices
+                .is_empty(),
+            "said only on a page asked to lead with main"
+        );
+
+        crate::test_support::commit_at(
+            repo.path(),
+            "main newest",
+            1_700_002_000,
+            "test@example.com",
+        );
+        let with_main = ordered(&root, 10, None, GraphOrder::MainlineFirst);
+        assert_eq!(with_main.rows.len(), 10);
+        assert!(with_main.has_more);
+        assert_eq!(summaries(&with_main)[0], "main newest");
+        assert_eq!(summaries(&with_main)[9], "side 52");
+        assert!(with_main.notices.is_empty(), "{:?}", with_main.notices);
+    });
+}
+
+/// The order is part of the view: a page held in one order never answers for
+/// another, and each order is still answered `unchanged` by its own token.
+#[test]
+fn a_token_for_one_order_does_not_answer_for_another() {
+    crate::engine::ref_cache::eager(|| {
+        let repo = long_side_branch_repo();
+        let root = repo.path().to_string_lossy().into_owned();
+        let topo = page(&root, 100, None).unwrap().graph_token.expect("token");
+        for order in [GraphOrder::MainlineFirst, GraphOrder::Date] {
+            let full = ordered(&root, 100, Some(&topo), order);
+            assert!(!full.unchanged && !full.window_unchanged, "{order:?}");
+            assert_eq!(full.rows.len(), 63, "{order:?}");
+            let token = full.graph_token.expect("token");
+            assert!(ordered(&root, 100, Some(&token), order).unchanged);
+            assert!(!page(&root, 100, Some(&token)).unwrap().unchanged);
+        }
+    });
+}
+
+/// New commits are not laid on top of a page held in another order: a reload
+/// lists them where a first load would.
+#[test]
+fn a_reload_in_another_order_lists_new_commits_where_a_first_load_does() {
+    crate::engine::ref_cache::eager(|| {
+        let repo = long_side_branch_repo();
+        let root = repo.path().to_string_lossy().into_owned();
+        let order = GraphOrder::MainlineFirst;
+        let held = ordered(&root, 100, None, order).graph_token.expect("token");
+        crate::test_support::git_in(repo.path(), &["checkout", "-q", "side"]);
+        crate::test_support::commit_at(repo.path(), "side 61", 1_700_003_000, "test@example.com");
+        crate::test_support::git_in(repo.path(), &["checkout", "-q", "main"]);
+
+        let reloaded = ordered(&root, 100, Some(&held), order);
+        let cold = ordered(&root, 100, None, order);
+        assert_eq!(summaries(&reloaded), summaries(&cold));
+        assert_eq!(summaries(&reloaded)[..2], ["main tip", "side 61"]);
+    });
+}
+
+/// One branch's history has no other branch to be buried under, so main-first
+/// reads it as it always was.
+#[test]
+fn main_first_leaves_a_single_branch_in_topological_order() {
+    crate::engine::ref_cache::eager(|| {
+        let repo = long_side_branch_repo();
+        let root = repo.path().to_string_lossy().into_owned();
+        let page = |order: Option<GraphOrder>| {
+            super::commit_graph::commit_graph_page_arranged(
+                &root,
+                100,
+                Some("side"),
+                None,
+                order,
+                None,
+            )
+            .expect("branch load")
+        };
+        let main_first = page(Some(GraphOrder::MainlineFirst));
+        assert_eq!(main_first.rows, page(None).rows);
+        assert!(!crate::engine::process::spawn_log::spawns_in(repo.path())
+            .iter()
+            .any(|argv| argv.iter().any(|a| a == "--date-order")));
+    });
+}
+
+/// `main`, a remote-tracking branch and the checked-out `work`, which forks
+/// below `main`'s tip and is older than both.
+fn head_on_a_branch_repo() -> tempfile::TempDir {
+    let repo = crate::test_support::git_repo();
+    let dir = repo.path();
+    let git = |args: &[&str]| crate::test_support::git_in(dir, args);
+    let commit = |message: &str, epoch: i64| {
+        crate::test_support::commit_at(dir, message, epoch, "test@example.com");
+    };
+    commit("root", 1_700_000_000);
+    git(&["checkout", "-q", "-b", "work"]);
+    commit("work 1", 1_700_000_100);
+    commit("work 2", 1_700_000_200);
+    git(&["checkout", "-q", "-b", "theirs", "main"]);
+    commit("theirs", 1_700_000_400);
+    git(&["update-ref", "refs/remotes/origin/theirs", "HEAD"]);
+    git(&["checkout", "-q", "main"]);
+    git(&["branch", "-q", "-D", "theirs"]);
+    commit("main tip", 1_700_000_300);
+    git(&["checkout", "-q", "work"]);
+    repo
+}
+
+fn laid_out(root: &str, known: Option<&str>, layout: Option<LaneLayout>) -> CommitGraphPayload {
+    super::commit_graph::commit_graph_page_arranged(root, 100, None, known, None, layout)
+        .expect("laid out load")
+}
+
+fn lane_of(payload: &CommitGraphPayload, summary: &str) -> u32 {
+    payload
+        .rows
+        .iter()
+        .find(|r| r.summary == summary)
+        .unwrap_or_else(|| panic!("{summary} is not drawn"))
+        .lane
+}
+
+/// The checked-out branch takes the second column, and a switch of branch is a
+/// new layout even though every commit and every ref stays where it was.
+#[test]
+fn head_beside_main_follows_a_branch_switch_on_a_held_page() {
+    crate::engine::ref_cache::eager(|| {
+        let repo = head_on_a_branch_repo();
+        let root = repo.path().to_string_lossy().into_owned();
+        let layout = Some(LaneLayout::HeadBesideMain);
+
+        let work = laid_out(&root, None, layout);
+        assert_eq!(lane_of(&work, "main tip"), MAINLINE_COLUMN);
+        assert_eq!(lane_of(&work, "work 2"), HEAD_COLUMN);
+        assert_eq!(lane_of(&work, "work 1"), HEAD_COLUMN);
+        assert_eq!(lane_of(&work, "theirs"), HEAD_COLUMN + 1);
+        let held = work.graph_token.clone().expect("token");
+        assert!(laid_out(&root, Some(&held), layout).unchanged);
+
+        crate::test_support::git_in(
+            repo.path(),
+            &["checkout", "-q", "--detach", "origin/theirs"],
+        );
+        let theirs = laid_out(&root, Some(&held), layout);
+        assert!(!theirs.unchanged && !theirs.window_unchanged);
+        assert_eq!(lane_of(&theirs, "theirs"), HEAD_COLUMN);
+        assert_eq!(lane_of(&theirs, "work 2"), HEAD_COLUMN + 1);
+        assert_eq!(theirs.rows, laid_out(&root, None, layout).rows);
+    });
+}
+
+/// A branch that only gains a local name moves inwards, so that too is drawn
+/// again rather than answered refs-only.
+#[test]
+fn head_beside_main_is_drawn_again_when_a_ref_changes_what_a_branch_is() {
+    crate::engine::ref_cache::eager(|| {
+        let repo = head_on_a_branch_repo();
+        let root = repo.path().to_string_lossy().into_owned();
+        let layout = Some(LaneLayout::HeadBesideMain);
+        let held = laid_out(&root, None, layout).graph_token.expect("token");
+        let compact = page(&root, 100, None).unwrap().graph_token.expect("token");
+        crate::test_support::git_in(repo.path(), &["branch", "mine", "origin/theirs"]);
+
+        assert!(!laid_out(&root, Some(&held), layout).window_unchanged);
+        assert!(
+            page(&root, 100, Some(&compact)).unwrap().window_unchanged,
+            "the compact layout still answers a new label with the refs alone"
+        );
+    });
+}
+
+/// The layout is part of the view, and asking for the compact one by name is
+/// asking for nothing.
+#[test]
+fn a_token_for_one_layout_does_not_answer_for_another() {
+    crate::engine::ref_cache::eager(|| {
+        let repo = head_on_a_branch_repo();
+        let root = repo.path().to_string_lossy().into_owned();
+        let unasked = page(&root, 100, None).unwrap();
+        let compact = laid_out(&root, None, Some(LaneLayout::Compact));
+        assert_eq!(compact.rows, unasked.rows);
+        let token = unasked.graph_token.expect("token");
+        assert!(laid_out(&root, Some(&token), Some(LaneLayout::Compact)).unchanged);
+        let other = laid_out(&root, Some(&token), Some(LaneLayout::HeadBesideMain));
+        assert!(!other.unchanged && !other.window_unchanged);
+        assert_eq!(other.rows.len(), unasked.rows.len());
+    });
 }

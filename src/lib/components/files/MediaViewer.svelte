@@ -275,6 +275,7 @@
       blob,
       repoPathOverride: effectiveRepoPath,
       readOnly,
+      folderMode,
       draftContent,
       dirty,
       onSave,
@@ -318,7 +319,8 @@
       blob,
       repoPath: effectiveRepoPath,
       folderMode,
-      readOnly,
+      // Its one action opens the file by its repository path.
+      readOnly: readOnly || folderMode,
     }}
   />
 {:else if isBinaryView}
@@ -331,7 +333,7 @@
       filePath,
       blob,
       repoPath: effectiveRepoPath,
-      readOnly,
+      readOnly: readOnly || folderMode,
       folderMode,
     }}
   />

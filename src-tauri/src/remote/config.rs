@@ -70,6 +70,12 @@ pub struct RemoteControlConfig {
     pub tier: Tier,
     #[serde(default)]
     pub remote_control_enabled: bool,
+    /// Lets a paired phone read, start, write to and answer Mavi chats. Off by
+    /// default, and separate from `remote_control_enabled`: turning remote
+    /// control on does not turn this on. Read through
+    /// [`crate::remote::mavi_chat::MaviChatGate::from_config`].
+    #[serde(default)]
+    pub mavi_chat_enabled: bool,
     /// Optional workspace roots whose `.devmap/workspace.json` files can be
     /// inspected dynamically via [`discover_trusted_repositories`].
     #[serde(default)]
@@ -82,6 +88,7 @@ impl Default for RemoteControlConfig {
             version: REMOTE_CONFIG_SCHEMA_VERSION,
             tier: Tier::Free,
             remote_control_enabled: false,
+            mavi_chat_enabled: false,
             workspace_roots: Vec::new(),
         }
     }

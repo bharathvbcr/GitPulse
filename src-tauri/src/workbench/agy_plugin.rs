@@ -2326,6 +2326,7 @@ mod tests {
     /// A program is judged again when the repository it is in becomes known.
     #[test]
     fn a_wrapper_no_longer_names_a_program_of_a_repository_that_became_known() {
+        process::forget_damaged_repositories();
         let serial = crate::test_support::env::env_serial();
         let tmp = tempfile::tempdir().unwrap();
         let base = process::canonicalize_plain(tmp.path()).unwrap();

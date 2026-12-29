@@ -8,7 +8,8 @@ import MaviQuestion from "./MaviQuestion.svelte";
 import MaviApproval from "./MaviApproval.svelte";
 import MaviChanges from "./MaviChanges.svelte";
 import MaviRail from "./MaviRail.svelte";
-import type { ThreadState, ToolItem } from "../../mavi/types";
+import MaviSessionRulesPopover from "./MaviSessionRulesPopover.svelte";
+import type { SessionRule, ThreadState, ToolItem } from "../../mavi/types";
 import { fallbackHostPlatform, type HostOS } from "../../platform";
 import { resetHostPlatformForTests } from "../../stores/platformStore";
 
@@ -203,7 +204,7 @@ describe("MaviRail keyboard navigation", () => {
         onOpen: () => {},
       },
     });
-    expect(body).toContain('aria-label="Mavi threads"');
+    expect(body).toContain('aria-label="Manvi threads"');
 
     const source = readFileSync(new URL("./MaviRail.svelte", import.meta.url), "utf8");
     expect(source).toContain("stepRailThreadKey");
@@ -254,7 +255,10 @@ describe("MaviChanges cross-worktree actions", () => {
       cwd: "/other/worktree",
       agentVersion: null,
       slashCommands: [],
+      terminalSlashCommands: [],
       skills: [],
+      plugins: [],
+      mcpServers: [],
       activity: null,
       compacting: false,
       usageLimit: null,
@@ -262,6 +266,7 @@ describe("MaviChanges cross-worktree actions", () => {
       costUsd: 0,
       backgroundTasks: [],
       plan: [],
+      sessionRules: [],
       lineAt: null,
       turnFiles: {},
       stderr: [],
@@ -303,5 +308,96 @@ describe("MaviChanges cross-worktree actions", () => {
     expect(diff).toContain("maviSummary.diffThread($currentRepoPath)");
     // The way to a new thread stays beside it.
     expect(diff).toContain('data-testid="diff-send-review-comments-mavi"');
+  });
+});
+
+describe("MaviApproval session rule preview and MaviSessionRulesPopover", () => {
+  const previewTool: ToolItem = {
+    kind: "tool",
+    id: "tool-rule-1",
+    turn: 1,
+    name: "Bash",
+    input: { command: "cargo test mavi::session" },
+    partialInput: "",
+    status: "running",
+    result: "",
+    patch: null,
+    parentId: null,
+    approval: {
+      requestId: "req-rule-1",
+      ask: 1,
+      state: "open",
+      reason: null,
+      rulePreview: {
+        tool: "Bash",
+        kind: "bash_prefix",
+        pattern: "cargo test",
+        label: "Allow `cargo test` with ordinary options in this workspace",
+      },
+    },
+    background: false,
+    startedAt: null,
+  };
+
+  it("renders rule preview and Allow matching in session button when rulePreview is present", () => {
+    const { body } = render(MaviApproval, {
+      props: { tool: previewTool, root: "/repo", onAnswer: async () => {} },
+    });
+    expect(body).toContain("data-rule-preview");
+    expect(body).toContain("Allow `cargo test` with ordinary options in this workspace");
+    expect(body).toContain("Bash: cargo test");
+    expect(body).toContain("data-allow-session");
+    expect(body).toContain("Allow matching in session");
+  });
+
+  it("hides rule preview and Allow matching in session when input is hidden", () => {
+    const { body } = render(MaviApproval, {
+      props: {
+        tool: { ...previewTool, approval: { ...previewTool.approval!, hiddenBytes: 400_000 } },
+        root: "/repo",
+        onAnswer: async () => {},
+      },
+    });
+    expect(body).not.toContain("data-rule-preview");
+    expect(body).not.toContain("data-allow-session");
+    expect(body).not.toContain("Allow matching in session");
+  });
+
+  it("wires Allow matching in session button to allow_session decision in source", () => {
+    const source = readFileSync(new URL("./MaviApproval.svelte", import.meta.url), "utf8");
+    expect(source).toContain('onclick={() => answer("allow_session")}');
+  });
+
+  it("renders active session rules count chip and revoke controls in MaviSessionRulesPopover", () => {
+    const rules: SessionRule[] = [
+      {
+        id: "rule-1",
+        tool: "Bash",
+        kind: "bash_prefix",
+        pattern: "cargo test",
+        label: "Allow `cargo test` with ordinary options in this workspace",
+      },
+      {
+        id: "rule-2",
+        tool: "Edit",
+        kind: "path_prefix",
+        pattern: "src/lib/mavi/",
+        label: "Allow Edit under src/lib/mavi/",
+      },
+    ];
+    const { body } = render(MaviSessionRulesPopover, {
+      props: {
+        rules,
+        open: true,
+        onRevoke: async () => {},
+        onClearAll: async () => {},
+      },
+    });
+    expect(body).toContain('data-testid="mavi-session-rules-btn"');
+    expect(body).toContain("Session rules (2)");
+    expect(body).toContain('data-revoke-rule="rule-1"');
+    expect(body).toContain('data-revoke-rule="rule-2"');
+    expect(body).toContain('data-testid="mavi-clear-rules-btn"');
+    expect(body).toContain("Allow Edit under src/lib/mavi/");
   });
 });

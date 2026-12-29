@@ -36,7 +36,7 @@ pub async fn cmd_best_of_n_start(
         let available = mavi.available_slots();
         if candidates.len() > available {
             return Err(CommandError::plain(format!(
-                "Cannot start Best-of-N race with {} candidates: only {available} of {} Mavi live session slots are available.",
+                "Cannot start Best-of-N race with {} candidates: only {available} of {} Manvi live session slots are available.",
                 candidates.len(),
                 crate::mavi::MAX_LIVE
             )));

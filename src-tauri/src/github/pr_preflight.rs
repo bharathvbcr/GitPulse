@@ -22,9 +22,11 @@
 //! fetched from `refs/pull/N/head` into a per-call staging ref that is
 //! unconditionally deleted on drop.
 
+use super::pr_coordinator::{evaluate_preflight_gate, PrGateAction, REQUIRED_CHECKS_UNMET};
 use super::{
-    find_named_github_remote, gh_unavailable_reason, probe_gh_cli, view_pull_request,
-    PullRequestCheckRun,
+    discover_github_remote, fetch_pr_branch_protection, find_named_github_remote,
+    gh_unavailable_reason, probe_gh_cli, view_pull_request, PrBranchProtectionSummary,
+    PrCoordinator, PullRequestCheckRun,
 };
 use crate::codeintel::{append_affected_reason, map_gaps, CodeintelAffectedTests, MapGaps};
 use crate::engine::git_cli::{git_captured, git_text, git_text_network};
@@ -33,7 +35,7 @@ use crate::engine::git_writer::{is_full_oid, validate_ref_name};
 use crate::engine::object_quarantine::{
     refuse_partial_clone, render_path, MergeCandidate, ObjectQuarantine,
 };
-use crate::engine::provenance::read_verification_note;
+use crate::engine::provenance::{quote_note_text, read_verification_note};
 use crate::engine::validate_repo_git_safe;
 use crate::ipc_error::CommandError;
 use serde::{Deserialize, Serialize};
@@ -118,6 +120,23 @@ pub struct PrPreflightReport {
     pub ci_status: String,
     pub failing_checks: Vec<PullRequestCheckRun>,
     pub pending_checks: Vec<PullRequestCheckRun>,
+    /// GitHub `mergeStateStatus` (`CLEAN`, `BLOCKED`, `BEHIND`, `DIRTY`, ...); empty for local branches.
+    #[serde(default)]
+    pub merge_state: String,
+    /// GitHub `reviewDecision` (`APPROVED`, `REVIEW_REQUIRED`, `CHANGES_REQUESTED`, ...); empty when unset.
+    #[serde(default)]
+    pub review_decision: String,
+    /// Read-only GraphQL branch-protection, approval, CODEOWNERS, and unresolved
+    /// review-thread summary when inspecting an existing pull request.
+    #[serde(default)]
+    pub branch_protection: Option<PrBranchProtectionSummary>,
+    /// Whether this repository's gate policy lets auto-merge be turned on.
+    #[serde(default)]
+    pub auto_merge_allowed: bool,
+    /// Whether the merge gate, under that policy, lets this report through
+    /// without an override. False for a local branch, which cannot be merged.
+    #[serde(default)]
+    pub merge_gate_passes: bool,
     pub warnings: Vec<String>,
     pub blockers: Vec<String>,
 }
@@ -210,6 +229,26 @@ fn resolve_base_oid(repo: &Path, base_ref: &str, remote_name: Option<&str>) -> O
     None
 }
 
+/// The commit the local branch `branch` is at. A branch that is not here cannot
+/// be checked, so it is an error rather than a report about something else.
+fn local_branch_tip(repo: &Path, branch: &str) -> Result<String, CommandError> {
+    validate_ref_name(branch)?;
+    git_text(
+        repo,
+        &[
+            "rev-parse",
+            "--verify",
+            &format!("refs/heads/{branch}^{{commit}}"),
+        ],
+    )
+    .map(|oid| oid.trim().to_string())
+    .map_err(|_| {
+        CommandError::plain(format!(
+            "There is no local branch `{branch}`, so it can't be checked"
+        ))
+    })
+}
+
 fn inspect_ci_note(repo_path: &str, head_oid: &str) -> PrPreflightCiNote {
     if !is_full_oid(head_oid) {
         return PrPreflightCiNote {
@@ -235,8 +274,10 @@ fn inspect_ci_note(repo_path: &str, head_oid: &str) -> PrPreflightCiNote {
             };
             PrPreflightCiNote {
                 status: status.into(),
-                verdict: Some(note.verdict),
-                checked_by: Some(note.checked_by),
+                // The report also goes to agents over MCP, so it carries no
+                // text of the note as Waylode's own.
+                verdict: Some(note.verdict_word().to_string()),
+                checked_by: Some(quote_note_text(&note.checked_by, 200)),
                 verified_at: Some(note.verified_at),
                 reason: None,
             }
@@ -702,6 +743,95 @@ fn report_checks(
     (failing, pending)
 }
 
+/// Evaluates GitHub branch-protection, merge-state, review-decision, CODEOWNERS,
+/// required-check, and unresolved-thread requirements into `blockers` and `warnings`.
+pub(crate) fn report_branch_protection(
+    merge_state: &str,
+    review_decision: &str,
+    checks: &[PullRequestCheckRun],
+    branch_protection: Option<&PrBranchProtectionSummary>,
+    blockers: &mut Vec<String>,
+    warnings: &mut Vec<String>,
+) {
+    match merge_state.trim().to_ascii_uppercase().as_str() {
+        "BLOCKED" => {
+            blockers.push("GitHub branch protection blocks merge (merge state: BLOCKED)".into());
+        }
+        "BEHIND" => {
+            blockers
+                .push("Pull request branch is behind its base branch (merge state: BEHIND)".into());
+        }
+        "DIRTY"
+            if !blockers
+                .iter()
+                .any(|b| b.contains("GitHub reports merge conflicts")) =>
+        {
+            blockers.push("GitHub reports merge conflicts on this pull request".into());
+        }
+        _ => {}
+    }
+
+    match review_decision.trim().to_ascii_uppercase().as_str() {
+        "REVIEW_REQUIRED" => {
+            blockers.push(
+                "Required approving review is missing (review decision: REVIEW_REQUIRED)".into(),
+            );
+        }
+        "CHANGES_REQUESTED" => {
+            blockers.push("Reviewer requested changes (review decision: CHANGES_REQUESTED)".into());
+        }
+        _ => {}
+    }
+
+    if let Some(bp) = branch_protection {
+        if let Some(required) = bp.required_approving_review_count {
+            if required > 0 && bp.approving_review_count < required {
+                blockers.push(format!(
+                    "Branch protection requires {required} approving review(s) ({} approved)",
+                    bp.approving_review_count
+                ));
+            }
+        }
+        if bp.requires_code_owner_reviews == Some(true)
+            && bp.code_owner_approval_satisfied != Some(true)
+        {
+            blockers.push("CODEOWNERS review approval is required before merging".into());
+        }
+        if !bp.required_checks.is_empty() {
+            let unmet: Vec<&str> = bp
+                .required_checks
+                .iter()
+                // GitHub counts a skipped or neutral required check as met.
+                .filter(|req| {
+                    !checks.iter().any(|c| {
+                        c.name == **req && matches!(c.bucket.as_str(), "pass" | "skipping")
+                    })
+                })
+                .map(String::as_str)
+                .collect();
+            if !unmet.is_empty() {
+                blockers.push(format!("{REQUIRED_CHECKS_UNMET}: {}", unmet.join(", ")));
+            }
+        }
+        if bp.unresolved_threads_block() {
+            let plus = if bp.unresolved_threads_truncated {
+                "+"
+            } else {
+                ""
+            };
+            blockers.push(format!(
+                "{}{plus} unresolved review thread(s) must be resolved before merging",
+                bp.unresolved_thread_count
+            ));
+        }
+        if !bp.available {
+            if let Some(ref notice) = bp.fallback_notice {
+                warnings.push(notice.clone());
+            }
+        }
+    }
+}
+
 /// Runs local-first preflight verification for either an existing pull request
 /// (`number: Some(n)`) or the current local branch (`number: None`, before
 /// `gh pr create`).
@@ -710,17 +840,31 @@ pub fn preflight_pull_request(
     number: Option<u64>,
     base_ref_override: Option<&str>,
 ) -> Result<PrPreflightReport, CommandError> {
-    preflight_against(repo_path, number, base_ref_override, None)
+    preflight_against(repo_path, number, base_ref_override, BaseSource::Read, None)
 }
 
-/// [`preflight_pull_request`] for a pull request opened in a repository other
-/// than the one pull requests are read from. The base is then `base_remote`'s
-/// branch and nothing stands in for it: unfetched, mergeability is unknown.
+/// Where [`preflight_against`] reads the base branch.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BaseSource<'a> {
+    /// The repository pull requests are read from, as last fetched; the local
+    /// branch of that name stands in for one that was never fetched.
+    Read,
+    /// This Git remote's branch. Nothing stands in for it: unfetched,
+    /// mergeability is unknown.
+    Remote(&'a str),
+    /// The local branch, for one that is pushed before the pull request opens.
+    Local,
+}
+
+/// [`preflight_pull_request`] with the base read from `base_source`. Without a
+/// `number`, `head_ref` names the local branch a pull request would open from;
+/// it need not be checked out. `None` is the checked-out branch.
 pub(crate) fn preflight_against(
     repo_path: &str,
     number: Option<u64>,
     base_ref_override: Option<&str>,
-    base_remote: Option<&str>,
+    base_source: BaseSource<'_>,
+    head_ref: Option<&str>,
 ) -> Result<PrPreflightReport, CommandError> {
     let repo = validate_repo_git_safe(repo_path)?;
     let (working_tree_clean, dirty_files_count) = check_working_tree_clean(&repo)
@@ -730,7 +874,23 @@ pub(crate) fn preflight_against(
     let mut warnings: Vec<String> = Vec::new();
     let mut blockers: Vec<String> = Vec::new();
 
-    if !working_tree_clean {
+    let named_head = head_ref.map(str::trim).filter(|head| !head.is_empty());
+    if number.is_some() && named_head.is_some() {
+        return Err("A pull request number already names the head branch".into());
+    }
+    let named_head = named_head
+        .map(|branch| local_branch_tip(&repo, branch).map(|oid| (branch.to_string(), oid)))
+        .transpose()?;
+    let checked_out = match number {
+        Some(_) => None,
+        None => GitReader::current_branch(repo_path)?,
+    };
+    // Uncommitted files say nothing about a branch that is not checked out.
+    let is_checked_out = named_head
+        .as_ref()
+        .is_none_or(|(branch, _)| checked_out.as_deref() == Some(branch.as_str()));
+
+    if !working_tree_clean && is_checked_out {
         warnings.push(format!(
             "Working tree has {dirty_files_count} uncommitted change(s)"
         ));
@@ -744,10 +904,17 @@ pub(crate) fn preflight_against(
 
     let mut staging_guard: Option<PreflightStagingRef> = None;
 
-    let (head_ref, base_ref, head_oid, ci_status, failing_checks, pending_checks) = if let Some(
-        pr_number,
-    ) = number
-    {
+    let (
+        head_ref,
+        base_ref,
+        head_oid,
+        ci_status,
+        failing_checks,
+        pending_checks,
+        merge_state,
+        review_decision,
+        branch_protection,
+    ) = if let Some(pr_number) = number {
         if pr_number == 0 {
             return Err("Invalid pull request number".into());
         }
@@ -794,6 +961,11 @@ pub(crate) fn preflight_against(
                 ci_status: "unknown".into(),
                 failing_checks: Vec::new(),
                 pending_checks: Vec::new(),
+                merge_state: String::new(),
+                review_decision: String::new(),
+                branch_protection: None,
+                auto_merge_allowed: false,
+                merge_gate_passes: false,
                 warnings: vec![reason],
                 blockers: Vec::new(),
             });
@@ -839,6 +1011,27 @@ pub(crate) fn preflight_against(
         }
 
         let (failing, pending) = report_checks(&detail.checks, &mut blockers, &mut warnings);
+        // Read here and not with the detail: only a merge asks for it, and the
+        // query can take as long as the detail itself.
+        let branch_protection = match discover_github_remote(repo_path)? {
+            Some(remote) if detail.state.eq_ignore_ascii_case("OPEN") => {
+                Some(fetch_pr_branch_protection(
+                    &remote,
+                    pr_number,
+                    &detail.review_decision,
+                    &detail.merge_state,
+                ))
+            }
+            _ => None,
+        };
+        report_branch_protection(
+            &detail.merge_state,
+            &detail.review_decision,
+            &detail.checks,
+            branch_protection.as_ref(),
+            &mut blockers,
+            &mut warnings,
+        );
 
         let effective_base = base_ref_override
             .filter(|s| !s.is_empty())
@@ -851,12 +1044,18 @@ pub(crate) fn preflight_against(
             detail.ci_status,
             failing,
             pending,
+            detail.merge_state,
+            detail.review_decision,
+            branch_protection,
         )
     } else {
-        let head_branch = GitReader::current_branch(repo_path)?.unwrap_or_default();
-        let head_oid = git_text(&repo, &["rev-parse", "HEAD"])
-            .map(|s| s.trim().to_string())
-            .unwrap_or_default();
+        let named = named_head.is_some();
+        let (head_branch, head_oid) = named_head.unwrap_or_else(|| {
+            let head_oid = git_text(&repo, &["rev-parse", "HEAD"])
+                .map(|s| s.trim().to_string())
+                .unwrap_or_default();
+            (checked_out.unwrap_or_default(), head_oid)
+        });
         let base = base_ref_override
             .filter(|s| !s.is_empty())
             .map(str::to_string)
@@ -865,7 +1064,8 @@ pub(crate) fn preflight_against(
         if head_branch.is_empty() {
             blockers.push("HEAD is detached; checkout a branch before opening a PR".into());
         } else if head_branch == base {
-            blockers.push(format!("Current branch and base branch are both {base}"));
+            let which = if named { "Head" } else { "Current" };
+            blockers.push(format!("{which} branch and base branch are both {base}"));
         }
         (
             head_branch,
@@ -874,17 +1074,23 @@ pub(crate) fn preflight_against(
             "none".to_string(),
             Vec::new(),
             Vec::new(),
+            String::new(),
+            String::new(),
+            None,
         )
     };
 
-    let base_oid = match base_remote {
-        Some(remote) => {
+    let base_oid = match base_source {
+        BaseSource::Remote(remote) => {
             let tracked = format!("refs/remotes/{remote}/{base_ref}^{{commit}}");
             git_text(&repo, &["rev-parse", "--verify", &tracked])
                 .map(|oid| oid.trim().to_string())
                 .unwrap_or_default()
         }
-        None => resolve_base_oid(&repo, &base_ref, remote_name.as_deref()).unwrap_or_default(),
+        BaseSource::Local => local_branch_tip(&repo, &base_ref)?,
+        BaseSource::Read => {
+            resolve_base_oid(&repo, &base_ref, remote_name.as_deref()).unwrap_or_default()
+        }
     };
     let ci_note = inspect_ci_note(repo_path, &head_oid);
     match ci_note.status.as_str() {
@@ -900,10 +1106,13 @@ pub(crate) fn preflight_against(
 
     let mut mergeability =
         quarantined_merge_check(&repo, &base_oid, &head_oid, PREFLIGHT_MERGE_BUDGET);
-    if let Some(remote) = base_remote.filter(|_| base_oid.is_empty()) {
-        mergeability.reason = Some(format!(
-            "`{base_ref}` of the `{remote}` remote has not been fetched, so the merge was not checked against it"
-        ));
+    match base_source {
+        BaseSource::Remote(remote) if base_oid.is_empty() => {
+            mergeability.reason = Some(format!(
+                "`{base_ref}` of the `{remote}` remote has not been fetched, so the merge was not checked against it"
+            ));
+        }
+        _ => {}
     }
     match mergeability.state.as_str() {
         "conflict" => blockers.push(format!(
@@ -965,7 +1174,8 @@ pub(crate) fn preflight_against(
         "ready"
     };
 
-    Ok(PrPreflightReport {
+    let policy = PrCoordinator::for_repo(repo_path).gate_policy();
+    let mut report = PrPreflightReport {
         verdict: verdict.into(),
         number,
         head_ref,
@@ -981,9 +1191,23 @@ pub(crate) fn preflight_against(
         ci_status,
         failing_checks,
         pending_checks,
+        merge_state,
+        review_decision,
+        branch_protection,
+        auto_merge_allowed: number.is_some() && policy.allow_auto_merge,
+        merge_gate_passes: false,
         warnings,
         blockers,
-    })
+    };
+    if let Some(number) = number {
+        let merge = PrGateAction::Merge {
+            number,
+            expected_head_oid: report.head_oid.clone(),
+        };
+        report.merge_gate_passes =
+            evaluate_preflight_gate(&report, &policy, &merge, false, None).is_ok();
+    }
+    Ok(report)
 }
 
 /// Fail-closed preflight gate invoked before `gh pr merge` unless the caller
@@ -1008,6 +1232,99 @@ mod tests {
     use super::*;
     use crate::engine::provenance::{write_verification_note, VerificationNote};
     use crate::test_support::{git_in, git_repo};
+
+    #[test]
+    fn report_branch_protection_records_blockers_and_fallback_warning() {
+        let bp = PrBranchProtectionSummary {
+            available: true,
+            required_checks: vec!["CI / test".into(), "lint".into()],
+            required_approving_review_count: Some(2),
+            approving_review_count: 1,
+            requires_code_owner_reviews: Some(true),
+            code_owner_approval_satisfied: Some(false),
+            requires_conversation_resolution: Some(true),
+            unresolved_thread_count: 2,
+            unresolved_threads_truncated: false,
+            fallback_notice: None,
+        };
+        let checks = vec![PullRequestCheckRun {
+            name: "CI / test".into(),
+            status: "COMPLETED".into(),
+            conclusion: "SUCCESS".into(),
+            check_run_id: Some(1),
+            workflow_run_id: None,
+            is_actions_job: false,
+            details_url: String::new(),
+            workflow_name: "CI".into(),
+            bucket: "pass".into(),
+        }];
+        let mut blockers = Vec::new();
+        let mut warnings = Vec::new();
+        report_branch_protection(
+            "BLOCKED",
+            "REVIEW_REQUIRED",
+            &checks,
+            Some(&bp),
+            &mut blockers,
+            &mut warnings,
+        );
+        assert!(blockers.iter().any(|b| b.contains("BLOCKED")));
+        assert!(blockers.iter().any(|b| b.contains("REVIEW_REQUIRED")));
+        assert!(blockers.iter().any(|b| b.contains("2 approving review")));
+        assert!(blockers.iter().any(|b| b.contains("CODEOWNERS")));
+        assert!(blockers.iter().any(|b| b.contains("lint")));
+        assert!(blockers
+            .iter()
+            .any(|b| b.contains("2 unresolved review thread")));
+        assert!(warnings.is_empty());
+
+        // An open thread blocks only where the repository requires it resolved,
+        // and a required check that was skipped is met.
+        for required in [Some(false), None] {
+            let open_threads = PrBranchProtectionSummary {
+                available: true,
+                required_checks: vec!["docs".into()],
+                requires_conversation_resolution: required,
+                unresolved_thread_count: 3,
+                ..PrBranchProtectionSummary::default()
+            };
+            let skipped = [PullRequestCheckRun {
+                name: "docs".into(),
+                bucket: "skipping".into(),
+                ..checks[0].clone()
+            }];
+            let mut none = Vec::new();
+            report_branch_protection(
+                "CLEAN",
+                "",
+                &skipped,
+                Some(&open_threads),
+                &mut none,
+                &mut warnings,
+            );
+            assert!(none.is_empty(), "{required:?}: {none:?}");
+        }
+
+        // Fallback mode still blocks on BEHIND / CHANGES_REQUESTED and warns on unavailable GraphQL.
+        let degraded = PrBranchProtectionSummary {
+            available: false,
+            fallback_notice: Some("GraphQL unavailable".into()),
+            ..PrBranchProtectionSummary::default()
+        };
+        let mut fb_blockers = Vec::new();
+        let mut fb_warnings = Vec::new();
+        report_branch_protection(
+            "BEHIND",
+            "CHANGES_REQUESTED",
+            &[],
+            Some(&degraded),
+            &mut fb_blockers,
+            &mut fb_warnings,
+        );
+        assert!(fb_blockers.iter().any(|b| b.contains("BEHIND")));
+        assert!(fb_blockers.iter().any(|b| b.contains("CHANGES_REQUESTED")));
+        assert_eq!(fb_warnings, vec!["GraphQL unavailable"]);
+    }
     use std::fs;
 
     fn make_commit(dir: &Path, file: &str, content: &str, msg: &str) -> String {
@@ -1072,7 +1389,8 @@ mod tests {
         let path = root.to_str().unwrap();
 
         // The local branch of that name is there and does merge cleanly.
-        let report = preflight_against(path, None, Some(&base), Some("origin")).unwrap();
+        let report =
+            preflight_against(path, None, Some(&base), BaseSource::Remote("origin"), None).unwrap();
         assert_eq!(report.mergeability.state, "unknown");
         assert_eq!(report.base_oid, "");
         assert!(
@@ -1087,8 +1405,113 @@ mod tests {
 
         let tracked = format!("refs/remotes/origin/{base}");
         git_in(root, &["update-ref", &tracked, &base]);
-        let report = preflight_against(path, None, Some(&base), Some("origin")).unwrap();
+        let report =
+            preflight_against(path, None, Some(&base), BaseSource::Remote("origin"), None).unwrap();
         assert_eq!(report.mergeability.state, "clean");
+    }
+
+    /// `main`, and three branches off it: `feat/a` and `feat/c` merge cleanly,
+    /// `feat/b` conflicts. `main` is checked out.
+    fn three_branches() -> tempfile::TempDir {
+        let dir = git_repo();
+        let root = dir.path();
+        make_commit(root, "shared.txt", "line1\n", "base");
+        git_in(root, &["branch", "-M", "main"]);
+        for (branch, file) in [
+            ("feat/a", "a.txt"),
+            ("feat/b", "shared.txt"),
+            ("feat/c", "c.txt"),
+        ] {
+            git_in(root, &["checkout", "-b", branch, "main"]);
+            make_commit(root, file, branch, branch);
+        }
+        git_in(root, &["checkout", "main"]);
+        make_commit(root, "shared.txt", "main change\n", "main moves");
+        dir
+    }
+
+    #[test]
+    fn a_named_head_is_judged_instead_of_the_checked_out_branch() {
+        let dir = three_branches();
+        let root = dir.path();
+        let path = root.to_str().unwrap();
+        let judge = |head| preflight_against(path, None, Some("main"), BaseSource::Read, head);
+
+        git_in(root, &["checkout", "feat/a"]);
+        fs::write(root.join("untracked.txt"), "dirty").unwrap();
+        let conflicting = judge(Some("feat/b")).unwrap();
+        assert_eq!(conflicting.head_ref, "feat/b");
+        assert_eq!(conflicting.verdict, "blocked");
+        assert_eq!(conflicting.mergeability.state, "conflict");
+        assert!(
+            !conflicting
+                .warnings
+                .iter()
+                .any(|w| w.contains("uncommitted")),
+            "another branch's files: {:?}",
+            conflicting.warnings
+        );
+        let here = judge(None).unwrap();
+        assert_eq!(here.head_ref, "feat/a");
+        assert_eq!(here.mergeability.state, "clean");
+        assert!(here.warnings.iter().any(|w| w.contains("uncommitted")));
+
+        // Neither the base branch nor a detached HEAD checked out refuses it.
+        for at in [["checkout", "main"], ["checkout", "--detach"]] {
+            git_in(root, &at);
+            let clean = judge(Some("feat/c")).unwrap();
+            assert_eq!(clean.blockers, Vec::<String>::new(), "{at:?}");
+            assert_eq!(clean.mergeability.state, "clean", "{at:?}");
+        }
+        assert!(judge(Some("main"))
+            .unwrap()
+            .blockers
+            .iter()
+            .any(|b| b == "Head branch and base branch are both main"));
+    }
+
+    #[test]
+    fn a_head_that_is_not_a_local_branch_is_an_error() {
+        let dir = three_branches();
+        let path = dir.path().to_str().unwrap();
+        for head in ["feat/none", "me:feat/a", "-x"] {
+            assert!(
+                preflight_against(path, None, Some("main"), BaseSource::Read, Some(head)).is_err(),
+                "{head}"
+            );
+        }
+        assert!(
+            preflight_against(path, Some(7), None, BaseSource::Read, Some("feat/a")).is_err(),
+            "a number names its own head"
+        );
+    }
+
+    #[test]
+    fn a_base_that_is_pushed_first_is_judged_as_it_is_here() {
+        let dir = three_branches();
+        let root = dir.path();
+        let path = root.to_str().unwrap();
+        git_in(
+            root,
+            &["remote", "add", "origin", "https://github.com/acme/app.git"],
+        );
+        // `feat/b` was published, then rewritten here; `feat/top` sits on the rewrite.
+        git_in(
+            root,
+            &["update-ref", "refs/remotes/origin/feat/b", "feat/b"],
+        );
+        git_in(root, &["checkout", "-B", "feat/b", "feat/a"]);
+        make_commit(root, "shared.txt", "rewritten\n", "rewritten");
+        git_in(root, &["checkout", "-b", "feat/top"]);
+        make_commit(root, "shared.txt", "on top\n", "top");
+        let judge = |from| {
+            preflight_against(path, None, Some("feat/b"), from, Some("feat/top"))
+                .unwrap()
+                .mergeability
+                .state
+        };
+        assert_eq!(judge(BaseSource::Read), "conflict");
+        assert_eq!(judge(BaseSource::Local), "clean");
     }
 
     #[test]
@@ -1518,6 +1941,8 @@ mod tests {
             status: String::new(),
             conclusion: String::new(),
             check_run_id: None,
+            workflow_run_id: None,
+            is_actions_job: false,
             details_url: String::new(),
             workflow_name: String::new(),
         };

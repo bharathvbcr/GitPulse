@@ -243,6 +243,12 @@ describe("FileTreePanel source contracts", () => {
     expect(source).toContain("syncBrowseFolderWithRepo(");
     expect(source).toContain('data-testid="explorer-browse-banner"');
     expect(source).toContain('data-testid="explorer-browse-back"');
+    expect(source).toContain('baseRepoPath ? "Back to repository" : "Close folder"');
+    // Read-only and the way to ask, until the folder says it is writable.
+    const writable = source.indexOf("{#if activeBrowseFolder.writable}");
+    expect(writable).toBeGreaterThan(-1);
+    expect(source.indexOf('data-testid="explorer-browse-allow-edits"')).toBeGreaterThan(source.indexOf("{:else}", writable));
+    expect(functionBody(source, "allowFolderEdits")).toContain("await allowBrowseFolderEdits()");
     expect(source).toContain("exitBrowseFolder");
     expect(source).toContain("clearExplorerBrowseFolder()");
     expect(source).toContain("isOverrideRepo || isBrowseFolder ? EMPTY_STATUSES");

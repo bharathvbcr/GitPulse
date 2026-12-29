@@ -215,6 +215,13 @@ export interface PullRequestInfo {
   changed_files?: number;
   /** Logins of the accounts it is assigned to; absent from a build older than the field. */
   assignees?: string[];
+  /** Label names attached to the pull request. */
+  labels?: string[];
+  /** Counts of individual checks derived from `statusCheckRollup`. */
+  checks_passed?: number;
+  checks_failed?: number;
+  checks_pending?: number;
+  checks_total?: number;
 }
 
 /** Mirrors `PullRequestCheckRun` in src-tauri/src/github/mod.rs. */
@@ -223,9 +230,17 @@ export interface PullRequestCheckRun {
   status: string;
   conclusion: string;
   check_run_id: number | null;
+  workflow_run_id?: number | null;
+  is_actions_job?: boolean;
   details_url: string;
   workflow_name: string;
   bucket: string;
+}
+
+/** The file and line to show when an annotation on the overview is followed to the diff. */
+export interface DiffJumpTarget {
+  path: string;
+  line: number;
 }
 
 /** Mirrors `CheckRunAnnotation` in src-tauri/src/github/mod.rs. */
@@ -253,6 +268,14 @@ export interface FailedCheckStep {
   error_lines: string[];
 }
 
+/** Mirrors `CheckLogStep` in src-tauri/src/github/pr_coordinator.rs. */
+export interface CheckLogStep {
+  name: string;
+  has_error: boolean;
+  lines: string[];
+  truncated?: boolean;
+}
+
 /** Mirrors `CheckRunLogsReport` in src-tauri/src/github/pr_coordinator.rs. */
 export interface CheckRunLogsReport {
   available: boolean;
@@ -260,6 +283,9 @@ export interface CheckRunLogsReport {
   head_oid: string;
   cached: boolean;
   failed_steps: FailedCheckStep[];
+  steps?: CheckLogStep[];
+  /** Steps left out of `steps`. */
+  steps_omitted?: number;
   log_tail: string;
   truncated: boolean;
   total_bytes: number;
@@ -323,6 +349,20 @@ export interface PrPreflightDevmapBlast {
   reason: string | null;
 }
 
+/** Mirrors `PrBranchProtectionSummary` in src-tauri/src/github/mod.rs. */
+export interface PrBranchProtectionSummary {
+  available: boolean;
+  required_checks: string[];
+  required_approving_review_count: number | null;
+  approving_review_count: number;
+  requires_code_owner_reviews: boolean | null;
+  code_owner_approval_satisfied: boolean | null;
+  requires_conversation_resolution: boolean | null;
+  unresolved_thread_count: number;
+  unresolved_threads_truncated: boolean;
+  fallback_notice: string | null;
+}
+
 /** Mirrors `PrPreflightReport` in src-tauri/src/github/pr_preflight.rs. */
 export interface PrPreflightReport {
   verdict: string;
@@ -340,6 +380,13 @@ export interface PrPreflightReport {
   ci_status: string;
   failing_checks: PullRequestCheckRun[];
   pending_checks: PullRequestCheckRun[];
+  merge_state?: string;
+  review_decision?: string;
+  branch_protection?: PrBranchProtectionSummary | null;
+  /** Whether the repository's gate policy lets auto-merge be turned on from here. */
+  auto_merge_allowed?: boolean;
+  /** Whether the host's merge gate, under that policy, lets this report through without an override. */
+  merge_gate_passes?: boolean;
   warnings: string[];
   blockers: string[];
 }
@@ -433,6 +480,9 @@ export interface PullRequestDetail {
   updated_at?: string;
   /** The repository this was read from, as `repositoryRef` names it. Actions pass it back. */
   repository: string;
+  /** True when GitHub auto-merge is currently enabled on this pull request. */
+  auto_merge_enabled?: boolean;
+  /** Structured branch-protection and review-thread summary fetched via read-only GraphQL. */
 }
 
 /** Mirrors `PullRequestReviewComment` in src-tauri/src/github/mod.rs. */
@@ -525,6 +575,8 @@ export interface PullRequestDiff {
 
 /** Mirrors `PullRequestFileEntry` in src-tauri/src/github/mod.rs. */
 export interface PullRequestFileEntry {
+  /** Git blob SHA of the file revision, used for content-hash viewed tracking and blob loading. */
+  sha?: string;
   filename: string;
   previous_filename: string | null;
   status: string;
@@ -532,6 +584,46 @@ export interface PullRequestFileEntry {
   deletions: number;
   /** `null` when GitHub left it out: a binary file or a large diff. */
   patch: string | null;
+}
+
+/** Mirrors `PullRequestCommit` in src-tauri/src/github/mod.rs. */
+export interface PullRequestCommit {
+  sha: string;
+  short_sha: string;
+  message_subject: string;
+  author_name: string;
+  author_login: string;
+  authored_at: string;
+  parents: string[];
+}
+
+/** Mirrors `PullRequestCommitsReport` in src-tauri/src/github/mod.rs. */
+export interface PullRequestCommitsReport {
+  number: number;
+  commits: PullRequestCommit[];
+  truncated: boolean;
+}
+
+/** Mirrors `PullRequestCompare` in src-tauri/src/github/mod.rs. */
+export interface PullRequestCompare {
+  base_sha: string;
+  head_sha: string;
+  total_commits: number;
+  ahead_by: number;
+  behind_by: number;
+  files: PullRequestFileEntry[];
+  truncated: boolean;
+}
+
+/** Mirrors `PullRequestFileContent` in src-tauri/src/github/mod.rs. */
+export interface PullRequestFileContent {
+  path: string;
+  ref_name: string;
+  sha: string;
+  content: string;
+  size: number;
+  truncated: boolean;
+  is_binary: boolean;
 }
 
 /** Mirrors `PullRequestFilesPage` in src-tauri/src/github/mod.rs. */
@@ -578,6 +670,7 @@ export type PrRefusalCode =
   | "unpinned_head_sha"
   | "dependency_order_violation"
   | "command_gate_refused"
+  | "manvi_refused"
   | "preflight_gate_refused"
   | "admin_bypass_forbidden"
   | "locked_branch_deletion_forbidden"
@@ -751,7 +844,46 @@ export interface PrReviewComment {
 }
 
 /** Mirrors `PrState` in src-tauri/src/github/mod.rs. */
-export type PrState = "open" | "closed" | "merged";
+export type PrState = "open" | "closed" | "merged" | "all";
+
+/** Mirrors `PrTemplateInfo` in src-tauri/src/github/mod.rs (`cmd_github_pr_templates`). */
+export interface PrTemplateInfo {
+  name: string;
+  path: string;
+  content: string;
+}
+
+/** Mirrors `PrDraftSuggestion` in src-tauri/src/github/mod.rs. */
+export interface PrDraftSuggestion {
+  title: string;
+  body: string;
+  commit_count: number;
+  provider: string;
+  fallback: boolean;
+  warnings: string[];
+}
+
+/** Mirrors `CrossRepoInboxScope` in src-tauri/src/github/mod.rs. */
+export type CrossRepoInboxScope = "authored" | "review_requested" | "involves";
+
+/** Mirrors `CrossRepoPrItem` in src-tauri/src/github/mod.rs. */
+export interface CrossRepoPrItem {
+  repo_slug: string;
+  number: number;
+  title: string;
+  state: string;
+  is_draft: boolean;
+  author: string;
+  updated_at: string;
+  url: string;
+}
+
+/** Mirrors `CrossRepoPrInbox` in src-tauri/src/github/mod.rs (`cmd_github_cross_repo_inbox`). */
+export interface CrossRepoPrInbox {
+  scope: CrossRepoInboxScope;
+  items: CrossRepoPrItem[];
+  truncated: boolean;
+}
 
 /** Mirrors `IssueTextInfo` in src-tauri/src/github/mod.rs (`cmd_github_issue_texts`). */
 export interface IssueTextInfo {
@@ -818,6 +950,10 @@ export type PrAction =
       draft: boolean;
       override_preflight?: boolean;
       override_reason?: string;
+      head?: string;
+      reviewers?: string[];
+      labels?: string[];
+      assignees?: string[];
     }
   | {
       kind: "review";
@@ -854,6 +990,16 @@ export type PrAction =
   | { kind: "close"; number: number }
   | { kind: "reopen"; number: number }
   | { kind: "update_branch"; number: number; rebase?: boolean }
+  /** Refused until the repository's gate policy allows it, and then held to the gate of a merge. */
+  | {
+      kind: "enable_auto_merge";
+      number: number;
+      method: PrMergeMethod;
+      head_oid: string;
+      override_preflight?: boolean;
+      override_reason?: string;
+    }
+  | { kind: "disable_auto_merge"; number: number }
   /** The reader's own mark, which only they see: the one action that is not confirmed. */
   | { kind: "set_file_viewed"; number: number; pull_request_id: string; path: string; viewed: boolean };
 

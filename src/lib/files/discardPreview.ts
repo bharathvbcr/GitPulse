@@ -108,7 +108,7 @@ export function formatDiscardConfirm(
       const who = [...editing].map(([title, count]) => `"${title}" (${files(count)})`).join(", ");
       lines.push(
         "",
-        `Warning: active Mavi ${editing.size === 1 ? "thread" : "threads"} ${who} ${editing.size === 1 ? "is" : "are"} editing listed files right now and may write to them again.`,
+        `Warning: active Manvi ${editing.size === 1 ? "thread" : "threads"} ${who} ${editing.size === 1 ? "is" : "are"} editing listed files right now and may write to them again.`,
       );
     }
   }
@@ -144,7 +144,7 @@ export function formatUnsavedDiscardConfirm(
   if (agent?.working) {
     lines.push(
       "",
-      `Warning: the Mavi thread "${agent.title}" is editing it right now and may write to it again.`,
+      `Warning: the Manvi thread "${agent.title}" is editing it right now and may write to it again.`,
     );
   }
   return {

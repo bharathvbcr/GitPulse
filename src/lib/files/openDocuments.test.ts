@@ -605,6 +605,96 @@ describe("read-only browse folder mode", () => {
   });
 });
 
+describe("a browsed folder the person allowed editing in", () => {
+  const FOLDER = "/plain/notes";
+  const at = { folderPath: FOLDER, sourceRepoPath: null, truncated: false };
+
+  /** Answers the folder commands from one file; a repository command is a test failure. */
+  function folderHost(text = "one\n") {
+    const disk = { text, base: "b1" };
+    const writes: Record<string, unknown>[] = [];
+    const fail: { next: unknown } = { next: null };
+    invokeMock.mockImplementation((async (cmd: string, args: Record<string, unknown>) => {
+      if (cmd === "cmd_get_folder_file_blob") {
+        return {
+          path: String(args.filePath), is_binary: false, is_image: false, mime: "text/plain", text: disk.text,
+          invalid_utf8_bytes: 0, eol: "lf", disk_base: args.withDigest ? disk.base : null,
+        } satisfies FileBlob;
+      }
+      if (cmd === "cmd_write_folder_file") {
+        writes.push(args);
+        if (fail.next) throw fail.next;
+        disk.text = String(args.content);
+        disk.base = `b${writes.length + 1}`;
+        return { disk_base: disk.base };
+      }
+      throw new Error(`unexpected ${cmd}`);
+    }) as typeof invoke);
+    return { disk, writes, fail };
+  }
+
+  it("becomes editable once its text is read again with a base, and saves through the folder command", async () => {
+    const host = folderHost();
+    setExplorerBrowseFolder(at);
+    holdDocument(FOLDER, "n.md", "code");
+    await loadDocument(FOLDER, "n.md");
+    expect(getDocument(FOLDER, "n.md")).toMatchObject({ readOnly: true, folder: true });
+
+    setExplorerBrowseFolder({ ...at, writable: true });
+    // The text on screen carries no base yet, so it is not editable yet either.
+    const read = loadDocument(FOLDER, "n.md", { force: true });
+    editDocument(FOLDER, "n.md", "early\n", "one\n");
+    expect(getDocument(FOLDER, "n.md")).toMatchObject({ readOnly: true, draft: null });
+    await read;
+    expect(getDocument(FOLDER, "n.md")).toMatchObject({ readOnly: false, blob: { disk_base: "b1" } });
+
+    editDocument(FOLDER, "n.md", "two\n", "one\n");
+    await saveDocument(FOLDER, "n.md", "two\n");
+    expect(host.writes).toEqual([{ folderPath: FOLDER, filePath: "n.md", content: "two\n", expectedBase: "b1" }]);
+    expect(getDocument(FOLDER, "n.md")).toMatchObject({ draft: null, blob: { disk_base: "b2" } });
+  });
+
+  it("keeps the draft on a refusal and tries no other way to write", async () => {
+    const host = folderHost();
+    setExplorerBrowseFolder({ ...at, writable: true });
+    holdDocument(FOLDER, "n.md", "code");
+    await loadDocument(FOLDER, "n.md");
+    editDocument(FOLDER, "n.md", "mine\n", "one\n");
+    host.fail.next = { code: "refused", message: "This file is in a Git repository. Open that repository to edit it." };
+    await expect(saveDocument(FOLDER, "n.md", "mine\n")).rejects.toMatchObject({ code: "refused" });
+    expect(getDocument(FOLDER, "n.md")?.draft?.content).toBe("mine\n");
+
+    host.disk.text = "theirs\n";
+    host.disk.base = "b9";
+    host.fail.next = { code: "changed_on_disk", message: "changed", path: "n.md", expected: "b1", actual: "b9" };
+    await expect(saveDocument(FOLDER, "n.md", "mine\n")).rejects.toMatchObject({ code: "changed_on_disk" });
+    expect(documentConflict(getDocument(FOLDER, "n.md"))).toEqual({ actual: "b9" });
+    expect(invokeMock.mock.calls.map(([cmd]) => cmd)).not.toContain("cmd_write_file_content");
+  });
+
+  it("never sends a draft down the repository's path after the Explorer has left the folder", async () => {
+    const host = folderHost();
+    setExplorerBrowseFolder({ ...at, writable: true });
+    holdDocument(FOLDER, "n.md", "code");
+    await loadDocument(FOLDER, "n.md");
+    editDocument(FOLDER, "n.md", "mine\n", "one\n");
+    clearExplorerBrowseFolder();
+    await saveDocument(FOLDER, "n.md", "mine\n");
+    expect(host.writes).toHaveLength(1);
+  });
+
+  it("makes no new file there", async () => {
+    folderHost();
+    setExplorerBrowseFolder({ ...at, writable: true });
+    holdDocument(FOLDER, "n.md", "code");
+    await loadDocument(FOLDER, "n.md");
+    editDocument(FOLDER, "n.md", "mine\n", "one\n");
+    invokeMock.mockClear();
+    await expect(saveDraftAsNewFile(FOLDER, "n.md", "new.md")).rejects.toThrow(/New files can't be made/);
+    expect(invokeMock).not.toHaveBeenCalled();
+  });
+});
+
 describe("refreshHeldDocuments", () => {
   it("reloads only held documents matching changed file or directory paths on worktree events", async () => {
     const files: Record<string, Disk> = {

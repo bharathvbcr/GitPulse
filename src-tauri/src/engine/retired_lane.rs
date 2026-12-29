@@ -47,6 +47,7 @@ use crate::engine::worktree::{
     remove_worktree_after_look, remove_worktree_argv, run_pre_remove_hook, still_listed,
     user_changed_paths_before_removal, WorktreeRemoval,
 };
+use crate::engine::worktree_hooks::HookCaller;
 use crate::harness::GateArgv;
 use crate::ipc_error::CommandError;
 use sha2::{Digest, Sha256};
@@ -1071,7 +1072,14 @@ fn save_and_remove_worktree_with(
         gate(&remove_worktree_argv(lane.worktree_path, force).args())
             .map_err(CommandError::into_message)?;
         if hook.is_none() {
-            let ran = run_pre_remove_hook(repo, lane.worktree_path, force, &mut |_| Ok(()));
+            // Lanes are retired from the app only, by the person who runs the race.
+            let ran = run_pre_remove_hook(
+                repo,
+                lane.worktree_path,
+                force,
+                HookCaller::Person,
+                &mut |_| Ok(()),
+            );
             hook = Some(ran.map_err(CommandError::into_message)?);
         }
         again.clear();

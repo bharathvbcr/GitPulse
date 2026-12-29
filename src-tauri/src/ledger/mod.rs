@@ -1805,11 +1805,11 @@ enum StateFileLook {
     Denied(LedgerError),
 }
 
-/// Windows answers ERROR_ACCESS_DENIED for a file whose deletion has begun and
-/// not ended: the name is still there and nothing can open it. Elsewhere a
-/// denial means what it says.
+/// Windows answers ERROR_ACCESS_DENIED or ERROR_DELETE_PENDING for a file whose
+/// deletion has begun and not ended: the name is still there and nothing can open
+/// it. Elsewhere a denial means what it says.
 fn may_be_deleting(error: &std::io::Error) -> bool {
-    cfg!(windows) && error.raw_os_error() == Some(5)
+    cfg!(windows) && matches!(error.raw_os_error(), Some(5 | 303))
 }
 
 /// What a look makes of a file it could not `inspect` or `resolve`.

@@ -20,6 +20,7 @@ pub mod os_sandbox;
 pub mod policy;
 pub mod provider_sandbox;
 pub mod reconcile;
+pub(crate) mod repo_env;
 pub mod signing_profile;
 
 pub use backend::{

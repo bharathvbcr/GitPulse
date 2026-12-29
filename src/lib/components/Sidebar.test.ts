@@ -102,8 +102,8 @@ describe("Sidebar", () => {
   it("keeps the per-file stage/unstage affordances titled", () => {
     // File rows render from backend state (absent under SSR), so these are
     // asserted at source level like DiffViewer.test.ts does.
-    expect(source).toContain('title="Unstage file"');
-    expect(source).toContain('title="Stage file"');
+    expect(source).toContain('title="Unstage {f.path}"');
+    expect(source).toContain('title="Stage {f.path}"');
   });
 });
 
@@ -448,8 +448,8 @@ describe("Sidebar change lists", () => {
     // The path itself is now a real button that opens the diff.
     expect((source.match(/repoStore\.selectFileDiff\(f\.path, true\)/g) ?? []).length).toBe(1);
     expect((source.match(/repoStore\.selectFileDiff\(f\.path, false\)/g) ?? []).length).toBe(1);
-    expect(source).toContain('aria-label="Stage file"');
-    expect(source).toContain('aria-label="Unstage file"');
+    expect(source).toContain('aria-label="Stage {f.path}"');
+    expect(source).toContain('aria-label="Unstage {f.path}"');
   });
 
   it("uses roomier spacing per the density pass", () => {

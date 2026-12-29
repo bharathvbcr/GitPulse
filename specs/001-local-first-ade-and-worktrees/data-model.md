@@ -4,7 +4,7 @@
 
 - **`ViewTab` & `VIEW_REGISTRY`** (`src/lib/repos/persist.ts`, `src/lib/views/viewRegistry.ts`):
   - Views (`5`): `work`, `mavi`, `code`, `history`, `insights`.
-  - Sections (`11` total across views; `Mavi` has `0` sub-sections); Health sub-sections (`13`, `src/lib/health/sections.ts`).
+  - Sections (`11` total across views; `Manvi` has `0` sub-sections); Health sub-sections (`13`, `src/lib/health/sections.ts`).
 - **Theme Schema (`waylode-theme/1`, accepting `gitpulse-theme/1`)** (`src/lib/ui/appearance/themeSchema.ts`, `presets.ts`, `brandLogo.ts`, `brand/waylode-mark.json`):
   - `schema`: `"waylode-theme/1" | "gitpulse-theme/1"`
   - `appearance`: `"dark" | "light"`
@@ -21,7 +21,7 @@
 - **Compiler Cache** (per-user `<state dir>/build-cache/` via `waylode-rustc`; capped, never emptied by itself):
   - Stage-1/Stage-2 Blake3 keying over compiler args, `.d` dependency files, and `# env-dep:` variables; Pure-AST proc-macro allowlist + `CARGO_MANIFEST_DIR` compared as recorded (`src-tauri/src/build_cache.rs`).
 
-## 3. Terminal Host Protocol (`waylode-ptyd`) & Mavi Payloads
+## 3. Terminal Host Protocol (`waylode-ptyd`) & Manvi Payloads
 
 - **Frame Layout** (`src-tauri/src/terminal/host/proto.rs`, `PROTOCOL = 5`):
   - `[4B BE header_len][JSON header (<= 512 KiB)][4B BE payload_len][raw bytes (<= 64 KiB)]`
@@ -30,7 +30,7 @@
   - `model`: validated model identifier string.
   - `mode`: `inspect | ask | edit | auto_review | preapproved` (`bypass` never permitted via spawn tool).
   - `settings`: repo-relative JSON path (`<= 64 KiB`, rejecting `bypassPermissions` or `disableAllHooks`).
-- **Mavi Thread & Question Contract** (`src-tauri/src/mavi/`, `src-tauri/src/commands/terminals.rs`):
+- **Manvi Thread & Question Contract** (`src-tauri/src/mavi/`, `src-tauri/src/commands/terminals.rs`):
   - `StartRequest.threadKey` -> `WAYLODE_ORCHESTRATE_CALLER=ext-mavi-<uuid>`.
   - `AskUserQuestion` card: decline/close emits `QUESTION_DECLINED` + `AGENT_GUIDANCE` (unanswered/declined is never consent).
   - `cmd_mavi_close_thread_children` -> `MaviThreadChildrenClosed { closed, skippedProtected }`.

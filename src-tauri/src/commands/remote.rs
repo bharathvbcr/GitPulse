@@ -356,6 +356,7 @@ pub async fn cmd_pull(
             .collect();
         let policy = guard(&repo_path, &argv)?;
         let output = GitWriter::pull_planned(&repo_path, &args)?;
+        spawn_background_trailer_hydration(repo_path);
         Ok(Guarded { policy, output })
     })
     .await

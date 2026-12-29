@@ -335,11 +335,16 @@
   import { isTauri } from "../platform";
   import { hostPlatform } from "../stores/platformStore";
   import { invoke } from "../ipc/invoke";
-  import { Terminal as XTerm, type ILinkProvider, type IMarker } from "@xterm/xterm";
+  import { Terminal as XTerm, type ILinkProvider, type IMarker, type ITerminalAddon } from "@xterm/xterm";
   import { SearchAddon } from "@xterm/addon-search";
   import { SerializeAddon } from "@xterm/addon-serialize";
   import { Unicode11Addon } from "@xterm/addon-unicode11";
+  import { UnicodeGraphemesAddon } from "@xterm/addon-unicode-graphemes";
   import { WebglAddon } from "@xterm/addon-webgl";
+  import {
+    installUnicodeGraphemesAndMode2027,
+    type GraphemeModeController,
+  } from "../terminal/graphemeMode";
   import "@xterm/xterm/css/xterm.css";
   import AlertCircle from "@lucide/svelte/icons/alert-circle";
   import AlertTriangle from "@lucide/svelte/icons/alert-triangle";
@@ -372,11 +377,15 @@
   import { CONTEXT_READ_MS, terminalDeadline } from "../terminal/inputQueue";
   import { foregroundName, isProvablyIdle, isShellProgram, parseTerminalContext, readSessionContext, type ContextRead } from "../terminal/sessionContext";
   import { isEditingElsewhere, isTypingBesideTerminal } from "../keyboard/terminalFocus";
-  import { offMacMenuChord } from "../ui/webviewShortcuts";
-  import { planInsert, planPaste } from "../terminal/pasteGuard";
-  import { adaptBroadcastInput } from "../terminal/broadcastPanes";
+  import { offMacMenuKey } from "../ui/webviewShortcuts";
+  import { PASTE_START, planInsert, planPaste } from "../terminal/pasteGuard";
+  import { createPasteWait } from "../terminal/pasteWait";
+  import { adaptBroadcastInput, broadcastLeavesOut } from "../terminal/broadcastPanes";
   import { composerHold, submitComposedPrompt, type ComposerOutcome } from "../terminal/agentComposer";
   import AgentComposer from "./AgentComposer.svelte";
+  import AccessibleTerminalInput from "./AccessibleTerminalInput.svelte";
+  import { commandBarHold, isPlainShell } from "../terminal/commandBar";
+  import { osScreenReaderState, resolveScreenReaderActive, screenReaderActive } from "../ui/screenReader";
   import { askConfirm } from "../stores/modalStore";
   import { createAckCoalescer, createOutputCredit, planTerminalOutput, type PaintToken } from "../terminal/outputCredit";
   import { createPortRadarGate } from "../terminal/portRadarGate";
@@ -445,6 +454,7 @@
   import { watchDevicePixelRatio } from "../dom/devicePixelRatio";
   import { createFitScheduler, FIT_FONT_SETTLE_MS, FIT_OBSERVER_DEFER_MS, FIT_UNZOOM_SETTLE_MS, FIT_WINDOW_SETTLE_MS } from "../terminal/fitSchedule";
   import { terminalResizeLog, type ResizeCause } from "../terminal/resizeLog";
+  import { createStartWatch, screenIsBlank, startNoticeText, type StartNotice } from "../terminal/startNotice";
   import { createCellSizeWatch, proposeGrid, readFitMetrics, type FitMetrics } from "../terminal/splitChildGrid";
   import { fitActionForRendererChange } from "../terminal/rendererFit";
   import { pinCellAdvance } from "../terminal/cellAdvance";
@@ -550,6 +560,7 @@
     initialPrompt,
     initialAutoWake = false,
     purpose,
+    kickoffId,
     customLauncher,
     startDir,
     taskRunId,
@@ -603,6 +614,8 @@
     initialAutoWake?: boolean;
     /** What this session was launched for; selects the model it starts on (`cmd_terminal_spawn`'s `purpose`). */
     purpose?: "commit";
+    /** The kickoff an agent asked for this session with; sent with the spawn (`tabs.ts` `kickoffId`). */
+    kickoffId?: string;
     /** The saved launcher this `shell` session runs instead of the login shell (`cmd_terminal_spawn`'s `customLauncherId`). */
     customLauncher?: CustomLauncherRef;
     /** Directory below the checkout to start in; absent starts at its root. */
@@ -803,6 +816,22 @@
   let preflightBlocked = $state(false);
   let overridePreflightConflicts = $state(false);
   let spawning = $state(false);
+  /** What a pane with nothing on it says about its launch (`startNotice.ts`). */
+  let startNotice = $state<StartNotice | null>(null);
+  const startWatch = createStartWatch({
+    blank() {
+      if (!term) return null;
+      const blank = screenIsBlank(term.buffer.active);
+      // The Rust engine answers for rows it was asked for: the next look reads them.
+      if (blank === null) void rowsReady(term.buffer.active.baseY, undefined, "active");
+      return blank;
+    },
+    onNotice(notice) { startNotice = notice; },
+    onBlank(received) {
+      const grid = term ? `${term.cols}x${term.rows}` : "none";
+      diagnostics.warn("terminal:blank", `${nativeSessionId || tabId} (${launcher}) is running with an empty screen: ${received} output bytes received, grid ${grid}, engine ${term instanceof RustTerminal ? "rust" : "xterm"}, renderer ${renderer}, ${onscreen ? "on" : "off"} screen, page ${document.visibilityState}`);
+    },
+  });
   let findOpen = $state(false);
   let findInput = $state<HTMLInputElement | null>(null);
   let query = $state("");
@@ -955,6 +984,10 @@
   const frameProbe = createFrameProbe();
   let searchAddon: SearchAddon | null = null;
   let serializeAddon: SerializeAddon | null = null;
+  let graphemeMode: GraphemeModeController | null = null;
+  let ligaturesAddon: ITerminalAddon | null = null;
+  /** The xterm on screen, for what an addon needs an open terminal for. */
+  let openXterm: XTerm | null = null;
   let searchKey: string | null = null;
   let linkProvider: { dispose(): void } | null = null;
   let stopResize: (() => void) | null = null;
@@ -1567,8 +1600,13 @@
   /** The Rust engine when it is chosen, this webview can run it and nothing here rules it out; else xterm. */
   function buildTerm(): SessionTerminal {
     const prefs = get(interfaceStore);
+    const srActive = resolveScreenReaderActive(
+      prefs.screenReaderMode,
+      get(osScreenReaderState),
+      prefs.terminalScreenReader,
+    );
     // It draws with WebGL and nothing else, so GPU drawing turned off rules it out too.
-    if (!prefs.terminalRustEngine || !prefs.terminalGpu || rustRefused || prefs.terminalScreenReader) return buildXterm();
+    if (!prefs.terminalRustEngine || !prefs.terminalGpu || rustRefused || srActive) return buildXterm();
     const refusal = rustTerminalRefusal();
     if (refusal !== null) { noteEngineFallback(refusal); return buildXterm(); }
     const { os } = get(hostPlatform);
@@ -1638,7 +1676,10 @@
     const next = buildTerm();
     // The screen was saved at this size: written to any other, its last rows are cut off by the resize that follows.
     next.resize(from.cols, from.rows);
-    if (kept) next.write(kept);
+    if (kept) {
+      unreadOutput += 1;
+      next.write(kept, () => { unreadOutput -= 1; });
+    }
     adoptTerm(next);
     mountTerm?.(next);
     fitNow("swap");
@@ -1687,7 +1728,11 @@
       scrollback: sessionScrollback(),
       // Wheel feel: see `terminal/scrollFeel.ts` and docs/PERFORMANCE.md (2026-11-06).
       ...scrollFeelOptions(get(interfaceStore).terminalSmoothWheel),
-      screenReaderMode: get(interfaceStore).terminalScreenReader,
+      screenReaderMode: resolveScreenReaderActive(
+        get(interfaceStore).screenReaderMode,
+        get(osScreenReaderState),
+        get(interfaceStore).terminalScreenReader,
+      ),
       /**
        * OSC 8 hyperlinks — the ones a program embeds in its own output.
        * `allowNonHttpProtocols` stays false so xterm drops a non-web target
@@ -1706,14 +1751,18 @@
     // Before anything is written, and before `adoptTerm` follows prompts on the same input handler.
     boundRepeats(created);
     // xterm's built-in width table is Unicode 6, which gives every emoji one
-    // cell while the font draws two. The addon registers the Unicode 11 table
-    // and the version is switched before anything is written, so the cursor
-    // column, wrapping and the cells links and search read all agree with what
-    // a program that measured the glyph as wide has laid out. Here and not
-    // later: this is the one place a terminal is built, including a recreated
-    // one that is given an ended session's remembered tail.
-    created.loadAddon(new Unicode11Addon());
-    created.unicode.activeVersion = "11";
+    // cell while the font draws two. Both newer tables are loaded before
+    // anything is written. The terminal starts on Unicode 11, as the Rust engine
+    // counts (crates/waylode-term/vt/src/width.rs): a screen handed over between
+    // the two must not change its columns. A program that measures whole grapheme
+    // clusters turns them on with DEC mode 2027 (`CSI ? 2027 h`).
+    graphemeMode?.dispose();
+    graphemeMode = installUnicodeGraphemesAndMode2027(
+      created,
+      Unicode11Addon,
+      UnicodeGraphemesAddon,
+      false,
+    );
     searchAddon = new SearchAddon({ highlightLimit: SEARCH_HIGHLIGHT_LIMIT });
     created.loadAddon(searchAddon);
     serializeAddon = new SerializeAddon();
@@ -1773,6 +1822,8 @@
       if (!(created instanceof RustTerminal) && revealPin.shouldRepin(scrolledBack)) repinToTail(created);
     });
     created.onData((data) => {
+      // Behind the paste that waits: the terminal says it again then.
+      if (pasteWait.hold(() => created.input(data, false))) return;
       // A cursor or attribute report asked for by an ended session's replayed output: nobody is waiting for it.
       if (endedReplaying && isTerminalReplyOnly(data)) return;
       const shape = describeTerminalControl(data);
@@ -1795,8 +1846,12 @@
       lifecycle?.write(data);
     });
     created.onBinary((data) => {
-      lifecycle?.write(data, true);
-      onPtyInput?.(data, true);
+      const send = () => {
+        if (pasteWait.hold(send)) return;
+        lifecycle?.write(data, true);
+        onPtyInput?.(data, true);
+      };
+      send();
     });
     // The renderer benches (scripts/tui-redraw-bench.mjs) ask for frame
     // pacing from inside the session. The answer goes back as the terminal's
@@ -1978,7 +2033,7 @@
       if (created.options.screenReaderMode !== true) return;
       domEvent.stopPropagation();
       if (domEvent.key === "Tab") domEvent.preventDefault();
-      if (offMacMenuChord(domEvent)) domEvent.preventDefault();
+      if (offMacMenuKey(domEvent)) domEvent.preventDefault();
     });
     created.onSelectionChange(() => {
       hasActiveSelection = created.hasSelection();
@@ -2100,7 +2155,9 @@
         rafWrites.flushSync();
         termNow.write("", () => { replaying = true; });
       }
+      unreadOutput += 1;
       syncFrames.push(token.bytes, () => {
+        unreadOutput -= 1;
         // Also when the end of it, an update not closed yet, had to wait for newer output.
         if (replay) replaying = false;
         acknowledgeOutput(token.sessionId, token.release());
@@ -2476,6 +2533,7 @@
             prompt: initialPrompt ?? null,
             overrideConflicts: overridePreflightConflicts,
             customLauncherId: customLauncher?.id ?? null,
+            kickoffId: kickoffId ?? null,
             onOutput,
           }));
         },
@@ -2538,6 +2596,9 @@
           }
           if (exited) osc7501Origin.onStatus(null);
           error = status === "error" ? message ?? "Terminal failed" : null;
+          if (status === "starting") startWatch.starting();
+          else if (status === "running") startWatch.running();
+          else startWatch.stop();
           onStatus(status);
           if (taskRunId) reportAttemptStart(taskRunId, status, message);
         },
@@ -2606,6 +2667,7 @@
           if (active && !isEditingElsewhere(document.activeElement, container)) reveal();
         },
         output(bytes, sessionId, replay) {
+          startWatch.output(bytes.length);
           const decision = planTerminalOutput(credit, bytes, sessionId, {
             terminal: term !== null && !disposed,
             disposed,
@@ -2795,8 +2857,9 @@
   const linkedRunId = $derived(taskRunId ?? resume?.runId ?? null);
   const startingLabel = $derived(`Starting ${tabLauncherLabel({ launcher, customLauncher })}…`);
   const endedLabel = $derived(resumeOffer ? "This session was ended by a signal." : "This session ended.");
+  const startNoticeLabel = $derived(startNotice ? startNoticeText(startNotice, tabLauncherLabel({ launcher, customLauncher })) : "");
   /** What the always-mounted live region says: spawning wins, as it does in the status row. */
-  const statusAnnouncement = $derived(spawning ? startingLabel : !error && exited ? endedLabel : "");
+  const statusAnnouncement = $derived(spawning ? startingLabel : !error && exited ? endedLabel : error ? "" : startNoticeLabel);
 
   /** Opens the task this tab's attempt belongs to, where a new attempt starts. */
   async function openOwnTask() {
@@ -3089,11 +3152,29 @@
 
   const PASTE_MODE_CHANGED = "The program changed how it takes pasted text at that moment, so nothing was inserted. Paste it again.";
 
-  /** Pastes text planned for a program that takes pastes in brackets, or not; xterm's own answer to that can't be out of date. */
-  function pasteInto(current: SessionTerminal, text: string, bracketed: boolean): Promise<PasteEnd> {
-    if (current instanceof RustTerminal) return current.paste(text, bracketed);
-    current.paste(text);
-    return Promise.resolve("taken");
+  /** Pieces of output that xterm has not read yet. The modes it answers with are from before them. */
+  let unreadOutput = 0;
+  const pasteWait = createPasteWait(() => unreadOutput, () => { syncFrames.flush(); rafWrites.flushSync(); }, (error) => {
+    diagnostics.error("terminal:input", `Input held behind a paste was not sent: ${describeError(error, "terminal")}`);
+  });
+
+  /**
+   * Pastes text planned for a program that takes pastes in brackets, or not. Output that xterm has
+   * not read yet may change that, so it is read first; the Rust engine asks itself at the paste's turn.
+   * `refused` plans it anew, ahead of what was typed behind it.
+   */
+  function pasteInto(current: SessionTerminal, text: string, bracketed: boolean, refused?: () => void): Promise<PasteEnd> {
+    const answered = (end: PasteEnd): PasteEnd => {
+      if (end === "refused") refused?.();
+      return end;
+    };
+    if (current instanceof RustTerminal) return current.paste(text, bracketed).then(answered);
+    return Promise.resolve(pasteWait.inTurn(current, (): PasteEnd => {
+      if (disposed) return "lost";
+      if (current.modes.bracketedPasteMode !== bracketed) return answered("refused");
+      current.paste(text);
+      return "taken";
+    })).catch((): PasteEnd => "lost");
   }
 
   /**
@@ -3113,14 +3194,14 @@
       if (plan.kind === "paste") {
         const owner = lifecycle;
         const bracketed = current.modes.bracketedPasteMode;
-        const pasted = pasteInto(current, plan.text, bracketed);
-        if (options?.pasted) options.pasted(pasted);
         // Planned for the other mode: what is right for this one is decided anew.
-        else void pasted.then((end) => {
-          if (end !== "refused" || disposed || lifecycle !== owner) return;
+        const anew = () => {
+          if (disposed || lifecycle !== owner) return;
           const refusal = current.modes.bracketedPasteMode === bracketed ? PASTE_MODE_CHANGED : insertChecked(text, options);
           if (refusal) warning = refusal;
-        });
+        };
+        const pasted = pasteInto(current, plan.text, bracketed, options?.pasted ? undefined : anew);
+        options?.pasted?.(pasted);
       } else current.input(plan.text, true);
       if (options?.focus !== false) current.focus();
       return null;
@@ -3187,11 +3268,40 @@
     return !disposed && !exited;
   }
 
-  /** Writes raw bytes directly to this PTY (used by split broadcast input without re-emitting onData). */
-  export function sendRawInput(data: string, binary = false): boolean {
+  /** Sends a command line from the accessible input bar to a plain shell's PTY. An agent's text goes through `submitPrompt`. */
+  export function submitAccessibleCommand(command: string): boolean {
+    if (disposed || exited || !plainShell || commandHoldReason !== null) return false;
+    const payload = `${command}\r`;
+    const to = term ?? leaving;
+    if (to) {
+      to.input(payload, true);
+      return true;
+    }
+    if (lifecycle) {
+      typeRaw(payload);
+      return true;
+    }
+    return false;
+  }
+
+  /**
+   * Writes raw bytes directly to this PTY (used by split broadcast input without re-emitting onData).
+   * "left-out": a pasted block this pane would run line by line, so none of it was written.
+   */
+  export function sendRawInput(data: string, binary = false): boolean | "left-out" | Promise<boolean | "left-out"> {
     if (disposed || exited || !lifecycle) return false;
-    typeRaw(binary ? data : adaptBroadcastInput(data, (term ?? leaving)?.modes.bracketedPasteMode ?? false), binary);
-    return true;
+    const current = term ?? leaving;
+    // A pasted block is judged by the mode this pane is in after the output it has not read.
+    const unread = !binary && data.includes(PASTE_START) && !(current instanceof RustTerminal) ? current : null;
+    // Behind this pane's own paste, if one waits: broadcast input must not overtake it.
+    const sent = pasteWait.inTurn(unread, (): boolean | "left-out" => {
+      if (disposed || exited || !lifecycle) return false;
+      if (!binary && broadcastLeavesOut(data, (term ?? leaving)?.modes.bracketedPasteMode ?? false)) return "left-out";
+      typeRaw(binary ? data : adaptBroadcastInput(data, (term ?? leaving)?.modes.bracketedPasteMode ?? false), binary);
+      return true;
+    });
+    // Already reported: the pane that sent it is told it was not written.
+    return sent instanceof Promise ? sent.catch(() => false) : sent;
   }
 
   /** What this terminal's fit measured, for the grid a pane beside it would hold; null out of sight. */
@@ -3595,7 +3705,7 @@
     };
     const pastePlainText = (raw: string, current: SessionTerminal, tries = 0) => {
       const bracketed = current.modes.bracketedPasteMode;
-      const plan = planPaste(raw, bracketed);
+      const plan = planPaste(raw, bracketed, broadcasting);
       const owner = lifecycle;
       const paste = () => {
         const to = term ?? leaving;
@@ -3603,7 +3713,7 @@
         // The answer was about the other mode, or nobody was asked: plan it again for this one.
         const again = () => { if (tries < 2) pastePlainText(raw, to, tries + 1); else warning = PASTE_MODE_CHANGED; };
         if (to.modes.bracketedPasteMode !== bracketed) { again(); return; }
-        void pasteInto(to, plan.text, bracketed).then((end) => { if (end === "refused" && !disposed && lifecycle === owner) again(); });
+        void pasteInto(to, plan.text, bracketed, () => { if (!disposed && lifecycle === owner) again(); });
       };
       if (!plan.question) { paste(); return; }
       void askConfirm({ ...plan.question, confirmLabel: "Paste" }).then((confirmed) => {
@@ -3762,6 +3872,9 @@
         observedHelper.addEventListener("blur", onHelperBlur);
       };
       const mountXterm = (t: XTerm) => {
+        openXterm = t;
+        ligaturesAddon = null;
+        void applyLigatures();
         // One cell width under both renderers: a swap never changes the grid (see cellAdvance.ts).
         host.setAttribute("data-cell-pin", pinCellAdvance(t) ? "on" : "off");
         scrollFeel = createScrollFeel(t, { enabled: () => get(interfaceStore).terminalSmoothWheel, onSample: wheelDiagnostic() });
@@ -3821,6 +3934,9 @@
     }
     // Awaited before the spawn so the launch reflects the saved default mode
     // rather than the one the store starts at.
+    // A plain shell takes no mode but waits too: the same read sets the session
+    // limit, and a slot reserved before it is judged by the built-in one.
+    startWatch.waiting();
     void Promise.allSettled([loadAgentDefaults()])
       .then(() => {
         // Read after the load settles, from the store rather than the
@@ -3833,6 +3949,7 @@
         // A launch that turns permission checks off waits to be agreed to.
         // Nothing spawns until it is; the reader sees why, not a blank tab.
         if (requiresAcknowledgement(permissionMode) && !acknowledgedBypass) {
+          startWatch.stop();
           awaitingAcknowledgement = true;
           return;
         }
@@ -3865,6 +3982,7 @@
       if (peerWakeTimer) { clearTimeout(peerWakeTimer); peerWakeTimer = null; }
       if (peerFallbackTimer) { clearTimeout(peerFallbackTimer); peerFallbackTimer = null; }
       disposed = true;
+      startWatch.stop();
       endedHydrator.invalidate();
       firstCommand.cancel();
       mountTerm = null;
@@ -3903,6 +4021,11 @@
       frameProbe.stop();
       commandDecorations.clear();
       commandBlocks.clear();
+      graphemeMode?.dispose();
+      graphemeMode = null;
+      openXterm = null;
+      ligaturesAddon?.dispose();
+      ligaturesAddon = null;
       term?.dispose();
       term = null;
       searchAddon = null;
@@ -3920,11 +4043,40 @@
   // derived. interfaceStore publishes a fresh object per preference write, so
   // a bare `$interfaceStore.x` in these effects re-ran all of them, in every
   // open terminal, on any unrelated write (a pane resize, a surface switch).
-  const screenReaderSetting = $derived($interfaceStore.terminalScreenReader);
+  const screenReaderSetting = $derived($screenReaderActive);
   const smoothWheelSetting = $derived($interfaceStore.terminalSmoothWheel);
   const optionAsMetaSetting = $derived($interfaceStore.terminalOptionAsMeta);
   const fontSizeSetting = $derived($interfaceStore.terminalFontSize);
   const gpuSetting = $derived($interfaceStore.terminalGpu);
+  const ligaturesSetting = $derived($interfaceStore.terminalLigatures);
+  $effect(() => {
+    void ligaturesSetting;
+    untrack(() => void applyLigatures());
+  });
+  /**
+   * Puts the setting on the xterm on screen. The addon can only join a terminal
+   * that is open, and is read when it is first wanted: it brings a font parser,
+   * which nobody who leaves this off should load, or depend on to get a terminal.
+   */
+  async function applyLigatures(): Promise<void> {
+    const wanted = () => get(interfaceStore).terminalLigatures;
+    if (!wanted()) {
+      ligaturesAddon?.dispose();
+      ligaturesAddon = null;
+      return;
+    }
+    const target = openXterm;
+    if (!target || ligaturesAddon) return;
+    try {
+      const { LigaturesAddon } = await import("@xterm/addon-ligatures");
+      if (disposed || openXterm !== target || ligaturesAddon || !wanted()) return;
+      const addon = new LigaturesAddon({ fontFeatureSettings: '"calt" on, "liga" on' });
+      target.loadAddon(addon);
+      ligaturesAddon = addon;
+    } catch (error) {
+      diagnostics.warn("terminal:ligatures", `Font ligatures could not be turned on: ${error instanceof Error ? error.message : String(error)}`);
+    }
+  }
   $effect(() => {
     const on = screenReaderSetting;
     // Rust draws on a canvas, which a screen reader cannot read.
@@ -4290,6 +4442,16 @@
   });
 
   const liveActivity = $derived(activePtyId ? $sessionActivity.get(activePtyId) : undefined);
+  const plainShell = $derived(
+    isPlainShell({ launcher, customLauncher: Boolean(customLauncher), attached: Boolean(attachSessionId), program: shellPath }),
+  );
+  /** The command bar waits while an agent started inside the shell is asking something. */
+  const commandHoldReason = $derived(
+    commandBarHold({
+      blocking: isBlockingAttention(liveActivity?.attention),
+      oscBlocked: attentionLabel?.startsWith("Needs input") ?? false,
+    }),
+  );
   /** The prompt box waits while the agent is asking something (`composerHold`). */
   const composerHoldReason = $derived(
     launcher === "shell"
@@ -4697,8 +4859,18 @@
       submit={submitPrompt}
       onLeave={() => term?.focus()}
     />
+  {:else if screenReaderSetting && plainShell}
+    <!-- Outside `container`: keeps typing, cursor navigation, and text
+         expansion inside a real input control rather than xterm's empty
+         helper textarea, with a direct-input bypass for full-screen TUIs. -->
+    <AccessibleTerminalInput
+      disabled={exited || spawning}
+      hold={commandHoldReason}
+      onSubmit={submitAccessibleCommand}
+      onFocusTerminal={() => term?.focus()}
+    />
   {/if}
-  {#if error || exited || spawning || shellPath || hoveredLink || renderer === "reset" || renderer === "lost"}
+  {#if error || exited || spawning || shellPath || hoveredLink || renderer === "reset" || renderer === "lost" || startNotice}
     <!-- One fixed-height status row: spawn/error/exited/info content swaps
          inside it, so the terminal's box never resizes (and the
          ResizeObserver never refits) merely because the text rotated. -->
@@ -4760,6 +4932,14 @@
         <button type="button" class="gp-btn" data-size="sm" onclick={restart} disabled={!!taskRunId || runnerAdopted} title={taskRunId ? "Start a new run from the task details." : runnerAdopted ? RUNNER_NO_RESTART : "Restart this terminal"}>
           <RotateCw size={12} /> Restart
         </button>
+      {:else if startNotice}
+        <LoaderCircle size={13} class="animate-spin text-accent shrink-0" />
+        <span aria-hidden="true" class="text-textMuted flex-1 min-w-0 truncate text-meta" data-terminal-start-notice={startNotice} title={startNoticeLabel}>{startNoticeLabel}</span>
+        {#if startNotice === "blank" && launcher === "shell" && !taskRunId && !runnerAdopted}
+          <button type="button" class="gp-btn" data-size="sm" onclick={restart} title="End this shell and start a new one">
+            <RotateCw size={12} /> Restart
+          </button>
+        {/if}
       {:else if hoveredLink}
         <!-- Same row, so revealing a link target never resizes the grid. -->
         <ExternalLink size={11} class="text-accent shrink-0" aria-hidden="true" />

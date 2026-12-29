@@ -16,7 +16,7 @@ The terminal dock has no way to run Claude Code or Antigravity (`agy`) on anothe
 
 Three SSH implementations already exist, and none of them is the dock:
 
-- **Mavi threads:** `src-tauri/src/mavi/ssh.rs`. Mavi allows bypass over SSH with only an acknowledgement (`MaviNewThread.svelte:338`).
+- **Manvi threads:** `src-tauri/src/mavi/ssh.rs`. Manvi allows bypass over SSH with only an acknowledgement (`MaviNewThread.svelte:338`).
 - **The train's BYOK runner:** it has two blockers. `start_tick` has no caller, and a started session never becomes a tab.
 - **Labs mobile Direct SSH.**
 
@@ -52,7 +52,7 @@ The failures this spec prevents:
 ### US1: A Single, Correct SSH Transport (Priority: P1)
 As a Waylode maintainer,
 I want one SSH owner whose sessions survive sleep, never lose a live session, and tolerate newer files,
-So that the dock, Mavi and the runner all build on the same hardened transport.
+So that the dock, Manvi and the runner all build on the same hardened transport.
 
 **Acceptance Scenarios**:
 - **Scenario 1: A newer runners file does not brick older builds**
@@ -74,8 +74,8 @@ I want every session to show what actually gates it, and remote hosts to refuse 
 So that I never run bypass on a machine Waylode cannot police while believing it is gated.
 
 **Acceptance Scenarios**:
-- **Scenario 1: Mavi SSH refuses unattended modes**
-  - **Given** a Mavi thread with `where = ssh`
+- **Scenario 1: Manvi SSH refuses unattended modes**
+  - **Given** a Manvi thread with `where = ssh`
   - **When** `auto_review`, `preapproved` or `bypass` is requested, even with the acknowledgement
   - **Then** the start is refused with a "Waylode's command gate does not run on this host" error, and the local column is unchanged.
 - **Scenario 2: Local agy is labelled**

@@ -113,7 +113,7 @@ describe("agentSlashCommands", () => {
     expect(agentSlashCommands([], null)).toEqual([]);
   });
 
-  it("follows Mavi's own commands in the menu, and is found by name or description", () => {
+  it("follows Manvi's own commands in the menu, and is found by name or description", () => {
     const agent = agentSlashCommands(project, null);
     const context = { inThread: true, working: false };
     const all = filterSlashCommands("", context, agent);
@@ -547,5 +547,52 @@ describe("createRepoFileTriggerLoader", () => {
     await loader.ensure("/repo/a");
     expect(list).toHaveBeenCalledTimes(2);
     expect(loader.getState()).toEqual({ files: ["a.ts"], loading: false, error: null });
+  });
+});
+
+describe("skill discovery origins, /mcp action, and menu grouping", () => {
+  it("exposes /mcp only inside a thread", () => {
+    const inThread = filterSlashCommands("mcp", { inThread: true, working: false });
+    expect(inThread.map((c) => c.id)).toEqual(["mcp"]);
+    expect(inThread[0]?.kind).toBe("action");
+    expect(filterSlashCommands("mcp", { inThread: true, working: false, claude: false })).toEqual([]);
+    const onStartPage = filterSlashCommands("mcp", { inThread: false, working: false });
+    expect(onStartPage.map((c) => c.id)).not.toContain("mcp");
+  });
+
+  it("merges disk sources, runtime skills, terminal slash commands, and plugin provenance with deterministic grouping", async () => {
+    const { agentSlashCommands, orderSlashCommandsForMenu, slashCommandGroupOf } = await import("./composerTriggers");
+    const items = agentSlashCommands(
+      [
+        { name: "deploy", description: "Deploy app", skill: false, source: "repo" },
+        { name: "audit", description: "Security audit", skill: true, source: "user" },
+      ],
+      {
+        slashCommands: ["deploy", "status", "doctor", "acme:lint"],
+        terminalSlashCommands: ["doctor"],
+        skills: ["audit", "playwright:browse"],
+        plugins: [{ name: "playwright", source: null, version: null }],
+      },
+    );
+
+    const byCmd = new Map(items.map((item) => [item.command, item]));
+    expect(byCmd.get("/deploy")).toMatchObject({ origin: "repo", skill: false });
+    expect(byCmd.get("/audit")).toMatchObject({ origin: "user", skill: true });
+    expect(byCmd.get("/playwright:browse")).toMatchObject({ origin: "plugin", skill: true });
+    // Bound to a terminal, which Mavi's agent does not have.
+    expect(byCmd.has("/doctor")).toBe(false);
+    // No plugin of that name was listed.
+    expect(byCmd.get("/acme:lint")).toMatchObject({ origin: "runtime" });
+    expect(byCmd.get("/status")).toMatchObject({ origin: "runtime", skill: false });
+
+    const ordered = orderSlashCommandsForMenu([
+      ...filterSlashCommands("", { inThread: true, working: false }, items),
+    ]);
+    const groups = ordered.map((item) => slashCommandGroupOf(item));
+    const firstCommands = groups.indexOf("commands");
+    const firstSkills = groups.indexOf("skills");
+    expect(groups[0]).toBe("actions");
+    expect(firstCommands).toBeGreaterThan(0);
+    expect(firstSkills).toBeGreaterThan(firstCommands);
   });
 });

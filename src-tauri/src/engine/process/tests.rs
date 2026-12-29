@@ -3526,6 +3526,38 @@ fn a_draining_observer_is_not_handed_the_last_output_again() {
     assert_eq!(String::from_utf8_lossy(&run.stdout), "");
 }
 
+/// Output that arrives after the child has exited reaches a draining observer
+/// once, and is not handed back for the caller to read a second time.
+#[cfg(unix)]
+#[test]
+fn a_draining_observer_gets_a_late_tail_once() {
+    #[derive(Default)]
+    struct Keeping(Vec<u8>);
+    impl ProcessObserver for Keeping {
+        fn output(&mut self, stream: OutputStream, bytes: &[u8]) {
+            if matches!(stream, OutputStream::Stdout) {
+                self.0.extend_from_slice(bytes);
+            }
+        }
+        fn drains_stdout(&self) -> bool {
+            true
+        }
+    }
+    let mut observer = Keeping::default();
+    let run = run_observed(
+        Command::new("sh").args(["-c", "(sleep 0.3; printf tail) & printf head"]),
+        "sh",
+        Duration::from_secs(30),
+        None,
+        1024,
+        &mut observer,
+    )
+    .expect("run");
+    assert!(run.success && run.incomplete.is_none());
+    assert_eq!(String::from_utf8_lossy(&observer.0), "headtail");
+    assert_eq!(String::from_utf8_lossy(&run.stdout), "");
+}
+
 #[test]
 fn network_timeout_exceeds_default_and_is_30_minutes() {
     assert_eq!(NETWORK_TIMEOUT, Duration::from_secs(30 * 60));

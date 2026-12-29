@@ -1,10 +1,12 @@
 // SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
+import { readFileSync } from "node:fs";
 import { describe, expect, it } from "vitest";
 import {
   claudeCredentialProblem,
   claudeCredentialStatus,
+  claudeKeyPlace,
   claudeKeyProblem,
   claudeModelLabel,
 } from "./claudeKey";
@@ -17,6 +19,28 @@ describe("claudeModelLabel", () => {
     expect(claudeModelLabel("claude-sonnet-5-5")).toBe("Sonnet 5.5");
     expect(claudeModelLabel("claude-opus-5-5")).toBe("Opus 5.5");
     expect(claudeModelLabel("custom-model")).toBe("custom-model");
+  });
+});
+
+describe("claudeKeyPlace", () => {
+  it("names the keyring and warns about it on Linux only", () => {
+    const linux = claudeKeyPlace("linux");
+    expect(`Claude API key saved in ${linux.name}.`).toBe("Claude API key saved in your keyring.");
+    expect(linux.warning).toContain("an agent at the Native level, can read a key in the Linux keyring without asking.");
+    for (const os of ["macos", "windows"] as const) {
+      expect(claudeKeyPlace(os)).toEqual({
+        name: "the Keychain",
+        entry: "Waylode's Keychain entry",
+        warning: null,
+      });
+    }
+  });
+
+  it("is what the Manvi pane shows, with the warning only until a key is saved", () => {
+    const source = readFileSync("src/lib/components/ManviClaudeModel.svelte", "utf8");
+    expect(source).toContain("claudeKeyPlace($hostPlatform.os)");
+    expect(source).toContain("Claude API key saved in {place.name}.");
+    expect(source).toMatch(/\{#if place\.warning && !keySaved\}/);
   });
 });
 

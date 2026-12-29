@@ -23,6 +23,7 @@ import { setThemeAndLand } from "./theme";
 import {repoStore} from "../src/lib/stores/repoStore";
 import {conflictSessions} from "../src/lib/diff/conflictSession";
 import ConflictEditor from "../src/lib/components/ConflictEditor.svelte";
+import ScreenReaderAnnouncer from "../src/lib/components/ScreenReaderAnnouncer.svelte";
 import WorkOverviewPane from "../src/lib/components/WorkOverviewPane.svelte";
 import {openConflicts, takeConflictsFocus, takeConflictsReveal} from "../src/lib/ui/workConflicts";
 import {completePrompt} from "../src/lib/stores/modalStore";
@@ -147,6 +148,7 @@ const button=name=>[...root.querySelectorAll("button")].find(b=>b.textContent.tr
 const click=async(name)=>{const b=button(name);if(!b)throw Error(`Missing button: ${name}`);if(b.disabled)throw Error(`Disabled button: ${name}`);b.click();await settle();};
 const chooseFile=async(path)=>{const select=root.querySelector("select");select.value=path;select.dispatchEvent(new Event("change",{bubbles:true}));await settle();};
 await repoStore.openRepo("/fixture/resolve");
+mount(ScreenReaderAnnouncer,{target:document.body});
 let editor=mount(ConflictEditor,{target:root});
 await waitFor(()=>root.querySelectorAll("textarea").length===2);
 if(params.has("check")){
@@ -263,6 +265,7 @@ if(params.has("check")){
   editor=mount(ConflictEditor,{target:root});await waitFor(()=>root.querySelectorAll("textarea").length===2);
   check("initial choices are unresolved and save is disabled",()=>button("Save & stage file").disabled);
   check("two conflicts are grouped and ancestor is available",()=>root.querySelectorAll(".conflict-block").length===2&&root.textContent.includes("Common ancestor"));
+  check("conflict editor has no nested main landmark and groups rail bulk actions",()=>root.querySelectorAll("main").length===0&&root.querySelector(".rail-bulk-actions")?.getAttribute("role")==="group"&&root.querySelector(".file-dot")?.getAttribute("aria-hidden")==="true"&&root.querySelector(".file-item .sr-only")?.textContent?.trim()==="Unmerged");
   await click("Accept ours");
   check("selected choice is exposed and progress updates",()=>button("Accept ours").getAttribute("aria-pressed")==="true"&&root.textContent.includes("1 / 2 resolved"));
   await chooseFile("src/styles/theme.css");await chooseFile("src/lib/workspace.ts");
@@ -324,6 +327,8 @@ if(params.has("check")){
   root.querySelectorAll(".whole-choices button")[1].click();await settle();
   check("a binary whole-file choice can be saved",()=>!button("Save & stage file").disabled&&root.textContent.includes("binary-incoming"));
   await click("Save & stage file");await waitFor(()=>!files.includes(binary));
+  await waitFor(()=>document.querySelector('[data-testid="sr-announcer-polite"]')?.textContent?.includes(`Saved conflict resolution for ${binary}`));
+  check("saving a resolved conflict announces completion to the polite live region",()=>document.querySelector('[data-testid="sr-announcer-polite"]')?.textContent?.includes(`Saved conflict resolution for ${binary}`));
   const large="stress/2000-conflicts.txt";docs[large]=makeDoc(large,Array.from({length:2000},(_,i)=>makeChunk(i,`ours ${i}`,`theirs ${i}`)));files.push(large);
   await repoStore.refresh();await chooseFile(large);await waitFor(()=>root.textContent.includes("Showing conflicts 1–25 of 2000"));
   check("2000 conflicts render in bounded complete pages",()=>root.querySelectorAll(".conflict-block").length===25);

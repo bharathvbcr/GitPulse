@@ -163,10 +163,16 @@ describe("the Rust pass set matches the badge's", () => {
     return [...m![1].matchAll(/"([^"]*)"/g)].map((v) => v[1]);
   }
 
-  // Rust asks only "a pass of the whole suite, or not", so it keeps only the
-  // pass set; narrowed, failed and unrecognised are all "not".
+  // The other two sets decide which words an agent is told, and whether a
+  // verdict recorded on this computer stands against a fetched one.
   it("PASS_VERDICTS", () => {
     expect([...rustSet("PASS_VERDICTS")].sort()).toEqual([...PASS_VERDICTS].sort());
+  });
+  it("NARROWED_VERDICTS", () => {
+    expect([...rustSet("NARROWED_VERDICTS")].sort()).toEqual([...NARROWED_VERDICTS].sort());
+  });
+  it("FAIL_VERDICTS", () => {
+    expect([...rustSet("FAIL_VERDICTS")].sort()).toEqual([...FAIL_VERDICTS].sort());
   });
   it("the Rust pass set never admits a narrowed or failed verdict", () => {
     const rust = rustSet("PASS_VERDICTS");

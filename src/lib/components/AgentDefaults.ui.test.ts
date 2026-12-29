@@ -97,6 +97,14 @@ describe("Claude settings files", () => {
     expect(panel).not.toContain("claude_setting_sources");
   });
 
+  it("names all that goes with the repository's sources, its CLAUDE.md included", () => {
+    const note = /data-testid="agent-setting-sources-note">([\s\S]*?)<\/p>/.exec(sources)?.[1]?.replace(/\s+/g, " ") ?? "";
+    expect(note).toContain(
+      "It also drops that repository's allow, deny and ask rules, hooks, CLAUDE.md, rules, skills, subagents, commands and MCP servers.",
+    );
+    expect(note).not.toContain("either way");
+  });
+
   it("offers the sources the backend knows and stores every-source as absence", () => {
     // The list is the mirrored constant, never a literal here.
     expect(sources).toContain("{#each CLAUDE_SETTING_SOURCES as source (source)}");
@@ -214,5 +222,21 @@ describe("the terminal session's bypass gate", () => {
   it("covers the grid rather than sitting beside it, so nothing reads as started", () => {
     expect(session).toContain('data-terminal-acknowledge');
     expect(session).toContain('role="alertdialog"');
+  });
+});
+
+describe("command deny rules", () => {
+  it("shows why a rule is refused and keeps what was typed", () => {
+    const add = panel.slice(panel.indexOf("async function addDenyRule()"), panel.indexOf("async function removeDenyRule("));
+    const refused = add.indexOf("commandDenyRuleProblem(newDenyRule, denyRules)");
+    expect(refused).toBeGreaterThan(0);
+    expect(add).toContain("error = problem;\n      return;");
+    expect(refused).toBeLessThan(add.indexOf("saveAgentDefaults("));
+  });
+
+  it("says where the rules apply and that they are no security boundary", () => {
+    const text = panel.replace(/\s+/g, " ");
+    expect(text).toContain("Cursor once <strong>Check Cursor's shell commands</strong> is on");
+    expect(text).toContain("is not a security boundary");
   });
 });

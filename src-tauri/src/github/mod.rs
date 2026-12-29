@@ -15,6 +15,8 @@ pub mod avatars;
 pub mod ci_watch_playbook;
 pub mod forge;
 pub mod inbox_sync;
+#[cfg(feature = "gui")]
+pub mod manvi_review;
 pub mod orchestrate;
 pub mod outcome;
 pub mod pr_coordinator;
@@ -24,7 +26,8 @@ pub mod pr_worktree;
 mod remote_choice;
 mod ssh_alias;
 pub use pr_coordinator::{
-    fetch_check_run_logs_cached, CheckRunLogsReport, FailedCheckStep, PrCoordinator, PrGatePolicy,
+    fetch_check_run_logs_cached, CheckLogStep, CheckRunLogsReport, FailedCheckStep, PrCoordinator,
+    PrCreateGate, PrGatePolicy,
 };
 /// Used by the crash report's commands, which only the app registers.
 #[cfg_attr(not(feature = "gui"), allow(dead_code))]
@@ -98,6 +101,18 @@ pub struct PullRequestInfo {
     /// Logins of the accounts it is assigned to.
     #[serde(default)]
     pub assignees: Vec<String>,
+    /// Label names attached to the pull request.
+    #[serde(default)]
+    pub labels: Vec<String>,
+    /// Counts of individual checks derived from `statusCheckRollup`.
+    #[serde(default)]
+    pub checks_passed: u32,
+    #[serde(default)]
+    pub checks_failed: u32,
+    #[serde(default)]
+    pub checks_pending: u32,
+    #[serde(default)]
+    pub checks_total: u32,
 }
 
 /// Pull request state filter accepted by paginated listings across GitHub,
@@ -108,6 +123,7 @@ pub enum PrState {
     Open,
     Closed,
     Merged,
+    All,
 }
 
 impl PrState {
@@ -117,6 +133,7 @@ impl PrState {
             Self::Open => "OPEN",
             Self::Closed => "CLOSED",
             Self::Merged => "MERGED",
+            Self::All => "OPEN, CLOSED, MERGED",
         }
     }
 
@@ -126,6 +143,7 @@ impl PrState {
             Self::Open => "open",
             Self::Closed => "closed",
             Self::Merged => "merged",
+            Self::All => "all",
         }
     }
 }
@@ -1105,6 +1123,33 @@ pub fn pull_request_head(
     ))
 }
 
+/// A [`PrAction::Create`] ready to send, and the local branch it opens from:
+/// the one the action names, or the checked-out one. The `--head` in the action
+/// is that branch as GitHub finds it ([`pull_request_head`]).
+pub fn resolve_create_head(
+    repo_path: &str,
+    remote: &GitHubRepoRef,
+    action: &PrAction,
+) -> Result<(PrAction, String), CommandError> {
+    let mut named = action.clone();
+    let PrAction::Create { head, .. } = &mut named else {
+        return Err("Only a new pull request has a head branch to choose".into());
+    };
+    let chosen = head
+        .as_deref()
+        .map(str::trim)
+        .filter(|branch| !branch.is_empty());
+    let branch = match chosen {
+        Some(branch) => branch.to_string(),
+        None => crate::engine::git_reader::GitReader::current_branch(repo_path)?
+            .ok_or("A pull request is opened from a branch; HEAD is detached")?,
+    };
+    crate::engine::git_writer::validate_ref_name(&branch)
+        .map_err(|e| e.wrap(|e| format!("Head branch: {e}")))?;
+    *head = Some(pull_request_head(repo_path, remote, &branch)?);
+    Ok((named, branch))
+}
+
 /// Read-only variant of [`discover_github_remote`] that accepts inert
 /// repositories (such as fresh CI checkouts) because it only runs `git remote -v`
 /// and a `git config` read, and for an SSH host alias `ssh -G` with the person's
@@ -1154,6 +1199,8 @@ struct GhPullRequest {
     changed_files: Option<u64>,
     #[serde(default)]
     assignees: Option<Vec<GhOwner>>,
+    #[serde(default)]
+    labels: Option<Vec<GhLabel>>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -1169,6 +1216,16 @@ fn assignee_logins(assignees: Option<Vec<GhOwner>>) -> Vec<String> {
         .into_iter()
         .map(|account| account.login)
         .filter(|login| !login.trim().is_empty())
+        .collect()
+}
+
+/// Label names from `gh pr list` / GraphQL, skipping blank entries.
+fn pr_label_names(labels: Option<Vec<GhLabel>>) -> Vec<String> {
+    labels
+        .unwrap_or_default()
+        .into_iter()
+        .map(|label| label.name.trim().to_string())
+        .filter(|name| !name.is_empty())
         .collect()
 }
 
@@ -1276,6 +1333,41 @@ fn check_str<'a>(check: &'a serde_json::Value, key: &str) -> Option<&'a str> {
         .and_then(|v| v.as_str())
         .map(str::trim)
         .filter(|s| !s.is_empty())
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+struct CheckCounts {
+    passed: u32,
+    failed: u32,
+    pending: u32,
+    total: u32,
+}
+
+fn summarize_check_counts(value: &Option<serde_json::Value>) -> CheckCounts {
+    let Some(v) = value else {
+        return CheckCounts::default();
+    };
+    let checks: Vec<&serde_json::Value> = match v {
+        serde_json::Value::Array(items) => items.iter().collect(),
+        other => vec![other],
+    };
+    let mut counts = CheckCounts::default();
+    for check in checks {
+        let state = check_str(check, "state")
+            .or_else(|| check_str(check, "conclusion"))
+            .or_else(|| check_str(check, "status"))
+            .unwrap_or("")
+            .to_ascii_uppercase();
+        counts.total = counts.total.saturating_add(1);
+        if check_state_is_failure(&state) {
+            counts.failed = counts.failed.saturating_add(1);
+        } else if check_state_is_pending(&state) {
+            counts.pending = counts.pending.saturating_add(1);
+        } else if check_state_is_passing(&state) {
+            counts.passed = counts.passed.saturating_add(1);
+        }
+    }
+    counts
 }
 
 fn summarize_checks(value: &Option<serde_json::Value>) -> String {
@@ -1708,7 +1800,7 @@ const PR_DISPLAY_LIMIT: usize = PR_PAGE_MAX_SIZE;
 /// Every name is verified against `gh pr list --json` with no arguments, which
 /// prints the valid set. A field gh does not know fails the WHOLE listing, not
 /// just that column. `scripts/gh-json-fields-contract.test.ts` pins both.
-const PR_LIST_JSON_FIELDS: &str = "number,title,state,headRefName,headRefOid,baseRefName,url,isDraft,statusCheckRollup,createdAt,updatedAt,reviewDecision,reviews,isCrossRepository,headRepositoryOwner,assignees,author,additions,deletions,changedFiles";
+const PR_LIST_JSON_FIELDS: &str = "number,title,state,headRefName,headRefOid,baseRefName,url,isDraft,statusCheckRollup,createdAt,updatedAt,reviewDecision,reviews,isCrossRepository,headRepositoryOwner,assignees,author,additions,deletions,changedFiles,labels";
 
 /// Lists pull requests for `repo_path` with a caller-supplied state (`open`,
 /// `closed`, `merged`, `all`) and display cap.
@@ -1780,7 +1872,7 @@ pub fn search_pull_requests(
     // gh counts a merged pull request as closed; the Closed listing does not.
     let query = match state {
         PrState::Closed => format!("{search} is:unmerged"),
-        PrState::Open | PrState::Merged => search.to_string(),
+        PrState::Open | PrState::Merged | PrState::All => search.to_string(),
     };
     let (pull_requests, truncated) =
         list_pull_requests_matching(repo_path, state.gh_state(), Some(&query), PR_DISPLAY_LIMIT)?;
@@ -1889,6 +1981,7 @@ pub(crate) fn pr_list_graphql_query(state: PrState, page_size: usize, has_cursor
                headRepositoryOwner {{ login }} \
                author {{ login }} additions deletions changedFiles \
                assignees(first: 20) {{ nodes {{ login }} }} \
+               labels(first: 20) {{ nodes {{ name }} }} \
                reviews(first: 100) {{ nodes {{ submittedAt state author {{ login }} }} }} \
                commits(last: 1) {{\
                  nodes {{\
@@ -1991,6 +2084,8 @@ struct GqlPrNode {
     #[serde(default)]
     assignees: Option<GqlAssigneeConnection>,
     #[serde(default)]
+    labels: Option<GqlLabelConnection>,
+    #[serde(default)]
     reviews: Option<GqlReviewConnection>,
     #[serde(default)]
     commits: Option<GqlCommitConnection>,
@@ -2000,6 +2095,12 @@ struct GqlPrNode {
 struct GqlAssigneeConnection {
     #[serde(default)]
     nodes: Vec<Option<GhOwner>>,
+}
+
+#[derive(Debug, Deserialize)]
+struct GqlLabelConnection {
+    #[serde(default)]
+    nodes: Vec<Option<GhLabel>>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -2047,26 +2148,28 @@ struct GqlCheckContextConnection {
 /// GitHub's own `state` is judged as one more check only when the head has more
 /// checks than one page holds: the rows then cannot show a failure past the page,
 /// and a partial read must not come out green.
-fn summarize_graphql_rollup(commits: &Option<GqlCommitConnection>) -> String {
+fn summarize_graphql_rollup(commits: &Option<GqlCommitConnection>) -> (String, CheckCounts) {
     let head = commits
         .as_ref()
         .and_then(|c| c.nodes.iter().flatten().next())
         .and_then(|node| node.commit.as_ref());
     let Some(head) = head else {
-        return summarize_checks(&None);
+        return (summarize_checks(&None), CheckCounts::default());
     };
     let mut checks = Vec::new();
+    let mut counts = CheckCounts::default();
     if let Some(rollup) = head.status_check_rollup.as_ref() {
         let mut complete = false;
         if let Some(contexts) = rollup.contexts.as_ref() {
             checks.extend(contexts.nodes.iter().flatten().cloned());
+            counts = summarize_check_counts(&Some(Value::Array(checks.clone())));
             complete = !contexts.page_info.has_next_page;
         }
         if !complete {
             checks.push(serde_json::json!({ "state": rollup.state }));
         }
     }
-    summarize_checks(&Some(Value::Array(checks)))
+    (summarize_checks(&Some(Value::Array(checks))), counts)
 }
 
 /// Parses one GraphQL `repository.pullRequests` page response into a
@@ -2096,6 +2199,7 @@ pub fn parse_pr_graphql_page(stdout: &[u8], state: PrState) -> Result<PullReques
             let reviews: Option<Vec<GhReview>> =
                 pr.reviews.map(|r| r.nodes.into_iter().flatten().collect());
             let author = pr_author_login(pr.author);
+            let (ci_status, check_counts) = summarize_graphql_rollup(&pr.commits);
             PullRequestInfo {
                 number: pr.number,
                 title: sanitize_gh_title(&pr.title),
@@ -2104,7 +2208,7 @@ pub fn parse_pr_graphql_page(stdout: &[u8], state: PrState) -> Result<PullReques
                 base_ref: pr.base_ref_name,
                 url: pr.url,
                 is_draft: pr.is_draft,
-                ci_status: summarize_graphql_rollup(&pr.commits),
+                ci_status,
                 first_review_at: earliest_review(&reviews, &author),
                 created_at: pr.created_at.unwrap_or_default(),
                 updated_at: pr.updated_at.unwrap_or_default(),
@@ -2123,6 +2227,11 @@ pub fn parse_pr_graphql_page(stdout: &[u8], state: PrState) -> Result<PullReques
                     pr.assignees
                         .map(|a| a.nodes.into_iter().flatten().collect()),
                 ),
+                labels: pr_label_names(pr.labels.map(|l| l.nodes.into_iter().flatten().collect())),
+                checks_passed: check_counts.passed,
+                checks_failed: check_counts.failed,
+                checks_pending: check_counts.pending,
+                checks_total: check_counts.total,
             }
         })
         .collect();
@@ -2244,6 +2353,7 @@ fn parse_pr_list(
         .into_iter()
         .map(|pr| {
             let author = pr_author_login(pr.author);
+            let check_counts = summarize_check_counts(&pr.status_check_rollup);
             PullRequestInfo {
                 number: pr.number,
                 title: sanitize_gh_title(&pr.title),
@@ -2268,6 +2378,11 @@ fn parse_pr_list(
                 deletions: pr.deletions,
                 changed_files: pr.changed_files,
                 assignees: assignee_logins(pr.assignees),
+                labels: pr_label_names(pr.labels),
+                checks_passed: check_counts.passed,
+                checks_failed: check_counts.failed,
+                checks_pending: check_counts.pending,
+                checks_total: check_counts.total,
             }
         })
         .collect();
@@ -2758,6 +2873,30 @@ pub(crate) fn capture_gh_api(
     args.extend(api_host_flags(remote));
     capture_gh_args(&args, timeout)
 }
+
+/// [`capture_gh_api`] for a text response that may hold terminal colors, as job
+/// logs do. Newer gh refuses to print those unless told to, and older gh does
+/// not know the flag, so it is sent only once gh has asked for it. The caller
+/// strips the sequences.
+pub(crate) fn capture_gh_api_text(
+    remote: &GitHubRepoRef,
+    endpoint: &str,
+    timeout: Duration,
+) -> Result<CapturedOutput, CommandError> {
+    let first = capture_gh_api(remote, endpoint, timeout)?;
+    if first.success || !first.stderr_text().contains(ALLOW_ESCAPES_FLAG) {
+        return Ok(first);
+    }
+    let mut args = vec![
+        "api".to_string(),
+        ALLOW_ESCAPES_FLAG.to_string(),
+        endpoint.to_string(),
+    ];
+    args.extend(api_host_flags(remote));
+    capture_gh_args(&args, timeout)
+}
+
+const ALLOW_ESCAPES_FLAG: &str = "--allow-escape-sequences";
 
 /// Argv of a read-only `gh api graphql` call for this remote with optional
 /// extra raw string variables (`-f`, never `-F`).
@@ -3909,6 +4048,15 @@ pub struct PullRequestCheckRun {
     /// Numeric GitHub Check Run ID when present in `databaseId` or `detailsUrl`,
     /// used for on-demand annotation fetches via `gh api`.
     pub check_run_id: Option<u64>,
+    /// Numeric GitHub Actions workflow run ID derived from `detailsUrl`
+    /// (`/actions/runs/<run_id>/job/<job_id>`), used for rerun/cancel controls.
+    #[serde(default)]
+    pub workflow_run_id: Option<u64>,
+    /// True only when the check run is backed by a GitHub Actions job URL
+    /// (`/actions/runs/<run_id>/job/<job_id>` on a GitHub host), guarding
+    /// `/actions/jobs/{id}/logs` calls against 404s on third-party check runs.
+    #[serde(default)]
+    pub is_actions_job: bool,
     pub details_url: String,
     pub workflow_name: String,
     /// Normalized bucket: `pass`, `fail`, `pending`, `skipping`, or `unknown`.
@@ -3954,6 +4102,32 @@ fn annotation_message(raw: &str) -> String {
         message.push_str(ANNOTATION_CUT_NOTE);
     }
     message
+}
+
+/// Extracts `(workflow_run_id, is_actions_job)` from a GitHub Actions job URL
+/// of the form `https://<github-host>/<owner>/<repo>/actions/runs/<run_id>/job/<job_id>`.
+pub(crate) fn extract_actions_run_info_from_url(url: &str) -> (Option<u64>, bool) {
+    let trimmed = url.split(['?', '#']).next().unwrap_or(url);
+    let Some(host) = trimmed
+        .strip_prefix("https://")
+        .and_then(|rest| rest.split('/').next())
+    else {
+        return (None, false);
+    };
+    if !is_github_host(host) {
+        return (None, false);
+    }
+    let segments: Vec<&str> = trimmed.split('/').collect();
+    for window in segments.windows(5) {
+        if window[0] == "actions" && window[1] == "runs" && window[3] == "job" {
+            if let (Ok(run_id), Ok(job_id)) = (window[2].parse::<u64>(), window[4].parse::<u64>()) {
+                if run_id > 0 && job_id > 0 {
+                    return (Some(run_id), true);
+                }
+            }
+        }
+    }
+    (None, false)
 }
 
 /// Extracts a numeric GitHub Check Run ID from a `detailsUrl` such as
@@ -4081,6 +4255,11 @@ pub(crate) fn parse_check_runs(value: &Option<Value>) -> Vec<PullRequestCheckRun
                 .filter(|id| *id > 0)
                 .or_else(|| extract_check_run_id_from_url(&details_url))
         };
+        let (workflow_run_id, is_actions_job) = if is_status_context {
+            (None, false)
+        } else {
+            extract_actions_run_info_from_url(&details_url)
+        };
         let bucket = classify_check_bucket(&status, &conclusion);
 
         out.push(PullRequestCheckRun {
@@ -4092,6 +4271,8 @@ pub(crate) fn parse_check_runs(value: &Option<Value>) -> Vec<PullRequestCheckRun
             status,
             conclusion,
             check_run_id,
+            workflow_run_id,
+            is_actions_job,
             details_url,
             workflow_name,
             bucket,
@@ -4246,6 +4427,53 @@ pub fn fetch_check_run_annotations(
     })
 }
 
+/// Branch-protection, review-requirement, CODEOWNERS, and unresolved
+/// review-thread summary for a pull request, read via a read-only GraphQL query
+/// with graceful fallback when ruleset permissions are unavailable.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct PrBranchProtectionSummary {
+    /// True when the GraphQL branch-protection query succeeded without
+    /// permission denial. False when token scopes, repository plan, or API
+    /// errors prevented reading ruleset details.
+    #[serde(default)]
+    pub available: bool,
+    /// Required status check contexts from branch protection rules.
+    #[serde(default)]
+    pub required_checks: Vec<String>,
+    /// Required approving review count from branch protection rules (`None` when unavailable).
+    #[serde(default)]
+    pub required_approving_review_count: Option<u64>,
+    /// Current count of approving reviews (`APPROVED`) on the pull request.
+    #[serde(default)]
+    pub approving_review_count: u64,
+    /// Whether branch protection requires review from CODEOWNERS (`None` when unavailable).
+    #[serde(default)]
+    pub requires_code_owner_reviews: Option<bool>,
+    /// Whether CODEOWNERS approval is satisfied (`None` when unavailable or not required).
+    #[serde(default)]
+    pub code_owner_approval_satisfied: Option<bool>,
+    /// Whether branch protection requires all review threads to be resolved (`None` when unavailable).
+    #[serde(default)]
+    pub requires_conversation_resolution: Option<bool>,
+    /// Number of currently unresolved review threads on the pull request.
+    #[serde(default)]
+    pub unresolved_thread_count: u64,
+    /// True when the pull request has more review threads than the summary cap fetched.
+    #[serde(default)]
+    pub unresolved_threads_truncated: bool,
+    /// Non-fatal advisory message when GraphQL ruleset data was unavailable.
+    #[serde(default)]
+    pub fallback_notice: Option<String>,
+}
+
+impl PrBranchProtectionSummary {
+    /// Whether open review threads hold a merge back: only where the branch
+    /// protection rule asks for every conversation to be resolved.
+    pub(crate) fn unresolved_threads_block(&self) -> bool {
+        self.requires_conversation_resolution == Some(true) && self.unresolved_thread_count > 0
+    }
+}
+
 /// One pull request in detail, from `gh pr view`: what a reader needs before
 /// reviewing or merging it.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -4294,6 +4522,9 @@ pub struct PullRequestDetail {
     /// same number somewhere else.
     #[serde(default)]
     pub repository: String,
+    /// True when GitHub auto-merge is currently enabled on this pull request.
+    #[serde(default)]
+    pub auto_merge_enabled: bool,
 }
 
 /// How much of a pull request's description, or of one conversation comment,
@@ -4339,6 +4570,8 @@ struct GhPullRequestDetail {
     created_at: Option<String>,
     #[serde(rename = "updatedAt", default)]
     updated_at: Option<String>,
+    #[serde(rename = "autoMergeRequest", default)]
+    auto_merge_request: Option<Value>,
 }
 
 /// The `gh pr view` arguments for one pull request. Every field name is from
@@ -4350,7 +4583,7 @@ fn pr_view_leading_args(number: &str) -> Vec<&str> {
         "view",
         number,
         "--json",
-        "number,title,state,url,isDraft,author,headRefName,baseRefName,headRefOid,body,additions,deletions,changedFiles,mergeable,mergeStateStatus,reviewDecision,statusCheckRollup,isCrossRepository,headRepositoryOwner,createdAt,updatedAt",
+        "number,title,state,url,isDraft,author,headRefName,baseRefName,headRefOid,body,additions,deletions,changedFiles,mergeable,mergeStateStatus,reviewDecision,statusCheckRollup,isCrossRepository,headRepositoryOwner,createdAt,updatedAt,autoMergeRequest",
     ]
 }
 
@@ -4391,7 +4624,200 @@ fn parse_pr_view(stdout: &[u8]) -> Result<PullRequestDetail, String> {
         created_at: pr.created_at.unwrap_or_default(),
         updated_at: pr.updated_at.unwrap_or_default(),
         repository: String::new(),
+        auto_merge_enabled: pr.auto_merge_request.is_some(),
     })
+}
+
+const PR_BRANCH_PROTECTION_FALLBACK_NOTICE: &str = "Branch-protection ruleset details unavailable via GraphQL; falling back to merge state and review decision.";
+
+fn build_pr_branch_protection_query(number: u64) -> String {
+    format!(
+        "query($owner: String!, $name: String!) {{ \
+           repository(owner: $owner, name: $name) {{ \
+             pullRequest(number: {number}) {{ \
+               latestReviews(first: 50) {{ nodes {{ state }} }} \
+               reviewThreads(first: 100) {{ pageInfo {{ hasNextPage }} nodes {{ isResolved }} }} \
+               baseRef {{ \
+                 branchProtectionRule {{ \
+                   requiredApprovingReviewCount \
+                   requiresCodeOwnerReviews \
+                   requiresConversationResolution \
+                   requiresStatusChecks \
+                   requiredStatusCheckContexts \
+                 }} \
+               }} \
+             }} \
+           }} \
+         }}"
+    )
+}
+
+/// Parses a read-only GraphQL branch-protection response for a pull request.
+///
+/// Degrades gracefully when GitHub returns GraphQL permission errors or omits
+/// `branchProtectionRule`, preserving any review-thread or review counts that
+/// were readable and attaching an advisory `fallback_notice`.
+pub(crate) fn parse_pr_branch_protection_graphql(
+    stdout: &[u8],
+    review_decision: &str,
+    merge_state: &str,
+) -> PrBranchProtectionSummary {
+    let fallback = |notice: String| PrBranchProtectionSummary {
+        available: false,
+        fallback_notice: Some(notice),
+        ..PrBranchProtectionSummary::default()
+    };
+    let Ok(doc) = serde_json::from_slice::<Value>(stdout) else {
+        return fallback(PR_BRANCH_PROTECTION_FALLBACK_NOTICE.to_string());
+    };
+    let has_graphql_errors = doc
+        .get("errors")
+        .and_then(Value::as_array)
+        .is_some_and(|errs| !errs.is_empty());
+    let Some(pr) = doc
+        .get("data")
+        .and_then(|d| d.get("repository"))
+        .and_then(|r| r.get("pullRequest"))
+        .filter(|v| !v.is_null())
+    else {
+        return fallback(PR_BRANCH_PROTECTION_FALLBACK_NOTICE.to_string());
+    };
+
+    let approving_review_count = pr
+        .get("latestReviews")
+        .and_then(|r| r.get("nodes"))
+        .and_then(Value::as_array)
+        .map(|nodes| {
+            nodes
+                .iter()
+                .filter(|n| {
+                    n.get("state")
+                        .and_then(Value::as_str)
+                        .is_some_and(|s| s.eq_ignore_ascii_case("APPROVED"))
+                })
+                .count() as u64
+        })
+        .unwrap_or(0);
+
+    let review_threads = pr.get("reviewThreads");
+    let unresolved_threads_truncated = review_threads
+        .and_then(|t| t.get("pageInfo"))
+        .and_then(|p| p.get("hasNextPage"))
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let unresolved_thread_count = review_threads
+        .and_then(|t| t.get("nodes"))
+        .and_then(Value::as_array)
+        .map(|nodes| {
+            nodes
+                .iter()
+                .filter(|n| {
+                    !n.get("isResolved")
+                        .and_then(Value::as_bool)
+                        .unwrap_or(false)
+                })
+                .count() as u64
+        })
+        .unwrap_or(0);
+
+    let rule = pr
+        .get("baseRef")
+        .and_then(|b| b.get("branchProtectionRule"))
+        .filter(|v| !v.is_null());
+
+    if let Some(rule) = rule {
+        let requires_status_checks = rule
+            .get("requiresStatusChecks")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        let required_checks = if requires_status_checks {
+            rule.get("requiredStatusCheckContexts")
+                .and_then(Value::as_array)
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(Value::as_str)
+                        .map(sanitize_gh_title)
+                        .filter(|s| !s.is_empty())
+                        .collect::<Vec<_>>()
+                })
+                .unwrap_or_default()
+        } else {
+            Vec::new()
+        };
+        let required_approving_review_count = rule
+            .get("requiredApprovingReviewCount")
+            .and_then(Value::as_u64);
+        let requires_code_owner_reviews = rule
+            .get("requiresCodeOwnerReviews")
+            .and_then(Value::as_bool);
+        // GitHub's review decision counts a required code owner review. The merge
+        // state does not say why it is BLOCKED, so it is no evidence of a missing one.
+        let code_owner_approval_satisfied = (requires_code_owner_reviews == Some(true))
+            .then(|| review_decision.eq_ignore_ascii_case("APPROVED"));
+        let requires_conversation_resolution = rule
+            .get("requiresConversationResolution")
+            .and_then(Value::as_bool);
+
+        PrBranchProtectionSummary {
+            available: !has_graphql_errors,
+            required_checks,
+            required_approving_review_count,
+            approving_review_count,
+            requires_code_owner_reviews,
+            code_owner_approval_satisfied,
+            requires_conversation_resolution,
+            unresolved_thread_count,
+            unresolved_threads_truncated,
+            fallback_notice: if has_graphql_errors {
+                Some(PR_BRANCH_PROTECTION_FALLBACK_NOTICE.to_string())
+            } else {
+                None
+            },
+        }
+    } else {
+        // `branchProtectionRule` is null: either no classic rule exists,
+        // repository rulesets are used, or the token lacks permission to read
+        // branch protection rules.
+        let ruleset_unavailable = has_graphql_errors || merge_state.eq_ignore_ascii_case("BLOCKED");
+        PrBranchProtectionSummary {
+            available: !ruleset_unavailable,
+            required_checks: Vec::new(),
+            required_approving_review_count: None,
+            approving_review_count,
+            requires_code_owner_reviews: None,
+            code_owner_approval_satisfied: None,
+            requires_conversation_resolution: None,
+            unresolved_thread_count,
+            unresolved_threads_truncated,
+            fallback_notice: if ruleset_unavailable {
+                Some(PR_BRANCH_PROTECTION_FALLBACK_NOTICE.to_string())
+            } else {
+                None
+            },
+        }
+    }
+}
+
+/// Fetches read-only branch-protection, review, CODEOWNERS, and unresolved
+/// thread counts for `number`. Never fails the caller; returns a fallback
+/// summary with `available: false` when GraphQL or ruleset access fails.
+pub(crate) fn fetch_pr_branch_protection(
+    remote: &GitHubRepoRef,
+    number: u64,
+    review_decision: &str,
+    merge_state: &str,
+) -> PrBranchProtectionSummary {
+    let query = build_pr_branch_protection_query(number);
+    match capture_gh_graphql(remote, &query, Duration::from_secs(20)) {
+        Ok(captured) if !captured.stdout.is_empty() => {
+            parse_pr_branch_protection_graphql(&captured.stdout, review_decision, merge_state)
+        }
+        Ok(_) | Err(_) => PrBranchProtectionSummary {
+            available: false,
+            fallback_notice: Some(PR_BRANCH_PROTECTION_FALLBACK_NOTICE.to_string()),
+            ..PrBranchProtectionSummary::default()
+        },
+    }
 }
 
 /// Reads one pull request with `gh pr view`. Read-only, like the listings.
@@ -5022,16 +5448,441 @@ pub struct PullRequestDiff {
     pub head_oid: String,
 }
 
-/// One changed file as `pulls/{number}/files` lists it. GitHub leaves `patch`
-/// out for binary files and large diffs.
+/// One changed file as `pulls/{number}/files` or `compare/{base}...{head}` lists it.
+/// GitHub leaves `patch` out for binary files and large diffs.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct PullRequestFileEntry {
+    /// Git blob SHA of the file revision, used for content-hash viewed tracking
+    /// and on-demand blob loading when GitHub omits the inline patch.
+    #[serde(default)]
+    pub sha: String,
     pub filename: String,
     pub previous_filename: Option<String>,
     pub status: String,
     pub additions: u64,
     pub deletions: u64,
     pub patch: Option<String>,
+}
+
+/// Cap on decoded remote file content returned for hunk context expansion or
+/// missing-patch inspection (2 MiB).
+pub const MAX_PR_FILE_CONTENT_BYTES: usize = 2 * 1024 * 1024;
+
+/// Commits requested per page of `pulls/{number}/commits` (GitHub REST max).
+pub const PR_COMMITS_PER_PAGE: usize = 100;
+
+/// One commit in a pull request, used for single-commit and incremental-range filtering.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct PullRequestCommit {
+    pub sha: String,
+    pub short_sha: String,
+    pub message_subject: String,
+    pub author_name: String,
+    pub author_login: String,
+    pub authored_at: String,
+    pub parents: Vec<String>,
+}
+
+/// Commits of a pull request returned by `pulls/{number}/commits`.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct PullRequestCommitsReport {
+    pub number: u64,
+    pub commits: Vec<PullRequestCommit>,
+    /// True when GitHub returned a full page (more commits may exist past the cap).
+    pub truncated: bool,
+}
+
+/// Result of `compare/{base}...{head}` for single-commit or incremental PR range review.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct PullRequestCompare {
+    pub base_sha: String,
+    pub head_sha: String,
+    pub total_commits: u64,
+    pub ahead_by: u64,
+    pub behind_by: u64,
+    pub files: Vec<PullRequestFileEntry>,
+    /// True when GitHub capped the compare file list (REST compare caps at 300 files).
+    pub truncated: bool,
+}
+
+/// Decoded remote file content from GitHub's `contents/{path}` or `git/blobs/{sha}`
+/// API, used for on-demand hunk context expansion and missing-patch inspection.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct PullRequestFileContent {
+    pub path: String,
+    pub ref_name: String,
+    pub sha: String,
+    pub content: String,
+    pub size: usize,
+    pub truncated: bool,
+    pub is_binary: bool,
+}
+
+/// Validates a commit SHA or git ref segment before embedding it in a GitHub REST
+/// endpoint so control characters, whitespace, `..`, or flag-shaped values are rejected.
+fn validate_github_ref_segment(raw: &str, label: &str) -> Result<String, CommandError> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty()
+        || trimmed.len() > 256
+        || trimmed.starts_with('-')
+        || trimmed.contains("..")
+        || trimmed.contains('?')
+        || trimmed.contains('#')
+        || trimmed.contains('\\')
+        || trimmed.chars().any(|c| c.is_control() || c.is_whitespace())
+    {
+        return Err(CommandError::from(format!("Invalid {label}")));
+    }
+    Ok(trimmed.to_string())
+}
+
+/// Percent-encodes each path segment for `repos/{owner}/{repo}/contents/{path}`
+/// while preserving `/` separators and rejecting traversal or control characters.
+fn encode_github_path_segments(path: &str) -> Result<String, CommandError> {
+    let trimmed = path.trim_start_matches('/');
+    if trimmed.is_empty() || trimmed.len() > 4096 || trimmed.chars().any(|c| c.is_control()) {
+        return Err(CommandError::from("Invalid file path"));
+    }
+    let mut encoded_segments = Vec::new();
+    for segment in trimmed.split('/') {
+        if segment.is_empty() || segment == "." || segment == ".." {
+            return Err(CommandError::from("Invalid file path"));
+        }
+        let mut out = String::with_capacity(segment.len());
+        for byte in segment.as_bytes() {
+            if byte.is_ascii_alphanumeric() || matches!(*byte, b'-' | b'_' | b'.' | b'~') {
+                out.push(*byte as char);
+            } else {
+                out.push_str(&format!("%{:02X}", byte));
+            }
+        }
+        encoded_segments.push(out);
+    }
+    Ok(encoded_segments.join("/"))
+}
+
+/// REST endpoint for one page of a pull request's commits.
+pub fn pr_commits_endpoint(remote: &GitHubRepoRef, number: u64, page: u32) -> String {
+    format!(
+        "repos/{}/{}/pulls/{number}/commits?per_page={PR_COMMITS_PER_PAGE}&page={page}",
+        remote.owner, remote.name
+    )
+}
+
+#[derive(Debug, Deserialize)]
+struct GhPrCommitAuthor {
+    #[serde(default)]
+    name: String,
+    #[serde(default)]
+    date: String,
+}
+
+#[derive(Debug, Deserialize)]
+struct GhPrCommitDetail {
+    #[serde(default)]
+    message: String,
+    author: Option<GhPrCommitAuthor>,
+}
+
+#[derive(Debug, Deserialize)]
+struct GhPrCommitLogin {
+    #[serde(default)]
+    login: String,
+}
+
+#[derive(Debug, Deserialize)]
+struct GhPrCommitParent {
+    #[serde(default)]
+    sha: String,
+}
+
+#[derive(Debug, Deserialize)]
+struct GhPrCommitEntry {
+    #[serde(default)]
+    sha: String,
+    commit: Option<GhPrCommitDetail>,
+    author: Option<GhPrCommitLogin>,
+    #[serde(default)]
+    parents: Vec<GhPrCommitParent>,
+}
+
+/// Parses a `pulls/{number}/commits` REST JSON payload.
+pub fn parse_pr_commits(number: u64, raw: &[u8]) -> Result<PullRequestCommitsReport, String> {
+    let entries: Vec<GhPrCommitEntry> = serde_json::from_slice(raw)
+        .map_err(|e| format!("could not parse pull request commits: {e}"))?;
+    let truncated = entries.len() >= PR_COMMITS_PER_PAGE;
+    let commits = entries
+        .into_iter()
+        .filter(|entry| !entry.sha.is_empty())
+        .map(|entry| {
+            let short_sha = entry.sha.chars().take(7).collect();
+            let message_subject = entry
+                .commit
+                .as_ref()
+                .and_then(|c| c.message.lines().next())
+                .unwrap_or("")
+                .trim()
+                .to_string();
+            let author_name = entry
+                .commit
+                .as_ref()
+                .and_then(|c| c.author.as_ref())
+                .map(|a| a.name.clone())
+                .unwrap_or_default();
+            let authored_at = entry
+                .commit
+                .as_ref()
+                .and_then(|c| c.author.as_ref())
+                .map(|a| a.date.clone())
+                .unwrap_or_default();
+            let author_login = entry.author.map(|a| a.login).unwrap_or_default();
+            let parents = entry
+                .parents
+                .into_iter()
+                .map(|p| p.sha)
+                .filter(|sha| !sha.is_empty())
+                .collect();
+            PullRequestCommit {
+                sha: entry.sha,
+                short_sha,
+                message_subject,
+                author_name,
+                author_login,
+                authored_at,
+                parents,
+            }
+        })
+        .collect();
+    Ok(PullRequestCommitsReport {
+        number,
+        commits,
+        truncated,
+    })
+}
+
+/// Reads a pull request's commit list via `gh api`. Read-only.
+pub fn fetch_pull_request_commits(
+    repo_path: &str,
+    number: u64,
+) -> Result<PullRequestCommitsReport, CommandError> {
+    if number == 0 {
+        return Err("Invalid pull request number".into());
+    }
+    let _repo = validate_repo(repo_path)?;
+    if let Some(reason) = gh_unavailable_reason(&probe_gh_cli()) {
+        return Err(reason.into());
+    }
+    let remote = discover_github_remote(repo_path)?
+        .ok_or_else(|| "No GitHub remote configured".to_string())?;
+    let out = capture_gh_api(
+        &remote,
+        &pr_commits_endpoint(&remote, number, 1),
+        Duration::from_secs(30),
+    )?;
+    if !out.success {
+        return Err(bounded_error(gh_api_error_message(&out)).into());
+    }
+    parse_pr_commits(number, &out.stdout).map_err(CommandError::from)
+}
+
+/// REST endpoint for comparing two commits/refs (`compare/{base}...{head}`).
+pub fn pr_compare_endpoint(remote: &GitHubRepoRef, base: &str, head: &str) -> String {
+    format!(
+        "repos/{}/{}/compare/{base}...{head}",
+        remote.owner, remote.name
+    )
+}
+
+#[derive(Debug, Deserialize)]
+struct GhCompareResponse {
+    #[serde(default)]
+    total_commits: u64,
+    #[serde(default)]
+    ahead_by: u64,
+    #[serde(default)]
+    behind_by: u64,
+    #[serde(default)]
+    files: Vec<PullRequestFileEntry>,
+}
+
+/// Parses a GitHub `compare/{base}...{head}` REST JSON payload.
+pub fn parse_pr_compare(base: &str, head: &str, raw: &[u8]) -> Result<PullRequestCompare, String> {
+    let parsed: GhCompareResponse = serde_json::from_slice(raw)
+        .map_err(|e| format!("could not parse commit comparison: {e}"))?;
+    // GitHub's REST compare endpoint caps `files` at 300 entries.
+    let truncated = parsed.files.len() >= 300;
+    Ok(PullRequestCompare {
+        base_sha: base.to_string(),
+        head_sha: head.to_string(),
+        total_commits: parsed.total_commits,
+        ahead_by: parsed.ahead_by,
+        behind_by: parsed.behind_by,
+        files: parsed.files,
+        truncated,
+    })
+}
+
+/// Compares two commits or refs on GitHub via `gh api repos/{owner}/{repo}/compare/{base}...{head}`.
+pub fn fetch_pull_request_compare(
+    repo_path: &str,
+    base: &str,
+    head: &str,
+) -> Result<PullRequestCompare, CommandError> {
+    let base_clean = validate_github_ref_segment(base, "base ref")?;
+    let head_clean = validate_github_ref_segment(head, "head ref")?;
+    let _repo = validate_repo(repo_path)?;
+    if let Some(reason) = gh_unavailable_reason(&probe_gh_cli()) {
+        return Err(reason.into());
+    }
+    let remote = discover_github_remote(repo_path)?
+        .ok_or_else(|| "No GitHub remote configured".to_string())?;
+    let out = capture_gh_api(
+        &remote,
+        &pr_compare_endpoint(&remote, &base_clean, &head_clean),
+        Duration::from_secs(45),
+    )?;
+    if !out.success {
+        return Err(bounded_error(gh_api_error_message(&out)).into());
+    }
+    parse_pr_compare(&base_clean, &head_clean, &out.stdout).map_err(CommandError::from)
+}
+
+/// REST endpoint for fetching a file's content at a specific ref/commit.
+pub fn pr_file_content_endpoint(
+    remote: &GitHubRepoRef,
+    path: &str,
+    ref_name: &str,
+) -> Result<String, CommandError> {
+    let encoded_path = encode_github_path_segments(path)?;
+    let clean_ref = validate_github_ref_segment(ref_name, "ref")?;
+    Ok(format!(
+        "repos/{}/{}/contents/{encoded_path}?ref={clean_ref}",
+        remote.owner, remote.name
+    ))
+}
+
+/// REST endpoint for fetching a raw git blob by SHA (handles files > 1 MiB where
+/// the `contents` endpoint omits inline base64 content).
+pub fn pr_git_blob_endpoint(remote: &GitHubRepoRef, sha: &str) -> Result<String, CommandError> {
+    let clean_sha = validate_github_ref_segment(sha, "blob sha")?;
+    if !clean_sha.bytes().all(|b| b.is_ascii_hexdigit()) || !(7..=64).contains(&clean_sha.len()) {
+        return Err(CommandError::from("Invalid blob sha"));
+    }
+    Ok(format!(
+        "repos/{}/{}/git/blobs/{clean_sha}",
+        remote.owner, remote.name
+    ))
+}
+
+#[derive(Debug, Deserialize)]
+struct GhContentPayload {
+    #[serde(default)]
+    sha: String,
+    #[serde(default)]
+    size: usize,
+    #[serde(default)]
+    encoding: String,
+    #[serde(default)]
+    content: Option<String>,
+}
+
+/// Decodes GitHub's line-wrapped base64 payload (which inserts `\n` every 60 chars).
+fn decode_github_base64(encoded: &str) -> Result<Vec<u8>, String> {
+    use base64::Engine;
+    let compact: String = encoded
+        .chars()
+        .filter(|c| !c.is_ascii_whitespace())
+        .collect();
+    base64::engine::general_purpose::STANDARD
+        .decode(compact.as_bytes())
+        .map_err(|e| format!("could not decode base64 file content: {e}"))
+}
+
+/// Parses a GitHub `contents/{path}` or `git/blobs/{sha}` JSON response into a
+/// bounded, binary-aware [`PullRequestFileContent`].
+pub fn parse_pr_file_content(
+    path: &str,
+    ref_name: &str,
+    raw: &[u8],
+) -> Result<PullRequestFileContent, String> {
+    let payload: GhContentPayload = serde_json::from_slice(raw)
+        .map_err(|e| format!("could not parse remote file content: {e}"))?;
+    let bytes = match (payload.encoding.as_str(), payload.content.as_deref()) {
+        ("base64", Some(encoded)) => decode_github_base64(encoded)?,
+        // Over 1 MB the `contents` answer says "none" and carries empty text.
+        (encoding, Some(plain)) if encoding != "none" => plain.as_bytes().to_vec(),
+        _ => {
+            return Err(
+                "GitHub omitted inline content for this file (try loading via git blob SHA)."
+                    .to_string(),
+            )
+        }
+    };
+    let size = payload.size.max(bytes.len());
+    // Detect binary blobs by scanning the first 8 KiB for NUL bytes, matching git.
+    let probe_len = bytes.len().min(8192);
+    if bytes[..probe_len].contains(&0) {
+        return Ok(PullRequestFileContent {
+            path: path.to_string(),
+            ref_name: ref_name.to_string(),
+            sha: payload.sha,
+            content: String::new(),
+            size,
+            truncated: false,
+            is_binary: true,
+        });
+    }
+    let truncated = bytes.len() > MAX_PR_FILE_CONTENT_BYTES;
+    let slice = if truncated {
+        &bytes[..MAX_PR_FILE_CONTENT_BYTES]
+    } else {
+        &bytes[..]
+    };
+    let text = String::from_utf8_lossy(slice);
+    let bounded = if truncated {
+        cut_at_line(&text, MAX_PR_FILE_CONTENT_BYTES).to_string()
+    } else {
+        text.into_owned()
+    };
+    Ok(PullRequestFileContent {
+        path: path.to_string(),
+        ref_name: ref_name.to_string(),
+        sha: payload.sha,
+        content: bounded,
+        size,
+        truncated,
+        is_binary: false,
+    })
+}
+
+/// Fetches a remote file's content at `ref_name` (or directly via `blob_sha` when
+/// supplied and preferred/fallback) via host-pinned `gh api`. Read-only.
+pub fn fetch_pull_request_file_content(
+    repo_path: &str,
+    path: &str,
+    ref_name: &str,
+    blob_sha: Option<&str>,
+) -> Result<PullRequestFileContent, CommandError> {
+    let _repo = validate_repo(repo_path)?;
+    if let Some(reason) = gh_unavailable_reason(&probe_gh_cli()) {
+        return Err(reason.into());
+    }
+    let remote = discover_github_remote(repo_path)?
+        .ok_or_else(|| "No GitHub remote configured".to_string())?;
+    if let Some(sha) = blob_sha.map(str::trim).filter(|s| !s.is_empty()) {
+        let endpoint = pr_git_blob_endpoint(&remote, sha)?;
+        let out = capture_gh_api(&remote, &endpoint, Duration::from_secs(45))?;
+        if out.success {
+            return parse_pr_file_content(path, ref_name, &out.stdout).map_err(CommandError::from);
+        }
+        // Fall through to contents endpoint if blob lookup fails for any reason.
+    }
+    let endpoint = pr_file_content_endpoint(&remote, path, ref_name)?;
+    let out = capture_gh_api(&remote, &endpoint, Duration::from_secs(45))?;
+    if !out.success {
+        return Err(bounded_error(gh_api_error_message(&out)).into());
+    }
+    parse_pr_file_content(path, ref_name, &out.stdout).map_err(CommandError::from)
 }
 
 /// One page of a pull request's changed files.
@@ -5337,6 +6188,17 @@ pub enum PrMergeMethod {
     Rebase,
 }
 
+impl PrMergeMethod {
+    /// The `gh pr merge` flag for this method.
+    fn gh_flag(self) -> &'static str {
+        match self {
+            Self::Merge => "--merge",
+            Self::Squash => "--squash",
+            Self::Rebase => "--rebase",
+        }
+    }
+}
+
 /// Side of a pull-request diff an inline review comment attaches to (`left` for
 /// deletions, `right` for additions and context lines). Serialized as `LEFT` /
 /// `RIGHT` in the GitHub REST Pull Request Reviews API payload.
@@ -5376,8 +6238,9 @@ pub struct PrReviewComment {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum PrAction {
-    /// Opens a pull request from the current branch. `--head` is always
-    /// passed, which makes gh skip its push-or-fork prompt: this never pushes.
+    /// Opens a pull request from `head` (or the current branch when omitted).
+    /// `--head` is always passed, which makes gh skip its push-or-fork prompt:
+    /// this never pushes.
     Create {
         title: String,
         body: String,
@@ -5390,6 +6253,20 @@ pub enum PrAction {
         /// Optional justification recorded when `override_preflight` is true.
         #[serde(default)]
         override_reason: Option<String>,
+        /// The local branch it opens from, checked out or not; the checked-out
+        /// branch when absent. [`resolve_create_head`] turns it into `owner:branch`
+        /// where GitHub needs that.
+        #[serde(default)]
+        head: Option<String>,
+        /// Optional reviewer logins or `org/team` handles (`--reviewer`).
+        #[serde(default)]
+        reviewers: Vec<String>,
+        /// Optional label names (`--label`).
+        #[serde(default)]
+        labels: Vec<String>,
+        /// Optional assignee logins (`--assignee`).
+        #[serde(default)]
+        assignees: Vec<String>,
     },
     Review {
         number: u64,
@@ -5479,6 +6356,24 @@ pub enum PrAction {
         number: u64,
         #[serde(default)]
         rebase: bool,
+    },
+    /// Turns GitHub auto-merge on (`gh pr merge <n> --auto`) for the head the
+    /// reader saw. gh merges at once when GitHub's requirements are already
+    /// met, so this passes the same preflight gate as [`PrAction::Merge`], and
+    /// only where the repository's [`PrGatePolicy`] allows it. It has no
+    /// `delete_branch`: gh ignores `--delete-branch` together with `--auto`.
+    EnableAutoMerge {
+        number: u64,
+        method: PrMergeMethod,
+        head_oid: String,
+        #[serde(default)]
+        override_preflight: bool,
+        #[serde(default)]
+        override_reason: Option<String>,
+    },
+    /// Turns GitHub auto-merge off again (`gh pr merge <n> --disable-auto`).
+    DisableAutoMerge {
+        number: u64,
     },
     /// Sets the reader's own "Viewed" mark on one changed file. Only they see
     /// it. GitHub finds the pull request by `pull_request_id` alone.
@@ -6472,6 +7367,426 @@ fn validate_gh_node_id(subject: &str, id: &str) -> Result<(), String> {
     }
 }
 
+/// Validates a GitHub login (or `org/team` when `allow_team` is true) before
+/// passing it to `gh` argv, preventing flag injection and control characters.
+fn validate_gh_handle(subject: &str, raw: &str, allow_team: bool) -> Result<(), String> {
+    let value = raw.trim();
+    if value.is_empty() || value.len() > 100 {
+        return Err(format!("{subject} handle must be 1 to 100 characters"));
+    }
+    if value.starts_with('-')
+        || value.ends_with('-')
+        || value.starts_with('/')
+        || value.ends_with('/')
+    {
+        return Err(format!("{subject} handle \"{value}\" is invalid"));
+    }
+    if value
+        .chars()
+        .any(|c| is_unsafe_gh_control_or_bidi(c, false))
+    {
+        return Err(format!("{subject} handle contains unsupported characters"));
+    }
+    let slash_count = value.chars().filter(|&c| c == '/').count();
+    if slash_count > usize::from(allow_team) {
+        return Err(format!("{subject} handle \"{value}\" is invalid"));
+    }
+    let valid_chars = value.chars().all(|c| {
+        c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '/') || (c == '@' && value == "@me")
+    });
+    if !valid_chars {
+        return Err(format!(
+            "{subject} handle \"{value}\" contains unsupported characters"
+        ));
+    }
+    Ok(())
+}
+
+/// Validates a GitHub label name before passing it to `gh --label`, preventing
+/// flag injection (leading `-`) and control/bidi characters.
+fn validate_gh_label(raw: &str) -> Result<(), String> {
+    let value = raw.trim();
+    if value.is_empty() || value.len() > 100 {
+        return Err("Label name must be 1 to 100 characters".into());
+    }
+    if value.starts_with('-') {
+        return Err(format!("Label name \"{value}\" must not start with '-'"));
+    }
+    if value
+        .chars()
+        .any(|c| is_unsafe_gh_control_or_bidi(c, false))
+    {
+        return Err("Label name contains unsupported characters".into());
+    }
+    Ok(())
+}
+
+/// A repository pull request template discovered from `.github/` or `docs/`.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct PrTemplateInfo {
+    /// Human-readable label (e.g. `default` or the template file stem).
+    pub name: String,
+    /// Repository-relative path in slash form.
+    pub path: String,
+    /// Template Markdown contents (bounded).
+    pub content: String,
+}
+
+const MAX_PR_TEMPLATE_BYTES: usize = 64 * 1024;
+const MAX_PR_TEMPLATES: usize = 32;
+/// Entries of a template folder that are looked at.
+const MAX_PR_TEMPLATE_ENTRIES: usize = 1_000;
+
+/// Discovers pull request templates in `repo_path` in GitHub's standard
+/// locations: `.github/pull_request_template.md`, `.github/PULL_REQUEST_TEMPLATE.md`,
+/// `docs/pull_request_template.md`, and `.github/PULL_REQUEST_TEMPLATE/*.md`.
+pub fn list_pr_templates(repo_path: &str) -> Result<Vec<PrTemplateInfo>, CommandError> {
+    let repo = validate_repo(repo_path)?;
+    let root = repo
+        .canonicalize()
+        .map_err(|e| format!("Cannot resolve repository path '{}': {e}", repo.display()))?;
+    let mut templates = Vec::new();
+    let mut seen_paths = std::collections::HashSet::new();
+
+    let single_candidates = [
+        ".github/pull_request_template.md",
+        ".github/PULL_REQUEST_TEMPLATE.md",
+        "docs/pull_request_template.md",
+        "docs/PULL_REQUEST_TEMPLATE.md",
+    ];
+    for rel in single_candidates {
+        if let Some(content) = read_pr_template(&root, rel, &mut seen_paths) {
+            templates.push(PrTemplateInfo {
+                name: "Default template".into(),
+                path: rel.into(),
+                content,
+            });
+        }
+    }
+
+    for dir_rel in [
+        ".github/PULL_REQUEST_TEMPLATE",
+        ".github/pull_request_template",
+    ] {
+        let Ok(entries) = std::fs::read_dir(root.join(dir_rel)) else {
+            continue;
+        };
+        let mut names: Vec<String> = entries
+            .take(MAX_PR_TEMPLATE_ENTRIES)
+            .flatten()
+            .filter_map(|entry| entry.file_name().into_string().ok())
+            .filter(|name| {
+                Path::new(name)
+                    .extension()
+                    .is_some_and(|ext| ext.eq_ignore_ascii_case("md"))
+            })
+            .collect();
+        names.sort();
+        for name in names {
+            if templates.len() >= MAX_PR_TEMPLATES {
+                break;
+            }
+            let path = format!("{dir_rel}/{name}");
+            let Some(content) = read_pr_template(&root, &path, &mut seen_paths) else {
+                continue;
+            };
+            let stem = Path::new(&name)
+                .file_stem()
+                .and_then(|stem| stem.to_str())
+                .unwrap_or(&name)
+                .replace(['_', '-'], " ");
+            templates.push(PrTemplateInfo {
+                name: stem,
+                path,
+                content,
+            });
+        }
+    }
+
+    Ok(templates)
+}
+
+/// The first [`MAX_PR_TEMPLATE_BYTES`] of one template below `root`, or `None`
+/// when there is no such file or it was read under another spelling already.
+///
+/// What is read here goes into a description that is published, and the files
+/// are whatever the repository's author committed. So a symlink at any step of
+/// the path is refused, also one that stays in the checkout, where it could
+/// lead to an untracked `.env`. GitHub does not follow them either.
+fn read_pr_template(
+    root: &Path,
+    rel: &str,
+    seen: &mut std::collections::HashSet<std::path::PathBuf>,
+) -> Option<String> {
+    use std::io::Read;
+    let full = root.join(rel);
+    let file = match crate::fs_entry::open_nofollow_pinned(&full) {
+        Ok(file) => file,
+        Err(error) => {
+            if error.kind() != std::io::ErrorKind::NotFound {
+                log::warn!("pull request template {rel} was not read: {error}");
+            }
+            return None;
+        }
+    };
+    if !file.metadata().is_ok_and(|meta| meta.is_file()) {
+        return None;
+    }
+    if !seen.insert(full.canonicalize().ok()?) {
+        return None;
+    }
+    let mut bytes = Vec::new();
+    file.take(MAX_PR_TEMPLATE_BYTES as u64)
+        .read_to_end(&mut bytes)
+        .ok()?;
+    Some(String::from_utf8_lossy(&bytes).into_owned())
+}
+
+/// Title and Markdown description drafted from local commits or an AI route.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct PrDraftSuggestion {
+    pub title: String,
+    pub body: String,
+    pub commit_count: usize,
+    /// `"commits"` when built deterministically, or the AI provider name.
+    pub provider: String,
+    /// True when AI generation was requested but fell back to commit-log fill.
+    pub fallback: bool,
+    #[serde(default)]
+    pub warnings: Vec<String>,
+}
+
+/// Builds a deterministic pull request title and Markdown summary from local
+/// `base..head` commits without making any network calls.
+pub fn fill_pr_draft_from_commits(
+    repo_path: &str,
+    base: &str,
+    head: &str,
+) -> Result<PrDraftSuggestion, CommandError> {
+    let repo = validate_repo(repo_path)?;
+    let base = base.trim();
+    let head = head.trim();
+    crate::engine::git_writer::validate_ref_name(base)
+        .map_err(|e| e.wrap(|e| format!("Base branch: {e}")))?;
+    crate::engine::git_writer::validate_ref_name(head)
+        .map_err(|e| e.wrap(|e| format!("Head branch: {e}")))?;
+    if base == head {
+        return Err(format!("The head and base branch are both {head}").into());
+    }
+
+    let range = format!("{base}..{head}");
+    let raw = git_text(
+        &repo,
+        &[
+            "log",
+            "--no-merges",
+            "--max-count=50",
+            "--format=%s%x1f%b%x1e",
+            &range,
+        ],
+    )?;
+
+    let commits: Vec<(String, String)> = raw
+        .split('\x1e')
+        .filter_map(|rec| {
+            let trimmed = rec.trim();
+            if trimmed.is_empty() {
+                return None;
+            }
+            let (subject, body) = trimmed.split_once('\x1f').unwrap_or((trimmed, ""));
+            let subject = subject.trim().to_string();
+            if subject.is_empty() {
+                return None;
+            }
+            Some((subject, body.trim().to_string()))
+        })
+        .collect();
+
+    if commits.is_empty() {
+        return Err(format!("No commits found in {base}..{head}").into());
+    }
+
+    let commit_count = commits.len();
+    let (title, body) = if commit_count == 1 {
+        let (ref subject, ref commit_body) = commits[0];
+        let body = if commit_body.is_empty() {
+            format!("## Summary\n\n- {subject}\n")
+        } else {
+            commit_body.clone()
+        };
+        (subject.clone(), body)
+    } else {
+        let title = humanize_branch_title(head).unwrap_or_else(|| commits[0].0.clone());
+        let mut lines = vec!["## Summary".to_string(), String::new()];
+        for (subject, commit_body) in &commits {
+            lines.push(format!("- {subject}"));
+            if !commit_body.is_empty() {
+                for body_line in commit_body.lines().take(4) {
+                    let b = body_line.trim();
+                    if !b.is_empty() {
+                        lines.push(format!("  {b}"));
+                    }
+                }
+            }
+        }
+        lines.push(String::new());
+        (title, lines.join("\n"))
+    };
+
+    Ok(PrDraftSuggestion {
+        title,
+        body,
+        commit_count,
+        provider: "commits".into(),
+        fallback: false,
+        warnings: Vec::new(),
+    })
+}
+
+fn humanize_branch_title(branch: &str) -> Option<String> {
+    let tail = branch.rsplit('/').next().unwrap_or(branch).trim();
+    let cleaned = tail.replace(['-', '_'], " ");
+    let words: Vec<&str> = cleaned.split_whitespace().collect();
+    if words.is_empty() {
+        return None;
+    }
+    let joined = words.join(" ");
+    let mut chars = joined.chars();
+    let first = chars.next()?;
+    Some(format!("{}{}", first.to_uppercase(), chars.as_str()))
+}
+
+/// Scope for cross-repository pull request search (`gh search prs`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CrossRepoInboxScope {
+    Authored,
+    ReviewRequested,
+    Involves,
+}
+
+impl CrossRepoInboxScope {
+    fn gh_qualifier(self) -> &'static str {
+        match self {
+            Self::Authored => "author:@me",
+            Self::ReviewRequested => "review-requested:@me",
+            Self::Involves => "involves:@me",
+        }
+    }
+}
+
+/// One pull request row returned by `gh search prs --json`.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct CrossRepoPrItem {
+    pub repo_slug: String,
+    pub number: u64,
+    pub title: String,
+    pub state: String,
+    pub is_draft: bool,
+    pub author: String,
+    pub updated_at: String,
+    pub url: String,
+}
+
+/// Result of [`load_cross_repo_pr_inbox`].
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct CrossRepoPrInbox {
+    pub scope: CrossRepoInboxScope,
+    pub items: Vec<CrossRepoPrItem>,
+    pub truncated: bool,
+}
+
+#[derive(Debug, Deserialize)]
+struct GhSearchPrRow {
+    number: u64,
+    title: String,
+    #[serde(default)]
+    state: String,
+    #[serde(rename = "isDraft", default)]
+    is_draft: bool,
+    #[serde(default)]
+    author: Option<GhAuthor>,
+    #[serde(rename = "updatedAt", default)]
+    updated_at: String,
+    url: String,
+    repository: GhSearchRepository,
+}
+
+#[derive(Debug, Deserialize)]
+struct GhSearchRepository {
+    #[serde(rename = "nameWithOwner")]
+    name_with_owner: String,
+}
+
+const CROSS_REPO_INBOX_DEFAULT_LIMIT: usize = 30;
+const CROSS_REPO_INBOX_MAX_LIMIT: usize = 50;
+const GH_SEARCH_PRS_JSON_FIELDS: &str =
+    "repository,number,title,state,isDraft,author,updatedAt,url";
+
+/// Parses JSON output from `gh search prs --json repository,number,title,state,isDraft,author,updatedAt,url`
+/// into [`CrossRepoPrItem`] rows, rejecting malformed payloads.
+pub fn parse_pr_search_results(stdout: &[u8]) -> Result<Vec<CrossRepoPrItem>, String> {
+    let rows: Vec<GhSearchPrRow> = serde_json::from_slice(stdout)
+        .map_err(|e| format!("could not parse gh search prs output: {e}"))?;
+    let mut items = Vec::with_capacity(rows.len());
+    for row in rows {
+        let slug = row.repository.name_with_owner.trim().to_string();
+        if slug.is_empty() || row.number == 0 || row.url.trim().is_empty() {
+            return Err("gh search prs row missing required repository, number, or url".into());
+        }
+        items.push(CrossRepoPrItem {
+            repo_slug: slug,
+            number: row.number,
+            title: sanitize_gh_title(&row.title),
+            state: row.state,
+            is_draft: row.is_draft,
+            author: pr_author_login(row.author),
+            updated_at: row.updated_at,
+            url: row.url,
+        });
+    }
+    Ok(items)
+}
+
+/// Fetches cross-repository open pull requests for the signed-in user using
+/// `gh search prs`. Read-only and loaded lazily when the inbox tab is opened.
+pub fn load_cross_repo_pr_inbox(
+    scope: CrossRepoInboxScope,
+    limit: Option<usize>,
+) -> Result<CrossRepoPrInbox, CommandError> {
+    if let Some(reason) = gh_unavailable_reason(&probe_gh_cli()) {
+        return Err(reason.into());
+    }
+    let clamped = limit
+        .unwrap_or(CROSS_REPO_INBOX_DEFAULT_LIMIT)
+        .clamp(1, CROSS_REPO_INBOX_MAX_LIMIT);
+    let fetch_limit = (clamped + 1).to_string();
+    let argv = vec![
+        "search".to_string(),
+        "prs".to_string(),
+        scope.gh_qualifier().to_string(),
+        "--state=open".to_string(),
+        "--archived=false".to_string(),
+        "--sort=updated".to_string(),
+        "--limit".to_string(),
+        fetch_limit,
+        "--json".to_string(),
+        GH_SEARCH_PRS_JSON_FIELDS.to_string(),
+    ];
+    let out = capture_gh_args(&argv, Duration::from_secs(30))?;
+    if !out.success {
+        return Err(bounded_error(gh_api_error_message(&out)).into());
+    }
+    let mut items = parse_pr_search_results(&out.stdout).map_err(CommandError::from)?;
+    let truncated = items.len() > clamped;
+    items.truncate(clamped);
+    Ok(CrossRepoPrInbox {
+        scope,
+        items,
+        truncated,
+    })
+}
+
 /// Argv of one review-thread mutation. Variables go in as `-f` (raw strings),
 /// never `-F`, which would read a reply starting with `@` as a file name.
 fn thread_mutation_argv(
@@ -6530,13 +7845,21 @@ pub fn pr_action_argv(
             draft,
             override_preflight: _,
             override_reason: _,
+            head: action_head,
+            reviewers,
+            labels,
+            assignees,
         } => {
             validate_gh_title("Pull request", title)?;
             validate_gh_body("Pull request", body)?;
             crate::engine::git_writer::validate_ref_name(base)
                 .map_err(|e| e.wrap(|e| format!("Base branch: {e}")))?;
-            let head =
-                head_branch.ok_or("A pull request is opened from a branch; HEAD is detached")?;
+            let head = action_head
+                .as_deref()
+                .map(str::trim)
+                .filter(|h| !h.is_empty())
+                .or(head_branch)
+                .ok_or("A pull request is opened from a branch; HEAD is detached")?;
             // `owner:branch` names a branch of a fork; no ref name holds a `:`.
             let branch = match head.split_once(':') {
                 Some((owner, branch)) if is_valid_repo_component(owner) => branch,
@@ -6546,6 +7869,15 @@ pub fn pr_action_argv(
                 .map_err(|e| e.wrap(|e| format!("Head branch: {e}")))?;
             if head == base {
                 return Err(format!("The head and base branch are both {head}").into());
+            }
+            for reviewer in reviewers {
+                validate_gh_handle("Reviewer", reviewer, true)?;
+            }
+            for label in labels {
+                validate_gh_label(label)?;
+            }
+            for assignee in assignees {
+                validate_gh_handle("Assignee", assignee, false)?;
             }
             args.extend(
                 [
@@ -6563,6 +7895,18 @@ pub fn pr_action_argv(
             );
             if *draft {
                 args.push("--draft".into());
+            }
+            for reviewer in reviewers {
+                args.push("--reviewer".into());
+                args.push(reviewer.trim().to_string());
+            }
+            for label in labels {
+                args.push("--label".into());
+                args.push(label.trim().to_string());
+            }
+            for assignee in assignees {
+                args.push("--assignee".into());
+                args.push(assignee.trim().to_string());
             }
         }
         PrAction::Review {
@@ -6634,11 +7978,7 @@ pub fn pr_action_argv(
             {
                 return Err("Merge needs the head commit the pull request was reviewed at".into());
             }
-            let flag = match method {
-                PrMergeMethod::Merge => "--merge",
-                PrMergeMethod::Squash => "--squash",
-                PrMergeMethod::Rebase => "--rebase",
-            };
+            let flag = method.gh_flag();
             args.extend(
                 [
                     "merge",
@@ -6754,6 +8094,40 @@ pub fn pr_action_argv(
             if *rebase {
                 args.push("--rebase".into());
             }
+        }
+        PrAction::EnableAutoMerge {
+            number,
+            method,
+            head_oid,
+            override_preflight: _,
+            override_reason: _,
+        } => {
+            let number = pr_number_arg(*number)?;
+            if !matches!(head_oid.len(), 40 | 64)
+                || !head_oid.chars().all(|c| c.is_ascii_hexdigit())
+            {
+                return Err(
+                    "Auto-merge needs the head commit the pull request was reviewed at".into(),
+                );
+            }
+            args.extend(
+                [
+                    "merge",
+                    number.as_str(),
+                    "--auto",
+                    method.gh_flag(),
+                    "--match-head-commit",
+                    head_oid,
+                ]
+                .map(str::to_string),
+            );
+        }
+        PrAction::DisableAutoMerge { number } => {
+            args.extend([
+                "merge".to_string(),
+                pr_number_arg(*number)?,
+                "--disable-auto".to_string(),
+            ]);
         }
         PrAction::SetFileViewed {
             number,
@@ -6882,10 +8256,10 @@ pub fn pr_action_gate_lines(
 
 /// Puts each of [`pr_action_gate_lines`] to `judge`; one refusal refuses. The
 /// verdict returned is the first that is not a clean allow.
-pub fn judge_pr_action(
+pub fn judge_pr_action<E: From<String>>(
     lines: &[Vec<String>],
-    mut judge: impl FnMut(&[&str]) -> Result<PolicyVerdict, String>,
-) -> Result<PolicyVerdict, String> {
+    mut judge: impl FnMut(&[&str]) -> Result<PolicyVerdict, E>,
+) -> Result<PolicyVerdict, E> {
     let mut answer: Option<PolicyVerdict> = None;
     for line in lines {
         let words: Vec<&str> = line.iter().map(String::as_str).collect();
@@ -6897,7 +8271,9 @@ pub fn judge_pr_action(
             answer = Some(verdict);
         }
     }
-    answer.ok_or_else(|| "There was no command line to judge, so nothing was run.".to_string())
+    answer.ok_or_else(|| {
+        E::from("There was no command line to judge, so nothing was run.".to_string())
+    })
 }
 
 /// The review GitHub says it created, checked against what was sent. A POST to
@@ -7622,6 +8998,59 @@ mod tests {
         assert_eq!(prs[1].author, "");
         let wire = serde_json::to_value(&prs[1]).unwrap();
         assert!(wire.get("additions").is_none(), "{wire}");
+    }
+
+    #[test]
+    fn parse_check_runs_extracts_workflow_run_id_and_is_actions_job() {
+        let rollup = Some(serde_json::json!([
+            {
+                "__typename": "CheckRun",
+                "name": "cargo test",
+                "status": "COMPLETED",
+                "conclusion": "FAILURE",
+                "workflowName": "CI",
+                "detailsUrl": "https://github.com/acme/repo/actions/runs/555111/job/999222"
+            },
+            {
+                "__typename": "CheckRun",
+                "name": "codecov/patch",
+                "status": "COMPLETED",
+                "conclusion": "SUCCESS",
+                "databaseId": 777333,
+                "detailsUrl": "https://app.codecov.io/gh/acme/repo/pull/42"
+            },
+            {
+                "__typename": "CheckRun",
+                "name": "external-github-check",
+                "status": "COMPLETED",
+                "conclusion": "SUCCESS",
+                "detailsUrl": "https://github.com/acme/repo/runs/888444"
+            },
+            {
+                "__typename": "StatusContext",
+                "context": "ci/jenkins",
+                "state": "PENDING",
+                "targetUrl": "https://github.com/acme/repo/actions/runs/111/job/222"
+            }
+        ]));
+        let checks = parse_check_runs(&rollup);
+        assert_eq!(checks.len(), 4);
+
+        assert_eq!(checks[0].check_run_id, Some(999222));
+        assert_eq!(checks[0].workflow_run_id, Some(555111));
+        assert!(checks[0].is_actions_job);
+
+        assert_eq!(checks[1].check_run_id, Some(777333));
+        assert_eq!(checks[1].workflow_run_id, None);
+        assert!(!checks[1].is_actions_job);
+
+        assert_eq!(checks[2].check_run_id, Some(888444));
+        assert_eq!(checks[2].workflow_run_id, None);
+        assert!(!checks[2].is_actions_job);
+
+        assert_eq!(checks[3].check_run_id, None);
+        assert_eq!(checks[3].workflow_run_id, None);
+        assert!(!checks[3].is_actions_job);
     }
 
     #[test]
@@ -8597,7 +10026,7 @@ mod tests {
         );
     }
 
-    fn acme() -> GitHubRepoRef {
+    pub(super) fn acme() -> GitHubRepoRef {
         GitHubRepoRef {
             host: "github.com".into(),
             owner: "acme".into(),
@@ -8616,6 +10045,10 @@ mod tests {
             draft: true,
             override_preflight: false,
             override_reason: None,
+            head: None,
+            reviewers: Vec::new(),
+            labels: Vec::new(),
+            assignees: Vec::new(),
         };
         assert_eq!(
             pr_action_argv(&acme(), &create, Some("feat/search")).unwrap(),
@@ -8714,6 +10147,91 @@ mod tests {
     }
 
     #[test]
+    fn pr_action_argv_uses_explicit_head_on_create_and_renders_edit_base_and_body() {
+        let create_on = |head: &str| PrAction::Create {
+            title: "Stack part 2".into(),
+            body: "<!-- waylode:stack -->\n<!-- /waylode:stack -->".into(),
+            base: "feat/b1".into(),
+            head: Some(head.into()),
+            draft: false,
+            override_preflight: false,
+            override_reason: None,
+            reviewers: Vec::new(),
+            labels: Vec::new(),
+            assignees: Vec::new(),
+        };
+        let create_explicit = create_on("feat/b2");
+        assert_eq!(
+            pr_action_argv(&acme(), &create_explicit, Some("main")).unwrap(),
+            [
+                "gh",
+                "pr",
+                "create",
+                "--title",
+                "Stack part 2",
+                "--body",
+                "<!-- waylode:stack -->\n<!-- /waylode:stack -->",
+                "--base",
+                "feat/b1",
+                "--head",
+                "feat/b2",
+                "--repo",
+                "acme/gitpulse"
+            ]
+        );
+        // Even with detached HEAD (head_branch = None), explicit head succeeds.
+        assert_eq!(
+            pr_action_argv(&acme(), &create_explicit, None).unwrap(),
+            pr_action_argv(&acme(), &create_explicit, Some("main")).unwrap()
+        );
+        // Explicit head is validated against ref rules and base equality.
+        assert!(pr_action_argv(&acme(), &create_on("-evil"), None).is_err());
+        assert!(pr_action_argv(&acme(), &create_on("feat/b1"), None).is_err());
+
+        let edit_base = PrAction::Edit {
+            number: 42,
+            title: None,
+            body: None,
+            expected_body: None,
+            base: Some("feat/b1".into()),
+        };
+        assert_eq!(
+            pr_action_argv(&acme(), &edit_base, None).unwrap(),
+            [
+                "gh",
+                "pr",
+                "edit",
+                "42",
+                "--base",
+                "feat/b1",
+                "--repo",
+                "acme/gitpulse"
+            ]
+        );
+
+        let edit_body = PrAction::Edit {
+            number: 42,
+            title: None,
+            body: Some("<!-- waylode:stack -->\nUpdated\n<!-- /waylode:stack -->".into()),
+            expected_body: Some("old".into()),
+            base: None,
+        };
+        assert_eq!(
+            pr_action_argv(&acme(), &edit_body, None).unwrap(),
+            [
+                "gh",
+                "pr",
+                "edit",
+                "42",
+                "--body",
+                "<!-- waylode:stack -->\nUpdated\n<!-- /waylode:stack -->",
+                "--repo",
+                "acme/gitpulse"
+            ]
+        );
+    }
+
+    #[test]
     fn pr_action_argv_renders_the_lifecycle_actions_exactly() {
         let edit = |title: Option<&str>, body: Option<&str>, base: Option<&str>| PrAction::Edit {
             number: 12,
@@ -8768,6 +10286,27 @@ mod tests {
                     "-- not a flag",
                 ],
             ),
+            (
+                PrAction::EnableAutoMerge {
+                    number: 12,
+                    method: PrMergeMethod::Squash,
+                    head_oid: "a".repeat(40),
+                    override_preflight: false,
+                    override_reason: None,
+                },
+                vec![
+                    "merge",
+                    "12",
+                    "--auto",
+                    "--squash",
+                    "--match-head-commit",
+                    "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+                ],
+            ),
+            (
+                PrAction::DisableAutoMerge { number: 12 },
+                vec!["merge", "12", "--disable-auto"],
+            ),
         ] {
             let mut wanted = vec!["gh", "pr"];
             wanted.extend(expected);
@@ -8799,12 +10338,142 @@ mod tests {
                 number: 0,
                 rebase: false,
             },
+            PrAction::DisableAutoMerge { number: 0 },
+            PrAction::EnableAutoMerge {
+                number: 0,
+                method: PrMergeMethod::Squash,
+                head_oid: "a".repeat(40),
+                override_preflight: false,
+                override_reason: None,
+            },
+            PrAction::EnableAutoMerge {
+                number: 12,
+                method: PrMergeMethod::Merge,
+                head_oid: String::new(),
+                override_preflight: false,
+                override_reason: None,
+            },
         ] {
             assert!(
                 pr_action_argv(&acme(), &refused, None).is_err(),
                 "{refused:?}"
             );
         }
+    }
+
+    /// GitHub refuses the whole query when it declares a variable nobody sends.
+    #[test]
+    fn the_branch_protection_query_declares_only_variables_that_are_sent() {
+        let query = build_pr_branch_protection_query(7);
+        let args = gh_graphql_args(&acme(), &query);
+        let declared = query.split_once('(').unwrap().1.split_once(')').unwrap().0;
+        for variable in declared.split(',') {
+            let name = variable.trim().trim_start_matches('$');
+            let name = name.split_once(':').unwrap().0;
+            assert!(
+                args.iter().any(|arg| arg.starts_with(&format!("{name}="))),
+                "${name} is declared and never sent: {args:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn parse_pr_branch_protection_graphql_parses_rules_and_degrades_gracefully() {
+        let full = serde_json::json!({
+            "data": {
+                "repository": {
+                    "pullRequest": {
+                        "latestReviews": {
+                            "nodes": [
+                                { "state": "APPROVED" },
+                                { "state": "COMMENTED" }
+                            ]
+                        },
+                        "reviewThreads": {
+                            "pageInfo": { "hasNextPage": false },
+                            "nodes": [
+                                { "isResolved": false },
+                                { "isResolved": true }
+                            ]
+                        },
+                        "baseRef": {
+                            "branchProtectionRule": {
+                                "requiredApprovingReviewCount": 2,
+                                "requiresCodeOwnerReviews": true,
+                                "requiresConversationResolution": true,
+                                "requiresStatusChecks": true,
+                                "requiredStatusCheckContexts": ["CI / test", "lint"]
+                            }
+                        }
+                    }
+                }
+            }
+        });
+        let parsed = parse_pr_branch_protection_graphql(
+            full.to_string().as_bytes(),
+            "REVIEW_REQUIRED",
+            "BLOCKED",
+        );
+        assert!(parsed.available);
+        assert_eq!(parsed.required_checks, vec!["CI / test", "lint"]);
+        assert_eq!(parsed.required_approving_review_count, Some(2));
+        assert_eq!(parsed.approving_review_count, 1);
+        assert_eq!(parsed.requires_code_owner_reviews, Some(true));
+        assert_eq!(parsed.code_owner_approval_satisfied, Some(false));
+        assert_eq!(parsed.requires_conversation_resolution, Some(true));
+        assert_eq!(parsed.unresolved_thread_count, 1);
+        assert!(!parsed.unresolved_threads_truncated);
+        assert!(parsed.fallback_notice.is_none());
+
+        // A pending required check also reads as BLOCKED: with the review decision
+        // approved, no code owner's approval is missing.
+        for (decision, satisfied) in [
+            ("APPROVED", true),
+            ("REVIEW_REQUIRED", false),
+            ("CHANGES_REQUESTED", false),
+            ("", false),
+        ] {
+            let summary = parse_pr_branch_protection_graphql(
+                full.to_string().as_bytes(),
+                decision,
+                "BLOCKED",
+            );
+            assert_eq!(
+                summary.code_owner_approval_satisfied,
+                Some(satisfied),
+                "{decision}"
+            );
+        }
+
+        // Permission error on branchProtectionRule preserves thread counts and sets fallback notice.
+        let partial = serde_json::json!({
+            "data": {
+                "repository": {
+                    "pullRequest": {
+                        "latestReviews": { "nodes": [] },
+                        "reviewThreads": {
+                            "pageInfo": { "hasNextPage": false },
+                            "nodes": [{ "isResolved": false }]
+                        },
+                        "baseRef": { "branchProtectionRule": null }
+                    }
+                }
+            },
+            "errors": [{ "type": "FORBIDDEN", "message": "Resource not accessible" }]
+        });
+        let degraded = parse_pr_branch_protection_graphql(
+            partial.to_string().as_bytes(),
+            "REVIEW_REQUIRED",
+            "BLOCKED",
+        );
+        assert!(!degraded.available);
+        assert_eq!(degraded.unresolved_thread_count, 1);
+        assert!(degraded.fallback_notice.is_some());
+
+        // Malformed payload degrades cleanly without panicking.
+        let bad = parse_pr_branch_protection_graphql(b"not-json", "", "BLOCKED");
+        assert!(!bad.available);
+        assert!(bad.fallback_notice.is_some());
     }
 
     #[test]
@@ -8852,6 +10521,10 @@ mod tests {
             draft: false,
             override_preflight: false,
             override_reason: None,
+            head: None,
+            reviewers: Vec::new(),
+            labels: Vec::new(),
+            assignees: Vec::new(),
         };
         assert!(pr_action_argv(&acme(), &create("t", "main"), None)
             .unwrap_err()
@@ -11745,14 +13418,15 @@ mod tests {
             let listed = summarize_checks(&Some(Value::Array(checks.clone())));
             let paged = rollup(serde_json::json!({
                 "state": "SUCCESS",
-                "contexts": { "pageInfo": { "hasNextPage": false }, "nodes": checks }
+                "contexts": { "pageInfo": { "hasNextPage": false }, "nodes": checks.clone() }
             }));
-            assert_eq!(paged, listed);
+            let counts = summarize_check_counts(&Some(Value::Array(checks)));
+            assert_eq!(paged, (listed, counts));
         }
 
         // No checks at all, and no head commit to ask about.
-        assert_eq!(rollup(Value::Null), "none");
-        assert_eq!(summarize_graphql_rollup(&None), summarize_checks(&None));
+        assert_eq!(rollup(Value::Null).0, "none");
+        assert_eq!(summarize_graphql_rollup(&None).0, summarize_checks(&None));
 
         // A failure past the first hundred checks is still a failure.
         assert_eq!(
@@ -11762,7 +13436,8 @@ mod tests {
                     "pageInfo": { "hasNextPage": true },
                     "nodes": [run("SUCCESS".into(), "COMPLETED")]
                 }
-            })),
+            }))
+            .0,
             "failure"
         );
     }
@@ -12299,6 +13974,7 @@ esac
 
 #[cfg(test)]
 mod non_ascii_tail_tests {
+    use super::tests::acme;
     use super::*;
     use proptest::prelude::*;
 
@@ -12789,6 +14465,182 @@ mod non_ascii_tail_tests {
         assert!(patch("caf\u{e9}.ts").ends_with("+quoted\n"));
         // A symlink replaced by a file is a deletion and an addition.
         assert!(patch("link").contains("-target\n") && patch("link").ends_with("+contents\n"));
+    }
+
+    #[test]
+    fn large_600kib_pr_fixture_preserves_trailing_file_past_whole_diff_cap() {
+        let mut raw = String::from(
+            "diff --git a/generated/bundle.js b/generated/bundle.js\n--- a/generated/bundle.js\n+++ b/generated/bundle.js\n@@ -0,0 +1,15000 @@\n",
+        );
+        while raw.len() < 600 * 1024 {
+            raw.push_str("+const generatedPayloadLine = '0123456789abcdef0123456789abcdef';\n");
+        }
+        raw.push_str(
+            "diff --git a/src/trailing_review.rs b/src/trailing_review.rs\n--- a/src/trailing_review.rs\n+++ b/src/trailing_review.rs\n@@ -1,2 +1,3 @@\n fn keep() {}\n+fn trailing_fix() -> bool { true }\n fn end() {}\n",
+        );
+
+        let whole = parse_pr_diff(404, &raw);
+        assert!(whole.truncated);
+        assert!(whole.total_bytes >= 600 * 1024);
+        assert!(!whole.patch.contains("trailing_review.rs"));
+
+        let trailing =
+            extract_pr_file_diff(404, &raw, "src/trailing_review.rs", MAX_PR_FILE_DIFF_BYTES);
+        assert!(trailing.found);
+        assert!(!trailing.truncated);
+        assert!(trailing
+            .patch
+            .contains("+fn trailing_fix() -> bool { true }"));
+    }
+
+    #[test]
+    fn pr_files_page_preserves_blob_sha_and_missing_patch_metadata() {
+        let raw = serde_json::to_vec(&serde_json::json!([
+            {
+                "sha": "e69de29bb2d1d6434b8b29ae775ad8c2e48c5391",
+                "filename": "src/lib.rs",
+                "status": "modified",
+                "additions": 12,
+                "deletions": 4,
+                "patch": "@@ -1 +1 @@\n-old\n+new"
+            },
+            {
+                "sha": "9f86d081884c7d659a2feaa0c55ad015a3bf4f1b",
+                "filename": "assets/generated.json",
+                "status": "added",
+                "additions": 8500,
+                "deletions": 0
+            }
+        ]))
+        .unwrap();
+        let page = parse_pr_files_page(55, 1, &raw).unwrap();
+        assert_eq!(page.files.len(), 2);
+        assert_eq!(
+            page.files[0].sha,
+            "e69de29bb2d1d6434b8b29ae775ad8c2e48c5391"
+        );
+        assert!(page.files[0].patch.is_some());
+        assert_eq!(
+            page.files[1].sha,
+            "9f86d081884c7d659a2feaa0c55ad015a3bf4f1b"
+        );
+        assert_eq!(page.files[1].patch, None);
+        assert_eq!(page.files[1].additions, 8500);
+    }
+
+    #[test]
+    fn pr_commits_and_compare_endpoints_and_parsers_work() {
+        let remote = GitHubRepoRef {
+            host: "github.com".into(),
+            owner: "acme".into(),
+            name: "waylode".into(),
+        };
+        assert_eq!(
+            pr_commits_endpoint(&remote, 42, 1),
+            "repos/acme/waylode/pulls/42/commits?per_page=100&page=1"
+        );
+        assert_eq!(
+            pr_compare_endpoint(&remote, "aaaa111", "bbbb222"),
+            "repos/acme/waylode/compare/aaaa111...bbbb222"
+        );
+
+        let commits_raw = serde_json::to_vec(&serde_json::json!([
+            {
+                "sha": "1111111222222233333334444444555555566666",
+                "commit": {
+                    "message": "feat: first commit\n\nbody line",
+                    "author": { "name": "Alice", "date": "2026-01-01T10:00:00Z" }
+                },
+                "author": { "login": "alice" },
+                "parents": [{ "sha": "0000000111111122222223333333444444455555" }]
+            }
+        ]))
+        .unwrap();
+        let report = parse_pr_commits(42, &commits_raw).unwrap();
+        assert_eq!(report.number, 42);
+        assert!(!report.truncated);
+        assert_eq!(report.commits.len(), 1);
+        assert_eq!(report.commits[0].short_sha, "1111111");
+        assert_eq!(report.commits[0].message_subject, "feat: first commit");
+        assert_eq!(report.commits[0].author_login, "alice");
+        assert_eq!(report.commits[0].parents.len(), 1);
+
+        let compare_raw = serde_json::to_vec(&serde_json::json!({
+            "total_commits": 2,
+            "ahead_by": 2,
+            "behind_by": 0,
+            "files": [
+                {
+                    "sha": "deadbeef1234",
+                    "filename": "src/auth.ts",
+                    "status": "modified",
+                    "additions": 3,
+                    "deletions": 1,
+                    "patch": "@@ -1 +1 @@\n-a\n+b"
+                }
+            ]
+        }))
+        .unwrap();
+        let cmp = parse_pr_compare("aaaa111", "bbbb222", &compare_raw).unwrap();
+        assert_eq!(cmp.total_commits, 2);
+        assert!(!cmp.truncated);
+        assert_eq!(cmp.files.len(), 1);
+        assert_eq!(cmp.files[0].sha, "deadbeef1234");
+    }
+
+    #[test]
+    fn pr_file_content_endpoint_decodes_base64_and_detects_binary() {
+        use base64::Engine;
+        let remote = GitHubRepoRef {
+            host: "github.com".into(),
+            owner: "acme".into(),
+            name: "waylode".into(),
+        };
+        assert_eq!(
+            pr_file_content_endpoint(&remote, "src/my file.ts", "abc1234").unwrap(),
+            "repos/acme/waylode/contents/src/my%20file.ts?ref=abc1234"
+        );
+        assert_eq!(
+            pr_git_blob_endpoint(&remote, "deadbeef1234").unwrap(),
+            "repos/acme/waylode/git/blobs/deadbeef1234"
+        );
+        assert!(pr_file_content_endpoint(&remote, "../etc/passwd", "main").is_err());
+        assert!(pr_git_blob_endpoint(&remote, "not-a-hex-sha!").is_err());
+
+        let text_b64 = base64::engine::general_purpose::STANDARD.encode("line 1\nline 2\n");
+        let text_raw = serde_json::to_vec(&serde_json::json!({
+            "sha": "deadbeef",
+            "size": 14,
+            "encoding": "base64",
+            "content": format!("{text_b64}\n")
+        }))
+        .unwrap();
+        let decoded = parse_pr_file_content("src/a.ts", "main", &text_raw).unwrap();
+        assert!(!decoded.is_binary);
+        assert!(!decoded.truncated);
+        assert_eq!(decoded.content, "line 1\nline 2\n");
+
+        let bin_b64 =
+            base64::engine::general_purpose::STANDARD.encode([0x89, b'P', b'N', b'G', 0x00, 0x01]);
+        let bin_raw = serde_json::to_vec(&serde_json::json!({
+            "sha": "cafebabe",
+            "size": 6,
+            "encoding": "base64",
+            "content": bin_b64
+        }))
+        .unwrap();
+        let binary = parse_pr_file_content("logo.png", "main", &bin_raw).unwrap();
+        assert!(binary.is_binary);
+        assert!(binary.content.is_empty());
+
+        let omitted = serde_json::to_vec(&serde_json::json!({
+            "sha": "cafebabe",
+            "size": 3_000_000,
+            "encoding": "none",
+            "content": ""
+        }))
+        .unwrap();
+        assert!(parse_pr_file_content("big.txt", "main", &omitted).is_err());
     }
 
     #[test]
@@ -13426,5 +15278,239 @@ mod non_ascii_tail_tests {
             Ok(serde_json::json!({ "id": 1 }))
         })
         .expect("publish");
+    }
+
+    #[test]
+    fn pr_action_argv_emits_custom_head_reviewers_labels_and_assignees() {
+        let words = |list: &[&str]| list.iter().map(|word| word.to_string()).collect();
+        let create_with =
+            |reviewers: &[&str], labels: &[&str], assignees: &[&str]| PrAction::Create {
+                title: "Upgrade PR composer".into(),
+                body: "Detailed body".into(),
+                base: "main".into(),
+                draft: false,
+                override_preflight: false,
+                override_reason: None,
+                head: Some("feat/composer".into()),
+                reviewers: words(reviewers),
+                labels: words(labels),
+                assignees: words(assignees),
+            };
+        let reviewers = ["octocat", "acme/platform"];
+        let labels = ["enhancement", "good first issue"];
+        let create = create_with(&reviewers, &labels, &["hubot"]);
+        let argv = pr_action_argv(&acme(), &create, Some("other-branch")).unwrap();
+        assert_eq!(
+            argv,
+            [
+                "gh",
+                "pr",
+                "create",
+                "--title",
+                "Upgrade PR composer",
+                "--body",
+                "Detailed body",
+                "--base",
+                "main",
+                "--head",
+                "feat/composer",
+                "--reviewer",
+                "octocat",
+                "--reviewer",
+                "acme/platform",
+                "--label",
+                "enhancement",
+                "--label",
+                "good first issue",
+                "--assignee",
+                "hubot",
+                "--repo",
+                "acme/gitpulse",
+            ]
+        );
+
+        // Reject flag-injection attempts in reviewers, labels, assignees, and head.
+        for bad in [
+            create_with(&["--admin"], &labels, &["hubot"]),
+            create_with(&reviewers, &["-flag"], &["hubot"]),
+            create_with(&reviewers, &labels, &["--evil"]),
+        ] {
+            assert!(pr_action_argv(&acme(), &bad, None).is_err());
+        }
+    }
+
+    #[test]
+    fn parse_pr_list_populates_diff_stats_author_labels_and_check_counts() {
+        let payload = serde_json::json!([
+            {
+                "number": 42,
+                "title": "Add inbox",
+                "state": "OPEN",
+                "headRefName": "feat/inbox",
+                "headRefOid": "abc123",
+                "baseRefName": "main",
+                "url": "https://github.com/acme/gitpulse/pull/42",
+                "isDraft": false,
+                "reviewDecision": "APPROVED",
+                "author": { "login": "ada" },
+                "additions": 120,
+                "deletions": 15,
+                "changedFiles": 4,
+                "labels": [{ "name": "ui" }, { "name": "priority:high" }],
+                "assignees": [{ "login": "grace" }],
+                "statusCheckRollup": [
+                    { "conclusion": "SUCCESS", "status": "COMPLETED" },
+                    { "conclusion": "SUCCESS", "status": "COMPLETED" },
+                    { "conclusion": "FAILURE", "status": "COMPLETED" },
+                    { "status": "IN_PROGRESS" }
+                ]
+            }
+        ]);
+        let (prs, truncated) = parse_pr_list(payload.to_string().as_bytes(), 10).unwrap();
+        assert!(!truncated);
+        assert_eq!(prs.len(), 1);
+        let pr = &prs[0];
+        assert_eq!(pr.additions, Some(120));
+        assert_eq!(pr.deletions, Some(15));
+        assert_eq!(pr.changed_files, Some(4));
+        assert_eq!(pr.author, "ada");
+        assert_eq!(pr.labels, vec!["ui", "priority:high"]);
+        assert_eq!(pr.checks_passed, 2);
+        assert_eq!(pr.checks_failed, 1);
+        assert_eq!(pr.checks_pending, 1);
+        assert_eq!(pr.checks_total, 4);
+        assert_eq!(pr.ci_status, "failure");
+    }
+
+    #[test]
+    fn parse_pr_search_results_maps_valid_rows_and_rejects_malformed() {
+        let payload = serde_json::json!([
+            {
+                "repository": { "nameWithOwner": "acme/web" },
+                "number": 108,
+                "title": "Fix\u{202E} navbar",
+                "state": "open",
+                "isDraft": true,
+                "author": { "login": "ada" },
+                "updatedAt": "2026-12-20T10:00:00Z",
+                "url": "https://github.com/acme/web/pull/108"
+            }
+        ]);
+        let rows = parse_pr_search_results(payload.to_string().as_bytes()).unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].repo_slug, "acme/web");
+        assert_eq!(rows[0].number, 108);
+        assert_eq!(rows[0].title, "Fix navbar");
+        assert_eq!(rows[0].state, "open");
+        assert!(rows[0].is_draft);
+        assert_eq!(rows[0].author, "ada");
+        assert_eq!(rows[0].updated_at, "2026-12-20T10:00:00Z");
+
+        // Malformed JSON and missing required fields must be rejected.
+        assert!(parse_pr_search_results(b"not-json").is_err());
+        assert!(parse_pr_search_results(
+            br#"[{"number":1,"title":"x","url":"https://x","repository":{"nameWithOwner":""}}]"#
+        )
+        .is_err());
+        assert!(parse_pr_search_results(
+            br#"[{"number":0,"title":"x","url":"https://x","repository":{"nameWithOwner":"a/b"}}]"#
+        )
+        .is_err());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn pr_templates_are_never_read_through_a_symlink() {
+        use std::os::unix::fs::symlink;
+        let outside = tempfile::tempdir().unwrap();
+        std::fs::write(outside.path().join("private.md"), "outside secret").unwrap();
+        let repo = crate::test_support::git_repo();
+        let root = repo.path();
+        std::fs::write(root.join(".env"), "TOKEN=inside secret").unwrap();
+        std::fs::create_dir_all(root.join(".github/PULL_REQUEST_TEMPLATE")).unwrap();
+        std::fs::create_dir(root.join("docs")).unwrap();
+        // A file outside the checkout, an untracked file inside it, and a list.
+        symlink(
+            outside.path().join("private.md"),
+            root.join(".github/pull_request_template.md"),
+        )
+        .unwrap();
+        symlink(
+            root.join(".env"),
+            root.join("docs/pull_request_template.md"),
+        )
+        .unwrap();
+        let folder = root.join(".github/PULL_REQUEST_TEMPLATE");
+        symlink(outside.path().join("private.md"), folder.join("linked.md")).unwrap();
+        std::fs::write(folder.join("bug_fix.md"), "## Bug").unwrap();
+        std::fs::write(folder.join("notes.txt"), "not a template").unwrap();
+
+        let found = list_pr_templates(&root.to_string_lossy()).unwrap();
+        assert_eq!(
+            found,
+            [PrTemplateInfo {
+                name: "bug fix".into(),
+                path: ".github/PULL_REQUEST_TEMPLATE/bug_fix.md".into(),
+                content: "## Bug".into(),
+            }]
+        );
+
+        // The folder itself a link out of the checkout.
+        std::fs::remove_dir_all(root.join(".github")).unwrap();
+        std::fs::create_dir(outside.path().join("PULL_REQUEST_TEMPLATE")).unwrap();
+        std::fs::write(
+            outside.path().join("PULL_REQUEST_TEMPLATE/a.md"),
+            "outside secret",
+        )
+        .unwrap();
+        symlink(outside.path(), root.join(".github")).unwrap();
+        assert_eq!(list_pr_templates(&root.to_string_lossy()).unwrap(), []);
+    }
+
+    #[test]
+    fn a_large_pr_template_is_read_up_to_the_cap() {
+        let repo = crate::test_support::git_repo();
+        std::fs::create_dir(repo.path().join(".github")).unwrap();
+        std::fs::write(
+            repo.path().join(".github/pull_request_template.md"),
+            "x".repeat(MAX_PR_TEMPLATE_BYTES + 10),
+        )
+        .unwrap();
+        let found = list_pr_templates(&repo.path().to_string_lossy()).unwrap();
+        assert_eq!(found.len(), 1);
+        assert_eq!(found[0].content.len(), MAX_PR_TEMPLATE_BYTES);
+    }
+
+    #[test]
+    fn a_chosen_head_is_named_as_github_finds_it() {
+        let repo = crate::test_support::git_repo();
+        let root = repo.path().to_string_lossy().to_string();
+        for (name, url) in [
+            ("origin", "https://github.com/me/app.git"),
+            ("upstream", "https://github.com/acme/app.git"),
+        ] {
+            crate::test_support::git_in(repo.path(), &["remote", "add", name, url]);
+        }
+        let parent = parse_github_remote_url("https://github.com/acme/app.git").unwrap();
+        let create = |head: Option<&str>| PrAction::Create {
+            title: "t".into(),
+            body: String::new(),
+            base: "main".into(),
+            draft: false,
+            override_preflight: false,
+            override_reason: None,
+            head: head.map(String::from),
+            reviewers: Vec::new(),
+            labels: Vec::new(),
+            assignees: Vec::new(),
+        };
+        let (named, branch) = resolve_create_head(&root, &parent, &create(Some("feat/b"))).unwrap();
+        assert_eq!(branch, "feat/b");
+        let argv = pr_action_argv(&parent, &named, None).unwrap();
+        let at = argv.iter().position(|word| word == "--head").unwrap();
+        assert_eq!(argv[at + 1], "me:feat/b", "the fork's owner is part of it");
+        // Only a branch of this checkout can be checked before it is sent.
+        assert!(resolve_create_head(&root, &parent, &create(Some("me:feat/b"))).is_err());
+        assert!(resolve_create_head(&root, &parent, &PrAction::Close { number: 1 }).is_err());
     }
 }

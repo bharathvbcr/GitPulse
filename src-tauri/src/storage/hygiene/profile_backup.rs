@@ -178,14 +178,19 @@ pub(super) const WARNING: &str = "Removes this pre-upgrade copy of the workbench
 /// character written as a visible `\u{..}` escape and the length capped, so a
 /// hostile path cannot put misleading text ahead of the warning.
 pub(super) fn dialog_name(path: &Path) -> String {
-    const MAX: usize = 120;
     let name = path
         .file_name()
         .map(|n| n.to_string_lossy().into_owned())
         .unwrap_or_default();
+    dialog_text(&name, 120)
+}
+
+/// `text` for a native dialog, escaped as [`dialog_name`] says and cut at `max`
+/// characters.
+pub(super) fn dialog_text(text: &str, max: usize) -> String {
     let mut shown = String::new();
-    for (index, c) in name.chars().enumerate() {
-        if index == MAX {
+    for (index, c) in text.chars().enumerate() {
+        if index == max {
             shown.push('…');
             break;
         }

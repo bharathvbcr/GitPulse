@@ -16,7 +16,9 @@ use std::path::{Path, PathBuf};
 /// What to do about protected paths under the folders a session may write.
 #[derive(Debug, Default, PartialEq, Eq)]
 pub(crate) struct GitGuard {
-    /// Folders above a protected path, outermost first. Each must stay where it is.
+    /// Folders above a protected path and below a writable one, outermost first. Each must stay
+    /// where it is, and so must that writable folder: bwrap holds it by its own mount, and the
+    /// macOS profile names it.
     pub pins: Vec<PathBuf>,
     /// Protected paths that exist, outermost first.
     pub read_only: Vec<PathBuf>,
@@ -40,8 +42,8 @@ pub(crate) enum StandIn {
 ///
 /// `commondir` holding `.` says the Git directory shares its own files, which is what its
 /// absence says, as long as [`check_layout`] agrees. An empty one is an error to git.
-fn stand_in(path: &Path, is_hooks_path: bool, is_git_path: bool) -> Option<StandIn> {
-    if is_hooks_path {
+fn stand_in(path: &Path, is_folder: bool, is_git_path: bool) -> Option<StandIn> {
+    if is_folder {
         return Some(StandIn::Folder);
     }
     if !is_git_path {
@@ -305,12 +307,13 @@ pub(crate) fn named_by_settings(checkout: &Path, writable: &[PathBuf]) -> Result
 }
 
 /// Plans the protection of `protected` against a session that may write inside `writable`.
-/// `git_paths` are the ones Waylode derived from the repository, and `hooks_paths` the folders
-/// `core.hooksPath` names; any other is the person's own setting.
+/// `git_paths` are the ones Waylode derived from the repository, and `folders` those that an
+/// empty folder can stand in for: what `core.hooksPath` names and Waylode's own records. Any
+/// other is the person's own setting.
 pub(crate) fn plan(
     protected: &[PathBuf],
     git_paths: &[PathBuf],
-    hooks_paths: &[PathBuf],
+    folders: &[PathBuf],
     writable: &[PathBuf],
 ) -> GitGuard {
     let writable: Vec<PathBuf> = writable
@@ -344,8 +347,7 @@ pub(crate) fn plan(
         if path.exists() {
             read_only.insert(path.clone());
         } else if inside(&path) {
-            let is_hooks_path = hooks_paths.contains(raw);
-            match stand_in(&path, is_hooks_path, git_paths.contains(raw)) {
+            match stand_in(&path, folders.contains(raw), git_paths.contains(raw)) {
                 Some(kind) if !absent.iter().any(|(known, _)| *known == path) => {
                     absent.push((path.clone(), kind));
                 }
@@ -761,7 +763,7 @@ mod tests {
         }
         assert!(
             !guard.pins.contains(&repo),
-            "a root is held by its own mount"
+            "bwrap holds a root by its own mount, and the macOS profile adds it"
         );
         assert!(guard.links.is_empty());
 
@@ -819,9 +821,12 @@ mod tests {
             "a folder that lacks only a HEAD is refused"
         );
         std::os::unix::fs::symlink("refs/heads/main", git.join("HEAD")).unwrap();
-        // Waylode itself does not take this for a repository, so it cannot ask git.
-        assert!(guard_for(&repo, writable).place_stand_ins().is_err());
         assert!(!git.join("commondir").exists());
+        // Git takes this for a repository, and so does Waylode: its files are held.
+        let mut guard = guard_for(&repo, writable);
+        guard.place_stand_ins().unwrap();
+        assert!(guard.read_only.contains(&git.join("commondir")));
+        git_in(&repo, &["symbolic-ref", "HEAD"]);
         std::fs::write(git.join("commondir"), "/elsewhere").unwrap();
         let paths = crate::isolation::policy::expand_protected_git_paths(&repo, None);
         assert!(check_commondirs(&paths).is_err());

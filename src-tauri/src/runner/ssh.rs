@@ -40,12 +40,20 @@ pub const CONTROL_DIR_NAME: &str = ".gitpulse-ssh";
 /// master never lingers (holding its port and a half-dead link) between them.
 const CONTROL_PERSIST_SECS: u32 = transport::DEFAULT_CONTROL_PERSIST_SECS;
 
+/// How long the connection of a sign-in tab outlives its last use, in seconds:
+/// the person answered its prompts, and is not asked again meanwhile.
+const SIGNIN_CONTROL_PERSIST_SECS: u32 = 600;
+
 /// `sun_path` is 104 bytes on macOS, NUL included.
 const MAX_SOCKET_PATH: usize = 103;
 /// `%C` expands to a 40-character hash.
 const CONTROL_HASH_LEN: usize = 40;
 /// While it binds, ssh names the socket `<path>.` plus 16 random characters.
 const SSH_TEMP_SUFFIX: usize = 17;
+
+/// How long the local sharing socket may take to answer [`is_shared`] and
+/// [`end_shared`].
+const CONTROL_CHECK_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// What a stderr tail in an error can hold.
 pub const MAX_STDERR_TAIL: usize = 4096;
@@ -245,6 +253,109 @@ pub fn stream_argv(env: &SshEnv, alias: &str, remote: &str) -> Result<Vec<String
     args.extend(keepalive_args());
     args.extend(["--".into(), alias.into(), remote.into()]);
     Ok(args)
+}
+
+/// [`stream_argv`] over the connection a sign-in left open, for a host that
+/// turned the stream's own login down. It joins that connection and never
+/// becomes one: ssh takes the first value given for an option.
+pub fn shared_stream_argv(
+    env: &SshEnv,
+    alias: &str,
+    remote: &str,
+) -> Result<Vec<String>, RunnerRefusal> {
+    let mut args = vec!["-o".to_string(), "ControlMaster=no".to_string()];
+    args.extend(batch_argv(env, alias, remote)?);
+    Ok(args)
+}
+
+/// How long the check of [`agent_stream_argv`] may take.
+const OWN_SIGNIN_TIMEOUT: Duration = Duration::from_secs(15);
+
+/// The argv of a chat agent's stream. It takes a connection of its own, which
+/// lives as long as the agent, unless the host lets nobody in without the person
+/// (a password, a passphrase, a second factor) and a sign-in tab left a
+/// connection open: then it runs over that one ([`shared_stream_argv`]).
+/// Only a refused sign-in chooses the shared one, so a host the machine can
+/// sign in to by itself never ties the agent to somebody else's connection.
+pub fn agent_stream_argv(
+    env: &SshEnv,
+    alias: &str,
+    remote: &str,
+) -> Result<Vec<String>, RunnerRefusal> {
+    let own = |remote: &str| stream_argv(env, alias, remote);
+    if is_shared(env, alias) {
+        let asked = run_confined(env, &own("true")?, None, OWN_SIGNIN_TIMEOUT, MAX_OUTPUT);
+        let refused = asked.is_ok_and(|capped| {
+            capped
+                .run
+                .check("Signing in")
+                .is_err_and(|refusal| refusal.code == Code::SshAuthFailed)
+        });
+        if refused {
+            return shared_stream_argv(env, alias, remote);
+        }
+    }
+    own(remote)
+}
+
+/// The sign-in tab: ssh may ask the person anything, the host key is checked as
+/// strictly as ever, and the connection stays for the batch calls to join.
+/// `true` rather than no command, so exit 0 means the login went through. The
+/// caller refuses an `env` with no `control_dir`: nothing would be kept.
+pub fn signin_argv(env: &SshEnv, alias: &str) -> Result<Vec<String>, RunnerRefusal> {
+    let mut args = transport::build_common_options(
+        env.config_file.as_deref(),
+        env.known_hosts_file.as_deref(),
+        env.control_dir.as_deref(),
+        SIGNIN_CONTROL_PERSIST_SECS,
+    )?;
+    args.extend(keepalive_args());
+    args.push("-t".into());
+    args.extend(["--".into(), alias.into(), "true".into()]);
+    Ok(args)
+}
+
+/// `ssh -O <request>` about the shared connection to `alias`: `check` asks
+/// whether it is open, `exit` closes it. Asks the local socket only.
+fn control_argv(env: &SshEnv, alias: &str, request: &str) -> Result<Vec<String>, RunnerRefusal> {
+    let mut args = common_options(env, true)?;
+    args.extend(["-O".into(), request.into()]);
+    args.extend(["--".into(), alias.into()]);
+    Ok(args)
+}
+
+/// Whether a shared connection to `alias` is open now. `false` when it could
+/// not be asked.
+pub fn is_shared(env: &SshEnv, alias: &str) -> bool {
+    env.control_dir.is_some() && control(env, alias, "check").is_ok_and(|run| run.status == 0)
+}
+
+fn control(env: &SshEnv, alias: &str, request: &str) -> Result<Run, RunnerRefusal> {
+    let argv = control_argv(env, alias, request)?;
+    run(env, &argv, None, CONTROL_CHECK_TIMEOUT, MAX_OUTPUT)
+}
+
+/// Closes the shared connection to `alias`, with everything that still uses it.
+/// `false` when none was open. One that could not be closed is an error, and so
+/// is not being able to ask.
+pub fn end_shared(env: &SshEnv, alias: &str) -> Result<bool, RunnerRefusal> {
+    if env.control_dir.is_none() {
+        return Ok(false);
+    }
+    let asked = control(env, alias, "exit")?;
+    if asked.status == 0 {
+        return Ok(true);
+    }
+    if control(env, alias, "check")?.status == 0 {
+        return Err(RunnerRefusal::new(
+            Code::RemoteFailed,
+            format!(
+                "The sign-in is still open: ssh did not close it. {}",
+                asked.stderr
+            ),
+        ));
+    }
+    Ok(false)
 }
 
 /// `ssh -G`: what the alias resolves to, without connecting.
@@ -501,9 +612,9 @@ pub fn classify_failure(stderr: &str) -> RunnerRefusal {
 
 /// The ssh `Command` for `argv`, with `GITPULSE_*` removed from its
 /// environment: the session capability token and the terminal id are the
-/// laptop's, and ssh has no use for them. Private: [`run`] is its one
-/// production caller, so every ssh child is bounded by `run_bounded_capped`
-/// (the reason `tests/spawn_seam.rs` lists this file).
+/// laptop's, and ssh has no use for them. Private: [`run`] and [`run_confined`]
+/// are its production callers, so every ssh child is bounded by
+/// `run_bounded_capped` (the reason `tests/spawn_seam.rs` lists this file).
 fn command(env: &SshEnv, argv: &[String]) -> Command {
     command_scrubbing(env, argv, std::env::vars_os().map(|(name, _)| name))
 }
@@ -529,6 +640,129 @@ fn command_scrubbing(
     cmd
 }
 
+/// The environment names an ssh child keeps; every other one is cleared
+/// before a chat thread starts ssh (spec 004 D7, [T-06]). ssh sends a local variable
+/// to the host when the person's config names it in `SendEnv`, and a list
+/// option cannot be cleared from the command line: `-o SendEnv=-*` removes
+/// only names already listed, and the config files, `Match` blocks for the
+/// command or session type, and a jump host's own block are read after it
+/// (checked with `ssh -G` on OpenSSH 10.5). With the environment cleared there
+/// is nothing secret left to send, wherever `SendEnv` was written.
+///
+/// Kept: what ssh and a `ProxyCommand` need to find programs and the agent
+/// (`PATH`, `HOME`, `USER`, `LOGNAME`, `SHELL`, `TMPDIR`, `SSH_AUTH_SOCK`) and the
+/// locale macOS sends by default. A `ProxyCommand` that needs another variable
+/// (an `AWS_PROFILE`, say) has to set it in the ssh config.
+pub const SSH_ENV_KEEP: [&str; 10] = [
+    "PATH",
+    "HOME",
+    "USER",
+    "LOGNAME",
+    "SHELL",
+    "TMPDIR",
+    "SSH_AUTH_SOCK",
+    "LANG",
+    "LC_ALL",
+    "LC_CTYPE",
+];
+
+/// What Windows' own `ssh.exe` needs besides [`SSH_ENV_KEEP`]: Winsock does
+/// not start without `SystemRoot`, the system `ssh_config` lives under
+/// `ProgramData`, the user's `.ssh` under `USERPROFILE`, and a `ProxyCommand`
+/// runs through `ComSpec`. None of them carries a secret.
+#[cfg(windows)]
+const PLATFORM_ENV_KEEP: &[&str] = &[
+    "SystemRoot",
+    "SystemDrive",
+    "windir",
+    "ComSpec",
+    "PATHEXT",
+    "TEMP",
+    "TMP",
+    "USERPROFILE",
+    "USERNAME",
+    "USERDOMAIN",
+    "HOMEDRIVE",
+    "HOMEPATH",
+    "APPDATA",
+    "LOCALAPPDATA",
+    "ProgramData",
+    "ProgramFiles",
+    // Set by `look_on_path_alone`; without it `ProxyCommand`'s `cmd.exe` looks
+    // for a program in the current folder first.
+    crate::engine::process::NOT_IN_CURRENT_FOLDER,
+];
+#[cfg(not(windows))]
+const PLATFORM_ENV_KEEP: &[&str] = &[];
+
+/// Every name an ssh child keeps on this platform.
+pub fn kept_env_names() -> impl Iterator<Item = &'static str> {
+    SSH_ENV_KEEP.iter().chain(PLATFORM_ENV_KEEP.iter()).copied()
+}
+
+/// Clears `command`'s environment down to [`kept_env_names`]. A value the
+/// command sets explicitly (the extended `PATH`) wins over the inherited one.
+/// Every ssh that carries a command for a chat thread calls this last, so nothing
+/// set before it survives: the batch calls through [`run_confined`], and the
+/// long-lived agents through `mavi::ssh_command` and the `confine_ssh_env` of
+/// [`crate::acp::AcpLaunchConfig`] and
+/// [`crate::remote::codex_app_server::CodexLaunchConfig`]. `ssh -O check`
+/// ([`is_shared`]) only asks a local socket and sends the host nothing.
+pub fn confine_env(command: &mut std::process::Command) {
+    let explicit: std::collections::HashMap<std::ffi::OsString, std::ffi::OsString> = command
+        .get_envs()
+        .filter_map(|(name, value)| value.map(|v| (name.to_os_string(), v.to_os_string())))
+        .collect();
+    command.env_clear();
+    for name in kept_env_names() {
+        let value = explicit
+            .get(std::ffi::OsStr::new(name))
+            .cloned()
+            .or_else(|| std::env::var_os(name));
+        if let Some(value) = value {
+            command.env(name, value);
+        }
+    }
+}
+
+/// What one bounded ssh call came back with, including whether stdout hit `stdout_cap`.
+#[derive(Debug)]
+pub struct CappedRun {
+    pub run: Run,
+    pub truncated: bool,
+}
+
+/// Runs ssh with `argv` for a chat thread, feeding `stdin` when there is some:
+/// its environment holds only what [`confine_env`] keeps, and stdout past
+/// `stdout_cap` is cut and said so (`truncated`) instead of failing. `PATH` is
+/// the one a GUI launch can see, so a `ProxyCommand` is found.
+pub fn run_confined(
+    env: &SshEnv,
+    argv: &[String],
+    stdin: Option<&[u8]>,
+    timeout: Duration,
+    stdout_cap: usize,
+) -> Result<CappedRun, RunnerRefusal> {
+    use crate::engine::process::Incomplete;
+    let mut cmd = command(env, argv);
+    let home = std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE"));
+    let path = std::env::var_os("PATH");
+    if let Some(path) =
+        crate::engine::process::extended_child_path(path.as_deref(), home.as_deref())
+    {
+        cmd.env("PATH", path);
+    }
+    crate::engine::process::look_on_path_alone(&mut cmd);
+    confine_env(&mut cmd);
+    let (run, incomplete) = run_command(env, cmd, stdin, timeout, stdout_cap)?;
+    let truncated = match incomplete {
+        None => false,
+        Some(Incomplete::OverCap(_)) => true,
+        Some(reason) => return Err(incomplete_refusal(&reason)),
+    };
+    Ok(CappedRun { run, truncated })
+}
+
 /// Runs ssh with `argv`, feeding `stdin` when there is some. `Err` only when
 /// ssh could not run or finished past the deadline; a command that ran and
 /// failed is an `Ok(Run)` whose [`Run::check`] says so.
@@ -539,6 +773,39 @@ pub fn run(
     timeout: Duration,
     stdout_cap: usize,
 ) -> Result<Run, RunnerRefusal> {
+    match run_command(env, command(env, argv), stdin, timeout, stdout_cap)? {
+        (run, None) => Ok(run),
+        (_, Some(reason)) => Err(incomplete_refusal(&reason)),
+    }
+}
+
+fn incomplete_refusal(reason: &crate::engine::process::Incomplete) -> RunnerRefusal {
+    RunnerRefusal::new(
+        Code::RemoteFailed,
+        format!(
+            "The runner's answer was refused: its output {}.",
+            reason.describe()
+        ),
+    )
+}
+
+/// How a refusal opens when ssh was started and ran past its deadline.
+const SSH_TIMED_OUT: &str = "ssh did not finish in time";
+
+/// Whether `refusal` says that ssh ran out of time, and not that it did not
+/// start or that its answer could not be used.
+pub(crate) fn timed_out(refusal: &RunnerRefusal) -> bool {
+    refusal.message.starts_with(SSH_TIMED_OUT)
+}
+
+/// What [`run`] and [`run_confined`] share: the bounds, and what ssh said.
+fn run_command(
+    env: &SshEnv,
+    cmd: Command,
+    stdin: Option<&[u8]>,
+    timeout: Duration,
+    stdout_cap: usize,
+) -> Result<(Run, Option<crate::engine::process::Incomplete>), RunnerRefusal> {
     // The bounded runner feeds a child at most this much stdin. Saying so here,
     // in its own words, keeps an oversized send from surfacing later as "ssh did
     // not finish" (and a wrong `runner_unreachable`) after other work was done.
@@ -559,27 +826,27 @@ pub fn run(
             "/usr/bin/ssh is not available here, so remote runners cannot be used.",
         ));
     }
-    let cmd = command(env, argv);
     let out = run_bounded_capped(cmd, "ssh", timeout, stdin, stdout_cap).map_err(|error| {
+        use crate::engine::process::RunError;
+        let what = match RunError::classify(error.message()) {
+            RunError::Timeout => SSH_TIMED_OUT,
+            RunError::SpawnNotFound | RunError::SpawnFailed => "ssh could not be started",
+            RunError::Deferred | RunError::SlotWaitTimeout => "ssh was not started",
+            RunError::Other => "ssh did not finish",
+        };
         RunnerRefusal::new(
             Code::RunnerUnreachable,
-            format!("ssh did not finish: {}", error.message()),
+            format!("{what}: {}", error.message()),
         )
     })?;
-    if let Some(reason) = out.incomplete {
-        return Err(RunnerRefusal::new(
-            Code::RemoteFailed,
-            format!(
-                "The runner's answer was refused: its output {}.",
-                reason.describe()
-            ),
-        ));
-    }
-    Ok(Run {
-        status: out.status_code,
-        stdout: out.stdout,
-        stderr: stderr_tail(&out.stderr),
-    })
+    Ok((
+        Run {
+            status: out.status_code,
+            stdout: out.stdout,
+            stderr: stderr_tail(&out.stderr),
+        },
+        out.incomplete,
+    ))
 }
 
 /// Runs a validated [`transport::via::TransportCommandSpec`] (such as
@@ -1063,6 +1330,10 @@ mod tests {
                 batch_argv(&e, "mini", "'true'").unwrap(),
                 tab_argv(&e, "mini", "'true'").unwrap(),
                 stream_argv(&e, "mini", "'true'").unwrap(),
+                shared_stream_argv(&e, "mini", "'true'").unwrap(),
+                signin_argv(&e, "mini").unwrap(),
+                control_argv(&e, "mini", "check").unwrap(),
+                control_argv(&e, "mini", "exit").unwrap(),
                 config_argv(&e, "mini").unwrap(),
             ];
             for argv in all {
@@ -1253,6 +1524,32 @@ mod tests {
         ));
     }
 
+    /// Real OpenSSH: the stream that takes a sign-in's connection never becomes
+    /// one itself, and the sign-in outlives its tab.
+    #[cfg(unix)]
+    #[test]
+    fn a_joined_stream_is_no_master_and_a_sign_in_is_kept() {
+        if !Path::new(SSH_PATH).exists() {
+            return;
+        }
+        let e = env(Some("/tmp/gp-ssh"), Some("/dev/null"));
+        let resolved = |argv: Vec<String>| {
+            let mut resolve = vec!["-G".to_string()];
+            resolve.extend(argv);
+            let out = command(&e, &resolve).output_locked().unwrap();
+            assert!(out.status.success(), "{out:?}");
+            String::from_utf8_lossy(&out.stdout).to_lowercase()
+        };
+        let stream = resolved(shared_stream_argv(&e, "mini", "'true'").unwrap());
+        assert!(stream.contains("controlmaster false"), "{stream}");
+        assert!(stream.contains("controlpath /tmp/gp-ssh/"), "{stream}");
+        assert!(stream.contains("batchmode yes"), "{stream}");
+        let signin = resolved(signin_argv(&e, "mini").unwrap());
+        assert!(signin.contains("controlmaster auto"), "{signin}");
+        assert!(signin.contains("controlpersist 600"), "{signin}");
+        assert!(signin.contains("batchmode no"), "{signin}");
+    }
+
     /// Real OpenSSH: neither the person's own sharing nor their `RemoteCommand`
     /// reaches a call.
     #[cfg(unix)]
@@ -1327,6 +1624,52 @@ mod tests {
         std::os::unix::fs::symlink(base.path(), &dir).unwrap();
         let refusal = control_dir_in(base.path()).unwrap_err();
         assert!(refusal.contains("not a plain directory"), "{refusal}");
+    }
+
+    /// An agent takes the connection a sign-in tab left open only where ssh gets
+    /// no connection of its own.
+    #[cfg(unix)]
+    #[test]
+    fn an_agent_takes_the_shared_connection_only_where_it_must() {
+        use std::os::unix::fs::PermissionsExt;
+        let tmp = tempfile::tempdir().unwrap();
+        let ssh = tmp.path().join("ssh");
+        let mut e = env(Some("/tmp/ctl"), None);
+        e.ssh = ssh.clone();
+        for (open, own, shared) in [
+            ("exit 0", "exit 0", false),
+            (
+                "exit 0",
+                "echo 'me@mini: Permission denied (keyboard-interactive).' >&2; exit 255",
+                true,
+            ),
+            // Down is not refused: its own attempt says so.
+            (
+                "exit 0",
+                "echo 'ssh: connect to host mini port 22: Connection refused' >&2; exit 255",
+                false,
+            ),
+            ("exit 1", "exit 255", false),
+        ] {
+            crate::procguard::with_inheritance_lock(|| {
+                std::fs::write(
+                    &ssh,
+                    format!("#!/bin/sh\ncase \" $* \" in *' -O '*) {open} ;; esac\n{own}\n"),
+                )?;
+                std::fs::set_permissions(&ssh, std::fs::Permissions::from_mode(0o755))
+            })
+            .unwrap();
+            let want = if shared {
+                shared_stream_argv(&e, "mini", "agent")
+            } else {
+                stream_argv(&e, "mini", "agent")
+            };
+            assert_eq!(
+                agent_stream_argv(&e, "mini", "agent").unwrap(),
+                want.unwrap(),
+                "{open} / {own}"
+            );
+        }
     }
 
     #[test]

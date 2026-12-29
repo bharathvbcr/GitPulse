@@ -197,7 +197,7 @@ rayon = "1.12"
 # Pinned to the version already resolved in Cargo.lock (the framework's own
 # `tokio` dependency), so declaring it adds no package: `rt-multi-thread` is
 # the runtime builder, `sync` the semaphore that bounds background commands.
-tokio = { version = "=1.53.3", features = ["rt-multi-thread", "sync", "time", "net", "io-util", "process", "macros", "signal"] }
+tokio = { version = "=1.55.0", features = ["rt-multi-thread", "sync", "time", "net", "io-util", "process", "macros", "signal"] }
 # Outbound TLS uses rustls with the `ring` provider and the OS root store (spec 004 T-26):
 # `rustls` and `rustls-native-certs` are direct so `crate::tls::client_config`
 # can pin the provider explicitly instead of relying on a process-default install.
@@ -306,6 +306,10 @@ markdev-vault = { path = "vendored/markdev-vault" }
 # The parser under `markdev-html`, at the version it already resolves. Called
 # directly only to find rules in Markdown that is not a file (`src/markdown`).
 pulldown-cmark = { version = "0.13", default-features = false, features = ["html", "simd"] }
+# LaTeX to MathML for "Typeset math in Markdown", off by default
+# (`src/markdown/math.rs`). The version `markdev-html` names for its `mathml`
+# feature, which stays off because it cannot be switched at run time.
+pulldown-latex = { version = "0.8", default-features = false }
 # Fallback syntax highlighting for 100+ languages beyond markdev-highlight's six
 # Tree-sitter grammars. Pure-Rust fancy-regex avoids C oniguruma build deps.
 syntect = { version = "5.2", default-features = false, features = ["default-syntaxes", "regex-fancy"] }
@@ -483,6 +487,10 @@ required-features = ["gui"]
 # exist only in the gui build.
 [[test]]
 name = "graph_placement"
+required-features = ["gui"]
+
+[[test]]
+name = "provenance_notes_sync_and_wrapper"
 required-features = ["gui"]
 
 [[test]]

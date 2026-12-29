@@ -1580,6 +1580,7 @@ fn assert_entry_points_refused_off_platform(w: &World, t: &Targets<'_>) {
         "reconnect",
         shown(w.service.reconnect(t.live, &Recorder::new())),
     );
+    check("end_signin", shown(w.service.end_signin(t.runner)));
     check("stop", shown(w.service.stop(t.live)));
     check("stop (pending)", shown(w.service.stop(t.pending)));
     check("bring_back", shown(w.service.bring_back(t.live)));
@@ -4840,6 +4841,184 @@ fn the_mac_sign_in_reaches_the_agent_and_nothing_else() {
     );
 }
 
+/// A chat thread gets the Mac's sign-in under the same approval, identity and
+/// Claude Code version as a runner session, and only for the host it names.
+#[cfg(unix)]
+#[test]
+fn a_chat_thread_gets_the_mac_sign_in_only_as_a_runner_session_does() {
+    let (w, runner, approval) = signed_in_world();
+    let ask = |id: Option<&str>, host: &str, account: Option<&str>| {
+        w.service.mavi_mac_signin_token(id, host, account)
+    };
+    let id = Some(runner.id.as_str());
+    let loads = || w.tokens.loads.load(Ordering::SeqCst);
+    assert!(ask(id, "mini", None).unwrap().is_none(), "off by default");
+    assert!(ask(id, "mini", Some("work")).is_err(), "picked, but off");
+    assert_eq!(loads(), 0, "the Keychain was not asked");
+
+    w.service
+        .approval_set_mac_signin(&approval, true, None)
+        .expect("turned on");
+    let token = ask(id, "mini", None).unwrap().expect("approved");
+    assert_eq!(token.expose(), FAKE_TOKEN);
+    assert!(ask(None, "mini", None).unwrap().is_some(), "by its alias");
+    let before = loads();
+    // Another machine than the approved one, and one that is not saved.
+    assert!(ask(id, "elsewhere", None).is_err());
+    assert!(ask(None, "elsewhere", None).unwrap().is_none());
+    assert!(ask(None, "elsewhere", Some("work")).is_err());
+    assert_eq!(loads(), before);
+
+    // A Claude Code that cannot keep the token from what the agent runs.
+    let path = w.root().join(registry::FILE_NAME);
+    let mut file = w.registry();
+    file.runners[0].tools.as_mut().unwrap().claude_version = Some("2.0.0".into());
+    registry::save(Some(&path), &file).unwrap();
+    let refused = ask(id, "mini", None).unwrap_err();
+    assert!(
+        refused.message().contains("it reports 2.0.0"),
+        "{}",
+        refused.message()
+    );
+
+    // The host's key is not the approved one any more.
+    let before = loads();
+    std::fs::write(
+        pinned_file(&w),
+        "mini ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIAnotherKeyThanTheApprovedOneXXXXXXXXXXXXXX\n",
+    )
+    .unwrap();
+    assert!(!matches!(ask(id, "mini", None), Ok(Some(_))));
+    assert_eq!(loads(), before, "the Keychain was not asked");
+}
+
+/// A thread on a saved runner's host uses its pinned host key, whether the runner
+/// was named or found by its alias, on connections of the runner's kind.
+#[cfg(unix)]
+#[test]
+fn runner_service_pins_host_key_and_resolves_ssh_env_for_mavi() {
+    let (w, runner) = pinned_world();
+    let id = Some(runner.id.clone());
+    let (mut by_id, found) = w
+        .service
+        .ssh_env_for_mavi(id.as_deref(), "mini")
+        .expect("by its id");
+    assert_eq!(found, id);
+    assert_eq!(by_id.ssh, w.root().join("ssh"));
+    assert_eq!(by_id.known_hosts_file, Some(pinned_file(&w)));
+    let (by_alias, found) = w
+        .service
+        .ssh_env_for_mavi(None, "mini")
+        .expect("by its alias");
+    assert_eq!(found, id);
+    assert_eq!(by_alias.known_hosts_file, by_id.known_hosts_file);
+    assert_eq!(by_alias.control_dir, by_id.control_dir);
+
+    by_id.control_dir = Some("/tmp/ctl".into());
+    for (argv, sharing) in [
+        (
+            super::ssh::batch_argv(&by_id, "mini", "true"),
+            "ControlMaster=auto",
+        ),
+        (
+            super::ssh::agent_stream_argv(&by_id, "mini", "true"),
+            "ControlPath=none",
+        ),
+    ] {
+        let argv = argv.unwrap();
+        for option in [sharing, "StrictHostKeyChecking=yes"] {
+            assert!(argv.iter().any(|a| a == option), "{option}: {argv:?}");
+        }
+        assert!(
+            argv.iter().any(|a| a.starts_with("UserKnownHostsFile=")),
+            "{argv:?}"
+        );
+    }
+}
+
+/// A thread runs through plain ssh, so a container runner, or another host than
+/// the runner's, is refused rather than reached around.
+#[cfg(unix)]
+#[test]
+fn a_chat_thread_never_reaches_the_machine_around_a_container() {
+    use super::provision::RunnerTransport;
+    let w = World::new();
+    let runner = w.add();
+    let id = Some(runner.id.as_str());
+    assert!(w.service.ssh_env_for_mavi(id, "mini").is_ok());
+    assert!(w.service.ssh_env_for_mavi(id, "elsewhere").is_err());
+    let (_, other) = w.service.ssh_env_for_mavi(None, "elsewhere").unwrap();
+    assert_eq!(other, None);
+
+    let path = w.root().join(registry::FILE_NAME);
+    let mut file = w.registry();
+    file.runners[0].transport = RunnerTransport::OciRemoteExec {
+        runtime: "podman".into(),
+        container: "c".repeat(64),
+        user: Some("waylode".into()),
+        workdir: Some("/home/waylode".into()),
+    };
+    let pin = |name: &str| Some(w.root().join(name).to_str().unwrap().to_owned());
+    file.runners[0].ssh = SshRef {
+        config: None,
+        config_file: pin("r.ssh_config"),
+        known_hosts_file: pin("r.known_hosts"),
+    };
+    registry::save(Some(&path), &file).unwrap();
+    for id in [id, None] {
+        let refused = w.service.ssh_env_for_mavi(id, "mini").unwrap_err();
+        assert!(refused.message.contains("container"), "{}", refused.message);
+    }
+    assert!(w.service.list().unwrap()[0].container);
+
+    // A list that cannot be read is not a list without this host.
+    std::fs::write(&path, "{").unwrap();
+    assert!(w.service.ssh_env_for_mavi(None, "mini").is_err());
+}
+
+/// A thread keeps the id of the runner it started with. Once that runner is
+/// removed, or removed and added again under a new id, the thread goes on by its
+/// host's alias, and the refusals of a runner found by its alias still hold.
+#[cfg(unix)]
+#[test]
+fn a_chat_thread_outlives_the_saved_runner_it_started_with() {
+    use super::provision::RunnerTransport;
+    let w = World::new();
+    let gone = Some("r-000000000000");
+    let runner = w.add();
+    assert_ne!(gone, Some(runner.id.as_str()));
+    let (_, found) = w.service.ssh_env_for_mavi(gone, "mini").expect("re-added");
+    assert_eq!(found.as_deref(), Some(runner.id.as_str()), "the new id");
+    let (_, found) = w.service.ssh_env_for_mavi(gone, "devbox").expect("removed");
+    assert_eq!(found, None, "a plain ssh host");
+    // Nor does it get a sign-in that only a saved runner has.
+    let ask = |account| w.service.mavi_mac_signin_token(gone, "devbox", account);
+    assert!(ask(None).unwrap().is_none());
+    assert!(ask(Some("work")).is_err());
+
+    // An id that is known still belongs to its own host only.
+    assert!(w
+        .service
+        .ssh_env_for_mavi(Some(&runner.id), "devbox")
+        .is_err());
+    let mut file = w.registry();
+    file.runners[0].transport = RunnerTransport::OciRemoteExec {
+        runtime: "podman".into(),
+        container: "c".repeat(64),
+        user: Some("waylode".into()),
+        workdir: Some("/home/waylode".into()),
+    };
+    let pin = |name: &str| Some(w.root().join(name).to_str().unwrap().to_owned());
+    file.runners[0].ssh = SshRef {
+        config: None,
+        config_file: pin("r.ssh_config"),
+        known_hosts_file: pin("r.known_hosts"),
+    };
+    registry::save(Some(&w.root().join(registry::FILE_NAME)), &file).unwrap();
+    let refused = w.service.ssh_env_for_mavi(gone, "mini").unwrap_err();
+    assert!(refused.message.contains("container"), "{}", refused.message);
+}
+
 #[cfg(unix)]
 #[test]
 fn turning_the_mac_sign_in_off_or_revoking_the_approval_sends_nothing() {
@@ -7252,6 +7431,8 @@ fn a_refused_login_says_which_agent_ssh_asked() {
         "authfail",
         "fake@mini.test: Permission denied (publickey).\n",
     );
+    // Asked whether to add it unchecked, and answered no: the refusal stands.
+    w.yes.store(false, Ordering::SeqCst);
     let error = w.service.add("mini", None, None).unwrap_err();
     assert_eq!(error.code(), Some(Code::SshAuthFailed));
     assert!(
@@ -7265,6 +7446,313 @@ fn a_refused_login_says_which_agent_ssh_asked() {
     let error = w.service.probe(&runner.id).unwrap_err();
     assert_eq!(error.code(), Some(Code::SshAuthFailed));
     assert!(error.message().contains("IdentityAgent none"));
+}
+
+// ---------------------------------------------------------------- sign-in
+
+/// A host that turns every login down until a person signed in to it.
+#[cfg(unix)]
+const LOGIN_REFUSED: &str = "fake@mini.test: Permission denied (keyboard-interactive).\n";
+
+/// A world whose calls share connections in `sockets`, through a `ssh` there
+/// that writes every argv to `argv` before it is the fake one.
+#[cfg(unix)]
+fn sharing_world(sockets: &TempDir) -> World {
+    let ssh = sockets.path().join("ssh");
+    let w = World::build_with(
+        ALL_ON,
+        true,
+        super::service::MAX_BUNDLE_BYTES,
+        Some(SshEnv {
+            ssh: ssh.clone(),
+            config_file: None,
+            known_hosts_file: None,
+            control_dir: Some(sockets.path().to_path_buf()),
+        }),
+    );
+    write_exec(
+        &ssh,
+        &format!(
+            "#!/bin/sh\nprintf '%s\\n' \"$*\" >> '{argv}'\nFAKE_RUNNERS='{root}/runners' exec '{root}/ssh' \"$@\"\n",
+            argv = sockets.path().join("argv").display(),
+            root = w.root().display(),
+        ),
+    );
+    w
+}
+
+/// The `ssh -O check` and terminal host stream calls [`sharing_world`] saw, in
+/// order, as `check`, `own` and `shared`.
+#[cfg(unix)]
+fn stream_calls(sockets: &TempDir) -> Vec<&'static str> {
+    std::fs::read_to_string(sockets.path().join("argv"))
+        .unwrap()
+        .lines()
+        .filter_map(|line| match line {
+            l if l.contains("-O check -- ") => Some("check"),
+            l if !l.contains("connect --dir") => None,
+            l if l.contains("ControlPath=none") => Some("own"),
+            l => {
+                assert!(l.starts_with("-o ControlMaster=no "), "{l}");
+                Some("shared")
+            }
+        })
+        .collect()
+}
+
+#[cfg(unix)]
+#[test]
+fn a_sign_in_tab_runs_ssh_with_prompts_and_keeps_its_connection() {
+    use super::service::TabTransport;
+    let sockets = TempDir::new().unwrap();
+    let w = sharing_world(&sockets);
+    w.host_key("mini", HOST_KEY);
+    let runner = w
+        .service
+        .add("mini", Some("Mac mini"), Some(HOST_KEY))
+        .unwrap();
+    let repo = laptop();
+    let (spawner, before) = (Recorder::new(), w.connections());
+    w.service
+        .interactive_signin(&runner.id, repo.path().to_str().unwrap(), &spawner)
+        .unwrap();
+    assert_eq!(w.connections(), before, "only the tab connects");
+    assert_eq!(spawner.count(), 1);
+    let tab = spawner.last();
+    assert_eq!(
+        (tab.program.as_str(), tab.launcher.as_str()),
+        ("/usr/bin/env", "shell")
+    );
+    assert!(matches!(tab.transport, TabTransport::SshPty));
+    let ssh = sockets.path().join("ssh");
+    let at = tab
+        .args
+        .iter()
+        .position(|a| Path::new(a) == ssh)
+        .expect("the tab runs the service's ssh");
+    let argv = &tab.args[at + 1..];
+    let has = |option: &str| argv.windows(2).any(|w| w[0] == "-o" && w[1] == option);
+    assert!(has("StrictHostKeyChecking=yes") && has("ForwardAgent=no"));
+    assert!(has("ControlMaster=auto") && has("ControlPersist=600"));
+    let pin = pinned_file(&w);
+    assert!(
+        argv.iter()
+            .any(|a| a.starts_with("UserKnownHostsFile=") && a.contains(pin.to_str().unwrap())),
+        "{argv:?}"
+    );
+    assert!(!argv.iter().any(|a| a.starts_with("BatchMode")), "{argv:?}");
+    assert!(argv.ends_with(&["-t".into(), "--".into(), "mini".into(), "true".into()]));
+    let crate::terminal::session_identity::Placement::Ssh {
+        runner_id,
+        runner_session_id,
+        ..
+    } = &tab.placement
+    else {
+        panic!("not on the host: {:?}", tab.placement);
+    };
+    assert_eq!(runner_id, &runner.id);
+    assert!(runner_session_id.is_none(), "it is no runner session");
+    assert!(w.registry().runners[0].sessions.is_empty());
+}
+
+#[cfg(unix)]
+#[test]
+fn a_sign_in_is_refused_where_it_would_help_nothing() {
+    use super::provision::RunnerTransport;
+    let w = World::new();
+    let runner = w.add();
+    let repo = laptop();
+    let repo = repo.path().to_str().unwrap();
+    let spawner = Recorder::new();
+    // No shared connection: the sign-in would be lost with the tab.
+    let error = w
+        .service
+        .interactive_signin(&runner.id, repo, &spawner)
+        .unwrap_err();
+    assert_eq!(error.code(), Some(Code::RunnerNotReady));
+    assert!(
+        error.message().contains("not used by the tests"),
+        "it says why sharing is off: {}",
+        error.message()
+    );
+
+    let sockets = TempDir::new().unwrap();
+    drop(w);
+    let w = sharing_world(&sockets);
+    let runner = w.add();
+    let path = w.root().join(registry::FILE_NAME);
+    let mut file = registry::load(Some(&path)).unwrap();
+    file.runners[0].transport = RunnerTransport::OciExec {
+        runtime: "podman".into(),
+        container: "c".repeat(64),
+        user: None,
+        workdir: None,
+    };
+    registry::save(Some(&path), &file).unwrap();
+    let error = w
+        .service
+        .interactive_signin(&runner.id, repo, &spawner)
+        .unwrap_err();
+    assert!(error.message().contains("container"), "{}", error.message());
+    assert_eq!(
+        code_of(
+            w.service
+                .interactive_signin("r-000000000000", repo, &spawner)
+        ),
+        Code::UnknownRunner
+    );
+    assert_eq!(spawner.count(), 0);
+}
+
+#[cfg(unix)]
+#[test]
+fn ending_a_sign_in_closes_its_connection_and_says_when_none_was_open() {
+    let sockets = TempDir::new().unwrap();
+    let w = sharing_world(&sockets);
+    let runner = w.add();
+    let master = w.root().join("runners/mini/master");
+    let before = w.connections();
+    assert!(!w.service.end_signin(&runner.id).unwrap(), "none is open");
+
+    w.machine_file("mini", "master", "");
+    assert!(w.service.end_signin(&runner.id).unwrap());
+    assert!(!master.exists(), "ssh was asked to close it");
+    assert!(!w.service.end_signin(&runner.id).unwrap());
+
+    // One that stays open is never reported as ended.
+    w.machine_file("mini", "master", "");
+    w.machine_file("mini", "stuck", "");
+    let error = w.service.end_signin(&runner.id).unwrap_err();
+    assert!(
+        error.message().contains("still open"),
+        "{}",
+        error.message()
+    );
+    assert!(master.exists());
+
+    assert_eq!(w.connections(), before, "nothing ran on the host");
+    assert_eq!(
+        code_of(w.service.end_signin("r-000000000000")),
+        Code::UnknownRunner
+    );
+    drop(w);
+
+    // Where nothing is shared there is nothing to end, and ssh is not asked.
+    let w = World::new();
+    let runner = w.add();
+    let calls = w.log().len();
+    assert!(!w.service.end_signin(&runner.id).unwrap());
+    assert_eq!(w.log().len(), calls);
+}
+
+#[cfg(unix)]
+#[test]
+fn a_host_that_turns_the_login_down_is_added_unchecked_only_on_a_yes() {
+    let w = World::new();
+    w.host_key("mini", HOST_KEY);
+    w.machine_file("mini", "authfail", LOGIN_REFUSED);
+    let runner = w
+        .service
+        .add("mini", Some("Mac mini"), Some(HOST_KEY))
+        .unwrap();
+    assert!(runner.last_probe.is_none());
+    let (title, message) = w.asked().last().cloned().unwrap();
+    assert_eq!(title, "Add it without a check?");
+    for needle in [
+        "Mac mini",
+        "(mini)",
+        "mini.test",
+        "couldn't check this host",
+        "Permission denied",
+        "UNGATED",
+    ] {
+        assert!(message.contains(needle), "{needle} missing in {message}");
+    }
+    assert!(!message.contains("passed"), "{message}");
+    let stored = &w.registry().runners[0];
+    assert!(stored.last_probe.is_none() && stored.tools.is_none());
+    assert_eq!(
+        std::fs::read_to_string(pinned_file(&w)).unwrap(),
+        format!("mini.test {HOST_KEY}\n"),
+        "the pin stays"
+    );
+    // Nothing starts on it until a check passes.
+    let repo = laptop();
+    let spawner = Recorder::new();
+    assert_eq!(
+        code_of(w.start(repo.path(), &runner, &spawner)),
+        Code::RunnerNotReady
+    );
+    let _ = std::fs::remove_file(w.root().join("runners/mini/authfail"));
+    assert!(w.service.probe(&runner.id).unwrap().ready);
+    drop(w);
+
+    // A no is today's refusal, and leaves nothing behind.
+    let w = World::new();
+    w.machine_file("mini", "authfail", LOGIN_REFUSED);
+    w.yes.store(false, Ordering::SeqCst);
+    assert_eq!(
+        code_of(w.service.add("mini", None, None)),
+        Code::SshAuthFailed
+    );
+    assert_eq!(w.asked().len(), 1);
+    assert!(w.registry().runners.is_empty() && pinned_files(&w).is_empty());
+    drop(w);
+
+    // Any other refusal ends the add with nothing asked.
+    let w = World::new();
+    w.machine_file(
+        "mini",
+        "authfail",
+        "ssh: connect to host mini.test port 22: Connection refused\n",
+    );
+    assert_eq!(
+        code_of(w.service.add("mini", None, None)),
+        Code::RunnerUnreachable
+    );
+    assert!(w.asked().is_empty());
+}
+
+/// The terminal host stream logs in by itself. When the host turns that down, it
+/// takes the connection a sign-in left open, once; with none open it does not try
+/// again.
+#[cfg(unix)]
+#[test]
+fn the_terminal_host_stream_joins_a_sign_in_only_after_its_own_login_failed() {
+    let sockets = TempDir::new().unwrap();
+    let w = sharing_world(&sockets);
+    setup_tmuxless_ptyd_machine(&w, "headless");
+    let runner = w.service.add("headless", None, None).unwrap();
+    let repo = laptop();
+    let spawner = PtydTabSpawner::new();
+    // The short calls share a connection; the stream's own login is refused.
+    w.machine_file("headless", "ownfail", LOGIN_REFUSED);
+    assert_eq!(
+        code_of(w.start(repo.path(), &runner, &spawner)),
+        Code::SshAuthFailed
+    );
+    let refused = stream_calls(&sockets);
+    assert_eq!(refused[..2], ["own", "check"]);
+    assert!(!refused.contains(&"shared"), "{refused:?}");
+
+    w.machine_file("headless", "master", "");
+    let sid = w.start(repo.path(), &runner, &spawner).unwrap();
+    assert_eq!(
+        stream_calls(&sockets)[refused.len()..],
+        ["own", "check", "shared"]
+    );
+    assert_eq!(w.service.stop(&sid).unwrap().result, "stopped");
+    drop(w);
+
+    // A login that works asks about no other connection.
+    let sockets = TempDir::new().unwrap();
+    let w = sharing_world(&sockets);
+    setup_tmuxless_ptyd_machine(&w, "headless");
+    let runner = w.service.add("headless", None, None).unwrap();
+    w.machine_file("headless", "master", "");
+    let sid = w.start(repo.path(), &runner, &spawner).unwrap();
+    assert_eq!(stream_calls(&sockets), ["own"]);
+    assert_eq!(w.service.stop(&sid).unwrap().result, "stopped");
 }
 
 #[test]

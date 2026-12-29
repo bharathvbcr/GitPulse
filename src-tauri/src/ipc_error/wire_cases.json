@@ -78,5 +78,9 @@
   {
     "kind": "pre_remove_hook_failed",
     "message": "The worktree was kept, because its pre_remove hook failed: worktree hook 'make down' exited with code 2"
+  },
+  {
+    "kind": "host_pressure",
+    "message": "Agent launch refused (agent_spawn): host memory pressure is critical"
   }
 ]

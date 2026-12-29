@@ -16,6 +16,7 @@
   import { copyText } from "../desktop/clipboard";
   import { openLinkFromNote } from "../files/openNoteFile";
   import type { KnownPullRequests } from "../github/pullRequestRefs";
+  import { interfaceStore } from "../stores/interfaceStore";
   import { formatError } from "../ui/formatError";
   import type { NoteFileHost } from "../files/pendingAnchor";
   import {
@@ -35,6 +36,7 @@
     class: className = "",
     onOpenFile = undefined,
     onToggleCheckbox = undefined,
+    plainCode = false,
   }: {
     html: string;
     /** Where the note lives; `null` for text that is not a file. */
@@ -50,6 +52,8 @@
     onOpenFile?: NoteFileHost;
     /** Opt-in handler for interactive GFM task checkboxes; omitted keeps checkboxes read-only. */
     onToggleCheckbox?: (event: MarkdownCheckboxToggleEvent) => void;
+    /** Draws code without colours whatever the setting says: a search needs a line's text in one piece. */
+    plainCode?: boolean;
   } = $props();
 
   let container: HTMLDivElement | undefined = $state();
@@ -123,6 +127,28 @@
     if (container && onToggleCheckbox) return enableTaskCheckboxes(container);
   });
 
+  const colored = $derived($interfaceStore.markdownCodeColors && !plainCode);
+  $effect(() => {
+    // The blocks are inserted plain; these are the ones in this document.
+    void prepared;
+    if (!container || !colored) return;
+    const root = container;
+    let stopped = false;
+    let undo: (() => void) | null = null;
+    void import("../files/markdownCodeColors").then(
+      ({ colourCodeBlocks }) => {
+        if (!stopped) undo = colourCodeBlocks(root);
+      },
+      () => {
+        // Without its chunk the code stays plain, as it is with the setting off.
+      },
+    );
+    return () => {
+      stopped = true;
+      undo?.();
+    };
+  });
+
   $effect(() => {
     const el = container;
     if (!el) return;
@@ -143,4 +169,4 @@
     <button type="button" class="gp-md-notice-dismiss" onclick={() => (notice = null)} aria-label="Dismiss">×</button>
   </div>
 {/if}
-<div bind:this={container} class="gp-markdown {className}">{@html prepared}</div>
+<div bind:this={container} class="gp-markdown {className}" data-code-colors={colored ? "" : undefined}>{@html prepared}</div>

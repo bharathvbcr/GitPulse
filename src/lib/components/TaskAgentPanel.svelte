@@ -207,7 +207,7 @@
     return copy.detail ? `${copy.headline} ${copy.detail}` : copy.headline;
   }
   /** What each row action was doing, as a bare verb and its object, for the failure line. */
-  const RUN_KIND_LABELS: Record<TaskRun["kind"], string> = { external_terminal: "Terminal", managed: "Managed", mavi: "Mavi" };
+  const RUN_KIND_LABELS: Record<TaskRun["kind"], string> = { external_terminal: "Terminal", managed: "Managed", mavi: "Manvi chat" };
   const ACTION_FAILURES: Record<string, readonly [verb: string, object: string]> = {
     "Opening terminal": ["open", "the terminal"],
     "Opening thread": ["open", "the thread"],
@@ -471,7 +471,7 @@
       const key = run.mavi_thread_key;
       const [{ showMaviThread }, { maviStore }] = await Promise.all([import("../mavi/navigate"), import("../mavi/store.svelte")]);
       if (!key || !maviStore.record(key)) {
-        say(run.id, "note", "That thread is no longer in Mavi's list. Its worktree and branch are still there.");
+        say(run.id, "note", "That thread is no longer in Manvi's list. Its worktree and branch are still there.");
         return;
       }
       await showMaviThread(key);
@@ -707,7 +707,7 @@
         <button class="gp-btn" data-variant="primary" data-size="sm" type="button" onclick={() => showTerminal(run)} disabled={!free}><SquareTerminal size={12} /> Show terminal</button>
       {/if}
       {#if run.kind === "mavi"}
-        <button class="gp-btn" data-variant="primary" data-size="sm" type="button" onclick={() => showInMavi(run)} disabled={!free} data-testid="agent-open-mavi">Open in Mavi</button>
+        <button class="gp-btn" data-variant="primary" data-size="sm" type="button" onclick={() => showInMavi(run)} disabled={!free} data-testid="agent-open-mavi">Open in Manvi</button>
       {/if}
       {#if view.waiting?.role === "attempt" && view.waiting.reason === "trust"}
         <button class="gp-btn" data-variant="primary" data-size="sm" type="button" onclick={() => trust(run)} disabled={!mayMutate} data-testid="agent-trust" title="Asks whether to trust this checkout's repository. The agent starts once you do.">Trust checkout…</button>
@@ -831,7 +831,7 @@
       <button class="gp-btn" data-variant="primary" data-size="md" type="button" onclick={() => void form?.launch()} disabled={!gate.ok || toMavi}>
         {launching ? "Preparing…" : preparePending ? "Try preparing again" : settings.kind === "managed" ? `Start managed ${PROVIDER_LABELS[settings.provider]}` : `Run in ${PROVIDER_LABELS[settings.provider]}`}
       </button>
-      <button class="gp-btn" data-variant="secondary" data-size="md" type="button" data-testid="task-agent-mavi" title={dirty ? "Save this task first: Mavi gets its saved revision." : MAVI_HINT} onclick={() => void sendToMavi()} disabled={disabled || dirty || launching || preparePending || toMavi}>{toMavi ? "Opening Mavi…" : "Send to Mavi"}</button>
+      <button class="gp-btn" data-variant="secondary" data-size="md" type="button" data-testid="task-agent-mavi" title={dirty ? "Save this task first: Manvi gets its saved revision." : MAVI_HINT} onclick={() => void sendToMavi()} disabled={disabled || dirty || launching || preparePending || toMavi}>{toMavi ? "Opening Manvi…" : "Send to Manvi"}</button>
       {#if !gate.ok && gate.reason}<span class="meta gate">{gate.reason}</span>{/if}
     </div>
     <p class="meta">The agent starts in the background and you stay on this task; it is listed above with a Show terminal button. An agent with the Waylode MCP server moves this task to Done — or to Review, saying what remains — when it finishes. Its process ending never does.</p>

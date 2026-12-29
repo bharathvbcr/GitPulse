@@ -59,7 +59,7 @@ describe("preflightForMerge", () => {
 
   it("is what the detail merges with: the head comes from the click, not from the live detail", () => {
     const source = readFileSync(new URL("./PullRequestDetail.svelte", import.meta.url), "utf8");
-    const merge = source.slice(source.indexOf("async function merge()"), source.indexOf("let activeTab ="));
+    const merge = source.slice(source.indexOf("async function merge("), source.indexOf("let activeTab ="));
     expect(merge).toContain("await preflightForMerge({");
     expect(merge).toContain("head_oid: target.headOid,");
     expect(merge).not.toContain("detail.head_oid,");

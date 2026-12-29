@@ -115,7 +115,7 @@ describe("rebinding is judged in one place", () => {
 
   it("the key handler's keymap ignores a stored override that would be refused", () => {
     const resolved = resolveKeymap(
-      { "zen.toggle": "A", "dock.toggle": "Escape", "surface.fleet": "⌘Q", "view.work": "⌘⇧W" },
+      { "zen.toggle": "A", "dock.toggle": "Escape", "surface.fleet": "⌘Q", "view.work": "⌘⇧E" },
       "macos",
     );
     const byId = Object.fromEntries(resolved.map((b) => [b.id, b]));
@@ -158,7 +158,7 @@ describe("only real keys can be bound", () => {
   });
 
   it("accepts the supported keys with a modifier", () => {
-    for (const chord of ["⌘J", "⌘7", "⌘F1", "⌘F24", "⌘ArrowUp", "Ctrl+ArrowLeft", "⌥Enter", "⌘Tab", "⌘Space", "⌥Backspace", "⌘Delete", "⌘Home", "⌘End", "⌘PageUp", "⌘PageDown", "⌘.", "⌥[", "⌥]", "⌘;", "⌘'", "⌘\\", "⌥-", "⌥="]) {
+    for (const chord of ["⌘J", "⌥7", "⌘F1", "⌘F24", "⌘ArrowUp", "Ctrl+ArrowLeft", "⌥Enter", "⌘Tab", "⌘Space", "⌥Backspace", "⌘Delete", "⌘Home", "⌘End", "⌘PageUp", "⌘PageDown", "⌘.", "⌥[", "⌥]", "⌘;", "⌘'", "⌘\\", "⌥-", "⌥="]) {
       const verdict = judge("zen.toggle", chord);
       expect(verdict.ok, chord).toBe(true);
     }

@@ -70,18 +70,23 @@ pub const ASSIST_TIMEOUT: Duration = Duration::from_secs(180);
 /// minute, which is Manvi's deadline for the request.
 pub const SCAN_START_TIMEOUT: Duration = Duration::from_secs(65);
 
+/// How long `work.review.pr` may take: several reviewers read the change one
+/// after the other, so it gets the longest wait any op may have.
+pub const PR_REVIEW_TIMEOUT: Duration = MAX_ADVERTISED_TIMEOUT;
+
 /// The built-in deadline for one profile-worker operation, used only when the
 /// sidecar's `hello` does not advertise one for it (see [`advertised_timeout`]).
 /// The one fallback table: a caller does
 /// not pick its own, so no op can be given less than its provider needs.
 pub(crate) fn op_deadline(op: &str) -> Duration {
     match op {
-        "work.runs.managed.prepare" => MANAGED_PREPARE_TIMEOUT,
-        "work.runs.managed.stop" => MANAGED_STOP_TIMEOUT,
+        "work.runs.managed.prepare" | OP_MAVI_START => MANAGED_PREPARE_TIMEOUT,
+        "work.runs.managed.stop" | OP_MAVI_STOP => MANAGED_STOP_TIMEOUT,
         "work.runs.managed.continue" => MANAGED_CONTINUE_TIMEOUT,
         "work.enhancements.refine" => REFINE_TIMEOUT,
         "work.assist.complete" => ASSIST_TIMEOUT,
         "work.scan.gaps" => SCAN_START_TIMEOUT,
+        "work.review.pr" => PR_REVIEW_TIMEOUT,
         _ => DEFAULT_CALL_TIMEOUT,
     }
 }
@@ -278,6 +283,9 @@ struct HostedPeer {
     /// connection's and holds runs, so it cannot be replaced yet: what to tell
     /// a caller whose call depends on the model.
     model_pending: Mutex<Option<String>>,
+    /// Set with `model_pending` when a check has to wait as well: not between
+    /// two servers that both go to Claude.
+    check_waits: std::sync::atomic::AtomicBool,
     /// Which connection this is, so a late end of an older one cannot undo the
     /// observation a newer one made (see [`hosted::observe_detached`]).
     conn_id: u64,
@@ -755,10 +763,14 @@ impl Sidecar {
     /// The longest a managed op may legitimately take on this child: its own
     /// advertised deadline or, without one, the table's. A child that has been
     /// quiet for longer than this has outlasted every call it could be busy
-    /// with.
+    /// with. Mavi threads count only on a child that serves them.
     fn longest_managed_deadline(&self) -> Duration {
+        let mavi = [OP_MAVI_START, OP_MAVI_STOP]
+            .into_iter()
+            .filter(|op| serves(&self.hello, op));
         MANAGED_OPS
-            .iter()
+            .into_iter()
+            .chain(mavi)
             .map(|op| advertised_timeout(&self.hello, op).unwrap_or_else(|| op_deadline(op)))
             .max()
             .unwrap_or(DEFAULT_CALL_TIMEOUT)
@@ -786,6 +798,40 @@ impl Sidecar {
                 hosted.remove(run);
             }
             _ => {}
+        }
+    }
+
+    /// [`Self::note_managed`] for a Mavi thread, kept as [`mavi_key`]. An
+    /// answered poll can also say that it is over.
+    fn note_mavi(
+        &self,
+        op: &str,
+        params: Option<&Value>,
+        outcome: Option<&Result<Value, HarnessError>>,
+    ) {
+        if !op.starts_with("work.mavi.") {
+            return;
+        }
+        let Some(session) = params
+            .and_then(|p| p.get("session_id"))
+            .and_then(Value::as_str)
+        else {
+            return;
+        };
+        let says =
+            |answer: &Value, field: &str| answer.get(field).and_then(Value::as_bool) == Some(true);
+        let over = match (op, outcome) {
+            (OP_MAVI_START, None) => {
+                relock(&self.hosted).insert(mavi_key(session));
+                return;
+            }
+            (OP_MAVI_START | OP_MAVI_STOP, Some(Err(HarnessError::Refused(_)))) => true,
+            (OP_MAVI_STOP, Some(Ok(answer))) => says(answer, "ok"),
+            (OP_MAVI_POLL, Some(Ok(answer))) => says(answer, "ended"),
+            _ => false,
+        };
+        if over {
+            relock(&self.hosted).remove(&mavi_key(session));
         }
     }
 
@@ -873,10 +919,12 @@ impl Sidecar {
             id: id.clone(),
         };
         self.note_managed(op, params.as_ref(), None);
+        self.note_mavi(op, params.as_ref(), None);
         let outcome = self
             .write_request_line(&line, op)
             .and_then(|()| self.await_answer(op, &id, timeout));
         self.note_managed(op, params.as_ref(), Some(&outcome));
+        self.note_mavi(op, params.as_ref(), Some(&outcome));
         if matches!(&outcome, Ok(_) | Err(HarnessError::Refused(_))) {
             self.note_answered();
         }
@@ -2019,7 +2067,11 @@ fn sidecar_command(
                 .env("MANVI_LLM_PROVIDER_DEFAULT", "local")
                 .env("MANVI_MODEL", model)
                 .env("MANVI_LLM_LOCAL_BASE_URL", base_url)
-                .env_remove("MANVI_LLM_LOCAL_MODEL");
+                .env_remove("MANVI_LLM_LOCAL_MODEL")
+                // A tier that names a provider applies on a local session too,
+                // and so would a check's critic. Empty means the main model.
+                .env("MANVI_LLM_TIER_ADVISOR", "")
+                .env("MANVI_LLM_TIER_ADVISOR_FALLBACK", "");
         }
         Some(ModelSelection::Claude { model }) => {
             // No credential is set here: a saved key is attached after, over a
@@ -2043,16 +2095,151 @@ fn sidecar_command(
     command
 }
 
-/// The `manvi serve` command with its credential attached: the one owner of
-/// "build it, then give it the key on a descriptor", shared by the stdio child
-/// and the hosted server so neither can carry the key another way.
+const MANVI_BUDGET_DAILY_ENV: &str = "MANVI_BUDGET_DAILY_USD";
+const MANVI_BUDGET_RUN_ENV: &str = "MANVI_BUDGET_RUN_USD";
+const MANVI_BUDGET_LEDGER_ENV: &str = "MANVI_BUDGET_LEDGER";
+/// The name an older Manvi reads its daily limit from. Never removed: that
+/// would lift a limit the person set in their shell.
+const MANVI_LEGACY_DAILY_ENV: &str = "MANVI_ANTHROPIC_BUDGET_USD";
+const MANVI_BUDGET_LEDGER_FILE: &str = "manvi-budget.json";
+
+/// The person's spend caps as Manvi is given them for its own Claude calls.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct ManviCaps {
+    daily: Option<String>,
+    run: Option<String>,
+    /// Where Manvi keeps its own count: amounts only.
+    ledger: PathBuf,
+}
+
+#[cfg(unix)]
+impl ManviCaps {
+    /// Told apart in a hosted server's fingerprint, so a server started with
+    /// other caps is replaced once it holds no run.
+    fn label(&self) -> String {
+        format!(
+            "|caps={}/{}",
+            self.daily.as_deref().unwrap_or("-"),
+            self.run.as_deref().unwrap_or("-")
+        )
+    }
+}
+
+/// The saved caps, when the person turned on stopping agents at them.
+/// Settings that cannot be read give Manvi nothing: the person may never have
+/// turned it on, and the settings card shows the problem.
+pub(crate) fn saved_manvi_caps() -> Option<ManviCaps> {
+    manvi_caps_in(crate::insights::spend::effective_config_dir().as_deref())
+}
+
+fn manvi_caps_in(config_dir: Option<&Path>) -> Option<ManviCaps> {
+    let caps = match crate::insights::spend::load_enforcement_in_dir(config_dir) {
+        Ok(caps) => caps?,
+        Err(why) => {
+            log::warn!(target: "harness", "Manvi is started without the spend caps: {why}");
+            return None;
+        }
+    };
+    let daily = caps.daily_cap_usd.and_then(format_budget_usd);
+    let run = caps.session_cap_usd.and_then(format_budget_usd);
+    if daily.is_none() && run.is_none() {
+        return None;
+    }
+    Some(ManviCaps {
+        daily,
+        run,
+        ledger: config_dir?.join(MANVI_BUDGET_LEDGER_FILE),
+    })
+}
+
+/// The caps for a `manvi serve` started with `selection`: only a Claude one
+/// spends the person's money through Manvi itself.
+fn resolve_manvi_caps(selection: Option<&ModelSelection>) -> Option<ManviCaps> {
+    match selection {
+        Some(ModelSelection::Claude { .. }) => saved_manvi_caps(),
+        _ => None,
+    }
+}
+
+/// `usd` as a plain decimal, never in scientific notation.
+fn format_budget_usd(usd: f64) -> Option<String> {
+    const NANO_PER_USD: u64 = 1_000_000_000;
+    if !usd.is_finite() || usd <= 0.0 || usd > 1_000_000.0 {
+        return None;
+    }
+    let nano = (usd * NANO_PER_USD as f64).round() as u64;
+    if nano == 0 {
+        return None;
+    }
+    let (whole, frac) = (nano / NANO_PER_USD, nano % NANO_PER_USD);
+    if frac == 0 {
+        return Some(whole.to_string());
+    }
+    let digits = format!("{frac:09}");
+    Some(format!("{whole}.{}", digits.trim_end_matches('0')))
+}
+
+/// The value `command` already carries under `name`, when it is not empty.
+fn carried(command: &Command, name: &str) -> Option<std::ffi::OsString> {
+    command
+        .get_envs()
+        .find(|(key, _)| *key == std::ffi::OsStr::new(name))
+        .and_then(|(_, value)| value)
+        .filter(|value| !value.is_empty())
+        .map(std::ffi::OsStr::to_owned)
+}
+
+/// Gives `command` the caps. A lower limit the person's shell already set
+/// stays, whichever name it came under, and so does a ledger they named:
+/// another one would start their count again. The legacy names are left as
+/// they are.
+fn apply_manvi_caps(command: &mut Command, caps: &ManviCaps) {
+    let lowest = |command: &Command, cap: &str, names: &[&str]| {
+        let mut lowest = (cap.parse::<f64>().unwrap_or(f64::MAX), cap.to_string());
+        for name in names {
+            let Some(value) = carried(command, name).and_then(|v| v.into_string().ok()) else {
+                continue;
+            };
+            let value = value.trim();
+            if let Ok(usd) = value.parse::<f64>() {
+                if usd.is_finite() && usd >= 0.0 && usd < lowest.0 {
+                    lowest = (usd, value.to_string());
+                }
+            }
+        }
+        lowest.1
+    };
+    if let Some(cap) = &caps.daily {
+        let cap = lowest(
+            command,
+            cap,
+            &[MANVI_BUDGET_DAILY_ENV, MANVI_LEGACY_DAILY_ENV],
+        );
+        command.env(MANVI_BUDGET_DAILY_ENV, cap);
+    }
+    if let Some(cap) = &caps.run {
+        let cap = lowest(command, cap, &[MANVI_BUDGET_RUN_ENV]);
+        command.env(MANVI_BUDGET_RUN_ENV, cap);
+    }
+    if carried(command, MANVI_BUDGET_LEDGER_ENV).is_none() {
+        command.env(MANVI_BUDGET_LEDGER_ENV, &caps.ledger);
+    }
+}
+
+/// The `manvi serve` command with its credential and spend caps attached: the
+/// one owner of "build it, then give it the key on a descriptor", shared by the
+/// stdio child and the hosted server so neither can carry the key another way.
 fn serve_command(
     binary: &str,
     dir: &Path,
     selection: Option<&ModelSelection>,
     claude: Option<&ClaudeCredential>,
+    caps: Option<&ManviCaps>,
 ) -> Result<Command, HarnessError> {
     let mut command = sidecar_command(binary, dir, selection, claude);
+    if let Some(caps) = caps {
+        apply_manvi_caps(&mut command, caps);
+    }
     attach_claude_key(&mut command, claude)?;
     Ok(command)
 }
@@ -2098,7 +2285,9 @@ fn spawn_with_profile(
     sweep_stale_scratch_once();
     let dir = scratch_dir()?;
     let scratch = ScratchDir::new(dir.clone());
-    let mut command = match serve_command(&binary, &dir, selection, claude.as_ref()) {
+    let caps = resolve_manvi_caps(selection);
+    let served = serve_command(&binary, &dir, selection, claude.as_ref(), caps.as_ref());
+    let mut command = match served {
         Ok(command) => command,
         Err(e) => {
             scratch.remove();
@@ -2318,10 +2507,11 @@ const HOSTED_OPS: [&str; 2] = [OP_SERVE_STATUS, OP_SERVE_STOP_ALL];
 
 /// Ops whose answer depends on the model the server was started with.
 #[cfg(unix)]
-const MODEL_BOUND_OPS: [&str; 3] = [
+const MODEL_BOUND_OPS: [&str; 4] = [
     "work.enhancements.generate",
     "work.enhancements.refine",
     "work.assist.complete",
+    "work.review.pr",
 ];
 
 /// How the profile worker came to ask for a hosted server.
@@ -2379,6 +2569,7 @@ fn socket_sidecar(
             log: paths.log.clone(),
             identity: OnceLock::new(),
             model_pending: Mutex::new(None),
+            check_waits: std::sync::atomic::AtomicBool::new(false),
             conn_id: hosted::next_conn_id(),
         }),
         inbox: Inbox::new(rx),
@@ -2395,6 +2586,32 @@ fn socket_sidecar(
         scratch: None,
         stall: Mutex::new(Stall::default()),
     })
+}
+
+/// What tells one hosted server's start from another's. Without caps it is what
+/// it was before there were any, so nobody's server is replaced over them.
+#[cfg(unix)]
+fn hosted_fingerprint(
+    selection: Option<&ModelSelection>,
+    credential: impl FnOnce() -> String,
+    caps: Option<&ManviCaps>,
+) -> String {
+    let mut wanted = hosted::fingerprint(selection);
+    if matches!(selection, Some(ModelSelection::Claude { .. })) {
+        wanted.push('|');
+        wanted.push_str(&credential());
+    }
+    if let Some(caps) = caps {
+        wanted.push_str(&caps.label());
+    }
+    wanted
+}
+
+/// Whether a hosted server recorded so sends to Claude: started for a Claude
+/// model, or without one while Manvi's saved choice was cloud.
+#[cfg(unix)]
+fn goes_to_claude(fingerprint: &str) -> bool {
+    fingerprint.starts_with("claude|") || fingerprint.starts_with("default|use=cloud|")
 }
 
 /// Connects to the hosted server (starting one in [`HostMode::Start`] when none
@@ -2415,14 +2632,14 @@ fn spawn_hosted(
     // with, so one still holding the in-app key (or another account) is
     // replaced rather than reused once the registry names a different one.
     // Keeps the `claude|` prefix `attach` reads to know the server holds a key.
-    let wanted = match selection {
-        Some(ModelSelection::Claude { .. }) => format!(
-            "{}|{}",
-            hosted::fingerprint(selection),
-            super::anthropic_account::credential_label(&super::anthropic_account::detect())
-        ),
-        _ => hosted::fingerprint(selection),
-    };
+    // The caps are read once, so the server is recorded with the ones it got.
+    let caps = resolve_manvi_caps(selection);
+    let wanted = hosted_fingerprint(
+        selection,
+        || super::anthropic_account::credential_label(&super::anthropic_account::detect()),
+        caps.as_ref(),
+    );
+    let wanted = plan.tell_apart(selection, wanted);
     let binary = resolve_binary();
     // Twice: the second pass starts the server that replaced one which held
     // nothing and was out of date.
@@ -2459,9 +2676,14 @@ fn spawn_hosted(
                     _ => None,
                 };
                 let store = crate::tool_install::components::verified_store_binary();
-                let mut command =
-                    serve_command(&binary, &plan.paths.dir, selection, claude.as_ref())
-                        .map_err(|e| HostedFailure::Fallback(e.message()))?;
+                let mut command = serve_command(
+                    &binary,
+                    &plan.paths.dir,
+                    selection,
+                    claude.as_ref(),
+                    caps.as_ref(),
+                )
+                .map_err(|e| HostedFailure::Fallback(e.message()))?;
                 attach_workbench(&mut command, &plan.paths.dir, profile, store.as_deref());
                 command
                     .arg("--listen")
@@ -2691,8 +2913,22 @@ fn attach(
                 };
             }
             hosted::Reuse::KeepForRuns(runs) => {
+                let without_caps = |s: &str| s.split("|caps=").next().unwrap_or(s).to_string();
+                let (kept, waits) = if record.selection != wanted
+                    && without_caps(&record.selection) == without_caps(wanted)
+                {
+                    ("spend caps", "the caps you saved apply")
+                } else {
+                    ("model", "the model you selected applies")
+                };
+                peer.check_waits.store(
+                    record.key_changed
+                        || (record.selection != wanted
+                            && !(goes_to_claude(&record.selection) && goes_to_claude(wanted))),
+                    std::sync::atomic::Ordering::Release,
+                );
                 *relock(&peer.model_pending) = Some(format!(
-                    "The agent runtime is keeping {runs} managed run{} going with the model it started with; the model you selected applies once {} ended.",
+                    "The agent runtime is keeping {runs} managed run{} going with the {kept} it started with; {waits} once {} ended.",
                     if runs == 1 { "" } else { "s" },
                     if runs == 1 { "it has" } else { "they have" },
                 ));
@@ -2820,6 +3056,11 @@ impl Sidecar {
     fn model_pending(&self) -> Option<String> {
         self.hosted_peer()
             .and_then(|peer| relock(&peer.model_pending).clone())
+    }
+
+    fn check_waits(&self) -> bool {
+        self.hosted_peer()
+            .is_some_and(|peer| peer.check_waits.load(std::sync::atomic::Ordering::Acquire))
     }
 
     /// How many jobs the hosted server holds now.
@@ -3225,6 +3466,11 @@ pub fn call(op: &str, params: Option<Value>, timeout: Duration) -> Result<Value,
     call_in_slot(slot(), op, params, Budget::Fixed(timeout), None)
 }
 
+/// How a Mavi thread is named among what a child hosts, apart from every run id.
+fn mavi_key(session: &str) -> String {
+    format!("mavi:{session}")
+}
+
 /// What to tell a person when the running Manvi does not advertise `op`: the
 /// feature the op belongs to, so a missing `work.tasks.suggest` does not read
 /// as a task-enhancement problem.
@@ -3239,6 +3485,8 @@ fn missing_op_message(op: &str) -> String {
         }
         "work.runs.managed.continue" => "follow-ups to a managed run",
         "work.assist.complete" => "GitPulse's AI features through Manvi",
+        "work.review.pr" => "pull request reviews",
+        op if op.starts_with("work.mavi.") => "Manvi-run chat threads",
         _ => "task enhancements",
     };
     format!("This Manvi binary does not advertise {op}. Update Manvi to use {feature}.")
@@ -3279,7 +3527,9 @@ fn call_in_slot(
         // them rather than quietly running on the wrong one; once they have
         // ended, the server is replaced here and the call goes on.
         #[cfg(unix)]
-        if MODEL_BOUND_OPS.contains(&op) {
+        // A check waits too: it is not for a server that may send somewhere
+        // else than the choice it was picked by.
+        if MODEL_BOUND_OPS.contains(&op) || (op == "work.verify.task" && sidecar.check_waits()) {
             if let Some(why) = sidecar.model_pending() {
                 if sidecar.hosted_job_count()? == 0 {
                     guard.drop_sidecar().notify();
@@ -3400,6 +3650,9 @@ fn record_fault(
 /// harness. Older Manvi binaries can refuse this optional session independently.
 pub(crate) struct ProfileConnection {
     slot: Mutex<Slot>,
+    /// What Manvi's choice read as when this worker was made, for one that
+    /// names no model.
+    default_use: Option<String>,
     closing: std::sync::atomic::AtomicBool,
 }
 
@@ -3438,7 +3691,17 @@ impl ProfileConnection {
                 runs_lost: None,
             }),
             closing: std::sync::atomic::AtomicBool::new(false),
+            default_use: None,
         })
+    }
+
+    pub(crate) fn started_for(mut self, default_use: Option<String>) -> Self {
+        self.default_use = default_use;
+        self
+    }
+
+    pub(crate) fn default_use(&self) -> Option<&str> {
+        self.default_use.as_deref()
     }
 
     pub(crate) fn call(&self, op: &str, params: Value) -> Result<Value, HarnessError> {
@@ -3539,6 +3802,8 @@ impl ProfileConnection {
                 | "work.scan.cancel"
                 | "work.tasks.suggest"
                 | "work.tasks.organize"
+                | "work.review.pr"
+                | "work.mavi.start"
         ) {
             return Err(HarnessError::Protocol(
                 "unsupported profile worker operation".into(),
@@ -3550,6 +3815,47 @@ impl ProfileConnection {
             ));
         }
         call_in_slot(&self.slot, op, Some(params), budget, Some(&self.closing))
+    }
+
+    /// Calls `op` for the Mavi thread `session` on the very Manvi that started
+    /// it. One that was replaced took the thread with it, so this never starts
+    /// or reaches another.
+    #[cfg(any(feature = "gui", test))]
+    pub(crate) fn call_mavi(
+        &self,
+        op: &str,
+        session: &str,
+        params: Value,
+    ) -> Result<Value, HarnessError> {
+        let live = acquire_slot_for(&self.slot, Instant::now() + DEFAULT_CALL_TIMEOUT)
+            .ok_or_else(|| {
+                HarnessError::Busy("the profile worker was busy for the whole budget".into())
+            })?
+            .sidecar
+            .clone();
+        let hosting = live.filter(|live| relock(&live.hosted).contains(mavi_key(session).as_str()));
+        let Some(sidecar) = hosting else {
+            return Err(HarnessError::Unavailable(
+                "the Manvi that ran this thread is gone".into(),
+            ));
+        };
+        let timeout = advertised_timeout(&sidecar.hello, op).unwrap_or_else(|| op_deadline(op));
+        let issued = Instant::now();
+        let outcome = sidecar.call(op, Some(params), timeout);
+        if let Err(e) = &outcome {
+            if retriable_transport_fault(e) {
+                record_fault(&self.slot, &sidecar, e, issued);
+            }
+        }
+        outcome
+    }
+
+    /// Whether what this worker starts keeps running when the app quits.
+    /// `None` when it was too busy to say.
+    #[cfg(feature = "gui")]
+    pub(crate) fn outlives_app(&self) -> Option<bool> {
+        acquire_slot_for(&self.slot, Instant::now() + DEFAULT_CALL_TIMEOUT)
+            .map(|guard| guard.hosting.is_some())
     }
 
     /// What this worker's sidecar declared at handshake, spawning it if it has
@@ -3605,6 +3911,20 @@ impl ProfileConnection {
         drop(guard);
         dropped.notify();
         true
+    }
+
+    /// Whether retiring this connection could end runs: they live in a stdio
+    /// child, and a connection too busy to say may have one.
+    pub(crate) fn would_end_runs(&self) -> bool {
+        let Some(guard) =
+            acquire_slot_for(&self.slot, Instant::now() + Duration::from_millis(1200))
+        else {
+            return true;
+        };
+        guard
+            .sidecar
+            .as_ref()
+            .is_some_and(|sidecar| !sidecar.is_hosted() && !sidecar.hosted_runs().is_empty())
     }
 
     /// Closes the worker for an exit. A hosted server is disconnected from —
@@ -4505,6 +4825,7 @@ done"#;
     #[cfg(unix)]
     #[test]
     fn a_running_manvi_stops_answering_when_its_repository_is_opened() {
+        crate::engine::process::forget_damaged_repositories();
         let serial = test_serial();
         let _none = bind_no_binary(&serial);
         let tmp = tempfile::tempdir().expect("tempdir");
@@ -4548,6 +4869,7 @@ done"#;
     #[cfg(unix)]
     #[test]
     fn a_running_manvi_is_replaced_when_a_folder_of_its_path_is_in_a_repository() {
+        crate::engine::process::forget_damaged_repositories();
         use std::os::unix::fs::PermissionsExt;
         let serial = test_serial();
         let tmp = tempfile::tempdir().expect("tempdir");
@@ -4965,6 +5287,27 @@ done
                 && value == Some(bin.as_os_str())));
     }
 
+    /// Closed before the call, so an allowed op stops at "shutting down" and
+    /// one that is not allowed is refused before that.
+    #[test]
+    fn a_pull_request_review_is_an_allowed_profile_op_with_time_to_finish() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let connection = ProfileConnection::new(dir.path().join("profile.sqlite"), None).unwrap();
+        assert!(connection.shutdown());
+        let refused = |op: &str| connection.call(op, serde_json::json!({})).unwrap_err();
+        assert!(matches!(
+            refused("work.review.pr"),
+            HarnessError::Unavailable(_)
+        ));
+        assert!(matches!(
+            refused("work.review.other"),
+            HarnessError::Protocol(_)
+        ));
+        assert_eq!(op_deadline("work.review.pr"), PR_REVIEW_TIMEOUT);
+        assert!(missing_op_message("work.review.pr")
+            .contains("Update Manvi to use pull request reviews"));
+    }
+
     /// The harness runs a model-driven tool loop in a repository the user may
     /// not trust, so it gets an allowlisted environment: ambient credentials
     /// (`GITHUB_TOKEN`, `AWS_*`, provider API keys) never reach it. The canary
@@ -5199,6 +5542,14 @@ done
             !envs.contains_key(std::ffi::OsStr::new(CLAUDE_KEY_ENV)),
             "a local selection must never carry the Claude key"
         );
+        for tier in ["MANVI_LLM_TIER_ADVISOR", "MANVI_LLM_TIER_ADVISOR_FALLBACK"] {
+            assert_eq!(
+                envs.get(std::ffi::OsStr::new(tier))
+                    .and_then(|v| v.as_ref()),
+                Some(&std::ffi::OsString::new()),
+                "{tier}"
+            );
+        }
 
         let without = sidecar_command("manvi", dir.path(), None, None);
         let cleared: std::collections::HashMap<_, _> = without
@@ -5220,6 +5571,194 @@ done
                 "{key} must not be set when no selection is given: {cleared:?}"
             );
         }
+    }
+
+    fn caps_of(daily: Option<&str>, run: Option<&str>, dir: &Path) -> ManviCaps {
+        ManviCaps {
+            daily: daily.map(str::to_string),
+            run: run.map(str::to_string),
+            ledger: dir.join(MANVI_BUDGET_LEDGER_FILE),
+        }
+    }
+
+    /// The caps `apply_manvi_caps` leaves on a command started with `ambient`.
+    fn capped(ambient: &[(&str, &str)], caps: &ManviCaps) -> impl Fn(&str) -> Option<String> {
+        let mut command = Command::new("manvi");
+        command.env_clear().envs(ambient.iter().copied());
+        apply_manvi_caps(&mut command, caps);
+        move |name| carried(&command, name).map(|v| v.to_string_lossy().into_owned())
+    }
+
+    #[test]
+    fn budget_amounts_are_plain_decimals() {
+        for (usd, text) in [
+            (25.0, Some("25")),
+            (49.50, Some("49.5")),
+            (0.000001, Some("0.000001")),
+            (1_000_000.0, Some("1000000")),
+            (0.0, None),
+            (-5.0, None),
+            (1e-12, None),
+            (2_000_000.0, None),
+            (f64::NAN, None),
+            (f64::INFINITY, None),
+        ] {
+            assert_eq!(format_budget_usd(usd).as_deref(), text, "{usd}");
+        }
+    }
+
+    #[test]
+    fn manvi_gets_the_caps_but_never_a_looser_limit_than_the_shell_set() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let caps = caps_of(Some("25"), Some("5"), dir.path());
+        let own_ledger = Some(caps.ledger.to_string_lossy().into_owned());
+
+        let env = capped(&[], &caps);
+        assert_eq!(env(MANVI_BUDGET_DAILY_ENV).as_deref(), Some("25"));
+        assert_eq!(env(MANVI_BUDGET_RUN_ENV).as_deref(), Some("5"));
+        assert_eq!(env(MANVI_BUDGET_LEDGER_ENV), own_ledger);
+
+        // A higher ambient cap is replaced, a lower one stays, and so does a
+        // ledger the shell named.
+        let env = capped(
+            &[
+                (MANVI_BUDGET_DAILY_ENV, "9999"),
+                (MANVI_BUDGET_RUN_ENV, "1.5"),
+                (MANVI_BUDGET_LEDGER_ENV, "mine.json"),
+            ],
+            &caps,
+        );
+        assert_eq!(env(MANVI_BUDGET_DAILY_ENV).as_deref(), Some("25"));
+        assert_eq!(env(MANVI_BUDGET_RUN_ENV).as_deref(), Some("1.5"));
+        assert_eq!(env(MANVI_BUDGET_LEDGER_ENV).as_deref(), Some("mine.json"));
+
+        // A lower limit under the older name counts, and the name is kept.
+        for (legacy, daily) in [("3", "3"), ("0", "0"), ("300", "25"), ("lots", "25")] {
+            let env = capped(&[(MANVI_LEGACY_DAILY_ENV, legacy)], &caps);
+            assert_eq!(env(MANVI_BUDGET_DAILY_ENV).as_deref(), Some(daily));
+            assert_eq!(env(MANVI_LEGACY_DAILY_ENV).as_deref(), Some(legacy));
+        }
+
+        // A cap the person did not set is not touched.
+        let env = capped(
+            &[(MANVI_BUDGET_RUN_ENV, "7")],
+            &caps_of(Some("25"), None, dir.path()),
+        );
+        assert_eq!(env(MANVI_BUDGET_RUN_ENV).as_deref(), Some("7"));
+    }
+
+    #[test]
+    fn only_a_claude_selection_gets_caps_and_only_once_agents_stop_at_them() {
+        let serial = test_serial();
+        let dir = tempfile::TempDir::new().unwrap();
+        let _env = crate::test_support::env::bind_env(&serial)
+            .set(
+                crate::tool_config::TOOL_CONFIG_ENV,
+                dir.path().join("tools.json"),
+            )
+            .invalidating(crate::tool_config::invalidate_cache);
+        let claude = ModelSelection::Claude { model: "c".into() };
+        let local = ModelSelection::Local {
+            base_url: "http://127.0.0.1:1".into(),
+            model: "m".into(),
+        };
+        let save = |enforce: bool| {
+            crate::insights::spend::save_breaker_config_in_dir(
+                dir.path(),
+                &crate::insights::spend::SpendBreakerConfig {
+                    enabled: true,
+                    daily_cap_usd: Some(25.5),
+                    session_cap_usd: None,
+                    enforce,
+                },
+            )
+            .unwrap();
+        };
+
+        assert_eq!(resolve_manvi_caps(Some(&claude)), None);
+        save(false);
+        assert_eq!(resolve_manvi_caps(Some(&claude)), None);
+        save(true);
+        assert_eq!(
+            resolve_manvi_caps(Some(&claude)),
+            Some(caps_of(Some("25.5"), None, dir.path()))
+        );
+        assert_eq!(resolve_manvi_caps(Some(&local)), None);
+        assert_eq!(resolve_manvi_caps(None), None);
+        // Settings that cannot be read turn nothing on.
+        std::fs::write(dir.path().join("spend-breakers.json"), "{ not json").unwrap();
+        assert_eq!(resolve_manvi_caps(Some(&claude)), None);
+    }
+
+    // The save is a command of the app, which a build without a window lacks.
+    #[cfg(feature = "gui")]
+    #[test]
+    fn saving_the_caps_replaces_a_manvi_only_when_what_it_is_given_changed() {
+        let serial = test_serial();
+        let dir = tempfile::TempDir::new().unwrap();
+        let _env = crate::test_support::env::bind_env(&serial)
+            .set(
+                crate::tool_config::TOOL_CONFIG_ENV,
+                dir.path().join("tools.json"),
+            )
+            .invalidating(crate::tool_config::invalidate_cache);
+        let retired = |daily: f64, enforce: bool| {
+            let mut retired = false;
+            crate::commands::save_spend_breakers(
+                crate::insights::spend::SpendBreakerConfig {
+                    enabled: true,
+                    daily_cap_usd: Some(daily),
+                    session_cap_usd: None,
+                    enforce,
+                },
+                || retired = true,
+            )
+            .unwrap();
+            retired
+        };
+        assert!(!retired(25.0, false), "caps Manvi is not given");
+        assert!(retired(25.0, true));
+        assert!(!retired(25.0, true), "the same caps");
+        assert!(retired(30.0, true));
+        assert!(retired(30.0, false));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_hosted_server_is_told_apart_by_its_caps_only_when_it_has_some() {
+        let claude = ModelSelection::Claude { model: "c".into() };
+        let of = |selection: Option<&ModelSelection>, caps: Option<&ManviCaps>| {
+            hosted_fingerprint(selection, || "key".into(), caps)
+        };
+        let plain = of(Some(&claude), None);
+        assert_eq!(plain, format!("{}|key", hosted::fingerprint(Some(&claude))));
+        assert_eq!(of(None, None), hosted::fingerprint(None));
+        let dir = Path::new("state");
+        let low = of(Some(&claude), Some(&caps_of(Some("5"), None, dir)));
+        assert_eq!(low, format!("{plain}|caps=5/-"));
+        let high = of(Some(&claude), Some(&caps_of(Some("9"), None, dir)));
+        let server = hosted::Record {
+            version: 1,
+            socket: String::new(),
+            owner_id: String::new(),
+            process_id: 1,
+            protocol: 1,
+            selection: low.clone(),
+            profile: String::new(),
+            restart: false,
+            key_changed: false,
+            start_us: 0,
+            origin: None,
+        };
+        assert_eq!(hosted::judge_server(&server, &low, 2), hosted::Reuse::Yes);
+        assert_eq!(
+            hosted::judge_server(&server, &high, 2),
+            hosted::Reuse::KeepForRuns(2)
+        );
+        assert_eq!(
+            hosted::judge_server(&server, &high, 0),
+            hosted::Reuse::Replace
+        );
     }
 
     #[test]
@@ -5307,7 +5846,7 @@ done
             model: "claude-sonnet-5-5".into(),
         };
         let key = ClaudeCredential::Key("sk-ant-api03-fixture".into());
-        let built = serve_command("manvi", dir.path(), Some(&selection), Some(&key));
+        let built = serve_command("manvi", dir.path(), Some(&selection), Some(&key), None);
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
@@ -5322,6 +5861,7 @@ done
                 dir.path(),
                 Some(&selection),
                 Some(&key),
+                None,
             )
             .expect("Unix carries the key on a descriptor");
             let fd = command
@@ -5365,7 +5905,7 @@ done
             }
         }
         // Without a saved key there is nothing to refuse on any platform.
-        assert!(serve_command("manvi", dir.path(), Some(&selection), None).is_ok());
+        assert!(serve_command("manvi", dir.path(), Some(&selection), None, None).is_ok());
     }
 
     /// A registry account launches `manvi` through `anthropic-account exec`
@@ -6047,6 +6587,7 @@ done
             &plan.paths.dir,
             Some(&selection),
             Some(&credential),
+            None,
         )
         .unwrap();
         let launched = (plan.launch)(command, &plan.paths).unwrap();

@@ -31,6 +31,8 @@ export interface UnifiedPatchFile {
   additions: number;
   deletions: number;
   binary: boolean;
+  /** Git blob SHA of the new revision when known (from GitHub API or `index a..b` header). */
+  sha?: string;
   hunks: UnifiedDiffHunk[];
 }
 
@@ -296,6 +298,13 @@ export function splitUnifiedPatch(patch: string): UnifiedPatchFile[] {
     }
 
     // Inside file metadata (before first hunk or between files)
+    if (rawLine.startsWith("index ")) {
+      const match = /^index\s+[0-9a-f]+\.\.([0-9a-f]+)/i.exec(rawLine);
+      if (match && !/^0+$/.test(match[1])) {
+        ensureFile().sha = match[1];
+      }
+      continue;
+    }
     if (rawLine.startsWith("new file mode ")) {
       ensureFile();
       sawNewMode = true;

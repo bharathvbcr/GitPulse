@@ -181,6 +181,21 @@ describe("the picture", () => {
     expect([waited, passes(t.canvas)]).toEqual([after, after]);
   });
 
+  it("takes typed text for a key, but draws no echo in the frame of the last picture", async () => {
+    const t = await drawn();
+    const type = () => t.tell({ t: "input", id: 1, text: "a", typed: true, seq: 0 });
+    type();
+    vi.advanceTimersByTime(5);
+    t.write("a");
+    expect([passes(t.canvas) - t.first, screen(t.canvas.gl!)[0]]).toEqual([1, "$ a"]);
+    vi.advanceTimersByTime(5);
+    type();
+    t.write("b");
+    expect(passes(t.canvas) - t.first).toBe(1);
+    t.tell({ t: "beat", id: null });
+    expect([passes(t.canvas) - t.first, screen(t.canvas.gl!)[0]]).toEqual([2, "$ ab"]);
+  });
+
   it("is never empty after the box changed: it is drawn in the same task", async () => {
     const t = await start({ beats: false });
     holdTime();

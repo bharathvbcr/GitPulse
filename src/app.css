@@ -1322,6 +1322,12 @@ html[data-transparency~="reduced"] .gp-scroll-diffuse {
        `--mac-*` outputs computed from them stay in the macOS blocks, where the
        Reduce Transparency rules can still redeclare them. */
     --gp-material: 0;
+    /* `initial` is "not set" for a custom property: each falls back to
+       `--gp-material` until apply.ts holds the bars' contrast. */
+    --gp-material-chrome: initial;
+    --gp-material-sidebar: initial;
+    --gp-material-glass: initial;
+    --gp-material-plate: initial;
     --gp-float-blur: 34px;
     --gp-radius-scale: 1;
     --gp-font-ui: initial;
@@ -1646,11 +1652,14 @@ html.macos {
   /* `--gp-material` is the Settings → Appearance "material intensity" input
      (0 = the alphas below, 1 = opaque). Only the input is ever written inline;
      these OUTPUTS stay declared here, so the Reduce Transparency blocks that
-     redeclare them as opaque colours keep winning over a user setting. */
-  --mac-glass-fill: rgb(var(--c-surface) / calc(0.4 + 0.6 * var(--gp-material, 0)));
+     redeclare them as opaque colours keep winning over a user setting.
+     `--gp-material-glass`, `-plate`, `-sidebar` and `-chrome` are the same
+     input for one tier each. apply.ts writes them only while "Hold title and
+     status bar contrast" is on; unset, each falls back to `--gp-material`. */
+  --mac-glass-fill: rgb(var(--c-surface) / calc(0.4 + 0.6 * var(--gp-material-glass, var(--gp-material, 0))));
   /* The workspace plate. Denser than the chrome because dense text sits
      directly on it, thinner than opaque so the field carries under it. */
-  --mac-plate-fill: rgb(var(--c-bg) / calc(0.46 + 0.54 * var(--gp-material, 0)));
+  --mac-plate-fill: rgb(var(--c-bg) / calc(0.46 + 0.54 * var(--gp-material-plate, var(--gp-material, 0))));
   --mac-glass-edge: rgb(255 255 255 / 0.14);
   --mac-glass-sheen: rgb(255 255 255 / 0.05);
   --mac-glass-shade: rgb(0 0 0 / 0.22);
@@ -1694,8 +1703,8 @@ html.macos.light {
   --mac-hue-c: 168 136 252;
   --mac-hue-d: 240 122 186;
   --mac-hue-gain: 0.5;
-  --mac-glass-fill: rgb(255 255 255 / calc(0.58 + 0.42 * var(--gp-material, 0)));
-  --mac-plate-fill: rgb(255 255 255 / calc(0.6 + 0.4 * var(--gp-material, 0)));
+  --mac-glass-fill: rgb(255 255 255 / calc(0.58 + 0.42 * var(--gp-material-glass, var(--gp-material, 0))));
+  --mac-plate-fill: rgb(255 255 255 / calc(0.6 + 0.4 * var(--gp-material-plate, var(--gp-material, 0))));
   --mac-glass-edge: rgb(var(--c-border) / 0.24);
   --mac-glass-sheen: rgb(255 255 255 / 0.7);
   --mac-glass-shade: rgb(38 46 76 / 0.07);
@@ -1995,6 +2004,15 @@ html.macos .gp-glass.gp-status-bar {
   background-color: transparent;
 }
 
+/* "Hold title and status bar contrast" (Settings → Appearance, off by
+   default): a backing in the ground's own colour behind those three bars, as
+   thick as ui/appearance/materialModel.ts measures for 4.5:1 over any desktop.
+   `:where()` keeps this at the specificity of the two rules above, so the
+   opaque Reduce Transparency rules later in the sheet still win. */
+html.macos:where([data-chrome-contrast="held"]) .gp-glass:is(.gp-repo-tabs, .gp-status-bar) {
+  background-color: rgb(var(--c-bg) / var(--gp-material-chrome, 0));
+}
+
 html.macos .gp-welcome-card {
   padding: 32px;
   border: 1px solid var(--mac-glass-edge);
@@ -2045,7 +2063,7 @@ html.macos .gp-sidebar {
    and the material slider keep winning: the slider term is the same one the
    fill uses, and the opaque blocks below sit later in the cascade. */
 html.macos.light .gp-sidebar {
-  background-color: rgb(var(--c-surface-hover) / calc(0.6 + 0.4 * var(--gp-material, 0)));
+  background-color: rgb(var(--c-surface-hover) / calc(0.6 + 0.4 * var(--gp-material-sidebar, var(--gp-material, 0))));
 }
 
 /* The floating (overlay) light panel is the same fill over a white workspace,

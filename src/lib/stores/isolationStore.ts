@@ -20,6 +20,7 @@ import type {
   ReconcileReport,
   SigningAuditEntry,
 } from "../isolation/types";
+import type { ResolvedRepo } from "../repos/storeTypes";
 
 export const DEFAULT_ISOLATION_POLICY: IsolationPolicy = {
   posture: "native",
@@ -212,6 +213,21 @@ export async function readGitSigningSettings(): Promise<GitSigningSettings | nul
   store.update((s) => ({ ...s, error: null }));
   try {
     return await invoke<GitSigningSettings>("cmd_isolation_signing_settings");
+  } catch (err) {
+    store.update((s) => ({
+      ...s,
+      error: err instanceof Error ? err.message : String(err),
+    }));
+    return null;
+  }
+}
+
+/** The Git directory every worktree of `repoPath`'s repository shares; null when it could not be read. */
+export async function readRepoCommonDir(repoPath: string): Promise<string | null> {
+  if (!isTauri()) return null;
+  try {
+    const resolved = await invoke<ResolvedRepo>("cmd_resolve_repo", { repoPath });
+    return resolved.common_dir ?? null;
   } catch (err) {
     store.update((s) => ({
       ...s,
