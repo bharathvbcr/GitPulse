@@ -40,7 +40,7 @@
         is_cross_repository: number === 10, head_owner: number === 10 ? "contributor" : "acme", repository: "acme/gitpulse",
         body: number === 8 ? LONG_BODY : number === 9 ? "" : number === 10 ? pr10Body : number === 11 ? "Line.\n\n".repeat(60) : "Adds **repository search.**",
         body_truncated: number === 8,
-        additions: 12, deletions: 3, changed_files: 2, mergeable: "MERGEABLE", merge_state: number === 16 || number === 17 ? "BLOCKED" : "CLEAN",
+        additions: 12, deletions: 3, changed_files: 2, mergeable: number === 18 ? "CONFLICTING" : "MERGEABLE", merge_state: number === 16 || number === 17 ? "BLOCKED" : "CLEAN",
         review_decision: number === 7 ? "" : "APPROVED", ci_status: "success",
         created_at: "2026-12-01T00:00:00Z", updated_at: "2026-12-02T00:00:00Z",
         checks: number === 7 ? [checkRun(1, "lint", "pass"), checkRun(2, "test", "fail"), checkRun(11, "build", "fail"), checkRun(4, "docs", "pass")] : [],
@@ -350,6 +350,11 @@
                 verdict: "blocked", merge_state: "BLOCKED", review_decision: "APPROVED",
                 blockers: ["GitHub branch protection blocks merge (merge state: BLOCKED)"],
                 merge_gate_passes: args.number === 16,
+              } : {}),
+              // #18's makes conflicts advisory, which the page does not follow.
+              ...(args.number === 18 ? {
+                verdict: "blocked", merge_state: "CLEAN", review_decision: "APPROVED",
+                blockers: ["The branches conflict"], merge_gate_passes: true,
               } : {}),
             };
           case "cmd_github_pr_order":
@@ -733,6 +738,11 @@
               !!pane(number).querySelector('[aria-label="Override preflight"]') === disabled &&
               !!pane(number).querySelector('[data-testid="pr-preflight-advisory"]') === !disabled);
           }
+          host.pin({ number: 18 });
+          await until(() => pane(18)?.textContent.includes("The branches conflict"));
+          tabs(pane(18))[0].click(); await tick();
+          check("nothing says Merge is not held back while a conflict still holds it", () =>
+            button(pane(18), "Merge…").disabled && !pane(18).querySelector('[data-testid="pr-preflight-advisory"]'));
 
           // --- merge when preflight has no answer ------------------------------------
           failPreflight = true;
