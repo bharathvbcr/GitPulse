@@ -56,7 +56,11 @@ released version needs a heading of the form `## [x.y.z] - YYYY-MM-DD` (or
 
 - **An answer goes to whoever asked, and only they or you can withdraw an ask.** An
   answer used to be posted for everyone. Withdrawing also takes back copies nobody
-  has read yet.
+  has read yet, but not one that `wl a2a export` already put in a packet: that one still
+  arrives. The asking agent's withdrawal follows it in the next packet, and one you make
+  yourself stays in this clone. When several agents asked on one thread, it stays open
+  until each of them is answered or takes its ask back. If an answer could be stored for
+  only some of them, those still get it, and the note says that the rest are waiting.
 - **An ask or handoff made under a role is yours to take back.** Waylode now keeps the
   id of the agent that wrote it, not the role it gave. One that an agent made under its
   role before this update cannot be told from another agent's with that name, so the agent
@@ -70,7 +74,8 @@ released version needs a heading of the form `## [x.y.z] - YYYY-MM-DD` (or
 - **An automatic fetch no longer opens a password window.** With the terminal question
   off, Git still started `core.askPass` or the system's `SSH_ASKPASS` program for a remote
   that wanted a credential. The timer's fetch now fails with the reason instead. A fetch
-  you click can still ask.
+  you click can still ask. A `core.sshCommand` of your own keeps working, also one that sets
+  a variable first, such as `SSH_AUTH_SOCK=... ssh -i ...`.
 - **A handoff says when its base commit exists only here.** The offer now carries
   `base_on_remote`, as this clone last fetched it. A result that names a commit this clone
   does not have says to fetch the branch, and an unknown base no longer reads as a broken
@@ -106,8 +111,19 @@ released version needs a heading of the form `## [x.y.z] - YYYY-MM-DD` (or
   `force_busy`. Both now leave it open and name the agent, or give the reason
   `agent_at_work`. For Claude Code they go by its own session list, so a tab that waits
   for a prompt can be closed, also after `/clear` or an interrupted turn, and of two tabs
-  with the same session each is judged for itself. An agent of another kind that was
+  with the same session each is judged for itself. In the first ten seconds of a turn the
+  list may not show it yet, so the tab is left open. An agent of another kind that was
   interrupted, or never says it is idle, is left open.
+- **An agent that starts another in its own terminal still counts as at work.** When the
+  second one ended or finished, the terminal read as idle, so `waylode_terminal_send` with
+  `if_idle` could type into the first one's turn, and a close could end it. The terminal now
+  stays busy until the first agent reports the end of its turn. An agent that takes its
+  place, after an interruption or in the shell of one that was killed, counts from then on.
+- **A result that arrives after its handoff ran out is shown**, also when the handoff's
+  record has made room for newer ones.
+- **`waylode_insights` answers in time while the agent bus is busy.** Its `coordination`
+  section no longer waits past the snapshot's deadline. It also shows what a Claude Code
+  session is seen doing, and counts older handoffs under their task's job.
 - **An agent you started outside Waylode is recorded as ended when it ends.** The
   `SessionEnd` hook read nothing in a terminal that is not Waylode's, so the end and its
   reason reached the agent list only for sessions Waylode had opened.
