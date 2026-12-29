@@ -269,6 +269,8 @@ pub(crate) fn prepare_with_message(
     gate: &mut dyn FnMut(&GateArgv<'_>) -> Result<(), CommandError>,
 ) -> Result<String, IntegrateFailure> {
     refuse_partial_clone(repo).map_err(refused)?;
+    // What an earlier attempt settled, before the target moved, is not in this one.
+    auto.files.clear();
     *scan = Some(
         crate::leak_scan::range::guard_land(repo, branch_sha, target_sha, squash)
             .map_err(refused)?,
