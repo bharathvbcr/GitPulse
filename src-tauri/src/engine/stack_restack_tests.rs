@@ -85,6 +85,7 @@ fn the_gate_sees_every_command_and_can_stop_each() {
             repo.path(),
             &plan,
             &Checks {
+                auto_resolve: false,
                 gate: &|command| {
                     assert!(command.host().is_some(), "{command:?}");
                     asked.borrow_mut().push(form(command));
@@ -128,6 +129,7 @@ fn every_command_is_judged_where_it_runs_and_marked_for_the_app_alone() {
     let plan = plan(repo.path(), "feat/b", "main", &base).unwrap();
     let asked = RefCell::new(Vec::new());
     let checks = Checks {
+        auto_resolve: false,
         gate: &|command| {
             let at = command.root(repo.arg())?;
             same_folder::judged(&command.full()[1..], at);
@@ -1376,70 +1378,69 @@ mod mcp {
     }
 }
 
-#[test]
-fn apply_auto_resolves_disjoint_import_conflict_and_fails_closed_on_overlap() {
-    // 1. Disjoint import conflict resolves deterministically during restack
+/// `feat/x` and `feat/y` on it, where `feat/x` conflicts with what main has got
+/// since: over imports both have added, or over the same line.
+fn conflicting(same_line: bool) -> (Repo, String) {
+    let source = |import: &str, says: &str| {
+        format!("use std::fmt;\n{import}\nfn main() {{\n    println!(\"{says}\");\n}}\n")
+    };
     let repo = Repo::new();
-    repo.commit(
-        "main",
-        "src.rs",
-        "use std::fmt;\n\nfn main() {\n    println!(\"hello\");\n}\n",
-    );
-    let base = repo.tip("main");
-    repo.child("feat/imports", "main");
-    repo.commit(
-        "feat/imports",
-        "src.rs",
-        "use std::fmt;\nuse std::io;\n\nfn main() {\n    println!(\"hello\");\n}\n",
-    );
-    repo.commit(
-        "main",
-        "src.rs",
-        "use std::fmt;\nuse std::fs;\n\nfn main() {\n    println!(\"hello\");\n}\n",
-    );
+    let base = repo.commit("main", "src.rs", &source("", "hello"));
+    repo.cut("feat/x", "main");
+    let (ours, theirs) = if same_line {
+        (source("", "main"), source("", "feat"))
+    } else {
+        (
+            source("use std::fs;\n", "hello"),
+            source("use std::io;\n", "hello"),
+        )
+    };
+    repo.commit("feat/x", "src.rs", &theirs);
+    repo.child("feat/y", "feat/x");
+    repo.commit("main", "src.rs", &ours);
+    (repo, base)
+}
 
-    let p = plan(repo.path(), "feat/imports", "main", &base).expect("plan");
-    let done = apply(repo.arg(), repo.path(), &p, &FREE)
-        .expect("disjoint import conflict should auto-resolve during restack");
-    assert_eq!(done.moved.len(), 1);
-    assert_eq!(repo.git(&["rev-parse", "feat/imports^"]), repo.tip("main"));
-    let merged = repo.git(&["show", "feat/imports:src.rs"]);
-    assert!(merged.contains("use std::fs;"), "{merged}");
-    assert!(merged.contains("use std::io;"), "{merged}");
-    assert!(!merged.contains("<<<<<<<"), "{merged}");
+const BY_RULE: Checks<'static> = Checks {
+    auto_resolve: true,
+    ..FREE
+};
 
-    // 2. Overlapping body edit fails closed and leaves the branch tip untouched
-    let repo2 = Repo::new();
-    repo2.commit(
-        "main",
-        "src.rs",
-        "use std::fmt;\n\nfn main() {\n    println!(\"hello\");\n}\n",
-    );
-    let base2 = repo2.tip("main");
-    repo2.child("feat/overlap", "main");
-    repo2.commit(
-        "feat/overlap",
-        "src.rs",
-        "use std::fmt;\n\nfn main() {\n    println!(\"from feat\");\n}\n",
-    );
-    let before_tip = repo2.tip("feat/overlap");
-    repo2.commit(
-        "main",
-        "src.rs",
-        "use std::fmt;\n\nfn main() {\n    println!(\"from main\");\n}\n",
-    );
+#[test]
+fn a_conflict_stops_the_restack_until_the_person_lets_rules_settle_it() {
+    let (repo, base) = conflicting(false);
+    let before = (repo.tip("feat/x"), repo.tip("feat/y"));
+    let plan = plan(repo.path(), "feat/y", "main", &base).unwrap();
+    let refused = apply(repo.arg(), repo.path(), &plan, &FREE).unwrap_err();
+    assert!(refused.message().contains("conflict with"), "{refused:?}");
+    assert!(!refused.message().contains("by rule"), "{refused:?}");
+    assert_eq!((repo.tip("feat/x"), repo.tip("feat/y")), before);
 
-    let p2 = plan(repo2.path(), "feat/overlap", "main", &base2).expect("plan2");
-    let err = apply(repo2.arg(), repo2.path(), &p2, &FREE)
-        .expect_err("overlapping body edit must fail closed during restack");
+    let done = apply(repo.arg(), repo.path(), &plan, &BY_RULE).unwrap();
+    assert_eq!(done.moved.len(), 2);
+    assert_eq!(repo.git(&["rev-parse", "feat/x^"]), repo.tip("main"));
+    assert_eq!(repo.git(&["rev-parse", "feat/y^"]), repo.tip("feat/x"));
+    let settled = repo.git(&["show", "feat/y:src.rs"]);
+    for line in ["use std::fmt;", "use std::fs;", "use std::io;"] {
+        assert_eq!(settled.matches(line).count(), 1, "{settled}");
+    }
+    assert!(!settled.contains("<<<<<<<"), "{settled}");
+    let note = done.note.unwrap();
     assert!(
-        err.message().contains("conflict"),
-        "expected conflict error, got: {}",
-        err.message()
+        note.contains("'feat/x': ") && note.contains("src.rs (added imports)"),
+        "{note}"
     );
-    assert_eq!(
-        repo2.tip("feat/overlap"),
-        before_tip,
-        "failed restack must not move any branch ref"
-    );
+    assert!(!note.contains("'feat/y'"), "{note}");
+}
+
+#[test]
+fn a_conflict_no_rule_settles_moves_no_branch_of_the_stack() {
+    let (repo, base) = conflicting(true);
+    let before = (repo.tip("feat/x"), repo.tip("feat/y"));
+    let plan = plan(repo.path(), "feat/y", "main", &base).unwrap();
+    let refused = apply(repo.arg(), repo.path(), &plan, &BY_RULE).unwrap_err();
+    let said = refused.message();
+    assert!(said.contains("Nothing was settled by rule"), "{said}");
+    assert!(said.contains("src.rs"), "{said}");
+    assert_eq!((repo.tip("feat/x"), repo.tip("feat/y")), before);
 }

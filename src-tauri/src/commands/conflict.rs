@@ -41,22 +41,12 @@ pub(super) fn save_conflict_folded(
     judge_file: impl Fn(&str, &str) -> Result<crate::harness::PolicyVerdict, String>,
     judge_command: impl Fn(&GateArgv<'_>) -> Result<crate::harness::PolicyVerdict, String>,
 ) -> Result<Guarded<ConflictSaveOutcome>, CommandError> {
-    let fold = VerdictFold::default();
-    let output = conflict_session::save_with_gate(
+    let (policy, output) = crate::engine::conflict_service::save_conflict_with_verdict(
         repo_path,
         request,
-        |file, op| {
-            fold.record(judge_file(file, op)?);
-            Ok(())
-        },
-        |argv| {
-            fold.record(judge_command(argv)?);
-            Ok(())
-        },
+        judge_file,
+        judge_command,
     )?;
-    let policy = fold
-        .finish()
-        .ok_or("Conflict transaction did not produce a verdict")?;
     Ok(Guarded { policy, output })
 }
 
@@ -137,10 +127,7 @@ pub async fn cmd_auto_resolve_conflict(
 ) -> Result<AutoResolveFilePreview, IpcError> {
     off_thread(move || {
         let repo = crate::engine::git_cli::validate_repo(&repo_path)?;
-        let (preview, _) = crate::engine::conflict_service::evaluate_auto_resolve_file(
-            &repo_path, &repo, &file_path,
-        )?;
-        Ok(preview)
+        crate::engine::conflict_service::evaluate_auto_resolve_file(&repo_path, &repo, &file_path)
     })
     .await
 }
@@ -174,9 +161,10 @@ pub(super) fn auto_resolve_all_conflicts_with_gate(
     judge_file: impl Fn(&str, &str) -> Result<crate::harness::PolicyVerdict, String>,
     judge_command: impl Fn(&GateArgv<'_>) -> Result<crate::harness::PolicyVerdict, String>,
 ) -> Result<AutoResolveAllOutcome, CommandError> {
-    crate::engine::conflict_service::auto_resolve_all_conflicts_with_gate(
+    crate::engine::conflict_service::auto_resolve_conflicts_with_gate(
         repo_path,
         request,
+        None,
         judge_file,
         judge_command,
     )

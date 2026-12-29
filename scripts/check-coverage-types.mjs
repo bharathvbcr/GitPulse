@@ -510,6 +510,7 @@ export const CONTRACTS = Object.freeze([
   // instead of why an update cannot be applied.
   { label: "updater", rustPath: rust("desktop", "updater.rs"), tsPath: ts("updates", "updaterClient.ts"), structs: ["UpdaterChannelStatus", "StagedUpdate", "UpdateReadiness", "WindowsInstallerMetadata", "ApplySwapOutcome", "RollbackOutcome"] },
   { label: "auto-resolve", rustPath: rust("engine", "conflict_service.rs"), tsPath: ts("diff", "conflictSession.ts"), structs: ["AutoResolveFilePreview", "AutoResolveAllOutcome"] },
+  { label: "auto-resolved-file", rustPath: rust("engine", "conflict_service.rs"), tsPath: ts("branches", "types.ts"), structs: ["AutoResolvedFile"] },
   { label: "proposal-list", rustPath: rust("engine", "land_proposals.rs"), tsPath: ts("diff", "conflictSession.ts"), structs: ["ProposalListReport"] },
   { label: "proposal-land", rustPath: rust("engine", "land_queue.rs"), tsPath: ts("diff", "conflictSession.ts"), structs: ["ResolvedProposalLandOutcome"] },
   { label: "best-of-n-promote", rustPath: rust("engine", "best_of_n.rs"), tsPath: ts("campaigns", "client.ts"), structs: ["BestOfNPromoteResponse"] },

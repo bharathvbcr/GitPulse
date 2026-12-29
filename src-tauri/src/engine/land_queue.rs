@@ -43,8 +43,8 @@ use crate::engine::git_writer::{
 };
 use crate::engine::land_proposals::{
     decide_land, inspect_merge_conflicts_in_quarantine, materialize_resolved_tree_in_quarantine,
-    read_blob_from_quarantine, ConflictFileKey, ConflictVerdictCache, FileResolutionVerdict,
-    LandAnswer, LandDecisionInput, ProposedFileInput, ScopedTreeVerificationCache,
+    ConflictFileKey, ConflictVerdictCache, FileResolutionVerdict, LandAnswer, LandDecisionInput,
+    ProposedFileInput, ScopedTreeVerificationCache,
 };
 use crate::engine::merge_tree::{
     active_commit_hooks, already_covered, checkout_holders_for_target, land_verified,
@@ -8937,30 +8937,12 @@ fn attempt_tiered_conflict_resolution(
         let verdict = if let Some(hit) = cached {
             hit
         } else {
-            let base_bytes = read_blob_from_quarantine(
-                repo,
-                &quarantine.quarantine,
-                &quarantine.alternates,
-                &conflict.key.base_oid,
-            )
-            .ok()
-            .flatten();
-            let ours_bytes = read_blob_from_quarantine(
-                repo,
-                &quarantine.quarantine,
-                &quarantine.alternates,
-                &conflict.key.ours_oid,
-            )
-            .ok()
-            .flatten();
-            let theirs_bytes = read_blob_from_quarantine(
-                repo,
-                &quarantine.quarantine,
-                &quarantine.alternates,
-                &conflict.key.theirs_oid,
-            )
-            .ok()
-            .flatten();
+            let [base_bytes, ours_bytes, theirs_bytes] =
+                crate::engine::conflict_service::read_conflict_sides(
+                    repo,
+                    &quarantine.quarantine,
+                    conflict,
+                );
 
             let outcome = resolve_conflict_file_within(
                 repo,
@@ -10428,116 +10410,129 @@ impl QuarantineSession {
         Err(LandError::Failed { message: msg })
     }
 
-    /// Scans loose objects in the quarantine, packs them into one fsynced pack
-    /// via `git pack-objects`, and atomically moves `.pack` then `.idx`/`.rev`
-    /// into `<common>/objects/pack/`.
+    /// Moves this session's objects into the repository.
     fn pack_and_migrate(&mut self) -> Result<(), LandError> {
         // Close stream stdin first so pack-objects sees all flushed loose objects.
         self.stream.take();
-
-        let loose_oids = collect_quarantine_loose_oids(self.quarantine.path()).map_err(|e| {
-            LandError::Failed {
-                message: format!("failed scanning quarantine objects: {e}"),
-            }
-        })?;
-        if loose_oids.is_empty() {
-            return Ok(());
-        }
-
-        let pack_stage = self.quarantine.path().join("pack");
-        std::fs::create_dir_all(&pack_stage).map_err(|e| LandError::Failed {
-            message: format!("failed creating quarantine pack dir: {e}"),
-        })?;
-        let pack_prefix = pack_stage.join("pack");
-        let pack_prefix_str = pack_prefix.to_str().ok_or_else(|| LandError::Failed {
-            message: "quarantine pack path is not UTF-8".into(),
-        })?;
-
-        let remaining = self.deadline.saturating_duration_since(Instant::now());
-        if remaining.is_zero() {
-            return Err(LandError::Failed {
-                message: "pack-objects deadline exceeded".into(),
-            });
-        }
-
-        let mut child = git_spawn_quarantined_streaming(
+        migrate_quarantine(
             &self.repo,
-            &["pack-objects", "-q", pack_prefix_str],
-            self.quarantine.path(),
-            &self.alternates,
-            remaining.min(DEFAULT_TIMEOUT),
+            &self.quarantine,
+            &self.common_objects,
+            self.deadline,
         )
-        .map_err(|e| LandError::Failed {
-            message: e.into_message(),
-        })?;
-
-        {
-            let mut stdin = child.take_stdin().ok_or_else(|| LandError::Failed {
-                message: "pack-objects missing stdin".into(),
-            })?;
-            for oid in &loose_oids {
-                writeln!(stdin, "{oid}").map_err(|e| LandError::Failed {
-                    message: format!("pack-objects stdin write failed: {e}"),
-                })?;
-            }
-            stdin.flush().map_err(|e| LandError::Failed {
-                message: format!("pack-objects stdin flush failed: {e}"),
-            })?;
-        }
-        let stderr = child.take_stderr();
-        let status = child.wait_and_reap().map_err(|e| LandError::Failed {
-            message: format!("pack-objects wait failed: {e}"),
-        })?;
-        if !status.success() {
-            let mut buf = Vec::new();
-            if let Some(err_stream) = stderr {
-                let _ = err_stream
-                    .take(MAX_STREAM_STDERR_BYTES as u64)
-                    .read_to_end(&mut buf);
-            }
-            return Err(LandError::Failed {
-                message: format!(
-                    "git pack-objects failed (exit {:?}): {}",
-                    status.code(),
-                    String::from_utf8_lossy(&buf).trim()
-                ),
-            });
-        }
-
-        let dest_pack_dir = self.common_objects.join("pack");
-        std::fs::create_dir_all(&dest_pack_dir).map_err(|e| LandError::Failed {
-            message: format!("failed ensuring {}: {e}", dest_pack_dir.display()),
-        })?;
-
-        let mut files: Vec<PathBuf> = Vec::new();
-        for entry in std::fs::read_dir(&pack_stage).map_err(|e| LandError::Failed {
-            message: format!("failed reading {}: {e}", pack_stage.display()),
-        })? {
-            let entry = entry.map_err(|e| LandError::Failed {
-                message: format!("pack entry error: {e}"),
-            })?;
-            let path = entry.path();
-            if path.is_file() {
-                files.push(path);
-            }
-        }
-        // Move .pack first so .idx is never visible before its .pack.
-        files.sort_by_key(|p| {
-            let is_pack = p.extension().and_then(|e| e.to_str()) == Some("pack");
-            (!is_pack, p.clone())
-        });
-        for src in files {
-            let Some(name) = src.file_name() else {
-                continue;
-            };
-            let dst = dest_pack_dir.join(name);
-            install_pack_file(&src, &dst).map_err(|e| LandError::Failed {
-                message: format!("failed installing pack file {}: {e}", dst.display()),
-            })?;
-        }
-
-        Ok(())
     }
+}
+
+/// Scans loose objects in `quarantine`, packs them into one fsynced pack via
+/// `git pack-objects`, and atomically moves `.pack` then `.idx`/`.rev` into
+/// `<common>/objects/pack/`.
+pub(crate) fn migrate_quarantine(
+    repo: &Path,
+    quarantine: &ObjectQuarantine,
+    common_objects: &Path,
+    deadline: Instant,
+) -> Result<(), LandError> {
+    let loose_oids =
+        collect_quarantine_loose_oids(quarantine.path()).map_err(|e| LandError::Failed {
+            message: format!("failed scanning quarantine objects: {e}"),
+        })?;
+    if loose_oids.is_empty() {
+        return Ok(());
+    }
+
+    let pack_stage = quarantine.path().join("pack");
+    std::fs::create_dir_all(&pack_stage).map_err(|e| LandError::Failed {
+        message: format!("failed creating quarantine pack dir: {e}"),
+    })?;
+    let pack_prefix = pack_stage.join("pack");
+    let pack_prefix_str = pack_prefix.to_str().ok_or_else(|| LandError::Failed {
+        message: "quarantine pack path is not UTF-8".into(),
+    })?;
+
+    let remaining = deadline.saturating_duration_since(Instant::now());
+    if remaining.is_zero() {
+        return Err(LandError::Failed {
+            message: "pack-objects deadline exceeded".into(),
+        });
+    }
+
+    let mut child = git_spawn_quarantined_streaming(
+        repo,
+        &["pack-objects", "-q", pack_prefix_str],
+        quarantine.path(),
+        quarantine.alternates(),
+        remaining.min(DEFAULT_TIMEOUT),
+    )
+    .map_err(|e| LandError::Failed {
+        message: e.into_message(),
+    })?;
+
+    {
+        let mut stdin = child.take_stdin().ok_or_else(|| LandError::Failed {
+            message: "pack-objects missing stdin".into(),
+        })?;
+        for oid in &loose_oids {
+            writeln!(stdin, "{oid}").map_err(|e| LandError::Failed {
+                message: format!("pack-objects stdin write failed: {e}"),
+            })?;
+        }
+        stdin.flush().map_err(|e| LandError::Failed {
+            message: format!("pack-objects stdin flush failed: {e}"),
+        })?;
+    }
+    let stderr = child.take_stderr();
+    let status = child.wait_and_reap().map_err(|e| LandError::Failed {
+        message: format!("pack-objects wait failed: {e}"),
+    })?;
+    if !status.success() {
+        let mut buf = Vec::new();
+        if let Some(err_stream) = stderr {
+            let _ = err_stream
+                .take(MAX_STREAM_STDERR_BYTES as u64)
+                .read_to_end(&mut buf);
+        }
+        return Err(LandError::Failed {
+            message: format!(
+                "git pack-objects failed (exit {:?}): {}",
+                status.code(),
+                String::from_utf8_lossy(&buf).trim()
+            ),
+        });
+    }
+
+    let dest_pack_dir = common_objects.join("pack");
+    std::fs::create_dir_all(&dest_pack_dir).map_err(|e| LandError::Failed {
+        message: format!("failed ensuring {}: {e}", dest_pack_dir.display()),
+    })?;
+
+    let mut files: Vec<PathBuf> = Vec::new();
+    for entry in std::fs::read_dir(&pack_stage).map_err(|e| LandError::Failed {
+        message: format!("failed reading {}: {e}", pack_stage.display()),
+    })? {
+        let entry = entry.map_err(|e| LandError::Failed {
+            message: format!("pack entry error: {e}"),
+        })?;
+        let path = entry.path();
+        if path.is_file() {
+            files.push(path);
+        }
+    }
+    // Move .pack first so .idx is never visible before its .pack.
+    files.sort_by_key(|p| {
+        let is_pack = p.extension().and_then(|e| e.to_str()) == Some("pack");
+        (!is_pack, p.clone())
+    });
+    for src in files {
+        let Some(name) = src.file_name() else {
+            continue;
+        };
+        let dst = dest_pack_dir.join(name);
+        install_pack_file(&src, &dst).map_err(|e| LandError::Failed {
+            message: format!("failed installing pack file {}: {e}", dst.display()),
+        })?;
+    }
+
+    Ok(())
 }
 
 fn read_quarantine_stream_record(

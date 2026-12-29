@@ -322,6 +322,18 @@ fn run(cmd: CliCommand) -> i32 {
     }
 }
 
+/// The repository a command is about: the one given, else the current directory.
+fn resolve_repo_arg(repo: Option<&str>) -> Result<String, String> {
+    if let Some(path) = repo.map(str::trim).filter(|s| !s.is_empty()) {
+        return Ok(path.to_string());
+    }
+    std::env::current_dir()
+        .map_err(|e| format!("cannot determine current directory: {e}"))?
+        .to_str()
+        .map(str::to_string)
+        .ok_or_else(|| "current directory path is not valid UTF-8".to_string())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

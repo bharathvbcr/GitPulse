@@ -22,7 +22,19 @@ use crate::engine::land_proposals::{
     read_proposal_by_ref, validate_proposal_ref, ProposalSweeper, PROPOSAL_MAX_PER_BRANCH,
     PROPOSAL_SWEEP_TIMEOUT, PROPOSAL_TTL_SECS,
 };
+use crate::harness::HostRoute;
 use crate::ipc_error::CommandError;
+
+use super::resolve_repo_arg;
+
+/// Judged as an agent's own command line, which Manvi does not let move a ref.
+const BY_COMMAND_LINE: HostRoute = HostRoute::PersonsOwn(
+    "Land or drop the proposal in the Waylode app instead, or with the MCP tool \
+     waylode_land_proposals.",
+);
+
+/// Most bytes read from `--resolutions-file`.
+const MAX_RESOLUTIONS_BYTES: u64 = 64 * 1024 * 1024;
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct ProposalsOptions {
@@ -274,7 +286,8 @@ pub fn execute_json(cmd: &ProposalsCommand) -> Result<serde_json::Value, String>
                 proposal_ref_name(b, oid).map_err(CommandError::into_message)?
             };
             let dropped = drop_proposal_with_gate(&repo, &exact_ref, &mut |argv| {
-                crate::harness::guard_argv(&repo_path, argv)
+                BY_COMMAND_LINE
+                    .guard(&repo_path, argv)
                     .map(drop)
                     .map_err(CommandError::plain)
             })
@@ -308,7 +321,7 @@ pub fn execute_json(cmd: &ProposalsCommand) -> Result<serde_json::Value, String>
             };
             let raw_resolutions = match (&opts.resolutions_json, &opts.resolutions_file) {
                 (Some(raw), None) => raw.clone(),
-                (None, Some(path)) => std::fs::read_to_string(path)
+                (None, Some(path)) => read_resolutions(path)
                     .map_err(|e| format!("failed to read `--resolutions-file` {path:?}: {e}"))?,
                 (Some(_), Some(_)) => {
                     return Err(
@@ -338,7 +351,7 @@ pub fn execute_json(cmd: &ProposalsCommand) -> Result<serde_json::Value, String>
                 ),
                 None => None,
             };
-            let outcome = land_proposal_with_resolutions(LandProposalServiceRequest {
+            let request = LandProposalServiceRequest {
                 repo_path: repo_path.clone(),
                 proposal_ref: exact_ref,
                 target_branch,
@@ -354,7 +367,9 @@ pub fn execute_json(cmd: &ProposalsCommand) -> Result<serde_json::Value, String>
                 commit_message: opts.commit_message.clone(),
                 session,
                 resolver_session,
-            })?;
+            };
+            let outcome = land_proposal_with_resolutions(request, BY_COMMAND_LINE)
+                .map_err(|refusal| refusal.to_string())?;
             Ok(json!({
                 "ok": true,
                 "action": "land",
@@ -431,13 +446,16 @@ pub fn run(cmd: ProposalsCommand) -> i32 {
     }
 }
 
-fn resolve_repo_arg(repo: Option<&str>) -> Result<String, String> {
-    if let Some(path) = repo.map(str::trim).filter(|s| !s.is_empty()) {
-        return Ok(path.to_string());
+fn read_resolutions(path: &str) -> std::io::Result<String> {
+    use std::io::Read as _;
+    let mut text = String::new();
+    std::fs::File::open(path)?
+        .take(MAX_RESOLUTIONS_BYTES + 1)
+        .read_to_string(&mut text)?;
+    if text.len() as u64 > MAX_RESOLUTIONS_BYTES {
+        return Err(std::io::Error::other(format!(
+            "it is larger than {MAX_RESOLUTIONS_BYTES} bytes"
+        )));
     }
-    std::env::current_dir()
-        .map_err(|e| format!("cannot determine current directory: {e}"))?
-        .to_str()
-        .map(str::to_string)
-        .ok_or_else(|| "current directory path is not valid UTF-8".to_string())
+    Ok(text)
 }
