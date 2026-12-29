@@ -66,13 +66,19 @@ struct IoStatusBlock {
     information: usize,
 }
 
+/// The room for the policy's name in [`Rename`], in UTF-16 units.
+const RENAME_NAME: usize = 16;
+// `rename_to_policy` would cut a longer name short and install the policy under
+// the wrong one. A name never has more UTF-16 units than UTF-8 bytes.
+const _: () = assert!(ENTERPRISE_POLICY_FILE.len() <= RENAME_NAME);
+
 /// `FILE_RENAME_INFORMATION`, with room for the one name used here.
 #[repr(C)]
 struct Rename {
     flags: u32,
     root: *mut c_void,
     name_bytes: u32,
-    name: [u16; 16],
+    name: [u16; RENAME_NAME],
 }
 
 #[link(name = "ntdll")]
@@ -300,7 +306,7 @@ fn rename_to_policy(file: &File, dir: &File) -> std::io::Result<()> {
         flags: REPLACE_IF_EXISTS | POSIX_SEMANTICS,
         root: dir.as_raw_handle(),
         name_bytes: 0,
-        name: [0; 16],
+        name: [0; RENAME_NAME],
     };
     for (to, from) in rename
         .name
