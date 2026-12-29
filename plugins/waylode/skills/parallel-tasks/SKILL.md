@@ -58,6 +58,7 @@ Choose the launch path that matches the task:
 Use when launching directly from a Waylode board card (accepts both internal `ft-*` `item_id` and external `gp-*` `task_id` slugs):
 
 - Pass `repo_path`, `task_id`, `branch`, `isolate_worktree: true` (default), `spawn: "terminal" | "managed"`, and `permission_mode` (`"edit"` default for implementation; `"auto_review"`, `"preapproved"`, `"ask"`, or `"inspect"` for read-only review — `"inspect"` strips write tools).
+- Pass the lane's `claimed_files` and `claimed_symbols`, above all when you use a worker name again. Leave both out only to keep claims transferred to that worker or held for the same branch (its claims for another branch are dropped, with an entry in `warnings`, and until the worker launched with them has run they refuse the kickoff unless `force` is true); an empty list means none.
 - Read the returned `worktree_path` and `run_id` so you can track the worker in `waylode_sessions` and `waylode_agent_peers`.
 
 ### Path B — Scoped child PTY (`waylode_terminal_spawn`)

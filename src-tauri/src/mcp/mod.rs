@@ -1750,7 +1750,7 @@ tool_args! {
             8_192,
         ),
         claimed_files: Option<Vec<String>> = Spec::bytes_array(
-            "Pre-edit file paths reserved for this worker lane",
+            "Pre-edit file paths reserved for this worker lane. Leave out both claim lists to keep the claims transferred to it or held for this branch; an empty list means none",
             64,
             512,
         ),
@@ -8579,13 +8579,22 @@ pub(crate) fn handle_tool_call(requested: &str, arguments: &Value) -> Result<Val
             let mut slug = handoff_tools::kickoff_slug(&a.task_id);
             let mut branch = a.branch.clone().unwrap_or_else(|| format!("feat/{slug}"));
             let mut thread_key = crate::engine::handoff::thread_key(&slug);
-            let names_none = |list: &Option<Vec<String>>| list.as_ref().is_none_or(Vec::is_empty);
-            if names_none(&a.claimed_files) && names_none(&a.claimed_symbols) {
-                let (files, symbols) = a2a::claims_held_by(&a.repo_path, &a.to_agent)?;
-                a.claimed_files = Some(files);
-                a.claimed_symbols = Some(symbols);
-            }
-            let is_repeated = |thread_key: &str, branch: &str| {
+            // A kickoff that leaves both lists out keeps the claims the agent has for this work.
+            // An empty list says none.
+            let claims_named = a.claimed_files.is_some() || a.claimed_symbols.is_some();
+            let claims_on = |branch: &str| {
+                if claims_named {
+                    Ok(a2a::KickoffClaims {
+                        files: a.claimed_files.clone().unwrap_or_default(),
+                        symbols: a.claimed_symbols.clone().unwrap_or_default(),
+                        left: None,
+                    })
+                } else {
+                    a2a::claims_for_kickoff(&a.repo_path, &a.to_agent, branch)
+                }
+            };
+            let mut claims = claims_on(&branch)?;
+            let is_repeated = |thread_key: &str, branch: &str, claims: &a2a::KickoffClaims| {
                 a2a::is_repeated_kickoff(
                     &a.repo_path,
                     thread_key,
@@ -8593,31 +8602,40 @@ pub(crate) fn handle_tool_call(requested: &str, arguments: &Value) -> Result<Val
                     [&a.from_agent, &given_from],
                     &a.to_agent,
                     branch,
-                    (
-                        a.claimed_files.as_deref().unwrap_or(&[]),
-                        a.claimed_symbols.as_deref().unwrap_or(&[]),
-                    ),
+                    (&claims.files, &claims.symbols),
                 )
             };
-            let mut repeated = is_repeated(&thread_key, &branch)?;
+            let mut repeated = is_repeated(&thread_key, &branch, &claims)?;
             // A kickoff made before ids carried a hash runs under the plain slug: asking for it
             // again is still the same kickoff, on the thread its worker is answering.
             let plain = ft::slugify(&a.task_id);
             if !repeated && plain != slug {
                 let plain_key = crate::engine::handoff::thread_key(&plain);
                 let plain_branch = a.branch.clone().unwrap_or_else(|| format!("feat/{plain}"));
-                if is_repeated(&plain_key, &plain_branch)? {
+                let plain_claims = claims_on(&plain_branch)?;
+                if is_repeated(&plain_key, &plain_branch, &plain_claims)? {
                     (slug, branch, thread_key) = (plain, plain_branch, plain_key);
+                    claims = plain_claims;
                     repeated = true;
                 }
             }
+            a.claimed_files = Some(claims.files);
+            a.claimed_symbols = Some(claims.symbols);
+            let left = claims.left;
             if !repeated {
                 a2a::refuse_replacing_claims(&a.repo_path, &a.to_agent)?;
             }
             // No session of the target runs with the claims it holds, so they are for this
-            // launch, unless another kickoff already launched it with them.
-            let own_claims = (repeated || !a2a::claims_are_launched(&a.repo_path, &a.to_agent)?)
-                .then(|| a.to_agent.clone());
+            // launch, unless another kickoff already launched it with them. Those hold this one,
+            // which would replace them, as if it had named them.
+            let launched = !repeated && a2a::claims_are_launched(&a.repo_path, &a.to_agent)?;
+            let own_claims = (!launched).then(|| a.to_agent.clone());
+            let mut candidate_files = a.claimed_files.clone().unwrap_or_default();
+            let mut candidate_symbols = a.claimed_symbols.clone().unwrap_or_default();
+            if let Some(left) = left.as_ref().filter(|_| launched) {
+                candidate_files.extend(left.files.iter().cloned());
+                candidate_symbols.extend(left.symbols.iter().cloned());
+            }
             let instructions = a
                 .instructions
                 .as_deref()
@@ -8648,8 +8666,8 @@ pub(crate) fn handle_tool_call(requested: &str, arguments: &Value) -> Result<Val
                     repo_path: a.repo_path.clone(),
                     checkout_path: Some(a.repo_path.clone()),
                     target_branch: Some(branch.clone()),
-                    candidate_files: a.claimed_files.clone().unwrap_or_default(),
-                    candidate_symbols: a.claimed_symbols.clone().unwrap_or_default(),
+                    candidate_files,
+                    candidate_symbols,
                     candidate_file_symbols: std::collections::BTreeMap::new(),
                     scope_source: crate::preflight_policy::PreflightScopeSource::default(),
                     exclude_agent_id: own_claims.clone(),
@@ -8889,8 +8907,15 @@ pub(crate) fn handle_tool_call(requested: &str, arguments: &Value) -> Result<Val
             if let Some(warning) = spawn.warning {
                 result["warning"] = json!(warning);
             }
-            if !kickoff.warnings.is_empty() {
-                result["warnings"] = json!(kickoff.warnings);
+            let mut warnings = kickoff.warnings;
+            if let Some(left) = left {
+                warnings.push(format!(
+                    "'{}' held claims for branch '{}', and this kickoff names none for '{branch}': they were dropped, not carried over; name the files in claimed_files if this task needs them",
+                    a.to_agent, left.branch
+                ));
+            }
+            if !warnings.is_empty() {
+                result["warnings"] = json!(warnings);
             }
             Ok(result)
         }
@@ -23417,7 +23442,7 @@ mod deferral_retry_tests {
         }
         crate::test_support::git_in(repo.path(), &["commit", "-q", "-m", "seed"]);
         for (agent, file) in [
-            ("claude:other", "src/mine.rs"),
+            ("claude:lead", "src/mine.rs"),
             ("claude:sibling", "src/shared.rs"),
         ] {
             crate::engine::agent_bus::register_or_update_lane(
@@ -23431,6 +23456,16 @@ mod deferral_retry_tests {
             )
             .unwrap();
         }
+        handle_tool_call(
+            "waylode_claim_transfer",
+            &json!({
+                "repo_path": repo_path,
+                "from_peer": "claude:lead",
+                "to_peer": "claude:other",
+                "files": ["src/mine.rs"],
+            }),
+        )
+        .expect("the claim transfer succeeds");
         let kickoff = |instructions: &str| {
             handle_tool_call(
                 "waylode_kickoff_agent",

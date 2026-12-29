@@ -2683,9 +2683,9 @@ fn claim_process_may_run(claim: &agent_bus::AgentLaneClaim, pid: u32) -> bool {
 
 /// Whether a kickoff already launched `agent_id` with the claims it holds: the kickoff's
 /// message to it names the branch they are on. Its session may be starting without being
-/// registered yet, so those claims are that launch's. Claims it holds otherwise were handed to
-/// it, or left by a session that [`refuse_replacing_claims`] found gone, and are for the next
-/// launch.
+/// registered yet, so those claims are that launch's until a session registered under the name
+/// since has ended. Claims it holds otherwise were handed to it, or left by a session that
+/// [`refuse_replacing_claims`] found gone, and are for the next launch.
 pub(super) fn claims_are_launched(repo_path: &str, agent_id: &str) -> Result<bool, String> {
     let name = agent_id.trim();
     let Some(held) = agent_bus::list_lanes(repo_path)
@@ -2695,6 +2695,17 @@ pub(super) fn claims_are_launched(repo_path: &str, agent_id: &str) -> Result<boo
     else {
         return Ok(false);
     };
+    let ran_since = agent_bus::list_reconciled_peers(repo_path)
+        .map_err(CommandError::into_message)?
+        .iter()
+        .any(|p| {
+            matches!(p.liveness.as_str(), "exited" | "resumable")
+                && p.record.updated_at_ms >= held.updated_at_ms
+                && answers_to_name(&p.record, name)
+        });
+    if ran_since {
+        return Ok(false);
+    }
     let page = agent_bus::read_thread_messages(repo_path, None, None, 0)
         .map_err(CommandError::into_message)?;
     let stored = agent_bus::list_stored_peers(repo_path).map_err(CommandError::into_message)?;
@@ -2712,18 +2723,57 @@ pub(super) fn claims_are_launched(repo_path: &str, agent_id: &str) -> Result<boo
     }))
 }
 
-/// The files and symbols `agent_id` holds now, for a kickoff that names none: it keeps what
-/// was handed to the agent instead of replacing it with nothing.
-pub(super) fn claims_held_by(
+/// The claims a kickoff starts its agent with.
+#[derive(Default)]
+pub(super) struct KickoffClaims {
+    pub files: Vec<String>,
+    pub symbols: Vec<String>,
+    /// The claims the agent holds for another branch, when it does: they are not carried over.
+    pub left: Option<LeftClaims>,
+}
+
+pub(super) struct LeftClaims {
+    pub branch: String,
+    pub files: Vec<String>,
+    pub symbols: Vec<String>,
+}
+
+/// What `agent_id` holds for a kickoff on `branch` that names no claims: it keeps what was
+/// handed to the agent, or claimed for that branch, instead of replacing it with nothing. The
+/// claims of an earlier task on another branch are not this one's.
+pub(super) fn claims_for_kickoff(
     repo_path: &str,
     agent_id: &str,
-) -> Result<(Vec<String>, Vec<String>), String> {
-    Ok(agent_bus::list_live_lanes(repo_path)
+    branch: &str,
+) -> Result<KickoffClaims, String> {
+    let held = agent_bus::list_live_lanes(repo_path)
         .map_err(CommandError::into_message)?
         .into_iter()
-        .find(|lane| lane.agent_id == agent_id.trim())
-        .map(|lane| (lane.claimed_files, lane.claimed_symbols))
-        .unwrap_or_default())
+        .find(|lane| lane.agent_id == agent_id.trim());
+    let Some(lane) = held else {
+        return Ok(KickoffClaims::default());
+    };
+    if lane.branch == branch.trim() {
+        return Ok(KickoffClaims {
+            files: lane.claimed_files,
+            symbols: lane.claimed_symbols,
+            left: None,
+        });
+    }
+    let without = |mut claimed: Vec<String>, handed: &[String]| {
+        claimed.retain(|c| !handed.contains(c));
+        claimed
+    };
+    let left = LeftClaims {
+        branch: lane.branch,
+        files: without(lane.claimed_files, &lane.handed_over_files),
+        symbols: without(lane.claimed_symbols, &lane.handed_over_symbols),
+    };
+    Ok(KickoffClaims {
+        files: lane.handed_over_files,
+        symbols: lane.handed_over_symbols,
+        left: (!left.files.is_empty() || !left.symbols.is_empty()).then_some(left),
+    })
 }
 
 /// Whether a kickoff stored for `to` was for `name`: that name, or the peer it stood for.
@@ -6348,6 +6398,132 @@ mod unit_tests {
         assert_eq!(first["ok"], true, "{first}");
         let again = kickoff(false);
         assert_eq!(again["ok"], true, "the same kickoff again: {again}");
+    }
+
+    /// The worker a kickoff launched registers under its name, and ends.
+    fn worker_runs_and_ends(repo_str: &str) {
+        let process = StandInProcess::spawn();
+        register_test_peer(
+            repo_str,
+            "claude:worker",
+            Some("55555555-5555-4555-8555-555555555971"),
+            process.pid(),
+            crate::workbench::process_birth::started_unix_nanos(process.pid()),
+        );
+    }
+
+    /// A worker name is used again for another task: what it held for the last one stays behind.
+    #[test]
+    fn a_kickoff_that_names_no_claims_keeps_only_those_of_its_own_branch() {
+        let repo = crate::test_support::git_repo();
+        crate::test_support::trust_repo(repo.path());
+        let repo_str = repo.path().to_string_lossy().into_owned();
+        let kickoff = |branch: &str, lists: Value| {
+            let mut args = json!({ "repo_path": repo_str, "from_agent": "claude:caller",
+                "to_agent": "claude:worker", "task_id": "t-1", "branch": branch,
+                "isolate_worktree": false });
+            for (key, value) in lists.as_object().unwrap() {
+                args[key] = value.clone();
+            }
+            let reply = super::super::handle_tool_call("waylode_kickoff_agent", &args).unwrap();
+            let warned = reply["warnings"].to_string().contains("not carried over");
+            (reply["claim"].clone(), warned)
+        };
+        let first = json!({ "claimed_files": ["src/a.rs"], "claimed_symbols": ["run"] });
+        kickoff("feat/one", first.clone());
+
+        let (claim, warned) = kickoff("feat/one", json!({}));
+        assert_eq!(claim["claimed_files"], json!(["src/a.rs"]), "{claim}");
+        assert_eq!(claim["claimed_symbols"], json!(["run"]), "{claim}");
+        assert!(!warned);
+
+        // The worker that was launched with them may still be starting, so they hold the next
+        // launch. Forced, it goes without them.
+        let (claim, _) = kickoff("feat/two", json!({}));
+        assert!(claim.is_null(), "held: {claim}");
+        assert_eq!(
+            agent_bus::list_lanes(&repo_str).unwrap()[0].branch,
+            "feat/one"
+        );
+        let (claim, warned) = kickoff("feat/two", json!({ "force": true }));
+        assert_eq!(claim["claimed_files"], json!([]), "{claim}");
+        assert_eq!(claim["claimed_symbols"], json!([]), "{claim}");
+        assert!(warned, "the caller is told that they were left");
+
+        // Once it has run, nothing holds it.
+        kickoff("feat/one", first.clone());
+        worker_runs_and_ends(&repo_str);
+        let (claim, warned) = kickoff("feat/two", json!({}));
+        assert_eq!(claim["claimed_files"], json!([]), "{claim}");
+        assert_eq!(claim["claimed_symbols"], json!([]), "{claim}");
+        assert!(warned, "the caller is told that they were left");
+
+        // An empty list says none, whichever of the two it is given for.
+        for none in [
+            json!({ "claimed_files": [] }),
+            json!({ "claimed_symbols": [] }),
+            json!({ "claimed_files": [], "claimed_symbols": [] }),
+        ] {
+            kickoff("feat/one", first.clone());
+            worker_runs_and_ends(&repo_str);
+            let (claim, warned) = kickoff("feat/one", none.clone());
+            assert_eq!(claim["claimed_files"], json!([]), "{none}: {claim}");
+            assert_eq!(claim["claimed_symbols"], json!([]), "{none}: {claim}");
+            assert!(!warned, "{none}");
+        }
+    }
+
+    /// A transfer is for whatever its recipient does next, also when the recipient already had a
+    /// lane of its own. What that lane held for its branch is not.
+    #[test]
+    fn a_kickoff_takes_transferred_claims_to_any_branch_and_only_once() {
+        for had_a_lane in [false, true] {
+            let repo = crate::test_support::git_repo();
+            crate::test_support::trust_repo(repo.path());
+            let repo_str = repo.path().to_string_lossy().into_owned();
+            let claim = |agent: &str, branch: &str, file: &str| {
+                agent_bus::register_or_update_lane(
+                    &repo_str,
+                    agent,
+                    branch,
+                    None,
+                    &[],
+                    &[file.to_string()],
+                    &[],
+                )
+                .unwrap();
+            };
+            claim("claude:lead", "feat/lead", "src/handed.rs");
+            if had_a_lane {
+                claim("claude:worker", "feat/one", "src/old.rs");
+            }
+            super::super::handle_tool_call(
+                "waylode_claim_transfer",
+                &json!({ "repo_path": repo_str, "from_peer": "claude:lead",
+                    "to_peer": "claude:worker", "files": ["src/handed.rs"] }),
+            )
+            .expect("the claim transfer succeeds");
+            let kickoff = |branch: &str| {
+                let reply = super::super::handle_tool_call(
+                    "waylode_kickoff_agent",
+                    &json!({ "repo_path": repo_str, "from_agent": "claude:lead",
+                        "to_agent": "claude:worker", "task_id": branch, "branch": branch,
+                        "isolate_worktree": false }),
+                )
+                .unwrap();
+                assert_eq!(reply["ok"], true, "{reply}");
+                let warned = reply["warnings"].to_string().contains("not carried over");
+                (reply["claim"]["claimed_files"].clone(), warned)
+            };
+            assert_eq!(
+                kickoff("feat/two"),
+                (json!(["src/handed.rs"]), had_a_lane),
+                "the file handed to it, and a word about what was not"
+            );
+            // Now they are that branch's.
+            worker_runs_and_ends(&repo_str);
+            assert_eq!(kickoff("feat/three"), (json!([]), true));
+        }
     }
 
     /// The claim names its process even when no peer is registered for it.

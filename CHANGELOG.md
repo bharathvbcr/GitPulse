@@ -74,6 +74,11 @@ released version needs a heading of the form `## [x.y.z] - YYYY-MM-DD` (or
   default install had no install stamp. It now names the release, and says that its
   match to the repository's pin is unverified. An argument `scripts/cloud/setup.sh`
   does not know no longer stops the session from starting.
+- **A kickoff no longer gives a worker the claims of its last task.**
+  `waylode_kickoff_agent` without `claimed_files` or `claimed_symbols` kept everything
+  the name still held, even from another branch. It now keeps what another agent
+  transferred to it and what it holds for the same branch, and says in `warnings` when
+  others were dropped. An empty list now means none.
 - **A Claude Code agent keeps its identity after `/clear` and `--resume`.** Where no
   Waylode hook updated its record, a cleared or resumed session was refused as an
   impostor of itself: it could not register, read its inbox or send. It can now, and

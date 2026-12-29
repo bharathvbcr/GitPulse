@@ -117,6 +117,9 @@ export interface AgentLaneClaim {
   owner_proc_start_ns?: number;
   owner_proc_identity?: string;
   session_id?: string;
+  /** Claims another agent's transfer put here since the lane was last registered. */
+  handed_over_files?: string[];
+  handed_over_symbols?: string[];
 }
 
 export interface ClaimTransferResult {

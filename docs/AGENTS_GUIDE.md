@@ -233,6 +233,7 @@ Two agents editing one file in different worktrees is the case Waylode warns abo
    `waylode_worktree_release` when done. A card's planned files are claimed when its run starts. In a shared
    checkout another live session's claim from the last 5 minutes asks by default; `enforce` denies even in `bypassPermissions` and `off` is advisory (Claude Code collision hook only; on `main`, not in beta.1).
    `waylode_kickoff_agent` registers a subtask's file claims before any edit and posts a handoff thread for a `claude`, `agy` or `codex` lane; with its `spawn` argument it also starts the lane in a Waylode terminal, and without `spawn` it starts no agent.
+   Leave out `claimed_files` and `claimed_symbols` to keep the claims transferred to that agent or held for the same branch; an empty list means none, and claims it held for another branch are dropped with a warning. While the agent another kickoff launched with those claims may still be starting, they hold the new kickoff unless `force` is true.
 4. **Guard (Claude Code only).** The `collision-guard` hook asks the user when another worktree holds uncommitted changes to the
    file an agent is about to write, unless DevMap shows the edits touch different symbols or the index is stale (then it only informs), and refuses writes outside the bound task scope. In a Mavi thread whose mode acts without approval, bypass included, it refuses instead of asking and tells the agent why ([Mavi](MAVI.md#safety)).
 5. **Message.** The agent that finds the overlap messages the other through the peer inbox instead of

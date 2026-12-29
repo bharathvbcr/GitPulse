@@ -947,3 +947,46 @@ fn a_body_that_leaves_no_room_for_a_brief_is_refused_and_nothing_is_stored() {
         .unwrap()
         .is_none());
 }
+
+/// Its worker answers on that thread and branch, so its claims are looked for there too.
+#[test]
+fn a_kickoff_made_before_ids_carried_a_hash_is_repeated_with_the_claims_it_made() {
+    let (_dir, repo) = trusted_git_repo();
+    let lead = Agent::join(&repo, "1d00000c-0000-4000-8000-000000000001", json!({}));
+    crate::engine::agent_bus::register_or_update_lane(
+        &repo,
+        "hand-one",
+        "feat/sec-12",
+        None,
+        &[],
+        &["src/a.rs".to_string()],
+        &[],
+    )
+    .unwrap();
+    lead.call(
+        "waylode_inbox_post",
+        json!({
+            "repo_path": repo, "from_agent": lead.peer_id, "to_agent": "hand-one",
+            "thread_key": "handoff-sec-12", "kind": "ask", "branch": "feat/sec-12",
+            "body": json!({ "task_id": "SEC_12" }).to_string(),
+        }),
+    );
+    let again = lead.call(
+        "waylode_kickoff_agent",
+        json!({
+            "repo_path": repo, "from_agent": lead.peer_id, "to_agent": "hand-one",
+            "task_id": "SEC_12", "isolate_worktree": false,
+        }),
+    );
+    assert_eq!(again["ok"], true, "{again}");
+    assert_eq!(again["branch"], "feat/sec-12", "{again}");
+    assert_eq!(
+        again["claim"]["claimed_files"],
+        json!(["src/a.rs"]),
+        "{again}"
+    );
+    assert!(
+        !again["warnings"].to_string().contains("not carried over"),
+        "{again}"
+    );
+}

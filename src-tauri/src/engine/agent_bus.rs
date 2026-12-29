@@ -169,6 +169,13 @@ pub struct AgentLaneClaim {
     pub owner_proc_identity: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub session_id: Option<String>,
+    /// The claimed files another agent's transfer put here since the lane was last registered.
+    /// The lane's branch says nothing about them, so a kickoff may take them to any branch.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub handed_over_files: Vec<String>,
+    /// [`Self::handed_over_files`] for symbols.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub handed_over_symbols: Vec<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -2473,6 +2480,8 @@ fn register_or_update_lane_with_owner_and_file_symbols(
             owner_proc_start_ns: bound_start,
             owner_proc_identity: bound_identity,
             session_id: bound_sid,
+            handed_over_files: Vec::new(),
+            handed_over_symbols: Vec::new(),
         };
 
         if let Some(existing) = state.lanes.iter_mut().find(|l| l.agent_id == agent) {
@@ -3014,6 +3023,10 @@ fn transfer_lanes_claims_locked(
             .retain(|f| !file_set.contains(f.as_str()));
         lane.claimed_symbols
             .retain(|s| !sym_set.contains(s.as_str()));
+        lane.handed_over_files
+            .retain(|f| !file_set.contains(f.as_str()));
+        lane.handed_over_symbols
+            .retain(|s| !sym_set.contains(s.as_str()));
         lane.updated_at_ms = now;
         if lane.claimed_files.is_empty()
             && lane.claimed_symbols.is_empty()
@@ -3082,6 +3095,14 @@ fn transfer_lanes_claims_locked(
         }
         lane.claimed_files = merged_files.into_iter().collect();
         lane.claimed_symbols = merged_syms.into_iter().collect();
+        for (handed, given) in [
+            (&mut lane.handed_over_files, files_clean),
+            (&mut lane.handed_over_symbols, symbols_clean),
+        ] {
+            handed.extend(given.iter().cloned());
+            handed.sort();
+            handed.dedup();
+        }
         if worktree_path.is_some_and(|w| !w.trim().is_empty()) || lane.worktree_path.is_none() {
             lane.worktree_path = Some(to_wt.clone());
         }
@@ -3117,6 +3138,8 @@ fn transfer_lanes_claims_locked(
             owner_proc_start_ns: to_start,
             owner_proc_identity: to_identity,
             session_id: to_sid.clone(),
+            handed_over_files: files_clean.to_vec(),
+            handed_over_symbols: symbols_clean.to_vec(),
         };
         state.lanes.push(lane.clone());
         lane
@@ -9289,6 +9312,8 @@ fn merge_file_claims_into_radar_holders(
             owner_proc_identity: None,
             owner_proc_start_ns: None,
             session_id,
+            handed_over_files: Vec::new(),
+            handed_over_symbols: Vec::new(),
         });
     }
     holders
@@ -18671,6 +18696,8 @@ mod tests {
             owner_proc_start_ns: None,
             owner_proc_identity: None,
             session_id: None,
+            handed_over_files: Vec::new(),
+            handed_over_symbols: Vec::new(),
         };
         let mut scan_errors = Vec::new();
         let merged = merge_file_claims_into_radar_holders(

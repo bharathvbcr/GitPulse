@@ -129,6 +129,8 @@ impl BusRow for AgentLaneClaim {
         "owner_proc_start_ns",
         "owner_proc_identity",
         "session_id",
+        "handed_over_files",
+        "handed_over_symbols",
     ];
     const KEY: &'static str = "agent_id";
     fn key(&self) -> String {
@@ -477,6 +479,8 @@ mod tests {
             owner_proc_start_ns: Some(1),
             owner_proc_identity: s(),
             session_id: s(),
+            handed_over_files: v(),
+            handed_over_symbols: v(),
         };
         let handoff = AgentWorkHandoff {
             handoff_id: "h".into(),
