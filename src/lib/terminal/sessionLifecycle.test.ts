@@ -10,7 +10,7 @@ import { createSessionRegistry } from "./sessionRegistry";
 import type { PtySessionHandlers } from "./ptyBus";
 import { DEFAULT_TERMINAL_SESSIONS } from "./sessionLimit";
 import { CONTEXT_READ_MS, KILL_HARD_MS } from "./inputQueue";
-import { TASK_TERMINAL_STARTING } from "./sessionMessages";
+import { TASK_TERMINAL_STARTING, TERMINAL_ATTACH_SLOW } from "./sessionMessages";
 import type { EffectiveIsolation } from "../isolation/types";
 import { closeQuestion, readSessionContext } from "./sessionContext";
 
@@ -171,6 +171,32 @@ describe("restarting a session whose process is still running", () => {
       expect(await allowed).toBe(false);
       pending.resolve({ id: "late", shell: "sh", cwd: "/repo" }); await started;
       expect(f.owner.holding()).toBe(false);
+      f.owner.dispose(); await flush();
+    } finally { vi.useRealTimers(); }
+  });
+
+  it("shows a taken-over session that answers late, and ends it only after a yes", async () => {
+    vi.useFakeTimers();
+    try {
+      const pending = deferred<{ id: string; shell: string; cwd: string }>();
+      let taking = true;
+      const f = asking(async () => ({ ...idle, busy: true }), { adopting: () => taking }, { spawn: () => { taking = false; return pending.promise; } });
+      f.transport.kill.mockRejectedValueOnce(new Error("host busy"));
+      const started = f.owner.start(); await flush();
+      await vi.advanceTimersByTimeAsync(15000);
+      expect(f.hooks.state).toHaveBeenLastCalledWith("error", TERMINAL_ATTACH_SLOW);
+      pending.resolve({ id: "late", shell: "sh", cwd: "/repo" }); await started;
+      expect(f.transport.kill).not.toHaveBeenCalled();
+      expect(f.hooks.state).toHaveBeenLastCalledWith("running", undefined);
+      expect(f.owner.write("x")).toBe(true);
+
+      const restarted = f.owner.restart(); await flush();
+      expect(f.asked).toEqual(["Restart Shell?"]);
+      expect(f.transport.kill).not.toHaveBeenCalled();
+      f.answer(true);
+      expect(await restarted).toBe("failed");
+      expect(f.transport.kill).toHaveBeenCalledTimes(1);
+      expect(f.owner.isCurrent("late")).toBe(true);
       f.owner.dispose(); await flush();
     } finally { vi.useRealTimers(); }
   });

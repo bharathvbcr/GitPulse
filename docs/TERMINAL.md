@@ -386,7 +386,8 @@ already evicted. Exports are limited to 16 MiB.
 
 Listener attachment, input, resize, and close requests have five-second frontend
 deadlines. A spawn still unresolved after 15 seconds retains its capacity slot;
-a late process is closed before another can start. Restart waits for confirmed
+a late process is closed before another can start, but a session taken over from
+Sessions is shown when it answers. Restart waits for confirmed
 native cleanup and drains the old renderer before showing the replacement. While a
 process is still held, Restart and **Try again** ask first, as closing the tab does,
 unless the shell is known to be idle; not knowing counts as busy.
