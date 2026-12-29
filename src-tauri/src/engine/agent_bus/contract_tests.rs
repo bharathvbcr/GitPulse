@@ -572,6 +572,11 @@ fn a_session_id_that_is_no_uuid_is_a_session() {
     let aliases = expand_peer_aliases(&["claude:ses_abc123".into()], &[opaque]);
     assert!(alias_matches_set("claude:SES_ABC123", &aliases));
     assert!(!alias_matches_set("codex:ses_abc123", &aliases));
+    let unregistered = expand_peer_aliases(&["claude:b".into()], &[]);
+    assert!(
+        !alias_matches_set("claude:B", &unregistered),
+        "a name no session stands behind is another name in another case"
+    );
     let role = BTreeSet::from(["planner".to_string()]);
     assert!(
         !alias_matches_set("claude:planner", &role),

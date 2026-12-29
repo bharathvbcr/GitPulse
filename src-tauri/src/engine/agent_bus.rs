@@ -4601,11 +4601,23 @@ fn expand_peer_aliases(raw_aliases: &[String], peers: &[PeerRecord]) -> BTreeSet
                         "{}:{sid_lower}",
                         canonical_provider(&peer.provider)
                     ));
+                    out.insert(session_alias(&peer.provider, sid));
                 }
             }
         }
     }
     out
+}
+
+/// The entry of an alias set that says a session is known by record, so any case of its id names
+/// it. The NUL, which no name on the bus can hold, keeps it from being taken for a name: a name
+/// nobody registered is matched as it is spelled.
+fn session_alias(provider: &str, sid: &str) -> String {
+    format!(
+        "{}\0{}",
+        canonical_provider(provider),
+        sid.to_ascii_lowercase()
+    )
 }
 
 /// Whether `name` spells session `sid` of a `provider` peer: the id itself, or
@@ -4630,11 +4642,13 @@ fn alias_matches_set(candidate: &str, aliases: &BTreeSet<String>) -> bool {
         return aliases.contains(&candidate.to_ascii_lowercase());
     }
     if let Some((prov, rest)) = candidate.split_once(':') {
-        let lower = rest.to_ascii_lowercase();
         // The bare tail counts only for a UUID: another kind of id may spell somebody's role.
-        return aliases.contains(&format!("{}:{lower}", canonical_provider(prov)))
-            || (crate::workbench::terminal_command::is_canonical_uuid(rest)
-                && aliases.contains(&lower));
+        if crate::workbench::terminal_command::is_canonical_uuid(rest) {
+            let lower = rest.to_ascii_lowercase();
+            return aliases.contains(&lower)
+                || aliases.contains(&format!("{}:{lower}", canonical_provider(prov)));
+        }
+        return aliases.contains(&session_alias(prov, rest));
     }
     false
 }
