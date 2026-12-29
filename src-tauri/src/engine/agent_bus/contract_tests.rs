@@ -1208,6 +1208,38 @@ fn work_done_on_an_offer_the_clock_closed_still_counts() {
     assert!(terminal_handoff_threads(&bus.lanes()).contains("handoff-h-late"));
 }
 
+/// An offer older than the sweep's two weeks was closed by one write and lost its snapshot to the
+/// next, because only the snapshot's age counted.
+#[test]
+fn an_old_offer_keeps_its_snapshot_for_two_weeks_after_the_clock_closed_it() {
+    use crate::engine::handoff::{sweep_stale_work_refs, work_ref_name, WORK_REF_MAX_AGE_SECS};
+    let bus = Bus::new();
+    let root = bus.dir.path();
+    // The snapshot is years old.
+    crate::test_support::commit_at(root, "base", 1_700_000_000, "a@b.test");
+    crate::test_support::git_in(root, &["update-ref", &work_ref_name("h-old"), "HEAD"]);
+    bus.offer("h-old", "claude:b", Some(now_epoch_ms() - 1))
+        .unwrap();
+    bus.offer("h-next", "claude:c", None).unwrap();
+    let closed = get_work_handoff(bus.repo(), "h-old").unwrap().unwrap();
+    assert!(closed.ended_by_clock());
+    assert!(!open_handoff_ids(bus.repo()).unwrap().contains("h-old"));
+
+    let sweep = |now_ms: u64| {
+        let keep = handoff_ids_keeping_refs(bus.repo(), now_ms).unwrap();
+        assert!(keep.contains("h-next"), "an open one is always kept");
+        let now = i64::try_from(now_ms / 1000).unwrap();
+        sweep_stale_work_refs(root, now, WORK_REF_MAX_AGE_SECS, &keep).unwrap()
+    };
+    let day = 24 * 60 * 60 * 1000;
+    assert!(sweep(closed.updated_at_ms).is_empty());
+    assert!(sweep(closed.updated_at_ms + 13 * day).is_empty());
+    assert_eq!(
+        sweep(closed.updated_at_ms + 15 * day),
+        [work_ref_name("h-old")]
+    );
+}
+
 #[test]
 fn a_lapsed_offer_cannot_be_taken_up_but_can_be_declined() {
     let bus = Bus::new();

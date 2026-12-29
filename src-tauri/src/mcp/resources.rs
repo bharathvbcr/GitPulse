@@ -757,7 +757,7 @@ pub(super) fn repo_facet(facet: &str, repo: &str) -> Result<Value, ReadError> {
                 "shown": listing.threads.len(),
                 "truncated": listing.total > listing.threads.len(),
                 "total": listing.total,
-                "threads": listing.threads,
+                "threads": super::a2a::thread_rows(&listing.threads),
                 "lanes": lanes,
                 "handoffs_ok": listing.handoffs_error.is_none(),
                 "handoffs_error": listing.handoffs_error,

@@ -3960,17 +3960,39 @@ fn trust_of(message: &AgentBusMessage, foreign_ids: &BTreeSet<String>) -> &'stat
     }
 }
 
+/// Messages as an answer shows them, each with a `trust` the body cannot imitate.
+fn rows_with_trust(messages: &[AgentBusMessage], foreign_ids: &BTreeSet<String>) -> Vec<Value> {
+    messages
+        .iter()
+        .map(|m| {
+            let mut row = json!(m);
+            row["trust"] = json!(trust_of(m, foreign_ids));
+            row
+        })
+        .collect()
+}
+
+/// Rows read from this clone's bus alone, where an imported one says so itself.
+pub(super) fn bus_rows(messages: &[AgentBusMessage]) -> Vec<Value> {
+    rows_with_trust(messages, &BTreeSet::new())
+}
+
+/// Inbox threads with their messages shown as [`bus_rows`] shows them.
+pub(super) fn thread_rows(threads: &[agent_bus::AgentInboxThread]) -> Vec<Value> {
+    threads
+        .iter()
+        .map(|thread| {
+            let mut row = json!(thread);
+            row["messages"] = json!(bus_rows(&thread.messages));
+            row["latest_msg"]["trust"] = json!(trust_of(&thread.latest_msg, &BTreeSet::new()));
+            row
+        })
+        .collect()
+}
+
 impl DedupedInboxResult {
-    /// The rows as an answer shows them, each with a `trust` the body cannot imitate.
     fn rows(&self) -> Vec<Value> {
-        self.messages
-            .iter()
-            .map(|m| {
-                let mut row = json!(m);
-                row["trust"] = json!(trust_of(m, &self.foreign_ids));
-                row
-            })
-            .collect()
+        rows_with_trust(&self.messages, &self.foreign_ids)
     }
 }
 

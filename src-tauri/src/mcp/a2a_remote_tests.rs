@@ -395,6 +395,38 @@ fn an_inbox_row_says_how_far_it_may_be_trusted() {
     assert_eq!(trust("claude:helper"), "unverified_peer_agent");
 }
 
+/// Three reads gave an imported message with nothing that said it was another host's word.
+#[test]
+fn every_read_of_the_bus_says_an_imported_row_is_untrusted() {
+    let (desk, laptop) = two_sides(61);
+    desk.send(json!({ "to_peer": "bob@laptop", "kind": "ask", "thread_key": "plan" }));
+    desk.carry("laptop", &laptop);
+    let lane = laptop
+        .call("waylode_worktree_inbox", json!({}))
+        .expect("the lane inbox");
+    let inbox = laptop
+        .call("waylode_inbox_read", json!({}))
+        .expect("the threads");
+    let facet = super::resources::repo_facet("threads", &laptop.repo)
+        .unwrap_or_else(|_| panic!("the threads resource"));
+    for (read, rows) in [
+        ("waylode_worktree_inbox", &lane["messages"]),
+        ("waylode_inbox_read", &inbox["threads"][0]["messages"]),
+        ("waylode://threads", &facet["threads"][0]["messages"]),
+    ] {
+        assert_eq!(rows.as_array().map(Vec::len), Some(1), "{read}: {rows}");
+        assert_eq!(rows[0]["remote"]["host_label"], "desk", "{read}");
+        assert_eq!(rows[0]["trust"], "untrusted_teammate_agent", "{read}");
+    }
+    // A thread shown without its messages still shows the latest one.
+    let brief = laptop
+        .call("waylode_inbox_read", json!({ "include_messages": false }))
+        .expect("the threads");
+    for thread in [&brief["threads"][0], &facet["threads"][0]] {
+        assert_eq!(thread["latest_msg"]["trust"], "untrusted_teammate_agent");
+    }
+}
+
 #[test]
 fn an_ask_taken_back_before_it_was_exported_never_leaves() {
     let (desk, laptop) = two_sides(7);

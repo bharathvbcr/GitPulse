@@ -168,11 +168,10 @@ pub(crate) fn record_offer(p: &OfferParams) -> Result<Offered, String> {
     }
     // Snapshots of handoffs no longer open and untouched for two weeks are abandoned; sweeping
     // here needs no thread. An unreadable record sweeps nothing.
-    let now = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map_or(0, |d| i64::try_from(d.as_secs()).unwrap_or(i64::MAX));
-    if let Ok(open) = agent_bus::open_handoff_ids(&p.repo_path) {
-        let _ = handoff::sweep_stale_work_refs(repo, now, handoff::WORK_REF_MAX_AGE_SECS, &open);
+    let now_ms = agent_bus::now_epoch_ms();
+    if let Ok(keep) = agent_bus::handoff_ids_keeping_refs(&p.repo_path, now_ms) {
+        let now = i64::try_from(now_ms / 1000).unwrap_or(i64::MAX);
+        let _ = handoff::sweep_stale_work_refs(repo, now, handoff::WORK_REF_MAX_AGE_SECS, &keep);
     }
     let work_ref = handoff::work_ref_name(&handoff_id);
 

@@ -9180,6 +9180,25 @@ pub fn open_handoff_ids(repo_path: &str) -> Result<BTreeSet<String>, CommandErro
     })
 }
 
+/// Ids of the handoffs whose snapshot ref the sweep keeps at `now_ms`: the open ones, and an offer
+/// only the clock ended for [`crate::engine::handoff::WORK_REF_MAX_AGE_SECS`] after it was closed.
+/// The snapshot's own age is no measure there, since an old offer can be closed long after its
+/// time ran out, and a late result still counts.
+pub fn handoff_ids_keeping_refs(
+    repo_path: &str,
+    now_ms: u64,
+) -> Result<BTreeSet<String>, CommandError> {
+    let mut ids = open_handoff_ids(repo_path)?;
+    let grace_ms = crate::engine::handoff::WORK_REF_MAX_AGE_SECS.unsigned_abs() * 1000;
+    ids.extend(
+        list_work_handoffs(repo_path, None, None)?
+            .into_iter()
+            .filter(|h| h.ended_by_clock() && now_ms.saturating_sub(h.updated_at_ms) <= grace_ms)
+            .map(|h| h.handoff_id),
+    );
+    Ok(ids)
+}
+
 /// Thread keys of the handoffs that have ended, their record dropped or not, read best-effort
 /// beside `messages.json` (an unreadable file reads as none, which pins more rather than less). One
 /// only the clock ended is not among them: a late result still has to find the offer it answers.

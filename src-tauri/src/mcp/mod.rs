@@ -8814,7 +8814,7 @@ pub(crate) fn handle_tool_call(requested: &str, arguments: &Value) -> Result<Val
             Ok(json!({
                 "ok": true,
                 "repo_path": a.repo_path,
-                "messages": page.messages,
+                "messages": a2a::bus_rows(&page.messages),
                 "latest_seq": page.latest_seq,
                 "next_since_seq": next_since_seq,
                 "dropped_before_seq": page.dropped_before_seq,
@@ -8912,7 +8912,7 @@ pub(crate) fn handle_tool_call(requested: &str, arguments: &Value) -> Result<Val
                 "repo_path": a.repo_path,
                 "shown": threads.len(),
                 "truncated": listing.total > threads.len(),
-                "threads": threads,
+                "threads": a2a::thread_rows(&threads),
                 "lanes": lanes,
                 "total": listing.total,
                 "handoffs_ok": listing.handoffs_error.is_none(),
