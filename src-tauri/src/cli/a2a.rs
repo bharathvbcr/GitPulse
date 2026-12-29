@@ -52,6 +52,9 @@ A FIRST EXCHANGE:
     wl a2a export --to laptop | ssh laptop wl a2a import --repo <path there>
     ssh laptop wl a2a export --to desk --repo <path there> | wl a2a import
 
+Where 'wl' is not on PATH, here or on the other host, write its full path. In the Mac app that is
+/Applications/Waylode.app/Contents/MacOS/wl.
+
 The pipes above are for a POSIX shell. Windows PowerShell before 7.4 re-encodes what goes through
 '|' and '>', so there write the packet with --out and read it with --in. For a file, prefer --out
 to '>' in every shell: it writes the packet whole or not at all.

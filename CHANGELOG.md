@@ -870,7 +870,8 @@ released version needs a heading of the form `## [x.y.z] - YYYY-MM-DD` (or
   `waylode:tasks`, `waylode:terminal`, `waylode:load` and `waylode:merge-train`.
   Antigravity has no plugin namespace, so its copies keep a prefix
   (`/waylode-insights`). `merge-train` reads each repository's gate from its settings or
-  its own instructions, and puts logs and reports under `<git-common-dir>/gitpulse/`.
+  its own instructions, and puts logs and reports under `<git-common-dir>/gitpulse/`;
+  `failset` now calls two of its formats `ci-local-steps` and `local-ci-js`.
   The plugin description no longer says that it "never writes git": it never runs `git
   push`, and the skills that change the default branch or the remote act only after you
   approve their plan.
@@ -1106,7 +1107,8 @@ released version needs a heading of the form `## [x.y.z] - YYYY-MM-DD` (or
 - Settings no longer offers to apply an update in place, except on the headless Linux suite; everywhere else it links to the release page.
 - Clearing up after a landing keeps a worktree that is not on the branch that landed or
   that somebody works in by then, and a branch, with its worktree, that got a new commit
-  since. A branch that may not be deleted keeps its worktree too, also when a race is
+  since. A commit made while the branch is being deleted is kept and named. A branch that
+  may not be deleted keeps its worktree too, also when a race is
   cleaned up or setting up a new worktree fails.
 - A folder opened while Waylode had no window yet is no longer forgotten: the window that comes up opens it.
 - The code index and the task boards no longer drop their own locks while they are in use. Another program writing at that moment could damage the index or lose a saved task. Search no longer enters a folder called `.devmap`, not even a tracked one; the index already left it out.
