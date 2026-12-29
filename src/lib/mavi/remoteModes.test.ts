@@ -9,7 +9,7 @@ import { describe, expect, it, vi } from "vitest";
 vi.mock("../ipc/invoke", () => ({ invoke: vi.fn(async () => null) }));
 vi.mock("@tauri-apps/api/event", () => ({ listen: vi.fn(async () => () => {}) }));
 
-import { MAVI_MODES, MAVI_SSH_MODE_NOTE, MAVI_SSH_MODES, maviModesFor } from "./client";
+import { MAVI_MODES, MAVI_SSH_MODE_NOTE, MAVI_SSH_MODES, maviModeHint, maviModesFor } from "./client";
 
 const here = dirname(fileURLToPath(import.meta.url));
 const read = (...parts: string[]) => readFileSync(join(here, ...parts), "utf8");
@@ -23,6 +23,25 @@ describe("remote Manvi threads offer only the remote modes (spec 004 T-06)", () 
     }
     expect(MAVI_SSH_MODE_NOTE).toMatch(/command gate does not run on this host/);
     expect(MAVI_SSH_MODE_NOTE).toMatch(/Codex asks before each edit there, also in Edit files/);
+  });
+
+  it("says what Codex does over ssh in the hints too, as the note below them does", () => {
+    const hint = (id: string, backend: "claude" | "codex", onHost: boolean) =>
+      maviModeHint(MAVI_MODES.find((m) => m.id === id)!, backend, onHost);
+    expect(hint("edit", "codex", true)).toMatch(/^Asks before each edit/);
+    expect(hint("inspect", "codex", true)).toMatch(/Asks nothing/);
+    for (const m of MAVI_MODES) {
+      expect(hint(m.id, "claude", true)).toBe(m.hint);
+      expect(hint(m.id, "codex", false)).toBe(m.hint);
+    }
+    // Every picker is told the agent, and shows its hints from here only.
+    const picker = read("..", "components", "mavi", "MaviModePicker.svelte");
+    expect(picker.match(/maviModeHint\((modeInfo|m), backend, onHost\)/g)).toHaveLength(2);
+    expect(picker).not.toMatch(/\{(modeInfo|m)\.hint\}/);
+    const pane = read("..", "components", "mavi", "MaviPane.svelte");
+    expect(pane.match(/remote=\{record\.target\.kind === "ssh"\}\s+\{backend\}/g)).toHaveLength(3);
+    expect(read("..", "components", "mavi", "MaviComposer.svelte")).toMatch(/\{remote\}\s+\{backend\}/);
+    expect(read("..", "components", "mavi", "MaviNewThread.svelte")).toMatch(/remote=\{where === "ssh"\}\s+backend=\{agent\}/);
   });
 
   it("names the same modes the backend allows, so the picker cannot offer one it refuses", () => {

@@ -73,6 +73,17 @@ export function maviModesFor(remote: boolean): readonly (typeof MAVI_MODES)[numb
   return remote ? MAVI_MODES.filter((m) => MAVI_SSH_MODES.includes(m.id)) : MAVI_MODES;
 }
 
+/** What Codex does over ssh where that differs from the mode's own hint (`codex_policy_over_ssh`). */
+const CODEX_SSH_HINTS: Partial<Record<MaviModeId, string>> = {
+  inspect: "Reads and plans. Asks nothing and changes no files.",
+  edit: "Asks before each edit and each command Codex does not already trust.",
+};
+
+/** What a mode means for this thread's agent, where it runs. */
+export function maviModeHint(mode: (typeof MAVI_MODES)[number], backend: MaviBackend | "agy", onHost: boolean): string {
+  return (onHost && backend === "codex" && CODEX_SSH_HINTS[mode.id]) || mode.hint;
+}
+
 export interface StartRequest {
   repoPath?: string;
   host?: string;

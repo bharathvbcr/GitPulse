@@ -1591,6 +1591,7 @@
             place="below"
             requireBypassAck={false}
             remote={where === "ssh"}
+            backend={agent}
             limitNote={agent === "manvi" ? MANVI_MODE_NOTE : undefined}
             testId="mavi-start-mode-pill"
             onSelect={(next) => {
