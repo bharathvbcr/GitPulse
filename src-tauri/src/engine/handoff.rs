@@ -1101,13 +1101,8 @@ pub fn open_handoffs(repo_path: &str) -> Result<Vec<OpenHandoff>, String> {
     }
     // The record is the truth where one exists: a handoff ended without a result row (a person's
     // completion in the UI posts only a `handoff_update`) is not open.
-    let ended: std::collections::HashSet<String> =
-        agent_bus::list_work_handoffs(repo_path, None, None)
-            .map_err(crate::ipc_error::CommandError::into_message)?
-            .into_iter()
-            .filter(|h| h.status.is_terminal())
-            .map(|h| h.thread_key)
-            .collect();
+    let ended = agent_bus::ended_handoff_threads(repo_path)
+        .map_err(crate::ipc_error::CommandError::into_message)?;
     open.retain(|o| !ended.contains(&o.thread_key));
     Ok(open)
 }

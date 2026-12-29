@@ -689,10 +689,27 @@ impl AgentWorkHandoff {
     }
 }
 
+/// What is left of a record that gave way to a newer one. Without it the offer row, which may
+/// still be on the bus, would read as open again, and its id could be used a second time.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+struct DroppedHandoff {
+    handoff_id: String,
+    /// How a party or a person ended it. Absent when only the clock did: its addressee may still
+    /// be on it, so its offer goes on reading as open.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    status: Option<HandoffStatus>,
+}
+
+/// Dropped handoffs remembered. Each had an offer row, and the bus holds no more rows than this.
+const MAX_DROPPED_HANDOFFS: usize = MAX_BUS_MESSAGES;
+
 #[derive(Debug, Clone, Serialize)]
 struct HandoffsState {
     version: u32,
     handoffs: Vec<AgentWorkHandoff>,
+    /// The handoffs whose record made room, oldest first.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    dropped: Vec<DroppedHandoff>,
     /// Records of another build this one cannot read (a status it does not know), kept as they
     /// are and written back. One of them must not make every other handoff unreadable.
     #[serde(skip)]
@@ -704,6 +721,7 @@ impl Default for HandoffsState {
         Self {
             version: AGENT_BUS_SCHEMA_VERSION,
             handoffs: Vec::new(),
+            dropped: Vec::new(),
             unread: Vec::new(),
         }
     }
@@ -725,10 +743,18 @@ impl<'de> Deserialize<'de> for HandoffsState {
             #[serde(default = "default_bus_schema_version")]
             version: u32,
             handoffs: Vec<serde_json::Value>,
+            #[serde(default)]
+            dropped: Vec<serde_json::Value>,
         }
         let raw = Raw::deserialize(deserializer)?;
         let mut state = Self {
             version: raw.version,
+            // One this build cannot read costs what it says, never the whole file.
+            dropped: raw
+                .dropped
+                .iter()
+                .filter_map(|row| DroppedHandoff::deserialize(row).ok())
+                .collect(),
             ..Self::default()
         };
         for row in raw.handoffs {
@@ -743,8 +769,31 @@ impl<'de> Deserialize<'de> for HandoffsState {
 }
 
 impl HandoffsState {
+    /// Whether `id` was used, also by a handoff whose record is gone.
     fn has_id(&self, id: &str) -> bool {
-        self.handoffs.iter().any(|h| h.handoff_id == id) || self.has_unread(id)
+        self.handoffs.iter().any(|h| h.handoff_id == id)
+            || self.has_unread(id)
+            || self.dropped.iter().any(|d| d.handoff_id == id)
+    }
+
+    /// Takes the record at `index` out to make room, and remembers its id and how it ended.
+    fn drop_record(&mut self, index: usize) -> AgentWorkHandoff {
+        let gone = self.handoffs.remove(index);
+        self.dropped.push(DroppedHandoff {
+            handoff_id: gone.handoff_id.clone(),
+            status: (gone.status.is_terminal() && !gone.ended_by_clock()).then_some(gone.status),
+        });
+        let excess = self.dropped.len().saturating_sub(MAX_DROPPED_HANDOFFS);
+        self.dropped.drain(..excess);
+        gone
+    }
+
+    /// The threads of the dropped handoffs that somebody ended, and how.
+    fn dropped_threads(&self) -> impl Iterator<Item = (String, HandoffStatus)> + '_ {
+        self.dropped.iter().filter_map(|d| {
+            let thread = crate::engine::handoff::thread_key(&d.handoff_id);
+            d.status.map(|status| (thread, status))
+        })
     }
 
     fn has_unread(&self, id: &str) -> bool {
@@ -8251,7 +8300,7 @@ fn make_room_for_handoff(
             .map(|(i, _)| i)
     };
     if let Some(i) = oldest(&|h| h.status.is_terminal()) {
-        state.handoffs.remove(i);
+        state.drop_record(i);
         return Ok(None);
     }
     let abandoned = oldest(&|h| {
@@ -8262,7 +8311,7 @@ fn make_room_for_handoff(
             "active handoff cap ({MAX_HANDOFFS}) reached; complete or cancel open handoffs first"
         )));
     };
-    let mut gone = state.handoffs.remove(i);
+    let mut gone = state.drop_record(i);
     close_by_ttl(&mut gone, now);
     Ok(Some(gone))
 }
@@ -8898,20 +8947,42 @@ pub fn open_handoff_ids(repo_path: &str) -> Result<BTreeSet<String>, CommandErro
     })
 }
 
-/// Thread keys of the handoffs whose record has ended, read best-effort beside `messages.json`
-/// (an unreadable file reads as none, which pins more rather than less). One only the clock ended
-/// is not among them: a late result still has to find the offer it answers.
+/// Thread keys of the handoffs that have ended, their record dropped or not, read best-effort
+/// beside `messages.json` (an unreadable file reads as none, which pins more rather than less). One
+/// only the clock ended is not among them: a late result still has to find the offer it answers.
 fn terminal_handoff_threads(lanes_dir: &Path) -> HashSet<String> {
     read_json_bounded::<HandoffsState>(&lanes_dir.join(HANDOFFS_FILE), 4 * 1024 * 1024)
         .map(|state| {
-            state
-                .handoffs
-                .into_iter()
-                .filter(|h| h.status.is_terminal() && !h.ended_by_clock())
-                .map(|h| h.thread_key)
-                .collect()
+            let dropped = state.dropped_threads().map(|(thread, _)| thread);
+            let mut threads: HashSet<String> = dropped.collect();
+            threads.extend(
+                state
+                    .handoffs
+                    .into_iter()
+                    .filter(|h| h.status.is_terminal() && !h.ended_by_clock())
+                    .map(|h| h.thread_key),
+            );
+            threads
         })
         .unwrap_or_default()
+}
+
+/// Thread keys of the handoffs that are not open: the ones whose record has ended, by the clock
+/// too, and the ones somebody ended whose record is gone.
+pub(crate) fn ended_handoff_threads(repo_path: &str) -> Result<HashSet<String>, CommandError> {
+    let (_repo, lanes_dir) = lanes_dir_for_repo(repo_path)?;
+    with_bus_lock(&lanes_dir, false, || {
+        let state: HandoffsState =
+            read_json_bounded(&lanes_dir.join(HANDOFFS_FILE), STATE_FILE_CAP)?;
+        let dropped = state.dropped_threads().map(|(thread, _)| thread);
+        let mut threads: HashSet<String> = dropped.collect();
+        let ended = state
+            .handoffs
+            .into_iter()
+            .filter(|h| h.status.is_terminal());
+        threads.extend(ended.map(|h| h.thread_key));
+        Ok(threads)
+    })
 }
 
 /// Reads a single durable work handoff by `handoff_id`. One another build recorded in a form
@@ -9084,14 +9155,13 @@ pub fn list_inbox_threads_reporting(
             read_json_bounded::<HandoffsState>(&lanes_dir.join(HANDOFFS_FILE), STATE_FILE_CAP);
         let (handoff_status_by_thread, handoffs_error): (HashMap<String, HandoffStatus>, _) =
             match records {
-                Ok(state) => (
-                    state
-                        .handoffs
-                        .into_iter()
-                        .map(|h| (h.thread_key, h.status))
-                        .collect(),
-                    None,
-                ),
+                Ok(state) => {
+                    let mut statuses: HashMap<String, HandoffStatus> =
+                        state.dropped_threads().collect();
+                    let recorded = state.handoffs.into_iter();
+                    statuses.extend(recorded.map(|h| (h.thread_key, h.status)));
+                    (statuses, None)
+                }
                 Err(error) => (HashMap::new(), Some(error.into_message())),
             };
         let unread_aliases = unread_by.as_ref().map(|reader| {

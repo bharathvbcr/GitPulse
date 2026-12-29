@@ -49,6 +49,10 @@ pub(super) trait BusState: Serialize {
     fn unread_rows(&self) -> &[Value] {
         &[]
     }
+    /// The one other list of the file, written after its rows unless it is empty.
+    fn footer(&self) -> Option<(&'static str, Vec<Value>)> {
+        None
+    }
 }
 
 impl BusRow for PeerRecord {
@@ -226,6 +230,10 @@ impl BusState for HandoffsState {
     fn header(&self) -> Vec<(&'static str, u64)> {
         vec![("version", u64::from(self.version))]
     }
+    fn footer(&self) -> Option<(&'static str, Vec<Value>)> {
+        let row = |d| serde_json::to_value(d).ok();
+        Some(("dropped", self.dropped.iter().filter_map(row).collect()))
+    }
     fn rows(&self) -> &[AgentWorkHandoff] {
         &self.handoffs
     }
@@ -274,6 +282,7 @@ impl Extras {
         };
         let mut known: Vec<&str> = state.header().into_iter().map(|(name, _)| name).collect();
         known.push(S::LIST);
+        known.extend(state.footer().map(|(name, _)| name));
         let rows = old
             .get(S::LIST)
             .and_then(Value::as_array)
@@ -344,6 +353,9 @@ impl<S: BusState> Serialize for FileOut<'_, S> {
             map.serialize_entry(name, &value)?;
         }
         map.serialize_entry(S::LIST, &self.0)?;
+        if let Some((name, rows)) = self.0.state.footer().filter(|(_, rows)| !rows.is_empty()) {
+            map.serialize_entry(name, &rows)?;
+        }
         for (name, value) in &self.0.extras.file {
             map.serialize_entry(name, value)?;
         }
@@ -394,7 +406,7 @@ pub(super) fn make_handoffs_fit(
             let Some(i) = oldest else {
                 return Err(full(path, bytes, cap));
             };
-            let row = serde_json::to_vec_pretty(&state.handoffs.remove(i)).unwrap_or_default();
+            let row = serde_json::to_vec_pretty(&state.drop_record(i)).unwrap_or_default();
             // In the file each line of a row is indented by four and rows are parted by a comma and
             // a line break. The loop above counts again, so this only has to be close.
             let lines = row.iter().filter(|b| **b == b'\n').count() + 1;
@@ -449,7 +461,9 @@ pub(super) fn encode<S: BusState>(
 
 #[cfg(test)]
 mod tests {
-    use super::super::{HandoffStatus, PeerCapabilities, AGENT_BUS_SCHEMA_VERSION};
+    use super::super::{
+        HandoffStatus, PeerCapabilities, AGENT_BUS_SCHEMA_VERSION, MAX_DROPPED_HANDOFFS,
+    };
     use super::*;
     use serde_json::json;
 
@@ -668,6 +682,50 @@ mod tests {
         let bytes = encode(&path, cap, &grown, None).unwrap();
         assert!(bytes.len() as u64 <= cap);
         assert!(!String::from_utf8(bytes).unwrap().contains("n00"));
+    }
+
+    /// What is remembered of dropped handoffs is this build's own list: written once, never carried
+    /// over from the old file, bounded, and no reason to refuse a file when one is unreadable.
+    #[test]
+    fn dropped_handoffs_are_written_once_and_bounded() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = file(
+            &dir,
+            &json!({ "handoffs": [], "later": 1, "dropped": [
+                { "handoff_id": "h-1", "status": "declined" },
+                { "handoff_id": "h-2", "status": "a status of a later build" },
+                { "handoff_id": "h-3" },
+            ] }),
+        );
+        let mut state: HandoffsState = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+        assert!(state.has_id("h-1") && state.has_id("h-3"));
+        let threads: Vec<_> = state.dropped_threads().collect();
+        assert_eq!(
+            threads,
+            [("handoff-h-1".to_string(), HandoffStatus::Declined)]
+        );
+        let written = |state: &HandoffsState| -> Value {
+            serde_json::from_slice(&encode(&path, 1 << 20, state, None).unwrap()).unwrap()
+        };
+        let out = written(&state);
+        assert_eq!(out["later"], 1);
+        assert_eq!(out["dropped"].as_array().unwrap().len(), 2, "{out}");
+        state.dropped.clear();
+        assert!(written(&state).get("dropped").is_none());
+
+        for n in 0..=MAX_DROPPED_HANDOFFS {
+            state.handoffs.push(
+                serde_json::from_value(json!({
+                    "handoff_id": format!("d-{n}"), "title": "t", "summary": "s",
+                    "from_peer": "a", "to_peer": "b", "status": "failed", "created_at_ms": 1,
+                    "updated_at_ms": 1, "thread_key": format!("handoff-d-{n}"), "seq": 1,
+                }))
+                .unwrap(),
+            );
+            state.drop_record(0);
+        }
+        assert_eq!(state.dropped.len(), MAX_DROPPED_HANDOFFS);
+        assert!(!state.has_id("d-0") && state.has_id("d-1"));
     }
 
     #[test]

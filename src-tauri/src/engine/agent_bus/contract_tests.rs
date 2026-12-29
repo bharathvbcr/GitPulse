@@ -2136,3 +2136,92 @@ fn an_accept_stands_when_its_warning_does_not_fit_the_record() {
     assert!(stored.dirty_files_warning.is_empty(), "it did not fit");
     assert_eq!(list_lanes(bus.repo()).unwrap()[0].agent_id, "claude:b");
 }
+
+/// A record that ended gives way to a newer one while its offer is still on the bus. The handoff
+/// stays ended, and its id used. Only what the clock ended may still be answered.
+#[test]
+fn a_handoff_whose_record_made_room_does_not_open_again() {
+    let bus = Bus::new();
+    bus.offer("h-no", "claude:b", None).unwrap();
+    bus.offer("h-done", "claude:b", None).unwrap();
+    bus.offer("h-late", "claude:b", Some(now_epoch_ms() - 1))
+        .unwrap();
+    let to = |origin, by: &str, id: &str, next| {
+        transition_work_handoff(bus.repo(), origin, by, id, next, None, None).unwrap()
+    };
+    let agent = MessageOrigin::Agent;
+    to(agent, "claude:b", "h-no", HandoffStatus::Declined);
+    let person = MessageOrigin::Person;
+    to(person, "developer", "h-done", HandoffStatus::Accepted);
+    to(person, "developer", "h-done", HandoffStatus::Completed);
+    bus.offer("h-live", "claude:b", None).unwrap();
+
+    let path = bus.lanes().join(HANDOFFS_FILE);
+    let mut state: HandoffsState = read_json_bounded(&path, STATE_FILE_CAP).unwrap();
+    let live = state.handoffs.last().unwrap().clone();
+    while state.handoffs.len() < MAX_HANDOFFS {
+        let id = format!("h-{}", state.handoffs.len());
+        state.handoffs.push(AgentWorkHandoff {
+            thread_key: format!("handoff-{id}"),
+            handoff_id: id,
+            ..live.clone()
+        });
+    }
+    fs::write(&path, serde_json::to_vec_pretty(&state).unwrap()).unwrap();
+    for n in 0..3 {
+        bus.offer(&format!("h-new-{n}"), "claude:b", None).unwrap();
+    }
+    for id in ["h-no", "h-done", "h-late"] {
+        assert!(get_work_handoff(bus.repo(), id).unwrap().is_none(), "{id}");
+        assert!(bus.offer(id, "claude:b", None).is_err(), "{id} was used");
+        assert!(get_work_handoff(bus.repo(), id).unwrap().is_none(), "{id}");
+    }
+
+    let open = || -> Vec<String> {
+        crate::engine::handoff::open_handoffs(bus.repo())
+            .unwrap()
+            .iter()
+            .map(crate::engine::handoff::OpenHandoff::handoff_id)
+            .collect()
+    };
+    let expected = ["h-late", "h-live", "h-new-0", "h-new-1", "h-new-2"];
+    assert_eq!(open(), expected);
+    let ended = terminal_handoff_threads(&bus.lanes());
+    let rows = read_messages(bus.repo(), None, 0).unwrap().messages;
+    let pinned = pinned_message_seqs(&rows, u64::MAX, &ended);
+    let pinned: Vec<&str> = rows
+        .iter()
+        .filter(|m| pinned.contains(&m.seq))
+        .map(|m| m.msg_id.as_deref().unwrap())
+        .collect();
+    assert_eq!(pinned, expected);
+    let status = |id: &str| -> String {
+        list_inbox_threads(bus.repo(), None, None)
+            .unwrap()
+            .into_iter()
+            .find(|t| t.thread_key == format!("handoff-{id}"))
+            .unwrap()
+            .status
+    };
+    assert_eq!(
+        ["h-no", "h-done", "h-late"].map(status),
+        ["withdrawn", "answered", "open"]
+    );
+
+    // Anybody can write that a handoff ended. That does not end it.
+    post_peer_message(
+        bus.repo(),
+        MessageOrigin::Agent,
+        "claude:c",
+        None,
+        Some("handoff-h-live"),
+        crate::engine::handoff::HANDOFF_UPDATE_KIND,
+        r#"{"handoff_id":"h-live","status":"cancelled"}"#,
+        None,
+        None,
+        1,
+        DEFAULT_MAX_HOPS,
+    )
+    .unwrap();
+    assert_eq!(open(), expected);
+}
