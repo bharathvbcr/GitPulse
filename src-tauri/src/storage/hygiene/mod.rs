@@ -7,6 +7,7 @@ pub(crate) mod background;
 pub(crate) mod discovery;
 pub mod global;
 pub(crate) mod long_lived;
+mod old_compiler_cache;
 mod profile_backup;
 pub mod providers;
 pub(crate) mod tree;
@@ -152,6 +153,13 @@ fn now() -> u64 {
 /// explicit confirmation. Scheduled and agent runs must never select one.
 pub(crate) fn requires_user_confirmation(target: &str) -> bool {
     target.starts_with(profile_backup::TARGET_PREFIX)
+        || target.starts_with(old_compiler_cache::TARGET_PREFIX)
+}
+
+/// Whether a plan of this scope removes the one thing the person chose, which no
+/// tool has in use: it needs their answer, and no retention age or open-file scan.
+fn chosen_by_person(scope: &str) -> bool {
+    scope == profile_backup::SCOPE || scope == old_compiler_cache::SCOPE
 }
 
 fn profile_path() -> Result<PathBuf, CommandError> {
@@ -387,6 +395,18 @@ pub fn cache_inventory() -> Result<CacheInventory, CommandError> {
     })
 }
 
+/// [`cache_inventory`] for a person looking at Storage: also the compiler caches
+/// earlier betas left in repositories, that of `repo_path` among them. Only a
+/// person can remove those, so nothing else spends time looking for them.
+pub fn cache_inventory_for_person(repo_path: Option<&str>) -> Result<CacheInventory, CommandError> {
+    let mut inventory = cache_inventory()?;
+    inventory.entries.extend(old_compiler_cache::entries(
+        repo_path,
+        old_compiler_cache::Selection::saved(),
+    ));
+    Ok(inventory)
+}
+
 /// The compiler cache, listed so its size is seen. It has no action here:
 /// clearing it is in Settings, and nothing clears it on a schedule.
 fn compiler_cache_entry(dir: Result<PathBuf, String>) -> CacheEntry {
@@ -562,6 +582,15 @@ fn prepare_with_profile(
             profile_backup::SCOPE,
             profile_backup::WARNING,
         )
+    } else if let Some(dir) = target.strip_prefix(old_compiler_cache::TARGET_PREFIX) {
+        let path = old_compiler_cache::resolve(&repo, dir, old_compiler_cache::Selection::saved)?;
+        (
+            path,
+            None,
+            "old compiler cache".to_owned(),
+            old_compiler_cache::SCOPE,
+            old_compiler_cache::WARNING,
+        )
     } else if let Some(id) = target.strip_prefix("cache:") {
         let home = home_dir()?;
         let path = managed_cache_path(&cache_path(id, &home)?, &home)?;
@@ -574,7 +603,7 @@ fn prepare_with_profile(
     if scope == "repository" {
         tree::require_age(&snapshot, min_age_days, SystemTime::now())?;
     }
-    if scope != profile_backup::SCOPE {
+    if !chosen_by_person(scope) {
         activity(&path)?;
     }
     let command = match &invocation {
@@ -656,14 +685,15 @@ pub fn execute<T>(
     mut gate: impl FnMut(Option<&[String]>, &str) -> Result<T, CommandError>,
 ) -> Result<(T, HygieneOutcome), CommandError> {
     let _lock = global::mutation_lock()?;
-    // No confirmation channel here: a profile backup is declined, so a caller
-    // that cannot ask the person (the steward, scheduled runs) cannot remove one.
+    // No confirmation channel here: a profile backup or an old compiler cache is
+    // declined, so a caller that cannot ask the person (the steward, scheduled
+    // runs) cannot remove one.
     execute_with_activity(repo_path, id, &mut gate, activity_check)
 }
 
 /// `execute` for a caller that can ask the person: `confirm(title, message)`
 /// must be a native prompt that page script cannot answer. It is asked only for
-/// a profile backup, before the gate runs. While the dialog is open the steward
+/// a profile backup or an old compiler cache, before the gate runs. While the dialog is open the steward
 /// and Global Cleaner are refused at once by try-locks (deferred or skipped),
 /// not hung.
 pub fn execute_confirmed<T>(
@@ -734,6 +764,14 @@ fn execute_with_profile<T>(
         if profile_backup::resolve(&profile()?, name)? != path {
             return Err("Backup path changed".into());
         }
+    } else if let Some(dir) = plan
+        .view
+        .target
+        .strip_prefix(old_compiler_cache::TARGET_PREFIX)
+    {
+        if old_compiler_cache::resolve(&repo, dir, old_compiler_cache::Selection::saved)? != path {
+            return Err("Cache path changed".into());
+        }
     } else {
         let home = home_dir()?;
         let id = plan
@@ -752,9 +790,10 @@ fn execute_with_profile<T>(
     if plan.view.scope == "repository" {
         tree::require_age(&current, plan.min_age_days, SystemTime::now())?;
     }
-    // A backup is a cold file: the stamp comparison above is its in-use check.
+    // A backup is a cold file, and nothing uses an old cache: the stamp comparison
+    // above is their in-use check.
     let in_use = |p: &Path| {
-        if plan.view.scope == profile_backup::SCOPE {
+        if chosen_by_person(&plan.view.scope) {
             Ok(())
         } else {
             activity(p)
@@ -763,17 +802,25 @@ fn execute_with_profile<T>(
     in_use(path)?;
     // Asked before the gate so the snapshot recheck after it also covers the
     // time the dialog was open.
-    if plan.view.scope == profile_backup::SCOPE
-        && !confirm(
+    let question = match plan.view.scope.as_str() {
+        profile_backup::SCOPE => Some((
             "Remove workbench profile backup",
-            &format!(
-                "{}\n\n{}",
-                profile_backup::dialog_name(path),
-                profile_backup::WARNING
-            ),
-        )
-    {
-        return Err("You declined to remove this profile backup; nothing was removed".into());
+            profile_backup::dialog_name(path),
+            profile_backup::WARNING,
+            "You declined to remove this profile backup; nothing was removed",
+        )),
+        old_compiler_cache::SCOPE => Some((
+            "Remove old compiler cache",
+            profile_backup::dialog_text(&plan.view.path, 600),
+            old_compiler_cache::WARNING,
+            "You declined to remove this old compiler cache; nothing was removed",
+        )),
+        _ => None,
+    };
+    if let Some((title, what, warning, declined)) = question {
+        if !confirm(title, &format!("{what}\n\n{warning}")) {
+            return Err(declined.into());
+        }
     }
     let policy = gate(
         plan.invocation.as_ref().map(|i| i.argv.as_slice()),
@@ -796,6 +843,9 @@ fn execute_with_profile<T>(
     let result = match &plan.invocation {
         None if plan.view.scope == profile_backup::SCOPE => {
             profile_backup::remove(path, &current, &plan.cancel)
+        }
+        None if plan.view.scope == old_compiler_cache::SCOPE => {
+            crate::build_cache::remove_old_repo_cache(path).map_err(CommandError::from)
         }
         None => tree::remove_reviewed(path, &current, &plan.cancel).map_err(CommandError::from),
         Some(invocation) => {

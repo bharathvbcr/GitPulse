@@ -716,6 +716,10 @@ released version needs a heading of the form `## [x.y.z] - YYYY-MM-DD` (or
 - **The upgrade note written on first launch no longer checks the macOS Keychain.**
   It used to record whether six Waylode items existed. It read no values, and
   nothing used the answer.
+- **Old compiler caches can be removed.** Beta 1 and beta 2 kept compiled Rust
+  dependencies inside each repository's Git folder, where nothing uses them any more.
+  **Insights → Storage → Inspect shared caches** lists the ones it finds with their size,
+  and removes one only after you review and confirm it.
 - **A terminal with nothing on it says so.** A tab whose program is running but has
   shown no text for four seconds now says that, with **Restart** for a shell, and the
   app log records what the tab knew. A tab still waiting for the agent settings says so
