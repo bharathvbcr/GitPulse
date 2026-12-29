@@ -1250,6 +1250,7 @@ pub fn run_with_extension<E: core_extension::DesktopExtensionHook>(extension: &E
             cmd_github_cross_repo_inbox,
             cmd_github_pr_diff,
             cmd_github_manvi_review,
+            cmd_github_manvi_review_branch,
             cmd_github_pr_files,
             cmd_github_pr_file_diff,
             cmd_github_pr_commits,

@@ -135,7 +135,7 @@ export const CONTRACTS = Object.freeze([
   { label: "lfs", rustPath: rust("engine", "lfs.rs"), tsPath: ts("repos", "lfs.ts"), structs: ["LfsObjectPreview", "RepoTaskProgressEvent"] },
   { label: "attempt-review", rustPath: rust("workbench", "review.rs"), tsPath: ts("workbench", "attemptReview.ts"), structs: ["AttemptReview"] },
   { label: "auto-verify", rustPath: rust("workbench", "auto_verify.rs"), tsPath: ts("workbench", "autoVerify.ts"), structs: ["AutoVerifyView"] },
-  { label: "manvi-pr-review", rustPath: rust("github", "manvi_review.rs"), tsPath: ts("github", "manviReview.ts"), structs: ["ManviReviewTarget", "ManviReviewFinding", "ManviReviewOmission", "ManviReview"] },
+  { label: "manvi-pr-review", rustPath: rust("github", "manvi_review.rs"), tsPath: ts("github", "manviReview.ts"), structs: ["ManviReviewTarget", "ManviReviewFinding", "ManviReviewComment", "ManviReviewDegradation", "ManviReviewAttestation", "ManviReviewOmission", "ManviReview"] },
   { label: "attempt-ai-review", rustPath: rust("workbench", "attempt_ai_review.rs"), tsPath: ts("workbench", "attemptAiReview.ts"), structs: ["AttemptAiReview"] },
   { label: "ai-review-route", rustPath: rust("tool_config.rs"), tsPath: ts("workbench", "attemptAiReview.ts"), structs: ["AiReviewRoute"] },
   { label: "verify-status", rustPath: rust("workbench", "verify_status.rs"), tsPath: ts("workbench", "verifyStatus.ts"), structs: ["PostedVerifyStatus"] },

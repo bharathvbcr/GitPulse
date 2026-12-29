@@ -51,6 +51,9 @@
     worstAnnotationTone,
     type AnnotationTone,
   } from "../../diff/checkAnnotations";
+  import { SEVERITY_LABELS, severityTone } from "../../diff/aiReview";
+  import { partitionManviFindings, worstFindingTone } from "../../diff/manviFindings";
+  import { confidenceLabel, type ManviReviewFinding } from "../../github/manviReview";
   import type { AddReviewCommentInput, ReviewComment, ReviewCommentSide } from "../../diff/reviewComments";
   import { computeLineRange, formatLineRange, isCompatibleDiffSide } from "../../diff/lineSelection";
   import { annotatedLineNumber, annotatedRangeSnippet } from "../../diff/remoteDiffModel";
@@ -112,6 +115,14 @@
     onSelectRange?: (selection: RemoteCommitRangeSelection) => void;
     /** What the checks said about lines of the new files; shown on the full diff only. */
     annotations?: readonly CheckRunAnnotation[];
+    /** Filtered Manvi review findings to anchor inline or show in the unanchored tray. */
+    manviFindings?: readonly ManviReviewFinding[];
+    /** Finding IDs Manvi explicitly marked as unanchored. */
+    manviUnanchoredIds?: readonly string[];
+    onDismissManviFinding?: (id: string) => void;
+    onPostManviFinding?: (finding: ManviReviewFinding) => void;
+    onSendManviFinding?: (finding: ManviReviewFinding) => void;
+    onJumpToManviFinding?: (finding: ManviReviewFinding) => void;
     /** The line to bring on screen, until `onJumpHandled` says it is there or can't be. */
     jumpTarget?: DiffJumpTarget | null;
     onJumpHandled?: () => void;
@@ -152,6 +163,12 @@
     rangeLoading = false,
     onSelectRange,
     annotations = [],
+    manviFindings = [],
+    manviUnanchoredIds = [],
+    onDismissManviFinding,
+    onPostManviFinding,
+    onSendManviFinding,
+    onJumpToManviFinding,
     jumpTarget = null,
     onJumpHandled,
     initialViewMode = "unified",
@@ -183,6 +200,7 @@
   let loadingBlobPath = $state<string | null>(null);
   let blobError = $state<string | null>(null);
   let unplacedOpen = $state(true);
+  let unanchoredOpen = $state(true);
   let viewer = $state<HTMLElement>();
   /** The line the last jump ended on, marked until another file is opened. */
   let jumpedTo = $state<DiffJumpTarget | null>(null);
@@ -296,6 +314,18 @@
   // An annotation counts lines at the head, and in a commit range the same number can be other code.
   const annotationsOfPath = $derived(activeRange.mode === "all" ? annotationsByPath(annotations) : new Map<string, CheckRunAnnotation[]>());
   const activeFileAnnotations = $derived((activeFile && annotationsOfPath.get(activeFile.path)) ?? []);
+
+  const partitionedManvi = $derived(
+    partitionManviFindings(
+      activeRange.mode === "all" ? manviFindings : [],
+      manviUnanchoredIds,
+      files,
+    ),
+  );
+  const activeFileManviByLine = $derived(
+    activeFile ? partitionedManvi.byPathAndLine.get(activeFile.path) : undefined,
+  );
+  const activeFileHasManviFindings = $derived((activeFileManviByLine?.size ?? 0) > 0);
 
   function endJump(notice: string | null): void {
     jumpNotice = notice;
@@ -777,6 +807,69 @@
   {/if}
 {/snippet}
 
+{#snippet manviFindingCard(finding: ManviReviewFinding)}
+  {@const conf = confidenceLabel(finding.confidence)}
+  <article
+    class="my-2 mx-3 rounded-lg border border-accent/35 bg-surface p-2.5 font-sans space-y-1.5 whitespace-normal"
+    data-testid="pr-diff-manvi-finding"
+  >
+    <div class="flex flex-wrap items-center justify-between gap-2">
+      <div class="flex flex-wrap items-center gap-1.5">
+        <span class="gp-chip" data-tone={severityTone(finding.severity)}>{SEVERITY_LABELS[finding.severity]}</span>
+        {#if finding.persona}
+          <span class="gp-chip" data-tone="neutral">{finding.persona}</span>
+        {/if}
+        {#if conf}
+          <span class="gp-chip" data-tone="accent" data-testid="manvi-finding-confidence">{conf}</span>
+        {/if}
+      </div>
+      <span class="text-micro text-textMuted font-mono">
+        Manvi AI{finding.line !== null ? ` · Line ${finding.line}` : ""}
+      </span>
+    </div>
+    <h4 class="text-meta font-semibold text-textPrimary break-words">{finding.summary}</h4>
+    {#if finding.note}
+      <p class="text-meta text-textMuted whitespace-pre-wrap break-words">{finding.note}</p>
+    {/if}
+    {#if finding.quote}
+      <pre class="max-h-36 overflow-auto rounded border border-edge bg-background px-2 py-1 font-mono text-micro text-textPrimary whitespace-pre-wrap break-words">{finding.quote}</pre>
+    {/if}
+    {#if onPostManviFinding || onSendManviFinding || onDismissManviFinding}
+      <div class="flex flex-wrap items-center gap-1.5 pt-1">
+        {#if onPostManviFinding && finding.path}
+          <button
+            type="button"
+            class="gp-btn"
+            data-size="sm"
+            data-variant="primary"
+            data-testid="pr-diff-manvi-post-review"
+            onclick={() => onPostManviFinding?.(finding)}
+          >Post to GitHub review</button>
+        {/if}
+        {#if onSendManviFinding}
+          <button
+            type="button"
+            class="gp-btn"
+            data-size="sm"
+            data-testid="pr-diff-manvi-send-agent"
+            onclick={() => onSendManviFinding?.(finding)}
+          >Send to agent</button>
+        {/if}
+        {#if onDismissManviFinding}
+          <button
+            type="button"
+            class="gp-btn"
+            data-size="sm"
+            data-variant="ghost"
+            data-testid="pr-diff-manvi-dismiss"
+            onclick={() => onDismissManviFinding?.(finding.id)}
+          >Dismiss</button>
+        {/if}
+      </div>
+    {/if}
+  </article>
+{/snippet}
+
 {#snippet hunkExpandBar(meta: RemoteHunkMeta, label: string, onlyBelow: boolean)}
   <div
     class="flex items-center justify-between gap-2 bg-accent/5 px-2.5 text-micro font-mono text-textMuted select-none"
@@ -860,6 +953,97 @@
             repoPath={threadsRepoPath}
           />
         {/each}
+      {/if}
+    </div>
+  {/if}
+
+  {#if partitionedManvi.unanchored.length > 0}
+    <div class="overflow-hidden rounded border border-border bg-background" data-testid="pr-diff-unanchored-findings">
+      <button
+        type="button"
+        class="flex w-full items-center justify-between gap-2 px-2.5 py-1.5 text-left text-micro text-textPrimary transition-colors hover:bg-surface/60"
+        aria-expanded={unanchoredOpen}
+        onclick={() => (unanchoredOpen = !unanchoredOpen)}
+      >
+        <span class="flex items-center gap-1.5 min-w-0">
+          {#if unanchoredOpen}
+            <ChevronDown size={13} class="shrink-0 text-textMuted" />
+          {:else}
+            <ChevronRight size={13} class="shrink-0 text-textMuted" />
+          {/if}
+          <span class="font-medium">Unanchored findings ({partitionedManvi.unanchored.length})</span>
+          <span class="text-textMuted truncate">Findings spanning multiple files or deleted hunks</span>
+        </span>
+        <span class="text-textMuted shrink-0">{unanchoredOpen ? "Click to collapse" : "Click to expand"}</span>
+      </button>
+      {#if unanchoredOpen}
+        <div class="p-2 space-y-1.5">
+          {#each partitionedManvi.unanchored as finding (finding.id)}
+            {@const conf = confidenceLabel(finding.confidence)}
+            <article class="rounded-lg border border-edge bg-surface/60 px-2.5 py-2 space-y-1" data-testid="pr-diff-unanchored-item">
+              <div class="flex flex-wrap items-center justify-between gap-2">
+                <div class="flex flex-wrap items-center gap-1.5 min-w-0">
+                  <span class="gp-chip" data-tone={severityTone(finding.severity)}>{SEVERITY_LABELS[finding.severity]}</span>
+                  {#if finding.persona}
+                    <span class="gp-chip" data-tone="neutral">{finding.persona}</span>
+                  {/if}
+                  {#if conf}
+                    <span class="gp-chip" data-tone="accent" data-testid="manvi-finding-confidence">{conf}</span>
+                  {/if}
+                  <span class="text-meta font-medium text-textPrimary break-words">{finding.summary}</span>
+                </div>
+                <div class="flex flex-wrap items-center gap-1 shrink-0">
+                  {#if onJumpToManviFinding && finding.path}
+                    <button
+                      type="button"
+                      class="gp-btn"
+                      data-size="sm"
+                      data-testid="pr-diff-unanchored-jump"
+                      onclick={() => onJumpToManviFinding?.(finding)}
+                    >Jump to line</button>
+                  {/if}
+                  {#if onPostManviFinding && finding.path}
+                    <button
+                      type="button"
+                      class="gp-btn"
+                      data-size="sm"
+                      data-variant="primary"
+                      onclick={() => onPostManviFinding?.(finding)}
+                    >Post to GitHub review</button>
+                  {/if}
+                  {#if onSendManviFinding}
+                    <button
+                      type="button"
+                      class="gp-btn"
+                      data-size="sm"
+                      onclick={() => onSendManviFinding?.(finding)}
+                    >Send to agent</button>
+                  {/if}
+                  {#if onDismissManviFinding}
+                    <button
+                      type="button"
+                      class="gp-btn"
+                      data-size="sm"
+                      data-variant="ghost"
+                      onclick={() => onDismissManviFinding?.(finding.id)}
+                    >Dismiss</button>
+                  {/if}
+                </div>
+              </div>
+              {#if finding.path}
+                <div class="font-mono text-micro text-textMuted break-all">
+                  {finding.path}{finding.line === null ? "" : `:${finding.line}`}
+                </div>
+              {/if}
+              {#if finding.note}
+                <p class="text-micro text-textMuted whitespace-pre-wrap break-words">{finding.note}</p>
+              {/if}
+              {#if finding.quote}
+                <pre class="max-h-32 overflow-auto rounded border border-edge bg-background px-2 py-1 font-mono text-micro text-textPrimary whitespace-pre-wrap break-words">{finding.quote}</pre>
+              {/if}
+            </article>
+          {/each}
+        </div>
       {/if}
     </div>
   {/if}
@@ -1054,6 +1238,7 @@
             {@const tCounts = fileThreadCounts(file.path)}
             {@const cCount = fileCommentCount(file.path)}
             {@const fileAnnotations = annotationsOfPath.get(file.path) ?? []}
+            {@const fileManvi = partitionedManvi.byPath.get(file.path) ?? []}
             <div
               class="flex items-center gap-1.5 px-2 py-1.5 text-micro transition-colors {isSelected
                 ? 'bg-accent/15 text-textPrimary'
@@ -1100,6 +1285,14 @@
                       title="{fileAnnotations.length} check {fileAnnotations.length === 1 ? 'annotation' : 'annotations'}"
                       data-testid="pr-diff-file-annotation-count"
                     >{fileAnnotations.length}a</span>
+                  {/if}
+                  {#if fileManvi.length > 0}
+                    <span
+                      class="gp-chip"
+                      data-tone={worstFindingTone(fileManvi)}
+                      title="{fileManvi.length} Manvi {fileManvi.length === 1 ? 'finding' : 'findings'}"
+                      data-testid="pr-diff-file-manvi-count"
+                    >{fileManvi.length}</span>
                   {/if}
                 </div>
               </button>
@@ -1216,8 +1409,8 @@
               <VirtualList
                 items={activeModel.lines}
                 rowHeight={ROW_HEIGHT}
-                virtualize={!wordWrap}
-                contentWidth={!wordWrap}
+                virtualize={!wordWrap && !activeFileHasManviFindings}
+                contentWidth={!wordWrap && !activeFileHasManviFindings}
                 overscan={16}
                 bind:scrollTop
                 class="h-full"
@@ -1282,6 +1475,11 @@
                           {@render annotationMark(item)}
                         </span>
                       </div>
+                      {#if item.type !== "del" && item.newNo && activeFileManviByLine?.has(item.newNo)}
+                        {#each activeFileManviByLine.get(item.newNo) ?? [] as finding (finding.id)}
+                          {@render manviFindingCard(finding)}
+                        {/each}
+                      {/if}
                     {/if}
                   {/if}
                 {/snippet}
@@ -1292,7 +1490,7 @@
               <VirtualList
                 items={activeModel.split.rows}
                 rowHeight={ROW_HEIGHT}
-                virtualize={!wordWrap}
+                virtualize={!wordWrap && !activeFileHasManviFindings}
                 contentWidth={false}
                 overscan={16}
                 bind:scrollTop
@@ -1385,6 +1583,11 @@
                           <span class="px-1.5 flex-1 min-w-0">{#if splitRow.right}{@render renderSpans(splitRow.right)}{@render annotationMark(splitRow.right)}{/if}</span>
                         </div>
                       </div>
+                      {#if splitRow.right?.newNo && activeFileManviByLine?.has(splitRow.right.newNo)}
+                        {#each activeFileManviByLine.get(splitRow.right.newNo) ?? [] as finding (finding.id)}
+                          {@render manviFindingCard(finding)}
+                        {/each}
+                      {/if}
                     {/if}
                   {/if}
                 {/snippet}

@@ -80,4 +80,9 @@ describe("PullRequestCreate from a branch that is not on a remote", () => {
     expect(source).toContain('"cmd_github_pr_fill_from_commits"');
     expect(source).toContain('"cmd_github_generate_pr_draft"');
   });
+
+  it("wires opt-in pre-open Manvi review for the local base..head range", () => {
+    expect(source).toContain("ManviReviewSection");
+    expect(source).toContain("branchReview=");
+  });
 });

@@ -4,7 +4,21 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { invoke } from "../ipc/invoke";
 import type { AiReadiness } from "../stores/harnessStore";
-import { coverageNote, manviReviewQuestion, manviReviewTarget, recommendationChip, requestManviReview } from "./manviReview";
+import {
+  attestationBanner,
+  coverageNote,
+  degradedBanner,
+  formatManviReviewComment,
+  manviBranchReviewQuestion,
+  manviFindingAgentMessage,
+  manviReviewQuestion,
+  manviReviewTarget,
+  recommendationChip,
+  redactionBanner,
+  requestManviBranchReview,
+  requestManviReview,
+  type ManviReviewFinding,
+} from "./manviReview";
 
 vi.mock("../ipc/invoke", async (original) => ({ ...(await original<object>()), invoke: vi.fn() }));
 const native = vi.mocked(invoke);
@@ -54,5 +68,69 @@ describe("what a review says", () => {
   it("says a cost only when Manvi gave one", () => {
     expect(coverageNote({ files_reviewed: 1, spent_usd: 0.12 })).toBe("Read 1 file. Manvi reports $0.12 spent.");
     expect(coverageNote({ files_reviewed: 2, spent_usd: null })).toBe("Read 2 files. Manvi did not say what it cost.");
+  });
+});
+
+describe("pre-open branch review, trust banners, and finding actions", () => {
+  it("invokes cmd_github_manvi_review_branch after explicit consent", async () => {
+    const branch = { repoPath: "/repo", baseRef: "main", headRef: "feat/x", title: "T", body: "B" };
+    expect(await requestManviBranchReview(branch, cloud, async () => false)).toBeNull();
+    expect(native).not.toHaveBeenCalled();
+
+    const ask = vi.fn(async () => true);
+    await requestManviBranchReview(branch, cloud, ask);
+    expect(ask).toHaveBeenCalledTimes(1);
+    expect(native).toHaveBeenLastCalledWith("cmd_github_manvi_review_branch", {
+      ...branch,
+      consent: true,
+      confirmed: { provider: "anthropic_api", model: "claude-opus-5-5" },
+    });
+    expect(manviBranchReviewQuestion("main", "feat/x", cloud).title).toContain("main..feat/x");
+  });
+
+  it("maps attestation, redaction, and degraded banners accurately", () => {
+    expect(attestationBanner({ status: "verified", key_id: "k1", detail: "" })).toMatchObject({
+      label: "Attestation verified",
+      tone: "accent",
+    });
+    expect(attestationBanner({ status: "ephemeral", key_id: "manvi-pr-review-ephemeral", detail: "" }).tone).toBe("warn");
+    expect(attestationBanner({ status: "invalid", key_id: "k1", detail: "bad sig" }).tone).toBe("danger");
+    expect(attestationBanner({ status: "missing", key_id: "", detail: "" }).tone).toBe("warn");
+
+    expect(redactionBanner("dcredact", "anthropic_api")).toMatchObject({
+      label: "Redaction: dcredact",
+      tone: "neutral",
+    });
+    expect(redactionBanner("builtin", "anthropic_api").tone).toBe("warn");
+    expect(redactionBanner(null, "anthropic_api").tone).toBe("danger");
+    expect(redactionBanner(null, "loopback").tone).toBe("neutral");
+
+    expect(degradedBanner({ code: "learnings_unreadable", reviewer_id: "", detail: "parse error" }).label).toContain(
+      "learnings unreadable",
+    );
+  });
+
+  it("formats findings for GitHub review comments and framed agent handoff", () => {
+    const finding: ManviReviewFinding = {
+      id: "f1",
+      severity: "high",
+      summary: "Empty bearer token fallback",
+      note: "Return an explicit error.",
+      quote: "unwrap_or_default()",
+      persona: "security",
+      confidence: "high",
+      path: "src/auth.rs",
+      line: 42,
+    };
+    const comment = formatManviReviewComment(finding);
+    expect(comment).toContain("High");
+    expect(comment).toContain("security");
+    expect(comment).toContain("Empty bearer token fallback");
+    expect(comment).toContain("Return an explicit error.");
+
+    const msg = manviFindingAgentMessage({ number: 7, title: "Fix auth", headRef: "fix", headOid: "abc" }, finding);
+    expect(msg).toContain("src/auth.rs:42");
+    expect(msg).toContain("Empty bearer token fallback");
+    expect(msg).toContain("<<<UNTRUSTED_GITHUB_TEXT_BEGIN>>>");
   });
 });
