@@ -217,14 +217,19 @@ impl Names {
     }
 }
 
+/// What the size of one message leaves for a brief beside `body`, which counts escaped, as the
+/// bus stores it.
+fn room_beside(body: &str) -> usize {
+    let body = serde_json::to_string(body.trim()).map_or(usize::MAX, |json| json.len());
+    crate::engine::agent_bus::MAX_MESSAGE_BODY_BYTES.saturating_sub(body)
+}
+
 impl ChangeBrief {
     /// Reads the checkout at `worktree` (or `repo_path`), and keeps what fits
     /// beside `body` in the size of one message. `Err` is that not even the empty
     /// lists fit.
     pub fn read(repo_path: &str, worktree: Option<&str>, body: &str) -> Result<Self, String> {
-        // The body counts escaped, as the bus stores it.
-        let body = serde_json::to_string(body.trim()).map_or(usize::MAX, |json| json.len());
-        let room = crate::engine::agent_bus::MAX_MESSAGE_BODY_BYTES.saturating_sub(body);
+        let room = room_beside(body);
         if room < MIN_ROOM {
             return Err(too_large(room, MIN_ROOM));
         }
@@ -343,10 +348,11 @@ impl ChangeBrief {
         out
     }
 
-    /// A brief another host sent, as this clone keeps it: bounded like one made
-    /// here, its credential-like names left out whatever the sender did, and
-    /// marked as the claim it is. `None` when it says nothing or cannot fit.
-    pub(crate) fn received(&self, now_ms: u64) -> Option<Self> {
+    /// A brief another host sent with `body`, as this clone keeps it: bounded like
+    /// one made here, by the room `body` leaves too, its credential-like names left
+    /// out whatever the sender did, and marked as the claim it is. `None` when it
+    /// says nothing or cannot fit.
+    pub(crate) fn received(&self, now_ms: u64, body: &str) -> Option<Self> {
         if self.v == 0 {
             return None;
         }
@@ -386,7 +392,7 @@ impl ChangeBrief {
         out.withheld = out
             .withheld
             .saturating_add(u32::try_from(names.0.len()).unwrap_or(u32::MAX));
-        out.fitted(MAX_CHANGE_BRIEF_BYTES).ok()
+        out.fitted(room_beside(body)).ok()
     }
 
     fn lengths(&self) -> [usize; 5] {

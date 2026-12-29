@@ -109,10 +109,10 @@ fn branches_of_a_shared_file_past_the_room_are_said_to_be_cut() {
     // So is a list another host sent too long.
     let mut sent = whole;
     sent.truncated = false;
-    let kept = sent.received(1).expect("kept");
+    let kept = sent.received(1, "").expect("kept");
     assert!(!kept.truncated, "{kept:?}");
     sent.collisions.files[0].branches.push("one-more".into());
-    assert!(sent.received(1).expect("kept").truncated);
+    assert!(sent.received(1, "").expect("kept").truncated);
 }
 
 #[test]
@@ -208,7 +208,7 @@ fn what_another_host_wrote_is_bounded_and_never_more_than_a_claim() {
         path: format!("f{n}"),
         status: "M".into(),
     }));
-    let kept = sent.received(1_000).expect("kept");
+    let kept = sent.received(1_000, "").expect("kept");
     assert_eq!(kept.trust, BriefTrust::UnverifiedClaim);
     assert_eq!(kept.v, 7, "a later shape keeps its number");
     assert_eq!(kept.head_oid, None);
@@ -221,5 +221,37 @@ fn what_another_host_wrote_is_bounded_and_never_more_than_a_claim() {
     assert_eq!(kept.files[0].status, "[3");
     assert!(kept.stored_len() <= MAX_CHANGE_BRIEF_BYTES);
 
-    assert_eq!(ChangeBrief::default().received(1), None, "it says nothing");
+    assert_eq!(
+        ChangeBrief::default().received(1, ""),
+        None,
+        "it says nothing"
+    );
+}
+
+/// Body and brief share the size of one message, whichever build packed them.
+#[test]
+fn a_received_brief_gets_the_room_its_body_leaves() {
+    use crate::engine::agent_bus::MAX_MESSAGE_BODY_BYTES;
+    let sent = ChangeBrief {
+        v: CHANGE_BRIEF_VERSION,
+        files: (0..MAX_FILES)
+            .map(|n| BriefFile {
+                path: format!("src/{}/{n}.rs", "d".repeat(100)),
+                status: "M".into(),
+            })
+            .collect(),
+        ..Default::default()
+    };
+    let whole = sent.received(1, "short").expect("kept");
+    let room = 2048;
+    assert!(whole.stored_len() > room, "{}", whole.stored_len());
+    // With the two quotes the body is stored in.
+    let body = "b".repeat(MAX_MESSAGE_BODY_BYTES - room - 2);
+    let kept = sent.received(1, &body).expect("kept");
+    assert!(kept.stored_len() <= room, "{}", kept.stored_len());
+    assert!(kept.truncated, "{kept:?}");
+    assert_eq!(
+        sent.received(1, &"b".repeat(MAX_MESSAGE_BODY_BYTES - 2)),
+        None
+    );
 }

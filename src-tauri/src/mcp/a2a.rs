@@ -2423,12 +2423,22 @@ fn queue_for_other_host(
         ) {
             Ok(held) => {
                 let repeat = held.delivery_outcome != "queued_for_export";
+                let detail = match held.delivery_outcome.as_str() {
+                    "refused_by_host" => format!(
+                        "Host '{place}' refused this message: {}. It is not sent again; send another with a new msg_id.",
+                        held.reason.as_deref().unwrap_or("it gave no reason")
+                    ),
+                    "export_unanswered" => format!(
+                        "Host '{place}' never answered for this message, and it is no longer offered; send another with a new msg_id."
+                    ),
+                    _ => format!(
+                        "The agent is on host '{place}'. The message waits here until a person runs `wl a2a export --to {place}` and imports the packet there; waylode_agent_status says when it was exported, received and read."
+                    ),
+                };
                 (
                     held.delivery_outcome,
                     "other_host".to_string(),
-                    format!(
-                        "The agent is on host '{place}'. The message waits here until a person runs `wl a2a export --to {place}` and imports the packet there; waylode_agent_status says when it was exported, received and read."
-                    ),
+                    detail,
                     repeat,
                 )
             }
@@ -3592,11 +3602,17 @@ pub(crate) fn handle_agent_send(a: super::AgentSendArgs) -> Result<Value, String
             })
         });
     // Copies in the outbox, for hosts that have not answered. They reached nobody yet, and are
-    // not lost either.
+    // not lost either. One its host refused, or never answered for, is sent no more.
     let queued_count = deliveries
         .iter()
         .filter(|d| d["remote_host"].is_object() && d["mailbox"]["reason"] == "other_host")
         .filter(|d| !reached(d))
+        .filter(|d| {
+            !matches!(
+                d["delivery_outcome"].as_str(),
+                Some("refused_by_host" | "export_unanswered")
+            )
+        })
         .count();
     let failed_count = failed_count.saturating_sub(queued_count);
     let summary_outcome = match (delivered_count, queued_count, failed_count) {

@@ -230,6 +230,35 @@ fn a_fan_out_does_not_count_a_queued_copy_as_delivered() {
     assert_eq!(both["failed_count"], 0);
 }
 
+/// A copy its host refused is not sent again, so a retry that reports it as waiting would have
+/// the sender wait for good.
+#[test]
+fn a_retry_of_a_copy_its_host_refused_is_not_reported_as_waiting() {
+    let (desk, laptop) = two_sides(31);
+    let send = || desk.send(json!({ "msg_id": "again-1", "to_peers": ["bob@laptop"] }));
+    assert_eq!(send()["queued_for_export_count"], 1);
+    let packet = remote::export_packet(&desk.repo, "laptop").expect("export");
+    remote::mark_exported(&desk.repo, &packet).expect("exported");
+    // The laptop's build does not take such a message.
+    let mut value: Value = serde_json::from_slice(&packet.bytes).expect("JSON");
+    value["messages"][0]["from"]["peer_id"] = json!("user");
+    let report = remote::import_packet(&laptop.repo, value.to_string().as_bytes()).expect("import");
+    assert_eq!(report.messages[0].outcome, "refused", "{report:?}");
+    laptop.carry("desk", &desk);
+
+    let again = send();
+    assert_eq!(again["queued_for_export_count"], 0, "{again}");
+    assert_eq!(again["failed_count"], 1, "{again}");
+    assert_ne!(again["delivery_outcome"], "queued_for_export", "{again}");
+    let copy = &again["deliveries"][0];
+    assert_eq!(copy["delivery_outcome"], "refused_by_host", "{again}");
+    let detail = copy["mailbox"]["detail"].as_str().expect("a detail");
+    assert!(
+        detail.contains("refused this message") && !detail.contains("waits here"),
+        "{detail}"
+    );
+}
+
 #[test]
 fn work_that_needs_this_machine_is_not_handed_to_another() {
     let (desk, _laptop) = two_sides(4);

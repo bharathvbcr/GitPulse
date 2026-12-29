@@ -165,6 +165,7 @@ On `main` (not in beta.1), to page or to wait without consuming, pass `ack: fals
 
 ```sh
 wl a2a host --label desk                                        # once in each clone
+ssh laptop 'wl a2a host --label laptop --repo ~/app'
 wl a2a export --to laptop | ssh laptop 'wl a2a import --repo ~/app'
 ssh laptop 'wl a2a export --repo ~/app --to desk' | wl a2a import
 ```

@@ -335,6 +335,10 @@ fn wl_a2a_says_by_its_exit_code_what_became_of_a_packet() {
     assert_eq!(exit, 3, "{err}");
     let answer: Value = serde_json::from_slice(&out).expect("JSON");
     assert_eq!(answer["messages"][0]["outcome"], "refused");
+    let (exit, again, err) = laptop.wl(&["import"], value.to_string().as_bytes());
+    assert_eq!(exit, 3, "it was not taken before either: {err}");
+    let again: Value = serde_json::from_slice(&again).expect("JSON");
+    assert_eq!(again["messages"], answer["messages"]);
 
     let (exit, _, err) = desk.wl(&["export"], b"");
     assert_eq!(exit, 2, "{err}");

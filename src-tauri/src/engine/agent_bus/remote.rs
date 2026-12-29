@@ -80,6 +80,9 @@ const MAX_OUTBOX_WAITING: usize = 128;
 const MAX_OUTBOX_ENTRIES: usize = 512;
 /// Packets in the making that one message remembers it is in. More than one at a time is rare.
 const MAX_PACKETS_NOTED: usize = 8;
+/// Stands for the packets that no longer fit there. It is no packet's id, so [`forget_export`]
+/// never removes it: a message that may be in one of those is not taken back.
+const MORE_PACKETS: &str = "more";
 const MAX_LEDGER_ENTRIES: usize = 4096;
 /// Refused messages remembered of one host. One that is forgotten is judged, and refused, again.
 const MAX_REFUSED_PER_HOST: usize = 256;
@@ -470,9 +473,11 @@ struct LedgerEntry {
     changed_at_ms: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     read_at_ms: Option<u64>,
-    /// The receipt last put in a packet.
+    /// The receipt last put in a packet, and when.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     told: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    told_at_ms: Option<u64>,
 }
 
 impl LedgerEntry {
@@ -849,6 +854,9 @@ fn remote_place(url: &str) -> Option<String> {
         }
     }
     let host = crate::github::ssh_alias::canonical_ssh_host(&host);
+    // In one case for every host, not for the known forges only: self-hosted ones take either
+    // spelling too, and two clones that spell one URL differently are common, where two repositories
+    // of one host that differ in case alone are not.
     let path = path.trim_matches('/').to_ascii_lowercase();
     let path = path.strip_suffix(".git").unwrap_or(&path).trim_matches('/');
     (!path.is_empty()).then(|| format!("{host}/{path}"))
@@ -1693,12 +1701,14 @@ pub fn export_packet(repo_path: &str, to: &str) -> Result<Export, CommandError> 
             .filter(|e| Some(&e.host_id) == to_host_id.as_ref())
             .filter_map(|e| e.receipt_state().map(|state| (e, state)))
             .collect();
-        // News first; the rest repeats what a lost packet may have said.
+        // News first, the newest leading. The rest repeats what a lost packet may have said, the
+        // one said longest ago leading: were it always the same ones, the others would stay lost.
         answered.sort_by_key(|(e, state)| {
-            (
-                e.told.as_deref() == Some(*state),
-                std::cmp::Reverse(e.changed_at_ms),
-            )
+            if e.told.as_deref() == Some(*state) {
+                (true, e.told_at_ms.unwrap_or(0))
+            } else {
+                (false, u64::MAX - e.changed_at_ms)
+            }
         });
         answered.truncate(MAX_PACKET_RECEIPTS);
         let receipts: Vec<PacketReceipt> = answered
@@ -1758,7 +1768,8 @@ pub fn export_packet(repo_path: &str, to: &str) -> Result<Export, CommandError> 
                     && message_ids.contains(&entry.message.msg_id)
                 {
                     if entry.in_packets.len() >= MAX_PACKETS_NOTED {
-                        entry.in_packets.remove(0);
+                        entry.in_packets[0] = MORE_PACKETS.to_string();
+                        entry.in_packets.remove(1);
                     }
                     entry.in_packets.push(packet_id.clone());
                 }
@@ -1868,6 +1879,7 @@ pub fn mark_exported(repo_path: &str, export: &Export) -> Result<(), CommandErro
             for (msg_id, state) in &export.told {
                 if let Some(at) = ledger.index_of(host_id, msg_id) {
                     ledger.entries[at].told = Some(state.clone());
+                    ledger.entries[at].told_at_ms = Some(now);
                 }
             }
             write_state(&lanes_dir, LEDGER_FILE, &ledger)?;
@@ -1901,8 +1913,8 @@ pub struct ImportedMessage {
     pub local_id: Option<String>,
     pub to_peer: Option<String>,
     /// `mailbox` (a hook shows it to its addressee), `bus_only` (an inbox read finds it),
-    /// `duplicate`, `refused`, `deferred` (this bus is full, or it is stamped later than this
-    /// host's clock; the sender offers it again) or `too_old`.
+    /// `duplicate` (taken before), `refused` (now or before), `deferred` (this bus is full, or it
+    /// is stamped later than this host's clock; the sender offers it again) or `too_old`.
     pub outcome: String,
     pub reason: Option<String>,
 }
@@ -2188,7 +2200,7 @@ fn incoming(
     prepared.change_brief = m
         .change_brief
         .as_ref()
-        .and_then(|brief| brief.received(now));
+        .and_then(|brief| brief.received(now, &prepared.trimmed_body));
     prepared.remote = Some(RemoteOrigin {
         host_id: host.host_id.clone(),
         host_label: host.label.clone(),
@@ -2308,9 +2320,16 @@ pub fn import_packet(repo_path: &str, bytes: &[u8]) -> Result<ImportReport, Comm
             // By the sender's clock throughout, or a repeat would look newer than the first copy.
             let created = m.created_at_ms;
             let held = ledger.index_of(&host_id, &m.msg_id);
-            if let Some(entry) = held.map(|i| &ledger.entries[i]) {
+            if let Some(entry) = held.map(|i| &mut ledger.entries[i]) {
+                // An import that stopped before this one was done, and its addressee read it since:
+                // it has the message, also when the row is gone by now.
+                if entry.read_at_ms.is_some() && entry.stage != LedgerStage::Refused {
+                    entry.stage = LedgerStage::Done;
+                }
                 if matches!(entry.stage, LedgerStage::Done | LedgerStage::Refused) {
-                    row.outcome = "duplicate".into();
+                    if entry.stage == LedgerStage::Done {
+                        row.outcome = "duplicate".into();
+                    }
                     row.local_id =
                         (entry.stage == LedgerStage::Done).then(|| entry.local_id.clone());
                     row.to_peer.clone_from(&entry.to_peer);
@@ -2374,6 +2393,7 @@ pub fn import_packet(repo_path: &str, bytes: &[u8]) -> Result<ImportReport, Comm
                 changed_at_ms: now,
                 read_at_ms: before.and_then(|e| e.read_at_ms),
                 told: before.and_then(|e| e.told.clone()),
+                told_at_ms: before.and_then(|e| e.told_at_ms),
             };
             match incoming(&packet.from_host, &own, &listed, m, now) {
                 Err(why) => {

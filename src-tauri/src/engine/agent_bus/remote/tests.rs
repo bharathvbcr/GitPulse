@@ -539,6 +539,10 @@ fn no_packet_can_speak_as_the_person_waylode_or_a_local_agent() {
         assert_eq!(report.messages[0].outcome, "refused", "{forged:?}");
         assert!(report.messages[0].reason.is_some(), "{forged:?}");
         assert!(!report.complete());
+        // Read again it is refused still: it was never taken.
+        let again = laptop.import(&packet);
+        assert_eq!(again.messages, report.messages, "{forged:?}");
+        assert!(!again.complete());
     }
     assert!(laptop.rows().is_empty(), "{:?}", laptop.rows());
 
@@ -1195,6 +1199,7 @@ fn one_hosts_messages_push_out_no_other_hosts() {
         changed_at_ms: now,
         read_at_ms: None,
         told: None,
+        told_at_ms: None,
     };
     let mut state = LedgerState::default();
     // The other host's one message is the oldest, unread, and its envelope is still in a mailbox.
@@ -1300,6 +1305,65 @@ fn a_message_in_a_packet_that_is_being_written_cannot_be_taken_back() {
     assert_eq!(desk.outcome(&sent).delivery_outcome, "received_by_host");
 }
 
+/// More packets may be in the making than a message remembers. The ones it no longer names still
+/// hold it, so forgetting all the others must not make it look as if none did.
+#[test]
+fn a_packet_too_many_to_be_noted_still_holds_its_message() {
+    let (desk, _laptop) = acquainted();
+    let sent = desk.send("bob@laptop", "ask", "x", None);
+    let exports: Vec<Export> = (0..=MAX_PACKETS_NOTED)
+        .map(|_| export_packet(desk.repo(), "laptop").expect("export"))
+        .collect();
+    for export in &exports[1..] {
+        forget_export(desk.repo(), export).expect("forgotten");
+    }
+    assert_eq!(
+        withdraw_from_outbox(desk.repo(), &sent).ok(),
+        Some(Some(false)),
+        "the first packet may be on its way"
+    );
+    mark_exported(desk.repo(), &exports[0]).expect("recorded");
+    assert_eq!(desk.outcome(&sent).delivery_outcome, "exported");
+}
+
+/// A packet can get lost after it was noted as written. What it said is said again, and with more
+/// receipts than fit in one packet that must not always be the same ones.
+#[test]
+fn a_lost_receipt_is_repeated_however_many_there_are() {
+    let (desk, laptop) = acquainted();
+    let now = now_epoch_ms();
+    let host = desk.id();
+    let entries: Vec<Value> = (0..=MAX_PACKET_RECEIPTS as u64)
+        .map(|n| {
+            json!({
+                "host_id": host, "msg_id": format!("m{n}"), "local_id": format!("rmt-m{n}"),
+                "stage": "done", "from_peer": "claude:a", "kind": "note",
+                "created_at_ms": now - 10_000 + n, "changed_at_ms": now - 10_000 + n,
+                "read_at_ms": now - 10_000 + n,
+            })
+        })
+        .collect();
+    laptop.put(LEDGER_FILE, &json!({ "version": 1, "entries": entries }));
+    let receipts = || -> Vec<String> {
+        let packet: Value = serde_json::from_slice(&laptop.packet("desk")).expect("JSON");
+        packet["receipts"]
+            .as_array()
+            .expect("receipts")
+            .iter()
+            .map(|r| r["msg_id"].as_str().expect("an id").to_string())
+            .collect()
+    };
+    let first = receipts();
+    assert_eq!(first.len(), MAX_PACKET_RECEIPTS);
+    assert!(!first.contains(&"m0".to_string()), "the newest go first");
+    let second = receipts();
+    assert_eq!(second[0], "m0", "one not told yet leads");
+
+    // The second packet never arrived.
+    let later = [receipts(), receipts()].concat();
+    assert!(later.contains(&"m0".to_string()), "{later:?}");
+}
+
 #[test]
 fn a_label_two_hosts_have_names_neither_and_this_host_is_one_of_them() {
     let (desk, laptop) = acquainted();
@@ -1381,8 +1445,13 @@ fn finishing_a_stopped_import_keeps_what_was_known_of_the_message() {
     let mut bus = laptop.state(MESSAGES_FILE);
     bus["messages"] = json!([]);
     laptop.put(MESSAGES_FILE, &bus);
-    laptop.import(&packet);
+    let again = laptop.import(&packet);
     settled();
+    // Its addressee has read it, so it is not made a second time.
+    assert!(laptop.row(&local).is_none(), "{:?}", laptop.rows());
+    assert_eq!(again.messages[0].outcome, "duplicate", "{again:?}");
+    let back: Value = serde_json::from_slice(&laptop.packet("desk")).expect("JSON");
+    assert_eq!(back["receipts"][0]["state"], "read", "{back}");
     // Two under one id in one packet: the first is the message.
     let twice = edited(&packet, |p| {
         let mut other = p["messages"][0].clone();

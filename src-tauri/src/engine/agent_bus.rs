@@ -4634,15 +4634,14 @@ fn pinned_message_seqs(
         if !msg.read_by.is_empty() || now_ms.saturating_sub(msg.created_at_ms) >= ttl_ms {
             continue;
         }
-        if msg.remote.is_some() {
-            if from_other_hosts >= MAX_PINNED_UNREAD_REMOTE {
-                continue;
-            }
-            from_other_hosts += 1;
+        if msg.remote.is_some() && from_other_hosts >= MAX_PINNED_UNREAD_REMOTE {
+            continue;
         }
         let taken = per_recipient.entry(to).or_insert(0);
         if *taken < MAX_PINNED_UNREAD_PER_RECIPIENT {
             *taken += 1;
+            // Only a row that is kept uses up the share of the other hosts.
+            from_other_hosts += usize::from(msg.remote.is_some());
             unread.push(msg.seq);
         }
     }
@@ -14742,6 +14741,38 @@ mod tests {
             pinned.contains(&3),
             "an unanswered ask stays pinned: {pinned:?}"
         );
+    }
+
+    /// The share of other hosts' messages is for those that are kept, or one recipient with many
+    /// of them takes it from everybody else.
+    #[test]
+    fn a_remote_message_that_is_not_pinned_takes_no_other_recipients_share() {
+        let now = now_epoch_ms();
+        let from_afar = |seq: u64, to: &str| {
+            let mut row = bus_row(seq, Some(to), now, "from afar".into());
+            row.remote = Some(remote::RemoteOrigin {
+                host_id: "0123456789abcdef".into(),
+                host_label: None,
+                peer_id: "claude:far".into(),
+                msg_id: format!("m{seq}"),
+                kind: "note".into(),
+                sent_at_ms: now,
+                in_reply_to: None,
+            });
+            row
+        };
+        let mut rows = vec![from_afar(1, "claude:quiet")];
+        rows.extend((2..=17).map(|seq| from_afar(seq, "claude:busy")));
+        let pinned = pinned_message_seqs(&rows, now, &HashSet::new());
+        assert!(pinned.contains(&1), "{pinned:?}");
+        assert_eq!(pinned.len(), 1 + MAX_PINNED_UNREAD_PER_RECIPIENT);
+
+        // However many recipients there are, the share itself holds.
+        let many: Vec<AgentBusMessage> = (1..=40)
+            .map(|seq| from_afar(seq, &format!("claude:{seq}")))
+            .collect();
+        let pinned = pinned_message_seqs(&many, now, &HashSet::new());
+        assert_eq!(pinned.len(), MAX_PINNED_UNREAD_REMOTE);
     }
 
     #[test]

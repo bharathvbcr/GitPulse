@@ -48,6 +48,7 @@ OPTIONS:
 
 A FIRST EXCHANGE:
     wl a2a host --label desk
+    ssh laptop wl a2a host --label laptop --repo <path there>
     wl a2a export --to laptop | ssh laptop wl a2a import --repo <path there>
     ssh laptop wl a2a export --to desk --repo <path there> | wl a2a import
 
@@ -595,6 +596,15 @@ mod tests {
             })
         );
         assert_eq!(parsed(&["export", "-h"]), Ok(A2aCommand::Help(A2A_USAGE)));
+    }
+
+    /// A packet for `laptop` is refused by a clone that has no label yet.
+    #[test]
+    fn the_first_exchange_names_both_hosts_before_a_packet_goes() {
+        let at = |line: &str| A2A_USAGE.find(line).unwrap_or_else(|| panic!("{line}"));
+        let packet = at("export --to laptop");
+        assert!(at("host --label desk") < packet);
+        assert!(at("host --label laptop") < packet);
     }
 
     #[test]
