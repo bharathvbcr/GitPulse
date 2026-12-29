@@ -39,6 +39,7 @@ fn run_git(repo: &Path, args: &[&str]) -> String {
 }
 
 fn init_repo() -> tempfile::TempDir {
+    waylode_lib::engine::process::run_process_with_unlimited_spawn_rate();
     let dir = tempfile::tempdir().expect("tempdir");
     run_git(dir.path(), &["init", "-q", "-b", "main"]);
     run_git(dir.path(), &["config", "user.name", "Waylode Test"]);
