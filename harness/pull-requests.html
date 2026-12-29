@@ -192,7 +192,10 @@
             annotationReads += 1;
             if (annotationReads === 1) throw new Error("gh: HTTP 500");
             return { available: true, check_run_id: args.checkRunId, truncated: false, error: null,
-              annotations: [{ path: "src/search.ts", start_line: 4, end_line: 4, annotation_level: "failure", title: "", message: "Expected 3" }] };
+              annotations: [
+                { path: "src/search.ts", start_line: 4, end_line: 4, annotation_level: "failure", title: "", message: "Expected 3" },
+                { path: "src/search.ts", start_line: 2, end_line: 2, annotation_level: "warning", title: "", message: "Unused" },
+              ] };
           case "plugin:opener|open_url":
             opened.push(args.url);
             return null;
@@ -496,6 +499,21 @@
           againFor().click();
           await until(() => open.textContent.includes("Expected 3"));
           check("and it reads them again", () => annotationReads === 2);
+          const annotationLinks = () => open.querySelectorAll('[data-testid="pr-check-annotation-jump"]');
+          const inDiff = id => open.querySelector(`[data-testid="${id}"]`);
+          annotationLinks()[0].click();
+          await until(() => !!inDiff("pr-diff-jump-notice"));
+          check("an annotation on a line the diff leaves out is still listed, and the jump says so", () =>
+            inDiff("pr-diff-jump-notice").textContent.includes("line 4 of src/search.ts") &&
+            inDiff("pr-diff-check-annotation").textContent.includes("Expected 3"));
+          open.querySelector('[role="tab"]').click(); await tick();
+          annotationLinks()[1].click();
+          await until(() => !!open.querySelector('[data-jump-target="true"]'));
+          check("one on a shown line opens the diff at that line", () => {
+            const row = open.querySelector('[data-jump-target="true"]');
+            return row.dataset.lineNew === "2" && !!row.querySelector('[data-testid="pr-diff-line-annotation"]') && !inDiff("pr-diff-jump-notice");
+          });
+          open.querySelector('[role="tab"]').click(); await tick();
           diagnostics()[0].click(); await tick();
 
           button(open, "Open on GitHub").click(); await wait();

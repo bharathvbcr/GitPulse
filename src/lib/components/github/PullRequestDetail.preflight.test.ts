@@ -24,8 +24,10 @@ describe("PullRequestDetail preflight, checks, annotations, logs, and cross-PR o
 
   it("unlocks diagnostics for all check buckets, wires rerun/cancel IPCs, log search/steps, and diff annotation jumps", () => {
     expect(source).not.toContain('{#if check.bucket === "fail"}');
-    expect(source).toContain('invoke<Guarded<string>>("cmd_github_rerun_run"');
-    expect(source).toContain('invoke<Guarded<string>>("cmd_github_cancel_run"');
+    // The one way these are sent confirms first: see checkActions.test.ts.
+    expect(source).toContain("confirmAndRunCheckAction(repoPath, action, detail.repository)");
+    expect(source).not.toContain("cmd_github_rerun_run");
+    expect(source).not.toContain("cmd_github_cancel_run");
     expect(source).toContain('data-testid="pr-check-rerun-failed"');
     expect(source).toContain('data-testid="pr-check-rerun-job"');
     expect(source).toContain('data-testid="pr-check-cancel-run"');
@@ -208,15 +210,22 @@ describe("PullRequestDetail branch-protection checklist, fail-closed merge butto
     expect(source).toContain("Disable auto-merge…");
     expect(source).toContain("Close…");
     expect(source).toContain("Reopen…");
-    expect(source).toContain('kind: "auto_merge"');
+    expect(source).toContain('kind: "enable_auto_merge"');
+    expect(source).toContain('kind: "disable_auto_merge"');
     const autoMergeAction: PrAction = {
-      kind: "auto_merge",
+      kind: "enable_auto_merge",
       number: 42,
-      enable: true,
       method: "squash",
-      delete_branch: true,
       head_oid: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      override_preflight: false,
     };
-    expect(autoMergeAction.kind).toBe("auto_merge");
+    expect(autoMergeAction.kind).toBe("enable_auto_merge");
+  });
+
+  it("offers auto-merge only where the policy allows it, behind the same preflight as Merge", () => {
+    expect(source).toContain("{:else if preflight?.auto_merge_allowed}");
+    expect(source).toContain('onclick={() => void merge("auto")}');
+    expect(source).toContain('onclick={() => void merge("now")}');
+    expect(source.match(/disabled=\{mergeDisabled\}/g)).toHaveLength(2);
   });
 });

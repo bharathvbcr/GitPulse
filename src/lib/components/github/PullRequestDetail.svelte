@@ -28,7 +28,7 @@
   import Skeleton from "../Skeleton.svelte";
   import PullRequestEditForm from "./PullRequestEditForm.svelte";
   import { createAsyncGuard, type AsyncGuard } from "../../async/guard";
-  import { harnessStore, verdictLabel, type Guarded } from "../../stores/harnessStore";
+  import { verdictLabel } from "../../stores/harnessStore";
   import {
     checkoutPullRequestInPlace,
     confirmAndRunPrAction,
@@ -43,6 +43,7 @@
     CheckRunAnnotation,
     CheckRunAnnotationsReport,
     CheckRunLogsReport,
+    DiffJumpTarget,
     PrAction,
     PrMergeMethod,
     PrOrderReport,
@@ -62,7 +63,6 @@
     PullRequestTimelineItem,
     PullRequestTimelinePage,
     PullRequestViewedFiles,
-    UnifiedPatchJumpTarget,
   } from "../../github/types";
   import { createViewedSync, type ViewedFiles, type ViewedSync } from "../../github/prViewedSync";
   import { viewedFilesStore } from "../../diff/viewedFiles";
@@ -95,6 +95,17 @@
   } from "../../github/prDetailView";
   import { authorName, ciFact, mergeFact, reviewFact, stateFact, type PrFact } from "../../github/prPresentation";
   import type { PullRequestTab } from "../../github/pullRequestFocus";
+  import {
+    checkActionDone,
+    checkActionFailure,
+    checkRowActions,
+    confirmAndRunCheckAction,
+    failedRunActions,
+    sameCheckAction,
+    type CheckAction,
+  } from "../../github/checkActions";
+  import { collectLogErrors, isLogErrorLine, stepLogError } from "../../github/checkLogs";
+  import { annotationTone } from "../../diff/checkAnnotations";
   import { handlePullRequestLink } from "../../github/pullRequestLink";
   import { associationLabel, hiddenLabel } from "../../github/reviewThread";
   import {
@@ -219,17 +230,13 @@
   let logSearchByCheck = $state<Record<string, string>>({});
   let expandedStepsByCheck = $state<Record<string, Record<number, boolean>>>({});
   let errorCursorByCheck = $state<Record<string, number>>({});
-  let busyCheckAction = $state<string | null>(null);
+  let busyCheckAction = $state<CheckAction | null>(null);
   let checkActionNotice = $state<string | null>(null);
   let checkActionError = $state<string | null>(null);
-  let annotationJumpTarget = $state<UnifiedPatchJumpTarget | null>(null);
-  let annotationJumpSeq = 0;
+  let annotationJumpTarget = $state<DiffJumpTarget | null>(null);
   /** One pull request's diagnostics; replaced when the detail shows another. */
   let diagnosticsScope = createAsyncGuard();
   let showPassing = $state(false);
-  const loadedAnnotations = $derived(
-    Object.values(annotationsByCheck).flatMap((report) => (report.available ? report.annotations : [])),
-  );
 
   // Local preflight state
   let preflight = $state<PrPreflightReport | null>(null);
@@ -413,40 +420,8 @@
     return check.is_actions_job === true;
   }
 
-  function isLogErrorLine(line: string): boolean {
-    const trimmed = line.trim();
-    return (
-      trimmed.startsWith("##[error]") ||
-      (trimmed.includes("Process completed with exit code ") && !trimmed.includes("Process completed with exit code 0")) ||
-      trimmed.startsWith("Error: ") ||
-      trimmed.startsWith("error[E") ||
-      trimmed.startsWith("error:") ||
-      trimmed.startsWith("FAIL ") ||
-      trimmed.includes("panicked at ")
-    );
-  }
-
-  function collectLogErrors(report: CheckRunLogsReport | undefined, query: string): { stepIndex: number; lineIndex: number; text: string }[] {
-    if (!report?.available) return [];
-    const needle = query.trim().toLowerCase();
-    const out: { stepIndex: number; lineIndex: number; text: string }[] = [];
-    const steps = report.steps ?? [];
-    if (steps.length > 0) {
-      steps.forEach((step, stepIndex) => {
-        step.lines.forEach((line, lineIndex) => {
-          if (isLogErrorLine(line) && (!needle || line.toLowerCase().includes(needle))) {
-            out.push({ stepIndex, lineIndex, text: line });
-          }
-        });
-      });
-    } else if (report.log_tail) {
-      report.log_tail.split("\n").forEach((line, lineIndex) => {
-        if (isLogErrorLine(line) && (!needle || line.toLowerCase().includes(needle))) {
-          out.push({ stepIndex: -1, lineIndex, text: line });
-        }
-      });
-    }
-    return out;
+  function numberedLines(lines: readonly string[]): { text: string; index: number }[] {
+    return lines.map((text, index) => ({ text, index }));
   }
 
   function stepExpanded(checkKey: string, stepIndex: number, hasError: boolean): boolean {
@@ -463,11 +438,10 @@
     };
   }
 
-  function jumpLogError(checkKey: string, report: CheckRunLogsReport | undefined, delta: number) {
+  function jumpLogError(checkKey: string, report: CheckRunLogsReport | undefined, delta: 1 | -1) {
     const matches = collectLogErrors(report, logSearchByCheck[checkKey] ?? "");
     if (matches.length === 0) return;
-    const prev = errorCursorByCheck[checkKey] ?? -1;
-    const next = prev < 0 ? (delta > 0 ? 0 : matches.length - 1) : (prev + delta + matches.length) % matches.length;
+    const next = stepLogError(errorCursorByCheck[checkKey] ?? -1, delta, matches.length);
     errorCursorByCheck = { ...errorCursorByCheck, [checkKey]: next };
     const hit = matches[next];
     if (hit.stepIndex >= 0) {
@@ -480,90 +454,31 @@
 
   function jumpToAnnotation(ann: CheckRunAnnotation) {
     if (!ann.path) return;
-    annotationJumpSeq += 1;
-    annotationJumpTarget = { path: ann.path, line: ann.start_line || 1, seq: annotationJumpSeq };
+    annotationJumpTarget = { path: ann.path, line: ann.start_line || 1 };
+    // An annotation counts lines at the head, which only the whole pull request shows.
+    if (activeRange.mode !== "all") void selectCommitRange({ mode: "all" });
     selectTab("files");
   }
 
-  function failedWorkflowRuns(list: readonly PullRequestCheckRun[]): { runId: number; label: string }[] {
-    const seen = new Map<number, string>();
-    for (const check of list) {
-      if (check.bucket === "fail" && checkIsActionsJob(check) && check.workflow_run_id) {
-        if (!seen.has(check.workflow_run_id)) {
-          seen.set(check.workflow_run_id, check.workflow_name || `Run #${check.workflow_run_id}`);
-        }
-      }
-    }
-    return Array.from(seen.entries()).map(([runId, label]) => ({ runId, label }));
-  }
-
-  async function rerunFailedWorkflow(runId: number, label: string) {
-    if (busyCheckAction || busy || locked) return;
-    busyCheckAction = `rerun-failed:${runId}`;
+  async function runCheckAction(action: CheckAction) {
+    if (busyCheckAction || busy || locked || !detail) return;
+    const from = detailKey;
+    busyCheckAction = action;
     checkActionError = null;
     checkActionNotice = null;
     try {
-      const result = await invoke<Guarded<string>>("cmd_github_rerun_run", {
-        repoPath,
-        runId,
-        repository: slug,
-        mode: "failed",
-      });
-      harnessStore.recordVerdict(result?.policy ?? null, repoPath);
-      const msg = withVerdict(`Re-running failed jobs for ${label}.`, result?.policy);
-      checkActionNotice = msg;
-      toastStore.success(msg);
+      const result = await confirmAndRunCheckAction(repoPath, action, detail.repository);
+      if (!result) return;
+      const message = withVerdict(checkActionDone(action), result.policy);
+      toastStore.success(message);
+      if (gone || from !== detailKey) return;
+      checkActionNotice = message;
       await load();
     } catch (error) {
-      checkActionError = failure("re-run failed jobs for", label, error);
-    } finally {
-      busyCheckAction = null;
-    }
-  }
-
-  async function rerunCheckJob(check: PullRequestCheckRun) {
-    if (!check.check_run_id || !checkIsActionsJob(check) || busyCheckAction || busy || locked) return;
-    busyCheckAction = `rerun-job:${check.check_run_id}`;
-    checkActionError = null;
-    checkActionNotice = null;
-    try {
-      const result = await invoke<Guarded<string>>("cmd_github_rerun_run", {
-        repoPath,
-        runId: check.workflow_run_id ?? 0,
-        repository: slug,
-        mode: "job",
-        jobId: check.check_run_id,
-      });
-      harnessStore.recordVerdict(result?.policy ?? null, repoPath);
-      const msg = withVerdict(`Re-running job “${check.name}”.`, result?.policy);
-      checkActionNotice = msg;
-      toastStore.success(msg);
-      await load();
-    } catch (error) {
-      checkActionError = failure("re-run job", check.name, error);
-    } finally {
-      busyCheckAction = null;
-    }
-  }
-
-  async function cancelWorkflowRun(check: PullRequestCheckRun) {
-    if (!check.workflow_run_id || busyCheckAction || busy || locked) return;
-    busyCheckAction = `cancel:${check.workflow_run_id}`;
-    checkActionError = null;
-    checkActionNotice = null;
-    try {
-      const result = await invoke<Guarded<string>>("cmd_github_cancel_run", {
-        repoPath,
-        runId: check.workflow_run_id,
-        repository: slug,
-      });
-      harnessStore.recordVerdict(result?.policy ?? null, repoPath);
-      const msg = withVerdict(`Cancellation requested for “${check.workflow_name || check.name}”.`, result?.policy);
-      checkActionNotice = msg;
-      toastStore.success(msg);
-      await load();
-    } catch (error) {
-      checkActionError = failure("cancel run", check.workflow_name || check.name, error);
+      const { verb, object } = checkActionFailure(action);
+      const message = failure(verb, object, error);
+      if (gone || from !== detailKey) toastStore.error(message);
+      else checkActionError = message;
     } finally {
       busyCheckAction = null;
     }
@@ -678,6 +593,12 @@
     logsByCheck = {};
     annotationsLoading = {};
     logsLoading = {};
+    logSearchByCheck = {};
+    expandedStepsByCheck = {};
+    errorCursorByCheck = {};
+    checkActionNotice = null;
+    checkActionError = null;
+    annotationJumpTarget = null;
     preflight = null;
     preflightError = null;
     prOrder = null;
@@ -867,7 +788,8 @@
     );
   }
 
-  async function merge() {
+  /** Merges now, or has GitHub do it later: both send commits to the base branch, so both pass this. */
+  async function merge(when: "now" | "auto") {
     if (!detail || busy) return;
     actionError = null;
     // Locked while it runs: a second click would start another and cancel this one.
@@ -906,18 +828,15 @@
       return;
     }
     const trimmedReason = overrideReason.trim();
-    void run(
-      {
-        kind: "merge",
-        number: target.number,
-        method: mergeMethod,
-        delete_branch: deleteBranch,
-        head_oid: target.headOid,
-        override_preflight: overridePreflight,
-        ...(overridePreflight && trimmedReason ? { override_reason: trimmedReason } : {}),
-      },
-      `Merged #${target.number}.`,
-    );
+    const pinned = {
+      number: target.number,
+      method: mergeMethod,
+      head_oid: target.headOid,
+      override_preflight: overridePreflight,
+      ...(overridePreflight && trimmedReason ? { override_reason: trimmedReason } : {}),
+    };
+    if (when === "auto") void run({ kind: "enable_auto_merge", ...pinned }, `Enabled auto-merge on #${target.number}.`);
+    else void run({ kind: "merge", ...pinned, delete_branch: deleteBranch }, `Merged #${target.number}.`);
   }
   const TABS: readonly PullRequestTab[] = ["overview", "conversation", "files"];
   /** Unique per instance: a pinned detail can stand beside the same number's row. */
@@ -1096,6 +1015,15 @@
         : diff
           ? patchHeadState(diff.head_oid, detail.head_oid)
           : "unknown",
+  );
+  /** Read from checks of the commit the files are of: after a push, the old ones name other lines. */
+  const loadedAnnotations = $derived(
+    patchHead === "other"
+      ? []
+      : [...checkRows.attention, ...checkRows.passing].flatMap(({ key }) => {
+          const report = annotationsByCheck[key];
+          return report?.available ? report.annotations : [];
+        }),
   );
 
   async function discussInMavi() {
@@ -1705,6 +1633,7 @@
   {@const annReport = annotationsByCheck[row.key]}
   {@const logReport = logsByCheck[row.key]}
   {@const extUrl = webAddress(check.details_url)}
+  {@const offers = checkRowActions(check, checks)}
   <div class="rounded border border-edge bg-background/60 px-2 py-1 space-y-1" data-testid="pr-check-row">
     <div class="flex flex-wrap items-center gap-2">
       <span class="gp-chip" data-tone={checkTone(check.bucket)}>
@@ -1723,19 +1652,21 @@
       >
         {isExpanded ? "Hide diagnostics" : "Logs & annotations"}
       </button>
-      {#if checkIsActionsJob(check) && check.check_run_id}
+      {#if offers.rerun}
+        {@const rerun = offers.rerun}
         <button
           type="button"
           class="gp-btn"
           data-size="sm"
           data-testid="pr-check-rerun-job"
           disabled={Boolean(busyCheckAction) || busy || locked}
-          onclick={() => void rerunCheckJob(check)}
+          onclick={() => void runCheckAction(rerun)}
         >
-          {busyCheckAction === `rerun-job:${check.check_run_id}` ? "Re-running…" : "Rerun job"}
+          {sameCheckAction(busyCheckAction, rerun) ? "Re-running…" : "Rerun job…"}
         </button>
       {/if}
-      {#if check.bucket === "pending" && check.workflow_run_id}
+      {#if offers.cancel}
+        {@const cancel = offers.cancel}
         <button
           type="button"
           class="gp-btn"
@@ -1743,9 +1674,10 @@
           data-size="sm"
           data-testid="pr-check-cancel-run"
           disabled={Boolean(busyCheckAction) || busy || locked}
-          onclick={() => void cancelWorkflowRun(check)}
+          title="Stops every unfinished job of this workflow run"
+          onclick={() => void runCheckAction(cancel)}
         >
-          {busyCheckAction === `cancel:${check.workflow_run_id}` ? "Cancelling…" : "Cancel run"}
+          {sameCheckAction(busyCheckAction, cancel) ? "Cancelling…" : "Cancel run…"}
         </button>
       {/if}
       {#if extUrl}
@@ -1802,7 +1734,7 @@
           {#each annReport.annotations as ann, annIdx (annIdx)}
             <div class="rounded bg-surface/60 px-2 py-1 font-mono space-y-0.5">
               <div class="flex items-center gap-2 text-meta">
-                <span class="gp-chip" data-tone={ann.annotation_level === "failure" ? "danger" : "warn"}>{ann.annotation_level || "notice"}</span>
+                <span class="gp-chip" data-tone={annotationTone(ann.annotation_level)}>{ann.annotation_level || "notice"}</span>
                 {#if ann.path}
                   <button
                     type="button"
@@ -1887,12 +1819,15 @@
                   </span>
                 {/if}
               </div>
+              {#if activeError}
+                <div class="rounded bg-warn/25 px-2 py-1 font-mono whitespace-pre-wrap break-words text-textPrimary" role="status" data-testid="pr-check-log-current-error">{activeError.text}</div>
+              {/if}
               {#if (logReport.steps ?? []).length > 0}
                 <div class="space-y-1" data-testid="pr-check-log-steps">
                   {#each logReport.steps ?? [] as step, sIdx (sIdx)}
                     {@const filteredLines = logQueryLower
-                      ? step.lines.filter((l) => l.toLowerCase().includes(logQueryLower))
-                      : step.lines}
+                      ? numberedLines(step.lines).filter(({ text }) => text.toLowerCase().includes(logQueryLower))
+                      : numberedLines(step.lines)}
                     {@const isStepOpen = stepExpanded(row.key, sIdx, step.has_error)}
                     {#if !logQueryLower || filteredLines.length > 0 || step.name.toLowerCase().includes(logQueryLower)}
                       <div class="rounded border border-edge bg-surface/50 overflow-hidden">
@@ -1912,8 +1847,8 @@
                         </button>
                         {#if isStepOpen}
                           <div class="max-h-48 overflow-auto bg-background/90 px-2 py-1 font-mono text-micro space-y-0.5">
-                            {#each filteredLines as line, lIdx (lIdx)}
-                              {@const isCurrentErr = activeError !== null && activeError.stepIndex === sIdx && activeError.text === line}
+                            {#each filteredLines as { text: line, index: lineIndex } (lineIndex)}
+                              {@const isCurrentErr = activeError?.stepIndex === sIdx && activeError.lineIndex === lineIndex}
                               <div
                                 class="whitespace-pre-wrap break-words {isCurrentErr
                                   ? 'bg-warn/25 text-textPrimary font-medium rounded px-1'
@@ -1923,13 +1858,16 @@
                               >{line}</div>
                             {/each}
                             {#if step.truncated}
-                              <div class="text-meta text-warn">Step output truncated to bounded line limit.</div>
+                              <div class="text-meta text-warn">Only this step's last lines and its errors are shown.</div>
                             {/if}
                           </div>
                         {/if}
                       </div>
                     {/if}
                   {/each}
+                  {#if logReport.steps_omitted}
+                    <div class="text-meta text-warn">{logReport.steps_omitted} more {logReport.steps_omitted === 1 ? "step is" : "steps are"} not listed.</div>
+                  {/if}
                 </div>
               {/if}
               {#if logReport.failed_steps.length > 0}
@@ -2528,6 +2466,7 @@
           onSelectRange={(selection) => void selectCommitRange(selection)}
           annotations={loadedAnnotations}
           jumpTarget={annotationJumpTarget}
+          onJumpHandled={() => (annotationJumpTarget = null)}
         />
       {/if}
     {/if}
@@ -2550,7 +2489,7 @@
     {/if}
 
     {#if checks.length > 0}
-      {@const failedRuns = failedWorkflowRuns(checks)}
+      {@const failedRuns = failedRunActions(checks)}
       <div class="rounded-lg border border-edge bg-surface/40 p-2 space-y-1.5" data-testid="pr-checks-panel">
         <div class="flex flex-wrap items-center justify-between gap-2 text-meta font-medium text-textPrimary">
           <span>Checks ({checks.length})</span>
@@ -2563,9 +2502,9 @@
                 data-size="sm"
                 data-testid="pr-check-rerun-failed"
                 disabled={Boolean(busyCheckAction) || busy || locked}
-                onclick={() => void rerunFailedWorkflow(run.runId, run.label)}
+                onclick={() => void runCheckAction(run)}
               >
-                {busyCheckAction === `rerun-failed:${run.runId}` ? "Re-running…" : failedRuns.length > 1 ? `Rerun failed (${run.label})` : "Rerun failed"}
+                {sameCheckAction(busyCheckAction, run) ? "Re-running…" : failedRuns.length > 1 ? `Rerun failed (${run.workflow})…` : "Rerun failed…"}
               </button>
             {/each}
           </div>
@@ -2894,7 +2833,7 @@
             : mergeBlocked && !overridePreflight
               ? "Merge is blocked by preflight or branch protection; resolve blockers or check Override preflight"
               : `Merge, pinned to ${shortHash(detail.head_oid)}`}
-          onclick={() => void merge()}
+          onclick={() => void merge("now")}
         >Merge…</button>
       </div>
       {#if editing}
@@ -2923,32 +2862,30 @@
             data-size="sm"
             data-testid="pr-auto-merge-btn"
             disabled={busy || locked}
-            onclick={() => void run({ kind: "auto_merge", number, enable: false }, `Disabled auto-merge on #${number}.`)}
+            onclick={() => void run({ kind: "disable_auto_merge", number }, `Disabled auto-merge on #${number}.`)}
           >Disable auto-merge…</button>
-        {:else}
+        {:else if preflight?.auto_merge_allowed}
           <button
             type="button"
             class="gp-btn"
             data-size="sm"
             data-testid="pr-auto-merge-btn"
-            disabled={busy || locked || detail.is_draft}
-            title={detail.is_draft ? "Mark ready for review before enabling auto-merge" : "Enable GitHub auto-merge once checks and reviews pass"}
-            onclick={() =>
-              void run(
-                {
-                  kind: "auto_merge",
-                  number,
-                  enable: true,
-                  method: mergeMethod,
-                  delete_branch: deleteBranch,
-                  head_oid: detail?.head_oid,
-                },
-                `Enabled auto-merge on #${number}.`,
-              )}
+            disabled={mergeDisabled}
+            title={detail.is_draft
+              ? "Mark ready for review before enabling auto-merge"
+              : mergeDisabled
+                ? "Auto-merge passes the same checks as a merge; resolve the blockers or check Override preflight"
+                : "GitHub merges it once the base branch's requirements are met"}
+            onclick={() => void merge("auto")}
           >Enable auto-merge…</button>
         {/if}
         <button type="button" class="gp-btn" data-variant="danger" data-size="sm" disabled={busy || locked} onclick={() => void run({ kind: "close", number }, `Closed #${number}.`)}>Close…</button>
       </div>
+      {#if preflight && !preflight.auto_merge_allowed && !detail.auto_merge_enabled}
+        <div class="text-meta text-textMuted" data-testid="pr-auto-merge-off">
+          Auto-merge is off for this repository. Its <code>.gitpulse/pr-gate-policy.json</code> can allow it.
+        </div>
+      {/if}
     {:else if detail.state === "CLOSED"}
       <button type="button" class="gp-btn" data-size="sm" disabled={busy || locked} onclick={() => void run({ kind: "reopen", number }, `Reopened #${number}.`)}>Reopen…</button>
     {/if}
