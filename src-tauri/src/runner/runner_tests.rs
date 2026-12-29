@@ -4841,6 +4841,140 @@ fn the_mac_sign_in_reaches_the_agent_and_nothing_else() {
     );
 }
 
+/// A chat thread gets the Mac's sign-in under the same approval, identity and
+/// Claude Code version as a runner session, and only for the host it names.
+#[cfg(unix)]
+#[test]
+fn a_chat_thread_gets_the_mac_sign_in_only_as_a_runner_session_does() {
+    let (w, runner, approval) = signed_in_world();
+    let ask = |id: Option<&str>, host: &str, account: Option<&str>| {
+        w.service.mavi_mac_signin_token(id, host, account)
+    };
+    let id = Some(runner.id.as_str());
+    let loads = || w.tokens.loads.load(Ordering::SeqCst);
+    assert!(ask(id, "mini", None).unwrap().is_none(), "off by default");
+    assert!(ask(id, "mini", Some("work")).is_err(), "picked, but off");
+    assert_eq!(loads(), 0, "the Keychain was not asked");
+
+    w.service
+        .approval_set_mac_signin(&approval, true, None)
+        .expect("turned on");
+    let token = ask(id, "mini", None).unwrap().expect("approved");
+    assert_eq!(token.expose(), FAKE_TOKEN);
+    assert!(ask(None, "mini", None).unwrap().is_some(), "by its alias");
+    let before = loads();
+    // Another machine than the approved one, and one that is not saved.
+    assert!(ask(id, "elsewhere", None).is_err());
+    assert!(ask(None, "elsewhere", None).unwrap().is_none());
+    assert!(ask(None, "elsewhere", Some("work")).is_err());
+    assert_eq!(loads(), before);
+
+    // A Claude Code that cannot keep the token from what the agent runs.
+    let path = w.root().join(registry::FILE_NAME);
+    let mut file = w.registry();
+    file.runners[0].tools.as_mut().unwrap().claude_version = Some("2.0.0".into());
+    registry::save(Some(&path), &file).unwrap();
+    let refused = ask(id, "mini", None).unwrap_err();
+    assert!(
+        refused.message().contains("it reports 2.0.0"),
+        "{}",
+        refused.message()
+    );
+
+    // The host's key is not the approved one any more.
+    let before = loads();
+    std::fs::write(
+        pinned_file(&w),
+        "mini ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIAnotherKeyThanTheApprovedOneXXXXXXXXXXXXXX\n",
+    )
+    .unwrap();
+    assert!(!matches!(ask(id, "mini", None), Ok(Some(_))));
+    assert_eq!(loads(), before, "the Keychain was not asked");
+}
+
+/// A thread on a saved runner's host uses its pinned host key, whether the runner
+/// was named or found by its alias, on connections of the runner's kind.
+#[cfg(unix)]
+#[test]
+fn runner_service_pins_host_key_and_resolves_ssh_env_for_mavi() {
+    let (w, runner) = pinned_world();
+    let id = Some(runner.id.clone());
+    let (mut by_id, found) = w
+        .service
+        .ssh_env_for_mavi(id.as_deref(), "mini")
+        .expect("by its id");
+    assert_eq!(found, id);
+    assert_eq!(by_id.ssh, w.root().join("ssh"));
+    assert_eq!(by_id.known_hosts_file, Some(pinned_file(&w)));
+    let (by_alias, found) = w
+        .service
+        .ssh_env_for_mavi(None, "mini")
+        .expect("by its alias");
+    assert_eq!(found, id);
+    assert_eq!(by_alias.known_hosts_file, by_id.known_hosts_file);
+    assert_eq!(by_alias.control_dir, by_id.control_dir);
+
+    by_id.control_dir = Some("/tmp/ctl".into());
+    for (argv, sharing) in [
+        (
+            super::ssh::batch_argv(&by_id, "mini", "true"),
+            "ControlMaster=auto",
+        ),
+        (
+            super::ssh::agent_stream_argv(&by_id, "mini", "true"),
+            "ControlPath=none",
+        ),
+    ] {
+        let argv = argv.unwrap();
+        for option in [sharing, "StrictHostKeyChecking=yes"] {
+            assert!(argv.iter().any(|a| a == option), "{option}: {argv:?}");
+        }
+        assert!(
+            argv.iter().any(|a| a.starts_with("UserKnownHostsFile=")),
+            "{argv:?}"
+        );
+    }
+}
+
+/// A thread runs through plain ssh, so a container runner, or another host than
+/// the runner's, is refused rather than reached around.
+#[test]
+fn a_chat_thread_never_reaches_the_machine_around_a_container() {
+    use super::provision::RunnerTransport;
+    let w = World::new();
+    let runner = w.add();
+    let id = Some(runner.id.as_str());
+    assert!(w.service.ssh_env_for_mavi(id, "mini").is_ok());
+    assert!(w.service.ssh_env_for_mavi(id, "elsewhere").is_err());
+    let (_, other) = w.service.ssh_env_for_mavi(None, "elsewhere").unwrap();
+    assert_eq!(other, None);
+
+    let path = w.root().join(registry::FILE_NAME);
+    let mut file = w.registry();
+    file.runners[0].transport = RunnerTransport::OciRemoteExec {
+        runtime: "podman".into(),
+        container: "c".repeat(64),
+        user: Some("waylode".into()),
+        workdir: Some("/home/waylode".into()),
+    };
+    let pin = |name: &str| Some(w.root().join(name).to_str().unwrap().to_owned());
+    file.runners[0].ssh = SshRef {
+        config: None,
+        config_file: pin("r.ssh_config"),
+        known_hosts_file: pin("r.known_hosts"),
+    };
+    registry::save(Some(&path), &file).unwrap();
+    for id in [id, None] {
+        let refused = w.service.ssh_env_for_mavi(id, "mini").unwrap_err();
+        assert!(refused.message.contains("container"), "{}", refused.message);
+    }
+    assert!(w.service.list().unwrap()[0].container);
+
+    // A list that cannot be read is not a list without this host.
+    std::fs::write(&path, "{").unwrap();
+    assert!(w.service.ssh_env_for_mavi(None, "mini").is_err());
+}
+
 #[cfg(unix)]
 #[test]
 fn turning_the_mac_sign_in_off_or_revoking_the_approval_sends_nothing() {

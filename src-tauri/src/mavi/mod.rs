@@ -44,6 +44,9 @@ pub mod message_search;
 pub mod session;
 mod spend_gate;
 pub mod ssh;
+mod ssh_launch;
+#[cfg(all(test, unix))]
+mod ssh_launch_tests;
 #[cfg(all(test, unix))]
 mod ssh_unify_tests;
 pub mod summary;
@@ -707,6 +710,23 @@ fn owner_key_for(request: &StartRequest) -> Option<String> {
         .and_then(crate::terminal::orchestrate::mavi_owner_key)
 }
 
+/// Said of a Codex or custom agent thread on an ssh host while the person has
+/// not turned those on (`mavi_remote_agents`).
+pub(crate) const REMOTE_AGENTS_OFF: &str =
+    "Codex and custom agents on ssh hosts are off. Turn them on in Settings, or pick a folder on this computer.";
+
+/// Said of a remote file list or preview while the person has not turned those
+/// on (`mavi_remote_files`).
+const REMOTE_FILES_OFF: &str = "Reading files from ssh hosts is off. Turn it on in Settings.";
+
+fn require_remote_files() -> Result<(), String> {
+    if crate::tool_config::mavi_remote_files() {
+        Ok(())
+    } else {
+        Err(REMOTE_FILES_OFF.into())
+    }
+}
+
 /// The only permission modes a thread running over ssh may use. Waylode's
 /// command gate does not run on an ssh host, so the modes that let the agent
 /// act without a person approving each step (`auto_review`, `preapproved`,
@@ -1046,6 +1066,27 @@ fn ssh_command(program: &str, path: Option<std::ffi::OsString>) -> Command {
     command
 }
 
+/// The saved launcher a custom agent's thread runs.
+fn acp_profile(
+    launcher_id: Option<&str>,
+) -> Result<crate::tool_config::CustomLauncherProfile, String> {
+    let id = launcher_id
+        .map(str::trim)
+        .filter(|id| !id.is_empty())
+        .ok_or("Select an ACP custom launcher profile first.")?;
+    crate::tool_config::custom_launcher_for(id, crate::tool_config::CustomLauncherMode::Acp)
+}
+
+/// What a Codex or custom agent is filed under on its host: the conversation it
+/// continues, or a name of Waylode's own.
+fn remote_conversation(resumed: Option<String>) -> Result<String, String> {
+    match resumed {
+        Some(id) if ssh::is_uuid(&id) => Ok(id),
+        Some(_) => Err("That is not a conversation id.".into()),
+        None => ssh::new_uuid(),
+    }
+}
+
 fn worktree_root(repo_path: &str) -> Result<PathBuf, String> {
     let dir =
         std::fs::canonicalize(repo_path).map_err(|_| "That folder does not exist.".to_string())?;
@@ -1095,10 +1136,11 @@ fn start_inner(
     if request.backend == MaviBackend::Manvi {
         manvi::check(&request)?;
     }
-    if request.backend != MaviBackend::Claude && request.host.is_some() {
-        return Err(CommandError::plain(
-            "Codex and ACP Manvi threads currently run only in a local worktree.",
-        ));
+    if request.backend != MaviBackend::Claude
+        && request.host.is_some()
+        && !crate::tool_config::mavi_remote_agents()
+    {
+        return Err(CommandError::plain(REMOTE_AGENTS_OFF));
     }
     // Refused rather than dropped: the thread would run at another effort than
     // the one asked for.
@@ -1152,11 +1194,9 @@ fn start_inner(
     if request.backend == MaviBackend::Manvi {
         manvi::require_native(posture)?;
     }
-    // Marks every agent this thread starts on a host.
-    let remote_owner = ssh::new_uuid()?;
     // What a local agent has passed of `launch_guard` so far.
     let mut prepared = None;
-    let (target, claude_local_command, ssh_env_opt) = match (&request.repo_path, &request.host) {
+    let (target, claude_local_command, remote) = match (&request.repo_path, &request.host) {
         (Some(repo), None) => {
             let root = worktree_root(repo)?;
             let trusted_repo = crate::repository_trust::TrustedRepoRoot::require(&root)?;
@@ -1264,6 +1304,16 @@ fn start_inner(
             if let Some(custom) = program_override.as_deref() {
                 ssh_env.ssh = PathBuf::from(custom);
             }
+            let sign_in: ssh_launch::SignIn = {
+                let (runner_id, host) = (resolved_runner_id.clone(), host.clone());
+                let account = request.signin_account.clone();
+                Box::new(move || {
+                    crate::runner::service::RunnerService::global()
+                        .mavi_mac_signin_token(runner_id.as_deref(), &host, account.as_deref())
+                        .map_err(|reason| reason.message().to_owned())
+                })
+            };
+            let launch = ssh_launch::SshLaunch::new(ssh_env, host, sign_in)?;
             (
                 MaviTarget::Ssh {
                     host: host.clone(),
@@ -1271,7 +1321,7 @@ fn start_inner(
                     runner_id: resolved_runner_id,
                 },
                 None,
-                Some(ssh_env),
+                Some(launch),
             )
         }
         _ => {
@@ -1381,88 +1431,24 @@ fn start_inner(
             let args = claude_command_args.expect("claude args built");
             let mut history = earlier_turns(&request, &target)?;
             history.resumed = resume_id;
-            let mut pending_token: Option<(
-                crate::runner::ssh::SshEnv,
-                String,
-                String,
-                crate::runner::mac_signin::Token,
-            )> = None;
-            let command = match (&target, claude_local_command) {
-                (MaviTarget::Local { .. }, Some(cmd)) => cmd,
-                (
-                    MaviTarget::Ssh {
-                        host,
-                        dir,
-                        runner_id,
-                    },
-                    None,
-                ) => {
-                    let ssh_env = ssh_env_opt.clone().expect("ssh env resolved");
+            let mut handover = None;
+            let command = match (&target, claude_local_command, &remote) {
+                (MaviTarget::Local { .. }, Some(command), _) => command,
+                (MaviTarget::Ssh { dir, .. }, None, Some(remote)) => {
                     let (args, conversation) = with_conversation(args, request.resume.as_deref())?;
-                    let remote_cmd = if let Some(rid) = runner_id.as_deref() {
-                        match crate::runner::service::RunnerService::global()
-                            .mavi_mac_signin_token(rid, request.signin_account.as_deref())
-                        {
-                            Ok(Some(token)) => {
-                                let pipe_id = ssh::new_uuid()?;
-                                let pipe_path = ssh::make_mavi_token_pipe(&ssh_env, host, &pipe_id)
-                                    .map_err(CommandError::plain)?;
-                                let cmd = ssh::remote_claude_command_with_token_pipe(
-                                    dir,
-                                    &args,
-                                    &ssh::RemoteAgent {
-                                        conversation: &conversation,
-                                        owner: &remote_owner,
-                                    },
-                                    &pipe_path,
-                                    false,
-                                );
-                                pending_token =
-                                    Some((ssh_env.clone(), host.clone(), pipe_path, token));
-                                cmd
-                            }
-                            Ok(None) => ssh::remote_agent_command(
-                                dir,
-                                "claude",
-                                &args,
-                                &ssh::RemoteAgent {
-                                    conversation: &conversation,
-                                    owner: &remote_owner,
-                                },
-                                false,
-                            ),
-                            Err(reason) => return Err(CommandError::plain(reason.message())),
-                        }
-                    } else {
-                        ssh::remote_agent_command(
-                            dir,
-                            "claude",
-                            &args,
-                            &ssh::RemoteAgent {
-                                conversation: &conversation,
-                                owner: &remote_owner,
-                            },
-                            false,
-                        )
-                    };
-                    let mut command =
-                        ssh_command(&ssh_env.ssh.to_string_lossy(), std::env::var_os("PATH"));
-                    command.args(
-                        ssh::stream_ssh_args(&ssh_env, host, &remote_cmd)
-                            .map_err(CommandError::plain)?,
-                    );
+                    let (command, pending) = remote
+                        .start_claude(dir, &args, &conversation)
+                        .map_err(CommandError::plain)?;
+                    handover = pending;
                     command
                 }
                 _ => unreachable!("claude command built for target"),
             };
-            let reconnect = match &target {
-                MaviTarget::Local { .. } => None,
-                MaviTarget::Ssh { host, dir, .. } => {
-                    let host = host.clone();
+            let reconnect = match (&target, &remote) {
+                (MaviTarget::Ssh { dir, .. }, Some(remote)) => {
                     let dir = dir.clone();
                     let base_request = request.clone();
-                    let owner = remote_owner.clone();
-                    let env_for_reconnect = ssh_env_opt.clone().expect("ssh env resolved");
+                    let remote = Arc::clone(remote);
                     let factory: session::ReconnectFactory =
                         Arc::new(move |observed_conv_id, current_mode, current_model| {
                             let args = reconnect_args(
@@ -1475,26 +1461,7 @@ fn start_inner(
                                 args,
                                 observed_conv_id.or(base_request.resume.as_deref()),
                             )?;
-                            let mut command = ssh_command(
-                                &env_for_reconnect.ssh.to_string_lossy(),
-                                std::env::var_os("PATH"),
-                            );
-                            let remote_cmd = ssh::remote_agent_command(
-                                &dir,
-                                "claude",
-                                &args,
-                                &ssh::RemoteAgent {
-                                    conversation: &conversation,
-                                    owner: &owner,
-                                },
-                                true,
-                            );
-                            command.args(ssh::stream_ssh_args(
-                                &env_for_reconnect,
-                                &host,
-                                &remote_cmd,
-                            )?);
-                            Ok(command)
+                            remote.restart_claude(&dir, &args, &conversation)
                         });
                     Some(session::ReconnectPolicy {
                         delays: ssh::SSH_RECONNECT_DELAYS.to_vec(),
@@ -1502,17 +1469,7 @@ fn start_inner(
                         factory,
                     })
                 }
-            };
-            let remote_end = match &target {
-                MaviTarget::Local { .. } => None,
-                MaviTarget::Ssh { host, .. } => {
-                    let host = host.clone();
-                    let env_for_end = ssh_env_opt.clone().expect("ssh env resolved");
-                    let end: session::EndRemote = Box::new(move |uploads: Option<&str>| {
-                        ssh::end_remote_agents_in_env(&env_for_end, &host, &remote_owner, uploads)
-                    });
-                    Some(end)
-                }
+                _ => None,
             };
             let session = Session::spawn_with_reconnect(
                 id.clone(),
@@ -1525,21 +1482,43 @@ fn start_inner(
                 reconnect,
                 ties,
             )?;
-            if let Some((token_env, token_host, pipe_path, token)) = pending_token {
-                let _ = std::thread::Builder::new()
-                    .name("mavi-mac-signin-pipe".into())
-                    .spawn(move || {
-                        if let Err(err) =
-                            ssh::deliver_mavi_token_pipe(&token_env, &token_host, &pipe_path, &token)
-                        {
-                            log::warn!(target: "mavi", "mac sign-in token pipe delivery failed: {err}");
-                        }
-                    });
-            }
-            if let Some(end) = remote_end {
-                session.set_remote_end(end);
+            if let Some(remote) = &remote {
+                remote.attach(&session);
+                if let Some(handover) = handover {
+                    remote.hand_over(handover);
+                }
             }
             session
+        }
+        MaviBackend::Codex if remote.is_some() => {
+            let (MaviTarget::Ssh { dir, .. }, Some(remote)) = (&target, &remote) else {
+                return Err(CommandError::plain("Codex requires a host."));
+            };
+            let (approval_policy, sandbox_mode) =
+                codex::codex_policy_for_mode(&mode, request.acknowledged)?;
+            let conversation = remote_conversation(resume_id.clone())?;
+            let agent = ssh::AgentProgram::of(MaviBackend::Codex, None)?;
+            let cwd = remote.resolve_dir(dir, &agent)?;
+            let args = ["app-server".to_owned()];
+            let mut cfg =
+                crate::remote::codex_app_server::CodexLaunchConfig::default_for_repo(&cwd);
+            cfg.program = remote.program().to_path_buf();
+            cfg.args = remote.args(&cwd, &agent.program, &args, &conversation)?;
+            cfg.confine_ssh_env = true;
+            cfg.approval_policy = approval_policy;
+            cfg.sandbox_mode = sandbox_mode;
+            cfg.developer_instructions = Some(request.guidance());
+            Session::spawn_codex(
+                id.clone(),
+                target,
+                mode,
+                model,
+                cfg,
+                None,
+                emit,
+                resume_id,
+                ties,
+            )?
         }
         MaviBackend::Codex => {
             let (approval_policy, sandbox_mode) =
@@ -1591,7 +1570,7 @@ fn start_inner(
                 mode,
                 model,
                 cfg,
-                permit,
+                Some(permit),
                 emit,
                 resume_id,
                 ties,
@@ -1601,20 +1580,46 @@ fn start_inner(
             }
             session
         }
+        MaviBackend::Acp if remote.is_some() => {
+            let (MaviTarget::Ssh { dir, .. }, Some(remote)) = (&target, &remote) else {
+                return Err(CommandError::plain("A custom agent requires a host."));
+            };
+            let profile = acp_profile(request.launcher_id.as_deref())?;
+            let agent = ssh::AgentProgram {
+                program: profile.binary,
+                label: profile.label,
+            };
+            let cwd = remote.resolve_dir(dir, &agent)?;
+            let mut cfg =
+                crate::acp::AcpLaunchConfig::new(remote.program().to_string_lossy(), &cwd);
+            cfg.args = remote.args(
+                &cwd,
+                &agent.program,
+                &profile.args,
+                &remote_conversation(None)?,
+            )?;
+            cfg.confine_ssh_env = true;
+            if !profile.env.is_empty() {
+                notices.push(
+                    "The variables saved with this agent stay on this computer: set them on the host if it needs them there."
+                        .into(),
+                );
+            }
+            Session::spawn_acp(
+                id.clone(),
+                target,
+                mode,
+                model,
+                cfg,
+                None,
+                cwd,
+                Some(request.guidance()),
+                emit,
+                ties,
+            )?
+        }
         MaviBackend::Acp => {
-            let launcher_id = request
-                .launcher_id
-                .as_deref()
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .ok_or_else(|| {
-                    CommandError::plain("Select an ACP custom launcher profile first.")
-                })?;
-            let profile = crate::tool_config::custom_launcher_for(
-                launcher_id,
-                crate::tool_config::CustomLauncherMode::Acp,
-            )
-            .map_err(CommandError::plain)?;
+            let profile = acp_profile(request.launcher_id.as_deref())?;
             let (MaviTarget::Local { root }, Some(permit)) = (&target, &permit) else {
                 return Err(CommandError::plain("ACP requires a local worktree."));
             };
@@ -1645,7 +1650,7 @@ fn start_inner(
                 mode,
                 model,
                 cfg,
-                permit,
+                Some(permit),
                 cwd,
                 Some(request.guidance()),
                 emit,
@@ -1663,6 +1668,9 @@ fn start_inner(
             manvi::spawn(id.clone(), root, mode, confirmed, rpc, emit, ties)?
         }
     };
+    if let Some(remote) = &remote {
+        session.set_remote_end(remote.end());
+    }
     session.set_posture(posture);
     if unchecked_commands {
         session.set_commands_unchecked();
@@ -2397,8 +2405,21 @@ pub async fn cmd_mavi_ssh_probe(
     dir: String,
     runner_id: Option<String>,
     backend: Option<MaviBackend>,
+    launcher_id: Option<String>,
 ) -> Result<ssh::MaviProbe, IpcError> {
-    off_thread(move || Ok(ssh::probe(&host, &dir, runner_id.as_deref(), backend))).await
+    off_thread(move || {
+        let backend = backend.unwrap_or(MaviBackend::Claude);
+        // Said here too, before a message is written for a start that is refused.
+        let agent = if matches!(backend, MaviBackend::Codex | MaviBackend::Acp)
+            && !crate::tool_config::mavi_remote_agents()
+        {
+            Err(REMOTE_AGENTS_OFF.to_owned())
+        } else {
+            ssh::AgentProgram::of(backend, launcher_id.as_deref())
+        };
+        Ok(ssh::probe(&host, &dir, runner_id.as_deref(), agent))
+    })
+    .await
 }
 
 /// Lists tracked and untracked files in a remote SSH repository over the
@@ -2409,7 +2430,11 @@ pub async fn cmd_mavi_list_remote_files(
     dir: String,
     runner_id: Option<String>,
 ) -> Result<ssh::MaviRemoteFileList, IpcError> {
-    off_thread(move || Ok(ssh::list_remote_files(&host, runner_id.as_deref(), &dir)?)).await
+    off_thread(move || {
+        require_remote_files()?;
+        Ok(ssh::list_remote_files(&host, runner_id.as_deref(), &dir)?)
+    })
+    .await
 }
 
 /// Reads a bounded preview of a single file inside a remote SSH repository.
@@ -2421,6 +2446,7 @@ pub async fn cmd_mavi_read_remote_file(
     runner_id: Option<String>,
 ) -> Result<ssh::MaviRemoteFilePreview, IpcError> {
     off_thread(move || {
+        require_remote_files()?;
         Ok(ssh::read_remote_file(
             &host,
             runner_id.as_deref(),

@@ -1,13 +1,12 @@
 // SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
-//! Integration tests verifying Mavi SSH unification onto `RunnerService` and
-//! `runner::ssh::SshEnv`: host-key pinning, ControlMaster multiplexing across
-//! probe / list / read / diff, remote path containment, and multi-backend
-//! SSH launch + unattended-mode refusal.
+//! Integration tests verifying Mavi SSH unification onto
+//! `runner::ssh::SshEnv`: ControlMaster multiplexing across probe / list / read /
+//! diff, and remote path containment. Starting agents there is tested in
+//! `ssh_launch_tests`, and the choice of the host in `runner::runner_tests`.
 
 use super::*;
-use crate::runner::service::RunnerService;
 use crate::runner::ssh::SshEnv;
 use std::os::unix::fs::PermissionsExt as _;
 
@@ -18,7 +17,12 @@ fn write_executable(path: &Path, body: &str) {
 
 #[test]
 fn mavi_ssh_has_zero_duplicated_ssh_option_lists() {
-    let src = include_str!("ssh.rs");
+    // What runs: not the module's notes, nor the tests of the options.
+    let (src, _) = include_str!("ssh.rs").split_once("\nmod tests {").unwrap();
+    let src: String = src
+        .lines()
+        .filter(|line| !line.starts_with("//!"))
+        .collect();
     assert!(
         !src.contains("const SSH_OPTIONS"),
         "mavi/ssh.rs must not duplicate SSH_OPTIONS; use runner::ssh::SshEnv"
@@ -60,68 +64,6 @@ fn mavi_target_ssh_backward_compat_deserialization() {
             dir: "/srv/app".into(),
             runner_id: Some("runner-123".into()),
         }
-    );
-}
-
-#[test]
-fn runner_service_pins_host_key_and_resolves_ssh_env_for_mavi() {
-    let tmp = tempfile::tempdir().unwrap();
-    let root = tmp.path().canonicalize().unwrap();
-    let fake_ssh = root.join("fake-ssh");
-    let fake_keyscan = root.join("fake-ssh-keyscan");
-    write_executable(&fake_ssh, "#!/bin/sh\nexit 0\n");
-    write_executable(
-        &fake_keyscan,
-        "#!/bin/sh\nprintf 'devbox ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAITestKeyForMaviUnify\\n'\n",
-    );
-
-    let svc = RunnerService::for_test(root.join("runners"), fake_ssh.clone());
-    let summary = svc
-        .add_with_pins(
-            "devbox",
-            Some("Dev Box"),
-            crate::runner::service::AddPins {
-                host_public_key: Some("ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAITestKeyForMaviUnify"),
-                host_ca_line: None,
-            },
-        )
-        .expect("add_with_pins succeeds");
-    assert_eq!(summary.alias, "devbox");
-
-    // Resolve explicitly by runner_id
-    let (env_by_id, resolved_id) = svc
-        .ssh_env_for_mavi(Some(&summary.id), "devbox")
-        .expect("ssh_env_for_mavi by runner_id");
-    assert_eq!(resolved_id.as_deref(), Some(summary.id.as_str()));
-    assert_eq!(env_by_id.ssh, fake_ssh);
-    assert!(env_by_id.known_hosts_file.is_some());
-    assert!(env_by_id.control_dir.is_some());
-
-    // Backward-compatible auto-match by host alias when runner_id is None
-    let (env_by_alias, matched_id) = svc
-        .ssh_env_for_mavi(None, "devbox")
-        .expect("ssh_env_for_mavi auto-match by alias");
-    assert_eq!(matched_id.as_deref(), Some(summary.id.as_str()));
-    assert_eq!(env_by_alias.known_hosts_file, env_by_id.known_hosts_file);
-    assert_eq!(env_by_alias.control_dir, env_by_id.control_dir);
-
-    // Batch argv uses ControlMaster=auto; stream argv uses ControlMaster=no
-    let batch = ssh::batch_ssh_args(&env_by_id, "devbox", "true").unwrap();
-    assert!(batch.iter().any(|a| a == "ControlMaster=auto"), "{batch:?}");
-    assert!(
-        batch.iter().any(|a| a == "StrictHostKeyChecking=yes"),
-        "{batch:?}"
-    );
-    assert!(
-        batch.iter().any(|a| a.starts_with("UserKnownHostsFile=")),
-        "{batch:?}"
-    );
-
-    let stream = ssh::stream_ssh_args(&env_by_id, "devbox", "true").unwrap();
-    assert!(stream.iter().any(|a| a == "ControlMaster=no"), "{stream:?}");
-    assert!(
-        stream.iter().any(|a| a == "StrictHostKeyChecking=yes"),
-        "{stream:?}"
     );
 }
 
@@ -187,11 +129,10 @@ exec sh -c "$last"
     };
     let repo_str = repo.to_string_lossy().into_owned();
 
-    // 1. Probe for Claude and Codex; Manvi runs only on this computer.
-    let refused = ssh::probe_in_env(&env, "devbox", &repo_str, Some(MaviBackend::Manvi));
-    assert_eq!(refused.kind, ssh::MaviProbeKind::Failed);
+    // 1. Probe for Claude and Codex
     for backend in [MaviBackend::Claude, MaviBackend::Codex] {
-        let probe = ssh::probe_in_env(&env, "devbox", &repo_str, Some(backend));
+        let agent = ssh::AgentProgram::of(backend, None).unwrap();
+        let probe = ssh::probe_in_env(&env, "devbox", &repo_str, &agent);
         assert_eq!(
             probe.kind,
             ssh::MaviProbeKind::Ok,

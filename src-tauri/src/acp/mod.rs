@@ -59,9 +59,10 @@ pub struct AcpLaunchConfig {
     pub program: String,
     pub args: Vec<String>,
     pub cwd: PathBuf,
-    /// Optional local directory to spawn `program` in (e.g. for SSH transport),
-    /// while `cwd` remains the logical working directory for ACP sessions.
-    pub spawn_cwd: Option<PathBuf>,
+    /// `program` is ssh and the agent runs on its host: `cwd` is a directory
+    /// there, and the child is given only the environment ssh needs
+    /// ([`crate::runner::ssh::confine_env`]), whatever `env` holds.
+    pub confine_ssh_env: bool,
     pub env: BTreeMap<String, String>,
     /// Inherited variables the agent is not given.
     pub env_remove: Vec<String>,
@@ -78,7 +79,7 @@ impl AcpLaunchConfig {
             program: program.into(),
             args: Vec::new(),
             cwd: cwd.into(),
-            spawn_cwd: None,
+            confine_ssh_env: false,
             env: BTreeMap::new(),
             env_remove: Vec::new(),
             rpc_timeout: DEFAULT_RPC_TIMEOUT,
@@ -480,7 +481,7 @@ impl AcpClient {
         let mut cmd = crate::engine::process::build_capture_command_in(
             &config.program,
             &arg_refs,
-            Some(config.spawn_cwd.as_deref().unwrap_or(&config.cwd)),
+            (!config.confine_ssh_env).then_some(config.cwd.as_path()),
             &extra_env,
             path_var.as_deref(),
             home.as_deref(),
@@ -494,7 +495,12 @@ impl AcpClient {
         cmd.stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
-        crate::sysload::lease::apply_agent_launch_env(&mut cmd);
+        if config.confine_ssh_env {
+            // Last, so nothing set above reaches the host through `SendEnv`.
+            crate::runner::ssh::confine_env(&mut cmd);
+        } else {
+            crate::sysload::lease::apply_agent_launch_env(&mut cmd);
+        }
         cmd
     }
 
@@ -1273,6 +1279,19 @@ mod tests {
             crate::test_support::command_path(&AcpClient::launch_command(&config)).unwrap(),
             [bin, "/own/bin".into()]
         );
+    }
+
+    #[test]
+    fn an_agent_over_ssh_gets_only_what_ssh_needs() {
+        let mut config = AcpLaunchConfig::new("ssh", "/srv/app");
+        config.env.insert("SECRET".to_owned(), "x".to_owned());
+        config.confine_ssh_env = true;
+        let command = AcpClient::launch_command(&config);
+        assert_eq!(command.get_current_dir(), None, "a folder of the host");
+        for (name, value) in command.get_envs() {
+            let kept = crate::runner::ssh::kept_env_names().any(|kept| name == kept);
+            assert!(kept && value.is_some(), "{name:?} reaches ssh");
+        }
     }
 
     #[test]

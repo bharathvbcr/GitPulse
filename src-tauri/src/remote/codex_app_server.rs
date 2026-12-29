@@ -130,9 +130,10 @@ pub struct CodexLaunchConfig {
     pub program: PathBuf,
     pub args: Vec<String>,
     pub cwd: PathBuf,
-    /// Optional local directory to spawn `program` in (e.g. for SSH transport),
-    /// while `cwd` remains the logical working directory sent to `thread/start`.
-    pub spawn_cwd: Option<PathBuf>,
+    /// `program` is ssh and Codex runs on its host: `cwd` is a directory there,
+    /// and the child is given only the environment ssh needs
+    /// ([`crate::runner::ssh::confine_env`]), whatever `env` holds.
+    pub confine_ssh_env: bool,
     pub approval_policy: CodexApprovalPolicy,
     pub sandbox_mode: CodexSandboxMode,
     pub rpc_timeout: Duration,
@@ -153,7 +154,7 @@ impl CodexLaunchConfig {
             program: PathBuf::from("codex"),
             args: vec!["app-server".to_string()],
             cwd: cwd.into(),
-            spawn_cwd: None,
+            confine_ssh_env: false,
             approval_policy: CodexApprovalPolicy::OnRequest,
             sandbox_mode: CodexSandboxMode::WorkspaceWrite,
             rpc_timeout: Duration::from_secs(15),
@@ -423,7 +424,6 @@ impl CodexAppServerClient {
     pub(super) fn launch_command(config: &CodexLaunchConfig) -> Command {
         let mut cmd = Command::new(&config.program);
         cmd.args(&config.args)
-            .current_dir(config.spawn_cwd.as_deref().unwrap_or(&config.cwd))
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::null());
@@ -434,8 +434,14 @@ impl CodexAppServerClient {
         for (name, value) in &config.env {
             cmd.env(name, value);
         }
-        // Last: it puts the lease links in front of the PATH set above.
-        crate::sysload::lease::apply_agent_launch_env(&mut cmd);
+        // Last, both: the clearing leaves nothing set above to reach the host
+        // through `SendEnv`, and the leases go in front of the PATH set above.
+        if config.confine_ssh_env {
+            crate::runner::ssh::confine_env(&mut cmd);
+        } else {
+            cmd.current_dir(&config.cwd);
+            crate::sysload::lease::apply_agent_launch_env(&mut cmd);
+        }
         cmd
     }
 

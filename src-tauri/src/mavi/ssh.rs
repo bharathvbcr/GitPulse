@@ -23,6 +23,9 @@
 //!   unquoted.
 
 use crate::runner::service::RunnerService;
+pub(crate) use crate::runner::ssh::confine_env;
+#[cfg(test)]
+pub(crate) use crate::runner::ssh::kept_env_names;
 use crate::runner::ssh::{self as runner_ssh, SshEnv};
 use std::io::Read as _;
 use std::path::Path;
@@ -58,8 +61,9 @@ pub(crate) fn batch_ssh_args(
     runner_ssh::batch_argv(env, host, remote).map_err(|r| r.message)
 }
 
-/// Builds a dedicated long-lived stream ssh argv via [`runner_ssh::stream_argv`].
-pub(crate) fn stream_ssh_args(
+/// The ssh argv an agent runs over, on its own connection or on the one the
+/// person's sign-in left open ([`runner_ssh::agent_stream_argv`]).
+pub(crate) fn agent_ssh_args(
     env: &SshEnv,
     host: &str,
     remote: &str,
@@ -67,7 +71,7 @@ pub(crate) fn stream_ssh_args(
     if !valid_host(host) {
         return Err("That is not a host name ssh accepts here.".into());
     }
-    runner_ssh::stream_argv(env, host, remote).map_err(|r| r.message)
+    runner_ssh::agent_stream_argv(env, host, remote).map_err(|r| r.message)
 }
 
 /// Bounded exponential backoff delays before auto-reconnecting a Mavi SSH
@@ -249,22 +253,25 @@ pub(crate) const EXIT_AGENT_LEFT: i32 = 93;
 /// the agent it carried (there is no terminal to hang up, and the host may not
 /// notice for hours), so an earlier agent of the same conversation is ended
 /// first: two would edit one tree and append to one transcript. Then this
-/// one's pid, which `exec` keeps, is recorded. `announce` prints
-/// [`REMOTE_UP_MARK`] last, on a line of its own.
+/// one's pid, which `exec` keeps, is recorded. With `signin_pipe` the script
+/// then waits for the Mac's Claude sign-in there ([`signin_script`]).
+/// `announce` prints [`REMOTE_UP_MARK`] last, on a line of its own.
 pub(crate) fn remote_agent_command(
     dir: &str,
     program: &str,
     args: &[String],
     agent: &RemoteAgent<'_>,
+    signin_pipe: Option<&str>,
     announce: bool,
 ) -> String {
+    let signin = signin_pipe.map_or_else(String::new, signin_script);
     let up = if announce {
         format!(r"printf '\n%s\n' {REMOTE_UP_MARK}; ")
     } else {
         String::new()
     };
     let before = format!(
-        r#"{AGENT_RECORDS}mavi_conv={}; mavi_owner={}; mavi_sweep; [ -z "$mavi_left" ] || {{ echo "The agent that was working in this conversation is still running on this host and could not be stopped, so no second one was started." >&2; exit {EXIT_AGENT_LEFT}; }}; [ -z "$mavi_unsure" ] || echo "Waylode could not tell whether an earlier agent of this conversation is still running on this host." >&2; ( umask 077; mkdir -p "$mavi_d" && chmod 700 "$mavi_d" && mavi_i=$(mavi_id "$$"); printf '%s %s %s %s\n' "$$" "$mavi_owner" "$mavi_node" "${{mavi_i:-unknown}}" >"$mavi_d/.$$" && mv -f "$mavi_d/.$$" "$mavi_d/$mavi_conv.agent" ) 2>/dev/null || echo "Waylode could not record this agent on the host, so it cannot end it if the connection drops." >&2; {up}"#,
+        r#"{AGENT_RECORDS}mavi_conv={}; mavi_owner={}; mavi_sweep; [ -z "$mavi_left" ] || {{ echo "The agent that was working in this conversation is still running on this host and could not be stopped, so no second one was started." >&2; exit {EXIT_AGENT_LEFT}; }}; [ -z "$mavi_unsure" ] || echo "Waylode could not tell whether an earlier agent of this conversation is still running on this host." >&2; ( umask 077; mkdir -p "$mavi_d" && chmod 700 "$mavi_d" && mavi_i=$(mavi_id "$$"); printf '%s %s %s %s\n' "$$" "$mavi_owner" "$mavi_node" "${{mavi_i:-unknown}}" >"$mavi_d/.$$" && mv -f "$mavi_d/.$$" "$mavi_d/$mavi_conv.agent" ) 2>/dev/null || echo "Waylode could not record this agent on the host, so it cannot end it if the connection drops." >&2; {signin}{up}"#,
         quote(agent.conversation),
         quote(agent.owner),
     );
@@ -299,18 +306,6 @@ const REMOTE_END_DEADLINE: Duration = Duration::from_secs(18);
 
 /// Ends the agents `owner` left running on `host`. `Err` when the host could
 /// not be asked, or could not say that none is left.
-#[allow(dead_code)]
-pub(crate) fn end_remote_agents(
-    host: &str,
-    runner_id: Option<&str>,
-    owner: &str,
-    uploads: Option<&str>,
-) -> Result<(), String> {
-    let (env, _) = resolve_ssh_env(runner_id, host)?;
-    end_remote_agents_in_env(&env, host, owner, uploads)
-}
-
-/// [`end_remote_agents`] with an explicit [`SshEnv`].
 pub(crate) fn end_remote_agents_in_env(
     env: &SshEnv,
     host: &str,
@@ -334,7 +329,7 @@ pub(crate) fn end_remote_agents_in_env(
     }
 }
 
-/// [`end_remote_agents`] with `program` as ssh (used by existing unit tests).
+/// [`end_remote_agents_in_env`] with `program` as ssh (used by existing unit tests).
 #[cfg(test)]
 pub(crate) fn end_remote_agents_with(
     program: &str,
@@ -481,7 +476,8 @@ pub(crate) fn run_remote_in_env(
     max: usize,
 ) -> Result<(bool, Vec<u8>, bool), String> {
     let argv = batch_ssh_args(env, host, remote)?;
-    let capped = runner_ssh::run_capped(env, &argv, None, deadline, max).map_err(|r| r.message)?;
+    let capped =
+        runner_ssh::run_confined(env, &argv, None, deadline, max).map_err(|r| r.message)?;
     Ok((capped.run.status == 0, capped.run.stdout, capped.truncated))
 }
 
@@ -611,7 +607,7 @@ pub(crate) fn read_remote_file_in_env(
         host,
         &remote_read_file_command(dir, path, MAX_REMOTE_PREVIEW_BYTES),
     )?;
-    let capped = runner_ssh::run_capped(
+    let capped = runner_ssh::run_confined(
         env,
         &argv,
         None,
@@ -647,81 +643,137 @@ pub(crate) fn read_remote_file_in_env(
     })
 }
 
-/// Builds a remote Claude agent command that reads its `CLAUDE_CODE_OAUTH_TOKEN`
-/// from a private named pipe (created with `mkfifo` mode 0600) and enables
-/// `CLAUDE_CODE_SUBPROCESS_ENV_SCRUB=1` before `exec claude`, matching
-/// `runner/mac_signin.rs` without ever putting the token on argv or disk.
-pub(crate) fn remote_claude_command_with_token_pipe(
-    dir: &str,
-    args: &[String],
-    agent: &RemoteAgent<'_>,
-    pipe_path: &str,
-    announce: bool,
-) -> String {
-    let up = if announce {
-        format!(r"printf '\n%s\n' {REMOTE_UP_MARK}; ")
-    } else {
-        String::new()
-    };
-    let token_env = crate::runner::mac_signin::TOKEN_ENV;
-    let before = format!(
-        r#"{AGENT_RECORDS}mavi_conv={}; mavi_owner={}; mavi_sweep; [ -z "$mavi_left" ] || {{ echo "The agent that was working in this conversation is still running on this host and could not be stopped, so no second one was started." >&2; exit {EXIT_AGENT_LEFT}; }}; [ -z "$mavi_unsure" ] || echo "Waylode could not tell whether an earlier agent of this conversation is still running on this host." >&2; ( umask 077; mkdir -p "$mavi_d" && chmod 700 "$mavi_d" && mavi_i=$(mavi_id "$$"); printf '%s %s %s %s\n' "$$" "$mavi_owner" "$mavi_node" "${{mavi_i:-unknown}}" >"$mavi_d/.$$" && mv -f "$mavi_d/.$$" "$mavi_d/$mavi_conv.agent" ) 2>/dev/null || echo "Waylode could not record this agent on the host, so it cannot end it if the connection drops." >&2; mavi_pipe={}; [ -p "$mavi_pipe" ] || {{ echo "Sign-in pipe missing." >&2; exit 98; }}; IFS= read -r {token_env} <"$mavi_pipe"; rm -f "$mavi_pipe"; [ -n "${{{token_env}:-}}" ] || {{ echo "Mac sign-in was aborted." >&2; exit 98; }}; export {token_env}; CLAUDE_CODE_SUBPROCESS_ENV_SCRUB=1; export CLAUDE_CODE_SUBPROCESS_ENV_SCRUB; {up}"#,
-        quote(agent.conversation),
-        quote(agent.owner),
-        quote(pipe_path),
-    );
-    in_sh(&remote_script(dir, &before, "claude", args))
+/// The exit code of an agent's script that did not get the Mac's sign-in.
+pub(crate) const EXIT_NO_SIGNIN: i32 = 98;
+
+/// The piece of script that waits for the Mac's Claude sign-in on the named
+/// pipe `pipe` and exports it, as a runner session's `start.sh` does
+/// ([`crate::runner::launch`], [`crate::runner::mac_signin`]): the token is in no
+/// command line and no regular file. It never waits for good. The pipe is opened
+/// for reading and writing, which does not block, and a watchdog ends the wait
+/// with an empty line after
+/// [`MAC_SIGNIN_WAIT_SECS`](crate::runner::launch::MAC_SIGNIN_WAIT_SECS). Anything
+/// shorter than a token, or anything at all once the Mac gave up
+/// ([`abort_signin`]), ends the script with [`EXIT_NO_SIGNIN`], so a signed-out
+/// agent is never started in its place.
+fn signin_script(pipe: &str) -> String {
+    use crate::runner::launch::{MAC_SIGNIN_WAIT_SECS, SUBPROCESS_ENV_SCRUB};
+    // The watchdog holds none of the connection's streams, or ssh would wait
+    // for its `sleep` after the agent ended. A space follows each `!` for csh
+    // ([`AGENT_RECORDS`]).
+    format!(
+        r#"mavi_pipe={pipe}; mavi_none() {{ rm -f "$mavi_pipe" "$mavi_pipe.abort"; echo "The Mac's sign-in did not reach this host, so the agent was not started." >&2; exit {EXIT_NO_SIGNIN}; }}; unset {env}; [ -p "$mavi_pipe" ] && exec 3<>"$mavi_pipe" || mavi_none; ( sleep {MAC_SIGNIN_WAIT_SECS}; echo >&3 ) </dev/null >/dev/null 2>&1 & mavi_dog=$! ; IFS= read -r {env} <&3 || unset {env}; kill "$mavi_dog" 2>/dev/null; exec 3>&-; if [ -e "$mavi_pipe.abort" ] || [ "${{#{env}}}" -lt {floor} ]; then unset {env}; mavi_none; fi; rm -f "$mavi_pipe"; {SUBPROCESS_ENV_SCRUB}=1; export {SUBPROCESS_ENV_SCRUB} {env}; "#,
+        pipe = quote(pipe),
+        env = crate::runner::mac_signin::TOKEN_ENV,
+        floor = crate::harness::claude_key::MIN_TOKEN_LEN,
+    )
 }
 
-/// Creates a private 0600 named pipe under `$HOME/.waylode-mavi` for Mac sign-in
-/// token delivery and returns its path on the host.
-pub(crate) fn make_mavi_token_pipe(
-    env: &SshEnv,
-    host: &str,
-    token_id: &str,
-) -> Result<String, String> {
+/// How long handing the sign-in over may take. Shorter than the script waits.
+const SIGNIN_DEADLINE: Duration = Duration::from_secs(20);
+
+/// Makes the private named pipe an agent's script reads the Mac's sign-in from,
+/// in the host's `~/.waylode-mavi`, and answers its path there. Pipes an earlier
+/// start left behind are removed.
+pub(crate) fn make_signin_pipe(env: &SshEnv, host: &str) -> Result<String, String> {
     let script = in_sh(&format!(
-        r#"umask 077 && mkdir -p "$HOME/.waylode-mavi" && chmod 700 "$HOME/.waylode-mavi" && p="$HOME/.waylode-mavi/token-{}.fifo" && rm -f "$p" && mkfifo "$p" && printf '%s\n' "$p""#,
-        token_id
+        r#"umask 077; d="$HOME/.waylode-mavi"; mkdir -p "$d" && chmod 700 "$d" || exit 1; find "$d" -name "token-*" -mmin +10 -exec rm -f {{}} + 2>/dev/null; p="$d/token-{}.fifo"; mkfifo "$p" && printf 'MAVI_PIPE %s\n' "$p""#,
+        new_uuid()?
     ));
-    let (ok, bytes, _) = run_remote_in_env(env, host, &script, PROBE_DEADLINE, 4096)?;
-    if !ok {
-        return Err("Couldn't prepare the sign-in pipe on the host.".into());
-    }
-    let path = String::from_utf8_lossy(&bytes).trim().to_owned();
-    if path.is_empty() || !valid_remote_dir(&path) {
-        return Err("The host returned an invalid sign-in pipe path.".into());
-    }
-    Ok(path)
+    let (ok, printed, _) = run_remote_in_env(env, host, &script, PROBE_DEADLINE, MAX_PROBE_OUTPUT)?;
+    let printed = String::from_utf8_lossy(&printed);
+    printed
+        .lines()
+        .filter_map(|line| line.strip_prefix("MAVI_PIPE "))
+        .next_back()
+        .filter(|path| ok && path.starts_with('/') && valid_remote_dir(path))
+        .map(str::to_owned)
+        .ok_or_else(|| "The host could not take the Mac's sign-in.".to_owned())
 }
 
-/// Delivers a `mac_signin::Token` to `pipe_path` on `host` via stdin over
-/// multiplexed [`SshEnv`].
-pub(crate) fn deliver_mavi_token_pipe(
+/// Writes `token` to the agent waiting at `pipe`. The token travels on stdin;
+/// the command line is a constant but for the pipe's name. When it does not get
+/// there the agent is told to stop waiting ([`abort_signin`]).
+pub(crate) fn deliver_signin(
     env: &SshEnv,
     host: &str,
-    pipe_path: &str,
+    pipe: &str,
     token: &crate::runner::mac_signin::Token,
 ) -> Result<(), String> {
+    // Room for the newline, so the push never leaves an unwiped copy behind.
     let mut line = zeroize::Zeroizing::new(Vec::with_capacity(token.expose().len() + 1));
     line.extend_from_slice(token.expose().as_bytes());
     line.push(b'\n');
-    let remote = in_sh(&format!(
-        r#"p={}; [ -p "$p" ] && cat > "$p""#,
-        quote(pipe_path)
-    ));
-    let argv = batch_ssh_args(env, host, &remote)?;
-    let run = runner_ssh::run(
-        env,
-        &argv,
-        Some(&line[..]),
-        PROBE_DEADLINE,
-        MAX_PROBE_OUTPUT,
-    )
-    .map_err(|r| r.message)?;
-    run.check("Handing over the Mac's sign-in")
-        .map(|_| ())
+    let remote = in_sh(&format!(r#"p={}; [ -p "$p" ] && cat >"$p""#, quote(pipe)));
+    let sent = batch_ssh_args(env, host, &remote).and_then(|argv| {
+        runner_ssh::run_confined(
+            env,
+            &argv,
+            Some(&line[..]),
+            SIGNIN_DEADLINE,
+            MAX_PROBE_OUTPUT,
+        )
+        .and_then(|capped| {
+            capped
+                .run
+                .check("Handing over the Mac's sign-in")
+                .map(|_| ())
+        })
         .map_err(|r| r.message)
+    });
+    if sent.is_err() {
+        abort_signin(env, host, pipe);
+    }
+    sent
+}
+
+/// Tells the agent waiting at `pipe` that no sign-in is coming. The mark is left
+/// first, so half a token already in the pipe is not taken for a whole one. An
+/// agent that has not started waiting finds no pipe, and one this cannot reach
+/// stops by itself.
+fn abort_signin(env: &SshEnv, host: &str, pipe: &str) {
+    let remote = in_sh(&format!(
+        r#"p={}; [ -p "$p" ] || exit 0; : >"$p.abort"; exec 3<>"$p"; echo >&3; rm -f "$p""#,
+        quote(pipe)
+    ));
+    if let Err(why) = run_remote_in_env(env, host, &remote, SIGNIN_DEADLINE, MAX_PROBE_OUTPUT) {
+        log::warn!(target: "mavi", "the host was not told that no sign-in is coming: {why}");
+    }
+}
+
+/// Where `dir` is on `host`, as the absolute path a shell there resolves it to,
+/// once `agent` was found on the `PATH` an agent gets. Codex and ACP are told
+/// their directory in a message, which no shell expands: a `~/repo` sent as it
+/// was typed would name a folder called `~`.
+pub(crate) fn resolve_agent_dir(
+    env: &SshEnv,
+    host: &str,
+    dir: &str,
+    agent: &AgentProgram,
+) -> Result<String, String> {
+    let script = in_sh(&format!(
+        r#"cd {} 2>/dev/null || exit 97; {REMOTE_PATH_PREFIX}; command -v {} >/dev/null 2>&1 || exit 94; printf 'MAVI_DIR %s\n' "$(pwd -P)""#,
+        quoted_dir(dir),
+        quote(&agent.program)
+    ));
+    let argv = batch_ssh_args(env, host, &script)?;
+    let run = runner_ssh::run_confined(env, &argv, None, PROBE_DEADLINE, MAX_PROBE_OUTPUT)
+        .map_err(|r| r.message)?
+        .run;
+    match run.status {
+        0 => {}
+        94 => return Err(agent_missing(&agent.label)),
+        97 => return Err("That directory does not exist on the host.".into()),
+        255 => return Err(classify_probe(Some(255), "", &run.stderr, &agent.label).1),
+        _ => return Err("The host could not say where that directory is.".into()),
+    }
+    String::from_utf8_lossy(&run.stdout)
+        .lines()
+        .filter_map(|line| line.strip_prefix("MAVI_DIR "))
+        .next_back()
+        .filter(|path| path.starts_with('/') && valid_remote_dir(path))
+        .map(str::to_owned)
+        .ok_or_else(|| "The host could not say where that directory is.".to_owned())
 }
 
 /// How long a remote fingerprint may take: a connection, then `git status`.
@@ -1006,13 +1058,14 @@ fn write_remote(
 ) -> Result<String, String> {
     let (env, _) = resolve_ssh_env(runner_id, host)?;
     let argv = batch_ssh_args(&env, host, remote)?;
-    let run = runner_ssh::run(&env, &argv, Some(input), UPLOAD_DEADLINE, MAX_PROBE_OUTPUT)
-        .map_err(|r| r.message)?;
+    let run = runner_ssh::run_confined(&env, &argv, Some(input), UPLOAD_DEADLINE, MAX_PROBE_OUTPUT)
+        .map_err(|r| r.message)?
+        .run;
     if run.status == 0 {
         return Ok(String::from_utf8_lossy(&run.stdout).into_owned());
     }
     if run.status == 255 {
-        return Err(classify_probe(Some(255), "", &run.stderr).1);
+        return Err(classify_probe(Some(255), "", &run.stderr, "the agent").1);
     }
     let first = run.stderr.lines().find(|l| !l.trim().is_empty());
     Err(first
@@ -1074,19 +1127,13 @@ const PROBE_SCRIPT_MARK_DIR: &str = "MAVI_NO_DIR";
 const PROBE_SCRIPT_MARK_AGENT: &str = "MAVI_AGENT_OK";
 const PROBE_SCRIPT_MARK_REPO: &str = "MAVI_NOT_REPO";
 
-fn probe_script_for(dir: &str, agent_bin: Option<&str>) -> String {
-    let agent_check = match agent_bin {
-        Some(bin) => format!(
-            "command -v {} >/dev/null 2>&1 && echo {PROBE_SCRIPT_MARK_AGENT}; ",
-            quote(bin)
-        ),
-        None => format!("echo {PROBE_SCRIPT_MARK_AGENT}; "),
-    };
+fn probe_script_for(dir: &str, program: &str) -> String {
     in_sh(&format!(
         "cd {} 2>/dev/null || {{ echo {PROBE_SCRIPT_MARK_DIR}; exit 0; }}; {REMOTE_PATH_PREFIX}; \
-         {agent_check}\
+         command -v {} >/dev/null 2>&1 && echo {PROBE_SCRIPT_MARK_AGENT}; \
          git rev-parse --show-toplevel 2>/dev/null || echo {PROBE_SCRIPT_MARK_REPO}",
-        quoted_dir(dir)
+        quoted_dir(dir),
+        quote(program)
     ))
 }
 
@@ -1111,11 +1158,18 @@ fn changed_key_message(stderr: &str) -> String {
     )
 }
 
-/// Turns what ssh printed into a typed answer. Pure, so every branch is tested.
+/// What to say when the host has no `agent`.
+fn agent_missing(agent: &str) -> String {
+    format!("{agent} is not installed on the host, or not on its PATH.")
+}
+
+/// Turns what ssh printed into a typed answer about `agent`, as the person knows
+/// it. Pure, so every branch is tested.
 pub(crate) fn classify_probe(
     exit: Option<i32>,
     stdout: &str,
     stderr: &str,
+    agent: &str,
 ) -> (MaviProbeKind, String, Option<String>) {
     let err = stderr.to_ascii_lowercase();
     if exit == Some(255) || exit.is_none() && !err.is_empty() {
@@ -1188,11 +1242,7 @@ pub(crate) fn classify_probe(
         );
     }
     if !stdout.contains(PROBE_SCRIPT_MARK_AGENT) {
-        return (
-            MaviProbeKind::AgentMissing,
-            "Claude Code is not installed on the host, or not on its PATH.".into(),
-            None,
-        );
+        return (MaviProbeKind::AgentMissing, agent_missing(agent), None);
     }
     if stdout.contains(PROBE_SCRIPT_MARK_REPO) {
         return (
@@ -1209,35 +1259,62 @@ pub(crate) fn classify_probe(
     (MaviProbeKind::Ok, "Ready.".into(), root)
 }
 
-/// Asks the host whether Mavi can run in `dir`, within [`PROBE_DEADLINE`],
+/// The program a thread starts on a host, and what the person calls it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct AgentProgram {
+    pub program: String,
+    pub label: String,
+}
+
+impl AgentProgram {
+    /// The one `backend` starts there: for a custom agent, the program of the
+    /// saved launcher `launcher_id`.
+    pub(crate) fn of(
+        backend: super::session::MaviBackend,
+        launcher_id: Option<&str>,
+    ) -> Result<Self, String> {
+        use super::session::MaviBackend;
+        let named = |program: &str, label: &str| Self {
+            program: program.into(),
+            label: label.into(),
+        };
+        match backend {
+            MaviBackend::Claude => Ok(named("claude", "Claude Code")),
+            MaviBackend::Codex => Ok(named("codex", "Codex")),
+            MaviBackend::Acp => {
+                let profile = super::acp_profile(launcher_id)?;
+                Ok(named(&profile.binary, &profile.label))
+            }
+            MaviBackend::Manvi => {
+                Err("A Manvi-run thread runs only in a folder on this computer.".into())
+            }
+        }
+    }
+}
+
+/// Asks the host whether `agent` can run in `dir`, within [`PROBE_DEADLINE`],
 /// through [`RunnerService`]'s multiplexed [`SshEnv`].
 pub(crate) fn probe(
     host: &str,
     dir: &str,
     runner_id: Option<&str>,
-    backend: Option<super::session::MaviBackend>,
+    agent: Result<AgentProgram, String>,
 ) -> MaviProbe {
     let started = Instant::now();
-    let done = |kind, message: String, root| MaviProbe {
-        kind,
-        message,
-        root,
-        millis: started.elapsed().as_millis() as u64,
-    };
-    let env = match resolve_ssh_env(runner_id, host) {
-        Ok((env, _)) => env,
-        Err(msg) => return done(MaviProbeKind::Failed, msg, None),
-    };
-    probe_in_env(&env, host, dir, backend)
+    let resolved = agent.and_then(|agent| Ok((agent, resolve_ssh_env(runner_id, host)?.0)));
+    match resolved {
+        Ok((agent, env)) => probe_in_env(&env, host, dir, &agent),
+        Err(message) => MaviProbe {
+            kind: MaviProbeKind::Failed,
+            message,
+            root: None,
+            millis: started.elapsed().as_millis() as u64,
+        },
+    }
 }
 
 /// [`probe`] with an explicit [`SshEnv`] (for deterministic tests).
-pub(crate) fn probe_in_env(
-    env: &SshEnv,
-    host: &str,
-    dir: &str,
-    backend: Option<super::session::MaviBackend>,
-) -> MaviProbe {
+pub(crate) fn probe_in_env(env: &SshEnv, host: &str, dir: &str, agent: &AgentProgram) -> MaviProbe {
     let started = Instant::now();
     let done = |kind, message: String, root| MaviProbe {
         kind,
@@ -1266,24 +1343,12 @@ pub(crate) fn probe_in_env(
             None,
         );
     }
-    let agent_bin = match backend.unwrap_or(super::session::MaviBackend::Claude) {
-        super::session::MaviBackend::Claude => Some("claude"),
-        super::session::MaviBackend::Codex => Some("codex"),
-        super::session::MaviBackend::Acp => None,
-        super::session::MaviBackend::Manvi => {
-            return done(
-                MaviProbeKind::Failed,
-                "A Manvi-run thread runs only in a folder on this computer.".into(),
-                None,
-            )
-        }
-    };
-    let argv = match batch_ssh_args(env, host, &probe_script_for(dir, agent_bin)) {
+    let argv = match batch_ssh_args(env, host, &probe_script_for(dir, &agent.program)) {
         Ok(argv) => argv,
         Err(msg) => return done(MaviProbeKind::Failed, msg, None),
     };
-    let run = match runner_ssh::run(env, &argv, None, PROBE_DEADLINE, MAX_PROBE_OUTPUT) {
-        Ok(run) => run,
+    let run = match runner_ssh::run_confined(env, &argv, None, PROBE_DEADLINE, MAX_PROBE_OUTPUT) {
+        Ok(capped) => capped.run,
         Err(refusal) => {
             if refusal.message.contains("did not finish")
                 || refusal.message.to_ascii_lowercase().contains("deadline")
@@ -1300,88 +1365,8 @@ pub(crate) fn probe_in_env(
     };
     let stdout = String::from_utf8_lossy(&run.stdout).into_owned();
     let code = (run.status >= 0).then_some(run.status);
-    let (kind, message, root) = classify_probe(code, &stdout, &run.stderr);
+    let (kind, message, root) = classify_probe(code, &stdout, &run.stderr, &agent.label);
     done(kind, message, root)
-}
-
-/// The environment names an ssh child keeps; every other one is cleared
-/// before Mavi starts ssh (spec 004 D7, [T-06]). ssh sends a local variable
-/// to the host when the person's config names it in `SendEnv`, and a list
-/// option cannot be cleared from the command line: `-o SendEnv=-*` removes
-/// only names already listed, and the config files, `Match` blocks for the
-/// command or session type, and a jump host's own block are read after it
-/// (checked with `ssh -G` on OpenSSH 10.5). With the environment cleared there
-/// is nothing secret left to send, wherever `SendEnv` was written.
-///
-/// Kept: what ssh and a `ProxyCommand` need to find programs and the agent
-/// (`PATH`, `HOME`, `USER`, `LOGNAME`, `SHELL`, `TMPDIR`, `SSH_AUTH_SOCK`) and the
-/// locale macOS sends by default. A `ProxyCommand` that needs another variable
-/// (an `AWS_PROFILE`, say) has to set it in the ssh config.
-pub(crate) const SSH_ENV_KEEP: [&str; 10] = [
-    "PATH",
-    "HOME",
-    "USER",
-    "LOGNAME",
-    "SHELL",
-    "TMPDIR",
-    "SSH_AUTH_SOCK",
-    "LANG",
-    "LC_ALL",
-    "LC_CTYPE",
-];
-
-/// What Windows' own `ssh.exe` needs besides [`SSH_ENV_KEEP`]: Winsock does
-/// not start without `SystemRoot`, the system `ssh_config` lives under
-/// `ProgramData`, the user's `.ssh` under `USERPROFILE`, and a `ProxyCommand`
-/// runs through `ComSpec`. None of them carries a secret.
-#[cfg(windows)]
-const PLATFORM_ENV_KEEP: &[&str] = &[
-    "SystemRoot",
-    "SystemDrive",
-    "windir",
-    "ComSpec",
-    "PATHEXT",
-    "TEMP",
-    "TMP",
-    "USERPROFILE",
-    "USERNAME",
-    "USERDOMAIN",
-    "HOMEDRIVE",
-    "HOMEPATH",
-    "APPDATA",
-    "LOCALAPPDATA",
-    "ProgramData",
-    "ProgramFiles",
-    // Set by `look_on_path_alone`; without it `ProxyCommand`'s `cmd.exe` looks
-    // for a program in the current folder first.
-    crate::engine::process::NOT_IN_CURRENT_FOLDER,
-];
-#[cfg(not(windows))]
-const PLATFORM_ENV_KEEP: &[&str] = &[];
-
-/// Every name an ssh child keeps on this platform.
-pub(crate) fn kept_env_names() -> impl Iterator<Item = &'static str> {
-    SSH_ENV_KEEP.iter().chain(PLATFORM_ENV_KEEP.iter()).copied()
-}
-
-/// Clears `command`'s environment down to [`kept_env_names`]. A value the
-/// command sets explicitly (the extended `PATH`) wins over the inherited one.
-/// Every Mavi ssh spawn calls this last, so nothing set before it survives.
-pub(crate) fn confine_env(command: &mut std::process::Command) {
-    let explicit: std::collections::HashMap<std::ffi::OsString, std::ffi::OsString> = command
-        .get_envs()
-        .filter_map(|(name, value)| value.map(|v| (name.to_os_string(), v.to_os_string())))
-        .collect();
-    command.env_clear();
-    for name in kept_env_names() {
-        let value = explicit
-            .get(std::ffi::OsStr::new(name))
-            .cloned()
-            .or_else(|| std::env::var_os(name));
-        if let Some(value) = value {
-            command.env(name, value);
-        }
-    }
 }
 
 #[cfg(test)]
@@ -1442,7 +1427,7 @@ mod tests {
         );
         assert!(remote_script("/srv/$(x)", "", "claude", &[]).starts_with("cd '/srv/$(x)' ||"));
         // What the login shell sees is one quoted argument to `sh -c`.
-        let cmd = remote_agent_command("/srv/app", "claude", &[], &AGENT, true);
+        let cmd = remote_agent_command("/srv/app", "claude", &[], &AGENT, None, true);
         assert!(
             cmd.starts_with("exec sh -c '") && cmd.ends_with('\''),
             "{cmd}"
@@ -1489,6 +1474,7 @@ mod tests {
             program.to_str().unwrap(),
             &args,
             &AGENT,
+            None,
             false,
         );
         let out = Command::new("sh")
@@ -1517,6 +1503,7 @@ mod tests {
             program.to_str().unwrap(),
             &[],
             &AGENT,
+            None,
             true,
         );
         let out = Command::new("sh")
@@ -1532,7 +1519,8 @@ mod tests {
     #[test]
     fn the_agent_scripts_survive_a_csh_login_shell() {
         for command in [
-            remote_agent_command("/srv/app", "claude", &[], &AGENT, true),
+            remote_agent_command("/srv/app", "claude", &[], &AGENT, None, true),
+            remote_agent_command("/srv/app", "claude", &[], &AGENT, Some("/h/p.fifo"), true),
             remote_end_command(AGENT.owner, None),
             in_sh(&upload_script(
                 Some("/tmp/mavi-attachments.Ab12"),
@@ -1819,7 +1807,7 @@ mod tests {
 
     #[test]
     fn probe_answers_are_typed() {
-        let k = |exit, out: &str, err: &str| classify_probe(exit, out, err).0;
+        let k = |exit, out: &str, err: &str| classify_probe(exit, out, err, "Claude Code").0;
         assert_eq!(
             k(Some(255), "", "Host key verification failed."),
             MaviProbeKind::HostKey
@@ -1839,7 +1827,8 @@ mod tests {
             k(Some(0), "MAVI_AGENT_OK\nMAVI_NOT_REPO\n", ""),
             MaviProbeKind::NotARepo
         );
-        let (kind, _, root) = classify_probe(Some(0), "MAVI_AGENT_OK\n/srv/app\n", "");
+        let (kind, _, root) =
+            classify_probe(Some(0), "MAVI_AGENT_OK\n/srv/app\n", "", "Claude Code");
         assert_eq!(kind, MaviProbeKind::Ok);
         assert_eq!(root.as_deref(), Some("/srv/app"));
     }
@@ -1849,7 +1838,7 @@ mod tests {
     #[test]
     fn a_changed_host_key_is_told_apart_from_an_unknown_one() {
         let changed = "@@@@@\n@    WARNING: REMOTE HOST IDENTIFICATION HAS CHANGED!     @\n@@@@@\nOffending ECDSA key in /home/me/.ssh/known_hosts:12\nHost key verification failed.\n";
-        let (kind, message, _) = classify_probe(Some(255), "", changed);
+        let (kind, message, _) = classify_probe(Some(255), "", changed, "Claude Code");
         assert_eq!(kind, MaviProbeKind::HostKey);
         assert!(
             message.contains("not the one you accepted before"),
@@ -1865,6 +1854,7 @@ mod tests {
             Some(255),
             "",
             "No ED25519 host key is known for x and you have requested strict checking.\nHost key verification failed.",
+            "Claude Code",
         );
         assert_eq!(kind, MaviProbeKind::HostKey);
         assert!(
@@ -1892,14 +1882,14 @@ mod tests {
             (Some(97), "", "", "(exit 97)."),
             (None, "", "", "(stopped)."),
         ] {
-            let (kind, message, _) = classify_probe(exit, out, err);
+            let (kind, message, _) = classify_probe(exit, out, err, "Claude Code");
             assert_eq!(kind, MaviProbeKind::Failed, "{message}");
             assert!(message.ends_with(said), "{message}");
         }
         let long = "x".repeat(5000);
-        assert!(classify_probe(Some(1), "", &long).1.len() < 400);
+        assert!(classify_probe(Some(1), "", &long, "Claude Code").1.len() < 400);
         assert_eq!(
-            classify_probe(Some(1), "MAVI_NO_DIR\n", "").0,
+            classify_probe(Some(1), "MAVI_NO_DIR\n", "", "Claude Code").0,
             MaviProbeKind::NoSuchDir
         );
     }
@@ -2135,8 +2125,14 @@ mod tests {
         fn start(&mut self, agent: &RemoteAgent<'_>, announce: bool) -> (i32, Vec<String>) {
             use std::io::{BufRead, Read};
             let dir = self.base.path().to_str().unwrap().to_owned();
-            let mut command =
-                self.command(&remote_agent_command(&dir, "agent", &[], agent, announce));
+            let mut command = self.command(&remote_agent_command(
+                &dir,
+                "agent",
+                &[],
+                agent,
+                None,
+                announce,
+            ));
             command
                 .stdout(std::process::Stdio::piped())
                 .stderr(std::process::Stdio::piped());
@@ -2296,7 +2292,14 @@ mod tests {
         .unwrap();
         let dir = host.base.path().to_str().unwrap().to_owned();
         let out = host
-            .command(&remote_agent_command(&dir, "agent", &[], &AGENT, true))
+            .command(&remote_agent_command(
+                &dir,
+                "agent",
+                &[],
+                &AGENT,
+                None,
+                true,
+            ))
             .output_locked()
             .unwrap();
         assert_eq!(out.status.code(), Some(EXIT_AGENT_LEFT));

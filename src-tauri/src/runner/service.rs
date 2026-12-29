@@ -911,50 +911,106 @@ impl RunnerService {
         env
     }
 
-    /// Resolves the [`SshEnv`] for a Mavi SSH target, inheriting the service's
-    /// multiplexed `control_dir` and any registered runner's pinned `config_file`
-    /// and `known_hosts_file`.
+    /// The saved runner a chat thread on `host` runs through: the one named by
+    /// `runner_id`, or, with none named, the one whose ssh alias is `host`.
+    /// `Ok(None)` when none is saved for that host.
     ///
-    /// When `runner_id` is `Some`, the runner must exist. When `runner_id` is
-    /// `None` (legacy persisted `{ host, dir }` records or unregistered hosts),
-    /// auto-matches a registered runner by SSH alias (`r.alias == host`), falling
-    /// back to the shared system `SshEnv` when no runner matches.
+    /// Refused when the named runner is not `host`, so its keys and its Mac
+    /// sign-in never serve another machine, and when the runner is a container:
+    /// a thread runs through plain ssh, which would reach the machine around the
+    /// container instead. A registry that cannot be read is a refusal too,
+    /// never "no runner": the pinned host key it holds would be skipped.
+    fn runner_for_mavi(
+        &self,
+        runner_id: Option<&str>,
+        host: &str,
+    ) -> Result<Option<Runner>, RunnerRefusal> {
+        let file = self.load()?;
+        let runner = match runner_id.map(str::trim).filter(|id| !id.is_empty()) {
+            Some(id) => {
+                let runner = Self::runner_in(&file, id)?;
+                if runner.alias != host {
+                    return Err(refuse(
+                        Code::UnknownRunner,
+                        "That saved runner is another host than the one picked.",
+                    ));
+                }
+                runner
+            }
+            None => {
+                let plain = |r: &&Runner| r.transport == RunnerTransport::Ssh;
+                let mut named = file.runners.iter().filter(|r| r.alias == host);
+                match named.clone().find(plain).or_else(|| named.next()) {
+                    Some(runner) => runner,
+                    None => return Ok(None),
+                }
+            }
+        };
+        if runner.transport != RunnerTransport::Ssh {
+            return Err(refuse(
+                Code::InvalidConfig,
+                "That runner is a container. A thread there would run on the machine around \
+                 it instead, so it was not started. Pick a host reached over ssh.",
+            ));
+        }
+        Ok(Some(runner.clone()))
+    }
+
+    /// The [`SshEnv`] of a chat thread's host, with the shared connections and
+    /// the pinned `config_file` and `known_hosts_file` of its saved runner, and
+    /// that runner's id ([`Self::runner_for_mavi`]). The system's own when none
+    /// is saved for the host.
     pub fn ssh_env_for_mavi(
         &self,
         runner_id: Option<&str>,
         host: &str,
     ) -> Result<(SshEnv, Option<String>), RunnerRefusal> {
-        if let Some(id) = runner_id.map(str::trim).filter(|s| !s.is_empty()) {
-            let file = self.load().map_err(|_| {
-                refuse(
-                    Code::UnknownRunner,
-                    "The runners registry could not be read for this runner.",
-                )
-            })?;
-            let runner = Self::runner_in(&file, id)?;
-            return Ok((self.env_for(runner), Some(runner.id.clone())));
-        }
-        if let Ok(file) = self.load() {
-            if let Some(runner) = file.runners.iter().find(|r| r.alias == host) {
-                return Ok((self.env_for(runner), Some(runner.id.clone())));
-            }
-        }
-        Ok((self.deps().ssh.clone(), None))
+        Ok(match self.runner_for_mavi(runner_id, host)? {
+            Some(runner) => (self.env_for(&runner), Some(runner.id)),
+            None => (self.deps().ssh.clone(), None),
+        })
     }
 
-    /// Resolves the Mac sign-in Claude setup-token for a Mavi SSH session on a
-    /// registered runner, honoring the runner's approval state and optional
-    /// requested sign-in account. Returns `Ok(None)` when Mac sign-in is off.
+    /// The Mac's Claude sign-in for a chat thread on `host`, `None` when that
+    /// host is not set to use it. Judged as a runner session's start is: the
+    /// person's approval for this host as it is now ([`Self::current_identity`],
+    /// [`Self::mac_signin_for_start`]), and a Claude Code there that can keep the
+    /// token from what the agent runs ([`super::launch::require_scrub`]).
     pub fn mavi_mac_signin_token(
         &self,
-        runner_id: &str,
+        runner_id: Option<&str>,
+        host: &str,
         requested_account: Option<&str>,
     ) -> Result<Option<mac_signin::Token>, RunnerError> {
-        let file = self.load()?;
-        let runner = Self::runner_in(&file, runner_id)?.clone();
+        let asked = requested_account.is_some_and(|name| !name.trim().is_empty());
+        let Some(runner) = self.runner_for_mavi(runner_id, host)? else {
+            if asked {
+                return Err(refuse(
+                    Code::UnknownRunner,
+                    "The Mac's sign-in is used only on a saved runner. Add this host under Runners first.",
+                )
+                .into());
+            }
+            return Ok(None);
+        };
+        if let Err(refusal) = self.gate(false) {
+            // Runners are not served here, so none of them has an approval.
+            return if asked { Err(refusal) } else { Ok(None) };
+        }
         let current = self.current_identity(&runner)?;
-        let resolved = self.mac_signin_for_start(&runner, "claude", requested_account, &current)?;
-        Ok(resolved.map(|(token, _)| token))
+        let Some((token, _)) =
+            self.mac_signin_for_start(&runner, "claude", requested_account, &current)?
+        else {
+            return Ok(None);
+        };
+        let tools = runner.tools.as_ref().ok_or_else(|| {
+            refuse(
+                Code::RunnerNotReady,
+                "This host was not checked yet, so the Mac's sign-in is not sent there. Run the runner check first.",
+            )
+        })?;
+        super::launch::require_scrub(tools)?;
+        Ok(Some(token))
     }
 
     /// How commands reach a container runner, `None` for a plain SSH runner
@@ -1671,6 +1727,7 @@ impl RunnerService {
             origin: runner.origin,
             added_at: iso(runner.added_at),
             target: runner.target.clone(),
+            container: runner.transport != RunnerTransport::Ssh,
             last_probe: runner.last_probe.clone(),
             last_used_at: runner.last_used_at.map(iso),
             sessions: runner
