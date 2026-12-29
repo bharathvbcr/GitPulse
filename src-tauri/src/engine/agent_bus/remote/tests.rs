@@ -288,6 +288,46 @@ fn a_message_goes_over_is_answered_and_its_read_receipt_comes_back() {
 }
 
 #[test]
+fn a_packet_is_ascii_and_its_text_arrives_as_written() {
+    let (desk, laptop) = acquainted();
+    let body = "caf\u{e9} \u{2014} \u{201c}\u{65e5}\u{672c}\u{201d} \u{1f40b} \\u00e9\n\"q\"";
+    desk.send("bob@laptop", "note", body, None);
+    let packet = desk.packet("laptop");
+    assert!(packet.is_ascii(), "{}", String::from_utf8_lossy(&packet));
+    let read = laptop.import(&packet);
+    assert!(read.complete(), "{read:?}");
+    let local = read.messages[0].local_id.as_deref().expect("a local id");
+    assert_eq!(laptop.row(local).expect("a row").body, body);
+}
+
+#[test]
+fn a_packet_is_measured_as_it_is_written() {
+    let (desk, _laptop) = acquainted();
+    desk.send("bob@laptop", "note", "x", None);
+    // 10 messages that are 2.4 MB in UTF-8 and three times that as escapes.
+    let mut outbox = desk.state(OUTBOX_FILE);
+    let mut entry = outbox["entries"][0].clone();
+    entry["message"]["branch"] = json!("\u{e9}".repeat(120_000));
+    let entries: Vec<Value> = (0..10)
+        .map(|n| {
+            let mut entry = entry.clone();
+            entry["message"]["msg_id"] = json!(format!("long-{n}"));
+            entry
+        })
+        .collect();
+    outbox["entries"] = json!(entries);
+    desk.put(OUTBOX_FILE, &outbox);
+
+    let export = export_packet(desk.repo(), "laptop")
+        .unwrap_or_else(|e| panic!("the packet: {}", refusal_code(e.message())));
+    assert!(export.bytes.len() <= MAX_PACKET_BYTES);
+    assert_eq!(export.report.bytes, export.bytes.len());
+    assert!(export.report.messages > 0);
+    assert!(export.report.messages_left > 0, "{:?}", export.report);
+    assert_eq!(export.report.messages + export.report.messages_left, 10);
+}
+
+#[test]
 fn a_whole_packet_is_refused_for_what_it_is_and_changes_nothing() {
     let (desk, laptop) = acquainted();
     let sent = desk.send("bob@laptop", "note", "hello", None);

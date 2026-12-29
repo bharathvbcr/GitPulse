@@ -1848,11 +1848,24 @@ pub fn export_packet(repo_path: &str, to: &str) -> Result<Export, CommandError> 
     })
 }
 
+/// The packet as one line of JSON in ASCII. Any other character is written as `\u` escapes, so a
+/// shell that reads the packet in some code page still passes on the same text.
 fn encode(packet: &Packet) -> Result<Vec<u8>, CommandError> {
-    let mut bytes = serde_json::to_vec(packet)
+    let json = serde_json::to_string(packet)
         .map_err(|e| CommandError::from(format!("cannot serialize the packet: {e}")))?;
-    bytes.push(b'\n');
-    Ok(bytes)
+    let mut line = String::with_capacity(json.len() + 1);
+    for c in json.chars() {
+        if c.is_ascii() {
+            line.push(c);
+            continue;
+        }
+        // JSON holds such a character only inside a string, where an escape may stand for it.
+        for unit in c.encode_utf16(&mut [0; 2]) {
+            line.push_str(&format!("\\u{unit:04x}"));
+        }
+    }
+    line.push('\n');
+    Ok(line.into_bytes())
 }
 
 fn wire_peer(cleaner: &Cleaner, peer: &PeerRecord) -> PacketPeer {
