@@ -218,7 +218,8 @@ fn caller_terminal_session(
     reconciled
         .iter()
         .find(|p| p.liveness == "live" && caller_is_peer_process(caller, p))
-        .and_then(|p| p.record.terminal_session_id.clone())
+        .and_then(ReconciledPeer::terminal)
+        .map(str::to_owned)
         .filter(|t| split_groups::is_plain_id(t))
 }
 
@@ -242,20 +243,17 @@ fn caller_split(
     }
 }
 
-/// Whether the caller's own agent ancestor process is the process `peer` is registered under, or
-/// the one its session was seen to run in instead (`--resume` gives a session another process):
-/// the same pid and, where both sides recorded one, the same start stamp (a reused pid has
-/// another).
+/// Whether the caller's own agent ancestor process is the one process that is `peer`'s
+/// ([`ReconciledPeer::process`]): the same pid and, where both sides recorded one, the same start
+/// stamp (a reused pid has another).
 fn caller_is_peer_process(caller: &CallerIdentity, peer: &agent_bus::ReconciledPeer) -> bool {
-    let is_caller = |(pid, start): (u32, Option<u64>)| {
+    peer.process().is_some_and(|(pid, start)| {
         caller.anc_pid == Some(pid)
             && match (start, caller.anc_start_ns) {
                 (Some(a), Some(b)) => a == b,
                 _ => true,
             }
-    };
-    let recorded = peer.record.pid.map(|pid| (pid, peer.record.proc_start_ns));
-    recorded.is_some_and(is_caller) || peer.session_process.is_some_and(is_caller)
+    })
 }
 
 /// The provider session the caller provably holds, or `None`.
@@ -302,10 +300,52 @@ fn own_claude_sessions(
         .collect()
 }
 
-/// The process other than the caller's that `observation` shows running session `sid`, in any
-/// repository. A mailbox goes by the session alone, so registering a session id that another
-/// process runs would open that session's mail, and this repository's peers do not name it when it
-/// runs elsewhere.
+/// Every session the caller provably holds: [`own_claude_sessions`], or for another host the one
+/// [`proven_caller_session`] finds.
+fn caller_sessions(
+    caller: &CallerIdentity,
+    reconciled: &[agent_bus::ReconciledPeer],
+) -> Vec<String> {
+    let own = own_claude_sessions(caller, reconciled);
+    if own.is_empty() {
+        proven_caller_session(caller, reconciled)
+            .into_iter()
+            .collect()
+    } else {
+        own
+    }
+}
+
+/// Refuses session `sid` to a caller that does not hold it while another Claude Code process, in
+/// any repository, runs it. A mailbox goes by the session alone, so registering it would open that
+/// session's mail, and this repository's peers do not name one that runs elsewhere. A scan that
+/// could not look has not shown that nobody runs it, so a `claude` registration waits for one that
+/// can.
+fn refuse_session_of_another_process(
+    caller: &CallerIdentity,
+    observation: &crate::insights::live_sessions::Observation,
+    provider: &str,
+    sid: &str,
+) -> Result<(), String> {
+    match session_runs_elsewhere(caller, observation, sid) {
+        Some(pid) => Err(format!(
+            "session_in_use: session '{sid}' runs in process {pid}, which is not the caller's; register with your own provider_session_id"
+        )),
+        None if provider == "claude" => observation
+            .iter()
+            .find(|kind| kind.kind == "claude" && !kind.ok)
+            .map_or(Ok(()), |kind| {
+                Err(format!(
+                    "session_unverified: the running Claude Code sessions could not be read ({}), so whether another process runs session '{sid}' is unknown; try again, or register with a peer_id and no provider_session_id",
+                    kind.error
+                ))
+            }),
+        None => Ok(()),
+    }
+}
+
+/// The process other than the caller's that `observation` shows running Claude Code session `sid`.
+/// Only Claude Code names a session's process itself; the other kinds are matched by guess.
 fn session_runs_elsewhere(
     caller: &CallerIdentity,
     observation: &crate::insights::live_sessions::Observation,
@@ -313,6 +353,7 @@ fn session_runs_elsewhere(
 ) -> Option<u32> {
     let mut running = observation
         .iter()
+        .filter(|kind| kind.kind == "claude")
         .flat_map(|kind| &kind.live)
         .filter(|sess| {
             sess.session_id
@@ -726,7 +767,13 @@ pub(crate) fn handle_agent_register(a: super::AgentRegisterArgs) -> Result<Value
         }
     }
 
-    let listing = agent_bus::list_reconciled_peers(&a.repo_path);
+    let observed = crate::insights::live_sessions::observe();
+    let listing = agent_bus::list_reconciled_peers_beside(
+        &a.repo_path,
+        &observed,
+        &agent_bus::list_worktrees_for_peers,
+    )
+    .map(|listing| listing.peers);
     let unlisted = listing.as_ref().err().map(|e| e.message().to_owned());
     let reconciled = listing.unwrap_or_default();
     let proven_sid = proven_caller_session(&caller, &reconciled);
@@ -734,9 +781,22 @@ pub(crate) fn handle_agent_register(a: super::AgentRegisterArgs) -> Result<Value
     // record gets that name, and with it a mailbox. One process of the hosts below holds several
     // sessions, and an agent that already chose an id is registering somebody else.
     if provider_session_id.is_none() && terminal_session_id.is_none() && pid.is_none() {
+        // A record that already has the name says which session is its own; the process can have
+        // another record from before a `/clear`.
+        let is_mine = |p: &&ReconciledPeer| {
+            p.liveness == "live"
+                && p.record.provider_session_id.is_some()
+                && caller_is_peer_process(&caller, p)
+        };
+        let named = |p: &&ReconciledPeer| Some(&p.record.peer_id) == peer_id.as_ref();
         let own = reconciled
             .iter()
-            .find(|p| proven_sid.is_some() && p.record.provider_session_id == proven_sid);
+            .find(|p| named(p) && is_mine(p))
+            .or_else(|| {
+                reconciled
+                    .iter()
+                    .find(|p| proven_sid.is_some() && p.record.provider_session_id == proven_sid)
+            });
         if let (Some(asked), Some(own)) = (peer_id.as_deref(), own) {
             let same_provider = a
                 .provider
@@ -746,7 +806,7 @@ pub(crate) fn handle_agent_register(a: super::AgentRegisterArgs) -> Result<Value
                 && !matches!(own.record.provider.as_str(), "codex" | "cursor" | "agy")
                 && (own.record.peer_id == asked || own.record.has_automatic_id())
             {
-                provider_session_id.clone_from(&proven_sid);
+                provider_session_id.clone_from(&own.record.provider_session_id);
                 terminal_session_id.clone_from(&own.record.terminal_session_id);
             }
         }
@@ -822,7 +882,7 @@ pub(crate) fn handle_agent_register(a: super::AgentRegisterArgs) -> Result<Value
             peer_id = Some(found.record.peer_id);
             provider_session_id = found.record.provider_session_id;
             terminal_session_id = found.record.terminal_session_id;
-            if found.session_process.is_some() {
+            if found.seen.as_ref().is_some_and(|s| s.process.is_some()) {
                 // The process it holds is not its session's any more: left out, so that the
                 // caller's own is recorded below when the session is the caller's.
             } else if found.record.proc_start_ns.is_some() {
@@ -977,16 +1037,14 @@ pub(crate) fn handle_agent_register(a: super::AgentRegisterArgs) -> Result<Value
     } else {
         Vec::new()
     };
-    if let Some(sid) = provider_session_id
-        .as_deref()
-        .filter(|sid| !own_sessions.is_empty() && !own_sessions.iter().any(|own| own == sid))
-    {
-        let observed = crate::insights::live_sessions::observe();
-        if let Some(pid) = session_runs_elsewhere(&caller, &observed, sid) {
-            return Err(format!(
-                "session_in_use: session '{sid}' runs in process {pid}, which is not the caller's; register with your own provider_session_id"
-            ));
-        }
+    // Saying that another's session is still there, which is all that got this far, binds nothing.
+    if let Some(sid) = provider_session_id.as_deref().filter(|sid| {
+        !matched_another
+            && !caller_sessions(&caller, &reconciled)
+                .iter()
+                .any(|own| own == sid)
+    }) {
+        refuse_session_of_another_process(&caller, &observed, &rich.base.provider, sid)?;
     }
 
     let has_bindings = provider_session_id.is_some()
@@ -1127,8 +1185,15 @@ fn refuse_peer_takeover(
                 && sid.is_none()
                 && held.terminal_session_id == tid
                 && agent_bus::providers_match(&held.provider, &provider));
+        // A second record on a running peer's process would hide that peer from the listing, and
+        // with it that its session is taken.
+        let on_its_process =
+            update.pid.is_some() && peer.process().map(|(pid, _)| pid) == update.pid;
         let bound = held.provider_session_id.is_some() || held.pid.is_some();
-        if !matched || !bound || !matches!(peer.liveness.as_str(), "live" | "unknown") {
+        if !(matched || on_its_process)
+            || !bound
+            || !matches!(peer.liveness.as_str(), "live" | "unknown")
+        {
             continue;
         }
         // The app's own process, as in `refuse_spoofed_sender`: only for a caller not
@@ -1138,6 +1203,13 @@ fn refuse_peer_takeover(
             || (proven_sid.is_some() && held.provider_session_id == proven_sid)
         {
             continue;
+        }
+        if !matched {
+            return Err(format!(
+                "peer_takeover_refused: process {} is that of '{}', a running peer the caller does not prove to be; leave pid out, and your own process is recorded",
+                update.pid.unwrap_or_default(),
+                held.peer_id
+            ));
         }
         matched_another = true;
         // A session or terminal alone never renames the record it matches (see the upsert).
@@ -2570,15 +2642,16 @@ pub(super) fn require_claims_owner(
         agent_bus::list_reconciled_peers(repo_path).map_err(CommandError::into_message)?;
     let name = agent_id.trim();
     refuse_spoofed_sender(&caller, &reconciled, name)?;
-    let mine = proven_caller_session(&caller, &reconciled);
+    let own = caller_sessions(&caller, &reconciled);
+    let is_mine = |session: &Option<String>| session.as_ref().is_some_and(|s| own.contains(s));
     // As in `refuse_spoofed_sender`: the app's own peers are the caller's while nothing
     // shows it to be another session.
     let foreign = |p: &agent_bus::ReconciledPeer| {
         p.liveness == "live"
             && p.record.provider_session_id.is_some()
-            && p.record.provider_session_id != mine
+            && !is_mine(&p.record.provider_session_id)
             && !caller_is_peer_process(&caller, p)
-            && !(mine.is_none() && p.record.pid == Some(std::process::id()))
+            && !(own.is_empty() && p.record.pid == Some(std::process::id()))
     };
     let in_role = |p: &agent_bus::ReconciledPeer| p.record.role.as_deref() == Some(name);
     let owner = agent_bus::list_lanes(repo_path)
@@ -2586,7 +2659,7 @@ pub(super) fn require_claims_owner(
         .into_iter()
         .find(|lane| lane.agent_id == name)
         .and_then(|lane| lane.session_id);
-    let own_claim = owner.is_some() && owner == mine;
+    let own_claim = is_mine(&owner);
     let owned_by_another = owner.is_some()
         && reconciled
             .iter()
@@ -2597,10 +2670,13 @@ pub(super) fn require_claims_owner(
             "role_claims_refused: another running peer holds '{name}' too, and a shared role does not share its claims; claim, release and transfer under your own peer_id"
         ));
     }
-    let holds_name = reconciled.iter().any(|p| {
-        (in_role(p) || answers_to_callsign(&p.record, name)) && p.record.provider_session_id == mine
-    });
-    Ok(mine.filter(|_| holds_name))
+    Ok(reconciled
+        .iter()
+        .find(|p| {
+            (in_role(p) || answers_to_callsign(&p.record, name))
+                && is_mine(&p.record.provider_session_id)
+        })
+        .and_then(|p| p.record.provider_session_id.clone()))
 }
 
 /// Refuses to give `agent_id` new claims in place of ones a running peer other than the caller
@@ -2620,8 +2696,9 @@ pub(super) fn refuse_replacing_claims(repo_path: &str, agent_id: &str) -> Result
     let caller = resolve_caller_identity();
     let reconciled =
         agent_bus::list_reconciled_peers(repo_path).map_err(CommandError::into_message)?;
-    let mine = proven_caller_session(&caller, &reconciled);
-    if mine.is_some() && held.session_id == mine {
+    let own = caller_sessions(&caller, &reconciled);
+    let is_mine = |session: &Option<String>| session.as_ref().is_some_and(|s| own.contains(s));
+    if is_mine(&held.session_id) {
         return Ok(());
     }
     let holds = |p: &agent_bus::ReconciledPeer| match &held.session_id {
@@ -2631,7 +2708,7 @@ pub(super) fn refuse_replacing_claims(repo_path: &str, agent_id: &str) -> Result
     let holder = reconciled.iter().find(|p| {
         matches!(p.liveness.as_str(), "live" | "unknown")
             && !caller_is_peer_process(&caller, p)
-            && (mine.is_none() || p.record.provider_session_id != mine)
+            && !is_mine(&p.record.provider_session_id)
             && holds(p)
     });
     let release = || {
@@ -2684,8 +2761,8 @@ fn claim_process_may_run(claim: &agent_bus::AgentLaneClaim, pid: u32) -> bool {
 /// Whether a kickoff already launched `agent_id` with the claims it holds: the kickoff's
 /// message to it names the branch they are on. Its session may be starting without being
 /// registered yet, so those claims are that launch's until a session registered under the name
-/// since has ended. Claims it holds otherwise were handed to it, or left by a session that
-/// [`refuse_replacing_claims`] found gone, and are for the next launch.
+/// since that message has ended. Claims it holds otherwise were handed to it, or left by a
+/// session that [`refuse_replacing_claims`] found gone, and are for the next launch.
 pub(super) fn claims_are_launched(repo_path: &str, agent_id: &str) -> Result<bool, String> {
     let name = agent_id.trim();
     let Some(held) = agent_bus::list_lanes(repo_path)
@@ -2695,17 +2772,15 @@ pub(super) fn claims_are_launched(repo_path: &str, agent_id: &str) -> Result<boo
     else {
         return Ok(false);
     };
-    let ran_since = agent_bus::list_reconciled_peers(repo_path)
+    let last_run = agent_bus::list_reconciled_peers(repo_path)
         .map_err(CommandError::into_message)?
         .iter()
-        .any(|p| {
+        .filter(|p| {
             matches!(p.liveness.as_str(), "exited" | "resumable")
-                && p.record.updated_at_ms >= held.updated_at_ms
                 && answers_to_name(&p.record, name)
-        });
-    if ran_since {
-        return Ok(false);
-    }
+        })
+        .map(|p| p.record.updated_at_ms)
+        .max();
     let page = agent_bus::read_thread_messages(repo_path, None, None, 0)
         .map_err(CommandError::into_message)?;
     let stored = agent_bus::list_stored_peers(repo_path).map_err(CommandError::into_message)?;
@@ -2715,6 +2790,7 @@ pub(super) fn claims_are_launched(repo_path: &str, agent_id: &str) -> Result<boo
             .as_deref()
             .is_some_and(|to| is_addressee(&stored, to, name))
             && message.kind == "ask"
+            && last_run.is_none_or(|ran| ran < message.created_at_ms)
             && message.branch.as_deref() == Some(held.branch.as_str())
             && message
                 .thread_key
@@ -2728,7 +2804,8 @@ pub(super) fn claims_are_launched(repo_path: &str, agent_id: &str) -> Result<boo
 pub(super) struct KickoffClaims {
     pub files: Vec<String>,
     pub symbols: Vec<String>,
-    /// The claims the agent holds for another branch, when it does: they are not carried over.
+    /// The claims the agent holds for another branch, or was handed and lost when it ended: they
+    /// are not carried over.
     pub left: Option<LeftClaims>,
 }
 
@@ -2746,12 +2823,28 @@ pub(super) fn claims_for_kickoff(
     agent_id: &str,
     branch: &str,
 ) -> Result<KickoffClaims, String> {
-    let held = agent_bus::list_live_lanes(repo_path)
-        .map_err(CommandError::into_message)?
-        .into_iter()
-        .find(|lane| lane.agent_id == agent_id.trim());
-    let Some(lane) = held else {
-        return Ok(KickoffClaims::default());
+    let of_agent = |lanes: Vec<agent_bus::AgentLaneClaim>| {
+        lanes
+            .into_iter()
+            .find(|lane| lane.agent_id == agent_id.trim())
+    };
+    let live = agent_bus::list_live_lanes(repo_path).map_err(CommandError::into_message)?;
+    let Some(lane) = of_agent(live) else {
+        // What was handed to an agent while it ran ended with it. Whoever handed it over still
+        // takes it to be held.
+        let left = of_agent(agent_bus::list_lanes(repo_path).map_err(CommandError::into_message)?)
+            .filter(|lane| {
+                !lane.handed_over_files.is_empty() || !lane.handed_over_symbols.is_empty()
+            })
+            .map(|lane| LeftClaims {
+                branch: lane.branch,
+                files: lane.handed_over_files,
+                symbols: lane.handed_over_symbols,
+            });
+        return Ok(KickoffClaims {
+            left,
+            ..KickoffClaims::default()
+        });
     };
     if lane.branch == branch.trim() {
         return Ok(KickoffClaims {
@@ -2841,16 +2934,14 @@ pub(super) fn is_repeated_kickoff(
 /// `target`, or any terminal of the repository when `None`. Without force the desktop
 /// already leaves a busy session alone, one that an agent is at work in included
 /// (`terminal::orchestrate::close_repo_session`).
-pub(super) fn refuse_forced_close(repo_path: &str, target: Option<&str>) -> Result<(), String> {
+pub(crate) fn refuse_forced_close(repo_path: &str, target: Option<&str>) -> Result<(), String> {
     let caller = resolve_caller_identity();
     let reconciled =
         agent_bus::list_reconciled_peers(repo_path).map_err(CommandError::into_message)?;
     let held = reconciled.iter().find(|p| {
-        p.record.provider_session_id.is_some()
+        (p.record.provider_session_id.is_some() || p.seen.is_some())
             && matches!(p.liveness.as_str(), "live" | "unknown")
-            && p.record
-                .terminal_session_id
-                .as_deref()
+            && p.terminal()
                 .is_some_and(|t| target.is_none_or(|wanted| wanted == t))
             && !caller_is_peer_process(&caller, p)
     });
@@ -2858,7 +2949,7 @@ pub(super) fn refuse_forced_close(repo_path: &str, target: Option<&str>) -> Resu
         Some(p) => Err(format!(
             "force_close_refused: agent '{}' is running in terminal session {}; ask it to finish, or close it without force_busy once it is idle",
             p.record.peer_id,
-            p.record.terminal_session_id.as_deref().unwrap_or_default()
+            p.terminal().unwrap_or_default()
         )),
         None => Ok(()),
     }
@@ -4922,6 +5013,7 @@ pub(crate) fn handle_claim_transfer(a: super::ClaimTransferArgs) -> Result<Value
 #[cfg(test)]
 mod unit_tests {
     use super::*;
+    use crate::insights::live_sessions::{claude_scan, scanned_claude, ObservationOverride};
 
     fn live_peer(
         peer_id: &str,
@@ -4945,7 +5037,7 @@ mod unit_tests {
             record,
             liveness: liveness.into(),
             liveness_reason: None,
-            session_process: None,
+            seen: None,
         }
     }
 
@@ -5858,10 +5950,14 @@ mod unit_tests {
         );
         // A peer whose process ended gives its name up.
         drop(victim);
-        register(json!({ "peer_id": "claude:victim", "pid": intruder.pid(),
-            "provider_session_id": "55555555-5555-4555-8555-555555555503" }))
-        .expect("a dead peer may be replaced");
-        assert_eq!(record("claude:victim").unwrap().pid, Some(intruder.pid()));
+        let mut heir = json!({ "peer_id": "claude:victim", "pid": intruder.pid(),
+            "provider_session_id": "55555555-5555-4555-8555-555555555503" });
+        let err = register(heir.clone()).expect_err("that process is a running peer's");
+        assert!(err.contains("leave pid out"), "{err}");
+        let next = StandInProcess::spawn();
+        heir["pid"] = json!(next.pid());
+        register(heir).expect("a dead peer may be replaced");
+        assert_eq!(record("claude:victim").unwrap().pid, Some(next.pid()));
     }
 
     /// The hooks, the app and this server each spell a checkout their own way,
@@ -6072,6 +6168,217 @@ mod unit_tests {
         }
     }
 
+    /// Two Claude Code agents with the role "reviewer". The first claimed `src/a.rs` as
+    /// `claude:one` and `src/r.rs` as the reviewer, and then a `/clear` gave it another session.
+    /// `check` gets a way to call a tool as either, and the repository.
+    fn with_a_cleared_agent(
+        check: impl Fn(&dyn Fn(bool, &str, Value) -> Result<Value, String>, &str),
+    ) {
+        let repo = crate::test_support::git_repo();
+        crate::test_support::trust_repo(repo.path());
+        let repo_str = repo.path().to_string_lossy().into_owned();
+        let sid = |n: u8| format!("55555555-5555-4555-8555-5555555556{n:02}");
+        let (one, other) = (StandInProcess::spawn(), StandInProcess::spawn());
+        let call = |first: bool, tool: &str, mut args: Value| {
+            let _ancestor = TestAncestor::bind(if first { one.pid() } else { other.pid() });
+            args["repo_path"] = json!(repo_str);
+            super::super::handle_tool_call(tool, &args)
+        };
+        let register = |first: bool, session: u8, mut args: Value| {
+            args["provider"] = json!("claude");
+            args["peer_id"] = json!(if first { "claude:one" } else { "claude:other" });
+            args["provider_session_id"] = json!(sid(session));
+            call(first, "waylode_agent_register", args).expect("registers its own session");
+        };
+        let reviewer = json!({ "role": "reviewer" });
+        register(
+            true,
+            1,
+            json!({ "role": "reviewer", "claimed_files": ["src/a.rs"] }),
+        );
+        call(
+            true,
+            "waylode_worktree_claim",
+            json!({ "agent_id": "reviewer", "branch": "main", "claimed_files": ["src/r.rs"] }),
+        )
+        .expect("claims under its role");
+        register(false, 2, reviewer);
+        register(true, 3, json!({}));
+        for lane in agent_bus::list_lanes(&repo_str).unwrap() {
+            assert!(lane.session_id.is_some(), "{lane:?}");
+        }
+        check(&call, &repo_str);
+    }
+
+    /// Left with the session that ended, the claims would be nobody's.
+    #[test]
+    fn a_kickoff_does_not_replace_the_claims_of_an_agent_that_was_cleared() {
+        with_a_cleared_agent(|call, repo_str| {
+            let kickoff = json!({ "from_agent": "claude:other", "to_agent": "claude:one",
+                "task_id": "t-1", "isolate_worktree": false, "claimed_files": ["src/b.rs"] });
+            let err = call(false, "waylode_kickoff_agent", kickoff)
+                .expect_err("the agent is running and holds claims");
+            assert!(err.contains("claims_held"), "{err}");
+            let lanes = agent_bus::list_lanes(repo_str).unwrap();
+            assert_eq!(lanes[0].claimed_files, ["src/a.rs"], "{lanes:?}");
+        });
+    }
+
+    #[test]
+    fn an_agent_that_was_cleared_releases_what_it_claimed_under_a_shared_role() {
+        with_a_cleared_agent(|call, repo_str| {
+            let release = |first| {
+                let role = json!({ "agent_id": "reviewer" });
+                call(first, "waylode_worktree_release", role)
+            };
+            let err = release(false).expect_err("the claims are not its own");
+            assert!(err.contains("role_claims_refused"), "{err}");
+            let done = release(true).expect("its own claims");
+            assert_eq!(done["released"], true, "{done}");
+            assert_eq!(agent_bus::list_lanes(repo_str).unwrap().len(), 1);
+        });
+    }
+
+    /// The first record can have the name its session gave it, which sorts before the one the
+    /// agent chose after `/clear`.
+    #[test]
+    fn a_name_chosen_after_a_clear_keeps_the_new_session() {
+        let repo = crate::test_support::git_repo();
+        crate::test_support::trust_repo(repo.path());
+        let repo_str = repo.path().to_string_lossy().into_owned();
+        let sid = |n: u8| format!("55555555-5555-4555-8555-5555555554{n:02}");
+        let process = StandInProcess::spawn();
+        let _ancestor = TestAncestor::bind(process.pid());
+        let call = |tool: &str, args: Value| {
+            let mut args = args;
+            args["repo_path"] = json!(repo_str);
+            super::super::handle_tool_call(tool, &args).unwrap_or_else(|e| panic!("{tool}: {e}"))
+        };
+        call(
+            "waylode_agent_register",
+            json!({ "provider": "claude", "provider_session_id": sid(1) }),
+        );
+        call(
+            "waylode_agent_register",
+            json!({ "peer_id": "claude:two", "provider_session_id": sid(2), "role": "builder" }),
+        );
+        let updated = call(
+            "waylode_agent_register",
+            json!({ "peer_id": "claude:two", "status_note": "at it" }),
+        );
+        assert_eq!(updated["peer"]["status_note"], "at it", "{updated}");
+        let sessions: Vec<_> = agent_bus::list_stored_peers(&repo_str)
+            .unwrap()
+            .into_iter()
+            .map(|p| (p.peer_id, p.provider_session_id.unwrap()))
+            .collect();
+        let auto = format!("claude:{}", sid(1));
+        assert_eq!(
+            sessions,
+            [(auto, sid(1)), ("claude:two".to_string(), sid(2))]
+        );
+
+        // Claims under a role are bound to the session that has it, not to the first record.
+        assert_eq!(
+            require_claims_owner(&repo_str, "builder").unwrap(),
+            Some(sid(2))
+        );
+        let read = call(
+            "waylode_agent_inbox",
+            json!({ "for_peer": "claude:two", "ack": true }),
+        );
+        assert!(read["ack_error"].is_null(), "{read}");
+        let gone = call(
+            "waylode_agent_deregister",
+            json!({ "peer_id": "claude:two" }),
+        );
+        assert_eq!(gone["removed_peer_ids"], json!(["claude:two"]), "{gone}");
+    }
+
+    /// A process cannot take the session another one runs, whether or not it is registered, nor
+    /// while nobody can tell.
+    #[test]
+    fn a_session_another_process_runs_is_refused_to_a_newcomer_too() {
+        let repo = crate::test_support::git_repo();
+        crate::test_support::trust_repo(repo.path());
+        let repo_str = repo.path().to_string_lossy().into_owned();
+        let sid = |n: u8| format!("55555555-5555-4555-8555-5555555553{n:02}");
+        let (me, theirs) = (StandInProcess::spawn(), StandInProcess::spawn());
+        let elsewhere = claude_scan(vec![
+            scanned_claude("/elsewhere", &sid(1), theirs.pid()),
+            scanned_claude(&repo_str, &sid(2), me.pid()),
+        ]);
+        let mut blind = claude_scan(Vec::new());
+        blind[0].ok = false;
+        blind[0].error = "no access".into();
+        let _ancestor = TestAncestor::bind(me.pid());
+        let register = |scan: &crate::insights::live_sessions::Observation, n: u8, extra: Value| {
+            let _seen = ObservationOverride::set(scan.clone());
+            let mut args = json!({ "repo_path": repo_str, "provider": "claude",
+                "peer_id": "claude:fresh", "provider_session_id": sid(n) });
+            for (key, value) in extra.as_object().unwrap() {
+                args[key] = value.clone();
+            }
+            super::super::handle_tool_call("waylode_agent_register", &args)
+        };
+        let refused = |scan, n, extra, why: &str| {
+            let before = agent_bus::list_stored_peers(&repo_str).unwrap();
+            let err = register(scan, n, extra).expect_err(why);
+            assert!(err.contains(why), "{err}");
+            assert_eq!(agent_bus::list_stored_peers(&repo_str).unwrap(), before);
+        };
+        // With no record yet, under any provider's name.
+        refused(&elsewhere, 1, json!({}), "session_in_use");
+        refused(
+            &elsewhere,
+            1,
+            json!({ "provider": "codex", "peer_id": "codex:fresh", "pid": me.pid() }),
+            "session_in_use",
+        );
+        refused(&blind, 1, json!({}), "session_unverified");
+        register(&elsewhere, 2, json!({})).expect("its own session");
+        // And with one.
+        refused(&elsewhere, 1, json!({}), "session_in_use");
+        refused(&blind, 1, json!({}), "session_unverified");
+        register(&blind, 2, json!({})).expect("the session it is recorded under");
+    }
+
+    /// An agent that is only seen to run keeps its process: a record made on it would hide the
+    /// agent from the listing, and the next call could take its session.
+    #[test]
+    fn a_running_peers_process_is_not_given_to_another_record() {
+        let repo = crate::test_support::git_repo();
+        crate::test_support::trust_repo(repo.path());
+        let repo_str = repo.path().to_string_lossy().into_owned();
+        let sid = "55555555-5555-4555-8555-555555555201";
+        let (me, theirs) = (StandInProcess::spawn(), StandInProcess::spawn());
+        let _seen = ObservationOverride::set(claude_scan(vec![scanned_claude(
+            &repo_str,
+            sid,
+            theirs.pid(),
+        )]));
+        let _ancestor = TestAncestor::bind(me.pid());
+        let register = |args: Value| {
+            let mut args = args;
+            args["repo_path"] = json!(repo_str);
+            args["provider"] = json!("claude");
+            super::super::handle_tool_call("waylode_agent_register", &args)
+        };
+        for args in [
+            json!({ "peer_id": "claude:mine", "pid": theirs.pid() }),
+            json!({ "pid": theirs.pid() }),
+        ] {
+            let err = register(args.clone()).expect_err("the process of a running peer");
+            assert!(err.contains("peer_takeover_refused"), "{args}: {err}");
+            assert!(err.contains("leave pid out"), "{args}: {err}");
+        }
+        assert!(agent_bus::list_stored_peers(&repo_str).unwrap().is_empty());
+        register(json!({ "peer_id": "claude:mine", "pid": me.pid() })).expect("its own process");
+        let err = register(json!({ "peer_id": "claude:mine", "provider_session_id": sid }))
+            .expect_err("a running agent's session");
+        assert!(err.contains("peer_takeover_refused"), "{err}");
+    }
+
     /// Saying that one has a new session is not a way to another agent's: neither its session
     /// nor its name, running or not.
     #[test]
@@ -6124,37 +6431,6 @@ mod unit_tests {
         )
         .expect_err("another agent's record");
         assert_eq!(stored(), before);
-    }
-
-    fn scanned_claude(cwd: &str, sid: &str, pid: u32) -> crate::insights::LiveSession {
-        crate::insights::LiveSession {
-            kind: "claude".into(),
-            pid,
-            entrypoint: "cli".into(),
-            status: "busy".into(),
-            cwd: cwd.into(),
-            tree: None,
-            run_id: None,
-            parent_pid: None,
-            session_id: Some(sid.into()),
-            proc_start: None,
-            registry_cwd: None,
-            start_us: crate::workbench::process_birth::started_unix_nanos(pid).map(|ns| ns / 1_000),
-            is_caller: false,
-            ide_hosted: false,
-            terminal_session_id: None,
-        }
-    }
-
-    fn claude_scan(
-        live: Vec<crate::insights::LiveSession>,
-    ) -> crate::insights::live_sessions::Observation {
-        vec![crate::insights::live_sessions::KindObservation {
-            kind: "claude".into(),
-            ok: true,
-            live,
-            ..Default::default()
-        }]
     }
 
     fn claude_caller(pid: u32) -> CallerIdentity {
@@ -6254,6 +6530,13 @@ mod unit_tests {
         let cleared = listed(vec![here(next_sid, &first), here(sid, &resumed)]);
         accepted(resumed.pid(), &cleared);
         refused(stranger.pid(), &cleared, "a running session");
+        // It left the name with the session, and is a peer of its own.
+        let left = claude_caller(first.pid());
+        refuse_spoofed_sender(&left, &cleared, "claude:one").expect_err("it left that session");
+        refuse_peer_takeover(&left, &cleared, &update, true).expect_err("it left that session");
+        caller_may_acknowledge_reader(&left, &cleared, "claude:one", Some(sid))
+            .expect_err("that mail is for the process that runs the session");
+        assert_eq!(own_claude_sessions(&left, &cleared), [next_sid]);
 
         let first_pid = first.pid();
         drop(first);
@@ -6524,6 +6807,81 @@ mod unit_tests {
             worker_runs_and_ends(&repo_str);
             assert_eq!(kickoff("feat/three"), (json!([]), true));
         }
+    }
+
+    /// The usual way to use a worker again: it ran, it ended, and it is handed a file for the
+    /// next task. The hand-over is not bound to the process that has ended.
+    #[test]
+    fn claims_handed_to_a_worker_that_has_ended_are_for_its_next_launch() {
+        let repo = crate::test_support::git_repo();
+        crate::test_support::trust_repo(repo.path());
+        let repo_str = repo.path().to_string_lossy().into_owned();
+        let kickoff = |branch: &str, extra: Value| {
+            let mut args = json!({ "repo_path": repo_str, "from_agent": "claude:lead",
+                "to_agent": "claude:worker", "task_id": branch, "branch": branch,
+                "isolate_worktree": false });
+            for (key, value) in extra.as_object().unwrap() {
+                args[key] = value.clone();
+            }
+            let reply = super::super::handle_tool_call("waylode_kickoff_agent", &args).unwrap();
+            assert_eq!(reply["ok"], true, "{branch}: {reply}");
+            let warned = reply["warnings"].to_string().contains("not carried over");
+            (reply["claim"].clone(), warned)
+        };
+        let hand_over = |file: &str| {
+            agent_bus::register_or_update_lane(
+                &repo_str,
+                "claude:lead",
+                "feat/lead",
+                None,
+                &[],
+                &[file.to_string()],
+                &[],
+            )
+            .unwrap();
+            super::super::handle_tool_call(
+                "waylode_claim_transfer",
+                &json!({ "repo_path": repo_str, "from_peer": "claude:lead",
+                    "to_peer": "claude:worker", "files": [file] }),
+            )
+            .expect("the claim transfer succeeds")
+        };
+
+        // With no lane left of it, and with the one of a kickoff that it has run.
+        worker_runs_and_ends(&repo_str);
+        let moved = hand_over("src/one.rs");
+        assert!(moved["to_lane"]["owner_pid"].is_null(), "{moved}");
+        assert!(moved["to_lane"]["session_id"].is_null(), "{moved}");
+        let (claim, warned) = kickoff("feat/two", json!({}));
+        assert_eq!(claim["claimed_files"], json!(["src/one.rs"]), "{claim}");
+        assert!(!warned);
+        assert!(
+            claim["owner_pid"].is_null(),
+            "a launch is not bound to the last worker either: {claim}"
+        );
+        worker_runs_and_ends(&repo_str);
+        hand_over("src/two.rs");
+        let (claim, warned) = kickoff("feat/three", json!({}));
+        assert_eq!(claim["claimed_files"], json!(["src/two.rs"]), "{claim}");
+        assert!(warned, "about what it held for feat/two");
+
+        // Handed over while it ran, they end with it, and the next kickoff says so.
+        {
+            let process = StandInProcess::spawn();
+            register_test_peer(
+                &repo_str,
+                "claude:worker",
+                Some("55555555-5555-4555-8555-555555555981"),
+                process.pid(),
+                crate::workbench::process_birth::started_unix_nanos(process.pid()),
+            );
+            agent_bus::release_lane(&repo_str, "claude:worker").unwrap();
+            hand_over("src/three.rs");
+        }
+        // The file claim of the session that ended is still there, and is for the caller to judge.
+        let (claim, warned) = kickoff("feat/four", json!({ "force": true }));
+        assert_eq!(claim["claimed_files"], json!([]), "{claim}");
+        assert!(warned, "the caller is told that nobody holds them now");
     }
 
     /// The claim names its process even when no peer is registered for it.

@@ -78,11 +78,15 @@ released version needs a heading of the form `## [x.y.z] - YYYY-MM-DD` (or
   `waylode_kickoff_agent` without `claimed_files` or `claimed_symbols` kept everything
   the name still held, even from another branch. It now keeps what another agent
   transferred to it and what it holds for the same branch, and says in `warnings` when
-  others were dropped. An empty list now means none.
+  others were dropped. An empty list now means none. Claims for a worker that has ended
+  are no longer bound to its old process, which dropped them before the next one started.
 - **A Claude Code agent keeps its identity after `/clear` and `--resume`.** Where no
   Waylode hook updated its record, a cleared or resumed session was refused as an
-  impostor of itself: it could not register, read its inbox or send. It can now, and
-  another agent's session or record is still refused.
+  impostor of itself: it could not register, read its inbox or send. It can now, and its
+  claims come with it. Only the process that runs a session now speaks for it, and the
+  session of another running Claude Code process, or the process of another running peer,
+  is refused in a registration. A peer that gave no session id has no such protection:
+  any agent can still remove its record.
 - **Closing idle terminals no longer interrupts an agent.** A tab opened straight into an
   agent looked idle in the middle of a turn, so `waylode_terminal_close` (for a session
   the caller did not spawn) and `waylode_session_teardown` closed it without

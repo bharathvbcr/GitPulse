@@ -1854,7 +1854,7 @@ tool_args! {
             PEER_WAKE_MODES,
         ),
         pid: Option<u32> = Spec::int(
-            "Live agent OS process id for liveness reconciliation",
+            "Live agent OS process id for liveness reconciliation. Leave it out for yourself: your own process is recorded. The process of another running peer is refused",
             1,
             u32::MAX as u64,
         ),
@@ -8910,7 +8910,7 @@ pub(crate) fn handle_tool_call(requested: &str, arguments: &Value) -> Result<Val
             let mut warnings = kickoff.warnings;
             if let Some(left) = left {
                 warnings.push(format!(
-                    "'{}' held claims for branch '{}', and this kickoff names none for '{branch}': they were dropped, not carried over; name the files in claimed_files if this task needs them",
+                    "'{}' held claims for branch '{}' that this kickoff on '{branch}' does not name: they were dropped, not carried over; name the files in claimed_files if this task needs them",
                     a.to_agent, left.branch
                 ));
             }

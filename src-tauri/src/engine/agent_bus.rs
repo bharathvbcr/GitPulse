@@ -362,12 +362,56 @@ pub struct ReconciledPeer {
     pub liveness: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub liveness_reason: Option<String>,
-    /// The process (pid and start) Claude Code's own registry says the record's session runs in
-    /// now, when the one the record holds no longer runs it: `--resume` gives a session another
-    /// process, and only a hook would have updated the record. Beside the record, which stays as
-    /// stored.
+    /// What the process scan saw of the peer's session, when it saw it. Beside the record, which
+    /// stays as stored: without a hook only the agent itself updates that.
     #[serde(skip)]
-    pub session_process: Option<(u32, Option<u64>)>,
+    pub seen: Option<SeenSession>,
+}
+
+/// A session as the process scan found it.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct SeenSession {
+    /// The process (pid and start) Claude Code's own registry says the session runs in, when that
+    /// is not the one the record holds: `--resume` gives a session another process.
+    pub process: Option<(u32, Option<u64>)>,
+    /// The Waylode terminal its process runs in.
+    pub terminal_session_id: Option<String>,
+    /// What Claude Code's registry says the agent is doing, when it says so: `working`, `idle`,
+    /// `blocked` or `done`.
+    pub turn_state: Option<&'static str>,
+}
+
+impl ReconciledPeer {
+    /// The one process (pid and start) that is this peer's: the one its session is seen to run in,
+    /// else the one its record holds. Never both, or a process that left the session would still
+    /// pass as the peer beside the one that runs it now.
+    #[must_use]
+    pub fn process(&self) -> Option<(u32, Option<u64>)> {
+        self.seen
+            .as_ref()
+            .and_then(|seen| seen.process)
+            .or_else(|| self.record.pid.map(|pid| (pid, self.record.proc_start_ns)))
+    }
+
+    /// The terminal the agent runs in: where it is seen, else what its record says.
+    #[must_use]
+    pub fn terminal(&self) -> Option<&str> {
+        self.seen
+            .as_ref()
+            .and_then(|seen| seen.terminal_session_id.as_deref())
+            .or(self.record.terminal_session_id.as_deref())
+    }
+
+    /// Whether the agent is known to be between turns. Claude Code's registry is asked first: a
+    /// record says what a hook or a registration last wrote, and neither runs when a turn is
+    /// interrupted.
+    #[must_use]
+    pub fn is_idle(&self) -> bool {
+        match self.seen.as_ref().and_then(|seen| seen.turn_state) {
+            Some(state) => matches!(state, "idle" | "done"),
+            None => self.record.turn_state == "idle",
+        }
+    }
 }
 
 /// What an upsert does with a name that may not be used: one another peer answers to, a selector
@@ -2241,20 +2285,37 @@ struct LaneOwnerFromPeer {
     session_id: Option<String>,
 }
 
+/// Whether a peer's own process is over: it said so, or its recorded process is gone.
+fn peer_has_ended(peer: &PeerRecord) -> bool {
+    use crate::workbench::process_birth::{recorded_liveness, running_since, Liveness};
+    peer.turn_state == "exited"
+        || peer.pid.is_some_and(|pid| match peer.proc_start_ns {
+            Some(start_ns) => matches!(
+                recorded_liveness(pid, start_ns, peer.proc_identity.as_deref(), &running_since),
+                Liveness::Gone
+            ),
+            None => is_pid_dead(pid),
+        })
+}
+
+/// The owner of new claims for `agent_id`. A name whose last holder has ended is as free as one
+/// nobody registered: bound to that process, the claims would end before the next one starts.
 fn resolve_lane_owner_from_peers(peers: &[PeerRecord], agent_id: &str) -> LaneOwnerFromPeer {
-    if let Some(peer) = find_peer_for_selector(peers, agent_id) {
-        return LaneOwnerFromPeer {
+    let nobody = |session_id| LaneOwnerFromPeer {
+        pid: None,
+        start_ns: None,
+        identity: None,
+        session_id,
+    };
+    match find_peer_for_selector(peers, agent_id) {
+        Some(peer) if peer_has_ended(peer) => nobody(None),
+        Some(peer) => LaneOwnerFromPeer {
             pid: peer.pid,
             start_ns: peer.proc_start_ns,
             identity: peer.proc_identity.clone(),
             session_id: peer.provider_session_id.clone(),
-        };
-    }
-    LaneOwnerFromPeer {
-        pid: None,
-        start_ns: None,
-        identity: None,
-        session_id: uuid_suffix_if_canonical(agent_id),
+        },
+        None => nobody(uuid_suffix_if_canonical(agent_id)),
     }
 }
 
@@ -5760,10 +5821,15 @@ fn upsert_peer_checked(
             if update.names == NamePolicy::Drop {
                 return Ok(Some(id.clone()));
             }
+            // The records this update is about, as `by_binding` below: another agent in the same
+            // pane is not one of them, and its names stay its own.
             let own = |p: &PeerRecord| {
                 asked_id.as_deref() == Some(p.peer_id.as_str())
                     || (asked_sid.is_some() && p.provider_session_id == asked_sid)
-                    || (asked_term.is_some() && p.terminal_session_id == asked_term)
+                    || (asked_term.is_some()
+                        && asked_sid.is_none()
+                        && p.terminal_session_id == asked_term
+                        && providers_match(&p.provider, &provider))
             };
             let mut guard = NameGuard {
                 peers,
@@ -6103,6 +6169,9 @@ fn upsert_peer_checked(
             state.peers[i].role = None;
         }
         let earlier_id = replaces.map(|i| state.peers[i].peer_id.clone());
+        if let (Some(PeerWriter::Process { .. }), Some(i)) = (writer, replaces) {
+            lanes_follow_session(&lanes_dir, &state.peers[i], &record)?;
+        }
         let mut index = 0usize;
         state.peers.retain(|_| {
             let gone = Some(index) == replaces || drops.contains(&index);
@@ -6129,6 +6198,38 @@ fn upsert_peer_checked(
         })?;
         Ok(Ok(record))
     })?
+}
+
+/// Gives the claims an agent made in the session `earlier` had to the one `now` has. Its process
+/// says that it runs that session instead, so the claims are still its own; left with the old
+/// session they would be nobody's, and the next kickoff to the name would replace them. Runs under
+/// `.bus.lock`.
+fn lanes_follow_session(
+    lanes_dir: &Path,
+    earlier: &PeerRecord,
+    now: &PeerRecord,
+) -> Result<(), CommandError> {
+    let (Some(old), Some(new)) = (&earlier.provider_session_id, &now.provider_session_id) else {
+        return Ok(());
+    };
+    let claims_path = lanes_dir.join(CLAIMS_FILE);
+    if old == new || !claims_path.is_file() {
+        return Ok(());
+    }
+    let mut state: ClaimsState = read_json_bounded(&claims_path, 4 * 1024 * 1024)?;
+    let mut moved = false;
+    for lane in &mut state.lanes {
+        if lane.session_id.as_ref() == Some(old) {
+            lane.session_id = Some(new.clone());
+            moved = true;
+        }
+    }
+    if !moved {
+        return Ok(());
+    }
+    let bytes = extras::encode(&claims_path, STATE_FILE_CAP, &state, None)?;
+    write_durable_atomic_0600(&claims_path, &bytes)
+        .map_err(|e| CommandError::from(format!("cannot write {}: {e}", claims_path.display())))
 }
 
 /// Most capability tokens a peer may advertise.
@@ -6771,6 +6872,32 @@ fn session_start_ns(sess: &crate::insights::LiveSession) -> Option<u64> {
     })
 }
 
+/// Whether a start stamp recorded for a scanned pid is that of the process the scan saw in it, as
+/// far as both are known.
+fn same_start(stored_ns: Option<u64>, sess: &crate::insights::LiveSession) -> bool {
+    match (stored_ns, sess.start_us) {
+        (Some(stored_ns), Some(live_us)) => stored_ns / 1_000 == live_us,
+        _ => true,
+    }
+}
+
+/// Where a scanned session runs and what its agent is doing, as far as the scan knows.
+fn seen_session(sess: &crate::insights::LiveSession) -> SeenSession {
+    SeenSession {
+        process: None,
+        terminal_session_id: sess.terminal_session_id.clone().or_else(|| {
+            sess.tree
+                .as_deref()
+                .and_then(|t| t.strip_prefix("session:"))
+                .map(str::to_string)
+        }),
+        turn_state: Some(crate::insights::live_sessions::normalize_registry_status(
+            &sess.status,
+        ))
+        .filter(|state| *state != "unknown"),
+    }
+}
+
 /// Whether the process `peer` records may still be the one that runs session `sid`. `seen` is the
 /// session the scan found in that pid. Anything not known to be otherwise counts as yes, so a
 /// second process with the same session id is not taken for the peer while the first is there.
@@ -6781,17 +6908,11 @@ fn recorded_process_may_run(
     alive_probe: &dyn Fn(u32, u128) -> crate::workbench::process_birth::Liveness,
 ) -> bool {
     let Some(pid) = peer.pid else { return false };
-    if let Some(seen) = seen {
-        let same_start = match (peer.proc_start_ns, seen.start_us) {
-            (Some(stored_ns), Some(live_us)) => stored_ns / 1_000 == live_us,
-            _ => true,
-        };
-        if same_start {
-            return seen
-                .session_id
-                .as_deref()
-                .is_none_or(|runs| runs.eq_ignore_ascii_case(sid));
-        }
+    if let Some(seen) = seen.filter(|seen| same_start(peer.proc_start_ns, seen)) {
+        return seen
+            .session_id
+            .as_deref()
+            .is_none_or(|runs| runs.eq_ignore_ascii_case(sid));
     }
     peer.proc_start_ns.is_some_and(|start_ns| {
         !matches!(
@@ -6852,7 +6973,7 @@ impl Drop for PeerListerOverrideGuard {
 
 /// The worktrees the peer reconciliation attributes sessions to: one `git worktree list`, with no
 /// per-worktree counts.
-fn list_worktrees_for_peers(repo_path: &str) -> Result<Vec<WorktreeInfo>, CommandError> {
+pub(crate) fn list_worktrees_for_peers(repo_path: &str) -> Result<Vec<WorktreeInfo>, CommandError> {
     #[cfg(test)]
     {
         PEER_LISTINGS_STARTED.with(|c| c.set(c.get() + 1));
@@ -7126,7 +7247,7 @@ pub(crate) fn list_reconciled_peers_with_tree(
 
         // Only Claude Code names a session's process itself; the other kinds are matched by guess.
         // A record can hold the shell above its agent, which is that same session.
-        let session_process = sid_lower
+        let runs_in = sid_lower
             .as_deref()
             .filter(|_| peer.provider == "claude")
             .and_then(|sid| live_by_sid.get(sid).map(|(sess, _)| (sid, *sess)))
@@ -7141,7 +7262,18 @@ pub(crate) fn list_reconciled_peers_with_tree(
                             alive_probe,
                         ))
             })
-            .map(|(_, sess)| (sess.pid, session_start_ns(sess)));
+            .map(|(_, sess)| sess);
+        let seen = runs_in
+            .or_else(|| {
+                let (sess, _) = live_by_pid.get(&peer.pid?)?;
+                same_start(peer.proc_start_ns, sess).then_some(*sess)
+            })
+            .or_else(|| Some(live_by_pid.get(related_cover.get(&idx)?)?.0))
+            .or_else(|| Some(live_by_sid.get(sid_lower.as_deref()?)?.0))
+            .map(|sess| SeenSession {
+                process: runs_in.map(|sess| (sess.pid, session_start_ns(sess))),
+                ..seen_session(sess)
+            });
 
         let mut probed_gone = false;
         if !is_alive {
@@ -7180,7 +7312,9 @@ pub(crate) fn list_reconciled_peers_with_tree(
         // (either alive with matching proc_start_ns, or Unknown, or no proc_start_ns on
         // a matching live_by_pid row). Never let a dead peer with a recycled PID hide a
         // brand-new live process sharing that OS PID!
-        if let Some(pid) = peer.pid {
+        // Nor one whose session has moved to another process: what runs in the old one now is a
+        // peer of its own.
+        if let Some(pid) = peer.pid.filter(|_| runs_in.is_none()) {
             let same_live_proc = live_by_pid.get(&pid).is_some_and(|(sess, _)| {
                 match (peer.proc_start_ns, sess.start_us) {
                     (Some(stored_ns), Some(live_us)) => stored_ns / 1_000 == live_us,
@@ -7252,7 +7386,7 @@ pub(crate) fn list_reconciled_peers_with_tree(
             record: peer,
             liveness,
             liveness_reason,
-            session_process,
+            seen,
         });
     }
 
@@ -7278,12 +7412,8 @@ pub(crate) fn list_reconciled_peers_with_tree(
                 continue;
             }
             let provider = canonical_provider(&sess.kind);
-            let term_sid = sess.terminal_session_id.clone().or_else(|| {
-                sess.tree
-                    .as_deref()
-                    .and_then(|t| t.strip_prefix("session:"))
-                    .map(str::to_string)
-            });
+            let seen = seen_session(sess);
+            let term_sid = seen.terminal_session_id.clone();
             let surface = if term_sid.is_some() {
                 "terminal".to_string()
             } else if sess.ide_hosted {
@@ -7336,7 +7466,7 @@ pub(crate) fn list_reconciled_peers_with_tree(
                 record,
                 liveness: "live".into(),
                 liveness_reason: None,
-                session_process: None,
+                seen: Some(seen),
             });
         }
     }
@@ -13663,7 +13793,7 @@ mod tests {
                 },
                 liveness: "live".into(),
                 liveness_reason: None,
-                session_process: None,
+                seen: None,
             },
             ReconciledPeer {
                 record: PeerRecord {
@@ -13698,7 +13828,7 @@ mod tests {
                 },
                 liveness: "live".into(),
                 liveness_reason: None,
-                session_process: None,
+                seen: None,
             },
         ];
 
@@ -17117,8 +17247,9 @@ mod tests {
         assert_eq!(receipts[0].read_by.as_deref(), Some(S_B));
 
         // Dead-owner claim bound to crashed/recycled pid 999_888 + proc_start_ns 42
-        // must auto-expire in list_live_lanes and expire_dead_owner_lanes.
-        let (dead_lane, _) = register_or_update_lane_with_conflicts(
+        // must auto-expire in list_live_lanes and expire_dead_owner_lanes. It names that
+        // process itself: a claim for a peer that has ended is not bound to its old one.
+        let (dead_lane, _) = register_or_update_lane_with_owner(
             anchor_str,
             &to_peer,
             "main",
@@ -17126,6 +17257,9 @@ mod tests {
             &[],
             &["dead_owner.rs".into()],
             &[],
+            Some(999_888),
+            Some(42),
+            None,
         )
         .unwrap();
         assert_eq!(dead_lane.owner_pid, Some(999_888));

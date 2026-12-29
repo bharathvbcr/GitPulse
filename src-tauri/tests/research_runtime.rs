@@ -166,7 +166,7 @@ fn sample_peers() -> Vec<ReconciledPeer> {
             },
             liveness: "live".to_string(),
             liveness_reason: None,
-            session_process: None,
+            seen: None,
         })
         .collect()
 }

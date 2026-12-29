@@ -427,17 +427,27 @@ fn another_peers_id_is_no_pane_or_run_of_a_new_one() {
         assert!(refused.contains("claude:victim"), "{refused}");
     }
     // Two agents may run in one pane.
-    for sid in [SID_A, SID_B] {
-        register(
-            &bus,
-            PeerUpsert {
-                terminal_session_id: Some("pane-1".into()),
-                run_id: Some("run-1".into()),
-                names: NamePolicy::Refuse,
-                ..session(sid)
-            },
-        )
-        .unwrap();
+    let in_the_pane = |sid: &str, run: &str| PeerUpsert {
+        terminal_session_id: Some("pane-1".into()),
+        run_id: Some(run.into()),
+        names: NamePolicy::Refuse,
+        ..session(sid)
+    };
+    register(
+        &bus,
+        PeerUpsert {
+            role: Some("reviewer".into()),
+            callsign: Some("amber-otter".into()),
+            ..in_the_pane(SID_A, "run-1")
+        },
+    )
+    .unwrap();
+    register(&bus, in_the_pane(SID_B, "run-1")).unwrap();
+    // That does not make the names of one the other's.
+    let outer = format!("claude:{SID_A}");
+    for name in [&outer, SID_A, "reviewer", "amber-otter"] {
+        let refused = error_of(register(&bus, in_the_pane(SID_B, name)));
+        assert!(refused.starts_with("name_taken:"), "{name}: {refused}");
     }
 
     // A file that holds such a record all the same gives it nothing.
@@ -608,7 +618,7 @@ fn a_renamed_peer_still_answers_to_its_earlier_id_and_nobody_else_may_have_it() 
         record: renamed.clone(),
         liveness: "live".into(),
         liveness_reason: None,
-        session_process: None,
+        seen: None,
     }];
     assert_eq!(
         resolve_target_from_list(&peers, "claude:early")
