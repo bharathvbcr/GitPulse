@@ -26,7 +26,8 @@ pub mod pr_worktree;
 mod remote_choice;
 mod ssh_alias;
 pub use pr_coordinator::{
-    fetch_check_run_logs_cached, CheckRunLogsReport, FailedCheckStep, PrCoordinator, PrGatePolicy,
+    fetch_check_run_logs_cached, CheckLogStep, CheckRunLogsReport, FailedCheckStep, PrCoordinator,
+    PrGatePolicy,
 };
 /// Used by the crash report's commands, which only the app registers.
 #[cfg_attr(not(feature = "gui"), allow(dead_code))]
@@ -3911,6 +3912,15 @@ pub struct PullRequestCheckRun {
     /// Numeric GitHub Check Run ID when present in `databaseId` or `detailsUrl`,
     /// used for on-demand annotation fetches via `gh api`.
     pub check_run_id: Option<u64>,
+    /// Numeric GitHub Actions workflow run ID derived from `detailsUrl`
+    /// (`/actions/runs/<run_id>/job/<job_id>`), used for rerun/cancel controls.
+    #[serde(default)]
+    pub workflow_run_id: Option<u64>,
+    /// True only when the check run is backed by a GitHub Actions job URL
+    /// (`/actions/runs/<run_id>/job/<job_id>` on a GitHub host), guarding
+    /// `/actions/jobs/{id}/logs` calls against 404s on third-party check runs.
+    #[serde(default)]
+    pub is_actions_job: bool,
     pub details_url: String,
     pub workflow_name: String,
     /// Normalized bucket: `pass`, `fail`, `pending`, `skipping`, or `unknown`.
@@ -3956,6 +3966,32 @@ fn annotation_message(raw: &str) -> String {
         message.push_str(ANNOTATION_CUT_NOTE);
     }
     message
+}
+
+/// Extracts `(workflow_run_id, is_actions_job)` from a GitHub Actions job URL
+/// of the form `https://<github-host>/<owner>/<repo>/actions/runs/<run_id>/job/<job_id>`.
+pub(crate) fn extract_actions_run_info_from_url(url: &str) -> (Option<u64>, bool) {
+    let trimmed = url.split(['?', '#']).next().unwrap_or(url);
+    let Some(host) = trimmed
+        .strip_prefix("https://")
+        .and_then(|rest| rest.split('/').next())
+    else {
+        return (None, false);
+    };
+    if !is_github_host(host) {
+        return (None, false);
+    }
+    let segments: Vec<&str> = trimmed.split('/').collect();
+    for window in segments.windows(5) {
+        if window[0] == "actions" && window[1] == "runs" && window[3] == "job" {
+            if let (Ok(run_id), Ok(job_id)) = (window[2].parse::<u64>(), window[4].parse::<u64>()) {
+                if run_id > 0 && job_id > 0 {
+                    return (Some(run_id), true);
+                }
+            }
+        }
+    }
+    (None, false)
 }
 
 /// Extracts a numeric GitHub Check Run ID from a `detailsUrl` such as
@@ -4083,6 +4119,11 @@ pub(crate) fn parse_check_runs(value: &Option<Value>) -> Vec<PullRequestCheckRun
                 .filter(|id| *id > 0)
                 .or_else(|| extract_check_run_id_from_url(&details_url))
         };
+        let (workflow_run_id, is_actions_job) = if is_status_context {
+            (None, false)
+        } else {
+            extract_actions_run_info_from_url(&details_url)
+        };
         let bucket = classify_check_bucket(&status, &conclusion);
 
         out.push(PullRequestCheckRun {
@@ -4094,6 +4135,8 @@ pub(crate) fn parse_check_runs(value: &Option<Value>) -> Vec<PullRequestCheckRun
             status,
             conclusion,
             check_run_id,
+            workflow_run_id,
+            is_actions_job,
             details_url,
             workflow_name,
             bucket,
@@ -8351,6 +8394,59 @@ mod tests {
         assert_eq!(prs[1].author, "");
         let wire = serde_json::to_value(&prs[1]).unwrap();
         assert!(wire.get("additions").is_none(), "{wire}");
+    }
+
+    #[test]
+    fn parse_check_runs_extracts_workflow_run_id_and_is_actions_job() {
+        let rollup = Some(serde_json::json!([
+            {
+                "__typename": "CheckRun",
+                "name": "cargo test",
+                "status": "COMPLETED",
+                "conclusion": "FAILURE",
+                "workflowName": "CI",
+                "detailsUrl": "https://github.com/acme/repo/actions/runs/555111/job/999222"
+            },
+            {
+                "__typename": "CheckRun",
+                "name": "codecov/patch",
+                "status": "COMPLETED",
+                "conclusion": "SUCCESS",
+                "databaseId": 777333,
+                "detailsUrl": "https://app.codecov.io/gh/acme/repo/pull/42"
+            },
+            {
+                "__typename": "CheckRun",
+                "name": "external-github-check",
+                "status": "COMPLETED",
+                "conclusion": "SUCCESS",
+                "detailsUrl": "https://github.com/acme/repo/runs/888444"
+            },
+            {
+                "__typename": "StatusContext",
+                "context": "ci/jenkins",
+                "state": "PENDING",
+                "targetUrl": "https://github.com/acme/repo/actions/runs/111/job/222"
+            }
+        ]));
+        let checks = parse_check_runs(&rollup);
+        assert_eq!(checks.len(), 4);
+
+        assert_eq!(checks[0].check_run_id, Some(999222));
+        assert_eq!(checks[0].workflow_run_id, Some(555111));
+        assert!(checks[0].is_actions_job);
+
+        assert_eq!(checks[1].check_run_id, Some(777333));
+        assert_eq!(checks[1].workflow_run_id, None);
+        assert!(!checks[1].is_actions_job);
+
+        assert_eq!(checks[2].check_run_id, Some(888444));
+        assert_eq!(checks[2].workflow_run_id, None);
+        assert!(!checks[2].is_actions_job);
+
+        assert_eq!(checks[3].check_run_id, None);
+        assert_eq!(checks[3].workflow_run_id, None);
+        assert!(!checks[3].is_actions_job);
     }
 
     #[test]

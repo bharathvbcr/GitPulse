@@ -30,7 +30,8 @@
       const heads = {};
       const checkRun = (id, name, bucket) => ({
         name, status: "COMPLETED", conclusion: bucket === "pass" ? "SUCCESS" : "FAILURE", check_run_id: id,
-        details_url: `https://github.com/acme/gitpulse/runs/${id}`, workflow_name: "CI", bucket,
+        workflow_run_id: 100, is_actions_job: true,
+        details_url: `https://github.com/acme/gitpulse/actions/runs/100/job/${id}`, workflow_name: "CI", bucket,
       });
       const detail = number => ({
         number, title: number === 7 ? "Add search" : `PR ${number}`, state: number === 9 ? "CLOSED" : "OPEN",

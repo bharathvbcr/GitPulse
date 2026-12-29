@@ -22,6 +22,23 @@ describe("PullRequestDetail preflight, checks, annotations, logs, and cross-PR o
     expect(source).toContain("sharedPrOrder");
   });
 
+  it("unlocks diagnostics for all check buckets, wires rerun/cancel IPCs, log search/steps, and diff annotation jumps", () => {
+    expect(source).not.toContain('{#if check.bucket === "fail"}');
+    expect(source).toContain('invoke<Guarded<string>>("cmd_github_rerun_run"');
+    expect(source).toContain('invoke<Guarded<string>>("cmd_github_cancel_run"');
+    expect(source).toContain('data-testid="pr-check-rerun-failed"');
+    expect(source).toContain('data-testid="pr-check-rerun-job"');
+    expect(source).toContain('data-testid="pr-check-cancel-run"');
+    expect(source).toContain('data-testid="pr-check-log-steps"');
+    expect(source).toContain('data-testid="pr-check-log-search"');
+    expect(source).toContain('data-testid="pr-check-log-prev-error"');
+    expect(source).toContain('data-testid="pr-check-log-next-error"');
+    expect(source).toContain('data-testid="pr-check-annotation-jump"');
+    expect(source).toContain("annotations={loadedAnnotations}");
+    expect(source).toContain("jumpTarget={annotationJumpTarget}");
+    expect(source).toContain("checkIsActionsJob(check)");
+  });
+
   it("passes override_preflight and override_reason on create and merge actions", () => {
     expect(source).toContain("override_preflight: overridePreflight");
     expect(source).toContain("override_reason: trimmedReason");

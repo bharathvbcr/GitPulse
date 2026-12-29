@@ -202,15 +202,57 @@ pub fn trigger_workflow(
     run_gh_in(repo_path, &args)
 }
 
+/// Target scope when re-running a GitHub Actions workflow run.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum RerunMode {
+    /// Re-run every job in the workflow run (`gh run rerun <run_id>`).
+    #[default]
+    All,
+    /// Re-run only failed jobs in the workflow run (`gh run rerun <run_id> --failed`).
+    Failed,
+    /// Re-run a single job (`gh run rerun --job <job_id>`).
+    Job(u64),
+}
+
+impl RerunMode {
+    /// Resolves optional IPC parameters into a [`RerunMode`].
+    pub fn from_ipc(mode: Option<&str>, job_id: Option<u64>) -> Result<Self, String> {
+        match mode.map(str::trim).filter(|m| !m.is_empty()) {
+            None => match job_id {
+                Some(id) => Ok(Self::Job(id)),
+                None => Ok(Self::All),
+            },
+            Some("all") => Ok(Self::All),
+            Some("failed") => Ok(Self::Failed),
+            Some("job") => Ok(Self::Job(job_id.unwrap_or(0))),
+            Some(other) => Err(format!("Invalid rerun mode: {other}")),
+        }
+    }
+}
+
 /// The exact argv [`rerun_workflow_run`] runs.
-pub fn rerun_run_argv(remote: &GitHubRepoRef, run_id: u64) -> Result<Vec<String>, String> {
-    validate_run_id(run_id)?;
-    let mut args = vec![
-        "gh".to_string(),
-        "run".to_string(),
-        "rerun".to_string(),
-        run_id.to_string(),
-    ];
+pub fn rerun_run_argv(
+    remote: &GitHubRepoRef,
+    run_id: u64,
+    mode: RerunMode,
+) -> Result<Vec<String>, String> {
+    let mut args = vec!["gh".to_string(), "run".to_string(), "rerun".to_string()];
+    match mode {
+        RerunMode::All => {
+            validate_run_id(run_id)?;
+            args.push(run_id.to_string());
+        }
+        RerunMode::Failed => {
+            validate_run_id(run_id)?;
+            args.push(run_id.to_string());
+            args.push("--failed".to_string());
+        }
+        RerunMode::Job(job_id) => {
+            validate_job_id(job_id)?;
+            args.push("--job".to_string());
+            args.push(job_id.to_string());
+        }
+    }
     args.extend(super::gh_repo_flags(remote));
     Ok(args)
 }
@@ -219,8 +261,9 @@ pub fn rerun_workflow_run(
     repo_path: &str,
     remote: &GitHubRepoRef,
     run_id: u64,
+    mode: RerunMode,
 ) -> Result<String, CommandError> {
-    let args = rerun_run_argv(remote, run_id)?;
+    let args = rerun_run_argv(remote, run_id, mode)?;
     run_gh_in(repo_path, &args)
 }
 
@@ -250,6 +293,14 @@ pub fn cancel_workflow_run(
 fn validate_run_id(run_id: u64) -> Result<(), String> {
     if run_id == 0 {
         return Err("Invalid workflow run id".into());
+    }
+    Ok(())
+}
+
+/// Job ids are positive database ids; zero would be a fabricated target.
+fn validate_job_id(job_id: u64) -> Result<(), String> {
+    if job_id == 0 {
+        return Err("Invalid workflow job id".into());
     }
     Ok(())
 }
@@ -636,7 +687,7 @@ mod tests {
     fn rerun_and_cancel_argv_pin_the_repo() {
         let ghes = remote("acme.ghe.com");
         assert_eq!(
-            rerun_run_argv(&ghes, 42).unwrap(),
+            rerun_run_argv(&ghes, 42, RerunMode::All).unwrap(),
             vec![
                 "gh",
                 "run",
@@ -647,12 +698,44 @@ mod tests {
             ]
         );
         assert_eq!(
+            rerun_run_argv(&ghes, 42, RerunMode::Failed).unwrap(),
+            vec![
+                "gh",
+                "run",
+                "rerun",
+                "42",
+                "--failed",
+                "--repo",
+                "acme.ghe.com/acme/gitpulse"
+            ]
+        );
+        assert_eq!(
+            rerun_run_argv(&ghes, 0, RerunMode::Job(9001)).unwrap(),
+            vec![
+                "gh",
+                "run",
+                "rerun",
+                "--job",
+                "9001",
+                "--repo",
+                "acme.ghe.com/acme/gitpulse"
+            ]
+        );
+        assert_eq!(
             cancel_run_argv(&remote("github.com"), 7).unwrap(),
             vec!["gh", "run", "cancel", "7", "--repo", "acme/gitpulse"]
         );
         assert_eq!(
-            rerun_run_argv(&remote("github.com"), 0).unwrap_err(),
+            rerun_run_argv(&remote("github.com"), 0, RerunMode::All).unwrap_err(),
             "Invalid workflow run id"
+        );
+        assert_eq!(
+            rerun_run_argv(&remote("github.com"), 0, RerunMode::Failed).unwrap_err(),
+            "Invalid workflow run id"
+        );
+        assert_eq!(
+            rerun_run_argv(&remote("github.com"), 42, RerunMode::Job(0)).unwrap_err(),
+            "Invalid workflow job id"
         );
         assert_eq!(
             cancel_run_argv(&remote("github.com"), 0).unwrap_err(),
@@ -667,7 +750,9 @@ mod tests {
         let r = remote("github.com");
         for argv in [
             trigger_workflow_argv(&r, "ci.yml", "main").unwrap(),
-            rerun_run_argv(&r, 1).unwrap(),
+            rerun_run_argv(&r, 1, RerunMode::All).unwrap(),
+            rerun_run_argv(&r, 1, RerunMode::Failed).unwrap(),
+            rerun_run_argv(&r, 0, RerunMode::Job(2)).unwrap(),
             cancel_run_argv(&r, 1).unwrap(),
         ] {
             assert_eq!(argv.first().map(String::as_str), Some("gh"));

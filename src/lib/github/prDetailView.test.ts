@@ -21,6 +21,8 @@ const check = (name: string, bucket: string): PullRequestCheckRun => ({
   status: "",
   conclusion: "",
   check_run_id: 1,
+  workflow_run_id: null,
+  is_actions_job: false,
   details_url: "",
   workflow_name: "",
 });
