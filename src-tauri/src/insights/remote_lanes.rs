@@ -146,7 +146,9 @@ impl RemoteBranches {
 /// commit some lane is on or has in its history, a fetched pull request ref, and
 /// a remote's own `HEAD` pointer.
 ///
-/// It takes at most `within`, and never longer than [`READ_BUDGET`].
+/// It stops asking git after `within`, and never later than [`READ_BUDGET`]. Finding the default
+/// branch and the remotes has no such limit: where they cannot be read in this process, git's own
+/// timeout ends the wait.
 pub(crate) fn remote_branches(
     repo: &Path,
     lanes: &[Lane<'_>],

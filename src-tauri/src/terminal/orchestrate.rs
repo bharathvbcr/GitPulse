@@ -969,6 +969,9 @@ struct OrchestratedRecord {
     /// The agent session the child's hooks first reported; only its reports
     /// count.
     owner: Option<String>,
+    /// The agent session whose hook reported the status last, when it said which. A second agent
+    /// in this terminal reports here too.
+    status_by: Option<String>,
     /// A person typed into the open dialog, so a digit may now be text.
     dialog_typed: bool,
     last_agent_input_ms: Option<u64>,
@@ -1347,6 +1350,7 @@ impl OrchestrationRegistry {
                 asked: Vec::new(),
                 prompted_by: None,
                 owner: None,
+                status_by: None,
                 dialog_typed: false,
                 last_agent_input_ms: None,
                 needs_transcript_refresh: false,
@@ -1537,6 +1541,7 @@ impl OrchestrationRegistry {
                     asked: Vec::new(),
                     prompted_by: None,
                     owner: None,
+                    status_by: None,
                     dialog_typed: false,
                     last_agent_input_ms: None,
                     needs_transcript_refresh: false,
@@ -2031,6 +2036,7 @@ impl OrchestrationRegistry {
                 state.boot_ready = true;
             }
             if !events.is_empty() {
+                rec.status_by.clone_from(&notice.provider_session_id);
                 crate::terminal::apply_telemetry_events(&mut state, events);
             }
             cvar.notify_all();
@@ -2087,8 +2093,16 @@ impl OrchestrationRegistry {
                     // What comes to this terminal next has to report itself.
                     if event_name == "session_ended" {
                         rec.hook_seen = false;
+                        // The status is its own if it reported it, or, where that is not known,
+                        // if the terminal is.
+                        let reporter = rec.status_by.as_ref().or(rec.owner.as_ref());
+                        let its_status =
+                            reporter == notice.provider_session_id.as_ref() && reporter.is_some();
                         if from_session(&rec.owner, notice) {
                             rec.owner = None;
+                        }
+                        if its_status {
+                            rec.status_by = None;
                             // Interrupted, it reported no end of its turn: an agent that is gone
                             // is not at work. How a turn that did end went is still news.
                             let (lock, cvar) = &*rec.telemetry;
@@ -11017,6 +11031,17 @@ pub(crate) mod tests {
         let err = close().unwrap_err();
         assert!(err.contains("agent_at_work"));
         report("session_ended", "own");
+        assert_eq!(status(), None);
+
+        // Of two agents in one terminal, the end of the first is not the end of the second.
+        report("session_start", "own");
+        report("prompt_submitted", "own");
+        report("prompt_submitted", "second");
+        report("session_ended", "own");
+        assert_eq!(status(), Some(HerdrState::Working));
+        let err = close().unwrap_err();
+        assert!(err.contains("agent_at_work"));
+        report("session_ended", "second");
         assert_eq!(status(), None);
         close().expect("nobody works there");
     }
