@@ -216,7 +216,34 @@ describe("mergePullRequestPages", () => {
     const merged = mergePullRequestPages(page1, page2);
     expect(merged.map((p) => p.number)).toEqual([81, 80, 79, 78, 77]);
     expect(merged[2].title).toBe("pull 79");
-    expect(PR_STATES).toEqual(["open", "closed", "merged"]);
+    expect(PR_STATES).toEqual(["open", "closed", "merged", "all"]);
+  });
+});
+
+describe("filterPullRequests token qualifiers", () => {
+  const prs = [
+    pr(10, {
+      title: "Add cross-repo inbox",
+      author: "bharath",
+      labels: ["feature", "ux"],
+      assignees: ["bharath"],
+    }),
+    pr(11, {
+      title: "Fix race condition",
+      author: "alice",
+      labels: ["bug"],
+      review_decision: "REVIEW_REQUIRED",
+    }),
+  ];
+
+  it("matches author:, label:, and @me tokens", () => {
+    expect(filterPullRequests(prs, "all", "author:alice").map((p) => p.number)).toEqual([11]);
+    expect(filterPullRequests(prs, "all", "author:@me", "bharath").map((p) => p.number)).toEqual([10]);
+    expect(filterPullRequests(prs, "all", "label:ux").map((p) => p.number)).toEqual([10]);
+    expect(filterPullRequests(prs, "all", "@me", "bharath").map((p) => p.number)).toEqual([10]);
+    expect(
+      filterPullRequests(prs, "all", "review-requested:@me", "bharath").map((p) => p.number),
+    ).toEqual([11]);
   });
 });
 

@@ -293,6 +293,32 @@ pub async fn cmd_ai_generate_commit_message(
     .await
 }
 
+/// Generates a pull request title and description from `base..head` using the
+/// routed AI provider when configured, falling back to local commit-log fill.
+#[tauri::command(async)]
+pub async fn cmd_github_generate_pr_draft(
+    repo_path: String,
+    base: String,
+    head: String,
+    base_url: Option<String>,
+    model: Option<String>,
+    workbench: State<'_, crate::workbench::WorkbenchState>,
+) -> Result<crate::github::PrDraftSuggestion, IpcError> {
+    let workbench = workbench.inner().clone();
+    off_thread(move || {
+        let (route, warning) = match route_for(base_url, model, &workbench) {
+            Ok((route, warning)) => (Ok(route), warning),
+            Err(why) => (Err(why), None),
+        };
+        let mut suggestion = crate::ai::generate_pr_draft_routed(&repo_path, &base, &head, route)?;
+        if let Some(warning) = warning {
+            suggestion.warnings.insert(0, warning);
+        }
+        Ok(suggestion)
+    })
+    .await
+}
+
 #[tauri::command(async)]
 pub async fn cmd_ai_explain_commit(
     repo_path: String,

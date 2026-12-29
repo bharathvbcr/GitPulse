@@ -190,6 +190,22 @@ describe("GitHubPanel's pull requests", () => {
     expect(source.match(/New pull request\s*</g)).toHaveLength(1);
     expect(source).toContain("Compare on GitHub");
   });
+
+  it("renders PR state tabs, @me presets, keyboard navigation, card metadata, and lazy cross-repo inbox", () => {
+    expect(source).toContain('data-testid="pr-state-tabs"');
+    expect(source).toContain('data-testid="pr-me-presets"');
+    expect(source).toContain('data-testid="pr-row-review"');
+    expect(source).toContain('data-testid="pr-row-size"');
+    expect(source).toContain('data-testid="pr-row-checks"');
+    expect(source).toContain('data-testid="pr-row-label"');
+    expect(source).toContain("function handlePrListKeydown");
+    expect(source).toContain('e.key === "j" || e.key === "k"');
+    expect(source).toContain('e.key === "/"');
+    expect(source).toContain('e.key === "Escape"');
+    expect(source).toContain('invoke<CrossRepoPrInbox>("cmd_github_cross_repo_inbox"');
+    expect(source).toContain('data-testid="pr-view-inbox"');
+    expect(source).toContain('data-testid="cross-repo-inbox"');
+  });
 });
 
 describe("GitHubPanel's issue, outgoing and release additions", () => {
@@ -325,7 +341,7 @@ describe("GitHubPanel pull request search on GitHub", () => {
 
   it("shows a search's rows only while the box and the picker still say that search", () => {
     expect(source).toContain("prSearchRead.query === prQuery.trim() && prSearchRead.state === prState ? prSearchRead : null");
-    expect(source).toContain("const filteredPrs = $derived(prSearch ? listedPrs : filterPullRequests(activePrs, prFacet, prQuery));");
+    expect(source).toContain("filterPullRequests(activePrs, prFacet, prQuery, ctx?.viewer_login)");
   });
 
   it("never pages or counts a search as the queue, and says when it was cut", () => {

@@ -322,20 +322,29 @@ export function describePrAction(
 ): PrActionConfirmation {
   const published = `This is published on GitHub (${slug}) under your account.`;
   switch (action.kind) {
-    case "create":
+    case "create": {
+      const headName = action.head?.trim() || context.headBranch || "the current branch";
+      const willPush = Boolean(context.publish || action.push_if_missing);
+      const lines = [
+        `Open ${action.draft ? "a draft" : "a"} pull request from ${headName} into ${action.base}?`,
+        `Title: ${action.title.trim()}`,
+      ];
+      if (action.reviewers?.length) lines.push(`Reviewers: ${action.reviewers.join(", ")}`);
+      if (action.labels?.length) lines.push(`Labels: ${action.labels.join(", ")}`);
+      if (action.assignees?.length) lines.push(`Assignees: ${action.assignees.join(", ")}`);
+      lines.push(
+        willPush
+          ? `${headName} does not track an existing remote branch, so Waylode pushes it first. Push target: origin (${headName}).`
+          : "Waylode does not push: the branch must already be on GitHub, or gh refuses.",
+      );
+      lines.push(published);
       return {
         title: "Open Pull Request",
-        message: [
-          `Open ${action.draft ? "a draft" : "a"} pull request from ${context.headBranch ?? "the current branch"} into ${action.base}?`,
-          `Title: ${action.title.trim()}`,
-          context.publish
-            ? `${context.headBranch ?? "The branch"} does not track an existing remote branch, so Waylode pushes it first.`
-            : "Waylode does not push: the branch must already be on GitHub, or gh refuses.",
-          published,
-        ].join("\n\n"),
-        confirmLabel: context.publish ? "Push and Open Pull Request" : "Open Pull Request",
+        message: lines.join("\n\n"),
+        confirmLabel: willPush ? "Push and Open Pull Request" : "Open Pull Request",
         destructive: false,
       };
+    }
     case "review": {
       const subject = context.pr ? `#${action.number} ${context.pr.title}` : `#${action.number}`;
       const inlineCount = action.comments?.length ?? 0;

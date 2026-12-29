@@ -100,6 +100,18 @@ pub struct PullRequestInfo {
     /// Logins of the accounts it is assigned to.
     #[serde(default)]
     pub assignees: Vec<String>,
+    /// Label names attached to the pull request.
+    #[serde(default)]
+    pub labels: Vec<String>,
+    /// Counts of individual checks derived from `statusCheckRollup`.
+    #[serde(default)]
+    pub checks_passed: u32,
+    #[serde(default)]
+    pub checks_failed: u32,
+    #[serde(default)]
+    pub checks_pending: u32,
+    #[serde(default)]
+    pub checks_total: u32,
 }
 
 /// Pull request state filter accepted by paginated listings across GitHub,
@@ -110,6 +122,7 @@ pub enum PrState {
     Open,
     Closed,
     Merged,
+    All,
 }
 
 impl PrState {
@@ -119,6 +132,7 @@ impl PrState {
             Self::Open => "OPEN",
             Self::Closed => "CLOSED",
             Self::Merged => "MERGED",
+            Self::All => "OPEN, CLOSED, MERGED",
         }
     }
 
@@ -128,6 +142,7 @@ impl PrState {
             Self::Open => "open",
             Self::Closed => "closed",
             Self::Merged => "merged",
+            Self::All => "all",
         }
     }
 }
@@ -1156,6 +1171,8 @@ struct GhPullRequest {
     changed_files: Option<u64>,
     #[serde(default)]
     assignees: Option<Vec<GhOwner>>,
+    #[serde(default)]
+    labels: Option<Vec<GhLabel>>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -1171,6 +1188,16 @@ fn assignee_logins(assignees: Option<Vec<GhOwner>>) -> Vec<String> {
         .into_iter()
         .map(|account| account.login)
         .filter(|login| !login.trim().is_empty())
+        .collect()
+}
+
+/// Label names from `gh pr list` / GraphQL, skipping blank entries.
+fn pr_label_names(labels: Option<Vec<GhLabel>>) -> Vec<String> {
+    labels
+        .unwrap_or_default()
+        .into_iter()
+        .map(|label| label.name.trim().to_string())
+        .filter(|name| !name.is_empty())
         .collect()
 }
 
@@ -1278,6 +1305,41 @@ fn check_str<'a>(check: &'a serde_json::Value, key: &str) -> Option<&'a str> {
         .and_then(|v| v.as_str())
         .map(str::trim)
         .filter(|s| !s.is_empty())
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+struct CheckCounts {
+    passed: u32,
+    failed: u32,
+    pending: u32,
+    total: u32,
+}
+
+fn summarize_check_counts(value: &Option<serde_json::Value>) -> CheckCounts {
+    let Some(v) = value else {
+        return CheckCounts::default();
+    };
+    let checks: Vec<&serde_json::Value> = match v {
+        serde_json::Value::Array(items) => items.iter().collect(),
+        other => vec![other],
+    };
+    let mut counts = CheckCounts::default();
+    for check in checks {
+        let state = check_str(check, "state")
+            .or_else(|| check_str(check, "conclusion"))
+            .or_else(|| check_str(check, "status"))
+            .unwrap_or("")
+            .to_ascii_uppercase();
+        counts.total = counts.total.saturating_add(1);
+        if check_state_is_failure(&state) {
+            counts.failed = counts.failed.saturating_add(1);
+        } else if check_state_is_pending(&state) {
+            counts.pending = counts.pending.saturating_add(1);
+        } else if check_state_is_passing(&state) {
+            counts.passed = counts.passed.saturating_add(1);
+        }
+    }
+    counts
 }
 
 fn summarize_checks(value: &Option<serde_json::Value>) -> String {
@@ -1710,7 +1772,7 @@ const PR_DISPLAY_LIMIT: usize = PR_PAGE_MAX_SIZE;
 /// Every name is verified against `gh pr list --json` with no arguments, which
 /// prints the valid set. A field gh does not know fails the WHOLE listing, not
 /// just that column. `scripts/gh-json-fields-contract.test.ts` pins both.
-const PR_LIST_JSON_FIELDS: &str = "number,title,state,headRefName,headRefOid,baseRefName,url,isDraft,statusCheckRollup,createdAt,updatedAt,reviewDecision,reviews,isCrossRepository,headRepositoryOwner,assignees,author,additions,deletions,changedFiles";
+const PR_LIST_JSON_FIELDS: &str = "number,title,state,headRefName,headRefOid,baseRefName,url,isDraft,statusCheckRollup,createdAt,updatedAt,reviewDecision,reviews,isCrossRepository,headRepositoryOwner,assignees,author,additions,deletions,changedFiles,labels";
 
 /// Lists pull requests for `repo_path` with a caller-supplied state (`open`,
 /// `closed`, `merged`, `all`) and display cap.
@@ -1782,7 +1844,7 @@ pub fn search_pull_requests(
     // gh counts a merged pull request as closed; the Closed listing does not.
     let query = match state {
         PrState::Closed => format!("{search} is:unmerged"),
-        PrState::Open | PrState::Merged => search.to_string(),
+        PrState::Open | PrState::Merged | PrState::All => search.to_string(),
     };
     let (pull_requests, truncated) =
         list_pull_requests_matching(repo_path, state.gh_state(), Some(&query), PR_DISPLAY_LIMIT)?;
@@ -1891,6 +1953,7 @@ pub(crate) fn pr_list_graphql_query(state: PrState, page_size: usize, has_cursor
                headRepositoryOwner {{ login }} \
                author {{ login }} additions deletions changedFiles \
                assignees(first: 20) {{ nodes {{ login }} }} \
+               labels(first: 20) {{ nodes {{ name }} }} \
                reviews(first: 100) {{ nodes {{ submittedAt state author {{ login }} }} }} \
                commits(last: 1) {{\
                  nodes {{\
@@ -1993,6 +2056,8 @@ struct GqlPrNode {
     #[serde(default)]
     assignees: Option<GqlAssigneeConnection>,
     #[serde(default)]
+    labels: Option<GqlLabelConnection>,
+    #[serde(default)]
     reviews: Option<GqlReviewConnection>,
     #[serde(default)]
     commits: Option<GqlCommitConnection>,
@@ -2002,6 +2067,12 @@ struct GqlPrNode {
 struct GqlAssigneeConnection {
     #[serde(default)]
     nodes: Vec<Option<GhOwner>>,
+}
+
+#[derive(Debug, Deserialize)]
+struct GqlLabelConnection {
+    #[serde(default)]
+    nodes: Vec<Option<GhLabel>>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -2049,26 +2120,28 @@ struct GqlCheckContextConnection {
 /// GitHub's own `state` is judged as one more check only when the head has more
 /// checks than one page holds: the rows then cannot show a failure past the page,
 /// and a partial read must not come out green.
-fn summarize_graphql_rollup(commits: &Option<GqlCommitConnection>) -> String {
+fn summarize_graphql_rollup(commits: &Option<GqlCommitConnection>) -> (String, CheckCounts) {
     let head = commits
         .as_ref()
         .and_then(|c| c.nodes.iter().flatten().next())
         .and_then(|node| node.commit.as_ref());
     let Some(head) = head else {
-        return summarize_checks(&None);
+        return (summarize_checks(&None), CheckCounts::default());
     };
     let mut checks = Vec::new();
+    let mut counts = CheckCounts::default();
     if let Some(rollup) = head.status_check_rollup.as_ref() {
         let mut complete = false;
         if let Some(contexts) = rollup.contexts.as_ref() {
             checks.extend(contexts.nodes.iter().flatten().cloned());
+            counts = summarize_check_counts(&Some(Value::Array(checks.clone())));
             complete = !contexts.page_info.has_next_page;
         }
         if !complete {
             checks.push(serde_json::json!({ "state": rollup.state }));
         }
     }
-    summarize_checks(&Some(Value::Array(checks)))
+    (summarize_checks(&Some(Value::Array(checks))), counts)
 }
 
 /// Parses one GraphQL `repository.pullRequests` page response into a
@@ -2098,6 +2171,7 @@ pub fn parse_pr_graphql_page(stdout: &[u8], state: PrState) -> Result<PullReques
             let reviews: Option<Vec<GhReview>> =
                 pr.reviews.map(|r| r.nodes.into_iter().flatten().collect());
             let author = pr_author_login(pr.author);
+            let (ci_status, check_counts) = summarize_graphql_rollup(&pr.commits);
             PullRequestInfo {
                 number: pr.number,
                 title: sanitize_gh_title(&pr.title),
@@ -2106,7 +2180,7 @@ pub fn parse_pr_graphql_page(stdout: &[u8], state: PrState) -> Result<PullReques
                 base_ref: pr.base_ref_name,
                 url: pr.url,
                 is_draft: pr.is_draft,
-                ci_status: summarize_graphql_rollup(&pr.commits),
+                ci_status,
                 first_review_at: earliest_review(&reviews, &author),
                 created_at: pr.created_at.unwrap_or_default(),
                 updated_at: pr.updated_at.unwrap_or_default(),
@@ -2125,6 +2199,11 @@ pub fn parse_pr_graphql_page(stdout: &[u8], state: PrState) -> Result<PullReques
                     pr.assignees
                         .map(|a| a.nodes.into_iter().flatten().collect()),
                 ),
+                labels: pr_label_names(pr.labels.map(|l| l.nodes.into_iter().flatten().collect())),
+                checks_passed: check_counts.passed,
+                checks_failed: check_counts.failed,
+                checks_pending: check_counts.pending,
+                checks_total: check_counts.total,
             }
         })
         .collect();
@@ -2246,6 +2325,7 @@ fn parse_pr_list(
         .into_iter()
         .map(|pr| {
             let author = pr_author_login(pr.author);
+            let check_counts = summarize_check_counts(&pr.status_check_rollup);
             PullRequestInfo {
                 number: pr.number,
                 title: sanitize_gh_title(&pr.title),
@@ -2270,6 +2350,11 @@ fn parse_pr_list(
                 deletions: pr.deletions,
                 changed_files: pr.changed_files,
                 assignees: assignee_logins(pr.assignees),
+                labels: pr_label_names(pr.labels),
+                checks_passed: check_counts.passed,
+                checks_failed: check_counts.failed,
+                checks_pending: check_counts.pending,
+                checks_total: check_counts.total,
             }
         })
         .collect();
@@ -5803,8 +5888,8 @@ pub struct PrReviewComment {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum PrAction {
-    /// Opens a pull request from the current branch. `--head` is always
-    /// passed, which makes gh skip its push-or-fork prompt: this never pushes.
+    /// Opens a pull request from the selected (or current) branch. `--head` is
+    /// always passed, which makes gh skip its push-or-fork prompt.
     Create {
         title: String,
         body: String,
@@ -5817,6 +5902,23 @@ pub enum PrAction {
         /// Optional justification recorded when `override_preflight` is true.
         #[serde(default)]
         override_reason: Option<String>,
+        /// Optional explicit head branch; defaults to the checked-out branch when absent.
+        #[serde(default)]
+        head: Option<String>,
+        /// Optional reviewer logins or `org/team` handles (`--reviewer`).
+        #[serde(default)]
+        reviewers: Vec<String>,
+        /// Optional label names (`--label`).
+        #[serde(default)]
+        labels: Vec<String>,
+        /// Optional assignee logins (`--assignee`).
+        #[serde(default)]
+        assignees: Vec<String>,
+        /// When true and the selected head branch has no matching remote ref,
+        /// push it via `git push -u <remote> <head>` through the command guard
+        /// before creating the PR. Defaults to `false` (never silent).
+        #[serde(default)]
+        push_if_missing: bool,
     },
     Review {
         number: u64,
@@ -6899,6 +7001,426 @@ fn validate_gh_node_id(subject: &str, id: &str) -> Result<(), String> {
     }
 }
 
+/// Validates a GitHub login (or `org/team` when `allow_team` is true) before
+/// passing it to `gh` argv, preventing flag injection and control characters.
+fn validate_gh_handle(subject: &str, raw: &str, allow_team: bool) -> Result<(), String> {
+    let value = raw.trim();
+    if value.is_empty() || value.len() > 100 {
+        return Err(format!("{subject} handle must be 1 to 100 characters"));
+    }
+    if value.starts_with('-')
+        || value.ends_with('-')
+        || value.starts_with('/')
+        || value.ends_with('/')
+    {
+        return Err(format!("{subject} handle \"{value}\" is invalid"));
+    }
+    if value
+        .chars()
+        .any(|c| is_unsafe_gh_control_or_bidi(c, false))
+    {
+        return Err(format!("{subject} handle contains unsupported characters"));
+    }
+    let slash_count = value.chars().filter(|&c| c == '/').count();
+    if slash_count > usize::from(allow_team) {
+        return Err(format!("{subject} handle \"{value}\" is invalid"));
+    }
+    let valid_chars = value.chars().all(|c| {
+        c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '/') || (c == '@' && value == "@me")
+    });
+    if !valid_chars {
+        return Err(format!(
+            "{subject} handle \"{value}\" contains unsupported characters"
+        ));
+    }
+    Ok(())
+}
+
+/// Validates a GitHub label name before passing it to `gh --label`, preventing
+/// flag injection (leading `-`) and control/bidi characters.
+fn validate_gh_label(raw: &str) -> Result<(), String> {
+    let value = raw.trim();
+    if value.is_empty() || value.len() > 100 {
+        return Err("Label name must be 1 to 100 characters".into());
+    }
+    if value.starts_with('-') {
+        return Err(format!("Label name \"{value}\" must not start with '-'"));
+    }
+    if value
+        .chars()
+        .any(|c| is_unsafe_gh_control_or_bidi(c, false))
+    {
+        return Err("Label name contains unsupported characters".into());
+    }
+    Ok(())
+}
+
+/// A repository pull request template discovered from `.github/` or `docs/`.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct PrTemplateInfo {
+    /// Human-readable label (e.g. `default` or the template file stem).
+    pub name: String,
+    /// Repository-relative path in slash form.
+    pub path: String,
+    /// Template Markdown contents (bounded).
+    pub content: String,
+}
+
+const MAX_PR_TEMPLATE_BYTES: usize = 64 * 1024;
+const MAX_PR_TEMPLATES: usize = 32;
+
+/// Discovers pull request templates in `repo_path` in GitHub's standard
+/// locations: `.github/pull_request_template.md`, `.github/PULL_REQUEST_TEMPLATE.md`,
+/// `docs/pull_request_template.md`, and `.github/PULL_REQUEST_TEMPLATE/*.md`.
+pub fn list_pr_templates(repo_path: &str) -> Result<Vec<PrTemplateInfo>, CommandError> {
+    let repo = validate_repo(repo_path)?;
+    let mut templates = Vec::new();
+    let mut seen_paths = std::collections::HashSet::new();
+
+    let single_candidates = [
+        ".github/pull_request_template.md",
+        ".github/PULL_REQUEST_TEMPLATE.md",
+        "docs/pull_request_template.md",
+        "docs/PULL_REQUEST_TEMPLATE.md",
+    ];
+    for rel in single_candidates {
+        let full = repo.join(rel);
+        if full.is_file() {
+            if let Ok(canon) = full.canonicalize() {
+                if !seen_paths.insert(canon) {
+                    continue;
+                }
+            }
+            if let Ok(bytes) = std::fs::read(&full) {
+                let capped = if bytes.len() > MAX_PR_TEMPLATE_BYTES {
+                    &bytes[..MAX_PR_TEMPLATE_BYTES]
+                } else {
+                    &bytes[..]
+                };
+                templates.push(PrTemplateInfo {
+                    name: "Default template".into(),
+                    path: rel.into(),
+                    content: String::from_utf8_lossy(capped).into_owned(),
+                });
+            }
+        }
+    }
+
+    for dir_rel in [
+        ".github/PULL_REQUEST_TEMPLATE",
+        ".github/pull_request_template",
+    ] {
+        let dir = repo.join(dir_rel);
+        if !dir.is_dir() {
+            continue;
+        }
+        let Ok(entries) = std::fs::read_dir(&dir) else {
+            continue;
+        };
+        let mut files: Vec<std::path::PathBuf> = entries
+            .flatten()
+            .map(|e| e.path())
+            .filter(|p| {
+                p.is_file()
+                    && p.extension()
+                        .and_then(|ext| ext.to_str())
+                        .is_some_and(|ext| ext.eq_ignore_ascii_case("md"))
+            })
+            .collect();
+        files.sort();
+        for full in files {
+            if templates.len() >= MAX_PR_TEMPLATES {
+                break;
+            }
+            if let Ok(canon) = full.canonicalize() {
+                if !seen_paths.insert(canon) {
+                    continue;
+                }
+            }
+            let Ok(bytes) = std::fs::read(&full) else {
+                continue;
+            };
+            let capped = if bytes.len() > MAX_PR_TEMPLATE_BYTES {
+                &bytes[..MAX_PR_TEMPLATE_BYTES]
+            } else {
+                &bytes[..]
+            };
+            let file_name = full
+                .file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or("template.md");
+            let stem = full
+                .file_stem()
+                .and_then(|s| s.to_str())
+                .unwrap_or(file_name)
+                .replace(['_', '-'], " ");
+            templates.push(PrTemplateInfo {
+                name: stem,
+                path: format!("{dir_rel}/{file_name}"),
+                content: String::from_utf8_lossy(capped).into_owned(),
+            });
+        }
+    }
+
+    Ok(templates)
+}
+
+/// Title and Markdown description drafted from local commits or an AI route.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct PrDraftSuggestion {
+    pub title: String,
+    pub body: String,
+    pub commit_count: usize,
+    /// `"commits"` when built deterministically, or the AI provider name.
+    pub provider: String,
+    /// True when AI generation was requested but fell back to commit-log fill.
+    pub fallback: bool,
+    #[serde(default)]
+    pub warnings: Vec<String>,
+}
+
+/// Builds a deterministic pull request title and Markdown summary from local
+/// `base..head` commits without making any network calls.
+pub fn fill_pr_draft_from_commits(
+    repo_path: &str,
+    base: &str,
+    head: &str,
+) -> Result<PrDraftSuggestion, CommandError> {
+    let repo = validate_repo(repo_path)?;
+    let base = base.trim();
+    let head = head.trim();
+    crate::engine::git_writer::validate_ref_name(base)
+        .map_err(|e| e.wrap(|e| format!("Base branch: {e}")))?;
+    crate::engine::git_writer::validate_ref_name(head)
+        .map_err(|e| e.wrap(|e| format!("Head branch: {e}")))?;
+    if base == head {
+        return Err(format!("The head and base branch are both {head}").into());
+    }
+
+    let range = format!("{base}..{head}");
+    let raw = git_text(
+        &repo,
+        &[
+            "log",
+            "--no-merges",
+            "--max-count=50",
+            "--format=%s%x1f%b%x1e",
+            &range,
+        ],
+    )?;
+
+    let commits: Vec<(String, String)> = raw
+        .split('\x1e')
+        .filter_map(|rec| {
+            let trimmed = rec.trim();
+            if trimmed.is_empty() {
+                return None;
+            }
+            let (subject, body) = trimmed.split_once('\x1f').unwrap_or((trimmed, ""));
+            let subject = subject.trim().to_string();
+            if subject.is_empty() {
+                return None;
+            }
+            Some((subject, body.trim().to_string()))
+        })
+        .collect();
+
+    if commits.is_empty() {
+        return Err(format!("No commits found in {base}..{head}").into());
+    }
+
+    let commit_count = commits.len();
+    let (title, body) = if commit_count == 1 {
+        let (ref subject, ref commit_body) = commits[0];
+        let body = if commit_body.is_empty() {
+            format!("## Summary\n\n- {subject}\n")
+        } else {
+            commit_body.clone()
+        };
+        (subject.clone(), body)
+    } else {
+        let title = humanize_branch_title(head).unwrap_or_else(|| commits[0].0.clone());
+        let mut lines = vec!["## Summary".to_string(), String::new()];
+        for (subject, commit_body) in &commits {
+            lines.push(format!("- {subject}"));
+            if !commit_body.is_empty() {
+                for body_line in commit_body.lines().take(4) {
+                    let b = body_line.trim();
+                    if !b.is_empty() {
+                        lines.push(format!("  {b}"));
+                    }
+                }
+            }
+        }
+        lines.push(String::new());
+        (title, lines.join("\n"))
+    };
+
+    Ok(PrDraftSuggestion {
+        title,
+        body,
+        commit_count,
+        provider: "commits".into(),
+        fallback: false,
+        warnings: Vec::new(),
+    })
+}
+
+fn humanize_branch_title(branch: &str) -> Option<String> {
+    let tail = branch.rsplit('/').next().unwrap_or(branch).trim();
+    let cleaned = tail.replace(['-', '_'], " ");
+    let words: Vec<&str> = cleaned.split_whitespace().collect();
+    if words.is_empty() {
+        return None;
+    }
+    let joined = words.join(" ");
+    let mut chars = joined.chars();
+    let first = chars.next()?;
+    Some(format!("{}{}", first.to_uppercase(), chars.as_str()))
+}
+
+/// Returns true when `<remote>/<branch>` exists in local remote-tracking refs.
+pub fn has_remote_branch(
+    repo_path: &str,
+    remote_name: &str,
+    branch: &str,
+) -> Result<bool, CommandError> {
+    let repo = validate_repo(repo_path)?;
+    let ref_name = format!("refs/remotes/{remote_name}/{branch}");
+    Ok(git_text(&repo, &["rev-parse", "--verify", "--quiet", &ref_name]).is_ok())
+}
+
+/// Scope for cross-repository pull request search (`gh search prs`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CrossRepoInboxScope {
+    Authored,
+    ReviewRequested,
+    Involves,
+}
+
+impl CrossRepoInboxScope {
+    fn gh_qualifier(self) -> &'static str {
+        match self {
+            Self::Authored => "author:@me",
+            Self::ReviewRequested => "review-requested:@me",
+            Self::Involves => "involves:@me",
+        }
+    }
+}
+
+/// One pull request row returned by `gh search prs --json`.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct CrossRepoPrItem {
+    pub repo_slug: String,
+    pub number: u64,
+    pub title: String,
+    pub state: String,
+    pub is_draft: bool,
+    pub author: String,
+    pub updated_at: String,
+    pub url: String,
+}
+
+/// Result of [`load_cross_repo_pr_inbox`].
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct CrossRepoPrInbox {
+    pub scope: CrossRepoInboxScope,
+    pub items: Vec<CrossRepoPrItem>,
+    pub truncated: bool,
+}
+
+#[derive(Debug, Deserialize)]
+struct GhSearchPrRow {
+    number: u64,
+    title: String,
+    #[serde(default)]
+    state: String,
+    #[serde(rename = "isDraft", default)]
+    is_draft: bool,
+    #[serde(default)]
+    author: Option<GhAuthor>,
+    #[serde(rename = "updatedAt", default)]
+    updated_at: String,
+    url: String,
+    repository: GhSearchRepository,
+}
+
+#[derive(Debug, Deserialize)]
+struct GhSearchRepository {
+    #[serde(rename = "nameWithOwner")]
+    name_with_owner: String,
+}
+
+const CROSS_REPO_INBOX_DEFAULT_LIMIT: usize = 30;
+const CROSS_REPO_INBOX_MAX_LIMIT: usize = 50;
+const GH_SEARCH_PRS_JSON_FIELDS: &str =
+    "repository,number,title,state,isDraft,author,updatedAt,url";
+
+/// Parses JSON output from `gh search prs --json repository,number,title,state,isDraft,author,updatedAt,url`
+/// into [`CrossRepoPrItem`] rows, rejecting malformed payloads.
+pub fn parse_pr_search_results(stdout: &[u8]) -> Result<Vec<CrossRepoPrItem>, String> {
+    let rows: Vec<GhSearchPrRow> = serde_json::from_slice(stdout)
+        .map_err(|e| format!("could not parse gh search prs output: {e}"))?;
+    let mut items = Vec::with_capacity(rows.len());
+    for row in rows {
+        let slug = row.repository.name_with_owner.trim().to_string();
+        if slug.is_empty() || row.number == 0 || row.url.trim().is_empty() {
+            return Err("gh search prs row missing required repository, number, or url".into());
+        }
+        items.push(CrossRepoPrItem {
+            repo_slug: slug,
+            number: row.number,
+            title: sanitize_gh_title(&row.title),
+            state: row.state,
+            is_draft: row.is_draft,
+            author: pr_author_login(row.author),
+            updated_at: row.updated_at,
+            url: row.url,
+        });
+    }
+    Ok(items)
+}
+
+/// Fetches cross-repository open pull requests for the signed-in user using
+/// `gh search prs`. Read-only and loaded lazily when the inbox tab is opened.
+pub fn load_cross_repo_pr_inbox(
+    scope: CrossRepoInboxScope,
+    limit: Option<usize>,
+) -> Result<CrossRepoPrInbox, CommandError> {
+    if let Some(reason) = gh_unavailable_reason(&probe_gh_cli()) {
+        return Err(reason.into());
+    }
+    let clamped = limit
+        .unwrap_or(CROSS_REPO_INBOX_DEFAULT_LIMIT)
+        .clamp(1, CROSS_REPO_INBOX_MAX_LIMIT);
+    let fetch_limit = (clamped + 1).to_string();
+    let argv = vec![
+        "search".to_string(),
+        "prs".to_string(),
+        scope.gh_qualifier().to_string(),
+        "--state=open".to_string(),
+        "--archived=false".to_string(),
+        "--sort=updated".to_string(),
+        "--limit".to_string(),
+        fetch_limit,
+        "--json".to_string(),
+        GH_SEARCH_PRS_JSON_FIELDS.to_string(),
+    ];
+    let out = capture_gh_args(&argv, Duration::from_secs(30))?;
+    if !out.success {
+        return Err(bounded_error(gh_api_error_message(&out)).into());
+    }
+    let mut items = parse_pr_search_results(&out.stdout).map_err(CommandError::from)?;
+    let truncated = items.len() > clamped;
+    items.truncate(clamped);
+    Ok(CrossRepoPrInbox {
+        scope,
+        items,
+        truncated,
+    })
+}
+
 /// Argv of one review-thread mutation. Variables go in as `-f` (raw strings),
 /// never `-F`, which would read a reply starting with `@` as a file name.
 fn thread_mutation_argv(
@@ -6957,13 +7479,22 @@ pub fn pr_action_argv(
             draft,
             override_preflight: _,
             override_reason: _,
+            head: action_head,
+            reviewers,
+            labels,
+            assignees,
+            push_if_missing: _,
         } => {
             validate_gh_title("Pull request", title)?;
             validate_gh_body("Pull request", body)?;
             crate::engine::git_writer::validate_ref_name(base)
                 .map_err(|e| e.wrap(|e| format!("Base branch: {e}")))?;
-            let head =
-                head_branch.ok_or("A pull request is opened from a branch; HEAD is detached")?;
+            let head = action_head
+                .as_deref()
+                .map(str::trim)
+                .filter(|h| !h.is_empty())
+                .or(head_branch)
+                .ok_or("A pull request is opened from a branch; HEAD is detached")?;
             // `owner:branch` names a branch of a fork; no ref name holds a `:`.
             let branch = match head.split_once(':') {
                 Some((owner, branch)) if is_valid_repo_component(owner) => branch,
@@ -6973,6 +7504,15 @@ pub fn pr_action_argv(
                 .map_err(|e| e.wrap(|e| format!("Head branch: {e}")))?;
             if head == base {
                 return Err(format!("The head and base branch are both {head}").into());
+            }
+            for reviewer in reviewers {
+                validate_gh_handle("Reviewer", reviewer, true)?;
+            }
+            for label in labels {
+                validate_gh_label(label)?;
+            }
+            for assignee in assignees {
+                validate_gh_handle("Assignee", assignee, false)?;
             }
             args.extend(
                 [
@@ -6990,6 +7530,18 @@ pub fn pr_action_argv(
             );
             if *draft {
                 args.push("--draft".into());
+            }
+            for reviewer in reviewers {
+                args.push("--reviewer".into());
+                args.push(reviewer.trim().to_string());
+            }
+            for label in labels {
+                args.push("--label".into());
+                args.push(label.trim().to_string());
+            }
+            for assignee in assignees {
+                args.push("--assignee".into());
+                args.push(assignee.trim().to_string());
             }
         }
         PrAction::Review {
@@ -9045,6 +9597,11 @@ mod tests {
             draft: true,
             override_preflight: false,
             override_reason: None,
+            head: None,
+            reviewers: Vec::new(),
+            labels: Vec::new(),
+            assignees: Vec::new(),
+            push_if_missing: false,
         };
         assert_eq!(
             pr_action_argv(&acme(), &create, Some("feat/search")).unwrap(),
@@ -9281,6 +9838,11 @@ mod tests {
             draft: false,
             override_preflight: false,
             override_reason: None,
+            head: None,
+            reviewers: Vec::new(),
+            labels: Vec::new(),
+            assignees: Vec::new(),
+            push_if_missing: false,
         };
         assert!(pr_action_argv(&acme(), &create("t", "main"), None)
             .unwrap_err()
@@ -14031,5 +14593,149 @@ mod non_ascii_tail_tests {
             Ok(serde_json::json!({ "id": 1 }))
         })
         .expect("publish");
+    }
+
+    #[test]
+    fn pr_action_argv_emits_custom_head_reviewers_labels_and_assignees() {
+        let create = PrAction::Create {
+            title: "Upgrade PR composer".into(),
+            body: "Detailed body".into(),
+            base: "main".into(),
+            draft: false,
+            override_preflight: false,
+            override_reason: None,
+            head: Some("feat/composer".into()),
+            reviewers: vec!["octocat".into(), "acme/platform".into()],
+            labels: vec!["enhancement".into(), "good first issue".into()],
+            assignees: vec!["hubot".into()],
+            push_if_missing: true,
+        };
+        let argv = pr_action_argv(&acme(), &create, Some("other-branch")).unwrap();
+        assert_eq!(
+            argv,
+            [
+                "gh",
+                "pr",
+                "create",
+                "--title",
+                "Upgrade PR composer",
+                "--body",
+                "Detailed body",
+                "--base",
+                "main",
+                "--head",
+                "feat/composer",
+                "--reviewer",
+                "octocat",
+                "--reviewer",
+                "acme/platform",
+                "--label",
+                "enhancement",
+                "--label",
+                "good first issue",
+                "--assignee",
+                "hubot",
+                "--repo",
+                "acme/gitpulse",
+            ]
+        );
+
+        // Reject flag-injection attempts in reviewers, labels, assignees, and head.
+        let bad_reviewer = PrAction::Create {
+            reviewers: vec!["--admin".into()],
+            ..create.clone()
+        };
+        assert!(pr_action_argv(&acme(), &bad_reviewer, None).is_err());
+
+        let bad_label = PrAction::Create {
+            labels: vec!["-flag".into()],
+            ..create.clone()
+        };
+        assert!(pr_action_argv(&acme(), &bad_label, None).is_err());
+
+        let bad_assignee = PrAction::Create {
+            assignees: vec!["--evil".into()],
+            ..create
+        };
+        assert!(pr_action_argv(&acme(), &bad_assignee, None).is_err());
+    }
+
+    #[test]
+    fn parse_pr_list_populates_diff_stats_author_labels_and_check_counts() {
+        let payload = serde_json::json!([
+            {
+                "number": 42,
+                "title": "Add inbox",
+                "state": "OPEN",
+                "headRefName": "feat/inbox",
+                "headRefOid": "abc123",
+                "baseRefName": "main",
+                "url": "https://github.com/acme/gitpulse/pull/42",
+                "isDraft": false,
+                "reviewDecision": "APPROVED",
+                "author": { "login": "ada" },
+                "additions": 120,
+                "deletions": 15,
+                "changedFiles": 4,
+                "labels": [{ "name": "ui" }, { "name": "priority:high" }],
+                "assignees": [{ "login": "grace" }],
+                "statusCheckRollup": [
+                    { "conclusion": "SUCCESS", "status": "COMPLETED" },
+                    { "conclusion": "SUCCESS", "status": "COMPLETED" },
+                    { "conclusion": "FAILURE", "status": "COMPLETED" },
+                    { "status": "IN_PROGRESS" }
+                ]
+            }
+        ]);
+        let (prs, truncated) = parse_pr_list(payload.to_string().as_bytes(), 10).unwrap();
+        assert!(!truncated);
+        assert_eq!(prs.len(), 1);
+        let pr = &prs[0];
+        assert_eq!(pr.additions, Some(120));
+        assert_eq!(pr.deletions, Some(15));
+        assert_eq!(pr.changed_files, Some(4));
+        assert_eq!(pr.author, "ada");
+        assert_eq!(pr.labels, vec!["ui", "priority:high"]);
+        assert_eq!(pr.checks_passed, 2);
+        assert_eq!(pr.checks_failed, 1);
+        assert_eq!(pr.checks_pending, 1);
+        assert_eq!(pr.checks_total, 4);
+        assert_eq!(pr.ci_status, "failure");
+    }
+
+    #[test]
+    fn parse_pr_search_results_maps_valid_rows_and_rejects_malformed() {
+        let payload = serde_json::json!([
+            {
+                "repository": { "nameWithOwner": "acme/web" },
+                "number": 108,
+                "title": "Fix\u{202E} navbar",
+                "state": "open",
+                "isDraft": true,
+                "author": { "login": "ada" },
+                "updatedAt": "2026-12-20T10:00:00Z",
+                "url": "https://github.com/acme/web/pull/108"
+            }
+        ]);
+        let rows = parse_pr_search_results(payload.to_string().as_bytes()).unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].repo_slug, "acme/web");
+        assert_eq!(rows[0].number, 108);
+        assert_eq!(rows[0].title, "Fix navbar");
+        assert_eq!(rows[0].state, "open");
+        assert!(rows[0].is_draft);
+        assert_eq!(rows[0].author, "ada");
+        assert_eq!(rows[0].updated_at, "2026-12-20T10:00:00Z");
+
+        // Malformed JSON and missing required fields must be rejected.
+        assert!(parse_pr_search_results(b"not-json").is_err());
+        assert!(parse_pr_search_results(
+            br#"[{"number":1,"title":"x","url":"https://x","repository":{"nameWithOwner":""}}]"#
+        )
+        .is_err());
+        assert!(parse_pr_search_results(
+            br#"[{"number":0,"title":"x","url":"https://x","repository":{"nameWithOwner":"a/b"}}]"#
+        )
+        .is_err());
     }
 }

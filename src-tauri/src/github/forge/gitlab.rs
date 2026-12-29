@@ -120,6 +120,7 @@ impl GitLabProvider {
             PrState::Open => "opened",
             PrState::Closed => "closed",
             PrState::Merged => "merged",
+            PrState::All => "all",
         };
         let page: u32 = match cursor.map(str::trim).filter(|c| !c.is_empty()) {
             None => 1,
