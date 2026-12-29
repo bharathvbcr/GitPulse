@@ -11,6 +11,20 @@ released version needs a heading of the form `## [x.y.z] - YYYY-MM-DD` (or
 
 ## [Unreleased]
 
+## [0.2.0-beta.2] - 2026-12-27
+
+### Upgrade
+
+- **The DevMap store moves one way from schema 29 to schema 48.** Each repository's
+  index is rebuilt once. The reader floor is 30: a `devmap` CLI or `waylode-mcp` that
+  reads only schema 29 (including the beta.1 builds) cannot read the new index, and an
+  earlier `devmap` that can read it refuses to write it. After updating the app, update
+  a separately installed `devmap` CLI too. Run **Settings → Agents → Connect your
+  agent** again so agents start the `waylode-mcp` that ships with this version.
+- **The task board moves one way to dc-store schema 12 and workbench schema 20**
+  (from 11 and 17). Older programs refuse it, so update Waylode, Manvi, `dcstore`
+  and DevCouncil together. Waylode keeps a backup beside the board.
+
 ### Added
 
 - **Agents of two clones can write to each other.** `wl a2a export` writes a packet of
@@ -52,120 +66,6 @@ released version needs a heading of the form `## [x.y.z] - YYYY-MM-DD` (or
   is reported instead of passing as sent. A broadcast counts only the copies that
   arrived. The app shows a warning when your own post was not delivered. A message to a
   session that has exited says `requires_resume`, not that a hook will show it.
-
-### Changed
-
-- **An answer goes to whoever asked, and only they or you can withdraw an ask.** An
-  answer used to be posted for everyone. Withdrawing also takes back copies nobody
-  has read yet, but not one that `wl a2a export` already put in a packet: that one still
-  arrives. The asking agent's withdrawal follows it in the next packet, and one you make
-  yourself stays in this clone. When several agents asked on one thread, it stays open
-  until each of them is answered or takes its ask back. If an answer could be stored for
-  only some of them, those still get it, and the note says that the rest are waiting.
-- **An ask or handoff made under a role is yours to take back.** Waylode now keeps the
-  id of the agent that wrote it, not the role it gave. One that an agent made under its
-  role before this update cannot be told from another agent's with that name, so the agent
-  is refused, with the reason. Withdraw or cancel it in the agent inbox.
-
-### Fixed
-
-- **A message from outside can no longer mark a local one as read.** A teammate message
-  kept the id its sender chose, and reading one whose id matched a local message showed
-  and acknowledged that message instead. It now has an id no local message can have.
-- **An automatic fetch no longer opens a password window.** With the terminal question
-  off, Git still started `core.askPass` or the system's `SSH_ASKPASS` program for a remote
-  that wanted a credential. The timer's fetch now fails with the reason instead. A fetch
-  you click can still ask. A `core.sshCommand` of your own keeps working, also one that sets
-  a variable first, such as `SSH_AUTH_SOCK=... ssh -i ...`.
-- **A handoff says when its base commit exists only here.** The offer now carries
-  `base_on_remote`, as this clone last fetched it. A result that names a commit this clone
-  does not have says to fetch the branch, and an unknown base no longer reads as a broken
-  check.
-- **A cloud session is told which `devmap` it has.** The session hook said that a
-  default install had no install stamp. It now names the release, and says that its
-  match to the repository's pin is unverified. An argument `scripts/cloud/setup.sh`
-  does not know no longer stops the session from starting, unless you pass `--strict`.
-- **A kickoff no longer gives a worker the claims of its last task.**
-  `waylode_kickoff_agent` without `claimed_files` or `claimed_symbols` kept everything
-  the name still held, even from another branch. It now keeps what another agent
-  transferred to it and what it holds for the same branch, and says in `warnings` when
-  others were dropped. An empty list now means none. Claims for a worker that has ended
-  are no longer bound to its old process, which dropped them before the next one started.
-- **A Claude Code agent keeps its identity after `/clear` and `--resume`.** A cleared
-  session, or a resumed one whose record no Waylode hook updated, was refused as an
-  impostor of itself: it could not register, read its inbox or send. It can now, and its
-  claims come with it. While its process runs, a kickoff does not replace those claims,
-  also when a hook recorded the session as ended by `/clear` or `/resume`: the refusal
-  names the session the agent has now, and how to free the name. An agent that took
-  another name meanwhile gets the first one back by registering under it, and answers to
-  both. A registration no longer shows an ended session as running unless its agent runs
-  it again, and a session whose end no hook could record does not cost the agent its name
-  while Claude Code's own session list shows what its process runs. A session that ended in
-  another way is over, even if its process runs on for others. Only the process that runs a
-  session now speaks for it, in whichever repository that is, and the session of another
-  running Claude Code process, or the process of a running peer that cannot share it, is
-  refused in a registration. A peer that gave no session id has no such protection: any agent can
-  still remove its record.
-- **Closing idle terminals no longer interrupts an agent.** A tab opened straight into an
-  agent looked idle in the middle of a turn, so `waylode_terminal_close` (for a session
-  the caller did not spawn) and `waylode_session_teardown` closed it without
-  `force_busy`. Both now leave it open and name the agent, or give the reason
-  `agent_at_work`. For Claude Code they go by its own session list, so a tab that waits
-  for a prompt can be closed, also after `/clear` or an interrupted turn, and of two tabs
-  with the same session each is judged for itself. In the first ten seconds of a turn the
-  list may not show it yet, so the tab is left open. An agent of another kind that was
-  interrupted, or never says it is idle, is left open.
-- **An agent that starts another in its own terminal still counts as at work.** When the
-  second one ended or finished, the terminal read as idle, so `waylode_terminal_send` with
-  `if_idle` could type into the first one's turn, and a close could end it. The terminal now
-  stays busy until the first agent reports the end of its turn. An agent that takes its
-  place, after an interruption or in the shell of one that was killed, counts from then on.
-- **A result that arrives after its handoff ran out is shown**, also when the handoff's
-  record has made room for newer ones.
-- **`waylode_insights` answers in time while the agent bus is busy.** Its `coordination`
-  section no longer waits past the snapshot's deadline. It also shows what a Claude Code
-  session is seen doing, and counts older handoffs under their task's job.
-- **An agent you started outside Waylode is recorded as ended when it ends.** The
-  `SessionEnd` hook read nothing in a terminal that is not Waylode's, so the end and its
-  reason reached the agent list only for sessions Waylode had opened.
-- **Claims that do not fit are refused.** Many agents with long lists of claims could write
-  a claims file larger than any reader takes, and every later claim, release and transfer
-  then failed. Such a write now fails with `bus_file_full`, and the file stays as it was.
-- **Long handoffs that have ended make room for new ones.** When the handoffs file is full,
-  a new offer drops the oldest ended ones, and never an open one. An offer or an update
-  that still does not fit is refused before anyone is told of it.
-  A dropped one goes on reading as ended, and its id cannot be used again while its offer
-  can still be on the bus.
-- **A long handoff can be accepted, declined and cancelled.** An offer with many files,
-  symbols or commands could be posted, but its answer did not fit in one message and was
-  refused, sometimes after the claims had moved. The answer now leaves out what does not
-  fit and says how much, and claims move only after it is posted. An accept that went
-  through is no longer reported as failed when the file-claims log cannot be updated: the
-  answer carries a warning.
-
-### Security
-
-- **An agent's shell can no longer delete a handoff's work.** `refs/waylode/handoffs/*`
-  holds the only copy of uncommitted work shared with a handoff. It is now guarded like
-  `refs/gitpulse/*` and `refs/waylode/retired/*`, in the shell guard and in the branch and
-  tag actions, which guarded only the first.
-
-## [0.2.0-beta.2] - 2026-12-27
-
-### Upgrade
-
-- **The DevMap store moves one way from schema 29 to schema 48.** The reader
-  floor is 30, so a `devmap` CLI or `waylode-mcp` that reads only schema 29
-  (including the beta.1 builds) cannot read an index that beta.2 writes. After
-  updating the app, update a separately installed `devmap` CLI too. Run
-  **Settings → Agents → Connect your agent** again so agents start the
-  `waylode-mcp` that ships with this version.
-- **The task board moves one way to dc-store schema 12 and workbench schema 20**
-  (from 11 and 17). Older programs refuse it, so update Waylode, Manvi, `dcstore`
-  and DevCouncil together. Waylode keeps a backup beside the board.
-
-### Added
-
 - **Auto-merge from a pull request.** Off until a repository's
   `.gitpulse/pr-gate-policy.json` sets `"allow_auto_merge": true`. Enabling it then
   passes the same preflight, override and confirmation as a merge, and is pinned to
@@ -332,8 +232,13 @@ released version needs a heading of the form `## [x.y.z] - YYYY-MM-DD` (or
 - Work an agent amended or rebased on a runner can be brought back. It was refused.
 - **Runners panel.** Rename a runner, check all runners at once, pick a host from your
   ssh config, and see why a check failed and how many places have a session open. The
-  host key is optional when ssh already trusts the host: the key ssh verified is
-  pinned and shown before you confirm.
+  host key is optional when ssh already trusts the host: the key ssh verified is pinned
+  and shown before you confirm. A tab whose link drops offers **Reconnect** in the same
+  place, and opening a session that another tab shows moves it. A computer that lost its
+  link does not lock you out: starting, reconnecting or stopping a session there ends
+  the old connection. A stop that could not reach its host is tried again. Shared
+  connections and `RemoteCommand` from `~/.ssh/config` are off for runners, and a pinned
+  host key follows `HostKeyAlias`. Runners need the updated `waylode-ptyd`.
 - **Pull requests show up where you work.** Branch rows, worktrees, Work, code
   stacks, commits, Fleet and the header carry a chip with the pull request's
   number, toned by its checks. Resting on one shows a card with the title, state,
@@ -574,14 +479,12 @@ released version needs a heading of the form `## [x.y.z] - YYYY-MM-DD` (or
   them back. A backup stays until you remove it, and with it any password that was in
   a stash; the app shows the line that removes it. `git push --mirror` sends the
   backups to the remote as well.
-
 - **Task search: ways out of an empty result, counts in completions, and search for agents.**
   When the filters leave nothing on the board, it offers each filter taken out on its own
   with how many tasks that would show ("Remove `priority:high` · 4 tasks"). Value
   completions say how many loaded tasks hold each value. The agents' `waylode_list_tasks`
   tool takes `query` (every word, as a prefix, in a title or description) and `label` (one
   exact label).
-
 - **Homebrew cask.** Publishing a stable or beta release runs `publish-homebrew.yml`,
   which checks that the DMG and the app are notarized and then opens a pull request
   for `Casks/waylode.rb`. This repository is the tap. It replaces the package-manifest step of
@@ -594,7 +497,6 @@ released version needs a heading of the form `## [x.y.z] - YYYY-MM-DD` (or
 - **Review every file of a large pull request.** When a pull request's diff is over 512 KiB, or GitHub refuses to
   send it whole, the **Files** tab lists its files 100 at a time and loads the lines GitHub left out of that list
   per file, on demand. The files past the cut used to be missing.
-
 - **An interactive rebase can stop.** The rebase dialog has an **edit** step: the rebase
   stops at that commit so you can amend it, and Overview offers to continue, skip or
   abort. A conflict stops it too, where it used to undo the whole rebase. Git runs the
@@ -645,7 +547,6 @@ released version needs a heading of the form `## [x.y.z] - YYYY-MM-DD` (or
   Diagnostics → Log files opens the folder. [Logs](docs/LOGS.md).
 - **`waylode_stack_info` answers for an inert repository.** It is a Git read.
   The stacks file is not followed through a symlink.
-
 - **A prompt box under agent terminals, for dictation and proofreading.** Turn
   on **Settings → Appearance → Prompt box under agent terminals**, or **Prompt
   box** in an agent tab's options. A terminal's input line is not a text field,
@@ -658,21 +559,15 @@ released version needs a heading of the form `## [x.y.z] - YYYY-MM-DD` (or
   presses Return after the same 40 ms settle that `waylode_terminal_send` uses.
   Shift+Return adds a line, and Escape goes back to the terminal. The box has a
   fixed height, so typing never resizes the agent's screen. Off by default.
-
-- **Manvi over SSH lists Other changes and resumes with its history.** A
-  thread running on an SSH host now takes the same turn fingerprint a local
-  one does, read over ssh, so files a command, formatter or generator changed
-  on the host show as Other changes with their patches. Resuming a remote
-  thread reads the conversation's transcript from the host (the same locator
-  rule and 16 MiB bound as a local resume) instead of starting empty, and a
-  conversation saved for another directory there is refused, as it is locally.
-  The fingerprint, transcript and patch reads share one ssh spawn path with
-  the probe's options and confined environment. A patch is read only for a
-  file under the thread's repository (or its directory outside Git), now also
-  by the absolute path the agent's edit tools use; a path that leaves it,
-  directly or through a symbolic link to a directory, is refused
-  ([Manvi](docs/MANVI_CHAT.md)).
-
+- **Manvi over SSH lists Other changes and resumes with its history.** Files that a
+  command, formatter or generator changed on the host show as Other changes with their
+  patches. Resuming reads the conversation's transcript from the host, up to 16 MiB as
+  for a local one, and first ends an agent left running for it there. A conversation
+  saved for another directory is refused. A patch is read only for a file under the
+  thread's repository, or its directory outside Git; a path that leaves it is refused.
+  Stopping or quitting ends the agent on the host. Quitting waits at most 3 seconds for
+  the hosts, and when one cannot confirm it, the thread says the agent may still be
+  running there ([Manvi](docs/MANVI_CHAT.md)).
 - **Allowed automatically: repositories whose Git setup runs nothing.** A
   repository whose own Git files name no program to run (no hooks but samples,
   no `include`, no program-naming key, no submodule or embedded repository)
@@ -709,7 +604,6 @@ released version needs a heading of the form `## [x.y.z] - YYYY-MM-DD` (or
   and a kickoff with no desktop reports `no_desktop_on_host` instead of a
   queued spawn that can never happen. [Cloud, SSH and Remote Control
   sessions](docs/CLOUD_SESSIONS.md) says how to set a host up by hand.
-
 - **Several Claude accounts for remote runners.** Save each `claude setup-token`
   token under a name in the Runners panel (one Keychain item each); pick the
   account each approved host uses beside its "Use my Mac's Claude sign-in"
@@ -747,57 +641,45 @@ released version needs a heading of the form `## [x.y.z] - YYYY-MM-DD` (or
 - **The Agents window lists Manvi threads**, under the plane's rows and in its
   columns, counted in the headline, and following its filter and repository
   scope, with Open and End.
-- **Manvi audit pass.** Permission requests: no single-key Allow, a subagent's
-  request is always shown, withheld inputs are labelled, and a request closes
-  when its tool finishes or is cancelled; the "waiting for you" bar appears only
-  when the card is off screen. Per-thread drafts; queued messages survive a
-  refused send and return to the composer when the agent ends; threads can be
-  renamed, and removing one asks first. Turn footers and the Changes column no
-  longer count proposed edits or show zero counts, and turn totals are computed
-  in one pass. The host refuses SSH diffs of absolute paths, never shows a
-  tracked unchanged file as new, keeps oversized permission requests
-  answerable, and reserves a worktree and conversation while a thread starts.
-- **Manvi: the rest of the audit.** Windows paths match their worktree (edit
-  chips, the Changes column, file reloads); a thread is not marked seen under
-  an expanded terminal dock; drafts and queued messages survive a quit, and the
-  quit question names queued messages; a subagent's streamed output is kept
-  apart from the main agent's and its prose stays with its Task; one quiet
-  screen-reader announcement per state change; tool groups keep their key (and
-  their expanded state) when an answered request joins them.
+- **Drafts, queued messages and requests in Manvi.** Each thread keeps its own draft,
+  and drafts and queued messages survive a refused send and a quit; the quit question
+  names queued messages. Threads can be renamed, and removing one asks first. No single
+  key allows a request, a subagent's request is always shown, and withheld inputs are
+  labelled.
 - **Live pulse knows which agent is editing.** Explorer's Live pulse shows the
   Manvi threads working in the repository, badges and lists first the files they
   touched, and warns before discarding a file an agent is editing right now.
-- **Skills for landing work: `gitpulse:commit-and-merge`, `gitpulse:merge-prs`
-  and `gitpulse:wrap-up`.**
-  - `commit-and-merge` commits finished worktrees and merges the verified
-    branches into the default branch. It keeps every locked-in branch: locked
-    worktrees, branches a live agent holds, protected and `archive/**` names,
-    and the repository's own list in `git config gitpulse.lockedBranch`.
-    A locked-in branch may merge once it verifies, and is never deleted,
-    rewritten or committed into.
-  - `merge-prs` merges open pull requests with `gh`. Each merge is pinned to
-    the head commit that was checked, and none happens without the owner's yes
-    on the list.
-  - `wrap-up` lets running agents finish, fixes the critical bugs found,
-    reviews every branch with the strongest model, then merges, prunes stale
-    and regressed branches behind backup refs, and updates the task board.
-
-  A repository can store its gate, integration worktree and disk floor in
-  `gitpulse.*` git config, so no skill carries any one repository's names or
-  paths.
-
-- **The managed Antigravity plugin installs `gitpulse-merge-train`**, with its
-  `failset` helper, beside `gitpulse-commit-and-merge`, `gitpulse-merge-prs` and
-  `gitpulse-wrap-up`, so the landing skills' references to it resolve there too.
+- **Skills for landing work: `waylode:commit-and-merge`, `waylode:merge-prs` and
+  `waylode:wrap-up`.** The first commits finished worktrees and merges the verified
+  branches into the default branch. A locked-in branch may merge, and is never deleted,
+  rewritten or committed into: locked worktrees, branches a live agent holds, protected
+  and `archive/**` names, and the list in `git config gitpulse.lockedBranch`.
+  `merge-prs` merges open pull requests with `gh`, each pinned to the commit that was
+  checked, and only after your yes on the list. `wrap-up` lets running agents finish,
+  fixes critical bugs, reviews every branch, then merges, prunes stale branches behind
+  backup refs, and updates the task board. A repository can store its gate, integration
+  worktree and disk floor in `gitpulse.*` git config. The managed Antigravity plugin
+  installs them too, with `waylode-merge-train`.
 
 ### Changed
 
-- **`check:schema-parity` compares Manvi's DevMap schema mirror at Manvi's own pin.**
-  It asked Manvi for a contract package Manvi does not hold, so the row was always
-  red. It now compares Manvi's `contracts/devmap.mcp.schema.json` with the file at
-  the DevCouncil commit Manvi pins, byte for byte. The full check is red for this
-  row when no Manvi checkout is found; name one with `WAYLODE_MANVI_ROOT`, or use
-  `--source-only` to check without the companion programs.
+- **An answer goes to whoever asked, and only they or you can withdraw an ask.** An
+  answer used to be posted for everyone. Withdrawing also takes back copies nobody
+  has read yet, but not one that `wl a2a export` already put in a packet: that one still
+  arrives. The asking agent's withdrawal follows it in the next packet, and one you make
+  yourself stays in this clone. When several agents asked on one thread, it stays open
+  until each of them is answered or takes its ask back. If an answer could be stored for
+  only some of them, those still get it, and the note says that the rest are waiting.
+- **An ask or handoff made under a role is yours to take back.** Waylode now keeps the
+  id of the agent that wrote it, not the role it gave. One that an agent made under its
+  role before this update cannot be told from another agent's with that name, so the agent
+  is refused, with the reason. Withdraw or cancel it in the agent inbox.
+- **Building from source.** Development builds optimize dependencies: tests that lean on
+  SQLite, tree-sitter or gix run about 3× faster, and a cold build takes about 6 minutes
+  longer. Icons load one module each, so builds and component tests take less time.
+  `check:schema-parity` compares Manvi's DevMap schema file with the DevCouncil commit
+  Manvi pins; without a Manvi checkout it fails, unless `WAYLODE_MANVI_ROOT` names one
+  or you pass `--source-only`. The nightly benchmarks run again, with pinned data.
 - **Waylode asks before it checks finished tasks with Claude.** If you never chose a
   model for Manvi, a finished task now waits in Review until you answer. **Settings →
   Agents → Verify finished tasks automatically** turns the checks on or off. If you
@@ -819,8 +701,6 @@ released version needs a heading of the form `## [x.y.z] - YYYY-MM-DD` (or
   sampler rests, it now watches the build-lease folder instead of only looking
   every 2 seconds. It still looks by itself every 10 seconds while watching, and
   every 2 seconds where the folder cannot be watched.
-- **A letter you type appears sooner in terminals on Waylode's own engine.** The
-  answer to a key is drawn when it arrives instead of with the window's next frame.
 - A wave that was left running now waits for you to resume it. **Suggest next** shows
   it. **Resume** verifies every finished task again at its current commit before it is
   merged; **Stop** ends the wave and keeps the branches and worktrees.
@@ -838,9 +718,11 @@ released version needs a heading of the form `## [x.y.z] - YYYY-MM-DD` (or
   refused, and the panel says so before you click: which Git Waylode found, where, and
   what to do. This affects, for example, the Git that Ubuntu 22.04, 24.04 and 25.10 and
   Debian 12 and 13 come with.
-- **Restacking a pushed branch is refused.** The Stack view used to rewrite it without
-  a warning, which leaves the pull request on the old commits. The message has the
-  commands to do it by hand; the forced push that follows is yours to make.
+- **Restacking a pushed branch is refused**, and so is one where nobody can tell whether
+  it was pushed, for example when one of its remotes follows a single branch only. The
+  Stack view used to rewrite it without a warning, which leaves the pull request on the
+  old commits. The message has the commands to do it by hand; the forced push that
+  follows is yours to make.
 - **Restack asks first, with the whole plan:** every branch that moves, the ones that
   stay, commits that are not copied, and signatures and notes that are lost. Only what
   was shown is moved; if any of it has changed since, nothing more moves.
@@ -857,22 +739,11 @@ released version needs a heading of the form `## [x.y.z] - YYYY-MM-DD` (or
   other one, also when no parent is recorded. It shows the same plan and asks first.
 - **A restack by hand can be undone**, like one after a landing, also when Waylode was
   stopped in the middle. "Undo restack" is in the Worktrees panel, which names the
-  snapshot with the old commits.
-- **Landing several branches keeps a worktree that somebody works in by then.** It was
-  only looked at before the landing in the app, and only for agents through MCP.
-- **The DevMap store moves one way to schema 48.** Waylode now reads and expects
-  the DevMap at DevCouncil `0f40db7d`. A repository's index is rebuilt once. The
-  reader floor stays 30, so a build that reads schema 30 or later still reads the new
-  index (beta.1 does not), but an earlier `devmap` refuses to write it: update a
-  separately installed `devmap` with the app. Manvi moves to the version that expects the same DevMap.
+  snapshot with the old commits. A detached window only suggests restacks and shows
+  neither the result nor the undo.
 - The code map draws large graphs in far fewer strokes. When more than 12,000
   unselected links are in view (6,000 when zoomed far out), it draws an even
   sample of them. Links of a selected symbol are always all drawn.
-- **A detached window only suggests restacks**, also with automatic restacks on: it
-  shows neither the result nor the undo.
-- **Restacking is refused when nobody can tell whether the branch was pushed**, for
-  example when one of its remotes follows a single branch only. The message says how to
-  change that.
 - **`waylode_stack_restack` proposes a restack and changes nothing.** An agent gets the
   branches that would move, the ones that would stay and why, and what would be lost;
   the person runs it by pasting the proposal into "Restack onto…" in the Stack view.
@@ -890,86 +761,34 @@ released version needs a heading of the form `## [x.y.z] - YYYY-MM-DD` (or
   `extensions.relativeWorktrees`; it stays after the worktree is removed, and Git
   older than 2.48 then refuses to open the repository. The undo steps are in
   `docs/ZERO_COPY_AGENTIC_WORKTREES.md`.
-
-- **The release workflow compiles the two macOS architectures side by side.** The
-  macOS build was one job that compiled arm64 and then x86_64: 189m05s in the
-  6 December attempt at this release (run 47635513607), its longest job. It is
-  now three jobs. One builds the frontend once, two compile one architecture each against
-  that frontend, and one stitches the binaries and bundles the app without
-  compiling. In two trial runs of those jobs the compiles took 117 and 98 minutes,
-  then 89 and 95, so the macOS build takes about as long as its slower
-  architecture, plus the wait for a macOS runner at each of the three steps. The
-  app from the second trial (run 47702893706) has the same file list, binary sizes
-  and `Info.plist` as the app from that attempt, and both halves embed the same
-  frontend. No tag was released this way before this one.
-
-- **The release workflow runs its tests beside the platform builds, not in front
-  of them.** Pre-flight used to run every gate and the full test suites before any
-  build started: 86 minutes on 6 December (run 47635513607), followed by a
-  189-minute macOS build. Pre-flight is now only the tag identity, version and
-  changelog checks (9 seconds in that run). A new `tests` job runs the gates and
-  suites while the build jobs run. The build jobs hold no token and only
-  leave workflow artifacts. `prepare`, the first job that can write to the
-  release, waits for `tests`, and so does every later job, so a failing test
-  still stops the release before anything is uploaded. When the tests fail,
-  "Re-run failed jobs" re-runs them and the release jobs skipped behind them, and
-  those use the installers the first attempt built, which are now kept for 7 days
-  (was 1). That was checked on a stand-in workflow with the same job graph (run
-  47701378742). No tag was released this way before this one.
-
-- **Mobile app on Expo SDK 58, waylode-core on TypeScript 6.0.3.** `apps/mobile`
-  moves to Expo SDK 58 (with `expo-linking` as a direct dependency for
-  `expo-router` 58, and foreground approval notifications presented as on
-  Android), and `packages/waylode-core` moves to TypeScript 6.0.3. The mobile
-  app version, which is its over-the-air update runtime (`runtimeVersion` policy
-  `appVersion`), moves from 0.1.0 to 0.2.0 so an SDK 58 update is never offered to
-  an SDK 55 build; a mobile test now fails when the Expo SDK major changes
-  without a new, distinct runtime. A foreground approval alert now waits for its
-  Deny and Deny & Stop actions to be registered, for up to 3 seconds, before it
-  shows.
+- **The release workflow.** The tests run beside the platform builds, the two macOS
+  architectures compile side by side, and each platform has a time limit of its own. The
+  build jobs hold no token, and nothing is uploaded to the release before the tests have
+  passed. The workflow attaches the checksums and SBOMs itself; GitHub refused them
+  before.
+- **Mobile app on Expo SDK 58, waylode-core on TypeScript 6.0.3.** The mobile app's
+  version moves from 0.1.0 to 0.2.0, so an update for SDK 58 is never offered to an SDK
+  55 build. An approval alert in the foreground waits up to 3 seconds for its Deny and
+  Deny & Stop actions before it shows.
 - **A merge plan holds a pull request back for the ones it needs.** It waits for
   the one it is stacked on in git and for those its code depends on, which
   DevMap guesses. Only a person in the app can choose to ignore the guesses, and
   the plan then names what it ignores. An approval holds for exactly one plan,
   named by its whole hash.
-
-- **Panels stop redoing work on every keystroke and status poll.** The repository
-  store publishes on every commit-message keystroke and every ~6 s status poll,
-  and the interface store on every preference write. Effects that read one field
-  of either re-ran on each of those: GitHub reloaded its pull-request triage and
-  merge order and restarted its refresh timers, an open pull request reloaded and
-  reset its Files tab, the commit graph repainted and re-requested its rows, the
-  task board re-registered and re-fetched its catalog, and the terminal dock and
-  sessions re-ran their hosting effects. Each now reacts only to the fields it
-  uses. An open pull request still picks up new CI results: it reloads in place
-  when its row in the list changes.
-
-- **Icons load one module each.** Every file that used an icon imported the whole
-  `@lucide/svelte` package, so tests, the dev server and the build processed all
-  ~1,700 icon components. The shipped bundle is the same size; a build now
-  processes 1,809 modules instead of 5,970 (15.2 s to 13.0 s here), and component
-  tests run about twice as fast.
-
+- **Panels stop redoing work on every keystroke and status poll.** GitHub lists, an open
+  pull request, the commit graph, the task board and the terminal dock reloaded or
+  repainted each time; each now reacts only to what it shows. An open pull request still
+  picks up new CI results: it reloads in place when its row in the list changes.
 - **The Code and History views load in idle time after the first paint**, so the
   first switch to either does not wait for its code.
-
 - **Fewer git processes for reviews, rebases and conflicts.** Review landing checks
   attempt tips in process and then in one `rev-list`; the rebase preflight accepts
   listed commit ids without a `rev-parse` per step; and the conflict editor reads a
   file's sides in two `cat-file` batches instead of up to six processes. The ledger
   prepares its per-row statements once per connection.
-
-- **Desktop commands that wait on disk, a process or a dialog run on the blocking
-  pool.** The folder picker, open/reveal in the file manager, the repository-root
-  lookup, daemon status, the diagnostic log tail, the trusted-repository list and the
-  macOS permission checks ran on the async workers every other command shares;
-  an open folder dialog held one for as long as it was open.
-
-- **Development builds optimize dependencies (`opt-level = 1`).** Tests that lean on
-  SQLite, tree-sitter or gix run about 3× faster (the ledger tests 190 s to 61 s);
-  an edit still rebuilds the app crate unoptimized, in the same time. A cold
-  dependency build takes about 6 minutes longer, once per lockfile or toolchain
-  change.
+- **A slow disk, process or open dialog no longer holds up other commands.** The folder
+  picker, opening files in the file manager, daemon status, the log tail, the list of
+  trusted repositories and the macOS permission checks now wait on threads of their own.
 - **An approval names the commit you reviewed.** If the pull request has new
   commits since, Waylode asks you to look again.
 - **Pull request actions go to the repository on screen.** Where several remotes
@@ -1033,7 +852,6 @@ released version needs a heading of the form `## [x.y.z] - YYYY-MM-DD` (or
   absolute path, and create a marker file with `echo x> file` (it writes `x`)
   instead of `type nul > C:\...`. The gate's model of `cmd` is to be extended
   in DevCouncil issue #71 (https://github.com/bharathvbcr/DevCouncil/issues/71).
-
 - **The app's name is Waylode.** The window title, in-app text, README and
   docs use it. The binaries are `waylode`, `waylode-mcp`, `waylode-hook`,
   `waylode-ptyd` and `wayloded`, and the old `gitpulse*` names remain as
@@ -1047,30 +865,91 @@ released version needs a heading of the form `## [x.y.z] - YYYY-MM-DD` (or
   never proposes one, and `gitpulse_worktree_prune` skips its worktree even with
   `force`. Values match as `git for-each-ref` matches them, the same as the
   landing skills. A config GitPulse cannot read refuses the delete.
-
-- **The plugin manifests no longer say GitPulse "never writes git".** Its
-  worktree tools and landing skills do write; the description now says it never
-  runs `git push`, and that the skills that change the default branch or the
-  remote act only after you approve their plan.
-
-- **`gitpulse:merge-train` no longer names particular repositories or paths.**
-  It reads each repository's gate from its settings or its own instructions.
-  Logs and reports now go under `<git-common-dir>/gitpulse/`, which no
-  repository tracks. `failset` reports the two step-header runner formats as
-  `ci-local-steps` and `local-ci-js`.
-
-- **Plugin skills drop the repeated `gitpulse-` prefix.** Hosts already put the
-  plugin's name in front of its skills, so they showed as
-  `gitpulse:gitpulse-insights`. They are now `gitpulse:insights`,
-  `gitpulse:collisions`, `gitpulse:tasks`, `gitpulse:terminal`, `gitpulse:load`
-  and `gitpulse:merge-train` (`plugins/gitpulse/skills/<name>`). Antigravity runs
-  a plugin's skill as a bare `/<name>` with no plugin namespace, so the managed
-  Antigravity plugin keeps the prefixed names (`/gitpulse-insights`) and its
-  copies name each other that way; a GitPulse terminal launch tells each agent
-  the spelling its host uses.
+- **Plugin skills drop the repeated prefix.** They showed as
+  `gitpulse:gitpulse-insights` and are now `waylode:insights`, `waylode:collisions`,
+  `waylode:tasks`, `waylode:terminal`, `waylode:load` and `waylode:merge-train`.
+  Antigravity has no plugin namespace, so its copies keep a prefix
+  (`/waylode-insights`). `merge-train` reads each repository's gate from its settings or
+  its own instructions, and puts logs and reports under `<git-common-dir>/gitpulse/`.
+  The plugin description no longer says that it "never writes git": it never runs `git
+  push`, and the skills that change the default branch or the remote act only after you
+  approve their plan.
 
 ### Fixed
 
+- **A message from outside can no longer mark a local one as read.** A teammate message
+  kept the id its sender chose, and reading one whose id matched a local message showed
+  and acknowledged that message instead. It now has an id no local message can have.
+- **An automatic fetch no longer opens a password window.** With the terminal question
+  off, Git still started `core.askPass` or the system's `SSH_ASKPASS` program for a remote
+  that wanted a credential. The timer's fetch now fails with the reason instead. A fetch
+  you click can still ask. A `core.sshCommand` of your own keeps working, also one that sets
+  a variable first, such as `SSH_AUTH_SOCK=... ssh -i ...`.
+- **A handoff says when its base commit exists only here.** The offer now carries
+  `base_on_remote`, as this clone last fetched it. A result that names a commit this clone
+  does not have says to fetch the branch, and an unknown base no longer reads as a broken
+  check.
+- **A cloud session is told which `devmap` it has.** The session hook said that a
+  default install had no install stamp. It now names the release, and says that its
+  match to the repository's pin is unverified. An argument `scripts/cloud/setup.sh`
+  does not know no longer stops the session from starting, unless you pass `--strict`.
+- **A kickoff no longer gives a worker the claims of its last task.**
+  `waylode_kickoff_agent` without `claimed_files` or `claimed_symbols` kept everything
+  the name still held, even from another branch. It now keeps what another agent
+  transferred to it and what it holds for the same branch, and says in `warnings` when
+  others were dropped. An empty list now means none. Claims for a worker that has ended
+  are no longer bound to its old process, which dropped them before the next one started.
+- **A Claude Code agent keeps its identity after `/clear` and `--resume`.** A cleared
+  session, or a resumed one whose record no Waylode hook updated, was refused as an
+  impostor of itself: it could not register, read its inbox or send. It can now, and its
+  claims come with it. While its process runs, a kickoff does not replace those claims,
+  also when a hook recorded the session as ended by `/clear` or `/resume`: the refusal
+  names the session the agent has now, and how to free the name. An agent that took
+  another name meanwhile gets the first one back by registering under it, and answers to
+  both. A registration no longer shows an ended session as running unless its agent runs
+  it again, and a session whose end no hook could record does not cost the agent its name
+  while Claude Code's own session list shows what its process runs. A session that ended in
+  another way is over, even if its process runs on for others. Only the process that runs a
+  session now speaks for it, in whichever repository that is, and the session of another
+  running Claude Code process, or the process of a running peer that cannot share it, is
+  refused in a registration. A peer that gave no session id has no such protection: any agent can
+  still remove its record.
+- **Closing idle terminals no longer interrupts an agent.** A tab opened straight into an
+  agent looked idle in the middle of a turn, so `waylode_terminal_close` (for a session
+  the caller did not spawn) and `waylode_session_teardown` closed it without
+  `force_busy`. Both now leave it open and name the agent, or give the reason
+  `agent_at_work`. For Claude Code they go by its own session list, so a tab that waits
+  for a prompt can be closed, also after `/clear` or an interrupted turn, and of two tabs
+  with the same session each is judged for itself. In the first ten seconds of a turn the
+  list may not show it yet, so the tab is left open. An agent of another kind that was
+  interrupted, or never says it is idle, is left open.
+- **An agent that starts another in its own terminal still counts as at work.** When the
+  second one ended or finished, the terminal read as idle, so `waylode_terminal_send` with
+  `if_idle` could type into the first one's turn, and a close could end it. The terminal now
+  stays busy until the first agent reports the end of its turn. An agent that takes its
+  place, after an interruption or in the shell of one that was killed, counts from then on.
+- **A result that arrives after its handoff ran out is shown**, also when the handoff's
+  record has made room for newer ones.
+- **`waylode_insights` answers in time while the agent bus is busy.** Its `coordination`
+  section no longer waits past the snapshot's deadline. It also shows what a Claude Code
+  session is seen doing, and counts older handoffs under their task's job.
+- **An agent you started outside Waylode is recorded as ended when it ends.** The
+  `SessionEnd` hook read nothing in a terminal that is not Waylode's, so the end and its
+  reason reached the agent list only for sessions Waylode had opened.
+- **Claims that do not fit are refused.** Many agents with long lists of claims could write
+  a claims file larger than any reader takes, and every later claim, release and transfer
+  then failed. Such a write now fails with `bus_file_full`, and the file stays as it was.
+- **Long handoffs that have ended make room for new ones.** When the handoffs file is full,
+  a new offer drops the oldest ended ones, and never an open one. An offer or an update
+  that still does not fit is refused before anyone is told of it.
+  A dropped one goes on reading as ended, and its id cannot be used again while its offer
+  can still be on the bus.
+- **A long handoff can be accepted, declined and cancelled.** An offer with many files,
+  symbols or commands could be posted, but its answer did not fit in one message and was
+  refused, sometimes after the claims had moved. The answer now leaves out what does not
+  fit and says how much, and claims move only after it is posted. An accept that went
+  through is no longer reported as failed when the file-claims log cannot be updated: the
+  answer carries a warning.
 - **A check of a merge candidate no longer fails because another worktree is being added.**
   Git can stop at the other one's unfinished record. Waylode then tries again, a few times.
 - **Notifications no longer keep a processor core busy.** Where Waylode could not find
@@ -1107,16 +986,8 @@ released version needs a heading of the form `## [x.y.z] - YYYY-MM-DD` (or
 - **Pull requests across repositories.** The list shows only the pull requests of the
   selected view. When that view can't be loaded, the previous one no longer stays under
   its name.
-- **Drafts set to Manvi.** A new-thread draft set to Manvi no longer switches to another
-  agent when you reopen it while the app is running.
 - **Changing the Claude key.** It no longer marks a kept server on a local model for
   replacement.
-- **SSH threads on a Mac.** Resuming a conversation on a Mac you reach over SSH could be
-  refused because an agent that had already ended still counted as running.
-- **Saved restack records are checked.** Undo and "Keep as it is" use a restack record
-  only after checking its id, branch names and commit ids.
-- **Campaigns and races compare full commits.** A campaign or race compares against a
-  recorded base only when it is a full commit id.
 - **Stack sync returns to your branch.** Syncing a stack puts you back on the branch you
   were on, or tells you that it could not.
 - **When Manvi refuses.** If Manvi refuses a change to a pull request or a new issue,
@@ -1139,17 +1010,12 @@ released version needs a heading of the form `## [x.y.z] - YYYY-MM-DD` (or
   dependencies inside each repository's Git folder, where nothing uses them any more.
   **Insights → Storage → Inspect shared caches** lists the ones it finds with their size,
   and removes one only after you review and confirm it.
-- **A terminal with nothing on it says so.** A tab whose program is running but has
-  shown no text for four seconds now says that, with **Restart** for a shell, and the
-  app log records what the tab knew. A tab still waiting for the agent settings says so
-  too. If Waylode can't tell what a tab is running when you close it, the question says
-  why: still starting, no answer in time, or not connected.
-- **A terminal that never opened says so.** A new tab could be left with an empty half
-  of the dock: no title bar, no program and no word about it. After about four seconds
-  Waylode now says the terminal didn't open, offers **Try again** for a plain shell,
-  which opens it in the same place, and writes what it saw to the app log.
-- **A Manvi agent you stopped could be shown as failed.** If it ended while the
-  stop was still under way, its exit was not yet known to be yours.
+- **A terminal that shows nothing says so.** A tab whose program has shown no text for
+  four seconds says that, with **Restart** for a shell, and one still waiting for the
+  agent settings says so too. A terminal that did not open in that time says so, and
+  offers **Try again** for a plain shell. The app log records what Waylode saw. If it
+  can't tell what a tab is running when you close it, the question says why: still
+  starting, no answer in time, or not connected.
 - **`install.sh` no longer names a winget package that does not exist.** On Windows it
   points to `distribution/install.ps1` alone.
 - **Repeated characters no longer freeze the terminal.** With the terminal's screen
@@ -1175,33 +1041,13 @@ released version needs a heading of the form `## [x.y.z] - YYYY-MM-DD` (or
   such as "3+ cross-worktree collisions".
 - **The last line of a terminal could be missing.** On Linux, and perhaps on a Mac, what a program
   printed right before it exited was sometimes left out of the terminal and its saved output.
-- **A file claim could be lost after a crash, on Mac and Linux.** If a crash had cut off the last claim
-  on file, the next one was lost too when another repository's claims were being
-  compacted at that moment.
-- **The phone and the desktop speak the same protocol.** The phone's own types had
-  drifted from the desktop's, so an inbox snapshot failed, terminal output came
-  through empty and answered approvals stayed listed. Both now read one shared set
-  of event examples. Signed decisions are kept until the desktop settles them, lost
-  or reordered frames are noticed, and a dead link is replaced. Pairing a phone is
-  still not available.
-- **Runner connections end cleanly and can be taken over.** A runner tab whose link
-  drops says why and offers **Reconnect** in the same place. Opening a session that
-  another tab shows moves it. A computer that lost its link no longer locks you out
-  of a runner: starting, reconnecting or stopping a session there ends the old
-  connection, and refreshing the list never does. Runners need the updated
-  `waylode-ptyd` for this.
-- **Stopping a runner session holds.** The desktop app now retries a stop that could
-  not reach its host, and a session stopped while it is being sent never starts its
-  agent. One slow runner no longer holds up the list for the others.
+- **The phone and the desktop speak the same protocol.** Inbox snapshots failed,
+  terminal output came through empty and answered approvals stayed listed. Signed
+  decisions are kept until the desktop settles them, lost or reordered frames are
+  noticed, and a dead link is replaced. Pairing a phone is still not available.
 - **Reading a repository no longer waits up to 15 ms after git has finished** (macOS
   and Linux). When git closed its output a moment before it exited, Waylode could
   sleep out a full step before it noticed.
-- **Personal ssh settings no longer change runner connections.** Shared connections
-  and `RemoteCommand` from `~/.ssh/config` are turned off for them, and a pinned host
-  key follows `HostKeyAlias`.
-- **Manvi over ssh.** Resuming a conversation first ends an agent left running for it
-  on the host. "Reconnected" shows only once the host has answered, a turn cut off by
-  a drop is closed, and a changed host key is told apart from an unknown one.
 - **File names on an SSH host.** A changed file with a quote in its name could run a
   command on a host whose login shell is fish when you opened its diff. It cannot any
   more, and names with a quote, a backslash or a `!` open under fish and csh.
@@ -1219,8 +1065,6 @@ released version needs a heading of the form `## [x.y.z] - YYYY-MM-DD` (or
   Inline comments can't be submitted against a commit other than the one shown.
 - Submitting a code stack no longer takes a fork's pull request for your branch,
   and its preview says when pull requests couldn't be read.
-- Opening Manvi again no longer brings back a message that was already used, and
-  handing Manvi a message keeps an unsent draft.
 - Text between two `---` lines is no longer dropped from commit messages and
   conversations.
 - A review comment on a line holding a code fence can no longer run on into the
@@ -1248,10 +1092,6 @@ released version needs a heading of the form `## [x.y.z] - YYYY-MM-DD` (or
 - Opening a file with a very long line, such as a minified bundle, no longer freezes
   the code viewer. A line over 2,000 characters is drawn without colour, and
   ⌘-click (Ctrl-click) on it looks up the name under the pointer.
-- A server set up with the generated cloud-init file got neither your SSH key nor the
-  setup script, because the file's nesting was lost.
-- `scripts/cloud/bootstrap.sh` installed release `v0.1.0` by default, which does not
-  exist. It now follows the version of the tree it is in.
 - **Styles added at run time show in release builds.** Tauri added a nonce to the
   page's `style-src`, which made the webview ignore `'unsafe-inline'` and refuse
   a Mermaid diagram's stylesheet, a mod's CSS and inline styles in the HTML
@@ -1264,8 +1104,10 @@ released version needs a heading of the form `## [x.y.z] - YYYY-MM-DD` (or
 - One unreadable line in the old terminal session list no longer keeps every new session from being saved, and Waylode tells you when it can't open the list.
 - On Linux your own Git hooks no longer stop after you log out in a repository where Waylode's pre-push check is installed. For a check installed by an earlier build, Waylode brings them back when it starts; run `waylode-hook install-pre-push` once more to keep them through every logout. Where they can't be found any more, Waylode says so and how to set them again.
 - Settings no longer offers to apply an update in place, except on the headless Linux suite; everywhere else it links to the release page.
-- Landing several branches at once with their worktrees removed keeps a worktree that is not on the branch that landed.
-- A branch that may not be deleted now also keeps its worktree when a race is cleaned up and when setting up a new worktree fails, instead of losing the worktree and keeping the branch.
+- Clearing up after a landing keeps a worktree that is not on the branch that landed or
+  that somebody works in by then, and a branch, with its worktree, that got a new commit
+  since. A branch that may not be deleted keeps its worktree too, also when a race is
+  cleaned up or setting up a new worktree fails.
 - A folder opened while Waylode had no window yet is no longer forgotten: the window that comes up opens it.
 - The code index and the task boards no longer drop their own locks while they are in use. Another program writing at that moment could damage the index or lose a saved task. Search no longer enters a folder called `.devmap`, not even a tracked one; the index already left it out.
 - Waylode no longer opens database files (`.sqlite`, `.sqlite3`, `.db` and their `-wal`, `-shm` and `-journal` files) in a repository to count lines, show, compare or scan them. Closing such a file dropped the locks of a database Waylode was using itself, so a task saved at that moment could be lost. The changes list, turn checkpoints and the secret scan say which files were left out; a staged or pushed database is still scanned from Git's copy.
@@ -1281,61 +1123,40 @@ released version needs a heading of the form `## [x.y.z] - YYYY-MM-DD` (or
   asks you to update. The collision radar and the launch check say when they did
   not check symbols because a code map could not be read. `waylode-worktree
   radar --fail-on-incomplete` counts that as incomplete.
-- **The pull request preflight says what its impact counts leave out.** The report
-  agents get from `waylode_pr_preflight` gave its code map counts as if they were
-  whole. Its reason now names changed files the map does not know or has no use
-  recorded for, and says when the search stopped early or the map was built from
-  files that differ from the pull request's. In a change of more than 16 files, a
-  group of files the map does not know no longer discards the counts for the rest.
-  Changed files with non-ASCII names are now found in the map.
+- **The pull request preflight says what its impact counts leave out.**
+  `waylode_pr_preflight` names changed files the code map does not know or has no use
+  recorded for, and says when the search stopped early or the map was built from other
+  files than the pull request's. Changed files with non-ASCII names are found in the
+  map.
 - **An agent's call path limited to strong links is a whole path or none.**
   `devmap_trace` with `min_rung` could return a path with its weak links missing,
   as if it were complete. It now looks for a path made only of links that strong.
   When there is none, it says whether weaker links connect the two, or that it
   could not tell.
 - Asking whether the history database can be written no longer opens it: closing that file dropped the locks of a connection that was in use.
-- **`waylode_merge_conflicts` answers in repositories with many lanes.** With 128
-  lanes of this repository it spent its 25 seconds on five merges, finished none,
-  and reported all 1,024 pairs it looked at as `unknown`. Each pair cost a whole
-  `git merge-tree`, which was stopped after five seconds. Trees are now compared in
-  the app, and Git is asked once about each file two lanes changed differently,
-  however many pairs share it. A pair that takes more than that, such as one where
-  a file may have been renamed, is still merged whole by Git. What was worked out is kept in memory, so a call that runs out of
-  time leaves less for the next. The default cap rises from 1,024 to 8,128 pairs,
-  every pair of 128 checkouts. `items` lists only the pairs that conflict or are
-  `unknown`; the ones that merge are counted in `clean`. `not_tried` counts the
-  pairs the time ran out for, and fetched pull requests are listed newest first, without those the default
-  branch already contains. Comparing trees needs Git 2.45; with an older one every
-  pair is still merged whole.
-
-- Clearing up after a landing no longer deletes a branch, or its worktree, that got a new commit since. A commit made while the branch is being deleted is kept and named.
-- **A resolved conflict no longer lands past the repository's commit hooks.** The
-  landing queue already refuses to write a merge commit where a commit hook is set
-  up, because it would not run. A conflict resolved from a proposal skipped that
-  check. It is refused in the same way now, and the proposal stays.
-
-- **The work of lanes that lose a best-of-N race is kept.** Promoting a winner or
-  cancelling a race removed the other lanes with their commits and uncommitted files.
-  Waylode now saves both first, under
+- **`waylode_merge_conflicts` answers in repositories with many lanes.** With 128 lanes
+  it ran out of its 25 seconds and reported every pair as `unknown`. Trees are now
+  compared in the app, and Git merges whole only the pairs that need it, such as one
+  where a file may have been renamed. A call that runs out of time leaves less for the
+  next. The default cap rises from 1,024 to 8,128 pairs, every pair of 128 checkouts.
+  `items` lists only the pairs that conflict or are `unknown`; `clean` counts the ones
+  that merge, and `not_tried` the ones the time ran out for. Fetched pull requests are
+  listed newest first, without those the default branch already contains. Comparing
+  trees needs Git 2.45; with an older one every pair is still merged whole.
+- **The work of lanes that lose a best-of-N race is kept.** Before Waylode removes the
+  other lanes, it saves their commits and uncommitted files under
   `refs/waylode/retired/<race>/<candidate>/<n>-<kind>` in the same repository, and shows
-  the `git branch` command that brings them back. A staged version that differs from the
-  file on disk is saved beside it. Waylode waits up to 10 seconds for the lane's agent,
-  the programs it finds below it when it stops the agent and its own check of what the
-  agent changed, looks once more right
-  before it removes anything, and saves what was added in between. A program that
-  detached itself earlier is only noticed while its working directory is in the lane. A
-  lane that cannot be saved stays, with the reason: a program that is still running, a
-  file that looks like a secret, more than 2,048 changed files, more than 256 MiB of them, a
-  repository or submodule inside the lane, a merge, rebase or bisect under way, or a Git
-  hook or policy that refuses the ref. Commits made in the winner's lane after it landed
-  are saved the same way. Cancelling asks first and names how many
-  lanes have uncommitted files. Files that Git ignores and commits an agent threw
-  away itself are not saved. The refs are never pushed or cleaned up by Waylode.
-
-- **A best-of-N lane that could not be checked no longer looks clean.** When Git could not
-  read a lane's status, the comparison table showed no uncommitted files. It now says that
-  they could not be checked, and promoting such a lane stops before anything is merged.
-
+  the `git branch` command that brings them back. It waits up to 10 seconds for the
+  lane's agent and the programs below it, and saves what was added in between. A program
+  that detached itself earlier is only noticed while its working directory is in the
+  lane. A lane that cannot be saved stays, with the reason: a program that is still
+  running, a file that looks like a secret, more than 2,048 changed files or 256 MiB of
+  them, a repository or submodule inside the lane, a merge, rebase or bisect under way,
+  or a Git hook or policy that refuses the ref. Commits made in the winner's lane after
+  it landed are saved the same way. Cancelling asks first and names how many lanes have
+  uncommitted files. Files that Git ignores and commits an agent threw away itself are
+  not saved. Waylode never pushes or cleans up the refs. Promoting a lane whose status
+  Git could not read stops before anything is merged.
 - **A merge no longer deletes commits that only a submodule holds.** After a merge the
   worktree was removed by force, and with it the repositories of its submodules. A commit
   made in one of them and not pushed was lost, while the target branch pointed at it. Such
@@ -1343,24 +1164,20 @@ released version needs a heading of the form `## [x.y.z] - YYYY-MM-DD` (or
   forced also refuses when a repository inside the worktree was committed without being set
   up as a submodule, and discarding a task run or a worktree with changed files says that commits in submodules
   go with it.
-
 - **Removing a worktree sees changes that `git status` hides.** Changed files marked
   assume-unchanged or skip-worktree, and submodule changes that a setting hides, now keep a
   worktree unless its removal is forced. A file that a program writes while it is stopped
   after a merge keeps the worktree too. Sparse checkouts are removed as before.
-
 - **A removal that is cut short no longer costs a worktree's files.** Waylode moves a
   worktree aside before it deletes it. If the app ended in between, a later cleanup could
   delete those files although the worktree was still in Git's list, and pruning stale
   worktrees could delete what Git knew about it. It is now put back when the repository
   is next opened, or kept, with the reason in the log and at the next removal or prune.
   Nothing is pruned until it is back.
-
 - **Removing a worktree asks Git first.** Whether a worktree has uncommitted files was
   answered from a faster check inside Waylode, which could miss an untracked file after
   an ignore rule in an included Git configuration file had changed, and the file was
   then deleted with the worktree. Git itself is asked now, right before the removal.
-
 - A mod's CSS can no longer restyle the places where you allow or approve
   something: Manvi's and agents' requests, the terminal's permission
   acknowledgement, merge reviews and the merge plan approval.
@@ -1376,14 +1193,6 @@ released version needs a heading of the form `## [x.y.z] - YYYY-MM-DD` (or
 - The file tree of another worktree (the terminal dock's, or a moved Explorer)
   creates, renames and deletes files in that worktree, and opens nothing from it
   in the repository in front.
-- The nightly benchmark's `ledger_burst` check no longer fails at random. When the
-  30 ms grouping wait was removed and the benchmark switched to appends that wait
-  for their commit, the check was set to 75% fewer database commits, which left
-  almost no margin: a commit groups only the appends already waiting, and on
-  unchanged code the median cut ran from 74% to 81% and crossed the line on macOS.
-  The check now asks for at least three appends per commit in the best of its
-  rounds and two and a half at the median, so it still fails if grouping stops or
-  weakens in most rounds.
 - A right-click in a terminal names the file under the pointer also after new
   output, and an open tab menu no longer closes by itself.
 - A menu closes, or does not open, when Tasks, Agents or Fleet comes up over the page
@@ -1392,119 +1201,33 @@ released version needs a heading of the form `## [x.y.z] - YYYY-MM-DD` (or
 - A bash, zsh or fish prompt stands there once after a pane changes its width, also with
   a text of several lines typed or pasted, on both terminal engines. Shell integration
   must be on.
-- **A handoff no longer blocks its own launch.** After a claim was transferred to the
-  agent being kicked off, `waylode_kickoff_agent` refused the launch because of that
-  same claim, held as `run:<agent>`. The target's own claim no longer counts; any
-  other agent's claim still holds the launch.
-
-- **`waylode_merge_queue_plan` obeys the insights switch.** It belonged to no MCP tool
-  family, so nothing in `tools.json` could turn it off. Turning `insights` off now
-  turns it off too.
-
 - **Task search is one state, and it finds what descriptions say.** The Filters bar's
-  priority, type, owner, label, severity, due and repository selects now read and write
-  the search, like the status select already did: a typed `priority:high` and the select
-  can no longer disagree, each choice shows as a removable chip, and quick filters move
-  their select. Saved views from before keep their choices, brought in as filters. The
-  board asks the store's full-text index for up to three of the search's words, one
-  request each, so a task whose description holds two of the words is a full match, not
-  a partial one. A new word no longer re-reads the whole board from its first page: the
-  tasks already loaded stay, and only the new word is asked for. `-ci` no longer drops
-  "Specific" (an exclusion matches whole words and their forms); `owner:pat` finds "Pat
-  Lee"; label and severity filters ignore case and accents. The archive no longer sends
-  stopwords to the store, which made "crash in the login" demand words starting "in" and
-  "the", and it finds "dependency" for "dependencies".
-
-- **The nightly benchmark workflow's four reasons for never passing since
-  14 November are fixed.**
-  - macOS jobs failed with `mapfile: command not found`: macOS runs bash 3.2.
-    The bench list is now read with a loop bash 3.2 runs, and a contract test
-    keeps bash-4-only constructs out of the workflow.
-  - `terminal_pty` and `idle_wakeups` failed on every run: the benchmark
-    harness scrubs `WAYLODE_PTYD` before `main`, so the exported daemon path
-    never reached them. They now use the daemon Cargo builds for them.
-  - Linux ran out of time: each benchmark was linked in its own `cargo bench`
-    call (55 of 67 minutes), after a separate 28-minute build of the PTY
-    helper that the benchmarks never used. All benchmarks are now built in
-    one call before any run, and the limit allows for the cold build.
-  - Building them in parallel then ran the runner out of memory (a 10 GB
-    library compile beside two more), so the job lost its runner. Cargo now
-    runs two jobs at a time.
-
-  - `watcher` stopped at its first check: it still expected 8 planned
-    watches on a `.git` folder after linked-worktree folders became watched
-    too (3 more in its fixture). It now expects 11, and its later checks run.
-  - `real_repo_commit_graph` measured this repository at whatever commit was
-    checked out. In CI that was a one-commit shallow clone, so its GitPulse
-    rows walked 1 commit instead of 5,000, and on a full clone every new
-    commit would have changed its counts. It now fetches a pinned commit
-    (the one its baselines were taken at) the way it already fetches its
-    pinned 100k-commit repository, and stops if fewer than 5,000 commits come
-    back.
-
-  macOS, which only compares counters, builds without LTO: its fully
-  optimised build of the PTY helper alone took 71-80 minutes there. Linux
-  still measures the shipped release profile.
-
+  selects and the search box now read and write the same search, so a typed
+  `priority:high` and the select can't disagree. Each choice shows as a removable chip,
+  and saved views keep their choices. A task whose description holds the words is a full
+  match; the store's index is asked for up to three of them. A new word keeps the tasks
+  already loaded. An exclusion matches whole words and their forms (`-ci` no longer
+  drops "Specific"), `owner:pat` finds "Pat Lee", and label and severity filters ignore
+  case and accents. The archive no longer searches for words like "in" and "the", and
+  finds "dependency" for "dependencies".
 - **A release tag named `undefined` no longer counts as the release of every
   untagged commit** in the DORA lead-time report.
-
 - **A file whose lines could not be counted no longer looks unchanged.** An
   untracked file past the per-refresh line-count budget, unreadable or too large is
   reported at 0 lines with a reason. The file tree hid such a row's counts, and the
   live dashboard and the sidebar totals ignored the reason. All of them now show the
   count amber with a `~` and say why on hover; a total that includes such a file is
   marked as a lower bound.
-
 - **Typing a custom editor command in Settings is no longer overwritten** by the
   saved one while you type, and **an armed Firebase deploy is no longer disarmed**
   by unrelated activity in the window.
-
-- **The land queue no longer leaves out tests of code that is new on the target.** The
-  tests for a landing were picked from the code map of the checkout, which may not be
-  the commit being landed on: a caller added on the target was missed without a word.
-  The map is now used only while its content is that commit's. Otherwise the full suite
-  runs, and its scope says which file differs. This is checked again for every new base
-  in a queue.
-
-- **A lane that skips checks can no longer land content that just failed one.** In a
-  split batch, a lane that opted out of verification could publish the very tree
-  another lane's check had rejected. It now fails, and the message says so.
-
-- **A split batch lands its halves in order.** A failed batch is split and both
-  halves are checked at once. Whichever half passed first was published first, so a
-  later lane could land ahead of an earlier one that it is incompatible with, and the
-  earlier one was rejected. The later half is now published only when every lane of
-  the earlier half has its result, and is checked again if the branch moved. With one
-  bad lane this can take up to 3 checks per halving instead of 2. The order is that
-  of the batch, which the code map may already have rearranged, and a lane that
-  conflicts with another one in its batch is still retried after both halves.
-
-- **A crash while landing a batch no longer leaves submitters waiting forever.** A
-  check that panics counts as a failed check. If the landing worker panics, lanes
-  whose result was already known get that result, the others get an error, and the
-  branch keeps accepting landings.
-
-- **The release workflow can attach its checksums and SBOMs.** The step that adds
-  `SHA256SUMS.txt` and the two SBOMs to the draft sent each file to GitHub's upload
-  host with `gh api --input -`. `gh` sends a piped body without a `Content-Length`,
-  and the upload host answers `400 Bad Content-Length`, so the 6 December
-  attempt at this release built and uploaded all ten installers and then failed at this step on every
-  attempt (run 47635513607). The three files were attached outside the workflow.
-  The step now sends each body from a temporary file, as the installer upload
-  already did. A GitHub call that fails after its status line is printed now
-  reports that status: the 400 was reported as "incomplete response" and retried
-  three times. A 408 request timeout is still retried, like a 5xx.
-
-- **The release workflow's macOS leg has its own limit, sized for a cold universal
-  build.** The build matrix shared one 90-minute limit, and the macOS leg of
-  the first attempt at this release was cancelled at it. A cold universal build at
-  the release profile's single codegen unit later measured 139 minutes (two passes of 73 and 63 minutes
-  on a 7 GiB runner). Each matrix leg
-  now sets `limit`: macOS 240, the others 90. Pre-flight, which took 100 of its
-  120 minutes in that release run, now has 180. The macOS installers of that attempt
-  were built outside the workflow because of the old limit.
-
+- **Landing several branches checks each result.** The tests are picked from the code
+  map only when the map matches the commit landed on; otherwise the full suite runs, and
+  its scope says which file differs. When a batch fails, its halves are checked at once
+  and published in the batch's order, which can take up to 3 checks per halving. A lane
+  that skips checks cannot land content that just failed one. A check that crashes
+  counts as failed, and every waiting lane gets an answer. A conflict resolved from a
+  proposal is refused where a commit hook is set up, and the proposal stays.
 - **Landing, worktrees, stash, undo and checkpoint restore work with Manvi installed.**
   Manvi's command policy refused git commands that Waylode runs itself. Waylode now
   marks the commands it built, and Manvi accepts a closed list of them. The MCP tools
@@ -1515,7 +1238,6 @@ released version needs a heading of the form `## [x.y.z] - YYYY-MM-DD` (or
   ships with this version: with another one, Waylode refuses and says why. Some
   actions are still refused, such as creating a branch from a stash; the release
   notes list them under "Known limits in beta 2".
-
 - **Undoing an operation from a snapshot no longer stops halfway.** Waylode checks
   everything and asks Manvi about every step before the first change, and takes back
   what it did if a later step fails. Each branch or tag that goes back or is deleted
@@ -1523,28 +1245,17 @@ released version needs a heading of the form `## [x.y.z] - YYYY-MM-DD` (or
   where they are, and so do branches another worktree has checked out. Over MCP,
   Waylode refuses to undo a whole operation, also when Manvi is not installed: a person
   does that in the app. Listing the snapshots and restoring a checkpoint work.
-
 - **A merged lane is no longer removed by force over MCP.** Git itself keeps the
   worktree if there is anything unsaved or a submodule in it. The merge still counts,
   and the answer says why the worktree stayed.
-
 - **A new worktree is refused where it does not belong.** That is inside a git
   directory, inside a checkout's agent settings other than directly in
   `.claude/worktrees/`, at a link, or at a path with a `.` or `..` part. In a bare
   repository, worktrees beside git's own files work as before.
-- **Refreshing a stack whose branches have not moved is fast again.** Reading the
-  branch list in-process skipped the ref cache, so every refresh counted each
-  branch's commits ahead and behind again. The list is kept again until a
-  branch, the remote branches, `HEAD` or the config change: refreshing 20
-  stacked branches takes about 2 ms instead of 19 ms when nothing moved, and
-  about 16 ms instead of 33 ms when only a tag did. A branch whose commit cannot be read
-  for a moment, or a remote branch that points at a tag, is now listed by git
-  instead of being left out or shown with the tagged commit's details.
-- **Stopping or quitting ends a Manvi agent on an SSH host.** Quitting waits at
-  most 3 seconds for the hosts. When one cannot confirm it, the thread says the
-  agent may still be running there.
-- **Allow answers only the request on the card.** The card shows the newest
-  request. One that Waylode could not read cannot be answered.
+- **Refreshing a stack whose branches have not moved is fast again**: about 2 ms instead
+  of 19 ms for 20 stacked branches. A branch whose commit cannot be read for a moment,
+  or a remote branch that points at a tag, is now listed by git instead of being left
+  out or shown with the tagged commit's details.
 - **Changes that a pull or merge set aside stay in sight.** When it is stopped or
   fails, Waylode puts them on the stash list and says so. While a merge or rebase
   is still under way they stay with it, and the message says where. A worktree
@@ -1559,12 +1270,12 @@ released version needs a heading of the form `## [x.y.z] - YYYY-MM-DD` (or
   `git worktree prune` only for one that is really gone.
 - **The Antigravity plugin says when `waylode-mcp` or `waylode-hook` is missing**
   and how to set it up again.
-- **The Manvi approval card shows the whole request.** Every other field of a command or
-  an edit, the files and changes of a Codex file change, a path the agent was held back
-  from, and the raw request when nothing can be drawn. Every line of a change that is not
-  drawn is counted, an added or removed line break at the end is named, and a text longer
-  than ten lines says how many it has. The boxes scroll with the keyboard. A request that asks for more access
-  says so in words.
+- **The Manvi approval card shows the whole request.** That includes every field of a
+  command or an edit, the files and changes of a Codex file change, a path the agent was
+  held back from, and the raw request when nothing can be drawn. Lines of a change that
+  are not drawn are counted, and a text longer than ten lines says how many it has. A
+  request for more access says so in words. One that Waylode could not read cannot be
+  answered.
 - **Characters nobody can see are written out.** Agent requests, the approval card and diff
   lines in Manvi show characters that can't be seen or that change how text reads, and say
   so in one line. What is sent to the agent does not change.
@@ -1572,22 +1283,15 @@ released version needs a heading of the form `## [x.y.z] - YYYY-MM-DD` (or
   turn checkpoints recognize a credential in UTF-16 text, in either byte order.
 - **A Contained Claude Code session keeps the `deny` and `ask` rules it is started with.**
   They hold beside Waylode's own rules.
-- **The Agents inbox counts only live peers as live.** The "Live peers" strip,
-  the **Peers** button and the **Inbox** tab badge counted every session the
-  registry held (239 on a busy repository, 26 of them live). The app's inbox
-  and peers reads now apply the same default listing as `waylode_agent_peers`
-  (exited, dormant and resumable-but-idle-over-a-day sessions are left out and
-  counted; **Show them** in the Peers panel lists every peer, so an exited one
-  that still holds claims can be named), the strip shows chips for live peers only, with a "N not live" count that opens
-  the panel, and the panel lists live peers first, then the rest. Thread
-  selection, "Select visible" (now a select-all box that shows a partial
-  selection), checklist steps and "Transfer claims with handoff" are checkboxes
+- **The Agents inbox counts only live peers as live.** The strip, the **Peers** button
+  and the **Inbox** badge counted every session on record. Exited, dormant and
+  resumable-but-idle-over-a-day sessions are now left out and counted as "N not live";
+  **Show them** in the Peers panel lists every peer, live ones first, so an exited one
+  that still holds claims can be named. Selections and checklist steps are checkboxes
   instead of switches.
-- **Old dead peers are pruned again.** A peer write probes at most 32 old
-  records, and always the same first 32 in id order. Resumable sessions, which a
-  saved transcript always keeps, filled that budget, so provably dead records
-  sorted after them were never removed. The probe window now rotates with each
-  write, so every old record is checked within a few writes.
+- **Old dead peers are pruned again.** Resumable sessions filled the 32 records a write
+  looks at, so dead ones after them were never removed. Every old record is now checked
+  within a few writes.
 - **`REPOSITORY_DIRECTORY_IS_SHARED` no longer refuses every directory under a
   `umask 002` home on Linux** (the headless source build; no Linux build is
   published). A group-write bit counts as private when the group is one only
@@ -1603,28 +1307,22 @@ released version needs a heading of the form `## [x.y.z] - YYYY-MM-DD` (or
 - **Linux: a live agent no longer reads as gone, and loses its lane claim, after
   the system clock is stepped.** Peers and claims record the process's creation
   identity beside its start stamp.
-
-- File claims are no longer lost when several hooks compact or repair the claim
-  store at once. A compaction recognised the file it had read by its device and
-  inode number, and once that file was replaced the number could be reused by a
-  newer one; the stale compaction then took the newer file for its own and
-  renamed its older rows over it, dropping every claim appended in between,
-  each of them having been reported as written. A compaction now keeps the file
-  it read open until it is done, so the number cannot be reused meanwhile.
-- **Linux bundling of a beta.** A beta's version (`X.Y.Z-beta.N`) is not a legal
-  RPM version, and Tauri takes the rpm's version straight from the app version, so
-  bundling failed at the `.rpm` (`invalid version "0.2.0-beta.1": contains invalid
-  character`) on the release's Linux legs and CI's ARM Bundle job. A beta's Linux
-  legs now bundle the `.deb` and the AppImage only, and the release manifest expects
-  ten installers for a beta; a stable release still ships both rpms (twelve).
-- **A folder named Manvi or DevCouncil is no longer taken for its checkout.**
-  The tool-install search took the first parent directory with the tool's name,
-  so Manvi's own data folder (`%LOCALAPPDATA%\Manvi`, beside Waylode's) read as
-  a checkout and the install reported a missing `go.mod` instead of "no Manvi
-  checkout found". A directory now counts only if it has the tool's layout.
+- **File claims are no longer lost** when several hooks compact or repair the claim
+  store at once, or, on Mac and Linux, when a crash had cut off the last claim on file
+  while another repository's claims were being compacted.
+- **A beta for Linux has no `.rpm`.** A beta's version (`X.Y.Z-beta.N`) is not a legal
+  RPM version, and bundling failed on it. A beta now ships the `.deb` and the AppImage
+  only; a stable release has the rpms too.
+- **A folder named Manvi or DevCouncil is no longer taken for its checkout.** The tool
+  install took the first parent folder with the tool's name, such as Manvi's own data
+  folder. A folder now counts only if it has the tool's layout.
 
 ### Security
 
+- **An agent's shell can no longer delete a handoff's work.** `refs/waylode/handoffs/*`
+  holds the only copy of uncommitted work shared with a handoff. It is now guarded like
+  `refs/gitpulse/*` and `refs/waylode/retired/*`, in the shell guard and in the branch and
+  tag actions, which guarded only the first.
 - **Campaigns and restacks are recorded where agents can't write them.** The records say
   which commit may land and where an undo moves a branch, and were kept in the
   repository's `.git/gitpulse` folder. New ones are in Waylode's own state folder, and
@@ -1649,7 +1347,6 @@ released version needs a heading of the form `## [x.y.z] - YYYY-MM-DD` (or
   --secret-scan` makes Git refuse a commit, commit message or push that holds a
   credential, also when you or an agent run Git in a shell. Your own hooks still
   run, and `waylode-hook uninstall-pre-push` ends it.
-
 - **A managed isolation floor no longer reads as absent when it cannot be reached.**
   A dangling symbolic link or an unreadable directory counted as "no floor", so
   sessions started without it. They are refused now.
@@ -1662,7 +1359,6 @@ released version needs a heading of the form `## [x.y.z] - YYYY-MM-DD` (or
   part of the name. Protected branches and protected files are now read the same way.
   This also holds for a path with a substitution in it, such as
   `(echo '{}' > $(pwd)/.claude/settings.json)`.
-
 - **Agents' commands and protected files.** Waylode's command guard also refuses
   a copy or move into a folder where it would create a protected hook, check,
   grant or settings file. In `.waylode`, `.gitpulse`, `.devcouncil` and `.claude`, in Git's
@@ -1670,7 +1366,6 @@ released version needs a heading of the form `## [x.y.z] - YYYY-MM-DD` (or
   with `*`, `?` or `[` that could name a protected file. Other files in these
   folders are written as before. A command whose copies and moves bring more
   than 1024 files into folders is refused.
-
 - **Manvi threads on this computer follow the isolation level.** Under Container,
   Claude Code and Codex threads are refused; under Contained they use their own
   sandbox. A custom ACP agent runs in Waylode's
@@ -1721,10 +1416,8 @@ released version needs a heading of the form `## [x.y.z] - YYYY-MM-DD` (or
   rest of it.
 - **Unpacking a workspace checks both ends of a `.git` file** and refuses a checkout that
   its repository does not know.
-- **The mobile OSV exception is removed.** `apps/mobile/osv-scanner.toml` and the
-  bun patch for `decode-uri-component` are gone: Expo SDK 58's `expo-router`
-  dropped `query-string`, so `decode-uri-component` no longer resolves in
-  `apps/mobile/bun.lock` and the two ignores had nothing left to cover. The
+- **The mobile OSV exception is removed.** Expo SDK 58 no longer brings in
+  `decode-uri-component`, so its patch and `apps/mobile/osv-scanner.toml` are gone. The
   Rust-side exceptions stay in `src-tauri/osv-scanner.toml` and
   `crates/waylode-worktree/osv-scanner.toml`.
 - **The secret scan in Git's hooks** lets a commit or push go on only when the
