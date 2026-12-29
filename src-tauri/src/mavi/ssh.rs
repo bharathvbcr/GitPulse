@@ -6,8 +6,10 @@
 //! The agent's NDJSON channel is plain stdio, so SSH needs no daemon, port or
 //! token: `ssh HOST -- 'cd DIR && exec claude …'` *is* the transport. The
 //! system binary is used on purpose. It reads the person's `~/.ssh/config`
-//! (aliases, users, ports, jump hosts, `ControlMaster`), their agent and their
-//! `known_hosts`, and GitPulse does not keep a second copy of any of them.
+//! (aliases, users, ports, jump hosts), their agent and their `known_hosts`, and
+//! GitPulse does not keep a second copy of any of them. A connection they share
+//! through `ControlMaster` is not joined: Waylode shares its own, which signing
+//! in under Runners opens for a host that asks for a password or a second factor.
 //!
 //! **Safety.**
 //! - `BatchMode=yes`: ssh never prompts. A password or passphrase prompt would
@@ -1209,11 +1211,7 @@ pub(crate) fn classify_probe(
             );
         }
         if err.contains("permission denied") || err.contains("too many authentication failures") {
-            return (
-                MaviProbeKind::AuthFailed,
-                "ssh could not sign in without a prompt. Add your key to ssh-agent or ~/.ssh/config.".into(),
-                None,
-            );
+            return (MaviProbeKind::AuthFailed, SIGNIN_REFUSED.into(), None);
         }
         if [
             "could not resolve",
@@ -1282,6 +1280,10 @@ pub(crate) fn classify_probe(
         .map(str::to_owned);
     (MaviProbeKind::Ok, "Ready.".into(), root)
 }
+
+/// What to do about a host that lets nobody in without a prompt. A runner is
+/// named by an ssh config alias, so `user@host` cannot be saved as one.
+const SIGNIN_REFUSED: &str = "ssh could not sign in without a prompt. Add your key to ssh-agent or ~/.ssh/config. If the host asks for a password or a second factor, save it under Runners by its alias in ~/.ssh/config (not as user@host), then choose Sign in there.";
 
 /// What to do about a key other than the one a saved runner was pinned to. That
 /// pin is Waylode's own file: connecting from a terminal does not change it.
@@ -1905,6 +1907,16 @@ mod tests {
             k(Some(255), "", "me@x: Permission denied (publickey)."),
             MaviProbeKind::AuthFailed
         );
+        // The ways in: a key, or a sign-in under Runners, which takes an alias.
+        let refused = classify_probe(Some(255), "", "Permission denied.", "Claude Code").1;
+        for way in [
+            "ssh-agent",
+            "save it under Runners by its alias in ~/.ssh/config",
+            "not as user@host",
+            "choose Sign in there",
+        ] {
+            assert!(refused.contains(way), "{refused}");
+        }
         assert_eq!(
             k(Some(255), "", "ssh: Could not resolve hostname nope"),
             MaviProbeKind::Unreachable
