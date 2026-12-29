@@ -41,7 +41,7 @@ static WATCHED_WORKTREES: AtomicUsize = AtomicUsize::new(0);
 static POOL_HITS: AtomicU64 = AtomicU64::new(0);
 
 #[cfg(test)]
-type CaptureHook = Box<dyn Fn(&Path, &Path) + Send + Sync>;
+type CaptureHook = std::sync::Arc<dyn Fn(&Path, &Path) + Send + Sync>;
 
 #[cfg(test)]
 fn config_stamp_capture_hook() -> &'static Mutex<Option<CaptureHook>> {
@@ -58,11 +58,12 @@ impl ConfigStamp {
     fn capture(common_dir: &Path, git_dir: &Path) -> Self {
         #[cfg(test)]
         {
-            if let Some(hook) = config_stamp_capture_hook()
+            // Called with the lock released: a hook may block, and other tests capture too.
+            let hook = config_stamp_capture_hook()
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner)
-                .as_ref()
-            {
+                .clone();
+            if let Some(hook) = hook {
                 hook(common_dir, git_dir);
             }
         }
@@ -113,24 +114,24 @@ pub(crate) struct GixPoolStats {
 }
 
 /// A pool and its hit count for one test thread (see [`own_pool_for_test`]).
-#[cfg(all(test, unix))]
+#[cfg(test)]
 #[derive(Default)]
 struct OwnPool {
     state: Mutex<PoolState>,
     hits: AtomicU64,
 }
 
-#[cfg(all(test, unix))]
+#[cfg(test)]
 thread_local! {
     static OWN_POOL: std::cell::Cell<Option<&'static OwnPool>> =
         const { std::cell::Cell::new(None) };
 }
 
 /// Puts the calling thread back on the shared pool when dropped.
-#[cfg(all(test, unix))]
+#[cfg(test)]
 pub(crate) struct OwnPoolGuard(());
 
-#[cfg(all(test, unix))]
+#[cfg(test)]
 impl Drop for OwnPoolGuard {
     fn drop(&mut self) {
         OWN_POOL.set(None);
@@ -140,14 +141,14 @@ impl Drop for OwnPoolGuard {
 /// Gives the calling thread an empty pool of its own until the guard is
 /// dropped, for a test that counts evictions: the other tests of the process
 /// open repositories through the shared one. Threads it starts do not get it.
-#[cfg(all(test, unix))]
+#[cfg(test)]
 pub(crate) fn own_pool_for_test() -> OwnPoolGuard {
     OWN_POOL.set(Some(Box::leak(Box::default())));
     OwnPoolGuard(())
 }
 
 fn pool() -> &'static Mutex<PoolState> {
-    #[cfg(all(test, unix))]
+    #[cfg(test)]
     if let Some(own) = OWN_POOL.get() {
         return &own.state;
     }
@@ -157,7 +158,7 @@ fn pool() -> &'static Mutex<PoolState> {
 
 /// The hit count that goes with [`pool`].
 fn pool_hits() -> &'static AtomicU64 {
-    #[cfg(all(test, unix))]
+    #[cfg(test)]
     if let Some(own) = OWN_POOL.get() {
         return &own.hits;
     }
@@ -1054,7 +1055,10 @@ mod tests {
         use std::sync::{Arc, Barrier};
 
         let _guard = crate::test_support::env::env_serial();
-        reset_for_tests();
+        // Tests beside this one lock and empty the shared pool, and a failure below would leave
+        // the paused thread waiting.
+        let _own_pool = own_pool_for_test();
+        let own_pool = OWN_POOL.get();
 
         let tmp = tempfile::tempdir().expect("tempdir");
         let repo = tmp.path().join("repo");
@@ -1079,11 +1083,13 @@ mod tests {
         let release_hook = Arc::clone(&release);
         let hook_fired = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let hook_fired_clone = Arc::clone(&hook_fired);
+        // Every test's captures reach this hook, so it answers for this repository only.
+        let hooked = canonical_key(&repo.join(".git"));
 
         *config_stamp_capture_hook()
             .lock()
-            .unwrap_or_else(PoisonError::into_inner) = Some(Box::new(move |_common, _git| {
-            if !hook_fired_clone.swap(true, Ordering::SeqCst) {
+            .unwrap_or_else(PoisonError::into_inner) = Some(Arc::new(move |common, _git| {
+            if common == hooked && !hook_fired_clone.swap(true, Ordering::SeqCst) {
                 assert!(
                     pool().try_lock().is_ok(),
                     "pool mutex must not be held during ConfigStamp::capture"
@@ -1094,7 +1100,10 @@ mod tests {
         }));
 
         let repo_thread = repo.clone();
-        let handle = std::thread::spawn(move || open_repo(&repo_thread, "test hit"));
+        let handle = std::thread::spawn(move || {
+            OWN_POOL.set(own_pool);
+            open_repo(&repo_thread, "test hit")
+        });
 
         // Wait until thread 1 is paused inside ConfigStamp::capture, then verify
         // another thread can acquire the pool mutex without blocking.
