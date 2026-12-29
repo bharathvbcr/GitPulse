@@ -3667,6 +3667,8 @@ in three runs). The bench gave the branches 2 ms to join one landing batch, and 
 host split them. Each extra batch starts more git processes: 23 in a local build on
 Linux. The bench now allows 5 s. That adds no delay, since the batch closes when the
 last branch joins, and in that build it gave the same counts in both runs.
+Benches run 52146784483, the first with this change, measured 481 and 924 on
+`macos-latest`, the same as on Linux, and its baseline now holds them (484 and 941 before).
 
 **What a rejected tool call still costs** (local build without LTO, caches warm): about
 190 us. About 140 us is the record of the call: some 80 us masks secrets in the error
