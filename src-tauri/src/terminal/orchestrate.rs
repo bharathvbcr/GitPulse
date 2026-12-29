@@ -3732,17 +3732,16 @@ fn agent_reports_work(tel: &crate::terminal::SessionTelemetry) -> bool {
 ///
 /// A tab launched straight into an agent has no shell to mark a command as
 /// running, so its telemetry can read as idle through a whole turn. The peer
-/// registry holds what the hooks and the session scan report. An agent that
+/// listing has the terminal and the state from the session scan where it sees
+/// the agent, else from what its hooks or registration recorded. An agent that
 /// reports nothing counts as at work.
 fn terminals_with_agents_at_work(repo_path: &str) -> Result<HashMap<String, String>, String> {
     let peers = crate::engine::agent_bus::list_reconciled_peers(repo_path)
         .map_err(|err| format!("cannot tell whether an agent is at work: {}", err.message()))?;
     Ok(peers
         .into_iter()
-        .filter(|p| {
-            matches!(p.liveness.as_str(), "live" | "unknown") && p.record.turn_state != "idle"
-        })
-        .filter_map(|p| Some((p.record.terminal_session_id?, p.record.peer_id)))
+        .filter(|p| matches!(p.liveness.as_str(), "live" | "unknown") && !p.is_idle())
+        .filter_map(|p| Some((p.terminal()?.to_owned(), p.record.peer_id)))
         .collect())
 }
 
@@ -10958,6 +10957,82 @@ pub(crate) mod tests {
         // One that has ended is at work no more, whatever was last heard of it.
         state.orchestration.mark_ended(working, None);
         close_repo_session(&state, &ui, &repo, working, None, None, false).expect("it has ended");
+    }
+
+    /// An agent that registered without a hook to report for it: its record names no terminal, or
+    /// the one it was resumed from, and calls it running for as long as it lives. The session scan
+    /// knows both better.
+    #[test]
+    fn an_unforced_close_asks_the_session_scan_where_an_agent_is_and_whether_it_works() {
+        use crate::insights::live_sessions::{claude_scan, scanned_claude, ObservationOverride};
+        use crate::mcp::a2a::StandInProcess;
+        let (_guard, repo) = init_trusted_repo();
+        let state = TerminalSessions::default();
+        let ui = TestUiSink::default();
+        let [bare, moved, earlier, idle, waiting] =
+            [1, 2, 3, 4, 5].map(|n| format!("term-94000-{n}"));
+        let mut live = Vec::new();
+        let mut processes = Vec::new();
+        for (n, (tab, recorded, status)) in [
+            (&bare, None, "busy"),
+            (&moved, Some(&earlier), "busy"),
+            (&idle, Some(&idle), "idle"),
+            (&waiting, Some(&waiting), "waiting"),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let process = StandInProcess::spawn();
+            let sid = format!("55555555-5555-4555-8555-55555555510{n}");
+            crate::engine::agent_bus::upsert_peer(
+                &repo,
+                crate::engine::agent_bus::PeerUpsert {
+                    peer_id: Some(format!("claude:{n}")),
+                    provider: "claude".into(),
+                    surface: "terminal".into(),
+                    provider_session_id: Some(sid.clone()),
+                    terminal_session_id: recorded.cloned(),
+                    worktree_path: repo.clone(),
+                    turn_state: Some("running".into()),
+                    pid: Some(process.pid()),
+                    proc_start_ns: crate::workbench::process_birth::started_unix_nanos(
+                        process.pid(),
+                    ),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+            live.push(crate::insights::LiveSession {
+                status: status.into(),
+                terminal_session_id: Some(tab.clone()),
+                ..scanned_claude(&repo, &sid, process.pid())
+            });
+            processes.push(process);
+        }
+        for tab in [&bare, &moved, &earlier, &idle, &waiting] {
+            register_idle_child(&state, &repo, tab, "claude");
+        }
+        let _seen = ObservationOverride::set(claude_scan(live));
+
+        for tab in [&bare, &moved, &waiting] {
+            let err = close_repo_session(&state, &ui, &repo, tab, None, None, false).unwrap_err();
+            assert!(err.contains("agent_at_work"), "{tab}: {err}");
+        }
+        let swept =
+            teardown_idle_repo_sessions(&state, &ui, &repo, None, None, false, true).unwrap();
+        let mut closed: Vec<String> =
+            serde_json::from_value(swept["closed_terminals"].clone()).unwrap();
+        closed.sort();
+        assert_eq!(closed, [earlier, idle], "{swept}");
+        // Force does not end another agent, in the tab it is really in.
+        for (tab, refused) in [
+            (bare.as_str(), true),
+            (moved.as_str(), true),
+            ("term-94000-3", false),
+        ] {
+            let forced = crate::mcp::a2a::refuse_forced_close(&repo, Some(tab));
+            assert_eq!(forced.is_err(), refused, "{tab}: {forced:?}");
+        }
     }
 
     /// On real Windows, with a real shell: the process table is what says

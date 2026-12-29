@@ -91,7 +91,9 @@ released version needs a heading of the form `## [x.y.z] - YYYY-MM-DD` (or
   agent looked idle in the middle of a turn, so `waylode_terminal_close` (for a session
   the caller did not spawn) and `waylode_session_teardown` closed it without
   `force_busy`. Both now leave it open and name the agent, or give the reason
-  `agent_at_work`. An agent that never says it is idle is left open too.
+  `agent_at_work`. For Claude Code they go by its own session list, so a tab that waits
+  for a prompt can be closed, also after `/clear` or an interrupted turn. An agent of
+  another kind that was interrupted, or never says it is idle, is left open.
 
 ### Security
 

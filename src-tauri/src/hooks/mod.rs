@@ -6424,7 +6424,7 @@ fn run_session_brief_with(
     if let Some(trusted_root) = resolve_active_trusted_root(input)
         .or_else(|| (crate::repository_trust::require(&root).is_ok()).then(|| root.clone()))
     {
-        let _ = upsert_hook_peers_fanout(&trusted_root, input, "idle");
+        let _ = upsert_hook_peers_fanout(&trusted_root, input, started_state(input));
     }
     let load_line = load_gate::brief_line_live();
     #[cfg(unix)]
@@ -7220,6 +7220,16 @@ fn upsert_hook_peer_on(
     Some(record.peer_id)
 }
 
+/// What the agent of a session that just started is doing: it waits for its prompt, also after
+/// `/clear` and `--resume`. One that was compacted can be in the middle of a turn.
+fn started_state(input: &HookInput) -> &'static str {
+    if input.source == "compact" {
+        "working"
+    } else {
+        "idle"
+    }
+}
+
 fn upsert_hook_peer(root: &Path, input: &HookInput, turn_state: &str) -> Option<String> {
     let (provider, surface) = peer_provider_and_surface(input);
     let (pid, proc_start_ns, proc_identity) = parent_agent_process_identity();
@@ -7453,7 +7463,12 @@ fn peer_inbox_prepare(
         return (None, false);
     };
 
-    let reader_id = upsert_hook_peers_fanout(&root, input, "working");
+    let state = if input.hook_event_name == SESSION_START {
+        started_state(input)
+    } else {
+        "working"
+    };
+    let reader_id = upsert_hook_peers_fanout(&root, input, state);
     // A sender that talks only through hooks learns that its message expired unread here: the
     // notice is posted and left in its mailbox, ahead of the "anything waiting?" check below.
     crate::mcp::a2a::settle_expired_delivery_notices_in(mailbox, &root.to_string_lossy());
@@ -17159,6 +17174,42 @@ done
                     thread::sleep(Duration::from_millis(100));
                 }
             }
+        }
+
+        /// Nobody has asked a session that just started for anything yet, so it is not at work:
+        /// another agent may close its terminal, and a message may wake it.
+        #[test]
+        fn a_session_that_starts_is_idle_until_it_is_asked() {
+            let serial = crate::test_support::env::env_serial();
+            let (_dir, home, repo) = init_trusted_repo();
+            let _env = crate::test_support::env::bind_env(&serial)
+                .set("HOME", &home)
+                .set("XDG_CONFIG_HOME", home.join(".config"))
+                .remove(crate::alerts::bridge::SESSION_ENV);
+            let mailbox = Mailbox::at_default().unwrap();
+            let sid = "8a2f4b10-3c9e-4d12-8b77-112233445599";
+            let after = |event: &str, source: &str| {
+                let input = HookInput {
+                    hook_event_name: event.into(),
+                    session_id: sid.into(),
+                    cwd: repo.to_string_lossy().into_owned(),
+                    source: source.into(),
+                    ..HookInput::default()
+                };
+                let _ = peer_inbox_in(&mailbox, &input);
+                crate::engine::agent_bus::list_stored_peers(&repo.to_string_lossy())
+                    .unwrap()
+                    .into_iter()
+                    .find(|p| p.provider_session_id.as_deref() == Some(sid))
+                    .expect("the hook recorded the session")
+                    .turn_state
+            };
+            for source in ["startup", "clear", "resume"] {
+                assert_eq!(after("SessionStart", source), "idle", "{source}");
+                assert_eq!(after("UserPromptSubmit", ""), "working", "{source}");
+            }
+            // A turn that ran out of room goes on after it.
+            assert_eq!(after("SessionStart", "compact"), "working");
         }
 
         #[test]
