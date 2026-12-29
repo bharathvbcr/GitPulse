@@ -235,7 +235,10 @@ flowchart TD
     read-only too, since it only proposes a restack, but still needs the approval, so
     it is refused. No tool rewrites a stack or saves the person's choice about it
     (`land_queue.post_land_restack` in `tools.json`), and turning on `auto` in the app
-    asks in a system dialog. A program that runs as the person can still write that
+    asks in a system dialog. The same holds for settling conflicts by rule
+    (`land_queue.auto_resolve_conflicts`, off by default): no tool or repository
+    turns it on, and once it is on, `waylode_worktree_merge` follows it and names
+    the files it settled. A program that runs as the person can still write that
     file, as it can any other. Refused with
     `untrusted_repository`: the task board's reads, `waylode_list_tasks` and
     `waylode_get_task`, so a task read does not answer here even though it is
