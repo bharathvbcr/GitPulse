@@ -74,6 +74,14 @@ released version needs a heading of the form `## [x.y.z] - YYYY-MM-DD` (or
 - **"Save this host" is no longer offered for a container runner.** Typing the alias of one
   as the host of a new Manvi thread offered to save it, and saving always failed because the
   alias was taken.
+- **Unsaved pull request edits are kept.** A title, base branch or description you were
+  editing was lost when its row closed: opening another pull request, filtering,
+  switching tabs or remotes, a refresh, or Escape. It is now there when you open that pull
+  request again, and **Cancel** asks before it discards anything. If the text changed on
+  GitHub meanwhile, Waylode says so and does not save over it unless you choose to.
+- **Merge follows an approval on GitHub.** **Re-run** in a pull request's preflight, and
+  resolving a review thread, now read the pull request again. Before, Merge could stay
+  disabled until you pressed **Refresh**.
 
 ## [0.2.0-beta.2] - 2026-12-27
 
