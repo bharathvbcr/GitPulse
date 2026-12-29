@@ -405,7 +405,7 @@ flowchart TD
         direction TB
         Paths["Resolve State Paths<br/>(devmap paths --json)"] --> Status["Read Index Status<br/>(generation, freshness, schema)"]
         Status --> Gate{"Artifacts or Schema Outdated?"}
-        Gate -->|Yes| BuildCLI["devmap build --manifest<br/>(Writes .devmap/store.db & repo_map.json)"]
+        Gate -->|Yes| BuildCLI["devmap build --manifest<br/>(Writes .devmap/codeintel/devmap.sqlite & repo_map.json)"]
         Gate -->|No| Ready["Index Ready"]
         BuildCLI --> Ready
 
@@ -571,7 +571,7 @@ rather than presenting a floor as a total.
   - `bundler-audit` (Ruby)
   - GitHub Dependabot and code scanning alerts (via local `gh` CLI), fetched when a repository opens. Critical and high findings raise a warning. Turn off under Settings → Analysis. The Health **Scan local** button still does not call GitHub.
 - **Supply-Chain Security Parsers**: Integrates `cargo deny` (SARIF) and `cargo crev` (JSONL) report parsers alongside `cargo audit` in dependency health for thorough Rust crate vetting.
-- **Code map status & dead symbols**: When a DevMap store is present (the vendored reader is schema 30), Health surfaces graph availability and budgeted dead-symbol candidates. A query that stopped at its token budget is a floor, not an all-clear; a missing or schema-mismatched map is named rather than shown as empty-and-fine.
+- **Code map status & dead symbols**: When a DevMap store is present (the vendored reader supports schemas 30–48: `MIN_READER_SCHEMA_VERSION = 30`, `CURRENT_SCHEMA_VERSION = 48`), Health surfaces graph availability and budgeted dead-symbol candidates. A query that stopped at its token budget is a floor, not an all-clear; a missing or schema-mismatched map is named rather than shown as empty-and-fine.
 - **Pinned Advisory Columns**: Table columns for security advisories and vulnerability details are pinned to fixed widths to prevent layout jitter across scans.
 - **AI Remediation**: Generates step-by-step upgrade plans with dependency version bump recommendations.
 - **Health Verdict**: Evaluates multi-ecosystem audit findings, code scanning alerts, the working-tree secrets scan, and repository health signals into a single explicit verdict with one canonical owner per repeated decision. Secrets reads as unknown until a complete scan has been shown, and any finding is critical.
