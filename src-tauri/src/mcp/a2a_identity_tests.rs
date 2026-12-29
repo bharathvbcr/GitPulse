@@ -373,6 +373,178 @@ fn only_the_asker_withdraws_an_ask_and_an_unread_copy_goes_with_it() {
     assert_eq!(helper.pending(), 0, "{silent}");
 }
 
+/// An ask sent to several agents at once is one ask: taking it back empties the mailbox of whoever
+/// has not read it and tells whoever has.
+#[test]
+fn an_ask_sent_to_several_agents_is_withdrawn_from_all_of_them() {
+    let (_dir, repo) = trusted_git_repo();
+    let asker = Agent::join(&repo, "1d000023-0000-4000-8000-000000000001", json!({}));
+    let helpers: Vec<Agent> = (2..5)
+        .map(|n| {
+            Agent::join(
+                &repo,
+                &format!("1d000023-0000-4000-8000-00000000000{n}"),
+                json!({"role": "helper"}),
+            )
+        })
+        .collect();
+    let pending = || helpers.iter().map(Agent::pending).collect::<Vec<_>>();
+    let withdraw = |thread: &str| {
+        asker.try_call(
+            "waylode_inbox_withdraw",
+            json!({"repo_path": repo, "from_agent": asker.peer_id, "thread_key": thread,
+                   "reason": "found it"}),
+        )
+    };
+    let ids: Vec<&str> = helpers.iter().map(|h| h.peer_id.as_str()).collect();
+    for (thread, to) in [
+        ("by-name", json!({"to_peers": ids})),
+        ("by-role", json!({"to_peer": "role:helper"})),
+    ] {
+        let mut args = json!({"repo_path": repo, "from_peer": asker.peer_id, "kind": "ask",
+                              "thread_key": thread, "body": "Where is it?"});
+        merge(&mut args, to);
+        let sent = asker.call("waylode_agent_send", args);
+        assert_eq!(sent["delivered_count"], 3, "{sent}");
+        assert_eq!(pending(), [1, 1, 1], "{sent}");
+        let read = |who: &Agent, ack: bool| {
+            who.call(
+                "waylode_agent_inbox",
+                json!({"repo_path": repo, "for_peer": who.peer_id, "thread_key": thread,
+                       "ack": ack}),
+            )
+        };
+        read(&helpers[0], true);
+
+        let done = withdraw(thread).expect("its own ask");
+        let ended = done["withdrawn_msg_ids"].as_array().map(Vec::len);
+        assert_eq!(ended, Some(3), "{done}");
+        assert_eq!(done["undelivered_copies_removed"], 2, "{done}");
+        assert_eq!(done["deliveries"].as_array().map(Vec::len), Some(1));
+        assert_eq!(done["deliveries"][0]["to_peer"], ids[0], "{done}");
+        assert_eq!(pending(), [1, 0, 0], "{done}");
+        for helper in &helpers {
+            let page = read(helper, true);
+            let rows = page["messages"].as_array().expect("messages");
+            assert!(rows.iter().any(|m| m["kind"] == "withdraw"), "{page}");
+        }
+        assert_eq!(pending(), [0, 0, 0]);
+        let again = withdraw(thread).expect_err("nothing is open");
+        assert!(again.starts_with("ask_not_found:"));
+    }
+}
+
+/// `count` helpers that the test may send to at once.
+fn helpers(repo: &str, sid_prefix: &str, count: usize) -> Vec<Agent> {
+    (1..=count)
+        .map(|n| Agent::join(repo, &format!("{sid_prefix}-{n:012}"), json!({})))
+        .collect()
+}
+
+/// More agents than the thread has hops: the copies are one turn, so every one is delivered, and
+/// the answer is the next turn.
+#[test]
+fn a_send_to_seven_agents_reaches_each_and_its_answer_reaches_the_asker() {
+    let (_dir, repo) = trusted_git_repo();
+    let asker = Agent::join(&repo, "1d000031-0000-4000-8000-000000000001", json!({}));
+    let helpers = helpers(&repo, "1d000031-0000-4000-9000", 7);
+    let ids: Vec<&str> = helpers.iter().map(|h| h.peer_id.as_str()).collect();
+    for (round, kind) in ["note", "ask"].into_iter().enumerate() {
+        let sent = asker.call(
+            "waylode_agent_send",
+            json!({"repo_path": repo, "from_peer": asker.peer_id, "to_peers": ids,
+                   "kind": kind, "thread_key": kind, "body": "Where is it?"}),
+        );
+        assert_eq!(sent["delivered_count"], 7, "{sent}");
+        for (helper, copy) in helpers
+            .iter()
+            .zip(sent["deliveries"].as_array().expect("copies"))
+        {
+            assert_eq!(copy["mailbox"]["deposited"], true, "{copy}");
+            assert_eq!(copy["hop"], 1, "{copy}");
+            assert_eq!(helper.pending(), round + 1);
+        }
+    }
+    let answer = helpers[6].call(
+        "waylode_inbox_answer",
+        json!({"repo_path": repo, "from_agent": helpers[6].peer_id, "thread_key": "ask",
+               "body": "Here."}),
+    );
+    assert_eq!(answer["open_ask"], true, "{answer}");
+    assert_eq!(answer["message"]["hop"], 2, "{answer}");
+    assert_eq!(answer["mailbox"]["deposited"], true, "{answer}");
+    assert_eq!(asker.pending(), 1, "{answer}");
+}
+
+/// A copy that could not be stored at first and is sent again once the ask was answered: its agent
+/// is not asked, and the sender is told which one that is.
+#[test]
+fn a_copy_of_an_answered_ask_is_refused_for_the_agent_it_was_for() {
+    let (_dir, repo) = trusted_git_repo();
+    let asker = Agent::join(&repo, "1d000033-0000-4000-8000-000000000001", json!({}));
+    let helpers = helpers(&repo, "1d000033-0000-4000-9000", 2);
+    let send = |to: &[Agent]| {
+        let ids: Vec<&str> = to.iter().map(|h| h.peer_id.as_str()).collect();
+        asker.call(
+            "waylode_agent_send",
+            json!({"repo_path": repo, "from_peer": asker.peer_id, "to_peers": ids,
+                   "msg_id": "where", "kind": "ask", "thread_key": "t", "body": "Where is it?"}),
+        )
+    };
+    assert_eq!(send(&helpers[..1])["ok"], true);
+    helpers[0].call(
+        "waylode_inbox_answer",
+        json!({"repo_path": repo, "from_agent": helpers[0].peer_id, "thread_key": "t",
+               "body": "Here."}),
+    );
+
+    let again = send(&helpers);
+    assert_eq!(again["ok"], false, "{again}");
+    let late = &again["deliveries"][1];
+    assert_eq!(late["to_peer"], helpers[1].peer_id.as_str(), "{again}");
+    let error = late["error"].as_str().expect("why");
+    assert_eq!(refusal_code(error), "ask_ended", "{again}");
+    assert_eq!(helpers[1].pending(), 0, "{again}");
+    let withdrawn = asker.try_call(
+        "waylode_inbox_withdraw",
+        json!({"repo_path": repo, "from_agent": asker.peer_id, "thread_key": "t",
+               "reason": "found it"}),
+    );
+    let refused = withdrawn.expect_err("nothing is open");
+    assert_eq!(refusal_code(&refused), "ask_not_found");
+}
+
+/// Sharing a hop is no way past the limit: neither for a send on a thread that has used up its
+/// hops, nor for one repeated under the `msg_id` of a turn from before that.
+#[test]
+fn a_send_to_several_agents_stops_at_the_limit_of_its_thread() {
+    let (_dir, repo) = trusted_git_repo();
+    let asker = Agent::join(&repo, "1d000032-0000-4000-8000-000000000001", json!({}));
+    let helpers = helpers(&repo, "1d000032-0000-4000-9000", 3);
+    let send = |from: &Agent, to: &[&Agent], id: &str| {
+        let ids: Vec<&str> = to.iter().map(|h| h.peer_id.as_str()).collect();
+        from.call(
+            "waylode_agent_send",
+            json!({"repo_path": repo, "from_peer": from.peer_id, "to_peers": ids, "msg_id": id,
+                   "kind": "ask", "thread_key": "t", "body": "Where is it?", "max_hops": 2}),
+        )
+    };
+    let [one, two, three] = helpers.as_slice() else {
+        panic!("three helpers");
+    };
+    assert_eq!(send(&asker, &[one], "first")["delivered_count"], 1);
+    assert_eq!(send(one, &[&asker], "back")["delivered_count"], 1);
+
+    for id in ["first", "second"] {
+        let sent = send(&asker, &[two, three], id);
+        assert_eq!(sent["delivered_count"], 0, "{sent}");
+        for copy in sent["deliveries"].as_array().expect("copies") {
+            assert_eq!(copy["mailbox"]["reason"], "hop_limit", "{copy}");
+        }
+    }
+    assert_eq!((two.pending(), three.pending()), (0, 0));
+}
+
 /// The agent keeps its record when its session changes; the copy stays where it was put.
 #[test]
 fn a_withdrawn_ask_is_taken_from_the_session_it_was_left_in() {

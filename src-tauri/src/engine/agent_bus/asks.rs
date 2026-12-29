@@ -30,11 +30,28 @@ pub struct AskAnswer {
 /// What [`withdraw_open_ask`] wrote, and the asks it ended.
 #[derive(Debug, Clone)]
 pub struct AskWithdrawal {
-    pub message: AgentBusMessage,
+    /// The withdrawal, once for each place the asks went: a row for an agent, or the one for
+    /// everyone when an ask named nobody.
+    pub messages: Vec<AgentBusMessage>,
     pub withdrawn: Vec<AgentBusMessage>,
+    /// Why some asks are still open, when a row after the first could not be stored. Withdrawing
+    /// again reaches just those.
+    pub incomplete: Option<CommandError>,
 }
 
-/// The asks of one thread that nobody answered and nobody withdrew, the newest of each asker.
+/// What a send and a repeat of it have in common ([`AgentBusMessage::send_id`]).
+pub(super) fn send_group(send_id: &str) -> &str {
+    send_id.split_once('.').map_or(send_id, |(group, _)| group)
+}
+
+/// Whether two rows are copies of one send to several agents, a repeat of it included. Such asks
+/// are one ask.
+pub(super) fn one_send(a: Option<&str>, b: Option<&str>) -> bool {
+    a.is_some() && a.map(send_group) == b.map(send_group)
+}
+
+/// The asks of one thread that nobody answered and nobody withdrew, the newest of each asker: one
+/// row, or every copy of a send to several agents ([`AgentBusMessage::send_id`]).
 ///
 /// Each row says which asks it ended ([`AgentBusMessage::closes`]). One an earlier build stored
 /// does not, and ended them all.
@@ -46,7 +63,9 @@ pub(super) fn open_asks<'a>(
         let closes = row.closes.as_deref();
         if row.kind == "ask" {
             open.retain(|ask| {
-                ask.from_agent != row.from_agent && !closes.unwrap_or_default().contains(&ask.seq)
+                one_send(ask.send_id.as_deref(), row.send_id.as_deref())
+                    || (ask.from_agent != row.from_agent
+                        && !closes.unwrap_or_default().contains(&ask.seq))
             });
             open.push(row);
         } else if closes_open_ask(&row.kind) {
@@ -62,7 +81,7 @@ pub(super) fn open_asks<'a>(
 /// What [`AgentBusMessage::closes`] is to say on the row `prepared` becomes, on a thread with
 /// `rows`. Only for a row that can end an ask, or is one. `None` for an ask that replaces none.
 ///
-/// An ask replaces the one its asker had open. A reply names whose ask it answers, and ends that
+/// An ask replaces the one its asker had open, unless both are copies of one send. A reply names whose ask it answers, and ends that
 /// one; one with no recipient ends them all. A result does the same, and ends the ask of its own
 /// sender too: that is how a delegator calls off what it asked for. Who a withdrawal ends the asks
 /// of is [`withdraws`].
@@ -82,7 +101,10 @@ pub(super) fn closed_by<'a>(
     let seqs: Vec<u64> = open_asks(rows)
         .into_iter()
         .filter(|ask| match (kind, prepared.to.as_deref()) {
-            ("ask", _) => same(&ask.from_agent, from),
+            ("ask", _) => {
+                same(&ask.from_agent, from)
+                    && !one_send(ask.send_id.as_deref(), prepared.send_id.as_deref())
+            }
             ("withdraw" | "withdrawn", _) => withdraws(prepared.origin, peers, from, ask),
             (_, None) => true,
             (_, Some(to)) => {
@@ -211,7 +233,7 @@ pub fn answer_open_ask(
     Ok(answer)
 }
 
-/// Withdraws the ask `from_agent` has open on `thread_key`.
+/// Withdraws the ask `from_agent` has open on `thread_key`, every copy of it.
 ///
 /// Only whoever asked may take an ask back, and a person may take back any. An ask stored under a
 /// role is nobody's who holds it (see [`peer_of_its_own_name`]). A thread with no such
@@ -263,12 +285,19 @@ pub fn withdraw_open_ask(
                 "ask_not_found: thread '{clean_thread_key}' has no open ask to withdraw; nothing was posted (a handoff is cancelled with waylode_agent_handoff)"
             )));
         }
-        let withdrawn: Vec<AgentBusMessage> = open
+        // The withdrawal goes where each ask went. One row for all would be for everyone, which an
+        // agent's inbox leaves out.
+        let mut places: Vec<(Option<String>, Vec<AgentBusMessage>)> = Vec::new();
+        for ask in open
             .iter()
             .filter(|ask| withdraws(origin, &peers.peers, &prepared.from, ask))
-            .map(|ask| (*ask).clone())
-            .collect();
-        if withdrawn.is_empty() {
+        {
+            match places.iter_mut().find(|(to, _)| *to == ask.to_agent) {
+                Some((_, asks)) => asks.push((*ask).clone()),
+                None => places.push((ask.to_agent.clone(), vec![(*ask).clone()])),
+            }
+        }
+        if places.is_empty() {
             let askers: Vec<&str> = open.iter().map(|ask| ask.from_agent.as_str()).collect();
             let note = askers
                 .iter()
@@ -280,30 +309,41 @@ pub fn withdraw_open_ask(
                 askers.join(", ")
             )));
         }
-        // The withdrawal goes where the ask went, when that is one place.
-        let mut asked: Vec<&Option<String>> = withdrawn.iter().map(|ask| &ask.to_agent).collect();
-        asked.dedup();
-        let to = match asked.as_slice() {
-            [one] => (*one).clone(),
-            _ => None,
+        let mut done = AskWithdrawal {
+            messages: Vec::new(),
+            withdrawn: Vec::new(),
+            incomplete: None,
         };
-        // It is about their job, not the withdrawer's, when that is one job. One that names none is
-        // shown by an inbox read for any job.
-        let mut jobs: Vec<&Option<String>> = withdrawn.iter().map(|ask| &ask.job_id).collect();
-        jobs.dedup();
-        let mut labels = prepared.labels.clone();
-        labels.job_id = match jobs.as_slice() {
-            [one] => (*one).clone(),
-            _ => None,
-        };
-        let row = PreparedBusMessage {
-            to,
-            labels,
-            ..prepared
-        };
-        let message = append_bus_message_in_lock(&lanes_dir, row)?;
-        Ok(AskWithdrawal { message, withdrawn })
+        for (to, asks) in places {
+            // It is about their job, not the withdrawer's, when that is one job. One that names
+            // none is shown by an inbox read for any job.
+            let mut jobs: Vec<&Option<String>> = asks.iter().map(|ask| &ask.job_id).collect();
+            jobs.dedup();
+            let mut labels = prepared.labels.clone();
+            labels.job_id = match jobs.as_slice() {
+                [one] => (*one).clone(),
+                _ => None,
+            };
+            let row = PreparedBusMessage {
+                to,
+                labels,
+                closes: Some(asks.iter().map(|ask| ask.seq).collect()),
+                ..prepared.clone()
+            };
+            match append_bus_message_in_lock(&lanes_dir, row) {
+                Ok(message) => {
+                    done.messages.push(message);
+                    done.withdrawn.extend(asks);
+                }
+                Err(error) if done.messages.is_empty() => return Err(error),
+                Err(error) => {
+                    done.incomplete = Some(error);
+                    break;
+                }
+            }
+        }
+        Ok(done)
     })?;
-    show_in_app_inbox(&done.message);
+    done.messages.iter().for_each(show_in_app_inbox);
     Ok(done)
 }

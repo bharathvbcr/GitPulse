@@ -1140,6 +1140,14 @@ pub struct AgentBusMessage {
     /// asks and lacks this is an earlier build's, and ended every ask open on its thread.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub closes: Option<Vec<u64>>,
+    /// The same on every copy that one send put on a thread for several agents, made by this
+    /// server and never given by a caller. The copies are one turn of the thread, with one hop and
+    /// one ceiling. The copies of an ask are one ask: none replaces another, and what ends the ask
+    /// ends them all. The part before the dot ([`asks::send_group`]) stays the same when the send
+    /// is repeated; the rest does not, so a repeat is a turn of its own. A row without it, an
+    /// earlier build's included, is a message of its own.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub send_id: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -3886,6 +3894,7 @@ pub fn post_thread_message(
         false,
         MessageLabels::default(),
         None,
+        None,
     )
 }
 
@@ -3999,10 +4008,12 @@ pub fn post_labelled_message(
         max_hops,
         labels,
         None,
+        None,
     )
 }
 
-/// [`post_labelled_message`] with what the sender had changed, as this server read it.
+/// [`post_labelled_message`] with what the sender had changed, as this server read it, and what the
+/// copies of one send have in common ([`AgentBusMessage::send_id`]).
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn post_message_with_brief(
     repo_path: &str,
@@ -4019,6 +4030,7 @@ pub(crate) fn post_message_with_brief(
     max_hops: u32,
     labels: MessageLabels,
     change_brief: Option<ChangeBrief>,
+    send_id: Option<&str>,
 ) -> Result<AgentBusMessage, CommandError> {
     post_message_locked(
         repo_path,
@@ -4037,6 +4049,7 @@ pub(crate) fn post_message_with_brief(
         false,
         labels,
         change_brief,
+        send_id,
     )
 }
 
@@ -4062,6 +4075,11 @@ struct PreparedBusMessage {
     change_brief: Option<ChangeBrief>,
     /// Set by [`remote::import_packet`] after the checks here.
     remote: Option<remote::RemoteOrigin>,
+    /// [`AgentBusMessage::send_id`], set after the checks here. Only on a row with a thread.
+    send_id: Option<String>,
+    /// The asks [`withdraw_open_ask`] settled that this row ends. Any other row's are worked out
+    /// when it is stored ([`asks::closed_by`]).
+    closes: Option<Vec<u64>>,
 }
 
 /// Bytes of a message body as the file stores it: escaped, without its two quotes.
@@ -4211,6 +4229,8 @@ fn prepare_bus_message(
         labels,
         change_brief: None,
         remote: None,
+        send_id: None,
+        closes: None,
     })
 }
 
@@ -4342,6 +4362,48 @@ fn append_bus_message_in_lock(
         }
     }
 
+    // The copies this send, or an earlier try of it, has on the thread.
+    let copies: Vec<&AgentBusMessage> = state
+        .messages
+        .iter()
+        .filter(|m| {
+            asks::one_send(m.send_id.as_deref(), prepared.send_id.as_deref())
+                && m.from_agent == prepared.from
+                && m.thread_key == prepared.t_key
+                && m.kind == prepared.msg_kind
+        })
+        .collect();
+    if prepared.msg_kind == "ask" {
+        // A repeated send may name other agents each time.
+        let copies = copies.len();
+        if copies >= MAX_FANOUT_TARGETS {
+            return Err(CommandError::from(format!(
+                "too_many_targets: this ask already went to {copies} agents, the most one send may reach; send another with a new msg_id"
+            )));
+        }
+    }
+    // A copy stored after its ask has ended would open the ask again, and nobody would end it.
+    if let Some(key) = prepared
+        .t_key
+        .as_ref()
+        .filter(|_| prepared.msg_kind == "ask" && !copies.is_empty())
+    {
+        let open = asks::open_asks(state.messages.iter().filter(|m| thread_of(m) == *key));
+        if !copies
+            .iter()
+            .all(|copy| open.iter().any(|ask| ask.seq == copy.seq))
+        {
+            return Err(CommandError::from(format!(
+                "ask_ended: the ask on thread '{key}' was answered, withdrawn or replaced before this copy was stored, so it was not sent; to ask again, send a new ask"
+            )));
+        }
+    }
+    // One send is one turn, however many it reaches: each copy after the first takes its hop.
+    let turn = copies
+        .iter()
+        .find(|m| m.send_id == prepared.send_id)
+        .and_then(|m| Some((m.hop?, m.max_hops?)));
+
     // The hop and the ceiling come from the rows as they are now, under the lock.
     let mut hop_floor = 0u32;
     let mut ceiling = prepared.effective_max_hops;
@@ -4382,10 +4444,12 @@ fn append_bus_message_in_lock(
         MessageOrigin::Agent | MessageOrigin::RemoteAgent => prepared.hop.max(hop_floor).max(1),
         MessageOrigin::Person | MessageOrigin::SystemSteward => prepared.hop,
     };
+    let (stored_hop, ceiling) = turn.unwrap_or((stored_hop, ceiling));
 
     let ends_or_opens = prepared.msg_kind == "ask" || closes_open_ask(&prepared.msg_kind);
     let closes = prepared.t_key.as_deref().filter(|_| ends_or_opens);
-    let closes = closes.and_then(|key| {
+    let closes = prepared.closes.clone().or_else(|| {
+        let key = closes?;
         // Without the registry a name is only itself.
         let peers: PeersState =
             read_json_bounded(&lanes_dir.join(PEERS_FILE), STATE_FILE_CAP).unwrap_or_default();
@@ -4427,6 +4491,7 @@ fn append_bus_message_in_lock(
         change_brief: prepared.change_brief,
         remote: prepared.remote,
         closes,
+        send_id: prepared.send_id,
     };
     state.messages.push(msg.clone());
     let bytes = compact_messages_for_write(&mut state, &messages_path, Some(seq))?;
@@ -4459,6 +4524,7 @@ fn post_message_locked(
     system_notice: bool,
     labels: MessageLabels,
     change_brief: Option<ChangeBrief>,
+    send_id: Option<&str>,
 ) -> Result<AgentBusMessage, CommandError> {
     let mut prepared = prepare_bus_message(
         origin,
@@ -4477,6 +4543,9 @@ fn post_message_locked(
         labels,
     )?;
     prepared.change_brief = change_brief;
+    prepared.send_id = send_id
+        .filter(|_| prepared.t_key.is_some())
+        .map(str::to_string);
 
     let (_repo, lanes_dir) = lanes_dir_for_repo(repo_path)?;
     with_bus_lock(&lanes_dir, true, || {
@@ -4803,7 +4872,8 @@ fn handoff_body_is_terminal(body: &str) -> bool {
 }
 
 /// Seqs of the rows an eviction must keep while it can: open asks (newest
-/// `MAX_PINNED_OPEN_ASKS`), open handoffs (newest `MAX_PINNED_OPEN_HANDOFFS`),
+/// `MAX_PINNED_OPEN_ASKS`, where an ask sent to several agents counts once until every open ask
+/// has a place, and its other copies take the places left), open handoffs (newest `MAX_PINNED_OPEN_HANDOFFS`),
 /// and unread direct messages younger than the mailbox's pending TTL (newest
 /// `MAX_PINNED_UNREAD_PER_RECIPIENT` per recipient, newest
 /// `MAX_PINNED_UNREAD_DIRECT` overall).
@@ -4828,16 +4898,22 @@ fn pinned_message_seqs(
             }
         }
     }
-    let mut open_asks: Vec<u64> = ask_rows_by_thread
+    let mut open_asks: Vec<&AgentBusMessage> = ask_rows_by_thread
         .into_values()
         .flat_map(|rows| asks::open_asks(rows.into_iter()))
-        .map(|ask| ask.seq)
         .collect();
-    open_asks.sort_unstable();
-    let mut pinned: BTreeSet<u64> = open_asks
+    open_asks.sort_unstable_by_key(|ask| std::cmp::Reverse(ask.seq));
+    let mut sends: HashSet<&str> = HashSet::new();
+    let (asks, other_copies): (Vec<_>, Vec<_>) = open_asks.into_iter().partition(|ask| {
+        ask.send_id
+            .as_deref()
+            .is_none_or(|id| sends.insert(asks::send_group(id)))
+    });
+    let mut pinned: BTreeSet<u64> = asks
         .into_iter()
-        .rev()
+        .chain(other_copies)
         .take(MAX_PINNED_OPEN_ASKS)
+        .map(|ask| ask.seq)
         .collect();
 
     let mut open_handoffs: Vec<u64> = open_handoff_seq_by_thread.into_values().collect();
@@ -6795,6 +6871,7 @@ pub fn post_delivery_notice(
             ..MessageLabels::default()
         },
         None,
+        None,
     )
 }
 
@@ -8209,7 +8286,8 @@ pub fn read_messages(
     read_thread_messages(repo_path, None, agent_id, since_seq)
 }
 
-/// [`withdraw_open_ask`] for a caller that only wants the stored row.
+/// [`withdraw_open_ask`] for a caller that only wants the stored row: the first, when the asks went
+/// to several places. A withdrawal that did not reach all of them is an error.
 pub fn withdraw_ask(
     repo_path: &str,
     origin: MessageOrigin,
@@ -8217,15 +8295,19 @@ pub fn withdraw_ask(
     thread_key: &str,
     reason: &str,
 ) -> Result<AgentBusMessage, CommandError> {
-    withdraw_open_ask(
+    let done = withdraw_open_ask(
         repo_path,
         origin,
         from_agent,
         thread_key,
         reason,
         MessageLabels::default(),
-    )
-    .map(|done| done.message)
+    )?;
+    match (done.incomplete, done.messages.into_iter().next()) {
+        (Some(why), _) => Err(why),
+        (None, Some(first)) => Ok(first),
+        (None, None) => Err(CommandError::from("the withdrawal was not stored")),
+    }
 }
 
 /// [`answer_open_ask`] for a caller that only wants the stored row: the first, when several
@@ -9178,6 +9260,25 @@ pub fn open_handoff_ids(repo_path: &str) -> Result<BTreeSet<String>, CommandErro
         );
         Ok(ids)
     })
+}
+
+/// Ids of the handoffs whose snapshot ref the sweep keeps at `now_ms`: the open ones, and an offer
+/// only the clock ended for [`crate::engine::handoff::WORK_REF_MAX_AGE_SECS`] after it was closed.
+/// The snapshot's own age is no measure there, since an old offer can be closed long after its
+/// time ran out, and a late result still counts.
+pub fn handoff_ids_keeping_refs(
+    repo_path: &str,
+    now_ms: u64,
+) -> Result<BTreeSet<String>, CommandError> {
+    let mut ids = open_handoff_ids(repo_path)?;
+    let grace_ms = crate::engine::handoff::WORK_REF_MAX_AGE_SECS.unsigned_abs() * 1000;
+    ids.extend(
+        list_work_handoffs(repo_path, None, None)?
+            .into_iter()
+            .filter(|h| h.ended_by_clock() && now_ms.saturating_sub(h.updated_at_ms) <= grace_ms)
+            .map(|h| h.handoff_id),
+    );
+    Ok(ids)
 }
 
 /// Thread keys of the handoffs that have ended, their record dropped or not, read best-effort
@@ -15194,6 +15295,7 @@ mod tests {
             change_brief: None,
             remote: None,
             closes: None,
+            send_id: None,
         }
     }
 
@@ -15337,6 +15439,26 @@ mod tests {
             pinned.contains(&3),
             "an unanswered ask stays pinned: {pinned:?}"
         );
+    }
+
+    /// Two asks to 32 agents each would take every place, and an older ask would lose its own.
+    #[test]
+    fn an_ask_to_many_agents_takes_no_other_asks_place() {
+        let now = now_epoch_ms();
+        let ask = |seq: u64, thread: &str, send_id: Option<&str>| {
+            let mut row = bus_row(seq, None, now, "which one?".into());
+            row.kind = "ask".into();
+            row.thread_key = Some(thread.into());
+            row.send_id = send_id.map(str::to_string);
+            row
+        };
+        let copies = MAX_FANOUT_TARGETS as u64;
+        let mut rows = vec![ask(1, "t-old", None)];
+        rows.extend((2..2 + copies).map(|seq| ask(seq, "t-one", Some("one.1"))));
+        rows.extend((2 + copies..2 + 2 * copies).map(|seq| ask(seq, "t-two", Some("two.1"))));
+        let pinned = pinned_message_seqs(&rows, now, &HashSet::new());
+        assert!(pinned.contains(&1), "{pinned:?}");
+        assert_eq!(pinned.len(), MAX_PINNED_OPEN_ASKS);
     }
 
     /// The share of other hosts' messages is for those that are kept, or one recipient with many

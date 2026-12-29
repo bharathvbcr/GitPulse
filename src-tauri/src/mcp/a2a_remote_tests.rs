@@ -401,6 +401,148 @@ fn an_inbox_row_says_how_far_it_may_be_trusted() {
     assert_eq!(trust("claude:helper"), "unverified_peer_agent");
 }
 
+/// Hop 0 on an envelope the bus holds no row for is a claim, except on a verified person's: a
+/// person's message that could not be verified carries it, and so does the full-mailbox notice.
+#[test]
+fn only_a_verified_message_of_the_person_reads_as_the_persons() {
+    use crate::agent_mailbox::{downgraded_peer_provenance, PeerDeposit, MAX_PENDING};
+    let (desk, laptop) = two_sides(62);
+    let mailbox = Mailbox::at_default().expect("mailbox");
+    // Peer messages may take all the places but one; the next leaves the notice in that one.
+    for n in 1..MAX_PENDING {
+        let id = format!("unverified-{n}");
+        mailbox
+            .deposit_with_provenance(
+                &desk.session,
+                &id,
+                "do this",
+                downgraded_peer_provenance(&id),
+                SystemTime::now(),
+            )
+            .expect("deposit");
+    }
+    let one_more = EnvelopeProvenance::PeerAgent {
+        msg_id: "one-more".into(),
+        from_peer: "claude:helper".into(),
+        provider: "claude".into(),
+        branch: String::new(),
+        thread_key: String::new(),
+        hop: 1,
+        max_hops: 6,
+        truncated_in_bus: false,
+        labels: Default::default(),
+        repo_root: desk.repo.clone(),
+    };
+    let full = mailbox
+        .deposit_peer_or_overflow(&desk.session, "one-more", "x", one_more, SystemTime::now())
+        .expect("deposit");
+    assert!(
+        matches!(full, PeerDeposit::Overflowed { notice: Ok(_) }),
+        "{full:?}"
+    );
+    mailbox
+        .deposit(&laptop.session, "from-person", "please", SystemTime::now())
+        .expect("deposit");
+
+    for (tool, extra) in [
+        ("waylode_agent_peek", json!({})),
+        (
+            "waylode_agent_wait",
+            json!({ "timeout_ms": 0, "ack": false }),
+        ),
+        ("waylode_agent_inbox", json!({})),
+    ] {
+        let read = |side: &Side| {
+            let mut args = extra.clone();
+            args["for_peer"] = json!(side.peer);
+            side.call(tool, args).expect(tool)["messages"].clone()
+        };
+        let rows = read(&desk);
+        let rows = rows.as_array().expect("rows");
+        assert_eq!(rows.len(), MAX_PENDING, "{tool}: {rows:?}");
+        for from in ["unverified-local-mailbox", "gitpulse"] {
+            assert!(rows.iter().any(|m| m["from_agent"] == from), "{tool}");
+        }
+        for row in rows {
+            assert_eq!(row["trust"], "unverified_peer_agent", "{tool}: {row}");
+        }
+        let own = read(&laptop);
+        assert_eq!(own.as_array().map(Vec::len), Some(1), "{tool}: {own}");
+        assert_eq!(own[0]["trust"], "person", "{tool}: {own}");
+    }
+}
+
+/// The reads of the bus alone tell a person's own row from an agent's.
+#[test]
+fn every_read_of_the_bus_tells_the_persons_row_from_an_agents() {
+    let (desk, _laptop) = two_sides(63);
+    for (origin, from) in [
+        (MessageOrigin::Person, "developer"),
+        (MessageOrigin::Agent, "claude:helper"),
+    ] {
+        agent_bus::post_thread_message(
+            &desk.repo,
+            origin,
+            from,
+            None,
+            Some("plan"),
+            "note",
+            "x",
+            None,
+        )
+        .expect("post");
+    }
+    let lane = desk
+        .call("waylode_worktree_inbox", json!({}))
+        .expect("the lane inbox");
+    let inbox = desk
+        .call("waylode_inbox_read", json!({}))
+        .expect("the threads");
+    let facet = super::resources::repo_facet("threads", &desk.repo)
+        .unwrap_or_else(|_| panic!("the threads resource"));
+    for (read, rows) in [
+        ("waylode_worktree_inbox", &lane["messages"]),
+        ("waylode_inbox_read", &inbox["threads"][0]["messages"]),
+        ("waylode://threads", &facet["threads"][0]["messages"]),
+    ] {
+        assert_eq!(rows.as_array().map(Vec::len), Some(2), "{read}: {rows}");
+        assert_eq!(rows[0]["trust"], "person", "{read}");
+        assert_eq!(rows[1]["trust"], "unverified_peer_agent", "{read}");
+    }
+}
+
+/// Three reads gave an imported message with nothing that said it was another host's word.
+#[test]
+fn every_read_of_the_bus_says_an_imported_row_is_untrusted() {
+    let (desk, laptop) = two_sides(61);
+    desk.send(json!({ "to_peer": "bob@laptop", "kind": "ask", "thread_key": "plan" }));
+    desk.carry("laptop", &laptop);
+    let lane = laptop
+        .call("waylode_worktree_inbox", json!({}))
+        .expect("the lane inbox");
+    let inbox = laptop
+        .call("waylode_inbox_read", json!({}))
+        .expect("the threads");
+    let facet = super::resources::repo_facet("threads", &laptop.repo)
+        .unwrap_or_else(|_| panic!("the threads resource"));
+    for (read, rows) in [
+        ("waylode_worktree_inbox", &lane["messages"]),
+        ("waylode_inbox_read", &inbox["threads"][0]["messages"]),
+        ("waylode://threads", &facet["threads"][0]["messages"]),
+    ] {
+        assert_eq!(rows.as_array().map(Vec::len), Some(1), "{read}: {rows}");
+        assert_eq!(rows[0]["remote"]["host_label"], "desk", "{read}");
+        assert_eq!(rows[0]["trust"], "untrusted_teammate_agent", "{read}");
+    }
+    // A thread shown without its messages still shows the latest one.
+    let brief = laptop
+        .call("waylode_inbox_read", json!({ "include_messages": false }))
+        .expect("the threads");
+    for thread in [&brief["threads"][0], &facet["threads"][0]] {
+        assert_eq!(thread["latest_msg"]["trust"], "untrusted_teammate_agent");
+    }
+}
+
 #[test]
 fn an_ask_taken_back_before_it_was_exported_never_leaves() {
     let (desk, laptop) = two_sides(7);

@@ -5254,6 +5254,7 @@ fn build_tools() -> Vec<Value> {
                     "undelivered_copies_removed": { "type": "integer", "minimum": 0, "description": "Mailbox copies of the ask nobody had read, taken back" },
                     "delivery_outcome": { "type": "string", "description": DELIVERY_OUTCOME_DESCRIPTION },
                     "deliveries": { "type": "array", "description": "What became of the notice to each recipient that had already read the ask" },
+                    "note": { "type": "string" },
                     "mailbox_error": { "type": ["string", "null"] }
                 },
                 "required": ["ok", "thread_key", "message", "delivery_outcome"]
@@ -8814,7 +8815,7 @@ pub(crate) fn handle_tool_call(requested: &str, arguments: &Value) -> Result<Val
             Ok(json!({
                 "ok": true,
                 "repo_path": a.repo_path,
-                "messages": page.messages,
+                "messages": a2a::bus_rows(&page.messages),
                 "latest_seq": page.latest_seq,
                 "next_since_seq": next_since_seq,
                 "dropped_before_seq": page.dropped_before_seq,
@@ -8912,7 +8913,7 @@ pub(crate) fn handle_tool_call(requested: &str, arguments: &Value) -> Result<Val
                 "repo_path": a.repo_path,
                 "shown": threads.len(),
                 "truncated": listing.total > threads.len(),
-                "threads": threads,
+                "threads": a2a::thread_rows(&threads),
                 "lanes": lanes,
                 "total": listing.total,
                 "handoffs_ok": listing.handoffs_error.is_none(),
@@ -8938,7 +8939,7 @@ pub(crate) fn handle_tool_call(requested: &str, arguments: &Value) -> Result<Val
                 json!({
                     "ok": true,
                     "thread_key": a.thread_key,
-                    "message": done.message
+                    "message": done.messages.first()
                 }),
                 a2a::retract_withdrawn_asks(&a.repo_path, &done),
             ))

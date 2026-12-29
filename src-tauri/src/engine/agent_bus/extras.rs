@@ -113,6 +113,7 @@ impl BusRow for AgentBusMessage {
         "change_brief",
         "remote",
         "closes",
+        "send_id",
     ];
     const KEY: &'static str = "seq";
     fn key(&self) -> String {
@@ -543,6 +544,7 @@ mod tests {
                 in_reply_to: s(),
             }),
             closes: Some(vec![1]),
+            send_id: s(),
         };
         let lane = AgentLaneClaim {
             agent_id: "a".into(),

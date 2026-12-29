@@ -1720,12 +1720,18 @@ pub async fn cmd_inbox_withdraw(
             Default::default(),
         )?;
         let retracted = crate::mcp::a2a::retract_withdrawn_asks(&repo_path, &done);
+        let message = done
+            .messages
+            .into_iter()
+            .next()
+            .ok_or_else(|| CommandError::plain("the withdrawal was not stored"))?;
+        let said = |key: &str| retracted[key].as_str().map(str::to_string);
         Ok(InboxMessageReceipt {
             ok: true,
             thread_key: Some(thread_key),
-            message: done.message,
-            delivery_outcome: retracted["delivery_outcome"].as_str().map(str::to_string),
-            note: retracted["mailbox_error"].as_str().map(str::to_string),
+            message,
+            delivery_outcome: said("delivery_outcome"),
+            note: said("note").or_else(|| said("mailbox_error")),
         })
     })
     .await
