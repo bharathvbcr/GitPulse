@@ -542,7 +542,11 @@ describe("annotated but unregistered commands", { timeout: 30_000 }, () => {
     // cmd_mavi_delete_session_index (the index of saved conversations, off by default).
     // 649 with cmd_runner_signin_end (closes the connection a sign-in left open),
     // cmd_auto_verify_status and cmd_auto_verify_save (automatic verification).
-    expect(found.size).toBe(649);
+    // 651 with cmd_mavi_list_remote_files and cmd_mavi_read_remote_file (a remote
+    // thread's files, off by default).
+    expect(found.size).toBe(651);
+    expect(found.has("cmd_mavi_list_remote_files")).toBe(true);
+    expect(found.has("cmd_mavi_read_remote_file")).toBe(true);
     expect(found.has("cmd_runner_signin_end")).toBe(true);
     expect(found.has("cmd_mavi_mcp_action")).toBe(true);
     expect(found.has("cmd_mavi_mcp_context")).toBe(true);

@@ -22,43 +22,53 @@
 //!   shell ([`quote`]). Nothing the page sends is pasted into a command line
 //!   unquoted.
 
+use crate::runner::service::RunnerService;
+use crate::runner::ssh::{self as runner_ssh, SshEnv};
 use std::io::Read as _;
 use std::path::Path;
 use std::time::{Duration, Instant};
 
 const PROBE_DEADLINE: Duration = Duration::from_secs(20);
 const MAX_PROBE_OUTPUT: usize = 64 * 1024;
+pub(crate) const MAX_REMOTE_LIST_BYTES: usize = 512 * 1024;
+pub(crate) const MAX_REMOTE_LIST_FILES: usize = 5000;
+pub(crate) const MAX_REMOTE_PREVIEW_BYTES: usize = 256 * 1024;
 
-/// Options every Mavi ssh call carries.
-///
-/// A command-line `-o` wins over the person's `~/.ssh/config` for every
-/// single-valued option, so a host block cannot turn these back on. `SendEnv`
-/// is a list the command line cannot clear; [`confine_env`] handles it.
-pub(crate) const SSH_OPTIONS: [&str; 19] = [
-    "-T",
-    // A host whose config forwards ports would fail to bind them on a second
-    // connection; Mavi never needs a forward.
-    "-o",
-    "ClearAllForwardings=yes",
-    // The host never gets this Mac's agent keys, its display, or a command
-    // run here on its behalf (spec 004 D7).
-    "-o",
-    "ForwardAgent=no",
-    "-o",
-    "ForwardX11=no",
-    "-o",
-    "PermitLocalCommand=no",
-    "-o",
-    "BatchMode=yes",
-    "-o",
-    "StrictHostKeyChecking=yes",
-    "-o",
-    "ServerAliveInterval=15",
-    "-o",
-    "ServerAliveCountMax=4",
-    "-o",
-    "ConnectTimeout=10",
-];
+/// Resolves the [`SshEnv`] for a Mavi SSH target through [`RunnerService`],
+/// inheriting its `ControlMaster` socket directory and any pinned runner
+/// `config_file` / `known_hosts_file`.
+pub(crate) fn resolve_ssh_env(
+    runner_id: Option<&str>,
+    host: &str,
+) -> Result<(SshEnv, Option<String>), String> {
+    RunnerService::global()
+        .ssh_env_for_mavi(runner_id, host)
+        .map_err(|r| r.message)
+}
+
+/// Builds a multiplexed batch ssh argv via [`runner_ssh::batch_argv`].
+pub(crate) fn batch_ssh_args(
+    env: &SshEnv,
+    host: &str,
+    remote: &str,
+) -> Result<Vec<String>, String> {
+    if !valid_host(host) {
+        return Err("That is not a host name ssh accepts here.".into());
+    }
+    runner_ssh::batch_argv(env, host, remote).map_err(|r| r.message)
+}
+
+/// Builds a dedicated long-lived stream ssh argv via [`runner_ssh::stream_argv`].
+pub(crate) fn stream_ssh_args(
+    env: &SshEnv,
+    host: &str,
+    remote: &str,
+) -> Result<Vec<String>, String> {
+    if !valid_host(host) {
+        return Err("That is not a host name ssh accepts here.".into());
+    }
+    runner_ssh::stream_argv(env, host, remote).map_err(|r| r.message)
+}
 
 /// Bounded exponential backoff delays before auto-reconnecting a Mavi SSH
 /// transport after a transient network or VPN flap (~17.5s total).
@@ -289,23 +299,26 @@ const REMOTE_END_DEADLINE: Duration = Duration::from_secs(18);
 
 /// Ends the agents `owner` left running on `host`. `Err` when the host could
 /// not be asked, or could not say that none is left.
+#[allow(dead_code)]
 pub(crate) fn end_remote_agents(
     host: &str,
+    runner_id: Option<&str>,
     owner: &str,
     uploads: Option<&str>,
 ) -> Result<(), String> {
-    end_remote_agents_with(&ssh_program()?, host, owner, uploads)
+    let (env, _) = resolve_ssh_env(runner_id, host)?;
+    end_remote_agents_in_env(&env, host, owner, uploads)
 }
 
-/// [`end_remote_agents`] with `program` as ssh.
-pub(crate) fn end_remote_agents_with(
-    program: &str,
+/// [`end_remote_agents`] with an explicit [`SshEnv`].
+pub(crate) fn end_remote_agents_in_env(
+    env: &SshEnv,
     host: &str,
     owner: &str,
     uploads: Option<&str>,
 ) -> Result<(), String> {
-    let (ended, printed, _) = run_remote_with(
-        program,
+    let (ended, printed, _) = run_remote_in_env(
+        env,
         host,
         &remote_end_command(owner, uploads),
         REMOTE_END_DEADLINE,
@@ -319,6 +332,23 @@ pub(crate) fn end_remote_agents_with(
     } else {
         Err("The host could not confirm that the agent ended.".into())
     }
+}
+
+/// [`end_remote_agents`] with `program` as ssh (used by existing unit tests).
+#[cfg(test)]
+pub(crate) fn end_remote_agents_with(
+    program: &str,
+    host: &str,
+    owner: &str,
+    uploads: Option<&str>,
+) -> Result<(), String> {
+    let env = SshEnv {
+        ssh: std::path::PathBuf::from(program),
+        config_file: None,
+        known_hosts_file: None,
+        control_dir: None,
+    };
+    end_remote_agents_in_env(&env, host, owner, uploads)
 }
 
 /// A random UUID (version 4), for a conversation or a thread on a host.
@@ -426,37 +456,272 @@ pub(crate) fn remote_tail_script(path: &str, max: u64) -> String {
     )
 }
 
-/// Runs `remote` on `host` with [`SSH_OPTIONS`] and the environment confined
-/// ([`confine_env`]), through the process seam's deadline and output cap: the
-/// one spawn path every Mavi read over ssh shares. Returns whether it exited
-/// cleanly, its stdout and whether that was cut at `max`.
+/// Runs `remote` on `host` through [`RunnerService`]'s multiplexed [`SshEnv`],
+/// with strict host-key checking, `ControlMaster` connection sharing, and
+/// `GITPULSE_*`/`WAYLODE_*` scrubbing. Returns whether it exited cleanly, its
+/// stdout, and whether that was cut at `max`.
 pub(crate) fn run_remote(
     host: &str,
+    runner_id: Option<&str>,
     remote: &str,
     deadline: Duration,
     max: usize,
 ) -> Result<(bool, Vec<u8>, bool), String> {
-    run_remote_with(&ssh_program()?, host, remote, deadline, max)
+    let (env, _) = resolve_ssh_env(runner_id, host)?;
+    run_remote_in_env(&env, host, remote, deadline, max)
 }
 
-fn ssh_program() -> Result<String, String> {
-    crate::engine::process::find_external_tool("ssh")
-        .ok_or_else(|| "ssh is not installed on this computer.".to_string())
-}
-
-fn run_remote_with(
-    program: &str,
+/// [`run_remote`] with an explicit [`SshEnv`] (for deterministic tests and callers
+/// that already resolved the runner environment).
+pub(crate) fn run_remote_in_env(
+    env: &SshEnv,
     host: &str,
     remote: &str,
     deadline: Duration,
     max: usize,
 ) -> Result<(bool, Vec<u8>, bool), String> {
+    let argv = batch_ssh_args(env, host, remote)?;
+    let capped = runner_ssh::run_capped(env, &argv, None, deadline, max).map_err(|r| r.message)?;
+    Ok((capped.run.status == 0, capped.run.stdout, capped.truncated))
+}
+
+/// The remote command that lists files inside `dir`'s repository top level
+/// (or `dir` itself outside Git), NUL-separated and bounded.
+pub(crate) fn remote_list_files_command(dir: &str) -> String {
+    in_sh(&format!(
+        r#"cd {} || exit 97; {REMOTE_PATH_PREFIX}; LC_ALL=C; export LC_ALL; if top=$(git rev-parse --show-toplevel 2>/dev/null); then cd "$top" || exit 97; git --no-optional-locks ls-files --cached --others --exclude-standard -z 2>/dev/null || exit 96; else top=$(pwd -P) || exit 97; cd "$top" || exit 97; find . -maxdepth 6 -not -path '*/.*' -type f -print0 2>/dev/null | tr '\0' '\n' | sed 's|^\./||' | tr '\n' '\0'; fi"#,
+        quoted_dir(dir)
+    ))
+}
+
+/// The remote command that reads up to `max_bytes` of one file inside `dir`'s
+/// repository top level (or `dir` itself outside Git). Refuses any path outside
+/// `top` or escaping via symlink (exit 95), and non-regular files (exit 96).
+pub(crate) fn remote_read_file_command(dir: &str, path: &str, max_bytes: usize) -> String {
+    in_sh(&format!(
+        r#"cd {} || exit 97; {REMOTE_PATH_PREFIX}; LC_ALL=C; export LC_ALL; if top=$(git rev-parse --show-toplevel 2>/dev/null); then :; else top=$(pwd -P) || exit 97; fi; p={}; case "$p" in /*) case "$p" in "$top"/*) p=${{p#"$top"/}} ;; *) exit 95 ;; esac ;; esac; cd "$top" || exit 97; d=$(cd -P -- "$(dirname -- "$p")" 2>/dev/null && pwd -P) || exit 96; case "$d/" in "$top"/*) ;; *) exit 95 ;; esac; [ -f "$p" ] && [ ! -L "$p" ] || exit 96; head -c {} -- "$p""#,
+        quoted_dir(dir),
+        quote(path),
+        max_bytes.saturating_add(1)
+    ))
+}
+
+/// Bounded remote file listing returned by `cmd_mavi_list_remote_files`.
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct MaviRemoteFileList {
+    pub files: Vec<String>,
+    pub truncated: bool,
+}
+
+/// Bounded remote file preview returned by `cmd_mavi_read_remote_file`.
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct MaviRemoteFilePreview {
+    pub path: String,
+    pub content: String,
+    pub truncated: bool,
+    pub binary: bool,
+    pub bytes: usize,
+}
+
+/// Lists files in `dir` on `host` over multiplexed [`SshEnv`].
+pub(crate) fn list_remote_files(
+    host: &str,
+    runner_id: Option<&str>,
+    dir: &str,
+) -> Result<MaviRemoteFileList, String> {
+    let (env, _) = resolve_ssh_env(runner_id, host)?;
+    list_remote_files_in_env(&env, host, dir)
+}
+
+/// [`list_remote_files`] with an explicit [`SshEnv`].
+pub(crate) fn list_remote_files_in_env(
+    env: &SshEnv,
+    host: &str,
+    dir: &str,
+) -> Result<MaviRemoteFileList, String> {
     if !valid_host(host) {
         return Err("That is not a host name ssh accepts here.".into());
     }
-    let args = ssh_args(host, remote);
-    let refs: Vec<&str> = args.iter().map(String::as_str).collect();
-    super::worktree::run_capped_with(program, &refs, None, deadline, max, confine_env)
+    if !valid_remote_dir(dir) {
+        return Err("Give the remote directory as an absolute or ~/ path.".into());
+    }
+    let (ok, bytes, cut) = run_remote_in_env(
+        env,
+        host,
+        &remote_list_files_command(dir),
+        REMOTE_STATUS_DEADLINE,
+        MAX_REMOTE_LIST_BYTES,
+    )?;
+    if !ok && bytes.is_empty() {
+        return Err("Couldn't list files from the remote host.".into());
+    }
+    let mut files = Vec::new();
+    let mut truncated = cut;
+    for chunk in bytes.split(|&b| b == 0) {
+        if chunk.is_empty() {
+            continue;
+        }
+        let Ok(path) = std::str::from_utf8(chunk) else {
+            continue;
+        };
+        let path = path.trim_start_matches("./");
+        if path.is_empty() || !super::worktree::safe_relative(path) {
+            continue;
+        }
+        if files.len() >= MAX_REMOTE_LIST_FILES {
+            truncated = true;
+            break;
+        }
+        files.push(path.to_owned());
+    }
+    files.sort();
+    files.dedup();
+    Ok(MaviRemoteFileList { files, truncated })
+}
+
+/// Reads a bounded preview of `path` inside `dir` on `host` over multiplexed [`SshEnv`].
+pub(crate) fn read_remote_file(
+    host: &str,
+    runner_id: Option<&str>,
+    dir: &str,
+    path: &str,
+) -> Result<MaviRemoteFilePreview, String> {
+    let (env, _) = resolve_ssh_env(runner_id, host)?;
+    read_remote_file_in_env(&env, host, dir, path)
+}
+
+/// [`read_remote_file`] with an explicit [`SshEnv`].
+pub(crate) fn read_remote_file_in_env(
+    env: &SshEnv,
+    host: &str,
+    dir: &str,
+    path: &str,
+) -> Result<MaviRemoteFilePreview, String> {
+    if !valid_host(host) {
+        return Err("That is not a host name ssh accepts here.".into());
+    }
+    if !valid_remote_dir(dir) {
+        return Err("Give the remote directory as an absolute or ~/ path.".into());
+    }
+    if !valid_remote_path(path) {
+        return Err("That path is not inside the remote repository.".into());
+    }
+    let argv = batch_ssh_args(
+        env,
+        host,
+        &remote_read_file_command(dir, path, MAX_REMOTE_PREVIEW_BYTES),
+    )?;
+    let capped = runner_ssh::run_capped(
+        env,
+        &argv,
+        None,
+        REMOTE_STATUS_DEADLINE,
+        MAX_REMOTE_PREVIEW_BYTES + 1,
+    )
+    .map_err(|r| r.message)?;
+    match capped.run.status {
+        0 => {}
+        95 => return Err("That path is not inside the remote repository.".into()),
+        96 => return Err("That file could not be read as a regular file on the host.".into()),
+        97 => return Err("That directory does not exist on the host.".into()),
+        _ => return Err("Couldn't read that file from the host.".into()),
+    }
+    let truncated = capped.truncated || capped.run.stdout.len() > MAX_REMOTE_PREVIEW_BYTES;
+    let slice = if capped.run.stdout.len() > MAX_REMOTE_PREVIEW_BYTES {
+        &capped.run.stdout[..MAX_REMOTE_PREVIEW_BYTES]
+    } else {
+        &capped.run.stdout[..]
+    };
+    let binary = slice.contains(&0);
+    let content = if binary {
+        String::new()
+    } else {
+        crate::ledger::redact::vendor_text(&String::from_utf8_lossy(slice))
+    };
+    Ok(MaviRemoteFilePreview {
+        path: path.to_owned(),
+        content,
+        truncated,
+        binary,
+        bytes: slice.len(),
+    })
+}
+
+/// Builds a remote Claude agent command that reads its `CLAUDE_CODE_OAUTH_TOKEN`
+/// from a private named pipe (created with `mkfifo` mode 0600) and enables
+/// `CLAUDE_CODE_SUBPROCESS_ENV_SCRUB=1` before `exec claude`, matching
+/// `runner/mac_signin.rs` without ever putting the token on argv or disk.
+pub(crate) fn remote_claude_command_with_token_pipe(
+    dir: &str,
+    args: &[String],
+    agent: &RemoteAgent<'_>,
+    pipe_path: &str,
+    announce: bool,
+) -> String {
+    let up = if announce {
+        format!(r"printf '\n%s\n' {REMOTE_UP_MARK}; ")
+    } else {
+        String::new()
+    };
+    let token_env = crate::runner::mac_signin::TOKEN_ENV;
+    let before = format!(
+        r#"{AGENT_RECORDS}mavi_conv={}; mavi_owner={}; mavi_sweep; [ -z "$mavi_left" ] || {{ echo "The agent that was working in this conversation is still running on this host and could not be stopped, so no second one was started." >&2; exit {EXIT_AGENT_LEFT}; }}; [ -z "$mavi_unsure" ] || echo "Waylode could not tell whether an earlier agent of this conversation is still running on this host." >&2; ( umask 077; mkdir -p "$mavi_d" && chmod 700 "$mavi_d" && mavi_i=$(mavi_id "$$"); printf '%s %s %s %s\n' "$$" "$mavi_owner" "$mavi_node" "${{mavi_i:-unknown}}" >"$mavi_d/.$$" && mv -f "$mavi_d/.$$" "$mavi_d/$mavi_conv.agent" ) 2>/dev/null || echo "Waylode could not record this agent on the host, so it cannot end it if the connection drops." >&2; mavi_pipe={}; [ -p "$mavi_pipe" ] || {{ echo "Sign-in pipe missing." >&2; exit 98; }}; IFS= read -r {token_env} <"$mavi_pipe"; rm -f "$mavi_pipe"; [ -n "${{{token_env}:-}}" ] || {{ echo "Mac sign-in was aborted." >&2; exit 98; }}; export {token_env}; CLAUDE_CODE_SUBPROCESS_ENV_SCRUB=1; export CLAUDE_CODE_SUBPROCESS_ENV_SCRUB; {up}"#,
+        quote(agent.conversation),
+        quote(agent.owner),
+        quote(pipe_path),
+    );
+    in_sh(&remote_script(dir, &before, "claude", args))
+}
+
+/// Creates a private 0600 named pipe under `$HOME/.waylode-mavi` for Mac sign-in
+/// token delivery and returns its path on the host.
+pub(crate) fn make_mavi_token_pipe(
+    env: &SshEnv,
+    host: &str,
+    token_id: &str,
+) -> Result<String, String> {
+    let script = in_sh(&format!(
+        r#"umask 077 && mkdir -p "$HOME/.waylode-mavi" && chmod 700 "$HOME/.waylode-mavi" && p="$HOME/.waylode-mavi/token-{}.fifo" && rm -f "$p" && mkfifo "$p" && printf '%s\n' "$p""#,
+        token_id
+    ));
+    let (ok, bytes, _) = run_remote_in_env(env, host, &script, PROBE_DEADLINE, 4096)?;
+    if !ok {
+        return Err("Couldn't prepare the sign-in pipe on the host.".into());
+    }
+    let path = String::from_utf8_lossy(&bytes).trim().to_owned();
+    if path.is_empty() || !valid_remote_dir(&path) {
+        return Err("The host returned an invalid sign-in pipe path.".into());
+    }
+    Ok(path)
+}
+
+/// Delivers a `mac_signin::Token` to `pipe_path` on `host` via stdin over
+/// multiplexed [`SshEnv`].
+pub(crate) fn deliver_mavi_token_pipe(
+    env: &SshEnv,
+    host: &str,
+    pipe_path: &str,
+    token: &crate::runner::mac_signin::Token,
+) -> Result<(), String> {
+    let mut line = zeroize::Zeroizing::new(Vec::with_capacity(token.expose().len() + 1));
+    line.extend_from_slice(token.expose().as_bytes());
+    line.push(b'\n');
+    let remote = in_sh(&format!(
+        r#"p={}; [ -p "$p" ] && cat > "$p""#,
+        quote(pipe_path)
+    ));
+    let argv = batch_ssh_args(env, host, &remote)?;
+    let run = runner_ssh::run(
+        env,
+        &argv,
+        Some(&line[..]),
+        PROBE_DEADLINE,
+        MAX_PROBE_OUTPUT,
+    )
+    .map_err(|r| r.message)?;
+    run.check("Handing over the Mac's sign-in")
+        .map(|_| ())
+        .map_err(|r| r.message)
 }
 
 /// How long a remote fingerprint may take: a connection, then `git status`.
@@ -483,6 +748,7 @@ pub(crate) fn remote_fingerprint_or_no_repo_script(dir: &str) -> String {
 /// there, without change tracking, as the probe says.
 pub(crate) fn remote_fingerprint(
     host: &str,
+    runner_id: Option<&str>,
     dir: &str,
 ) -> Result<Option<super::worktree::Fingerprint>, String> {
     if !valid_remote_dir(dir) {
@@ -490,6 +756,7 @@ pub(crate) fn remote_fingerprint(
     }
     let (ok, bytes, cut) = run_remote(
         host,
+        runner_id,
         &in_sh(&remote_fingerprint_or_no_repo_script(dir)),
         REMOTE_STATUS_DEADLINE,
         super::worktree::MAX_REMOTE_STATUS_BYTES,
@@ -654,13 +921,14 @@ impl Uploads {
     pub(crate) fn copy(
         &mut self,
         host: &str,
+        runner_id: Option<&str>,
         path: Option<&str>,
         name: &str,
         sent: &mut u64,
     ) -> Result<super::wire::HostFile, String> {
         use super::wire::HostFile;
         self.copy_with(path, name, sent, |script, bytes| {
-            write_remote(host, &in_sh(script), bytes)
+            write_remote(host, runner_id, &in_sh(script), bytes)
                 .map_err(|why| format!("Couldn't copy {name} to {host}: {why}"))
         })
         .map(|copied| match copied {
@@ -720,9 +988,9 @@ impl Uploads {
 }
 
 /// Removes an upload directory from `host`, as far as it can be reached.
-pub(crate) fn remove_uploads(host: &str, dir: &str) -> Result<(), String> {
+pub(crate) fn remove_uploads(host: &str, runner_id: Option<&str>, dir: &str) -> Result<(), String> {
     let script = in_sh(&remove_uploads_script(dir));
-    match run_remote(host, &script, PROBE_DEADLINE, 4096)? {
+    match run_remote(host, runner_id, &script, PROBE_DEADLINE, 4096)? {
         (true, _, _) => Ok(()),
         (false, _, _) => Err("the host did not remove them".into()),
     }
@@ -730,40 +998,23 @@ pub(crate) fn remove_uploads(host: &str, dir: &str) -> Result<(), String> {
 
 /// Runs `remote` on `host` as [`run_remote`] does, with `input` on its stdin,
 /// and answers what it printed, or in one sentence why it failed.
-fn write_remote(host: &str, remote: &str, input: &[u8]) -> Result<String, String> {
-    use crate::engine::process::{self, Incomplete};
-    if !valid_host(host) {
-        return Err("that is not a host name ssh accepts here.".into());
-    }
-    let program = process::find_external_tool("ssh")
-        .ok_or_else(|| "ssh is not installed on this computer.".to_string())?;
-    let args = ssh_args(host, remote);
-    let refs: Vec<&str> = args.iter().map(String::as_str).collect();
-    let path_var = std::env::var_os("PATH");
-    let home = std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE"));
-    let mut cmd = process::build_capture_command(
-        &program,
-        &refs,
-        None,
-        &[],
-        path_var.as_deref(),
-        home.as_deref(),
-    );
-    confine_env(&mut cmd);
-    let run =
-        process::run_bounded_capped(cmd, "ssh", UPLOAD_DEADLINE, Some(input), MAX_PROBE_OUTPUT)
-            .map_err(|e| e.message().to_string())?;
-    if matches!(run.incomplete, Some(Incomplete::Deadline { .. })) {
-        return Err("the host took too long to answer.".into());
-    }
-    if run.success {
+fn write_remote(
+    host: &str,
+    runner_id: Option<&str>,
+    remote: &str,
+    input: &[u8],
+) -> Result<String, String> {
+    let (env, _) = resolve_ssh_env(runner_id, host)?;
+    let argv = batch_ssh_args(&env, host, remote)?;
+    let run = runner_ssh::run(&env, &argv, Some(input), UPLOAD_DEADLINE, MAX_PROBE_OUTPUT)
+        .map_err(|r| r.message)?;
+    if run.status == 0 {
         return Ok(String::from_utf8_lossy(&run.stdout).into_owned());
     }
-    let stderr = String::from_utf8_lossy(&run.stderr);
-    if run.status_code == 255 {
-        return Err(classify_probe(Some(255), "", &stderr).1);
+    if run.status == 255 {
+        return Err(classify_probe(Some(255), "", &run.stderr).1);
     }
-    let first = stderr.lines().find(|l| !l.trim().is_empty());
+    let first = run.stderr.lines().find(|l| !l.trim().is_empty());
     Err(first
         .unwrap_or("the host refused it.")
         .chars()
@@ -771,13 +1022,12 @@ fn write_remote(host: &str, remote: &str, input: &[u8]) -> Result<String, String
         .collect())
 }
 
-/// The full ssh argument list for running `remote` on `host`.
+/// The full ssh argument list for running a dedicated long-lived stream `remote`
+/// on `host`, delegated to [`runner_ssh::stream_argv`] with the system `SshEnv`.
+#[cfg(test)]
 pub(crate) fn ssh_args(host: &str, remote: &str) -> Vec<String> {
-    let mut args: Vec<String> = SSH_OPTIONS.iter().map(|s| (*s).to_owned()).collect();
-    args.push("--".into());
-    args.push(host.to_owned());
-    args.push(remote.to_owned());
-    args
+    let (env, _) = SshEnv::system();
+    runner_ssh::stream_argv(&env, host, remote).unwrap_or_default()
 }
 
 /// The concrete hosts in the person's `~/.ssh/config` and the files it
@@ -824,10 +1074,17 @@ const PROBE_SCRIPT_MARK_DIR: &str = "MAVI_NO_DIR";
 const PROBE_SCRIPT_MARK_AGENT: &str = "MAVI_AGENT_OK";
 const PROBE_SCRIPT_MARK_REPO: &str = "MAVI_NOT_REPO";
 
-fn probe_script(dir: &str) -> String {
+fn probe_script_for(dir: &str, agent_bin: Option<&str>) -> String {
+    let agent_check = match agent_bin {
+        Some(bin) => format!(
+            "command -v {} >/dev/null 2>&1 && echo {PROBE_SCRIPT_MARK_AGENT}; ",
+            quote(bin)
+        ),
+        None => format!("echo {PROBE_SCRIPT_MARK_AGENT}; "),
+    };
     in_sh(&format!(
         "cd {} 2>/dev/null || {{ echo {PROBE_SCRIPT_MARK_DIR}; exit 0; }}; {REMOTE_PATH_PREFIX}; \
-         command -v claude >/dev/null 2>&1 && echo {PROBE_SCRIPT_MARK_AGENT}; \
+         {agent_check}\
          git rev-parse --show-toplevel 2>/dev/null || echo {PROBE_SCRIPT_MARK_REPO}",
         quoted_dir(dir)
     ))
@@ -952,8 +1209,35 @@ pub(crate) fn classify_probe(
     (MaviProbeKind::Ok, "Ready.".into(), root)
 }
 
-/// Asks the host whether Mavi can run in `dir`, within [`PROBE_DEADLINE`].
-pub(crate) fn probe(host: &str, dir: &str) -> MaviProbe {
+/// Asks the host whether Mavi can run in `dir`, within [`PROBE_DEADLINE`],
+/// through [`RunnerService`]'s multiplexed [`SshEnv`].
+pub(crate) fn probe(
+    host: &str,
+    dir: &str,
+    runner_id: Option<&str>,
+    backend: Option<super::session::MaviBackend>,
+) -> MaviProbe {
+    let started = Instant::now();
+    let done = |kind, message: String, root| MaviProbe {
+        kind,
+        message,
+        root,
+        millis: started.elapsed().as_millis() as u64,
+    };
+    let env = match resolve_ssh_env(runner_id, host) {
+        Ok((env, _)) => env,
+        Err(msg) => return done(MaviProbeKind::Failed, msg, None),
+    };
+    probe_in_env(&env, host, dir, backend)
+}
+
+/// [`probe`] with an explicit [`SshEnv`] (for deterministic tests).
+pub(crate) fn probe_in_env(
+    env: &SshEnv,
+    host: &str,
+    dir: &str,
+    backend: Option<super::session::MaviBackend>,
+) -> MaviProbe {
     let started = Instant::now();
     let done = |kind, message: String, root| MaviProbe {
         kind,
@@ -975,51 +1259,48 @@ pub(crate) fn probe(host: &str, dir: &str) -> MaviProbe {
             None,
         );
     }
-    use crate::engine::process::{self, Incomplete};
-    let Some(program) = process::find_external_tool("ssh") else {
+    if !env.available() {
         return done(
             MaviProbeKind::SshMissing,
             "ssh is not installed on this computer.".into(),
             None,
         );
-    };
-    // Through the process seam: its deadline stops ssh (and anything it
-    // started), and both streams are capped.
-    let args = ssh_args(host, &probe_script(dir));
-    let refs: Vec<&str> = args.iter().map(String::as_str).collect();
-    let path_var = std::env::var_os("PATH");
-    let home = std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE"));
-    let mut cmd = process::build_capture_command(
-        &program,
-        &refs,
-        None,
-        &[],
-        path_var.as_deref(),
-        home.as_deref(),
-    );
-    confine_env(&mut cmd);
-    let run = match process::run_bounded_capped(cmd, "ssh", PROBE_DEADLINE, None, MAX_PROBE_OUTPUT)
-    {
-        Ok(run) => run,
-        Err(e) => {
+    }
+    let agent_bin = match backend.unwrap_or(super::session::MaviBackend::Claude) {
+        super::session::MaviBackend::Claude => Some("claude"),
+        super::session::MaviBackend::Codex => Some("codex"),
+        super::session::MaviBackend::Acp => None,
+        super::session::MaviBackend::Manvi => {
             return done(
                 MaviProbeKind::Failed,
-                format!("Could not start ssh: {}", e.message()),
+                "A Manvi-run thread runs only in a folder on this computer.".into(),
                 None,
             )
         }
     };
-    if matches!(run.incomplete, Some(Incomplete::Deadline { .. })) {
-        return done(
-            MaviProbeKind::Timeout,
-            "The host took too long to answer.".into(),
-            None,
-        );
-    }
+    let argv = match batch_ssh_args(env, host, &probe_script_for(dir, agent_bin)) {
+        Ok(argv) => argv,
+        Err(msg) => return done(MaviProbeKind::Failed, msg, None),
+    };
+    let run = match runner_ssh::run(env, &argv, None, PROBE_DEADLINE, MAX_PROBE_OUTPUT) {
+        Ok(run) => run,
+        Err(refusal) => {
+            if refusal.message.contains("did not finish")
+                || refusal.message.to_ascii_lowercase().contains("deadline")
+                || refusal.message.to_ascii_lowercase().contains("timed out")
+            {
+                return done(
+                    MaviProbeKind::Timeout,
+                    "The host took too long to answer.".into(),
+                    None,
+                );
+            }
+            return done(MaviProbeKind::Failed, refusal.message, None);
+        }
+    };
     let stdout = String::from_utf8_lossy(&run.stdout).into_owned();
-    let stderr = String::from_utf8_lossy(&run.stderr).into_owned();
-    let code = (run.signal.is_none() && run.status_code >= 0).then_some(run.status_code);
-    let (kind, message, root) = classify_probe(code, &stdout, &stderr);
+    let code = (run.status >= 0).then_some(run.status);
+    let (kind, message, root) = classify_probe(code, &stdout, &run.stderr);
     done(kind, message, root)
 }
 
@@ -2425,11 +2706,11 @@ exec /usr/bin/stat -f "$fmt" -- "$@""#,
         );
         let deadline = Duration::from_secs(30);
         let make = "d=$(mktemp -d /tmp/mavi-live.XXXXXX) && cd \"$d\" && git init -q && printf 'a\\n' > 'a b.txt' && git add -A && git -c user.email=t@t -c user.name=t -c commit.gpgsign=false commit -qm i && printf 'b\\n' >> 'a b.txt' && pwd -P";
-        let (ok, out, _) = run_remote(&host, &in_sh(make), deadline, 4096).unwrap();
+        let (ok, out, _) = run_remote(&host, None, &in_sh(make), deadline, 4096).unwrap();
         assert!(ok, "could not make the repository");
         let dir = String::from_utf8_lossy(&out).trim().to_owned();
         assert!(dir.starts_with("/tmp/mavi-live."), "{dir}");
-        let before = remote_fingerprint(&host, &dir)
+        let before = remote_fingerprint(&host, None, &dir)
             .unwrap()
             .expect("a repository");
         assert_eq!(
@@ -2438,6 +2719,7 @@ exec /usr/bin/stat -f "$fmt" -- "$@""#,
         );
         let (ok, _, _) = run_remote(
             &host,
+            None,
             &in_sh(&format!(
                 "cd {} && printf 'n\\n' > new.txt && printf 'c\\n' >> 'a b.txt'",
                 quote(&dir)
@@ -2447,15 +2729,20 @@ exec /usr/bin/stat -f "$fmt" -- "$@""#,
         )
         .unwrap();
         assert!(ok);
-        let after = remote_fingerprint(&host, &dir).unwrap().unwrap();
+        let after = remote_fingerprint(&host, None, &dir).unwrap().unwrap();
         let moved: Vec<_> = super::super::worktree::moved(&before, &after)
             .into_iter()
             .map(|m| (m.path, m.code))
             .collect();
-        let resume =
-            super::super::history::load_remote(&host, &dir, "00000000-0000-4000-8000-000000000000");
+        let resume = super::super::history::load_remote(
+            &host,
+            None,
+            &dir,
+            "00000000-0000-4000-8000-000000000000",
+        );
         let _ = run_remote(
             &host,
+            None,
             &in_sh(&format!(
                 "case {0} in /tmp/mavi-live.*) rm -rf -- {0};; esac",
                 quote(&dir)

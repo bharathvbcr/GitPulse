@@ -122,7 +122,13 @@ function isTarget(value: unknown): value is MaviTarget {
   if (!value || typeof value !== "object") return false;
   const t = value as Record<string, unknown>;
   if (t.kind === "local") return typeof t.root === "string" && t.root.length > 0;
-  if (t.kind === "ssh") return typeof t.host === "string" && typeof t.dir === "string";
+  if (t.kind === "ssh") {
+    return (
+      typeof t.host === "string" &&
+      typeof t.dir === "string" &&
+      (t.runner_id === undefined || t.runner_id === null || typeof t.runner_id === "string")
+    );
+  }
   return false;
 }
 

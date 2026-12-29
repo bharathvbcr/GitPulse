@@ -677,6 +677,30 @@ impl RunnerService {
         }
     }
 
+    #[cfg(test)]
+    pub(crate) fn for_test(data_dir: PathBuf, ssh_bin: PathBuf) -> Self {
+        let _ = std::fs::create_dir_all(&data_dir);
+        let control_dir = data_dir.join("ctl");
+        let _ = std::fs::create_dir_all(&control_dir);
+        let known_hosts = data_dir.join("known_hosts");
+        let ssh = SshEnv {
+            ssh: ssh_bin,
+            config_file: None,
+            known_hosts_file: Some(known_hosts),
+            control_dir: Some(control_dir),
+        };
+        Self::new(Deps {
+            state_path: Some(data_dir.join("runners.json")),
+            ssh,
+            multiplexing_note: None,
+            confirm: Arc::new(|_: &str, _: &str| true),
+            clock: Arc::new(unix_ms),
+            max_bundle_bytes: MAX_BUNDLE_BYTES,
+            provisioner: None,
+            tokens: mac_signin::system(),
+        })
+    }
+
     /// [`platform_supported`] for this service.
     fn runs_here(&self) -> bool {
         #[cfg(test)]
@@ -885,6 +909,52 @@ impl RunnerService {
             env.known_hosts_file = Some(PathBuf::from(known_hosts));
         }
         env
+    }
+
+    /// Resolves the [`SshEnv`] for a Mavi SSH target, inheriting the service's
+    /// multiplexed `control_dir` and any registered runner's pinned `config_file`
+    /// and `known_hosts_file`.
+    ///
+    /// When `runner_id` is `Some`, the runner must exist. When `runner_id` is
+    /// `None` (legacy persisted `{ host, dir }` records or unregistered hosts),
+    /// auto-matches a registered runner by SSH alias (`r.alias == host`), falling
+    /// back to the shared system `SshEnv` when no runner matches.
+    pub fn ssh_env_for_mavi(
+        &self,
+        runner_id: Option<&str>,
+        host: &str,
+    ) -> Result<(SshEnv, Option<String>), RunnerRefusal> {
+        if let Some(id) = runner_id.map(str::trim).filter(|s| !s.is_empty()) {
+            let file = self.load().map_err(|_| {
+                refuse(
+                    Code::UnknownRunner,
+                    "The runners registry could not be read for this runner.",
+                )
+            })?;
+            let runner = Self::runner_in(&file, id)?;
+            return Ok((self.env_for(runner), Some(runner.id.clone())));
+        }
+        if let Ok(file) = self.load() {
+            if let Some(runner) = file.runners.iter().find(|r| r.alias == host) {
+                return Ok((self.env_for(runner), Some(runner.id.clone())));
+            }
+        }
+        Ok((self.deps().ssh.clone(), None))
+    }
+
+    /// Resolves the Mac sign-in Claude setup-token for a Mavi SSH session on a
+    /// registered runner, honoring the runner's approval state and optional
+    /// requested sign-in account. Returns `Ok(None)` when Mac sign-in is off.
+    pub fn mavi_mac_signin_token(
+        &self,
+        runner_id: &str,
+        requested_account: Option<&str>,
+    ) -> Result<Option<mac_signin::Token>, RunnerError> {
+        let file = self.load()?;
+        let runner = Self::runner_in(&file, runner_id)?.clone();
+        let current = self.current_identity(&runner)?;
+        let resolved = self.mac_signin_for_start(&runner, "claude", requested_account, &current)?;
+        Ok(resolved.map(|(token, _)| token))
     }
 
     /// How commands reach a container runner, `None` for a plain SSH runner

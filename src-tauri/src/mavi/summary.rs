@@ -528,7 +528,7 @@ pub(crate) fn summarize(
             let summary = sess.summary();
             let repo_key = match &summary.target {
                 session::MaviTarget::Local { root } => Some(root.clone()),
-                session::MaviTarget::Ssh { host, dir } => Some(format!("{host}:{dir}")),
+                session::MaviTarget::Ssh { host, dir, .. } => Some(format!("{host}:{dir}")),
             };
             (Some(entries), summary.touched, repo_key)
         }

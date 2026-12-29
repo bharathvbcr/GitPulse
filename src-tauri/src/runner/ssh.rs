@@ -610,6 +610,71 @@ fn command_scrubbing(
     cmd
 }
 
+/// What one bounded ssh call came back with, including whether stdout hit `stdout_cap`.
+#[derive(Debug)]
+pub struct CappedRun {
+    pub run: Run,
+    pub truncated: bool,
+}
+
+/// Runs ssh with `argv`, feeding `stdin` when there is some, and returns
+/// `truncated: true` when stdout reached `stdout_cap` instead of failing.
+/// Deadlines and spawn failures still return `Err`.
+pub fn run_capped(
+    env: &SshEnv,
+    argv: &[String],
+    stdin: Option<&[u8]>,
+    timeout: Duration,
+    stdout_cap: usize,
+) -> Result<CappedRun, RunnerRefusal> {
+    use crate::engine::process::Incomplete;
+    let limit = crate::engine::process::MAX_OUTPUT_BYTES;
+    if stdin.is_some_and(|bytes| bytes.len() > limit) {
+        return Err(RunnerRefusal::new(
+            Code::SnapshotRefused,
+            format!(
+                "What would be sent is larger than {} MiB, the most Waylode sends to a runner \
+                 in one piece.",
+                limit / (1024 * 1024)
+            ),
+        ));
+    }
+    if !env.available() {
+        return Err(RunnerRefusal::new(
+            Code::SshUnavailable,
+            "/usr/bin/ssh is not available here, so remote runners cannot be used.",
+        ));
+    }
+    let cmd = command(env, argv);
+    let out = run_bounded_capped(cmd, "ssh", timeout, stdin, stdout_cap).map_err(|error| {
+        RunnerRefusal::new(
+            Code::RunnerUnreachable,
+            format!("ssh did not finish: {}", error.message()),
+        )
+    })?;
+    let truncated = match &out.incomplete {
+        None => false,
+        Some(Incomplete::OverCap(_)) => true,
+        Some(reason) => {
+            return Err(RunnerRefusal::new(
+                Code::RemoteFailed,
+                format!(
+                    "The runner's answer was refused: its output {}.",
+                    reason.describe()
+                ),
+            ));
+        }
+    };
+    Ok(CappedRun {
+        run: Run {
+            status: out.status_code,
+            stdout: out.stdout,
+            stderr: stderr_tail(&out.stderr),
+        },
+        truncated,
+    })
+}
+
 /// Runs ssh with `argv`, feeding `stdin` when there is some. `Err` only when
 /// ssh could not run or finished past the deadline; a command that ran and
 /// failed is an `Ok(Run)` whose [`Run::check`] says so.

@@ -47,10 +47,12 @@
     filterSlashCommands,
     formatAgentCatalogError,
     orderSlashCommandsForMenu,
+    remoteFileTargetKey,
     triggerOptionId,
     type AgentModelOption,
     type MaviAgentKind,
     type RuntimeSlashCatalog,
+    type RemoteFileTarget,
     type SlashCommandItem,
     type TriggerKind,
   } from "../../mavi/composerTriggers";
@@ -81,6 +83,7 @@
     sendKey = "enter",
     textSize = "md",
     repoPath = null,
+    remoteTarget = null,
     commandRoot = null,
     listedCommands = null,
     touchedFiles = [],
@@ -126,6 +129,8 @@
     sendKey?: "enter" | "mod_enter";
     textSize?: "sm" | "md" | "lg";
     repoPath?: string | null;
+    /** SSH host/dir target when the thread runs remotely, so `@` lists remote files. */
+    remoteTarget?: RemoteFileTarget | null;
     /** The checkout whose Claude Code commands and skills `/` offers; null when the agent cannot run them or it is not on this computer. */
     commandRoot?: string | null;
     /** What the running agent said it offers. */
@@ -187,9 +192,22 @@
   let filesError = $state<string | null>(null);
   let modelsRequested = false;
 
+  const remoteFileCache = new Map<string, readonly string[]>();
+  let fileSourceKey = $derived(remoteTarget ? remoteFileTargetKey(remoteTarget) : repoPath);
+
   const repoFileLoader = createRepoFileTriggerLoader({
-    list: listRepoFiles,
-    peek: peekRepoListing,
+    list: async (key, options) => {
+      if (remoteTarget && remoteFileTargetKey(remoteTarget) === key) {
+        const res = await maviClient.listRemoteFiles(remoteTarget.host, remoteTarget.dir, remoteTarget.runnerId);
+        remoteFileCache.set(key, res.files);
+        return res.files;
+      }
+      return listRepoFiles(key, options);
+    },
+    peek: (key) =>
+      remoteTarget && remoteFileTargetKey(remoteTarget) === key
+        ? (remoteFileCache.get(key) ?? null)
+        : peekRepoListing(key),
     describeError: (err) => describeError(err, "files"),
     onChange: (state) => {
       repoFiles = state.files;
@@ -298,9 +316,9 @@
   });
 
   $effect(() => {
-    repoFileLoader.syncRepo(repoPath);
+    repoFileLoader.syncRepo(fileSourceKey);
     if (activeTrigger?.kind === "@") {
-      repoFileLoader.ensure(repoPath);
+      repoFileLoader.ensure(fileSourceKey);
     }
   });
 
@@ -318,7 +336,7 @@
   });
 
   function handleRetryFiles() {
-    repoFileLoader.retry(repoPath);
+    repoFileLoader.retry(fileSourceKey);
   }
 
   function handleRetryModels() {
