@@ -32,13 +32,15 @@ export function isCompareRef(value: string): boolean {
  * The head side of a compare link from a branch of this checkout. When the
  * repository in use is not `origin` (a fork checkout working with its parent),
  * the branch is on the fork and GitHub needs its owner: `owner:branch`.
+ * `pushedTo` is the remote the branch is pushed to, when that is known.
  */
 export function compareHead(
   branch: string,
   remotes: readonly GitHubRemoteOption[] | undefined,
+  pushedTo = "origin",
 ): string {
   const used = remotes?.find((remote) => remote.selected);
-  const origin = remotes?.find((remote) => remote.name === "origin");
+  const origin = remotes?.find((remote) => remote.name === pushedTo);
   if (!branch || !used || !origin) return branch;
   if (used.host.toLowerCase() !== origin.host.toLowerCase()) return branch;
   if (used.owner.toLowerCase() === origin.owner.toLowerCase()) return branch;
