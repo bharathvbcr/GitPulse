@@ -1321,6 +1321,8 @@ fn main() {
     if let Some(args) = command {
         exit_reaping(run_one_shot(&args));
     }
+    #[cfg(unix)]
+    waylode_lib::sysload::lease::install_headless_links();
 
     #[cfg(feature = "research-watchdog")]
     if waylode_lib::engine::research_watchdog::is_runtime_flag_enabled() {

@@ -1117,6 +1117,13 @@ pub struct HostLoadLeases {
     /// default) and reads back as `false`.
     #[serde(default = "default_incremental_off")]
     pub incremental_off: bool,
+    /// Whether agents Waylode launches get startup files that keep the lease
+    /// folder first on PATH (`hooks::lease_shim`) and links for every program
+    /// the wrapper knows, not `cargo` and `go` alone
+    /// (`sysload::lease::sync_extra_links`). Off by default;
+    /// `WAYLODE_LEASE_SHELL_SHIM=1|0` overrides it.
+    #[serde(default)]
+    pub shell_shim: bool,
 }
 
 fn default_incremental_off() -> bool {
@@ -1143,6 +1150,7 @@ impl Default for HostLoadLeases {
             wait_max_s: default_lease_wait_max(),
             wait_hard_s: default_lease_wait_hard(),
             incremental_off: default_incremental_off(),
+            shell_shim: false,
         }
     }
 }
@@ -1205,6 +1213,7 @@ impl HostLoadLeases {
         field(object, "wait_max_s", &mut leases.wait_max_s);
         field(object, "wait_hard_s", &mut leases.wait_hard_s);
         field(object, "incremental_off", &mut leases.incremental_off);
+        field(object, "shell_shim", &mut leases.shell_shim);
         // Validated one field at a time: a value out of range falls back to
         // its own default and leaves the others as stored. (A block reset as
         // a whole would turn leasing back on for `{"mode":"off","slots":12}`.)
@@ -1252,6 +1261,9 @@ impl HostLoadLeases {
         }
         if self.incremental_off != default.incremental_off {
             object.insert("incremental_off".into(), self.incremental_off.into());
+        }
+        if self.shell_shim != default.shell_shim {
+            object.insert("shell_shim".into(), self.shell_shim.into());
         }
         serde_json::Value::Object(object)
     }
@@ -6731,6 +6743,25 @@ pub fn set_claim_guards(
 /// once, after it has found a build.
 pub fn host_load_leases() -> HostLoadLeases {
     load().map(|cfg| cfg.host_load_leases).unwrap_or_default()
+}
+
+/// Overrides `host_load_leases.shell_shim`: `1` or `true` for on, `0` or
+/// `false` for off.
+pub const LEASE_SHELL_SHIM_ENV: &str = "WAYLODE_LEASE_SHELL_SHIM";
+
+/// Whether `host_load_leases.shell_shim` is on, after
+/// [`LEASE_SHELL_SHIM_ENV`].
+pub fn lease_shell_shim_enabled() -> bool {
+    if let Ok(raw) = std::env::var(LEASE_SHELL_SHIM_ENV) {
+        let trimmed = raw.trim();
+        if trimmed == "1" || trimmed.eq_ignore_ascii_case("true") {
+            return true;
+        }
+        if trimmed == "0" || trimmed.eq_ignore_ascii_case("false") {
+            return false;
+        }
+    }
+    host_load_leases().shell_shim
 }
 
 /// What GitPulse does about an idle session, or the defaults (advise).
