@@ -30,6 +30,12 @@ released version needs a heading of the form `## [x.y.z] - YYYY-MM-DD` (or
 - **`wl pr plan --auto-resolve`** and `auto_resolve` in `waylode_pr_plan_dry_run` say which
   conflicting pull requests the rules would settle. The plan and its hash stay the same.
 
+### Changed
+
+- **Landing a batch names the files it settled by rule**, in the Worktrees panel, on a
+  finished task, in `waylode_worktree_merge_batch` and in `waylode-worktree`. It used
+  to settle them without saying so.
+
 ## [0.2.0-beta.2] - 2026-12-27
 
 ### Upgrade

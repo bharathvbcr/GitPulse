@@ -628,6 +628,44 @@ fn mcp_tools_list_advertises_resolve_conflicts_and_extended_land_proposals() {
     assert!(choice_enum.iter().any(|v| v == "chunks"));
 }
 
+/// The Land Queue settles by the same rules whatever the setting is, and says so.
+#[test]
+fn a_batch_landing_names_the_files_it_settled() {
+    let dir = init_repo();
+    let repo = dir.path();
+    let _trust = trust_repo(repo);
+    let commit = |import: &str| {
+        let source = format!("use std::fmt;\n{import}\nfn main() {{}}\n");
+        std::fs::write(repo.join("src.rs"), source).unwrap();
+        run_git(repo, &["add", "."]);
+        run_git(repo, &["commit", "-q", "-m", "source"]);
+    };
+    std::fs::create_dir_all(repo.join(".waylode")).unwrap();
+    std::fs::write(
+        repo.join(".waylode/ci.toml"),
+        "[[step]]\nname = \"ok\"\nprogram = \"cargo\"\nargs = [\"--version\"]\n",
+    )
+    .unwrap();
+    commit("");
+    run_git(repo, &["checkout", "-q", "-b", "feat/imports"]);
+    commit("use std::io;\n");
+    run_git(repo, &["checkout", "-q", "main"]);
+    commit("use std::fs;\n");
+
+    let (is_err, landed) = call_mcp_tool(
+        "waylode_worktree_merge_batch",
+        json!({
+            "repo_path": repo.to_string_lossy(),
+            "target_branch": "main",
+            "lanes": [{ "branch": "feat/imports", "squash": true }],
+        }),
+    );
+    assert!(!is_err, "{landed}");
+    let outcome = &landed["outcomes"][0];
+    assert_eq!(outcome["status"], "landed", "{landed}");
+    assert_eq!(outcome["auto_resolved_paths"], json!(["src.rs"]));
+}
+
 #[test]
 fn a_merge_settles_imports_only_after_the_person_turned_it_on_and_never_an_overlap() {
     let dir = init_repo();

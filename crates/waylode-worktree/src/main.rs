@@ -3293,6 +3293,7 @@ fn execute_subcommand(cmd: Subcommand) -> Result<Value, String> {
                             "checkout_note": landed.checkout_note,
                             "green_ref_note": landed.green_ref_note,
                             "would_refuse": landed.would_refuse,
+                            "auto_resolved_paths": landed.auto_resolved_paths,
                         }),
                         Err(err) => {
                             let (code, paths) = match &err {

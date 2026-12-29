@@ -456,6 +456,8 @@ export interface WorktreeMergeBatchOutcome {
   would_refuse?: string | null;
   /** Set when the secret scan did not read everything the lane added. */
   scan_note?: string;
+  /** The lane's conflicted files that were settled by rule, which nobody has read. */
+  auto_resolved_paths?: string[];
   worktree_removed: boolean;
   removal_error: string | null;
   branch_deleted: boolean;
@@ -593,11 +595,19 @@ function batchOutcomeFailure(outcome: WorktreeMergeBatchOutcome): unknown {
   return new Error(message);
 }
 
+/** What to say about files that were settled by rule, as the app does for one merge. */
+export function settledByRule(paths: readonly string[] | undefined): string | null {
+  if (!paths?.length) return null;
+  const named = paths.slice(0, 10);
+  if (paths.length > named.length) named.push(`and ${paths.length - named.length} more`);
+  return `Conflicts were settled by rule, so look these over: ${named.join(", ")}.`;
+}
+
 function formatBatchOutcomeSentence(outcome: WorktreeMergeBatchOutcome, targetBranch: string): string {
   const landed = outcome.already_landed
     ? `${outcome.branch} was already landed into ${targetBranch}`
     : `Merged ${outcome.branch} into ${targetBranch}`;
-  const note = [outcome.checkout_note, outcome.scan_note].map((said) => (said ? ` ${said}` : "")).join("");
+  const note = [outcome.checkout_note, outcome.scan_note, settledByRule(outcome.auto_resolved_paths)].map((said) => (said ? ` ${said}` : "")).join("");
   if (!outcome.worktree_removed) {
     return `${landed}; cleanup pending: ${outcome.removal_error ?? "the worktree was not removed"}.${note}`;
   }

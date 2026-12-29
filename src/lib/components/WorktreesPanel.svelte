@@ -63,6 +63,7 @@
     LAND_QUEUE_TRAIN_EVENT,
     planWorktreeMergeQueue,
     selectRangeInCheckout,
+    settledByRule,
     type LandQueueStatusSnapshot,
     type LandQueueTrainEvent,
     type MergeQueuePlanReport,
@@ -1906,6 +1907,11 @@
             {#if (out.speculative_train_hits ?? 0) > 0 || (out.train_invalidations ?? 0) > 0 || (out.bisection_steps ?? 0) > 0 || (out.tree_verify_cache_hits ?? 0) > 0 || (out.cas_attempts ?? 0) > 0}
               <div class="text-micro font-mono text-textMuted" data-testid="worktrees-outcome-telemetry">
                 hits {out.speculative_train_hits ?? 0} · inv {out.train_invalidations ?? 0} · bisect {out.bisection_steps ?? 0} (d{out.bisection_depth ?? 0}) · cache {out.tree_verify_cache_hits ?? 0} · cas {out.cas_attempts ?? 0}
+              </div>
+            {/if}
+            {#if out.ok && out.auto_resolved_paths?.length}
+              <div class="text-micro text-warn" role="status" data-testid="worktrees-outcome-settled">
+                {withUnseenShown(settledByRule(out.auto_resolved_paths) ?? "")}
               </div>
             {/if}
             {#if out.ok && out.scan_note}
