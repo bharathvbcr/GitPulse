@@ -3438,172 +3438,36 @@ fn execute_subcommand(cmd: Subcommand) -> Result<Value, String> {
                         "skipped": report.skipped,
                     }))
                 }
-                "read" => {
-                    let pkg = if let Some(ref exact_ref) = ref_name {
-                        waylode_lib::engine::land_proposals::read_proposal_by_ref(
-                            &anchor, exact_ref,
-                        )
-                        .map_err(CommandError::into_message)?
-                    } else {
-                        let b = branch.as_deref().ok_or(
-                            "proposals read requires --ref or both --branch and --source-oid",
-                        )?;
-                        let oid = source_oid.as_deref().ok_or(
-                            "proposals read requires --ref or both --branch and --source-oid",
-                        )?;
-                        waylode_lib::engine::land_proposals::read_proposal(&anchor, b, oid)
-                            .map_err(CommandError::into_message)?
+                // One implementation with `waylode proposals`.
+                "read" | "land" | "drop" => {
+                    use waylode_lib::cli::proposals::{
+                        execute_json, ProposalsCommand, ProposalsOptions,
                     };
-                    let proposal_json = pkg.map(|p| {
-                        let files: Vec<serde_json::Value> = p
-                            .files
-                            .iter()
-                            .map(|f| {
-                                let mut entry = json!({
-                                    "path": f.path,
-                                    "mode": f.mode,
-                                    "blob_oid": f.blob_oid,
-                                    "size_bytes": f.bytes.len(),
-                                });
-                                if include_blobs {
-                                    const BLOB_PREVIEW_CAP: usize = 32 * 1024;
-                                    let truncated = f.bytes.len() > BLOB_PREVIEW_CAP;
-                                    let slice = &f.bytes[..f.bytes.len().min(BLOB_PREVIEW_CAP)];
-                                    entry["content"] = json!(String::from_utf8_lossy(slice));
-                                    entry["truncated"] = json!(truncated);
-                                }
-                                entry
-                            })
-                            .collect();
-                        json!({
-                            "summary": p.summary,
-                            "files": files,
-                        })
+                    let options = Box::new(ProposalsOptions {
+                        repo: Some(anchor_str.to_string()),
+                        branch,
+                        target_branch,
+                        source_oid,
+                        ref_name,
+                        include_blobs,
+                        resolutions_json,
+                        resolutions_file,
+                        tree_oid,
+                        expected_proposal_commit_oid,
+                        expected_target_tip_oid,
+                        resolver,
+                        requested_by,
+                        commit_message,
+                        session_json,
+                        resolver_session_json,
+                        held,
+                        ..Default::default()
                     });
-                    Ok(json!({
-                        "ok": true,
-                        "action": "read",
-                        "proposal": proposal_json,
-                    }))
-                }
-                "drop" => {
-                    let exact_ref = if let Some(ref r) = ref_name {
-                        waylode_lib::engine::land_proposals::validate_proposal_ref(r)
-                            .map_err(CommandError::into_message)?;
-                        r.clone()
-                    } else {
-                        let b = branch.as_deref().ok_or(
-                            "proposals drop requires --ref or both --branch and --source-oid",
-                        )?;
-                        let oid = source_oid.as_deref().ok_or(
-                            "proposals drop requires --ref or both --branch and --source-oid",
-                        )?;
-                        waylode_lib::engine::land_proposals::proposal_ref_name(b, oid)
-                            .map_err(CommandError::into_message)?
-                    };
-                    let dropped = waylode_lib::engine::land_proposals::drop_proposal_with_gate(
-                        &anchor,
-                        &exact_ref,
-                        &mut |argv| {
-                            waylode_lib::harness::guard_argv(anchor_str, argv)
-                                .map(drop)
-                                .map_err(CommandError::plain)
-                        },
-                    )
-                    .map_err(CommandError::into_message)?;
-                    Ok(json!({
-                        "ok": true,
-                        "action": "drop",
-                        "ref_name": exact_ref,
-                        "dropped": dropped,
-                    }))
-                }
-                "land" => {
-                    let resolved_target = target_branch
-                        .as_deref()
-                        .or(branch.as_deref())
-                        .map(str::trim)
-                        .filter(|s| !s.is_empty())
-                        .ok_or("proposals land requires --target-branch (or --branch)")?
-                        .to_string();
-                    let exact_ref = if let Some(ref r) = ref_name {
-                        waylode_lib::engine::land_proposals::validate_proposal_ref(r)
-                            .map_err(CommandError::into_message)?;
-                        r.clone()
-                    } else {
-                        let oid = source_oid
-                            .as_deref()
-                            .ok_or("proposals land requires --ref or --source-oid")?;
-                        waylode_lib::engine::land_proposals::proposal_ref_name(
-                            &resolved_target,
-                            oid,
-                        )
-                        .map_err(CommandError::into_message)?
-                    };
-                    let raw_resolutions = match (resolutions_json, resolutions_file) {
-                        (Some(raw), None) => raw,
-                        (None, Some(path)) => std::fs::read_to_string(&path).map_err(|e| {
-                            format!("failed to read --resolutions-file {path:?}: {e}")
-                        })?,
-                        (Some(_), Some(_)) => {
-                            return Err(
-                                "pass only one of --resolutions-json or --resolutions-file"
-                                    .to_string(),
-                            );
-                        }
-                        (None, None) => {
-                            return Err(
-                                "proposals land requires --resolutions-json or --resolutions-file"
-                                    .to_string(),
-                            );
-                        }
-                    };
-                    let resolutions: Vec<
-                        waylode_lib::engine::conflict_service::ProposalResolutionInput,
-                    > = serde_json::from_str(&raw_resolutions)
-                        .map_err(|e| format!("invalid resolutions JSON: {e}"))?;
-                    let session: Option<waylode_lib::engine::git_writer::CommitSessionContext> =
-                        match session_json {
-                            Some(raw) => Some(
-                                serde_json::from_str(&raw)
-                                    .map_err(|e| format!("invalid --session-json: {e}"))?,
-                            ),
-                            None => None,
-                        };
-                    let resolver_session: Option<
-                        waylode_lib::engine::git_writer::CommitSessionContext,
-                    > = match resolver_session_json {
-                        Some(raw) => Some(
-                            serde_json::from_str(&raw)
-                                .map_err(|e| format!("invalid --resolver-session-json: {e}"))?,
-                        ),
-                        None => None,
-                    };
-                    let outcome =
-                        waylode_lib::engine::conflict_service::land_proposal_with_resolutions(
-                            waylode_lib::engine::conflict_service::LandProposalServiceRequest {
-                                repo_path: anchor_str.to_string(),
-                                proposal_ref: exact_ref,
-                                target_branch: resolved_target,
-                                expected_proposal_commit_oid,
-                                expected_target_tip_oid,
-                                tree_oid,
-                                resolutions,
-                                held,
-                                resolver,
-                                default_resolver: "waylode-worktree".to_string(),
-                                requested_by,
-                                default_requested_by: "cli".to_string(),
-                                commit_message,
-                                session,
-                                resolver_session,
-                            },
-                        )?;
-                    Ok(json!({
-                        "ok": true,
-                        "action": "land",
-                        "landed": outcome,
-                    }))
+                    execute_json(&match action.as_str() {
+                        "read" => ProposalsCommand::Read(options),
+                        "land" => ProposalsCommand::Land(options),
+                        _ => ProposalsCommand::Drop(options),
+                    })
                 }
                 "sweep" => {
                     let target_branch = match branch {
