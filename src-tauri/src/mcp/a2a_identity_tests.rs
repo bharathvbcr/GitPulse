@@ -278,6 +278,46 @@ fn only_the_asker_withdraws_an_ask_and_an_unread_copy_goes_with_it() {
         "{told}"
     );
     assert_eq!(helper.pending(), 1, "{told}");
+
+    // Also when its mailbox has forgotten the copy it read, which it does after a few minutes.
+    let forget = |kind: &str| {
+        let session = crate::agent_mailbox::Mailbox::default_root()
+            .expect("a mailbox")
+            .join(&helper.sid);
+        let copies: Vec<_> = std::fs::read_dir(session)
+            .expect("the helper's mailbox")
+            .flatten()
+            .filter(|f| f.file_name().to_string_lossy().starts_with(kind))
+            .collect();
+        assert!(!copies.is_empty(), "{kind}");
+        for copy in copies {
+            std::fs::remove_file(copy.path()).expect("removed");
+        }
+    };
+    let read_inbox = || {
+        helper.call(
+            "waylode_agent_inbox",
+            json!({"repo_path": repo, "for_peer": helper.peer_id, "ack": true}),
+        )
+    };
+    read_inbox();
+    ask(&repo, &asker, Some(&helper.peer_id), "t-three", "And that?");
+    read_inbox();
+    forget("c-");
+    let told = withdraw(&asker, "t-three").expect("its own ask");
+    assert_eq!(
+        told["deliveries"][0]["mailbox"]["deposited"], true,
+        "{told}"
+    );
+    assert_eq!(helper.pending(), 1, "{told}");
+
+    // One that ran out unread was shown to nobody, so there is nothing to take back.
+    read_inbox();
+    ask(&repo, &asker, Some(&helper.peer_id), "t-four", "Anyone?");
+    forget("p-");
+    let silent = withdraw(&asker, "t-four").expect("its own ask");
+    assert_eq!(silent["deliveries"], json!([]), "{silent}");
+    assert_eq!(helper.pending(), 0, "{silent}");
 }
 
 #[test]
@@ -618,6 +658,58 @@ fn a_kickoff_to_a_peer_that_is_already_there_is_delivered_to_it() {
         to_nobody["message"]["to_agent"], "not-yet-here",
         "{to_nobody}"
     );
+}
+
+/// A lane written for a callsign names no session, so its holder is known by that name alone.
+#[test]
+fn a_kickoff_to_a_callsign_does_not_replace_the_claims_its_holder_works_on() {
+    let (_dir, repo) = trusted_git_repo();
+    let lead = Agent::join(&repo, "1d00001f-0000-4000-8000-000000000001", json!({}));
+    let worker = Agent::join(
+        &repo,
+        "1d00001f-0000-4000-8000-000000000002",
+        json!({"callsign": "spare-hand"}),
+    );
+    let task = |id: &str, file: &str, force: bool| {
+        lead.try_call(
+            "waylode_kickoff_agent",
+            json!({"repo_path": repo, "from_agent": lead.peer_id, "provider": "claude",
+                   "isolate_worktree": false, "instructions": "Read the module and report.",
+                   "to_agent": "spare-hand", "task_id": id, "claimed_files": [file],
+                   "force": force}),
+        )
+    };
+    let held = || -> Vec<String> {
+        crate::engine::agent_bus::list_lanes(&repo)
+            .expect("lanes")
+            .into_iter()
+            .flat_map(|lane| lane.claimed_files)
+            .collect()
+    };
+    let first = task("gp-41", "src/a.rs", true).expect("kickoff");
+    assert_eq!(first["ok"], true, "{first}");
+    for (id, file, force) in [("gp-42", "src/b.rs", true), ("gp-43", "src/b.rs", false)] {
+        let refused = task(id, file, force).expect_err("its claims are in use");
+        assert!(refused.contains("claims_held"), "{refused}");
+        assert_eq!(held(), ["src/a.rs"], "force: {force}");
+    }
+
+    // An agent that is gone holds nothing.
+    crate::engine::agent_bus::upsert_peer(
+        &repo,
+        crate::engine::agent_bus::PeerUpsert {
+            provider: "claude".into(),
+            surface: "terminal".into(),
+            provider_session_id: Some(worker.sid.clone()),
+            turn_state: Some("exited".into()),
+            pid: Some(worker.process.pid()),
+            ..Default::default()
+        },
+    )
+    .expect("its end");
+    let next = task("gp-44", "src/b.rs", true).expect("the name is free");
+    assert_eq!(next["ok"], true, "{next}");
+    assert_eq!(held(), ["src/b.rs"]);
 }
 
 #[test]

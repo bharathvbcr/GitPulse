@@ -354,7 +354,9 @@ impl<S: BusState> Serialize for FileOut<'_, S> {
 /// The bytes that replace the file at `path` with `state`, carrying the unknown fields of the
 /// file they replace. Call it under the bus lock, just before the write. `renamed` maps the key
 /// a row had in the old file to the one it has now. Unknown fields never keep a write from
-/// fitting: when they would take the file over `cap`, they are left out and that is logged.
+/// fitting: when they would take the file over `cap`, they are left out and that is logged. A
+/// `state` that is over `cap` by itself is refused: every reader refuses such a file, so writing it
+/// would end all use of it, and the file that is there still works.
 pub(super) fn encode<S: BusState>(
     path: &Path,
     cap: u64,
@@ -372,19 +374,29 @@ pub(super) fn encode<S: BusState>(
     let out = |extras: &Extras| {
         serde_json::to_vec_pretty(&FileOut(RowsOut { state, extras })).map_err(failed)
     };
+    let fits = |bytes: Vec<u8>| {
+        if bytes.len() as u64 <= cap {
+            return Ok(bytes);
+        }
+        Err(CommandError::from(format!(
+            "bus_file_full: {} would hold {} bytes and may hold {cap}; nothing was written to it, so release or finish what it no longer needs",
+            path.display(),
+            bytes.len()
+        )))
+    };
     if extras.is_empty() && state.unread_rows().is_empty() {
-        return serde_json::to_vec_pretty(state).map_err(failed);
+        return fits(serde_json::to_vec_pretty(state).map_err(failed)?);
     }
     let bytes = out(&extras)?;
     if bytes.len() as u64 <= cap || extras.is_empty() {
-        return Ok(bytes);
+        return fits(bytes);
     }
     log::warn!(
         target: "agent_bus",
         "left out the fields of {} this build does not know: with them the file would pass its {cap} byte cap",
         path.display()
     );
-    out(&Extras::default())
+    fits(out(&Extras::default())?)
 }
 
 #[cfg(test)]

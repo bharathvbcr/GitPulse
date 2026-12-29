@@ -8,7 +8,7 @@
 //! the bus lock, in the same step that writes the answer, so an ask that arrives or is withdrawn
 //! meanwhile is not answered by mistake.
 
-use super::identity::{acts_for, peer_named};
+use super::identity::{answers_for_role, is_sender, peer_of_its_own_name};
 use super::*;
 
 /// What [`answer_open_ask`] wrote.
@@ -39,7 +39,13 @@ fn open_asks<'a>(
     rows: impl Iterator<Item = &'a AgentBusMessage>,
     peers: &[PeerRecord],
 ) -> Vec<&'a AgentBusMessage> {
-    let same = |a: &str, b: &str| acts_for(peers, a, b) || acts_for(peers, b, a);
+    let same = |a: &str, b: &str| is_sender(peers, a, b) || is_sender(peers, b, a);
+    // A reply may name its addressee by a role it holds; a sender is never named that way.
+    let answered = |asker: &str, to: &str| {
+        same(asker, to)
+            || peer_of_its_own_name(peers, asker)
+                .is_some_and(|p| answers_for_role(peers, p, to.trim()))
+    };
     let mut open: Vec<&AgentBusMessage> = Vec::new();
     for row in rows {
         if row.kind == "ask" {
@@ -56,7 +62,7 @@ fn open_asks<'a>(
             }
         } else if closes_open_ask(&row.kind) {
             match row.to_agent.as_deref() {
-                Some(to) => open.retain(|ask| !same(&ask.from_agent, to)),
+                Some(to) => open.retain(|ask| !answered(&ask.from_agent, to)),
                 None => open.clear(),
             }
         }
@@ -67,8 +73,10 @@ fn open_asks<'a>(
 /// Posts an answer to the ask open on `thread_key` and names the asker as its recipient.
 ///
 /// The answerer's own ask is not one it answers, so an agent that closes its own thread posts a
-/// row for everyone, as before. An agent's answer is a turn of the thread, so its hop is derived
-/// like any other reply's: two agents that answer each other reach the thread's ceiling.
+/// row for everyone, as before. Each answer carries the job of the ask it answers, and the
+/// answerer's own only where the ask names none. An agent's answer is a turn of the thread, so its
+/// hop is derived like any other reply's: two agents that answer each other reach the thread's
+/// ceiling.
 pub fn answer_open_ask(
     repo_path: &str,
     origin: MessageOrigin,
@@ -105,9 +113,9 @@ pub fn answer_open_ask(
                 .filter(|m| m.thread_key.as_deref() == Some(clean_thread_key.as_str()))
         };
         let from = prepared.from.clone();
-        let own = |ask: &AgentBusMessage| acts_for(&peers.peers, &ask.from_agent, &from);
+        let own = |ask: &AgentBusMessage| is_sender(&peers.peers, &ask.from_agent, &from);
         let open = open_asks(rows(), &peers.peers);
-        let mut askers: Vec<String> = Vec::new();
+        let mut askers: Vec<(String, Option<String>)> = Vec::new();
         let last_asker = || {
             rows()
                 .rfind(|m| m.kind == "ask" && !own(m))
@@ -119,31 +127,35 @@ pub fn answer_open_ask(
             .filter(|ask| !own(ask))
             .chain(last_asker())
         {
-            let asker = peer_named(&peers.peers, &ask.from_agent)
+            let asker = peer_of_its_own_name(&peers.peers, &ask.from_agent)
                 .map_or_else(|| ask.from_agent.clone(), |p| p.peer_id.clone());
-            if !askers.contains(&asker) {
-                askers.push(asker);
+            if !askers.iter().any(|(known, _)| *known == asker) {
+                askers.push((asker, ask.job_id.clone()));
             }
         }
-        let recipients: Vec<Option<String>> = if askers.is_empty() {
-            vec![None]
+        let recipients: Vec<(Option<String>, Option<String>)> = if askers.is_empty() {
+            vec![(None, None)]
         } else {
-            askers.into_iter().map(Some).collect()
+            askers
+                .into_iter()
+                .map(|(asker, job)| (Some(asker), job))
+                .collect()
         };
         let mut messages: Vec<AgentBusMessage> = Vec::new();
-        for to in recipients {
+        for (to, asked_for) in recipients {
             // One answer is one turn, however many it reaches: the copies take its hop.
             if let Some(first) = messages.first() {
                 prepared.derive_hops = false;
                 prepared.hop = first.hop.unwrap_or(prepared.hop);
             }
-            messages.push(append_bus_message_in_lock(
-                &lanes_dir,
-                PreparedBusMessage {
-                    to,
-                    ..prepared.clone()
-                },
-            )?);
+            let mut row = PreparedBusMessage {
+                to,
+                ..prepared.clone()
+            };
+            if asked_for.is_some() {
+                row.labels.job_id = asked_for;
+            }
+            messages.push(append_bus_message_in_lock(&lanes_dir, row)?);
         }
         Ok(AskAnswer {
             messages,
@@ -210,7 +222,7 @@ pub fn withdraw_open_ask(
             .iter()
             .filter(|ask| {
                 origin == MessageOrigin::Person
-                    || acts_for(&peers.peers, &ask.from_agent, &prepared.from)
+                    || is_sender(&peers.peers, &ask.from_agent, &prepared.from)
             })
             .map(|ask| (*ask).clone())
             .collect();

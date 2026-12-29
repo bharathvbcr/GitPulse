@@ -287,16 +287,28 @@ pub(super) fn peer_named<'a>(peers: &'a [PeerRecord], name: &str) -> Option<&'a 
     if name.is_empty() {
         return None;
     }
+    peer_of_its_own_name(peers, name).or_else(|| {
+        let mut holders = peers.iter().filter(|p| p.role.as_deref() == Some(name));
+        let first = holders.next()?;
+        holders.next().is_none().then_some(first)
+    })
+}
+
+/// [`peer_named`] for the names that are a peer's own. A row names its sender by one of these and
+/// never by a role, so a sender nobody has registered is not whoever holds that word as a role.
+pub(super) fn peer_of_its_own_name<'a>(
+    peers: &'a [PeerRecord],
+    name: &str,
+) -> Option<&'a PeerRecord> {
+    let name = name.trim();
+    if name.is_empty() {
+        return None;
+    }
     peers
         .iter()
         .find(|p| p.peer_id == name)
         .or_else(|| peers.iter().find(|p| answers_to_id(p, name)))
         .or_else(|| peers.iter().find(|p| answers_to_callsign(p, name)))
-        .or_else(|| {
-            let mut holders = peers.iter().filter(|p| p.role.as_deref() == Some(name));
-            let first = holders.next()?;
-            holders.next().is_none().then_some(first)
-        })
 }
 
 /// Every name a stored row may carry for the peer `name` stands for: what a list limited to one
@@ -314,23 +326,38 @@ pub(super) fn names_on_rows(peers: &[PeerRecord], name: &str) -> BTreeSet<String
     names
 }
 
-/// Whether `actor` is who `stored` names on a message or a handoff: by its peer id, an earlier
-/// one, its session or its callsign. A sender could always address a role, and whoever holds one
-/// may answer for it, but only while the word is nobody's own name. A terminal or run id is what a
-/// peer says it runs in and authorizes nothing. `actor` has to name one peer.
+/// Whether `actor` may act for whoever `stored` names as the addressee of a message or a handoff:
+/// by its peer id, an earlier one, its session or its callsign. A sender could always address a
+/// role, and whoever holds one may answer for it, but only while the word is nobody's own name. A
+/// terminal or run id is what a peer says it runs in and authorizes nothing. `actor` has to name
+/// one peer.
 pub(crate) fn acts_for(peers: &[PeerRecord], stored: &str, actor: &str) -> bool {
+    is_sender(peers, stored, actor)
+        || peer_named(peers, actor).is_some_and(|p| {
+            is_stored_as(p, stored.trim()) || answers_for_role(peers, p, stored.trim())
+        })
+}
+
+/// Whether `stored` is a name this peer's rows carry.
+fn is_stored_as(p: &PeerRecord, stored: &str) -> bool {
+    p.peer_id == stored
+        || p.former_ids.iter().any(|id| id == stored)
+        || names_session_of(p, stored)
+        || answers_to_callsign(p, stored)
+}
+
+/// Whether `p` holds the role `stored`, and the word is nobody's own name.
+pub(super) fn answers_for_role(peers: &[PeerRecord], p: &PeerRecord, stored: &str) -> bool {
+    p.role.as_deref() == Some(stored) && !peers.iter().any(|other| answers_to_name(other, stored))
+}
+
+/// Whether `actor` is who `stored` names as the sender of a message or a handoff. As
+/// [`acts_for`], but a role is no sender: whoever holds the word is not the agent that sent it.
+pub(crate) fn is_sender(peers: &[PeerRecord], stored: &str, actor: &str) -> bool {
     let (stored, actor) = (stored.trim(), actor.trim());
-    if stored == actor {
-        return true;
-    }
-    if peer_named(peers, actor).is_some_and(|p| {
-        p.peer_id == stored
-            || p.former_ids.iter().any(|id| id == stored)
-            || names_session_of(p, stored)
-            || answers_to_callsign(p, stored)
-            || (p.role.as_deref() == Some(stored)
-                && !peers.iter().any(|other| answers_to_name(other, stored)))
-    }) {
+    if stored == actor
+        || peer_of_its_own_name(peers, actor).is_some_and(|p| is_stored_as(p, stored))
+    {
         return true;
     }
     // One session, spelled one way on the row and another by the actor.

@@ -2159,16 +2159,18 @@ pub(crate) fn retract_withdrawn_asks(repo_path: &str, done: &agent_bus::AskWithd
                         continue;
                     }
                     Ok(false) => {
-                        // Read from the mailbox, or handed over by the app without one.
+                        // Read from the mailbox, or handed over by the app without one. The
+                        // mailbox forgets a read copy long before its receipt does.
                         let shown = mb.status(sid, &id) == crate::agent_mailbox::Delivery::Claimed
                             || receipts.iter().any(|r| {
                                 r.msg_id == id
                                     && r.recipient_peer == peer
-                                    && !r.mailbox_deposited
-                                    && !matches!(
-                                        r.delivery_outcome.as_str(),
-                                        "bus_only" | "paused_hop_limit"
-                                    )
+                                    && (r.read_at_ms.is_some()
+                                        || (!r.mailbox_deposited
+                                            && !matches!(
+                                                r.delivery_outcome.as_str(),
+                                                "bus_only" | "paused_hop_limit"
+                                            )))
                             });
                         if !shown {
                             continue;
@@ -2811,7 +2813,11 @@ pub(super) fn refuse_replacing_claims(repo_path: &str, agent_id: &str) -> Result
     }
     let holds = |p: &agent_bus::ReconciledPeer| match &held.session_id {
         Some(session) => p.record.provider_session_id.as_ref() == Some(session),
-        None => p.record.peer_id == name || p.record.role.as_deref() == Some(name),
+        None => {
+            p.record.peer_id == name
+                || p.record.role.as_deref() == Some(name)
+                || answers_to_callsign(&p.record, name)
+        }
     };
     let holder = reconciled.iter().find(|p| {
         (p.is_running() || p.liveness == "unknown")

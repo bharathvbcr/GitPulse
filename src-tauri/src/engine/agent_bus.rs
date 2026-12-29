@@ -52,7 +52,7 @@ pub mod split_groups;
 pub use asks::{answer_open_ask, withdraw_open_ask, AskAnswer, AskWithdrawal};
 use identity::{
     acts_for, answers_to_callsign, answers_to_id, callsign_from, derived_callsign, fill_callsigns,
-    first_free, fitted_peer_id, identity_token, job_id_from, name_clash, names_on_rows,
+    first_free, fitted_peer_id, identity_token, is_sender, job_id_from, name_clash, names_on_rows,
     reserved_selector, HeldAs, NameUse, MAX_FORMER_IDS, MAX_ROLE_LEN,
 };
 pub use identity::{
@@ -4211,7 +4211,7 @@ fn append_bus_message_in_lock(
     };
     state.messages.push(msg.clone());
     let bytes = compact_messages_for_write(&mut state, &messages_path, Some(seq))?;
-    let bytes = with_carried_fields(&state, &messages_path, bytes)?;
+    let bytes = with_carried_fields(&state, &messages_path, bytes);
     devmap_query::write_atomic(&messages_path, &bytes).map_err(|e| {
         CommandError::from(format!("cannot write {}: {e}", messages_path.display()))
     })?;
@@ -4759,19 +4759,10 @@ fn compact_messages_for_write(
 }
 
 /// `compacted`, the bytes [`compact_messages_for_write`] settled on for `state`, or those bytes
-/// with the fields of another build's rows that this one does not know. A file over the cap is
-/// being healed, and carries nothing over.
-fn with_carried_fields(
-    state: &MessagesState,
-    messages_path: &Path,
-    compacted: Vec<u8>,
-) -> Result<Vec<u8>, CommandError> {
-    let carried = extras::encode(messages_path, MESSAGES_FILE_CAP, state, None)?;
-    Ok(if carried.len() as u64 > MESSAGES_FILE_CAP {
-        compacted
-    } else {
-        carried
-    })
+/// with the fields of another build's rows that this one does not know. Where those do not fit,
+/// `compacted` does, and carries nothing over.
+fn with_carried_fields(state: &MessagesState, messages_path: &Path, compacted: Vec<u8>) -> Vec<u8> {
+    extras::encode(messages_path, MESSAGES_FILE_CAP, state, None).unwrap_or(compacted)
 }
 
 /// The one row an id names: the row whose `msg_id` is exactly `id`, else the legacy id-less
@@ -5030,7 +5021,7 @@ pub fn ack_messages(
         // A file over the byte cap is unreadable even when it re-serializes under it (padding,
         // fields serde drops), so it is rewritten whatever else changed.
         if updated > 0 || state.messages.len() != rows_before || file_len > MESSAGES_FILE_CAP {
-            let bytes = with_carried_fields(&state, &messages_path, bytes)?;
+            let bytes = with_carried_fields(&state, &messages_path, bytes);
             devmap_query::write_atomic(&messages_path, &bytes).map_err(|e| {
                 CommandError::from(format!("cannot write {}: {e}", messages_path.display()))
             })?;
@@ -8613,7 +8604,7 @@ fn authorize_handoff_actor(
     next: HandoffStatus,
 ) -> Result<(), CommandError> {
     let is_addressee = acts_for(peers, &handoff.to_peer, actor);
-    let is_offerer = acts_for(peers, &handoff.from_peer, actor);
+    let is_offerer = is_sender(peers, &handoff.from_peer, actor);
     if next == HandoffStatus::Cancelled && is_offerer && !is_addressee {
         if !handoff.status.is_open() {
             return Err(CommandError::from(format!(

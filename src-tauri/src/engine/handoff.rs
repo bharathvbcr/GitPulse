@@ -975,7 +975,7 @@ pub fn authorize_result(
         return Ok(ask.from_agent.clone());
     }
     if status == ResultStatus::Cancelled
-        && agent_bus::identity::acts_for(peers, &ask.from_agent, from)
+        && agent_bus::identity::is_sender(peers, &ask.from_agent, from)
     {
         if let Some(worker) = to {
             return Ok(worker.to_string());

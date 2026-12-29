@@ -1474,3 +1474,203 @@ fn a_person_may_withdraw_any_ask_and_an_answered_one_cannot_be_withdrawn() {
     let after = read_messages(bus.repo(), None, 0).unwrap().messages.len();
     assert_eq!(before, after, "a refusal stores nothing");
 }
+
+/// A stored sender is a peer or a name nobody registered, and never a role. So whoever holds that
+/// word as a role is another agent: it gets no answer meant for the asker, and takes nothing back.
+#[test]
+fn whoever_holds_an_askers_name_as_a_role_is_not_the_asker() {
+    let bus = Bus::new();
+    let asked = ask_on(&bus, "old-asker", "t");
+    register(
+        &bus,
+        PeerUpsert {
+            role: Some("old-asker".into()),
+            ..named("claude:holder")
+        },
+    )
+    .unwrap();
+    let refused = withdraw_open_ask(
+        bus.repo(),
+        MessageOrigin::Agent,
+        "claude:holder",
+        "t",
+        "not needed",
+        MessageLabels::default(),
+    )
+    .unwrap_err();
+    assert!(refused.message().contains("ask_not_yours:"), "{refused:?}");
+    let answer = answer_on(&bus, "claude:holder", "t");
+    assert_eq!(answer.messages[0].to_agent.as_deref(), Some("old-asker"));
+
+    // Nor are the two asks one asker's.
+    ask_on(&bus, "old-asker", "t2");
+    ask_on(&bus, "claude:holder", "t2");
+    let mut to: Vec<Option<String>> = answer_on(&bus, "claude:third", "t2")
+        .messages
+        .into_iter()
+        .map(|m| m.to_agent)
+        .collect();
+    to.sort();
+    assert_eq!(to, [Some("claude:holder".into()), Some("old-asker".into())]);
+
+    // The same holds for the offer of a handoff, which only its offerer cancels.
+    use crate::engine::handoff::{authorize_result, ResultStatus};
+    let peers = list_stored_peers(bus.repo()).unwrap();
+    let cancel = |by: &str| authorize_result(&asked, &peers, by, ResultStatus::Cancelled);
+    assert!(cancel("claude:holder").is_err());
+    assert!(cancel("old-asker").is_ok());
+}
+
+/// An ask may be answered to the role its asker holds: that closes it.
+#[test]
+fn a_reply_to_the_role_of_the_asker_answers_its_ask() {
+    let bus = Bus::new();
+    register(
+        &bus,
+        PeerUpsert {
+            role: Some("lead".into()),
+            ..named("claude:one")
+        },
+    )
+    .unwrap();
+    ask_on(&bus, "claude:one", "t");
+    post_peer_message(
+        bus.repo(),
+        MessageOrigin::Agent,
+        "claude:two",
+        Some("lead"),
+        Some("t"),
+        "reply",
+        "this one",
+        None,
+        None,
+        1,
+        DEFAULT_MAX_HOPS,
+    )
+    .unwrap();
+    assert!(!answer_on(&bus, "claude:three", "t").open_ask);
+}
+
+/// An asker reads its inbox by the job it asked for, so the answer has to carry that one.
+#[test]
+fn an_answer_carries_the_job_of_the_ask_it_answers() {
+    let bus = Bus::new();
+    let on_job = |job: Option<&str>| MessageLabels {
+        job_id: job.map(str::to_string),
+        ..MessageLabels::default()
+    };
+    for (from, job) in [
+        ("claude:one", Some("build")),
+        ("claude:two", Some("docs")),
+        ("claude:three", None),
+    ] {
+        post_labelled_message(
+            bus.repo(),
+            MessageOrigin::Agent,
+            from,
+            None,
+            Some("t"),
+            "ask",
+            "which one?",
+            None,
+            None,
+            None,
+            1,
+            DEFAULT_MAX_HOPS,
+            on_job(job),
+        )
+        .unwrap();
+    }
+    let answer = answer_open_ask(
+        bus.repo(),
+        MessageOrigin::Agent,
+        "claude:four",
+        "t",
+        "this one",
+        on_job(Some("review")),
+    )
+    .unwrap();
+    let mut jobs: Vec<(&str, &str)> = answer
+        .messages
+        .iter()
+        .map(|m| (m.to_agent.as_deref().unwrap(), m.job_id.as_deref().unwrap()))
+        .collect();
+    jobs.sort_unstable();
+    assert_eq!(
+        jobs,
+        [
+            ("claude:one", "build"),
+            ("claude:three", "review"),
+            ("claude:two", "docs"),
+        ]
+    );
+}
+
+/// A claims file over its cap is one no reader takes, so a write that would make one is refused
+/// and the file that is there goes on working.
+#[test]
+fn claims_that_do_not_fit_are_refused_and_the_file_stays_readable() {
+    let bus = Bus::new();
+    let long = |tag: &str, n: usize| format!("{tag}/{n:03}/{}", "f".repeat(480));
+    let lane = |id: &str, items: usize| AgentLaneClaim {
+        agent_id: id.into(),
+        branch: "main".into(),
+        worktree_path: None,
+        sparse_cone: Vec::new(),
+        claimed_files: (0..items).map(|n| long(id, n)).collect(),
+        claimed_symbols: Vec::new(),
+        file_symbols: BTreeMap::new(),
+        updated_at_ms: now_epoch_ms(),
+        expires_at_ms: None,
+        owner_pid: None,
+        owner_proc_start_ns: None,
+        owner_proc_identity: None,
+        session_id: None,
+        handed_over_files: Vec::new(),
+        handed_over_symbols: Vec::new(),
+    };
+    let mut state = ClaimsState {
+        lanes: vec![lane("claude:giver", MAX_CLAIMED_ITEMS)],
+        ..ClaimsState::default()
+    };
+    let bytes = |state: &ClaimsState| serde_json::to_vec_pretty(state).unwrap();
+    let mut size = MAX_CLAIMED_ITEMS;
+    while size > 8 {
+        state
+            .lanes
+            .push(lane(&format!("claude:{:03}", state.lanes.len()), size));
+        if bytes(&state).len() as u64 > STATE_FILE_CAP {
+            state.lanes.pop();
+            size /= 2;
+        }
+    }
+    let full = bytes(&state);
+    let path = bus.lanes().join(CLAIMS_FILE);
+    fs::write(&path, &full).unwrap();
+
+    let files = state.lanes[0].claimed_files.clone();
+    let refused = transfer_claims_atomic(
+        bus.repo(),
+        "claude:giver",
+        "claude:taker",
+        &files,
+        &[],
+        None,
+    )
+    .unwrap_err();
+    assert!(
+        refused.message().starts_with("bus_file_full:"),
+        "{refused:?}"
+    );
+    assert_eq!(fs::read(&path).unwrap(), full);
+    assert!(release_lane(bus.repo(), "claude:001").unwrap());
+    transfer_claims_atomic(
+        bus.repo(),
+        "claude:giver",
+        "claude:taker",
+        &files,
+        &[],
+        None,
+    )
+    .expect("there is room again");
+}
