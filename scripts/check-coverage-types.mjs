@@ -17,7 +17,7 @@
  *       presence no longer agrees.
  *
  * SCOPE: see CONTRACTS below for exactly what is checked — 247 contracts over
- * 675 structs, spanning both wire surfaces: command returns and event payloads.
+ * 677 structs, spanning both wire surfaces: command returns and event payloads.
  * Enums are still skipped here and covered separately, by
  * scripts/enum-variant-contract.test.ts. That is most, not all, of the named types crossing the IPC
  * boundary: the ones still missing declare their TypeScript interface inside a
@@ -170,7 +170,7 @@ export const CONTRACTS = Object.freeze([
   { label: "mavi-session", rustPath: rust("mavi", "session.rs"), tsPath: ts("mavi", "types.ts"), structs: ["MaviSummary", "MaviEntry", "MaviMcpActionResult"] },
   { label: "mavi-resume", rustPath: rust("mavi", "usage_limit.rs"), tsPath: ts("mavi", "types.ts"), structs: ["MaviResume"] },
   { label: "mavi", rustPath: rust("mavi", "mod.rs"), tsPath: ts("mavi", "types.ts"), structs: ["MaviReplay", "MaviFileDiff", "MaviHistory"] },
-  { label: "mavi-ssh", rustPath: rust("mavi", "ssh.rs"), tsPath: ts("mavi", "types.ts"), structs: ["MaviProbe"] },
+  { label: "mavi-ssh", rustPath: rust("mavi", "ssh.rs"), tsPath: ts("mavi", "types.ts"), structs: ["MaviProbe", "MaviRemoteFileList", "MaviRemoteFilePreview"] },
   // What forgetting a thread closed (`cmd_mavi_close_thread_children`): the
   // thread's terminal children stopped, and the protected ones left running.
   { label: "mavi-thread-children", rustPath: rust("commands", "terminals.rs"), tsPath: ts("mavi", "childTabs.svelte.ts"), structs: ["MaviThreadChildrenClosed"] },
