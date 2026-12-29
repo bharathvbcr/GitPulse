@@ -217,15 +217,16 @@ pub enum RerunMode {
 impl RerunMode {
     /// Resolves optional IPC parameters into a [`RerunMode`].
     pub fn from_ipc(mode: Option<&str>, job_id: Option<u64>) -> Result<Self, String> {
-        match mode.map(str::trim).filter(|m| !m.is_empty()) {
-            None => match job_id {
-                Some(id) => Ok(Self::Job(id)),
-                None => Ok(Self::All),
-            },
-            Some("all") => Ok(Self::All),
-            Some("failed") => Ok(Self::Failed),
-            Some("job") => Ok(Self::Job(job_id.unwrap_or(0))),
-            Some(other) => Err(format!("Invalid rerun mode: {other}")),
+        // A job id with a mode that ignores it would re-run more than was asked.
+        match (mode.unwrap_or("all"), job_id) {
+            ("all", None) => Ok(Self::All),
+            ("failed", None) => Ok(Self::Failed),
+            ("job", Some(id)) => Ok(Self::Job(id)),
+            ("job", None) => Err("Re-running one job needs its id".into()),
+            ("all" | "failed", Some(_)) => {
+                Err("A job id goes only with the rerun mode \"job\"".into())
+            }
+            (other, _) => Err(format!("Invalid rerun mode: {other}")),
         }
     }
 }
@@ -681,6 +682,28 @@ mod tests {
         assert!(trigger_workflow_argv(&remote("github.com"), "-f", "main").is_err());
         assert!(trigger_workflow_argv(&remote("github.com"), "ci.yml", "bad ref").is_err());
         assert!(trigger_workflow_argv(&remote("github.com"), "ci.yml", "").is_err());
+    }
+
+    #[test]
+    fn a_rerun_never_covers_more_than_was_asked() {
+        assert_eq!(RerunMode::from_ipc(None, None), Ok(RerunMode::All));
+        assert_eq!(
+            RerunMode::from_ipc(Some("failed"), None),
+            Ok(RerunMode::Failed)
+        );
+        assert_eq!(
+            RerunMode::from_ipc(Some("job"), Some(9)),
+            Ok(RerunMode::Job(9))
+        );
+        for (mode, job) in [
+            (None, Some(9)),
+            (Some("all"), Some(9)),
+            (Some("failed"), Some(9)),
+            (Some("job"), None),
+            (Some("everything"), None),
+        ] {
+            assert!(RerunMode::from_ipc(mode, job).is_err(), "{mode:?} {job:?}");
+        }
     }
 
     #[test]

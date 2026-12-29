@@ -2762,6 +2762,30 @@ pub(crate) fn capture_gh_api(
     capture_gh_args(&args, timeout)
 }
 
+/// [`capture_gh_api`] for a text response that may hold terminal colors, as job
+/// logs do. Newer gh refuses to print those unless told to, and older gh does
+/// not know the flag, so it is sent only once gh has asked for it. The caller
+/// strips the sequences.
+pub(crate) fn capture_gh_api_text(
+    remote: &GitHubRepoRef,
+    endpoint: &str,
+    timeout: Duration,
+) -> Result<CapturedOutput, CommandError> {
+    let first = capture_gh_api(remote, endpoint, timeout)?;
+    if first.success || !first.stderr_text().contains(ALLOW_ESCAPES_FLAG) {
+        return Ok(first);
+    }
+    let mut args = vec![
+        "api".to_string(),
+        ALLOW_ESCAPES_FLAG.to_string(),
+        endpoint.to_string(),
+    ];
+    args.extend(api_host_flags(remote));
+    capture_gh_args(&args, timeout)
+}
+
+const ALLOW_ESCAPES_FLAG: &str = "--allow-escape-sequences";
+
 /// Argv of a read-only `gh api graphql` call for this remote with optional
 /// extra raw string variables (`-f`, never `-F`).
 pub(crate) fn gh_graphql_args_with_vars(
