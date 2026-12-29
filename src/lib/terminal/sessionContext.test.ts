@@ -3,7 +3,7 @@
 
 import { describe, expect, it, vi } from "vitest";
 import {
-  CONTEXT_NOT_CONNECTED, CONTEXT_STARTING, CONTEXT_TIMED_OUT, CONTEXT_UNKNOWN, closeQuestion, contextReadOf, foregroundName, isProvablyIdle, parseTerminalContext, readSessionContext, startDirFrom,
+  CONTEXT_NOT_CONNECTED, CONTEXT_STARTING, CONTEXT_TIMED_OUT, CONTEXT_UNKNOWN, busyWithOwnProgram, closeQuestion, contextReadOf, foregroundName, isProvablyIdle, parseTerminalContext, readSessionContext, startDirFrom,
   type ContextRead, type SessionVantage, type TerminalContext,
 } from "./sessionContext";
 import { terminalDeadline } from "./inputQueue";
@@ -104,6 +104,43 @@ describe("closing a terminal with a job in it", () => {
     const ended = { name: "Claude", running: false, taskAttempt: true };
     expect(closeQuestion(known({ process: "claude", busy: false, jobs: false, cwd: "/repo", repo_dir: "" }), "Claude", ended)).toBeNull();
     expect(closeQuestion(known({ ...idle, busy: true, process: "cargo" }), "Claude", ended)?.message).toContain("cargo is still running");
+  });
+});
+
+describe("restarting a terminal", () => {
+  it("asks what a close asks, in its own words", () => {
+    expect(closeQuestion(known({ ...idle, busy: true, process: "cargo" }), "Shell", null, "restart")).toEqual({
+      title: "Restart Shell?",
+      message: "cargo is still running in this terminal. Restarting it stops it.",
+    });
+    const reads = [
+      known({ ...idle, busy: true, process: null }), known({ ...idle, jobs: true }), known({ ...idle, busy: null }),
+      CONTEXT_UNKNOWN, CONTEXT_STARTING, CONTEXT_TIMED_OUT, CONTEXT_NOT_CONNECTED,
+    ];
+    for (const read of reads) {
+      const question = closeQuestion(read, "Shell", null, "restart");
+      expect(question?.title, JSON.stringify(read)).toBe("Restart Shell?");
+      expect(question?.message).toMatch(/Restart/);
+      expect(question?.message).not.toMatch(/[Cc]los/);
+    }
+    const agent = { name: "Claude", running: true, taskAttempt: false };
+    expect(closeQuestion(known(idle), "Claude", agent, "restart")?.message).toBe("Claude is still running in this tab. Restarting it stops the agent.");
+    expect(closeQuestion(known(idle), "Shell", null, "restart")).toBeNull();
+    expect(closeQuestion(NONE, "Shell", null, "restart")).toBeNull();
+  });
+});
+
+describe("a session whose own process is not a shell", () => {
+  it("is busy with that program, though the host sees nothing under it", () => {
+    const read = busyWithOwnProgram(known({ ...idle, process: null }), "/usr/local/bin/some-agent");
+    expect(closeQuestion(read, "Shell")?.message).toBe("some-agent is still running in this terminal. Closing it stops it.");
+    expect(startDirFrom(read)).toBe(startDirFrom(known(idle)));
+    expect(closeQuestion(busyWithOwnProgram(known({ ...idle, process: null }), ""), "Shell")?.message).toContain("A program is still running");
+  });
+
+  it("leaves a known job, an ended session and an unknown one as they are", () => {
+    const busy = known({ ...idle, busy: true, process: "cargo" });
+    for (const read of [busy, NONE, CONTEXT_UNKNOWN]) expect(busyWithOwnProgram(read, "/bin/agent")).toBe(read);
   });
 });
 

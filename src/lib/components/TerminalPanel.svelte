@@ -125,7 +125,7 @@
     type FollowPaneCandidate,
     type FollowTarget,
   } from "../terminal/followAgent";
-  import { CONTEXT_NOT_CONNECTED, CONTEXT_UNKNOWN, closeQuestion, startDirFrom } from "../terminal/sessionContext";
+  import { CONTEXT_NOT_CONNECTED, CONTEXT_UNKNOWN, closeQuestion, startDirFrom, type SessionEnding } from "../terminal/sessionContext";
   import { stopChildrenQuestion } from "../terminal/stopChildren";
   import LegacySessions from "./LegacySessions.svelte";
   import { protectedSkipOf, type KillOrigin } from "../terminal/killOrigin";
@@ -3395,8 +3395,8 @@
     }
   }
 
-  /** Whether closing this tab may go ahead: asked when it would interrupt something. */
-  async function confirmClose(id: string): Promise<boolean> {
+  /** Whether closing this tab, or restarting its session, may go ahead: asked when it would interrupt something. */
+  async function confirmClose(id: string, ending: SessionEnding = "close"): Promise<boolean> {
     const tab = tabState.tabs.find((candidate) => candidate.id === id);
     if (!tab) return false;
     // A browser session runs no job to interrupt; its page closes with it.
@@ -3407,12 +3407,13 @@
       name: tabLauncherLabel(tab),
       // A restored tab not yet shown has no mounted session to report a status,
       // but its process is running by definition: ask as for a running agent.
-      running: status === "starting" || status === "running" || deferredTabs.has(id),
+      // A restart asks only while a process is held, whatever its status says.
+      running: ending === "restart" || status === "starting" || status === "running" || deferredTabs.has(id),
       taskAttempt: Boolean(tab.taskRunId),
     };
     // A tab with no mounted session to ask is unknown, not idle.
-    const question = closeQuestion((await sessions[id]?.readContext()) ?? CONTEXT_NOT_CONNECTED, tabLabel(tab), agent);
-    return !question || (await askConfirm({ ...question, confirmLabel: "Close", destructive: true }));
+    const question = closeQuestion((await sessions[id]?.readContext()) ?? CONTEXT_NOT_CONNECTED, tabLabel(tab), agent, ending);
+    return !question || (await askConfirm({ ...question, confirmLabel: ending === "restart" ? "Restart" : "Close", destructive: true }));
   }
 
   $effect(() => {
@@ -8900,7 +8901,7 @@
               onPtyInput={(data, binary) => handlePanePtyInput(tab.id, data, binary)}
               arrivedByFocus={() => focusArrivalId === tab.id}
               revealSelf={() => { showShell(); selectTab(tab.id); void tick().then(() => revealTab(tab.id)); }}
-              confirmCloseSelf={() => confirmClose(tab.id)}
+              confirmCloseSelf={(ending) => confirmClose(tab.id, ending)}
               title={effectiveSessionTitle(tab, effectiveAgentStatuses[tab.id])}
               userNamed={Boolean(tab.userNamed)}
               isActive={tab.id === tabState.activeId}
