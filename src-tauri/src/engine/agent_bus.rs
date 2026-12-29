@@ -51,7 +51,10 @@ pub(crate) mod restack_hold;
 pub(crate) mod run_siblings;
 pub mod split_groups;
 
-pub use asks::{answer_open_ask, withdraw_open_ask, AskAnswer, AskWithdrawal};
+pub use asks::{
+    answer_if_asked, answer_open_ask, last_agent_on, withdraw_open_ask, AskAnswer, AskWithdrawal,
+    PersonsReply,
+};
 use identity::{
     acts_for, answers_to_callsign, answers_to_id, callsign_from, derived_callsign, fill_callsigns,
     first_free, fitted_peer_id, identity_token, is_sender, job_id_from, name_clash, names_on_rows,
@@ -3716,7 +3719,7 @@ impl MessageOrigin {
 
 /// Sender names the UI uses for a person. An agent may not post under one, because the
 /// receiving agent and the inbox view read them as "the person using GitPulse".
-fn is_reserved_person_name(name: &str) -> bool {
+pub(crate) fn is_reserved_person_name(name: &str) -> bool {
     let name = name.trim();
     ["developer", "human", "human-dev", "user"]
         .iter()
@@ -4042,6 +4045,8 @@ struct PreparedBusMessage {
     change_brief: Option<ChangeBrief>,
     /// Set by [`remote::import_packet`] after the checks here.
     remote: Option<remote::RemoteOrigin>,
+    /// Set by [`asks`] after the checks here: the row also ends the sender's own open ask.
+    ends_own_ask: bool,
 }
 
 /// Bytes of a message body as the file stores it: escaped, without its two quotes.
@@ -4191,6 +4196,7 @@ fn prepare_bus_message(
         labels,
         change_brief: None,
         remote: None,
+        ends_own_ask: false,
     })
 }
 
@@ -4467,15 +4473,19 @@ fn post_message_locked(
     with_bus_lock(&lanes_dir, true, || {
         append_bus_message_in_lock(&lanes_dir, prepared)
     })
-    .inspect(show_in_app_inbox)
+    .inspect(|stored| show_in_app_inbox(&lanes_dir, stored))
 }
 
-/// Adds a stored row to the app's own inbox: an ask opens an entry and what ends it removes one.
-fn show_in_app_inbox(persisted: &AgentBusMessage) {
+/// Adds a stored row to the app's own inbox: an ask opens an entry, and what ends the last ask of
+/// a thread removes it. Call it after the bus lock is released.
+fn show_in_app_inbox(lanes_dir: &Path, persisted: &AgentBusMessage) {
     #[cfg(all(not(test), feature = "gui"))]
-    crate::workbench::notifications::sync_graft_inbox_message(persisted);
+    crate::workbench::notifications::sync_graft_inbox_message(
+        persisted,
+        asks::still_waiting(lanes_dir, persisted).as_ref(),
+    );
     #[cfg(any(test, not(feature = "gui")))]
-    let _ = persisted;
+    let _ = (lanes_dir, persisted);
 }
 
 /// Reads `messages.json` for a path that cannot repair it. An over-cap or corrupt file is
@@ -8702,8 +8712,7 @@ pub fn create_work_handoff(
         Ok((handoff, msg))
     })?;
 
-    #[cfg(all(not(test), feature = "gui"))]
-    crate::workbench::notifications::sync_graft_inbox_message(&msg);
+    show_in_app_inbox(&lanes_dir, &msg);
     Ok((handoff, msg))
 }
 
@@ -8928,8 +8937,7 @@ pub fn transition_work_handoff(
     }
 
     release_work_ref_if_ended(&repo, &handoff);
-    #[cfg(all(not(test), feature = "gui"))]
-    crate::workbench::notifications::sync_graft_inbox_message(&msg);
+    show_in_app_inbox(&lanes_dir, &msg);
     Ok((handoff, msg))
 }
 

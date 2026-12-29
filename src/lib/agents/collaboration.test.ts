@@ -259,8 +259,8 @@ describe("Agent collaboration & batch inbox triage", () => {
     expect(res.resolvedKeys).toEqual(["open-1", "ans-1"]);
     expect(res.skippedCount).toBe(1);
     expect(invokeMock).toHaveBeenCalledTimes(2);
-    expect(invokeMock.mock.calls[0][1]).toMatchObject({ kind: "reply", threadKey: "open-1" });
-    expect(invokeMock.mock.calls[1][1]).toMatchObject({ kind: "note", threadKey: "ans-1" });
+    expect(invokeMock.mock.calls[0][1]).toMatchObject({ kind: "reply", threadKey: "open-1", settle: true });
+    expect(invokeMock.mock.calls[1][1]).toMatchObject({ kind: "note", threadKey: "ans-1", settle: false });
     expect(res.updatedThreads[0].status).toBe("answered");
 
     const offline = await batchResolveThreadsWithNote({
@@ -937,6 +937,19 @@ describe("hiddenPeerTotal", () => {
 });
 
 describe("undeliveredNote", () => {
+  it("says of a task thread's reply that nobody was handed it", async () => {
+    const receipt = {
+      ok: true,
+      message: { to_agent: "claude:gone" },
+      delivery_outcome: "bus_only",
+    };
+    const sent = await replyToTaskThread(
+      { repoPath: "/workspace/gitpulse", threadKey: "task-1", toAgent: "claude:gone", body: "Go on" },
+      { invoke: vi.fn(async () => receipt) as never }
+    );
+    expect(undeliveredNote(sent)).toContain("not delivered to claude:gone");
+  });
+
   const receipt = (to: string | null, extra: Partial<InboxMessageReceipt>): InboxMessageReceipt => ({
     ok: true,
     thread_key: "t",

@@ -1818,6 +1818,189 @@ fn an_answer_that_did_not_reach_every_asker_is_still_delivered_to_the_others() {
     assert!(note.starts_with("Not every agent that asked was answered"));
 }
 
+fn reply_on(bus: &Bus, thread: &str, to: Option<&str>, settle: bool) -> Option<AskAnswer> {
+    let reply = PersonsReply { to, settle };
+    let (repo, branch) = (bus.repo(), Some("main"));
+    answer_if_asked(repo, "developer", thread, "this one", branch, reply).unwrap()
+}
+
+/// The app names the first sender of the thread, and another agent waits there. Both get the reply,
+/// as one turn. A question that one agent put to another is not the person's to answer by the way.
+#[test]
+fn a_persons_reply_reaches_the_agent_it_names_and_leaves_agents_questions_to_them() {
+    let bus = Bus::new();
+    let to = |answer: &AskAnswer| -> Vec<Option<String>> {
+        answer.messages.iter().map(|m| m.to_agent.clone()).collect()
+    };
+    bus.post("claude:one", "claude:two", "t");
+    ask_on(&bus, "claude:two", "t");
+    let answer = reply_on(&bus, "t", Some("claude:one"), false).expect("claude:two waits");
+    assert_eq!(
+        to(&answer),
+        ["claude:two", "claude:one"].map(|a| Some(a.to_string()))
+    );
+    assert!(answer.messages.iter().all(|m| m.hop == Some(0)));
+    assert_eq!(thread_status(&bus, "t"), "answered");
+
+    // The agent that waits is not told twice, and the person is nobody to tell.
+    for named in ["claude:two", "developer"] {
+        ask_on(&bus, "claude:two", "t");
+        let answer = reply_on(&bus, "t", Some(named), false).expect("claude:two waits");
+        assert_eq!(to(&answer), [Some("claude:two".to_string())], "{named}");
+    }
+
+    post_peer_message(
+        bus.repo(),
+        MessageOrigin::Agent,
+        "claude:lead",
+        Some("claude:worker"),
+        Some("work"),
+        "ask",
+        "how far are you?",
+        None,
+        None,
+        1,
+        DEFAULT_MAX_HOPS,
+    )
+    .unwrap();
+    assert!(reply_on(&bus, "work", Some("developer"), false).is_none());
+    assert_eq!(open_askers(&bus, "work"), ["claude:lead"]);
+    ask_on(&bus, "claude:two", "work");
+    let answer = reply_on(&bus, "work", Some("developer"), false).expect("claude:two waits");
+    assert_eq!(to(&answer), [Some("claude:two".to_string())]);
+    assert_eq!(open_askers(&bus, "work"), ["claude:lead"]);
+
+    // Settled by the person, the thread is over for everyone.
+    let answer = reply_on(&bus, "work", Some("developer"), true).expect("claude:lead waits");
+    assert_eq!(to(&answer), [Some("claude:lead".to_string())]);
+    assert!(open_askers(&bus, "work").is_empty());
+    assert!(reply_on(&bus, "work", Some("developer"), true).is_none());
+}
+
+/// A person who settles a thread ends the question they asked there too, and the agent it was put
+/// to is told.
+#[test]
+fn a_person_who_settles_a_thread_ends_their_own_ask_too() {
+    let bus = Bus::new();
+    for asked_back in [false, true] {
+        post_thread_message(
+            bus.repo(),
+            MessageOrigin::Person,
+            "developer",
+            Some("claude:one"),
+            Some("t"),
+            "ask",
+            "which one?",
+            None,
+        )
+        .unwrap();
+        if asked_back {
+            ask_on(&bus, "claude:one", "t");
+        }
+        let answer = reply_on(&bus, "t", Some("developer"), true).expect("an ask is open");
+        assert_eq!(answer.messages.len(), 1);
+        assert_eq!(answer.messages[0].to_agent.as_deref(), Some("claude:one"));
+        assert_eq!(thread_status(&bus, "t"), "answered", "{asked_back}");
+    }
+}
+
+/// The app addresses a thread by its first sender, who may be the person. The reply goes to whoever
+/// waits there; with nobody else waiting it is no answer and is left to be sent as addressed.
+#[test]
+fn a_persons_reply_is_an_answer_only_while_another_asks() {
+    let bus = Bus::new();
+    let reply = || reply_on(&bus, "t", None, false);
+    post_thread_message(
+        bus.repo(),
+        MessageOrigin::Person,
+        "developer",
+        Some("claude:one"),
+        Some("t"),
+        "ask",
+        "which one?",
+        None,
+    )
+    .unwrap();
+    let before = bus.read(MESSAGES_FILE);
+    assert!(reply().is_none(), "one's own ask is not one to answer");
+    assert_eq!(bus.read(MESSAGES_FILE), before, "nothing was posted");
+
+    answer_on(&bus, "claude:one", "t");
+    ask_on(&bus, "claude:one", "t");
+    let answer = reply().expect("claude:one waits");
+    assert!(answer.open_ask);
+    assert_eq!(answer.messages.len(), 1);
+    assert_eq!(answer.messages[0].to_agent.as_deref(), Some("claude:one"));
+    assert_eq!(answer.messages[0].branch.as_deref(), Some("main"));
+    assert_eq!(answer.messages[0].hop, Some(0));
+    assert_eq!(thread_status(&bus, "t"), "answered");
+    assert!(reply().is_none());
+}
+
+/// An ask posted without a key is a thread of its own, listed as `msg-<seq>`.
+#[test]
+fn an_ask_without_a_thread_key_is_answered_and_withdrawn_by_the_key_the_inbox_lists() {
+    let bus = Bus::new();
+    let ask = || {
+        let asked = post_peer_message(
+            bus.repo(),
+            MessageOrigin::Agent,
+            "claude:one",
+            None,
+            None,
+            "ask",
+            "which one?",
+            None,
+            None,
+            1,
+            DEFAULT_MAX_HOPS,
+        )
+        .unwrap();
+        thread_of(&asked)
+    };
+    let thread = ask();
+    let answer = answer_on(&bus, "claude:two", &thread);
+    assert!(answer.open_ask);
+    assert_eq!(answer.messages[0].to_agent.as_deref(), Some("claude:one"));
+    assert_eq!(thread_status(&bus, &thread), "answered");
+
+    let thread = ask();
+    let done = withdraw_on(&bus, MessageOrigin::Person, "user", &thread);
+    assert_eq!(done.withdrawn.len(), 1);
+    assert_eq!(thread_status(&bus, &thread), "withdrawn");
+}
+
+/// What the app shows for a thread follows the asks that are left on it.
+#[test]
+fn the_ask_that_still_waits_is_known_when_another_ends() {
+    let bus = Bus::new();
+    let waiting = |row: &AgentBusMessage| asks::still_waiting(&bus.lanes(), row).map(|m| m.seq);
+    let older = ask_on(&bus, "claude:one", "t");
+    let newer = ask_on(&bus, "claude:two", "t");
+    ask_on(&bus, "claude:three", "elsewhere");
+    let note = bus.post("claude:four", "claude:one", "t");
+    assert_eq!(waiting(&note), None, "a note ends no ask");
+
+    let done = withdraw_on(&bus, MessageOrigin::Agent, "claude:two", "t");
+    assert_eq!(done.message.closes, Some(vec![newer.seq]));
+    assert_eq!(waiting(&done.message), Some(older.seq));
+    // A person is not told of their own question.
+    post_thread_message(
+        bus.repo(),
+        MessageOrigin::Person,
+        "developer",
+        None,
+        Some("t"),
+        "ask",
+        "and you?",
+        None,
+    )
+    .unwrap();
+    let answer = reply_on(&bus, "t", None, false).expect("claude:one waits");
+    assert_eq!(waiting(&answer.messages[0]), None);
+    assert_eq!(open_askers(&bus, "t"), ["developer"]);
+}
+
 /// An asker reads its inbox by the job it asked for, so the answer has to carry that one.
 #[test]
 fn an_answer_carries_the_job_of_the_ask_it_answers() {

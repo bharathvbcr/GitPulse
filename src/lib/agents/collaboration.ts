@@ -258,6 +258,8 @@ export async function batchResolveThreadsWithNote(
           threadKey: thread.thread_key,
           kind,
           body: trimmed,
+          // Resolving ends every ask on the thread, also the person's own.
+          settle: thread.status === "open",
         });
         persistedMsg = receipt?.message ?? null;
       }
@@ -640,11 +642,11 @@ export async function replyToTaskThread(
     body: string;
   },
   deps: CollaborationDeps = {}
-): Promise<AgentBusMessage | null> {
+): Promise<InboxMessageReceipt> {
   const trimmed = params.body.trim();
   if (!trimmed) throw new Error("Reply text is required.");
   const invokeFn = deps.invoke ?? invoke;
-  const receipt = await invokeFn<InboxMessageReceipt>("cmd_worktree_send_message", {
+  return invokeFn<InboxMessageReceipt>("cmd_worktree_send_message", {
     repoPath: params.repoPath,
     fromAgent: "developer",
     toAgent: params.toAgent ?? undefined,
@@ -652,7 +654,6 @@ export async function replyToTaskThread(
     kind: "reply",
     body: trimmed,
   });
-  return receipt?.message ?? null;
 }
 
 export async function postTaskAgentAsk(
