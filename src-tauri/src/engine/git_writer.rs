@@ -8347,7 +8347,9 @@ fn plan_push_argv(
         (None, None) => {
             let branch = read_head_branch(repo)?.ok_or_else(|| PUSH_DETACHED.to_string())?;
             if branch_upstream(repo, &branch)? == BranchUpstream::Unconfigured {
-                let remote = unpublished_push_remote(repo)?;
+                // The same rule as for a branch that is named: a remote chosen
+                // with `pushRemote` or `remote.pushDefault` counts here too.
+                let remote = implicit_push_remote(repo, &branch)?;
                 validate_agent_ref_name(&remote)?;
                 validate_push_branch(&branch)?;
                 args.push("-u".into());
@@ -14964,6 +14966,54 @@ mod tests {
             // A person who is shown the destination can agree to it.
             assert_eq!(publish(&repo, "feat").remote, "origin");
             assert_eq!(branches_of(&origin), "feat");
+        }
+    }
+
+    /// The setting the refusal above recommends, and the one for the whole
+    /// checkout, decide where the first push of the checked-out branch goes.
+    #[test]
+    fn the_first_push_of_the_checked_out_branch_goes_to_the_remote_chosen_for_it() {
+        for setting in ["branch.feat.pushRemote", "remote.pushDefault"] {
+            let (origin, fork) = (init_bare(), init_bare());
+            let repo = init_repo_with_commit();
+            let path = repo_path(&repo);
+            for (name, bare) in [("origin", &origin), ("fork", &fork)] {
+                let url = bare.path().to_str().unwrap();
+                git_in(repo.path(), &["remote", "add", name, url]);
+            }
+            git_in(repo.path(), &["checkout", "-q", "-b", "feat"]);
+            let planned = |remote: &str| {
+                let to = GitWriter::push_destination(&path, "feat").unwrap();
+                assert_eq!(to.remote, remote, "{setting}: what a person is shown");
+                let to = GitWriter::unconfirmed_push_destination(&path, "feat").unwrap();
+                assert_eq!(to.remote, remote, "{setting}: what a stack asks");
+                let [plain, forced] = plan_plain_and_forced(&repo);
+                assert_eq!(plain.unwrap(), ["push", "-u", remote, "feat"], "{setting}");
+                let mut expected = vec!["push"];
+                expected.extend(FORCE_PAIR);
+                expected.extend(["-u", remote, "feat"]);
+                assert_eq!(forced.unwrap(), expected, "{setting}");
+            };
+
+            // Without a setting it stays the choice for an unpublished branch.
+            planned("origin");
+            // A name that is no remote is refused, not replaced by `origin`.
+            git_in(repo.path(), &["config", setting, "gone"]);
+            for refused in plan_plain_and_forced(&repo) {
+                let refused = refused.unwrap_err().into_message();
+                assert!(refused.contains(setting), "{refused}");
+            }
+
+            git_in(repo.path(), &["config", setting, "fork"]);
+            planned("fork");
+            GitWriter::push(&path, None, None, false).expect("a push");
+            assert_eq!(branches_of(&fork), "feat", "{setting}");
+            assert_eq!(branches_of(&origin), "", "{setting}");
+            assert_eq!(
+                config_get_exact(repo.path(), "branch.feat.remote").unwrap(),
+                Some("fork".to_string()),
+                "{setting}: the branch tracks what it was pushed to"
+            );
         }
     }
 
