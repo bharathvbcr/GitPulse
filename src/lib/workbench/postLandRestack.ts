@@ -293,6 +293,14 @@ export function describeUndo(record: RestackRecord | null | undefined): { text: 
 }
 
 /**
+ * Whether the record says where a branch went, so that an undo has something to put back.
+ * One that an earlier version left in the repository never does.
+ */
+export function hasNewTip(record: RestackRecord): boolean {
+  return record.steps.some((step) => step.new_tip !== null);
+}
+
+/**
  * The restacks worth showing on their own: every interrupted one, and the latest that
  * can still be undone, if it is not the one `shownId` already offers. When that one is
  * undone, or an undo of it was held back, the one before it follows: a stack restacked by

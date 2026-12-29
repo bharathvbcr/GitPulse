@@ -665,7 +665,7 @@ fn an_approved_write_anywhere_else_or_changed_is_still_flagged() {
 }
 
 /// The rows of the settings panel approve a key that is only known at run time, so
-/// what keeps it to the offered ones is held here: the list itself, the two callers,
+/// what keeps it to the offered ones is held here: the list itself, the three callers,
 /// and that each of them asks for the key's canonical name before it builds the words.
 #[test]
 fn the_settings_panel_writes_only_the_keys_it_offers() {
@@ -691,7 +691,9 @@ fn the_settings_panel_writes_only_the_keys_it_offers() {
             "core.autocrlf",
             "rerere.enabled",
             "user.name",
-            "user.email"
+            "user.email",
+            "waylode.provenanceTrailers",
+            "waylode.provenanceNotesSync",
         ]
     );
     let mut files = Vec::new();
@@ -728,7 +730,14 @@ fn the_settings_panel_writes_only_the_keys_it_offers() {
     }
     callers.sort();
     callers.dedup();
-    assert_eq!(callers, ["commands/remote.rs", "engine/git_writer.rs"]);
+    assert_eq!(
+        callers,
+        [
+            "cli/provenance.rs",
+            "commands/remote.rs",
+            "engine/git_writer.rs"
+        ]
+    );
 }
 
 /// The owner approved a command a person runs. Nothing else in the shipped code

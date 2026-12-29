@@ -1450,6 +1450,28 @@ mod tests {
     use super::{coverage_relaxed, isolated_libtest_command};
     use std::time::Duration;
 
+    /// A test that holds the environment lock and waits for a thread that needs it used
+    /// to block the whole run. The thread fails now, with the name of the one that holds
+    /// it, and the lock is free again afterwards.
+    #[test]
+    fn the_environment_lock_is_not_waited_for_without_end() {
+        use super::env::{env_serial, env_serial_within};
+        let this = std::thread::current().name().unwrap().to_string();
+        let ask =
+            || std::thread::spawn(|| drop(env_serial_within(Duration::from_millis(50)))).join();
+        let held = env_serial();
+        // Taken once more on this thread, and given back, it is still held.
+        drop(env_serial());
+        let refused = ask().unwrap_err();
+        let said = refused.downcast_ref::<String>().unwrap();
+        for told in [this.as_str(), "lend_test_serial"] {
+            assert!(said.contains(told), "{told}: {said}");
+        }
+        drop(held);
+        // Another test may have it now, so this one waits as long as every other.
+        std::thread::spawn(|| drop(env_serial())).join().unwrap();
+    }
+
     /// A helper process that never exits fails the test with its label and the
     /// budget, and the runner kills it instead of waiting for it.
     #[cfg(unix)]

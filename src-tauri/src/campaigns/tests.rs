@@ -291,7 +291,7 @@ fn enforces_adversarial_verifier_gate_and_sole_committer_landing() {
 }
 
 #[test]
-fn saves_and_loads_supervisor_in_git_common_dir() {
+fn saves_and_loads_supervisor_in_host_state_dir() {
     let (dir, joined) = init_temp_git_repo();
     let (repo_path, head) = joined.split_once("::").unwrap();
     let dag = CampaignDag {
@@ -316,6 +316,36 @@ fn saves_and_loads_supervisor_in_git_common_dir() {
     let sup = CampaignDagSupervisor::new(dag).unwrap();
     let saved_path = save_supervisor(&sup).expect("save supervisor");
     assert!(saved_path.exists());
+
+    let state_dir = crate::path_layout::state_dir().expect("state_dir");
+    assert!(
+        saved_path.starts_with(state_dir.join("campaigns")),
+        "campaign state must live under host state_dir: {}",
+        saved_path.display()
+    );
+    let legacy_path = std::path::Path::new(repo_path)
+        .join(".git")
+        .join("gitpulse")
+        .join("campaigns")
+        .join("camp-persist.json");
+    assert!(
+        !legacy_path.exists(),
+        "campaign state must not be written under .git/gitpulse/campaigns"
+    );
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let dir_mode = std::fs::metadata(saved_path.parent().unwrap())
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777;
+        let file_mode = std::fs::metadata(&saved_path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(dir_mode, 0o700, "campaign state dir must be 0700");
+        assert_eq!(file_mode, 0o600, "campaign state file must be 0600");
+    }
+
     let loaded = load_supervisor(repo_path, "camp-persist")
         .expect("load")
         .expect("present");

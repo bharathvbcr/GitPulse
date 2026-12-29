@@ -7,7 +7,9 @@ import { fileURLToPath } from "node:url";
 import { render } from "svelte/server";
 import { describe, expect, it } from "vitest";
 import { preloadMountForTests } from "../LazyMount.svelte";
+import HtmlPreviewViewer from "./HtmlPreviewViewer.svelte";
 import MediaViewer, { loadAssetViewer, loadBinaryFormatViewer, loadTextFormatViewer } from "./MediaViewer.svelte";
+import SvgPreviewViewer from "./SvgPreviewViewer.svelte";
 
 const here = dirname(fileURLToPath(import.meta.url));
 const source = readFileSync(join(here, "MediaViewer.svelte"), "utf8");
@@ -130,6 +132,21 @@ describe("MediaViewer", () => {
     expect(props).toContain("load={loadAssetViewer}");
     for (const prop of ["filePath", "blob", "repoPath: effectiveRepoPath", "folderMode", "readOnly"]) {
       expect(props).toContain(prop);
+    }
+  });
+
+  it("offers no way to open a plain folder's file by its repository path, editable or not", () => {
+    // Those actions name a file by its repository, and a folder that may be edited still has none.
+    const viewers = [
+      [HtmlPreviewViewer, "a.html", "<p>hi</p>\n", 'data-testid="html-open-browser"'],
+      [SvgPreviewViewer, "a.svg", '<svg xmlns="http://www.w3.org/2000/svg"/>', 'data-testid="svg-open-external"'],
+    ] as const;
+    for (const [viewer, filePath, text, action] of viewers) {
+      const blob = { path: filePath, is_binary: false, is_image: false, mime: "text/plain", text, base64: null, disk_base: "b" };
+      const body = (folderMode: boolean) =>
+        render(viewer as typeof HtmlPreviewViewer, { props: { filePath, blob, repoPathOverride: "/plain", readOnly: false, folderMode } }).body;
+      expect(body(false), filePath).toContain(action);
+      expect(body(true), filePath).not.toContain(action);
     }
   });
 

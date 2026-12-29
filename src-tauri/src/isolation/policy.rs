@@ -110,6 +110,20 @@ impl SandboxOwner {
             Self::OciContainer | Self::AppleMicrovm | Self::RemoteContainer
         )
     }
+
+    /// The variables this provider signs in with, which it always keeps.
+    const fn sign_in_env_vars(self) -> &'static [&'static str] {
+        match self {
+            Self::ProviderClaude => &[
+                "ANTHROPIC_API_KEY",
+                "ANTHROPIC_AUTH_TOKEN",
+                "CLAUDE_CODE_OAUTH_TOKEN",
+            ],
+            Self::ProviderCodex => &["OPENAI_API_KEY", "CODEX_API_KEY"],
+            Self::ProviderAgy => &["GEMINI_API_KEY", "GOOGLE_API_KEY"],
+            _ => &[],
+        }
+    }
 }
 
 /// Container runtime preference for [`IsolationPosture::Container`].
@@ -401,6 +415,17 @@ pub struct IsolationPolicy {
     /// `v1.schema.json` parity.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub host_signing_profile: Option<HostSigningProfile>,
+    /// Opt-in: hide the repository's `.env` files from Contained sessions.
+    /// Omitted on the wire while off, as the next two are, for the same parity.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub protect_repo_env: bool,
+    /// Shared Git directories of the repositories `protect_repo_env` leaves alone.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub repo_env_readable: Vec<String>,
+    /// Opt-in: a Contained Claude, Codex or Antigravity does not inherit
+    /// credential variables other than its own sign-in ones.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub scrub_agent_credentials: bool,
 }
 
 /// Effective isolation state resolved for a running or planned session.
@@ -469,6 +494,9 @@ pub struct IsolationSpawnSpec {
     /// populated by the host spawn path when `scoped_git_signing` is enabled.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub signing_broker_endpoint: Option<String>,
+    /// `IsolationPolicy::scrub_agent_credentials`, for a provider's own sandbox.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub scrub_agent_credentials: bool,
 }
 
 /// Why an `Allowlist` session's egress is not restricted to its allowed
@@ -506,6 +534,27 @@ pub fn proxy_port(proxy_addr: &str) -> Option<u16> {
 }
 
 impl IsolationSpawnSpec {
+    /// Whether credential variables are kept from this session because the
+    /// person turned that on: the provider's own sandbox runs it. A session in
+    /// Waylode's own sandbox is scrubbed whatever this says.
+    pub(crate) fn withholds_credentials(&self) -> bool {
+        self.scrub_agent_credentials
+            && self.posture == IsolationPosture::Contained
+            && self.owner.is_provider_owned()
+    }
+
+    /// Whether this session must not inherit the variable `name`: it is kept
+    /// from credentials, and `name` holds one the provider does not sign in with.
+    pub(crate) fn withholds_env(&self, name: &str) -> bool {
+        self.withholds_credentials()
+            && crate::engine::process::is_credential_env_name(name)
+            && !self
+                .owner
+                .sign_in_env_vars()
+                .iter()
+                .any(|kept| kept.eq_ignore_ascii_case(name))
+    }
+
     /// Whether the spawn path starts its own egress proxy for this session: it
     /// was handed none, and the session either filters egress by domain or
     /// injects credentials. Both sandbox branches of the spawn ask here.
@@ -1208,6 +1257,62 @@ pub fn expand_protected_git_paths(repo_root: &Path, git_common_dir: Option<&Path
     paths
 }
 
+/// The folders whose records Waylode acts on for a person: what a campaign may land, what a
+/// race may promote, where a restack puts a branch back. A contained session may not write
+/// them.
+///
+/// Under the shared Git directory these are three folders of `gitpulse` and not the whole of
+/// it: the file claims, the agents' messages and the locks beside them are written by
+/// Waylode's own programs inside a session. The other two are in [`state_dir`], wherever the
+/// environment puts it. Only writing is denied here, because that folder also holds the
+/// sockets a session may need.
+///
+/// [`state_dir`]: crate::path_layout::state_dir
+pub(crate) fn protected_record_dirs(
+    repo_root: Option<&Path>,
+    git_common_dir: Option<&Path>,
+) -> Vec<PathBuf> {
+    let own = repo_root.and_then(|root| {
+        let toplevel = resolve_git_toplevel(root).unwrap_or_else(|| root.to_path_buf());
+        shared_git_dir_of(&toplevel)
+    });
+    let mut dirs = Vec::new();
+    for common in git_common_dir.map(Path::to_path_buf).into_iter().chain(own) {
+        let records = common.join("gitpulse");
+        // A folder that is no repository gets nothing put into it.
+        if std::fs::symlink_metadata(common.join("HEAD")).is_ok() || records.is_dir() {
+            dirs.extend(["campaigns", "races", "restacks"].map(|kind| records.join(kind)));
+        }
+    }
+    if let Some(state) = crate::path_layout::state_dir() {
+        dirs.extend(
+            [
+                crate::path_layout::CAMPAIGN_RECORDS,
+                crate::path_layout::RESTACK_RECORDS,
+            ]
+            .map(|kind| state.join(kind)),
+        );
+    }
+    let mut seen = BTreeSet::new();
+    dirs.retain(|dir| seen.insert(dir.clone()));
+    dirs
+}
+
+/// The shared Git directory of a checkout, read from its own files.
+fn shared_git_dir_of(toplevel: &Path) -> Option<PathBuf> {
+    let dot_git = toplevel.join(".git");
+    if dot_git.is_dir() {
+        return Some(dot_git);
+    }
+    let pointer = std::fs::read_to_string(&dot_git).ok()?;
+    let git_dir = toplevel.join(pointer.strip_prefix("gitdir:")?.trim());
+    let shared = match std::fs::read_to_string(git_dir.join("commondir")) {
+        Ok(relative) => git_dir.join(relative.trim()),
+        Err(_) => git_dir,
+    };
+    crate::engine::process::canonicalize_plain(&shared).ok()
+}
+
 /// Persists `IsolationPolicy` atomically to `<config_dir>/isolation-policy.json`
 /// using a PID + atomic-sequence temp filename to avoid intra-process races.
 pub fn save_policy(config_dir: &Path, policy: &IsolationPolicy) -> Result<(), String> {
@@ -1537,6 +1642,63 @@ mod tests {
         assert!(parsed.break_glass_devcontainer);
     }
 
+    /// Files written before these switches existed read as off, and a policy
+    /// with them off is written as before.
+    #[test]
+    fn the_env_and_token_switches_are_off_and_unwritten_until_turned_on() {
+        let old: IsolationPolicy = serde_json::from_str(r#"{"posture":"contained"}"#).unwrap();
+        assert!(!old.protect_repo_env && !old.scrub_agent_credentials);
+        assert!(old.repo_env_readable.is_empty());
+        let wire = serde_json::to_string(&old).unwrap();
+        for key in [
+            "protect_repo_env",
+            "repo_env_readable",
+            "scrub_agent_credentials",
+        ] {
+            assert!(!wire.contains(key), "{key}");
+        }
+        let on = IsolationPolicy {
+            protect_repo_env: true,
+            scrub_agent_credentials: true,
+            repo_env_readable: vec!["/work/app/.git".into()],
+            ..old
+        };
+        let read: IsolationPolicy =
+            serde_json::from_str(&serde_json::to_string(&on).unwrap()).unwrap();
+        assert_eq!(read, on);
+    }
+
+    #[test]
+    fn a_provider_keeps_its_own_sign_in_and_loses_other_credentials_only_when_asked() {
+        let spec = |owner: SandboxOwner, on: bool| -> IsolationSpawnSpec {
+            serde_json::from_value(serde_json::json!({
+                "posture": "contained",
+                "owner": owner,
+                "scrub_agent_credentials": on,
+            }))
+            .unwrap()
+        };
+        for (owner, kept) in [
+            (SandboxOwner::ProviderClaude, "ANTHROPIC_API_KEY"),
+            (SandboxOwner::ProviderClaude, "ANTHROPIC_AUTH_TOKEN"),
+            (SandboxOwner::ProviderClaude, "CLAUDE_CODE_OAUTH_TOKEN"),
+            (SandboxOwner::ProviderCodex, "OPENAI_API_KEY"),
+            (SandboxOwner::ProviderCodex, "CODEX_API_KEY"),
+            (SandboxOwner::ProviderAgy, "GEMINI_API_KEY"),
+            (SandboxOwner::ProviderAgy, "GOOGLE_API_KEY"),
+        ] {
+            let on = spec(owner, true);
+            assert!(!on.withholds_env(kept), "{kept}");
+            assert!(!on.withholds_env("PATH"));
+            for name in ["GH_TOKEN", "AWS_SECRET_ACCESS_KEY"] {
+                assert!(on.withholds_env(name), "{name}");
+                assert!(!spec(owner, false).withholds_env(name), "{name}");
+            }
+        }
+        assert!(spec(SandboxOwner::ProviderClaude, true).withholds_env("OPENAI_API_KEY"));
+        assert!(!spec(SandboxOwner::OciContainer, true).withholds_env("GH_TOKEN"));
+    }
+
     #[test]
     fn oci_container_allowlist_degrades_effective_egress_to_open_honestly() {
         let spec = IsolationSpawnSpec {
@@ -1560,6 +1722,7 @@ mod tests {
             slirp4netns_verified: false,
             scoped_git_signing: false,
             signing_broker_endpoint: None,
+            scrub_agent_credentials: false,
         };
         let eff = spec.effective();
         assert_eq!(eff.egress_mode, EgressMode::Open);
@@ -1601,6 +1764,7 @@ mod tests {
             slirp4netns_verified: false,
             scoped_git_signing: false,
             signing_broker_endpoint: None,
+            scrub_agent_credentials: false,
         }
     }
 
@@ -2037,5 +2201,68 @@ mod tests {
         // With no home, `~` could be anywhere.
         assert!(path_conflicts_with_deny_read("/srv/shared", &deny, None));
         assert!(!path_conflicts_with_deny_read("relative", &[], None));
+    }
+
+    /// The records are protected and the claims, messages and locks beside them are not:
+    /// Waylode's own programs write those inside a contained session.
+    #[test]
+    fn only_the_record_folders_of_the_shared_git_directory_are_protected() {
+        let tmp = tempfile::tempdir().unwrap();
+        // As the folders are given: on Windows not behind `\\?\`, which would name each twice.
+        let root = crate::engine::process::canonicalize_plain(tmp.path()).unwrap();
+        let (main, linked) = (root.join("main"), root.join("linked"));
+        std::fs::create_dir(&main).unwrap();
+        crate::test_support::git_in(&main, &["init", "-q"]);
+        crate::test_support::git_in(&main, &["commit", "-q", "--allow-empty", "-m", "one"]);
+        crate::test_support::git_in(&main, &["worktree", "add", "-q", linked.to_str().unwrap()]);
+        let common = main.join(".git");
+        let shared: Vec<PathBuf> = ["campaigns", "races", "restacks"]
+            .map(|kind| common.join("gitpulse").join(kind))
+            .to_vec();
+        let state = crate::path_layout::state_dir().unwrap();
+        let all = [
+            shared.clone(),
+            vec![state.join("campaigns"), state.join("restacks")],
+        ]
+        .concat();
+        for (checkout, named) in [
+            (Some(&main), Some(&common)),
+            (Some(&main), None),
+            (Some(&linked), Some(&common)),
+            (Some(&linked), None),
+            (None, Some(&common)),
+        ] {
+            let found =
+                protected_record_dirs(checkout.map(PathBuf::as_path), named.map(PathBuf::as_path));
+            assert_eq!(found, all, "{checkout:?} {named:?}");
+            if let Some(checkout) = checkout {
+                let git = expand_protected_git_paths(checkout, named.map(PathBuf::as_path));
+                assert!(
+                    !git.iter().any(|path| path.ends_with("gitpulse")),
+                    "{git:?}"
+                );
+            }
+        }
+        // A folder that is no repository has no records, and none are put there.
+        let plain = root.join("plain");
+        std::fs::create_dir(&plain).unwrap();
+        assert_eq!(protected_record_dirs(Some(&plain), None), all[3..]);
+    }
+
+    /// Wherever the environment puts the state folder, and only against writing.
+    #[test]
+    fn the_records_in_a_state_folder_of_ones_own_are_protected() {
+        let serial = crate::test_support::env::env_serial();
+        let tmp = tempfile::tempdir().unwrap();
+        let state = tmp.path().join("elsewhere");
+        let _env = crate::test_support::env::bind_env(&serial)
+            .set(crate::path_layout::WAYLODE_STATE_DIR_ENV, &state);
+        assert_eq!(
+            protected_record_dirs(None, None),
+            [state.join("campaigns"), state.join("restacks")]
+        );
+        assert!(!default_protected_home_rel_paths()
+            .iter()
+            .any(|path| path.starts_with(".local/state")));
     }
 }

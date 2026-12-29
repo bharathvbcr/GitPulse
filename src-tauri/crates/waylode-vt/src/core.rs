@@ -37,6 +37,8 @@ pub struct Switches {
     pub end_pending_wrap: bool,
     /// DCH never deletes more cells than lie at or right of the cursor.
     pub dch_clamp_count: bool,
+    /// DEC Private Mode 2027 Unicode 15+ grapheme clustering and DECRQM/DECRPM support.
+    pub grapheme_clustering: bool,
 }
 
 impl Default for Switches {
@@ -48,6 +50,7 @@ impl Default for Switches {
             ed1_first_row: true,
             end_pending_wrap: true,
             dch_clamp_count: true,
+            grapheme_clustering: true,
         }
     }
 }
@@ -62,6 +65,7 @@ impl Switches {
             ed1_first_row: false,
             end_pending_wrap: false,
             dch_clamp_count: false,
+            grapheme_clustering: false,
         }
     }
 }
@@ -170,7 +174,7 @@ impl VtCore {
             processor: Processor::new(),
             listener,
             switches,
-            shadow: Shadow::new(size.rows),
+            shadow: Shadow::with_mode_2027(size.rows, switches.grapheme_clustering),
             fed: 0,
         }
     }
@@ -179,7 +183,12 @@ impl VtCore {
     /// its ESU or `stop_sync`, so they count in [`fed`](Self::fed) but not in
     /// [`applied`](Self::applied).
     pub fn feed(&mut self, bytes: &[u8]) {
-        let mut guard = Guard::new(&mut self.term, self.switches, &mut self.shadow);
+        let mut guard = Guard::new(
+            &mut self.term,
+            self.switches,
+            &mut self.shadow,
+            &self.listener,
+        );
         self.processor.advance(&mut guard, bytes);
         self.fed += bytes.len() as u64;
     }
@@ -225,7 +234,12 @@ impl VtCore {
         if self.sync_deadline().is_none() {
             return;
         }
-        let mut guard = Guard::new(&mut self.term, self.switches, &mut self.shadow);
+        let mut guard = Guard::new(
+            &mut self.term,
+            self.switches,
+            &mut self.shadow,
+            &self.listener,
+        );
         self.processor.stop_sync(&mut guard);
     }
 
@@ -265,6 +279,22 @@ impl VtCore {
     /// The active switches.
     pub fn switches(&self) -> Switches {
         self.switches
+    }
+
+    /// Whether DEC Private Mode 2027 (Unicode grapheme clustering) is currently active.
+    pub fn grapheme_clustering(&self) -> bool {
+        self.switches.grapheme_clustering && self.shadow.mode_2027()
+    }
+
+    /// Formats the `DECRPM` reply for DEC Private Mode 2027 (`?2027`).
+    pub fn decrpm_mode_2027(&self) -> &'static str {
+        if !self.switches.grapheme_clustering {
+            "\x1b[?2027;0$y"
+        } else if self.shadow.mode_2027() {
+            "\x1b[?2027;1$y"
+        } else {
+            "\x1b[?2027;2$y"
+        }
     }
 }
 

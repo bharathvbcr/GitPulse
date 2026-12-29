@@ -256,8 +256,8 @@ pub(super) fn tool_definitions() -> Vec<Value> {
     vec![
         open_world(mutating_tool(
             "waylode_thread_delegate",
-            "Hand work to another Mavi thread",
-            "From a Mavi thread, start another Mavi thread of your own agent on a separate piece of work, or on a review of a finished one (review_of); another agent only from a thread in bypass, else the person starts it. It works in a new worktree and branch from this thread's last commit; uncommitted changes are not included (scope.warnings says so). It cannot get more permission than this thread has, and it cannot delegate further. Four run at once and the rest wait their turn. It returns at once; the result arrives as a new message when the thread settles, so do not poll, and end your turn when nothing else is left. If it needs the person (status needs_you), tell the person: its questions are not yours to answer. Refused, with the reason, when the files or symbols collide with other work under way; force: true overrides that. Needs the running app; outside a Mavi thread use waylode_terminal_spawn",
+            "Hand work to another Manvi thread",
+            "From a Manvi thread, start another Manvi thread of your own agent on a separate piece of work, or on a review of a finished one (review_of); another agent only from a thread in bypass, else the person starts it. It works in a new worktree and branch from this thread's last commit; uncommitted changes are not included (scope.warnings says so). It cannot get more permission than this thread has, and it cannot delegate further. Four run at once and the rest wait their turn. It returns at once; the result arrives as a new message when the thread settles, so do not poll, and end your turn when nothing else is left. If it needs the person (status needs_you), tell the person: its questions are not yours to answer. Refused, with the reason, when the files or symbols collide with other work under way; force: true overrides that. Needs the running app; outside a Manvi thread use waylode_terminal_spawn",
             ThreadDelegateArgs::properties(),
             &ThreadDelegateArgs::required(),
             json!({
@@ -272,8 +272,8 @@ pub(super) fn tool_definitions() -> Vec<Value> {
         )),
         tool(
             "waylode_thread_status",
-            "Read the threads this Mavi thread delegated",
-            "The state, result, changes, review verdict and affected tests of one delegation, or of every one this Mavi thread made, newest first. A result you read here is not sent to you again as a message. Results arrive on their own, so this is for looking something up, not for polling",
+            "Read the threads this Manvi thread delegated",
+            "The state, result, changes, review verdict and affected tests of one delegation, or of every one this Manvi thread made, newest first. A result you read here is not sent to you again as a message. Results arrive on their own, so this is for looking something up, not for polling",
             ThreadStatusArgs::properties(),
             &ThreadStatusArgs::required(),
             read_schema(false),
@@ -289,7 +289,7 @@ pub(super) fn tool_definitions() -> Vec<Value> {
         open_world(mutating_tool(
             "waylode_thread_message",
             "Send a delegated thread more to do",
-            "Send a delegation of this Mavi thread a further message: into its next turn while it works, or at once with interrupt: true. A finished Claude or Codex thread goes on in the same conversation and worktree; a custom ACP agent cannot. If its last result was still unread, it is returned here as previous_result. The thread is told that the message is from you, not from the person. This does not answer a permission request or a question: only the person does that",
+            "Send a delegation of this Manvi thread a further message: into its next turn while it works, or at once with interrupt: true. A finished Claude or Codex thread goes on in the same conversation and worktree; a custom ACP agent cannot. If its last result was still unread, it is returned here as previous_result. The thread is told that the message is from you, not from the person. This does not answer a permission request or a question: only the person does that",
             ThreadMessageArgs::properties(),
             &ThreadMessageArgs::required(),
             json!({
@@ -307,7 +307,7 @@ pub(super) fn tool_definitions() -> Vec<Value> {
         mutating_tool(
             "waylode_thread_stop",
             "Stop a delegated thread",
-            "End the agent of a delegation of this Mavi thread, or take a waiting one out of the queue. Its worktree, branch and changes stay",
+            "End the agent of a delegation of this Manvi thread, or take a waiting one out of the queue. Its worktree, branch and changes stay",
             ThreadStopArgs::properties(),
             &ThreadStopArgs::required(),
             json!({

@@ -18,7 +18,7 @@ vi.mock("./store.svelte", () => ({
   },
 }));
 
-describe("a Mavi banner click", () => {
+describe("a Manvi banner click", () => {
   it("opens the thread that holds the session, and says false for one that is gone", async () => {
     const { showMaviSession } = await import("./navigate");
     expect(await showMaviSession("mavi-1795890000000-3")).toBe(true);

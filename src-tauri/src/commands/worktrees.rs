@@ -5,6 +5,7 @@
 
 use super::*;
 use crate::engine::worktree::MergeTeardownError;
+use crate::engine::worktree_hooks::HookCaller;
 use crate::engine::worktree_move::{
     move_worktree_with, preview_repair, repair_worktrees_with, Asked, MovedByHand, NotFollowed,
     Relocation, RepairPreview,
@@ -151,7 +152,7 @@ pub(crate) fn add_worktree_guarded(
         cow_caches,
         // Off unless asked for; and even then only hooks a person
         // approved for this exact file run.
-        run_hooks,
+        run_hooks.then_some(HookCaller::Person),
         devmap,
         sparse_paths,
         &mut judge,
@@ -223,6 +224,7 @@ pub(crate) fn fork_worktree_guarded(
         resolved_branch.as_deref(),
         cow_caches,
         run_hooks,
+        HookCaller::Person,
         devmap,
         &mut judge,
     )?;
@@ -318,6 +320,7 @@ pub(crate) fn remove_worktree_guarded(
         repo_path,
         target_path,
         force,
+        HookCaller::Person,
         &mut |at| workbench.refuse_if_in_use(at).map_err(CommandError::from),
     )?;
     Ok(Guarded { policy, output })
@@ -617,6 +620,7 @@ pub(crate) fn merge_teardown_guarded(
             target_branch,
             is_squash,
             expected_tip,
+            HookCaller::Person,
             true,
             Some(&mut verify),
             &mut gate,
@@ -628,6 +632,7 @@ pub(crate) fn merge_teardown_guarded(
             target_branch,
             is_squash,
             expected_tip,
+            HookCaller::Person,
             false,
             &mut gate,
         )?
@@ -1276,6 +1281,7 @@ pub(crate) fn worktree_merge_batch_guarded_with_mode(
                                 repo_path,
                                 wt_path,
                                 false,
+                                HookCaller::Person,
                                 &mut |at| {
                                     workbench.refuse_if_in_use(at).map_err(CommandError::from)
                                 },

@@ -4,7 +4,7 @@
 import { HANDOFF_MODEL_CHOICES } from "../terminal/agentDefaults";
 import type { CatalogState } from "../terminal/agentModelCatalog";
 import type { LauncherName } from "./providers";
-import type { MaviBackend, MaviProjectCommand } from "./types";
+import type { MaviBackend, MaviPluginInfo, MaviProjectCommand } from "./types";
 
 export type TriggerKind = "/" | "@" | "&";
 /** Launchers whose model catalogs the menus load. */
@@ -19,6 +19,10 @@ export interface ActiveTrigger {
   readonly end: number;
 }
 
+export type SlashCommandOrigin = "repo" | "user" | "plugin" | "runtime";
+
+export type SlashCommandGroup = "actions" | "commands" | "skills";
+
 export interface SlashCommandItem {
   readonly id: string;
   readonly command: string;
@@ -26,6 +30,10 @@ export interface SlashCommandItem {
   readonly description: string;
   /** `agent`: Claude Code's own command or skill, which it runs when a message starts with it. */
   readonly kind: "action" | "prompt" | "agent";
+  /** Origin badge for discovered commands and skills. */
+  readonly origin?: SlashCommandOrigin;
+  /** True when an agent item is a skill rather than a slash command. */
+  readonly skill?: boolean;
   readonly insertText?: string;
   readonly requiresThread?: boolean;
   readonly requiresWorking?: boolean;
@@ -66,6 +74,15 @@ const SLASH_COMMANDS: readonly SlashCommandItem[] = [
     description: "Show or hide the changed files panel",
     kind: "action",
     requiresThread: true,
+  },
+  {
+    id: "mcp",
+    command: "/mcp",
+    label: "MCP servers",
+    description: "See this thread's MCP servers and plugins",
+    kind: "action",
+    requiresThread: true,
+    requiresClaude: true,
   },
   {
     id: "terminal",
@@ -115,7 +132,7 @@ const SLASH_COMMANDS: readonly SlashCommandItem[] = [
     id: "customize",
     command: "/customize",
     label: "Customize layout",
-    description: "Open Mavi layout and behavior settings",
+    description: "Open Manvi layout and behavior settings",
     kind: "action",
   },
   {
@@ -269,23 +286,33 @@ export function applyTriggerReplacement(
   };
 }
 
+export interface RuntimeSlashCatalog {
+  readonly slashCommands: readonly string[];
+  readonly terminalSlashCommands?: readonly string[];
+  readonly skills: readonly string[];
+  readonly plugins?: readonly MaviPluginInfo[];
+}
+
 /**
  * The commands and skills Claude Code runs itself, for the `/` menu: what the
- * repository keeps (with descriptions), then what a running agent listed.
+ * repository, and the home folder when that is on, keep (with descriptions),
+ * then what a running agent listed on `system/init`. The ones it says need a
+ * terminal of their own are left out.
  *
- * A listed name that Mavi's own menu already has is left out. One the
- * repository keeps is not: it is the project's own command, shown beside
- * Mavi's. Names come from repository files and the agent, so one that could
- * not be typed as a single word is dropped.
+ * A listed name that Mavi's own menu already has is left out. One discovered on
+ * disk is not: it is the project/user/plugin's own command or skill, shown
+ * beside Mavi's. Names come from disk and the agent, so one that could not be
+ * typed as a single word is dropped.
  */
 export function agentSlashCommands(
   project: readonly MaviProjectCommand[],
-  listed: { slashCommands: readonly string[]; skills: readonly string[] } | null,
+  listed: RuntimeSlashCatalog | null,
 ): SlashCommandItem[] {
   const skills = new Set(listed?.skills);
+  const pluginNames = new Set((listed?.plugins ?? []).map((p) => p.name));
   const seen = new Set<string>();
   const out: SlashCommandItem[] = [];
-  const add = (name: string, skill: boolean, description: string) => {
+  const add = (name: string, skill: boolean, description: string, origin: SlashCommandOrigin) => {
     if (seen.has(name) || !/^[\p{L}\p{N}_.:-]+$/u.test(name)) return;
     seen.add(name);
     out.push({
@@ -294,14 +321,52 @@ export function agentSlashCommands(
       label: skill ? "Skill" : "Command",
       description,
       kind: "agent",
+      origin,
+      skill,
       insertText: `/${name} `,
     });
   };
-  for (const entry of project) add(entry.name, entry.skill, entry.description);
+  for (const entry of project) {
+    add(entry.name, entry.skill, entry.description, entry.source ?? "repo");
+  }
+  const runtimeOrigin = (name: string): SlashCommandOrigin => {
+    const colon = name.indexOf(":");
+    if (colon > 0 && pluginNames.has(name.slice(0, colon))) {
+      return "plugin";
+    }
+    return "runtime";
+  };
+  const terminalOnly = new Set(listed?.terminalSlashCommands);
   for (const name of [...(listed?.slashCommands ?? []), ...skills]) {
-    if (!SLASH_COMMANDS.some((item) => item.command === `/${name}`)) add(name, skills.has(name), "");
+    if (!terminalOnly.has(name) && !SLASH_COMMANDS.some((item) => item.command === `/${name}`)) {
+      add(name, skills.has(name), "", runtimeOrigin(name));
+    }
   }
   return out;
+}
+
+/** Visual section of a slash command in `MaviTriggerMenu`. */
+export function slashCommandGroupOf(item: SlashCommandItem): SlashCommandGroup {
+  if (item.kind !== "agent") return "actions";
+  return item.skill || item.label === "Skill" ? "skills" : "commands";
+}
+
+/**
+ * Reorders filtered slash commands into visual section order
+ * (`Built-in Actions` -> `Project Commands` -> `Skills`) while preserving
+ * relevance ranking inside each section, so arrow-key indices match visual rows.
+ */
+export function orderSlashCommandsForMenu(items: readonly SlashCommandItem[]): SlashCommandItem[] {
+  const actions: SlashCommandItem[] = [];
+  const commands: SlashCommandItem[] = [];
+  const skills: SlashCommandItem[] = [];
+  for (const item of items) {
+    const group = slashCommandGroupOf(item);
+    if (group === "actions") actions.push(item);
+    else if (group === "commands") commands.push(item);
+    else skills.push(item);
+  }
+  return [...actions, ...commands, ...skills];
 }
 
 export interface ProjectCommandState {
@@ -694,6 +759,19 @@ export function formatAgentCatalogError(catalogs: {
     return `${CATALOG_AGENT_LABELS[first.launcher]} & ${CATALOG_AGENT_LABELS[second.launcher]}: ${first.message}`;
   }
   return `${CATALOG_AGENT_LABELS[first.launcher]}: ${first.message} · ${CATALOG_AGENT_LABELS[second.launcher]}: ${second.message}`;
+}
+
+export interface RemoteFileTarget {
+  readonly host: string;
+  readonly dir: string;
+  readonly runnerId?: string | null;
+}
+
+/** Stable cache key for a remote SSH repository file list. */
+export function remoteFileTargetKey(target: RemoteFileTarget | null | undefined): string | null {
+  if (!target?.host.trim() || !target.dir.trim()) return null;
+  const rid = target.runnerId?.trim() ?? "";
+  return `ssh:${rid}:${target.host.trim()}:${target.dir.trim()}`;
 }
 
 export interface RepoFileTriggerState {

@@ -6,7 +6,7 @@
 //! disagree about a row without one of them failing.
 
 use super::scan::{Channel, Scanner};
-use super::text::{is_hidden, printable, sanitize};
+use super::text::{first_unseen, is_hidden, printable, sanitize};
 use super::{bridge, Notice};
 use serde_json::Value;
 
@@ -135,4 +135,19 @@ fn a_heading_is_cleaned_whatever_door_its_place_came_through() {
             .expect("a valid report");
     notice.place = Some("work\u{202e}\u{200b}tree\n2".into());
     assert_eq!(notice.heading(), "Claude Code · worktree 2");
+}
+
+/// `scripts/fixtures/unseen-cases.json` is what `unseenCharacters.test.ts` reads too.
+#[test]
+fn every_row_of_the_unseen_table_is_judged_as_it_says() {
+    let table: Value =
+        serde_json::from_str(include_str!("../../../scripts/fixtures/unseen-cases.json"))
+            .expect("the fixture is JSON");
+    let cases = table["cases"].as_array().expect("the fixture has cases");
+    assert!(cases.len() >= 20, "the table lost rows: {}", cases.len());
+    for case in cases {
+        let line = case["line"].as_str().expect("line");
+        let found = first_unseen(line).map(|c| format!("{:04X}", u32::from(c)));
+        assert_eq!(found.as_deref(), case["first"].as_str(), "{}", case["name"]);
+    }
 }

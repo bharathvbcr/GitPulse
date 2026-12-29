@@ -1,6 +1,7 @@
 // SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
+import { useEffect, useState } from "react";
 import { Pressable, ScrollView, StyleSheet, Text, View } from "react-native";
 import { useLocalSearchParams, useRouter } from "expo-router";
 import { BlastRadiusCard } from "@/components/BlastRadiusCard";
@@ -15,7 +16,19 @@ import { colors, radii, spacing } from "@/theme/tokens";
 export default function SessionDetailScreen() {
   const { key } = useLocalSearchParams<{ key: string }>();
   const router = useRouter();
-  const { state } = useControlPlane();
+  const { state, listMaviThreads, startMaviThread } = useControlPlane();
+  const [startingChat, setStartingChat] = useState(false);
+  const [chatError, setChatError] = useState<string | null>(null);
+
+  // Which threads run is known only once asked for: the button offers to open
+  // the one in this worktree rather than to start another.
+  const canChat = state.connectionState === "connected" && state.maviChatEnabled;
+  useEffect(() => {
+    if (!canChat) return;
+    listMaviThreads().catch((error: unknown) => {
+      setChatError(error instanceof Error ? error.message : String(error));
+    });
+  }, [canChat, listMaviThreads]);
 
   const decodedKey = key ? decodeURIComponent(key) : "";
   const session = state.sessions.find((s) => s.session_key === decodedKey);
@@ -30,9 +43,41 @@ export default function SessionDetailScreen() {
   }
 
   const badges = deriveCapabilityBadges(session);
+  const matchingThread = state.maviThreads.find(
+    (t) =>
+      t.phase !== "ended" &&
+      t.target.kind === "local" &&
+      t.target.root === session.worktree_path,
+  );
   const sessionTickets = state.openTickets.filter((t) =>
     session.pending_approval_ids.includes(t.ticket_id),
   );
+
+  const handleOpenMaviChat = async () => {
+    if (matchingThread) {
+      router.push({
+        pathname: "/mavi/[threadId]",
+        params: { threadId: encodeURIComponent(matchingThread.id) },
+      });
+      return;
+    }
+    setStartingChat(true);
+    setChatError(null);
+    try {
+      const started = await startMaviThread({
+        repo_path: session.worktree_path,
+        mode: "ask",
+      });
+      router.push({
+        pathname: "/mavi/[threadId]",
+        params: { threadId: encodeURIComponent(started.id) },
+      });
+    } catch (error) {
+      setChatError(error instanceof Error ? error.message : String(error));
+    } finally {
+      setStartingChat(false);
+    }
+  };
 
   return (
     <ScrollView style={styles.screen} contentContainerStyle={styles.content}>
@@ -53,6 +98,19 @@ export default function SessionDetailScreen() {
         </View>
 
         <SubagentTree subagents={session.active_subagents} />
+
+        {canChat && (
+          <Pressable
+            style={[styles.chatBtn, startingChat && styles.chatBtnBusy]}
+            disabled={startingChat}
+            onPress={() => void handleOpenMaviChat()}
+          >
+            <Text style={styles.chatBtnText}>
+              {matchingThread ? "Open Manvi Chat" : "Start Manvi Chat"}
+            </Text>
+          </Pressable>
+        )}
+        {chatError && <Text style={styles.chatError}>{chatError}</Text>}
 
         <Pressable
           style={styles.ptyBtn}
@@ -124,6 +182,16 @@ const styles = StyleSheet.create({
   title: { color: colors.text, fontSize: 14, marginTop: 4 },
   meta: { color: colors.textDim, fontFamily: "Courier", fontSize: 11, marginTop: 2 },
   badgesWrap: { flexDirection: "row", flexWrap: "wrap", gap: spacing.xs, marginTop: spacing.sm },
+  chatBtn: {
+    marginTop: spacing.md,
+    backgroundColor: colors.accent,
+    borderRadius: radii.sm,
+    paddingVertical: spacing.sm + 2,
+    alignItems: "center",
+  },
+  chatBtnBusy: { opacity: 0.45 },
+  chatError: { color: colors.warning, fontSize: 12, marginTop: spacing.sm },
+  chatBtnText: { color: colors.bg, fontSize: 13, fontWeight: "800" },
   ptyBtn: {
     marginTop: spacing.md,
     backgroundColor: colors.surfaceElevated,

@@ -30,7 +30,8 @@
       const heads = {};
       const checkRun = (id, name, bucket) => ({
         name, status: "COMPLETED", conclusion: bucket === "pass" ? "SUCCESS" : "FAILURE", check_run_id: id,
-        details_url: `https://github.com/acme/gitpulse/runs/${id}`, workflow_name: "CI", bucket,
+        workflow_run_id: 100, is_actions_job: true,
+        details_url: `https://github.com/acme/gitpulse/actions/runs/100/job/${id}`, workflow_name: "CI", bucket,
       });
       const detail = number => ({
         number, title: number === 7 ? "Add search" : `PR ${number}`, state: number === 9 ? "CLOSED" : "OPEN",
@@ -39,7 +40,7 @@
         is_cross_repository: number === 10, head_owner: number === 10 ? "contributor" : "acme", repository: "acme/gitpulse",
         body: number === 8 ? LONG_BODY : number === 9 ? "" : number === 10 ? pr10Body : number === 11 ? "Line.\n\n".repeat(60) : "Adds **repository search.**",
         body_truncated: number === 8,
-        additions: 12, deletions: 3, changed_files: 2, mergeable: "MERGEABLE", merge_state: "CLEAN",
+        additions: 12, deletions: 3, changed_files: 2, mergeable: number === 18 ? "CONFLICTING" : "MERGEABLE", merge_state: number === 16 || number === 17 ? "BLOCKED" : "CLEAN",
         review_decision: number === 7 ? "" : "APPROVED", ci_status: "success",
         created_at: "2026-12-01T00:00:00Z", updated_at: "2026-12-02T00:00:00Z",
         checks: number === 7 ? [checkRun(1, "lint", "pass"), checkRun(2, "test", "fail"), checkRun(11, "build", "fail"), checkRun(4, "docs", "pass")] : [],
@@ -161,6 +162,8 @@
       /** Keeps the next action unanswered until it resolves. */
       let holdBeforeSend = null;
       const busyCalls = [];
+      /** While set, a drafted title and description arrive only once this resolves. */
+      let holdDraft = null;
       let failNextView = false;
       let failPreflight = false;
       const sent = [];
@@ -191,7 +194,10 @@
             annotationReads += 1;
             if (annotationReads === 1) throw new Error("gh: HTTP 500");
             return { available: true, check_run_id: args.checkRunId, truncated: false, error: null,
-              annotations: [{ path: "src/search.ts", start_line: 4, end_line: 4, annotation_level: "failure", title: "", message: "Expected 3" }] };
+              annotations: [
+                { path: "src/search.ts", start_line: 4, end_line: 4, annotation_level: "failure", title: "", message: "Expected 3" },
+                { path: "src/search.ts", start_line: 2, end_line: 2, annotation_level: "warning", title: "", message: "Unused" },
+              ] };
           case "plugin:opener|open_url":
             opened.push(args.url);
             return null;
@@ -213,6 +219,11 @@
             if (args.number === 13) throw new Error("gh: HTTP 502 from api.github.com");
             if (args.number === 10) throw new Error("HTTP 406: Sorry, the diff exceeded the maximum number of files (300).");
             if (args.number === 9) return { number: args.number, patch: filePatch("src/first.ts", "first file"), truncated: true, total_bytes: 900 * 1024, head_oid: HEAD };
+            // #15: two hunks with unchanged lines between them, and a size only a cut diff should name.
+            if (args.number === 15) return {
+              number: 15, truncated: false, total_bytes: 900 * 1024, head_oid: HEAD,
+              patch: "diff --git a/src/two.ts b/src/two.ts\n--- a/src/two.ts\n+++ b/src/two.ts\n@@ -3,2 +3,3 @@\n line 3\n+line 4\n line 5\n@@ -20 +21,2 @@\n line 21\n+line 22\n",
+            };
             // #12: a push landed after its detail was read.
             if (args.number === 12) heads[12] = PUSHED;
             diffReads[args.number] = (diffReads[args.number] ?? 0) + 1;
@@ -239,6 +250,21 @@
             threadReads[args.number] = (threadReads[args.number] ?? 0) + 1;
             if (args.number >= 11 && args.number !== 13) return { number: args.number, threads: [], total_count: 0, truncated: false, head_oid: "c".repeat(40) };
             return { number: args.number, threads: structuredClone(reviewThreads), total_count: reviewThreads.length, truncated: false, head_oid: threadsHeadOid };
+          case "cmd_github_pr_file_content": {
+            const content = Array.from({ length: 30 }, (_, i) => `line ${i + 1}\n`).join("");
+            return { path: args.filePath, ref_name: args.refName, sha: "", content, size: content.length, truncated: false, is_binary: false };
+          }
+          case "cmd_github_pr_commits":
+            if (args.number === 15) return { number: 15, truncated: false, commits: ["1", "2"].map(digit => (
+              { sha: digit.repeat(40), short_sha: digit.repeat(7), message_subject: `Step ${digit}`, author_name: "Ada", author_login: "ada", authored_at: "2026-12-13T10:00:00Z", parents: ["0".repeat(40)] })) };
+            return { number: args.number, truncated: false, commits: [
+              { sha: "a".repeat(40), short_sha: "aaaaaaa", message_subject: "First step", author_name: "Ada", author_login: "ada", authored_at: "2026-12-13T10:00:00Z", parents: ["0".repeat(40)] },
+            ] };
+          case "cmd_github_pr_compare":
+            // #15's first commit is cut, and its second one refused.
+            if (args.head === "2".repeat(40)) throw new Error("gh: HTTP 404 from api.github.com");
+            if (args.head === "1".repeat(40)) return { base_sha: args.base, head_sha: args.head, total_commits: 1, ahead_by: 1, behind_by: 0, truncated: true, files: [fileEntry("src/two.ts", "@@ -0,0 +3 @@\n+as first written")] };
+            return { base_sha: args.base, head_sha: args.head, total_commits: 1, ahead_by: 1, behind_by: 0, truncated: false, files: [fileEntry("src/search.ts", "@@ -0,0 +7 @@\n+in that commit")] };
           case "cmd_github_pr_viewed_files":
             if (viewedOffline) throw new Error("error connecting to api.github.com");
             return { number: args.number, pull_request_id: "PR_1", truncated: false, files: structuredClone(viewedMarks) };
@@ -289,6 +315,16 @@
           case "cmd_github_checkout_pr":
             sent.push({ kind: "checkout", number: args.number });
             return { policy: null, output: `Switched to pr/${args.number}` };
+          case "cmd_github_pr_templates":
+            return [];
+          case "cmd_github_pr_fill_from_commits":
+          case "cmd_github_generate_pr_draft": {
+            const suggestion = {
+              title: `Drafted for ${args.head}`, body: "Written from the commits", provider: "fixture",
+              fallback: false, truncated: false, warnings: [], commit_count: 2,
+            };
+            return holdDraft ? holdDraft.then(() => suggestion) : suggestion;
+          }
           case "cmd_github_pr_preflight":
             if (failPreflight) throw new Error("git: object store unreadable");
             return {
@@ -309,6 +345,17 @@
               pending_checks: [],
               warnings: [],
               blockers: [],
+              // #16's repository makes branch protection advisory, #17's does not.
+              ...(args.number === 16 || args.number === 17 ? {
+                verdict: "blocked", merge_state: "BLOCKED", review_decision: "APPROVED",
+                blockers: ["GitHub branch protection blocks merge (merge state: BLOCKED)"],
+                merge_gate_passes: args.number === 16,
+              } : {}),
+              // #18's makes conflicts advisory, which the page does not follow.
+              ...(args.number === 18 ? {
+                verdict: "blocked", merge_state: "CLEAN", review_decision: "APPROVED",
+                blockers: ["The branches conflict"], merge_gate_passes: true,
+              } : {}),
             };
           case "cmd_github_pr_order":
             return {
@@ -363,6 +410,9 @@
           default: throw new Error(`Unimplemented fixture: ${cmd}`);
         }
       }, { shouldMockEvents: true });
+
+      // A file marked viewed in #15 by a build that kept the marks per head commit.
+      localStorage.setItem("waylode.diff.viewed-files.v1", JSON.stringify({ [`pr:/fixture/GitPulse:15:${HEAD}`]: ["src/two.ts"] }));
 
       const { mount, tick, unmount } = await import("svelte");
       const { get } = await import("svelte/store");
@@ -472,6 +522,21 @@
           againFor().click();
           await until(() => open.textContent.includes("Expected 3"));
           check("and it reads them again", () => annotationReads === 2);
+          const annotationLinks = () => open.querySelectorAll('[data-testid="pr-check-annotation-jump"]');
+          const inDiff = id => open.querySelector(`[data-testid="${id}"]`);
+          annotationLinks()[0].click();
+          await until(() => !!inDiff("pr-diff-jump-notice"));
+          check("an annotation on a line the diff leaves out is still listed, and the jump says so", () =>
+            inDiff("pr-diff-jump-notice").textContent.includes("line 4 of src/search.ts") &&
+            inDiff("pr-diff-check-annotation").textContent.includes("Expected 3"));
+          open.querySelector('[role="tab"]').click(); await tick();
+          annotationLinks()[1].click();
+          await until(() => !!open.querySelector('[data-jump-target="true"]'));
+          check("one on a shown line opens the diff at that line", () => {
+            const row = open.querySelector('[data-jump-target="true"]');
+            return row.dataset.lineNew === "2" && !!row.querySelector('[data-testid="pr-diff-line-annotation"]') && !inDiff("pr-diff-jump-notice");
+          });
+          open.querySelector('[role="tab"]').click(); await tick();
           diagnostics()[0].click(); await tick();
 
           button(open, "Open on GitHub").click(); await wait();
@@ -533,7 +598,7 @@
           // --- a push between two reads ------------------------------------------
           host.pin({ number: 12, listHeadOid: HEAD });
           await until(() => pane(12)?.textContent.includes("by ada"));
-          const files12 = () => pane(12).querySelector('[data-testid="unified-line-comment-btn"]');
+          const files12 = () => pane(12).querySelector('[data-testid="pr-diff-line-comment-btn"]');
           const viewsBefore = views;
           tabs(pane(12))[2].click();
           await until(() => pane(12).textContent.includes("@ ddddddd") && diffReads[12] === 2 && !!files12());
@@ -551,10 +616,38 @@
           check("it opens on the tab it was asked for, under its own title", () =>
             tabs(pane(11))[1].getAttribute("aria-selected") === "true" && pane(11).textContent.includes("PR 11"));
           tabs(pane(11))[2].click();
-          const line = () => pane(11).querySelector('[data-testid="unified-line-comment-btn"]');
+          const line = () => pane(11).querySelector('[data-testid="pr-diff-line-comment-btn"]');
+          await until(() => !!line());
+          // Shift-click and drag both choose a range, in either layout.
+          const lines11 = () => [...pane(11).querySelectorAll('[data-testid="pr-diff-line-comment-btn"]')];
+          const composer11 = () => pane(11).querySelector('[data-testid="pr-diff-comment-composer"]');
+          const selected11 = () => pane(11).querySelectorAll('[data-selected-range="true"]').length;
+          const cancel11 = async () => { button(composer11(), "Cancel").click(); await until(() => !composer11()); };
+          lines11()[0].click(); await until(() => !!composer11());
+          lines11()[1].dispatchEvent(new MouseEvent("click", { bubbles: true, shiftKey: true })); await tick();
+          check("Shift-click stretches the comment over the lines between", () =>
+            composer11().textContent.includes("src/search.ts:1-2") && selected11() === 2);
+          await cancel11();
+          const drag11 = async (from, to) => {
+            from.dispatchEvent(new PointerEvent("pointerdown", { bubbles: true, button: 0 })); await tick();
+            to.dispatchEvent(new PointerEvent("pointerenter")); await tick();
+            window.dispatchEvent(new PointerEvent("pointerup")); await tick(); await wait();
+          };
+          await drag11(lines11()[0], pane(11).querySelectorAll('[data-testid="pr-diff-row"]')[1]);
+          check("dragging from one line to another chooses the same range", () =>
+            composer11()?.textContent.includes("src/search.ts:1-2") && selected11() === 2);
+          await cancel11();
+          pane(11).querySelector('[data-testid="pr-diff-mode-split"]').click();
+          const right11 = () => [...pane(11).querySelectorAll('[data-testid="pr-diff-split-comment-right"]')];
+          await until(() => right11().length === 2);
+          await drag11(right11()[1], right11()[0].parentElement);
+          check("and so does dragging upward in the split layout", () =>
+            composer11()?.textContent.includes("src/search.ts:1-2"));
+          await cancel11();
+          pane(11).querySelector('[data-testid="pr-diff-mode-unified"]').click();
           await until(() => !!line());
           line().click(); await tick();
-          const note = pane(11).querySelector('[data-testid="unified-comment-composer"] textarea');
+          const note = pane(11).querySelector('[data-testid="pr-diff-comment-composer"] textarea');
           note.value = "Half a thought"; note.dispatchEvent(new Event("input", { bubbles: true })); await tick();
           tabs(pane(11))[0].click(); await tick();
           const viewsAtEleven = views;
@@ -568,8 +661,8 @@
           tabs(pane(11))[2].click();
           await until(() => !!line() && !!pane(11).querySelector('[data-testid="pr-earlier-comments"]'));
           check("a note being written stays with the commit it was written on", () =>
-            !pane(11).querySelector('[data-testid="unified-comment-composer"]') &&
-            !pane(11).querySelector('[data-testid="unified-inline-comment"]') &&
+            !pane(11).querySelector('[data-testid="pr-diff-comment-composer"]') &&
+            !pane(11).querySelector('[data-testid="pr-diff-inline-comment"]') &&
             pane(11).querySelector('[data-testid="pr-earlier-comments"]').textContent.includes("1 inline comment was") &&
             pane(11).querySelector('[data-testid="pr-earlier-comments-list"]').textContent.includes("Half a thought"));
           tabs(pane(11))[0].click();
@@ -579,6 +672,77 @@
           button(panel(pane(11)), "Show more").click(); await tick();
           check("a long description opens in full, with no box that scrolls", () =>
             body().clientHeight > collapsed && body().clientHeight === body().scrollHeight);
+
+          // --- only lines of the patch take a comment -------------------------------
+          host.pin({ number: 15, listHeadOid: HEAD });
+          await until(() => pane(15)?.textContent.includes("by ada"));
+          tabs(pane(15))[2].click();
+          const in15 = id => pane(15).querySelector(`[data-testid="${id}"]`);
+          const all15 = id => [...pane(15).querySelectorAll(`[data-testid="${id}"]`)];
+          const composer15 = () => in15("pr-diff-comment-composer");
+          const row15 = number => pane(15).querySelector(`[data-testid="pr-diff-row"][data-line-new="${number}"]`);
+          const plus15 = number => row15(number).querySelector('[data-testid="pr-diff-line-comment-btn"]');
+          await until(() => all15("pr-diff-line-comment-btn").length === 5);
+          check("a file marked viewed before the marks outlived a push is still viewed", () =>
+            in15("pr-diff-viewed-count").textContent.includes("1/1"));
+          in15("pr-diff-expand-below").click();
+          await until(() => !!row15(20));
+          check("a line revealed around a hunk offers no comment", () =>
+            row15(6).textContent.includes("line 6") && !plus15(6) && !plus15(20) && all15("pr-diff-line-comment-btn").length === 5);
+          check("and keeps its text in line with the lines that do", () => {
+            const left = number => row15(number).lastElementChild.getBoundingClientRect().left;
+            return Math.abs(left(6) - left(5)) < 1;
+          });
+          const drag15 = async (from, ...over) => {
+            from.dispatchEvent(new PointerEvent("pointerdown", { bubbles: true, button: 0 })); await tick();
+            for (const node of over) { node.dispatchEvent(new PointerEvent("pointerenter")); await tick(); }
+            window.dispatchEvent(new PointerEvent("pointerup")); await tick(); await wait();
+          };
+          await drag15(plus15(4), row15(5), row15(6), row15(21));
+          check("a drag stops at the last line of its hunk", () => composer15()?.textContent.includes("src/two.ts:4-5 "));
+          plus15(22).dispatchEvent(new MouseEvent("click", { bubbles: true, shiftKey: true })); await tick();
+          check("and Shift-click in another hunk leaves the range as it was", () => composer15()?.textContent.includes("src/two.ts:4-5 "));
+          in15("pr-diff-mode-split").click();
+          // The list draws its first rows before it has measured its height.
+          await until(() => all15("pr-diff-split-comment-right").length === 5);
+          const cell15 = number => pane(15).querySelector(`[data-testid="pr-diff-split-row"][data-line-new="${number}"]`);
+          check("the split layout offers none on a revealed line either", () =>
+            all15("pr-diff-split-comment-right").length === 5 && !!cell15(6) && !cell15(6).querySelector("button"));
+          cell15(21).querySelector('[data-testid="pr-diff-split-comment-right"]').dispatchEvent(new MouseEvent("click", { bubbles: true, shiftKey: true })); await tick();
+          check("nor a range across hunks", () => composer15()?.textContent.includes("src/two.ts:4-5 "));
+          in15("pr-diff-mode-unified").click();
+          await until(() => !!row15(4));
+
+          // --- a commit range takes no comment ---------------------------------------
+          await set(composer15().querySelector("textarea"), "Kept for the full diff");
+          await set(in15("pr-diff-commit-filter"), "1".repeat(40), "change");
+          await until(() => pane(15).textContent.includes("as first written"));
+          check("a note being written is put away while a commit range is shown", () => !composer15() && !pane(15).querySelector('[data-selected-range="true"]'));
+          check("a cut range says so without the size of the whole diff", () =>
+            pane(15).textContent.includes("GitHub lists only the first files of this range.") && !pane(15).textContent.includes("900 KB"));
+          await set(in15("pr-diff-commit-filter"), "2".repeat(40), "change");
+          await until(() => pane(15).textContent.includes("HTTP 404"));
+          check("a range that cannot be compared leaves the whole pull request, named as such, and the reason", () =>
+            !in15("pr-diff-active-range") && in15("pr-diff-commit-filter").value === "all" && !!row15(4) &&
+            [...pane(15).querySelectorAll('[role="alert"]')].some(node => node.textContent.includes("HTTP 404")));
+          check("and the note is back with it", () =>
+            composer15()?.textContent.includes("src/two.ts:4-5 ") && composer15().querySelector("textarea").value === "Kept for the full diff");
+
+          // --- a gate policy that makes branch protection advisory -------------------
+          for (const [number, disabled] of [[16, false], [17, true]]) {
+            host.pin({ number });
+            await until(() => pane(number)?.textContent.includes("merge state: BLOCKED"));
+            tabs(pane(number))[0].click(); await tick();
+            check(`Merge is ${disabled ? "held back" : "offered without an override"} where the host's gate ${disabled ? "refuses" : "lets it through"}`, () =>
+              button(pane(number), "Merge…").disabled === disabled &&
+              !!pane(number).querySelector('[aria-label="Override preflight"]') === disabled &&
+              !!pane(number).querySelector('[data-testid="pr-preflight-advisory"]') === !disabled);
+          }
+          host.pin({ number: 18 });
+          await until(() => pane(18)?.textContent.includes("The branches conflict"));
+          tabs(pane(18))[0].click(); await tick();
+          check("nothing says Merge is not held back while a conflict still holds it", () =>
+            button(pane(18), "Merge…").disabled && !pane(18).querySelector('[data-testid="pr-preflight-advisory"]'));
 
           // --- merge when preflight has no answer ------------------------------------
           failPreflight = true;
@@ -672,6 +836,39 @@
           await until(() => sent.length === 4 && created !== null);
           check("and sends the branch's base and title", () =>
             sent[3].kind === "create" && sent[3].base === "main" && sent[3].title === "Add search");
+          // --- a draft that arrives late belongs to what it was asked for ------
+          const titleOf = () => form.querySelector('input[aria-label="Pull request title"]');
+          const bodyOf = () => form.querySelector('textarea[aria-label="Pull request description"]');
+          const draftNotice = () => form.querySelector('[data-testid="pr-create-draft-notice"]')?.textContent ?? "";
+          const drafting = async (name, meanwhile) => {
+            let deliver;
+            holdDraft = new Promise(resolve => { deliver = resolve; });
+            button(form, name).click();
+            await until(() => !button(form, name));
+            await meanwhile();
+            deliver(); holdDraft = null;
+            await until(() => !!button(form, name));
+          };
+          await drafting("Generate with AI", () => set(bodyOf(), "Typed while it ran"));
+          check("a description typed while AI drafts is kept, and the notice says so", () =>
+            bodyOf().value === "Typed while it ran" && titleOf().value === "" && draftNotice().includes("was not used"));
+          await set(bodyOf(), "");
+          const headOf = () => form.querySelector('input[aria-label="Head branch"]');
+          for (const name of ["Generate with AI", "Fill from commits"]) {
+            button(form, name).click();
+            await until(() => !!prompt() || titleOf().value !== "");
+            if (prompt()) { completePrompt(true); await until(() => titleOf().value !== ""); }
+            check(`${name} fills the form when nothing changed meanwhile`, () =>
+              titleOf().value === "Drafted for feat/search" && bodyOf().value === "Written from the commits");
+            button(form, "Cancel").click();
+            await until(() => !!prompt());
+            completePrompt(true);
+            await until(() => titleOf().value === "");
+            await drafting(name, () => set(headOf(), "feat/other"));
+            check(`${name} for the earlier branch does not fill in the new one`, () =>
+              titleOf().value === "" && bodyOf().value === "" && draftNotice().includes("was not used"));
+            await set(headOf(), "feat/search");
+          }
           check("a detached HEAD cannot open one", () =>
             detachedCreate().textContent.includes("HEAD is detached") && !button(detachedCreate(), "Open pull request…"));
 
@@ -776,23 +973,25 @@
               open.querySelector('[data-testid="pr-check-log-tail"]').textContent.includes("running 3 tests") &&
               !open.querySelector('[data-testid="pr-check-add-task"]').disabled);
             const { maviStore } = await import("../src/lib/mavi/store.svelte");
-            button(open, "Send to Mavi").click();
+            button(open, "Send to Manvi").click();
             await tick();
-            check("Send to Mavi drafts the framed failure and sends nothing", () => {
+            check("Send to Manvi drafts the framed failure and sends nothing", () => {
               const draft = maviStore.composeRequest?.message ?? "";
               return draft.includes("the check CI / build fails on pull request #7") && draft.includes("Step failed: Run tests") &&
                 draft.includes("(at)src/secret.ts") && draft.trimEnd().endsWith("<<<UNTRUSTED_GITHUB_TEXT_END>>>") && sent.length === sentBeforeHandoff;
             });
-            check("review threads are read only when the Files tab is opened", () => !threadReads[7]);
+            check("review threads are read with the conversation that shows them", () => threadReads[7] >= 1);
             [...open.querySelectorAll('[role="tab"]')].find(tab => tab.textContent.includes("Files")).click();
-            const card = id => open.querySelector(`[data-testid="review-thread"][data-thread-id="${id}"]`);
+            const card = id => open.querySelector(`[data-testid="pr-diff-viewer"] [data-testid="review-thread"][data-thread-id="${id}"]`);
             await until(() => !!card("PRRT_1") && !!card("PRRT_2"));
-            check("a thread sits under its line, and an outdated one is listed above the files", () =>
-              !open.querySelector('[data-testid="unified-unplaced-threads"]').contains(card("PRRT_1")) &&
-              open.querySelector('[data-testid="unified-unplaced-threads"]').contains(card("PRRT_2")) &&
+            check("a thread sits under its file, and an outdated one is listed above the files", () =>
+              open.querySelector('[data-testid="pr-diff-file-annotations"]').contains(card("PRRT_1")) &&
+              open.querySelector('[data-testid="pr-diff-unplaced-threads"]').contains(card("PRRT_2")) &&
               card("PRRT_2").textContent.includes("src/search.ts:40"));
-            check("one away from its line shows the code it was written on, and one on its line does not", () =>
-              card("PRRT_2").querySelector("pre").textContent.includes("+const moved = true;") && !card("PRRT_1").querySelector("pre"));
+            check("each names its line and shows the code it was written on", () =>
+              card("PRRT_1").textContent.includes("src/search.ts:2") &&
+              card("PRRT_1").querySelector("pre").textContent.includes("+const b = query();") &&
+              card("PRRT_2").querySelector("pre").textContent.includes("+const moved = true;"));
             const { toastStore } = await import("../src/lib/stores/toastStore");
             const toastsBefore = get(toastStore).length;
             button(card("PRRT_1"), "Send to agent").click();
@@ -820,7 +1019,7 @@
             await until(() => !!prompt());
             completePrompt(true);
             await until(() => card("PRRT_1").textContent.includes("reviewer") && !card("PRRT_1").querySelector("textarea"));
-            button(open, "Send to Mavi").click();
+            button(open, "Send to Manvi").click();
             await tick();
             check("after a push and a reply, the threads go to an agent with the commit they were read at", () => {
               const draft = maviStore.composeRequest?.message ?? "";
@@ -840,7 +1039,7 @@
               open.querySelector('[data-testid="pr-unresolved-threads"]').textContent.trim() === "1 unresolved thread");
 
             // --- which files were read: kept here offline, on GitHub otherwise ----
-            const viewedBox = () => open.querySelector('[data-testid="unified-file-viewed"]');
+            const viewedBox = () => open.querySelector('[data-testid="pr-diff-active-viewed"]');
             const viewedNotice = () => open.querySelector('[data-testid="pr-viewed-notice"]');
             await until(() => !!viewedNotice());
             check("without GitHub's marks the notice says where marks are kept", () =>
@@ -848,8 +1047,9 @@
             const sentBeforeViewed = sent.length;
             viewedBox().click();
             await until(() => viewedBox().checked);
-            check("a file marked viewed offline folds, is counted and sends nothing", () =>
-              open.textContent.includes("1/1 viewed") && sent.length === sentBeforeViewed && !card("PRRT_1") &&
+            check("a file marked viewed offline is marked in the list, is counted and sends nothing", () =>
+              open.textContent.includes("1/1 viewed") && sent.length === sentBeforeViewed &&
+              open.querySelector('[data-testid="pr-diff-file-viewed"]').checked &&
               viewedNotice().textContent.includes("only on this computer"));
             viewedOffline = false;
             button(viewedNotice(), "Try again").click();
@@ -862,8 +1062,7 @@
               JSON.stringify(sent.at(-1)) === '{"kind":"set_file_viewed","number":7,"pull_request_id":"PR_1","path":"src/search.ts","viewed":true}');
             viewedBox().click();
             await until(() => sent.length === sentBeforeViewed + 2);
-            check("taking the mark back opens the file and tells GitHub", () =>
-              sent.at(-1).viewed === false && !viewedBox().checked && !!card("PRRT_1"));
+            check("taking the mark back tells GitHub", () => sent.at(-1).viewed === false && !viewedBox().checked);
 
             // --- a row closed while its comment is on the way ---------------------
             const openRow = async () => {
@@ -945,32 +1144,32 @@
             });
 
             // --- a diff too large to load whole is read file by file (#9) ---------
-            const fileRow = (root, path) => [...root.querySelectorAll("button[aria-expanded]")].find(node => node.textContent.includes(path));
+            const fileRow = (root, path) => [...root.querySelectorAll('[data-testid="pr-diff-rail-item"] button')].find(node => node.textContent.includes(path));
+            const shows = (root, text) => !!root.querySelector('[data-testid="pr-diff-unified-viewport"]')?.textContent.includes(text);
             const filesTab = root => [...root.querySelectorAll('[role="tab"]')].find(node => node.textContent.trim().startsWith("Files"));
             filesTab(pane(9)).click();
             await until(() => !!pane(9).querySelector('[data-testid="pr-files-listed"]'));
             check("a cut diff lists its files, the ones past the cut included", () =>
-              pane(9).textContent.includes("first file") && pane(9).textContent.includes("second file") && !!fileRow(pane(9), "src/huge.ts"));
-            check("a file GitHub left out offers its diff instead of reading it", () =>
-              fileDiffs.length === 0 && !!button(pane(9), "Load diff"));
+              shows(pane(9), "first file") && !!fileRow(pane(9), "src/second.ts") && !!fileRow(pane(9), "src/huge.ts"));
+            fileRow(pane(9), "src/second.ts").click();
+            await until(() => shows(pane(9), "second file"));
+            check("a file GitHub left out is not read before it is opened", () => fileDiffs.length === 0);
+            fileRow(pane(9), "src/huge.ts").click();
+            await until(() => shows(pane(9), "huge file"));
             fileRow(pane(9), "src/first.ts").click();
-            // A short list starts open, so close the file and open it again.
+            await until(() => shows(pane(9), "first file"));
             fileRow(pane(9), "src/huge.ts").click();
-            await tick();
-            fileRow(pane(9), "src/huge.ts").click();
-            await until(() => pane(9).textContent.includes("huge file"));
+            await until(() => shows(pane(9), "huge file"));
             check("opening a file GitHub left out loads that file once", () => fileDiffs.join() === "src/huge.ts");
-            check("and leaves the other files as the reader had them", () =>
-              fileRow(pane(9), "src/first.ts").getAttribute("aria-expanded") === "false" && pane(9).textContent.includes("second file"));
             check("a loaded file takes review comments on its own lines", () =>
               !!pane(9).querySelector('button[aria-label="Comment on src/huge.ts:7"]'));
             pane(9).querySelector('[data-testid="pr-files-load-more"]').click();
             await until(() => !!button(pane(9), "Try again"));
-            check("a page that fails keeps the files already listed", () => pane(9).textContent.includes("huge file"));
+            check("a page that fails keeps the files already listed", () => shows(pane(9), "huge file"));
             button(pane(9), "Try again").click();
             await until(() => !!fileRow(pane(9), "src/last.ts"));
             check("the next page adds its files, and the last one ends the list", () =>
-              pane(9).textContent.includes("huge file") && !pane(9).querySelector('[data-testid="pr-files-load-more"]'));
+              shows(pane(9), "huge file") && !pane(9).querySelector('[data-testid="pr-files-load-more"]'));
             filesTab(pane(10)).click();
             await until(() => !!pane(10).querySelector('[data-testid="pr-files-listed"]'));
             check("a diff GitHub refuses whole is listed the same way", () => pane(10).textContent.includes("first file"));
@@ -979,9 +1178,9 @@
           {
             // --- to an agent -------------------------------------------------------
             const { maviStore } = await import("../src/lib/mavi/store.svelte");
-            button(open, "Discuss in Mavi").click();
+            button(open, "Discuss in Manvi").click();
             await until(() => maviStore.composeRequest?.message.startsWith("Let's discuss"));
-            check("Discuss in Mavi leaves a draft that fences the description", () =>
+            check("Discuss in Manvi leaves a draft that fences the description", () =>
               maviStore.composeRequest.message.startsWith("Let's discuss pull request #7 of acme/gitpulse") &&
               /```text\nTitle: Add search[^]*Adds \*\*repository search/.test(maviStore.composeRequest.message));
 

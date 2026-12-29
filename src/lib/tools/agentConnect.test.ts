@@ -17,13 +17,16 @@ import {
   canConnect,
   connectConfirmText,
   connectSummary,
+  cursorPluginNeedsUpdate,
   getAgentConnectPlan,
   getPluginBundlePlan,
   hasInstalledPlugins,
+  hostGuardWord,
   pluginBundleConfirmText,
   pluginBundleSummary,
   type ConnectAction,
   type ConnectPlan,
+  type HostGuard,
   type PluginPlan,
   type PluginStep,
 } from "./agentConnect";
@@ -262,6 +265,48 @@ describe("connect UI wiring", () => {
     const wizard = read("components/onboarding/SetupWizard.svelte");
     expect(wizard).toContain("<AgentConnectPanel");
     expect(wizard).toMatch(/Connect your agent[\s\S]*Done/);
+  });
+
+  it("words each command-check state, and a state it doesn't know as unknown", () => {
+    expect(["set_up", "off", "not_set_up", "not_supported", "unknown", "constructor"].map(hostGuardWord)).toEqual([
+      "Set up",
+      "Off",
+      "Not set up",
+      "Not supported",
+      "Unknown",
+      "Unknown",
+    ]);
+  });
+
+  it("offers the Cursor plugin update only when it is behind the setting and can be written", () => {
+    const guard = (plugin_behind: boolean): HostGuard => ({
+      agent: "cursor",
+      label: "Cursor",
+      state: "not_set_up",
+      reason: "",
+      plugin_behind,
+    });
+    const plugins = (state: ConnectAction["state"]): PluginPlan => ({
+      operation: "install",
+      dry_run: true,
+      path_status: { status: "ok" },
+      claude_profiles: [],
+      steps: [{ id: "plugin:cursor", agent: "cursor", title: "", target: "", state, detail: "", commands: [] }],
+    });
+    expect(cursorPluginNeedsUpdate(plan({ host_guards: [guard(true)] }), plugins("todo"))).toBe(true);
+    expect(cursorPluginNeedsUpdate(plan({ host_guards: [guard(true)] }), plugins("blocked"))).toBe(false);
+    expect(cursorPluginNeedsUpdate(plan({ host_guards: [guard(true)] }), null)).toBe(false);
+    expect(cursorPluginNeedsUpdate(plan({ host_guards: [guard(false)] }), plugins("todo"))).toBe(false);
+    expect(cursorPluginNeedsUpdate(plan(), plugins("todo"))).toBe(false);
+  });
+
+  it("lists the command check per agent and rereads the plan when the setting changes", () => {
+    const panel = read("components/AgentConnectPanel.svelte");
+    expect(panel).toContain("{#each plan.host_guards as guard (guard.agent)}");
+    expect(panel).toContain("{hostGuardWord(guard.state)}");
+    expect(panel).toContain('applyPluginBundle({ operation: "install", agents: ["cursor"] })');
+    expect(panel).toContain("if (revision === seenRevision) return;");
+    expect(read("components/SettingsModal.svelte")).toContain("revision={cursorGateSaves}");
   });
 
   it("is registered on both sides of the IPC seam", () => {

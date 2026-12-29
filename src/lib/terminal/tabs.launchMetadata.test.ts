@@ -7,6 +7,7 @@ import {
   openAttachedChildTab,
   openTab,
   setTabAutoWake,
+  setTabKickoffId,
   setTabPermissionMode,
   setTabResume,
   tabFor,
@@ -37,6 +38,8 @@ describe("launch metadata set on a freshly opened tab", () => {
     const id = state.activeId!;
     expect(setTabPermissionMode(state, id, "inspect").tabs.find((t) => t.id === id)?.permissionMode).toBe("inspect");
     expect(setTabPermissionMode(state, "missing", "inspect")).toBe(state);
+    expect(setTabKickoffId(state, id, "kick_1").tabs.find((t) => t.id === id)?.kickoffId).toBe("kick_1");
+    expect(setTabKickoffId(state, "missing", "kick_1")).toBe(state);
   });
 
   it("sets resume metadata with a cleaned launch name, and keeps a name the reader chose", () => {

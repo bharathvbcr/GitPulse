@@ -30,7 +30,7 @@ describe("TurnCheckpointsPanel", () => {
     const { body } = render(TurnCheckpointsPanel, {
       props: {
         repoPath: "/tmp/repo",
-        initialSettings: { enabled: false, supported: true },
+        initialSettings: { enabled: false, supported: true, direct: true, mavi: false },
       },
     });
     expect(body).toContain('data-testid="turn-checkpoints-disabled-empty"');
@@ -40,15 +40,15 @@ describe("TurnCheckpointsPanel", () => {
     expect(body).not.toMatch(/data-testid="turn-checkpoints-enable-btn"[^>]*disabled/);
   });
 
-  it("disables the inline Enable CTA with a macOS-only note on unsupported hosts", () => {
+  it("disables the inline Enable CTA with a note on hosts capture is not built for", () => {
     const { body } = render(TurnCheckpointsPanel, {
       props: {
         repoPath: "/tmp/repo",
-        initialSettings: { enabled: false, supported: false },
+        initialSettings: { enabled: false, supported: false, direct: true, mavi: false },
       },
     });
     expect(body).toContain('data-testid="turn-checkpoints-disabled-empty"');
-    expect(body).toContain("macOS only");
+    expect(body).toContain("available on macOS, Linux and Windows only");
     expect(body).toMatch(/data-testid="turn-checkpoints-enable-btn"[^>]*disabled/);
   });
 
@@ -56,7 +56,7 @@ describe("TurnCheckpointsPanel", () => {
     const { body } = render(TurnCheckpointsPanel, {
       props: {
         repoPath: "/tmp/repo",
-        initialSettings: { enabled: true, supported: true },
+        initialSettings: { enabled: true, supported: true, direct: false, mavi: false },
       },
     });
     expect(body).toContain('data-testid="turn-checkpoints-enabled-empty"');

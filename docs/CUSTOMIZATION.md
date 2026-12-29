@@ -8,9 +8,9 @@ Switch modes anytime from **Settings → Profiles & Sync → Workspace Presets**
 
 | Mode | What it enables | Best for |
 | --- | --- | --- |
-| **Full Agentic** | Every view, global surface (**Fleet**, **Tasks**, **Agents**), Mavi, DevMap, Manvi policy badges, full status bar, and background workers (**CI watch**, **Code map live refresh**). | Running multiple coding agents across repositories and worktrees. |
-| **Pure Git** | Worktrees, commits, diffs, and Insights pulse with Mavi and the Agents surface disabled, harness badges off, and a full status bar. | Using Waylode purely as a fast, native Git client without agent planes or AI policy chrome. |
-| **Minimal** | Distraction-free Code Explorer and History graph with a **Minimal** status bar, harness badges off, and Mavi, Insights, Fleet, Agents, CI watch, and Code map live refresh disabled. | Focused coding, diffing, and history review with minimal chrome and paused background polling. |
+| **Full Agentic** | Every view, global surface (**Fleet**, **Tasks**, **Agents**), Manvi chat, DevMap, Manvi policy badges, full status bar, and background workers (**CI watch**, **Code map live refresh**). | Running multiple coding agents across repositories and worktrees. |
+| **Pure Git** | Worktrees, commits, diffs, and Insights pulse with Manvi and the Agents surface disabled, harness badges off, and a full status bar. | Using Waylode purely as a fast, native Git client without agent planes or AI policy chrome. |
+| **Minimal** | Distraction-free Code Explorer and History graph with a **Minimal** status bar, harness badges off, and Manvi, Insights, Fleet, Agents, CI watch, and Code map live refresh disabled. | Focused coding, diffing, and history review with minimal chrome and paused background polling. |
 
 ### Zen Mode & Status Bar Modes
 
@@ -48,6 +48,20 @@ In **Settings → Profiles & Sync**, export or import:
 
 - **UI Profiles (`waylode-profile/1`)**: portable JSON snapshots of your allow-listed appearance, layout, keybinding overrides, and `disabledFeatures` settings.
 - **Tool Settings (`waylode-tools-export/1`)**: portable `tools.json` settings (secrets and protection modes are never exported or imported).
+
+## Sync Settings Through a Folder
+
+**Settings → Profiles & Sync → Sync settings through a folder** keeps several computers in step without an account or a server. Choose the same folder on each: one that iCloud Drive, Dropbox or Syncthing already keeps, or a dotfiles repository. Waylode only reads and writes `waylode-settings.json` there, and your sync app or `git` moves it.
+
+- **What syncs:** the settings in a UI profile (accent, fonts, density and other appearance settings, layout, features that are off, and shortcuts), except Zen mode. The light, dark or system theme is set on each computer. Waylode never puts secrets, trusted repositories, approvals, protection modes, terminal recipes or repository paths in the file, and a file that names one has no effect. What someone else added to the file is kept there, so look through a file you did not start before you publish it.
+- **When:** at start, when you come back to the window, and shortly after you change a setting.
+- **Conflicts:** when a setting was changed on two computers, both values are shown and neither is changed until you choose. This includes a change that your sync app dropped in favour of another computer's copy. The other settings keep syncing.
+- **When something is wrong:** a file that is damaged, from a newer version, or in a folder that is not there is left alone, and the card says why. If the file has gone from the folder, Waylode asks before it writes it again.
+- **Stop syncing** leaves the file in the folder and your settings as they are.
+- **Shortcuts always ask.** A shortcut can approve what an agent asks for, or push, so a change to shortcuts from the folder is shown in full and used only when you say so. They count as one setting.
+- **Features turned back on ask too.** A change from the folder that turns on a feature you turned off here is shown first. One that only turns features off is used.
+- **If this computer loses its preferences,** for example because the app's storage was cleared, the defaults it starts with are shown beside the folder's values and are not sent to the other computers. Settings that cannot be saved here are not sent either.
+- **Features your organization turned off** are not written to the file, and a file cannot turn them on.
 
 ## More Coming Soon
 

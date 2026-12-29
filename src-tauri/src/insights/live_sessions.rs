@@ -1559,7 +1559,10 @@ fn gitdir_admin(worktree: &Path) -> Option<PathBuf> {
     let text = read_small(&git, 4096).ok()?;
     let line = text.lines().next()?.trim();
     let rest = line.strip_prefix("gitdir:")?.trim();
-    if rest.is_empty() || rest.contains('\0') {
+    if rest.is_empty()
+        || rest.contains('\0')
+        || !crate::repository_trust::pointer_may_be_opened(rest)
+    {
         return None;
     }
     let pointed = PathBuf::from(rest);
@@ -2389,6 +2392,17 @@ mod tests {
             .iter()
             .find(|row| row.sessions.iter().any(|session| session.pid == pid))
             .map(|row| row.path.as_str())
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_lock_is_not_looked_for_on_a_network_share() {
+        let lane = tempfile::tempdir().unwrap();
+        let git = lane.path().join(".git");
+        fs::write(&git, "gitdir: \\\\waylode.invalid\\share\\lane\n").unwrap();
+        assert_eq!(gitdir_admin(lane.path()), None);
+        fs::write(&git, "gitdir: C:\\repo\\.git\\worktrees\\lane\n").unwrap();
+        assert!(gitdir_admin(lane.path()).is_some());
     }
 
     /// The process sits in the main checkout. The lane's lock names that pid

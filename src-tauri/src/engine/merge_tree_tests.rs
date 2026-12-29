@@ -49,7 +49,7 @@ fn lane_fixture() -> (tempfile::TempDir, tempfile::TempDir) {
         None,
         false,
         false,
-        false,
+        None,
     )
     .unwrap();
     crate::test_support::trust_repo(lane.path());
@@ -418,6 +418,7 @@ fn the_wave_refuses_a_commit_that_would_skip_an_active_hook() {
         Some("main"),
         true,
         None,
+        crate::engine::HookCaller::Person,
         true,
         &mut |argv: &GateArgv<'_>| {
             asked.push(argv.join(" "));
@@ -502,6 +503,7 @@ fn a_fast_forward_lands_past_an_active_hook() {
         Some("main"),
         false,
         None,
+        crate::engine::HookCaller::Person,
         true,
         &mut allow_all,
     )

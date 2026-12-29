@@ -323,7 +323,7 @@ fn build_waylode_fixture(branches: usize) -> FleetArmFixture {
             Some(branch),
             false,
             Some(&cache_selection),
-            false,
+            None,
         )
         .unwrap_or_else(|e| panic!("add_worktree_cached failed for {branch}: {e:?}"));
         trust_repo(&wt_dir);

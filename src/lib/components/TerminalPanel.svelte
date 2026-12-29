@@ -95,7 +95,8 @@
     splitRecipesStore,
     type SavedSplitRecipe,
   } from "../terminal/splitRecipes";
-  import { broadcastRecipients } from "../terminal/broadcastPanes";
+  import { broadcastRecipients, leftOutNote } from "../terminal/broadcastPanes";
+  import { PASTE_START } from "../terminal/pasteGuard";
   import { tokenizeCommand } from "../terminal/tokenize";
   import type { TerminalRunResult } from "../terminal/runResult";
   import { isImeComposition } from "../keyboard/imeGuard";
@@ -124,13 +125,14 @@
     type FollowPaneCandidate,
     type FollowTarget,
   } from "../terminal/followAgent";
-  import { CONTEXT_UNKNOWN, closeQuestion, startDirFrom } from "../terminal/sessionContext";
+  import { CONTEXT_NOT_CONNECTED, CONTEXT_UNKNOWN, closeQuestion, startDirFrom } from "../terminal/sessionContext";
   import { stopChildrenQuestion } from "../terminal/stopChildren";
   import LegacySessions from "./LegacySessions.svelte";
   import { protectedSkipOf, type KillOrigin } from "../terminal/killOrigin";
   import { noteProtection, partitionByProtection, protectedSessions, setSessionProtected, sparedNotice } from "../terminal/protection";
   import { askConfirm, askText } from "../stores/modalStore";
   import { toastStore } from "../stores/toastStore";
+  import { diagnostics } from "../diagnostics/diagnostics";
   import { openTaskForRun } from "../workbench/taskOpen";
   import { groupSessionsByRepository, sessionRow, summarizeCheckout, type CheckoutTab } from "../terminal/checkoutLabel";
   import { sessionCountLabel, sessionIsLive, sessionListCommand, sessionListNotice, sessionStatusLabel } from "../terminal/sessionList";
@@ -140,6 +142,7 @@
   import { scrollbackSnapshots } from "../terminal/scrollbackSnapshot";
   import { createPrewarmLedger, pageWarmCount, whenIdle, PREWARM_GAP_MS, PREWARM_SETTLE_MAX_MS, PREWARM_START_DELAY_MS } from "../terminal/prewarm";
   import { hasRenderedBox } from "../terminal/viewControls";
+  import { createPaneWatch, paneFaultText, reopenShellTab } from "../terminal/paneWatch";
   import {
     nextSplitChildGrids,
     SplitSeqBook,
@@ -159,6 +162,18 @@
     type AdoptedFact,
     splitLayoutKey,
   } from "../terminal/reloadRestore";
+  import {
+    captureLostGroups,
+    composeWithLost,
+    describeLost,
+    lostGroupNote,
+    opensByItself,
+    parseLostGroups,
+    planReopen,
+    reusableFileTabs,
+    withoutLostGroup,
+    type LostSplits,
+  } from "../terminal/splitRecovery";
   import { isTauri } from "../platform";
   import {
     describeEndState,
@@ -191,6 +206,7 @@
   } from "../terminal/agentEvents";
   import { planCommandInsert, type AgentOscStatus } from "../terminal/commandBlocks";
   import { gatePostureBadge, isolationReducedBadge, oscAttentionLabel, oscStatusBadge } from "../terminal/dockAgents";
+  import { tabOverlapWarningBadge } from "../terminal/dockAgents";
   import type { EffectiveIsolation } from "../isolation/types";
   import { getCollisionRisk } from "../insights/client";
   import { subscribeCollisionRisk } from "../insights/collisionEvents";
@@ -229,6 +245,7 @@
     parsePersistedSplitWorkspace,
     recordGroupActivePane,
     remapSplitGroups,
+    remapSplitTree,
     removePaneAndReequalize,
     removePaneFromGroups,
     removeSplitGroup,
@@ -284,6 +301,7 @@
     tabFor,
     paneOnScreen,
     setTabAutoWake,
+    setTabKickoffId,
     setTabPermissionMode,
     setTabPurpose,
     setTabResume,
@@ -975,13 +993,30 @@
     }
   });
 
+  /** Which panes the last broadcast paste was not copied into, and why. */
+  let broadcastLeftOut = $state<string | null>(null);
+  $effect(() => {
+    if (!broadcastInput) broadcastLeftOut = null;
+  });
+
   function handlePanePtyInput(sourceTabId: string, data: string, binary: boolean) {
     // xterm's own focus, cursor, attribute and mouse reports answer the program
     // in this pane; typed into another pane's program they are stray input.
     if (!broadcastInput || !splitRoot || binary || isTerminalReplyOnly(data)) return;
+    const answers: { targetId: string; answer: unknown }[] = [];
     for (const targetId of broadcastRecipients(broadcastTargets, broadcastWaiting, sourceTabId)) {
-      sessions[targetId]?.sendRawInput(data, binary);
+      answers.push({ targetId, answer: sessions[targetId]?.sendRawInput(data, binary) });
     }
+    // Typing leaves the last paste's answer standing; the next paste gives its own.
+    if (!data.includes(PASTE_START)) return;
+    // A pane that reads its output before it takes the paste answers after that.
+    void Promise.all(answers.map((sent) => sent.answer)).then((ends) => {
+      if (!broadcastInput) return;
+      const leftOut = answers
+        .filter((_, index) => ends[index] === "left-out")
+        .map(({ targetId }) => `pane ${splitSlotByTabId[targetId] ?? "?"} (${labelOfTabId(targetId)})`);
+      broadcastLeftOut = leftOut.length > 0 ? leftOutNote(leftOut) : null;
+    });
   }
 
   let recipeBranchSeq = 0;
@@ -1006,17 +1041,42 @@
     toastStore.info(`Saved split recipe "${recipe.name}" (${recipe.panes.length} panes).`);
   }
 
-  function replaySplitRecipe(recipe: SavedSplitRecipe) {
-    if (!repoPath) return;
+  /** A pane a saved recipe or a lost split asks for. */
+  interface PaneSpec {
+    launcher: TabKind;
+    customLauncher?: CustomLauncherRef;
+    label?: string;
+    initialCommand?: string;
+    runs?: boolean;
+    filePath?: string;
+    checkout?: string;
+    pinned?: boolean;
+    /** An open tab to use as this pane, instead of opening one. */
+    reuseTabId?: string | null;
+  }
+
+  /** Opens a tab for each pane, in order, up to the first there is no room for. */
+  function openPanes(specs: readonly PaneSpec[]): string[] {
     const createdPaneIds: string[] = [];
-    for (const spec of recipe.panes) {
-      const kind: SessionKind = spec.launcher === "file" || spec.launcher === "browser" ? "shell" : spec.launcher;
-      if (!canCreateKind(kind)) {
-        sessionError = capacityTitleFor(kind);
+    for (const spec of specs) {
+      if (spec.reuseTabId) {
+        createdPaneIds.push(spec.reuseTabId);
+        continue;
+      }
+      if (!canCreateKind(spec.launcher)) {
+        sessionError = capacityTitleFor(spec.launcher);
         break;
       }
-      const createdId = spec.customLauncher ? newCustomTab(spec.customLauncher) : newTab(kind);
+      let createdId: string | null;
+      if (spec.launcher === "file") {
+        const opened = openFileTab(tabState, { filePath: spec.filePath, checkout: spec.checkout, reuseExisting: false, focus: false });
+        tabState = opened.state;
+        createdId = opened.id;
+      } else {
+        createdId = spec.customLauncher ? newCustomTab(spec.customLauncher) : newTab(spec.launcher);
+      }
       if (!createdId) break;
+      if (spec.pinned) tabState = toggleTabPinned(tabState, createdId, true);
       if (spec.label) tabState = renameTab(tabState, createdId, spec.label);
       if (spec.initialCommand && spec.runs) tabState = setTabInitialCommand(tabState, createdId, spec.initialCommand);
       else if (spec.initialCommand) {
@@ -1026,6 +1086,17 @@
       }
       createdPaneIds.push(createdId);
     }
+    return createdPaneIds;
+  }
+
+  function replaySplitRecipe(recipe: SavedSplitRecipe) {
+    if (!repoPath) return;
+    const createdPaneIds = openPanes(
+      recipe.panes.map((spec) => ({
+        ...spec,
+        launcher: spec.launcher === "file" || spec.launcher === "browser" ? ("shell" as const) : spec.launcher,
+      })),
+    );
     if (createdPaneIds.length < 2) return;
     const materialized = materializeRecipeTree(
       recipe.tree,
@@ -1045,6 +1116,112 @@
     recipesMenuOpen = false;
     toastStore.info(`Opened split recipe "${recipe.name}".`);
   }
+
+  /** Saved splits whose terminals ended with the app or the host, kept to be offered (`splitRecovery`). */
+  let lostSplits = $state<LostSplits | null>(null);
+  /** A screen reader reads it as the description beside the fixed name. */
+  const recipesButtonTitle = $derived(
+    lostSplits
+      ? "Saved split-pane layout recipes — a split from before the restart can be reopened"
+      : "Saved split-pane layout recipes",
+  );
+  /** Set when the saved splits have been read; the one chance for shell splits to reopen by themselves. */
+  let autoReopenArmed = $state(false);
+  const reopenShells = $derived($interfaceStore.terminalReopenSplits === "shells");
+  let reopenSeq = 0;
+
+  function forgetLostSplit(groupId: string) {
+    lostSplits = withoutLostGroup(lostSplits, groupId);
+  }
+
+  /**
+   * Opens a lost split again: every pane or none. Its terminals are new
+   * sessions, and nothing is typed or sent into them.
+   */
+  function reopenLostSplit(groupId: string, byItself = false): boolean {
+    const lost = lostSplits;
+    const group = lost?.groups.find((entry) => entry.id === groupId);
+    if (!repoPath || !lost || !group) return false;
+    // A tab of this dock may not have taken its slot yet, right after a start.
+    const running = Math.max(
+      $terminalSessions.length,
+      tabState.tabs.filter((tab) => tab.launcher !== "file" && tab.launcher !== "browser").length,
+    );
+    const plan = planReopen(lost, group, {
+      tabs: MAX_STRIP_TABS - tabState.tabs.length,
+      sessions: $terminalSessionLimit - running,
+      browser: $hostPlatform.browser_sessions,
+      launchers: new Set($terminalLaunchers.map((entry) => entry.id)),
+      reusable: reusableFileTabs(tabState, splitGroups),
+    });
+    if (!plan.ok) {
+      if (byItself) return false;
+      sessionError =
+        plan.reason === "launcher"
+          ? `Couldn't reopen this split: "${plan.label}" is not among the launchers saved in Settings.`
+          : plan.reason === "browser"
+            ? capacityTitleFor("browser")
+            : `Couldn't reopen this split: there is no room for all of its panes. ${
+                plan.reason === "tabs"
+                  ? `This repository's terminal holds at most ${MAX_STRIP_TABS} tabs — close ended ones first`
+                  : `At most ${$terminalSessionLimit} terminal sessions can be open — close one under ⋯ → All sessions, or raise the limit in Settings → Agents`
+              }.`;
+      return false;
+    }
+    const activeBefore = tabState.activeId;
+    const opened = openPanes(
+      plan.panes.map(({ leaf, reuseTabId }) => ({
+        launcher: leaf.launcher,
+        customLauncher: leaf.customLauncher,
+        label: leaf.name,
+        filePath: leaf.filePath,
+        checkout: leaf.checkout,
+        pinned: leaf.pinned,
+        reuseTabId,
+      })),
+    );
+    if (opened.length !== plan.panes.length) return false;
+    const tree = remapSplitTree(group.tree, new Map(plan.panes.map((pane, index) => [pane.leafId, opened[index]])));
+    if (!tree || tree.kind !== "branch") return false;
+    // By itself it takes the view only from the dock's own fresh shell, never
+    // from a tab the person or a request opened.
+    const before = tabState.tabs.find((tab) => tab.id === activeBefore);
+    const takesView = !byItself || !before || (before.launcher === "shell" && !before.customLauncher && !before.attachSessionId);
+    if (takesView) zoomedPaneId = null;
+    applyGroupsAndCoLocate(
+      upsertSplitGroup(splitGroups, tree, {
+        // Its own id: a saved group's number starts over with each page.
+        groupId: `reopened-${Date.now().toString(36)}-${++reopenSeq}`,
+        name: group.name,
+        activePaneId: opened[0],
+      }),
+      activateTab(tabState, takesView ? opened[0] : (activeBefore ?? opened[0])),
+    );
+    forgetLostSplit(groupId);
+    return true;
+  }
+
+  async function reopenFromMenu(groupId: string) {
+    const lost = lostSplits;
+    const group = lost?.groups.find((entry) => entry.id === groupId);
+    if (!lost || !group) return;
+    // Settings in another window may have removed the launcher since.
+    if (leafPaneIds(group.tree).some((id) => lost.leaves[id]?.customLauncher)) await terminalLaunchers.refresh();
+    recipesMenuOpen = false;
+    reopenLostSplit(groupId);
+  }
+
+  // Splits of shells and files, when the person chose to have them reopened.
+  // Asked once per start: changing the setting later opens nothing.
+  $effect(() => {
+    if (!autoReopenArmed || !visible || mode !== "shell" || !$detachedAdoptionSettled) return;
+    untrack(() => {
+      autoReopenArmed = false;
+      const lost = lostSplits;
+      if (!lost || $detachedAdoptionFailed || !reopenShells) return;
+      for (const group of lost.groups) if (opensByItself(lost, group)) reopenLostSplit(group.id, true);
+    });
+  });
   const splitSlotByTabId = $derived.by(() => {
     const map: Record<string, number> = {};
     allSplitLeafIds.forEach((id, index) => {
@@ -1468,9 +1645,14 @@
     if (!key || !readyToHydrate || stripRestorePending || hydratedSplitForRepo === key || ids.size === 0) return;
     hydratedSplitForRepo = key;
     untrack(() => {
-      if (splitGroups.length > 0) return;
+      lostSplits = null;
       try {
         const stored = globalThis.localStorage?.getItem(key);
+        // Read before the first write of this page, which goes through `composeWithLost`.
+        lostSplits = parseLostGroups(stored);
+        // A host too slow to list its sessions may still be running them.
+        autoReopenArmed = $detachedAdoptionSettled;
+        if (splitGroups.length > 0) return;
         const parsed = parsePersistedSplitWorkspace(stored);
         if (!parsed || parsed.groups.length === 0) return;
         const paneIdMap = new Map<string, string>();
@@ -1590,6 +1772,7 @@
             usedCurrentTabs.add(fallbackExisting.id);
           }
         }
+        lostSplits = captureLostGroups(parsed, paneIdMap) ?? lostSplits;
         const restoredGroups = remapSplitGroups(parsed.groups, paneIdMap);
         if (restoredGroups.length > 0) {
           const targetGroup =
@@ -1652,6 +1835,7 @@
     const key = repoPath ? splitLayoutKey(repoPath) : null;
     const currentGroups = splitGroups;
     const currentActiveGroupId = activeGroup?.id ?? null;
+    const lost = lostSplits;
     if (pendingSplitWrite && pendingSplitWrite.key !== key) {
       flushPendingSplitPersist();
     }
@@ -1673,7 +1857,7 @@
         }
         pendingSplitWrite = null;
       }
-      const stripOnly = composeWorkspaceWithStrip(null, strip);
+      const stripOnly = composeWithLost(composeWorkspaceWithStrip(null, strip), lost);
       if (
         lastPersistedSplitKey !== key ||
         lastPersistedSplitJson !== stripOnly ||
@@ -1696,15 +1880,15 @@
       if (!draggingSash) structuralLeaves[tab.id] = structuralMeta;
     });
 
-    const serialized = composeWorkspaceWithStrip(
-      serializeSplitWorkspace(currentGroups, leaves, currentActiveGroupId),
-      strip,
+    const serialized = composeWithLost(
+      composeWorkspaceWithStrip(serializeSplitWorkspace(currentGroups, leaves, currentActiveGroupId), strip),
+      lost,
     );
     const structuralJson = draggingSash
       ? lastPersistedStructuralJson
-      : composeWorkspaceWithStrip(
-          serializeSplitWorkspace(currentGroups, structuralLeaves, currentActiveGroupId),
-          strip,
+      : composeWithLost(
+          composeWorkspaceWithStrip(serializeSplitWorkspace(currentGroups, structuralLeaves, currentActiveGroupId), strip),
+          lost,
         );
     const latestKey = pendingSplitWrite ? pendingSplitWrite.key : lastPersistedSplitKey;
     const latestSerialized = pendingSplitWrite
@@ -2069,6 +2253,14 @@
     setSection("shell");
     void tick().then(() => revealTab(id));
   }
+  /** The tab's file-overlap warning, without its own claims. */
+  function overlapBadgeFor(tab: TerminalTab) {
+    return tabOverlapWarningBadge(tab.launcher, collisionSummary, tab.customLauncher?.label, {
+      runId: tab.taskRunId ?? tab.resume?.runId,
+      sessionIds: [backendSessionIdByTabId[tab.id], tab.resume?.sessionId],
+    });
+  }
+
   function launchAgent(kind: SessionKind) {
     const created = newTab(kind);
     if (!created) return;
@@ -2082,8 +2274,20 @@
 
   /** The dock hands over new props on every store write. Derived, so only another repository, or a show, scans again. */
   const scannedRepo = $derived(visible ? repoPath : null);
+  /** Raised by new props after a scan failed, which is what asks for it once more. */
+  let collisionRetry = $state(0);
+  let collisionScanFailed = false;
+  $effect(() => {
+    void repoPath;
+    void visible;
+    if (!collisionScanFailed) return;
+    collisionScanFailed = false;
+    untrack(() => (collisionRetry += 1));
+  });
   $effect(() => {
     const here = scannedRepo;
+    void collisionRetry;
+    collisionScanFailed = false;
     if (!here) {
       collisionSummary = null;
       return;
@@ -2097,7 +2301,9 @@
       })
       .catch((error: unknown) => {
         // A scan that was pushed meanwhile did succeed; the failure says nothing about it.
-        if (!cancelled && !pushed) collisionSummary = failedCollisionScan(describeError(error, "terminal"));
+        if (cancelled || pushed) return;
+        collisionScanFailed = true;
+        collisionSummary = failedCollisionScan(describeError(error, "terminal"));
       });
     const unsubscribe = subscribeCollisionRisk(here, (risk) => {
       if (cancelled) return;
@@ -2115,10 +2321,12 @@
   // Two bounds, each saying itself: live sessions (the user's limit, across
   // repositories) and this strip's tabs, ended ones included (`MAX_STRIP_TABS`).
   const stripFull = $derived(!canOpenTab(tabState, MAX_STRIP_TABS));
-  const canCreate = $derived(!stripFull && $terminalSessions.length < $terminalSessionLimit);
+  const sessionsFull = $derived($terminalSessions.length >= $terminalSessionLimit);
+  const sessionsFullTitle = $derived(`All ${$terminalSessionLimit} terminal sessions are open — close one under ⋯ → All sessions, or raise the limit in Settings → Agents`);
+  const canCreate = $derived(!stripFull && !sessionsFull);
   const capacityTitle = $derived(canCreate ? "New terminal session" : stripFull
     ? `This repository's terminal holds ${MAX_STRIP_TABS} tabs, the most it can — close ended ones to open another`
-    : `All ${$terminalSessionLimit} terminal sessions are open — close one under ⋯ → All sessions, or raise the limit in Settings → Agents`);
+    : sessionsFullTitle);
   /**
    * A browser session holds a tab but no process slot, so only the strip
    * bounds it here; the backend caps open pages (`browser::MAX_PANES`) and
@@ -2615,14 +2823,14 @@
   async function moveTabToMavi(tabId: string) {
     const result = await continueInMavi(tabId, (move) =>
       askConfirm({
-        title: "Continue in Mavi",
+        title: "Continue in Manvi",
         message:
-          `Moves this conversation to a Mavi thread in ${move.root}, with its earlier turns. ` +
-          "This tab's session ends first, then Mavi resumes the same conversation " +
+          `Moves this conversation to a Manvi thread in ${move.root}, with its earlier turns. ` +
+          "This tab's session ends first, then Manvi resumes the same conversation " +
           (move.mode === "bypass"
             ? "in Bypass: the agent will run everything without asking."
             : `with the permission mode ${MAVI_MODES.find((m) => m.id === move.mode)?.label ?? move.mode}.`),
-        confirmLabel: move.mode === "bypass" ? "Move and run in Bypass" : "Move to Mavi",
+        confirmLabel: move.mode === "bypass" ? "Move and run in Bypass" : "Move to Manvi",
         destructive: move.mode === "bypass",
       }),
     );
@@ -2994,7 +3202,76 @@
     if (purpose) tabState = setTabPurpose(tabState, created.id, purpose);
     if (permissionMode) tabState = setTabPermissionMode(tabState, created.id, permissionMode);
     if (resume) tabState = setTabResume(tabState, created.id, resume, customName);
+    // Armed here as well as by the effect: an update that lost the pane could lose the effect too.
+    paneWatch.look();
     return created.id;
+  }
+
+  /** Tabs opened by the notice's Try again, so a second failure says something else. */
+  const retriedPanes = new Set<string>();
+  const paneElement = (id: string) => panesContainerEl?.querySelector<HTMLElement>(`[data-pane-id="${CSS.escape(id)}"]`) ?? null;
+  /** The terminal tabs whose panes should be on screen. */
+  const watchedPanes = () => visible && mode === "shell"
+    ? tabState.tabs.filter((tab) => tab.launcher !== "browser" && tab.launcher !== "file" && visibleIds.includes(tab.id) && !deferredTabs.has(tab.id)).map((tab) => tab.id)
+    : [];
+  /** The same as text, so that a new title, which replaces `tabState`, is no change. */
+  const watchedPanesKey = $derived(watchedPanes().join(" "));
+  /** Says so when a terminal tab is on show and its pane is not (see `paneWatch.ts`). */
+  const paneWatch = createPaneWatch({
+    shown: watchedPanes,
+    facts: (id) => {
+      if (!panesContainerEl || !hasRenderedBox(panesContainerEl)) return null;
+      const pane = paneElement(id);
+      return { inDocument: pane !== null, hasBox: hasRenderedBox(pane), mounted: Boolean(sessions[id]) };
+    },
+    onFault: (id, fault, facts) => {
+      const tab = tabState.tabs.find((candidate) => candidate.id === id);
+      if (!tab) return;
+      diagnostics.warn("terminal:pane", `${id} (${tab.launcher}) is on show without its pane: ${fault}, in document ${facts.inDocument}, laid out ${facts.hasBox}, session mounted ${facts.mounted}, split ${splitIds?.length ?? 0}, tabs ${tabState.tabs.length}, panes ${panesContainerEl?.querySelectorAll("[data-pane-id]").length ?? 0}, attached ${Boolean(tab.attachSessionId)}, retry ${retriedPanes.has(id)}`);
+      const retried = retriedPanes.has(id);
+      // Only a plain shell opens again as it was: any other tab carries a prompt, a command, a task or a running process.
+      const retry = fault === "unopened" && !retried && tab.launcher === "shell"
+        && !tab.customLauncher && !tab.attachSessionId && !tab.taskRunId && !tab.initialCommand && !tab.insertCommand;
+      toastStore.add({
+        kind: "error",
+        message: paneFaultText(fault, tabLabel(tab), { retry, retried }),
+        action: retry ? { label: "Try again", onClick: () => reopenShell(id) } : undefined,
+        duration: 0,
+      });
+    },
+  });
+  onDestroy(() => paneWatch.stop());
+  $effect(() => {
+    void watchedPanesKey;
+    untrack(() => paneWatch.look());
+  });
+
+  /**
+   * Opens a shell whose pane never opened again, where it stands: same place in
+   * the strip and the split, same checkout and folder. One that opened after
+   * all is left alone. With no session free the tab stays, and so does the offer.
+   */
+  function reopenShell(id: string) {
+    const tab = tabState.tabs.find((candidate) => candidate.id === id);
+    if (!tab || sessions[id]) return;
+    if (sessionsFull) {
+      toastStore.add({
+        kind: "error",
+        message: `${tabLabel(tab)} wasn't opened again. ${sessionsFullTitle}.`,
+        action: { label: "Try again", onClick: () => reopenShell(id) },
+        duration: 0,
+      });
+      return;
+    }
+    const replaced = reopenShellTab(tabState, splitGroups, id);
+    if (!replaced) return;
+    retriedPanes.add(replaced.id);
+    tabState = replaced.state;
+    splitGroups = replaced.groups;
+    if (zoomedPaneId === id) zoomedPaneId = replaced.id;
+    // Already out of the strip and the split: this forgets what else was kept for it.
+    dropTab(id);
+    paneWatch.look();
   }
 
   /** A tab running a saved launcher, at the repository root like any agent CLI. */
@@ -3134,7 +3411,7 @@
       taskAttempt: Boolean(tab.taskRunId),
     };
     // A tab with no mounted session to ask is unknown, not idle.
-    const question = closeQuestion((await sessions[id]?.readContext()) ?? CONTEXT_UNKNOWN, tabLabel(tab), agent);
+    const question = closeQuestion((await sessions[id]?.readContext()) ?? CONTEXT_NOT_CONNECTED, tabLabel(tab), agent);
     return !question || (await askConfirm({ ...question, confirmLabel: "Close", destructive: true }));
   }
 
@@ -3225,6 +3502,7 @@
         claimed.purpose,
         claimed.permissionMode,
       );
+      if (createdId && claimed.kickoffId) tabState = setTabKickoffId(tabState, createdId, claimed.kickoffId);
       if (createdId && claimed.customLauncher) tabState = setTabCustomLauncher(tabState, createdId, claimed.customLauncher);
       // Only a prompt-carrying launch is an AGENT session; a plain shell
       // started from the palette must not appear in the agent list that
@@ -6067,7 +6345,7 @@
             onkeydown={handleTabKey}
             title={`${tabLauncherLabel(tab)} — ${display.fullTitle}${groupMeta ? ` (${groupMeta.label} #${groupMeta.slot}${isActiveTab ? ", active" : ""})` : isActiveTab ? " (Active)" : ""}${tab.pinned ? " · Pinned in split" : ""}${canOpenInSplit ? " · Drag to reorder · Alt+Drag or Alt+Click to split · Right-click for options" : " · Drag to reorder · Right-click for options"}`}
           >
-            <LauncherIcon kind={tab.launcher} size={12} class="mr-1 align-[-2px]" />{#if splitSlot}<span aria-hidden="true" data-testid="terminal-tab-split-slot" class="inline-flex items-center justify-center min-w-3.5 h-3.5 px-1 mr-1 rounded text-micro tabular-nums align-[1px] {isActiveTab ? 'bg-accent/15 text-accent border border-accent/65 font-semibold' : 'bg-surfaceHover text-textMuted border border-border/65'}">{splitSlot}</span>{/if}{#if tab.pinned}<span aria-hidden="true" data-testid="terminal-tab-pinned-icon" class="inline-flex mr-1 align-[-1px] text-accent"><Pin size={10} /></span>{/if}{#if isTabProtected(tab.id)}<span data-testid="terminal-tab-protected-icon" class="inline-flex mr-1 align-[-1px] text-textMuted" role="img" aria-label="Protected from batch close" title="Protected from batch close"><Lock size={10} /></span>{/if}{#if unread.has(tab.id)}<span aria-label="Unread output" class="text-accent">● </span>{/if}{#if tab.parentSessionId}<span class="text-accent mr-0.5" data-testid="terminal-tab-child-badge" title={parentTitleForTab(tab) ? `Child of ${parentTitleForTab(tab)}` : "Child session spawned by parent agent"}>↳</span>{/if}{tabLabel(tab)}{#if gatePostureBadge(tab.launcher)}{@const gate = gatePostureBadge(tab.launcher)}{#if gate}<span class="text-warn" data-testid="terminal-tab-no-gate" title={gate.title}> · {gate.label}</span>{/if}{/if}{#if isolationReducedBadge(tabIsolation[tab.id])}{@const reduced = isolationReducedBadge(tabIsolation[tab.id])}{#if reduced}<span class="text-warn" data-testid="terminal-tab-isolation-reduced" title={reduced.title}> · {reduced.label}</span>{/if}{/if}{#if tabStatuses[tab.id] === "exited"}<span class="text-textMuted"> · Ended</span>{:else if tabStatuses[tab.id] === "error"}<span class="text-danger"> · Error</span>{:else if oscStatusBadge(effectiveAgentStatuses[tab.id])}{@const badge = oscStatusBadge(effectiveAgentStatuses[tab.id])}{#if badge}<span class={badge.cls} data-testid="terminal-tab-osc-status" title={effectiveAgentStatuses[tab.id]?.detail ?? badge.label}> · {badge.label}</span>{/if}{/if}
+            <LauncherIcon kind={tab.launcher} size={12} class="mr-1 align-[-2px]" />{#if splitSlot}<span aria-hidden="true" data-testid="terminal-tab-split-slot" class="inline-flex items-center justify-center min-w-3.5 h-3.5 px-1 mr-1 rounded text-micro tabular-nums align-[1px] {isActiveTab ? 'bg-accent/15 text-accent border border-accent/65 font-semibold' : 'bg-surfaceHover text-textMuted border border-border/65'}">{splitSlot}</span>{/if}{#if tab.pinned}<span aria-hidden="true" data-testid="terminal-tab-pinned-icon" class="inline-flex mr-1 align-[-1px] text-accent"><Pin size={10} /></span>{/if}{#if isTabProtected(tab.id)}<span data-testid="terminal-tab-protected-icon" class="inline-flex mr-1 align-[-1px] text-textMuted" role="img" aria-label="Protected from batch close" title="Protected from batch close"><Lock size={10} /></span>{/if}{#if unread.has(tab.id)}<span aria-label="Unread output" class="text-accent">● </span>{/if}{#if tab.parentSessionId}<span class="text-accent mr-0.5" data-testid="terminal-tab-child-badge" title={parentTitleForTab(tab) ? `Child of ${parentTitleForTab(tab)}` : "Child session spawned by parent agent"}>↳</span>{/if}{tabLabel(tab)}{#if gatePostureBadge(tab.launcher)}{@const gate = gatePostureBadge(tab.launcher)}{#if gate}<span class="text-warn" data-testid="terminal-tab-no-gate" title={gate.title}> · {gate.label}</span>{/if}{/if}{#if overlapBadgeFor(tab)}{@const overlap = overlapBadgeFor(tab)}{#if overlap}<span class="text-warn" data-testid="terminal-tab-overlap-warning" title={overlap.title}> · {overlap.label}</span>{/if}{/if}{#if isolationReducedBadge(tabIsolation[tab.id])}{@const reduced = isolationReducedBadge(tabIsolation[tab.id])}{#if reduced}<span class="text-warn" data-testid="terminal-tab-isolation-reduced" title={reduced.title}> · {reduced.label}</span>{/if}{/if}{#if tabStatuses[tab.id] === "exited"}<span class="text-textMuted"> · Ended</span>{:else if tabStatuses[tab.id] === "error"}<span class="text-danger"> · Error</span>{:else if oscStatusBadge(effectiveAgentStatuses[tab.id])}{@const badge = oscStatusBadge(effectiveAgentStatuses[tab.id])}{#if badge}<span class={badge.cls} data-testid="terminal-tab-osc-status" title={effectiveAgentStatuses[tab.id]?.detail ?? badge.label}> · {badge.label}</span>{/if}{/if}
           </button>
           {#if canOpenInSplit}
             <button
@@ -6607,17 +6885,20 @@
         <button
           bind:this={recipesAnchorEl}
           type="button"
-          class="gp-icon-btn"
+          class="gp-icon-btn relative"
           data-terminal-recipes-btn
           data-testid="terminal-recipes-btn"
           aria-haspopup="menu"
           aria-expanded={recipesMenuOpen}
           disabled={!repoPath}
-          title="Saved split-pane layout recipes"
+          title={recipesButtonTitle}
           aria-label="Saved split-pane layout recipes"
           onclick={() => (recipesMenuOpen = !recipesMenuOpen)}
         >
           <Bookmark size={13} />
+          {#if lostSplits}
+            <span class="absolute top-0.5 right-0.5 w-1.5 h-1.5 rounded-full bg-accent" aria-hidden="true" data-testid="terminal-recipes-lost-dot"></span>
+          {/if}
         </button>
         <div class="relative shrink-0" data-terminal-launcher>
           <button
@@ -6697,20 +6978,20 @@
         </div>
         <div class="gp-menu-sep my-1"></div>
         <!-- Mavi is a view, not a session kind: this starts no process here. -->
-        <div class="flex flex-col gap-0.5" role="group" aria-label="Mavi">
+        <div class="flex flex-col gap-0.5" role="group" aria-label="Manvi">
           <button
             type="button"
             class="gp-menu-item text-textMuted"
             data-testid="terminal-launcher-new-mavi"
             disabled={!repoPath}
-            title="Start a conversation with an agent in Mavi, the chat view for agents"
+            title="Start a conversation with an agent in Manvi, the chat view for agents"
             onclick={() => {
               launcherMenuOpen = false;
               composeMaviThread();
             }}
           >
             <MessagesSquare size={13} class="text-accent shrink-0" />
-            <span class="truncate">New Mavi Thread</span>
+            <span class="truncate">New Manvi Thread</span>
           </button>
         </div>
         <div class="gp-menu-sep my-1"></div>
@@ -7120,7 +7401,7 @@
               role="menuitem"
               class="gp-menu-item text-textMuted"
               data-testid="terminal-tab-ctx-continue-in-mavi"
-              title="Move this conversation to Mavi, with its earlier turns, and end this tab's session"
+              title="Move this conversation to Manvi, with its earlier turns, and end this tab's session"
               onclick={() => {
                 const targetId = ctxTab.id;
                 closeChrome();
@@ -7128,7 +7409,7 @@
               }}
             >
               <MessagesSquare size={13} class="shrink-0" />
-              <span class="truncate">Continue in Mavi</span>
+              <span class="truncate">Continue in Manvi</span>
             </button>
           {/if}
           <button
@@ -7799,6 +8080,9 @@
                 data-testid="terminal-broadcast-waiting"
                 title="A pane that waits for your answer gets no broadcast input, and what you type in it stays there."
               >{broadcastWaiting.size} waiting for an answer, skipped</span>
+            {/if}
+            {#if broadcastLeftOut}
+              <span data-testid="terminal-broadcast-left-out">{broadcastLeftOut}</span>
             {/if}
           </span>
           <button
@@ -8588,6 +8872,7 @@
               broadcasting={broadcastTargets.includes(tab.id)}
               initialAutoWake={tab.autoWake ?? false}
               purpose={tab.purpose}
+              kickoffId={tab.kickoffId}
               customLauncher={tab.customLauncher}
               startDir={tab.startDir}
               active={visible && tab.id === tabState.activeId && mode === "shell"}
@@ -8629,6 +8914,9 @@
               onIsolation={(isolation) => { tabIsolation = { ...tabIsolation, [tab.id]: isolation }; }}
               onActivity={() => { if (paneOnScreen({ visible, mode, splitIds, activeId: tabState.activeId, tabId: tab.id })) return; if (!unread.has(tab.id)) unread = new Set([...unread, tab.id]); }}
             />
+            {:else}
+            <!-- Shown before its session was taken over: said, never a blank pane. -->
+            <p role="status" class="px-4 py-2 text-meta text-textMuted" data-testid="terminal-not-connected">Connecting to {tabLabel(tab)}…</p>
             {/if}
             </div>
             {#if tabDropHint?.paneId === tab.id}
@@ -8729,6 +9017,35 @@
         role="dialog"
         aria-label="Split-pane recipes"
       >
+        {#if lostSplits}
+          <div class="max-h-40 overflow-y-auto space-y-1" data-testid="terminal-lost-splits">
+            {#each lostSplits.groups as group (group.id)}
+              {@const what = describeLost(lostSplits, group)}
+              {@const note = lostGroupNote(lostSplits, group)}
+              <div class="flex items-start gap-1 rounded-lg hover:bg-surfaceHover px-1.5 py-1">
+                <button
+                  type="button"
+                  class="flex-1 min-w-0 text-left"
+                  data-testid="terminal-lost-split-reopen"
+                  onclick={() => void reopenFromMenu(group.id)}
+                >
+                  <span class="block font-medium text-textPrimary">{lostSplits.groups.length === 1 ? "Reopen last split" : "Reopen split"}: {what}</span>
+                  {#if note}<span class="block text-micro text-textMuted">{note}</span>{/if}
+                </button>
+                <button
+                  type="button"
+                  class="gp-btn shrink-0"
+                  data-size="sm"
+                  data-testid="terminal-lost-split-forget"
+                  aria-label="Forget split {what}"
+                  onclick={() => forgetLostSplit(group.id)}
+                >
+                  Forget
+                </button>
+              </div>
+            {/each}
+          </div>
+        {/if}
         <div class="flex items-center justify-between gap-2">
           <span class="gp-label">Split-pane recipes</span>
           {#if splitRoot}

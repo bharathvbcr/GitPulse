@@ -28,6 +28,9 @@ mod merge_conflicts_bench_tests;
 mod merge_matrix;
 pub mod remote_lanes;
 pub mod spend;
+// Asks the desktop's windows, terminals and threads; a headless host has none.
+#[cfg(feature = "gui")]
+pub(crate) mod spend_refresh;
 
 pub use crate::engine::worktree::ScanDeadline;
 pub use app_facets::{

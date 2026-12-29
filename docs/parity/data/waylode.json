@@ -3,7 +3,7 @@
   "id": "waylode",
   "name": "Waylode",
   "version": "main at f6c00e7f (0.2.0-beta.2, not published)",
-  "checked": "2026-12-25",
+  "checked": "2026-12-27",
   "sources": {
     "lib": {
       "kind": "repo",
@@ -205,7 +205,7 @@
     },
     "mavistart": {
       "kind": "repo",
-      "title": "Mavi new-worktree start",
+      "title": "Manvi new-worktree start",
       "path": "src/lib/mavi/worktreeStart.ts",
       "checked": "2026-12-25"
     },
@@ -289,43 +289,43 @@
     },
     "mavitl": {
       "kind": "repo",
-      "title": "Mavi timeline",
+      "title": "Manvi timeline",
       "path": "src/lib/components/mavi/MaviTimeline.svelte",
       "checked": "2026-12-25"
     },
     "maviappr": {
       "kind": "repo",
-      "title": "Mavi approval card",
+      "title": "Manvi approval card",
       "path": "src/lib/components/mavi/MaviApproval.svelte",
       "checked": "2026-12-25"
     },
     "mavicomp": {
       "kind": "repo",
-      "title": "Mavi composer",
+      "title": "Manvi composer",
       "path": "src/lib/components/mavi/MaviComposer.svelte",
       "checked": "2026-12-25"
     },
     "mavinew": {
       "kind": "repo",
-      "title": "Mavi new thread form",
+      "title": "Manvi new thread form",
       "path": "src/lib/components/mavi/MaviNewThread.svelte",
       "checked": "2026-12-25"
     },
     "mavistore": {
       "kind": "repo",
-      "title": "Mavi thread store",
+      "title": "Manvi thread store",
       "path": "src/lib/mavi/store.svelte.ts",
       "checked": "2026-12-25"
     },
     "mavihost": {
       "kind": "repo",
-      "title": "Mavi host",
+      "title": "Manvi host",
       "path": "src-tauri/src/mavi/mod.rs",
       "checked": "2026-12-25"
     },
     "maviwire": {
       "kind": "repo",
-      "title": "Mavi wire format and attachments",
+      "title": "Manvi wire format and attachments",
       "path": "src-tauri/src/mavi/wire.rs",
       "checked": "2026-12-25"
     },
@@ -502,6 +502,12 @@
       "title": "Profile export and import",
       "path": "src/lib/components/settings/ProfilesSettingsSection.svelte",
       "checked": "2026-12-25"
+    },
+    "foldersync": {
+      "kind": "repo",
+      "title": "Settings sync through a folder (added after f6c00e7f)",
+      "path": "src/lib/settings/folderSync.ts",
+      "checked": "2026-12-27"
     },
     "importui": {
       "kind": "repo",
@@ -840,7 +846,7 @@
     },
     "agents.load": {
       "status": "partial",
-      "note": "Terminal and task agent launches are refused by default under critical memory pressure or low disk; structured Mavi threads do not pass this check. The low-disk refusal is on main, not in a published release.",
+      "note": "Terminal and task agent launches are refused by default under critical memory pressure or low disk; structured Manvi threads do not pass this check. The low-disk refusal is on main, not in a published release.",
       "sources": [
         "gov",
         "launch",
@@ -1070,11 +1076,12 @@
     },
     "a11y.screen_reader": {
       "status": "partial",
-      "note": "A screen reader mode exists for the terminal only, is off by default, and does not expose the shell's input line; no named screen reader is documented as supported for the rest of the app.",
+      "note": "Screen reader mode turns on by itself while VoiceOver runs. It gives terminals a readable row tree and plain shells an editable command field, and staging, committing and resolving a conflict are announced. The app has not been walked by hand with VoiceOver, and no other named screen reader is documented as supported.",
       "sources": [
         "termsess",
         "termdoc"
-      ]
+      ],
+      "unreleased": true
     },
     "a11y.palette": {
       "status": "yes",
@@ -1130,8 +1137,9 @@
     },
     "platform.settings_sync": {
       "status": "partial",
-      "note": "Settings move between machines only by manually exporting and importing JSON.",
+      "note": "Most appearance settings, layout, features and shortcuts stay in step through a file in a folder the user picks, with conflicts shown. The user brings their own sync app or repository. Some other settings move by export and import; the light or dark theme and session alerts do not.",
       "sources": [
+        "foldersync",
         "profiles",
         "lib"
       ],
@@ -1139,7 +1147,7 @@
     },
     "platform.import": {
       "status": "yes",
-      "note": "Opens the repositories chosen from those Cursor, VS Code, GitKraken, GitHub Desktop, Claude Code and Codex list, and keeps their groups as workspaces. MCP entries are only listed; no settings or sessions are imported.",
+      "note": "Opens the repositories chosen from those Cursor, VS Code, GitKraken, Claude Code and Codex list, and keeps their groups as workspaces. GitHub Desktop, Sublime Merge, Tower, Fork, Conductor and T3 Code are read only when picked; the last four have not been tried on real files. MCP definitions can be stored in Waylode's own config, but no agent gets them; no settings or sessions are imported.",
       "sources": [
         "importui",
         "importers"

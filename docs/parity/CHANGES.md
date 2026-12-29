@@ -4,6 +4,20 @@
 
 Newest first. Each re-check adds an entry, including one that changed nothing.
 
+## 2026-12-27: import reads GitHub Desktop and Sublime Merge only when picked
+
+- Waylode's import reads these two only after the person picks them, as it does Tower, Fork, Conductor and T3 Code. Opening the window reads five tools. "Import from other tools" stays ✅ †.
+
+## 2026-12-27: settings sync through a folder
+
+- Waylode's "Settings sync" stays ◐ with a new note. Settings now follow a file in a folder the user picks, and the user still brings the sync app or repository that moves it.
+- P4 is closed: it is built and its done test is met. The cell stays ◐ on purpose, as the gap says.
+
+## 2026-12-26: import reads Sublime Merge
+
+- Waylode's import also lists Sublime Merge's recent and open repositories. "Import from other tools" stays ✅ †; its note names the seventh source.
+- P2 stays open for Tower, Fork, Conductor, T3 Code and Orca.
+
 ## 2026-12-26: import reads GitHub Desktop
 
 - Waylode's import also lists GitHub Desktop's repositories. "Import from other tools" stays ✅ †; its note names the sixth source.

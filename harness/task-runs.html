@@ -550,6 +550,15 @@ import { launchPreflightFixture } from "./launchPreflightFixture";
       (button("Review requests")??button("Refresh requests")).click();await wait(()=>document.querySelector('[aria-label="Complete agent request"]'));
       const panel=()=>document.querySelector('[aria-label="Agent requests"]');
       check("Permission review preserves the exact request including large numbers and duplicate fields",panel().querySelector('textarea').value===exactPayload);
+      const unseen=decisions.get("deny"),unseenPayload=unseen.payload,unseenDigest=unseen.payload_digest;
+      unseen.payload='{"command":"git push \\u202e","note":"\u202e"}';
+      unseen.payload_digest=[...new Uint8Array(await crypto.subtle.digest("SHA-256",new TextEncoder().encode(unseen.payload)))].map(b=>b.toString(16).padStart(2,"0")).join("");
+      await wait(()=>!button("Refresh requests").disabled);button("Refresh requests").click();await wait(()=>panel().querySelector("[data-unseen-warning]"));
+      check("A request with characters nobody can see writes them out and warns once",
+        panel().querySelectorAll("[data-unseen-warning]").length===1&&!panel().textContent.includes("\u202e")
+          &&[...panel().querySelectorAll("textarea")].every(field=>!field.value.includes("\u202e"))&&panel().textContent.includes("git push \\u{202e}"));
+      Object.assign(unseen,{payload:unseenPayload,payload_digest:unseenDigest});
+      await wait(()=>!button("Refresh requests").disabled);button("Refresh requests").click();await wait(()=>!panel().querySelector("[data-unseen-warning]"));
       loseDecision=true;button("Allow once").click();await wait(()=>button("Try again"));
       check("An uncertain decision disables alternative responses",[...panel().querySelectorAll('fieldset button')].every(b=>b.matches(':disabled')));
       button("Try again").click();await wait(()=>!button("Try again")&&panel().textContent.includes("Saved response: Allow once"));

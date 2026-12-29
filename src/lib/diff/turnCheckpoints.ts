@@ -11,6 +11,10 @@ import type { SharedCheckoutGuardMode } from "../tools/externalTools";
 export interface TurnCheckpointSettingsView {
   enabled: boolean;
   supported: boolean;
+  /** The agent's hook writes the checkpoint itself, there being no app to ask. */
+  direct: boolean;
+  /** Local Mavi threads are captured too, while `enabled`. */
+  mavi: boolean;
 }
 
 /** Mirrors `ClaimGuardSettingsView` in src-tauri/src/commands/app.rs. */
@@ -120,6 +124,10 @@ export async function saveTurnCheckpointSettings(
   enabled: boolean,
 ): Promise<TurnCheckpointSettingsView> {
   return invoke<TurnCheckpointSettingsView>("cmd_turn_checkpoint_settings_save", { enabled });
+}
+
+export async function saveTurnCheckpointMavi(enabled: boolean): Promise<TurnCheckpointSettingsView> {
+  return invoke<TurnCheckpointSettingsView>("cmd_turn_checkpoint_mavi_save", { enabled });
 }
 
 export async function getClaimGuardSettings(): Promise<ClaimGuardSettingsView> {

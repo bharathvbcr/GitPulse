@@ -39,6 +39,11 @@ export function reachLabel(code: string | null): string {
   }
 }
 
+/** Whether to offer a sign-in: ssh turned the last login down, or the runner was never checked. */
+export function offersSignin(runner: Pick<RunnerView, "last_probe">, failure: ReachFailure | undefined): boolean {
+  return failure?.code === "ssh_auth_failed" || (!runner.last_probe && !failure);
+}
+
 /** "tried 5m ago", from a failed check. */
 export function triedAgo(atMs: number, nowMs: number = Date.now()): string {
   return `tried ${formatRelativeTime(Math.floor(atMs / 1000), Math.floor(nowMs / 1000))}`;

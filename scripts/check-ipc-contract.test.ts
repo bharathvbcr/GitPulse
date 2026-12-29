@@ -522,7 +522,42 @@ describe("annotated but unregistered commands", { timeout: 30_000 }, () => {
     // 614 with cmd_mavi_delegate_options (what the delegation form may offer).
     // 615 with cmd_github_write_target (where a write from this checkout goes).
     // 614 without cmd_github_pr_conversation: the timeline read serves the tab.
-    expect(found.size).toBe(614);
+    // 615 with cmd_spend_breakers_get (the spend caps, with no repository or ledger).
+    // 616 with cmd_runner_signin (a terminal tab to sign in to a runner's host).
+    // 619 with the setup wizard's other tools: look, install, cancel.
+    // 621 with cmd_allow_folder_edits and cmd_write_folder_file (saving in a plain folder).
+    // 622 with cmd_ai_review (Review with AI on one diff).
+    // 625 with cmd_attempt_ai_review and its _start and _settings_save (AI review of agent runs).
+    // 626 with cmd_github_manvi_review (a pull request review by Manvi).
+    // 627 with cmd_turn_checkpoint_mavi_save (turn checkpoints of local Mavi threads).
+    // 630 with cmd_mavi_schedule_resume and _cancel_resume (go on after a usage limit).
+    // 631 with cmd_mavi_manvi_status (whether Manvi can run a thread, and on which model).
+    // 634 with cmd_github_pr_commits, _pr_compare and _pr_file_content (a pull request's
+    // commits, one commit range, and a file's text for context lines).
+    // 638 with cmd_settings_folder_* (settings kept in step through a folder).
+    // 640 with cmd_mavi_revoke_rule and cmd_mavi_clear_rules (a thread's session rules).
+    // 642 with cmd_mavi_mcp_action and cmd_mavi_mcp_context (the MCP panel of a Mavi thread).
+    // 643 with cmd_workspace_import_apply (batch repository validation and MCP import).
+    // 646 with cmd_mavi_discover_sessions, cmd_mavi_search_sessions and
+    // cmd_mavi_delete_session_index (the index of saved conversations, off by default).
+    // 649 with cmd_runner_signin_end (closes the connection a sign-in left open),
+    // cmd_auto_verify_status and cmd_auto_verify_save (automatic verification).
+    // 653 with cmd_github_pr_templates, cmd_github_pr_fill_from_commits,
+    // cmd_github_generate_pr_draft and cmd_github_cross_repo_inbox.
+    // 654 with cmd_github_pr_create_check (asked before the head branch is pushed).
+    expect(found.has("cmd_github_pr_create_check")).toBe(true);
+    // 656 with cmd_mavi_list_remote_files and cmd_mavi_read_remote_file (a remote
+    // thread's files, off by default).
+    expect(found.size).toBe(656);
+    expect(found.has("cmd_mavi_list_remote_files")).toBe(true);
+    expect(found.has("cmd_mavi_read_remote_file")).toBe(true);
+    expect(found.has("cmd_runner_signin_end")).toBe(true);
+    expect(found.has("cmd_mavi_mcp_action")).toBe(true);
+    expect(found.has("cmd_mavi_mcp_context")).toBe(true);
+    expect(found.has("cmd_workspace_import_apply")).toBe(true);
+    expect(found.has("cmd_github_pr_commits")).toBe(true);
+    expect(found.has("cmd_github_pr_compare")).toBe(true);
+    expect(found.has("cmd_github_pr_file_content")).toBe(true);
     expect(found.has("cmd_set_task_planned_symbols")).toBe(true);
     expect(found.has("cmd_list_conflict_proposals")).toBe(true);
     expect(found.has("cmd_worktree_merge_queue_plan")).toBe(true);
@@ -581,6 +616,9 @@ describe("annotated but unregistered commands", { timeout: 30_000 }, () => {
     expect(found.has("cmd_mavi_set_mode")).toBe(true);
     expect(found.has("cmd_mavi_set_model")).toBe(true);
     expect(found.has("cmd_mavi_summarize")).toBe(true);
+    expect(found.has("cmd_mavi_discover_sessions")).toBe(true);
+    expect(found.has("cmd_mavi_search_sessions")).toBe(true);
+    expect(found.has("cmd_mavi_delete_session_index")).toBe(true);
     expect(found.has("cmd_terminal_set_title")).toBe(true);
     for (const steward of ["status", "save", "set_repo", "run_now"]) {
       expect(found.has(`cmd_manvi_steward_${steward}`)).toBe(true);

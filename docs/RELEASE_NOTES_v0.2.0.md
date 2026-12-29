@@ -32,13 +32,13 @@ These are the most important changes. Several of them stop Waylode from removing
 
 - **Terminals use a new engine, written in Rust.** It is on by default. It draws and keeps the history separately from the rest of the window. Scrolling moves smoothly instead of row by row. The text you are reading stays in place while new output arrives and when the window's width changes.
 - **A link shows where it really leads,** and a click opens exactly that address.
-- **You can switch back.** Turn off **Settings → Appearance → Rust terminal engine**. This applies to terminals you open afterwards; they use xterm.js, as in beta 1.
+- **You can switch back.** Turn off **Settings → Terminal → Rust terminal engine**. This applies to terminals you open afterwards; they use xterm.js, as in beta 1.
 - **Waylode switches to xterm.js by itself** if the system cannot run the new engine, if GPU terminal rendering is off, if the screen-reader tree is on, or if the engine stops. The same settings row says which engine your terminals use, and why.
 - **Saved terminal output is encrypted,** and passwords and keys that Waylode recognizes are masked before it is saved.
 
 ### Working with agents
 
-- **Mavi** is a new view for conversations with Claude Code. You see what the agent changes in each turn, answer its questions in place, and can go on after a restart. It also works on your own SSH hosts.
+- **Manvi** is a new view for conversations with Claude Code. You see what the agent changes in each turn, answer its questions in place, and can go on after a restart. It also works on your own SSH hosts.
 - **Several agents can try the same task.** You compare the results and land the one you want.
 - **Choose how strongly agents are contained.** **Settings → Agents → Runtime isolation level** offers Native, Contained and Container. [Security](SECURITY.md) lists what each level protects and what it does not.
 - **Commits show which AI session they came from.** Waylode says whether it recorded this itself or whether only the commit message claims it. `wl provenance` and `wl landed` give the same answers in a terminal.
@@ -114,6 +114,18 @@ These are the most important changes. Several of them stop Waylode from removing
 - Waylode does not land where a Git commit hook is set up, because the hook would not run. It says so; merge with Git instead.
 - Waylode remembers that a change failed its tests only within the same batch. If you submit it again, a smaller selection of tests may run. To run all tests every time, set `scratch_verification_policy = "require_full_suite"` under `[land_queue]` in `.waylode/ci.toml`.
 - Automatic conflict resolution cannot see that two edits depend on each other if the text does not show it. Only your tests can find that.
+
+**With Manvi installed**
+
+Manvi refuses these actions, also when you click them. Waylode shows the refusal and changes nothing. Most of them are one Git command that you can run in your own terminal instead.
+
+- **Submodules**: **Add submodule** and **Update from remote**.
+- **Stash**: **Create branch**, and **Apply & remove** with **Restore staged state**. **Apply** with that option works, and so does **Delete** afterwards.
+- **Bisect**: **Start bisect from here…**, **Good**, **Bad** and **Skip**. Ending a bisect works.
+- **Runners**: **Accept onto branch**. The work stays where it was brought back to.
+- **Tags**: **Delete from remote…**.
+- **Commit**: **Skip hooks** and **Don't sign this commit**.
+- **Provenance settings**: `wl provenance config --notes-sync` and `--trailers`, on and off. The message names the `git config` line to run.
 
 **Agents**
 
@@ -203,11 +215,11 @@ These are the most important changes. Several of them stop Waylode from removing
 - **Ledger schema bumps to writer generation 2 (OD 1).** Rebuild and reinstall `wayloded` and `waylode-mcp` together; gen-1 writers refuse migrated ledgers.
 - **Reinstall `waylode-mcp` and `waylode-hook` (`bun run mcp:install`)** so hooks (`deliver`, `worktree-create`, `worktree-remove`, `peer-inbox`, `stop-or-notify`) and store schemas match, and verify all 5 binaries build cleanly (including `waylode-ptyd` on Unix, now unconditional under protocol 3, with hosted Manvi `keep_terminals_running` defaulting on). In released apps, a missing `waylode-hook` now blocks guarded agent calls instead of letting them through.
 - **Toolchains & Git floors:** Building from source requires **Rust 1.100+** and **Go 1.27.5+** for the DevCouncil and Manvi parts (`waylode-rustc` supports Cargo 1.100's `build/<pkg>/<hash>/` layout). Runtime requires **Git 2.36+** (with **2.45.1+** for clones and **2.50.1+** for recursive submodules; force push uses `--force-with-lease --force-if-includes`). With Git 2.48+, creating a worktree sets `extensions.relativeWorktrees` on the repository; it stays after the worktree is removed, and Git older than 2.48 then refuses to open that repository ([how to undo it](ZERO_COPY_AGENTIC_WORKTREES.md#relative-worktree-links-and-older-git)).
-- **Behavioral & security changes:** Dead `cmd_stash_pop` is removed (`cmd_stash_action` replaces it); child processes drop relative `PATH` entries and Manvi uses an allowlisted environment; `waylode_complete_task(done)` requires a passed Manvi verification on HEAD (otherwise moves to Review); `waylode_add_task` enforces open-work similarity checks (`reviewed_related`) and optional `expected_revision`; `.gitpulse/hooks*` require explicit user approval per edit; hook notifications from unknown terminal sessions are refused; and **Option as Meta** in terminals defaults on for macOS (disable in Settings → Appearance if Option types characters like `@`).
+- **Behavioral & security changes:** Dead `cmd_stash_pop` is removed (`cmd_stash_action` replaces it); child processes drop relative `PATH` entries and Manvi uses an allowlisted environment; `waylode_complete_task(done)` requires a passed Manvi verification on HEAD (otherwise moves to Review); `waylode_add_task` enforces open-work similarity checks (`reviewed_related`) and optional `expected_revision`; `.gitpulse/hooks*` require explicit user approval per edit; hook notifications from unknown terminal sessions are refused; and **Option as Meta** in terminals defaults on for macOS (disable in Settings → Terminal if Option types characters like `@`).
 
 ## Known Issues
 
-- **GPU terminal rendering:** Terminals draw with the GPU by default. If text looks wrong, turn off **Settings → Appearance → GPU terminal rendering**; terminals then use xterm.js without the GPU.
+- **GPU terminal rendering:** Terminals draw with the GPU by default. If text looks wrong, turn off **Settings → Terminal → GPU terminal rendering**; terminals then use xterm.js without the GPU.
 - **Hidden-repository tasks filter is a reader preference:** Store totals and per-column paging still count hidden repositories' tasks, and archive/inbox/badges include them.
 - **Platform signing & installer inspection limits:** the macOS app, DMG and `.pkg` are signed with a Developer ID and notarized by Apple from beta 2 on (beta 1 was ad-hoc signed). The macOS programs in the `waylode-cli-*` and `waylode-suite-*` archives are not Developer ID signed. Windows builds are unsigned; `.dmg`, `.rpm`, and AppImage bundles have checksums verified in `release.yml` but are not unpacked to inspect internal binaries. Prebuilt remote tool installs remain unavailable (installs build from source).
 - **Platform observation & ledger boundaries:** On Windows without a process scan, live Codex/Antigravity/DevCouncil/Manvi sessions report unknown rather than zero (Codex history still ingests via rollouts afterwards); non-Unix ledgers fall back to the roots-only rule; and identical reflog entries outside the 200-entry window or deleted mid-chain can misalign ordinals.

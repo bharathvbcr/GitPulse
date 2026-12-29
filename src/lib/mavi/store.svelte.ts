@@ -22,6 +22,7 @@ import {
   type SharedContext,
   type SharedContextKind,
 } from "./sharedContext";
+import type { ManviReviewTarget } from "../github/manviReview";
 import type { EffortLevel } from "../terminal/agentDefaults";
 import { childTabs, closeThreadChildren } from "./childTabs.svelte";
 import { maviClient, onMaviEvents, onMaviStatus, type MaviModeId, type StartRequest } from "./client";
@@ -35,6 +36,7 @@ import {
   type ThreadRecord,
   type ThreadStatus,
 } from "./threads";
+import { confirmManviStart } from "./manviThread";
 import { maviSummary } from "./summaryFacade.svelte";
 import { buildClientTranscript } from "./transcript";
 import { attachmentsNote, canResumeConversation, providerLabel, takesAttachments } from "./providers";
@@ -49,12 +51,16 @@ import {
   type DelegateRequest,
   type Delegation,
 } from "./delegation";
+import { isSavedAs } from "./rail";
 import type {
+  MaviApprovalDecision,
   MaviAttachmentDraft,
   MaviBackend,
+  MaviDiscoveredSession,
   MaviEntry,
   MaviHistoryRequest,
   MaviHistoryStatus,
+  MaviMcpActionResult,
   MaviSummary,
   MaviSummaryEngine,
   MaviTarget,
@@ -151,8 +157,10 @@ function newKey(): string {
 
 /** Starting an agent in a new thread, without sending it anything yet. */
 export interface StartThreadOptions {
-  target: { kind: "local"; repoPath: string } | { kind: "ssh"; host: string; dir: string };
-  /** The agent runtime; Claude Code when absent. Codex and ACP run locally only. */
+  target:
+    | { kind: "local"; repoPath: string }
+    | { kind: "ssh"; host: string; dir: string; runnerId?: string | null; signinAccount?: string | null };
+  /** The agent runtime; Claude Code when absent. */
   backend?: MaviBackend;
   /** The custom launcher an `acp` thread runs. */
   launcherId?: string | null;
@@ -164,6 +172,8 @@ export interface StartThreadOptions {
   title: string;
   /** The thread this one continues, when another agent takes over. */
   handedOffFrom?: string;
+  /** The model a `manvi` thread runs on, as the person agreed to it. */
+  manviTarget?: ManviReviewTarget;
   /** Puts what the thread starts with beside its composer, before it is shown. */
   beforeShown?: (key: string) => void;
   /** The pane the thread opens in; the focused one when absent. */
@@ -221,6 +231,8 @@ class MaviStore {
   /** Counts requests apart from the current one, which goes once it is taken. */
   #composeId = 0;
   errors = $state<Record<string, string>>({});
+  /** Words the pane showing `key` opens its find field on, once. */
+  pendingFind = $state<{ key: string; query: string } | null>(null);
   /**
    * Why a thread's session could not be replayed. Its timeline then holds only
    * the lines that arrived live, so it does not count as loaded: opening the
@@ -238,6 +250,14 @@ class MaviStore {
   /** Whether the host's list has been read. Until then "no delegations" is not known. */
   delegationsState = $state<"loading" | "ready" | "failed">("loading");
   delegationsError = $state<string | null>(null);
+  /** Whether the person turned on the index of saved conversations. The host refuses without it too. */
+  conversationIndex = $state(false);
+  /** What agents saved for the checkout `savedFor`, once the person asked for the list. */
+  savedSessions = $state<readonly MaviDiscoveredSession[]>([]);
+  savedFor = $state<string | null>(null);
+  savedState = $state<"reading" | "ready" | "partial" | "failed">("ready");
+  savedError = $state<string | null>(null);
+  #savedSerial = 0;
   /** Counts `mavi-delegation` events, so an answer older than the newest event never overwrites it. */
   #delegationSerial = 0;
   #delegationSeen = new Map<string, number>();
@@ -327,6 +347,68 @@ class MaviStore {
     if (this.viewing) {
       void this.hydrateVisiblePanes();
     }
+  }
+
+  setConversationIndex(on: boolean): void {
+    this.conversationIndex = on;
+    if (!on) this.closeSaved();
+  }
+
+  /** Reads what agents saved for `repoPath` into the index and lists it. Only for a click: it reads conversations. */
+  async listSaved(repoPath: string): Promise<void> {
+    if (!this.conversationIndex) return;
+    const serial = ++this.#savedSerial;
+    this.savedFor = repoPath;
+    this.savedSessions = [];
+    this.savedState = "reading";
+    this.savedError = null;
+    try {
+      const found = await maviClient.discoverSessions({ repoPath, refresh: true });
+      if (serial !== this.#savedSerial) return;
+      this.savedSessions = found.sessions;
+      this.savedState = found.partial ? "partial" : "ready";
+    } catch (error) {
+      if (serial !== this.#savedSerial) return;
+      this.savedState = "failed";
+      this.savedError = error instanceof Error ? error.message : String(error);
+    }
+  }
+
+  closeSaved(): void {
+    this.#savedSerial += 1;
+    this.savedFor = null;
+    this.savedSessions = [];
+    this.savedState = "ready";
+    this.savedError = null;
+  }
+
+  /**
+   * The thread of a conversation saved outside Mavi, made as a stopped one when
+   * there is none. No agent starts: that is the thread's own Resume, with the
+   * checks every resume has.
+   */
+  threadForSaved(session: MaviDiscoveredSession): string | null {
+    const root = session.repoRoot;
+    if (!root) return null;
+    const known = this.records.find((r) => isSavedAs(r, session));
+    if (known) return known.key;
+    const record: ThreadRecord = {
+      key: newKey(),
+      sessionId: null,
+      title: session.title.slice(0, 200) || "Untitled thread",
+      target: { kind: "local", root },
+      mode: "ask",
+      model: null,
+      conversationId: session.backend === "claude" ? session.resumeId.toLowerCase() : session.resumeId,
+      createdAt: session.updatedAtMs,
+      lastActivityAt: session.updatedAtMs,
+      seenAt: Date.now(),
+      movedToTerminalAt: null,
+      ...(session.backend === "claude" ? {} : { backend: session.backend }),
+    };
+    this.records = [record, ...this.records];
+    this.#persist();
+    return record.key;
   }
 
   recordFor(sessionId: string): ThreadRecord | undefined {
@@ -915,7 +997,12 @@ class MaviStore {
     const request: MaviHistoryRequest =
       record.target.kind === "local"
         ? { conversationId: record.conversationId, repoPath: record.target.root }
-        : { conversationId: record.conversationId, host: record.target.host, dir: record.target.dir };
+        : {
+            conversationId: record.conversationId,
+            host: record.target.host,
+            dir: record.target.dir,
+            ...(record.target.runner_id ? { runnerId: record.target.runner_id } : {}),
+          };
     try {
       const history = await maviClient.history(request);
       // Forgotten or resumed while the transcript was on its way: the session's replay fills it.
@@ -985,13 +1072,20 @@ class MaviStore {
     const request: StartRequest =
       options.target.kind === "local"
         ? { repoPath: options.target.repoPath, mode: options.mode }
-        : { host: options.target.host, dir: options.target.dir, mode: options.mode };
+        : {
+            host: options.target.host,
+            dir: options.target.dir,
+            mode: options.mode,
+            ...(options.target.runnerId ? { runnerId: options.target.runnerId } : {}),
+            ...(options.target.signinAccount ? { signinAccount: options.target.signinAccount } : {}),
+          };
     if (options.acknowledged) request.acknowledged = true;
     if (options.model) request.model = options.model;
     if (options.effort) request.effort = options.effort;
     const backend = options.backend ?? "claude";
     if (backend !== "claude") request.backend = backend;
     if (backend === "acp" && options.launcherId) request.launcherId = options.launcherId;
+    if (backend === "manvi") request.manviTarget = options.manviTarget;
     // The key exists before the agent does: the host names the agent's tabs by it.
     const threadKey = newKey();
     request.threadKey = threadKey;
@@ -1012,6 +1106,7 @@ class MaviStore {
       seenAt: now,
       movedToTerminalAt: null,
       ...(backend === "claude" ? {} : { backend, launcherId: request.launcherId ?? null }),
+      ...(request.signinAccount ? { signinAccount: request.signinAccount } : {}),
       ...(options.handedOffFrom ? { handedOffFrom: options.handedOffFrom } : {}),
     };
     this.records = [record, ...this.records];
@@ -1055,10 +1150,22 @@ class MaviStore {
     const base: StartRequest =
       record.target.kind === "local"
         ? { repoPath: record.target.root, mode: record.mode as MaviModeId }
-        : { host: record.target.host, dir: record.target.dir, mode: record.mode as MaviModeId };
+        : {
+            host: record.target.host,
+            dir: record.target.dir,
+            mode: record.mode as MaviModeId,
+            ...(record.target.runner_id ? { runnerId: record.target.runner_id } : {}),
+            ...(record.signinAccount ? { signinAccount: record.signinAccount } : {}),
+          };
     const backend = backendOf(record);
     if (backend !== "claude") base.backend = backend;
     if (backend === "acp" && record.launcherId) base.launcherId = record.launcherId;
+    if (backend === "manvi") {
+      // Its model may have been changed since, so it is shown again.
+      const target = await confirmManviStart();
+      if (!target) return;
+      base.manviTarget = target;
+    }
     // An ACP agent's conversation ended with its process; asking for it back
     // would be refused, so a new start says what it is.
     const resumes = !!record.conversationId && canResumeConversation(backend);
@@ -1072,6 +1179,12 @@ class MaviStore {
     // The ended session's last lines, before its id is replaced.
     this.#applyWaiting();
     record.sessionId = summary.id;
+    if (summary.target.kind === "ssh") {
+      // Its saved runner may have been removed, or added again under a new id. An
+      // account belongs to a saved runner, so it goes with the runner.
+      record.target = summary.target;
+      if (!summary.target.runner_id) delete record.signinAccount;
+    }
     this.#leaveHistory(key);
     this.summaries[summary.id] = summary;
     // Only Claude Code's transcript is replayed; a Codex thread continues its
@@ -1369,10 +1482,39 @@ class MaviStore {
     }
   }
 
-  async answer(key: string, requestId: string, decision: "allow" | "deny", message?: string): Promise<void> {
+  async answer(key: string, requestId: string, decision: MaviApprovalDecision, message?: string): Promise<void> {
     const record = this.record(key);
     if (!record?.sessionId) return;
     await maviClient.answer(record.sessionId, requestId, decision, message);
+  }
+
+  async revokeRule(key: string, ruleId: string): Promise<void> {
+    const record = this.record(key);
+    if (!record?.sessionId) return;
+    const rules = await maviClient.revokeRule(record.sessionId, ruleId);
+    const thread = this.timelines[key];
+    if (thread) thread.sessionRules = rules;
+  }
+
+  async clearRules(key: string): Promise<void> {
+    const record = this.record(key);
+    if (!record?.sessionId) return;
+    const rules = await maviClient.clearRules(record.sessionId);
+    const thread = this.timelines[key];
+    if (thread) thread.sessionRules = rules;
+  }
+
+  /** Dispatches a live MCP control action (`reload_plugins` or `reconnect`) to a running session. */
+  async mcpAction(
+    key: string,
+    action: "reload_plugins" | "reconnect",
+    serverName?: string,
+  ): Promise<MaviMcpActionResult> {
+    const record = this.record(key);
+    if (!record?.sessionId) {
+      return { ok: false, requiresRestart: true, message: "This thread's agent is not running." };
+    }
+    return await maviClient.mcpAction(record.sessionId, action, serverName);
   }
 
   async setMode(key: string, mode: MaviModeId, acknowledged = false): Promise<void> {
@@ -1431,6 +1573,14 @@ class MaviStore {
   async interrupt(key: string): Promise<void> {
     const record = this.record(key);
     if (record?.sessionId) await maviClient.interrupt(record.sessionId);
+  }
+
+  /** Whether a thread at its usage limit continues by itself after it, this once. */
+  async setResume(key: string, wanted: boolean): Promise<void> {
+    const record = this.record(key);
+    if (!record?.sessionId) return;
+    const answer = wanted ? maviClient.scheduleResume : maviClient.cancelResume;
+    this.#takeSwitched(key, await answer(record.sessionId));
   }
 
   async stop(key: string): Promise<void> {

@@ -482,12 +482,36 @@ pub(crate) fn reach_desktop_agent_deliver(
     task_id: Option<String>,
 ) -> Option<Result<Value, String>> {
     reach_desktop_agent_deliver_as(
-        repo_root, peer_id, msg_id, spawn, provider, branch, prompt, task_id, None,
+        repo_root,
+        peer_id,
+        msg_id,
+        spawn,
+        provider,
+        branch,
+        prompt,
+        task_id,
+        &DeliverCaller::default(),
     )
 }
 
-/// [`reach_desktop_agent_deliver`] with the caller's terminal session token, which
-/// only a teardown request carries ([`reach_desktop_teardown`]).
+/// Who a request to the app comes from: a terminal session with its token (a
+/// teardown gives the session in `branch`), or the Mavi thread its agent says it
+/// is.
+#[derive(Clone, Default)]
+pub(crate) struct DeliverCaller {
+    pub(crate) session_id: Option<String>,
+    pub(crate) token: Option<String>,
+    pub(crate) thread: Option<String>,
+}
+
+impl DeliverCaller {
+    fn is_known(&self) -> bool {
+        self.session_id.is_some() || self.token.is_some() || self.thread.is_some()
+    }
+}
+
+/// [`reach_desktop_agent_deliver`] naming its caller, which only a teardown
+/// ([`reach_desktop_teardown`]) and a kickoff do.
 #[allow(clippy::too_many_arguments)]
 fn reach_desktop_agent_deliver_as(
     repo_root: &str,
@@ -498,7 +522,7 @@ fn reach_desktop_agent_deliver_as(
     branch: Option<String>,
     prompt: Option<String>,
     task_id: Option<String>,
-    caller_token: Option<String>,
+    caller: &DeliverCaller,
 ) -> Option<Result<Value, String>> {
     let profile = crate::browser::profile_dir()?;
     let owner = crate::desktop::instance::reach_owner(&profile, Duration::from_millis(800))?;
@@ -514,7 +538,9 @@ fn reach_desktop_agent_deliver_as(
         branch,
         prompt,
         task_id,
-        caller_token,
+        caller_token: caller.token.clone(),
+        caller_session_id: caller.session_id.clone(),
+        caller_thread: caller.thread.clone(),
     };
     Some(owner.agent_deliver(&req, Duration::from_millis(3_200)))
 }
@@ -596,8 +622,106 @@ pub(crate) fn deliver_agent_or_mailbox_fallback(
     }
 }
 
+/// Whether an app's refusal is only that it is too old to know who may ask: its
+/// frame names every field, and it does not have the caller's.
+fn predates_kickoff_callers(refusal: &str) -> bool {
+    refusal.contains("malformed request") && refusal.contains("unknown field `caller_")
+}
+
+/// Who asks for a kickoff. A session and its token given in the call are checked
+/// as the terminal tools check them; what the environment holds, or lacks, never
+/// stops a kickoff, which needs neither.
+pub(super) fn kickoff_caller(
+    repo_path: &str,
+    caller_session_id: Option<String>,
+    caller_token: Option<String>,
+) -> Result<DeliverCaller, String> {
+    let explicit = caller_session_id.is_some() || caller_token.is_some();
+    // The app refuses a request that holds a longer or an unprintable one.
+    let sendable = |value: &Option<String>| {
+        value.as_deref().is_none_or(|value| {
+            !value.is_empty() && value.len() <= 128 && !value.chars().any(char::is_control)
+        })
+    };
+    match super::resolve_orchestrate_context(repo_path, caller_session_id, caller_token) {
+        Ok((_, session_id, token, standalone)) => {
+            let caller = DeliverCaller {
+                session_id,
+                token,
+                thread: standalone
+                    .as_deref()
+                    .and_then(crate::terminal::orchestrate::mavi_thread_of_owner)
+                    .map(str::to_string),
+            };
+            let known = explicit
+                || [&caller.session_id, &caller.token, &caller.thread]
+                    .into_iter()
+                    .all(sendable);
+            Ok(if known {
+                caller
+            } else {
+                DeliverCaller::default()
+            })
+        }
+        Err(error) if explicit => Err(error),
+        Err(_) => Ok(DeliverCaller::default()),
+    }
+}
+
+/// What the app says about a kickoff before anything is made for it.
+#[derive(Debug, PartialEq, Eq)]
+pub(super) enum KickoffCheck {
+    /// No app, one too old to know the question, or one that failed to answer.
+    /// The start itself is decided by the app again.
+    NotChecked,
+    /// It may start; with a mode, in that one and not in what was asked for.
+    Allowed {
+        mode: Option<String>,
+    },
+    Refused(String),
+}
+
+pub(super) fn check_kickoff_spawn(
+    repo_path: &str,
+    surface: &str,
+    provider: &str,
+    task_id: &str,
+    permission_mode: Option<&str>,
+    caller: &DeliverCaller,
+) -> KickoffCheck {
+    let wanted = permission_mode.map(str::trim).unwrap_or_default();
+    let reply = reach_desktop_agent_deliver_as(
+        repo_path,
+        &format!("kickoff-check:{surface}:{wanted}"),
+        "kickoff-check",
+        None,
+        Some(provider.to_string()),
+        None,
+        None,
+        Some(task_id.to_string()),
+        caller,
+    );
+    let Some(Ok(reply)) = reply else {
+        return KickoffCheck::NotChecked;
+    };
+    // An app that does not know the question answers it as a message to a peer
+    // it does not know, with no mode in it.
+    let Some(mode) = reply.get("effective_mode") else {
+        return KickoffCheck::NotChecked;
+    };
+    if let Some(why) = reply["refusal"].as_str() {
+        return KickoffCheck::Refused(why.to_string());
+    }
+    KickoffCheck::Allowed {
+        mode: (reply["held"] == true)
+            .then(|| mode.as_str().map(str::to_string))
+            .flatten(),
+    }
+}
+
 pub(crate) struct KickoffSpawnOutcome {
     pub(crate) delivery_outcome: String,
+    pub(crate) warnings: Vec<String>,
     pub(crate) run_id: Option<String>,
     pub(crate) worktree_path: Option<String>,
 }
@@ -612,25 +736,53 @@ pub(crate) fn dispatch_kickoff_spawn(
     task_id: &str,
     msg_id: &str,
     permission_mode: Option<&str>,
+    caller: &DeliverCaller,
 ) -> Result<KickoffSpawnOutcome, String> {
     let target_repo = crate::engine::git_cli::find_git_root(Path::new(worktree_path))
         .map(|p| p.to_string_lossy().into_owned())
         .unwrap_or_else(|| worktree_path.to_string());
     let encoded_peer = match permission_mode.map(str::trim).filter(|s| !s.is_empty()) {
         Some(pm) => format!("kickoff:{pm}"),
-        None => "kickoff:edit".to_string(),
+        // The app's own default, or less if the caller may do less.
+        None => "kickoff:".to_string(),
     };
-    match reach_desktop_agent_deliver(
-        &target_repo,
-        &encoded_peer,
-        msg_id,
-        Some(mode.to_string()),
-        Some(provider.to_string()),
-        Some(branch.to_string()),
-        Some(prompt.to_string()),
-        Some(task_id.to_string()),
-    ) {
+    let ask = |caller: &DeliverCaller| {
+        reach_desktop_agent_deliver_as(
+            &target_repo,
+            &encoded_peer,
+            msg_id,
+            Some(mode.to_string()),
+            Some(provider.to_string()),
+            Some(branch.to_string()),
+            Some(prompt.to_string()),
+            Some(task_id.to_string()),
+            caller,
+        )
+    };
+    let mut warnings = Vec::new();
+    let mut answer = ask(caller);
+    if caller.is_known()
+        && matches!(&answer, Some(Err(refusal)) if predates_kickoff_callers(refusal))
+    {
+        // It refused to read the frame, so nothing started.
+        warnings.push(
+            "The running Waylode app is older than these tools: it was not told who asked for this start, and did not compare their permissions."
+                .to_string(),
+        );
+        answer = ask(&DeliverCaller::default());
+    }
+    match answer {
         Some(Ok(reply)) => Ok(KickoffSpawnOutcome {
+            warnings: warnings
+                .into_iter()
+                .chain(
+                    reply["warnings"]
+                        .as_array()
+                        .into_iter()
+                        .flatten()
+                        .filter_map(|warning| warning.as_str().map(str::to_string)),
+                )
+                .collect(),
             delivery_outcome: reply["delivery_outcome"]
                 .as_str()
                 .unwrap_or("queued_for_hook_boundary")
@@ -649,6 +801,7 @@ pub(crate) fn dispatch_kickoff_spawn(
         }),
         Some(Err(err)) => Err(format!("desktop kickoff spawn failed: {err}")),
         None => Ok(KickoffSpawnOutcome {
+            warnings,
             delivery_outcome: unreached_spawn_outcome(cfg!(not(feature = "gui"))).to_string(),
             run_id: None,
             worktree_path: Some(target_repo),
@@ -690,7 +843,10 @@ pub(crate) fn reach_desktop_teardown(
         caller_session_id.map(str::to_string),
         None,
         target_id.map(str::to_string),
-        caller_token.map(str::to_string),
+        &DeliverCaller {
+            token: caller_token.map(str::to_string),
+            ..DeliverCaller::default()
+        },
     )
 }
 

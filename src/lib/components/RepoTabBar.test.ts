@@ -149,8 +149,10 @@ describe("RepoTabBar", () => {
   it("jumps to a repository with Cmd/Ctrl+1-9 through the store, which makes 9 the last", () => {
     const handler = source.slice(source.indexOf("function handleKey"), source.indexOf("onMount("));
     // The digit-to-stop rule lives in `jumpTargetIndex`, shared with the native
-    // menu's repository-tab items; this handler only forwards the digit.
-    expect(handler).toContain("repoStore.activateTabByDigit(Number(digit[1]))");
+    // menu's repository-tab items; this handler resolves the digit via keymapStore
+    // and forwards it to the store.
+    expect(handler).toContain("resolveRepoTabJumpDigit(e)");
+    expect(handler).toContain("repoStore.activateTabByDigit(digit)");
     expect(handler).not.toContain("activationStops");
     // A key a terminal or editor already consumed is not a tab jump.
     const jump = handler.slice(handler.indexOf('case "jumpToTab"'), handler.indexOf('case "cycleTabs"'));

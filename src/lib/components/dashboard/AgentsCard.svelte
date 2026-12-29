@@ -90,7 +90,7 @@
     }).map((thread) => {
       const state = threadState(thread);
       return {
-        key: `mavi:${thread.key}`, kind: "claude" as const, name: thread.title, detail: `Mavi · ${thread.presence}`, state,
+        key: `mavi:${thread.key}`, kind: "claude" as const, name: thread.title, detail: `Manvi · ${thread.presence}`, state,
         word: thread.attention || WORD[state], at: thread.lastActivityAt, open: () => void showMaviThread(thread.key),
       };
     }));

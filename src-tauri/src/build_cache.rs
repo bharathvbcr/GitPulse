@@ -356,6 +356,33 @@ pub fn clear(dir: &Path) -> Result<(), String> {
     Ok(())
 }
 
+/// Takes away a compiler cache an earlier version kept inside a repository's Git
+/// folder, and the folder with it. Nothing writes there any more. Like [`clear`],
+/// only for a person who asked, and only what the cache put there.
+pub fn remove_old_repo_cache(dir: &Path) -> Result<(), String> {
+    clear(dir)?;
+    // Written by the versions that kept the cache there, never by this one.
+    match fs::remove_file(dir.join("compilers.json")) {
+        Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(e.to_string()),
+        _ => {}
+    }
+    match fs::remove_dir(dir) {
+        Err(e) if e.kind() == std::io::ErrorKind::DirectoryNotEmpty => {
+            Err("the cache was removed; its folder holds something else, which was left".into())
+        }
+        Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(e.to_string()),
+        _ => Ok(()),
+    }
+}
+
+/// Where earlier versions kept the compiler cache of the repository whose common
+/// Git folder is `common`.
+pub fn repo_build_cache_dir_in(common: &Path) -> PathBuf {
+    BUILD_CACHE_SUBDIR
+        .split('/')
+        .fold(common.to_path_buf(), |acc, part| acc.join(part))
+}
+
 /// `<git-common-dir>/gitpulse/build-cache`. The campaign state file lives beside
 /// it.
 pub fn resolve_repo_build_cache_dir(repo_or_worktree: &Path) -> Result<PathBuf, String> {
@@ -386,9 +413,7 @@ pub fn resolve_repo_build_cache_dir(repo_or_worktree: &Path) -> Result<PathBuf, 
         repo_or_worktree.join(common_raw)
     };
     let common = fs::canonicalize(&common_abs).unwrap_or(common_abs);
-    Ok(BUILD_CACHE_SUBDIR
-        .split('/')
-        .fold(common, |acc, part| acc.join(part)))
+    Ok(repo_build_cache_dir_in(&common))
 }
 
 fn read_json_bounded<T: for<'de> Deserialize<'de> + Default>(path: &Path) -> Result<T, String> {

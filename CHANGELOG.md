@@ -149,16 +149,144 @@ released version needs a heading of the form `## [x.y.z] - YYYY-MM-DD` (or
 
 ### Added
 
-- **A Mavi thread can hand work to other Mavi threads.** Once you allow it, its agent
+- **Auto-merge from a pull request.** Off until a repository's
+  `.gitpulse/pr-gate-policy.json` sets `"allow_auto_merge": true`. Enabling it then
+  passes the same preflight, override and confirmation as a merge, and is pinned to
+  the commit on screen. Waylode does not delete the branch afterwards.
+- **What branch protection asks for.** A pull request's preflight lists the required
+  checks, approvals, code owners and review threads of its base branch. Open threads
+  block a merge only where the repository requires them resolved.
+- **Re-run and cancel checks from a pull request.** Each asks first and names the
+  workflow run. Cancelling says that it stops every unfinished job of the run. Job logs
+  are split into steps, with a search and **Next error**.
+- **Check annotations in the pull request diff.** They mark the line they name in
+  **Files**, and following one from a check opens the diff at that line.
+- **More on SSH hosts in Manvi.** A chat thread can run on a saved runner, with its pinned
+  host key and, where you approved it, your Mac's Claude sign-in. Two settings under
+  **Settings → Agents**, both off by default, let Codex and custom agents run on SSH hosts,
+  and let chats list and preview the files there. Turning either on asks you in a system
+  dialog. A chat reads files only below its own folder, and `@` names them from there. If a
+  saved runner is removed or added again, its chats go on: over your own ssh settings,
+  without the Mac's sign-in, while the host is not saved. See
+  [Manvi](docs/MANVI_CHAT.md#ssh).
+- **Screen reader mode.** **Settings → Terminal → Screen reader mode** is Auto, On or
+  Off, and replaces **Terminal screen reader support**. Auto, the default, turns the
+  accessible terminal tree on while VoiceOver runs. Plain shells then also get a
+  command field that a screen reader can review and edit. Staging, committing and
+  saving a conflict resolution are announced. See
+  [Terminal](docs/TERMINAL.md#screen-reader-support).
+- **Allow matching requests in a Manvi thread.** A permission request can offer
+  **Allow matching in session**, with the rule it would save: one build, test or
+  read-only Git command, or one editing tool in one folder. No rule exists until you
+  choose it. Waylode still checks each matching request, asks you when a check has
+  anything to say, and drops the rules when the thread ends. **Rules** in the
+  thread's header lists and revokes them. Not over SSH.
+- **MCP servers and plugins in Manvi.** `/mcp` opens a panel with the servers a Claude
+  Code thread reported, their status and errors, and the ones the repository declares.
+  **Settings → Agents → Reconnect MCP servers from Manvi**, off by default, lets it
+  reconnect a server or reload plugins in the running agent.
+- **Your own commands in Manvi's `/` menu.** The menu is now grouped and says where each
+  entry comes from. **Settings → Agents → List your own commands and skills in Manvi**,
+  off by default, adds the ones in your home folder's `.claude`.
+- **Stop agents at your spend caps.** The spend circuit breakers only turned an
+  indicator red. **Settings → Agents → Stop agents at these caps**, off by default,
+  now refuses new agent runs and follow-ups, and an agent's commands and file edits,
+  once a cap is reached. Bypass mode does not waive it. A Manvi chat
+  thread takes no further turn then, and says why. Costs are estimates from the
+  usage read so far. While it is on, Waylode reads the usage once a minute, also with
+  its window hidden. The caps can also be changed with no repository open. While it
+  is on, Manvi is also given the caps for its own Claude calls.
+- **Plan parallel lanes before starting them.** Two read-only agent tools,
+  `waylode_launch_preflight` and `waylode_plan_wave_batch` (`preflight` and
+  `plan-wave` in the `waylode-worktree` command), check a planned launch against the
+  other lanes and sort up to 20 tasks into waves that do not touch the same files.
+  Creating a worktree makes the same check for the files, symbols or task it is given
+  and reports the finding. It refuses on a finding only when asked to, with
+  `require_preflight` or `--require-preflight`.
+- **Check races, campaigns and Codex threads.** **Settings → Agents → Check races,
+  campaigns and Codex threads against other agents' work** is off by default. With
+  it on, a race or campaign agent does not start while someone else holds the files
+  its prompt names, and its conflicting edits are refused. Codex asks only about edits
+  its sandbox does not allow by itself, and may not name their files. A thread in
+  Manvi chat then says the edit was not checked, and a race or campaign refuses it.
+- **Agents that start agents.** An agent can't start another one, by kickoff or in a
+  terminal, that may do more than it can. An agent Waylode can't identify, such as one
+  in a terminal outside Waylode, can start others only in a mode that asks before it
+  acts, and one in a Manvi thread only while you let agents start other agent threads.
+  This is on for everyone, also after an update. Turn off **Settings → Agents → Hold
+  agents that agents start to the same permissions** and Waylode only tells you instead.
+- **Import in four steps.** **Settings → Workspace & MCP Importer** now goes through
+  sources, repositories, MCP servers and a receipt. Tower, Fork, Conductor and T3 Code
+  are new sources; Waylode reads them only when you pick one, and their import has not
+  been tried on real files yet. MCP definitions you select are only stored in
+  `tools.json`: Waylode does not start them or pass them to an agent. Values that look
+  like credentials are masked in the preview and refused when saving.
+- **Limits on agents that agents start.** **Settings → Agents → Limit how many agents
+  agents can start**, off by default, limits kickoffs to 6 a minute, 8 for one task and
+  2 levels deep, and automatic verification to 3 checks for one card.
+- **Reopen a split after a restart.** When a restart ends the terminals of a split,
+  the split layouts menu offers to reopen it, for 14 days. Agents start fresh and
+  nothing opens by itself, unless you choose **Reopen shells** in **Settings →
+  Terminal → Splits after a restart**, for splits made only of shells and files.
+- **Command check in Cursor.** **Settings → Agents → Check Cursor's shell commands**,
+  off by default, lets Waylode's Cursor plugin judge each shell command and refuse it
+  or ask you. Update the plugin from **Connect your agent** after you turn it on.
+  The same page now lists which agents have the command check, as their files say.
+- **Block commands of your own choosing.** **Settings → Agents → Command deny rules**,
+  empty at first, holds commands Waylode refuses wherever its command check runs, in
+  every permission mode. A rule matches a command's text, so it helps against mistakes
+  and is not a security boundary. If the rules cannot be read, Waylode says so.
+- **A Manvi thread refused under memory pressure can be tried again.** The refusal now
+  offers **Try again** and **Admit anyway**, which asks you in a system dialog.
+- **File overlaps on agent tabs.** Antigravity, Gemini CLI and OpenCode tabs, whose
+  agents have no check before an edit, show when another agent holds the same files.
+- **The session on commits from agent terminals.** **Settings → Agents → Record the
+  session on commits from agent terminals**, off by default, gives each commit an agent
+  makes in one of Waylode's terminals a local git note naming the session. The commit
+  and its message are not changed.
+- **Provenance notes shared with your team.** After `wl provenance config --notes-sync
+  true`, off by default, Waylode's session and verification notes are fetched, merged
+  and pushed with each fetch and branch push of that repository, or by hand with `wl
+  provenance sync`. Only the repository's own remote is used. Notes are sent only for commits that
+  remote has, and are scanned for secrets first; local transcript paths are left out. A
+  failure recorded on your computer counts over a fetched pass, and agents get text
+  from notes marked as untrusted. With Manvi installed, `wl provenance config` is
+  refused, on and off, because an agent can run it too: turn the setting on or off
+  yourself with `git config --local waylode.provenanceNotesSync <true|false>` in your
+  own terminal.
+- **Find conversations you started outside Waylode.** **Settings → Agents → Index
+  saved agent conversations**, off by default, lists the Claude Code and Codex
+  conversations saved for the open repository in Manvi, and searches them with the
+  thread filter. They are read when you open the list, and a redacted copy is kept in
+  a private file that **Delete index**, or turning the setting off, deletes. Opening
+  one starts no agent. Manvi's list also keeps up to 500 threads instead of 60.
+- **Manvi chat in the mobile app (not reachable yet).** The app has a screen to read a
+  Manvi thread, start one, write to it, stop it, and review and answer its permission
+  requests. It is off by default and cannot be reached yet, because Waylode has no
+  relay host for it. When there is one, it must be turned on by itself, apart from
+  remote control. A phone can start and write to threads only in the modes that ask
+  first, and an answer counts only with the phone's hardware signature.
+- **CI news for Manvi threads.** **Settings → Agents → Tell me when CI finishes on a
+  Manvi thread's branch**, off by default, notifies you when a GitHub Actions run
+  settles on a recent thread's `mavi/` branch. It asks GitHub through `gh`.
+- **Settings sync through a folder you choose.** Pick the same folder on each computer
+  in **Settings → Profiles & Sync**, such as one your sync app keeps or a dotfiles
+  repository, and appearance, layout, features and shortcuts stay in step. There is no
+  account and no server. A setting changed on two computers is shown for you to choose,
+  never overwritten. Shortcuts, and features the folder would turn back on, always ask
+  first. Waylode never puts secrets, trust or approvals in the file. The light or dark
+  theme is still set on each computer. See
+  [Customization](docs/CUSTOMIZATION.md#sync-settings-through-a-folder).
+- **A Manvi thread can hand work to other Manvi threads.** Once you allow it, its agent
   starts them with `waylode_thread_delegate`, each in a worktree of its own and with
   no more permission than its parent, or has one review what another finished. Results come back to the parent as messages, and only you answer a
   delegated thread's questions. The other tools are `waylode_thread_status`,
   `waylode_thread_wait`, `waylode_thread_message` and `waylode_thread_stop`; they
-  need the running app. See [Mavi](docs/MAVI.md#delegating-to-other-agents).
-- **Codex and your custom ACP agents run in Mavi.** Choose the agent when you start
+  need the running app. See [Manvi](docs/MANVI_CHAT.md#delegating-to-other-agents).
+- **Codex and your custom ACP agents run in Manvi.** Choose the agent when you start
   a thread. **Continue with another agent** in a thread's header moves the work to
   a different one in the same worktree, with a recap for its first message. Only
-  Claude Code runs on an SSH host. See [Mavi](docs/MAVI.md#agents-you-can-run).
+  Claude Code runs on an SSH host. See [Manvi](docs/MANVI_CHAT.md#agents-you-can-run).
 - **Review requests from every repository in one list.** **Fleet → Review requests**
   lists the open pull requests that ask for your review, or a team's you are in,
   grouped by repository, with their checks and a link. It makes one GitHub read when
@@ -197,11 +325,11 @@ released version needs a heading of the form `## [x.y.z] - YYYY-MM-DD` (or
 - **A pull request opens in the app from anywhere.** Chips, `#12` in the commit
   view, `#` and a number in the command palette, and the header chip open it
   under **Work → Remote**, merged and closed ones included.
-- `#12`, `owner/name#12` and pull request addresses in Mavi conversations, agent
+- `#12`, `owner/name#12` and pull request addresses in Manvi conversations, agent
   asks, commit messages and pull request text are links to the pull request. A
   bare number is one only when the last read of that conversation's own
   repository lists it; an address is one whenever it names that repository.
-- **Discuss in Mavi** starts a message about a pull request, and **Send to agent**
+- **Discuss in Manvi** starts a message about a pull request, and **Send to agent**
   on a review thread in the **Files** tab places it in an agent's prompt. Neither sends anything by
   itself, and GitHub text is marked as other people's words, never typed into a
   plain terminal.
@@ -330,7 +458,7 @@ released version needs a heading of the form `## [x.y.z] - YYYY-MM-DD` (or
   program or key. A program that changes, such as after `brew upgrade`, has to be
   confirmed again. With signing on, a session that cannot sign says so in its first
   line, and a commit that needs a signature fails there.
-- **Mavi threads check for other agents' work before they edit a file.** A local
+- **Manvi threads check for other agents' work before they edit a file.** A local
   Claude thread now runs the collision guard that agent terminals have. When
   another worktree holds the file, a thread that asks for approvals asks you. One
   that runs without them, Bypass included, refuses the edit and tells the agent
@@ -470,7 +598,7 @@ released version needs a heading of the form `## [x.y.z] - YYYY-MM-DD` (or
   sandbox, with Grok and raw shells in `sandbox-exec` or `bwrap`), and
   Container (an ephemeral OCI container or Apple microVM against a one-commit
   shallow clone, with open, allowlist or offline egress). Managed Manvi runs
-  refuse to start under Contained or Container. Mavi is not covered by the
+  refuse to start under Contained or Container. Manvi is not covered by the
   terminal posture. Limits are in [Security](docs/SECURITY.md).
 - **Keep Awake** on macOS (Settings → Keep Awake): a timed session, optional
   auto-start while agents run, and lid-closed power changes behind a
@@ -514,7 +642,7 @@ released version needs a heading of the form `## [x.y.z] - YYYY-MM-DD` (or
   Shift+Return adds a line, and Escape goes back to the terminal. The box has a
   fixed height, so typing never resizes the agent's screen. Off by default.
 
-- **Mavi over SSH lists Other changes and resumes with its history.** A
+- **Manvi over SSH lists Other changes and resumes with its history.** A
   thread running on an SSH host now takes the same turn fingerprint a local
   one does, read over ssh, so files a command, formatter or generator changed
   on the host show as Other changes with their patches. Resuming a remote
@@ -526,7 +654,7 @@ released version needs a heading of the form `## [x.y.z] - YYYY-MM-DD` (or
   file under the thread's repository (or its directory outside Git), now also
   by the absolute path the agent's edit tools use; a path that leaves it,
   directly or through a symbolic link to a directory, is refused
-  ([Mavi](docs/MAVI.md)).
+  ([Manvi](docs/MANVI_CHAT.md)).
 
 - **Allowed automatically: repositories whose Git setup runs nothing.** A
   repository whose own Git files name no program to run (no hooks but samples,
@@ -572,37 +700,37 @@ released version needs a heading of the form `## [x.y.z] - YYYY-MM-DD` (or
   the switch on or moving a host to another account asks in a native dialog,
   and so does every start that picks an account the host was not confirmed
   for; picking an account for a start never turns the switch on.
-- **Mavi**, a chat-first view for coding agents ([docs/MAVI.md](docs/MAVI.md)).
+- **Manvi**, a chat-first view for coding agents ([docs/MANVI_CHAT.md](docs/MANVI_CHAT.md)).
   Claude Code runs in its structured stream-json mode, here or on an SSH host,
   and its work reads as a timeline: tool runs collapsed by what they did,
   permission requests answered in place against the change they propose, a
   queue for messages written while a turn runs, Stop, and Resume of the
   conversation after a quit. SSH uses the system `ssh` with `BatchMode` and
   strict host keys, and checks a host before starting with a typed answer.
-- **Live changes per turn.** Mavi's Changes column shows, per file, the edit an
+- **Live changes per turn.** Manvi's Changes column shows, per file, the edit an
   agent is asking to make, the exact hunks of each edit it made, and paths that
   changed during the turn outside its edit tools ("Other", from a read-only
   worktree fingerprint at each turn boundary), for one turn or the whole thread.
-- **Mavi is part of the app and the terminal dock.** The Mavi tab carries a
+- **Manvi is part of the app and the terminal dock.** The Manvi tab carries a
   count of threads waiting for you; a thread that starts waiting or fails
   raises a toast with Open; the command palette starts, asks about the open
   file, and opens threads; new threads take Claude's defaults from Settings →
-  Agents and can start in a new worktree. In the dock: New Mavi thread in the
+  Agents and can start in a new worktree. In the dock: New Manvi thread in the
   + menu, live threads in the terminal pill's menu, open file panes reload
-  (and Follow agent works) as a Mavi agent edits, Open a terminal here, and
-  **Continue in terminal / Bring back to Mavi**, which moves a conversation
-  between Mavi and a Claude Code tab without ever running it twice. Running
-  Mavi threads are named in the quit question.
-- **Continue in Mavi, with the conversation's history.** A Claude Code tab's
-  menu moves its conversation into a Mavi thread, checked before the tab ends
+  (and Follow agent works) as a Manvi agent edits, Open a terminal here, and
+  **Continue in terminal / Bring back to Manvi**, which moves a conversation
+  between Manvi and a Claude Code tab without ever running it twice. Running
+  Manvi threads are named in the quit question.
+- **Continue in Manvi, with the conversation's history.** A Claude Code tab's
+  menu moves its conversation into a Manvi thread, checked before the tab ends
   and started only after it has exited. Every resume (after a quit, Bring back
-  to Mavi, Continue in Mavi) now shows the earlier turns, read from Claude
+  to Manvi, Continue in Manvi) now shows the earlier turns, read from Claude
   Code's own transcript and rendered like live ones, edits and their hunks
   included, instead of an empty timeline.
-- **The Agents window lists Mavi threads**, under the plane's rows and in its
+- **The Agents window lists Manvi threads**, under the plane's rows and in its
   columns, counted in the headline, and following its filter and repository
   scope, with Open and End.
-- **Mavi audit pass.** Permission requests: no single-key Allow, a subagent's
+- **Manvi audit pass.** Permission requests: no single-key Allow, a subagent's
   request is always shown, withheld inputs are labelled, and a request closes
   when its tool finishes or is cancelled; the "waiting for you" bar appears only
   when the card is off screen. Per-thread drafts; queued messages survive a
@@ -612,7 +740,7 @@ released version needs a heading of the form `## [x.y.z] - YYYY-MM-DD` (or
   in one pass. The host refuses SSH diffs of absolute paths, never shows a
   tracked unchanged file as new, keeps oversized permission requests
   answerable, and reserves a worktree and conversation while a thread starts.
-- **Mavi: the rest of the audit.** Windows paths match their worktree (edit
+- **Manvi: the rest of the audit.** Windows paths match their worktree (edit
   chips, the Changes column, file reloads); a thread is not marked seen under
   an expanded terminal dock; drafts and queued messages survive a quit, and the
   quit question names queued messages; a subagent's streamed output is kept
@@ -620,7 +748,7 @@ released version needs a heading of the form `## [x.y.z] - YYYY-MM-DD` (or
   screen-reader announcement per state change; tool groups keep their key (and
   their expanded state) when an answered request joins them.
 - **Live pulse knows which agent is editing.** Explorer's Live pulse shows the
-  Mavi threads working in the repository, badges and lists first the files they
+  Manvi threads working in the repository, badges and lists first the files they
   touched, and warns before discarding a file an agent is editing right now.
 - **Skills for landing work: `gitpulse:commit-and-merge`, `gitpulse:merge-prs`
   and `gitpulse:wrap-up`.**
@@ -647,6 +775,21 @@ released version needs a heading of the form `## [x.y.z] - YYYY-MM-DD` (or
 
 ### Changed
 
+- **`check:schema-parity` compares Manvi's DevMap schema mirror at Manvi's own pin.**
+  It asked Manvi for a contract package Manvi does not hold, so the row was always
+  red. It now compares Manvi's `contracts/devmap.mcp.schema.json` with the file at
+  the DevCouncil commit Manvi pins, byte for byte. The full check is red for this
+  row when no Manvi checkout is found; name one with `WAYLODE_MANVI_ROOT`, or use
+  `--source-only` to check without the companion programs.
+- **Waylode asks before it checks finished tasks with Claude.** If you never chose a
+  model for Manvi, a finished task now waits in Review until you answer. **Settings →
+  Agents → Verify finished tasks automatically** turns the checks on or off. If you
+  chose a model, nothing changes. While they are off, a wave does not start.
+- **The Manvi system steward asks before it uses Claude.** A Claude account or key on
+  this machine used to be enough for it to send memory, processor and disk figures to
+  Claude while the machine was under load. Now it sends nothing until you press
+  **Allow Claude** in **Settings → Agents → Manvi system steward**, and your agents get
+  its built-in message instead. If you chose Claude for Manvi yourself, nothing changes.
 - **Searching files in the palette no longer stalls typing in large repositories.**
   Files are ranked in native code on another thread instead of in the window, and the
   list is prepared before you open the palette. Text typed with no prefix now
@@ -814,11 +957,11 @@ released version needs a heading of the form `## [x.y.z] - YYYY-MM-DD` (or
   commits since, Waylode asks you to look again.
 - **Pull request actions go to the repository on screen.** Where several remotes
   are set up, the page names the repository it writes to.
-- **Agents start other Mavi threads only once you turn that on**, in **Settings →
+- **Agents start other Manvi threads only once you turn that on**, in **Settings →
   Agents → Let agents start other agent threads**. It is off by default, has no
   money limit, and an organization policy can keep it off. You can still delegate
   from a thread yourself.
-- **A delegated Mavi thread stays within its parent.** An agent starts threads of
+- **A delegated Manvi thread stays within its parent.** An agent starts threads of
   its own agent only, in a mode that allows nothing more, unless it runs in
   Bypass. In the form you can choose another agent, and it says whose settings
   apply.
@@ -826,7 +969,7 @@ released version needs a heading of the form `## [x.y.z] - YYYY-MM-DD` (or
   Codex configuration decides.
 - **Plan only asks before a command in Claude Code**, unless your own settings
   allow it.
-- **Mavi threads that run unattended need the command check.** Without
+- **Manvi threads that run unattended need the command check.** Without
   `waylode-hook`, a local Claude Code thread starts only as Plan only, Ask first
   or Edit files and says so. Best-of-N candidates and campaign steps do not start.
 - **At most two large previews are made at once.** One you have moved away from is
@@ -834,6 +977,33 @@ released version needs a heading of the form `## [x.y.z] - YYYY-MM-DD` (or
   or not at all, and the preview says so.
 - **`portable.sh` uses programs from outside the repository.** If a program is
   only inside it, the script stops and names it.
+- **Settings an agent may give a Claude Code child.** With `waylode_terminal_spawn`,
+  `settings` for `claude` may now choose models, set a few display switches and add
+  `permissions.deny` and `permissions.ask` rules. `allow` rules and every other key are
+  refused by name; a person can allow commands in their own Claude Code settings. With a
+  lane worktree the file is read in the repository the agent named, before the worktree
+  is made, so a refused file leaves no worktree or branch behind. `settings` no longer
+  applies to `agy`; choose its model with `model` and its permission mode with `mode`.
+- **Worktree hooks and agents.** When an agent creates, switches to, merges or removes a
+  worktree and the isolation level is not Native, the repository's approved worktree hooks
+  do not run, and the answer says why. Creating and merging still work. A worktree with
+  an approved `pre_remove` hook is then kept with its branch, unless its removal is forced,
+  and you can remove it in the **Worktrees** panel. This includes the `waylode-worktree`
+  command line, the sweep of expired task worktrees and the storage cleaner. What the sweep
+  kept is listed under **Work → Overview**. The cleaner keeps such a worktree also when you
+  start the run yourself, and lists it as skipped without using up the run's target limit.
+  What you do to a worktree itself in the app is unchanged.
+- **The storage cleaner's saved history stays within its size limit.** The oldest finished
+  runs are dropped first. A cleaner that started no more runs because its history was full
+  starts them again.
+- **Source builds use only a folder you set.** An installed Waylode builds DevCouncil and
+  Manvi only from a folder you chose. To build from a checkout you already have, set
+  `WAYLODE_DEVCOUNCIL_ROOT` or `WAYLODE_MANVI_ROOT` to it, or clone the source in the
+  Source step of **Set up optional tools**. When a saved source folder has been moved or
+  deleted, Waylode now names it. Waylode itself has to see the variable: on macOS, an app
+  started from the Dock does not see one from a shell profile, so run
+  `launchctl setenv WAYLODE_DEVCOUNCIL_ROOT <folder>` and restart Waylode; it lasts until
+  you log out. Development builds still find neighbouring checkouts.
 - **Windows hook and setup commands stay in the plain-word subset (breaking on Windows).** A hook
   (`post_create`, `pre_merge`, `post_merge`) or setup command that runs through
   `cmd /C` is judged by the command gate, which admits only plain words joined
@@ -884,11 +1054,84 @@ released version needs a heading of the form `## [x.y.z] - YYYY-MM-DD` (or
 
 ### Fixed
 
+- **A check of a merge candidate no longer fails because another worktree is being added.**
+  Git can stop at the other one's unfinished record. Waylode then tries again, a few times.
+- **Notifications no longer keep a processor core busy.** Where Waylode could not find
+  its state folder, the first notice left the notification worker running without a pause.
+- **The merge box and a pull request with conflicts.** It no longer says that Waylode does
+  not hold the merge back while a conflict still does.
+- **Saving an ssh host whose first check fails.** The form no longer offers to save a host
+  that is already saved.
+- **A worktree's code map written by a newer DevMap is left as it is.** Seeding a
+  worktree replaced any map this version could not open, including an intact one
+  from a newer DevMap. A map is replaced now only when it is missing, holds no
+  index, is in an older format, is damaged or was built for another folder (a
+  copied or moved worktree); otherwise the seeding is skipped and says why. Copying a map
+  never writes through a map folder that links outside the worktree.
+- **Agent defaults that were not read are never saved.** Choosing Antigravity's default
+  model right after start could replace your deny rules, permissions and other agent
+  defaults with empty ones. Settings that were not read are no longer saved, and a
+  save changes only what you changed among the settings this version can read.
+- **Large files in a pull request.** The viewer no longer shows the missing lines of a
+  large file as blank lines, and says when a file preview is cut.
+- **Viewed, in a commit range.** Looking at a commit range no longer lets you mark a
+  file as viewed for the whole pull request.
+- **Unfinished review comments stay.** An unfinished review comment on several lines is
+  no longer deleted when you select those lines again.
+- **Enter in the pull request list.** Pressing Enter on a button or link of an open pull
+  request runs it. It no longer closes the pull request instead.
+- **Drafting a pull request.** A title and description drafted from commits or by AI are
+  not filled in if you changed the branch or the text while they were being written.
+- **Your merge policy in the app.** Where `.gitpulse/pr-gate-policy.json` makes a finding
+  advisory, for example with `"block_on_branch_protection": false`, **Merge** no longer
+  waits for **override preflight**. The preflight says that the findings are advisory.
+- **CODEOWNERS in the preflight.** An approved pull request that waits only for a check is
+  no longer reported as missing a code owner's approval.
+- **Pull requests across repositories.** The list shows only the pull requests of the
+  selected view. When that view can't be loaded, the previous one no longer stays under
+  its name.
+- **Drafts set to Manvi.** A new-thread draft set to Manvi no longer switches to another
+  agent when you reopen it while the app is running.
+- **Changing the Claude key.** It no longer marks a kept server on a local model for
+  replacement.
+- **SSH threads on a Mac.** Resuming a conversation on a Mac you reach over SSH could be
+  refused because an agent that had already ended still counted as running.
+- **Saved restack records are checked.** Undo and "Keep as it is" use a restack record
+  only after checking its id, branch names and commit ids.
+- **Campaigns and races compare full commits.** A campaign or race compares against a
+  recorded base only when it is a full commit id.
+- **Stack sync returns to your branch.** Syncing a stack puts you back on the branch you
+  were on, or tells you that it could not.
+- **When Manvi refuses.** If Manvi refuses a change to a pull request or a new issue,
+  Waylode says that nothing was sent and offers the page on GitHub.
+- **Apply suggestion refuses characters nobody can see.** A suggested change in a pull
+  request that holds control, format or other unseen characters is shown with them
+  written out, such as `\u{202e}`, and can't be applied. Tabs, line ends and the
+  characters emoji are joined with are still accepted.
 - **`sudo wl` on macOS no longer stops your own logs.** Run before Waylode had made
   its log folder, it made one that belonged to root, and the app could not write
   there. Run as root among another user's files, Waylode now keeps no log file and
   no crash record.
-- **A Mavi agent you stopped could be shown as failed.** If it ended while the
+- **Deleted worktree folders no longer block a launch.** A worktree whose folder was
+  deleted, and that is not locked, no longer counts as one the launch check and the
+  collision radar could not read.
+- **The upgrade note written on first launch no longer checks the macOS Keychain.**
+  It used to record whether six Waylode items existed. It read no values, and
+  nothing used the answer.
+- **Old compiler caches can be removed.** Beta 1 and beta 2 kept compiled Rust
+  dependencies inside each repository's Git folder, where nothing uses them any more.
+  **Insights → Storage → Inspect shared caches** lists the ones it finds with their size,
+  and removes one only after you review and confirm it.
+- **A terminal with nothing on it says so.** A tab whose program is running but has
+  shown no text for four seconds now says that, with **Restart** for a shell, and the
+  app log records what the tab knew. A tab still waiting for the agent settings says so
+  too. If Waylode can't tell what a tab is running when you close it, the question says
+  why: still starting, no answer in time, or not connected.
+- **A terminal that never opened says so.** A new tab could be left with an empty half
+  of the dock: no title bar, no program and no word about it. After about four seconds
+  Waylode now says the terminal didn't open, offers **Try again** for a plain shell,
+  which opens it in the same place, and writes what it saw to the app log.
+- **A Manvi agent you stopped could be shown as failed.** If it ended while the
   stop was still under way, its exit was not yet known to be yours.
 - **`install.sh` no longer names a winget package that does not exist.** On Windows it
   points to `distribution/install.ps1` alone.
@@ -897,25 +1140,25 @@ released version needs a heading of the form `## [x.y.z] - YYYY-MM-DD` (or
   could stop the whole window, and one line of output was enough. The xterm terminal
   now prints at most a screen of repeats for each sequence, and cuts scroll, line and
   tab counts to the grid ([#2411](https://github.com/bharathvbcr/GitPulse/issues/2411)).
+- **The privacy notice names more of the uses of the network that are on by default.** It listed
+  two things and left out six: the pull requests, issues, workflow runs and releases
+  the Work view reads from GitHub; the dependency audit that starts when Health is
+  open; CI watch; the check of a task an agent reports done, which sends part of the
+  diff to Manvi's model; the automatic wording suggestions for a saved task, once a
+  model has been chosen; and the Manvi system steward, which sends memory, processor
+  and disk figures to Claude while the machine is under load, once you allow it or
+  have chosen Claude for Manvi. `PRIVACY.md` and `TELEMETRY.md` now say what each sends and
+  where to turn it off. The Work view's reads have no setting for that, and the notice
+  says so.
 - **The terminal dock no longer looks clear after an overlap check that stopped short.**
   With more than 128 worktrees, or more than 2,048 changed files in one, the check
   leaves some out. With no overlap found, the dock and its Console now say
   "Collisions unverified" and the tooltip says what was left out. They say so too
   when the check itself failed. An overlap it did find shows as a minimum,
   such as "3+ cross-worktree collisions".
-- **SSH threads on a Mac.** Resuming a conversation on a Mac you reach over SSH could be
-  refused because an agent that had already ended still counted as running.
 - **A file claim could be lost after a crash.** If a crash had cut off the last claim
   on file, the next one was lost too when another repository's claims were being
   compacted at that moment.
-- **The privacy notice names every known use of the network that is on by default.** It listed
-  two things and left out four: the pull requests, issues, workflow runs and releases
-  the Work view reads from GitHub; the dependency audit that starts when Health is
-  open; CI watch; and the Manvi system steward, which sends memory, processor and
-  disk figures to Claude while the machine is under load, if Manvi has a Claude
-  account or key to use. `PRIVACY.md` and `TELEMETRY.md` now say what each sends and
-  where to turn it off. The Work view's reads have no setting for that, and the notice
-  says so.
 - **The phone and the desktop speak the same protocol.** The phone's own types had
   drifted from the desktop's, so an inbox snapshot failed, terminal output came
   through empty and answered approvals stayed listed. Both now read one shared set
@@ -937,7 +1180,7 @@ released version needs a heading of the form `## [x.y.z] - YYYY-MM-DD` (or
 - **Personal ssh settings no longer change runner connections.** Shared connections
   and `RemoteCommand` from `~/.ssh/config` are turned off for them, and a pinned host
   key follows `HostKeyAlias`.
-- **Mavi over ssh.** Resuming a conversation first ends an agent left running for it
+- **Manvi over ssh.** Resuming a conversation first ends an agent left running for it
   on the host. "Reconnected" shows only once the host has answered, a turn cut off by
   a drop is closed, and a changed host key is told apart from an unknown one.
 - The merge order in **Work → Remote** no longer stays on "Analyzing…" when the
@@ -950,8 +1193,8 @@ released version needs a heading of the form `## [x.y.z] - YYYY-MM-DD` (or
   Inline comments can't be submitted against a commit other than the one shown.
 - Submitting a code stack no longer takes a fork's pull request for your branch,
   and its preview says when pull requests couldn't be read.
-- Opening Mavi again no longer brings back a message that was already used, and
-  handing Mavi a message keeps an unsent draft.
+- Opening Manvi again no longer brings back a message that was already used, and
+  handing Manvi a message keeps an unsent draft.
 - Text between two `---` lines is no longer dropped from commit messages and
   conversations.
 - A review comment on a line holding a code fence can no longer run on into the
@@ -1093,9 +1336,9 @@ released version needs a heading of the form `## [x.y.z] - YYYY-MM-DD` (or
   then deleted with the worktree. Git itself is asked now, right before the removal.
 
 - A mod's CSS can no longer restyle the places where you allow or approve
-  something: Mavi's and agents' requests, the terminal's permission
+  something: Manvi's and agents' requests, the terminal's permission
   acknowledgement, merge reviews and the merge plan approval.
-- Cmd/Ctrl+Enter and Cmd/Ctrl+Backspace no longer answer a Mavi permission
+- Cmd/Ctrl+Enter and Cmd/Ctrl+Backspace no longer answer a Manvi permission
   request while another surface or dialog covers it, and a tool input shown cut
   short says so and offers the rest.
 - Over MCP, `waylode_worktree_create` runs an `execute_command` only when the
@@ -1243,7 +1486,9 @@ released version needs a heading of the form `## [x.y.z] - YYYY-MM-DD` (or
   WorktreeCreate hook, do the same in trusted repositories. Anything forced stays
   refused there; a person can do it in the app. Commands an agent runs itself are
   judged as before, and an organization's rules still win. This needs the Manvi that
-  ships with this version: with another one, Waylode refuses and says why.
+  ships with this version: with another one, Waylode refuses and says why. Some
+  actions are still refused, such as creating a branch from a stash; the release
+  notes list them under "Known limits in beta 2".
 
 - **Undoing an operation from a snapshot no longer stops halfway.** Waylode checks
   everything and asks Manvi about every step before the first change, and takes back
@@ -1269,7 +1514,7 @@ released version needs a heading of the form `## [x.y.z] - YYYY-MM-DD` (or
   about 16 ms instead of 33 ms when only a tag did. A branch whose commit cannot be read
   for a moment, or a remote branch that points at a tag, is now listed by git
   instead of being left out or shown with the tagged commit's details.
-- **Stopping or quitting ends a Mavi agent on an SSH host.** Quitting waits at
+- **Stopping or quitting ends a Manvi agent on an SSH host.** Quitting waits at
   most 3 seconds for the hosts. When one cannot confirm it, the thread says the
   agent may still be running there.
 - **Allow answers only the request on the card.** The card shows the newest
@@ -1288,6 +1533,19 @@ released version needs a heading of the form `## [x.y.z] - YYYY-MM-DD` (or
   `git worktree prune` only for one that is really gone.
 - **The Antigravity plugin says when `waylode-mcp` or `waylode-hook` is missing**
   and how to set it up again.
+- **The Manvi approval card shows the whole request.** Every other field of a command or
+  an edit, the files and changes of a Codex file change, a path the agent was held back
+  from, and the raw request when nothing can be drawn. Every line of a change that is not
+  drawn is counted, an added or removed line break at the end is named, and a text longer
+  than ten lines says how many it has. The boxes scroll with the keyboard. A request that asks for more access
+  says so in words.
+- **Characters nobody can see are written out.** Agent requests, the approval card and diff
+  lines in Manvi show characters that can't be seen or that change how text reads, and say
+  so in one line. What is sent to the agent does not change.
+- **The secret scan reads UTF-16 text.** The commit and push checks, the Health scan and
+  turn checkpoints recognize a credential in UTF-16 text, in either byte order.
+- **A Contained Claude Code session keeps the `deny` and `ask` rules it is started with.**
+  They hold beside Waylode's own rules.
 - **The Agents inbox counts only live peers as live.** The "Live peers" strip,
   the **Peers** button and the **Inbox** tab badge counted every session the
   registry held (239 on a busy repository, 26 of them live). The app's inbox
@@ -1341,6 +1599,13 @@ released version needs a heading of the form `## [x.y.z] - YYYY-MM-DD` (or
 
 ### Security
 
+- **Campaigns and restacks are recorded where agents can't write them.** The records say
+  which commit may land and where an undo moves a branch, and were kept in the
+  repository's `.git/gitpulse` folder. New ones are in Waylode's own state folder, and
+  a Contained Claude Code, Grok or shell session can write neither place. Campaigns
+  from 0.2.0-beta.2 and earlier stay in the list as `imported`: they can be cancelled,
+  and not started or landed. Their files are not deleted. If you move a repository to
+  another folder, its earlier campaigns and restack records no longer show there.
 - **A malformed certificate file is not quoted in the log.** When `SSL_CERT_FILE` or
   `SSL_CERT_DIR` named a private key that had lost its line breaks, the warning about
   root certificates, and the error shown when none could be used, held the key's bytes.
@@ -1380,22 +1645,31 @@ released version needs a heading of the form `## [x.y.z] - YYYY-MM-DD` (or
   folders are written as before. A command whose copies and moves bring more
   than 1024 files into folders is refused.
 
-- **Mavi threads on this computer follow the isolation level.** Under Container,
+- **Manvi threads on this computer follow the isolation level.** Under Container,
   Claude Code and Codex threads are refused; under Contained they use their own
   sandbox. A custom ACP agent runs in Waylode's
   sandbox under Contained (macOS and Linux), and is refused where Waylode cannot
   apply the level, including with an egress allowlist. Under Native each starts
   without added containment. A Codex thread under Contained says that Codex's own
   sandbox does not enforce a custom deny_read or an egress allowlist.
-- **Mavi threads show only Waylode's own status lines as Waylode's.**
+- **Manvi threads show only Waylode's own status lines as Waylode's.**
 - Only a person starts or decides a best-of-N race, in the app; over MCP, the daemon and
   `wl best-of-n`, races can only be listed and compared.
 - **Contained sessions of Grok and raw shells protect more of `.git`.** Git's settings,
   the files they include, the hooks folder they name and the folders above them are
-  read-only. On macOS making repositories and worktrees inside the checkout is refused; on
-  Linux making worktrees is. To hold missing names on Linux, Waylode adds a few small files
-  to `.git`, which stay. `docs/SECURITY.md` lists what is protected on each platform and
+  read-only, and the checkout folder that holds them stays in place. On macOS making
+  repositories and worktrees inside the checkout is refused; on Linux making worktrees is.
+  To hold missing names on Linux, Waylode adds a few small files to `.git`, which stay. `docs/SECURITY.md` lists what is protected on each platform and
   what is not, including your own terminal.
+- **A Contained session does not start in a bare repository opened directly.** Open one of
+  its worktrees instead.
+- **On macOS, a contained session of Grok or a raw shell cannot mount volumes or disk
+  images.** Building a DMG inside one fails.
+- **On macOS, the folders above a file hidden from such a session** cannot be renamed,
+  removed or cloned as a whole in it. On Linux, a file that is replaced from outside while
+  the session runs, as many editors do when they save, becomes readable in it.
+- `docs/SECURITY.md` says what the macOS sandbox of Waylode is not: it holds what is listed
+  there and is not a complete barrier against a program that sets out to get around it.
 - **Waylode notices nested repositories that a contained session left.** If the index,
   or the branch you go to, lists a new or changed one, Waylode does not run Git in that
   checkout until you trust the repository again. The prompt says how many there are and
@@ -1439,6 +1713,35 @@ released version needs a heading of the form `## [x.y.z] - YYYY-MM-DD` (or
   spend limits and runners. In Bypass, Waylode only says so.
 - **An agent's command may not write the repository's `.codex` folder**, and
   agents' settings files are not copied into a delegated worktree.
+- **Contained shells on macOS may not use `open`, launchd jobs or AppleScript to start
+  programs.** Opening apps, files or web addresses with `open`, creating launchd jobs and
+  controlling other apps with AppleScript are refused. Other macOS services can still be
+  reached; `docs/SECURITY.md` says what is not covered. Sign in to a command-line tool
+  outside the contained session, or copy the address it prints.
+- **Contained sessions that Waylode wraps in bubblewrap on Linux (Grok, shells and custom
+  launchers) run without capabilities**, also when Waylode runs as root on a server or in a
+  container. Such a session cannot write files of another user unless their permissions
+  allow it, so run Waylode as the owner of the checkout. Claude Code, Codex and Antigravity
+  use their own sandboxes, and this does not apply to them.
+- **The sandbox proxy sets `Host` itself.** A plain HTTP request from a contained session or
+  a container reaches its destination under the address the policy checked. A different
+  `Host` set by hand has no effect. A request with a carriage return that ends no line, or
+  a header line without a colon, is answered with 400.
+- **Git works with the repository Waylode checked.** When Waylode opens a folder on
+  macOS or Linux without asking, Git works with that folder's own repository or with none.
+  A repository that Git itself cannot open is reported as incomplete. A repository inside a
+  folder whose path contains `:` asks for approval. A repository whose `HEAD` is a link
+  into `refs/` opens as in Git, also after its branches are packed.
+- **A trusted folder does not cover what lies in a checkout Waylode cannot read.** When a
+  checkout that had a contained session has no usable `HEAD` or `objects`, or a `.git`
+  above a repository cannot be followed, the repositories below ask for their own approval.
+  For a worktree, Waylode also looks at the folders around its shared Git directory.
+- **On Windows, a repository's pointer files are not followed to a network share or a
+  device.** A linked worktree, submodule or separate Git directory that is reached through a
+  `\\server\share` or `\\wsl.localhost` path does not open. Use a drive letter or relative
+  paths instead. For a linked worktree, `git worktree repair --relative-paths` in the main
+  checkout (Git 2.48 or newer) writes them; an older Git can then no longer open the
+  repository.
 - **snow 0.10.3** (`waylode-protocol`'s Noise tunnel) for RUSTSEC-2026-0626
   and two low-severity snow fixes (GHSA-5396-6p4r-5hxg, GHSA-wgf2-rcv2-vhhr).
   It depends on curve25519-dalek 5.1, so the 4.1.3 copy left under RUSTSEC-2026-0620

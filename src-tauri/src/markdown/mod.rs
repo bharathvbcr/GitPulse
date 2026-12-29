@@ -16,6 +16,7 @@
 //! [`FileAccess::Vault`], through the same validation as `cmd_get_file_blob`.
 
 mod github_html;
+mod math;
 
 pub(crate) use github_html::without_cut_comment;
 
@@ -122,6 +123,14 @@ pub fn render_github(text: &str) -> Result<RenderedMarkdown, CommandError> {
     let fragment =
         render_with(&without_metadata_blocks(&readable), None).map_err(describe_render_error)?;
     Ok(rendered(fragment, text.len() - slice.len()))
+}
+
+/// `rendered` with its formulas typeset as MathML (see [`math`]): what
+/// `cmd_markdown_render` returns when the reader turned that on. Without this
+/// call every formula is its LaTeX source, as the renderer writes it.
+pub fn with_typeset_math(mut rendered: RenderedMarkdown) -> RenderedMarkdown {
+    rendered.html = math::typeset(&rendered.html);
+    rendered
 }
 
 fn rendered(fragment: Fragment, omitted_bytes: usize) -> RenderedMarkdown {

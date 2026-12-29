@@ -142,6 +142,7 @@ fn a_git_that_is_a_script_gets_its_interpreter_from_outside() {
 /// A linked worktree, its repository, and what git's own options name.
 #[test]
 fn the_folders_a_command_is_about_all_count() {
+    crate::engine::process::forget_damaged_repositories();
     let project = Project::new();
     let record = project.at("repo/.git/worktrees/lane");
     project.write("repo/.git/worktrees/lane/commondir", "../..\n");

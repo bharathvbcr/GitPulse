@@ -829,6 +829,136 @@ describe("the pinned serve contract", () => {
   });
 });
 
+describe("Manvi's mirror of DevCouncil's devmap.mcp schema", () => {
+  const MIRROR = "contracts/devmap.mcp.schema.json";
+  const PRODUCER = "backend/contracts/devmap.mcp.schema.json";
+  const SCHEMA = '{"title":"devmap"}\n';
+
+  function put(root: string, file: string, text: string) {
+    mkdirSync(path.dirname(path.join(root, file)), { recursive: true });
+    writeFileSync(path.join(root, file), text);
+  }
+
+  function commit(root: string): string {
+    git(root, "add", "-A");
+    git(root, "commit", "-q", "--allow-empty", "-m", "fixture");
+    return git(root, "rev-parse", "HEAD");
+  }
+
+  function repo(files: Record<string, string>): { root: string; rev: string } {
+    const root = mkdtempSync(path.join(tmpdir(), "waylode-mirror-"));
+    tempDirs.push(root);
+    git(root, "init", "-q");
+    for (const [file, text] of Object.entries(files)) put(root, file, text);
+    return { root, rev: commit(root) };
+  }
+
+  const pinsFile = (rev: string) => `# name\turl\tcommit\nDevCouncil\thttps://example.invalid/dc.git\t${rev}\n`;
+
+  /** The row, through the list the check reports, so it is the one that runs. */
+  function mirrorRow(manviRoot: string | null, devcouncilRoot: string | null, how: { sourceOnly?: boolean; manviNamed?: string } = {}) {
+    const rows = pinnedContractRows({ gitpulseRoot: manviRoot ?? tmpdir(), devcouncilRoot, manviRoot, ...how });
+    const found = rows.filter((row) => /^Manvi .*devmap\.mcp\.schema\.json/.test(row.reader));
+    expect(found).toHaveLength(1);
+    return found[0];
+  }
+
+  function fixture(mirror: string | null = SCHEMA, pins: (rev: string) => string | null = pinsFile) {
+    const devcouncil = repo({ [PRODUCER]: SCHEMA });
+    const text = pins(devcouncil.rev);
+    const manvi = repo({
+      ...(mirror === null ? {} : { [MIRROR]: mirror }),
+      ...(text === null ? {} : { "scripts/module-pins.txt": text }),
+    });
+    return { devcouncil, manvi };
+  }
+
+  it("matches the mirror against the pinned commit, with no lockfile", () => {
+    const { devcouncil, manvi } = fixture();
+    const row = mirrorRow(manvi.root, devcouncil.root);
+    expect(row.verdict, row.detail).toBe("match");
+    expect(row.detail).toContain(manvi.rev.slice(0, 8));
+    expect(row.detail).toContain(devcouncil.rev.slice(0, 8));
+  }, PIN_TEST_TIMEOUT_MS);
+
+  it("reads both sides from the commits, not the working copies", () => {
+    const { devcouncil, manvi } = fixture();
+    put(manvi.root, MIRROR, "edited, uncommitted\n");
+    put(manvi.root, "scripts/module-pins.txt", "nothing\n");
+    put(devcouncil.root, PRODUCER, "moved on\n");
+    commit(devcouncil.root);
+    const row = mirrorRow(manvi.root, devcouncil.root);
+    expect(row.verdict, row.detail).toBe("match");
+  }, PIN_TEST_TIMEOUT_MS);
+
+  it("is stale when one byte differs", () => {
+    const { devcouncil, manvi } = fixture('{"title":"devmaq"}\n');
+    const row = mirrorRow(manvi.root, devcouncil.root);
+    expect(row.verdict, row.detail).toBe("stale");
+    expect(row.detail).toContain("differ");
+  }, PIN_TEST_TIMEOUT_MS);
+
+  it.each([
+    ["the mirror is missing", () => fixture(null), `has no ${MIRROR}`],
+    ["the pinned DevCouncil commit is missing", () => fixture(SCHEMA, () => pinsFile("0".repeat(40))), "DevCouncil has no commit 0000"],
+    ["the pin line is missing", () => fixture(SCHEMA, () => "# name\turl\tcommit\n"), "names no DevCouncil commit"],
+    ["the pins file is missing", () => fixture(SCHEMA, () => null), "has no scripts/module-pins.txt"],
+  ])("is unverifiable and red when %s", (_name, build, named) => {
+    const { devcouncil, manvi } = build();
+    const row = mirrorRow(manvi.root, devcouncil.root);
+    expect(row.verdict, row.detail).toBe("unverifiable");
+    expect(row.detail).toContain(named);
+    expect(summarize([row]).ok).toBe(false);
+  }, PIN_TEST_TIMEOUT_MS);
+
+  it("is unverifiable when the producer file is not in the pinned commit", () => {
+    const devcouncil = repo({ "README.md": "empty\n" });
+    const manvi = repo({ [MIRROR]: SCHEMA, "scripts/module-pins.txt": pinsFile(devcouncil.rev) });
+    const row = mirrorRow(manvi.root, devcouncil.root);
+    expect(row.verdict, row.detail).toBe("unverifiable");
+    expect(row.detail).toContain(`has no ${PRODUCER}`);
+  }, PIN_TEST_TIMEOUT_MS);
+
+  it("is unverifiable, not absent, without a checkout or a repository", () => {
+    const { devcouncil, manvi } = fixture();
+    const bare = mkdtempSync(path.join(tmpdir(), "waylode-mirror-norepo-"));
+    tempDirs.push(bare);
+    for (const row of [mirrorRow(null, devcouncil.root), mirrorRow(manvi.root, null), mirrorRow(bare, devcouncil.root), mirrorRow(manvi.root, bare)]) {
+      expect(row.verdict, row.detail).toBe("unverifiable");
+    }
+  }, PIN_TEST_TIMEOUT_MS);
+
+  it("is absent, and listed, under --source-only when no Manvi checkout is found or named", () => {
+    const { devcouncil } = fixture();
+    const row = mirrorRow(null, devcouncil.root, { sourceOnly: true });
+    expect(row.reader).toContain("devmap.mcp.schema.json");
+    expect(row.verdict, row.detail).toBe("absent");
+    expect(summarize([row]).summary).toContain("1 absent (not checked)");
+  }, PIN_TEST_TIMEOUT_MS);
+
+  it("is red without a Manvi checkout in the full check, or when the named one is not there", () => {
+    const { devcouncil } = fixture();
+    const full = mirrorRow(null, devcouncil.root);
+    const named = mirrorRow(null, devcouncil.root, { sourceOnly: true, manviNamed: "/nonexistent/Manvi" });
+    expect(named.detail).toContain("/nonexistent/Manvi");
+    expect(full.detail).toContain("WAYLODE_MANVI_ROOT");
+    expect(full.detail).toContain("--source-only");
+    for (const row of [full, named]) {
+      expect(row.verdict, row.detail).toBe("unverifiable");
+      expect(summarize([row]).ok).toBe(false);
+    }
+  }, PIN_TEST_TIMEOUT_MS);
+
+  it("does not pass over a lockfile Manvi has come to hold", () => {
+    const { devcouncil, manvi } = fixture();
+    put(manvi.root, "contracts/packages/contracts.lock.json", '{"version":1,"packages":{}}\n');
+    commit(manvi.root);
+    const row = mirrorRow(manvi.root, devcouncil.root);
+    expect(row.verdict, row.detail).toBe("unverifiable");
+    expect(row.detail).toContain("contracts.lock.json");
+  }, PIN_TEST_TIMEOUT_MS);
+});
+
 describe("pinnedContractRow and localChecksumsRow", () => {
   it("reports stale when a consumer contract is unpinned or lags canonical producer", () => {
     const consumer = mkdtempSync(path.join(tmpdir(), "waylode-pin-consumer-"));

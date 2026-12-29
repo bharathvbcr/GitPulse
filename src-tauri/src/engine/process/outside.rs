@@ -233,6 +233,9 @@ fn read_pointer(path: &Path) -> io::Result<Vec<u8>> {
 
 /// The folder such a file names, seen from `from`. `join` takes an absolute name as it is.
 fn pointed_at(from: &Path, named: &[u8]) -> io::Result<PathBuf> {
+    if !crate::repository_trust::pointer_may_be_opened(&String::from_utf8_lossy(named)) {
+        return Err(io::Error::from(io::ErrorKind::InvalidData));
+    }
     Ok(from.join(os_text(named.to_vec())?))
 }
 
@@ -956,6 +959,32 @@ pub(crate) fn note_repository(path: &Path) {
     }
 }
 
+/// Takes the repositories off the list that by themselves let no checkout be trusted.
+///
+/// The list is the process's and never gets shorter. When a test leaves a worktree on it
+/// whose repository is gone, or another damaged one, every later test fails that expects
+/// a program in a checkout nobody opened to be found. So those call this first. What is
+/// taken off is named.
+#[cfg(test)]
+pub(crate) fn forget_damaged_repositories() {
+    let known: Vec<PathBuf> = lock(&KNOWN).iter().cloned().collect();
+    for root in damaged_among(&known) {
+        eprintln!("another test left a damaged repository: {}", root.display());
+        lock(&KNOWN).remove(&root);
+    }
+}
+
+/// Those of `known` that by themselves let no checkout be trusted.
+#[cfg(test)]
+pub(super) fn damaged_among(known: &[PathBuf]) -> Vec<PathBuf> {
+    let home = std::env::var_os("HOME").map(PathBuf::from);
+    let damaged = |root: &&PathBuf| {
+        let one = std::slice::from_ref(*root);
+        Boundary::of(one, home.as_deref()).map_or(true, |boundary| boundary.unplaced)
+    };
+    known.iter().filter(damaged).cloned().collect()
+}
+
 /// Whether [`search`] would keep every one of `paths` as a folder: it is outside the
 /// repositories `roots` are in, as far as it is there.
 pub(super) fn none_is_inside<P: AsRef<Path>>(
@@ -990,4 +1019,30 @@ pub(crate) fn with_working_folder(mut roots: Vec<PathBuf>) -> Vec<PathBuf> {
         roots.push(dir);
     }
     roots
+}
+
+#[cfg(all(test, windows))]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_pointer_that_names_a_share_or_a_device_is_not_followed() {
+        let from = Path::new(r"C:\repo\.git\worktrees\lane");
+        for named in [
+            r"\\waylode.invalid\share\x",
+            "//waylode.invalid/share/x",
+            r"\\.\C:\repo\.git",
+        ] {
+            let error = pointed_at(from, named.as_bytes()).expect_err(named);
+            assert_eq!(error.kind(), io::ErrorKind::InvalidData, "{named}");
+        }
+        for named in [r"C:\repo\.git", r"\\?\C:\repo\.git"] {
+            let found = pointed_at(from, named.as_bytes()).expect(named);
+            assert_eq!(found, Path::new(named));
+        }
+        assert_eq!(
+            pointed_at(from, b"../..").expect("a relative pointer"),
+            from.join("../..")
+        );
+    }
 }

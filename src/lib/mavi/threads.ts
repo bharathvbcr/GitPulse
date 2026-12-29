@@ -15,14 +15,31 @@ import { isEffortLevel, isPermissionMode, type EffortLevel } from "../terminal/a
 import type { MaviBackend, MaviPhase, MaviSummary, MaviTarget, ThreadState, ThreadWorkSummary, TimelineItem } from "./types";
 
 export const THREADS_STORAGE_KEY = "gitpulse.mavi.threads.v1";
-export const MAX_THREAD_RECORDS = 60;
+export const MAX_THREAD_RECORDS = 500;
+/** How many of them keep their work summary, the one long field: page storage is small. */
+const MAX_STORED_SUMMARIES = 60;
+
+const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+const EXTERNAL_SESSION_ID_RE = /^[0-9a-zA-Z._:@/-]{6,160}$/;
+
+function parseConversationId(value: unknown, backend: MaviBackend | undefined): string | null {
+  if (typeof value !== "string") return null;
+  const trimmed = value.trim();
+  if (UUID_RE.test(trimmed)) return trimmed;
+  // Other agents may name a conversation by something that is not a UUID; Claude Code conversations are always canonical UUIDs.
+  if (backend && backend !== "claude" && EXTERNAL_SESSION_ID_RE.test(trimmed)) {
+    return trimmed;
+  }
+  return null;
+}
 
 export interface ThreadRecord {
   /** Stable across resumes; the host's session id changes on each start. */
   readonly key: string;
   sessionId: string | null;
   title: string;
-  readonly target: MaviTarget;
+  /** Where it runs, as the host answered its last start. */
+  target: MaviTarget;
   mode: string;
   model: string | null;
   /** The reasoning effort it starts with; absent for the agent's own default. */
@@ -43,6 +60,8 @@ export interface ThreadRecord {
   readonly backend?: MaviBackend;
   /** The custom launcher profile an ACP thread runs; sent again on every start. */
   readonly launcherId?: string | null;
+  /** The Mac sign-in account picked for an ssh thread; sent again on every start. */
+  signinAccount?: string;
   /** The thread that delegated this one, and the host's id for that delegation. */
   readonly parentKey?: string | null;
   readonly delegationId?: string | null;
@@ -62,7 +81,7 @@ export function backendOf(record: Pick<ThreadRecord, "backend">): MaviBackend {
  */
 function parseProvider(r: Record<string, unknown>): Pick<ThreadRecord, "backend" | "launcherId"> | null {
   if (r.backend === undefined || r.backend === null || r.backend === "claude") return {};
-  if (r.backend === "codex") return { backend: "codex" };
+  if (r.backend === "codex" || r.backend === "manvi") return { backend: r.backend };
   if (r.backend === "acp") {
     return { backend: "acp", launcherId: typeof r.launcherId === "string" && r.launcherId ? r.launcherId.slice(0, 64) : null };
   }
@@ -106,7 +125,13 @@ function isTarget(value: unknown): value is MaviTarget {
   if (!value || typeof value !== "object") return false;
   const t = value as Record<string, unknown>;
   if (t.kind === "local") return typeof t.root === "string" && t.root.length > 0;
-  if (t.kind === "ssh") return typeof t.host === "string" && typeof t.dir === "string";
+  if (t.kind === "ssh") {
+    return (
+      typeof t.host === "string" &&
+      typeof t.dir === "string" &&
+      (t.runner_id === undefined || t.runner_id === null || typeof t.runner_id === "string")
+    );
+  }
   return false;
 }
 
@@ -137,13 +162,16 @@ export function readThreadRecords(storage: StorageLike | null): ThreadRecord[] {
         mode: typeof r.mode === "string" && isPermissionMode(r.mode) ? r.mode : "ask",
         model: typeof r.model === "string" ? r.model : null,
         ...(isEffortLevel(r.effort) ? { effort: r.effort } : {}),
-        conversationId: typeof r.conversationId === "string" && /^[0-9a-f-]{36}$/i.test(r.conversationId) ? r.conversationId : null,
+        conversationId: parseConversationId(r.conversationId, provider.backend),
         createdAt: typeof r.createdAt === "number" ? r.createdAt : 0,
         lastActivityAt: typeof r.lastActivityAt === "number" ? r.lastActivityAt : 0,
         seenAt: typeof r.seenAt === "number" ? r.seenAt : 0,
         movedToTerminalAt: typeof r.movedToTerminalAt === "number" ? r.movedToTerminalAt : null,
         ...(workSummary ? { workSummary } : {}),
         ...provider,
+        ...(r.target.kind === "ssh" && typeof r.signinAccount === "string" && r.signinAccount
+          ? { signinAccount: r.signinAccount.slice(0, 64) }
+          : {}),
         ...parseLinks(r),
       });
       if (out.length >= MAX_THREAD_RECORDS) break;
@@ -189,7 +217,10 @@ export function boundedRecords(records: readonly ThreadRecord[], max = MAX_THREA
 export function writeThreadRecords(storage: StorageLike | null, records: readonly ThreadRecord[]): void {
   if (!storage) return;
   try {
-    storage.setItem(THREADS_STORAGE_KEY, JSON.stringify(boundedRecords(records)));
+    const kept = boundedRecords(records).map((record, i) =>
+      i < MAX_STORED_SUMMARIES ? record : { ...record, workSummary: undefined },
+    );
+    storage.setItem(THREADS_STORAGE_KEY, JSON.stringify(kept));
   } catch {
     /* storage full or disabled: the rail still works for this run */
   }

@@ -14,6 +14,8 @@
 //! - `list_folder_files` refuses filesystem roots, refuses control/NUL characters, never
 //!   recurses through symlinks, skips `.git` directories, and bounds both file count
 //!   (`MAX_FOLDER_FILES`) and recursion depth (`MAX_FOLDER_DEPTH`).
+//! - Nothing here writes. Saving into a browsed folder is a second question with its
+//!   own grant, in [`crate::engine::folder_write`].
 //! - A folder enters the bounded in-memory [`BrowseFolderRegistry`] only when the person
 //!   answers an OS dialog for it: listing never admits by itself, because the webview
 //!   chooses the path it asks to list. `get_folder_file_blob` and

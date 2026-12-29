@@ -531,6 +531,64 @@ fn spawn_policy(
     Ok(policy)
 }
 
+/// The policy in force on this host, for what is about to run on it outside any
+/// sandbox because an agent asked.
+#[cfg(not(test))]
+pub(crate) fn host_isolation_policy() -> Result<IsolationPolicy, String> {
+    effective_isolation_policy()
+}
+
+#[cfg(test)]
+thread_local! {
+    pub(crate) static ISOLATION_CONFIG_DIR_OVERRIDE: std::cell::RefCell<Option<PathBuf>> = const { std::cell::RefCell::new(None) };
+}
+
+/// A test never reads the machine's saved policy, and never the process
+/// environment that names it: the policy comes from the directory the test set
+/// on its own thread, or is the default when it set none. So a test that
+/// installs a non-Native policy cannot be seen by a handler running in another
+/// test, and no handler here waits on the environment lock for this read. The
+/// evaluation is the one the build outside tests reaches through
+/// `effective_isolation_policy`; only where the directories come from differs.
+/// The managed enterprise directories are left out as well: they are fixed
+/// machine paths (`/etc/waylode` on Linux), so a floor an administrator
+/// installed on the machine running the tests would otherwise raise the posture
+/// under a test that expects Native.
+#[cfg(test)]
+pub(crate) fn host_isolation_policy() -> Result<IsolationPolicy, String> {
+    let dir = ISOLATION_CONFIG_DIR_OVERRIDE.with(|cell| cell.borrow().clone());
+    Ok(effective_isolation_policy_in_dirs(&[], dir.as_deref())?.policy)
+}
+
+/// Holds the policy file a test saved for its own thread. Dropping it puts the
+/// thread back to the default policy.
+#[cfg(test)]
+pub(crate) struct SavedPolicyForTest {
+    _dir: tempfile::TempDir,
+}
+
+#[cfg(test)]
+impl SavedPolicyForTest {
+    /// `text` as the saved policy, whatever it holds.
+    pub(crate) fn text(text: &str) -> Self {
+        let dir = tempfile::tempdir().expect("policy dir");
+        std::fs::write(dir.path().join("isolation-policy.json"), text).expect("write policy");
+        ISOLATION_CONFIG_DIR_OVERRIDE.with(|cell| *cell.borrow_mut() = Some(dir.path().into()));
+        Self { _dir: dir }
+    }
+
+    pub(crate) fn posture(posture: &str) -> Self {
+        Self::text(&format!(r#"{{"posture":"{posture}"}}"#))
+    }
+}
+
+#[cfg(test)]
+impl Drop for SavedPolicyForTest {
+    fn drop(&mut self) {
+        ISOLATION_CONFIG_DIR_OVERRIDE.with(|cell| *cell.borrow_mut() = None);
+    }
+}
+
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;

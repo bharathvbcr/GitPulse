@@ -9,7 +9,7 @@
 //!   and sign-in-free (`requires_sign_in: false`, `paywalled: false`, zero network).
 
 use crate::ipc_error::CommandError;
-use crate::ledger::{query_readonly_page, EventQuery};
+use crate::ledger::{query_readonly_page, EventQuery, LedgerError, LedgerEvent};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::io::{Read as _, Write as _};
@@ -441,6 +441,11 @@ pub struct SpendBreakerConfig {
     pub daily_cap_usd: Option<f64>,
     #[serde(default)]
     pub session_cap_usd: Option<f64>,
+    /// Whether a reached cap stops agents instead of only turning the
+    /// indicator red. Off until the person turns it on, a file saved before
+    /// it existed included. It does nothing while `enabled` is off.
+    #[serde(default)]
+    pub enforce: bool,
 }
 
 impl Default for SpendBreakerConfig {
@@ -449,6 +454,7 @@ impl Default for SpendBreakerConfig {
             enabled: true,
             daily_cap_usd: Some(25.0),
             session_cap_usd: Some(5.0),
+            enforce: false,
         }
     }
 }
@@ -469,28 +475,85 @@ pub fn validate_breaker_config(cfg: &SpendBreakerConfig) -> Result<(), String> {
     Ok(())
 }
 
-pub fn load_breaker_config_in_dir(config_dir: Option<&Path>) -> SpendBreakerConfig {
+/// The saved settings: `None` when nothing was ever saved, `Err` when there is
+/// a file and it does not say what the person chose. The caps are not judged.
+fn read_breaker_file(config_dir: Option<&Path>) -> Result<Option<SpendBreakerConfig>, String> {
     let Some(dir) = config_dir else {
-        return SpendBreakerConfig::default();
+        return Ok(None);
     };
     let path = dir.join(SPEND_BREAKERS_FILE);
-    let Ok(meta) = std::fs::symlink_metadata(&path) else {
-        return SpendBreakerConfig::default();
+    let meta = match std::fs::symlink_metadata(&path) {
+        Ok(meta) => meta,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(format!("{}: {e}", path.display())),
     };
     if !meta.is_file() || meta.len() > MAX_CONFIG_BYTES {
-        return SpendBreakerConfig::default();
+        return Err(format!("{} is not a settings file", path.display()));
     }
-    let Ok(bytes) = std::fs::read(&path) else {
-        return SpendBreakerConfig::default();
-    };
-    let Ok(cfg) = serde_json::from_slice::<SpendBreakerConfig>(&bytes) else {
-        return SpendBreakerConfig::default();
-    };
-    if validate_breaker_config(&cfg).is_ok() {
-        cfg
-    } else {
-        SpendBreakerConfig::default()
+    let bytes = std::fs::read(&path).map_err(|e| format!("{}: {e}", path.display()))?;
+    serde_json::from_slice(&bytes)
+        .map(Some)
+        .map_err(|e| format!("{}: {e}", path.display()))
+}
+
+pub fn load_breaker_config_in_dir(config_dir: Option<&Path>) -> SpendBreakerConfig {
+    match read_breaker_file(config_dir) {
+        Ok(Some(cfg)) if validate_breaker_config(&cfg).is_ok() => cfg,
+        _ => SpendBreakerConfig::default(),
     }
+}
+
+/// The saved caps for the settings card, and what is wrong with the file they
+/// came from. Needs no repository and no ledger, so the switch can be turned
+/// off whatever state those are in.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct SpendBreakerSettings {
+    pub config: SpendBreakerConfig,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub problem: Option<String>,
+}
+
+pub fn breaker_settings_in_dir(config_dir: Option<&Path>) -> SpendBreakerSettings {
+    match read_breaker_file(config_dir) {
+        Err(why) => SpendBreakerSettings {
+            config: SpendBreakerConfig::default(),
+            problem: Some(format!(
+                "Waylode couldn't read the saved spend limits, so no limit is applied. Saving here replaces the file. ({why})"
+            )),
+        },
+        // Shown as saved, so a bad cap can be corrected where it stands.
+        Ok(Some(config)) => {
+            let problem = validate_breaker_config(&config).err().map(|why| {
+                let effect = if config.enabled && config.enforce {
+                    "Agents are stopped until this is corrected."
+                } else {
+                    "The default caps are used until this is corrected."
+                };
+                format!("The saved spend limits are not valid: {why} {effect}")
+            });
+            SpendBreakerSettings { config, problem }
+        }
+        Ok(None) => SpendBreakerSettings {
+            config: SpendBreakerConfig::default(),
+            problem: None,
+        },
+    }
+}
+
+pub fn breaker_settings() -> SpendBreakerSettings {
+    breaker_settings_in_dir(effective_config_dir().as_deref())
+}
+
+/// The caps to hold agents to, when the person turned that on: both switches
+/// on, and at least one cap set. The caps are returned as saved, valid or not
+/// ([`judge`] refuses the ones it cannot use). `Err` when the file cannot be
+/// read, which never switches enforcement on: the person may not have it on.
+pub fn load_enforcement_in_dir(
+    config_dir: Option<&Path>,
+) -> Result<Option<SpendBreakerConfig>, String> {
+    Ok(read_breaker_file(config_dir)?.filter(|cfg| {
+        cfg.enabled && cfg.enforce && (cfg.daily_cap_usd.is_some() || cfg.session_cap_usd.is_some())
+    }))
 }
 
 pub fn save_breaker_config_in_dir(
@@ -712,6 +775,48 @@ pub fn evaluate_breakers(
     }
 }
 
+/// Hands every `session.usage` row at or after `since_ts` to `each`, oldest
+/// first. `Ok(false)` when it stopped with rows still unread.
+fn each_usage_row(
+    repo: &str,
+    since_ts: &str,
+    mut each: impl FnMut(&LedgerEvent),
+) -> Result<bool, LedgerError> {
+    let mut after_id: i64 = 0;
+    for _ in 0..MAX_LEDGER_PAGES {
+        let query = EventQuery {
+            after: after_id,
+            limit: LEDGER_PAGE_SIZE,
+            descending: false,
+            since_ts: Some(since_ts.to_string()),
+            action: Some("session.usage".to_string()),
+            ..Default::default()
+        };
+        let page = match query_readonly_page(repo, &query, MAX_LEDGER_READ_BYTES) {
+            Ok(Some(page)) => page,
+            Ok(None) => return Ok(true),
+            // A ledger file whose schema is not written yet (its first open is
+            // still creating it) records nothing: zero spend, not a failure.
+            Err(e) if e.code == "not_initialised" => return Ok(true),
+            Err(e) => return Err(e),
+        };
+        let more = page.more || page.byte_capped;
+        let mut last_id = after_id;
+        for ev in &page.events {
+            last_id = last_id.max(ev.id);
+            each(ev);
+        }
+        if !more {
+            return Ok(true);
+        }
+        if last_id <= after_id {
+            return Ok(false);
+        }
+        after_id = last_id;
+    }
+    Ok(false)
+}
+
 /// Computes local AI spend summary and circuit-breaker verdict from ingested
 /// `session.usage` ledger events. Paginates across the full period so heavy
 /// users are never silently undercounted. Runs 100% locally and free in Primary.
@@ -759,104 +864,71 @@ pub fn spend_summary_in_dir(
     let mut by_session: BTreeMap<String, SessionAccum> = BTreeMap::new();
 
     let period_since_ts = format!("{period_ym}-01T00:00:00");
-    let mut after_id: i64 = 0;
-    for _ in 0..MAX_LEDGER_PAGES {
-        let query = EventQuery {
-            after: after_id,
-            limit: LEDGER_PAGE_SIZE,
-            descending: false,
-            since_ts: Some(period_since_ts.clone()),
-            action: Some("session.usage".to_string()),
-            ..Default::default()
-        };
-        let page = match query_readonly_page(&repo_str, &query, MAX_LEDGER_READ_BYTES) {
-            Ok(Some(page)) => page,
-            Ok(None) => break,
-            // A ledger file whose schema is not written yet (its first open is
-            // still creating it) records nothing: zero spend, not a failure.
-            Err(e) if e.code == "not_initialised" => break,
-            Err(e) => {
-                return Err(CommandError::plain(format!(
-                    "Could not read ledger for spend summary: {e}"
-                )))
-            }
-        };
-        if page.events.is_empty() {
-            break;
+    each_usage_row(&repo_str, &period_since_ts, |ev| {
+        if !ev.ts_utc.starts_with(&period_ym) {
+            return;
         }
-        let mut last_id = after_id;
-        for ev in &page.events {
-            if ev.id > last_id {
-                last_id = ev.id;
-            }
-            if !ev.ts_utc.starts_with(&period_ym) {
-                continue;
-            }
-            let Some((usage, model_opt)) = parse_usage_detail(ev.detail_json.as_deref()) else {
-                continue;
-            };
-            let agent_kind = sanitize_agent_kind(ev.actor_id.as_deref().unwrap_or(&ev.actor_kind));
-            let pricing = resolve_model_pricing(&catalog, model_opt.as_deref(), &agent_kind);
-            let nano = compute_cost_nano_usd(usage, pricing);
+        let Some((usage, model_opt)) = parse_usage_detail(ev.detail_json.as_deref()) else {
+            return;
+        };
+        let agent_kind = sanitize_agent_kind(ev.actor_id.as_deref().unwrap_or(&ev.actor_kind));
+        let pricing = resolve_model_pricing(&catalog, model_opt.as_deref(), &agent_kind);
+        let nano = compute_cost_nano_usd(usage, pricing);
 
-            let is_today = ev.ts_utc.starts_with(today_prefix);
-            month_nano = month_nano.saturating_add(nano);
-            if is_today {
-                today_nano = today_nano.saturating_add(nano);
-                today_input = today_input.saturating_add(usage.input);
-                today_output = today_output.saturating_add(usage.output);
-                today_cache_read = today_cache_read.saturating_add(usage.cache_read);
-                today_cache_creation = today_cache_creation.saturating_add(usage.cache_creation);
-            }
-            total_input = total_input.saturating_add(usage.input);
-            total_output = total_output.saturating_add(usage.output);
-            total_cache_read = total_cache_read.saturating_add(usage.cache_read);
-            total_cache_creation = total_cache_creation.saturating_add(usage.cache_creation);
+        let is_today = ev.ts_utc.starts_with(today_prefix);
+        month_nano = month_nano.saturating_add(nano);
+        if is_today {
+            today_nano = today_nano.saturating_add(nano);
+            today_input = today_input.saturating_add(usage.input);
+            today_output = today_output.saturating_add(usage.output);
+            today_cache_read = today_cache_read.saturating_add(usage.cache_read);
+            today_cache_creation = today_cache_creation.saturating_add(usage.cache_creation);
+        }
+        total_input = total_input.saturating_add(usage.input);
+        total_output = total_output.saturating_add(usage.output);
+        total_cache_read = total_cache_read.saturating_add(usage.cache_read);
+        total_cache_creation = total_cache_creation.saturating_add(usage.cache_creation);
 
-            let sid = ev
-                .session_id
-                .as_deref()
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .unwrap_or("unknown")
-                .to_string();
-            let entry = by_session.entry(sid).or_default();
-            if entry.agent_kind.is_empty() {
-                entry.agent_kind = agent_kind;
-            }
-            if entry.model.is_empty() {
-                entry.model = model_opt.unwrap_or_else(|| pricing.model_id.clone());
-            }
-            entry.usage.input = entry.usage.input.saturating_add(usage.input);
-            entry.usage.output = entry.usage.output.saturating_add(usage.output);
-            entry.usage.cache_read = entry.usage.cache_read.saturating_add(usage.cache_read);
-            entry.usage.cache_creation = entry
-                .usage
-                .cache_creation
+        let sid = ev
+            .session_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("unknown")
+            .to_string();
+        let entry = by_session.entry(sid).or_default();
+        if entry.agent_kind.is_empty() {
+            entry.agent_kind = agent_kind;
+        }
+        if entry.model.is_empty() {
+            entry.model = model_opt.unwrap_or_else(|| pricing.model_id.clone());
+        }
+        entry.usage.input = entry.usage.input.saturating_add(usage.input);
+        entry.usage.output = entry.usage.output.saturating_add(usage.output);
+        entry.usage.cache_read = entry.usage.cache_read.saturating_add(usage.cache_read);
+        entry.usage.cache_creation = entry
+            .usage
+            .cache_creation
+            .saturating_add(usage.cache_creation);
+        entry.cost_nano = entry.cost_nano.saturating_add(nano);
+        if is_today {
+            entry.has_today_usage = true;
+            entry.today_cost_nano = entry.today_cost_nano.saturating_add(nano);
+        }
+        if ev.ts_utc > entry.last_activity_ts {
+            entry.last_activity_ts.clone_from(&ev.ts_utc);
+        }
+        let is_newer_turn = (&ev.ts_utc, ev.id) >= (&entry.last_turn_ts, entry.last_turn_id);
+        if is_newer_turn && !is_subagent_detail(ev.detail_json.as_deref()) {
+            entry.last_turn_ts.clone_from(&ev.ts_utc);
+            entry.last_turn_id = ev.id;
+            entry.last_turn_context_tokens = usage
+                .input
+                .saturating_add(usage.cache_read)
                 .saturating_add(usage.cache_creation);
-            entry.cost_nano = entry.cost_nano.saturating_add(nano);
-            if is_today {
-                entry.has_today_usage = true;
-                entry.today_cost_nano = entry.today_cost_nano.saturating_add(nano);
-            }
-            if ev.ts_utc > entry.last_activity_ts {
-                entry.last_activity_ts.clone_from(&ev.ts_utc);
-            }
-            let is_newer_turn = (&ev.ts_utc, ev.id) >= (&entry.last_turn_ts, entry.last_turn_id);
-            if is_newer_turn && !is_subagent_detail(ev.detail_json.as_deref()) {
-                entry.last_turn_ts.clone_from(&ev.ts_utc);
-                entry.last_turn_id = ev.id;
-                entry.last_turn_context_tokens = usage
-                    .input
-                    .saturating_add(usage.cache_read)
-                    .saturating_add(usage.cache_creation);
-            }
         }
-        if last_id <= after_id || (!page.more && !page.byte_capped) {
-            break;
-        }
-        after_id = last_id;
-    }
+    })
+    .map_err(|e| CommandError::plain(format!("Could not read ledger for spend summary: {e}")))?;
 
     let session_cap = if breakers.enabled {
         breakers.session_cap_usd
@@ -918,7 +990,7 @@ pub fn spend_summary_in_dir(
 }
 
 /// Walks ancestors of `raw` to locate the enclosing git repository or worktree root.
-fn resolve_git_root_from_path(raw: &str) -> Option<String> {
+pub(super) fn resolve_git_root_from_path(raw: &str) -> Option<String> {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
         return None;
@@ -935,87 +1007,321 @@ fn resolve_git_root_from_path(raw: &str) -> Option<String> {
     None
 }
 
-/// Fail-closed PreToolUse circuit-breaker gate.
-pub fn hook_refusal_in_dir(
-    cwd: &str,
-    session_id: &str,
-    config_dir: Option<&Path>,
-) -> Option<String> {
-    let repo_root = resolve_git_root_from_path(cwd)?;
-    let breakers = load_breaker_config_in_dir(config_dir);
-    if !breakers.enabled {
-        return None;
-    }
-    let summary = match spend_summary_in_dir(&repo_root, config_dir, None, None) {
-        Ok(summary) => summary,
-        Err(err) => {
-            return Some(format!(
-                "spend_breaker_unreadable: Could not read spend ledger while spend circuit breaker is enabled ({}). Repair the ledger or disable the solo spend circuit breaker in Settings to resume.",
-                err.message()
-            ));
-        }
-    };
-    if summary.breaker_status.daily_tripped {
-        let detail = summary
-            .breaker_status
-            .reason
-            .unwrap_or_else(|| "Daily AI spend cap reached.".to_string());
-        return Some(format!(
-            "spend_breaker_tripped: {detail} Raise or disable the solo spend circuit breaker in Settings to resume."
-        ));
-    }
-    let sid = session_id.trim();
-    if !sid.is_empty()
-        && summary
-            .breaker_status
-            .tripped_sessions
-            .iter()
-            .any(|s| s == sid)
-    {
-        return Some(format!(
-            "spend_breaker_tripped: Session {sid} reached the ${:.2} per-session AI spend circuit breaker cap.",
-            breakers.session_cap_usd.unwrap_or(0.0)
-        ));
-    }
-    None
+/// The code of a refusal because a cap was reached.
+pub const TRIPPED: &str = "spend_breaker_tripped";
+/// The code of a refusal because the spend could not be worked out.
+pub const UNREADABLE: &str = "spend_breaker_unreadable";
+
+const WAY_OUT: &str =
+    "Raise the cap or turn off \"Stop agents at these caps\" in Settings > Agents to continue.";
+
+/// Why an agent is stopped at a spend cap.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Refusal {
+    /// [`TRIPPED`] or [`UNREADABLE`].
+    pub code: &'static str,
+    pub reason: String,
 }
 
-/// Checks `cwd` first, then falls back to `file_path`.
-pub fn hook_refusal_for_target_in_dir(
-    cwd: &str,
-    file_path: &str,
-    session_id: &str,
-    config_dir: Option<&Path>,
-) -> Option<String> {
-    hook_refusal_in_dir(cwd, session_id, config_dir).or_else(|| {
-        let raw = file_path.trim();
-        if raw.is_empty() {
-            return None;
+impl Refusal {
+    fn unreadable(reason: impl Into<String>) -> Self {
+        Self {
+            code: UNREADABLE,
+            reason: reason.into(),
         }
+    }
+}
+
+impl std::fmt::Display for Refusal {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}: {}", self.code, self.reason)
+    }
+}
+
+/// What the spend caps say of work an agent is about to do.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Gate {
+    /// Nothing is enforced, nothing is spent up, or this is no repository.
+    Pass,
+    /// The caps are on and this was not held to them, and why.
+    Notice(String),
+    Refuse(Refusal),
+}
+
+/// The repository `cwd` is in, then the one `file_path` is in when it is
+/// another.
+fn roots_of(cwd: &str, file_path: &str) -> Vec<String> {
+    let mut roots: Vec<String> = resolve_git_root_from_path(cwd).into_iter().collect();
+    let raw = file_path.trim();
+    if !raw.is_empty() {
         let target = Path::new(raw);
-        let candidate = if target.is_absolute() || cwd.trim().is_empty() {
+        let file = if target.is_absolute() || cwd.trim().is_empty() {
             target.to_path_buf()
         } else {
             Path::new(cwd.trim()).join(target)
         };
-        let candidate_str = candidate.to_string_lossy();
-        hook_refusal_in_dir(&candidate_str, session_id, config_dir)
+        if let Some(root) = resolve_git_root_from_path(&file.to_string_lossy()) {
+            if !roots.contains(&root) {
+                roots.push(root);
+            }
+        }
+    }
+    roots
+}
+
+/// Holds one piece of an agent's work to the caps in `cfg`
+/// ([`load_enforcement_in_dir`]): the repository's spend today against the
+/// daily cap, and `session_id`'s own spend today against the per-session one.
+/// No session, or another one's spend, never trips the per-session cap.
+///
+/// A ledger that cannot be read refuses: the person asked for a stop, and
+/// "could not check" is not "under the cap". A repository Waylode may not read
+/// at all, because nobody trusted it, is said and let through.
+pub fn judge(
+    cfg: &SpendBreakerConfig,
+    cwd: &str,
+    file_path: &str,
+    session_id: &str,
+    config_dir: Option<&Path>,
+) -> Gate {
+    let roots = roots_of(cwd, file_path);
+    if roots.is_empty() {
+        return Gate::Pass;
+    }
+    if let Err(why) = validate_breaker_config(cfg) {
+        return Gate::Refuse(Refusal::unreadable(format!(
+            "The spend caps saved in {SPEND_BREAKERS_FILE} are not valid: {why} Correct them, or turn off \"Stop agents at these caps\", in Settings > Agents to continue."
+        )));
+    }
+    let mut notice = None;
+    for root in &roots {
+        match judge_root(cfg, root, session_id.trim(), config_dir) {
+            Gate::Pass => {}
+            Gate::Notice(why) => {
+                notice.get_or_insert(why);
+            }
+            refused @ Gate::Refuse(_) => return refused,
+        }
+    }
+    notice.map_or(Gate::Pass, Gate::Notice)
+}
+
+/// One session's and one repository's spend today, in nanodollars.
+#[derive(Default)]
+struct TodaySpend {
+    repository: u64,
+    session: u64,
+}
+
+fn judge_root(
+    cfg: &SpendBreakerConfig,
+    root: &str,
+    session_id: &str,
+    config_dir: Option<&Path>,
+) -> Gate {
+    let ledger_root = match ledger_root_of(root) {
+        Ok(ledger_root) => ledger_root,
+        Err(why) if crate::repository_trust::refused(&why) => {
+            return Gate::Notice(format!(
+                "Waylode did not check the AI spend caps for {root}, because nobody has trusted this repository in Waylode."
+            ));
+        }
+        Err(why) => {
+            return Gate::Refuse(Refusal::unreadable(format!(
+                "Waylode couldn't find the usage record of {root} ({why}), and agents stop when spend can't be checked. Turn off \"Stop agents at these caps\" in Settings > Agents to continue."
+            )));
+        }
+    };
+    let read = today_spend(&ledger_root, session_id, config_dir).or_else(|_| {
+        // Another process may be in the middle of writing it.
+        std::thread::sleep(std::time::Duration::from_millis(100));
+        today_spend(&ledger_root, session_id, config_dir)
+    });
+    let spent = match read {
+        Ok(spent) => spent,
+        Err(why) => {
+            return Gate::Refuse(Refusal::unreadable(format!(
+                "Waylode couldn't read the usage record {} ({why}), and agents stop when spend can't be checked. Turn off \"Stop agents at these caps\" in Settings > Agents to continue.",
+                crate::ledger::ledger_path(&ledger_root).display()
+            )));
+        }
+    };
+    let today = nano_to_usd(spent.repository);
+    if let Some(cap) = cfg.daily_cap_usd.filter(|cap| today >= *cap) {
+        return Gate::Refuse(Refusal {
+            code: TRIPPED,
+            reason: format!(
+                "Daily AI spend cap reached for this repository (about ${today:.2} of ${cap:.2}). {WAY_OUT}"
+            ),
+        });
+    }
+    let session = nano_to_usd(spent.session);
+    if !session_id.is_empty() {
+        if let Some(refusal) = session_refusal(cfg, session) {
+            return Gate::Refuse(refusal);
+        }
+    }
+    Gate::Pass
+}
+
+/// The refusal of a session that has spent `spent_usd`, when that reaches the
+/// per-session cap.
+pub fn session_refusal(cfg: &SpendBreakerConfig, spent_usd: f64) -> Option<Refusal> {
+    let cap = cfg.session_cap_usd.filter(|cap| spent_usd >= *cap)?;
+    Some(Refusal {
+        code: TRIPPED,
+        reason: format!(
+            "This session reached the per-session AI spend cap (about ${spent_usd:.2} of ${cap:.2}). {WAY_OUT}"
+        ),
     })
 }
 
-/// Production hook entry point reading `effective_config_dir()`.
-pub fn hook_refusal_for_target(cwd: &str, file_path: &str, session_id: &str) -> Option<String> {
-    hook_refusal_for_target_in_dir(
-        cwd,
-        file_path,
-        session_id,
-        effective_config_dir().as_deref(),
-    )
+/// The checkout whose ledger holds the usage of the repository at `root`: the
+/// primary working tree, which catch-up writes every linked worktree's
+/// sessions to. Read from the repository's own files, because a hook asks on
+/// every command; Git is asked only when those cannot say.
+fn ledger_root_of(root: &str) -> Result<String, String> {
+    let repo = crate::engine::git_cli::validate_repo_git_safe(root)
+        .map_err(CommandError::into_message)?
+        .to_string_lossy()
+        .into_owned();
+    let pair = crate::engine::worktree::admit_worktree_pair_git_safe(&repo, &repo)
+        .map_err(CommandError::into_message)?;
+    if let Some(primary) = pair
+        .registered_checkouts()
+        .and_then(|checkouts| checkouts.into_iter().next())
+    {
+        return Ok(primary.to_string_lossy().into_owned());
+    }
+    crate::ledger::bindings::repository_address_readonly(&repo)
+        .map(|address| address.anchor)
+        .map_err(|error| error.to_string())
 }
 
-/// Production hook entry point reading `effective_config_dir()`.
-pub fn hook_refusal(cwd: &str, session_id: &str) -> Option<String> {
-    hook_refusal_in_dir(cwd, session_id, effective_config_dir().as_deref())
+fn today_spend(
+    repo: &str,
+    session_id: &str,
+    config_dir: Option<&Path>,
+) -> Result<TodaySpend, String> {
+    let (today, _) = utc_today_and_period();
+    let (catalog, _) = load_pricing_catalog(config_dir);
+    let mut spent = TodaySpend::default();
+    let complete = each_usage_row(repo, &format!("{today}T00:00:00"), |ev| {
+        if !ev.ts_utc.starts_with(&today) {
+            return;
+        }
+        let Some((usage, model)) = parse_usage_detail(ev.detail_json.as_deref()) else {
+            return;
+        };
+        let agent_kind = sanitize_agent_kind(ev.actor_id.as_deref().unwrap_or(&ev.actor_kind));
+        let pricing = resolve_model_pricing(&catalog, model.as_deref(), &agent_kind);
+        let nano = compute_cost_nano_usd(usage, pricing);
+        spent.repository = spent.repository.saturating_add(nano);
+        if !session_id.is_empty() && ev.session_id.as_deref().map(str::trim) == Some(session_id) {
+            spent.session = spent.session.saturating_add(nano);
+        }
+    })
+    .map_err(|error| error.to_string())?;
+    if !complete {
+        return Err("it holds more than can be read at once".to_string());
+    }
+    Ok(spent)
+}
+
+/// [`judge`] with the caps read from `config_dir`: [`Gate::Pass`] while the
+/// person has not turned enforcement on. Settings that cannot be read are a
+/// notice, never a refusal.
+pub fn gate_in_dir(
+    cwd: &str,
+    file_path: &str,
+    session_id: &str,
+    config_dir: Option<&Path>,
+) -> Gate {
+    match load_enforcement_in_dir(config_dir) {
+        Ok(None) => Gate::Pass,
+        Ok(Some(cfg)) => judge(&cfg, cwd, file_path, session_id, config_dir),
+        Err(why) => {
+            log::warn!(target: "spend", "spend limits not applied: {why}");
+            Gate::Notice(
+                "Waylode couldn't read the spend limit settings, so no limit was applied."
+                    .to_string(),
+            )
+        }
+    }
+}
+
+/// The caps, asked by the app before it starts an agent in `repo` or gives one
+/// more work. `Ok(Some)` is a notice to show: the work goes on unchecked.
+pub fn gate_app_start(repo: &str, session_id: &str) -> Result<Option<String>, Refusal> {
+    let config_dir = effective_config_dir();
+    match gate_in_dir(repo, "", session_id, config_dir.as_deref()) {
+        Gate::Pass => Ok(None),
+        Gate::Notice(why) => {
+            log::warn!(target: "spend", "an agent was not held to the spend caps: {why}");
+            Ok(Some(why))
+        }
+        Gate::Refuse(refusal) => Err(refusal),
+    }
+}
+
+/// [`gate_app_start`] after catching up on `repo`'s transcripts, so the answer
+/// is about usage up to now. The catch-up runs only while the caps are
+/// enforced. It is bounded and shared with a pass that just finished, but can
+/// still take seconds, so a caller answering an agent on a deadline uses
+/// [`gate_app_start`].
+pub fn gate_app_start_fresh(repo: &str, session_id: &str) -> Result<Option<String>, Refusal> {
+    let config_dir = effective_config_dir();
+    if matches!(load_enforcement_in_dir(config_dir.as_deref()), Ok(Some(_))) {
+        catch_up(repo);
+    }
+    gate_app_start(repo, session_id)
+}
+
+fn catch_up(repo: &str) {
+    if let Some(root) = resolve_git_root_from_path(repo) {
+        if crate::engine::git_cli::validate_repo(&root).is_ok() {
+            let _ = crate::ingest::catch_up_coalesced(&root);
+        }
+    }
+}
+
+/// Why a turn nobody is there to send may not go to `repo` now, if it may not.
+/// Held to the caps whether or not agents are stopped at them, and refused when
+/// they are on and cannot be checked. `live_cost_usd` is what the agent itself
+/// reported. Catches up on the usage first, which can take seconds.
+pub fn unattended_refusal(repo: &str, session_id: &str, live_cost_usd: f64) -> Option<String> {
+    let config_dir = effective_config_dir();
+    let settings = breaker_settings_in_dir(config_dir.as_deref());
+    let cfg = settings.config;
+    if !cfg.enabled {
+        return None;
+    }
+    if settings.problem.is_some() {
+        return Some("The saved spend limits can't be used.".into());
+    }
+    if let Some(refusal) = session_refusal(&cfg, live_cost_usd) {
+        return Some(without_way_out(&refusal));
+    }
+    catch_up(repo);
+    match judge(&cfg, repo, "", session_id, config_dir.as_deref()) {
+        Gate::Pass => None,
+        Gate::Notice(why) => Some(why),
+        Gate::Refuse(refusal) if refusal.code == TRIPPED => Some(without_way_out(&refusal)),
+        Gate::Refuse(refusal) => {
+            log::warn!(target: "spend", "an unattended turn was not sent: {}", refusal.reason);
+            Some("What was spent today couldn't be worked out.".into())
+        }
+    }
+}
+
+/// The reason alone: [`WAY_OUT`] is about a switch that may be off.
+fn without_way_out(refusal: &Refusal) -> String {
+    let reason = refusal.reason.as_str();
+    reason
+        .strip_suffix(WAY_OUT)
+        .unwrap_or(reason)
+        .trim_end()
+        .to_owned()
 }
 
 pub fn spend_summary(repo_path: &str) -> Result<SpendSummary, CommandError> {
@@ -1032,6 +1338,157 @@ pub fn save_breaker_config(cfg: SpendBreakerConfig) -> Result<SpendBreakerConfig
 mod tests {
     use super::*;
     use crate::ledger::{append, ActorKind, Draft, Outcome};
+
+    /// The gate's refusal as a hook prints it.
+    fn hook_refusal_in_dir(cwd: &str, session: &str, dir: Option<&Path>) -> Option<String> {
+        hook_refusal_for_target_in_dir(cwd, "", session, dir)
+    }
+
+    fn hook_refusal_for_target_in_dir(
+        cwd: &str,
+        file: &str,
+        session: &str,
+        dir: Option<&Path>,
+    ) -> Option<String> {
+        match gate_in_dir(cwd, file, session, dir) {
+            Gate::Pass => None,
+            Gate::Notice(why) => panic!("not checked: {why}"),
+            Gate::Refuse(refusal) => Some(refusal.to_string()),
+        }
+    }
+
+    /// A trusted repository, and its path as the ledger spells it.
+    fn trusted_repo() -> (tempfile::TempDir, String) {
+        let repo = crate::test_support::git_repo();
+        let path = repo.path().canonicalize().unwrap();
+        (repo, path.to_string_lossy().into_owned())
+    }
+
+    /// Records $1.35 of Claude usage for `session` in `repo`.
+    fn spend_some(repo: &str, session: &str) {
+        append(Draft {
+            repo_path: repo.into(),
+            action: "session.usage".into(),
+            actor_kind: Some(ActorKind::Agent),
+            actor_id: Some("claude".into()),
+            session_id: Some(session.into()),
+            outcome: Some(Outcome::Ok),
+            detail_json: Some(
+                serde_json::json!({
+                    "model": "claude-sonnet-4-6",
+                    "usage": { "input": 200_000, "output": 50_000 }
+                })
+                .to_string(),
+            ),
+            ..Default::default()
+        })
+        .unwrap();
+    }
+
+    fn save(dir: &Path, enforce: bool, daily: Option<f64>, session: Option<f64>) {
+        let cfg = SpendBreakerConfig {
+            enabled: true,
+            daily_cap_usd: daily,
+            session_cap_usd: session,
+            enforce,
+        };
+        save_breaker_config_in_dir(dir, &cfg).unwrap();
+    }
+
+    #[test]
+    fn nothing_is_refused_until_the_person_turns_enforcement_on() {
+        let dir = tempfile::tempdir().unwrap();
+        let (_repo, repo) = trusted_repo();
+        spend_some(&repo, "s");
+        let gate = || gate_in_dir(&repo, "", "s", Some(dir.path()));
+
+        // No file, then one saved before the switch existed.
+        assert_eq!(gate(), Gate::Pass);
+        let file = dir.path().join(SPEND_BREAKERS_FILE);
+        std::fs::write(&file, r#"{"enabled":true,"daily_cap_usd":1.0}"#).unwrap();
+        assert!(!load_breaker_config_in_dir(Some(dir.path())).enforce);
+        assert_eq!(gate(), Gate::Pass);
+        assert!(!SpendBreakerConfig::default().enforce);
+
+        // The switch does nothing while the breakers themselves are off, or
+        // with no cap to reach.
+        let off = r#"{"enabled":false,"enforce":true,"daily_cap_usd":1.0}"#;
+        std::fs::write(&file, off).unwrap();
+        assert_eq!(gate(), Gate::Pass);
+        save(dir.path(), true, None, None);
+        assert_eq!(gate(), Gate::Pass);
+
+        save(dir.path(), true, Some(1.0), None);
+        assert!(matches!(gate(), Gate::Refuse(r) if r.code == TRIPPED));
+    }
+
+    #[test]
+    fn a_session_cap_stops_that_session_and_no_other() {
+        let dir = tempfile::tempdir().unwrap();
+        let (_repo, repo) = trusted_repo();
+        spend_some(&repo, "busy");
+        save(dir.path(), true, Some(50.0), Some(1.0));
+        assert!(hook_refusal_in_dir(&repo, "busy", Some(dir.path())).is_some());
+        assert_eq!(hook_refusal_in_dir(&repo, "fresh", Some(dir.path())), None);
+        assert_eq!(hook_refusal_in_dir(&repo, "", Some(dir.path())), None);
+    }
+
+    #[test]
+    fn a_linked_worktree_is_held_to_its_repositorys_spend() {
+        let dir = tempfile::tempdir().unwrap();
+        let (main, _parked, linked) = crate::test_support::repo_with_worktrees(1);
+        crate::test_support::trust_repo(main.path());
+        let main = main.path().canonicalize().unwrap();
+        spend_some(&main.to_string_lossy(), "s");
+        save(dir.path(), true, Some(1.0), None);
+        let lane = linked[0].to_string_lossy().into_owned();
+        assert!(hook_refusal_in_dir(&lane, "other", Some(dir.path())).is_some());
+    }
+
+    #[test]
+    fn settings_that_cannot_be_read_are_a_notice_and_bad_caps_a_refusal() {
+        let dir = tempfile::tempdir().unwrap();
+        let (_repo, repo) = trusted_repo();
+        let file = dir.path().join(SPEND_BREAKERS_FILE);
+        std::fs::write(&file, "{not json").unwrap();
+        assert!(matches!(
+            gate_in_dir(&repo, "", "s", Some(dir.path())),
+            Gate::Notice(why) if why.contains("no limit was applied")
+        ));
+        let shown = breaker_settings_in_dir(Some(dir.path()));
+        assert!(!shown.config.enforce);
+        assert!(shown.problem.unwrap().contains("couldn't read"));
+
+        let bad = r#"{"enabled":true,"enforce":true,"daily_cap_usd":-1.0}"#;
+        std::fs::write(&file, bad).unwrap();
+        let refusal = hook_refusal_in_dir(&repo, "s", Some(dir.path())).unwrap();
+        assert!(refusal.contains(UNREADABLE), "{refusal}");
+        let shown = breaker_settings_in_dir(Some(dir.path()));
+        assert!(shown.config.enforce);
+        assert!(shown.problem.unwrap().contains("not valid"));
+
+        std::fs::remove_file(&file).unwrap();
+        let shown = breaker_settings_in_dir(Some(dir.path()));
+        assert_eq!((shown.config, shown.problem), (Default::default(), None));
+    }
+
+    #[test]
+    fn an_untrusted_repository_is_said_and_a_plain_folder_is_not() {
+        let dir = tempfile::tempdir().unwrap();
+        save(dir.path(), true, Some(1.0), Some(1.0));
+        let repo = tempfile::tempdir().unwrap();
+        // `git_in` would trust what it creates.
+        crate::test_support::git_stdout(repo.path(), &["init", "-q"]);
+        crate::test_support::name_a_program(repo.path());
+        let path = repo.path().to_string_lossy().into_owned();
+        assert!(matches!(
+            gate_in_dir(&path, "", "s", Some(dir.path())),
+            Gate::Notice(why) if why.contains("trusted")
+        ));
+        let plain = tempfile::tempdir().unwrap();
+        let plain = plain.path().to_string_lossy().into_owned();
+        assert_eq!(gate_in_dir(&plain, "", "s", Some(dir.path())), Gate::Pass);
+    }
 
     #[test]
     fn pricing_computation_and_local_cache_override_are_accurate() {
@@ -1295,6 +1752,7 @@ mod tests {
                 enabled: true,
                 daily_cap_usd: Some(1.0),
                 session_cap_usd: Some(0.5),
+                enforce: true,
             },
         )
         .unwrap();
@@ -1561,21 +2019,25 @@ mod tests {
                 enabled: true,
                 daily_cap_usd: Some(0.0),
                 session_cap_usd: None,
+                enforce: true,
             },
             SpendBreakerConfig {
                 enabled: true,
                 daily_cap_usd: Some(-5.0),
                 session_cap_usd: None,
+                enforce: true,
             },
             SpendBreakerConfig {
                 enabled: true,
                 daily_cap_usd: Some(f64::NAN),
                 session_cap_usd: None,
+                enforce: true,
             },
             SpendBreakerConfig {
                 enabled: true,
                 daily_cap_usd: None,
                 session_cap_usd: Some(250_000.0),
+                enforce: true,
             },
         ] {
             assert!(validate_breaker_config(&bad).is_err());
@@ -1601,6 +2063,7 @@ mod tests {
                 enabled: true,
                 daily_cap_usd: Some(10.0),
                 session_cap_usd: Some(5.0),
+                enforce: true,
             },
         )
         .unwrap();
@@ -1672,6 +2135,7 @@ mod tests {
                 enabled: true,
                 daily_cap_usd: Some(5.0),
                 session_cap_usd: Some(2.0),
+                enforce: true,
             },
         )
         .unwrap();
@@ -1683,5 +2147,7 @@ mod tests {
         let refusal = hook_refusal_in_dir(&repo_str, "sess-unreadable", Some(dir.path()))
             .expect("armed spend breaker must fail closed when ledger is unreadable");
         assert!(refusal.contains("spend_breaker_unreadable"), "{refusal}");
+        assert!(refusal.contains("ledger.sqlite"), "{refusal}");
+        assert!(refusal.contains("Stop agents at these caps"), "{refusal}");
     }
 }

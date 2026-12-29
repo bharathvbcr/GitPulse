@@ -27,8 +27,12 @@ import type {
   MaviAttachmentInfo,
   MaviAttachmentKind,
   MaviHunk,
+  MaviMcpServer,
+  MaviPluginInfo,
   PlanStep,
   NoticeItem,
+  SessionRule,
+  SessionRulePreview,
   ThinkingItem,
   ThreadState,
   TimelineItem,
@@ -52,7 +56,10 @@ export function emptyThread(): ThreadState {
     cwd: null,
     agentVersion: null,
     slashCommands: [],
+    terminalSlashCommands: [],
     skills: [],
+    plugins: [],
+    mcpServers: [],
     activity: null,
     compacting: false,
     usageLimit: null,
@@ -60,6 +67,7 @@ export function emptyThread(): ThreadState {
     costUsd: 0,
     backgroundTasks: [],
     plan: [],
+    sessionRules: [],
     lineAt: null,
     turnFiles: {},
     stderr: [],
@@ -338,6 +346,12 @@ function limitNotice(limit: UsageLimit): string {
   return `${text} It resets ${at}.`;
 }
 
+/** `resets` is in Unix seconds, as the agents send it. */
+function reportLimit(state: ThreadState, type: string | null, resets: number | null): void {
+  state.usageLimit = { type, resetsAt: resets !== null && resets > 0 ? resets * 1000 : null };
+  push(state, { kind: "notice", id: `n${uid(state)}`, turn: state.turn, tone: "warn", text: limitNotice(state.usageLimit) });
+}
+
 /** The text and thinking items of one API message, in arrival order. */
 function unfinished<K extends "assistant" | "thinking">(
   state: ThreadState,
@@ -538,6 +552,42 @@ function onUser(state: ThreadState, line: Json): void {
   }
 }
 
+function parseRulePreview(raw: unknown): SessionRulePreview | null {
+  const item = obj(raw);
+  if (!item) return null;
+  const tool = str(item.tool)?.trim();
+  const kind = item.kind === "bash_prefix" || item.kind === "path_prefix" ? item.kind : null;
+  const pattern = str(item.pattern)?.trim();
+  const label = str(item.label)?.trim();
+  if (!tool || !kind || !pattern || !label) return null;
+  return { tool, kind, pattern, label };
+}
+
+function parseSessionRules(raw: unknown): SessionRule[] {
+  const out: SessionRule[] = [];
+  for (const entry of arr(raw)) {
+    const item = obj(entry);
+    if (!item) continue;
+    const id = str(item.id)?.trim();
+    const preview = parseRulePreview(item);
+    if (!id || !preview) continue;
+    out.push({ id, ...preview });
+  }
+  return out;
+}
+
+/** Drawn by the card itself, or, for the rules an agent suggests, never used by the host. */
+const READ_FIELDS = new Set(["subtype", "tool_name", "tool_use_id", "input", "permission_suggestions"]);
+
+/** What a request says beside its input, without what is empty or already its reason. */
+function besideInput(request: Json, reason: string | null): Json | null {
+  const said = Object.entries(request).filter(([key, value]) => {
+    if (READ_FIELDS.has(key) || value === null || value === "") return false;
+    return !((key === "description" || key === "decision_reason") && value === reason);
+  });
+  return said.length ? Object.fromEntries(said) : null;
+}
+
 function onControlRequest(state: ThreadState, line: Json): void {
   const request = obj(line.request);
   const requestId = str(line.request_id);
@@ -569,13 +619,18 @@ function onControlRequest(state: ThreadState, line: Json): void {
     // The request's own values win: they are what an Allow approves.
     tool.input = { ...tool.input, ...input };
   }
+  const rulePreview = !hidden && tool.name !== "AskUserQuestion" ? parseRulePreview(line.mavi_rule_preview) : null;
+  const reason = str(request.description) ?? str(request.decision_reason);
+  const beside = besideInput(request, reason);
   tool.approval = {
     requestId,
     ...(ask === null ? {} : { ask }),
     ...(awaitsCall ? { awaitsCall } : {}),
     state: "open",
-    reason: str(request.description) ?? str(request.decision_reason),
+    reason,
+    ...(beside ? { beside } : {}),
     ...(hidden ? { hiddenBytes: num(sent.bytes) ?? 0 } : {}),
+    ...(rulePreview ? { rulePreview } : {}),
   };
 }
 
@@ -631,6 +686,58 @@ function onResult(state: ThreadState, line: Json, s: Scratch): void {
   push(state, end);
 }
 
+function parsePlugins(raw: unknown): MaviPluginInfo[] {
+  if (!Array.isArray(raw)) return [];
+  const out: MaviPluginInfo[] = [];
+  for (const item of raw) {
+    const entry = obj(item);
+    const name = entry ? str(entry.name) : null;
+    if (!name) continue;
+    out.push({
+      name,
+      source: str(entry!.source),
+      version: str(entry!.version),
+    });
+  }
+  return out;
+}
+
+function parseMcpServers(raw: unknown): MaviMcpServer[] {
+  if (!Array.isArray(raw)) return [];
+  const out: MaviMcpServer[] = [];
+  for (const item of raw) {
+    const entry = obj(item);
+    const name = entry ? str(entry.name) : null;
+    const status = entry ? str(entry.status) : null;
+    // The list is keyed by name, so a name the agent gave twice is shown once.
+    if (!name || !status || out.some((server) => server.name === name)) continue;
+    const source = str(entry!.source);
+    const error = str(entry!.error);
+    out.push({ name, status, ...(source ? { source } : {}), ...(error ? { error } : {}) });
+  }
+  return out;
+}
+
+function applyExtensibilityCatalog(state: ThreadState, line: Json): void {
+  if (Array.isArray(line.slash_commands)) {
+    state.slashCommands = line.slash_commands.filter((name): name is string => typeof name === "string");
+  }
+  if (Array.isArray(line.terminal_slash_commands)) {
+    state.terminalSlashCommands = line.terminal_slash_commands.filter(
+      (name): name is string => typeof name === "string",
+    );
+  }
+  if (Array.isArray(line.skills)) {
+    state.skills = line.skills.filter((name): name is string => typeof name === "string");
+  }
+  if (Array.isArray(line.plugins)) {
+    state.plugins = parsePlugins(line.plugins);
+  }
+  if (Array.isArray(line.mcp_servers)) {
+    state.mcpServers = parseMcpServers(line.mcp_servers);
+  }
+}
+
 function onSystem(state: ThreadState, line: Json, s: Scratch): void {
   switch (line.subtype) {
     case "init":
@@ -639,8 +746,7 @@ function onSystem(state: ThreadState, line: Json, s: Scratch): void {
       state.permissionMode = str(line.permissionMode) ?? state.permissionMode;
       state.cwd = str(line.cwd) ?? state.cwd;
       state.agentVersion = str(line.claude_code_version) ?? state.agentVersion;
-      if (Array.isArray(line.slash_commands)) state.slashCommands = line.slash_commands.filter((name) => typeof name === "string");
-      if (Array.isArray(line.skills)) state.skills = line.skills.filter((name) => typeof name === "string");
+      applyExtensibilityCatalog(state, line);
       break;
     case "status":
       // `status` also reports a mode change (null) and each request
@@ -793,6 +899,10 @@ function onMavi(state: ThreadState, line: Json): void {
         push(state, { kind: "notice", id: `auto:${turn}:${uid(state)}`, turn, tone: "info", text: "A background task reported back, and the agent continued." });
         break;
       }
+      if (line.origin === "auto_resume") {
+        push(state, { kind: "notice", id: `resume:${turn}:${uid(state)}`, turn, tone: "info", text: "The usage limit reset, and Waylode asked the agent to continue." });
+        break;
+      }
       const attachments = parseUserAttachments(line.attachments);
       push(state, {
         kind: "user",
@@ -810,12 +920,39 @@ function onMavi(state: ThreadState, line: Json): void {
     case "mavi_answered": {
       const requestId = str(line.request_id);
       const ask = num(line.ask);
+      const allowed = line.decision === "allow" || line.decision === "allow_session";
+      const source =
+        line.source === "session_rule" || line.source === "allow_session" || line.source === "manual"
+          ? line.source
+          : undefined;
+      const ruleId = str(line.rule_id) ?? undefined;
+      const ruleLabel = str(line.rule_label) ?? undefined;
       for (const item of state.items) {
         // The answer to an earlier request can arrive after the next one.
         if (item.kind === "tool" && item.approval?.requestId === requestId && (ask === null || item.approval.ask === ask)) {
-          item.approval.state = line.decision === "allow" ? "allowed" : "denied";
+          item.approval.state = allowed ? "allowed" : "denied";
+          if (source) item.approval.source = source;
+          if (ruleId) item.approval.ruleId = ruleId;
+          if (ruleLabel) item.approval.ruleLabel = ruleLabel;
         }
       }
+      if (source === "session_rule") {
+        push(state, {
+          kind: "notice",
+          id: `rule:${uid(state)}`,
+          turn: state.turn,
+          tone: "info",
+          text: ruleLabel
+            ? `Auto-allowed by session rule (${ruleLabel}).`
+            : ruleId
+              ? `Auto-allowed by session rule (${ruleId}).`
+              : "Auto-allowed by session rule.",
+        });
+      }
+      break;
+    }
+    case "mavi_rules": {
+      state.sessionRules = parseSessionRules(line.rules);
       break;
     }
     case "mavi_policy": {
@@ -859,6 +996,10 @@ function onMavi(state: ThreadState, line: Json): void {
         tone: "info",
         text: model ? `Model changed to ${model}.` : "Model changed to the agent's default.",
       });
+      break;
+    }
+    case "mavi_mcp_update": {
+      applyExtensibilityCatalog(state, line);
       break;
     }
     case "mavi_interrupt":
@@ -920,6 +1061,7 @@ function onMavi(state: ThreadState, line: Json): void {
     }
     case "mavi_exit": {
       state.ended = str(line.exit) ?? "ended";
+      state.sessionRules = [];
       settleLost(state);
       const s = scratchOf(state);
       if (s.drop) showDrop(state, s.drop, "warn", "Connection to the host lost.");
@@ -980,12 +1122,22 @@ function onMavi(state: ThreadState, line: Json): void {
     }
     case "mavi_history_end":
       if ((num(line.turns) ?? 0) > 0) {
-        push(state, { kind: "notice", id: `history-end:${uid(state)}`, turn: state.turn, tone: "info", text: "Continues in Mavi from here." });
+        push(state, { kind: "notice", id: `history-end:${uid(state)}`, turn: state.turn, tone: "info", text: "Continues in Manvi from here." });
       }
       break;
     case "mavi_notice": {
       const text = str(line.text);
       if (text) push(state, { kind: "notice", id: `n${uid(state)}`, turn: state.turn, tone: "warn", text });
+      break;
+    }
+    // What the Codex bridge makes of the limit its agent reported.
+    case "mavi_usage_limit":
+      reportLimit(state, null, num(line.resets_at));
+      break;
+    case "mavi_guardrail_refusal": {
+      const text = str(line.reason)?.trim();
+      const tone = line.advisory === true ? "warn" : "error";
+      if (text) push(state, { kind: "notice", id: `n${uid(state)}`, turn: state.turn, tone, text });
       break;
     }
     case "mavi_truncated":
@@ -1045,12 +1197,7 @@ export function applyLine(state: ThreadState, line: string, seq = 0, at: number 
       const info = obj(json.rate_limit_info);
       const status = str(info?.status);
       if (status === "allowed" || status === "allowed_warning") state.usageLimit = null;
-      else if (status) {
-        // Claude Code sends `resetsAt` in Unix seconds.
-        const resets = num(info?.resetsAt);
-        state.usageLimit = { type: str(info?.rateLimitType), resetsAt: resets !== null && resets > 0 ? resets * 1000 : null };
-        push(state, { kind: "notice", id: `n${uid(state)}`, turn: state.turn, tone: "warn", text: limitNotice(state.usageLimit) });
-      }
+      else if (status) reportLimit(state, str(info?.rateLimitType), num(info?.resetsAt));
       return;
     }
     default:

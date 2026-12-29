@@ -31,7 +31,7 @@
  */
 
 import { writable, type Readable } from "svelte/store";
-import hiddenCodepoints from "../../../scripts/fixtures/hidden-codepoints.json";
+import { codePointRanges } from "../text/codePointRanges";
 import { MAX_TERMINAL_SESSIONS } from "./sessionLimit";
 
 /** The renderer event the native notifier announces attention on. */
@@ -279,12 +279,8 @@ const CANONICAL_UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f
  * which Rust's `alerts::text` reads too, rather than from the running engine's
  * `\p{…}` classes, so both sides are pinned to one Unicode version.
  */
-function rangeClass(ranges: ReadonlyArray<readonly [number, number]>): string {
-  const at = (cp: number) => `\\u{${cp.toString(16)}}`;
-  return `[${ranges.map(([lo, hi]) => (lo === hi ? at(lo) : `${at(lo)}-${at(hi)}`)).join("")}]`;
-}
-const HIDDEN = new RegExp(rangeClass(hiddenCodepoints.drop as Array<[number, number]>), "gu");
-const SEPARATORS = new RegExp(`${rangeClass(hiddenCodepoints.space as Array<[number, number]>)}+`, "gu");
+const HIDDEN = new RegExp(`[${codePointRanges("drop")}]`, "gu");
+const SEPARATORS = new RegExp(`[${codePointRanges("space")}]+`, "gu");
 
 /**
  * Cleans and bounds text that came from a program: hidden characters dropped,

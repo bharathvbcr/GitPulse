@@ -104,6 +104,8 @@ pub const EXTEND_TRUST_CONTROL: &str = "Extend trust to every worktree";
 /// make, not a decision to take.
 pub const SHARED_DIRECTORY: &str = "REPOSITORY_DIRECTORY_IS_SHARED";
 const MAX_METADATA: u64 = 16 * 1024;
+/// How much of a `HEAD` Git reads to tell whether a directory is a repository.
+const HEAD_READ_BY_GIT: u64 = 255;
 const MAX_RECORD: u64 = 128 * 1024;
 const MAX_SESSION_GRANTS: usize = 4096;
 /// How many directory entries one migration pass examines. The rest are left
@@ -440,6 +442,26 @@ fn directory(path: &Path) -> Result<DirectoryIdentity, CommandError> {
 /// Reads a regular file of at most `limit` bytes, refusing a larger one rather
 /// than returning a prefix, and refusing anything that is not a regular file.
 pub(crate) fn bounded_text(path: &Path, limit: u64) -> Result<String, CommandError> {
+    String::from_utf8(bounded_bytes(path, limit)?)
+        .map_err(|e| format!("Cannot read {}: {e}", path.display()).into())
+}
+
+/// [`bounded_text`] for a file that need not be UTF-8, such as a `HEAD` that
+/// names a branch.
+fn bounded_bytes(path: &Path, limit: u64) -> Result<Vec<u8>, CommandError> {
+    let mut bytes = Vec::new();
+    open_regular(path)?
+        .take(limit + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|e| format!("Cannot read {}: {e}", path.display()))?;
+    if bytes.len() as u64 > limit {
+        return Err(format!("File exceeds {limit} bytes: {}", path.display()).into());
+    }
+    Ok(bytes)
+}
+
+/// Opens a regular file for reading, and refuses anything else.
+fn open_regular(path: &Path) -> Result<File, CommandError> {
     let mut options = OpenOptions::new();
     options.read(true);
     #[cfg(unix)]
@@ -454,20 +476,52 @@ pub(crate) fn bounded_text(path: &Path, limit: u64) -> Result<String, CommandErr
     if !file.metadata().map_err(|e| e.to_string())?.is_file() {
         return Err(format!("Expected a regular file: {}", path.display()).into());
     }
-    let mut text = String::new();
-    file.take(limit + 1)
-        .read_to_string(&mut text)
-        .map_err(|e| format!("Cannot read {}: {e}", path.display()))?;
-    if text.len() as u64 > limit {
-        return Err(format!("File exceeds {limit} bytes: {}", path.display()).into());
+    Ok(file)
+}
+
+/// Whether `raw`, read as a Windows path, names a network share or a device: any two
+/// separators at the start, in either spelling, and the system's own `\??\`. The one
+/// exception is `\\?\C:\`, spelled exactly so, which is how Windows itself names a folder
+/// on a drive; with slashes in it, Windows would still resolve `..` across the drive.
+///
+/// Decided on the text alone, because opening such a path is already a connection.
+fn names_share_or_device(raw: &str) -> bool {
+    if let Some(rest) = raw.strip_prefix(r"\\?\") {
+        return !matches!(rest.as_bytes(), [drive, b':', b'\\', ..] if drive.is_ascii_alphabetic());
     }
-    Ok(text)
+    matches!(
+        raw.as_bytes(),
+        [b'\\' | b'/', b'\\' | b'/', ..] | [b'\\' | b'/', b'?', b'?', ..]
+    )
+}
+
+/// Whether a path read from one of Git's pointer files (`.git`, `commondir`, `gitdir`)
+/// may be opened, for a reader that can run before anybody trusted the repository. On
+/// Windows one that [`names_share_or_device`] may not. Elsewhere every path may: two
+/// slashes are one there, and a backslash is part of a name.
+pub(crate) fn pointer_may_be_opened(raw: &str) -> bool {
+    !(cfg!(windows) && names_share_or_device(raw))
 }
 
 fn metadata_target(base: &Path, raw: &str) -> Result<PathBuf, CommandError> {
+    metadata_target_on(base, raw, cfg!(windows))
+}
+
+/// [`metadata_target`], with the platform whose paths `raw` is written in stated.
+fn metadata_target_on(base: &Path, raw: &str, windows: bool) -> Result<PathBuf, CommandError> {
     let raw = raw.trim_end_matches(['\r', '\n']);
     if raw.is_empty() || raw.chars().any(char::is_control) {
         return Err("Invalid Git directory pointer".into());
+    }
+    if windows && names_share_or_device(raw) {
+        return Err(
+            "The Git directory pointer names a network share or a device, and Waylode does not \
+             follow it. For a linked worktree, run `git worktree repair --relative-paths` in the \
+             main checkout (Git 2.48 or newer; an older Git can then no longer open the \
+             repository). Where no relative path leads from one to the other, the pointer has \
+             to name a drive letter."
+                .into(),
+        );
     }
     let path = Path::new(raw);
     Ok(if path.is_absolute() {
@@ -482,7 +536,68 @@ fn metadata_target(base: &Path, raw: &str) -> Result<PathBuf, CommandError> {
 /// A worktree and its repository name each other, and both have to do so already: making
 /// them agree, as `git worktree repair` does, would let a directory join an approved
 /// repository by asking to.
+///
+/// Only a repository Git itself would open has one ([`git_opens`]): what is judged
+/// here has to be what Git then works with.
 fn identity(repo_path: &str) -> Result<Identity, CommandError> {
+    let current = located(repo_path)?;
+    if !git_opens(&current) {
+        return Err(
+            "Incomplete Git repository metadata: Git needs a valid HEAD, and the objects and \
+             refs directories"
+                .into(),
+        );
+    }
+    Ok(current)
+}
+
+/// Whether Git takes these directories for a repository, by the rules of its own
+/// `is_git_directory`: a valid `HEAD` in the Git directory, and `objects` and `refs`
+/// in the common one, both directories that can be entered. Git passes over a
+/// directory that fails them and goes on looking in the folders above.
+///
+/// Not [`crate::engine::git_cli::is_git_directory`]: that one decides which folders
+/// the editor must leave alone, so it takes a damaged `HEAD` for one too.
+fn git_opens(current: &Identity) -> bool {
+    // The `.` makes the system enter the directory, which a mode can forbid.
+    let entered = |name: &str| {
+        fs::metadata(current.common_dir.path.join(name).join(".")).is_ok_and(|meta| meta.is_dir())
+    };
+    head_is_valid(&current.git_dir.path.join("HEAD")) && entered("objects") && entered("refs")
+}
+
+/// Whether Git accepts the `HEAD` at `path`: a file with `ref:` and a name in `refs/`,
+/// or with an object id, or a symbolic link into `refs/`. Whether that ref exists does
+/// not matter: a new repository has none.
+///
+/// Of a file only its beginning counts, as for Git: a name that starts further on is
+/// none, and what follows a good beginning does not matter.
+fn head_is_valid(path: &Path) -> bool {
+    if let Ok(target) = fs::read_link(path) {
+        return target.as_os_str().as_encoded_bytes().starts_with(b"refs/");
+    }
+    let Ok(file) = open_regular(path) else {
+        return false;
+    };
+    let mut head = Vec::new();
+    if file.take(HEAD_READ_BY_GIT).read_to_end(&mut head).is_err() {
+        return false;
+    }
+    if let Some(name) = head.strip_prefix(b"ref:") {
+        let blank = |byte: &u8| matches!(byte, b' ' | b'\t' | b'\r' | b'\n');
+        let start = name.iter().take_while(|byte| blank(byte)).count();
+        return name[start..].starts_with(b"refs/");
+    }
+    // SHA-1's length; a SHA-256 id starts with as many.
+    head.get(..40)
+        .is_some_and(|id| id.iter().all(u8::is_ascii_hexdigit))
+}
+
+/// [`identity`] by where the files are alone, for a caller that must also find a
+/// repository Git no longer opens: taking an approval back, and telling whether a
+/// contained session ran in a checkout. What the directories hold is not looked at:
+/// whether Git would open them is [`git_opens`]'s question.
+fn located(repo_path: &str) -> Result<Identity, CommandError> {
     let checkout = directory(&crate::engine::git_cli::validate_repo_path(repo_path)?)?;
     let dotgit = checkout.path.join(".git");
     let git_path = if dotgit.is_dir() {
@@ -501,6 +616,8 @@ fn identity(repo_path: &str) -> Result<Identity, CommandError> {
             .into());
         }
         target
+    } else if dotgit.exists() {
+        return Err("Invalid .git entry: neither a file nor a directory".into());
     } else {
         checkout.path.clone()
     };
@@ -514,9 +631,6 @@ fn identity(repo_path: &str) -> Result<Identity, CommandError> {
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => git_dir.clone(),
         Err(error) => return Err(format!("Cannot inspect common Git directory: {error}").into()),
     };
-    if !git_dir.path.join("HEAD").is_file() || !common_dir.path.join("objects").is_dir() {
-        return Err("Incomplete Git repository metadata".into());
-    }
     Ok(Identity {
         version: 1,
         checkout,
@@ -2665,7 +2779,7 @@ fn revoke_at(root: &Path, repo_path: &str) -> Result<(), CommandError> {
     // A checkout that has already been removed cannot name its family any
     // more; revoking then falls back to the path itself, which is all that is
     // left to identify.
-    let resolved = identity(repo_path).ok();
+    let resolved = located(repo_path).ok();
     let repository = resolved.as_ref().map(|id| id.common_dir.path.clone());
     // "Revoked" means "ask me", not "ask me unless a rule would admit it". The
     // record goes down first, before anything is removed, so a revoke that
@@ -2834,7 +2948,7 @@ pub(crate) fn check_command(cmd: &mut std::process::Command) -> Result<AdmittedC
 fn pin_and_admit(
     cwd: &Path,
     program: Option<&std::ffi::OsStr>,
-) -> Result<(crate::fs_entry::PinnedDir, Option<TrustScope>), CommandError> {
+) -> Result<(crate::fs_entry::PinnedDir, Option<(Identity, TrustScope)>), CommandError> {
     use std::os::unix::fs::MetadataExt;
     // Canonicalize first. A canonical path holds no symlink by construction,
     // so the no-follow walk below accepts every legitimate location — macOS
@@ -2882,8 +2996,7 @@ fn pin_and_admit(
             );
         }
     }
-    let scope = approved.map(|(_, scope)| scope);
-    Ok((pinned, scope))
+    Ok((pinned, approved))
 }
 
 /// The programs inert admission covers: Git, and nothing else.
@@ -2982,12 +3095,19 @@ fn admit_directory(
 ) -> Result<AdmittedCwd, CommandError> {
     use std::os::fd::AsRawFd;
     use std::os::unix::process::CommandExt;
-    let (pinned, scope) = pin_and_admit(cwd, Some(cmd.get_program()))?;
-    if scope == Some(TrustScope::Inert) {
+    let (pinned, admitted) = pin_and_admit(cwd, Some(cmd.get_program()))?;
+    if let Some((judged, TrustScope::Inert)) = &admitted {
         // Defense in depth: an inert-admitted process has no explicit user
         // approval, so prevent Git from initiating lazy network fetches even if
         // a promisor configuration were missed during static inspection.
         cmd.env("GIT_NO_LAZY_FETCH", "1");
+        // Nobody approved anything here, so Git gets the repository that was judged or
+        // none: it may not look for one above it. Not `GIT_DIR`, which would also
+        // switch off Git's own check of who owns the repository, hold for a `-C` to
+        // another checkout, and make the folder it starts in the working tree.
+        if let Some(above) = inert::ceiling(&judged.checkout.path).map_err(|why| why.0)? {
+            cmd.env("GIT_CEILING_DIRECTORIES", above);
+        }
     }
     if pinned.exclusive {
         // Nobody outside this user can rename a component of this path, so the
@@ -3202,6 +3322,219 @@ mod tests {
             .unwrap();
         assert!(status.success());
         dir
+    }
+
+    #[test]
+    fn a_repository_is_identified_only_when_git_would_open_it() {
+        let repo = fixture();
+        let path = repo.path().to_str().unwrap();
+        let git_dir = repo.path().join(".git");
+        // Git reads the first 255 bytes of a HEAD: 246 blanks leave `refs/` just inside.
+        let padded =
+            |blanks: usize| format!("ref:{}refs/heads/main\n", " ".repeat(blanks)).into_bytes();
+        let (inside, outside, far_outside) = (padded(246), padded(247), padded(300));
+        let long_name = format!("ref: refs/heads/{}\n", "a".repeat(400)).into_bytes();
+        let long_file = format!("ref: refs/heads/main\n{}", "x".repeat(20_000)).into_bytes();
+        let long_after_id = format!("{}{}", "1".repeat(40), "z".repeat(300)).into_bytes();
+        let heads: [(&[u8], bool); 19] = [
+            (&inside, true),
+            (&outside, false),
+            (&far_outside, false),
+            (&long_name, true),
+            (&long_file, true),
+            (&long_after_id, true),
+            // One digit short of a SHA-256 id: Git asks for 40 digits in either format.
+            (
+                b"0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcde\n",
+                true,
+            ),
+            (b"0123456789abcdef0123456789abcdef0123456z\n", false),
+            (b"ref: refs/heads/main\n", true),
+            (b"ref:refs/heads/main", true),
+            (b"ref: \t refs/heads/main\n", true),
+            (b"ref: refs/heads/caf\xe9\n", true),
+            (b"0123456789abcdef0123456789abcdef01234567\n", true),
+            (
+                b"0123456789ABCDEF0123456789abcdef0123456789abcdef0123456789abcdef\n",
+                true,
+            ),
+            (b"", false),
+            (b"0123456789abcdef0123456789abcdef0123456\n", false),
+            (b"ref: heads/main\n", false),
+            (b"refs/heads/main\n", false),
+            (b" ref: refs/heads/main\n", false),
+        ];
+        for (head, opens) in heads {
+            fs::write(git_dir.join("HEAD"), head).unwrap();
+            assert_eq!(
+                identity(path).is_ok(),
+                opens,
+                "{:?}",
+                String::from_utf8_lossy(head)
+            );
+        }
+        fs::write(git_dir.join("HEAD"), "ref: refs/heads/main\n").unwrap();
+        for part in ["HEAD", "objects", "refs"] {
+            fs::rename(git_dir.join(part), git_dir.join("away")).unwrap();
+            assert!(identity(path).is_err(), "without {part}");
+            fs::rename(git_dir.join("away"), git_dir.join(part)).unwrap();
+            identity(path).unwrap();
+        }
+    }
+
+    /// What counts is where the link itself points, at whatever length, and not whether
+    /// that branch exists.
+    #[cfg(unix)]
+    #[test]
+    fn a_head_that_is_a_link_is_judged_by_where_it_points() {
+        let dir = tempfile::tempdir().unwrap();
+        let head = dir.path().join("HEAD");
+        fs::write(dir.path().join("other"), "ref: refs/heads/main\n").unwrap();
+        let long = format!("refs/{}", "a/".repeat(300));
+        let inside = dir.path().join("refs/heads/main");
+        for (target, opens) in [
+            ("refs/heads/main", true),
+            ("refs/", true),
+            (long.as_str(), true),
+            ("refs", false),
+            ("./refs/heads/main", false),
+            ("heads/main", false),
+            ("other", false),
+            (inside.to_str().unwrap(), false),
+        ] {
+            std::os::unix::fs::symlink(target, &head).unwrap();
+            assert_eq!(head_is_valid(&head), opens, "{target}");
+            fs::remove_file(&head).unwrap();
+        }
+    }
+
+    /// Git before 3.0 can keep `HEAD` as a link, and packing the branches removes the
+    /// file it leads to.
+    #[cfg(unix)]
+    #[test]
+    fn a_head_that_is_a_link_still_opens_once_its_branch_is_packed() {
+        let repo = fixture();
+        let path = repo.path().to_str().unwrap();
+        let git_dir = repo.path().join(".git");
+        git_in(repo.path(), &["commit", "-q", "--allow-empty", "-m", "x"]);
+        let head = git_dir.join("HEAD");
+        let text = fs::read_to_string(&head).unwrap();
+        let branch = text.trim().strip_prefix("ref: ").unwrap();
+        fs::remove_file(&head).unwrap();
+        std::os::unix::fs::symlink(branch, &head).unwrap();
+        identity(path).unwrap();
+        git_in(repo.path(), &["pack-refs", "--all"]);
+        assert!(!head.exists(), "the link leads to nothing now");
+        git_in(repo.path(), &["rev-parse", "--verify", "HEAD"]);
+        identity(path).unwrap();
+
+        // One that leads somewhere else is not a HEAD to Git.
+        fs::remove_file(&head).unwrap();
+        std::os::unix::fs::symlink("heads/main", &head).unwrap();
+        let error = identity(path).unwrap_err();
+        assert!(error.message().contains("valid HEAD"), "{error:?}");
+    }
+
+    /// No file is involved, so what is refused here was never opened.
+    #[test]
+    fn a_windows_pointer_to_a_share_or_a_device_is_refused_by_its_text() {
+        let base = Path::new("base");
+        for raw in [
+            r"\\server\share\repo\.git",
+            "//server/share/repo/.git\n",
+            r"\/server\share",
+            r"/\server/share",
+            r"\\\server\share",
+            r"\\server@SSL\share",
+            r"\\",
+            r"\\?\UNC\server\share",
+            r"\\?\unc\server\share",
+            "//?/UNC/server/share",
+            "//?/C:/repo/.git",
+            r"\\?\C:/repo",
+            r"\\?\C:",
+            r"\\?\Volume{0123}\repo",
+            r"\\.\C:\repo",
+            r"\\.\pipe\name",
+            "//./pipe/name",
+            r"\??\UNC\server\share",
+            "/??/C:/repo",
+        ] {
+            assert!(names_share_or_device(raw), "{raw:?}");
+            let error = metadata_target_on(base, raw, true).expect_err(raw);
+            for part in [
+                "network share",
+                "`git worktree repair --relative-paths`",
+                "Git 2.48",
+                "an older Git can then no longer open",
+                "drive letter",
+            ] {
+                assert!(error.message().contains(part), "{part} missing: {error:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_pointer_to_a_folder_on_this_computer_is_followed() {
+        let base = Path::new("base");
+        for raw in [
+            r"C:\repo\.git\worktrees\lane",
+            "C:/repo/.git/worktrees/lane\n",
+            r"\\?\C:\repo\.git",
+            "../repo/.git/worktrees/lane",
+            r"..\repo\.git\modules\sub",
+            ".",
+            r"\repo\.git",
+            "/repo/.git",
+            "C://repo//.git",
+            "?",
+        ] {
+            assert!(!names_share_or_device(raw), "{raw:?}");
+            metadata_target_on(base, raw, true).expect(raw);
+        }
+        // Elsewhere two slashes are one, and a backslash is part of a name.
+        for raw in ["//repo/.git", r"\\server\share", r"\\?\UNC\a\b", "/??/x"] {
+            metadata_target_on(base, raw, false).expect(raw);
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn two_slashes_and_backslashes_in_a_pointer_are_ordinary_off_windows() {
+        let parent = tempfile::tempdir().unwrap();
+        let parent = parent.path().canonicalize().unwrap();
+        let held = PathBuf::from(format!(r"{}/\\server\share", parent.display()));
+        let checkout = parent.join("checkout");
+        let made = std::process::Command::new("git")
+            .args(["init", "-q", "--separate-git-dir"])
+            .args([&held, &checkout])
+            .status_locked()
+            .unwrap();
+        assert!(made.success());
+        for raw in [
+            format!("/{}", held.display()),
+            r"../\\server\share".to_string(),
+        ] {
+            fs::write(checkout.join(".git"), format!("gitdir: {raw}\n")).unwrap();
+            let found = identity(checkout.to_str().unwrap()).unwrap();
+            assert_eq!(found.git_dir.path, held, "{raw}");
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_checkout_whose_files_name_a_share_is_refused_for_that() {
+        let share = r"\\waylode.invalid\share\repo";
+        let repo = fixture();
+        let path = repo.path().to_str().unwrap();
+        fs::write(repo.path().join(".git/commondir"), format!("{share}\n")).unwrap();
+        let error = inspect(path).unwrap_err();
+        assert!(error.message().contains("network share"), "{error:?}");
+
+        let named = tempfile::tempdir().unwrap();
+        fs::write(named.path().join(".git"), format!("gitdir: {share}\n")).unwrap();
+        let error = inspect(named.path().to_str().unwrap()).unwrap_err();
+        assert!(error.message().contains("network share"), "{error:?}");
     }
 
     /// The desktop's grant command is plain IPC, so the approval has to be

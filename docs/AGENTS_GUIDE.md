@@ -23,8 +23,8 @@ direct registration, not both. The first beta (`v0.2.0-beta.1`) installed as `Gi
 The MCP server gives an agent the same facts the UI shows you: `waylode_insights` for worktrees, live
 sessions, collisions, ledger and code-graph health, plus `waylode_sessions`, `waylode_collision_risk`,
 `waylode_change_context`, the task-board tools, the `devmap_*` code-graph tools (*Whale Sonic*) and the worktree
-coordination tools (legacy `gitpulse_*` tool aliases also resolve, and `WAYLODE_MCP_EXPOSE_LEGACY=1` advertises them). The server exposes 110 tools (97 `waylode_*` + 13 `devmap_*`, including PR and merge-queue tools such as `waylode_pr_list`, `waylode_pr_triage`, `waylode_pr_order`, `waylode_pr_merge`, `waylode_merge_queue_plan`, and `waylode_worktree_merge_batch`, plus `waylode_host_load` and `waylode_checkpoint_restore`), 4 prompts (`waylode_preflight`, `waylode_collision_triage`, `waylode_handoff`, `waylode_session_brief`) and 17 resources (15 facets, a manifest and a health document). Five facets are for coordinating with other agents: `waylode://peers{+repo_path}`, `threads`, `handoffs`, `radar` and `blast`. Five of the tools, `waylode_thread_*`, are listed only once delegation by agents is turned on, which is off by default. The Git-backed read tools work in any MCP client for repositories a person has approved, that sit inside a trusted folder, or that are *inert* (their own Git setup names no program to run; the task board, reads included, and the agent-to-agent reads still need an approval, see [Security](SECURITY.md); beta.1 answers only repositories you trusted in the desktop app); the MCP server never grants trust. The MCP binary ships inside the app, with no separate download. The plugin also ships 12 skills (a2a, collisions, commit-and-merge, insights, load, merge-prs, merge-train, parallel-tasks, tasks, terminal, worktrees, wrap-up) for Claude Code and Codex; Antigravity's plugin carries MCP, skills and hooks, but registers no `PreToolUse` hook (Antigravity supports one, but Antigravity IDE 2.32.1 denied every call a hook did not explicitly allow, per Waylode's plugin notes). The hooks are what enforce the guards, so a
-missing `waylode-hook` leaves them off while sessions look normal. Only Claude Code sessions run the `PreToolUse` guards at all. For Claude Code, the plugin also registers `WorktreeCreate` and `WorktreeRemove` hooks (beta.1 and `main`; Claude Code only), which give `claude --worktree` worktrees copy-on-write caches, `.worktreeinclude` and a seeded DevMap store, and a load-gate hook that refuses heavy cargo, go and test commands in any Claude Code session whenever the governor would refuse a launch (even in bypass mode). `bun run mcp:doctor` (source checkouts)
+coordination tools (legacy `gitpulse_*` tool aliases also resolve, and `WAYLODE_MCP_EXPOSE_LEGACY=1` advertises them). The server exposes 112 tools (99 `waylode_*` + 13 `devmap_*`, including PR and merge-queue tools such as `waylode_pr_list`, `waylode_pr_triage`, `waylode_pr_order`, `waylode_pr_merge`, `waylode_merge_queue_plan`, and `waylode_worktree_merge_batch`, plus `waylode_launch_preflight`, `waylode_plan_wave_batch`, `waylode_host_load`, and `waylode_checkpoint_restore`), 4 prompts (`waylode_preflight`, `waylode_collision_triage`, `waylode_handoff`, `waylode_session_brief`) and 17 resources (15 facets, a manifest and a health document). Five facets are for coordinating with other agents: `waylode://peers{+repo_path}`, `threads`, `handoffs`, `radar` and `blast`. Five of the tools, `waylode_thread_*`, are listed only once delegation by agents is turned on, which is off by default. The Git-backed read tools work in any MCP client for repositories a person has approved, that sit inside a trusted folder, or that are *inert* (their own Git setup names no program to run; the task board, reads included, and the agent-to-agent reads still need an approval, see [Security](SECURITY.md); beta.1 answers only repositories you trusted in the desktop app); the MCP server never grants trust. The MCP binary ships inside the app, with no separate download. The plugin also ships 12 skills (a2a, collisions, commit-and-merge, insights, load, merge-prs, merge-train, parallel-tasks, tasks, terminal, worktrees, wrap-up) for Claude Code and Codex; Antigravity's plugin carries MCP, skills and hooks, but registers no `PreToolUse` hook (Antigravity supports one, but Antigravity IDE 2.32.1 denied every call a hook did not explicitly allow, per Waylode's plugin notes). The hooks are what enforce the guards, so a
+missing `waylode-hook` leaves them off while sessions look normal. Which agents run the `PreToolUse` guards is under **The Manvi command gate** below. For Claude Code, the plugin also registers `WorktreeCreate` and `WorktreeRemove` hooks (beta.1 and `main`; Claude Code only), which give `claude --worktree` worktrees copy-on-write caches, `.worktreeinclude` and a seeded DevMap store, and a load-gate hook that refuses heavy cargo, go and test commands in any Claude Code session whenever the governor would refuse a launch (even in bypass mode). `bun run mcp:doctor` (source checkouts)
 and the Settings card both report that.
 
 ## Launch from the task board
@@ -53,7 +53,7 @@ the agent can read it back with `waylode_get_task`.
 **Done means verified.** When the agent calls `waylode_complete_task` with `done`, the card moves to Done
 only if Manvi's verification passed for the head the agent's worktree is still on. Otherwise the card
 moves to Review with the reason (`held_for_review`), and no argument changes that. An agent never reopens
-a card that is already Done.
+a card that is already Done. With no model chosen in Manvi, Waylode asks before it sends the first task to be checked (**Settings → Agents → Verify finished tasks automatically**).
 
 You can run several attempts at once. The limit is **Settings → Agents → Agents running at once**, from 1
 to 64 (8 until you change it); terminal sessions are capped separately, 32 across repositories by default.
@@ -92,8 +92,8 @@ account. It is an execution decision, not an OS sandbox.
 
 ![The Trust this repository? prompt, shown when a new checkout is opened](assets/trust-prompt.webp)
 
-**The Manvi command gate (Claude Code only).** For a Claude Code session with the plugin's hooks registered, each shell command passes
-`waylode-hook command-gate` before it runs, and each file write passes `collision-guard`. No other vendor gets this: Waylode's Antigravity plugin registers no `PreToolUse` hook (Antigravity supports one, but Antigravity IDE 2.32.1 denied every call a hook did not explicitly allow, per Waylode's plugin notes), the Codex plugin names Waylode's shared hooks file (on `main`), which delivers peer messages (`peer-inbox`), and Grok and Cursor get none. In `bypassPermissions` mode the gate and the collision ask report what they would have refused instead of enforcing it (the host-load refusal and `enforce`-mode claims still deny). The gate is
+**The Manvi command gate (Claude Code, and Cursor when you turn it on).** For a Claude Code session with the plugin's hooks registered, each shell command passes
+`waylode-hook command-gate` before it runs, and each file write passes `collision-guard`. Of the others, Waylode's Antigravity plugin registers no `PreToolUse` hook (Antigravity supports one, but Antigravity IDE 2.32.1 denied every call a hook did not explicitly allow, per Waylode's plugin notes), the Codex plugin names Waylode's shared hooks file (on `main`), which registers both checks, but Codex runs a plugin's hooks only after you trust them with `/hooks`, and Waylode can't see whether you did; Cursor's plugin has the edit hook, and the command gate only once you turn on **Settings → Agents → Check Cursor's shell commands** (on `main`, off by default) and update the plugin; Grok gets none. In `bypassPermissions` mode the gate and the collision ask report what they would have refused instead of enforcing it (the host-load refusal, `enforce`-mode claims and your own command deny rules still deny). Those rules (**Settings → Agents → Command deny rules**, on `main`, empty at first) are matched on a command's text before Manvi is asked; they help against mistakes and are not a security boundary. The gate is
 Manvi's policy engine. It returns one of three actions (`allow`, `warn`, `deny`), and Waylode renders every
 decision as one of eight statuses, defined in [`contracts/verdict.schema.json`](../contracts/verdict.schema.json):
 
@@ -118,14 +118,14 @@ a long command is refused while Manvi's answer is missing.
 **Other guards.** The secret gate (`dc-redact`) scans commits and pushes that Waylode makes and branches it lands without a checkout; it does not
 catch an agent's own raw `git commit`, unless you put the same scan in the repository's Git hooks (`waylode-hook install-pre-push --secret-scan`, [Security](SECURITY.md#secret-scan-as-git-hooks)). Claude Code's gated git commands record pre-operation snapshots under
 `refs/gitpulse/ops/` (macOS only, best effort: a command is logged as unsnapshotted if the snapshot deadline is missed; Waylode's own UI git operations snapshot too), which you can restore with a checked undo from HEAD moves. Agents can list them over MCP but not undo one. Opt-in turn checkpoints
-under `refs/gitpulse/turns/` capture the working tree (macOS only; off by default — toggle **Settings → Agents → Agent safety and checkpoints** or click **Enable turn checkpoints** in the Turn checkpoints panel): Claude Code at a turn's start and end,
-Antigravity at a turn's end only. Capture and the `waylode_turn_checkpoints` MCP tool are in beta.1 and `main`; on `main`, the in-app Turn checkpoints panel lists turns, diffs them, and provides a guarded **Restore** button (with dirty-tree confirmation and a pre-restore `refs/gitpulse/ops/` undo snapshot), alongside the `waylode_checkpoint_restore` MCP tool. Shared-checkout and cross-worktree claim guards (`shared_checkout_guard` and `cross_worktree_claim_guard`, defaulting to `ask`) are also configurable under **Settings → Agents → Agent safety and checkpoints**. Signal Guard (Claude Code only) refuses an agent's `pkill` or `killall` pattern kill that would reach Waylode or an agent session.
+under `refs/gitpulse/turns/` capture the working tree (off by default — toggle **Settings → Agents → Agent safety and checkpoints** or click **Enable turn checkpoints** in the Turn checkpoints panel; on Linux and Windows, where the agent's hook writes them itself and skips a repository it can't snapshot in 3 seconds, on `main` only): Claude Code at a turn's start and end,
+Antigravity at a turn's end only, and local Manvi threads at both once you also turn on **Also capture Manvi threads** (on `main`). Capture and the `waylode_turn_checkpoints` MCP tool are in beta.1 and `main`; on `main`, the in-app Turn checkpoints panel lists turns, diffs them, and provides a guarded **Restore** button (with dirty-tree confirmation and a pre-restore `refs/gitpulse/ops/` undo snapshot), alongside the `waylode_checkpoint_restore` MCP tool. Shared-checkout and cross-worktree claim guards (`shared_checkout_guard` and `cross_worktree_claim_guard`, defaulting to `ask`) are also configurable under **Settings → Agents → Agent safety and checkpoints**. Signal Guard (Claude Code only) refuses an agent's `pkill` or `killall` pattern kill that would reach Waylode or an agent session.
 
 ![A commit from Waylode's composer blocked by the secret scan: nothing was committed, and the finding names the file and line](assets/guard-secret-blocked.webp)
 
 ## Isolation and Keep Awake
 
-**Settings → Agents → Runtime isolation level** (on `main`, not in beta.1) is off the command gate. Native is the gates above, and is not an OS sandbox. Contained uses the provider's own sandbox where it has one, and wraps Grok and a raw shell in `sandbox-exec` (macOS) or `bwrap` (Linux), failing closed when that program is missing. Container runs the lane in an ephemeral OCI container or Apple microVM against a one-commit shallow clone. A managed Manvi run refuses to start while Contained or Container is selected. A Mavi thread on this computer follows the level: it uses the provider's own sandbox or Waylode's, or is refused. The limits, including what an allowlist does not actually block, are in [Security](SECURITY.md#terminal--process-isolation).
+**Settings → Agents → Runtime isolation level** (on `main`, not in beta.1) is off the command gate. Native is the gates above, and is not an OS sandbox. Contained uses the provider's own sandbox where it has one, and wraps Grok and a raw shell in `sandbox-exec` (macOS) or `bwrap` (Linux), failing closed when that program is missing. A Contained session can still read the repository's `.env` files, and Claude, Codex and Antigravity inherit your tokens; two switches there, both off, change that. Container runs the lane in an ephemeral OCI container or Apple microVM against a one-commit shallow clone. A managed Manvi run refuses to start while Contained or Container is selected. A Manvi chat thread on this computer follows the level: it uses the provider's own sandbox or Waylode's, or is refused. The limits, including what an allowlist does not actually block, are in [Security](SECURITY.md#terminal--process-isolation).
 
 **Keep Awake** (macOS, Settings → Keep Awake) holds the machine awake for a chosen time, and can start while agents are running. Lid-closed sleep prevention needs a sudoers rule the person installs; the app never asks for an admin password. `waylode_awake_status` and `waylode_awake_session` do nothing until `"mcp": {"awake": true}` is set in `tools.json`. That switch starts off.
 
@@ -189,9 +189,9 @@ On `main` (not in beta.1), a `messages.json` that is over 32 MiB, or that is dam
 
 ![The Agents inbox with an overlap notice from one agent session to another](assets/agent-inbox.webp)
 
-## Delegating to other Mavi threads
+## Delegating to other Manvi threads
 
-An agent in a Mavi thread can hand work to other Mavi threads. The tools are:
+An agent in a Manvi thread can hand work to other Manvi threads. The tools are:
 
 | Tool | Use |
 | --- | --- |
@@ -204,11 +204,11 @@ An agent in a Mavi thread can hand work to other Mavi threads. The tools are:
 Each delegated thread works in its own new worktree from the parent's last commit, so commit what it needs first; it
 is refused while the files it is for have uncommitted changes, in any worktree. An agent starts only its own agent,
 in a mode that allows nothing more (any agent, from Bypass), and the thread it starts cannot delegate further
-([what a child may do](MAVI.md#what-a-child-may-do)). A custom ACP agent is refused where the mode would be `inspect`
+([what a child may do](MANVI_CHAT.md#what-a-child-may-do)). A custom ACP agent is refused where the mode would be `inspect`
 or `ask`, and for `review_of`. Its questions and permission requests wait for you: no tool
 lets the parent answer them. Its result goes to the parent as a new message, marked as output to check. The
-tools need the running app and work from a Mavi thread only; an agent in a terminal uses `waylode_terminal_spawn`.
-They are **off until you turn them on**: **Settings → Agents → Let agents start other agent threads** (`"mcp": {"delegation": true}` in `tools.json`). There is no money limit: each thread spends on your account until it finishes or you stop it. While off, they are not listed, the app refuses the calls, threads are not told about them, and no result starts a turn by itself; you can still delegate from a thread yourself. They are also off when the `terminal` or the `worktrees` family is off. A guarded agent may read `tools.json` and the other files where Waylode keeps what it may do (trust, approvals, isolation, spend limits, runners) and may not write them. See [Mavi](MAVI.md#delegating-to-other-agents).
+tools need the running app and work from a Manvi thread only; an agent in a terminal uses `waylode_terminal_spawn`.
+They are **off until you turn them on**: **Settings → Agents → Let agents start other agent threads** (`"mcp": {"delegation": true}` in `tools.json`). There is no money limit: each thread spends on your account until it finishes or you stop it. While off, they are not listed, the app refuses the calls, threads are not told about them, and no result starts a turn by itself; you can still delegate from a thread yourself. They are also off when the `terminal` or the `worktrees` family is off. A guarded agent may read `tools.json` and the other files where Waylode keeps what it may do (trust, approvals, isolation, spend limits, runners) and may not write them. See [Manvi](MANVI_CHAT.md#delegating-to-other-agents).
 
 ## The collision workflow
 
@@ -235,8 +235,23 @@ Two agents editing one file in different worktrees is the case Waylode warns abo
    checkout another live session's claim from the last 5 minutes asks by default; `enforce` denies even in `bypassPermissions` and `off` is advisory (Claude Code collision hook only; on `main`, not in beta.1).
    `waylode_kickoff_agent` registers a subtask's file claims before any edit and posts a handoff thread for a `claude`, `agy` or `codex` lane; with its `spawn` argument it also starts the lane in a Waylode terminal, and without `spawn` it starts no agent.
    Leave out `claimed_files` and `claimed_symbols` to keep the claims transferred to that agent or held for the same branch; an empty list means none, and claims it held for another branch, or was handed and still held when it ended, are dropped with a warning. While the agent another kickoff launched with those claims may still be starting, they hold the new kickoff unless `force` is true.
+
+   An agent can't start another one, this way or with `waylode_terminal_spawn`, that may do more than it can. Waylode
+   refuses it, normally before a worktree or a claim is made, with a reason that starts with `kickoff_permission_denied` and names
+   the most the agent may ask for. A start that names no mode then gets the most it may have, up to its usual default.
+   **Settings → Agents → Hold agents that agents start to the same permissions** (`agent_starts.hold_to_caller` in
+   `tools.json`) is on by default. Turned off (`false`), Waylode lets the agent start and only tells you. An agent Waylode
+   cannot identify, or whose mode it did not record, counts as `ask`: a session outside Waylode's terminals, a managed
+   run, a task attempt, and a child terminal after Waylode restarts. The mode compared is the one the agent was started
+   in, not one changed later inside it.
+
+   **Settings → Agents → Limit how many agents agents can start** (`"agent_starts": {"limits": true}`, off by default)
+   refuses a kickoff past 6 a minute (`per_minute`), 8 for one task since Waylode opened (`per_task`) or 2 levels deep
+   (`depth`), with `kickoff_rate_limited`, `kickoff_task_cap_reached` or `kickoff_depth_exceeded`. It also stops
+   Waylode's automatic verification of a card after 3 checks (`checks_per_card`); **Verify** on the card still runs. Each
+   number can be 1 to 100. A kickoff from a managed run or a child terminal counts as the first level.
 4. **Guard (Claude Code only).** The `collision-guard` hook asks the user when another worktree holds uncommitted changes to the
-   file an agent is about to write, unless DevMap shows the edits touch different symbols or the index is stale (then it only informs), and refuses writes outside the bound task scope. In a Mavi thread whose mode acts without approval, bypass included, it refuses instead of asking and tells the agent why ([Mavi](MAVI.md#safety)).
+   file an agent is about to write, unless DevMap shows the edits touch different symbols or the index is stale (then it only informs), and refuses writes outside the bound task scope. In a Manvi thread whose mode acts without approval, bypass included, it refuses instead of asking and tells the agent why ([Manvi](MANVI_CHAT.md#safety)).
 5. **Message.** The agent that finds the overlap messages the other through the peer inbox instead of
    proceeding.
 6. **Predict the merge.** `waylode_merge_conflicts` reports whether the committed work of each pair of worktrees on different commits would merge (up to every pair of 128; needs git 2.38+),
@@ -279,11 +294,12 @@ window is next shown otherwise).
 - On Windows an agent's terminal tools work only while Waylode is open.
 - On Windows, with `cmd.exe` or PowerShell as the shell, agents run no `waylode_terminal_exec` and type no text into a shell: they spawn a shell with a command, then wait and read, and can send `ctrl+c` and `ctrl+d`.
 - On Windows, while Waylode runs as administrator, agents that do not run as administrator cannot reach it, neither for terminals nor to deliver messages to the app.
-- Only Claude Code gets Waylode's `PreToolUse` hooks (the command gate, the collision guard and Signal Guard),
-  and only where the plugin's hooks are registered. A Claude Code session under another profile, or one
+- Only Claude Code gets all of Waylode's `PreToolUse` hooks (the command gate, the collision guard and Signal Guard)
+  without a setting or a trust prompt, and only where the plugin's hooks are registered. A Claude Code session under another profile, or one
   started outside Waylode, has no gate until that profile registers them.
-- Waylode's Antigravity plugin registers no `PreToolUse` hook (Antigravity supports one, but Antigravity IDE 2.32.1 denied every call a hook did not explicitly allow, per Waylode's plugin notes, and answering "allow" would override your own approvals), the Codex plugin names Waylode's shared hooks file (on `main`), which delivers peer messages (`peer-inbox`), and Grok and Cursor get none,
-  so their shell commands and file writes are not gated by the command gate or the collision guard. Antigravity
+- Waylode's Antigravity plugin registers no `PreToolUse` hook (Antigravity supports one, but Antigravity IDE 2.32.1 denied every call a hook did not explicitly allow, per Waylode's plugin notes, and answering "allow" would override your own approvals), the Codex plugin names Waylode's shared hooks file (on `main`), which registers both checks, but Codex runs a plugin's hooks only after you trust them with `/hooks`, and Waylode can't see whether you did; Cursor's plugin has the edit hook, and the command gate only once you turn on **Settings → Agents → Check Cursor's shell commands** (on `main`, off by default) and update the plugin; Grok gets none,
+  so shell commands without the hook are not gated. **Connect your agent** lists which agents have it, as their files
+  say. Antigravity
   keeps the session brief, the peer inbox and notifications.
 - After a crash or reboot (on `main`, not in beta.1), an app-wide notice lists the agent sessions that were cut
   off, and "Reopen all" relaunches the Claude Code, Codex (macOS only) and Antigravity ones with resume, parents before children.

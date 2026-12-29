@@ -10,6 +10,7 @@
 export const GPTF_VERSION = 1 as const;
 export const MAX_CERT_TTL_SECS = 30 * 24 * 60 * 60;
 export const MAX_CONTROL_FRAME_BYTES = 64 * 1024;
+export const MAX_MAVI_CONTROL_PAYLOAD_BYTES = MAX_CONTROL_FRAME_BYTES - 4096;
 export const MAX_PTY_FRAME_BYTES = 16 * 1024;
 export const MAX_PREVIEW_CT_BYTES = 2048;
 
@@ -342,6 +343,39 @@ export interface PairedDeviceInfo {
   revoked: boolean;
 }
 
+export type MaviTargetWire =
+  | { kind: "local"; root: string }
+  | { kind: "ssh"; host: string; dir: string };
+
+export type MaviPhaseWire = "ready" | "idle" | "working" | "approval" | "ended";
+
+export interface MaviThreadSummary {
+  id: string;
+  backend: string;
+  target: MaviTargetWire;
+  mode: string;
+  model?: string;
+  phase: MaviPhaseWire;
+  conversation_id?: string;
+  pending: number;
+  turns: number;
+  cost_usd: number;
+  touched: string[];
+  background_tasks: number;
+  started_at_ms: number;
+  last_activity_ms: number;
+  exit?: string;
+  exit_ok: boolean;
+  last_turn?: string;
+  thread_key?: string;
+}
+
+export interface MaviWireEntry {
+  seq: number;
+  line: string;
+  at_ms: number;
+}
+
 /**
  * Every event as `wire.rs` encodes it. The host leaves empty lists out of the
  * JSON, so read events through `decodeControlPlaneEvent`, which puts them back.
@@ -358,6 +392,8 @@ export type ControlPlaneEvent =
       /** Authoritative: a grant missing here is gone. */
       pty_grants?: PtyConsentGrant[];
       paired_devices?: PairedDeviceInfo[];
+      /** Whether this host lets a phone use Mavi chat; absent means no. */
+      mavi_chat_enabled?: boolean;
       generated_at_ms: number;
     }
   | {
@@ -434,6 +470,118 @@ export type ControlPlaneEvent =
   | {
       type: "revocation_list_update";
       list: SignedRevocationList;
+    }
+  | {
+      type: "mavi_list_req";
+      request_id: string;
+    }
+  | {
+      type: "mavi_list_resp";
+      request_id: string;
+      threads: MaviThreadSummary[];
+      error?: string;
+    }
+  | {
+      type: "mavi_start_req";
+      request_id: string;
+      repo_path: string;
+      mode: string;
+      backend?: string;
+      model?: string;
+      resume?: string;
+      thread_key?: string;
+      acknowledged?: boolean;
+    }
+  | {
+      type: "mavi_start_resp";
+      request_id: string;
+      thread?: MaviThreadSummary;
+      error?: string;
+    }
+  | {
+      type: "mavi_events_req";
+      request_id: string;
+      thread_id: string;
+      after_seq: number;
+    }
+  | {
+      type: "mavi_events_resp";
+      request_id: string;
+      thread_id: string;
+      entries: MaviWireEntry[];
+      next_seq: number;
+      has_more: boolean;
+      summary?: MaviThreadSummary;
+      error?: string;
+    }
+  | {
+      type: "mavi_event_batch";
+      thread_id: string;
+      entries: MaviWireEntry[];
+    }
+  | {
+      type: "mavi_status_update";
+      summary: MaviThreadSummary;
+    }
+  | {
+      type: "mavi_send_req";
+      request_id: string;
+      thread_id: string;
+      text: string;
+    }
+  | {
+      type: "mavi_send_resp";
+      request_id: string;
+      thread_id: string;
+      ok: boolean;
+      seq?: number;
+      error?: string;
+    }
+  | {
+      type: "mavi_interrupt_req";
+      request_id: string;
+      thread_id: string;
+    }
+  | {
+      type: "mavi_interrupt_resp";
+      request_id: string;
+      thread_id: string;
+      ok: boolean;
+      error?: string;
+    }
+  | {
+      type: "mavi_answer_req";
+      request_id: string;
+      thread_id: string;
+      permission_request_id: string;
+      decision: SignedApprovalDecision;
+      message?: string;
+    }
+  | {
+      type: "mavi_answer_resp";
+      request_id: string;
+      thread_id: string;
+      permission_request_id: string;
+      ok: boolean;
+      error?: string;
+    }
+  | {
+      type: "mavi_file_diff_req";
+      request_id: string;
+      thread_id: string;
+      path: string;
+      chunk_index?: number;
+    }
+  | {
+      type: "mavi_file_diff_resp";
+      request_id: string;
+      thread_id: string;
+      path: string;
+      patch: string;
+      chunk_index: number;
+      total_chunks: number;
+      truncated: boolean;
+      error?: string;
     }
   | {
       type: "ping";

@@ -88,7 +88,7 @@ describe("reviewCommentsStore and agent dispatch", () => {
     expect(reviewCommentsStore.forScope(scope)).toHaveLength(0);
   });
 
-  it("dispatches formatted comments to terminal or Mavi bridge", async () => {
+  it("dispatches formatted comments to terminal or Manvi bridge", async () => {
     const sendToTerminal = vi.fn(async () => true);
     const sendToMavi = vi.fn();
     const comments = [
@@ -302,7 +302,7 @@ describe("reviewCommentsStore and agent dispatch", () => {
     expect(res).toMatchObject({ sent: true, includedCount: 1, remainingCount: 0, batchCount: 1, truncated: true });
     expect(describeReviewCommentDispatch(res, "mavi")).toEqual({
       kind: "warning",
-      message: "Placed 1 review comment in Mavi's message box. Start the thread to send it. A comment too long for one message was shortened.",
+      message: "Placed 1 review comment in Manvi's message box. Start the thread to send it. A comment too long for one message was shortened.",
     });
   });
 
@@ -336,7 +336,7 @@ describe("a queue sent in batches", () => {
 
   const options = (scopeKey: string, target: "mavi" | "terminal" = "mavi") => ({ scopeKey, target, maxBytes: 400 });
 
-  it("offers the same batch again until Mavi has sent it, and never says it was sent", async () => {
+  it("offers the same batch again until Manvi has sent it, and never says it was sent", async () => {
     const box = messageBox();
     const first = await sendReviewQueue(queue, options("mavi:unstarted"), box.deps);
     const placed = box.text();
@@ -348,7 +348,7 @@ describe("a queue sent in batches", () => {
     expect(get(reviewSendProgressStore)["mavi:unstarted"]).toBeUndefined();
   });
 
-  it("moves on once Mavi sends the batch, and keeps that across the view that asked", async () => {
+  it("moves on once Manvi sends the batch, and keeps that across the view that asked", async () => {
     const box = messageBox();
     await sendReviewQueue(queue, options("mavi:started"), box.deps);
     box.start(`Please look.\n\n${box.text()}`);

@@ -51,6 +51,7 @@
   import FindField from "../FindField.svelte";
   import CodeViewer from "./CodeViewer.svelte";
   import MarkDevLogo from "./MarkDevLogo.svelte";
+  import { interfaceStore } from "../../stores/interfaceStore";
   import MarkdownContent from "../MarkdownContent.svelte";
   import ScrollCue from "../ScrollCue.svelte";
 
@@ -59,6 +60,7 @@
     blob,
     repoPathOverride = null,
     readOnly = false,
+    folderMode = false,
     draftContent = null,
     dirty = false,
     onSave,
@@ -84,6 +86,8 @@
     };
     repoPathOverride?: string | null;
     readOnly?: boolean;
+    /** The note is in a plain folder: no Git to read marks or backlinks from, and no repository path to open it by. */
+    folderMode?: boolean;
     draftContent?: string | null;
     dirty?: boolean;
     onSave?: (newContent: string) => Promise<void>;
@@ -162,6 +166,8 @@
     repoPath && filePath ? { repoPath, path: filePath } : null,
   );
 
+  const typesetMath = $derived($interfaceStore.markdownMath);
+
   /**
    * How long typing must pause before the preview re-renders. A render reads
    * and re-encodes the note's pictures, so one per keystroke would queue
@@ -175,9 +181,10 @@
     const content = rawContent;
     const file = filePath;
     const location = note ? { repoPath: note.repoPath, filePath: note.path } : null;
+    const math = typesetMath;
     let cancelled = false;
     const run = () => {
-      renderMarkDevMarkdown(content, location)
+      renderMarkDevMarkdown(content, location, false, math)
         .then((result) => {
           if (cancelled) return;
           rendered = result;
@@ -205,7 +212,7 @@
     let cancelled = false;
     backlinks = [];
     backlinkNotice = null;
-    if (!repo || !path || readOnly) return;
+    if (!repo || !path || readOnly || folderMode) return;
     void docsBacklinks(repo, path)
       .then((hits) => {
         if (!cancelled) backlinks = hits;
@@ -494,7 +501,7 @@
       {/each}
     </dl>
   {/if}
-  <MarkdownContent html={rendered.html} {note} onOpenFile={onOpenLinkedFile} />
+  <MarkdownContent html={rendered.html} {note} onOpenFile={onOpenLinkedFile} plainCode={mdSearchOpen} />
 {/snippet}
 
 <div
@@ -609,7 +616,7 @@
         {/if}
       </button>
 
-      {#if !readOnly}
+      {#if !readOnly && !folderMode}
       <button
         type="button"
         onclick={openInMarkDev}
@@ -710,7 +717,7 @@
       <!-- Full Raw Editor View -->
       <div class="grid grid-rows-[minmax(0,1fr)] grid-cols-[minmax(0,1fr)] flex-1 min-h-0 min-w-0 overflow-hidden">
         <CodeViewer
-          repoPath={readOnly ? null : repoPath}
+          repoPath={readOnly || folderMode ? null : repoPath}
           {filePath}
           content={sourceContent}
           eol={blob.eol ?? null}
@@ -747,7 +754,7 @@
           data-markdev-split-raw
         >
           <CodeViewer
-            repoPath={readOnly ? null : repoPath}
+            repoPath={readOnly || folderMode ? null : repoPath}
             {filePath}
             content={sourceContent}
             eol={blob.eol ?? null}

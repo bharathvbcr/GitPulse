@@ -23,7 +23,7 @@ Waylode never stores GitHub credentials. If `gh` is missing, the rest of the app
 
 ## Policy shows Unchecked
 
-MANVI is optional. **Unchecked** means the harness was absent or that rung could not run. It is not a pass. Install from **Settings → Agents** (or the policy card in Work → Dashboard) when a sibling `Manvi` checkout is available, or run `go -C manvi install ./cmd/manvi` yourself, then press Reconnect. Otherwise treat Unchecked as "this check did not run". See [[Policy and AI]].
+MANVI is optional. **Unchecked** means the harness was absent or that rung could not run. It is not a pass. Install from **Settings → Agents** (or the policy card in Work → Dashboard) when a `Manvi` source folder is set (cloned in the Source step of **Set up optional tools**, or named in `WAYLODE_MANVI_ROOT`), or run `go -C manvi install ./cmd/manvi` yourself, then press Reconnect. Otherwise treat Unchecked as "this check did not run". See [[Policy and AI]].
 
 ## Local AI will not connect
 
@@ -62,7 +62,7 @@ The dock is toggled with `Ctrl+\``. Hiding it or switching views or **repositori
 
 ## Terminal shows non-GPU rendering or text glitching
 
-If WebGL acceleration experiences repeated context losses (surpassing the 3-recovery budget) or a GPU reset occurs, Waylode falls back to DOM rendering (`data-renderer="dom"`) to prevent pane blanking or driver crashes. A footer indicator informs you when drawing without WebGL. If hardware text distortion occurs, disable GPU rendering globally in **Settings → Appearance → GPU terminal rendering**.
+If WebGL acceleration experiences repeated context losses (surpassing the 3-recovery budget) or a GPU reset occurs, Waylode falls back to DOM rendering (`data-renderer="dom"`) to prevent pane blanking or driver crashes. A footer indicator informs you when drawing without WebGL. If hardware text distortion occurs, disable GPU rendering globally in **Settings → Terminal → GPU terminal rendering**.
 
 ## Settings shows "N hook reports in the last 7 days got no reply from Waylode in time"
 

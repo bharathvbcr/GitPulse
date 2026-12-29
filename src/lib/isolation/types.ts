@@ -97,6 +97,12 @@ export interface IsolationPolicy {
   break_glass_devcontainer: boolean;
   scoped_git_signing?: boolean;
   host_signing_profile?: HostSigningProfile;
+  /** Hide the repository's `.env` files from Contained sessions; absent while off. */
+  protect_repo_env?: boolean;
+  /** Shared Git directories of the repositories that switch leaves alone. */
+  repo_env_readable?: string[];
+  /** Contained Claude, Codex and Antigravity do not inherit other credentials; absent while off. */
+  scrub_agent_credentials?: boolean;
 }
 
 /**

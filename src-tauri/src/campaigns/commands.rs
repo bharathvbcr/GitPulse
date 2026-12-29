@@ -124,6 +124,8 @@ fn aggregate_campaign_status(sup: &CampaignDagSupervisor, live: bool) -> &'stati
         "failed"
     } else if any(NodeStatus::Cancelled) {
         "cancelled"
+    } else if sup.run.imported {
+        "imported"
     } else if !sup.dag.nodes.is_empty()
         && sup.dag.nodes.iter().all(|n| n.status == NodeStatus::Passed)
     {
@@ -145,6 +147,9 @@ const INTERRUPTED: &str = "Waylode quit or stopped while this agent was running.
 
 /// What a person needs to know about a started campaign that is not running.
 fn statement(sup: &CampaignDagSupervisor, status: &str) -> Vec<String> {
+    if sup.run.imported {
+        return imported_statement(sup, status);
+    }
     if let (Some(commit), Some(target)) = (&sup.run.landed_commit, &sup.run.landed_into) {
         let mut notes = vec![format!(
             "Landed commit {} into {target}.",
@@ -200,6 +205,27 @@ fn statement(sup: &CampaignDagSupervisor, status: &str) -> Vec<String> {
     if status != "verified" && status != "waiting" {
         notes.push(
             "A started campaign does not run again. To try again, create a new one.".to_string(),
+        );
+    }
+    notes
+}
+
+/// [`statement`] for a campaign that only an earlier version recorded. What it
+/// says is the record's word, and no Git command runs on it.
+fn imported_statement(sup: &CampaignDagSupervisor, status: &str) -> Vec<String> {
+    let mut notes = vec![
+        "An earlier version of Waylode recorded this campaign inside the repository, where an agent could have changed the record. Waylode shows what it says and does not start or land it."
+            .to_string(),
+    ];
+    for node in &sup.dag.nodes {
+        if let Some(branch) = &node.branch {
+            notes.push(format!("Recorded for step '{}': branch {branch}.", node.id));
+        }
+    }
+    if status == "imported" {
+        notes.push(
+            "To run it, create a new campaign. To keep work it left, read the branch and merge it yourself. Cancel marks this one as over, so that its worktrees can be moved; the old record stays where it is."
+                .to_string(),
         );
     }
     notes
@@ -343,7 +369,7 @@ pub async fn cmd_campaign_list(
         let mut sups =
             list_supervisor_records(&repo_path).map_err(|e| CommandError::plain(e.to_string()))?;
         let now_ms = ids::now_millis();
-        for sup in &mut sups {
+        for sup in sups.iter_mut().filter(|sup| !sup.run.imported) {
             crate::engine::research_runtime::on_campaign_supervisor_tick(sup, now_ms);
         }
         Ok(sups.iter().map(current_view).collect())
@@ -459,15 +485,14 @@ pub fn export_campaign_replay_bundle_for_node(
         .find(|n| n.id == node_id)
         .ok_or_else(|| CommandError::plain(format!("campaign node not found: {node_id}")))?;
 
-    let diff_patch = if let Some(wt_path) = node.worktree_path.as_deref() {
-        if Path::new(wt_path).is_dir() {
-            git_text(Path::new(wt_path), &["diff", &sup.dag.base_oid]).unwrap_or_default()
-        } else if let Some(branch) = node.branch.as_deref() {
-            let range = format!("{}..refs/heads/{branch}", sup.dag.base_oid);
-            git_text(&repo, &["diff", &range]).unwrap_or_default()
-        } else {
-            String::new()
-        }
+    // Git runs in no folder that only an imported record names.
+    let lane = node
+        .worktree_path
+        .as_deref()
+        .map(Path::new)
+        .filter(|lane| !sup.run.imported && lane.is_dir());
+    let diff_patch = if let Some(lane) = lane {
+        git_text(lane, &["diff", &sup.dag.base_oid]).unwrap_or_default()
     } else if let Some(branch) = node.branch.as_deref() {
         let range = format!("{}..refs/heads/{branch}", sup.dag.base_oid);
         git_text(&repo, &["diff", &range]).unwrap_or_default()

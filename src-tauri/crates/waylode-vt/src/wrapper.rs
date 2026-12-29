@@ -7,8 +7,8 @@
 //! against the vte source Cargo.lock resolves). Three methods carry a
 //! correction behind a [`Switches`] flag.
 
-use alacritty_terminal::event::EventListener;
-use alacritty_terminal::grid::Dimensions;
+use alacritty_terminal::event::{Event, EventListener};
+use alacritty_terminal::grid::{Dimensions, GridCell};
 use alacritty_terminal::index::{Column, Line};
 use alacritty_terminal::term::cell::Flags;
 use alacritty_terminal::term::{Term, TermMode};
@@ -20,26 +20,47 @@ use alacritty_terminal::vte::ansi::{
 };
 
 use crate::core::Switches;
+use crate::grapheme::{classify_join, JoinAction, MODE_GRAPHEME_CLUSTERING};
 
-/// The one piece of engine state the wrapper needs and the engine keeps
-/// private: where the scrolling region ends. It decides whether a wrap at the
-/// cursor row scrolls, moves down, or has nowhere to go. Mirrors the engine's
-/// handling of DECSTBM, reset and resize.
+/// Wrapper-owned engine state kept alongside `Term`:
+/// - `region_end`: where the scrolling region ends (mirrors DECSTBM, reset and resize);
+/// - `mode_2027`: live DEC Private Mode 2027 (grapheme clustering) toggle;
+/// - `last_cell`: coordinates of the most recently written base cell for cluster continuation.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct Shadow {
     region_end: usize,
+    mode_2027: bool,
+    last_cell: Option<(Line, Column)>,
 }
 
 impl Shadow {
+    #[cfg(test)]
     pub(crate) fn new(screen_lines: usize) -> Self {
+        Self::with_mode_2027(screen_lines, true)
+    }
+
+    pub(crate) fn with_mode_2027(screen_lines: usize, mode_2027: bool) -> Self {
         Self {
             region_end: screen_lines,
+            mode_2027,
+            last_cell: None,
         }
+    }
+
+    pub(crate) fn mode_2027(&self) -> bool {
+        self.mode_2027
     }
 
     /// Region back to the whole screen (reset, or a resize that changed the size).
     pub(crate) fn reset(&mut self, screen_lines: usize) {
         self.region_end = screen_lines;
+        self.last_cell = None;
+    }
+
+    fn reset_all(&mut self, screen_lines: usize, default_mode_2027: bool) {
+        self.region_end = screen_lines;
+        self.mode_2027 = default_mode_2027;
+        self.last_cell = None;
     }
 
     fn set_region(&mut self, top: usize, bottom: Option<usize>, screen_lines: usize) {
@@ -47,6 +68,7 @@ impl Shadow {
         if top < bottom {
             self.region_end = bottom.min(screen_lines);
         }
+        self.last_cell = None;
     }
 }
 
@@ -55,14 +77,21 @@ pub(crate) struct Guard<'a, L: EventListener> {
     term: &'a mut Term<L>,
     switches: Switches,
     shadow: &'a mut Shadow,
+    listener: &'a L,
 }
 
 impl<'a, L: EventListener> Guard<'a, L> {
-    pub(crate) fn new(term: &'a mut Term<L>, switches: Switches, shadow: &'a mut Shadow) -> Self {
+    pub(crate) fn new(
+        term: &'a mut Term<L>,
+        switches: Switches,
+        shadow: &'a mut Shadow,
+        listener: &'a L,
+    ) -> Self {
         Self {
             term,
             switches,
             shadow,
+            listener,
         }
     }
 }
@@ -120,6 +149,126 @@ impl<L: EventListener> Guard<'_, L> {
             .insert(Flags::WRAPLINE);
     }
 
+    /// Returns the coordinates of the immediately preceding base cell if the cursor
+    /// is still positioned right after it (no intervening cursor jump or clear).
+    fn adjacent_last_cell(&self) -> Option<(Line, Column)> {
+        let (line, col) = self.shadow.last_cell?;
+        let cols = self.term.columns();
+        if line.0 < 0 || (line.0 as usize) >= self.term.screen_lines() || col.0 >= cols {
+            return None;
+        }
+        let cursor = &self.term.grid().cursor;
+        if cursor.point.line != line {
+            return None;
+        }
+        let cell = &self.term.grid()[line][col];
+        let cell_width = if cell.flags.contains(Flags::WIDE_CHAR) {
+            2
+        } else {
+            1
+        };
+        let end_col = col.0 + cell_width;
+        let adjacent = if end_col < cols {
+            !cursor.input_needs_wrap && cursor.point.column == Column(end_col)
+        } else {
+            cursor.point.column == Column(cols - 1) && cursor.input_needs_wrap
+        };
+        adjacent.then_some((line, col))
+    }
+
+    /// Records the base cell that `Handler::input` just wrote so subsequent
+    /// grapheme-cluster continuations (ZWJ, VS16, RI, skin tone) can attach to it.
+    fn record_last_written_cell(&mut self) {
+        let cols = self.term.columns();
+        let cursor = &self.term.grid().cursor;
+        let line = cursor.point.line;
+        let col = if cursor.input_needs_wrap {
+            Column(cols.saturating_sub(1))
+        } else if cursor.point.column.0 > 0 {
+            Column(cursor.point.column.0 - 1)
+        } else {
+            self.shadow.last_cell = None;
+            return;
+        };
+        let base_col = if self.term.grid()[line][col]
+            .flags
+            .contains(Flags::WIDE_CHAR_SPACER)
+            && col.0 > 0
+        {
+            Column(col.0 - 1)
+        } else {
+            col
+        };
+        self.shadow.last_cell = Some((line, base_col));
+    }
+
+    /// Attempts to join `c` into the immediately preceding cell under Mode 2027.
+    /// Returns `true` if `c` was consumed into the preceding cell.
+    fn try_join_grapheme_cluster(&mut self, c: char) -> bool {
+        let Some((line, col)) = self.adjacent_last_cell() else {
+            return false;
+        };
+        let (prev_base, prev_zw, already_wide) = {
+            let cell = &self.term.grid()[line][col];
+            (
+                cell.c,
+                cell.zerowidth().map(|zw| zw.to_vec()).unwrap_or_default(),
+                cell.flags.contains(Flags::WIDE_CHAR),
+            )
+        };
+        let action = classify_join(prev_base, &prev_zw, c);
+        match action {
+            JoinAction::Break => false,
+            JoinAction::AttachKeepWidth => {
+                self.term.grid_mut()[line][col].push_zerowidth(c);
+                true
+            }
+            JoinAction::AttachAndWidenTo2 => {
+                let cols = self.term.columns();
+                self.term.grid_mut()[line][col].push_zerowidth(c);
+                if !already_wide && col.0 + 1 < cols {
+                    let spacer_col = Column(col.0 + 1);
+                    let keep_wrap = self.switches.keep_wrap_flag
+                        && spacer_col.0 + 1 == cols
+                        && self.last_cell_flag(line);
+                    let bg = self.term.grid()[line][col].bg;
+                    let fg = self.term.grid()[line][col].fg;
+                    {
+                        let row = &mut self.term.grid_mut()[line];
+                        if row[spacer_col].flags.contains(Flags::WIDE_CHAR)
+                            && spacer_col.0 + 1 < cols
+                        {
+                            let orphan = &mut row[Column(spacer_col.0 + 1)];
+                            if orphan.flags.contains(Flags::WIDE_CHAR_SPACER) {
+                                orphan.flags.remove(Flags::WIDE_CHAR_SPACER);
+                                orphan.c = ' ';
+                            }
+                        }
+                        row[col].flags.insert(Flags::WIDE_CHAR);
+                        let spacer = &mut row[spacer_col];
+                        spacer.reset(&alacritty_terminal::term::cell::Cell::default());
+                        spacer.c = ' ';
+                        spacer.fg = fg;
+                        spacer.bg = bg;
+                        spacer.flags.insert(Flags::WIDE_CHAR_SPACER);
+                        if keep_wrap {
+                            spacer.flags.insert(Flags::WRAPLINE);
+                        }
+                    }
+                    let cursor = &mut self.term.grid_mut().cursor;
+                    if col.0 + 2 < cols {
+                        cursor.point.column = Column(col.0 + 2);
+                        cursor.input_needs_wrap = false;
+                    } else {
+                        cursor.point.column = Column(cols - 1);
+                        cursor.input_needs_wrap = true;
+                    }
+                }
+                true
+            }
+        }
+    }
+
     /// Whether `input(c)` moved the cursor to the next row, judged from public
     /// cursor and grid state only (the glyph width is not available here).
     ///
@@ -174,8 +323,18 @@ impl<L: EventListener> Handler for Guard<'_, L> {
     ///   scrolling region): the same row, if it was flagged before;
     /// * the wrap scrolled: nothing, the row the write lands on is fresh.
     fn input(&mut self, c: char) {
+        if self.switches.grapheme_clustering
+            && self.shadow.mode_2027
+            && self.try_join_grapheme_cluster(c)
+        {
+            return;
+        }
         if !self.switches.keep_wrap_flag {
-            return Handler::input(&mut *self.term, c);
+            Handler::input(&mut *self.term, c);
+            if self.switches.grapheme_clustering {
+                self.record_last_written_cell();
+            }
+            return;
         }
         let screen_lines = self.term.screen_lines();
         let cursor = &self.term.grid().cursor;
@@ -194,9 +353,16 @@ impl<L: EventListener> Handler for Guard<'_, L> {
             below_flag: (below.0 as usize) < screen_lines && self.last_cell_flag(below),
         };
         if !before.own_flag && !before.below_flag {
-            return Handler::input(&mut *self.term, c);
+            Handler::input(&mut *self.term, c);
+            if self.switches.grapheme_clustering {
+                self.record_last_written_cell();
+            }
+            return;
         }
         Handler::input(&mut *self.term, c);
+        if self.switches.grapheme_clustering {
+            self.record_last_written_cell();
+        }
         if !self.input_wrapped(&before, c) {
             if before.own_flag {
                 self.set_last_cell_flag(line);
@@ -218,6 +384,7 @@ impl<L: EventListener> Handler for Guard<'_, L> {
     /// path the engine uses on the alternate screen, instead of pushing the
     /// screen into scrollback.
     fn clear_screen(&mut self, mode: ClearMode) {
+        self.shadow.last_cell = None;
         if self.switches.ed2_in_place
             && matches!(mode, ClearMode::All)
             && !self.term.mode().contains(TermMode::ALT_SCREEN)
@@ -236,18 +403,45 @@ impl<L: EventListener> Handler for Guard<'_, L> {
     }
 
     /// DECCOLM clears the region inside the engine, with no DECSTBM in the stream.
+    /// DEC Private Mode 2027 toggles Unicode grapheme clustering when enabled.
     fn set_private_mode(&mut self, mode: PrivateMode) {
+        if self.switches.grapheme_clustering
+            && mode == PrivateMode::Unknown(MODE_GRAPHEME_CLUSTERING)
+        {
+            self.shadow.mode_2027 = true;
+            return;
+        }
         Handler::set_private_mode(&mut *self.term, mode);
         self.follow_column_mode(mode);
     }
 
     fn unset_private_mode(&mut self, mode: PrivateMode) {
+        if self.switches.grapheme_clustering
+            && mode == PrivateMode::Unknown(MODE_GRAPHEME_CLUSTERING)
+        {
+            self.shadow.mode_2027 = false;
+            return;
+        }
         Handler::unset_private_mode(&mut *self.term, mode);
         self.follow_column_mode(mode);
     }
 
+    fn report_private_mode(&mut self, mode: PrivateMode) {
+        if self.switches.grapheme_clustering
+            && mode == PrivateMode::Unknown(MODE_GRAPHEME_CLUSTERING)
+        {
+            let state = if self.shadow.mode_2027 { 1 } else { 2 };
+            self.listener.send_event(Event::PtyWrite(format!(
+                "\x1b[?{MODE_GRAPHEME_CLUSTERING};{state}$y"
+            )));
+            return;
+        }
+        Handler::report_private_mode(&mut *self.term, mode);
+    }
+
     fn reset_state(&mut self) {
-        self.shadow.reset(self.term.screen_lines());
+        self.shadow
+            .reset_all(self.term.screen_lines(), self.switches.grapheme_clustering);
         Handler::reset_state(&mut *self.term)
     }
 
@@ -354,7 +548,6 @@ impl<L: EventListener> Handler for Guard<'_, L> {
         fn set_mode(&mut self, mode: Mode);
         fn unset_mode(&mut self, mode: Mode);
         fn report_mode(&mut self, mode: Mode);
-        fn report_private_mode(&mut self, mode: PrivateMode);
         fn set_keypad_application_mode(&mut self);
         fn unset_keypad_application_mode(&mut self);
         fn set_active_charset(&mut self, arg0: CharsetIndex);
@@ -532,11 +725,13 @@ mod tests {
                 &mut self.raw,
                 reference_switches(),
                 &mut self.raw_shadow,
+                &VoidListener,
             ));
             f(&mut Guard::new(
                 &mut self.fixed,
                 Switches::default(),
                 &mut self.shadow,
+                &VoidListener,
             ));
         }
 

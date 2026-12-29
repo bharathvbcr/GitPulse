@@ -670,7 +670,10 @@ pub(super) fn send_with_homes(
                 Some(&request.text),
                 &mut call,
             )?;
-            let (sent, status, reason) = managed_delivery(&outcome);
+            let (sent, status, mut reason) = managed_delivery(&outcome);
+            if let Some(why) = outcome["spend_notice"].as_str() {
+                reason = format!("{reason} {why}").trim_start().to_owned();
+            }
             answer["sent"] = sent;
             answer["status"] = json!(status);
             for key in [

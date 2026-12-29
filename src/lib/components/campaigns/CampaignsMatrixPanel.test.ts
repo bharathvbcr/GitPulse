@@ -631,6 +631,18 @@ describe("CampaignsMatrixPanel", () => {
     expect(source).toContain("getBestOfNCandidateCompareDiff(repo, race.base_oid, row.branch, undefined, worktreePath)");
   });
 
+  it("offers only Cancel for a campaign an earlier version recorded in the repository", () => {
+    // The host refuses the rest; see campaigns/runner.rs.
+    const conditionOf = (button: string) => {
+      const before = source.slice(0, source.indexOf(`data-testid="${button}"`));
+      return before.slice(before.lastIndexOf("{#if")).split("}")[0];
+    };
+    expect(conditionOf("campaign-cancel-btn")).toContain('"imported"');
+    expect(conditionOf("campaign-start-btn")).not.toContain("imported");
+    expect(conditionOf("campaign-land-btn")).not.toContain("imported");
+    expect(conditionOf("campaign-land-btn")).toContain('"verified"');
+  });
+
   it("offers Continue, with a fresh consent, for a campaign waiting for the person's commit", () => {
     const actions = source.slice(source.indexOf('{#if campaign.status === "pending" || campaign.status === "waiting"}'));
     expect(actions.slice(0, actions.indexOf("</button>"))).toContain('data-testid="campaign-start-btn"');

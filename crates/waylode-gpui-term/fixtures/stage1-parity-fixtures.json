@@ -155,5 +155,70 @@
       "expected_last_width": 1,
       "check_cursor_equals_widths_len": true
     }
+  ],
+  "graphemes_mode_2027": [
+    {
+      "name": "zwj_family_emoji_clustered",
+      "stream": "👨‍👩‍👧‍👦x",
+      "expected_cursor_x": 3,
+      "expected_widths": [2, 0, 1]
+    },
+    {
+      "name": "vs16_heart_widened",
+      "stream": "❤️x",
+      "expected_cursor_x": 3,
+      "expected_widths": [2, 0, 1]
+    },
+    {
+      "name": "regional_indicator_flag_pair",
+      "stream": "🇺🇸x",
+      "expected_cursor_x": 3,
+      "expected_widths": [2, 0, 1]
+    },
+    {
+      "name": "fitzpatrick_skin_tone_modifier",
+      "stream": "👍🏽x",
+      "expected_cursor_x": 3,
+      "expected_widths": [2, 0, 1]
+    },
+    {
+      "name": "combining_acute_clustered",
+      "stream": "cafe\u0301x",
+      "expected_cursor_x": 5,
+      "expected_widths": [1, 1, 1, 1, 1]
+    },
+    {
+      "name": "mode_2027_unset_falls_back_to_single_scalar_zwj",
+      "stream": "\u001b[?2027l👨‍👩‍👧‍👦x",
+      "expected_cursor_x": 9,
+      "expected_widths": [2, 0, 2, 0, 2, 0, 2, 0, 1]
+    },
+    {
+      "name": "mode_2027_unset_falls_back_to_single_scalar_vs16",
+      "stream": "\u001b[?2027l❤️x",
+      "expected_cursor_x": 2,
+      "expected_widths": [1, 1]
+    },
+    {
+      "name": "mode_2027_toggle_off_then_on",
+      "stream": "\u001b[?2027l\u001b[?2027h👨‍👩‍👧‍👦x",
+      "expected_cursor_x": 3,
+      "expected_widths": [2, 0, 1]
+    },
+    {
+      "name": "decrqm_mode_2027_default_set",
+      "stream": "\u001b[?2027$p",
+      "expected_replies": ["\u001b[?2027;1$y"]
+    },
+    {
+      "name": "decrqm_mode_2027_after_unset",
+      "stream": "\u001b[?2027l\u001b[?2027$p",
+      "expected_replies": ["\u001b[?2027;2$y"]
+    },
+    {
+      "name": "decrqm_mode_2027_after_re_enable",
+      "stream": "\u001b[?2027l\u001b[?2027h\u001b[?2027$p",
+      "expected_replies": ["\u001b[?2027;1$y"]
+    }
   ]
 }

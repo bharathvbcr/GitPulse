@@ -581,6 +581,23 @@ fn a_folder_that_takes_anothers_place_is_known_by_its_number() {
     }
 }
 
+/// A root that was moved is known again where the question is asked for a folder inside it.
+#[test]
+fn a_folder_moved_with_the_root_in_it_is_still_inside() {
+    let disk = Disk::new();
+    let (tools, outside) = (disk.at("tools/bin"), disk.at("usr/bin"));
+    std::fs::create_dir_all(disk.at("project/.devcouncil")).unwrap();
+    std::fs::create_dir_all(disk.at("project/sub/deep")).unwrap();
+    for dir in ["project/bin", "usr/bin"] {
+        tool_in(&disk.at(dir));
+    }
+    let dirs = [tools, outside.clone()];
+    let ask = || find(&disk.at("project/sub/deep"), &dirs);
+    assert_found(&ask(), &outside, &dirs);
+    std::fs::rename(disk.at("project"), disk.at("tools")).unwrap();
+    assert_found(&ask(), &outside, std::slice::from_ref(&outside));
+}
+
 /// A folder made where a root in no repository was is that root from the next question on,
 /// not only when what was read about the old one has aged.
 #[test]
@@ -1250,9 +1267,36 @@ fn a_session_starts_a_path_or_says_why_not() {
     );
 }
 
+/// A worktree whose repository is gone speaks against every checkout, and is told from
+/// repositories that are whole or gone themselves. It is on no list the process shares:
+/// there it would fail the tests that run meanwhile.
+#[test]
+fn a_damaged_repository_is_told_from_a_whole_one() {
+    let disk = Disk::new();
+    let (left, whole, gone) = (disk.at("left"), disk.at("whole"), disk.at("gone"));
+    let record = gone.join(".git/worktrees/left");
+    write(
+        &left.join(".git"),
+        &format!("gitdir: {}\n", record.display()),
+    );
+    for repository in [&whole, &disk.at("repo")] {
+        main_checkout(repository);
+    }
+    let bin = disk.at("repo/tools");
+    tool_in(&bin);
+    let found = |root: &Path| find(root, std::slice::from_ref(&bin)).program;
+    assert_eq!(found(&left), Err(NotFound::OnlyInside(bin.clone())));
+    for root in [&whole, &gone] {
+        assert_eq!(found(root), Ok(bin.join(tool_file())));
+    }
+    let known = [left.clone(), whole, gone];
+    assert_eq!(super::outside::damaged_among(&known), [left]);
+}
+
 /// The lookup without a folder leaves out every repository that is open.
 #[test]
 fn a_tool_is_not_found_inside_a_repository_that_is_open() {
+    super::forget_damaged_repositories();
     let disk = Disk::new();
     main_checkout(&disk.at("repo"));
     let bin = disk.at("repo/tools");

@@ -27,7 +27,12 @@
 mod hermetic_env;
 
 use std::collections::{BTreeMap, BTreeSet};
-use waylode_lib::graph::{LaneSolver, RawCommitNode, VisualCommitRow};
+use waylode_lib::analyzer::CommitFilter;
+use waylode_lib::graph::{
+    assemble_commit_graph_full_solved_with_row_hints, resolve_lane_policy, CoarsenOptions,
+    GraphNotes, LaneSolver, LinearRunCollapseOptions, MainlineHint, RawCommitNode, RefDecoration,
+    RefKind, VisualCommitRow, HEAD_COLUMN, MAINLINE_COLUMN,
+};
 
 fn make_commit(id: &str, parents: Vec<&str>) -> RawCommitNode {
     RawCommitNode {
@@ -407,4 +412,139 @@ fn no_two_branches_share_a_column_on_any_row() {
             );
         }
     }
+}
+
+/// Newest first: `old` and `new` fork from `m1`, `topic` from `m2`.
+fn branchy() -> Vec<RawCommitNode> {
+    let at = |id, parents, timestamp| RawCommitNode {
+        timestamp,
+        ..make_commit(id, parents)
+    };
+    vec![
+        at("new2", vec!["new1"], 90),
+        at("new1", vec!["m1"], 80),
+        at("m3", vec!["m2"], 70),
+        at("topic2", vec!["topic1"], 60),
+        at("old2", vec!["old1"], 50),
+        at("topic1", vec!["m2"], 40),
+        at("m2", vec!["m1"], 30),
+        at("old1", vec!["m1"], 20),
+        at("m1", vec![], 10),
+    ]
+}
+
+fn reference(name: &str, kind: RefKind, commit_id: &str) -> RefDecoration {
+    RefDecoration {
+        name: name.to_string(),
+        kind,
+        commit_id: commit_id.to_string(),
+        is_head: false,
+        remote: None,
+    }
+}
+
+fn beside_main(
+    commits: Vec<RawCommitNode>,
+    refs: &[RefDecoration],
+    head: Option<&str>,
+) -> Vec<VisualCommitRow> {
+    let hint = MainlineHint {
+        branch_tips: vec!["m3".to_string()],
+        fallback_tip: head.map(String::from),
+    };
+    LaneSolver::new(12)
+        .with_policy(resolve_lane_policy(refs, head))
+        .solve_with_mainline(commits, &hint)
+}
+
+#[test]
+fn head_beside_main_holds_the_second_column_wherever_head_sits() {
+    let refs = [
+        reference("main", RefKind::Local, "m3"),
+        reference("new", RefKind::Local, "new2"),
+    ];
+    // An older branch, and a detached HEAD part way down one.
+    for (head, own) in [("topic2", vec!["topic2", "topic1"]), ("old1", vec!["old1"])] {
+        let rows = beside_main(branchy(), &refs, Some(head));
+        let second: Vec<&str> = rows
+            .iter()
+            .filter(|r| r.lane == HEAD_COLUMN)
+            .map(|r| r.id.as_str())
+            .collect();
+        assert_eq!(second, own, "HEAD at {head}");
+        assert_eq!(row(&rows, "m3").lane, MAINLINE_COLUMN);
+    }
+}
+
+#[test]
+fn head_on_main_out_of_the_window_or_unborn_leaves_the_second_column_free() {
+    let refs = [reference("new", RefKind::Local, "new2")];
+    for head in [Some("m3"), Some("m2"), Some("elsewhere"), None] {
+        let rows = beside_main(branchy(), &refs, head);
+        assert_eq!(row(&rows, "new2").lane, HEAD_COLUMN, "HEAD {head:?}");
+    }
+}
+
+/// HEAD's history that never meets main (an orphan branch, a shallow clone)
+/// still holds the column, and no one is drawn in it below its last commit.
+#[test]
+fn an_unrelated_or_cut_off_head_keeps_its_column_to_itself() {
+    for parents in [vec![], vec!["not-loaded"]] {
+        let mut commits = branchy();
+        commits.insert(0, make_commit("orphan", parents));
+        let rows = beside_main(commits, &[], Some("orphan"));
+        for r in &rows {
+            assert_eq!(r.lane == HEAD_COLUMN, r.id == "orphan", "{}", r.id);
+        }
+    }
+}
+
+#[test]
+fn local_branches_come_before_remote_ones_then_newer_before_older() {
+    let refs = [
+        reference("origin/new", RefKind::Remote, "new2"),
+        reference("old", RefKind::Local, "old2"),
+        reference("topic", RefKind::Local, "topic2"),
+        reference("v1", RefKind::Tag, "topic2"),
+    ];
+    let rows = beside_main(branchy(), &refs, None);
+    let lanes = ["topic2", "old2", "new2"].map(|id| row(&rows, id).lane);
+    assert_eq!(lanes, [1, 2, 3]);
+}
+
+/// Dropping HEAD's own commit by a filter moves the column to the next commit
+/// of the branch that is left.
+#[test]
+fn a_filter_that_drops_heads_commit_keeps_the_branch_in_the_second_column() {
+    let refs = vec![
+        reference("main", RefKind::Local, "m3"),
+        reference("topic", RefKind::Local, "topic2"),
+    ];
+    let mut commits = branchy();
+    for commit in commits.iter_mut().filter(|c| c.id != "topic2") {
+        commit.summary = "keep".to_string();
+    }
+    let policy = resolve_lane_policy(&refs, Some("topic2"));
+    let payload = assemble_commit_graph_full_solved_with_row_hints(
+        commits,
+        100,
+        &CommitFilter::parse("keep"),
+        refs,
+        Some("main"),
+        Some("topic2".to_string()),
+        GraphNotes::default(),
+        &[] as &[VisualCommitRow],
+        &CoarsenOptions::default(),
+        &LinearRunCollapseOptions::default(),
+        policy,
+    )
+    .0
+    .into_payload();
+    assert!(payload.rows.iter().all(|r| r.id != "topic2"));
+    assert_eq!(row(&payload.rows, "topic1").lane, HEAD_COLUMN);
+    assert_eq!(row(&payload.rows, "m3").lane, MAINLINE_COLUMN);
+    assert!(payload
+        .rows
+        .iter()
+        .all(|r| r.lane != HEAD_COLUMN || r.id == "topic1"));
 }

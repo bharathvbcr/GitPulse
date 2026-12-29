@@ -94,6 +94,9 @@ pub fn resolve_common_git_dir_fs(checkout: &Path) -> Option<PathBuf> {
             let content = fs::read_to_string(&dot_git).ok()?;
             let first = content.lines().next()?.trim();
             let raw = first.strip_prefix("gitdir:")?.trim();
+            if !crate::repository_trust::pointer_may_be_opened(raw) {
+                return None;
+            }
             let candidate = Path::new(raw);
             let joined = if candidate.is_absolute() {
                 candidate.to_path_buf()
@@ -115,6 +118,9 @@ pub fn resolve_common_git_dir_fs(checkout: &Path) -> Option<PathBuf> {
         if meta.file_type().is_file() && meta.len() <= 16 * 1024 {
             let rel = fs::read_to_string(&commondir_file).ok()?;
             let trimmed = rel.trim();
+            if !crate::repository_trust::pointer_may_be_opened(trimmed) {
+                return None;
+            }
             if !trimmed.is_empty() {
                 let target = Path::new(trimmed);
                 let resolved = if target.is_absolute() {
@@ -395,5 +401,37 @@ mod tests {
             resolve_relative_path(Path::new("/vm/b/repo"), ".", false),
             Some(PathBuf::from("/vm/b/repo"))
         );
+    }
+
+    /// `\\.\C:\...` is a spelling Windows opens, so only the check on the text keeps it
+    /// from being followed. A share nobody has would come to `None` without it as well.
+    #[cfg(windows)]
+    #[test]
+    fn a_pointer_that_names_a_share_or_a_device_is_not_followed() {
+        let root = tempfile::tempdir().unwrap();
+        let root = root.path().canonicalize().unwrap();
+        let shared = root.join("shared");
+        let checkout = root.join("checkout");
+        let own = root.join("own");
+        for dir in [&shared, &checkout, &own.join(".git")] {
+            fs::create_dir_all(dir).unwrap();
+        }
+        let verbatim = shared.to_str().unwrap();
+        let plain = verbatim.strip_prefix(r"\\?\").unwrap();
+        let device = format!(r"\\.\{plain}");
+        assert!(Path::new(&device).is_dir(), "{device}");
+
+        for (named, followed) in [
+            (verbatim, true),
+            (plain, true),
+            (device.as_str(), false),
+            (r"\\waylode.invalid\share\x", false),
+        ] {
+            let expected = followed.then(|| shared.clone());
+            fs::write(checkout.join(".git"), format!("gitdir: {named}\n")).unwrap();
+            assert_eq!(resolve_common_git_dir_fs(&checkout), expected, "{named}");
+            fs::write(own.join(".git").join("commondir"), format!("{named}\n")).unwrap();
+            assert_eq!(resolve_common_git_dir_fs(&own), expected, "{named}");
+        }
     }
 }

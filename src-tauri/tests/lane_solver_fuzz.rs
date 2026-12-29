@@ -66,10 +66,11 @@ mod hermetic_env;
 
 use std::collections::{HashMap, HashSet};
 use waylode_lib::graph::{
-    collapse_linear_runs, encode_graph_binary, encode_solved_graph_binary, mainline_chain_ids,
-    simplify_history, GraphPayloadMeta, LaneHint, LaneSolver, LinearRunCollapseOptions,
-    MainlineHint, RawCommitNode, SessionKey, SolvedGraphSession, VisualCommitRow, MAINLINE_COLOR,
-    MAINLINE_COLUMN, MAX_REWRITTEN_PARENTS,
+    collapse_linear_runs, encode_graph_binary, encode_solved_graph_binary, head_chain_ids,
+    mainline_chain_ids, simplify_history, GraphPayloadMeta, LaneHint, LanePolicy, LaneSolver,
+    LinearRunCollapseOptions, MainlineHint, RawCommitNode, RefPriority, SessionKey,
+    SolvedGraphSession, VisualCommitRow, HEAD_COLUMN, MAINLINE_COLOR, MAINLINE_COLUMN,
+    MAX_REWRITTEN_PARENTS,
 };
 
 const LCG_MUL: u64 = 6364136223846793005;
@@ -1453,6 +1454,160 @@ fn fuzz_sparse_binary_and_session_cache_parity() {
             count_horizontal_crossings(&re_solved),
             crossings,
             "seed={seed}: self-hinted re-solve changed crossing count"
+        );
+    }
+}
+
+/// The colours painted in each column at each row: nodes, pass-throughs and
+/// connectors in flight. Two in one place are two branches drawn as one.
+fn assert_columns_are_exclusive(rows: &[VisualCommitRow], label: &str) {
+    let mut claims: Vec<HashMap<u32, u32>> = vec![HashMap::new(); rows.len()];
+    let mut claim = |row: usize, lane: u32, color: u32| {
+        let held = *claims[row].entry(lane).or_insert(color);
+        assert_eq!(
+            held, color,
+            "{label}: two branches on column {lane} at row {row}"
+        );
+    };
+    for (i, row) in rows.iter().enumerate() {
+        claim(i, row.lane, row.color_index);
+        for (&lane, &color) in row.active_lanes.iter().zip(&row.active_lane_colors) {
+            claim(i, lane, color);
+        }
+        for conn in row.connections.iter().filter(|conn| !conn.is_dangling) {
+            let target = i + conn.to_row_offset as usize;
+            assert_eq!(
+                conn.to_lane, rows[target].lane,
+                "{label}: row {i} misses its parent"
+            );
+            let lane = if conn.is_merge {
+                conn.to_lane
+            } else {
+                conn.from_lane
+            };
+            for between in i + 1..target {
+                claim(between, lane, conn.color_index);
+            }
+        }
+    }
+}
+
+/// A policy over random histories, mainlines, HEADs and labels: HEAD's own
+/// commits, and nothing else, in the second column, and no column shared.
+#[test]
+fn a_lane_policy_pins_head_and_shares_no_column_across_seeds() {
+    const PRIORITIES: [RefPriority; 4] = [
+        RefPriority::Local,
+        RefPriority::Remote,
+        RefPriority::Tag,
+        RefPriority::Other,
+    ];
+    let mut pinned_heads = 0;
+    for seed in 90_000..90_600 {
+        let mut commits = if seed % 3 == 0 {
+            generate_history_with_ghost_parents(seed).commits
+        } else {
+            generate_history(seed).commits
+        };
+        let n = commits.len() as u64;
+        let mut rng = Lcg(seed ^ 0x1A2B_3C4D_5E6F_7081);
+        for commit in &mut commits {
+            commit.timestamp = rng.below(50) as i64;
+        }
+        let hint = MainlineHint {
+            branch_tips: vec![format!("n{}", rng.below(n))],
+            fallback_tip: None,
+        };
+        let policy = LanePolicy {
+            head_tip: match rng.below(10) {
+                0 => None,
+                1 => Some("ghost-head".to_string()),
+                _ => Some(format!("n{}", rng.below(n))),
+            },
+            tip_priorities: (0..rng.below(8))
+                .map(|_| {
+                    let priority = PRIORITIES[rng.below(4) as usize];
+                    (format!("n{}", rng.below(n)), priority)
+                })
+                .collect(),
+        };
+        let label = format!("seed={seed}");
+        let solve = || {
+            // More colours than segments: a shared column shows as two colours.
+            LaneSolver::new(4096)
+                .with_policy(policy.clone())
+                .solve_with_mainline(commits.clone(), &hint)
+        };
+        let rows = solve();
+        assert_eq!(rows, solve(), "{label}: nondeterministic");
+        assert_columns_are_exclusive(&rows, &label);
+
+        let index = row_index(&commits);
+        let mainline: HashSet<usize> =
+            first_parent_rows(&commits, &index, expected_mainline_tip(&commits, &hint))
+                .into_iter()
+                .collect();
+        let head: Vec<usize> = policy
+            .head_tip
+            .as_ref()
+            .and_then(|id| index.get(id.as_str()))
+            .map(|&row| first_parent_rows(&commits, &index, row))
+            .unwrap_or_default()
+            .into_iter()
+            .take_while(|row| !mainline.contains(row))
+            .collect();
+        assert_eq!(
+            head_chain_ids(&commits, &hint, policy.head_tip.as_deref()),
+            head.iter()
+                .map(|&row| commits[row].id.clone())
+                .collect::<Vec<_>>(),
+            "{label}"
+        );
+        pinned_heads += usize::from(!head.is_empty());
+        for (i, row) in rows.iter().enumerate() {
+            assert_eq!(row.is_mainline, mainline.contains(&i), "{label} row {i}");
+            assert_eq!(
+                row.lane == MAINLINE_COLUMN,
+                row.is_mainline,
+                "{label} row {i}"
+            );
+            if !head.is_empty() {
+                assert_eq!(
+                    row.lane == HEAD_COLUMN,
+                    head.contains(&i),
+                    "{label} row {i}"
+                );
+            }
+        }
+    }
+    assert!(pinned_heads > 200, "only {pinned_heads} seeds pinned HEAD");
+}
+
+/// No policy is no change: the empty one lays every history out as a solver
+/// that was never given one, prior lanes included.
+#[test]
+fn an_empty_lane_policy_changes_nothing_across_seeds() {
+    for seed in 0..200 {
+        let commits = generate_history(seed).commits;
+        let hint = MainlineHint::default();
+        let mut plain = LaneSolver::new(12);
+        let mut unset = LaneSolver::new(12).with_policy(LanePolicy::default());
+        let first = plain.solve_with_mainline(commits.clone(), &hint);
+        assert_eq!(first, unset.solve_with_mainline(commits.clone(), &hint));
+        let held: HashMap<String, LaneHint> = first
+            .iter()
+            .map(|row| {
+                let hint = LaneHint {
+                    column: row.lane + 1,
+                    color: row.color_index,
+                };
+                (row.id.clone(), hint)
+            })
+            .collect();
+        assert_eq!(
+            plain.solve_with_hints(commits.clone(), &hint, &held),
+            unset.solve_with_hints(commits, &hint, &held),
+            "seed={seed}"
         );
     }
 }

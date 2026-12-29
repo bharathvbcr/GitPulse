@@ -20,7 +20,10 @@ import type { PullRequestDetail } from "./types";
 import type { ReviewComment } from "../diff/reviewComments";
 
 const invoke = vi.hoisted(() => vi.fn());
-vi.mock("../ipc/invoke", () => ({ invoke: (...args: unknown[]) => invoke(...args) }));
+vi.mock("../ipc/invoke", async (actual) => ({
+  ...(await actual<typeof import("../ipc/invoke")>()),
+  invoke: (...args: unknown[]) => invoke(...args),
+}));
 
 const pr: PullRequestDetail = {
   number: 7,
@@ -106,6 +109,12 @@ describe("describePrAction", () => {
     expect(published.message).toContain("feat/search does not track an existing remote branch, so Waylode pushes it first.");
     expect(published.message).not.toContain("does not push");
     expect(published.confirmLabel).toBe("Push and Open Pull Request");
+    const explicitHead = describePrAction(
+      { kind: "create", title: "Part 2", body: "", base: "feat/b1", head: "feat/b2", draft: false },
+      "acme/gitpulse",
+      { headBranch: "main" },
+    );
+    expect(explicitHead.message).toContain("Open a pull request from feat/b2 into feat/b1?");
     const review = describePrAction(
       { kind: "review", number: 7, verdict: "request_changes", body: "Please add tests" },
       "acme/gitpulse",
@@ -114,6 +123,32 @@ describe("describePrAction", () => {
     expect(review.message).toContain("Request changes on #7 Add search?");
     expect(review.message).toContain("Please add tests");
     expect(review.destructive).toBe(false);
+  });
+
+  it("discloses the head branch, the push, reviewers, labels, and assignees", () => {
+    const confirmation = describePrAction(
+      {
+        kind: "create",
+        title: "Add PR composer",
+        body: "Summary",
+        base: "main",
+        head: "feat/pr-composer",
+        reviewers: ["alice"],
+        labels: ["enhancement"],
+        assignees: ["bharath"],
+        draft: false,
+      },
+      "acme/gitpulse",
+      { headBranch: "feat/pr-composer", publish: async () => true },
+    );
+    expect(confirmation.message).toContain("Open a pull request from feat/pr-composer into main?");
+    expect(confirmation.message).toContain("so Waylode pushes it first.");
+    // The push goes where the branch is configured to, which need not be origin.
+    expect(confirmation.message).not.toContain("origin");
+    expect(confirmation.message).toContain("Reviewers: alice");
+    expect(confirmation.message).toContain("Labels: enhancement");
+    expect(confirmation.message).toContain("Assignees: bharath");
+    expect(confirmation.confirmLabel).toBe("Push and Open Pull Request");
   });
 
   it("includes inline comment count, repo slug, and pinned short SHA in review confirmation", () => {
@@ -220,12 +255,25 @@ describe("a pull request's lifecycle actions", () => {
       [{ kind: "reopen", number: 7 }, "Reopen #7 Add search?"],
       [{ kind: "update_branch", number: 7 }, "Merge main into feat/search on GitHub?"],
       [{ kind: "edit", number: 7, base: "develop" }, "Base branch: main → develop"],
+      [{ kind: "disable_auto_merge", number: 7 }, "Disable auto-merge on #7 Add search?"],
     ] as const) {
       const confirmation = ask(action);
       expect(confirmation.message).toContain(says);
       expect(confirmation.message).toContain("published on GitHub (acme/gitpulse)");
       expect(confirmation.destructive).toBe(false);
     }
+  });
+
+  it("asks for auto-merge as it asks for a merge, and promises no branch deletion", () => {
+    const { message, destructive } = ask({ kind: "enable_auto_merge", number: 7, method: "squash", head_oid: "a".repeat(40) });
+    expect(destructive).toBe(true);
+    expect(message).toContain("Enable auto-merge on #7 Add search");
+    expect(message).toContain("as one squashed commit?");
+    expect(message).toContain("it may merge right away");
+    expect(message).toContain("aaaaaaa");
+    expect(message).toContain("Waylode does not delete the branch.");
+    expect(message).toContain("published on GitHub (acme/gitpulse)");
+    expect(message).toContain("A merge cannot be undone from here.");
   });
 
   it("marks closing and rebasing destructive, and says that closing keeps the branch", () => {
@@ -260,6 +308,14 @@ describe("a pull request's lifecycle actions", () => {
     expect(prActionFailure({ kind: "close", number: 7 })).toEqual({ verb: "close", object: "#7" });
     expect(prActionFailure({ kind: "ready", number: 7 })).toEqual({ verb: "mark", object: "#7 ready for review" });
     expect(prActionFailure({ kind: "update_branch", number: 7 })).toEqual({ verb: "update", object: "the branch of #7" });
+    expect(prActionFailure({ kind: "enable_auto_merge", number: 7, method: "merge", head_oid: "" })).toEqual({
+      verb: "enable auto-merge on",
+      object: "#7",
+    });
+    expect(prActionFailure({ kind: "disable_auto_merge", number: 7 })).toEqual({
+      verb: "disable auto-merge on",
+      object: "#7",
+    });
   });
 });
 

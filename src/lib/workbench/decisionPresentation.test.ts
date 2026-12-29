@@ -3,7 +3,7 @@
 
 import { readFileSync } from "node:fs";
 import { describe, expect, it } from "vitest";
-import { isDecisionExpired, summarizeDecision } from "./decisionPresentation";
+import { decisionNotice, isDecisionExpired, scrollNote, summarizeDecision } from "./decisionPresentation";
 
 const read = (payload: unknown, kind: "permission" | "question" = "permission") =>
   summarizeDecision({ kind, cwd: "/checkout", payload: typeof payload === "string" ? payload : JSON.stringify(payload) });
@@ -127,16 +127,64 @@ describe("summarizeDecision", () => {
   });
 });
 
+describe("scrollNote", () => {
+  it("counts every line of a text longer than ten, empty ones included", () => {
+    expect(scrollNote("a\n".repeat(10))).toBeNull();
+    expect(scrollNote("a\n".repeat(11))).toBe("11 lines. Scroll to read all of them.");
+    expect(scrollNote(`npm test${"\n".repeat(61)}echo done`)).toBe("62 lines. Scroll to read all of them.");
+    expect(scrollNote("a\n".repeat(1200))).toBe("1,200 lines. Scroll to read all of them.");
+    expect(scrollNote("a\n".repeat(30), true)).toBe("The part shown has 30 lines. Scroll to read all of them.");
+  });
+});
+
 describe("AgentDecisions", () => {
   const source = readFileSync(new URL("../components/AgentDecisions.svelte", import.meta.url), "utf8");
+
+  it("says when a request holds characters nobody can see, and which", () => {
+    const item = (payload: unknown, more: { cwd?: string; reason?: string; answer?: string } = {}) =>
+      decisionNotice({ kind: "permission", cwd: "/checkout", reason: "", answer: null, ...more, payload: JSON.stringify(payload) }, []);
+    expect(item({ command: "ls \u202e" })).toContain("U+202E");
+    // Escaped in the payload, but drawn as itself in the summary.
+    expect(decisionNotice({ kind: "permission", cwd: "/", reason: "", answer: null, payload: '{"command":"ls \\u200b"}' }, [])).toContain("U+200B");
+    expect(item({ command: "ls" }, { reason: "\u200b" })).toContain("U+200B");
+    expect(item({ command: "echo a\n\techo \u05e9\u05dc\u05d5\u05dd \u{1f469}\u200d\u{1f467}" })).toBeNull();
+    const question = { id: "q", question: "Which\u202e?", options: [{ label: "A", description: "a" }] };
+    expect(decisionNotice({ kind: "question", cwd: "/", reason: "", answer: null, payload: "{}" }, [question])).toContain("U+202E");
+  });
+
+  it("draws nothing of a request without writing such characters out", () => {
+    const markup = source.slice(source.indexOf("</script>"));
+    for (const drawn of [
+      "item.cwd", "item.reason", "item.answer", "item.payload", "summary.headline", "summary.subject", "summary.cwd", "summary.why",
+      "summary.unshown.join(\", \")", "question.question", "option.label", "option.description",
+    ]) {
+      expect(markup, drawn).toContain(`writtenOut(${drawn}`);
+      expect(markup, drawn).not.toContain(`>{${drawn}}`);
+    }
+    expect(markup.match(/data-unseen-warning/g)).toHaveLength(1);
+    // What is sent back is the option as the agent wrote it.
+    expect(markup).toContain("[question.id]:option.label}");
+  });
+
+  it("lets the keyboard reach every box that scrolls, and says how long the texts are", () => {
+    const [markup, styles] = source.slice(source.indexOf("</script>")).split("<style>") as [string, string];
+    expect(markup).toMatch(/<MaviScrollText kind="command" label="[^"]+" text=\{writtenOut\(summary\.subject\)\}/);
+    expect(markup).toContain('<div class="changes" tabindex="0" role="group" aria-label="Proposed change">');
+    expect(markup).toContain("payloadNote = scrollNote(item.payload)");
+    expect(markup).toMatch(/<\/textarea>\s*\{#if payloadNote\}<p class="scroll-note">\{payloadNote\}<\/p>/);
+    const scrolling = [...styles.matchAll(/\.([\w-]+)\{[^}]*overflow:auto/g)].map((match) => match[1]);
+    expect(scrolling).toEqual(["changes", "payload"]);
+    const ring = /([^\n{}]*:focus-visible)\{[^}]*var\(--ring-focus\)/.exec(styles)?.[1] ?? "";
+    for (const box of scrolling) expect(ring, box).toContain(`.${box}:focus-visible`);
+  });
 
   it("expires at the second named by the request", () => {
     expect(isDecisionExpired({ expires_at: 1300 }, 1_299_999)).toBe(false);
     expect(isDecisionExpired({ expires_at: 1300 }, 1_300_000)).toBe(true);
   });
 
-  it("keeps the untouched payload in view below the summary", () => {
-    const payload = '<textarea class="payload gp-field gp-field-multi" readonly rows="8" aria-label="Complete agent request" value={item.payload}></textarea>';
+  it("keeps the whole payload in view below the summary", () => {
+    const payload = '<textarea class="payload gp-field gp-field-multi" readonly rows="8" aria-label="Complete agent request" value={writtenOut(item.payload)}></textarea>';
     expect(source.indexOf("summary.headline")).toBeGreaterThan(-1);
     expect(source.indexOf("summary.headline")).toBeLessThan(source.indexOf(payload));
     expect(source).toContain("summary.unshown.join");

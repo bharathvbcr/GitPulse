@@ -9,15 +9,17 @@
    */
   import { elsewhereNotice, readWriteTarget } from "../github/prActions";
   import type { GitHubWriteTarget } from "../github/types";
-  import { onMount } from "svelte";
+  import { onMount, tick } from "svelte";
   import { createAdaptiveTimer } from "../runtime/adaptiveTimer";
-  import { explainError } from "../workbench/client";
+  import { explainError, WorkbenchError } from "../workbench/client";
   import { getVerification, runVerification, type Verification } from "../workbench/verification";
   import { askConfirm } from "../stores/modalStore";
   import { describeFailure } from "../ui/copy/describeFailure";
   import {
     postAvailability, postConfirm, postedSummary, postVerifyResult, setVerifyStatus, verifyStatusEnabled,
   } from "../workbench/verifyStatus";
+  import AutoVerifyQuestion from "./AutoVerifyQuestion.svelte";
+  import { startsAfterAnswer } from "../workbench/autoVerify";
   import Toggle from "./Toggle.svelte";
   import VerificationChip from "./VerificationChip.svelte";
 
@@ -34,6 +36,12 @@
   let verification = $state<Verification | null>(null);
   let busy = $state(false);
   let error = $state("");
+  /** A press was answered with "ask them first". */
+  let pressAsks = $state(false);
+  /** Answered here; the card may still say it waits until the next sweep. */
+  let answered = $state(false);
+  const asks = $derived(pressAsks || (!answered && verification?.waiting === "ask"));
+  let verifyButton: HTMLButtonElement | undefined = $state();
   let activeTask = "";
   let activeRepo = "";
 
@@ -53,10 +61,20 @@
   async function verify() {
     if (busy) return;
     busy = true; error = "";
-    try { await runVerification(taskId); }
-    catch (e) { error = failure("start", "the verification", e); }
+    try { await runVerification(taskId, { pressed: true }); }
+    catch (e) {
+      if (e instanceof WorkbenchError && e.code === "verification_needs_answer") pressAsks = true;
+      else error = failure("start", "the verification", e);
+    }
     finally { busy = false; }
     await refresh();
+  }
+  async function onAnswer(allowed: boolean) {
+    const pressed = pressAsks;
+    pressAsks = false; answered = true;
+    if (startsAfterAnswer(pressed, allowed, verification?.waiting)) await verify();
+    else await refresh();
+    if (pressed) { await tick(); verifyButton?.focus(); }
   }
   async function readOptIn(path: string) {
     optedIn = null; optInError = "";
@@ -111,6 +129,8 @@
       verification = null;
       posted = "";
       error = "";
+      pressAsks = false;
+      answered = false;
     }
     void refresh(id);
   });
@@ -126,13 +146,13 @@
   });
   onMount(() =>
     // Stops while the window is hidden and polls once when it returns.
-    createAdaptiveTimer(() => { if (verification?.state === "running") void refresh(); }, 4000),
+    createAdaptiveTimer(() => { if (verification?.state === "running" || verification?.waiting) void refresh(); }, 4000),
   );
 </script>
 
 <section class="verification" data-testid="task-verification">
   {#if verification}<VerificationChip {verification} />{/if}
-  <button type="button" class="gp-btn" data-testid="task-verify" disabled={busy || verification?.state === "running"} onclick={() => void verify()}>
+  <button type="button" class="gp-btn" data-testid="task-verify" bind:this={verifyButton} disabled={busy || verification?.state === "running"} onclick={() => void verify()}>
     {busy ? "Starting…" : "Verify"}
   </button>
   <button type="button" class="gp-btn" data-testid="task-verify-post" disabled={!availability.allowed || posting || savingOptIn} title={availability.allowed ? "Post the latest verdict to GitHub as a commit status" : availability.reason} onclick={() => void post()}>
@@ -165,6 +185,7 @@
     {#if optInError}<div class="gp-notice" data-tone="unknown" role="status" data-testid="task-verify-post-note">{availability.reason}</div>
     {:else}<p class="note" data-testid="task-verify-post-note">{availability.reason}</p>{/if}
   {/if}
+  {#if asks}<AutoVerifyQuestion focus={pressAsks} onanswered={(allowed) => void onAnswer(allowed)} />{/if}
   {#if posted}<div class="gp-notice" data-tone="ok" role="status" data-testid="task-verify-posted">{posted}</div>{/if}
   {#if error}<div class="gp-notice" data-tone="danger" role="alert" data-testid="task-verify-error">{error}</div>{/if}
 </section>

@@ -130,6 +130,10 @@ pub struct CodexLaunchConfig {
     pub program: PathBuf,
     pub args: Vec<String>,
     pub cwd: PathBuf,
+    /// `program` is ssh and Codex runs on its host: `cwd` is a directory there,
+    /// and the child is given only the environment ssh needs
+    /// ([`crate::runner::ssh::confine_env`]), whatever `env` holds.
+    pub confine_ssh_env: bool,
     pub approval_policy: CodexApprovalPolicy,
     pub sandbox_mode: CodexSandboxMode,
     pub rpc_timeout: Duration,
@@ -150,6 +154,7 @@ impl CodexLaunchConfig {
             program: PathBuf::from("codex"),
             args: vec!["app-server".to_string()],
             cwd: cwd.into(),
+            confine_ssh_env: false,
             approval_policy: CodexApprovalPolicy::OnRequest,
             sandbox_mode: CodexSandboxMode::WorkspaceWrite,
             rpc_timeout: Duration::from_secs(15),
@@ -157,6 +162,62 @@ impl CodexLaunchConfig {
             env_remove: Vec::new(),
             developer_instructions: None,
             person_reviews: true,
+        }
+    }
+
+    /// Attaches environment overrides and session-scoped `GIT_CONFIG_*` entries
+    /// (such as `core.hooksPath` for `LocalPrePushGate`) onto `self.env`,
+    /// preserving any `GIT_CONFIG_*` entries already present.
+    pub fn apply_env_and_git_config(
+        &mut self,
+        env_overrides: &[(String, String)],
+        git_config_entries: &[(String, String)],
+    ) {
+        for (key, value) in env_overrides {
+            if let Some((_, existing)) = self.env.iter_mut().find(|(k, _)| k == key.as_str()) {
+                *existing = OsString::from(value);
+            } else {
+                self.env.push((OsString::from(key), OsString::from(value)));
+            }
+        }
+        if git_config_entries.is_empty() {
+            return;
+        }
+        let mut count: usize = self
+            .env
+            .iter()
+            .rev()
+            .find(|(k, _)| k == "GIT_CONFIG_COUNT")
+            .map(|(_, v)| v.clone())
+            // Inherited settings are numbered too, and stay.
+            .or_else(|| {
+                (!self
+                    .env_remove
+                    .iter()
+                    .any(|name| name == "GIT_CONFIG_COUNT"))
+                .then(|| std::env::var_os("GIT_CONFIG_COUNT"))
+                .flatten()
+            })
+            .and_then(|count| count.to_str()?.parse().ok())
+            .unwrap_or(0);
+        for (key, value) in git_config_entries {
+            self.env.push((
+                OsString::from(format!("GIT_CONFIG_KEY_{count}")),
+                OsString::from(key),
+            ));
+            self.env.push((
+                OsString::from(format!("GIT_CONFIG_VALUE_{count}")),
+                OsString::from(value),
+            ));
+            count += 1;
+        }
+        if let Some((_, existing)) = self.env.iter_mut().find(|(k, _)| k == "GIT_CONFIG_COUNT") {
+            *existing = OsString::from(count.to_string());
+        } else {
+            self.env.push((
+                OsString::from("GIT_CONFIG_COUNT"),
+                OsString::from(count.to_string()),
+            ));
         }
     }
 }
@@ -363,7 +424,6 @@ impl CodexAppServerClient {
     pub(super) fn launch_command(config: &CodexLaunchConfig) -> Command {
         let mut cmd = Command::new(&config.program);
         cmd.args(&config.args)
-            .current_dir(&config.cwd)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::null());
@@ -374,8 +434,14 @@ impl CodexAppServerClient {
         for (name, value) in &config.env {
             cmd.env(name, value);
         }
-        // Last: it puts the lease links in front of the PATH set above.
-        crate::sysload::lease::apply_agent_launch_env(&mut cmd);
+        // Last, both: the clearing leaves nothing set above to reach the host
+        // through `SendEnv`, and the leases go in front of the PATH set above.
+        if config.confine_ssh_env {
+            crate::runner::ssh::confine_env(&mut cmd);
+        } else {
+            cmd.current_dir(&config.cwd);
+            crate::sysload::lease::apply_agent_launch_env(&mut cmd);
+        }
         cmd
     }
 

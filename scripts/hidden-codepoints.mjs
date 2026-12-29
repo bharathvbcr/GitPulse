@@ -11,6 +11,12 @@
 //   drop  = \p{Cf} | \p{Co}                 invisible, reordering or private use
 //   space = (\p{Cc} | \s) minus drop        separators: become one space
 //
+// Two more ranges serve the check of text somebody else wrote before it goes
+// into a file (Rust `alerts::text::first_unseen`, src/lib/text/unseenCharacters.ts):
+//
+//   ignorable   = \p{Default_Ignorable_Code_Point} minus drop   shown as nothing
+//   pictographic = \p{Extended_Pictographic}                    emoji a joiner may join
+//
 // `node scripts/hidden-codepoints.mjs` rewrites the file; `--check` exits 1 when
 // the committed file differs from what this node's Unicode data yields. The
 // vitest drift test (scripts/hidden-codepoints.test.ts) runs the same check, so
@@ -23,6 +29,8 @@ export const TABLE_PATH = fileURLToPath(new URL("./fixtures/hidden-codepoints.js
 
 const DROP = /^[\p{Cf}\p{Co}]$/u;
 const SEPARATOR = /^[\p{Cc}\s]$/u;
+const IGNORABLE = /^\p{Default_Ignorable_Code_Point}$/u;
+const PICTOGRAPHIC = /^\p{Extended_Pictographic}$/u;
 
 /**
  * Inclusive `[lo, hi]` ranges of the code points `matches` accepts.
@@ -46,10 +54,12 @@ export function generate() {
     unicode: String(process.versions.unicode),
     drop: ranges((ch) => DROP.test(ch)),
     space: ranges((ch) => SEPARATOR.test(ch) && !DROP.test(ch)),
+    ignorable: ranges((ch) => IGNORABLE.test(ch) && !DROP.test(ch)),
+    pictographic: ranges((ch) => PICTOGRAPHIC.test(ch)),
   };
 }
 
-/** @param {{ unicode: string, drop: number[][], space: number[][] }} table */
+/** @param {{ unicode: string, drop: number[][], space: number[][], ignorable: number[][], pictographic: number[][] }} table */
 export function render(table) {
   return `${JSON.stringify(table)}\n`;
 }

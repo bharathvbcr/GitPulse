@@ -463,13 +463,25 @@ fn shell_quote(path: &str) -> String {
 /// is intentionally ignored so stale legacy profiles still get injected hooks.
 /// Fails closed (`false`) on any missing or unreadable config file.
 pub(crate) fn waylode_plugin_enabled_in(config_dir: &Path) -> bool {
-    let settings_raw = match std::fs::read_to_string(config_dir.join("settings.json")) {
-        Ok(raw) => raw,
-        Err(_) => return false,
+    matches!(waylode_plugin_hooks_in(config_dir), Ok(Some(hooks)) if hooks.is_file())
+}
+
+/// Where the enabled `waylode@waylode` plugin of the Claude Code profile
+/// `config_dir` keeps its hooks file; `None` when it is not enabled there, and
+/// an error when the profile's files cannot be read.
+pub(crate) fn waylode_plugin_hooks_in(config_dir: &Path) -> Result<Option<PathBuf>, String> {
+    let read = |path: PathBuf| -> Result<Option<Value>, String> {
+        let raw = match std::fs::read_to_string(&path) {
+            Ok(raw) => raw,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(e) => return Err(format!("{}: {e}", path.display())),
+        };
+        serde_json::from_str(&raw)
+            .map(Some)
+            .map_err(|e| format!("{}: {e}", path.display()))
     };
-    let settings: Value = match serde_json::from_str(&settings_raw) {
-        Ok(val) => val,
-        Err(_) => return false,
+    let Some(settings) = read(config_dir.join("settings.json"))? else {
+        return Ok(None);
     };
     let enabled = settings
         .get("enabledPlugins")
@@ -478,16 +490,10 @@ pub(crate) fn waylode_plugin_enabled_in(config_dir: &Path) -> bool {
         .and_then(Value::as_bool)
         == Some(true);
     if !enabled {
-        return false;
+        return Ok(None);
     }
-    let installed_raw =
-        match std::fs::read_to_string(config_dir.join("plugins").join("installed_plugins.json")) {
-            Ok(raw) => raw,
-            Err(_) => return false,
-        };
-    let installed: Value = match serde_json::from_str(&installed_raw) {
-        Ok(val) => val,
-        Err(_) => return false,
+    let Some(installed) = read(config_dir.join("plugins").join("installed_plugins.json"))? else {
+        return Ok(None);
     };
     let entry = installed
         .get("plugins")
@@ -501,7 +507,7 @@ pub(crate) fn waylode_plugin_enabled_in(config_dir: &Path) -> bool {
         Some(Value::Object(map)) => map.get("installPath").and_then(Value::as_str),
         _ => None,
     };
-    install_path.is_some_and(|p| Path::new(p).join("hooks").join("hooks.json").is_file())
+    Ok(install_path.map(|path| Path::new(path).join("hooks").join("hooks.json")))
 }
 
 fn active_claude_config_dir() -> Option<PathBuf> {

@@ -46,7 +46,12 @@ export const pageOf = (/** @type {string} */ harness) => (harness === "terminal-
  * has 480. `repo-tabs`
  * runs 191 sequential checks plus a 12-phase rAF measurement loop (~45-62 s on
  * headless software WebKitGTK), and `terminal` took 243-270 s under software
- * WebKitGTK before about 58 checks were added, so it and `terminal-rust` have 480.
+ * WebKitGTK before about 58 checks were added. With 497 checks on Linux and 498
+ * on the Mac, `terminal-rust` took 375.2 s and 396.4 s on the CI runners (run
+ * 51909973285), and `terminal` took 365.7 s and 387.9 s. `terminal-rust` has 517
+ * checks since, so 480 left too little for a slow runner and both have 580. That
+ * is just under the 590 a scaled deadline may reach: the native runners refuse
+ * more than 600.
  * `overview` runs 15 scenarios, and one that is stuck waits 40 s of its own, so it
  * has 120 to name two of them. `rust-terminal` opens some 200 terminals: 9 to 22 s
  * on a development Mac, and 113 s there without a graphics card, so it has 480 too.
@@ -54,7 +59,7 @@ export const pageOf = (/** @type {string} */ harness) => (harness === "terminal-
  * still caught as fast.
  */
 export const DEFAULT_DEADLINE_SECONDS = 60;
-export const HARNESS_DEADLINE_SECONDS = Object.freeze(/** @type {Record<string, number>} */ ({ tasks: 480, health: 120, "tab-switch": 120, terminal: 480, "terminal-rust": 480, "terminal-shift": 120, "rust-terminal": 480, coverage: 120, "repo-tabs": 120, overview: 120 }));
+export const HARNESS_DEADLINE_SECONDS = Object.freeze(/** @type {Record<string, number>} */ ({ tasks: 480, health: 120, "tab-switch": 120, terminal: 580, "terminal-rust": 580, "terminal-shift": 120, "rust-terminal": 480, coverage: 120, "repo-tabs": 120, overview: 120 }));
 
 /**
  * @param {string} harness

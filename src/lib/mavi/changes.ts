@@ -58,9 +58,15 @@ function splitLines(text: string): string[] {
 }
 
 function capLines(lines: string[], prefix: string): string[] {
-  const out = lines.slice(0, MAX_INPUT_LINES).map((l) => prefix + l);
-  if (lines.length > MAX_INPUT_LINES) out.push(` … ${lines.length - MAX_INPUT_LINES} more lines`);
-  return out;
+  return lines.slice(0, MAX_INPUT_LINES).map((l) => prefix + l);
+}
+
+const pastCap = (lines: string[]) => Math.max(0, lines.length - MAX_INPUT_LINES);
+
+/** `splitLines` gives both texts the same lines when only this differs. */
+function endBreakOf(oldText: string, newText: string): MaviHunk["endBreak"] {
+  if (!oldText || !newText || oldText.endsWith("\n") === newText.endsWith("\n")) return undefined;
+  return newText.endsWith("\n") ? "added" : "removed";
 }
 
 /** Hunks built from an edit request's input (no line numbers are known yet). */
@@ -81,17 +87,23 @@ export function hunksFromInput(tool: Pick<ToolItem, "name" | "input">): MaviHunk
     ) tail += 1;
     const removed = oldLines.slice(head, oldLines.length - tail);
     const added = newLines.slice(head, newLines.length - tail);
+    const before = oldLines.slice(0, head);
+    const after = oldLines.slice(oldLines.length - tail);
+    const dropped = { context: pastCap(before) + pastCap(after), removed: pastCap(removed), added: pastCap(added) };
+    const endBreak = endBreakOf(oldText, newText);
     return {
       oldStart: 0,
       oldLines: oldLines.length,
       newStart: 0,
       newLines: newLines.length,
       lines: [
-        ...capLines(oldLines.slice(0, head), " "),
+        ...capLines(before, " "),
         ...capLines(removed, "-"),
         ...capLines(added, "+"),
-        ...capLines(oldLines.slice(oldLines.length - tail), " "),
+        ...capLines(after, " "),
       ],
+      ...(dropped.context + dropped.removed + dropped.added > 0 ? { dropped } : {}),
+      ...(endBreak ? { endBreak } : {}),
     };
   };
   if (tool.name === "Edit" && typeof input.new_string === "string") {
@@ -116,6 +128,8 @@ export function countLines(hunks: readonly MaviHunk[]): { added: number; removed
   let added = 0;
   let removed = 0;
   for (const hunk of hunks) {
+    added += hunk.dropped?.added ?? 0;
+    removed += hunk.dropped?.removed ?? 0;
     for (const line of hunk.lines) {
       if (line.startsWith("+")) added += 1;
       else if (line.startsWith("-")) removed += 1;

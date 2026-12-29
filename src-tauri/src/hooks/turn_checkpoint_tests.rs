@@ -17,34 +17,30 @@ fn input(root: &Path) -> HookInput {
     }
 }
 
+/// The file as the switch in Settings writes it on this system.
+fn settings(enabled: bool) -> String {
+    format!(r#"{{"version":1,"turn_checkpoints":{{"enabled":{enabled},"hook_writes":{enabled}}}}}"#)
+}
+
 fn profile(enabled: Option<bool>) -> tempfile::TempDir {
     let dir = tempfile::TempDir::new().unwrap();
     if let Some(enabled) = enabled {
-        std::fs::write(
-            dir.path().join("tools.json"),
-            format!(r#"{{"version":1,"turn_checkpoints":{{"enabled":{enabled}}}}}"#),
-        )
-        .unwrap();
+        std::fs::write(dir.path().join("tools.json"), settings(enabled)).unwrap();
     }
     dir
 }
 
 fn probe() -> (
     Arc<AtomicBool>,
-    impl FnOnce(
-            PathBuf,
-            crate::desktop::instance::Request,
-            Duration,
-        ) -> Result<serde_json::Value, String>
-        + Send
-        + 'static,
+    impl FnOnce(PathBuf, AppRequest, Duration) -> Result<serde_json::Value, String> + Send + 'static,
 ) {
     let reached = Arc::new(AtomicBool::new(false));
     let flag = reached.clone();
-    (reached, move |_dir, request, _deadline| {
+    (reached, move |_dir, _request, _deadline| {
         flag.store(true, Ordering::SeqCst);
+        #[cfg(target_os = "macos")]
         assert!(matches!(
-            request,
+            _request,
             crate::desktop::instance::Request::RecordTurnCheckpoint { .. }
         ));
         Ok(serde_json::json!({"outcome": "captured"}))
@@ -114,6 +110,7 @@ fn an_enabled_setting_sends_one_request_and_reports_the_answer() {
     );
 }
 
+#[cfg(target_os = "macos")]
 #[test]
 fn an_owner_that_does_not_know_the_request_reads_as_not_captured() {
     let root = tempfile::TempDir::new().unwrap();
@@ -166,12 +163,15 @@ fn the_label_is_one_redacted_bounded_line() {
 const SESSION: &str = "8a2f4b10-3c9e-4d12-8b77-112233445566";
 
 /// A repository with one commit, an app owning a temporary profile that
-/// answers turn checkpoints, and the settings file saying `enabled`.
+/// answers turn checkpoints where there is one, and the settings file saying
+/// `enabled`.
 struct Wired {
     _env: crate::test_support::env::EnvBinding<'static>,
     _home: tempfile::TempDir,
     _profile: tempfile::TempDir,
+    #[cfg(target_os = "macos")]
     _owner: crate::desktop::instance::Primary,
+    #[cfg(target_os = "macos")]
     _registered: Box<dyn std::any::Any>,
     _repo_dir: tempfile::TempDir,
     repo: PathBuf,
@@ -198,6 +198,12 @@ fn git(dir: &Path, args: &[&str]) {
 fn wired(enabled: bool, trusted: bool) -> Wired {
     let env = crate::test_support::env::bind_env_owned(crate::test_support::env::env_serial());
     let home = tempfile::tempdir().unwrap();
+    let profile = tempfile::tempdir().unwrap();
+    #[cfg(not(target_os = "macos"))]
+    let env = env.set(
+        crate::tool_config::TOOL_CONFIG_ENV,
+        profile.path().join("tools.json"),
+    );
     let env = env
         .set("HOME", home.path())
         .set("XDG_CONFIG_HOME", home.path().join(".config"))
@@ -215,29 +221,31 @@ fn wired(enabled: bool, trusted: bool) -> Wired {
     if trusted {
         crate::test_support::trust_repo(&repo);
     }
-    let profile = tempfile::tempdir().unwrap();
-    std::fs::write(
-        profile.path().join("tools.json"),
-        format!(r#"{{"version":1,"turn_checkpoints":{{"enabled":{enabled}}}}}"#),
-    )
-    .unwrap();
-    let crate::desktop::instance::Claim::Primary(owner) =
-        crate::desktop::instance::claim(profile.path(), Duration::from_secs(2))
-    else {
-        panic!("expected to own the mailbox");
+    std::fs::write(profile.path().join("tools.json"), settings(enabled)).unwrap();
+    #[cfg(target_os = "macos")]
+    let owner = {
+        let crate::desktop::instance::Claim::Primary(owner) =
+            crate::desktop::instance::claim(profile.path(), Duration::from_secs(2))
+        else {
+            panic!("expected to own the mailbox");
+        };
+        // The app's own setting read is injected: this fixture's `tools.json` is
+        // the hook's, and the developer's real one must not be consulted.
+        owner.attach_turn_checkpointer(std::sync::Arc::new(|request| {
+            crate::engine::turn_checkpoint::serve_turn_checkpoint_with(request, &|| true)
+        }));
+        owner
     };
-    // The app's own setting read is injected: this fixture's `tools.json` is
-    // the hook's, and the developer's real one must not be consulted.
-    owner.attach_turn_checkpointer(std::sync::Arc::new(|request| {
-        crate::engine::turn_checkpoint::serve_turn_checkpoint_with(request, &|| true)
-    }));
+    #[cfg(target_os = "macos")]
     let registered: Box<dyn std::any::Any> =
         Box::new(super::super::test_apps::register(&repo, profile.path()));
     Wired {
         _env: env,
         _home: home,
         _profile: profile,
+        #[cfg(target_os = "macos")]
         _owner: owner,
+        #[cfg(target_os = "macos")]
         _registered: registered,
         _repo_dir: repo_dir,
         repo,
@@ -372,4 +380,38 @@ fn a_disabled_setting_or_an_untrusted_repository_leaves_no_ref_and_no_ledger_row
         );
         assert_eq!(w.ledger_rows(), 0);
     }
+}
+
+/// `enabled` can come from a file shared with a Mac, or from a policy.
+#[cfg(not(target_os = "macos"))]
+#[test]
+fn off_macos_the_mac_switch_alone_writes_nothing() {
+    let w = wired(true, true);
+    std::fs::write(
+        w._profile.path().join("tools.json"),
+        r#"{"version":1,"turn_checkpoints":{"enabled":true,"mavi":true}}"#,
+    )
+    .unwrap();
+    let _ = super::super::run_peer_inbox(&w.input("UserPromptSubmit"));
+    assert_eq!(at_turn_end(&w.input("Stop")), Outcome::Disabled);
+    assert!(w.checkpoints().is_empty());
+    assert_eq!(w.ledger_rows(), 0);
+}
+
+#[cfg(not(target_os = "macos"))]
+#[test]
+fn off_macos_the_hook_takes_both_ends_of_a_turn_itself() {
+    let w = wired(true, true);
+    let captured = Outcome::Answered {
+        outcome: "captured".into(),
+        reason: None,
+    };
+    assert_eq!(at_turn_start(&w.input("UserPromptSubmit")), captured);
+    std::fs::write(w.repo.join("a.txt"), "b\n").unwrap();
+    assert_eq!(at_turn_end(&w.input("Stop")), captured);
+    let taken = w.checkpoints();
+    let events: Vec<_> = taken.iter().map(|c| c.event.as_deref()).collect();
+    assert_eq!(taken.len(), 2, "{taken:?}");
+    assert!(events.contains(&Some("turn_start")) && events.contains(&Some("turn_end")));
+    assert_eq!(w.ledger_rows(), 2);
 }

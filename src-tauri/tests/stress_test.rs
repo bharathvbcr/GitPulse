@@ -1021,7 +1021,13 @@ fn worktree_list_add_remove_roundtrip_on_a_temp_repo() {
     assert!(!linked.is_detached);
 
     // Remove it; listing collapses back to one, and the directory is gone.
-    remove_worktree(&repo, target_str, false).expect("worktree remove");
+    remove_worktree(
+        &repo,
+        target_str,
+        false,
+        waylode_lib::engine::HookCaller::Person,
+    )
+    .expect("worktree remove");
     let after = list_worktrees(&repo).expect("list after remove");
     assert_eq!(after.len(), 1);
     assert!(
@@ -1031,7 +1037,13 @@ fn worktree_list_add_remove_roundtrip_on_a_temp_repo() {
 
     // Removing an already-removed worktree is refused, not silently Ok.
     assert!(
-        remove_worktree(&repo, target_str, false).is_err(),
+        remove_worktree(
+            &repo,
+            target_str,
+            false,
+            waylode_lib::engine::HookCaller::Person
+        )
+        .is_err(),
         "double remove must surface as an error"
     );
 }

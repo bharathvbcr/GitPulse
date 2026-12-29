@@ -333,11 +333,11 @@ async function sidebarFocusChecks(){
   files=Array.from({length:30},(_,i)=>status(name(i),false,"M"));
   fixtures.cmd_stage_file=a=>{staged.push(a.filePath);files=files.map(f=>f.path===a.filePath?{...f,is_staged:true}:f);return {policy:null,output:"staged"};};
   await repoStore.refresh();await show("Sidebar");await tick();
-  const stageButton=path=>surface.querySelector('button[title="'+path+'"]')?.parentElement?.querySelector('button[aria-label="Stage file"]');
+  const stageButton=path=>surface.querySelector('button[title="'+path+'"]')?.parentElement?.querySelector('button[aria-label="Stage '+path+'"]');
   await until(()=>stageButton(name(0)),"first stage button");
   stageButton(name(0)).focus();
   check("focus: the first file's Stage button holds focus",document.activeElement===stageButton(name(0)));
-  const activate=()=>{const el=document.activeElement;if(el instanceof HTMLElement&&el.getAttribute("aria-label")==="Stage file")el.click();};
+  const activate=()=>{const el=document.activeElement;if(el instanceof HTMLElement&&el.getAttribute("aria-label")?.startsWith("Stage "))el.click();};
   activate();
   await until(()=>staged.length===1,"first stage");
   await until(()=>!stageButton(name(0)),"file 0 leaves the unstaged list");
@@ -347,7 +347,7 @@ async function sidebarFocusChecks(){
   check("focus: file 0 was staged by the first activation",staged[0]===name(0));
   check("focus: a second activation does not stage the next file ("+staged.join(", ")+")",staged.length===1&&!staged.includes(name(1)));
   const live=document.activeElement;
-  check("focus: focus is not left on another file's Stage button",!(live instanceof HTMLElement&&live.getAttribute("aria-label")==="Stage file"));
+  check("focus: focus is not left on another file's Stage button",!(live instanceof HTMLElement&&live.getAttribute("aria-label")?.startsWith("Stage ")));
  }finally{files=saved;fixtures.cmd_stage_file=savedStage;await repoStore.refresh();await show("Sidebar");}
 }
 /*

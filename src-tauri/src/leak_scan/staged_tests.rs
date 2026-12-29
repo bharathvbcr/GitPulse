@@ -8,7 +8,7 @@ use super::staged::{
     scan_staged, ShownFindings, ShownHit, ShownSkip, BATCH_BLOB_BYTES, BATCH_BUDGET_BYTES,
     STREAM_BUDGET_BYTES,
 };
-use super::tests::{aws_key_id, github_pat, go_on_past};
+use super::tests::{aws_key_id, github_pat, go_on_past, utf16};
 use super::{scans_completed, SkipReason};
 use crate::engine::git_writer::GitWriter;
 use crate::ipc_error::IpcErrorKind;
@@ -107,6 +107,23 @@ fn a_staged_token_blocks_the_commit_and_the_refusal_never_carries_it() {
         "ci/deploy.sh",
         "the index is left as it was"
     );
+}
+
+#[test]
+fn a_staged_token_in_utf16_text_blocks_the_commit() {
+    let dir = repo_with_commit();
+    let before = head(&dir);
+    for (name, big_endian) in [("le.txt", false), ("be.txt", true)] {
+        let text = format!("\u{feff}first\r\nkey = {}\r\n", github_pat());
+        std::fs::write(dir.path().join(name), utf16(&text, big_endian)).expect("write");
+        git_in(dir.path(), &["add", name]);
+        let err = GitWriter::commit(&path_of(&dir), "notes", false).expect_err("blocked");
+        assert_eq!(err.kind(), IpcErrorKind::SecretScanBlocked);
+        let at = format!("{name}:2");
+        assert!(err.message().contains(&at), "{}", err.message());
+        git_in(dir.path(), &["rm", "-q", "--cached", name]);
+    }
+    assert_eq!(head(&dir), before, "nothing was committed");
 }
 
 #[test]

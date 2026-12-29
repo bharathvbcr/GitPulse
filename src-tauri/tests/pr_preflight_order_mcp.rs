@@ -506,8 +506,15 @@ fn pr_coordinator_gate_policy_blocks_and_allows_with_override_and_policy_file() 
             bucket: "fail".into(),
             details_url: "https://github.com/org/repo/actions/runs/1/job/777".into(),
             check_run_id: Some(777),
+            workflow_run_id: Some(1),
+            is_actions_job: true,
         }],
         pending_checks: vec![],
+        merge_state: String::new(),
+        review_decision: String::new(),
+        branch_protection: None,
+        auto_merge_allowed: false,
+        merge_gate_passes: false,
         warnings: vec![],
         blockers: vec!["Local merge-tree detected 1 conflicting path(s) against main".into()],
     };
@@ -616,7 +623,7 @@ fn pr_coordinator_log_parser_and_lru_cache_and_unavailable_job_id() {
     );
 
     // job_id == 0 returns explicit available: false without shelling out.
-    let unavailable = fetch_check_run_logs_cached(dir.path().to_str().unwrap(), 0, "sha_abc");
+    let unavailable = fetch_check_run_logs_cached(dir.path().to_str().unwrap(), 0, "sha_abc", true);
     assert!(!unavailable.available);
     assert!(unavailable.error.is_some());
 }
@@ -624,7 +631,8 @@ fn pr_coordinator_log_parser_and_lru_cache_and_unavailable_job_id() {
 #[test]
 fn pr_coordinator_enforce_create_gate_blocks_conflicting_branch_and_allows_override() {
     common::unmetered_spawns();
-    use waylode_lib::github::pr_coordinator::PrCoordinator;
+    use waylode_lib::github::pr_coordinator::{PrCoordinator, PrCreateGate};
+    use waylode_lib::github::pr_preflight::BaseSource;
 
     let (_dir, repo) = init_temp_repo();
     // A repository that is only refused for want of an approval proves nothing below.
@@ -650,7 +658,15 @@ fn pr_coordinator_enforce_create_gate_blocks_conflicting_branch_and_allows_overr
     let repo_str = repo.to_str().unwrap();
 
     // Blocked by default fail-closed policy due to merge conflict against main.
-    let blocked = coord.enforce_create_gate(repo_str, "main", None, false, false, None);
+    let gate = |reason: Option<&'static str>| PrCreateGate {
+        head_ref: None,
+        base_ref: "main",
+        base_source: BaseSource::Read,
+        is_draft: false,
+        override_preflight: reason.is_some(),
+        override_reason: reason,
+    };
+    let blocked = coord.enforce_create_gate(repo_str, &gate(None));
     assert!(
         blocked.is_err(),
         "expected conflicting branch to be blocked on PR create"
@@ -658,14 +674,7 @@ fn pr_coordinator_enforce_create_gate_blocks_conflicting_branch_and_allows_overr
 
     // Override succeeds and records override reason.
     let (_report, eval) = coord
-        .enforce_create_gate(
-            repo_str,
-            "main",
-            None,
-            false,
-            true,
-            Some("drafting conflict resolution"),
-        )
+        .enforce_create_gate(repo_str, &gate(Some("drafting conflict resolution")))
         .expect("override should allow PR create");
     assert!(eval.overridden);
     assert_eq!(

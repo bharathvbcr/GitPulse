@@ -17,6 +17,7 @@
   import type { StorageReport } from "../storage/types";
   import type { CacheInventory, HygienePlan, HygieneOutcome } from "../storage/hygiene/types";
   import { DEFAULT_HYGIENE_DEFAULTS, INHERITED_OVERRIDE, RETENTION_CHOICES, ignoreRule, loadHygieneSettings, resolveRetention, reviewDue, saveDefaults, saveOverride, type HygieneDefaults, type RepoHygieneOverride } from "../storage/hygiene/preferences";
+  import { hygieneTarget } from "../storage/hygiene/cacheTarget";
   import { humanBytes } from "../storage/format";
   import { copyText } from "../desktop/clipboard";
   import { harnessStore, type Guarded } from "../stores/harnessStore";
@@ -66,7 +67,7 @@
     scanning = true;
     error = null;
     try {
-      const next = await invoke<CacheInventory>("cmd_cache_inventory");
+      const next = await invoke<CacheInventory>("cmd_cache_inventory", { repoPath });
       if (!alive || mine !== epoch) return;
       inventory = next;
       // The caches just measured are the host's, so the stamp is the host's:
@@ -119,7 +120,7 @@
       plan = null;
       pending = null;
       await onchanged();
-      if (current.scope === "shared") inventory = null;
+      if (current.scope === "shared" || current.scope === "old-compiler-cache") inventory = null;
     } catch (e) { if (alive) { error = reportPanelError("hygiene", e); plan = null; pending = null; } }
     finally { if (alive) executing = false; }
   }
@@ -252,7 +253,7 @@
           {#if entry.modified_at !== null}<p class="text-textMuted">Modified {new Date(entry.modified_at * 1000).toLocaleString()} · {Math.max(0, Math.floor((Date.now() / 1000 - entry.modified_at) / 86400))} days old</p>{/if}
           <p class="text-textMuted">{entry.note}</p>
           {#if entry.error}<p role="alert" class="text-warn">Unavailable: {entry.error}</p>{/if}
-          {#if entry.action}<button class="gp-btn mt-2" disabled={busy || executing || scanning} onclick={() => preview(`${entry.confirm_only ? "backup" : "cache"}:${entry.id}`)}>{entry.action}…</button>{/if}
+          {#if entry.action}<button class="gp-btn mt-2" disabled={busy || executing || scanning} onclick={() => preview(hygieneTarget(entry))}>{entry.action}…</button>{/if}
         </div>
       {/each}
       <ListPreviewToggle total={inventory.entries.length} noun="entries" bind:expanded={expandedLists.entries} />

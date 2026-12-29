@@ -21,6 +21,20 @@ function sentence(text: string): string {
 }
 
 /**
+ * Why the setting at `path` cannot be changed here, or "" when it can. As in
+ * Rust, a rejected policy freezes every lockable setting: what it meant to
+ * lock is not known.
+ */
+export function settingRestriction(status: EnterprisePolicyStatus | null, path: string): string {
+  if (status?.state === "rejected") {
+    return "Off, and can't be changed until an administrator fixes your organization's policy.";
+  }
+  return status?.locked_settings.some((setting) => setting.path === path)
+    ? "Turned off by your organization."
+    : "";
+}
+
+/**
  * The same precedence Rust applies in `desktop/updater.rs`: a rejected policy
  * and `updates_disabled` block everything, a pin alone fixes the channel.
  */

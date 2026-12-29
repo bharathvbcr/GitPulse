@@ -504,7 +504,9 @@ fn parse_record(bytes: &[u8]) -> Option<LeaseRecord> {
         .map(LeaseRecord::bounded)
 }
 
-/// The programs the app links into [`bin_dir`].
+/// The programs the app links into [`bin_dir`]. The wrapper knows more
+/// (`hooks::lease_wrapper::PROGRAMS`); those are linked only while
+/// `host_load_leases.shell_shim` is on, see [`sync_extra_links`].
 pub const LINKED_PROGRAMS: [&str; 2] = ["cargo", "go"];
 
 /// How long `gitpulse-hook --version` may take before the binary is taken as
@@ -517,6 +519,16 @@ const HOOK_PROBE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(2
 /// binary serves (`hooks::identity`, `hooks::BINARY_MODES`). `Err` says what it
 /// printed instead.
 pub fn identity_serves_lease(stdout: &str) -> Result<(), String> {
+    identity_serves_mode(stdout, crate::hooks::BINARY_MODE_LEASE)
+}
+
+/// [`identity_serves_lease`] for any of `hooks::BINARY_MODES`.
+pub fn identity_serves_mode(stdout: &str, mode: &str) -> Result<(), String> {
+    let (programs, feature) = if mode == crate::hooks::BINARY_MODE_LEASE {
+        ("cargo or go", "build leases")
+    } else {
+        ("git", "the git wrapper")
+    };
     let mut lines = stdout.lines().map(str::trim);
     let first = lines.next().unwrap_or("");
     if !first.starts_with("waylode-hook ") && !first.starts_with("gitpulse-hook ") {
@@ -529,22 +541,27 @@ pub fn identity_serves_lease(stdout: &str) -> Result<(), String> {
     }
     let served = lines
         .find_map(|line| line.strip_prefix("subcommands:"))
-        .map(|list| list.split(',').map(str::trim).any(|name| name == "lease"));
+        .map(|list| list.split(',').map(str::trim).any(|name| name == mode));
     match served {
         Some(true) => Ok(()),
         Some(false) => Err(format!(
-            "{first} does not serve lease mode: it predates build leases, and run as cargo or go it would do nothing and exit 0"
+            "{first} does not serve {mode} mode: it predates {feature}, and run as {programs} it would do nothing and exit 0"
         )),
         None => Err(format!(
-            "{first} lists no subcommands, so it predates build leases: run as cargo or go it would do nothing and exit 0"
+            "{first} lists no subcommands, so it predates {feature}: run as {programs} it would do nothing and exit 0"
         )),
     }
 }
 
-/// What asking a binary whether it is a lease wrapper found.
+/// The most of a `--version` answer that is kept. An identity is a few hundred
+/// bytes; a program that prints more is not a waylode-hook.
+const IDENTITY_MAX_CHARS: usize = 4_096;
+
+/// What asking a binary what it is found.
 enum HookAnswer {
-    /// It answered, and the answer is final for this file.
-    Known(Result<(), String>),
+    /// It answered, and the answer is final for this file: what it printed, or
+    /// why it can never be asked.
+    Known(Result<String, String>),
     /// It could not be asked (no spawn, a timeout, a crash): ask again later.
     Unknown(String),
 }
@@ -573,16 +590,20 @@ fn ask_hook(target: &Path) -> HookAnswer {
             target.display(),
             out.status_code
         )),
-        Ok(out) => HookAnswer::Known(identity_serves_lease(&out.stdout_text())),
+        Ok(out) => HookAnswer::Known(Ok(out
+            .stdout_text()
+            .chars()
+            .take(IDENTITY_MAX_CHARS)
+            .collect())),
     }
 }
 
-/// What asking whether a binary is a build-lease wrapper found.
+/// What asking whether a binary serves a wrapper mode found.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum HookCheck {
-    /// It answered `--version` as a lease wrapper.
+    /// It answered `--version` with the mode among what it serves.
     Serves,
-    /// It is not one, for certain: it answered without `lease`, or it is not
+    /// It does not, for certain: it answered without the mode, or it is not
     /// there to run.
     NotAWrapper(String),
     /// It could not be asked: a spawn refused or deferred under load, a
@@ -608,10 +629,17 @@ pub fn hook_serves_lease(target: &Path) -> Result<(), String> {
 
 /// [`hook_serves_lease`], keeping "is not one" apart from "could not be asked".
 pub fn check_hook(target: &Path) -> HookCheck {
+    check_hook_mode(target, crate::hooks::BINARY_MODE_LEASE)
+}
+
+/// [`check_hook`] for any of `hooks::BINARY_MODES`. What a binary printed is
+/// remembered, not one verdict on it, so asking about a second mode costs no
+/// second process.
+pub fn check_hook_mode(target: &Path, mode: &str) -> HookCheck {
     use std::collections::HashMap;
     use std::sync::{Mutex, OnceLock};
     type Key = (PathBuf, u64, u64, u64, i128);
-    static KNOWN: OnceLock<Mutex<HashMap<Key, Result<(), String>>>> = OnceLock::new();
+    static KNOWN: OnceLock<Mutex<HashMap<Key, Result<String, String>>>> = OnceLock::new();
     let meta = match std::fs::metadata(target) {
         Ok(meta) => meta,
         Err(e) => return HookCheck::NotAWrapper(format!("cannot read {}: {e}", target.display())),
@@ -632,9 +660,15 @@ pub fn check_hook(target: &Path) -> HookCheck {
         (target.to_path_buf(), dev, ino, meta.len(), mtime)
     };
     let known = KNOWN.get_or_init(|| Mutex::new(HashMap::new()));
-    let as_check = |answer: &Result<(), String>| match answer {
-        Ok(()) => HookCheck::Serves,
-        Err(why) => HookCheck::NotAWrapper(why.clone()),
+    let as_check = |answer: &Result<String, String>| {
+        let served = match answer {
+            Ok(printed) => identity_serves_mode(printed, mode),
+            Err(why) => Err(why.clone()),
+        };
+        match served {
+            Ok(()) => HookCheck::Serves,
+            Err(why) => HookCheck::NotAWrapper(why),
+        }
     };
     if let Some(answer) = known
         .lock()
@@ -768,9 +802,13 @@ pub fn launch_env(
 
 /// [`launch_env`] for an agent started on this computer, under the lease and
 /// steward settings in force: the one rule for a terminal's agent and one that
-/// runs outside a terminal.
+/// runs outside a terminal. `env_of` reads the environment the agent is started
+/// with. `reads_state_dir` is false for one in a container or an OS sandbox: it
+/// may be kept from the state directory, and a shell that cannot read the
+/// startup files there would silently skip the person's own.
 pub fn agent_launch_env(
-    existing_path: Option<&std::ffi::OsStr>,
+    env_of: &dyn Fn(&str) -> Option<std::ffi::OsString>,
+    reads_state_dir: bool,
 ) -> Vec<(&'static str, Option<std::ffi::OsString>)> {
     // The lease-bin links are shell wrappers (`hooks::lease_wrapper`, Unix
     // only), so elsewhere nothing is injected.
@@ -793,19 +831,40 @@ pub fn agent_launch_env(
     #[cfg(not(unix))]
     let enabled = false;
     let config = crate::path_layout::state_dir();
-    launch_env(config.as_deref(), existing_path, enabled)
+    let existing_path = env_of("PATH");
+    #[cfg_attr(not(unix), allow(unused_mut))]
+    let mut vars = launch_env(config.as_deref(), existing_path.as_deref(), enabled);
+    #[cfg(unix)]
+    if let Some(config) = &config {
+        let usable = vars
+            .iter()
+            .any(|(name, value)| *name == "PATH" && value.is_some());
+        let shim = usable && crate::tool_config::lease_shell_shim_enabled();
+        sync_extra_links(&bin_dir(config), existing_path.as_deref(), shim);
+        vars.extend(crate::hooks::lease_shim::launch_env(
+            config,
+            shim && reads_state_dir,
+            env_of,
+        ));
+    }
+    #[cfg(not(unix))]
+    let _ = reads_state_dir;
+    vars
 }
 
 /// [`agent_launch_env`] put on `command`, whose own `PATH` (else the one it
 /// would inherit) follows the links. Never for a command that runs on another
 /// host: the links and the slots are this computer's.
 pub fn apply_agent_launch_env(command: &mut std::process::Command) {
-    let own_path = command
+    let own: Vec<(std::ffi::OsString, Option<std::ffi::OsString>)> = command
         .get_envs()
-        .find(|(name, _)| *name == "PATH")
-        .map(|(_, value)| value.map(std::ffi::OsStr::to_os_string));
-    let existing = own_path.unwrap_or_else(|| std::env::var_os("PATH"));
-    for (name, value) in agent_launch_env(existing.as_deref()) {
+        .map(|(name, value)| (name.into(), value.map(Into::into)))
+        .collect();
+    let env_of = |name: &str| match own.iter().find(|(have, _)| have == name) {
+        Some((_, value)) => value.clone(),
+        None => std::env::var_os(name),
+    };
+    for (name, value) in agent_launch_env(&env_of, true) {
         match value {
             Some(value) => command.env(name, value),
             None => command.env_remove(name),
@@ -852,7 +911,7 @@ pub fn ensure_links(config_dir: &Path, hook: &Path) -> Result<(), String> {
     if let Some(why) = why {
         let mut removed = Vec::new();
         let mut kept = Vec::new();
-        for name in LINKED_PROGRAMS {
+        for name in LINKED_PROGRAMS.into_iter().chain(extra_programs()) {
             let link = bin.join(name);
             if link.symlink_metadata().is_err()
                 || !matches!(link_state(&link, None), LinkState::Broken(_))
@@ -880,20 +939,141 @@ pub fn ensure_links(config_dir: &Path, hook: &Path) -> Result<(), String> {
         return Err(message);
     }
     for name in LINKED_PROGRAMS {
-        let link = bin.join(name);
-        if std::fs::read_link(&link).is_ok_and(|target| target == hook) {
-            continue;
-        }
-        let tmp = bin.join(format!(".{name}.{}.tmp", std::process::id()));
-        let _ = std::fs::remove_file(&tmp);
-        std::os::unix::fs::symlink(hook, &tmp)
-            .map_err(|e| format!("cannot link {}: {e}", tmp.display()))?;
-        std::fs::rename(&tmp, &link).map_err(|e| {
-            let _ = std::fs::remove_file(&tmp);
-            format!("cannot replace {}: {e}", link.display())
-        })?;
+        put_link(&bin, name, hook)?;
     }
     Ok(())
+}
+
+/// Points `bin/name` at `hook` by rename. Two agents may launch at once, so no
+/// two calls share a temporary name.
+#[cfg(unix)]
+fn put_link(bin: &Path, name: &str, hook: &Path) -> Result<(), String> {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static SEQUENCE: AtomicU64 = AtomicU64::new(0);
+    let link = bin.join(name);
+    if std::fs::read_link(&link).is_ok_and(|target| target == hook) {
+        return Ok(());
+    }
+    let tmp = bin.join(format!(
+        ".{name}.{}.{}.tmp",
+        std::process::id(),
+        SEQUENCE.fetch_add(1, Ordering::Relaxed)
+    ));
+    let _ = std::fs::remove_file(&tmp);
+    std::os::unix::fs::symlink(hook, &tmp)
+        .map_err(|e| format!("cannot link {}: {e}", tmp.display()))?;
+    std::fs::rename(&tmp, &link).map_err(|e| {
+        let _ = std::fs::remove_file(&tmp);
+        format!("cannot replace {}: {e}", link.display())
+    })
+}
+
+/// The programs the wrapper knows beyond the ones that are always linked.
+#[cfg(unix)]
+fn extra_programs() -> impl Iterator<Item = &'static str> {
+    crate::hooks::lease_wrapper::PROGRAMS
+        .into_iter()
+        .filter(|name| !LINKED_PROGRAMS.contains(name))
+}
+
+/// Links the rest of what the wrapper knows, beside the `cargo` link and to the
+/// same hook, for an agent whose PATH is `path`; with `on` false, takes every
+/// such link away.
+///
+/// Only a program that is on `path` is linked. A link to one that is not
+/// installed would make `command -v pnpm` succeed, so a script would choose it
+/// and then get exit 127 from the wrapper.
+///
+/// Best effort: a failure is logged, and that program then runs unleased or
+/// keeps the link it had. The agent is launched either way.
+#[cfg(unix)]
+pub fn sync_extra_links(bin: &Path, path: Option<&std::ffi::OsStr>, on: bool) {
+    let hook = std::fs::read_link(bin.join(LINKED_PROGRAMS[0])).ok();
+    let skip = [bin.to_path_buf()];
+    for name in extra_programs() {
+        let wanted = match (&hook, path) {
+            (Some(hook), Some(path)) if on => {
+                crate::hooks::lease_wrapper::resolve_program(name, path, &skip, hook).map(|_| hook)
+            }
+            _ => None,
+        };
+        let link = bin.join(name);
+        let done = match wanted {
+            Some(hook) => put_link(bin, name, hook),
+            None if std::fs::read_link(&link).is_ok() => match std::fs::remove_file(&link) {
+                Err(error) if error.kind() != std::io::ErrorKind::NotFound => {
+                    Err(format!("cannot remove {}: {error}", link.display()))
+                }
+                _ => Ok(()),
+            },
+            None => Ok(()),
+        };
+        if let Err(why) = done {
+            log::warn!(target: "leases", "the {name} lease link is not up to date: {why}");
+        }
+    }
+}
+
+/// The `waylode-hook` beside `exe` (or the older `gitpulse-hook`, when only
+/// that is there), unless it is somewhere that is gone after this run.
+#[cfg(unix)]
+pub fn hook_beside(exe: &Path) -> Result<PathBuf, String> {
+    let dir = exe
+        .parent()
+        .ok_or_else(|| format!("{} is in no folder", exe.display()))?;
+    let primary = dir.join("waylode-hook");
+    let legacy = dir.join("gitpulse-hook");
+    let hook = if !primary.exists() && legacy.exists() {
+        legacy
+    } else {
+        primary
+    };
+    if crate::desktop::launch_agent::is_ephemeral_mount(&hook) {
+        let kind = if crate::desktop::launch_agent::is_appimage_mount(&hook) {
+            "a Linux AppImage temporary mount; install a package (.deb/.rpm) or standalone binaries for persistent build lease links"
+        } else {
+            "a macOS App Translocation path; move Waylode.app into /Applications and reopen it"
+        };
+        return Err(format!("{} runs from {kind}", hook.display()));
+    }
+    Ok(hook)
+}
+
+/// Makes the links for a server that runs without the app, whose agents would
+/// otherwise have none. Only while `host_load_leases.shell_shim` is on, and on
+/// its own thread: asking the hook what it is can take two seconds.
+#[cfg(unix)]
+pub fn install_headless_links() {
+    if !crate::tool_config::lease_shell_shim_enabled() {
+        return;
+    }
+    let started = crate::supervisor::spawn_once("lease-links", "build lease links", || {
+        let done = match (crate::path_layout::state_dir(), std::env::current_exe()) {
+            (Some(config), Ok(exe)) => fill_missing_links(&config, &exe),
+            (None, _) => Err("no per-user config directory".into()),
+            (_, Err(error)) => Err(format!("cannot locate this executable: {error}")),
+        };
+        if let Err(why) = done {
+            log::warn!(target: "leases", "build lease links not installed: {why}");
+        }
+    });
+    if let Err(error) = started {
+        log::warn!(target: "leases", "build lease links not installed: could not start: {error}");
+    }
+}
+
+/// [`ensure_links`] to the hook beside `exe`, only where a link is missing or
+/// certainly broken: links another install made and that work are its own.
+#[cfg(unix)]
+fn fill_missing_links(config_dir: &Path, exe: &Path) -> Result<(), String> {
+    let bin = bin_dir(config_dir);
+    let broken = LINKED_PROGRAMS
+        .iter()
+        .any(|name| matches!(link_state(&bin.join(name), None), LinkState::Broken(_)));
+    if !broken {
+        return Ok(());
+    }
+    ensure_links(config_dir, &hook_beside(exe)?)
 }
 
 #[cfg(unix)]

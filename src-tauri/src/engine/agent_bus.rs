@@ -28,7 +28,8 @@ use crate::codeintel::worktree_overlay::{
 use crate::engine::git_cli::{resolve_git_common_dir, validate_repo, validate_repo_git_safe};
 use crate::engine::object_quarantine::{MergeCandidate, UNRELATED_HISTORIES};
 use crate::engine::worktree::{
-    admit_worktree_pair_git_safe, head_branch_from_metadata, list_worktrees_lite, WorktreeInfo,
+    admit_worktree_pair_git_safe, head_branch_from_metadata, list_worktrees_lite, StatusRead,
+    WorktreeInfo,
 };
 use crate::engine::worktree_move::Relocated;
 use crate::insights::change_brief::ChangeBrief;
@@ -47,6 +48,7 @@ mod extras;
 pub mod identity;
 pub mod remote;
 pub(crate) mod restack_hold;
+pub(crate) mod run_siblings;
 pub mod split_groups;
 
 pub use asks::{answer_open_ask, withdraw_open_ask, AskAnswer, AskWithdrawal};
@@ -1248,7 +1250,8 @@ pub struct ParallelAgentRadarReport {
     /// worktree's changed-file list.
     pub truncated: bool,
     /// Why each unscanned worktree (or skipped layer) produced no answer. A
-    /// worktree whose directory is missing is unscanned without an entry here.
+    /// locked worktree whose directory is missing is unscanned without an entry
+    /// here; an unlocked one is gone and is not counted at all.
     #[serde(default)]
     pub scan_errors: Vec<RadarScanError>,
     /// Set when the symbol-level (semantic) layer was not run although there is
@@ -10192,7 +10195,13 @@ fn scan_parallel_agent_radar_internal(
         crate::repository_trust::require(&repo)?;
     }
     let lanes = list_live_lanes(repo_path)?;
-    let worktrees = list_worktrees_lite(repo_path)?;
+    // An entry whose folder is gone holds no files to collide with, so it is not
+    // a worktree that could not be scanned. A locked one may be on a volume that
+    // is not mounted: the listing calls that a failed read, and it stays.
+    let worktrees: Vec<WorktreeInfo> = list_worktrees_lite(repo_path)?
+        .into_iter()
+        .filter(|w| !matches!(w.status_read, StatusRead::Missing))
+        .collect();
     let non_bare: Vec<_> = worktrees.iter().filter(|w| !w.is_bare).collect();
 
     let anchor_path = non_bare
@@ -11304,8 +11313,7 @@ fn overlays_beyond_launch(
 pub fn evaluate_launch_preflight(
     req: &LaunchPreflightRequest,
 ) -> Result<LaunchPreflightVerdict, CommandError> {
-    let scan = scan_parallel_agent_radar_internal(&req.repo_path, &[])?;
-    judge_launch(req, scan)
+    run_siblings::evaluate_launch_preflight_beside(req, None)
 }
 
 /// What a finished radar scan means for the launch `req`.
@@ -12085,10 +12093,14 @@ pub fn format_preflight_refusal(verdict: &LaunchPreflightVerdict) -> String {
 ///
 /// When no `.devmap` store or CSR sidecar exists, falls back cleanly to file
 /// and symbol overlap edges and emits a degraded coverage notice.
+///
+/// Reads only: a repository that is neither approved nor inert is refused, and
+/// no ledger is created or consolidated to answer.
 pub fn plan_wave_batch(req: &WaveBatchPlanRequest) -> Result<WaveBatchPlanResult, CommandError> {
-    let anchor_path = crate::ledger::bindings::repository_address(&req.repo_path)
+    let repo = validate_repo_git_safe(&req.repo_path)?;
+    let anchor_path = crate::ledger::bindings::repository_address_readonly(&req.repo_path)
         .map(|addr| PathBuf::from(addr.anchor))
-        .unwrap_or_else(|_| Path::new(&req.repo_path).to_path_buf());
+        .unwrap_or(repo);
     let csr_reader = crate::codeintel::open_local_indexed_store(&anchor_path)
         .ok()
         .and_then(|store| store.open_latest_csr_sidecar().ok().flatten());
@@ -13569,6 +13581,114 @@ mod tests {
             .unwrap_or_else(|| panic!("scan failure must be surfaced: {radar:?}"));
         assert!(!failed.error.is_empty());
         assert!(radar.worktrees_unscanned >= 1, "{radar:?}");
+    }
+
+    /// Both planning tools say that they only read. Taking a sibling checkout's
+    /// older ledger rows into the repository's own ledger is a write, and one of
+    /// them used to do it on the way to finding the code map.
+    #[test]
+    fn planning_a_launch_or_a_wave_creates_no_ledger() {
+        use crate::engine::process::canonicalize_plain;
+        use crate::ledger::{append, ledger_path, ActorKind, Draft, Outcome};
+        let repo_dir = crate::test_support::git_repo();
+        let root = canonicalize_plain(repo_dir.path()).unwrap();
+        crate::test_support::write(&root, "a.txt", "a\n");
+        git(&root, &["add", "."]);
+        git(&root, &["commit", "-q", "-m", "base"]);
+        let lanes = tempfile::tempdir().unwrap();
+        let lane = canonicalize_plain(lanes.path()).unwrap().join("lane");
+        let lane_path = lane.to_str().unwrap().to_string();
+        git(&root, &["worktree", "add", "-q", "-b", "lane", &lane_path]);
+        crate::test_support::trust_repo(&lane);
+        append(Draft {
+            repo_path: lane_path.clone(),
+            worktree_path: Some(lane_path),
+            action: "git.commit".to_string(),
+            object: Some("older row of the lane's own".to_string()),
+            actor_kind: Some(ActorKind::Human),
+            outcome: Some(Outcome::Ok),
+            ..Default::default()
+        })
+        .expect("the lane's own ledger");
+        let repo = root.to_str().unwrap().to_string();
+        assert!(!ledger_path(&repo).exists());
+
+        plan_wave_batch(&WaveBatchPlanRequest {
+            repo_path: repo.clone(),
+            max_batch_size: 2,
+            candidates: Vec::new(),
+        })
+        .expect("a plan");
+        assert!(
+            !ledger_path(&repo).exists(),
+            "planning a wave wrote a ledger"
+        );
+
+        let cache = tempfile::tempdir().unwrap();
+        crate::preflight_policy::LaunchCoordinator::with_cache_dir(
+            root.clone(),
+            cache.path().to_path_buf(),
+        )
+        .evaluate_launch(crate::preflight_policy::LaunchGateRequest {
+            preflight: LaunchPreflightRequest {
+                repo_path: repo.clone(),
+                candidate_files: vec!["a.txt".into()],
+                isolate_worktree: true,
+                ..Default::default()
+            },
+            task_id: Some("TASK-1".into()),
+            ..Default::default()
+        })
+        .expect("a verdict");
+        assert!(
+            !ledger_path(&repo).exists(),
+            "checking a launch wrote a ledger"
+        );
+    }
+
+    /// A worktree whose folder was deleted holds nothing to collide with. A locked
+    /// one may be on a volume that is not mounted, so it stays an unknown.
+    #[test]
+    fn a_worktree_whose_folder_is_gone_is_absent_and_a_locked_one_is_unscanned() {
+        let repo_dir = crate::test_support::git_repo();
+        let root = repo_dir.path().canonicalize().unwrap();
+        crate::test_support::write(&root, "a.txt", "a\n");
+        git(&root, &["add", "."]);
+        git(&root, &["commit", "-q", "-m", "base"]);
+        let lanes = tempfile::tempdir().unwrap();
+        let gone = lanes.path().join("gone");
+        git(
+            &root,
+            &[
+                "worktree",
+                "add",
+                "-q",
+                "-b",
+                "gone",
+                gone.to_str().unwrap(),
+            ],
+        );
+        fs::remove_dir_all(&gone).unwrap();
+        let launch = || {
+            evaluate_launch_preflight(&LaunchPreflightRequest {
+                repo_path: root.to_str().unwrap().into(),
+                target_branch: Some("next".into()),
+                candidate_files: vec!["a.txt".into()],
+                isolate_worktree: true,
+                ..Default::default()
+            })
+            .unwrap()
+        };
+
+        let absent = launch();
+        assert_eq!(absent.worktrees_unscanned, 0, "{absent:?}");
+        assert!(absent.scan_errors.is_empty(), "{absent:?}");
+        assert!(absent.ok && !absent.degraded, "{absent:?}");
+
+        git(&root, &["worktree", "lock", gone.to_str().unwrap()]);
+        let locked = launch();
+        assert_eq!(locked.worktrees_unscanned, 1, "{locked:?}");
+        assert!(!locked.ok && locked.degraded, "{locked:?}");
     }
 
     fn listed_worktree_with_dirty_files(

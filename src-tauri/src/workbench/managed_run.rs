@@ -418,7 +418,10 @@ fn launch_with_policy_and_caps(
     })?;
     let delegated_isolation = (isolation_policy.posture
         != crate::isolation::policy::IsolationPosture::Native)
-        .then_some(&isolation_policy);
+        .then(|| {
+            let cwd = row["item"]["cwd"].as_str().unwrap_or_default();
+            crate::isolation::repo_env::for_manvi(&isolation_policy, std::path::Path::new(cwd))
+        });
     let collision_env = apply_managed_collision_gate(&row["item"]);
     let git_hooks_path = supports_git_hooks_path
         .then(|| collision_hooks_path(&collision_env))
@@ -427,7 +430,12 @@ fn launch_with_policy_and_caps(
     // consumed claim; only the owning live Manvi session can recover this call.
     let prepared = match call(
         "work.runs.managed.prepare",
-        prepare_params(&id, max_continuations, delegated_isolation, git_hooks_path),
+        prepare_params(
+            &id,
+            max_continuations,
+            delegated_isolation.as_ref(),
+            git_hooks_path,
+        ),
     ) {
         Ok(prepared) => prepared,
         Err(error) => return Err(release_unclaimed(state, &id, error)),
@@ -850,7 +858,25 @@ pub(super) fn follow_up_with(
             "This managed attempt has no running process to send a follow-up to.",
         ));
     }
-    follow_up_answer(call(OP_CONTINUE, continue_params(id, request_id, message)))
+    let spend_notice = match message {
+        Some(_) => spend_gate(&row["item"], crate::insights::spend::gate_app_start_fresh)?,
+        None => None,
+    };
+    let mut answer = follow_up_answer(call(OP_CONTINUE, continue_params(id, request_id, message)))?;
+    if let Some(why) = spend_notice {
+        answer["spend_notice"] = json!(why);
+    }
+    Ok(answer)
+}
+
+/// The spend caps for one more turn of `item`'s run: its repository, and the
+/// provider session its usage is recorded under.
+fn spend_gate(
+    item: &Value,
+    gate: impl FnOnce(&str, &str) -> Result<Option<String>, crate::insights::spend::Refusal>,
+) -> Result<Option<String>, WorkbenchError> {
+    let field = |key: &str| item[key].as_str().unwrap_or_default();
+    Ok(gate(field("cwd"), field("provider_thread_id"))?)
 }
 
 /// Delivers an A2A peer message to a live managed run when it is parked between
@@ -914,6 +940,8 @@ fn deliver_peer_follow_up_with(
             "This managed attempt has no running process to send a follow-up to.",
         ));
     }
+    // The sender waits on a deadline, so this one does not catch up first.
+    spend_gate(&row["item"], crate::insights::spend::gate_app_start)?;
     follow_up_answer(call(
         OP_CONTINUE,
         continue_params_queued(id, request_id, message),
@@ -1817,6 +1845,58 @@ mod tests {
         assert_eq!(read, Some(json!({"id": "run"})));
     }
 
+    #[test]
+    fn a_reached_spend_cap_refuses_a_follow_up_but_not_a_status_read() {
+        let serial = crate::test_support::env::env_serial();
+        let dir = tempfile::tempdir().unwrap();
+        let _env = crate::test_support::env::bind_env(&serial)
+            .set(
+                crate::tool_config::TOOL_CONFIG_ENV,
+                dir.path().join("tools.json"),
+            )
+            .invalidating(crate::tool_config::invalidate_cache);
+        let (state, root) = prepared_attempt(dir.path(), "claude");
+        state.with_store(|store| query(store, "runs.claim", &json!({"id":"run","request_id":"claim","expected_revision":1,"kind":"managed","owner_id":"owner","session_id":"session"}).to_string())).unwrap();
+        // $15 of output, for the run's repository.
+        crate::ledger::append(crate::ledger::Draft {
+            repo_path: root.canonicalize().unwrap().to_string_lossy().into_owned(),
+            action: "session.usage".into(),
+            actor_kind: Some(crate::ledger::ActorKind::Agent),
+            actor_id: Some("claude".into()),
+            session_id: Some("elsewhere".into()),
+            outcome: Some(crate::ledger::Outcome::Ok),
+            detail_json: Some(
+                json!({"model": "claude-sonnet-4-6", "usage": {"output": 1_000_000}}).to_string(),
+            ),
+            ..Default::default()
+        })
+        .unwrap();
+        crate::insights::spend::save_breaker_config_in_dir(
+            dir.path(),
+            &crate::insights::spend::SpendBreakerConfig {
+                daily_cap_usd: Some(1.0),
+                enforce: true,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+
+        let never =
+            |_: &str, _: Value| -> Result<Value, WorkbenchError> { panic!("reached Manvi") };
+        let refused = follow_up_with(&state, "run", Some("r1"), Some("hi"), never).unwrap_err();
+        assert_eq!(refused.code, "spend_breaker_tripped");
+        let repo = root.to_str().unwrap();
+        let refused =
+            deliver_peer_follow_up_with(&state, repo, "run", "r2", "hi", never).unwrap_err();
+        assert_eq!(refused.code, "spend_breaker_tripped");
+
+        let read = follow_up_with(&state, "run", None, None, |_, _| {
+            Ok(json!({"state": "parked", "turn": 1, "max_turns": 3}))
+        })
+        .unwrap();
+        assert_eq!(read["state"], "parked");
+    }
+
     /// Any repository's agent could stop any run whose id it knew.
     #[test]
     fn a_teardown_stops_only_the_runs_of_the_repository_it_names() {
@@ -1859,6 +1939,8 @@ mod tests {
                 prompt: None,
                 task_id: Some("run".into()),
                 caller_token: None,
+                caller_session_id: None,
+                caller_thread: None,
             };
             let error = crate::desktop::serve_agent_deliver(app.handle(), &request).unwrap_err();
             assert!(error.starts_with(expected), "{repo:?}: {error}");

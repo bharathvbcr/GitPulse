@@ -2,8 +2,9 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
 import { describe, expect, it } from "vitest";
-import { railGroups } from "./rail";
+import { groupDiscoveredSessions, parseSnippetParts, railGroups } from "./rail";
 import type { ThreadRecord, ThreadStatus } from "./threads";
+import type { MaviDiscoveredSession } from "./types";
 
 const rec = (key: string, root: string, at: number, parentKey?: string): ThreadRecord => ({
   key, sessionId: null, title: `Thread ${key}`, target: { kind: "local", root }, mode: "ask", model: null,
@@ -34,5 +35,48 @@ describe("railGroups", () => {
   it("keeps a matching child's parent in view while filtering", () => {
     expect(keys(railGroups(records, () => "idle", "c1"))).toEqual([["app", ["p", "  c1"]]]);
     expect(railGroups(records, () => "idle", "nothing here")).toEqual([]);
+  });
+});
+
+describe("discovered CLI sessions and FTS5 snippets", () => {
+  const ext = (overrides: Partial<MaviDiscoveredSession>): MaviDiscoveredSession => ({
+    resumeId: "11111111-2222-3333-4444-555555555555",
+    backend: "claude",
+    repoRoot: "/code/payments",
+    title: "Fix stripe webhook",
+    sourcePath: "/home/.claude/projects/-code-payments/11111111.jsonl",
+    updatedAtMs: 100,
+    turnCount: 3,
+    model: "claude-sonnet-4-6",
+    ...overrides,
+  });
+
+  it("groups discovered sessions by repository and omits sessions already tracked in Manvi", () => {
+    const existing = [
+      rec("tracked", "/code/payments", 50),
+    ];
+    existing[0]!.conversationId = "11111111-2222-3333-4444-555555555555";
+    const discovered: MaviDiscoveredSession[] = [
+      ext({ resumeId: "11111111-2222-3333-4444-555555555555", sourcePath: "/a.jsonl", updatedAtMs: 500 }),
+      ext({ resumeId: "codex-rollout-1", backend: "codex", repoRoot: "/code/payments", title: "Retry backoff", sourcePath: "/b.jsonl", updatedAtMs: 300 }),
+      ext({ resumeId: "codex-rollout-2", backend: "codex", repoRoot: "/code/search", title: "Tune BM25", sourcePath: "/c.jsonl", updatedAtMs: 400 }),
+    ];
+    const grouped = groupDiscoveredSessions(discovered, existing);
+    expect(grouped.map((g) => [g.label, g.sessions.map((s) => s.resumeId)])).toEqual([
+      ["search", ["codex-rollout-2"]],
+      ["payments", ["codex-rollout-1"]],
+    ]);
+    expect(groupDiscoveredSessions(discovered, existing, "bm25").map((g) => g.label)).toEqual(["search"]);
+  });
+
+  it("splits FTS5 [[...]] markers into plain and highlighted snippet segments", () => {
+    expect(parseSnippetParts("Fixed [[HMAC]] verification in [[webhook]] handler")).toEqual([
+      { text: "Fixed ", hit: false },
+      { text: "HMAC", hit: true },
+      { text: " verification in ", hit: false },
+      { text: "webhook", hit: true },
+      { text: " handler", hit: false },
+    ]);
+    expect(parseSnippetParts("")).toEqual([]);
   });
 });

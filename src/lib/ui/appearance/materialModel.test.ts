@@ -4,14 +4,17 @@
 import { readFileSync } from "node:fs";
 import { describe, expect, it } from "vitest";
 import {
+  MATERIAL_TIERS,
   SHIPPED_STACK,
   grounds,
   inks,
   materialIntensityFloor,
   measureFloor,
+  measureTierFloors,
   over,
   shippedPalette,
   thicken,
+  tierContrast,
   worstContrast,
 } from "./materialModel";
 import { MATERIAL_FLOOR } from "./apply";
@@ -36,14 +39,26 @@ describe("the model is the stylesheet", () => {
     expect(dark).toMatch(/--mac-shell-veil:\s*0\.55/);
     expect(light).toMatch(/--mac-shell-veil:\s*0\.62/);
     // The slider thickens `a` to `a + (1 - a) * t`; the stylesheet spells that as calc(a + (1 - a) * var(--gp-material)).
-    expect(dark).toContain("calc(0.46 + 0.54 * var(--gp-material, 0))"); // plate
-    expect(light).toContain("calc(0.6 + 0.4 * var(--gp-material, 0))"); // plate
+    expect(dark).toContain("calc(0.46 + 0.54 * var(--gp-material-plate, var(--gp-material, 0)))"); // plate
+    expect(light).toContain("calc(0.6 + 0.4 * var(--gp-material-plate, var(--gp-material, 0)))"); // plate
     expect(css).toContain("calc(0.42 + 0.58 * var(--gp-material, 0))"); // dark --mac-fill-bg
     expect(css).toContain("calc(0.5 + 0.5 * var(--gp-material, 0))"); // dark --mac-fill-surface
     expect(css).toContain("calc(0.78 + 0.22 * var(--gp-material, 0))"); // dark hover
     expect(css).toContain("calc(0.52 + 0.48 * var(--gp-material, 0))"); // light fill-bg
     expect(css).toContain("calc(0.6 + 0.4 * var(--gp-material, 0))"); // light surface
     expect(css).toContain("calc(0.82 + 0.18 * var(--gp-material, 0))"); // light hover
+    // The tiers around the workspace, measured only while chrome contrast is held.
+    expect(dark).toContain("calc(0.4 + 0.6 * var(--gp-material-glass, var(--gp-material, 0)))");
+    expect(light).toContain("calc(0.58 + 0.42 * var(--gp-material-glass, var(--gp-material, 0)))");
+    expect(css).toContain("rgb(var(--c-surface-hover) / calc(0.6 + 0.4 * var(--gp-material-sidebar, var(--gp-material, 0))))");
+    const { dark: d, light: l } = SHIPPED_STACK;
+    expect([d.chrome.alpha, d.sidebar.alpha, d.glass.alpha]).toEqual([0, 0.4, 0.4]);
+    expect([l.chrome.alpha, l.sidebar.alpha, l.glass.alpha]).toEqual([0, 0.6, 0.58]);
+    ["a", "b", "c", "d"].forEach((name, index) => {
+      const alpha = d.blobAlphas[index];
+      expect(css).toContain(`rgb(var(--mac-hue-${name}) / calc(${alpha} * var(--mac-hue-gain)))`);
+    });
+    expect(l.blobAlphas).toEqual(d.blobAlphas);
     const dk = SHIPPED_STACK.dark;
     const lt = SHIPPED_STACK.light;
     expect([dk.plate.alpha, dk.surface.alpha, dk.fillBg.alpha, dk.hover.alpha]).toEqual([0.46, 0.5, 0.42, 0.78]);
@@ -128,6 +143,24 @@ describe("the measured floor", () => {
       Math.min(...grounds("light", t).map((ground) => contrastRatio(faint, over(accent, 0.12, ground.color))));
     expect(worstOnTint(0)).toBeLessThan(TEXT_MIN);
     expect(worstOnTint(MATERIAL_FLOOR.light)).toBeGreaterThanOrEqual(TEXT_MIN);
+  });
+});
+
+describe("the held tier floors", () => {
+  it("bring text and muted text to 4.5:1 on every tier, each at the least step that does", () => {
+    for (const appearance of ["dark", "light"] as const) {
+      const palette = shippedPalette(appearance);
+      const floors = measureTierFloors(palette);
+      for (const tier of MATERIAL_TIERS) {
+        expect(tierContrast(tier, floors, palette), `${appearance} ${tier}`).toBeGreaterThanOrEqual(TEXT_MIN);
+        if (floors[tier] === 0) continue;
+        const below = { ...floors, [tier]: Math.round((floors[tier] - 0.05) * 100) / 100 };
+        expect(tierContrast(tier, below, palette), `${appearance} ${tier} one step down`).toBeLessThan(TEXT_MIN);
+      }
+      // The clear bars are the reason the setting exists; the workspace is not made opaque for them.
+      expect(floors.chrome).toBeGreaterThan(0);
+      expect(floors.workspace).toBeLessThan(floors.chrome);
+    }
   });
 });
 

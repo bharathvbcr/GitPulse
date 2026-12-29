@@ -18,7 +18,11 @@
 //!   was given, and its reply ends with `VERDICT: PASS <that commit>`.
 //! - `running -> failed`: this runner, for everything else.
 //!
-//! Nothing leaves `passed`, `failed`, `blocked` or `cancelled`, and a started
+//! A campaign that only an earlier version recorded, in the repository, is shown
+//! and never started or landed. A person who cancels one whose steps all passed
+//! ends it by its last step.
+//!
+//! Nothing else leaves `passed`, `failed`, `blocked` or `cancelled`, and a started
 //! campaign is never run again. A person lands a campaign whose steps all
 //! passed; the branch it was created on then fast-forwards from its base to
 //! the verified commit or nothing happens. A step still `running` in a campaign this process does not drive
@@ -32,7 +36,7 @@ use crate::ci_local::redefined_checks;
 use crate::engine::best_of_n::commit_lane_leftovers;
 use crate::engine::git_cli::{git_captured, git_text, validate_repo};
 use crate::engine::git_writer::{
-    record_commit_session_note, validate_ref_name, CommitSessionContext,
+    is_full_oid, record_commit_session_note, validate_ref_name, CommitSessionContext,
 };
 use crate::engine::land_queue::{global_land_queue, harness_policy_gate, LandRequest};
 use crate::engine::lane_hooks::{
@@ -352,6 +356,13 @@ fn open(repo_path: &str) -> Result<(PathBuf, String), CommandError> {
     Ok((repo, canon))
 }
 
+/// Why nothing is done on what an imported campaign's record says.
+fn not_on_an_imported_record(done: &str) -> CommandError {
+    CommandError::plain(format!(
+        "Nothing was {done}. An earlier version of Waylode recorded this campaign inside the repository, where an agent could have changed the record. Create a new campaign, or read the branches it left and merge what you want yourself."
+    ))
+}
+
 fn short(oid: &str) -> &str {
     oid.get(..12).unwrap_or(oid)
 }
@@ -599,6 +610,9 @@ impl CampaignRunner {
         }
         let claim = self.claim(&repo, campaign_id)?;
         let (sup, ()) = self.update(&repo, campaign_id, |sup| {
+            if sup.run.imported {
+                return Err(not_on_an_imported_record("started"));
+            }
             // A campaign waiting for the person's commit goes on where it was.
             let waiting = sup.run.awaiting_commit.clone();
             let resumes = waiting.as_ref().is_some_and(|id| {
@@ -775,10 +789,17 @@ impl CampaignRunner {
             )),
             Err(why) => notes.push(format!("The changed checks couldn't be listed: {why}.")),
         }
-        match git_text(
-            root,
-            &["diff", "--no-renames", "--name-only", "-z", base, commit],
-        ) {
+        let changed = if is_full_oid(base) && is_full_oid(commit) {
+            git_text(
+                root,
+                &["diff", "--no-renames", "--name-only", "-z", base, commit],
+            )
+        } else {
+            Err(CommandError::plain(
+                "the recorded commits are not full commit ids",
+            ))
+        };
+        match changed {
             Ok(changed) => {
                 let changed: Vec<String> = changed
                     .split('\0')
@@ -843,17 +864,10 @@ impl CampaignRunner {
         let path = parent.join(&node.id).to_string_lossy().into_owned();
         let add = add_worktree_argv(&path, Some(&branch), Some(&input), false);
         harness_policy_gate(route, root, &add.args()).map_err(plain)?;
-        let lane = add_worktree_extended(
-            repo,
-            &path,
-            Some(&branch),
-            Some(&input),
-            false,
-            false,
-            false,
-        )
-        .map_err(plain)?
-        .path;
+        let lane =
+            add_worktree_extended(repo, &path, Some(&branch), Some(&input), false, false, None)
+                .map_err(plain)?
+                .path;
         // On disk before the agent starts, so that it can be found whatever happens.
         self.update(repo, campaign_id, |sup| {
             let node = &mut sup.dag.nodes[index];
@@ -996,6 +1010,14 @@ impl CampaignRunner {
                         .map_err(|e| CommandError::plain(e.to_string()))?;
                 }
             }
+            // With every step passed it would wait to be landed, which an imported
+            // campaign never is, and hold its worktrees in place for good.
+            if sup.run.imported && sup.dag.nodes.iter().all(|n| n.status == NodeStatus::Passed) {
+                if let Some(last) = sup.dag.nodes.last_mut() {
+                    last.status = NodeStatus::Cancelled;
+                    last.error = Some(reason.clone().unwrap_or_else(|| "cancelled".to_string()));
+                }
+            }
             Ok(())
         })?;
         if let Some(cancel) = lock(&self.live).get(&(repo, campaign_id.to_string())) {
@@ -1016,6 +1038,9 @@ impl CampaignRunner {
         let (root, repo) = open(repo_path)?;
         let claim = self.claim(&repo, campaign_id)?;
         let sup = self.load(&repo, campaign_id)?;
+        if sup.run.imported {
+            return Err(not_on_an_imported_record("landed"));
+        }
         if sup.landed {
             return Err(CommandError::plain(format!(
                 "Campaign '{campaign_id}' has already been landed."
@@ -1038,9 +1063,50 @@ impl CampaignRunner {
             None => return Err(refused("The campaign has no steps.".to_string())),
         };
 
-        // Each lane still holds what was checked, and nothing newer.
+        if sup.run.started_at_ms.is_none() {
+            return Err(refused(
+                "This campaign has no host-recorded start timestamp.".to_string(),
+            ));
+        }
+
+        // Each lane still holds what was checked, nothing newer, and the
+        // host-recorded commit provenance chain from base -> author -> verifier is intact.
+        let mut expected_input = sup.dag.base_oid.clone();
         for node in &sup.dag.nodes {
+            if node.started_at_ms.is_none() || node.finished_at_ms.is_none() {
+                return Err(refused(format!(
+                    "Step '{}' is missing host-recorded execution timestamps.",
+                    node.id
+                )));
+            }
             let checked = commit_of(&node.id)?;
+            match node.role {
+                NodeRole::Author => {
+                    if checked == expected_input {
+                        return Err(refused(format!(
+                            "Author step '{}' recorded no commit beyond {}.",
+                            node.id,
+                            short(&expected_input)
+                        )));
+                    }
+                    follows_input(&root, &expected_input, &checked).map_err(|why| {
+                        refused(format!(
+                            "Author step '{}' provenance invalid: {why}",
+                            node.id
+                        ))
+                    })?;
+                }
+                NodeRole::Verifier => {
+                    if checked != expected_input {
+                        return Err(refused(format!(
+                            "Verifier step '{}' recorded commit {}, which does not match upstream {}.",
+                            node.id,
+                            short(&checked),
+                            short(&expected_input)
+                        )));
+                    }
+                }
+            }
             let (Some(branch), Some(lane)) = (&node.branch, &node.worktree_path) else {
                 return Err(refused(format!("Step '{}' has no branch.", node.id)));
             };
@@ -1058,9 +1124,14 @@ impl CampaignRunner {
                     short(&checked)
                 )));
             }
-            if Path::new(lane).exists() {
+            // The branch is at the checked commit, so a lane that somebody removed
+            // took nothing with it that could land. Anything in its place is read.
+            let removed = std::fs::symlink_metadata(lane)
+                .is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound);
+            if !removed {
                 settled_lane(lane, branch, Some(&checked)).map_err(changed)?;
             }
+            expected_input = checked;
         }
 
         let author = sup
@@ -1307,6 +1378,11 @@ impl CampaignNodeLauncher for MaviCampaignLauncher {
             None,
             &req.consent,
             req.role == NodeRole::Author,
+        )
+        .one_of_run(
+            crate::engine::agent_bus::run_siblings::RunSiblings::Campaign(req.campaign_id.clone()),
+            &req.node_id,
+            &req.prompt,
         );
         let session = match self.mavi.start_with_options(start, emit, None, None) {
             Ok(summary) => summary.id,

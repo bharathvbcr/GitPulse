@@ -314,6 +314,45 @@ pub async fn cmd_runner_reconnect<R: tauri::Runtime>(
     .await
 }
 
+/// Opens a terminal tab in `repo_path` where ssh asks the person to sign in to
+/// the runner's host.
+#[tauri::command(async)]
+pub async fn cmd_runner_signin<R: tauri::Runtime>(
+    app: AppHandle<R>,
+    state: State<'_, TerminalSessions>,
+    runner_id: String,
+    repo_path: String,
+    rows: u16,
+    cols: u16,
+    on_output: OutputChannel,
+) -> Result<TerminalSpawned, IpcError> {
+    let spawner = TauriSpawner {
+        app,
+        state: state.inner().clone(),
+        rows,
+        cols,
+        output: std::sync::Mutex::new(Some(crate::terminal::OutputSink::channel(on_output))),
+    };
+    off_thread(move || {
+        RunnerService::global()
+            .interactive_signin(&runner_id, &repo_path, &spawner)
+            .map_err(CommandError::from)
+    })
+    .await
+}
+
+/// Closes the connection a sign-in to the runner's host left open. `false` when
+/// none was open.
+#[tauri::command(async)]
+pub async fn cmd_runner_signin_end(runner_id: String) -> Result<bool, IpcError> {
+    off_thread(move || {
+        RunnerService::global()
+            .end_signin(&runner_id)
+            .map_err(CommandError::from)
+    })
+    .await
+}
+
 /// The tracked sessions, filtered to `repo_path` when given.
 #[tauri::command(async)]
 pub async fn cmd_runner_sessions(

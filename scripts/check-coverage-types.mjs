@@ -16,8 +16,8 @@
  *   (c) a shared field whose normalized wire type or backend-required
  *       presence no longer agrees.
  *
- * SCOPE: see CONTRACTS below for exactly what is checked — 238 contracts over
- * 655 structs, spanning both wire surfaces: command returns and event payloads.
+ * SCOPE: see CONTRACTS below for exactly what is checked — 250 contracts over
+ * 693 structs, spanning both wire surfaces: command returns and event payloads.
  * Enums are still skipped here and covered separately, by
  * scripts/enum-variant-contract.test.ts. That is most, not all, of the named types crossing the IPC
  * boundary: the ones still missing declare their TypeScript interface inside a
@@ -134,6 +134,10 @@ export const CONTRACTS = Object.freeze([
   { label: "vscode-extensions", rustPath: rust("vscode_ext", "mod.rs"), tsPath: ts("vscode", "types.ts"), structs: ["ExtensionsSnapshot", "InstalledExtensionView"] },
   { label: "lfs", rustPath: rust("engine", "lfs.rs"), tsPath: ts("repos", "lfs.ts"), structs: ["LfsObjectPreview", "RepoTaskProgressEvent"] },
   { label: "attempt-review", rustPath: rust("workbench", "review.rs"), tsPath: ts("workbench", "attemptReview.ts"), structs: ["AttemptReview"] },
+  { label: "auto-verify", rustPath: rust("workbench", "auto_verify.rs"), tsPath: ts("workbench", "autoVerify.ts"), structs: ["AutoVerifyView"] },
+  { label: "manvi-pr-review", rustPath: rust("github", "manvi_review.rs"), tsPath: ts("github", "manviReview.ts"), structs: ["ManviReviewTarget", "ManviReviewFinding", "ManviReviewOmission", "ManviReview"] },
+  { label: "attempt-ai-review", rustPath: rust("workbench", "attempt_ai_review.rs"), tsPath: ts("workbench", "attemptAiReview.ts"), structs: ["AttemptAiReview"] },
+  { label: "ai-review-route", rustPath: rust("tool_config.rs"), tsPath: ts("workbench", "attemptAiReview.ts"), structs: ["AiReviewRoute"] },
   { label: "verify-status", rustPath: rust("workbench", "verify_status.rs"), tsPath: ts("workbench", "verifyStatus.ts"), structs: ["PostedVerifyStatus"] },
   { label: "coverage", rustPath: DEFAULT_RUST_SOURCE, tsPath: DEFAULT_TS_SOURCE, structs: CHECKED_STRUCTS },
   { label: "diff-coverage", rustPath: rust("analyzer", "diff_coverage.rs"), tsPath: DEFAULT_TS_SOURCE, structs: ["ChangedFileCoverage", "DiffCoverageSummary"] },
@@ -153,6 +157,7 @@ export const CONTRACTS = Object.freeze([
   // `cmd_terminal_session_ledger*` / typed `cmd_terminal_spawn` resume arg).
   { label: "terminal-session-ledger", rustPath: rust("terminal", "session_ledger.rs"), tsPath: ts("terminal", "sessionLedger.ts"), structs: ["TerminalResume", "SessionLedgerOffer", "SessionLedgerView", "SessionReopenCheck"] },
   { label: "ai", rustPath: rust("ai", "mod.rs"), tsPath: ts("stores", "harnessStore.ts"), structs: ["AiGeneration", "AiStatus"] },
+  { label: "ai-review", rustPath: rust("ai", "review.rs"), tsPath: ts("diff", "aiReview.ts"), structs: ["AiReview", "AiReviewFinding"] },
   // Apple Intelligence crosses IPC as four structs, and the error is one of
   // them on purpose: the frontend branches on `code`, so a rename there would
   // silently turn "busy" into an unrecognized failure.
@@ -162,9 +167,10 @@ export const CONTRACTS = Object.freeze([
   // Mavi (agent conversations): the host's per-thread summary drives the rail
   // and the Live pulse strip, and the replay is how a page that mounts late
   // catches up. A renamed field here would read as a thread that never ends.
-  { label: "mavi-session", rustPath: rust("mavi", "session.rs"), tsPath: ts("mavi", "types.ts"), structs: ["MaviSummary", "MaviEntry"] },
+  { label: "mavi-session", rustPath: rust("mavi", "session.rs"), tsPath: ts("mavi", "types.ts"), structs: ["MaviSummary", "MaviEntry", "MaviMcpActionResult"] },
+  { label: "mavi-resume", rustPath: rust("mavi", "usage_limit.rs"), tsPath: ts("mavi", "types.ts"), structs: ["MaviResume"] },
   { label: "mavi", rustPath: rust("mavi", "mod.rs"), tsPath: ts("mavi", "types.ts"), structs: ["MaviReplay", "MaviFileDiff", "MaviHistory"] },
-  { label: "mavi-ssh", rustPath: rust("mavi", "ssh.rs"), tsPath: ts("mavi", "types.ts"), structs: ["MaviProbe"] },
+  { label: "mavi-ssh", rustPath: rust("mavi", "ssh.rs"), tsPath: ts("mavi", "types.ts"), structs: ["MaviProbe", "MaviRemoteFileList", "MaviRemoteFilePreview"] },
   // What forgetting a thread closed (`cmd_mavi_close_thread_children`): the
   // thread's terminal children stopped, and the protected ones left running.
   { label: "mavi-thread-children", rustPath: rust("commands", "terminals.rs"), tsPath: ts("mavi", "childTabs.svelte.ts"), structs: ["MaviThreadChildrenClosed"] },
@@ -176,7 +182,12 @@ export const CONTRACTS = Object.freeze([
   // stale name would show unread work as clean.
   { label: "mavi-delegation", rustPath: rust("delegation.rs"), tsPath: ts("mavi", "delegation.ts"), structs: ["DelegationReview", "DelegationOverlap", "DelegationScope", "DelegationOutcome", "DelegationRecord", "Delegation", "DelegateRequest", "DelegateAgent", "DelegateOption", "DelegationList"] },
   { label: "mavi-history", rustPath: rust("mavi", "history.rs"), tsPath: ts("mavi", "types.ts"), structs: ["MaviConversationCheck"] },
+  { label: "mavi-message-search", rustPath: rust("mavi", "message_search.rs"), tsPath: ts("mavi", "types.ts"), structs: ["MaviMessageHit", "MaviUnreadThread", "MaviMessageSearch"] },
+  // The model a person is asked to agree to pay for before a Manvi thread starts.
+  { label: "mavi-manvi", rustPath: rust("mavi", "manvi.rs"), tsPath: ts("mavi", "types.ts"), structs: ["MaviManviStatus"] },
   { label: "mavi-commands", rustPath: rust("mavi", "commands.rs"), tsPath: ts("mavi", "types.ts"), structs: ["MaviProjectCommand"] },
+  { label: "mavi-mcp", rustPath: rust("mavi", "mcp.rs"), tsPath: ts("mavi", "types.ts"), structs: ["MaviMcpContext", "MaviMcpWorkspaceServer"] },
+  { label: "mavi-allowlist", rustPath: rust("mavi", "allowlist.rs"), tsPath: ts("mavi", "types.ts"), structs: ["SessionRulePreview", "SessionRule"] },
   { label: "mavi-summary", rustPath: rust("mavi", "summary.rs"), tsPath: ts("mavi", "types.ts"), structs: ["MaviWorkSummary"] },
   { label: "ledger", rustPath: rust("ledger", "mod.rs"), tsPath: ts("ledger", "types.ts"), structs: ["LedgerEvent", "LedgerStatus", "LedgerAppended", "LedgerSync"], flattenFrom: rust("ledger", "freshness.rs") },
   // Flattened into `LedgerStatus`, and the `ledger_freshness` of a change context.
@@ -265,12 +276,12 @@ export const CONTRACTS = Object.freeze([
   { label: "repository trust", rustPath: rust("repository_trust.rs"), tsPath: ts("repos", "repositoryTrust.ts"), structs: ["TrustPreview"] },
   { label: "ci-local", rustPath: rust("ci_local.rs"), tsPath: ts("github", "types.ts"), structs: ["CiLocalReport"] },
   { label: "workflows", rustPath: rust("github", "actions.rs"), tsPath: ts("github", "types.ts"), structs: ["WorkflowsReport", "FailedRunJob", "FailedRunJobsReport"] },
-  { label: "github", rustPath: rust("github", "mod.rs"), tsPath: ts("github", "types.ts"), structs: ["GitHubContext", "PullRequestInfo", "PullRequestPage", "WorkflowRunInfo", "GitHubRunsReport", "PullRequestCheckRun", "CheckRunAnnotation", "CheckRunAnnotationsReport", "PullRequestDetail", "PullRequestDiff", "PullRequestFileEntry", "PullRequestFilesPage", "PullRequestFileDiff", "PullRequestReviewComment", "PullRequestTimelineItem", "PullRequestTimelinePage", "PullRequestReviewThread", "PullRequestThreadsReport", "PullRequestFileViewed", "PullRequestViewedFiles", "IssueTextInfo", "PullRequestSearch", "GitHubWriteTarget"] },
+  { label: "github", rustPath: rust("github", "mod.rs"), tsPath: ts("github", "types.ts"), structs: ["GitHubContext", "PullRequestInfo", "PullRequestPage", "WorkflowRunInfo", "GitHubRunsReport", "PullRequestCheckRun", "CheckRunAnnotation", "CheckRunAnnotationsReport", "PrBranchProtectionSummary", "PullRequestDetail", "PullRequestDiff", "PullRequestFileEntry", "PullRequestFilesPage", "PullRequestFileDiff", "PullRequestCommit", "PullRequestCommitsReport", "PullRequestCompare", "PullRequestFileContent", "PullRequestReviewComment", "PullRequestTimelineItem", "PullRequestTimelinePage", "PullRequestReviewThread", "PullRequestThreadsReport", "PullRequestFileViewed", "PullRequestViewedFiles", "IssueTextInfo", "PullRequestSearch", "GitHubWriteTarget", "PrTemplateInfo", "PrDraftSuggestion", "CrossRepoPrItem", "CrossRepoPrInbox"] },
   { label: "github-review-requests", rustPath: rust("github", "inbox_sync.rs"), tsPath: ts("github", "types.ts"), structs: ["ReviewRequest", "ReviewRequestInbox"] },
   { label: "github-pr-preflight", rustPath: rust("github", "pr_preflight.rs"), tsPath: ts("github", "types.ts"), structs: ["PrPreflightCiNote", "PrPreflightMergeability", "PrPreflightReport"] },
   { label: "github-pr-order", rustPath: rust("github", "pr_order.rs"), tsPath: ts("github", "types.ts"), structs: ["PrConflictPair", "PrDependencyEdge", "PrOrderEntry", "PrOrderReport"] },
   { label: "github-pr-orchestrate", rustPath: rust("github", "orchestrate.rs"), tsPath: ts("github", "types.ts"), structs: ["PrExecutionRefusal", "PrSyncResult", "PrRefEntry", "PrListResult", "PrAdvisoryCluster", "PrPatchCluster", "PrClusterResult", "PrPlanAction", "PrDryRunPlan", "PrExecutedAction", "PrExecuteResult"] },
-  { label: "github-pr-coordinator", rustPath: rust("github", "pr_coordinator.rs"), tsPath: ts("github", "types.ts"), structs: ["FailedCheckStep", "CheckRunLogsReport"] },
+  { label: "github-pr-coordinator", rustPath: rust("github", "pr_coordinator.rs"), tsPath: ts("github", "types.ts"), structs: ["FailedCheckStep", "CheckLogStep", "CheckRunLogsReport"] },
   // Firebase deployment state. `RolloutCommit.hash` is the join key to local
   // history, so a rename there would silently stop every commit matching and
   // render as "nothing is deployed" rather than as an error.
@@ -322,6 +333,7 @@ export const CONTRACTS = Object.freeze([
   // What an agent stood asking for while no page listened. A renamed field
   // here would replay every waiting agent as asking nothing.
   { label: "session-attention-standing", rustPath: rust("alerts", "mod.rs"), tsPath: ts("terminal", "sessionActivity.ts"), structs: ["StandingAttention"] },
+  { label: "settings-folder", rustPath: rust("settings_folder.rs"), tsPath: ts("settings", "folderSync.ts"), structs: ["SettingsFolderStatus", "SettingsFolderCommit"] },
   { label: "session-alert-settings", rustPath: rust("tool_config.rs"), tsPath: ts("stores", "sessionAlertsStore.ts"), structs: ["SessionAlertSettings"] },
   { label: "lappi", rustPath: rust("lappi", "mod.rs"), tsPath: ts("stores", "lappiStore.ts"), structs: ["LappiView"] },
   { label: "lappi-settings", rustPath: rust("tool_config.rs"), tsPath: ts("stores", "lappiStore.ts"), structs: ["LappiSettings"] },
@@ -376,6 +388,7 @@ export const CONTRACTS = Object.freeze([
   // index from git status" into a claim nothing backs.
   { label: "devcouncil-init", rustPath: rust("devmap", "init.rs"), tsPath: ts("codeintel", "types.ts"), structs: ["InitReport"] },
   { label: "devcouncil-components", rustPath: rust("tool_install", "components.rs"), tsPath: ts("codeintel", "types.ts"), structs: ["ComponentStatus", "PresetStatus", "SuiteStatus", "SuiteReport"] },
+  { label: "runtime-catalog", rustPath: rust("tool_install", "runtime_catalog.rs"), tsPath: ts("tools", "onboardingPreflight.ts"), structs: ["RuntimeDepPlan", "RuntimeDepStatus", "RuntimeDepsPreflightReport", "RuntimeDepInstallOutcome"] },
   { label: "devmap-doctor", rustPath: rust("devmap", "cli.rs"), tsPath: ts("codeintel", "types.ts"), structs: ["DoctorReport"] },
   { label: "devmap-integrate", rustPath: rust("devmap", "integrate.rs"), tsPath: ts("codeintel", "types.ts"), structs: ["IntegrationEntry", "IntegrationPlan"] },
   // The live gate's own facts. Unguarded until a `daemon_pending` field was
@@ -526,7 +539,7 @@ export const CONTRACTS = Object.freeze([
   { label: "transcript-fts", rustPath: rust("ledger", "transcript_fts.rs"), tsPath: ts("insights", "searchInspector.ts"), structs: ["TranscriptFtsHit", "TranscriptFtsSearchResponse"] },
   { label: "mcp-inspector", rustPath: rust("mcp", "inspector.rs"), tsPath: ts("insights", "searchInspector.ts"), structs: ["McpInspectorSnapshot"] },
   // The live spend HUD and its breakers: a renamed cap would read as no limit.
-  { label: "spend", rustPath: rust("insights", "spend.rs"), tsPath: ts("insights", "spendHud.ts"), structs: ["SpendBreakerConfig", "SpendSummary"] },
+  { label: "spend", rustPath: rust("insights", "spend.rs"), tsPath: ts("insights", "spendHud.ts"), structs: ["SpendBreakerConfig", "SpendBreakerSettings", "SpendSummary"] },
   // Coalesced static boot snapshot (`cmd_boot_snapshot`).
   {
     label: "boot-snapshot",

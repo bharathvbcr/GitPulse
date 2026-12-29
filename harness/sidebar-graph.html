@@ -42,7 +42,7 @@ function graphRows(count){
  return rows;
 }
 const status=(path,is_staged=false,status_code="M")=>({path,is_staged,status_code,is_conflicted:false,additions:1,deletions:1});
-const files=[status("worktree-only.ts")];
+let files=[status("worktree-only.ts")];
 const patch=(path,text)=>`diff --git a/${path} b/${path}\n--- a/${path}\n+++ b/${path}\n@@ -1 +1 @@\n-previous value\n+${text}\n`;
 let graphFail=false;
 /** The working-tree file whose diff reads empty, for the empty-state checks. */
@@ -57,6 +57,10 @@ const fixtures={
  cmd_codeintel_symbols_for_file:a=>({available:false,head_matches:false,file_path:a.filePath,requested_head_sha:a.headSha,items:[],reason:"no code index in this fixture",index_state:null,recovery_command:null}),
  cmd_apple_intelligence_status:()=>({compiled:false,state:"unsupported_os",reason:"not_compiled",detail:"Not built into this fixture."}),
  cmd_get_status:()=>files,cmd_list_branches:()=>[],cmd_list_tags:()=>({tags:[],truncated:false}),
+ cmd_stage_file:a=>{calls.push({cmd:"cmd_stage_file",args:a});files=files.map(f=>f.path===a.filePath?{...f,is_staged:true}:f);return null;},
+ cmd_unstage_file:a=>{calls.push({cmd:"cmd_unstage_file",args:a});files=files.map(f=>f.path===a.filePath?{...f,is_staged:false}:f);return null;},
+ cmd_scan_staged_secrets:()=>({findings:[],scanned_files:1,truncated:false}),
+ cmd_commit:a=>{calls.push({cmd:"cmd_commit",args:a});files=files.filter(f=>!f.is_staged);return {policy:{status:"unchecked",checked:false,target:"fixture",rule:"",severity:"",reason:"",demoted:"",grant_id:"",granted_by:"",widened:"",degraded:[],task_id:"",detail:"",detail_code:""},output:hex(99)};},
  cmd_repo_operation:()=>null,cmd_commit_template:()=>null,cmd_stash_list:()=>({entries:[],truncated:false}),cmd_watch_repo:()=>null,cmd_unwatch_repo:()=>null,
  cmd_list_remotes:()=>({remotes:[],truncated:false}),cmd_list_submodules:()=>({submodules:[],truncated:false}),
  cmd_pull_rebase_config:()=>null,cmd_set_recent_menu:()=>null,
@@ -109,6 +113,7 @@ const {sidebarNavStore,layoutStore}=await import("../src/lib/sidebar/layoutStore
 const {SIDEBAR_MIN_WIDTH,SIDEBAR_DEFAULT_WIDTH}=await import("../src/lib/sidebar/metrics.ts");
 const {terminalDockExpanded}=await import("../src/lib/terminal/dockExpansion.ts");
 const Sidebar=(await import("../src/lib/components/Sidebar.svelte")).default;
+const ScreenReaderAnnouncer=(await import("../src/lib/components/ScreenReaderAnnouncer.svelte")).default;
 const {results,check,stopped}=createChecks();
 const preview=document.getElementById("preview");
 const wait=(ms=60)=>new Promise(r=>setTimeout(r,ms));
@@ -131,6 +136,7 @@ const pointerEnter=(el)=>el.dispatchEvent(new PointerEvent("pointerenter",{bubbl
  await graphStore.loadGraph(root,"",null);
  await repoStore.selectFileDiff("worktree-only.ts",false);
  mount(Sidebar,{target:preview});
+ mount(ScreenReaderAnnouncer,{target:document.body});
  await until(()=>graphTab(),"sidebar tabs drawn");
 
  // --- the tab -----------------------------------------------------------------
@@ -241,6 +247,33 @@ const pointerEnter=(el)=>el.dispatchEvent(new PointerEvent("pointerenter",{bubbl
  document.documentElement.classList.toggle("macos",hadMacos);
  sidebarNavStore.setView("graph");layoutStore.setWidth(SIDEBAR_MIN_WIDTH);await until(()=>list(),"graph after the tab widths");await wait(120);
  check("and the graph still fits the column",()=>panel().scrollWidth<=panel().clientWidth+1&&row(0)?.getBoundingClientRect().right<=aside().getBoundingClientRect().right+1);
+
+ // --- Git tab ARIA semantics and screen reader announcements ----------------------
+ layoutStore.setWidth(SIDEBAR_DEFAULT_WIDTH);
+ sidebarNavStore.setView("git");
+ await until(()=>preview.querySelector('[role="list"][aria-label="Unstaged changes"]'),"unstaged list on Git tab");
+ const unstagedList=preview.querySelector('[role="list"][aria-label="Unstaged changes"]');
+ const unstagedRows=[...unstagedList.querySelectorAll(':scope > [role="listitem"]')];
+ check("unstaged changes list uses role=list with direct role=listitem children",()=>unstagedRows.length>=1);
+ const stageBtn=preview.querySelector('button[aria-label="Stage worktree-only.ts"]');
+ check("stage button exposes a file-scoped accessible name",()=>Boolean(stageBtn));
+ const politeRegion=()=>document.querySelector('[data-testid="sr-announcer-polite"]');
+ check("polite screen reader live region is mounted",()=>politeRegion()?.getAttribute("aria-live")==="polite");
+ stageBtn.click();
+ await until(()=>politeRegion()?.textContent?.includes("Staged worktree-only.ts"),"stage announcement");
+ check("staging a file announces the mutation to the polite live region",()=>politeRegion()?.textContent?.includes("Staged worktree-only.ts"));
+ const stagedList=preview.querySelector('[role="list"][aria-label="Staged changes"]');
+ check("staged changes list uses role=list with direct role=listitem children and file-scoped unstage label",()=>Boolean(stagedList?.querySelector(':scope > [role="listitem"]'))&&Boolean(preview.querySelector('button[aria-label="Unstage worktree-only.ts"]')));
+ const composerRegion=preview.querySelector('[role="region"][aria-label="Commit changes"]');
+ check("commit composer exposes an accessible landmark region",()=>Boolean(composerRegion));
+ const summaryInput=composerRegion.querySelector('textarea[aria-label="Commit message"]');
+ summaryInput.value="Accessible commit";
+ summaryInput.dispatchEvent(new Event("input",{bubbles:true}));
+ await tick();
+ const commitBtn=composerRegion.querySelector('[data-commit-split] button[data-variant="primary"]');
+ commitBtn.click();
+ await until(()=>politeRegion()?.textContent?.includes("Committed"),"commit announcement");
+ check("committing staged changes announces completion to the polite live region",()=>politeRegion()?.textContent?.includes("Committed"));
 
  check("No unexpected commands",()=>unexpected.length===0);
  check("No runtime errors",()=>crashes.length===0);

@@ -826,6 +826,29 @@ describe("macOS material", () => {
     expect(css).not.toMatch(/\.gp-repo-tabs \+ \.gp-glass\.gp-repo-tabs/);
   });
 
+  it("backs the bars only while their contrast is held, and never over a solid-surface preference", () => {
+    // One rule, keyed on the attribute the off-by-default setting stamps. The
+    // clear fills above stay the default look.
+    const selector = 'html.macos:where([data-chrome-contrast="held"]) .gp-glass:is(.gp-repo-tabs, .gp-status-bar) {';
+    const held = css.indexOf(selector);
+    expect(held).toBeGreaterThan(-1);
+    expect(css.slice(held, css.indexOf("}", held))).toContain("rgb(var(--c-bg) / var(--gp-material-chrome, 0))");
+    expect(css.match(/data-chrome-contrast/g)).toHaveLength(1);
+    for (const row of ["gp-repo-tabs", "gp-status-bar"]) {
+      const clear = css.indexOf(`html.macos .gp-glass.${row} {\n  background-color: transparent;`);
+      expect(clear).toBeGreaterThan(-1);
+      expect(clear).toBeLessThan(held);
+    }
+    // `:where()` adds no specificity, so the later solid rules win by order.
+    expect(held).toBeLessThan(css.indexOf("@media (prefers-reduced-transparency: reduce)"));
+    expect(held).toBeLessThan(css.indexOf('html.macos[data-transparency="reduced"] .gp-glass.gp-repo-tabs {'));
+    // The per-tier inputs are only ever declared `initial` (unset), so `var()`
+    // takes its fallback and an unheld window draws exactly `--gp-material`.
+    const declared = [...css.matchAll(/--gp-material-(chrome|sidebar|glass|plate)\s*:\s*([^;]+);/g)];
+    expect(declared.map((m) => m[1])).toEqual(["chrome", "sidebar", "glass", "plate"]);
+    expect(new Set(declared.map((m) => m[2]))).toEqual(new Set(["initial"]));
+  });
+
   it("gives both header rows that same fill, and the Reduce Transparency override keyed on the attribute", () => {
     // One selector serves both rows (the title bar with the tabs and the view
     // bar), so the reduced-transparency rules below cover both with no second
