@@ -98,6 +98,35 @@ describe("preflightBlocks", () => {
   });
 });
 
+describe("a repository whose gate policy makes branch protection advisory", () => {
+  const facts = { merge_state: "BLOCKED", review_decision: "REVIEW_REQUIRED" };
+  const detail = { mergeable: "MERGEABLE", ...facts };
+  const report = (over: Partial<PrPreflightReport> = {}) =>
+    preflight({ verdict: "blocked", blockers: ["merge state: BLOCKED"], ...facts, ...over });
+
+  it("does not hold a merge back where the host's own gate lets it through", () => {
+    const advisory = report({ merge_gate_passes: true });
+    expect(preflightBlocks(advisory, "aaa")).toBe(false);
+    expect(detailBlocksMerge(detail, advisory)).toBe(false);
+  });
+
+  it("still blocks where the gate refuses or did not say", () => {
+    for (const strict of [report({ merge_gate_passes: false }), report()]) {
+      expect(preflightBlocks(strict, "aaa")).toBe(true);
+      expect(detailBlocksMerge(detail, strict)).toBe(true);
+    }
+    expect(detailBlocksMerge(detail, null)).toBe(true);
+  });
+
+  it("trusts the gate only for the head and the state it judged", () => {
+    const advisory = report({ merge_gate_passes: true });
+    expect(preflightBlocks(advisory, "bbb")).toBe(true);
+    const earlier = report({ merge_gate_passes: true, merge_state: "CLEAN", review_decision: "APPROVED" });
+    expect(detailBlocksMerge(detail, earlier)).toBe(true);
+    expect(detailBlocksMerge({ ...detail, mergeable: "CONFLICTING" }, advisory)).toBe(true);
+  });
+});
+
 describe("branchProtectionBlocks & buildBranchProtectionChecklist", () => {
   const fullBp: PrBranchProtectionSummary = {
     available: true,

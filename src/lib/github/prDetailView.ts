@@ -86,23 +86,37 @@ export function branchProtectionBlocks(
   return bp.requires_conversation_resolution === true && bp.unresolved_thread_count > 0;
 }
 
-/** Whether the loaded PR detail itself indicates merge is blocked before/without preflight. */
+/**
+ * Whether the loaded PR detail itself indicates merge is blocked before/without
+ * preflight. The repository's gate policy can make branch protection advisory,
+ * so a state the host's gate has judged and let through does not block here.
+ */
 export function detailBlocksMerge(
   detail: Pick<PullRequestDetail, "mergeable" | "merge_state" | "review_decision">,
+  preflight: PrPreflightReport | null = null,
 ): boolean {
   if (detail.mergeable.trim().toUpperCase() === "CONFLICTING") return true;
+  if (
+    preflight?.merge_gate_passes === true &&
+    preflight.merge_state === detail.merge_state &&
+    preflight.review_decision === detail.review_decision
+  ) {
+    return false;
+  }
   return branchProtectionBlocks(detail.merge_state, detail.review_decision, null);
 }
 
 /** Whether preflight, run for `headOid`, says this must not be merged without an override. */
 export function preflightBlocks(preflight: PrPreflightReport, headOid: string): boolean {
+  if (preflight.head_oid !== "" && preflight.head_oid !== headOid) return true;
+  // The host applies the repository's gate policy; what it lets through is advisory.
+  if (preflight.merge_gate_passes === true) return false;
   return (
     preflight.verdict === "blocked" ||
     preflight.mergeability.state === "conflict" ||
     preflight.failing_checks.length > 0 ||
     preflight.ci_note.status === "failed" ||
-    branchProtectionBlocks(preflight.merge_state, preflight.review_decision, preflight.branch_protection) ||
-    (preflight.head_oid !== "" && preflight.head_oid !== headOid)
+    branchProtectionBlocks(preflight.merge_state, preflight.review_decision, preflight.branch_protection)
   );
 }
 

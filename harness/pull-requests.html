@@ -40,7 +40,7 @@
         is_cross_repository: number === 10, head_owner: number === 10 ? "contributor" : "acme", repository: "acme/gitpulse",
         body: number === 8 ? LONG_BODY : number === 9 ? "" : number === 10 ? pr10Body : number === 11 ? "Line.\n\n".repeat(60) : "Adds **repository search.**",
         body_truncated: number === 8,
-        additions: 12, deletions: 3, changed_files: 2, mergeable: "MERGEABLE", merge_state: "CLEAN",
+        additions: 12, deletions: 3, changed_files: 2, mergeable: "MERGEABLE", merge_state: number === 16 || number === 17 ? "BLOCKED" : "CLEAN",
         review_decision: number === 7 ? "" : "APPROVED", ci_status: "success",
         created_at: "2026-12-01T00:00:00Z", updated_at: "2026-12-02T00:00:00Z",
         checks: number === 7 ? [checkRun(1, "lint", "pass"), checkRun(2, "test", "fail"), checkRun(11, "build", "fail"), checkRun(4, "docs", "pass")] : [],
@@ -162,6 +162,8 @@
       /** Keeps the next action unanswered until it resolves. */
       let holdBeforeSend = null;
       const busyCalls = [];
+      /** While set, a drafted title and description arrive only once this resolves. */
+      let holdDraft = null;
       let failNextView = false;
       let failPreflight = false;
       const sent = [];
@@ -313,6 +315,16 @@
           case "cmd_github_checkout_pr":
             sent.push({ kind: "checkout", number: args.number });
             return { policy: null, output: `Switched to pr/${args.number}` };
+          case "cmd_github_pr_templates":
+            return [];
+          case "cmd_github_pr_fill_from_commits":
+          case "cmd_github_generate_pr_draft": {
+            const suggestion = {
+              title: `Drafted for ${args.head}`, body: "Written from the commits", provider: "fixture",
+              fallback: false, truncated: false, warnings: [], commit_count: 2,
+            };
+            return holdDraft ? holdDraft.then(() => suggestion) : suggestion;
+          }
           case "cmd_github_pr_preflight":
             if (failPreflight) throw new Error("git: object store unreadable");
             return {
@@ -333,6 +345,12 @@
               pending_checks: [],
               warnings: [],
               blockers: [],
+              // #16's repository makes branch protection advisory, #17's does not.
+              ...(args.number === 16 || args.number === 17 ? {
+                verdict: "blocked", merge_state: "BLOCKED", review_decision: "APPROVED",
+                blockers: ["GitHub branch protection blocks merge (merge state: BLOCKED)"],
+                merge_gate_passes: args.number === 16,
+              } : {}),
             };
           case "cmd_github_pr_order":
             return {
@@ -705,6 +723,17 @@
           check("and the note is back with it", () =>
             composer15()?.textContent.includes("src/two.ts:4-5 ") && composer15().querySelector("textarea").value === "Kept for the full diff");
 
+          // --- a gate policy that makes branch protection advisory -------------------
+          for (const [number, disabled] of [[16, false], [17, true]]) {
+            host.pin({ number });
+            await until(() => pane(number)?.textContent.includes("merge state: BLOCKED"));
+            tabs(pane(number))[0].click(); await tick();
+            check(`Merge is ${disabled ? "held back" : "offered without an override"} where the host's gate ${disabled ? "refuses" : "lets it through"}`, () =>
+              button(pane(number), "Merge…").disabled === disabled &&
+              !!pane(number).querySelector('[aria-label="Override preflight"]') === disabled &&
+              !!pane(number).querySelector('[data-testid="pr-preflight-advisory"]') === !disabled);
+          }
+
           // --- merge when preflight has no answer ------------------------------------
           failPreflight = true;
           host.pin({ number: 12 });
@@ -797,6 +826,39 @@
           await until(() => sent.length === 4 && created !== null);
           check("and sends the branch's base and title", () =>
             sent[3].kind === "create" && sent[3].base === "main" && sent[3].title === "Add search");
+          // --- a draft that arrives late belongs to what it was asked for ------
+          const titleOf = () => form.querySelector('input[aria-label="Pull request title"]');
+          const bodyOf = () => form.querySelector('textarea[aria-label="Pull request description"]');
+          const draftNotice = () => form.querySelector('[data-testid="pr-create-draft-notice"]')?.textContent ?? "";
+          const drafting = async (name, meanwhile) => {
+            let deliver;
+            holdDraft = new Promise(resolve => { deliver = resolve; });
+            button(form, name).click();
+            await until(() => !button(form, name));
+            await meanwhile();
+            deliver(); holdDraft = null;
+            await until(() => !!button(form, name));
+          };
+          await drafting("Generate with AI", () => set(bodyOf(), "Typed while it ran"));
+          check("a description typed while AI drafts is kept, and the notice says so", () =>
+            bodyOf().value === "Typed while it ran" && titleOf().value === "" && draftNotice().includes("was not used"));
+          await set(bodyOf(), "");
+          const headOf = () => form.querySelector('input[aria-label="Head branch"]');
+          for (const name of ["Generate with AI", "Fill from commits"]) {
+            button(form, name).click();
+            await until(() => !!prompt() || titleOf().value !== "");
+            if (prompt()) { completePrompt(true); await until(() => titleOf().value !== ""); }
+            check(`${name} fills the form when nothing changed meanwhile`, () =>
+              titleOf().value === "Drafted for feat/search" && bodyOf().value === "Written from the commits");
+            button(form, "Cancel").click();
+            await until(() => !!prompt());
+            completePrompt(true);
+            await until(() => titleOf().value === "");
+            await drafting(name, () => set(headOf(), "feat/other"));
+            check(`${name} for the earlier branch does not fill in the new one`, () =>
+              titleOf().value === "" && bodyOf().value === "" && draftNotice().includes("was not used"));
+            await set(headOf(), "feat/search");
+          }
           check("a detached HEAD cannot open one", () =>
             detachedCreate().textContent.includes("HEAD is detached") && !button(detachedCreate(), "Open pull request…"));
 
