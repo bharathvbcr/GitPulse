@@ -107,8 +107,9 @@ const SLOT_PEEK: Duration = Duration::from_millis(200);
 /// writes is read instead of the child being declared wedged first.
 pub(crate) const ADVERTISED_DEADLINE_MARGIN: Duration = Duration::from_secs(5);
 /// Upper bound on a timeout taken from the server, so a bad advertisement can
-/// never park a caller for longer than this.
-pub(crate) const MAX_ADVERTISED_TIMEOUT: Duration = Duration::from_secs(15 * 60);
+/// never park a caller for longer than this. Covers Manvi's 20-minute
+/// `defaultPRReviewTimeout` (1200 s) plus [`ADVERTISED_DEADLINE_MARGIN`].
+pub(crate) const MAX_ADVERTISED_TIMEOUT: Duration = Duration::from_secs(20 * 60 + 5);
 
 /// The client timeout for `op` from what the running Manvi advertised in
 /// `hello`: its deadline plus [`ADVERTISED_DEADLINE_MARGIN`], clamped to
@@ -7268,6 +7269,23 @@ while IFS= read -r line; do handle "$line" & done
         assert_eq!(
             advertised_timeout(&hello, "work.enhancements.generate"),
             Some(MAX_ADVERTISED_TIMEOUT)
+        );
+    }
+
+    #[test]
+    fn pr_review_timeout_matches_manvi_twenty_minute_default() {
+        assert!(
+            MAX_ADVERTISED_TIMEOUT >= Duration::from_secs(1200),
+            "MAX_ADVERTISED_TIMEOUT ({MAX_ADVERTISED_TIMEOUT:?}) must be at least 1200s"
+        );
+        assert!(
+            PR_REVIEW_TIMEOUT >= Duration::from_secs(1200),
+            "PR_REVIEW_TIMEOUT ({PR_REVIEW_TIMEOUT:?}) must be at least 1200s"
+        );
+        let hello = limits(&[("work.review.pr", 1_200_000)]);
+        assert_eq!(
+            advertised_timeout(&hello, "work.review.pr"),
+            Some(Duration::from_secs(1200) + ADVERTISED_DEADLINE_MARGIN)
         );
     }
 

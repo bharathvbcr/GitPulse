@@ -5,6 +5,7 @@
   import { compareRef } from "../../github/manviRefusal";
   import type { GitHubRemoteOption } from "../../github/types";
   import Checkbox from "../Checkbox.svelte";
+  import ManviReviewSection from "./ManviReviewSection.svelte";
   /**
    * Opens a pull request from the current branch with `gh pr create`.
    *
@@ -792,6 +793,14 @@
           {/if}
         {/if}
       </div>
+      {#if effectiveHead}
+        <ManviReviewSection
+          {repoPath}
+          number={0}
+          headOid=""
+          branchReview={{ base: base.trim(), head: effectiveHead, title, body }}
+        />
+      {/if}
     {/if}
     <div class="flex flex-wrap items-center gap-3">
       <label class="flex items-center gap-1.5 text-meta text-textMuted"><Checkbox ariaLabel="Draft" checked={draft} disabled={busy} onchange={(next) => (draft = next)} /> draft</label>

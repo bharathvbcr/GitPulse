@@ -83,6 +83,14 @@
   } from "../../diff/reviewComments";
   import { focusTabAt, handleTablistKeydown, panelId, tabProps } from "../../dom/tablist";
   import { pullRequestDiscussionPrompt, reviewThreadPrompt } from "../../github/prAgentPrompt";
+  import type { AiReviewSeverity } from "../../diff/aiReview";
+  import { filterManviFindings } from "../../diff/manviFindings";
+  import {
+    formatManviReviewComment,
+    manviFindingAgentMessage,
+    type ManviReview,
+    type ManviReviewFinding,
+  } from "../../github/manviReview";
   import {
     arrangeChecks,
     buildBranchProtectionChecklist,
@@ -242,6 +250,21 @@
   let checkActionNotice = $state<string | null>(null);
   let checkActionError = $state<string | null>(null);
   let annotationJumpTarget = $state<DiffJumpTarget | null>(null);
+  let manviReview = $state<ManviReview | null>(null);
+  let manviDismissedIds = $state<Set<string>>(new Set());
+  let manviSeverityFilter = $state<AiReviewSeverity | "all">("all");
+  let manviPersonaFilter = $state<string>("all");
+
+  const visibleManviFindings = $derived(
+    manviReview
+      ? filterManviFindings(
+          manviReview.findings,
+          manviDismissedIds,
+          manviSeverityFilter,
+          manviPersonaFilter,
+        )
+      : [],
+  );
   /** One pull request's diagnostics; replaced when the detail shows another. */
   let diagnosticsScope = createAsyncGuard();
   let showPassing = $state(false);
@@ -468,6 +491,42 @@
     selectTab("files");
   }
 
+  function jumpToManviFinding(finding: ManviReviewFinding) {
+    if (!finding.path) return;
+    annotationJumpTarget = { path: finding.path, line: finding.line || 1 };
+    if (activeRange.mode !== "all") void selectCommitRange({ mode: "all" });
+    selectTab("files");
+  }
+
+  function dismissManviFinding(id: string) {
+    const next = new Set(manviDismissedIds);
+    next.add(id);
+    manviDismissedIds = next;
+  }
+
+  function postManviFindingToReview(finding: ManviReviewFinding) {
+    if (!finding.path || patchHead === "other" || diffLoading || rangeFiles) return;
+    const lineNum = finding.line ?? 1;
+    addPrComment({
+      filePath: finding.path,
+      startLine: lineNum,
+      endLine: lineNum,
+      side: "new",
+      snippet: finding.quote || "",
+      note: formatManviReviewComment(finding),
+    });
+    toastStore.success("Queued Manvi finding as a draft review comment.");
+  }
+
+  async function sendManviFindingToAgent(finding: ManviReviewFinding) {
+    if (!detail) return;
+    const text = manviFindingAgentMessage(
+      { number, title: detail.title, headRef: prHeadLabel(detail), headOid: detail.head_oid },
+      finding,
+    );
+    await handOver(text, "terminal");
+  }
+
   async function runCheckAction(action: CheckAction) {
     if (busyCheckAction || busy || locked || !detail) return;
     const from = detailKey;
@@ -607,6 +666,10 @@
     checkActionNotice = null;
     checkActionError = null;
     annotationJumpTarget = null;
+    manviReview = null;
+    manviDismissedIds = new Set();
+    manviSeverityFilter = "all";
+    manviPersonaFilter = "all";
     preflight = null;
     preflightError = null;
     prOrder = null;
@@ -619,6 +682,20 @@
       preflightGuard?.cancel();
       prOrderGuard?.cancel();
     };
+  });
+
+  // Clear Manvi review and dismissed IDs whenever the PR head commit changes.
+  $effect(() => {
+    const currentHead = detail?.head_oid;
+    if (!currentHead) return;
+    untrack(() => {
+      if (manviReview && manviReview.head_oid !== currentHead) {
+        manviReview = null;
+        manviDismissedIds = new Set();
+        manviSeverityFilter = "all";
+        manviPersonaFilter = "all";
+      }
+    });
   });
 
   // A moved listing revision reloads in place: no reset of the open tab, the
@@ -2228,7 +2305,28 @@
           target={{ kind: "pull_request", number, head_oid: detail.head_oid }}
           subject={`#${number}`}
         />
-        <ManviReviewSection {repoPath} {number} headOid={detail.head_oid} />
+        <ManviReviewSection
+          {repoPath}
+          {number}
+          headOid={detail.head_oid}
+          compact={Boolean(diff || prFiles)}
+          review={manviReview}
+          onReview={(next) => {
+            manviReview = next;
+            manviDismissedIds = new Set();
+            manviSeverityFilter = "all";
+            manviPersonaFilter = "all";
+          }}
+          dismissedIds={manviDismissedIds}
+          onDismissFinding={dismissManviFinding}
+          severityFilter={manviSeverityFilter}
+          onSeverityFilter={(next) => (manviSeverityFilter = next)}
+          personaFilter={manviPersonaFilter}
+          onPersonaFilter={(next) => (manviPersonaFilter = next)}
+          onJumpToFinding={jumpToManviFinding}
+          onPostFindingToReview={patchHead === "other" || diffLoading || rangeFiles ? undefined : postManviFindingToReview}
+          onSendFindingToAgent={(finding) => void sendManviFindingToAgent(finding)}
+        />
       {/if}
       {#if diffLoading && !diff && !prFiles}
         <Skeleton variant="text" count={4} />
@@ -2480,6 +2578,12 @@
           {rangeLoading}
           onSelectRange={(selection) => void selectCommitRange(selection)}
           annotations={loadedAnnotations}
+          manviFindings={visibleManviFindings}
+          manviUnanchoredIds={manviReview?.unanchored_findings ?? []}
+          onDismissManviFinding={dismissManviFinding}
+          onPostManviFinding={patchHead === "other" || diffLoading || rangeFiles ? undefined : postManviFindingToReview}
+          onSendManviFinding={(finding) => void sendManviFindingToAgent(finding)}
+          onJumpToManviFinding={jumpToManviFinding}
           jumpTarget={annotationJumpTarget}
           onJumpHandled={() => (annotationJumpTarget = null)}
         />
