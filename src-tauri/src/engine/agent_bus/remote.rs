@@ -1057,23 +1057,23 @@ fn ends_a_relative_path(before: &str) -> bool {
 fn replace_path(text: &str, path: &str, shown: &str) -> String {
     let in_name = |c: char| c.is_alphanumeric() || matches!(c, '_' | '-');
     let mut out = String::with_capacity(text.len());
-    let mut rest = text;
-    while let Some(at) = rest.find(path) {
-        let (before, found) = rest.split_at(at);
-        let after = &found[path.len()..];
-        out.push_str(before);
-        let mut next = after.chars();
+    let mut start = 0;
+    while let Some(offset) = text[start..].find(path) {
+        let at = start + offset;
+        let after = at + path.len();
+        out.push_str(&text[start..at]);
+        let mut next = text[after..].chars();
         let ends = match next.next() {
             // The end of a sentence, or the `.git` of another directory.
             Some('.') => !next.next().is_some_and(in_name),
             Some(c) => !in_name(c),
             None => true,
         };
-        let whole = ends && !ends_a_relative_path(&text[..text.len() - found.len()]);
+        let whole = ends && !ends_a_relative_path(&text[..at]);
         out.push_str(if whole { shown } else { path });
-        rest = after;
+        start = after;
     }
-    out.push_str(rest);
+    out.push_str(&text[start..]);
     out
 }
 
