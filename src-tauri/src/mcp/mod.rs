@@ -1609,7 +1609,7 @@ tool_args! {
             "Allow closing a repo-scoped terminal session in this trusted repository that was not spawned as a direct child (default false)",
         ),
         force_busy: Option<bool> = Spec::flag(
-            "When allow_repo_session is true, close even if a command is currently running (default false)",
+            "When allow_repo_session is true, close even if a command is running or an agent is at work in it (default false); a session with a running agent other than the caller is still refused",
         ),
         caller_session_id: Option<String> = Spec::bytes(
             "Optional parent session id override; defaults to WAYLODE_TERMINAL_SESSION (or GITPULSE_TERMINAL_SESSION) from the environment",
@@ -2461,7 +2461,7 @@ tool_args! {
             TEARDOWN_MODES,
         ),
         force_busy: Option<bool> = Spec::flag(
-            "Allow closing sessions that are currently running a command (default false: busy sessions are skipped or refused)",
+            "Allow closing sessions that are running a command or have an agent at work in them (default false: these are skipped or refused); still refused while a terminal it would close has a running agent other than the caller",
         ),
         dry_run: Option<bool> = Spec::flag(
             "Report which idle sessions would be closed without terminating them (default false)",

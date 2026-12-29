@@ -2728,7 +2728,8 @@ pub(super) fn is_repeated_kickoff(
 
 /// Refuses `force_busy` on a terminal that another live agent session is running in:
 /// `target`, or any terminal of the repository when `None`. Without force the desktop
-/// already leaves a busy session alone unless the caller spawned it.
+/// already leaves a busy session alone, one that an agent is at work in included
+/// (`terminal::orchestrate::close_repo_session`).
 pub(super) fn refuse_forced_close(repo_path: &str, target: Option<&str>) -> Result<(), String> {
     let caller = resolve_caller_identity();
     let reconciled =

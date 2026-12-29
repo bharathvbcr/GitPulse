@@ -3716,6 +3716,36 @@ fn busy_unmarked(state: &TerminalSessions, session_id: &str, launcher: &str) -> 
     !sees_agent_state() && launcher == "shell" && program_running(state, session_id) != Some(false)
 }
 
+/// Whether an agent's own output says it is at work: it reports itself working
+/// or blocked, or a dialog of its waits for an answer.
+fn agent_reports_work(tel: &crate::terminal::SessionTelemetry) -> bool {
+    use crate::alerts::scan::HerdrState;
+    tel.agent_prompt.is_some()
+        || matches!(
+            tel.herdr_status.as_ref().map(|h| h.state),
+            Some(HerdrState::Working | HerdrState::Blocked)
+        )
+}
+
+/// The terminals of the repository that a running agent is in and not known to
+/// be idle, each with the agent's peer id.
+///
+/// A tab launched straight into an agent has no shell to mark a command as
+/// running, so its telemetry can read as idle through a whole turn. The peer
+/// registry holds what the hooks and the session scan report. An agent that
+/// reports nothing counts as at work.
+fn terminals_with_agents_at_work(repo_path: &str) -> Result<HashMap<String, String>, String> {
+    let peers = crate::engine::agent_bus::list_reconciled_peers(repo_path)
+        .map_err(|err| format!("cannot tell whether an agent is at work: {}", err.message()))?;
+    Ok(peers
+        .into_iter()
+        .filter(|p| {
+            matches!(p.liveness.as_str(), "live" | "unknown") && p.record.turn_state != "idle"
+        })
+        .filter_map(|p| Some((p.record.terminal_session_id?, p.record.peer_id)))
+        .collect())
+}
+
 /// Judges `text` as a shell would run it: each line, and where there is more
 /// than one, the whole.
 /// A carriage return ends a line, as it does when typed. The flag is true only
@@ -6177,7 +6207,8 @@ fn authorize_teardown_session(
 /// wrap-up (`waylode_terminal_close(allow_repo_session: true)` or
 /// `waylode_session_teardown`). Never closes the caller itself, respects
 /// protected sessions (`KillOutcome::SkippedProtected`), and refuses busy
-/// sessions unless `force_busy` is `true`.
+/// sessions, one that a running agent is at work in included, unless
+/// `force_busy` is `true`.
 ///
 /// A `caller_session_id` is checked against `caller_token`
 /// ([`authorize_teardown_caller`]) before it labels the record and spares that
@@ -6202,7 +6233,7 @@ pub(crate) fn close_repo_session(
     if caller_session_id == Some(target_session_id) {
         return Err("refusing to close the caller's own terminal session".into());
     }
-    let (already_ended, marked_busy, parent_key, session_repo, launcher) = {
+    let (already_ended, marked_busy, agent_busy, parent_key, session_repo, launcher) = {
         let inner = state.orchestration.lock();
         let Some(rec) = inner.sessions.get(target_session_id) else {
             return Err("terminal session not found in this repository".into());
@@ -6220,6 +6251,7 @@ pub(crate) fn close_repo_session(
         (
             ended,
             busy,
+            !ended && agent_reports_work(&tel),
             rec.parent_session_id
                 .clone()
                 .unwrap_or_else(|| caller_session_id.unwrap_or("teardown").to_owned()),
@@ -6233,6 +6265,22 @@ pub(crate) fn close_repo_session(
         return Err(format!(
             "terminal session {target_session_id} has a command currently running; its parent can close it with waylode_terminal_close without allow_repo_session, or pass force_busy: true to terminate it anyway"
         ));
+    }
+    if !already_ended && !force_busy {
+        let at_work = terminals_with_agents_at_work(&canonical_repo)?;
+        let agent = at_work.get(target_session_id);
+        if agent_busy || agent.is_some() {
+            let (who, way_out) = match agent {
+                Some(peer) => (format!("agent '{peer}'"), ""),
+                None => (
+                    "an agent".to_owned(),
+                    ", or pass force_busy: true to terminate it anyway",
+                ),
+            };
+            return Err(format!(
+                "agent_at_work: {who} may be in the middle of a turn in terminal session {target_session_id}; ask it to finish and close the session once it is idle{way_out}"
+            ));
+        }
     }
     if !already_ended {
         let actor = caller_session_id.unwrap_or("teardown");
@@ -6284,7 +6332,13 @@ pub(crate) fn teardown_idle_repo_sessions(
     let repo_buf = canonical_trusted_repo(repo_path)?;
     let canonical_repo = repo_buf.to_string_lossy().into_owned();
     authorize_teardown_session(state, &canonical_repo, caller_session_id, caller_token)?;
-    let candidates: Vec<(String, bool, bool, bool, String, String, String)> = {
+    // Read before the registry lock: this scans the process table.
+    let at_work = if force_busy {
+        HashMap::new()
+    } else {
+        terminals_with_agents_at_work(&canonical_repo)?
+    };
+    let candidates: Vec<_> = {
         let inner = state.orchestration.lock();
         inner
             .sessions
@@ -6299,7 +6353,13 @@ pub(crate) fn teardown_idle_repo_sessions(
                     .lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner);
                 let ended = rec.ended || tel.ended;
-                let busy = !ended && tel.command_running;
+                let busy = if ended {
+                    None
+                } else if tel.command_running {
+                    Some("command_running")
+                } else {
+                    agent_reports_work(&tel).then_some("agent_at_work")
+                };
                 let persons = rec.parent_session_id.is_none() && rec.launcher == "shell";
                 let parent = rec
                     .parent_session_id
@@ -6329,9 +6389,12 @@ pub(crate) fn teardown_idle_repo_sessions(
             skipped.push(json!({ "session_id": id, "reason": "opened_by_person" }));
             continue;
         }
-        let busy = busy || (!ended && busy_unmarked(state, &id, &launcher));
-        if busy && !force_busy {
-            skipped.push(json!({ "session_id": id, "reason": "command_running" }));
+        let busy = busy
+            .or_else(|| at_work.contains_key(&id).then_some("agent_at_work"))
+            .or_else(|| busy_unmarked(state, &id, &launcher).then_some("command_running"))
+            .filter(|_| !ended && !force_busy);
+        if let Some(reason) = busy {
+            skipped.push(json!({ "session_id": id, "reason": reason }));
             continue;
         }
         if dry_run {
@@ -10802,6 +10865,99 @@ pub(crate) mod tests {
             );
         });
         assert!(ui.closed.lock().unwrap().is_empty());
+    }
+
+    /// A tab launched straight into an agent runs no shell command, so nothing in its output
+    /// says it is busy: its peer record does.
+    #[test]
+    fn an_unforced_close_leaves_an_agent_at_work_alone() {
+        use crate::alerts::scan::{HerdrState, HerdrStatus};
+        let (_guard, repo) = init_trusted_repo();
+        let state = TerminalSessions::default();
+        let ui = TestUiSink::default();
+        let me = std::process::id();
+        let agent = |id: &str, turn: &str| {
+            crate::engine::agent_bus::upsert_peer(
+                &repo,
+                crate::engine::agent_bus::PeerUpsert {
+                    peer_id: Some(format!("claude:{turn}")),
+                    provider: "claude".into(),
+                    surface: "terminal".into(),
+                    terminal_session_id: Some(id.into()),
+                    worktree_path: repo.clone(),
+                    turn_state: Some(turn.into()),
+                    pid: Some(me),
+                    proc_start_ns: crate::workbench::process_birth::started_unix_nanos(me),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        };
+        let (working, idle, reports, asks, quiet) = (
+            "term-93000-1",
+            "term-93000-2",
+            "term-93000-3",
+            "term-93000-4",
+            "term-93000-5",
+        );
+        for (id, launcher) in [
+            (working, "claude"),
+            (idle, "claude"),
+            (reports, "grok"),
+            (asks, "agy"),
+            (quiet, "manvi"),
+        ] {
+            register_idle_child(&state, &repo, id, launcher);
+        }
+        agent(working, "running");
+        agent(idle, "idle");
+        for (id, reported) in [
+            (reports, HerdrState::Working),
+            (asks, HerdrState::Blocked),
+            (idle, HerdrState::Done),
+        ] {
+            state.orchestration.lock().sessions[id]
+                .telemetry
+                .0
+                .lock()
+                .unwrap()
+                .herdr_status = Some(HerdrStatus {
+                state: reported,
+                detail: None,
+            });
+        }
+
+        let close =
+            |id: &str| close_repo_session(&state, &ui, &repo, id, None, None, false).unwrap_err();
+        let err = close(working);
+        assert!(err.contains("agent 'claude:running'"), "{err}");
+        for id in [reports, asks] {
+            let err = close(id);
+            assert!(err.contains("agent_at_work"), "{id}: {err}");
+        }
+        assert!([working, reports, asks]
+            .iter()
+            .all(|id| !state.orchestration.lock().sessions[*id].ended));
+
+        let sweep = |force: bool| {
+            let swept =
+                teardown_idle_repo_sessions(&state, &ui, &repo, None, None, force, true).unwrap();
+            let mut closed: Vec<String> =
+                serde_json::from_value(swept["closed_terminals"].clone()).unwrap();
+            closed.sort();
+            (closed, swept["skipped_terminals"].clone())
+        };
+        let (closed, skipped) = sweep(false);
+        assert_eq!(closed, [idle, quiet], "{skipped}");
+        for id in [working, reports, asks] {
+            let kept = json!({ "session_id": id, "reason": "agent_at_work" });
+            assert!(skipped.as_array().unwrap().contains(&kept), "{skipped}");
+        }
+        assert_eq!(sweep(true).0, [working, idle, reports, asks, quiet]);
+
+        // One that has ended is at work no more, whatever was last heard of it.
+        state.orchestration.mark_ended(working, None);
+        close_repo_session(&state, &ui, &repo, working, None, None, false).expect("it has ended");
     }
 
     /// On real Windows, with a real shell: the process table is what says

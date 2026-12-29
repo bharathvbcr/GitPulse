@@ -188,7 +188,7 @@ Clean up Waylode's coordination state so no stale claims, asks, or ghost peers l
 2. **Clear open inbox asks:** call `waylode_inbox_read`. Withdraw your own obsolete asks with `waylode_inbox_withdraw` and answer any resolvable open asks with `waylode_inbox_answer`; list unresolved asks for the owner.
 3. **Drain peer mailbox:** inspect with `waylode_agent_peek`, then acknowledge any remaining messages addressed to you with `waylode_agent_inbox` so nothing stays unread.
 4. **Deregister finished peer:** call `waylode_agent_deregister` (`peer_id`, `release_lane: true`) for your own peer registration (and any completed helper peer you registered).
-5. **Tear down idle repo sessions:** run `waylode_session_teardown` with `mode: "idle_repo_sessions"` and `dry_run: true` first to preview idle terminals/runs you own, then re-run with `dry_run: false` (never pass `force_busy: true` for sessions with active work).
+5. **Tear down idle repo sessions:** run `waylode_session_teardown` with `mode: "idle_repo_sessions"` and `dry_run: true` first to preview idle terminals/runs you own, then re-run with `dry_run: false` (never pass `force_busy: true` for sessions with active work). `skipped_terminals` gives a reason for each one left open: `command_running`, or `agent_at_work` for an agent that is not known to be idle.
 6. **Audit campaign state:** call `waylode_campaign_audit` to surface any remaining orphaned lanes, uncommitted worktrees, unclosed tasks, or unresolved checkpoints for the report.
 
 ## 8. Update the board

@@ -74,6 +74,11 @@ released version needs a heading of the form `## [x.y.z] - YYYY-MM-DD` (or
   default install had no install stamp. It now names the release, and says that its
   match to the repository's pin is unverified. An argument `scripts/cloud/setup.sh`
   does not know no longer stops the session from starting.
+- **Closing idle terminals no longer interrupts an agent.** A tab opened straight into an
+  agent looked idle in the middle of a turn, so `waylode_terminal_close` (for a session
+  the caller did not spawn) and `waylode_session_teardown` closed it without
+  `force_busy`. Both now leave it open and name the agent, or give the reason
+  `agent_at_work`. An agent that never says it is idle is left open too.
 
 ### Security
 
