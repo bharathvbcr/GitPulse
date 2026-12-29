@@ -563,32 +563,30 @@ fn a_remote_agent_is_filed_under_its_thread() {
 }
 
 /// When the host does not start a second agent beside one that cannot be stopped,
-/// a Codex thread shows the host's reason, not only that Codex went away.
+/// the thread shows the host's reason, not only that the agent went away.
 #[test]
-fn a_codex_thread_says_why_the_host_refused_its_start() {
+fn a_thread_says_why_the_host_refused_its_start() {
     let host = with_remote_agents();
     let state = MaviState::default();
-    let key = ssh::new_uuid().unwrap();
-    let first = start_in(&state, "codex", &key, None);
-    // The profile is read before the records are; `kill -0` still answers.
-    let profile = host.root.join("home/.profile");
-    std::fs::write(&profile, "kill() { [ \"$1\" = -0 ]; }\n").unwrap();
-    let second = start(
-        &state,
-        over_ssh(json!({"backend": "codex", "threadKey": key})),
-    )
-    .unwrap()
-    .id;
-    assert!(wait_until(LIMIT, || ended(&state, &second)));
-    let said = state.get(&second).unwrap().replay(0).0;
-    assert!(
-        said.iter()
-            .any(|entry| entry.line.contains("no second one was started")),
-        "{said:?}"
-    );
-    assert!(!ended(&state, &first));
-    std::fs::remove_file(profile).unwrap();
-    stop_all(&state, &[&first]);
+    for backend in ["codex", "acp"] {
+        let key = ssh::new_uuid().unwrap();
+        let first = start_in(&state, backend, &key, None);
+        // The profile is read before the records are; `kill -0` still answers.
+        let profile = host.root.join("home/.profile");
+        std::fs::write(&profile, "kill() { [ \"$1\" = -0 ]; }\n").unwrap();
+        let request = json!({"backend": backend, "launcherId": "mine", "threadKey": key});
+        let second = start(&state, over_ssh(request)).unwrap().id;
+        assert!(wait_until(LIMIT, || ended(&state, &second)));
+        let said = state.get(&second).unwrap().replay(0).0;
+        assert!(
+            said.iter()
+                .any(|entry| entry.line.contains("no second one was started")),
+            "{backend}: {said:?}"
+        );
+        assert!(!ended(&state, &first), "{backend}");
+        std::fs::remove_file(profile).unwrap();
+        stop_all(&state, &[&first]);
+    }
 }
 
 /// What the thread says ends a leftover agent is something its agent can do.

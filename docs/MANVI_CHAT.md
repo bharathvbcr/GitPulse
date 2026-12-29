@@ -674,11 +674,10 @@ get it and is not started.
 custom agents on SSH hosts**. The agent must be installed on the host. Codex
 follows [the table above](#agents-you-can-run), with the stricter Edit for SSH. A
 custom agent is not told the thread's mode there: it decides itself what it asks
-you. The
-variables saved with a custom launcher are not sent there. If the connection
-drops, the thread ends; it does not reconnect. An agent the lost connection left
-running there is ended when you resume the thread, or start a new agent in it.
-What the host says when a start is refused is shown in a Codex thread.
+you. The variables saved with a custom launcher are not sent there. If the
+connection drops, the thread ends; it does not reconnect. An agent the lost
+connection left running there is ended when you resume the thread, or start a new
+agent in it. What the host says when it refuses a start is shown in the thread.
 
 **Files on the host.** Off by default: **Settings → Agents → Read files from SSH
 hosts in chats**. `@` then lists the files of the thread's folder there, named from

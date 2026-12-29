@@ -56,7 +56,8 @@ released version needs a heading of the form `## [x.y.z] - YYYY-MM-DD` (or
 - **Codex and custom agents left on an SSH host.** Resuming a Codex thread after a lost
   connection, or starting a custom agent in its thread again, now ends the agent that was
   still running there. Before, both could work in the same folder. If the host refuses to
-  start Codex, the thread shows the host's reason.
+  start the agent, the thread shows the host's reason. A custom agent that fails to start
+  on your own machine now shows what it printed, too.
 - **Your Mac's Claude sign-in on an SSH host.** A Manvi thread now asks the `claude` that
   is about to start there for its version, not only the last runner check. One that is too
   old to keep the sign-in from the commands the agent runs does not get it, and the thread

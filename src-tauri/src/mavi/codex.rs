@@ -1296,6 +1296,23 @@ pub(crate) fn spawn_codex_driver(
         .map_err(|_| "Codex driver exited before reporting startup status.".to_string())?
 }
 
+/// Passes on what an ACP agent that did not start printed on stderr, such as why
+/// its host refused it. Its queue stays open after the end, so this always takes
+/// [`EXIT_DRAIN`].
+async fn relay_failed_start(
+    client: &AcpClient,
+    msg_tx: &std::sync::mpsc::Sender<super::session::Msg>,
+) {
+    let _ = tokio::time::timeout(EXIT_DRAIN, async {
+        while let Some(event) = client.next_event().await {
+            if let AcpEvent::StderrLine(line) = event {
+                let _ = msg_tx.send(super::session::Msg::Stderr(line));
+            }
+        }
+    })
+    .await;
+}
+
 /// Spawns a background driver thread running an [`AcpClient`] session and
 /// feeding translated Mavi `Msg` events back to `Session::process`.
 pub(crate) fn spawn_acp_driver(
@@ -1341,6 +1358,7 @@ pub(crate) fn spawn_acp_driver(
             if let Err(err) = client.initialize().await {
                 let _ = msg_tx.send(super::session::Msg::Stderr(err.to_string()));
                 client.shutdown().await;
+                relay_failed_start(&client, &msg_tx).await;
                 let _ = msg_tx.send(super::session::Msg::Exit((err.to_string(), false)));
                 return;
             }
@@ -1349,6 +1367,7 @@ pub(crate) fn spawn_acp_driver(
                 Err(err) => {
                     let _ = msg_tx.send(super::session::Msg::Stderr(err.to_string()));
                     client.shutdown().await;
+                    relay_failed_start(&client, &msg_tx).await;
                     let _ = msg_tx.send(super::session::Msg::Exit((err.to_string(), false)));
                     return;
                 }
