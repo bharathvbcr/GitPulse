@@ -203,6 +203,28 @@ is provided only as above:
   trusted folder, or inert. That grant is the person's: the desktop app on
   macOS, `waylode-mcp trust` on a headless host.
 
+## Agents on two hosts
+
+A cloud session, an SSH host and your Mac each have a clone of their own, and
+the agent bus ends at one clone. Being in the same Claude project does not join
+them.
+
+- **What reaches another host.** Messages, their change briefs, read receipts
+  and the names of the agents there, and only when a person carries a packet
+  with `wl a2a export` and `wl a2a import`
+  ([Agents](AGENTS_GUIDE.md#agent-to-agent-messaging)). Waylode has no network
+  carrier: nothing is sent by itself, and an agent that is not listed is not
+  known to be absent.
+- **What Git carries.** Commits, once pushed and fetched. After a fetch,
+  `waylode_merge_conflicts` also compares the remote-tracking branches with your
+  worktrees and says how old that fetch is.
+- **What stays.** Claims, handoffs, structured asks, uncommitted files, the code
+  graph and running sessions.
+- **A cloud session has neither end of this.** `wl` and `waylode-mcp` are in no
+  published Linux build, so there is nothing to export or import with until one
+  is published or you build them there from source. Until then, work with it
+  through Git: it pushes a branch, you fetch.
+
 ## Unverified
 
 - Whether the default release download, or `cargo install --git

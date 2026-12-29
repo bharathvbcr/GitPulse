@@ -21,6 +21,19 @@ released version needs a heading of the form `## [x.y.z] - YYYY-MM-DD` (or
   until a packet is written, and read only when the other clone's receipt comes back.
   Imported messages are shown as untrusted, are delivered once, and never wake an idle
   agent. See [Agents](docs/AGENTS_GUIDE.md).
+- **A message can say what its sender changed.** With `include_change_brief: true`,
+  `waylode_agent_send` and `waylode_agent_handoff` have the server read the sender's
+  checkout and store the head, branch, changed files, DevMap impact and freshness,
+  and files other checkouts also changed. A part that was not read says so, names
+  that look like credentials are left out and counted, and a brief from another host
+  is marked as its claim.
+- **Insights show the agents at work.** `waylode_insights` has a `coordination`
+  section: live peers, jobs, open handoffs, messages waiting for the caller, and the
+  agents of other hosts with the age of what is known of them.
+  `waylode_active_changes` names the commit, branch and time it read.
+- **Pushed branches count in conflict checks.** `waylode_merge_conflicts` compares
+  worktrees with recent remote-tracking branches too, as last fetched, and says how
+  long ago that was. It never fetches.
 - **Inbox rows say whom to trust.** `waylode_agent_inbox`, `waylode_agent_peek` and
   `waylode_agent_wait` mark each message as a person's, the steward's, an agent's of
   this repository, or from another host.

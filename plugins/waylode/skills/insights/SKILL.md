@@ -30,12 +30,12 @@ It surfaces Waylode-owned facts and selected **DevCouncil** modules (in-process 
 
 | Tool | When |
 | --- | --- |
-| `waylode_insights` | First look at a repo: worktrees, agents, collisions, ledger, and code-graph health |
+| `waylode_insights` | First look at a repo: worktrees, agents, collisions, ledger, and code-graph health; `coordination` has live peers, jobs, open handoffs, your unread mail and agents of other hosts with their age |
 | `waylode_sessions` | Live sessions (`is_caller`, `run_id`, `tree`, `task_id`, `state`: `working`/`blocked`/`done`/`idle`/`unknown`, `state_source`, `state_age_s`) without spawning git |
 | `waylode_change_context` | Inspect one worktree's branch, dirty files, and parked merge/rebase before editing |
 | `waylode_collision_risk` | Overlapping dirty files across worktrees and shared checkouts (`path` for single-file pre-edit checks) |
-| `waylode_active_changes` | Detailed uncommitted file list across worktrees |
-| `waylode_merge_conflicts` | Pairwise ODB-quarantined conflict matrix (`items` lists `conflict` with paths and `unknown`, `clean` is a count; `not_tried` counts pairs the time ran out for; `truncated` above 8128 pairs) |
+| `waylode_active_changes` | Detailed uncommitted file list, with the `head_oid`, `branch` and `captured_at_ms` it was read at |
+| `waylode_merge_conflicts` | Pairwise ODB-quarantined conflict matrix of worktrees and recent remote-tracking branches (`remote_branches`, as last fetched; it never fetches) (`items` lists `conflict` with paths and `unknown`, `clean` is a count; `not_tried` counts pairs the time ran out for; `truncated` above 8128 pairs) |
 | `waylode_status` | Narrower status snapshot (ledger + worktrees + codeintel) |
 | `waylode_ledger_events` | Policy verdicts and recorded mutations |
 | `waylode_provenance` | Verification freshness for a commit (`verified`, `confidence`, `verification.verdict`, `landed_on_base`, `ahead`, `behind`) |

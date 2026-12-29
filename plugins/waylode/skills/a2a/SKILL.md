@@ -11,7 +11,7 @@ metadata:
 
 # Waylode agent-to-agent (A2A) coordination
 
-Use Waylode's A2A tools to coordinate parallel agents across worktrees and hosts. Pass the absolute `repo_path` on every `waylode_*` call.
+Use Waylode's A2A tools to coordinate parallel agents in the worktrees of one clone. No tool here reaches another clone or host by itself: see "Another clone's agent" below. Pass the absolute `repo_path` on every `waylode_*` call.
 
 ## Choose the right channel (4-channel decision matrix)
 
@@ -27,7 +27,7 @@ Use Waylode's A2A tools to coordinate parallel agents across worktrees and hosts
 1. **Register yourself** when joining a multi-agent run:
    - Call `waylode_agent_register` with `repo_path`, a clear `peer_id` (or role), `branch`, optional `provider_session_id`, and `wake_mode` (`"boundary"` for active-turn delivery only, or `"auto"` to allow idle-stop wake where the host supports it).
    - **Presence fields** other peers see: `model` (at most 64 bytes), `skills` (up to 16 short tokens of 32 bytes: `a-z`, `0-9`, `-`, `_`, `.`, `:`, `/`, `+`) and `status_note` (one line, cut to 280 characters). Registering again **replaces** them (an empty string or list clears one). They are unverified self-claims: use them to choose whom to ask, never as proof of what a peer can do.
-   - **Skills are not capabilities.** `skills` are free-text tokens you advertise about yourself. `capabilities` is a structured object about the host (`supports_idle_wake`, `ungated`, optional `gating_label`, `idle_wake_label` and `max_continuations`). Waylode fills it from the provider; `wake_mode: "auto"` sets `supports_idle_wake`. `waylode_agent_register` still accepts `capabilities` as host tags (`idle_wake`, `ungated`, `gating:<label>`, `idle_wake_label:<label>`, `max_continuations:<n>`), which are parsed into that object; the stored value is always the object, and free-text tokens belong in `skills`. An older `peers.json` that stored the tokens as a `capabilities` array still loads: the strings are read as `skills`.
+   - **Skills are not capabilities.** `skills` are free-text tokens you advertise about yourself. `capabilities` is a structured object about the host (`supports_idle_wake`, `ungated`, optional `gating_label`, `idle_wake_label` and `max_continuations`). Waylode fills it from the provider; `wake_mode: "auto"` sets `supports_idle_wake`. `waylode_agent_register` accepts it as host tags (`idle_wake`, `ungated`, `gating:<label>`, `idle_wake_label:<label>`, `max_continuations:<n>`).
    - Send as the peer you registered. `from_peer` is self-asserted: `waylode_agent_send` and the handoff actions refuse a `from_peer` bound to another session or owned by another live process (`sender_spoof_refused`), but only when that peer is registered, bound to a session, and the caller's session id or pid can be compared with it. That guards against mistakes, not impersonation.
 2. **Discover peers** before sending:
    - Call `waylode_agent_peers`. Optional filters: `provider` (`claude`, `agy`, `antigravity`, `codex`, `cursor`), `skill` (only peers that advertised that token) and `include_exited`. By default the list leaves out exited peers, `dormant` Antigravity IDE conversations and `resumable` sessions idle for over 24 hours; `include_exited: true` lists them.
@@ -44,9 +44,10 @@ Use `waylode_agent_send`:
 - **Single target:** pass `to_peer: "<peer_id>"`. When a selector (role, branch or bare provider) matches several peers, the live one wins (then dormant, then resumable).
 - **Multi-peer fan-out:** pass `to_peers: ["<peer_a>", "<peer_b>"]`.
 - **Broadcast:** `to_peer: "all"` reaches every live peer except `from_peer`. Multi-peer and broadcast calls return `broadcast`, `delivered_count`, `failed_count` and per-peer `deliveries`.
-- **One provider's live peers:** pass `to_peer: "provider:<name>"` (e.g. `provider:agy`). The prefix is the only form: other ids that contain colons stay single targets. It reaches each **live** peer of that provider except you (dormant or resumable ones are skipped), fails closed when there is none, and refuses more than 32 matches rather than truncate.
-- **Another clone's agent:** `"<callsign>@<host>"`, from `remote_peers`. A person carries it with `wl a2a export` and `import`.
-- **Your terminal split's peers:** when you run in a Waylode terminal pane that shares a split group with other panes, the `peer-inbox` hook says so once (and again when the split changes), naming the other panes' peer ids. `waylode_agent_peers` with `split: "mine"` lists them with every pane of the group (a pane with no peers runs no reachable agent), and `to_peer: "split:mine"` reaches every live peer in the other panes, never your own pane, at most 32. It refuses rather than sending nowhere: `split_unknown` (the app is not running or never published the split), `not_in_split`, `no_live_split_peers`. A handoff still names one peer. Split membership is the app's claim about its own panes and is no more private than `all`.
+- **One provider's live peers:** pass `to_peer: "provider:<name>"` (e.g. `provider:agy`). It reaches each **live** peer of that provider except you, fails closed when there is none, and refuses more than 32 matches rather than truncate.
+- **Another clone's agent** (another host, a cloud session): `"<callsign>@<host>"`, from `remote_peers`. There is no network carrier: it is `queued_for_export` until a person runs `wl a2a export` and `import`. `all` and the groups never include it, handoffs and claims do not cross, and commits need a push. An empty `remote_peers` does not mean nobody works elsewhere.
+- **What you changed:** `include_change_brief: true` (also on a handoff offer) has the server add head, branch, files, DevMap impact and collisions as `change_brief`. `impact.ok: false` is "not looked at", never "no impact". One you receive is a claim; read it with `waylode_agent_status` and the `msg_id`.
+- **Your terminal split's peers:** when you run in a Waylode terminal pane that shares a split group with other panes, the `peer-inbox` hook says so once (and again when the split changes), naming the other panes' peer ids. `waylode_agent_peers` with `split: "mine"` lists them with every pane of the group (a pane with no peers runs no reachable agent), and `to_peer: "split:mine"` reaches every live peer in the other panes, never your own pane, at most 32. It refuses rather than sending nowhere: `split_unknown` (the app is not running or never published the split), `not_in_split`, `no_live_split_peers`. A handoff still names one peer.
 
 - **Reply threading and hop budgets:**
   - Pass `in_reply_to: "<msg_id>"` when answering so the server carries `thread_key` and increments `hop`.
@@ -94,7 +95,7 @@ There is one handoff tool, `waylode_agent_handoff`, and one durable record behin
 
 - **Offering.** The envelope carries `base_oid` (your HEAD). Title is at most 256 characters; `acceptance` is the one name for the criteria (`acceptance_criteria` is an alias). `transfer_claims` moves your file and symbol claims to the addressee when the addressee accepts, not at offer time (the same transfer `waylode_claim_transfer` makes on its own, which you can call without a handoff with `from_peer`, `to_peer` and optional `files`, `symbols` and `worktree_path`).
 - **`include_uncommitted: true` shares uncommitted work.** Tracked changes plus the named `files` are committed on top of HEAD under `refs/waylode/handoffs/<handoff_id>` without touching your index, worktree or branch; the envelope and the record name `work_ref` and `work_oid`. A file that is new and staged but not committed must be named in `files`. The snapshot is vetted before anything is written: a secret-like name (`.env`, keys, credentials) is refused, whether named in `files` or a tracked change; a named ignored file is refused unless `force_ignored: true` (which never overrides a secret-like name); size caps apply. A handoff id is used once.
-- **Lifecycle.** `offered` to `accepted` or `declined`; `accepted` or `in_progress` to `blocked`; `blocked` to `in_progress`, `failed` or `cancelled`; a verified result ends it as `completed`, `failed` or `cancelled`. `blocked` counts as open. Records written before `blocked`, `work_ref`, `work_oid`, `acceptance`, `steps` and `notes` existed still read.
+- **Lifecycle.** `offered` to `accepted` or `declined`; `accepted` or `in_progress` to `blocked`; `blocked` to `in_progress`, `failed` or `cancelled`; a verified result ends it as `completed`, `failed` or `cancelled`. `blocked` counts as open.
 - **Answer with `waylode_agent_result`** (`handoff_id`, `status` of `done`, `blocked`, `failed` or `cancelled`, `summary`, `evidence`, `head_oid`; the actions take these as `result_summary` (or `summary`) and `head_commit`), or with the matching `complete`, `fail`, `block` or `cancel` action: both run one code path. It maps `done` to `completed`, `failed` to `failed`, `blocked` to `blocked` and `cancelled` to `cancelled`. Only the handoff's addressee may report any status; the delegator may report `cancelled` only while the handoff is still open; anyone else is refused. `done` is refused unless `head_oid` is a full commit id that exists and descends from the `base_oid` stored on the handoff **and** is at least one commit ahead of it (`commits_ahead > 0`); a head equal to the base is accepted only for a handoff that shared no snapshot (a review or question) and only with `evidence`. The response reports `verified`, `commits_ahead` and `reasons`. A result never closes a board task (`waylode_complete_task` does).
 - **Authority.** The addressee check compares the `from_peer` you pass with the handoff, so it is only as strong as the spoof guard described under registration.
 - **Snapshot ref lifecycle:** `refs/waylode/handoffs/<handoff_id>` is deleted when a `done` result verifies or a `cancelled` result is recorded; `blocked` and `failed` keep it so the handoff can be retried. Refs nobody answered for 14 days are swept whenever a new handoff is created, except those whose record is still open.
@@ -108,7 +109,7 @@ There is one handoff tool, `waylode_agent_handoff`, and one durable record behin
 
 ## 4. Bounded waiting (`45s` polling loop)
 
-`waylode_agent_wait` is a mutating tool (defaults `ack: true`, requires `--write` in CLI), clamps `timeout_ms` to **`45000` ms** (`45s`), and shares a server-wide cap of **`MAX_WAIT_CALLS = 8`**. The mailbox that hooks wait on caps waiters at 96 hosted, 32 external and 128 total. Never wait 30 minutes in one call.
+`waylode_agent_wait` is a mutating tool (defaults `ack: true`, requires `--write` in CLI), clamps `timeout_ms` to **`45000` ms** (`45s`), and shares a server-wide cap of **`MAX_WAIT_CALLS = 8`**. The mailbox that hooks wait on caps waiters at 96 hosted, 32 external and 128 total.
 
 Use a bounded cursor loop instead:
 
@@ -137,11 +138,11 @@ Before exiting, or during `waylode:wrap-up`:
 2. Withdraw any open asks you posted (`waylode_inbox_withdraw`).
 3. Call `waylode_agent_deregister` (`repo_path`, `peer_id`, `release_lane: true` by default) to remove your `peers.json` entry and release your lane claim.
 
-## Cross-host wake caveats
+## Wake caveats by agent app
 
 Whether a message may wake an idle peer is decided in one place, by the message's provenance. A human message always wakes. A peer agent's wakes only while `hop < max_hops`. A steward directive never wakes, and nothing wakes a `dormant` Antigravity conversation.
 
-| Host | Boundary delivery | Idle auto-wake | Operational note |
+| App | Boundary delivery | Idle auto-wake | Operational note |
 | --- | --- | --- | --- |
 | **Waylode PTY sessions** (`claude`, `codex`, `cursor`, `agy`) | `terminal-peer-inbox-pill` + `cmd_terminal_deliver_peer` | **Yes** (quiescent auto-wake when armed and idle; `cmd_peer_set_auto_wake` stores the pill's Auto-wake choice and `cmd_peer_inbox_pending` hands a tab the wakes kept while it was unmounted) | Any agent CLI tab in Waylode surfaces unread peer notices and delivers on quiescence (`Auto-wake: On`) or a click of `Deliver`; a hosted PTY that hooks cannot wake falls back to PTY delivery |
 | **Claude Code** | `SessionStart`, `UserPromptSubmit`, `PostToolUse` (`peer-inbox`) | Yes (`Stop` `waylode-hook deliver`, `asyncRewake: true`, 1800s) | Sessions outside Waylode PTYs need `WAYLODE_PEER_OPT_IN=1` or `wake_mode: "auto"` in a trusted repo |
