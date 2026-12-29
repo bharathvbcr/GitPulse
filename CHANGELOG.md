@@ -1690,10 +1690,10 @@ released version needs a heading of the form `## [x.y.z] - YYYY-MM-DD` (or
 - **A Contained session does not start in a bare repository opened directly.** Open one of
   its worktrees instead.
 - **On macOS, a contained session of Grok or a raw shell cannot mount volumes or disk
-  images.** Building a DMG inside one fails.
+  images.** The usual ways of building a DMG fail in one.
 - **On macOS, the folders above a file hidden from such a session** cannot be renamed,
-  removed or cloned as a whole in it. On Linux, a file that is replaced from outside while
-  the session runs, as many editors do when they save, becomes readable in it.
+  removed or cloned as a whole in it. On Linux, a hidden file that is replaced from outside
+  while the session runs, as many editors do when they save, becomes readable in it.
 - `docs/SECURITY.md` says what the macOS sandbox of Waylode is not: it holds what is listed
   there and is not a complete barrier against a program that sets out to get around it.
 - **Waylode notices nested repositories that a contained session left.** If the index,
