@@ -555,11 +555,11 @@
       return;
     }
 
-    if (e.key === "Enter" && focusedPrNumber !== null) {
-      if (visiblePrs.some((pr) => pr.number === focusedPrNumber)) {
-        e.preventDefault();
-        togglePr(focusedPrNumber);
-      }
+    // Only on the row itself: Enter on a button or link inside it is that control's.
+    const row = target?.dataset.prRow;
+    if (e.key === "Enter" && row) {
+      e.preventDefault();
+      togglePr(Number(row));
     }
   }
 

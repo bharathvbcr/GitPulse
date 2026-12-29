@@ -717,6 +717,31 @@
             verdicts.at(-1)?.verdict?.status === "warned");
           filterStore.clear();
 
+          // ---- Enter in the pull request list -------------------------------------
+          // A key press as the browser runs it: a focused button is clicked by Enter
+          // unless a handler prevents that.
+          const pressEnter = async (el) => {
+            el.focus();
+            const allowed = el.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", bubbles: true, cancelable: true }));
+            if (allowed && el instanceof HTMLButtonElement) el.click();
+            await settle();
+          };
+          const rowDetail = (n) => $(`[data-pr-detail="${n}"]`, rowOf(n));
+          await pressEnter(rowOf(2));
+          await until(() => !!rowDetail(2) && !!button("Open on GitHub", rowDetail(2)));
+          check("Enter on a focused pull request row opens it", () => document.activeElement === rowOf(2) && !!rowDetail(2));
+          const openedBefore = opened.length;
+          await pressEnter(button("Open on GitHub", rowDetail(2)));
+          check("Enter on a button in the open row runs the button and leaves the row open", () =>
+            opened.length === openedBefore + 1 && opened.at(-1) === "https://github.com/acme/app/pull/2" && !!rowDetail(2));
+          const contextsBeforeEnter = count("cmd_github_context");
+          await pressEnter(button("Refresh"));
+          await until(() => count("cmd_github_context") > contextsBeforeEnter && !button("Refresh").disabled, 2000);
+          check("Enter on a button outside the list runs it and toggles no row", () =>
+            count("cmd_github_context") > contextsBeforeEnter && !!rowDetail(2));
+          await pressEnter(rowOf(2));
+          check("Enter on the open row closes it", () => !rowDetail(2));
+
           // ---- external links --------------------------------------------------
           button("Compare on GitHub", $("[data-page-header]", stage)).click();
           await settle();
