@@ -35,3 +35,4 @@ fd0533ec125ead8824070391b8ff12c1905009ad:src-tauri/src/mcp/mod.rs:generic-api-ke
 
 # A made-up thread key in the kickoff claim tests, not a key.
 a4f745b8fa141b747169a84045353aaaacda9d7d:src-tauri/src/mcp/a2a_identity_tests.rs:generic-api-key:970
+d16b466f72472da1f564c613872eb4f6954af36c:src-tauri/src/mcp/a2a_identity_tests.rs:generic-api-key:970
