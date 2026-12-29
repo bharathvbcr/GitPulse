@@ -1,6 +1,7 @@
 // SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
+import { planForcePush } from "../branches/forcePush";
 import type { BranchInfo } from "../branches/types";
 import type { GitHubContext, PrAction, PullRequestDetail, PullRequestInfo } from "../github/types";
 import { pullRequestsByHead } from "../github/pullRequestMatch";
@@ -17,6 +18,11 @@ export interface StackPrPlanItem {
   readonly existingPr: PullRequestInfo | null;
   readonly action: StackPrSyncAction;
   readonly needsPush: boolean;
+  /**
+   * The remote branch a push replaces and how many of its commits the local
+   * branch no longer has, as after a restack; null when a plain push is enough.
+   */
+  readonly rewrites: { readonly remote: string; readonly dropped: number } | null;
   readonly suggestedTitle: string;
 }
 
@@ -115,6 +121,9 @@ export function planStackPrChain(
     const existingPr = prByHead.get(node.branch_name) ?? null;
     const info = branchInfoByName.get(node.branch_name);
     const needsPush = !info?.upstream || info.is_gone || info.ahead_count > 0;
+    // Asked of the same plan as every other force push, which leaves alone a
+    // branch that tracks one of another name (its base, often).
+    const forced = needsPush ? planForcePush(info) : null;
     const action: StackPrSyncAction = !existingPr
       ? "create"
       : existingPr.base_ref !== baseBranch
@@ -128,6 +137,7 @@ export function planStackPrChain(
       existingPr,
       action,
       needsPush,
+      rewrites: forced?.ok ? { remote: forced.remote, dropped: info?.behind_count ?? 0 } : null,
       suggestedTitle: existingPr?.title ?? humanizeBranchTitle(node.branch_name),
     };
   });
@@ -253,25 +263,33 @@ export async function fillStackTables(
   return { updated, failed };
 }
 
-/**
- * Puts the checkout back on the branch it was on before a sync checked others
- * out. Returns null once it is there, and otherwise what to tell the person.
- */
-export async function returnToStartBranch(
-  start: string | null,
-  repo: {
-    /** Whether the repository the sync ran in is still the one on screen. */
-    isShown(): boolean;
-    current(): string | null;
-    checkout(branch: string): Promise<{ ok: boolean; error?: string | null }>;
-  },
-): Promise<string | null> {
-  const from = start ? `${start}, where you were` : "where you were";
-  if (!repo.isShown()) return `The repository on screen changed, so the one you synced was not switched back to ${from}.`;
-  const now = repo.current();
-  if (now === start) return null;
-  const left = now ? `${now} is still checked out` : "the checkout was not switched back";
-  if (!start) return `No branch was checked out when the sync started, so ${left}.`;
-  const outcome = await repo.checkout(start);
-  return outcome.ok ? null : `Couldn't switch back to ${start} (${outcome.error ?? "the checkout did not complete"}), so ${left}.`;
+/** Why the plan can't be run with these choices, or null. Asked before anything is pushed. */
+export function stackSyncRefusal(plan: StackPrPlan, choices: { push: boolean; force: boolean }): string | null {
+  if (!choices.push || choices.force) return null;
+  const rewritten = plan.items.filter((item) => item.rewrites).map((item) => item.branch);
+  if (rewritten.length === 0) return null;
+  return `Nothing was pushed or changed: ${rewritten.join(", ")} no longer contain${rewritten.length === 1 ? "s" : ""} what is on the remote, so only a force push can update ${rewritten.length === 1 ? "it" : "them"}. Turn on the force push, or turn off pushing.`;
+}
+
+/** The confirmation for the plan's force pushes, or null when it has none. */
+export function describeStackForcePush(
+  plan: StackPrPlan,
+): { title: string; message: string; confirmLabel: string; destructive: true } | null {
+  const rows = plan.items.flatMap(({ branch, rewrites }) =>
+    rewrites
+      ? [`${rewrites.remote}/${branch}: ${rewrites.dropped} commit${rewrites.dropped === 1 ? "" : "s"} there will be dropped`]
+      : [],
+  );
+  if (rows.length === 0) return null;
+  const count = rows.length === 1 ? "1 branch" : `${rows.length} branches`;
+  return {
+    title: `Force push ${count}?`,
+    message: [
+      "This replaces these remote branches with your local ones:",
+      rows.join("\n"),
+      "Git refuses a push if the remote branch has work you have not fetched and seen (--force-with-lease --force-if-includes).",
+    ].join("\n\n"),
+    confirmLabel: "Force push and sync",
+    destructive: true,
+  };
 }

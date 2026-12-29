@@ -244,12 +244,25 @@ describe("CodeStackViewer stack sync", () => {
     expect(send).toContain("harnessStore.recordVerdict(res.policy, repoPath)");
   });
 
-  it("pushes restacked branches with force-with-lease, never checks out branches, and passes explicit head", () => {
+  it("forces only the branches the person was asked about, never checks out a branch, and names the head", () => {
     const run = source.slice(source.indexOf("async function executeSubmitStack"), source.indexOf("async function loadStack"));
-    expect(run).toContain("repoStore.push(undefined, item.branch, true, target)");
-    expect(run).not.toContain("repoStore.push(undefined, item.branch, false");
+    expect(run).toContain("repoStore.push(item.rewrites.remote, item.branch, true, target)");
+    expect(run).toContain("repoStore.push(undefined, item.branch, false, target)");
+    expect(run.indexOf("askConfirm(forcePush)")).toBeGreaterThan(-1);
+    expect(run.indexOf("askConfirm(forcePush)")).toBeLessThan(run.indexOf("repoStore.push("));
+    expect(source).toContain("let allowForcePush = $state(false);");
     expect(run).not.toContain("checkoutBranch");
-    expect(run).toContain("head: item.branch,");
+    expect(source).toContain("head: item.branch,");
+  });
+
+  it("checks every pull request before the first push", () => {
+    const run = source.slice(source.indexOf("async function executeSubmitStack"), source.indexOf("async function loadStack"));
+    const checked = run.indexOf("await checkPullRequestCreate(");
+    expect(checked).toBeGreaterThan(-1);
+    expect(checked).toBeLessThan(run.indexOf("repoStore.push("));
+    expect(run.slice(0, run.indexOf("repoStore.push(")).match(/for \(const item of plan\.items\)/g)).toHaveLength(2);
+    // A base that is pushed in the same run is not on the remote yet.
+    expect(run).toContain("pushedHere.has(item.baseBranch)");
   });
 });
 
