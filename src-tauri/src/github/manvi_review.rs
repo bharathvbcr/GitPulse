@@ -432,6 +432,7 @@ mod tests {
             created_at: String::new(),
             updated_at: String::new(),
             repository: "o/r".into(),
+            auto_merge_enabled: false,
         };
         Pull { dir, detail }
     }

@@ -111,6 +111,7 @@ fn sample_clean_pr_report() -> PrPreflightReport {
         merge_state: "CLEAN".into(),
         review_decision: "APPROVED".into(),
         branch_protection: None,
+        auto_merge_allowed: false,
         warnings: Vec::new(),
         blockers: Vec::new(),
     }
@@ -321,12 +322,12 @@ fn pr_action_argv_supports_all_seven_pr_lifecycle_actions() {
             ],
         ),
         (
-            PrAction::AutoMerge {
+            PrAction::EnableAutoMerge {
                 number: 12,
-                enable: true,
-                method: Some(PrMergeMethod::Squash),
-                delete_branch: true,
-                head_oid: Some(sha.clone()),
+                method: PrMergeMethod::Squash,
+                head_oid: sha.clone(),
+                override_preflight: false,
+                override_reason: None,
             },
             vec![
                 "gh",
@@ -337,19 +338,12 @@ fn pr_action_argv_supports_all_seven_pr_lifecycle_actions() {
                 "--squash",
                 "--match-head-commit",
                 sha.as_str(),
-                "--delete-branch",
                 "--repo",
                 "acme/app",
             ],
         ),
         (
-            PrAction::AutoMerge {
-                number: 12,
-                enable: false,
-                method: None,
-                delete_branch: false,
-                head_oid: None,
-            },
+            PrAction::DisableAutoMerge { number: 12 },
             vec![
                 "gh",
                 "pr",

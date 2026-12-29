@@ -230,11 +230,10 @@ export interface PullRequestCheckRun {
   bucket: string;
 }
 
-/** Target file and line when jumping from an Overview annotation to the Files diff. */
-export interface UnifiedPatchJumpTarget {
+/** The file and line to show when an annotation on the overview is followed to the diff. */
+export interface DiffJumpTarget {
   path: string;
   line: number;
-  seq?: number;
 }
 
 /** Mirrors `CheckRunAnnotation` in src-tauri/src/github/mod.rs. */
@@ -278,6 +277,8 @@ export interface CheckRunLogsReport {
   cached: boolean;
   failed_steps: FailedCheckStep[];
   steps?: CheckLogStep[];
+  /** Steps left out of `steps`. */
+  steps_omitted?: number;
   log_tail: string;
   truncated: boolean;
   total_bytes: number;
@@ -375,6 +376,8 @@ export interface PrPreflightReport {
   merge_state?: string;
   review_decision?: string;
   branch_protection?: PrBranchProtectionSummary | null;
+  /** Whether the repository's gate policy lets auto-merge be turned on from here. */
+  auto_merge_allowed?: boolean;
   warnings: string[];
   blockers: string[];
 }
@@ -471,7 +474,6 @@ export interface PullRequestDetail {
   /** True when GitHub auto-merge is currently enabled on this pull request. */
   auto_merge_enabled?: boolean;
   /** Structured branch-protection and review-thread summary fetched via read-only GraphQL. */
-  branch_protection?: PrBranchProtectionSummary | null;
 }
 
 /** Mirrors `PullRequestReviewComment` in src-tauri/src/github/mod.rs. */
@@ -936,14 +938,16 @@ export type PrAction =
   | { kind: "close"; number: number }
   | { kind: "reopen"; number: number }
   | { kind: "update_branch"; number: number; rebase?: boolean }
+  /** Refused until the repository's gate policy allows it, and then held to the gate of a merge. */
   | {
-      kind: "auto_merge";
+      kind: "enable_auto_merge";
       number: number;
-      enable: boolean;
-      method?: PrMergeMethod;
-      delete_branch?: boolean;
-      head_oid?: string;
+      method: PrMergeMethod;
+      head_oid: string;
+      override_preflight?: boolean;
+      override_reason?: string;
     }
+  | { kind: "disable_auto_merge"; number: number }
   /** The reader's own mark, which only they see: the one action that is not confirmed. */
   | { kind: "set_file_viewed"; number: number; pull_request_id: string; path: string; viewed: boolean };
 

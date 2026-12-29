@@ -247,10 +247,10 @@ export function prActionFailure(action: PublishedPrAction): { verb: string; obje
       return { verb: "reopen", object: `#${action.number}` };
     case "update_branch":
       return { verb: "update", object: `the branch of #${action.number}` };
-    case "auto_merge":
-      return action.enable
-        ? { verb: "enable auto-merge on", object: `#${action.number}` }
-        : { verb: "disable auto-merge on", object: `#${action.number}` };
+    case "enable_auto_merge":
+      return { verb: "enable auto-merge on", object: `#${action.number}` };
+    case "disable_auto_merge":
+      return { verb: "disable auto-merge on", object: `#${action.number}` };
   }
 }
 
@@ -509,37 +509,27 @@ export function describePrAction(
         destructive: action.rebase === true,
       };
     }
-    case "auto_merge": {
+    case "enable_auto_merge": {
       const pr = context.pr;
-      const subject = pr ? `#${action.number} ${pr.title}` : `#${action.number}`;
-      if (!action.enable) {
-        return {
-          title: "Disable Auto-Merge",
-          message: [`Disable auto-merge on ${subject}?`, published].join("\n\n"),
-          confirmLabel: "Disable Auto-Merge",
-          destructive: false,
-        };
-      }
-      const method = action.method ?? "squash";
-      const lines = [
-        `Enable auto-merge on ${subject} as ${METHOD_LABEL[method]}?`,
-        "GitHub will merge automatically once all branch-protection checks and required reviews pass.",
-      ];
-      if (action.head_oid) {
-        lines.push(`Pinned to head commit ${shortHash(action.head_oid)}.`);
-      }
-      if (action.delete_branch) {
-        lines.push(
-          pr && isForkPr(pr)
-            ? `The branch ${prHeadLabel(pr)} is in a fork, so it will not be deleted.`
-            : `The branch${pr ? ` ${pr.head_ref}` : ""} will be deleted after merge.`,
-        );
-      }
-      lines.push(published);
       return {
         title: "Enable Auto-Merge",
-        message: lines.join("\n\n"),
+        message: [
+          `Enable auto-merge on #${action.number}${pr ? ` ${pr.title} from ${prHeadLabel(pr)} into ${pr.base_ref}` : ""} as ${METHOD_LABEL[action.method]}?`,
+          "GitHub then merges it by itself once the base branch's requirements are met. If they are met already, it may merge right away.",
+          `Turned on only if its head is still ${shortHash(action.head_oid)}. Commits pushed later are merged with it.`,
+          "Waylode does not delete the branch.",
+          `${published} A merge cannot be undone from here.`,
+        ].join("\n\n"),
         confirmLabel: "Enable Auto-Merge",
+        destructive: true,
+      };
+    }
+    case "disable_auto_merge": {
+      const subject = context.pr ? `#${action.number} ${context.pr.title}` : `#${action.number}`;
+      return {
+        title: "Disable Auto-Merge",
+        message: [`Disable auto-merge on ${subject}?`, published].join("\n\n"),
+        confirmLabel: "Disable Auto-Merge",
         destructive: false,
       };
     }

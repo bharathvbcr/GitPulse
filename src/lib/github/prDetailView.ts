@@ -83,16 +83,15 @@ export function branchProtectionBlocks(
     if (bp.approving_review_count < bp.required_approving_review_count) return true;
   }
   if (bp.requires_code_owner_reviews === true && bp.code_owner_approval_satisfied !== true) return true;
-  if (bp.unresolved_thread_count > 0) return true;
-  return false;
+  return bp.requires_conversation_resolution === true && bp.unresolved_thread_count > 0;
 }
 
 /** Whether the loaded PR detail itself indicates merge is blocked before/without preflight. */
 export function detailBlocksMerge(
-  detail: Pick<PullRequestDetail, "mergeable" | "merge_state" | "review_decision" | "branch_protection">,
+  detail: Pick<PullRequestDetail, "mergeable" | "merge_state" | "review_decision">,
 ): boolean {
   if (detail.mergeable.trim().toUpperCase() === "CONFLICTING") return true;
-  return branchProtectionBlocks(detail.merge_state, detail.review_decision, detail.branch_protection);
+  return branchProtectionBlocks(detail.merge_state, detail.review_decision, null);
 }
 
 /** Whether preflight, run for `headOid`, says this must not be merged without an override. */
@@ -113,10 +112,10 @@ export function preflightBlocks(preflight: PrPreflightReport, headOid: string): 
  * when GraphQL ruleset details are unavailable.
  */
 export function buildBranchProtectionChecklist(
-  detail: Pick<PullRequestDetail, "merge_state" | "review_decision" | "ci_status" | "checks" | "branch_protection">,
+  detail: Pick<PullRequestDetail, "merge_state" | "review_decision" | "ci_status" | "checks">,
   preflight: PrPreflightReport | null,
 ): BranchProtectionChecklist {
-  const bp = preflight?.branch_protection ?? detail.branch_protection ?? null;
+  const bp = preflight?.branch_protection ?? null;
   const mergeState = (preflight?.merge_state || detail.merge_state || "").trim().toUpperCase();
   const reviewDecision = (preflight?.review_decision || detail.review_decision || "").trim().toUpperCase();
   const checks = detail.checks ?? [];
@@ -124,14 +123,15 @@ export function buildBranchProtectionChecklist(
 
   // 1. Required status checks
   if (bp && bp.required_checks.length > 0) {
-    const passing = bp.required_checks.filter((req) => checks.some((c) => c.name === req && c.bucket === "pass"));
-    const unmet = bp.required_checks.filter((req) => !checks.some((c) => c.name === req && c.bucket === "pass"));
+    // GitHub counts a skipped required check as met.
+    const met = (name: string) => checks.some((c) => c.name === name && (c.bucket === "pass" || c.bucket === "skipping"));
+    const unmet = bp.required_checks.filter((name) => !met(name));
     items.push({
       id: "checks",
       label: "Required status checks",
       detail:
         unmet.length === 0
-          ? `${passing.length}/${bp.required_checks.length} passing`
+          ? `${bp.required_checks.length}/${bp.required_checks.length} passing`
           : `Missing/failing: ${unmet.slice(0, 3).join(", ")}${unmet.length > 3 ? ` (+${unmet.length - 3})` : ""}`,
       tone: unmet.length === 0 ? "ok" : "danger",
       blocking: unmet.length > 0,
@@ -216,22 +216,23 @@ export function buildBranchProtectionChecklist(
     items.push({
       id: "codeowners",
       label: "CODEOWNERS approval",
-      detail: "Ruleset unavailable",
+      detail: bp?.available ? "No rule found" : "Not checked",
       tone: "neutral",
       blocking: false,
     });
   }
 
   // 4. Unresolved review threads
-  if (bp) {
+  if (bp?.available) {
+    const required = bp.requires_conversation_resolution === true;
     const count = bp.unresolved_thread_count;
     const plus = bp.unresolved_threads_truncated ? "+" : "";
     items.push({
       id: "threads",
       label: "Unresolved review threads",
-      detail: count === 0 ? "All resolved" : `${count}${plus} unresolved`,
-      tone: count === 0 ? "ok" : "danger",
-      blocking: count > 0,
+      detail: count === 0 ? "All resolved" : `${count}${plus} unresolved${required ? "" : ", not required"}`,
+      tone: count === 0 ? "ok" : required ? "danger" : "warn",
+      blocking: required && count > 0,
     });
   } else {
     items.push({

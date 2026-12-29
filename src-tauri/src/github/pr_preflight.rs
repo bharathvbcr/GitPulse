@@ -22,9 +22,11 @@
 //! fetched from `refs/pull/N/head` into a per-call staging ref that is
 //! unconditionally deleted on drop.
 
+use super::pr_coordinator::REQUIRED_CHECKS_UNMET;
 use super::{
-    find_named_github_remote, gh_unavailable_reason, probe_gh_cli, view_pull_request,
-    PrBranchProtectionSummary, PullRequestCheckRun,
+    discover_github_remote, fetch_pr_branch_protection, find_named_github_remote,
+    gh_unavailable_reason, probe_gh_cli, view_pull_request, PrBranchProtectionSummary,
+    PrCoordinator, PullRequestCheckRun,
 };
 use crate::codeintel::{append_affected_reason, map_gaps, CodeintelAffectedTests, MapGaps};
 use crate::engine::git_cli::{git_captured, git_text, git_text_network};
@@ -128,6 +130,9 @@ pub struct PrPreflightReport {
     /// review-thread summary when inspecting an existing pull request.
     #[serde(default)]
     pub branch_protection: Option<PrBranchProtectionSummary>,
+    /// Whether this repository's gate policy lets auto-merge be turned on.
+    #[serde(default)]
+    pub auto_merge_allowed: bool,
     pub warnings: Vec<String>,
     pub blockers: Vec<String>,
 }
@@ -773,17 +778,19 @@ pub(crate) fn report_branch_protection(
             let unmet: Vec<&str> = bp
                 .required_checks
                 .iter()
-                .filter(|req| !checks.iter().any(|c| c.name == **req && c.bucket == "pass"))
+                // GitHub counts a skipped or neutral required check as met.
+                .filter(|req| {
+                    !checks.iter().any(|c| {
+                        c.name == **req && matches!(c.bucket.as_str(), "pass" | "skipping")
+                    })
+                })
                 .map(String::as_str)
                 .collect();
             if !unmet.is_empty() {
-                blockers.push(format!(
-                    "Required status check(s) not passing: {}",
-                    unmet.join(", ")
-                ));
+                blockers.push(format!("{REQUIRED_CHECKS_UNMET}: {}", unmet.join(", ")));
             }
         }
-        if bp.unresolved_thread_count > 0 {
+        if bp.unresolved_threads_block() {
             let plus = if bp.unresolved_threads_truncated {
                 "+"
             } else {
@@ -904,6 +911,7 @@ pub(crate) fn preflight_against(
                 merge_state: String::new(),
                 review_decision: String::new(),
                 branch_protection: None,
+                auto_merge_allowed: false,
                 warnings: vec![reason],
                 blockers: Vec::new(),
             });
@@ -949,11 +957,24 @@ pub(crate) fn preflight_against(
         }
 
         let (failing, pending) = report_checks(&detail.checks, &mut blockers, &mut warnings);
+        // Read here and not with the detail: only a merge asks for it, and the
+        // query can take as long as the detail itself.
+        let branch_protection = match discover_github_remote(repo_path)? {
+            Some(remote) if detail.state.eq_ignore_ascii_case("OPEN") => {
+                Some(fetch_pr_branch_protection(
+                    &remote,
+                    pr_number,
+                    &detail.review_decision,
+                    &detail.merge_state,
+                ))
+            }
+            _ => None,
+        };
         report_branch_protection(
             &detail.merge_state,
             &detail.review_decision,
             &detail.checks,
-            detail.branch_protection.as_ref(),
+            branch_protection.as_ref(),
             &mut blockers,
             &mut warnings,
         );
@@ -971,7 +992,7 @@ pub(crate) fn preflight_against(
             pending,
             detail.merge_state,
             detail.review_decision,
-            detail.branch_protection,
+            branch_protection,
         )
     } else {
         let head_branch = GitReader::current_branch(repo_path)?.unwrap_or_default();
@@ -1108,6 +1129,10 @@ pub(crate) fn preflight_against(
         merge_state,
         review_decision,
         branch_protection,
+        auto_merge_allowed: number.is_some()
+            && PrCoordinator::for_repo(repo_path)
+                .gate_policy()
+                .allow_auto_merge,
         warnings,
         blockers,
     })
@@ -1155,6 +1180,8 @@ mod tests {
             status: "COMPLETED".into(),
             conclusion: "SUCCESS".into(),
             check_run_id: Some(1),
+            workflow_run_id: None,
+            is_actions_job: false,
             details_url: String::new(),
             workflow_name: "CI".into(),
             bucket: "pass".into(),
@@ -1178,6 +1205,33 @@ mod tests {
             .iter()
             .any(|b| b.contains("2 unresolved review thread")));
         assert!(warnings.is_empty());
+
+        // An open thread blocks only where the repository requires it resolved,
+        // and a required check that was skipped is met.
+        for required in [Some(false), None] {
+            let open_threads = PrBranchProtectionSummary {
+                available: true,
+                required_checks: vec!["docs".into()],
+                requires_conversation_resolution: required,
+                unresolved_thread_count: 3,
+                ..PrBranchProtectionSummary::default()
+            };
+            let skipped = [PullRequestCheckRun {
+                name: "docs".into(),
+                bucket: "skipping".into(),
+                ..checks[0].clone()
+            }];
+            let mut none = Vec::new();
+            report_branch_protection(
+                "CLEAN",
+                "",
+                &skipped,
+                Some(&open_threads),
+                &mut none,
+                &mut warnings,
+            );
+            assert!(none.is_empty(), "{required:?}: {none:?}");
+        }
 
         // Fallback mode still blocks on BEHIND / CHANGES_REQUESTED and warns on unavailable GraphQL.
         let degraded = PrBranchProtectionSummary {

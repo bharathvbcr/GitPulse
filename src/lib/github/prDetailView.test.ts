@@ -124,9 +124,32 @@ describe("branchProtectionBlocks & buildBranchProtectionChecklist", () => {
         mergeable: "MERGEABLE",
         merge_state: "BLOCKED",
         review_decision: "APPROVED",
-        branch_protection: null,
       }),
     ).toBe(true);
+  });
+
+  it("blocks on open threads only where the repository requires them resolved", () => {
+    const open: PrBranchProtectionSummary = {
+      ...fullBp,
+      required_checks: ["lint"],
+      approving_review_count: 2,
+      code_owner_approval_satisfied: true,
+    };
+    const threadsOf = (requires_conversation_resolution: boolean | null) => {
+      const branch_protection = { ...open, requires_conversation_resolution };
+      const { items } = buildBranchProtectionChecklist(
+        { merge_state: "CLEAN", review_decision: "APPROVED", ci_status: "success", checks: [check("lint", "skipping")] },
+        preflight({ branch_protection }),
+      );
+      expect(items.find((item) => item.id === "checks")?.blocking).toBe(false);
+      return {
+        blocks: branchProtectionBlocks("CLEAN", "APPROVED", branch_protection),
+        blocking: items.find((item) => item.id === "threads")?.blocking,
+      };
+    };
+    expect(threadsOf(true)).toEqual({ blocks: true, blocking: true });
+    expect(threadsOf(false)).toEqual({ blocks: false, blocking: false });
+    expect(threadsOf(null)).toEqual({ blocks: false, blocking: false });
   });
 
   it("builds a structured checklist for required checks, approvals, CODEOWNERS, and unresolved threads", () => {
@@ -136,9 +159,8 @@ describe("branchProtectionBlocks & buildBranchProtectionChecklist", () => {
         review_decision: "REVIEW_REQUIRED",
         ci_status: "success",
         checks: [check("CI / test", "pass")],
-        branch_protection: fullBp,
       },
-      null,
+      preflight({ branch_protection: fullBp }),
     );
     expect(checklist.fallbackNotice).toBeNull();
     const byId = Object.fromEntries(checklist.items.map((item) => [item.id, item]));
@@ -159,6 +181,8 @@ describe("branchProtectionBlocks & buildBranchProtectionChecklist", () => {
         review_decision: "REVIEW_REQUIRED",
         ci_status: "success",
         checks: [],
+      },
+      preflight({
         branch_protection: {
           available: false,
           required_checks: [],
@@ -171,11 +195,11 @@ describe("branchProtectionBlocks & buildBranchProtectionChecklist", () => {
           unresolved_threads_truncated: false,
           fallback_notice: "Branch-protection ruleset details unavailable via GraphQL; falling back to merge state and review decision.",
         },
-      },
-      null,
+      }),
     );
     expect(checklist.fallbackNotice).toContain("falling back to merge state and review decision");
     const byId = Object.fromEntries(checklist.items.map((item) => [item.id, item]));
+    expect(byId.threads.detail).toBe("Not checked");
     expect(byId.approvals.blocking).toBe(true);
     expect(byId.merge_state.blocking).toBe(true);
   });

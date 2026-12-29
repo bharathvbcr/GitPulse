@@ -24,7 +24,7 @@ use super::pr_order::{
 };
 use super::pr_preflight::{preflight_against, preflight_pull_request, PrPreflightReport};
 use super::{
-    bounded_error, capture_gh_api, discover_github_remote, gh_api_error_message,
+    bounded_error, capture_gh_api_text, discover_github_remote, gh_api_error_message,
     gh_unavailable_reason, probe_gh_cli, sanitize_gh_body,
 };
 use crate::engine::git_cli::validate_repo;
@@ -77,6 +77,9 @@ const MAX_PR_FILES_CACHE_ENTRIES: usize = 256;
 /// Cap on in-memory override audit entries per repo.
 const MAX_OVERRIDE_AUDIT_ENTRIES: usize = 100;
 
+/// How a preflight blocker about unmet required checks begins.
+pub(crate) const REQUIRED_CHECKS_UNMET: &str = "Required status check(s) not passing";
+
 fn default_true() -> bool {
     true
 }
@@ -111,6 +114,11 @@ pub struct PrGatePolicy {
     /// Optional per-repo relaxation: downgrade failed `ci_local` notes to advisory warnings.
     #[serde(default)]
     pub advisory_ci_local: bool,
+    /// Lets a person turn GitHub auto-merge on for a pull request. Off unless
+    /// the repository's policy file says otherwise: from then on GitHub
+    /// decides when the merge happens.
+    #[serde(default)]
+    pub allow_auto_merge: bool,
 }
 
 impl Default for PrGatePolicy {
@@ -123,6 +131,7 @@ impl Default for PrGatePolicy {
             block_on_branch_protection: true,
             allow_draft_pr_bypass: false,
             advisory_ci_local: false,
+            allow_auto_merge: false,
         }
     }
 }
@@ -171,12 +180,14 @@ pub struct FailedCheckStep {
     pub error_lines: Vec<String>,
 }
 
-/// One structured step parsed from `##[group]` / `##[endgroup]` markers in a job log.
+/// One step of a job log: its `##[group]` heading and everything printed until
+/// the next step starts.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct CheckLogStep {
     pub name: String,
     pub has_error: bool,
     pub lines: Vec<String>,
+    /// Lines were left out; the last ones and the errors are kept.
     #[serde(default)]
     pub truncated: bool,
 }
@@ -191,6 +202,9 @@ pub struct CheckRunLogsReport {
     pub failed_steps: Vec<FailedCheckStep>,
     #[serde(default)]
     pub steps: Vec<CheckLogStep>,
+    /// Steps left out of `steps` because the log had more than are kept.
+    #[serde(default)]
+    pub steps_omitted: usize,
     pub log_tail: String,
     pub truncated: bool,
     pub total_bytes: usize,
@@ -210,6 +224,7 @@ impl CheckRunLogsReport {
             cached: false,
             failed_steps: Vec::new(),
             steps: Vec::new(),
+            steps_omitted: 0,
             log_tail: String::new(),
             truncated: false,
             total_bytes: 0,
@@ -445,7 +460,7 @@ pub fn evaluate_preflight_gate(
             {
                 bp_issues.push("CODEOWNERS review approval is required before merging".into());
             }
-            if bp.unresolved_thread_count > 0 {
+            if bp.unresolved_threads_block() {
                 let plus = if bp.unresolved_threads_truncated {
                     "+"
                 } else {
@@ -457,6 +472,14 @@ pub fn evaluate_preflight_gate(
                 ));
             }
         }
+        // Only the preflight knew every check, so its finding is taken over.
+        bp_issues.extend(
+            report
+                .blockers
+                .iter()
+                .filter(|b| b.contains(REQUIRED_CHECKS_UNMET))
+                .cloned(),
+        );
         for msg in bp_issues {
             if policy.block_on_branch_protection {
                 blockers.push(msg);
@@ -480,7 +503,8 @@ pub fn evaluate_preflight_gate(
             || b.contains("review decision: CHANGES_REQUESTED")
             || b.contains("approving review(s)")
             || b.contains("CODEOWNERS review approval")
-            || b.contains("unresolved review thread(s)");
+            || b.contains("unresolved review thread(s)")
+            || b.contains(REQUIRED_CHECKS_UNMET);
         if !already_classified {
             structural_blockers.push(b.clone());
         }
@@ -905,6 +929,32 @@ impl PrCoordinator {
             );
         }
         Ok((report, eval))
+    }
+
+    /// [`Self::enforce_merge_gate`] for turning auto-merge on, where the
+    /// repository's policy allows that at all. The gate is the same because gh
+    /// merges on the spot when GitHub's own requirements are already met.
+    pub fn enforce_auto_merge_gate(
+        &self,
+        repo_path: &str,
+        number: u64,
+        expected_head_oid: &str,
+        override_preflight: bool,
+        override_reason: Option<&str>,
+    ) -> Result<(PrPreflightReport, PrGateEvaluation), CommandError> {
+        if !self.gate_policy().allow_auto_merge {
+            return Err(
+                "Auto-merge is off for this repository, so nothing was sent. Set \"allow_auto_merge\": true in .gitpulse/pr-gate-policy.json to allow it."
+                    .into(),
+            );
+        }
+        self.enforce_merge_gate(
+            repo_path,
+            number,
+            expected_head_oid,
+            override_preflight,
+            override_reason,
+        )
     }
 
     /// Returns recorded override justifications for this repository.
@@ -1349,7 +1399,7 @@ impl PrCoordinator {
             "repos/{}/{}/actions/jobs/{check_run_id}/logs",
             remote.owner, remote.name
         );
-        let output = match capture_gh_api(&remote, &endpoint, Duration::from_secs(30)) {
+        let output = match capture_gh_api_text(&remote, &endpoint, Duration::from_secs(30)) {
             Ok(out) => out,
             Err(err) => {
                 return CheckRunLogsReport::unavailable(check_run_id, head_oid, err.into_message())
@@ -1384,20 +1434,6 @@ pub fn fetch_check_run_logs_cached(
     head_oid: &str,
     is_actions_job: bool,
 ) -> CheckRunLogsReport {
-    if !is_actions_job {
-        return CheckRunLogsReport::unavailable(
-            check_run_id,
-            head_oid,
-            "Job logs are only available for GitHub Actions jobs. Open Details to view external CI logs.",
-        );
-    }
-    if check_run_id == 0 {
-        return CheckRunLogsReport::unavailable(
-            0,
-            head_oid,
-            "Check lacks a GitHub Actions job ID for log retrieval",
-        );
-    }
     PrCoordinator::for_repo(repo_path).fetch_check_run_logs(
         repo_path,
         check_run_id,
@@ -1470,9 +1506,66 @@ fn truncate_step_line(line: &str) -> String {
     format!("{}…", &line[..end])
 }
 
-/// Parses a raw GitHub Actions job log, extracting structured steps and failed
-/// step headers from `##[group]` / `##[endgroup]` markers alongside error lines,
-/// and retaining a bounded tail of at most [`MAX_JOB_LOG_BYTES`] bytes.
+/// The runner's own line before the cleanup of the actions a job used. It is
+/// the one step heading that is not a group.
+const POST_JOB_HEADING: &str = "Post job cleanup.";
+
+/// Steps read from a job log, bounded in number and in lines per step.
+#[derive(Default)]
+struct LogSteps {
+    kept: Vec<CheckLogStep>,
+    omitted: usize,
+    /// The current step is one the runner started, so a group is part of it.
+    in_run_step: bool,
+}
+
+impl LogSteps {
+    fn start(&mut self, name: String, in_run_step: bool) {
+        if self.kept.len() == MAX_LOG_STEPS {
+            // A step that failed is what the reader came for.
+            let oldest = self.kept.iter().position(|s| !s.has_error).unwrap_or(0);
+            self.kept.remove(oldest);
+            self.omitted += 1;
+        }
+        self.kept.push(CheckLogStep {
+            name,
+            has_error: false,
+            lines: Vec::new(),
+            truncated: false,
+        });
+        self.in_run_step = in_run_step;
+    }
+
+    /// Adds a printed line to the current step. A long step keeps its end and
+    /// its errors: a failure is printed last.
+    fn push(&mut self, line: &str, is_error: bool) {
+        let Some(step) = self.kept.last_mut() else {
+            return;
+        };
+        step.has_error |= is_error;
+        if line.trim().is_empty() {
+            return;
+        }
+        if step.lines.len() == MAX_LINES_PER_STEP {
+            let oldest = step
+                .lines
+                .iter()
+                .position(|l| !is_error_signal_line(l.trim()))
+                .unwrap_or(0);
+            step.lines.remove(oldest);
+            step.truncated = true;
+        }
+        step.lines.push(truncate_step_line(line));
+    }
+}
+
+/// Parses a raw GitHub Actions job log into its steps, the errors of each, and
+/// a tail of at most [`MAX_JOB_LOG_BYTES`] bytes.
+///
+/// The runner prints `##[group]Run …` with a step's command and inputs, then
+/// `##[endgroup]`, and only then what the step printed. A step therefore lasts
+/// until the next one starts, not until its group ends, and a group that an
+/// action opens in between (`Fetching the repository`) belongs to that step.
 pub fn parse_actions_job_log(
     check_run_id: u64,
     head_oid: &str,
@@ -1482,11 +1575,10 @@ pub fn parse_actions_job_log(
     let truncated = total_bytes > MAX_JOB_LOG_BYTES;
 
     let text = String::from_utf8_lossy(raw_bytes);
-    let mut current_group: Option<String> = None;
-    let mut current_step_idx: Option<usize> = None;
+    let mut steps = LogSteps::default();
     let mut failed_steps: Vec<FailedCheckStep> = Vec::new();
-    let mut step_index: HashMap<String, usize> = HashMap::new();
-    let mut steps: Vec<CheckLogStep> = Vec::new();
+    // Where the current step's errors go once it has one. Steps can share a name.
+    let mut failed_step: Option<usize> = None;
 
     for raw_line in text.lines() {
         let stripped_ansi = strip_ansi(raw_line);
@@ -1495,74 +1587,51 @@ pub fn parse_actions_job_log(
 
         if let Some(group_name) = trimmed.strip_prefix("##[group]") {
             let name = sanitize_gh_body(group_name.trim());
-            if !name.is_empty() {
-                current_group = Some(name.clone());
-                if steps.len() < MAX_LOG_STEPS {
-                    let idx = steps.len();
-                    steps.push(CheckLogStep {
-                        name,
-                        has_error: false,
-                        lines: Vec::new(),
-                        truncated: false,
-                    });
-                    current_step_idx = Some(idx);
-                } else {
-                    current_step_idx = None;
-                }
+            let runs = name.starts_with("Run ");
+            if steps.in_run_step && !runs {
+                steps.push(&name, false);
+            } else if !name.is_empty() {
+                steps.start(name, runs);
+                failed_step = None;
             }
             continue;
         }
         if trimmed.starts_with("##[endgroup]") {
-            current_group = None;
-            current_step_idx = None;
+            continue;
+        }
+        if trimmed == POST_JOB_HEADING {
+            steps.start(POST_JOB_HEADING.trim_end_matches('.').to_string(), true);
+            failed_step = None;
             continue;
         }
 
         let is_err = is_error_signal_line(trimmed);
-        let sanitized_line = sanitize_gh_body(line);
-        if let Some(idx) = current_step_idx {
-            if let Some(step) = steps.get_mut(idx) {
-                if is_err {
-                    step.has_error = true;
-                }
-                if !sanitized_line.is_empty() {
-                    if step.lines.len() < MAX_LINES_PER_STEP {
-                        step.lines.push(truncate_step_line(&sanitized_line));
-                    } else {
-                        step.truncated = true;
-                    }
-                }
-            }
+        steps.push(&sanitize_gh_body(line), is_err);
+        if !is_err {
+            continue;
         }
-
-        if is_err {
-            let cleaned_err = trimmed
-                .strip_prefix("##[error]")
-                .unwrap_or(trimmed)
-                .trim()
-                .to_string();
-            let cleaned_err = sanitize_gh_body(&cleaned_err);
-            if cleaned_err.is_empty() {
-                continue;
-            }
-            let step_name = current_group
-                .clone()
-                .unwrap_or_else(|| "Job output".to_string());
-            if let Some(&idx) = step_index.get(&step_name) {
-                let step = &mut failed_steps[idx];
-                if step.error_lines.len() < MAX_ERROR_LINES_PER_STEP
-                    && !step.error_lines.iter().any(|l| l == &cleaned_err)
-                {
-                    step.error_lines.push(cleaned_err);
+        let error = sanitize_gh_body(trimmed.strip_prefix("##[error]").unwrap_or(trimmed).trim());
+        if error.is_empty() {
+            continue;
+        }
+        match failed_step {
+            Some(idx) => {
+                let lines = &mut failed_steps[idx].error_lines;
+                if lines.len() < MAX_ERROR_LINES_PER_STEP && !lines.contains(&error) {
+                    lines.push(error);
                 }
-            } else if failed_steps.len() < MAX_FAILED_STEPS {
-                let idx = failed_steps.len();
-                step_index.insert(step_name.clone(), idx);
+            }
+            None if failed_steps.len() < MAX_FAILED_STEPS => {
+                failed_step = Some(failed_steps.len());
                 failed_steps.push(FailedCheckStep {
-                    name: step_name,
-                    error_lines: vec![cleaned_err],
+                    name: steps
+                        .kept
+                        .last()
+                        .map_or_else(|| "Job output".to_string(), |step| step.name.clone()),
+                    error_lines: vec![error],
                 });
             }
+            None => {}
         }
     }
 
@@ -1588,7 +1657,8 @@ pub fn parse_actions_job_log(
         head_oid: head_oid.to_string(),
         cached: false,
         failed_steps,
-        steps,
+        steps: steps.kept,
+        steps_omitted: steps.omitted,
         log_tail,
         truncated,
         total_bytes,
@@ -1651,6 +1721,7 @@ mod tests {
             merge_state: "CLEAN".into(),
             review_decision: "APPROVED".into(),
             branch_protection: None,
+            auto_merge_allowed: false,
             warnings: Vec::new(),
             blockers: Vec::new(),
         }
@@ -1701,6 +1772,43 @@ mod tests {
         assert!(eval.allowed);
         assert!(eval.overridden);
         assert_eq!(eval.override_reason.as_deref(), Some("Maintainer override"));
+    }
+
+    /// An open bot comment on an unprotected repository does not hold a merge
+    /// back, and the policy switch covers required checks like the rest.
+    #[test]
+    fn branch_protection_blocks_only_what_the_repository_requires() {
+        let action = PrGateAction::Merge {
+            number: 42,
+            expected_head_oid: sample_preflight().head_oid,
+        };
+        let mut report = sample_preflight();
+        report.branch_protection = Some(crate::github::PrBranchProtectionSummary {
+            available: true,
+            unresolved_thread_count: 1,
+            ..Default::default()
+        });
+        let strict = PrGatePolicy::default();
+        assert!(
+            evaluate_preflight_gate(&report, &strict, &action, false, None)
+                .unwrap()
+                .allowed
+        );
+
+        report.verdict = "blocked".into();
+        report
+            .blockers
+            .push(format!("{REQUIRED_CHECKS_UNMET}: lint"));
+        assert!(evaluate_preflight_gate(&report, &strict, &action, false, None).is_err());
+        let advisory = PrGatePolicy {
+            block_on_branch_protection: false,
+            ..PrGatePolicy::default()
+        };
+        assert!(
+            evaluate_preflight_gate(&report, &advisory, &action, false, None)
+                .unwrap()
+                .allowed
+        );
     }
 
     #[test]
@@ -2001,6 +2109,101 @@ mod tests {
             .as_deref()
             .unwrap_or("")
             .contains("GitHub Actions"));
+    }
+
+    /// The shape of a real failed job: a step's output, and so its error, comes
+    /// after `##[endgroup]`, and an action opens groups of its own.
+    #[test]
+    fn a_step_holds_the_output_printed_after_its_group_ends() {
+        let raw = concat!(
+            "2026-12-28T21:55:17.3307380Z ##[group]Operating System\n",
+            "2026-12-28T21:55:17.3313107Z Ubuntu\n",
+            "2026-12-28T21:55:17.3315058Z ##[endgroup]\n",
+            "2026-12-28T21:55:17.4315058Z Prepare all required actions\n",
+            "2026-12-28T21:55:18.2061155Z ##[group]Run actions/checkout@v6\n",
+            "2026-12-28T21:55:18.2061255Z with:\n",
+            "2026-12-28T21:55:18.2072233Z ##[endgroup]\n",
+            "2026-12-28T21:55:18.4645374Z ##[group]Fetching the repository\n",
+            "2026-12-28T21:55:31.3182404Z * [new ref] main\n",
+            "2026-12-28T21:55:31.3192404Z ##[endgroup]\n",
+            "2026-12-28T21:55:34.0368438Z ##[group]Run set -euo pipefail\n",
+            "2026-12-28T21:55:34.0368538Z bun run check\n",
+            "2026-12-28T21:55:34.0413584Z ##[endgroup]\n",
+            "2026-12-28T21:55:34.4413584Z checking 12 files\n",
+            "2026-12-28T21:55:34.5068952Z ##[error]Process completed with exit code 1.\n",
+            "2026-12-28T21:55:34.5189366Z Post job cleanup.\n",
+            "2026-12-28T21:55:34.7156716Z Cleaning up orphan processes\n",
+        );
+        let report = parse_actions_job_log(77, "abc123", raw.as_bytes());
+        let shape: Vec<(&str, bool, Vec<&str>)> = report
+            .steps
+            .iter()
+            .map(|s| {
+                let lines = s.lines.iter().map(|l| l.trim()).collect();
+                (s.name.as_str(), s.has_error, lines)
+            })
+            .collect();
+        assert_eq!(
+            shape,
+            vec![
+                (
+                    "Operating System",
+                    false,
+                    vec!["Ubuntu", "Prepare all required actions"]
+                ),
+                (
+                    "Run actions/checkout@v6",
+                    false,
+                    vec!["with:", "Fetching the repository", "* [new ref] main"]
+                ),
+                (
+                    "Run set -euo pipefail",
+                    true,
+                    vec![
+                        "bun run check",
+                        "checking 12 files",
+                        "##[error]Process completed with exit code 1."
+                    ]
+                ),
+                (
+                    "Post job cleanup",
+                    false,
+                    vec!["Cleaning up orphan processes"]
+                ),
+            ]
+        );
+        assert_eq!(report.failed_steps.len(), 1);
+        assert_eq!(report.failed_steps[0].name, "Run set -euo pipefail");
+        assert_eq!(report.steps_omitted, 0);
+    }
+
+    #[test]
+    fn a_long_log_keeps_the_end_of_a_step_and_the_steps_that_failed() {
+        let mut raw = String::from("##[group]Run first\n##[endgroup]\n##[error]early\n");
+        for i in 0..MAX_LINES_PER_STEP + 50 {
+            raw.push_str(&format!("line {i}\n"));
+        }
+        raw.push_str("##[error]Process completed with exit code 1.\n");
+        for i in 0..MAX_LOG_STEPS + 4 {
+            raw.push_str(&format!("##[group]Run step {i}\n##[endgroup]\nok\n"));
+        }
+        let report = parse_actions_job_log(77, "abc123", raw.as_bytes());
+
+        assert_eq!(report.steps.len(), MAX_LOG_STEPS);
+        assert_eq!(report.steps_omitted, 5);
+        let first = &report.steps[0];
+        assert_eq!(first.name, "Run first");
+        assert!(first.has_error && first.truncated);
+        assert_eq!(first.lines.len(), MAX_LINES_PER_STEP);
+        assert_eq!(first.lines[0], "##[error]early");
+        assert_eq!(
+            first.lines.last().unwrap(),
+            "##[error]Process completed with exit code 1."
+        );
+        assert_eq!(
+            report.steps.last().unwrap().name,
+            format!("Run step {}", MAX_LOG_STEPS + 3)
+        );
     }
 
     #[test]

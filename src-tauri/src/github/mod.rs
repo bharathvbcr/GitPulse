@@ -4354,6 +4354,14 @@ pub struct PrBranchProtectionSummary {
     pub fallback_notice: Option<String>,
 }
 
+impl PrBranchProtectionSummary {
+    /// Whether open review threads hold a merge back: only where the branch
+    /// protection rule asks for every conversation to be resolved.
+    pub(crate) fn unresolved_threads_block(&self) -> bool {
+        self.requires_conversation_resolution == Some(true) && self.unresolved_thread_count > 0
+    }
+}
+
 /// One pull request in detail, from `gh pr view`: what a reader needs before
 /// reviewing or merging it.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -4405,10 +4413,6 @@ pub struct PullRequestDetail {
     /// True when GitHub auto-merge is currently enabled on this pull request.
     #[serde(default)]
     pub auto_merge_enabled: bool,
-    /// Structured branch-protection and review-thread summary fetched via
-    /// read-only GraphQL with graceful fallback.
-    #[serde(default)]
-    pub branch_protection: Option<PrBranchProtectionSummary>,
 }
 
 /// How much of a pull request's description, or of one conversation comment,
@@ -4509,7 +4513,6 @@ fn parse_pr_view(stdout: &[u8]) -> Result<PullRequestDetail, String> {
         updated_at: pr.updated_at.unwrap_or_default(),
         repository: String::new(),
         auto_merge_enabled: pr.auto_merge_request.is_some(),
-        branch_protection: None,
     })
 }
 
@@ -4517,8 +4520,8 @@ const PR_BRANCH_PROTECTION_FALLBACK_NOTICE: &str = "Branch-protection ruleset de
 
 fn build_pr_branch_protection_query(number: u64) -> String {
     format!(
-        "query($owner: String!, $repo: String!) {{ \
-           repository(owner: $owner, name: $repo) {{ \
+        "query($owner: String!, $name: String!) {{ \
+           repository(owner: $owner, name: $name) {{ \
              pullRequest(number: {number}) {{ \
                latestReviews(first: 50) {{ nodes {{ state }} }} \
                reviewThreads(first: 100) {{ pageInfo {{ hasNextPage }} nodes {{ isResolved }} }} \
@@ -4720,23 +4723,15 @@ pub fn view_pull_request(repo_path: &str, number: u64) -> Result<PullRequestDeta
     }
     let remote = discover_github_remote(repo_path)?
         .ok_or_else(|| "No GitHub remote configured".to_string())?;
-    let number_str = number.to_string();
+    let number = number.to_string();
     let stdout = run_gh(
         &remote,
-        &pr_view_leading_args(&number_str),
+        &pr_view_leading_args(&number),
         Duration::from_secs(45),
         Some(&repo),
     )?;
     let mut detail = parse_pr_view(&stdout).map_err(CommandError::from)?;
     detail.repository = gh_repo_flag_value(&remote);
-    if detail.state.eq_ignore_ascii_case("OPEN") {
-        detail.branch_protection = Some(fetch_pr_branch_protection(
-            &remote,
-            number,
-            &detail.review_decision,
-            &detail.merge_state,
-        ));
-    }
     Ok(detail)
 }
 
@@ -6085,6 +6080,17 @@ pub enum PrMergeMethod {
     Rebase,
 }
 
+impl PrMergeMethod {
+    /// The `gh pr merge` flag for this method.
+    fn gh_flag(self) -> &'static str {
+        match self {
+            Self::Merge => "--merge",
+            Self::Squash => "--squash",
+            Self::Rebase => "--rebase",
+        }
+    }
+}
+
 /// Side of a pull-request diff an inline review comment attaches to (`left` for
 /// deletions, `right` for additions and context lines). Serialized as `LEFT` /
 /// `RIGHT` in the GitHub REST Pull Request Reviews API payload.
@@ -6228,17 +6234,23 @@ pub enum PrAction {
         #[serde(default)]
         rebase: bool,
     },
-    /// Enables (`enable: true`) or disables (`enable: false`) GitHub auto-merge
-    /// on the pull request (`gh pr merge <n> --auto ...` or `--disable-auto`).
-    AutoMerge {
+    /// Turns GitHub auto-merge on (`gh pr merge <n> --auto`) for the head the
+    /// reader saw. gh merges at once when GitHub's requirements are already
+    /// met, so this passes the same preflight gate as [`PrAction::Merge`], and
+    /// only where the repository's [`PrGatePolicy`] allows it. It has no
+    /// `delete_branch`: gh ignores `--delete-branch` together with `--auto`.
+    EnableAutoMerge {
         number: u64,
-        enable: bool,
+        method: PrMergeMethod,
+        head_oid: String,
         #[serde(default)]
-        method: Option<PrMergeMethod>,
+        override_preflight: bool,
         #[serde(default)]
-        delete_branch: bool,
-        #[serde(default)]
-        head_oid: Option<String>,
+        override_reason: Option<String>,
+    },
+    /// Turns GitHub auto-merge off again (`gh pr merge <n> --disable-auto`).
+    DisableAutoMerge {
+        number: u64,
     },
     /// Sets the reader's own "Viewed" mark on one changed file. Only they see
     /// it. GitHub finds the pull request by `pull_request_id` alone.
@@ -7394,11 +7406,7 @@ pub fn pr_action_argv(
             {
                 return Err("Merge needs the head commit the pull request was reviewed at".into());
             }
-            let flag = match method {
-                PrMergeMethod::Merge => "--merge",
-                PrMergeMethod::Squash => "--squash",
-                PrMergeMethod::Rebase => "--rebase",
-            };
+            let flag = method.gh_flag();
             args.extend(
                 [
                     "merge",
@@ -7515,39 +7523,39 @@ pub fn pr_action_argv(
                 args.push("--rebase".into());
             }
         }
-        PrAction::AutoMerge {
+        PrAction::EnableAutoMerge {
             number,
-            enable,
             method,
-            delete_branch,
             head_oid,
+            override_preflight: _,
+            override_reason: _,
         } => {
-            let num = pr_number_arg(*number)?;
-            if *enable {
-                let flag = match method.unwrap_or(PrMergeMethod::Squash) {
-                    PrMergeMethod::Merge => "--merge",
-                    PrMergeMethod::Squash => "--squash",
-                    PrMergeMethod::Rebase => "--rebase",
-                };
-                args.extend([
-                    "merge".to_string(),
-                    num,
-                    "--auto".to_string(),
-                    flag.to_string(),
-                ]);
-                if let Some(oid) = head_oid.as_deref().filter(|s| !s.is_empty()) {
-                    if !matches!(oid.len(), 40 | 64) || !oid.chars().all(|c| c.is_ascii_hexdigit())
-                    {
-                        return Err("Auto-merge head_oid must be a valid commit SHA".into());
-                    }
-                    args.extend(["--match-head-commit".to_string(), oid.to_string()]);
-                }
-                if *delete_branch {
-                    args.push("--delete-branch".into());
-                }
-            } else {
-                args.extend(["merge".to_string(), num, "--disable-auto".to_string()]);
+            let number = pr_number_arg(*number)?;
+            if !matches!(head_oid.len(), 40 | 64)
+                || !head_oid.chars().all(|c| c.is_ascii_hexdigit())
+            {
+                return Err(
+                    "Auto-merge needs the head commit the pull request was reviewed at".into(),
+                );
             }
+            args.extend(
+                [
+                    "merge",
+                    number.as_str(),
+                    "--auto",
+                    method.gh_flag(),
+                    "--match-head-commit",
+                    head_oid,
+                ]
+                .map(str::to_string),
+            );
+        }
+        PrAction::DisableAutoMerge { number } => {
+            args.extend([
+                "merge".to_string(),
+                pr_number_arg(*number)?,
+                "--disable-auto".to_string(),
+            ]);
         }
         PrAction::SetFileViewed {
             number,
@@ -9618,12 +9626,12 @@ mod tests {
                 ],
             ),
             (
-                PrAction::AutoMerge {
+                PrAction::EnableAutoMerge {
                     number: 12,
-                    enable: true,
-                    method: Some(PrMergeMethod::Squash),
-                    delete_branch: true,
-                    head_oid: Some("a".repeat(40)),
+                    method: PrMergeMethod::Squash,
+                    head_oid: "a".repeat(40),
+                    override_preflight: false,
+                    override_reason: None,
                 },
                 vec![
                     "merge",
@@ -9632,17 +9640,10 @@ mod tests {
                     "--squash",
                     "--match-head-commit",
                     "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
-                    "--delete-branch",
                 ],
             ),
             (
-                PrAction::AutoMerge {
-                    number: 12,
-                    enable: false,
-                    method: None,
-                    delete_branch: false,
-                    head_oid: None,
-                },
+                PrAction::DisableAutoMerge { number: 12 },
                 vec!["merge", "12", "--disable-auto"],
             ),
         ] {
@@ -9676,24 +9677,41 @@ mod tests {
                 number: 0,
                 rebase: false,
             },
-            PrAction::AutoMerge {
+            PrAction::DisableAutoMerge { number: 0 },
+            PrAction::EnableAutoMerge {
                 number: 0,
-                enable: true,
-                method: Some(PrMergeMethod::Squash),
-                delete_branch: false,
-                head_oid: None,
+                method: PrMergeMethod::Squash,
+                head_oid: "a".repeat(40),
+                override_preflight: false,
+                override_reason: None,
             },
-            PrAction::AutoMerge {
+            PrAction::EnableAutoMerge {
                 number: 12,
-                enable: true,
-                method: Some(PrMergeMethod::Merge),
-                delete_branch: false,
-                head_oid: Some("not-a-sha".into()),
+                method: PrMergeMethod::Merge,
+                head_oid: String::new(),
+                override_preflight: false,
+                override_reason: None,
             },
         ] {
             assert!(
                 pr_action_argv(&acme(), &refused, None).is_err(),
                 "{refused:?}"
+            );
+        }
+    }
+
+    /// GitHub refuses the whole query when it declares a variable nobody sends.
+    #[test]
+    fn the_branch_protection_query_declares_only_variables_that_are_sent() {
+        let query = build_pr_branch_protection_query(7);
+        let args = gh_graphql_args(&acme(), &query);
+        let declared = query.split_once('(').unwrap().1.split_once(')').unwrap().0;
+        for variable in declared.split(',') {
+            let name = variable.trim().trim_start_matches('$');
+            let name = name.split_once(':').unwrap().0;
+            assert!(
+                args.iter().any(|arg| arg.starts_with(&format!("{name}="))),
+                "${name} is declared and never sent: {args:?}"
             );
         }
     }

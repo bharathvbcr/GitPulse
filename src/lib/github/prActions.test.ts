@@ -223,17 +223,25 @@ describe("a pull request's lifecycle actions", () => {
       [{ kind: "reopen", number: 7 }, "Reopen #7 Add search?"],
       [{ kind: "update_branch", number: 7 }, "Merge main into feat/search on GitHub?"],
       [{ kind: "edit", number: 7, base: "develop" }, "Base branch: main → develop"],
-      [
-        { kind: "auto_merge", number: 7, enable: true, method: "squash", delete_branch: true, head_oid: "a".repeat(40) },
-        "Enable auto-merge on #7 Add search as one squashed commit?",
-      ],
-      [{ kind: "auto_merge", number: 7, enable: false }, "Disable auto-merge on #7 Add search?"],
+      [{ kind: "disable_auto_merge", number: 7 }, "Disable auto-merge on #7 Add search?"],
     ] as const) {
       const confirmation = ask(action);
       expect(confirmation.message).toContain(says);
       expect(confirmation.message).toContain("published on GitHub (acme/gitpulse)");
       expect(confirmation.destructive).toBe(false);
     }
+  });
+
+  it("asks for auto-merge as it asks for a merge, and promises no branch deletion", () => {
+    const { message, destructive } = ask({ kind: "enable_auto_merge", number: 7, method: "squash", head_oid: "a".repeat(40) });
+    expect(destructive).toBe(true);
+    expect(message).toContain("Enable auto-merge on #7 Add search");
+    expect(message).toContain("as one squashed commit?");
+    expect(message).toContain("it may merge right away");
+    expect(message).toContain("aaaaaaa");
+    expect(message).toContain("Waylode does not delete the branch.");
+    expect(message).toContain("published on GitHub (acme/gitpulse)");
+    expect(message).toContain("A merge cannot be undone from here.");
   });
 
   it("marks closing and rebasing destructive, and says that closing keeps the branch", () => {
@@ -268,11 +276,11 @@ describe("a pull request's lifecycle actions", () => {
     expect(prActionFailure({ kind: "close", number: 7 })).toEqual({ verb: "close", object: "#7" });
     expect(prActionFailure({ kind: "ready", number: 7 })).toEqual({ verb: "mark", object: "#7 ready for review" });
     expect(prActionFailure({ kind: "update_branch", number: 7 })).toEqual({ verb: "update", object: "the branch of #7" });
-    expect(prActionFailure({ kind: "auto_merge", number: 7, enable: true })).toEqual({
+    expect(prActionFailure({ kind: "enable_auto_merge", number: 7, method: "merge", head_oid: "" })).toEqual({
       verb: "enable auto-merge on",
       object: "#7",
     });
-    expect(prActionFailure({ kind: "auto_merge", number: 7, enable: false })).toEqual({
+    expect(prActionFailure({ kind: "disable_auto_merge", number: 7 })).toEqual({
       verb: "disable auto-merge on",
       object: "#7",
     });

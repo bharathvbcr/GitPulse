@@ -723,6 +723,21 @@ pub async fn cmd_github_pr_action(
                     override_reason.as_deref(),
                 )?;
             }
+            crate::github::PrAction::EnableAutoMerge {
+                number,
+                ref head_oid,
+                override_preflight,
+                ref override_reason,
+                ..
+            } => {
+                coordinator.enforce_auto_merge_gate(
+                    &repo_path,
+                    number,
+                    head_oid,
+                    override_preflight,
+                    override_reason.as_deref(),
+                )?;
+            }
             crate::github::PrAction::Review { .. }
             | crate::github::PrAction::Comment { .. }
             | crate::github::PrAction::ToggleChecklistItem { .. }
@@ -733,7 +748,7 @@ pub async fn cmd_github_pr_action(
             | crate::github::PrAction::Close { .. }
             | crate::github::PrAction::Reopen { .. }
             | crate::github::PrAction::UpdateBranch { .. }
-            | crate::github::PrAction::AutoMerge { .. }
+            | crate::github::PrAction::DisableAutoMerge { .. }
             | crate::github::PrAction::SetFileViewed { .. } => {}
         }
         // Read before the gate is asked, so a head that moved leaves no record
