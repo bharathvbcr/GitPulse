@@ -565,6 +565,16 @@ describe("WorktreesPanel live merge-train stream and post-land restack", () => {
     expect(source).toContain("RESTACK_MODE_EXPLAINED[restackSetting]");
   });
 
+  it("shows settling conflicts by rule as off until it is saved as on", () => {
+    const assigned = [...source.matchAll(/autoResolveSetting = ([^;]+);/g)].map((match) => match[1]);
+    expect(assigned).toEqual([
+      "$state<boolean | null>(null)",
+      "view.config.land_queue?.auto_resolve_conflicts ?? false",
+      'await invoke<boolean>("cmd_set_auto_resolve_conflicts", { on })',
+    ]);
+    expect(source).toContain("checked={autoResolveSetting === true}");
+  });
+
   // The store records each verdict; the panel used to call the command itself and drop it.
   it("restacks and undoes through repoStore, on the repository the click was made in", () => {
     expect(source).not.toMatch(/invoke(<[^(]*>)?\("cmd_(restack|undo_post_land_restack)"/);

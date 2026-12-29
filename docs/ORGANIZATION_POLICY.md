@@ -101,6 +101,7 @@ the folders and the file the permissions above, and look at `wl policy status`.
 | `lappi.record_caller_data` | `false` only: `LAPPI_COLLECT=0` can stop recording even when the setting is on |
 | `turn_checkpoints.enabled` | `true` or `false` |
 | `land_queue.post_land_restack` | `"off"` or `"suggest"`. A policy cannot turn automatic restacking on, because it rewrites the person's branches |
+| `land_queue.auto_resolve_conflicts` | `false`. A policy cannot turn settling conflicts by rule on, because it commits text nobody has read |
 
 Any other setting is **not** locked and is reported as not in force. Its value still
 replaces the one in `tools.json`, but something else may override it. The list is

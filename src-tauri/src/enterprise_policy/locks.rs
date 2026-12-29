@@ -129,6 +129,19 @@ fn is_restack_ceiling(value: &Value) -> Result<(), String> {
     }
 }
 
+/// Settling conflicts by rule commits text nobody has read, so it stays the
+/// person's own choice: a policy can forbid it but never make it.
+fn is_settling_off(value: &Value) -> Result<(), String> {
+    match typed::<bool>(value) {
+        Ok(false) => Ok(()),
+        Ok(true) => Err(
+            "can only be locked to false: a policy cannot turn settling conflicts by rule on"
+                .into(),
+        ),
+        Err(_) => Err("expected false".into()),
+    }
+}
+
 fn is_feature_list(value: &Value) -> Result<(), String> {
     let ids: Vec<String> = typed(value).map_err(|_| "expected a list of feature ids")?;
     validate_feature_ids(&ids)
@@ -343,6 +356,12 @@ pub static LOCKABLE: &[Lockable] = &[
         "Restacking after a landing",
         is_restack_ceiling,
         land_queue.post_land_restack
+    ),
+    field!(
+        "land_queue.auto_resolve_conflicts",
+        "Settling conflicts by rule",
+        is_settling_off,
+        land_queue.auto_resolve_conflicts
     ),
 ];
 

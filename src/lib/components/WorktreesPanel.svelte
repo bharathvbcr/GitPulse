@@ -19,6 +19,7 @@
   import { listen } from "@tauri-apps/api/event";
   import { describeError } from "../ui/copy/describeFailure";
   import Checkbox from "./Checkbox.svelte";
+  import Toggle from "./Toggle.svelte";
   import Skeleton from "./Skeleton.svelte";
   import { worktreeSetupNotices, type WorktreeHooksPreview, type WorktreeInfo, type WorktreeRemoval, type WorktreeRouteInfo } from "../branches/types";
   import { toastStore } from "../stores/toastStore";
@@ -229,6 +230,7 @@
   let batchVerifyInScratch = $state(true);
   /** The person's own setting, or null until it is read. Never taken from a repository. */
   let restackSetting = $state<PostLandRestackMode | null>(null);
+  let autoResolveSetting = $state<boolean | null>(null);
   let restackSettingBusy = $state(false);
   let restackSettingError = $state<string | null>(null);
   let restackRecords = $state<RestackRecord[]>([]);
@@ -440,6 +442,7 @@
       const view = await invoke<ToolConfigView>("cmd_tool_config_get");
       if (!guard.isLive()) return;
       restackSetting = view.config.land_queue?.post_land_restack ?? "suggest";
+      autoResolveSetting = view.config.land_queue?.auto_resolve_conflicts ?? false;
       const records = await invoke<RestackRecord[]>("cmd_post_land_restacks", { repoPath: repo });
       if (!guard.isLive()) return;
       restackRecords = records;
@@ -448,6 +451,19 @@
       if (guard.isLive()) restackUnavailable = why;
     } catch (err: unknown) {
       if (guard.isLive()) restackRecordsError = reportPanelError("worktrees", err);
+    }
+  }
+
+  /** The checkbox shows what is saved: turning it on can be declined in the dialog. */
+  async function saveAutoResolveSetting(on: boolean) {
+    restackSettingBusy = true;
+    restackSettingError = null;
+    try {
+      autoResolveSetting = await invoke<boolean>("cmd_set_auto_resolve_conflicts", { on });
+    } catch (err: unknown) {
+      restackSettingError = reportPanelError("worktrees", err);
+    } finally {
+      restackSettingBusy = false;
     }
   }
 
@@ -1743,6 +1759,15 @@
               {/if}
             </p>
           {/if}
+          <div class="basis-full" data-testid="worktrees-auto-resolve">
+            <Toggle
+              label="Settle simple conflicts by rule"
+              description="When you merge or restack one branch, in every repository. Covers imports, manifest keys and lockfile packages both sides added, and edits to separate functions. Waylode names each file afterwards."
+              checked={autoResolveSetting === true}
+              disabled={autoResolveSetting === null || restackSettingBusy}
+              onchange={(next) => void saveAutoResolveSetting(next)}
+            />
+          </div>
           {#if restackUnavailable && restackSetting !== "off"}
             <p class="basis-full text-warn" role="status" data-testid="worktrees-restack-unavailable">
               Nothing can be restacked here: {restackUnavailable}
