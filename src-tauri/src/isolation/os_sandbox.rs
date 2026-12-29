@@ -4878,7 +4878,13 @@ print("PROXIED_ALLOWED_OK")
 
     #[test]
     fn the_seatbelt_profile_denies_the_records_after_it_allows_the_shared_git_directory() {
+        // The profile names the state folder, which other tests move through the environment.
+        let serial = crate::test_support::env::env_serial();
         let tmp = tempfile::tempdir().unwrap();
+        let state = tmp.path().canonicalize().unwrap().join("state");
+        std::fs::create_dir(&state).unwrap();
+        let _env = crate::test_support::env::bind_env(&serial)
+            .set(crate::path_layout::WAYLODE_STATE_DIR_ENV, &state);
         let repo = tmp.path().canonicalize().unwrap().join("repo");
         std::fs::create_dir_all(&repo).unwrap();
         crate::test_support::git_in(&repo, &["init", "-q", "-b", "main"]);
@@ -4902,9 +4908,6 @@ print("PROXIED_ALLOWED_OK")
         let allowed = profile
             .find(&format!("(allow file-write* {})", rule(&common)))
             .unwrap_or_else(|| panic!("the shared Git directory is allowed:\n{profile}"));
-        let state = crate::path_layout::state_dir().unwrap();
-        std::fs::create_dir_all(&state).unwrap();
-        let profile = build_macos_sbpl_profile(&spec).expect("seatbelt profile");
         for records in [
             common.join("gitpulse/campaigns"),
             common.join("gitpulse/races"),
