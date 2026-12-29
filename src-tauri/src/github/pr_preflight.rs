@@ -737,13 +737,12 @@ pub(crate) fn report_branch_protection(
             blockers
                 .push("Pull request branch is behind its base branch (merge state: BEHIND)".into());
         }
-        "DIRTY" => {
+        "DIRTY"
             if !blockers
                 .iter()
-                .any(|b| b.contains("GitHub reports merge conflicts"))
-            {
-                blockers.push("GitHub reports merge conflicts on this pull request".into());
-            }
+                .any(|b| b.contains("GitHub reports merge conflicts")) =>
+        {
+            blockers.push("GitHub reports merge conflicts on this pull request".into());
         }
         _ => {}
     }
