@@ -255,6 +255,14 @@ describe("CodeStackViewer stack sync", () => {
     expect(source).toContain("head: item.branch,");
   });
 
+  it("asks where every plain push goes before the first push", () => {
+    const run = source.slice(source.indexOf("async function executeSubmitStack"), source.indexOf("async function loadStack"));
+    const asked = run.indexOf("await readPushDestination(repoPath, branch, true);");
+    expect(asked).toBeGreaterThan(run.indexOf("try {"));
+    expect(asked).toBeLessThan(run.indexOf("repoStore.push("));
+    expect(run).toContain("plan.items.filter((item) => push && item.needsPush && !item.rewrites)");
+  });
+
   it("checks every pull request before the first push", () => {
     const run = source.slice(source.indexOf("async function executeSubmitStack"), source.indexOf("async function loadStack"));
     const checked = run.indexOf("await checkPullRequestCreate(");

@@ -427,12 +427,24 @@ pub async fn cmd_push(
 
 /// Where a push of `branch` goes when no remote is named, for the confirmation
 /// that comes before it. Read-only; [`cmd_push`] takes the answer back.
+///
+/// With `unconfirmed` it is where that push goes without a confirmation, and an
+/// error when `cmd_push` would refuse it: a stack asks this of every branch
+/// before it pushes the first.
 #[tauri::command(async)]
 pub async fn cmd_push_destination(
     repo_path: String,
     branch: String,
+    unconfirmed: Option<bool>,
 ) -> Result<crate::engine::remotes::PushDestination, IpcError> {
-    off_thread(move || GitWriter::push_destination(&repo_path, &branch)).await
+    off_thread(move || {
+        if unconfirmed.unwrap_or(false) {
+            GitWriter::unconfirmed_push_destination(&repo_path, &branch)
+        } else {
+            GitWriter::push_destination(&repo_path, &branch)
+        }
+    })
+    .await
 }
 
 // --- remotes -----------------------------------------------------------
