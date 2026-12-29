@@ -125,13 +125,14 @@
     type FollowPaneCandidate,
     type FollowTarget,
   } from "../terminal/followAgent";
-  import { CONTEXT_UNKNOWN, closeQuestion, startDirFrom } from "../terminal/sessionContext";
+  import { CONTEXT_NOT_CONNECTED, CONTEXT_UNKNOWN, closeQuestion, startDirFrom } from "../terminal/sessionContext";
   import { stopChildrenQuestion } from "../terminal/stopChildren";
   import LegacySessions from "./LegacySessions.svelte";
   import { protectedSkipOf, type KillOrigin } from "../terminal/killOrigin";
   import { noteProtection, partitionByProtection, protectedSessions, setSessionProtected, sparedNotice } from "../terminal/protection";
   import { askConfirm, askText } from "../stores/modalStore";
   import { toastStore } from "../stores/toastStore";
+  import { diagnostics } from "../diagnostics/diagnostics";
   import { openTaskForRun } from "../workbench/taskOpen";
   import { groupSessionsByRepository, sessionRow, summarizeCheckout, type CheckoutTab } from "../terminal/checkoutLabel";
   import { sessionCountLabel, sessionIsLive, sessionListCommand, sessionListNotice, sessionStatusLabel } from "../terminal/sessionList";
@@ -141,6 +142,7 @@
   import { scrollbackSnapshots } from "../terminal/scrollbackSnapshot";
   import { createPrewarmLedger, pageWarmCount, whenIdle, PREWARM_GAP_MS, PREWARM_SETTLE_MAX_MS, PREWARM_START_DELAY_MS } from "../terminal/prewarm";
   import { hasRenderedBox } from "../terminal/viewControls";
+  import { createPaneWatch, paneFaultText } from "../terminal/paneWatch";
   import {
     nextSplitChildGrids,
     SplitSeqBook,
@@ -3182,7 +3184,54 @@
     if (purpose) tabState = setTabPurpose(tabState, created.id, purpose);
     if (permissionMode) tabState = setTabPermissionMode(tabState, created.id, permissionMode);
     if (resume) tabState = setTabResume(tabState, created.id, resume, customName);
+    // Armed here as well as by the effect: an update that lost the pane could lose the effect too.
+    paneWatch.look();
     return created.id;
+  }
+
+  /** Tabs opened by the notice's Try again, so a second failure says something else. */
+  const retriedPanes = new Set<string>();
+  const paneElement = (id: string) => panesContainerEl?.querySelector<HTMLElement>(`[data-pane-id="${CSS.escape(id)}"]`) ?? null;
+  /** Says so when a terminal tab is on show and its pane is not (see `paneWatch.ts`). */
+  const paneWatch = createPaneWatch({
+    shown: () => visible && mode === "shell" && panesContainerEl && hasRenderedBox(panesContainerEl)
+      ? tabState.tabs.filter((tab) => tab.launcher !== "browser" && tab.launcher !== "file" && visibleIds.includes(tab.id) && !deferredTabs.has(tab.id)).map((tab) => tab.id)
+      : [],
+    facts: (id) => {
+      const pane = paneElement(id);
+      return { inDocument: pane !== null, hasBox: hasRenderedBox(pane), mounted: Boolean(sessions[id]) };
+    },
+    onFault: (id, fault, facts) => {
+      const tab = tabState.tabs.find((candidate) => candidate.id === id);
+      if (!tab) return;
+      diagnostics.warn("terminal:pane", `${id} (${tab.launcher}) is on show without its pane: ${fault}, in document ${facts.inDocument}, laid out ${facts.hasBox}, session mounted ${facts.mounted}, split ${splitIds?.length ?? 0}, tabs ${tabState.tabs.length}, panes ${panesContainerEl?.querySelectorAll("[data-pane-id]").length ?? 0}, attached ${Boolean(tab.attachSessionId)}, retry ${retriedPanes.has(id)}`);
+      const retried = retriedPanes.has(id);
+      // Only a plain shell opens again as it was: any other tab carries a prompt, a command, a task or a running process.
+      const retry = fault === "unopened" && !retried && tab.launcher === "shell"
+        && !tab.customLauncher && !tab.attachSessionId && !tab.taskRunId && !tab.initialCommand && !tab.insertCommand;
+      toastStore.add({
+        kind: "error",
+        message: paneFaultText(fault, tabLabel(tab), { retry, retried }),
+        action: retry ? { label: "Try again", onClick: () => reopenShell(id) } : undefined,
+        duration: 0,
+      });
+    },
+  });
+  onDestroy(() => paneWatch.stop());
+  $effect(() => {
+    if (!visible || mode !== "shell" || visibleIds.length === 0 || tabState.tabs.length === 0) return;
+    untrack(() => paneWatch.look());
+  });
+
+  /** Replaces a shell whose pane never opened. One that opened after all is left alone. */
+  function reopenShell(id: string) {
+    const tab = tabState.tabs.find((candidate) => candidate.id === id);
+    if (!tab || sessions[id]) return;
+    dropTab(id);
+    const createdId = newTab("shell");
+    if (!createdId) return;
+    retriedPanes.add(createdId);
+    if (tab.startDir) tabState = setTabStartDir(tabState, createdId, tab.startDir);
   }
 
   /** A tab running a saved launcher, at the repository root like any agent CLI. */
@@ -3322,7 +3371,7 @@
       taskAttempt: Boolean(tab.taskRunId),
     };
     // A tab with no mounted session to ask is unknown, not idle.
-    const question = closeQuestion((await sessions[id]?.readContext()) ?? CONTEXT_UNKNOWN, tabLabel(tab), agent);
+    const question = closeQuestion((await sessions[id]?.readContext()) ?? CONTEXT_NOT_CONNECTED, tabLabel(tab), agent);
     return !question || (await askConfirm({ ...question, confirmLabel: "Close", destructive: true }));
   }
 
@@ -8825,6 +8874,9 @@
               onIsolation={(isolation) => { tabIsolation = { ...tabIsolation, [tab.id]: isolation }; }}
               onActivity={() => { if (paneOnScreen({ visible, mode, splitIds, activeId: tabState.activeId, tabId: tab.id })) return; if (!unread.has(tab.id)) unread = new Set([...unread, tab.id]); }}
             />
+            {:else}
+            <!-- Shown before its session was taken over: said, never a blank pane. -->
+            <p role="status" class="px-4 py-2 text-meta text-textMuted" data-testid="terminal-not-connected">Connecting to {tabLabel(tab)}…</p>
             {/if}
             </div>
             {#if tabDropHint?.paneId === tab.id}

@@ -454,6 +454,7 @@
   import { watchDevicePixelRatio } from "../dom/devicePixelRatio";
   import { createFitScheduler, FIT_FONT_SETTLE_MS, FIT_OBSERVER_DEFER_MS, FIT_UNZOOM_SETTLE_MS, FIT_WINDOW_SETTLE_MS } from "../terminal/fitSchedule";
   import { terminalResizeLog, type ResizeCause } from "../terminal/resizeLog";
+  import { createStartWatch, screenIsBlank, startNoticeText, type StartNotice } from "../terminal/startNotice";
   import { createCellSizeWatch, proposeGrid, readFitMetrics, type FitMetrics } from "../terminal/splitChildGrid";
   import { fitActionForRendererChange } from "../terminal/rendererFit";
   import { pinCellAdvance } from "../terminal/cellAdvance";
@@ -815,6 +816,22 @@
   let preflightBlocked = $state(false);
   let overridePreflightConflicts = $state(false);
   let spawning = $state(false);
+  /** What a pane with nothing on it says about its launch (`startNotice.ts`). */
+  let startNotice = $state<StartNotice | null>(null);
+  const startWatch = createStartWatch({
+    blank() {
+      if (!term) return null;
+      const blank = screenIsBlank(term.buffer.active);
+      // The Rust engine answers for rows it was asked for: the next look reads them.
+      if (blank === null) void rowsReady(term.buffer.active.baseY, undefined, "active");
+      return blank;
+    },
+    onNotice(notice) { startNotice = notice; },
+    onBlank(received) {
+      const grid = term ? `${term.cols}x${term.rows}` : "none";
+      diagnostics.warn("terminal:blank", `${nativeSessionId || tabId} (${launcher}) is running with an empty screen: ${received} output bytes received, grid ${grid}, engine ${term instanceof RustTerminal ? "rust" : "xterm"}, renderer ${renderer}, ${onscreen ? "on" : "off"} screen, page ${document.visibilityState}`);
+    },
+  });
   let findOpen = $state(false);
   let findInput = $state<HTMLInputElement | null>(null);
   let query = $state("");
@@ -2579,6 +2596,9 @@
           }
           if (exited) osc7501Origin.onStatus(null);
           error = status === "error" ? message ?? "Terminal failed" : null;
+          if (status === "starting") startWatch.starting();
+          else if (status === "running") startWatch.running();
+          else startWatch.stop();
           onStatus(status);
           if (taskRunId) reportAttemptStart(taskRunId, status, message);
         },
@@ -2647,6 +2667,7 @@
           if (active && !isEditingElsewhere(document.activeElement, container)) reveal();
         },
         output(bytes, sessionId, replay) {
+          startWatch.output(bytes.length);
           const decision = planTerminalOutput(credit, bytes, sessionId, {
             terminal: term !== null && !disposed,
             disposed,
@@ -2836,8 +2857,9 @@
   const linkedRunId = $derived(taskRunId ?? resume?.runId ?? null);
   const startingLabel = $derived(`Starting ${tabLauncherLabel({ launcher, customLauncher })}…`);
   const endedLabel = $derived(resumeOffer ? "This session was ended by a signal." : "This session ended.");
+  const startNoticeLabel = $derived(startNotice ? startNoticeText(startNotice, tabLauncherLabel({ launcher, customLauncher })) : "");
   /** What the always-mounted live region says: spawning wins, as it does in the status row. */
-  const statusAnnouncement = $derived(spawning ? startingLabel : !error && exited ? endedLabel : "");
+  const statusAnnouncement = $derived(spawning ? startingLabel : !error && exited ? endedLabel : error ? "" : startNoticeLabel);
 
   /** Opens the task this tab's attempt belongs to, where a new attempt starts. */
   async function openOwnTask() {
@@ -3912,7 +3934,9 @@
     }
     // Awaited before the spawn so the launch reflects the saved default mode
     // rather than the one the store starts at.
-    void Promise.allSettled([loadAgentDefaults()])
+    // A plain shell takes no permission mode, so it has nothing to wait for.
+    if (launcher !== "shell") startWatch.waiting();
+    void (launcher === "shell" ? Promise.resolve() : Promise.allSettled([loadAgentDefaults()]))
       .then(() => {
         // Read after the load settles, from the store rather than the
         // resolved value, so a failed read falls back to "the CLI's own
@@ -3924,6 +3948,7 @@
         // A launch that turns permission checks off waits to be agreed to.
         // Nothing spawns until it is; the reader sees why, not a blank tab.
         if (requiresAcknowledgement(permissionMode) && !acknowledgedBypass) {
+          startWatch.stop();
           awaitingAcknowledgement = true;
           return;
         }
@@ -3956,6 +3981,7 @@
       if (peerWakeTimer) { clearTimeout(peerWakeTimer); peerWakeTimer = null; }
       if (peerFallbackTimer) { clearTimeout(peerFallbackTimer); peerFallbackTimer = null; }
       disposed = true;
+      startWatch.stop();
       endedHydrator.invalidate();
       firstCommand.cancel();
       mountTerm = null;
@@ -4843,7 +4869,7 @@
       onFocusTerminal={() => term?.focus()}
     />
   {/if}
-  {#if error || exited || spawning || shellPath || hoveredLink || renderer === "reset" || renderer === "lost"}
+  {#if error || exited || spawning || shellPath || hoveredLink || renderer === "reset" || renderer === "lost" || startNotice}
     <!-- One fixed-height status row: spawn/error/exited/info content swaps
          inside it, so the terminal's box never resizes (and the
          ResizeObserver never refits) merely because the text rotated. -->
@@ -4905,6 +4931,14 @@
         <button type="button" class="gp-btn" data-size="sm" onclick={restart} disabled={!!taskRunId || runnerAdopted} title={taskRunId ? "Start a new run from the task details." : runnerAdopted ? RUNNER_NO_RESTART : "Restart this terminal"}>
           <RotateCw size={12} /> Restart
         </button>
+      {:else if startNotice}
+        <LoaderCircle size={13} class="animate-spin text-accent shrink-0" />
+        <span aria-hidden="true" class="text-textMuted flex-1 min-w-0 truncate text-meta" data-terminal-start-notice={startNotice} title={startNoticeLabel}>{startNoticeLabel}</span>
+        {#if startNotice === "blank" && launcher === "shell" && !taskRunId && !runnerAdopted}
+          <button type="button" class="gp-btn" data-size="sm" onclick={restart} title="End this shell and start a new one">
+            <RotateCw size={12} /> Restart
+          </button>
+        {/if}
       {:else if hoveredLink}
         <!-- Same row, so revealing a link target never resizes the grid. -->
         <ExternalLink size={11} class="text-accent shrink-0" aria-hidden="true" />
