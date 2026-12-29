@@ -31,6 +31,62 @@ pub(crate) fn sh_quote(path: &Path) -> String {
     format!("'{}'", sh_path(path).replace('\'', "'\\''"))
 }
 
+/// The code word an agent tool's refusal starts with, when it is one of these. A helper that many
+/// tests call through says this about a call that failed, and not the text: that names peers and
+/// their sessions, which do not belong in a log.
+#[cfg(test)]
+pub(crate) fn refusal_code(refusal: &str) -> &'static str {
+    const CODES: [&str; 39] = [
+        "agent_at_work",
+        "ambiguous_host",
+        "ambiguous_peer",
+        "ask_not_found",
+        "ask_not_yours",
+        "bus_file_full",
+        "change_brief_too_large",
+        "claims_held",
+        "group_selector",
+        "handoff_lapsed",
+        "handoff_not_found",
+        "job_id_invalid",
+        "label_invalid",
+        "mailbox_unavailable",
+        "name_refused",
+        "name_taken",
+        "other_host",
+        "outbox_full",
+        "own_host",
+        "own_packet",
+        "packet_clock_ahead",
+        "packet_empty",
+        "packet_malformed",
+        "packet_newer",
+        "packet_too_large",
+        "peer_not_found",
+        "peer_takeover_refused",
+        "peer_unreachable",
+        "remote_state_full",
+        "remote_state_refused",
+        "remote_state_unreadable",
+        "repo_unidentified",
+        "role_claims_refused",
+        "sender_spoof_refused",
+        "session_unverified",
+        "too_many_targets",
+        "unknown_host",
+        "wrong_addressee",
+        "wrong_repo",
+    ];
+    CODES
+        .into_iter()
+        .find(|code| {
+            refusal
+                .strip_prefix(code)
+                .is_some_and(|rest| rest.starts_with(':'))
+        })
+        .unwrap_or("refused without a code this helper knows")
+}
+
 /// Writes an executable POSIX `#!/bin/sh` script at `path` (setting `0o755` on
 /// Unix; Git for Windows invokes `.git/hooks/*` and `textconv` scripts through
 /// its bundled `sh` without requiring a POSIX execute bit).

@@ -143,6 +143,7 @@ pub(crate) fn downgraded_peer_provenance(request_id: &str) -> EnvelopeProvenance
         hop: 0,
         max_hops: 1,
         truncated_in_bus: false,
+        labels: Default::default(),
         repo_root: String::new(),
     }
 }
@@ -325,6 +326,8 @@ pub(crate) enum MailboxError {
     Full(String),
     /// Something on disk is not what this user alone made.
     Insecure(String),
+    /// The envelope is whole and its provenance is of a kind this build does not know.
+    Unknown(String),
     /// The file system said no.
     Io(String),
 }
@@ -332,7 +335,11 @@ pub(crate) enum MailboxError {
 impl std::fmt::Display for MailboxError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            Self::Invalid(m) | Self::Full(m) | Self::Insecure(m) | Self::Io(m) => f.write_str(m),
+            Self::Invalid(m)
+            | Self::Full(m)
+            | Self::Insecure(m)
+            | Self::Unknown(m)
+            | Self::Io(m) => f.write_str(m),
         }
     }
 }
@@ -364,6 +371,13 @@ pub(crate) enum EnvelopeProvenance {
         truncated_in_bus: bool,
         #[serde(default)]
         repo_root: String,
+        /// What the sender calls itself and the job it wrote about, as the bus row carries them:
+        /// its own claims. Left out when there are none, so an older build reads the file.
+        #[serde(
+            default,
+            skip_serializing_if = "crate::engine::agent_bus::MessageLabels::is_empty"
+        )]
+        labels: crate::engine::agent_bus::MessageLabels,
     },
     /// Cross-teammate Cloud A2A envelope received over Waylode Labs relay.
     /// Never promotable to `HumanConfirmed` or `SystemSteward`.
@@ -386,6 +400,16 @@ pub(crate) enum EnvelopeProvenance {
         allow_auto_wake: bool,
         #[serde(default)]
         repo_root: String,
+        /// The bus holds the whole text under `msg_id`. Only set, and only believed, for a
+        /// message this clone imported itself (`agent_bus::remote::is_imported_message`).
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        truncated_in_bus: bool,
+        /// What the sender calls itself, as on `PeerAgent`.
+        #[serde(
+            default,
+            skip_serializing_if = "crate::engine::agent_bus::MessageLabels::is_empty"
+        )]
+        labels: crate::engine::agent_bus::MessageLabels,
     },
     SystemSteward {
         msg_id: String,
@@ -546,6 +570,9 @@ pub(crate) struct ExpiredPeerNotice {
     pub repo_root: String,
     pub hop: u32,
     pub max_hops: u32,
+    /// The job the message was about. Absent from a record an earlier build left.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub job_id: Option<String>,
 }
 
 impl ExpiredPeerNotice {
@@ -1101,8 +1128,28 @@ impl Mailbox {
         file.take(MAX_META_BYTES + 1)
             .read_to_string(&mut text)
             .map_err(|e| io("could not read envelope provenance", &e))?;
-        serde_json::from_str(&text)
-            .map_err(|e| MailboxError::Invalid(format!("corrupt envelope provenance: {e}")))
+        serde_json::from_str(&text).map_err(|e| {
+            // The app, the hooks and the MCP server are updated at different times, so a build
+            // can meet an envelope a newer one left. That one is for its reader to take: it is
+            // neither delivered here nor deleted. Anything else unreadable is damage.
+            let whole = serde_json::from_str::<serde_json::Value>(&text)
+                .is_ok_and(|v| v.get("kind").is_some_and(serde_json::Value::is_string));
+            if whole {
+                MailboxError::Unknown(format!("envelope provenance of an unknown form: {e}"))
+            } else {
+                MailboxError::Invalid(format!("corrupt envelope provenance: {e}"))
+            }
+        })
+    }
+
+    /// Whether the pending file `name` holds an envelope only a newer build can read.
+    fn is_unknown_envelope(&self, session_uuid: &str, name: &str) -> bool {
+        parse_message_name(name).is_some_and(|(_, _, id)| {
+            matches!(
+                self.read_provenance(session_uuid, id),
+                Err(MailboxError::Unknown(_))
+            )
+        })
     }
 
     fn remove_provenance(&self, session_uuid: &str, request_id: &str) {
@@ -1237,6 +1284,7 @@ impl Mailbox {
             hop,
             max_hops,
             repo_root,
+            labels,
             ..
         }) = self.read_provenance(session_uuid, request_id)
         else {
@@ -1250,6 +1298,7 @@ impl Mailbox {
             repo_root,
             hop,
             max_hops,
+            job_id: labels.job_id,
         };
         let dir = self.expired_dir();
         if private_dir(&dir).is_err() {
@@ -1493,6 +1542,11 @@ impl Mailbox {
                     }
                 }
             }
+            // One this build can never hand over would hold a slot until it expires, and a few of
+            // them would close the mailbox to everything it can.
+            if self.is_unknown_envelope(&key, name) {
+                continue;
+            }
             pending += 1;
             if counts_as_peer {
                 if let Some((_, _, id)) = parse_message_name(name) {
@@ -1594,6 +1648,7 @@ impl Mailbox {
             hop: 0,
             max_hops,
             truncated_in_bus: false,
+            labels: Default::default(),
             repo_root,
         };
         Ok(PeerDeposit::Overflowed {
@@ -1670,7 +1725,9 @@ impl Mailbox {
     }
 
     /// [`Self::try_claim_batch_filtered`] that also reports whether `accept` refused at least one
-    /// pending envelope, decided under the same lock acquisition as the claim.
+    /// pending envelope, decided under the same lock acquisition as the claim. An envelope of a
+    /// kind this build does not know stays pending for a newer reader, and is not `refused`:
+    /// nothing `accept` weighs, such as a hop limit, kept it back.
     fn claim_batch_reporting_refused<F>(
         &self,
         session: &str,
@@ -1704,6 +1761,9 @@ impl Mailbox {
         for name in pending {
             if claimed_batch.len() >= max_items {
                 break;
+            }
+            if self.is_unknown_envelope(&key, &name) {
+                continue;
             }
             if let Some((_, _, id)) = parse_message_name(&name) {
                 if let (Ok(text), Ok(prov)) = (
@@ -1832,6 +1892,9 @@ impl Mailbox {
                         ));
                     }
                 }
+                (Ok(_), Err(MailboxError::Unknown(why))) => {
+                    log::debug!(target: "mailbox", "left a pending message for a newer reader: {why}");
+                }
                 (Err(error), _) | (_, Err(error)) => {
                     log::warn!(target: "mailbox", "left an unreadable pending message in place: {error}");
                 }
@@ -1906,6 +1969,43 @@ impl Mailbox {
                     return rename_to_claimed(&dir, &name, now);
                 }
             }
+        }
+        Ok(false)
+    }
+
+    /// Takes back a message nobody has read: its pending file and provenance are deleted, and the
+    /// sender is sent no expiry notice, since it is the one that withdrew it. `false` when the
+    /// message is not pending, so it was read, has expired or never arrived.
+    pub(crate) fn withdraw_pending(
+        &self,
+        session: &str,
+        request_id: &str,
+    ) -> Result<bool, MailboxError> {
+        if !valid_request_id(request_id) {
+            return Err(MailboxError::Invalid(
+                "A request id is 1 to 64 letters, digits, - or _.".into(),
+            ));
+        }
+        let key = session_key(session)?;
+        let dir = self.root.join(&key);
+        match std::fs::symlink_metadata(&dir) {
+            Ok(_) => private_dir(&dir)?,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+            Err(e) => return Err(io("could not look at the session's mailbox", &e)),
+        }
+        let _session_lock = self.lock_session(&key)?;
+        for (name, _) in regular_files(&dir) {
+            if !matches!(parse_message_name(&name), Some(('p', _, id)) if id == request_id) {
+                continue;
+            }
+            return match std::fs::remove_file(dir.join(&name)) {
+                Ok(()) => {
+                    self.remove_provenance(&key, request_id);
+                    Ok(true)
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
+                Err(e) => Err(io("could not take back a message", &e)),
+            };
         }
         Ok(false)
     }

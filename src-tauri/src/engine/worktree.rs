@@ -12244,6 +12244,8 @@ mod tests {
             owner_proc_identity: None,
             owner_proc_start_ns: None,
             session_id: None,
+            handed_over_files: Vec::new(),
+            handed_over_symbols: Vec::new(),
         }
     }
 

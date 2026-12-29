@@ -15,6 +15,7 @@
    */
   import { onMount, untrack } from "svelte";
   import Bot from "@lucide/svelte/icons/bot";
+  import Briefcase from "@lucide/svelte/icons/briefcase";
   import Check from "@lucide/svelte/icons/check";
   import CheckCircle2 from "@lucide/svelte/icons/check-circle-2";
   import GitBranch from "@lucide/svelte/icons/git-branch";
@@ -64,12 +65,22 @@
     selectVisibleThreads,
     toggleThreadSelection,
     transferPeerClaims,
+    undeliveredNote,
     visibleSelectionState,
     type KickoffMode,
     type KickoffProvider,
     type MobileKickoffDirective,
     type MobileTaskBreakdown,
   } from "../agents/collaboration";
+  import {
+    agentIdentity,
+    jobsInView,
+    messageIdentity,
+    peerIdentity,
+    threadHasJob,
+    threadIdentity,
+    threadJobs,
+  } from "../agents/identity";
   import { formatRelativeTime } from "../format";
   import { describeFailure } from "../ui/copy/describeFailure";
   import { shortcutTextLabel } from "../ui/platformCopy";
@@ -109,7 +120,9 @@
     initialLanes?: AgentLaneClaim[];
     initialPeers?: ReconciledPeer[];
     initialPeersHidden?: HiddenPeerCounts;
+    initialThreadTotal?: number;
     initialSelectedKeys?: string[];
+    initialJobFilter?: string;
     focusThreadKey?: string | null;
     focusSeq?: number;
     onopenTask?: (taskId: string) => Promise<void>;
@@ -123,7 +136,9 @@
     initialLanes,
     initialPeers,
     initialPeersHidden,
+    initialThreadTotal,
     initialSelectedKeys,
+    initialJobFilter,
     focusThreadKey = null,
     focusSeq = 0,
     onopenTask,
@@ -170,8 +185,10 @@
       lanes = [];
       peers = [];
       peersHidden = undefined;
+      threadTotal = 0;
       showHiddenPeers = false;
       handoffs = [];
+      jobFilter = "";
       selectedKeys = new Set();
       error = "";
       notice = "";
@@ -201,6 +218,7 @@
     lastAppliedFocusSeq = seq;
     statusFilter = "all";
     searchQuery = "";
+    jobFilter = "";
     selectThread(target);
     if (!initialThreads && repoPath && repoPath === lastLoadedRepoPath && inFlightRefreshRepo !== repoPath) {
       void refreshInbox();
@@ -214,10 +232,14 @@
   let kickoffMode = $state<KickoffMode>("managed");
   let statusFilter = $state<"all" | "open" | "answered" | "withdrawn">("all");
   let searchQuery = $state<string>("");
+  /** The one job shown, across threads, peers and handoffs; empty shows every job. */
+  let jobFilter = $state<string>(untrack(() => initialJobFilter ?? ""));
   let replyText = $state<string>("");
   let busy = $state<boolean>(false);
   let error = $state<string>("");
   let notice = $state<string>("");
+  /** The notice that says a post reached nobody. While it is the one shown, it is a warning. */
+  let undelivered = $state<string>("");
 
   // Ask-specific interactive states
   let selectedDecision = $state<string | null>(null);
@@ -234,6 +256,8 @@
   );
   /** What the backend's default listing left out (exited, dormant, resumable idle over a day). */
   let peersHidden = $state<HiddenPeerCounts | undefined>(untrack(() => initialPeersHidden));
+  /** How many threads the repository has, when the backend's list is cut short of that; else 0. */
+  let threadTotal = $state<number>(untrack(() => initialThreadTotal ?? 0));
   /** The person asked for every peer, hidden ones included (claim transfer from an exited peer). */
   let showHiddenPeers = $state(false);
   /** Live peers lead; resumable, dormant and exited sessions are counted, not chipped. */
@@ -241,7 +265,14 @@
   const hiddenPeers = $derived(hiddenPeerTotal(peersHidden));
   /** Every peer that cannot take a turn now: listed ones plus the ones the listing left out. */
   const notLiveTotal = $derived(peerGroups.notLive.length + hiddenPeers);
+  /** The peers the job filter leaves: the lists show these, the toolbar still counts them all. */
+  const shownPeers = $derived(
+    jobFilter ? partitionPeersByLiveness(peers.filter((p) => peerIdentity(p).jobId === jobFilter)) : peerGroups
+  );
+  /** Under a job filter, only listed peers: the backend counts the hidden ones without their jobs. */
+  const shownNotLive = $derived(jobFilter ? shownPeers.notLive.length : notLiveTotal);
   let handoffs = $state<AgentWorkHandoff[]>([]);
+  const shownHandoffs = $derived(jobFilter ? handoffs.filter((h) => h.job_id === jobFilter) : handoffs);
   let handoffTitle = $state<string>("");
   let handoffToPeer = $state<string>("");
   let handoffSummary = $state<string>("");
@@ -311,6 +342,7 @@
 
       if (res?.threads) {
         threads = res.threads;
+        threadTotal = res.truncated ? res.total : 0;
       }
       if (res?.lanes) {
         lanes = res.lanes;
@@ -355,20 +387,39 @@
   const filteredThreads = $derived(
     threads.filter((t) => {
       if (statusFilter !== "all" && t.status !== statusFilter) return false;
+      if (jobFilter && !threadHasJob(t, jobFilter)) return false;
       if (searchQuery.trim()) {
         const q = searchQuery.toLowerCase();
         const matchesTitle = t.title.toLowerCase().includes(q);
         const matchesKey = t.thread_key.toLowerCase().includes(q);
         const matchesAgent = t.from_agent.toLowerCase().includes(q) || (t.to_agent && t.to_agent.toLowerCase().includes(q));
-        if (!matchesTitle && !matchesKey && !matchesAgent) return false;
+        // What the row shows can be searched too: the callsign, the role and the job.
+        const from = threadIdentity(t, peers);
+        const matchesLabel = [from.name, from.role, ...threadJobs(t)].some((label) => label.toLowerCase().includes(q));
+        if (!matchesTitle && !matchesKey && !matchesAgent && !matchesLabel) return false;
       }
       return true;
     })
   );
 
+  const jobOptions = $derived(jobsInView({ threads, peers, handoffs }, jobFilter));
+
+  /** A job chip is a filter toggle: the chip of the job already shown clears it. */
+  function toggleJobFilter(jobId: string) {
+    jobFilter = jobFilter === jobId ? "" : jobId;
+  }
+
+  /** Why the thread list is empty, in the words of the filters that are on. */
+  const emptyThreadsHint = $derived.by(() => {
+    if (jobFilter) return `No threads on job ${jobFilter}${statusFilter === "all" ? "" : ` matching "${statusFilter}"`}`;
+    return statusFilter === "all" ? "No agent asks or messages recorded" : `No threads matching "${statusFilter}"`;
+  });
+
   const selectedThread = $derived(
     threads.find((t) => t.thread_key === selectedThreadKey) ?? (filteredThreads.length > 0 ? filteredThreads[0] : null)
   );
+
+  const selectedFrom = $derived(selectedThread ? threadIdentity(selectedThread, peers) : null);
 
   const currentAsk = $derived.by(() => {
     if (!selectedThread) return null;
@@ -417,6 +468,7 @@
       const targetKey = targetThread.thread_key;
       const targetAgent = targetThread.from_agent;
       let persistedMsg: BusMessage | null = null;
+      let problem = "";
 
       if (targetRepo) {
         const receipt =
@@ -436,6 +488,7 @@
                 body,
               });
         persistedMsg = receipt?.message ?? null;
+        problem = undeliveredNote(receipt);
       }
 
       notifyInboxChanged();
@@ -461,7 +514,8 @@
       targetThread.messages = [...targetThread.messages, newMsg];
       threads = [...threads];
 
-      notice = "Response sent to agent";
+      undelivered = problem;
+      notice = problem || "Response sent to agent";
     } catch (err: unknown) {
       if (targetRepo === repoPath && startEpoch === refreshEpoch) {
         error = failure("send", "the response", err);
@@ -511,6 +565,7 @@
       const targetKey = targetThread.thread_key;
       const reason = withdrawReason.trim() || "Withdrawn by developer";
       let persistedMsg: BusMessage | null = null;
+      let problem = "";
 
       if (targetRepo) {
         const receipt = await invoke<InboxMessageReceipt>(
@@ -523,6 +578,8 @@
           }
         );
         persistedMsg = receipt?.message ?? null;
+        // A withdrawal is not a message to deliver: only a copy that could not be taken back counts.
+        problem = receipt?.note ? `Ask withdrawn, but a copy may still be delivered: ${receipt.note}` : "";
       }
 
       notifyInboxChanged();
@@ -550,7 +607,8 @@
 
       isWithdrawing = false;
       withdrawReason = "";
-      notice = "Ask withdrawn";
+      undelivered = problem;
+      notice = problem || "Ask withdrawn";
     } catch (err: unknown) {
       if (targetRepo === repoPath && startEpoch === refreshEpoch) {
         error = failure("withdraw", "the ask", err);
@@ -616,8 +674,9 @@
       const toAgent = newAskToAgent.trim() || null;
 
       let expectedEpoch = startEpoch;
+      let problem = "";
       if (targetRepo) {
-        await invoke<InboxMessageReceipt>("cmd_inbox_post", {
+        const receipt = await invoke<InboxMessageReceipt>("cmd_inbox_post", {
           repoPath: targetRepo,
           fromAgent: "developer",
           toAgent: toAgent ?? undefined,
@@ -627,6 +686,7 @@
           body,
           branch: newAskBranch.trim() || undefined,
         });
+        problem = undeliveredNote(receipt);
         notifyInboxChanged();
         if (targetRepo !== repoPath || startEpoch !== refreshEpoch) {
           return;
@@ -672,7 +732,8 @@
       newAskRecommendation = "";
       newAskStepsText = "";
       newAskSummary = "";
-      notice = "Structured ask posted to coordination bus";
+      undelivered = problem;
+      notice = problem || "Structured ask posted to coordination bus";
     } catch (err: unknown) {
       if (targetRepo === repoPath && startEpoch === refreshEpoch) {
         error = failure("post", "the structured ask", err);
@@ -1113,6 +1174,51 @@
   }
 </script>
 
+<!-- The title says who gave the role: one such as "maintainer" is what the agent
+     calls itself, not something it was granted. -->
+{#snippet roleChip(role: string)}
+  {#if role}
+    <span class="gp-chip claim-cap" data-tone="neutral" data-kind="label" title="Role this agent claims: {role}">
+      <span class="claim-text">{role}</span>
+    </span>
+  {/if}
+{/snippet}
+
+<!-- An agent of another host is named by what its packet said, so a row of its own is never
+     to pass for one of an agent here. -->
+{#snippet hostChip(host: string | undefined)}
+  {#if host}
+    <span class="gp-chip" data-tone="warn" data-kind="label" data-testid="other-host-chip" title="Sent from another host ({host}). Its name, role and claims were not checked here">
+      Other host, untrusted
+    </span>
+  {/if}
+{/snippet}
+
+<!-- `filter` makes the job a button; inside a thread card, itself a button, it is not one. -->
+{#snippet jobChip(jobId: string, filter: boolean)}
+  {#if jobId && filter}
+    <button
+      type="button"
+      class="gp-chip claim-cap cursor-pointer"
+      data-tone={jobFilter === jobId ? "accent" : "info"}
+      data-kind="label"
+      data-testid="job-chip"
+      aria-pressed={jobFilter === jobId}
+      aria-label="Filter by job {jobId}"
+      title={jobFilter === jobId ? `Showing only job ${jobId}. Click to show every job` : `Show only job ${jobId}`}
+      onclick={() => toggleJobFilter(jobId)}
+    >
+      <Briefcase class="w-3 h-3 shrink-0" />
+      <span class="claim-text">{jobId}</span>
+    </button>
+  {:else if jobId}
+    <span class="gp-chip claim-cap" data-tone="info" data-kind="label" title="Job: {jobId}">
+      <Briefcase class="w-3 h-3 shrink-0" />
+      <span class="claim-text">{jobId}</span>
+    </span>
+  {/if}
+{/snippet}
+
 <div class="agent-inbox" class:embedded data-testid="agent-inbox">
   <!-- Top Navigation & Summary Toolbar -->
   <header class="inbox-toolbar">
@@ -1158,6 +1264,21 @@
           </button>
         {/each}
       </div>
+
+      {#if jobOptions.length > 0}
+        <select
+          class="gp-select job-filter"
+          aria-label="Filter by job"
+          title="Show the threads, peers and handoffs of one job"
+          data-testid="job-filter"
+          bind:value={jobFilter}
+        >
+          <option value="">All jobs</option>
+          {#each jobOptions as job (job)}
+            <option value={job}>{job}</option>
+          {/each}
+        </select>
+      {/if}
 
       <button
         type="button"
@@ -1226,8 +1347,8 @@
         {/each}
       {/if}
       {#if peers.length > 0 || hiddenPeers > 0}
-        <span class="lanes-label">Live peers ({peerGroups.live.length}):</span>
-        {#if notLiveTotal > 0}
+        <span class="lanes-label">Live peers{jobFilter ? ` on ${jobFilter}` : ""} ({shownPeers.live.length}):</span>
+        {#if shownNotLive > 0}
           <button
             type="button"
             class="gp-chip"
@@ -1239,18 +1360,21 @@
               void refreshPeersPanel();
             }}
           >
-            {notLiveTotal} not live
+            {shownNotLive} not live
           </button>
         {/if}
-        {#each peerGroups.live as peer (peer.peer_id)}
+        {#each shownPeers.live as peer (peer.peer_id)}
+          {@const who = peerIdentity(peer)}
           <span
             class="gp-chip"
             data-tone="ok"
             data-kind="label"
-            title={`${peer.peer_id} · ${peer.provider} · ${peer.surface} · ${peer.turn_state}${peer.branch ? ` · ${peer.branch}` : ""}`}
+            title={`${peer.peer_id} · ${peer.provider} · ${peer.surface} · ${peer.turn_state}${peer.branch ? ` · ${peer.branch}` : ""}${who.role ? ` · claims role ${who.role}` : ""}${who.jobId ? ` · job ${who.jobId}` : ""}`}
           >
             <Users class="w-3 h-3" />
-            <span class="font-medium font-mono">{peer.peer_id}</span>
+            <span class="font-medium" class:font-mono={!who.named}>{who.name}</span>
+            {#if who.role}<span class="claim-text strip-claim opacity-80">{who.role}</span>{/if}
+            {#if who.jobId}<span class="claim-text strip-claim opacity-80">{who.jobId}</span>{/if}
             <span class="opacity-80">{peer.turn_state}</span>
           </span>
         {/each}
@@ -1274,16 +1398,30 @@
 
       <div class="grid grid-cols-1 md:grid-cols-2 gap-3 text-xs">
         <div class="space-y-1.5">
-          <div class="font-medium text-textPrimary">Live peers ({peerGroups.live.length})</div>
+          <div class="font-medium text-textPrimary">Live peers{jobFilter ? ` on ${jobFilter}` : ""} ({shownPeers.live.length})</div>
           {#snippet peerRow(peer: ReconciledPeer)}
-            <li class="rounded border border-edgeSoft px-2 py-1 flex items-center justify-between gap-2">
-              <div class="min-w-0">
-                <span class="font-mono font-medium">{peer.peer_id}</span>
-                <span class="text-textMuted"> · {peer.provider} ({peer.surface})</span>
-                {#if peer.branch}<span class="font-mono text-textMuted"> · {peer.branch}</span>{/if}
-                {#if peer.liveness !== "live" && peer.liveness_reason}
-                  <span class="text-textMuted"> · {peer.liveness_reason}</span>
+            {@const who = peerIdentity(peer)}
+            <li class="rounded border border-edgeSoft px-2 py-1 flex items-center justify-between gap-2" data-testid="peer-row">
+              <div class="min-w-0 space-y-0.5">
+                {#if who.named || who.role || who.jobId}
+                  <div class="flex flex-wrap items-center gap-1 min-w-0">
+                    <span class="font-medium select-text" class:font-mono={!who.named} data-testid="peer-name">{who.name}</span>
+                    {@render roleChip(who.role)}
+                    {@render jobChip(who.jobId, true)}
+                  </div>
                 {/if}
+                <div class="peer-facts">
+                  <!-- The id is what the fields below take, so it can be selected and copied. -->
+                  {#if who.named || (!who.role && !who.jobId)}
+                    <span class="font-mono select-text" class:font-medium={!who.named} class:text-textMuted={who.named} data-testid="peer-id">{peer.peer_id}</span>
+                    <span class="text-textMuted"> · </span>
+                  {/if}
+                  <span class="text-textMuted">{peer.provider} ({peer.surface})</span>
+                  {#if peer.branch}<span class="font-mono text-textMuted"> · {peer.branch}</span>{/if}
+                  {#if peer.liveness !== "live" && peer.liveness_reason}
+                    <span class="text-textMuted"> · {peer.liveness_reason}</span>
+                  {/if}
+                </div>
               </div>
               <div class="flex items-center gap-1 shrink-0">
                 <span class="gp-chip" data-kind="label" data-tone={peer.liveness === "live" ? "ok" : "neutral"}>{peer.liveness}</span>
@@ -1294,22 +1432,22 @@
               </div>
             </li>
           {/snippet}
-          {#if peerGroups.live.length === 0}
-            <p class="text-micro text-textMuted">No live local peers right now.</p>
+          {#if shownPeers.live.length === 0}
+            <p class="text-micro text-textMuted">{jobFilter ? `No live peers on job ${jobFilter}.` : "No live local peers right now."}</p>
           {:else}
             <ul class="space-y-1 max-h-36 overflow-y-auto" data-testid="peers-live-list">
-              {#each peerGroups.live as peer (peer.peer_id)}
+              {#each shownPeers.live as peer (peer.peer_id)}
                 {@render peerRow(peer)}
               {/each}
             </ul>
           {/if}
-          {#if peerGroups.notLive.length > 0}
+          {#if shownPeers.notLive.length > 0}
             <details class="text-micro" data-testid="peers-not-live-group">
               <summary class="cursor-pointer text-textMuted">
-                Not live ({peerGroups.notLive.length}): resumable or unconfirmed sessions
+                Not live ({shownPeers.notLive.length}): resumable or unconfirmed sessions
               </summary>
               <ul class="mt-1 space-y-1 max-h-36 overflow-y-auto">
-                {#each peerGroups.notLive as peer (peer.peer_id)}
+                {#each shownPeers.notLive as peer (peer.peer_id)}
                   {@render peerRow(peer)}
                 {/each}
               </ul>
@@ -1324,7 +1462,7 @@
             </p>
           {:else if hiddenPeers > 0 && peersHidden}
             <p class="text-micro text-textMuted flex items-center gap-1.5 flex-wrap" data-testid="peers-hidden-note">
-              {hiddenPeers} older session(s) not listed: {peersHidden.exited} exited, {peersHidden.dormant} dormant IDE,
+              {hiddenPeers} older session(s){jobFilter ? " of any job" : ""} not listed: {peersHidden.exited} exited, {peersHidden.dormant} dormant IDE,
               {peersHidden.stale_resumable} resumable but idle over a day.
               <button type="button" class="gp-btn" data-size="sm" data-testid="peers-show-hidden-btn" onclick={() => setShowHiddenPeers(true)}>
                 Show them
@@ -1346,22 +1484,28 @@
         </div>
 
         <div class="space-y-1.5">
-          <div class="font-medium text-textPrimary">Structured handoffs ({handoffs.length})</div>
-          {#if handoffs.length > 0}
+          <div class="font-medium text-textPrimary">Structured handoffs{jobFilter ? ` on ${jobFilter}` : ""} ({shownHandoffs.length})</div>
+          {#if shownHandoffs.length > 0}
             <ul class="space-y-1 max-h-36 overflow-y-auto">
-              {#each handoffs as h (h.handoff_id)}
-                <li class="rounded border border-edgeSoft px-2 py-1 space-y-1">
+              {#each shownHandoffs as h (h.handoff_id)}
+                {@const giver = agentIdentity(h.from_peer, peers)}
+                {@const taker = agentIdentity(h.to_peer, peers)}
+                <li class="rounded border border-edgeSoft px-2 py-1 space-y-1" data-testid="handoff-row">
                   <div class="flex items-center justify-between gap-2">
                     <span class="font-medium truncate">{h.title}</span>
-                    <span class="gp-chip" data-kind="label" data-tone={h.status === "completed" ? "ok" : h.status === "failed" || h.status === "declined" ? "warn" : "accent"}>
-                      {h.status}
+                    <span class="gp-chip" data-kind="label" data-tone={h.status === "completed" ? "ok" : h.status === "failed" || h.status === "declined" || h.lapsed ? "warn" : "accent"}>
+                      {h.lapsed ? "lapsed" : h.status}
                     </span>
                   </div>
-                  <div class="text-micro text-textMuted font-mono truncate">
-                    {h.from_peer} → {h.to_peer} · {h.files.length} file(s) · {h.symbols.length} symbol(s)
+                  <div class="flex items-center gap-1 min-w-0">
+                    <span class="text-micro text-textMuted font-mono truncate" title="{h.from_peer} → {h.to_peer}">
+                      {giver.name} → {taker.name} · {h.files.length} file(s) · {h.symbols.length} symbol(s)
+                    </span>
+                    {@render jobChip(h.job_id ?? "", true)}
                   </div>
                   <div class="flex flex-wrap gap-1">
-                    {#if h.status === "offered"}
+                    <!-- A lapsed offer can no longer be taken: the bus closes it on its next write. -->
+                    {#if h.status === "offered" && !h.lapsed}
                       <button type="button" class="gp-btn" data-size="sm" disabled={busy} onclick={() => void handleTransitionHandoff(h.handoff_id, "accept")}>Accept</button>
                       <button type="button" class="gp-btn" data-size="sm" disabled={busy} onclick={() => void handleTransitionHandoff(h.handoff_id, "decline")}>Decline</button>
                     {:else if h.status === "accepted"}
@@ -1370,7 +1514,7 @@
                       <button type="button" class="gp-btn" data-size="sm" disabled={busy} onclick={() => void handleTransitionHandoff(h.handoff_id, "complete")}>Complete</button>
                       <button type="button" class="gp-btn" data-size="sm" disabled={busy} onclick={() => void handleTransitionHandoff(h.handoff_id, "fail")}>Fail</button>
                     {/if}
-                    {#if h.status === "offered" || h.status === "accepted" || h.status === "in_progress"}
+                    {#if (h.status === "offered" && !h.lapsed) || h.status === "accepted" || h.status === "in_progress"}
                       <button type="button" class="gp-btn" data-size="sm" disabled={busy} onclick={() => void handleTransitionHandoff(h.handoff_id, "cancel")}>Cancel</button>
                     {/if}
                   </div>
@@ -1566,8 +1710,12 @@
 
   {#if notice}
     <div class="inbox-alert">
-      <div class="gp-notice" data-tone="ok" role="status">
-        <CheckCircle2 class="w-4 h-4 shrink-0" style="color: var(--gp-notice-ink)" />
+      <div class="gp-notice" data-tone={notice === undelivered ? "warn" : "ok"} role="status">
+        {#if notice === undelivered}
+          <AlertCircle class="w-4 h-4 shrink-0" style="color: var(--gp-notice-ink)" />
+        {:else}
+          <CheckCircle2 class="w-4 h-4 shrink-0" style="color: var(--gp-notice-ink)" />
+        {/if}
         <span class="min-w-0 flex-1">{notice}</span>
         <button type="button" class="gp-icon-btn" data-size="sm" onclick={() => (notice = "")} aria-label="Dismiss notice">
           <X class="w-3.5 h-3.5" />
@@ -1653,7 +1801,7 @@
             compact
             icon={MessageSquare}
             title="No threads found"
-            hint={statusFilter === "all" ? "No agent asks or messages recorded" : `No threads matching "${statusFilter}"`}
+            hint={emptyThreadsHint}
           />
         </div>
       {:else}
@@ -1661,6 +1809,9 @@
           {#each filteredThreads as thread (thread.thread_key)}
             {@const isSelected = selectedThread?.thread_key === thread.thread_key}
             {@const ask = thread.ask_type}
+            {@const from = threadIdentity(thread, peers)}
+            <!-- A thread can span jobs: under a filter the card shows the job it was kept for. -->
+            {@const job = jobFilter || (threadJobs(thread)[0] ?? "")}
             <li class="thread-row">
               <span class="thread-checkbox" data-testid="thread-select-{thread.thread_key}">
                 <Checkbox
@@ -1698,8 +1849,9 @@
                     {/if}
                     <span class="agent-name" title="Sender agent: {thread.from_agent}">
                       <Bot class="w-2.5 h-2.5 shrink-0" />
-                      <span class="agent-name-text">{thread.from_agent}</span>
+                      <span class="agent-name-text">{from.name}</span>
                     </span>
+                    {@render hostChip(from.host)}
                     {#if isMobileOriginated(thread.from_agent)}
                       <span class="gp-chip" data-tone="accent" data-kind="label" data-testid="mobile-origin-badge" title="Sent from Graft Mobile on phone">
                         Phone · Graft Mobile
@@ -1711,6 +1863,13 @@
                     {thread.status}
                   </span>
                 </div>
+
+                {#if from.role || job}
+                  <div class="thread-claims">
+                    {@render roleChip(from.role)}
+                    {@render jobChip(job, false)}
+                  </div>
+                {/if}
 
                 <h4 class="thread-title" title={thread.title}>{thread.title}</h4>
 
@@ -1724,6 +1883,11 @@
             </li>
           {/each}
         </ul>
+      {/if}
+      {#if threadTotal > threads.length}
+        <p class="threads-cut text-micro text-textMuted" data-testid="threads-cut-note">
+          Only the newest {threads.length} of {threadTotal} threads are loaded. Older ones are not listed or searched here.
+        </p>
       {/if}
     </aside>
 
@@ -1745,11 +1909,17 @@
                 </span>
               {/if}
               <span class="agent-route">
-                <Bot class="w-3 h-3" /> {selectedThread.from_agent}
+                <Bot class="w-3 h-3" />
+                <span title={selectedThread.from_agent}>{selectedFrom?.name ?? selectedThread.from_agent}</span>
                 {#if selectedThread.to_agent}
-                  <ChevronRight class="w-2.5 h-2.5" /> {selectedThread.to_agent}
+                  <ChevronRight class="w-2.5 h-2.5" />
+                  <span title={selectedThread.to_agent}>{agentIdentity(selectedThread.to_agent, peers).name}</span>
                 {/if}
               </span>
+              {@render hostChip(selectedFrom?.host)}
+              {#each threadJobs(selectedThread) as job (job)}
+                {@render jobChip(job, true)}
+              {/each}
             </div>
           </div>
 
@@ -2106,6 +2276,7 @@
           <div class="timeline-list">
             {#each selectedThread.messages as msg, idx (msg.seq ?? idx)}
               {@const isDev = msg.from_agent === "developer" || msg.from_agent === "human-dev"}
+              {@const from = messageIdentity(msg)}
               <div class="timeline-message" class:developer={isDev}>
                 <div class="message-header">
                   <div class="author-badge">
@@ -2113,8 +2284,15 @@
                       <User class="w-3 h-3 text-accent" />
                       <span class="font-medium">Developer</span>
                     {:else}
-                      <Bot class="w-3 h-3 text-info" />
-                      <span class="font-medium">{msg.from_agent}</span>
+                      <Bot class="w-3 h-3 text-info shrink-0" />
+                      <span class="font-medium">{from.name}</span>
+                      <!-- A callsign is self-claimed, so the id it answers to stays readable beside it. -->
+                      {#if from.named}
+                        <span class="sender-id font-mono" title={msg.from_agent} data-testid="sender-id">{msg.from_agent}</span>
+                      {/if}
+                      {@render hostChip(from.host)}
+                      {@render roleChip(from.role)}
+                      {@render jobChip(from.jobId, true)}
                     {/if}
                     {#if isMobileOriginated(msg.from_agent)}
                       <span class="gp-chip" data-tone="accent" data-kind="label" data-testid="timeline-mobile-origin-badge" title="Sent from Graft Mobile on phone">
@@ -2634,7 +2812,53 @@
   .author-badge {
     display: flex;
     align-items: center;
+    flex-wrap: wrap;
     gap: 4px;
+    min-width: 0;
+  }
+
+  .sender-id {
+    min-width: 0;
+    max-width: 24ch;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+    color: rgb(var(--c-text-muted));
+  }
+
+  /* A role is free text and a job id can be 64 characters: neither may push the
+     name or the status chip out of its row, so each is cut with an ellipsis. */
+  .claim-cap {
+    min-width: 0;
+    max-width: 160px;
+  }
+
+  /* `gp-chip` sets line-height 1, and hiding overflow at that height cuts descenders. */
+  .claim-text {
+    min-width: 0;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+    line-height: 1.4;
+  }
+
+  /* The strip's chips do not shrink, so each label is capped by itself. */
+  .strip-claim {
+    max-width: 18ch;
+  }
+
+  .thread-claims {
+    display: flex;
+    gap: 6px;
+    min-width: 0;
+  }
+
+  .job-filter {
+    max-width: 180px;
+  }
+
+  .peer-facts {
+    overflow-wrap: anywhere;
   }
 
   .msg-time {
@@ -2686,6 +2910,10 @@
   }
 
   /* Lines the select-all box up over the row boxes (list padding + row inset). */
+  .threads-cut {
+    padding: 4px 12px 8px;
+  }
+
   .threads-pane-tools {
     padding: 4px 12px 0;
     display: flex;

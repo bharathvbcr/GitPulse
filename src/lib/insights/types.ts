@@ -316,6 +316,14 @@ export interface ChangedFile {
 export interface ActiveChanges {
   repo_path: string;
   worktree_path: string;
+  /** The commit `files` is measured against; null, with `head_note`, when there is none to name. */
+  head_oid: string | null;
+  /** Null when HEAD is detached or could not be read. */
+  branch: string | null;
+  /** Why `head_oid` is null. */
+  head_note?: string;
+  /** When the read began, in epoch milliseconds. */
+  captured_at_ms: number;
   ok: boolean;
   error: string;
   files: ChangedFile[];
@@ -508,6 +516,29 @@ export interface PairVerdict {
   verdict: MergeCandidate;
 }
 
+/** One branch another clone pushed, as this clone last fetched it. */
+export interface RemoteBranch {
+  /** The full ref name, `refs/remotes/<remote>/<branch>`. */
+  ref_name: string;
+  head: string;
+  tip_age_ms: number;
+}
+
+/** The unmerged remote-tracking branches no checkout here already stands for. */
+export interface RemoteBranches {
+  /** False when the refs could not be read: an empty `items` is then not "none". */
+  ok: boolean;
+  error: string;
+  total: number;
+  /** Of `total`, those whose newest commit is over thirty days old. */
+  left_out_old: number;
+  /** Of `total`, those recent enough that did not fit. */
+  left_out_cap: number;
+  /** Null when no fetch is on record. */
+  last_fetch_age_ms: number | null;
+  items: RemoteBranch[];
+}
+
 /** `gitpulse_merge_conflicts`: wire shape of `insights::merge_conflicts::MergeConflicts`. */
 export interface MergeConflicts {
   /** False when the answer is incomplete (past the pair cap) or unavailable. */
@@ -531,4 +562,6 @@ export interface MergeConflicts {
    * pair that is not here merges cleanly only if `truncated` is false.
    */
   items: PairVerdict[];
+  /** Absent when the caller chose the lanes itself. */
+  remote_branches?: RemoteBranches;
 }

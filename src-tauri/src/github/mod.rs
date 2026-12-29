@@ -24,7 +24,7 @@ pub mod pr_order;
 pub mod pr_preflight;
 pub mod pr_worktree;
 mod remote_choice;
-mod ssh_alias;
+pub(crate) mod ssh_alias;
 pub use pr_coordinator::{
     fetch_check_run_logs_cached, CheckLogStep, CheckRunLogsReport, FailedCheckStep, PrCoordinator,
     PrCreateGate, PrGatePolicy,

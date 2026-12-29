@@ -32,6 +32,7 @@ use crate::engine::worktree::{
     WorktreeInfo,
 };
 use crate::engine::worktree_move::Relocated;
+use crate::insights::change_brief::ChangeBrief;
 use crate::ipc_error::CommandError;
 use devmap_query::RoaringBitmap;
 use serde::{Deserialize, Serialize};
@@ -39,12 +40,27 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fs;
 use std::io::Read;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex, OnceLock, PoisonError};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError, TryLockError};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+mod asks;
+mod extras;
+pub mod identity;
+pub mod remote;
 pub(crate) mod restack_hold;
 pub(crate) mod run_siblings;
 pub mod split_groups;
+
+pub use asks::{answer_open_ask, withdraw_open_ask, AskAnswer, AskWithdrawal};
+use identity::{
+    acts_for, answers_to_callsign, answers_to_id, callsign_from, derived_callsign, fill_callsigns,
+    first_free, fitted_peer_id, identity_token, is_sender, job_id_from, name_clash, names_on_rows,
+    reserved_selector, role_sender_note, HeldAs, NameUse, MAX_FORMER_IDS, MAX_ROLE_LEN,
+};
+pub use identity::{
+    is_group_selector, job_id_for_task, live_peers_except, resolve_peer_class, selector_class_of,
+    MessageLabels, SelectorClass,
+};
 
 pub const MAX_ACTIVE_LANES: usize = 128;
 pub const MAX_PEER_RECORDS: usize = 256;
@@ -61,6 +77,9 @@ pub const MAX_MESSAGE_BODY_BYTES: usize = 16 * 1024;
 pub const MAX_PINNED_UNREAD_PER_RECIPIENT: usize = 8;
 /// Most unread direct messages kept past the row cap across all recipients.
 pub const MAX_PINNED_UNREAD_DIRECT: usize = 64;
+/// Most of those that may come from other hosts: their host still has them until it is told they
+/// arrived, and what one sends must not crowd this clone's own messages out.
+const MAX_PINNED_UNREAD_REMOTE: usize = 16;
 pub const MAX_READ_BY_ENTRIES: usize = 64;
 pub const DEFAULT_MAX_HOPS: u32 = 6;
 pub const MAX_ODB_RADAR_PAIRS: usize = 512;
@@ -87,6 +106,8 @@ const MESSAGES_FILE_CAP: u64 = 8 * 1024 * 1024;
 /// that counted body bytes, not stored bytes) can be compacted instead of failing forever.
 const MESSAGES_WRITE_CEILING: u64 = 4 * MESSAGES_FILE_CAP;
 const PEERS_FILE: &str = "peers.json";
+/// Largest claims, peers or handoffs file a read accepts.
+const STATE_FILE_CAP: u64 = 4 * 1024 * 1024;
 const AGENT_BUS_SCHEMA_VERSION: u32 = 1;
 
 fn default_bus_schema_version() -> u32 {
@@ -150,6 +171,13 @@ pub struct AgentLaneClaim {
     pub owner_proc_identity: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub session_id: Option<String>,
+    /// The claimed files another agent's transfer put here since the lane was last registered.
+    /// The lane's branch says nothing about them, so a kickoff may take them to any branch.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub handed_over_files: Vec<String>,
+    /// [`Self::handed_over_files`] for symbols.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub handed_over_symbols: Vec<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -199,9 +227,26 @@ pub struct PeerRecord {
     pub worktree_path: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub branch: Option<String>,
+    /// What the peer says it does. Several peers may share one.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub role: Option<String>,
+    /// Unique nickname (see [`identity`]). Every record written by this build has one; a record
+    /// an older build wrote has none until the next write.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub callsign: Option<String>,
+    /// The job the peer says it is on: an opaque id, compared exactly.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub job_id: Option<String>,
+    /// Ids this peer was registered under before it was renamed, newest last. Mail, handoffs and
+    /// claims under one are still its own, and no other peer may take one.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub former_ids: Vec<String>,
     pub turn_state: String,
+    /// Why the session ended, in Claude Code's word for it (`clear`, `resume`, `logout`, ...), as
+    /// its `SessionEnd` hook said. Only beside an `exited` turn state, and only the hook writes it:
+    /// see [`outlives_its_session`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub end_reason: Option<String>,
     #[serde(default)]
     pub auto_wake: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -324,9 +369,112 @@ pub struct ReconciledPeer {
     pub liveness: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub liveness_reason: Option<String>,
+    /// What the process scan saw of the peer's session, when it saw it. Beside the record, which
+    /// stays as stored: without a hook only the agent itself updates that.
+    #[serde(skip)]
+    pub seen: Option<SeenSession>,
+}
+
+/// A session as the process scan found it.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct SeenSession {
+    /// The process (pid and start) Claude Code's own registry says the session runs in, when that
+    /// is not the one the record holds: `--resume` gives a session another process.
+    pub process: Option<(u32, Option<u64>)>,
+    /// The Waylode terminal its process runs in.
+    pub terminal_session_id: Option<String>,
+    /// What Claude Code's registry says the agent is doing, when it says so: `working`, `idle`,
+    /// `blocked` or `done`.
+    pub turn_state: Option<&'static str>,
+    /// The record says that its session ended, and its process runs on: `/clear` and `/resume` end
+    /// a Claude Code session and start another in the same process.
+    pub outlives_session: bool,
+    /// Claude Code's registry shows the recorded process running another session, and no process
+    /// running this one: nobody recorded that it ended.
+    pub leftover: bool,
+}
+
+impl ReconciledPeer {
+    /// The one process (pid and start) that is this peer's: the one its session is seen to run in,
+    /// else the one its record holds. Never both, or a process that left the session would still
+    /// pass as the peer beside the one that runs it now.
+    #[must_use]
+    pub fn process(&self) -> Option<(u32, Option<u64>)> {
+        self.seen
+            .as_ref()
+            .and_then(|seen| seen.process)
+            .or_else(|| self.record.pid.map(|pid| (pid, self.record.proc_start_ns)))
+    }
+
+    /// Whether the agent is there: its session is live, or its process went on to another one. Mail
+    /// is addressed by `liveness`, since nobody reads an ended session's; who holds a name or a
+    /// claim is asked here.
+    #[must_use]
+    pub fn is_running(&self) -> bool {
+        self.liveness == "live" || self.seen.as_ref().is_some_and(|seen| seen.outlives_session)
+    }
+
+    /// Whether the record is only left over from a session its process no longer runs
+    /// ([`SeenSession::leftover`]).
+    #[must_use]
+    pub fn is_leftover(&self) -> bool {
+        self.seen.as_ref().is_some_and(|seen| seen.leftover)
+    }
+
+    /// The terminal the agent runs in: where it is seen, else what its record says.
+    #[must_use]
+    pub fn terminal(&self) -> Option<&str> {
+        self.seen
+            .as_ref()
+            .and_then(|seen| seen.terminal_session_id.as_deref())
+            .or(self.record.terminal_session_id.as_deref())
+    }
+
+    /// What the agent is doing, in the words of Claude Code's registry when that says so
+    /// ([`SeenSession::turn_state`]), else what its record says. The registry is asked first: a
+    /// record says what a hook or a registration last wrote, and neither runs when a turn is
+    /// interrupted.
+    #[must_use]
+    pub fn turn_state(&self) -> &str {
+        match self.seen.as_ref().and_then(|seen| seen.turn_state) {
+            Some(state) => state,
+            None => &self.record.turn_state,
+        }
+    }
+
+    /// Whether the agent is known to be between turns. The registry is asked first, as in
+    /// [`ReconciledPeer::turn_state`].
+    #[must_use]
+    pub fn is_idle(&self) -> bool {
+        match self.seen.as_ref().and_then(|seen| seen.turn_state) {
+            Some(state) => state_is_idle(state),
+            None => self.record.turn_state == "idle",
+        }
+    }
+}
+
+/// Whether a turn state of Claude Code's registry ([`SeenSession::turn_state`]) is one between turns.
+fn state_is_idle(state: &str) -> bool {
+    matches!(state, "idle" | "done")
+}
+
+/// What an upsert does with a name that may not be used: one another peer answers to, a selector
+/// word, or text a reader cannot see in full.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum NamePolicy {
+    /// Leave the name out, log it, and record the rest. For writers nobody would answer: a hook
+    /// heartbeat, the app and managed runs, which must not lose a session over its label.
+    #[default]
+    Drop,
+    /// Refuse the whole update with a [`PeerWriteError`] that names the holder. For a caller that
+    /// chose the name and can choose another.
+    Refuse,
 }
 
 /// Parameters to upsert a peer in `peers.json`.
+///
+/// `None` keeps what the record holds. For `role`, `callsign`, `job_id` and the current task an
+/// empty string clears it; a cleared callsign goes back to the one derived from the peer id.
 #[derive(Debug, Clone, Default)]
 pub struct PeerUpsert {
     pub peer_id: Option<String>,
@@ -338,6 +486,9 @@ pub struct PeerUpsert {
     pub worktree_path: String,
     pub branch: Option<String>,
     pub role: Option<String>,
+    pub callsign: Option<String>,
+    pub job_id: Option<String>,
+    pub names: NamePolicy,
     pub turn_state: Option<String>,
     pub auto_wake: Option<bool>,
     pub pid: Option<u32>,
@@ -359,6 +510,9 @@ pub struct PeerRichUpsert {
     pub current_task_summary: Option<String>,
     pub workspace_paths: Option<Vec<String>>,
     pub artifact_dir: Option<String>,
+    /// [`PeerRecord::end_reason`], for the hook that reports an end. Goes with a `turn_state` of
+    /// `exited`; anything that is not a short word is left out.
+    pub end_reason: Option<String>,
 }
 
 /// Lifecycle state of a durable agent work handoff persisted in `lanes/handoffs.json`.
@@ -443,6 +597,8 @@ impl HandoffStatus {
 pub const CLOSED_BY_AGENT_RESULT: &str = "agent_result";
 pub const CLOSED_BY_PERSON: &str = "person";
 pub const CLOSED_BY_AGENT_TRANSITION: &str = "agent_transition";
+/// An offer nobody accepted before its `expires_at_ms`, closed as cancelled by the bus itself.
+pub const CLOSED_BY_TTL: &str = "ttl";
 
 /// What the result path's checks found about the closing head, as the record keeps it.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -489,12 +645,15 @@ pub struct AgentWorkHandoff {
     pub work_oid: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub task_id: Option<String>,
+    /// The job this work belongs to: the offer's own, else its task's ([`job_id_for_task`]).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub job_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub result_summary: Option<String>,
     /// How the handoff reached its terminal or blocked state: `agent_result` (a verified
     /// `waylode_agent_result` path), `person` (the desktop UI, which runs no authority or
-    /// ancestry check) or `agent_transition` (an agent's accept/decline/cancel/complete through
-    /// the transition path). Absent while the handoff is open and on records written before this
+    /// ancestry check), `agent_transition` (an agent's accept/decline/cancel/complete through
+    /// the transition path) or `ttl` (an offer that lapsed, cancelled by the bus). Absent while the handoff is open and on records written before this
     /// field existed.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub closed_by: Option<String>,
@@ -513,15 +672,81 @@ pub struct AgentWorkHandoff {
     pub updated_at_ms: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub expires_at_ms: Option<u64>,
+    /// Set on what a read returns, never stored: the offer's time has passed and the next write
+    /// closes it. A read does not change the file, so it says so instead.
+    #[serde(skip_deserializing, skip_serializing_if = "std::ops::Not::not")]
+    pub lapsed: bool,
     pub thread_key: String,
     pub seq: u64,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+impl AgentWorkHandoff {
+    /// Whether this is an offer nobody accepted in time. Only an offer lapses: work that was
+    /// accepted goes on until it ends.
+    fn has_lapsed(&self, now_ms: u64) -> bool {
+        self.status == HandoffStatus::Offered && self.expires_at_ms.is_some_and(|at| at <= now_ms)
+    }
+
+    /// When the claim an open handoff has on its slot runs out: its expiry, or one lifetime past
+    /// its last change if that is later (work in progress keeps changing).
+    fn slot_until_ms(&self) -> u64 {
+        self.expires_at_ms
+            .unwrap_or(0)
+            .max(self.updated_at_ms.saturating_add(HANDOFF_DEFAULT_TTL_MS))
+    }
+
+    /// The job the work belongs to: its own, else its task's for one recorded before handoffs
+    /// named a job.
+    pub(crate) fn job(&self) -> Option<String> {
+        self.job_id
+            .clone()
+            .or_else(|| self.task_id.as_deref().and_then(job_id_for_task))
+    }
+
+    /// This record as a read at `now_ms` returns it.
+    fn read_at(mut self, now_ms: u64) -> Self {
+        self.lapsed = self.has_lapsed(now_ms);
+        self
+    }
+}
+
+/// What is left of a record that gave way to a newer one. Without it the offer row, which may
+/// still be on the bus, would read as open again, and its id could be used a second time.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+struct DroppedHandoff {
+    handoff_id: String,
+    /// How it ended.
+    status: HandoffStatus,
+    /// Only the clock ended it: its addressee may still be on it, so its offer row stays.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    by_clock: bool,
+}
+
+impl DroppedHandoff {
+    fn thread(&self) -> String {
+        crate::engine::handoff::thread_key(&self.handoff_id)
+    }
+}
+
+/// Dropped handoffs remembered. Each had an offer row, and the bus holds no more rows than this, so
+/// past it at least one has no row left ([`HandoffsState::drop_record`]).
+const MAX_DROPPED_HANDOFFS: usize = MAX_BUS_MESSAGES;
+
+#[derive(Debug, Clone, Serialize)]
 struct HandoffsState {
-    #[serde(default = "default_bus_schema_version")]
     version: u32,
     handoffs: Vec<AgentWorkHandoff>,
+    /// The handoffs whose record made room, oldest first.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    dropped: Vec<DroppedHandoff>,
+    /// Records of another build this one cannot read (a status it does not know), kept as they
+    /// are and written back. One of them must not make every other handoff unreadable.
+    #[serde(skip)]
+    unread: Vec<serde_json::Value>,
+    /// Threads whose offer row was on the bus when a write read this file, and only filled when the
+    /// write could forget a dropped handoff: see [`load_handoffs_for_write`].
+    #[serde(skip)]
+    offers_on_bus: HashSet<String>,
 }
 
 impl Default for HandoffsState {
@@ -529,8 +754,114 @@ impl Default for HandoffsState {
         Self {
             version: AGENT_BUS_SCHEMA_VERSION,
             handoffs: Vec::new(),
+            dropped: Vec::new(),
+            unread: Vec::new(),
+            offers_on_bus: HashSet::new(),
         }
     }
+}
+
+/// The id of a handoff record this build could not read.
+fn unread_handoff_id(row: &serde_json::Value) -> Option<&str> {
+    row.get("handoff_id")
+        .and_then(serde_json::Value::as_str)
+        .filter(|id| !id.trim().is_empty())
+}
+
+impl<'de> Deserialize<'de> for HandoffsState {
+    /// Row by row: a row that names its handoff but does not parse is set aside in `unread`. A
+    /// row that names none is damage, and fails the file as it always did.
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        #[derive(Deserialize)]
+        struct Raw {
+            #[serde(default = "default_bus_schema_version")]
+            version: u32,
+            handoffs: Vec<serde_json::Value>,
+            #[serde(default)]
+            dropped: Vec<serde_json::Value>,
+        }
+        let raw = Raw::deserialize(deserializer)?;
+        let mut state = Self {
+            version: raw.version,
+            // One this build cannot read costs what it says, never the whole file.
+            dropped: raw
+                .dropped
+                .iter()
+                .filter_map(|row| DroppedHandoff::deserialize(row).ok())
+                .collect(),
+            ..Self::default()
+        };
+        for row in raw.handoffs {
+            match AgentWorkHandoff::deserialize(&row) {
+                Ok(handoff) => state.handoffs.push(handoff),
+                Err(_) if unread_handoff_id(&row).is_some() => state.unread.push(row),
+                Err(e) => return Err(serde::de::Error::custom(e)),
+            }
+        }
+        Ok(state)
+    }
+}
+
+impl HandoffsState {
+    /// Whether `id` was used, also by a handoff whose record is gone.
+    fn has_id(&self, id: &str) -> bool {
+        self.handoffs.iter().any(|h| h.handoff_id == id)
+            || self.has_unread(id)
+            || self.dropped.iter().any(|d| d.handoff_id == id)
+    }
+
+    /// Takes the ended record at `index` out to make room, and remembers its id and how it ended.
+    /// Past [`MAX_DROPPED_HANDOFFS`] the oldest is forgotten whose offer row is not on the bus: a
+    /// row without what is remembered here would read as an open offer again.
+    fn drop_record(&mut self, index: usize) -> AgentWorkHandoff {
+        let gone = self.handoffs.remove(index);
+        self.dropped.push(DroppedHandoff {
+            handoff_id: gone.handoff_id.clone(),
+            status: gone.status,
+            by_clock: gone.ended_by_clock(),
+        });
+        while self.dropped.len() > MAX_DROPPED_HANDOFFS {
+            let mut oldest = self.dropped.iter();
+            let forget = oldest.position(|d| !self.offers_on_bus.contains(&d.thread()));
+            self.dropped.remove(forget.unwrap_or(0));
+        }
+        gone
+    }
+
+    fn has_unread(&self, id: &str) -> bool {
+        self.unread
+            .iter()
+            .any(|row| unread_handoff_id(row) == Some(id))
+    }
+
+    /// Why the handoff `id` cannot be moved or shown: another build recorded it, or nobody did.
+    fn missing(&self, id: &str) -> CommandError {
+        CommandError::from(if self.has_unread(id) {
+            format!(
+                "handoff_unreadable: handoff '{id}' was recorded by a newer Waylode in a form this build cannot read; update Waylode"
+            )
+        } else {
+            format!("handoff '{id}' not found")
+        })
+    }
+}
+
+/// Reads the handoffs file for a write, under the bus lock. When the write could take what is
+/// remembered of dropped handoffs past its bound, the bus is read too, for the offers it still has.
+fn load_handoffs_for_write(lanes_dir: &Path) -> Result<HandoffsState, CommandError> {
+    let mut state: HandoffsState =
+        read_json_bounded(&lanes_dir.join(HANDOFFS_FILE), STATE_FILE_CAP)?;
+    if state.dropped.len() + state.handoffs.len() >= MAX_DROPPED_HANDOFFS {
+        // A bus that cannot be read is replaced by the next post, and its offers with it.
+        if let Ok(bus) = read_messages_readonly(&lanes_dir.join(MESSAGES_FILE)) {
+            let offers = bus.messages.into_iter();
+            state.offers_on_bus = offers
+                .filter(|m| m.kind == crate::engine::handoff::HANDOFF_KIND)
+                .filter_map(|m| m.thread_key)
+                .collect();
+        }
+    }
+    Ok(state)
 }
 
 /// Input parameters to offer a new structured work handoff.
@@ -559,8 +890,12 @@ pub struct WorkHandoffOffer {
     pub work_oid: Option<String>,
     pub repo_root: Option<String>,
     pub task_id: Option<String>,
+    /// The job the work belongs to. Left empty, it is taken from `task_id`.
+    pub job_id: Option<String>,
     pub transfer_claims: bool,
     pub expires_at_ms: Option<u64>,
+    /// What the offerer had changed, to go with the offer row.
+    pub change_brief: Option<ChangeBrief>,
 }
 
 /// Request payload for atomic non-nested file/symbol claim transfer between two peers.
@@ -605,6 +940,10 @@ pub struct PeerDeliveryReceipt {
     pub delivery_outcome: String,
     #[serde(default)]
     pub mailbox_deposited: bool,
+    /// Every session whose mailbox was given a copy. The recipient's record names only the session
+    /// it has now, and a copy left in an earlier one is still there to be taken back.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub mailbox_sessions: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub delivered_at_ms: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -637,7 +976,32 @@ pub struct InboxThreadFilter {
     pub status: Option<String>,
     pub kind: Option<String>,
     pub peer: Option<String>,
+    /// Only threads with a message on this job.
+    pub job_id: Option<String>,
+    pub thread_key: Option<String>,
+    /// Only threads with a message somebody else wrote that this reader has not read. Blank is
+    /// any reader: a message nobody has read.
+    pub unread_by: Option<String>,
     pub limit: Option<usize>,
+}
+
+/// What [`list_inbox_threads_reporting`] found.
+#[derive(Debug, Clone, Default)]
+pub struct InboxThreadListing {
+    pub threads: Vec<AgentInboxThread>,
+    /// How many threads matched before `limit` cut the list.
+    pub total: usize,
+    /// Why the handoff records could not be read. The threads of handoffs are then given the
+    /// standing their last row has, which may not be where the handoff stands.
+    pub handoffs_error: Option<String>,
+}
+
+/// Filter options for [`list_work_handoffs_filtered`].
+#[derive(Debug, Clone, Default)]
+pub struct WorkHandoffFilter {
+    pub peer: Option<String>,
+    pub status: Option<HandoffStatus>,
+    pub job_id: Option<String>,
 }
 
 /// Fail-closed peer target resolution error.
@@ -655,7 +1019,24 @@ pub enum PeerResolutionError {
         target: String,
         provider: String,
     },
-    /// A `provider:<name>` selector that matches more live peers than one fan-out may reach.
+    /// A `role:<name>` selector with no live peer in that role besides the sender.
+    NoLiveRolePeers {
+        target: String,
+        role: String,
+    },
+    /// A `job:<id>` selector with no live peer on that job besides the sender.
+    NoLiveJobPeers {
+        target: String,
+        job_id: String,
+    },
+    /// The target is a peer this repository knows, and nothing can be handed to it: it has
+    /// exited, or whether it runs could not be judged. Never answered with another peer that
+    /// happens to have the same role or branch.
+    Unreachable {
+        target: String,
+        peer: Box<ReconciledPeer>,
+    },
+    /// A group selector that matches more live peers than one fan-out may reach.
     TooManyTargets {
         target: String,
         matched: usize,
@@ -687,10 +1068,25 @@ impl PeerResolutionError {
                 ))
             }
             Self::NotFound { target } => CommandError::from(format!(
-                "peer_not_found: no live or resumable peer matched '{target}'"
+                "peer_not_found: no live or resumable peer of this clone matched '{target}'; an agent of another clone or host is written to as <callsign>@<host>, once a packet from it was imported"
             )),
             Self::NoLiveProviderPeers { target, provider } => CommandError::from(format!(
                 "no_live_provider_peers: '{target}' matched no live '{provider}' peer other than the sender; nothing was sent"
+            )),
+            Self::NoLiveRolePeers { target, role } => CommandError::from(format!(
+                "no_live_role_peers: '{target}' matched no live peer with role '{role}' other than the sender; nothing was sent"
+            )),
+            Self::NoLiveJobPeers { target, job_id } => CommandError::from(format!(
+                "no_live_job_peers: '{target}' matched no live peer on job '{job_id}' other than the sender; nothing was sent"
+            )),
+            Self::Unreachable { target, peer } => CommandError::from(format!(
+                "peer_unreachable: '{target}' is peer {}, which is {}{}; nothing was sent",
+                peer.record.peer_id,
+                peer.liveness,
+                peer.liveness_reason
+                    .as_deref()
+                    .map(|why| format!(" ({why})"))
+                    .unwrap_or_default()
             )),
             Self::TooManyTargets {
                 target,
@@ -724,6 +1120,26 @@ pub struct AgentBusMessage {
     pub hop: Option<u32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max_hops: Option<u32>,
+    /// The job the message is about, as its sender gave it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub job_id: Option<String>,
+    /// The role and callsign the sender had when it wrote this. `from_agent` is who it is; these
+    /// are what it calls itself.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub from_role: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub from_callsign: Option<String>,
+    /// What the sender had changed, when it asked for that to go with the message.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub change_brief: Option<ChangeBrief>,
+    /// Set when the message came in a packet from another host: where from, and what it was there.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub remote: Option<remote::RemoteOrigin>,
+    /// The seqs of the asks this row ended on its thread, settled when it was stored: roles change
+    /// afterwards, and who withdrew is not on the row. Read by [`asks::open_asks`]. A row that ends
+    /// asks and lacks this is an earlier build's, and ended every ask open on its thread.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub closes: Option<Vec<u64>>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -1170,6 +1586,55 @@ pub(crate) fn now_epoch_ms() -> u64 {
 const BUS_LOCK_FILE: &str = ".bus.lock";
 const BUS_LOCK_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
 
+thread_local! {
+    /// Set by [`waiting_for_bus_until`].
+    static BUS_WAIT_UNTIL: std::cell::Cell<Option<Instant>> = const { std::cell::Cell::new(None) };
+}
+
+/// Runs `f`, in which no call on this thread waits for the bus lock past `until`: for a reader
+/// that has to answer in time. The lock is still taken where it is free, and one that is not in
+/// time is the error it always was.
+pub(crate) fn waiting_for_bus_until<T>(until: Instant, f: impl FnOnce() -> T) -> T {
+    struct Restore(Option<Instant>);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            BUS_WAIT_UNTIL.set(self.0);
+        }
+    }
+    let _restore = Restore(BUS_WAIT_UNTIL.replace(Some(until)));
+    f()
+}
+
+/// How long to wait for the bus lock now.
+fn bus_lock_wait() -> Duration {
+    BUS_WAIT_UNTIL.get().map_or(BUS_LOCK_TIMEOUT, |until| {
+        until
+            .saturating_duration_since(Instant::now())
+            .min(BUS_LOCK_TIMEOUT)
+    })
+}
+
+/// The part of the bus lock that holds off the other threads of this process. It is waited for
+/// without a limit, except within [`waiting_for_bus_until`].
+fn lock_in_process(lock: &Mutex<()>) -> Result<MutexGuard<'_, ()>, CommandError> {
+    if BUS_WAIT_UNTIL.get().is_none() {
+        return Ok(lock.lock().unwrap_or_else(PoisonError::into_inner));
+    }
+    loop {
+        match lock.try_lock() {
+            Ok(held) => return Ok(held),
+            Err(TryLockError::Poisoned(poisoned)) => return Ok(poisoned.into_inner()),
+            Err(TryLockError::WouldBlock) => {}
+        }
+        if bus_lock_wait().is_zero() {
+            return Err(CommandError::from(
+                "timed out waiting for the coordination bus, which this process is using",
+            ));
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
+}
+
 fn bus_lock_for(common_dir: &Path) -> Arc<Mutex<()>> {
     static LOCKS: OnceLock<Mutex<HashMap<PathBuf, Arc<Mutex<()>>>>> = OnceLock::new();
     let map_mutex = LOCKS.get_or_init(|| Mutex::new(HashMap::new()));
@@ -1416,7 +1881,7 @@ fn acquire_bus_file_lock(
             )))
         }
     };
-    lock_exclusive_within(file, &lock_path, BUS_LOCK_TIMEOUT, "coordination bus").map(Some)
+    lock_exclusive_within(file, &lock_path, bus_lock_wait(), "coordination bus").map(Some)
 }
 
 /// Takes an exclusive lock on the already-open `file`, retrying with backoff
@@ -1447,8 +1912,8 @@ fn lock_exclusive_within(
         }
         if std::time::Instant::now() >= deadline {
             return Err(CommandError::from(format!(
-                "timed out after {}s waiting for {what} lock {}",
-                timeout.as_secs(),
+                "timed out after {:.1}s waiting for {what} lock {}",
+                timeout.as_secs_f64(),
                 lock_path.display()
             )));
         }
@@ -1619,7 +2084,7 @@ fn with_bus_lock<T>(
     f: impl FnOnce() -> Result<T, CommandError>,
 ) -> Result<T, CommandError> {
     let lock = bus_lock_for(lanes_dir);
-    let _in_proc = lock.lock().unwrap_or_else(PoisonError::into_inner);
+    let _in_proc = lock_in_process(&lock)?;
     let _cross_proc = acquire_bus_file_lock(lanes_dir, create_dir)?;
     if create_dir {
         sweep_stale_lane_temps(lanes_dir);
@@ -1989,18 +2454,17 @@ fn find_peer_for_selector<'a>(peers: &'a [PeerRecord], selector: &str) -> Option
         return None;
     }
     let clean_uuid = uuid_suffix_if_canonical(clean);
-    peers.iter().find(|p| {
-        p.peer_id == clean
-            || p.provider_session_id
-                .as_deref()
-                .is_some_and(|s| s.eq_ignore_ascii_case(clean))
-            || (clean_uuid.is_some()
-                && p.provider_session_id
-                    .as_deref()
-                    .map(|s| s.to_ascii_lowercase())
-                    == clean_uuid)
-            || p.run_id.as_deref() == Some(clean)
-            || p.terminal_session_id.as_deref() == Some(clean)
+    // The id a peer has now is asked first, so a record that only used to have it, or that
+    // names it as its terminal, cannot stand in for the one it belongs to.
+    peers.iter().find(|p| p.peer_id == clean).or_else(|| {
+        peers.iter().find(|p| {
+            answers_to_id(p, clean)
+                || (clean_uuid.is_some()
+                    && p.provider_session_id
+                        .as_deref()
+                        .map(|s| s.to_ascii_lowercase())
+                        == clean_uuid)
+        })
     })
 }
 
@@ -2013,20 +2477,98 @@ struct LaneOwnerFromPeer {
     session_id: Option<String>,
 }
 
+/// Whether an end reason is one after which Claude Code starts another session in the same process.
+fn goes_on_after(reason: &str) -> bool {
+    matches!(reason, "clear" | "resume")
+}
+
+/// Whether the process `peer` records is seen in `peers` to hold more than one Claude Code session:
+/// two are there at once, or it went on after one ended for good. One that starts its sessions as
+/// direct children is recorded for all of them (see `ancestor_agent_identity`). The records alone
+/// cannot tell that from a session whose end no hook could write.
+fn process_holds_several_sessions(peers: &[PeerRecord], peer: &PeerRecord) -> bool {
+    let beside = || {
+        peers.iter().filter(|p| {
+            canonical_provider(&p.provider) == "claude"
+                && p.pid == peer.pid
+                && p.proc_start_ns == peer.proc_start_ns
+        })
+    };
+    let running: BTreeSet<&str> = beside()
+        .filter(|p| p.turn_state != "exited")
+        .filter_map(|p| p.provider_session_id.as_deref())
+        .collect();
+    running.len() > 1
+        || beside().any(|p| {
+            p.end_reason
+                .as_deref()
+                .is_some_and(|why| !goes_on_after(why))
+        })
+}
+
+/// Whether the process of a Claude Code peer whose session has ended is known to run on as the same
+/// agent: `/clear` and `/resume` end the session and start another there. After any other end, or
+/// one nobody gave a reason for, the agent is gone, whatever its process does. So it is where the
+/// process holds several sessions, as those of the other hosts do: which of them replaced this one
+/// cannot be told. One that holds several and shows a single one passes for that one. `runs_one` is
+/// whether Claude Code's registry shows that process itself running a session: then only that one
+/// runs there, whatever the other records say.
+fn outlives_its_session(
+    peers: &[PeerRecord],
+    peer: &PeerRecord,
+    runs_one: bool,
+    alive_probe: &dyn Fn(u32, u128) -> crate::workbench::process_birth::Liveness,
+) -> bool {
+    use crate::workbench::process_birth::{recorded_liveness, Liveness};
+    peer.turn_state == "exited"
+        && peer.end_reason.as_deref().is_some_and(goes_on_after)
+        && canonical_provider(&peer.provider) == "claude"
+        && (runs_one || !process_holds_several_sessions(peers, peer))
+        && peer
+            .pid
+            .zip(peer.proc_start_ns)
+            .is_some_and(|(pid, start_ns)| {
+                matches!(
+                    recorded_liveness(pid, start_ns, peer.proc_identity.as_deref(), alive_probe),
+                    Liveness::Alive
+                )
+            })
+}
+
+/// Whether a peer is over: it said so, or its recorded process is gone. Asked under the bus lock,
+/// where no scan may run, so an ended session is judged by the records alone.
+fn peer_has_ended(peers: &[PeerRecord], peer: &PeerRecord) -> bool {
+    use crate::workbench::process_birth::{recorded_liveness, running_since, Liveness};
+    if peer.turn_state == "exited" {
+        return !outlives_its_session(peers, peer, false, &running_since);
+    }
+    peer.pid.is_some_and(|pid| match peer.proc_start_ns {
+        Some(start_ns) => matches!(
+            recorded_liveness(pid, start_ns, peer.proc_identity.as_deref(), &running_since),
+            Liveness::Gone
+        ),
+        None => is_pid_dead(pid),
+    })
+}
+
+/// The owner of new claims for `agent_id`. A name whose last holder has ended is as free as one
+/// nobody registered: bound to that process, the claims would end before the next one starts.
 fn resolve_lane_owner_from_peers(peers: &[PeerRecord], agent_id: &str) -> LaneOwnerFromPeer {
-    if let Some(peer) = find_peer_for_selector(peers, agent_id) {
-        return LaneOwnerFromPeer {
+    let nobody = |session_id| LaneOwnerFromPeer {
+        pid: None,
+        start_ns: None,
+        identity: None,
+        session_id,
+    };
+    match find_peer_for_selector(peers, agent_id) {
+        Some(peer) if peer_has_ended(peers, peer) => nobody(None),
+        Some(peer) => LaneOwnerFromPeer {
             pid: peer.pid,
             start_ns: peer.proc_start_ns,
             identity: peer.proc_identity.clone(),
             session_id: peer.provider_session_id.clone(),
-        };
-    }
-    LaneOwnerFromPeer {
-        pid: None,
-        start_ns: None,
-        identity: None,
-        session_id: uuid_suffix_if_canonical(agent_id),
+        },
+        None => nobody(uuid_suffix_if_canonical(agent_id)),
     }
 }
 
@@ -2252,6 +2794,8 @@ fn register_or_update_lane_with_owner_and_file_symbols(
             owner_proc_start_ns: bound_start,
             owner_proc_identity: bound_identity,
             session_id: bound_sid,
+            handed_over_files: Vec::new(),
+            handed_over_symbols: Vec::new(),
         };
 
         if let Some(existing) = state.lanes.iter_mut().find(|l| l.agent_id == agent) {
@@ -2272,8 +2816,7 @@ fn register_or_update_lane_with_owner_and_file_symbols(
             .filter(|c| c.agent_a == agent || c.agent_b == agent)
             .collect();
 
-        let bytes = serde_json::to_vec_pretty(&state)
-            .map_err(|e| CommandError::from(format!("cannot serialize claims: {e}")))?;
+        let bytes = extras::encode(&claims_path, STATE_FILE_CAP, &state, None)?;
         write_durable_atomic_0600(&claims_path, &bytes).map_err(|e| {
             CommandError::from(format!("cannot write {}: {e}", claims_path.display()))
         })?;
@@ -2317,8 +2860,17 @@ pub fn release_lane(repo_path: &str, agent_id: &str) -> Result<bool, CommandErro
         let mut state: ClaimsState = read_json_bounded(&claims_path, 4 * 1024 * 1024)?;
         let peers_state: PeersState =
             read_json_bounded(&lanes_dir.join(PEERS_FILE), 4 * 1024 * 1024)?;
+        // A claim made before the peer was renamed is still the peer's to release.
+        let former: Vec<String> = peers_state
+            .peers
+            .iter()
+            .find(|p| p.peer_id == agent)
+            .map(|p| p.former_ids.clone())
+            .unwrap_or_default();
         let before = state.lanes.len();
-        state.lanes.retain(|l| l.agent_id != agent);
+        state
+            .lanes
+            .retain(|l| l.agent_id != agent && !former.contains(&l.agent_id));
         let removed_target = state.lanes.len() != before;
         let after_target = state.lanes.len();
         state.lanes = filter_live_lanes_with_peers(
@@ -2329,8 +2881,7 @@ pub fn release_lane(repo_path: &str, agent_id: &str) -> Result<bool, CommandErro
         );
         let compacted = state.lanes.len() != after_target;
         if removed_target || compacted {
-            let bytes = serde_json::to_vec_pretty(&state)
-                .map_err(|e| CommandError::from(format!("cannot serialize claims: {e}")))?;
+            let bytes = extras::encode(&claims_path, STATE_FILE_CAP, &state, None)?;
             write_durable_atomic_0600(&claims_path, &bytes).map_err(|e| {
                 CommandError::from(format!("cannot write {}: {e}", claims_path.display()))
             })?;
@@ -2400,8 +2951,7 @@ pub(crate) fn release_lanes_matching(
         );
         let compacted = state.lanes.len() != after_match;
         if removed > 0 || compacted {
-            let bytes = serde_json::to_vec_pretty(&state)
-                .map_err(|e| CommandError::from(format!("cannot serialize claims: {e}")))?;
+            let bytes = extras::encode(&claims_path, STATE_FILE_CAP, &state, None)?;
             write_durable_atomic_0600(&claims_path, &bytes).map_err(|e| {
                 CommandError::from(format!("cannot write {}: {e}", claims_path.display()))
             })?;
@@ -2457,7 +3007,7 @@ impl HeldLanes<'_> {
         claims.and(peers).and(handoffs)
     }
 
-    fn rewrite<S: for<'de> Deserialize<'de> + Serialize + Default>(
+    fn rewrite<S: for<'de> Deserialize<'de> + extras::BusState + Default>(
         &self,
         file: &str,
         change: impl FnOnce(&mut S) -> bool,
@@ -2470,8 +3020,7 @@ impl HeldLanes<'_> {
         if !change(&mut state) {
             return Ok(());
         }
-        let bytes = serde_json::to_vec_pretty(&state)
-            .map_err(|e| CommandError::from(format!("cannot serialize {file}: {e}")))?;
+        let bytes = extras::encode(&path, STATE_FILE_CAP, &state, None)?;
         write_durable_atomic_0600(&path, &bytes)
             .map_err(|e| CommandError::from(format!("cannot write {}: {e}", path.display())))
     }
@@ -2506,8 +3055,7 @@ pub fn expire_dead_owner_lanes(repo_path: &str) -> Result<Vec<String>, CommandEr
                 version: AGENT_BUS_SCHEMA_VERSION,
                 lanes: filtered,
             };
-            let bytes = serde_json::to_vec_pretty(&next_state)
-                .map_err(|e| CommandError::from(format!("cannot serialize claims: {e}")))?;
+            let bytes = extras::encode(&claims_path, STATE_FILE_CAP, &next_state, None)?;
             write_durable_atomic_0600(&claims_path, &bytes).map_err(|e| {
                 CommandError::from(format!("cannot write {}: {e}", claims_path.display()))
             })?;
@@ -2703,7 +3251,7 @@ fn lane_matches_peer(
         return true;
     }
     if let Some(rec) = peer_record {
-        if lane.agent_id == rec.peer_id {
+        if lane.agent_id == rec.peer_id || rec.former_ids.contains(&lane.agent_id) {
             return true;
         }
         if let (Some(lsid), Some(psid)) = (&lane.session_id, &rec.provider_session_id) {
@@ -2715,9 +3263,27 @@ fn lane_matches_peer(
     false
 }
 
-/// Step 1 of atomic claim transfer, executed strictly inside `.bus.lock`.
+/// A claim transfer that was checked and not written yet.
+struct PlannedClaimTransfer {
+    claims_path: PathBuf,
+    bytes: Vec<u8>,
+    outcome: BusClaimTransferOutcome,
+}
+
+impl PlannedClaimTransfer {
+    /// Moves the claims, inside the same `.bus.lock` the transfer was planned in.
+    fn write(self) -> Result<BusClaimTransferOutcome, CommandError> {
+        write_durable_atomic_0600(&self.claims_path, &self.bytes).map_err(|e| {
+            CommandError::from(format!("cannot write {}: {e}", self.claims_path.display()))
+        })?;
+        Ok(self.outcome)
+    }
+}
+
+/// Step 1 of atomic claim transfer, executed strictly inside `.bus.lock`. Whatever can refuse it
+/// has done so when this returns, and nothing is written before [`PlannedClaimTransfer::write`].
 #[allow(clippy::too_many_arguments)]
-fn transfer_lanes_claims_locked(
+fn plan_lanes_claims_transfer_locked(
     lanes_dir: &Path,
     repo_path: &str,
     from_peer: &str,
@@ -2726,7 +3292,7 @@ fn transfer_lanes_claims_locked(
     symbols_clean: &[String],
     worktree_path: Option<&str>,
     now: u64,
-) -> Result<BusClaimTransferOutcome, CommandError> {
+) -> Result<PlannedClaimTransfer, CommandError> {
     let claims_path = lanes_dir.join(CLAIMS_FILE);
     let mut state: ClaimsState = read_json_bounded(&claims_path, 4 * 1024 * 1024)?;
     let peers_state: PeersState = read_json_bounded(&lanes_dir.join(PEERS_FILE), 4 * 1024 * 1024)?;
@@ -2740,10 +3306,20 @@ fn transfer_lanes_claims_locked(
     let from_record = find_peer_for_selector(&peers_state.peers, from_peer);
     let to_record = find_peer_for_selector(&peers_state.peers, to_peer);
 
-    let from_idx = state
-        .lanes
-        .iter()
-        .position(|l| lane_matches_peer(l, from_peer, from_record));
+    // A lane can match by its session alone, and an id that is no UUID may be a session of another
+    // provider too: a lane under the id of such a peer is that peer's.
+    let is_anothers = |lane: &AgentLaneClaim, record: Option<&PeerRecord>| {
+        record.is_some_and(|own| {
+            peers_state.peers.iter().any(|p| {
+                p.peer_id == lane.agent_id
+                    && p.peer_id != own.peer_id
+                    && !own
+                        .provider_session_id
+                        .as_deref()
+                        .is_some_and(|sid| is_session_of(p, &own.provider, sid))
+            })
+        })
+    };
 
     let mut from_holders = vec![from_peer.to_string(), format!("lane:{from_peer}")];
     if let Some(sid) = uuid_suffix_if_canonical(from_peer) {
@@ -2752,6 +3328,10 @@ fn transfer_lanes_claims_locked(
     if let Some(rec) = from_record {
         from_holders.push(rec.peer_id.clone());
         from_holders.push(format!("lane:{}", rec.peer_id));
+        for former in &rec.former_ids {
+            from_holders.push(former.clone());
+            from_holders.push(format!("lane:{former}"));
+        }
         if let Some(ref sid) = rec.provider_session_id {
             from_holders.push(sid.clone());
         }
@@ -2764,8 +3344,12 @@ fn transfer_lanes_claims_locked(
         .map(|r| r.worktree_path.trim().to_string())
         .filter(|s| !s.is_empty());
 
-    let from_lane_remaining = if let Some(idx) = from_idx {
-        let mut lane = state.lanes[idx].clone();
+    // A renamed peer can have a lane under each of its ids, and any of them may hold the items.
+    let mut remaining: Vec<AgentLaneClaim> = Vec::new();
+    state.lanes.retain_mut(|lane| {
+        if !lane_matches_peer(lane, from_peer, from_record) || is_anothers(lane, from_record) {
+            return true;
+        }
         from_holders.push(lane.agent_id.clone());
         from_holders.push(format!("lane:{}", lane.agent_id));
         if let Some(ref sid) = lane.session_id {
@@ -2785,25 +3369,31 @@ fn transfer_lanes_claims_locked(
             .retain(|f| !file_set.contains(f.as_str()));
         lane.claimed_symbols
             .retain(|s| !sym_set.contains(s.as_str()));
+        lane.handed_over_files
+            .retain(|f| !file_set.contains(f.as_str()));
+        lane.handed_over_symbols
+            .retain(|s| !sym_set.contains(s.as_str()));
         lane.updated_at_ms = now;
-        if lane.claimed_files.is_empty()
+        let keeps = !(lane.claimed_files.is_empty()
             && lane.claimed_symbols.is_empty()
-            && lane.sparse_cone.is_empty()
-        {
-            state.lanes.remove(idx);
-            None
-        } else {
-            state.lanes[idx] = lane.clone();
-            Some(lane)
+            && lane.sparse_cone.is_empty());
+        if keeps {
+            remaining.push(lane.clone());
         }
-    } else {
-        None
-    };
+        keeps
+    });
+    // The answer has room for one: the lane under the id the peer has now, when that is left.
+    let from_id = from_record.map_or(from_peer, |r| r.peer_id.as_str());
+    let from_lane_remaining = remaining
+        .iter()
+        .find(|l| l.agent_id == from_id)
+        .or_else(|| remaining.first())
+        .cloned();
 
     let to_idx = state
         .lanes
         .iter()
-        .position(|l| lane_matches_peer(l, to_peer, to_record));
+        .position(|l| lane_matches_peer(l, to_peer, to_record) && !is_anothers(l, to_record));
     let existing_to_wt = to_idx
         .and_then(|i| state.lanes[i].worktree_path.clone())
         .filter(|s| !s.trim().is_empty());
@@ -2853,6 +3443,14 @@ fn transfer_lanes_claims_locked(
         }
         lane.claimed_files = merged_files.into_iter().collect();
         lane.claimed_symbols = merged_syms.into_iter().collect();
+        for (handed, given) in [
+            (&mut lane.handed_over_files, files_clean),
+            (&mut lane.handed_over_symbols, symbols_clean),
+        ] {
+            handed.extend(given.iter().cloned());
+            handed.sort();
+            handed.dedup();
+        }
         if worktree_path.is_some_and(|w| !w.trim().is_empty()) || lane.worktree_path.is_none() {
             lane.worktree_path = Some(to_wt.clone());
         }
@@ -2888,24 +3486,26 @@ fn transfer_lanes_claims_locked(
             owner_proc_start_ns: to_start,
             owner_proc_identity: to_identity,
             session_id: to_sid.clone(),
+            handed_over_files: files_clean.to_vec(),
+            handed_over_symbols: symbols_clean.to_vec(),
         };
         state.lanes.push(lane.clone());
         lane
     };
 
     state.lanes.sort_by(|a, b| a.agent_id.cmp(&b.agent_id));
-    let bytes = serde_json::to_vec_pretty(&state)
-        .map_err(|e| CommandError::from(format!("cannot serialize claims: {e}")))?;
-    write_durable_atomic_0600(&claims_path, &bytes)
-        .map_err(|e| CommandError::from(format!("cannot write {}: {e}", claims_path.display())))?;
-
-    Ok(BusClaimTransferOutcome {
-        from_worktree: from_wt,
-        to_worktree: to_wt,
-        from_holders,
-        to_session_id: to_sid,
-        from_lane_remaining,
-        to_lane,
+    let bytes = extras::encode(&claims_path, STATE_FILE_CAP, &state, None)?;
+    Ok(PlannedClaimTransfer {
+        claims_path,
+        bytes,
+        outcome: BusClaimTransferOutcome {
+            from_worktree: from_wt,
+            to_worktree: to_wt,
+            from_holders,
+            to_session_id: to_sid,
+            from_lane_remaining,
+            to_lane,
+        },
     })
 }
 
@@ -2960,12 +3560,14 @@ fn check_dirty_files_in_worktree(worktree_path: &str, files: &[String]) -> Vec<S
     parse_porcelain_z_dirty_matches(&text, files)
 }
 
+/// The part of a claim transfer that runs after the lanes are written: which of the files hold
+/// uncommitted changes, and how many entries of the file-claims log moved.
 fn finish_claim_transfer_unlocked(
     repo: &Path,
     bus_outcome: BusClaimTransferOutcome,
     files_clean: &[String],
     now: u64,
-) -> Result<(Vec<String>, usize), CommandError> {
+) -> (Vec<String>, Result<usize, CommandError>) {
     let dirty_files_warning = match bus_outcome.from_worktree.as_deref() {
         Some(from_wt)
             if !files_clean.is_empty()
@@ -2977,7 +3579,7 @@ fn finish_claim_transfer_unlocked(
         _ => Vec::new(),
     };
     let file_claims_updated = if files_clean.is_empty() {
-        0
+        Ok(0)
     } else {
         crate::insights::claims::transfer_file_claims_with_holders(
             repo,
@@ -2988,9 +3590,9 @@ fn finish_claim_transfer_unlocked(
             files_clean,
             now,
         )
-        .map_err(CommandError::from)?
+        .map_err(CommandError::from)
     };
-    Ok((dirty_files_warning, file_claims_updated))
+    (dirty_files_warning, file_claims_updated)
 }
 
 /// Atomically transfers `files` and `symbols` from `from_peer` to `to_peer` following
@@ -3029,7 +3631,7 @@ pub fn transfer_claims_atomic(
     let now = now_epoch_ms();
     // Step 1: acquire `.bus.lock`, update `lanes/claims.json`, and release `.bus.lock`.
     let bus_outcome = with_bus_lock(&lanes_dir, true, || {
-        transfer_lanes_claims_locked(
+        plan_lanes_claims_transfer_locked(
             &lanes_dir,
             repo_path,
             &from_clean,
@@ -3038,7 +3640,8 @@ pub fn transfer_claims_atomic(
             &symbols_clean,
             worktree_path,
             now,
-        )
+        )?
+        .write()
     })?;
 
     // Steps 2 & 3 (strictly outside `.bus.lock`): dirty-file check + `file-claims.jsonl`.
@@ -3047,7 +3650,8 @@ pub fn transfer_claims_atomic(
     let from_remaining_out = bus_outcome.from_lane_remaining.clone();
     let to_lane_out = bus_outcome.to_lane.clone();
     let (dirty_files_warning, file_claims_updated) =
-        finish_claim_transfer_unlocked(&repo, bus_outcome, &files_clean, now)?;
+        finish_claim_transfer_unlocked(&repo, bus_outcome, &files_clean, now);
+    let file_claims_updated = file_claims_updated?;
 
     Ok(ClaimTransferResult {
         ok: true,
@@ -3101,7 +3705,8 @@ pub const STEWARD_MESSAGE_KIND: &str = "system-advisory";
 /// Only the app's own Tauri commands (a person using the UI) pass [`MessageOrigin::Person`],
 /// and only the app's in-process steward (`harness::steward`) passes
 /// [`MessageOrigin::SystemSteward`]. Every MCP tool, CLI and hook passes
-/// [`MessageOrigin::Agent`].
+/// [`MessageOrigin::Agent`], and only [`remote::import_packet`] passes
+/// [`MessageOrigin::RemoteAgent`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum MessageOrigin {
     /// A person acting in the GitPulse UI. Hop 0, and exempt from the hop limit.
@@ -3112,6 +3717,9 @@ pub enum MessageOrigin {
     SystemSteward,
     /// An agent, whatever name it gives itself. Hop at least 1, and the hop limit applies.
     Agent,
+    /// An agent of another host, whose message came in a packet. An agent in every respect, and
+    /// the only origin permitted to post under [`remote::REMOTE_PREFIX`].
+    RemoteAgent,
 }
 
 impl MessageOrigin {
@@ -3121,7 +3729,7 @@ impl MessageOrigin {
     pub fn effective_hop(self, requested: u32) -> u32 {
         match self {
             Self::Person | Self::SystemSteward => 0,
-            Self::Agent => requested.max(1),
+            Self::Agent | Self::RemoteAgent => requested.max(1),
         }
     }
 }
@@ -3142,7 +3750,11 @@ fn is_reserved_steward_name(name: &str) -> bool {
     let head = lower.split(':').next().unwrap_or(lower.as_str());
     matches!(
         head,
-        "manvi-steward" | "system-steward" | "manvi-system-steward" | "gitpulse-steward"
+        "manvi-steward"
+            | "system-steward"
+            | "manvi-system-steward"
+            | "gitpulse-steward"
+            | "waylode-steward"
     )
 }
 
@@ -3157,11 +3769,20 @@ pub const DELIVERY_NOTICE_SENDER: &str = "gitpulse:delivery";
 /// hop and ceiling are derived, so a notice can never reset or lower what an agent has climbed.
 pub const DELIVERY_NOTICE_KIND: &str = "delivery_expired";
 
-/// Only the exact name is reserved, not `gitpulse:<x>`, because peer ids may use that form; the
-/// one exception is [`DELIVERY_NOTICE_SENDER`].
+/// The names the app itself sends under, in its present name and its former one: a recipient
+/// reads both as the app, whichever a notice carries. Only the exact name is reserved, not
+/// `waylode:<x>`, because peer ids may use that form; the exceptions are the delivery notice
+/// senders.
 fn is_reserved_gitpulse_name(name: &str) -> bool {
-    name.trim().eq_ignore_ascii_case(GITPULSE_SENDER_NAME)
-        || name.trim().eq_ignore_ascii_case(DELIVERY_NOTICE_SENDER)
+    let name = name.trim();
+    [
+        GITPULSE_SENDER_NAME,
+        DELIVERY_NOTICE_SENDER,
+        "waylode",
+        "waylode:delivery",
+    ]
+    .iter()
+    .any(|reserved| name.eq_ignore_ascii_case(reserved))
 }
 
 /// Message kinds reserved for [`MessageOrigin::SystemSteward`].
@@ -3179,8 +3800,15 @@ fn is_reserved_steward_thread_key(thread_key: &str) -> bool {
 
 /// Refuses a sender name reserved for a person or GitPulse's Manvi system steward.
 /// Every agent entry point calls this before it acts on the name, and
-/// [`post_peer_message`] calls it again for the posts it owns.
+/// [`post_peer_message`] calls it again for the posts it owns. A name with a hidden or control
+/// character is refused first: the reader is shown the name without it, which may be one of
+/// these or another agent's.
 pub fn require_agent_sender(from_agent: &str) -> Result<(), CommandError> {
+    if identity::has_unseen_character(from_agent) {
+        return Err(CommandError::from(
+            "from_agent must not contain hidden or control characters",
+        ));
+    }
     if is_reserved_person_name(from_agent) {
         return Err(CommandError::from(
             "from_agent is a name reserved for the person using GitPulse; an agent must send as its own peer id",
@@ -3196,6 +3824,15 @@ pub fn require_agent_sender(from_agent: &str) -> Result<(), CommandError> {
             "from_agent is reserved for GitPulse itself; an agent must send as its own peer id",
         ));
     }
+    if from_agent
+        .trim()
+        .to_ascii_lowercase()
+        .starts_with(remote::REMOTE_PREFIX)
+    {
+        return Err(CommandError::from(
+            "from_agent starts with 'remote:', which names an agent of another host; an agent must send as its own peer id",
+        ));
+    }
     Ok(())
 }
 
@@ -3203,6 +3840,11 @@ pub fn require_agent_sender(from_agent: &str) -> Result<(), CommandError> {
 /// sender, so the person's names stay usable; only the steward's are refused,
 /// so no peer can present itself as the host governor.
 pub fn require_role_not_steward(role: &str) -> Result<(), CommandError> {
+    if identity::has_unseen_character(role) {
+        return Err(CommandError::from(
+            "role must not contain hidden or control characters",
+        ));
+    }
     if is_reserved_steward_name(role) {
         return Err(CommandError::from(
             "role is reserved for GitPulse's Manvi system steward",
@@ -3212,6 +3854,10 @@ pub fn require_role_not_steward(role: &str) -> Result<(), CommandError> {
 }
 
 /// Posts a bounded agent-to-agent coordination message with an optional thread key.
+///
+/// The post is flat: an agent's row is stored at hop 1 and is no turn of the conversation. It
+/// takes the ceiling the thread already has, and never lowers what a later
+/// [`post_peer_message`] derives from the thread.
 #[allow(clippy::too_many_arguments)]
 pub fn post_thread_message(
     repo_path: &str,
@@ -3238,6 +3884,8 @@ pub fn post_thread_message(
         DEFAULT_MAX_HOPS,
         false,
         false,
+        MessageLabels::default(),
+        None,
     )
 }
 
@@ -3278,10 +3926,11 @@ pub fn post_peer_message(
 /// [`post_peer_message`] for a post that answers `in_reply_to` (a `msg_id`).
 ///
 /// The bus owns the hop and the ceiling, derived under its lock so a concurrent post cannot read
-/// a stale thread. An agent's stored hop is the largest of the explicit hop, one past the last
-/// retained row of `thread_key`, one past the `in_reply_to` row, and 1. The stored `max_hops`
-/// is the request (clamped to 1..=32) lowered to the smallest ceiling any of those rows carries,
-/// so a reply can lower a thread's ceiling but never raise it. An exact retry still returns the
+/// a stale thread. An agent's stored hop is the largest of the explicit hop, one past the
+/// highest retained row of `thread_key` since a person last wrote on it, one past the
+/// `in_reply_to` row, and 1. The stored `max_hops` is the request (clamped to 1..=32) lowered to
+/// the smallest ceiling any of those rows chose, so a reply can lower a thread's ceiling but
+/// never raise it. Rows that are no turn of the conversation count for neither ([`ThreadHops`]). An exact retry still returns the
 /// stored row unchanged. An `in_reply_to` that names no retained row is refused under the lock
 /// (a row evicted after the caller read it must not silently restart the hop count).
 #[allow(clippy::too_many_arguments)]
@@ -3299,6 +3948,78 @@ pub fn post_peer_message_in_reply_to(
     hop: u32,
     max_hops: u32,
 ) -> Result<AgentBusMessage, CommandError> {
+    post_labelled_message(
+        repo_path,
+        origin,
+        from_agent,
+        to_agent,
+        thread_key,
+        kind,
+        body,
+        branch,
+        explicit_msg_id,
+        in_reply_to,
+        hop,
+        max_hops,
+        MessageLabels::default(),
+    )
+}
+
+/// [`post_peer_message_in_reply_to`] with the job the message is about and what its sender calls
+/// itself. `from_agent` stays who sent it: the labels are shown beside it and never looked up,
+/// and a retry of the same `msg_id` returns the stored row whatever labels it carries.
+#[allow(clippy::too_many_arguments)]
+pub fn post_labelled_message(
+    repo_path: &str,
+    origin: MessageOrigin,
+    from_agent: &str,
+    to_agent: Option<&str>,
+    thread_key: Option<&str>,
+    kind: &str,
+    body: &str,
+    branch: Option<&str>,
+    explicit_msg_id: Option<&str>,
+    in_reply_to: Option<&str>,
+    hop: u32,
+    max_hops: u32,
+    labels: MessageLabels,
+) -> Result<AgentBusMessage, CommandError> {
+    post_message_with_brief(
+        repo_path,
+        origin,
+        from_agent,
+        to_agent,
+        thread_key,
+        kind,
+        body,
+        branch,
+        explicit_msg_id,
+        in_reply_to,
+        hop,
+        max_hops,
+        labels,
+        None,
+    )
+}
+
+/// [`post_labelled_message`] with what the sender had changed, as this server read it.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn post_message_with_brief(
+    repo_path: &str,
+    origin: MessageOrigin,
+    from_agent: &str,
+    to_agent: Option<&str>,
+    thread_key: Option<&str>,
+    kind: &str,
+    body: &str,
+    branch: Option<&str>,
+    explicit_msg_id: Option<&str>,
+    in_reply_to: Option<&str>,
+    hop: u32,
+    max_hops: u32,
+    labels: MessageLabels,
+    change_brief: Option<ChangeBrief>,
+) -> Result<AgentBusMessage, CommandError> {
     post_message_locked(
         repo_path,
         origin,
@@ -3314,10 +4035,13 @@ pub fn post_peer_message_in_reply_to(
         max_hops,
         true,
         false,
+        labels,
+        change_brief,
     )
 }
 
 /// Validates and prepares a bus message payload before acquiring `.bus.lock`.
+#[derive(Clone)]
 struct PreparedBusMessage {
     origin: MessageOrigin,
     from: String,
@@ -3331,6 +4055,18 @@ struct PreparedBusMessage {
     hop: u32,
     effective_max_hops: u32,
     derive_hops: bool,
+    labels: MessageLabels,
+    /// Set after the checks here, like `remote`: the server or [`remote`] made it, not the caller.
+    /// It is no part of what makes a retry the same message, because the checkout moves between
+    /// two tries; the row keeps the first.
+    change_brief: Option<ChangeBrief>,
+    /// Set by [`remote::import_packet`] after the checks here.
+    remote: Option<remote::RemoteOrigin>,
+}
+
+/// Bytes of a message body as the file stores it: escaped, without its two quotes.
+fn stored_body_len(body: &str) -> usize {
+    serde_json::to_string(body).map_or(usize::MAX, |json| json.len() - 2)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -3348,20 +4084,41 @@ fn prepare_bus_message(
     max_hops: u32,
     derive_hops: bool,
     system_notice: bool,
+    labels: MessageLabels,
 ) -> Result<PreparedBusMessage, CommandError> {
-    if origin == MessageOrigin::Agent && !system_notice {
-        require_agent_sender(from_agent)?;
-        if is_reserved_steward_kind(kind) {
+    // Checked before the reserved names below compare them: a hidden character would let
+    // "user\u{200b}" past every one and still be shown as "user".
+    let from = identity_token("from_agent", from_agent, 128)?;
+    let to = match to_agent.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(target) => Some(identity_token("to_agent", target, 128)?),
+        None => None,
+    };
+    let t_key = match thread_key.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(k) => Some(identity_token("thread_key", k, 80)?),
+        None => None,
+    };
+    let msg_kind = identity_token("kind", kind, 64)?;
+    let labels = labels.checked()?;
+    let from_agent_origin = matches!(origin, MessageOrigin::Agent | MessageOrigin::RemoteAgent);
+    if from_agent_origin && !system_notice {
+        if origin == MessageOrigin::Agent {
+            require_agent_sender(&from)?;
+        } else if !remote::is_remote_peer_id(&from) {
+            return Err(CommandError::from(
+                "RemoteAgent origin requires a from_agent that names an agent of another host",
+            ));
+        }
+        if is_reserved_steward_kind(&msg_kind) {
             return Err(CommandError::from(
                 "kind is reserved for GitPulse's Manvi system steward",
             ));
         }
-        if kind.trim().eq_ignore_ascii_case(DELIVERY_NOTICE_KIND) {
+        if msg_kind.eq_ignore_ascii_case(DELIVERY_NOTICE_KIND) {
             return Err(CommandError::from(
                 "kind is reserved for GitPulse's delivery notices",
             ));
         }
-        if let Some(tk) = thread_key {
+        if let Some(tk) = t_key.as_deref() {
             if is_reserved_steward_thread_key(tk) {
                 return Err(CommandError::from(
                     "thread_key is reserved for GitPulse's Manvi system steward",
@@ -3370,21 +4127,11 @@ fn prepare_bus_message(
         }
     }
     let hop = origin.effective_hop(hop);
-    let from = sanitize_token("from_agent", from_agent, 128)?;
     if origin == MessageOrigin::SystemSteward && from != STEWARD_SENDER {
         return Err(CommandError::from(format!(
             "SystemSteward origin requires from_agent = '{STEWARD_SENDER}'"
         )));
     }
-    let to = match to_agent.map(str::trim).filter(|s| !s.is_empty()) {
-        Some(target) => Some(sanitize_token("to_agent", target, 128)?),
-        None => None,
-    };
-    let t_key = match thread_key.map(str::trim).filter(|s| !s.is_empty()) {
-        Some(k) => Some(sanitize_token("thread_key", k, 80)?),
-        None => None,
-    };
-    let msg_kind = sanitize_token("kind", kind, 64)?;
     if origin == MessageOrigin::SystemSteward && msg_kind != STEWARD_MESSAGE_KIND {
         return Err(CommandError::from(format!(
             "SystemSteward origin requires kind = '{STEWARD_MESSAGE_KIND}'"
@@ -3402,17 +4149,19 @@ fn prepare_bus_message(
     }
     // The file stores the body JSON-escaped (a quote or backslash is two bytes), so the cap
     // counts the stored form: counting raw bytes let a quote-heavy body double its footprint.
-    let stored_len = serde_json::to_string(trimmed_body)
-        .map_err(|e| CommandError::from(format!("cannot encode message body: {e}")))?
-        .len()
-        .saturating_sub(2);
+    let stored_len = stored_body_len(trimmed_body);
     if stored_len > MAX_MESSAGE_BODY_BYTES {
         return Err(CommandError::from(format!(
             "message body exceeds maximum of {MAX_MESSAGE_BODY_BYTES} bytes: {} bytes raw, {stored_len} bytes as stored (JSON-escaped)",
             trimmed_body.len()
         )));
     }
-    let msg_branch = match branch.map(str::trim).filter(|s| !s.is_empty()) {
+    // Git allows hidden characters in a branch name. The branch is a note beside the message, so
+    // one that a reader could not see in full is left out rather than failing the message.
+    let msg_branch = match branch
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && !identity::has_unseen_character(s))
+    {
         Some(b) => Some(sanitize_token("branch", b, 256)?),
         None => None,
     };
@@ -3421,6 +4170,13 @@ fn prepare_bus_message(
             if !crate::agent_mailbox::valid_request_id(id) {
                 return Err(CommandError::from(
                     "msg_id must be 1 to 64 ASCII letters, digits, '-' or '_'",
+                ));
+            }
+            // An imported message's receipt is looked up by its id, so no other row may have one
+            // that reads like it.
+            if origin != MessageOrigin::RemoteAgent && id.starts_with(remote::LOCAL_ID_PREFIX) {
+                return Err(CommandError::from(
+                    "msg_id starts with 'rmt-', which names a message from another host; choose another id",
                 ));
             }
             Some(id.to_string())
@@ -3452,8 +4208,73 @@ fn prepare_bus_message(
         hop,
         effective_max_hops,
         derive_hops,
+        labels,
+        change_brief: None,
+        remote: None,
     })
 }
+
+/// Where a thread stands on the hop climb, read from its retained rows in seq order.
+///
+/// A delivery notice is no turn of the conversation and counts for nothing. A handoff's own updates
+/// are posted flat and the state machine bounds them, so together they take one hop at the most and
+/// leave the rest to its result. An agent may also send that kind as an ordinary message; those
+/// climb from each other as any other turn does. A flat post ([`post_thread_message`]) is stored at
+/// hop 1 beside rows that have climbed past it; it cannot take the thread back, and its ceiling is
+/// a default nobody chose, so it lowers nothing either.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+struct ThreadHops {
+    /// Highest hop since a person last wrote on the thread. A person's message starts the climb
+    /// again; nothing an agent posts does.
+    highest: u32,
+    /// Smallest ceiling a turn of the thread chose, when any did.
+    ceiling: Option<u32>,
+}
+
+impl ThreadHops {
+    fn of<'a>(rows: impl Iterator<Item = &'a AgentBusMessage>) -> Self {
+        let mut at = Self::default();
+        for row in rows {
+            if row.kind == DELIVERY_NOTICE_KIND {
+                continue;
+            }
+            let hop = row.hop.unwrap_or(0);
+            // Nothing on a flat update says whether the state machine or an agent wrote it.
+            if row.kind == crate::engine::handoff::HANDOFF_UPDATE_KIND && hop <= 1 {
+                at.highest = at.highest.max(hop);
+                // The state machine states the thread's ceiling or the default, so one below the
+                // default was chosen on this thread.
+                let chosen = |max: &u32| hop == 1 && *max < DEFAULT_MAX_HOPS;
+                if let Some(max) = row.max_hops.filter(chosen) {
+                    at.lower_ceiling(max);
+                }
+                continue;
+            }
+            if row.hop == Some(0) {
+                // The steward's directives are hop 0 too, and are nobody's turn.
+                if row.from_agent != STEWARD_SENDER {
+                    at.highest = 0;
+                }
+                continue;
+            }
+            // Every derived row is past the ones before it, so hop 1 here was posted flat.
+            let flat = hop <= 1 && at.highest >= 1;
+            at.highest = at.highest.max(hop);
+            if let Some(max) = row.max_hops.filter(|_| !flat) {
+                at.lower_ceiling(max);
+            }
+        }
+        at
+    }
+
+    fn lower_ceiling(&mut self, max: u32) {
+        self.ceiling = Some(self.ceiling.map_or(max, |c| c.min(max)).max(1));
+    }
+}
+
+/// What every refusal of a `msg_id` that is taken by another message says. It never succeeds on a
+/// retry.
+pub(crate) const ANOTHER_PAYLOAD: &str = "already exists with a different payload";
 
 /// Appends a [`PreparedBusMessage`] to `messages.json` under an already-held `.bus.lock`.
 fn append_bus_message_in_lock(
@@ -3476,7 +4297,16 @@ fn append_bus_message_in_lock(
             if existing.body != prepared.trimmed_body {
                 differs.push("body");
             }
-            if existing.from_agent != prepared.from {
+            // Earlier builds stored the role or callsign a sender gave, and no labels beside it.
+            // The same sender's retry now carries its peer id.
+            let labels = &prepared.labels;
+            let same_sender = existing.from_agent == prepared.from
+                || (existing.from_callsign.is_none()
+                    && existing.from_role.is_none()
+                    && [&labels.from_role, &labels.from_callsign]
+                        .iter()
+                        .any(|name| name.as_deref() == Some(existing.from_agent.as_str())));
+            if !same_sender {
                 differs.push("from_agent");
             }
             if existing.to_agent != prepared.to {
@@ -3492,7 +4322,7 @@ fn append_bus_message_in_lock(
                 return Ok(existing.clone());
             }
             return Err(CommandError::from(format!(
-                "msg_id '{want_id}' already exists with a different payload (mismatched: {})",
+                "msg_id '{want_id}' {ANOTHER_PAYLOAD} (mismatched: {})",
                 differs.join(", ")
             )));
         }
@@ -3515,54 +4345,53 @@ fn append_bus_message_in_lock(
     // The hop and the ceiling come from the rows as they are now, under the lock.
     let mut hop_floor = 0u32;
     let mut ceiling = prepared.effective_max_hops;
-    // A person's or the steward's row is hop 0 and carries a default ceiling nobody chose
-    // for the thread, so only agent rows bind it.
-    let binds_ceiling = |row: &AgentBusMessage| row.hop != Some(0);
-    let mut inherit = |row: &AgentBusMessage| {
-        hop_floor = hop_floor.max(row.hop.unwrap_or(0).saturating_add(1));
-        if let Some(row_max) = row.max_hops.filter(|_| binds_ceiling(row)) {
-            ceiling = ceiling.min(row_max.max(1));
-        }
-    };
     if let Some(id) = prepared
         .reply_to_id
         .as_deref()
         .filter(|_| prepared.derive_hops)
     {
         // Checked here, under the lock: a row evicted since the caller looked it up would
-        // otherwise be skipped silently and the reply would restart the hop count at 1.
-        let Some(idx) = message_index_by_id(&state.messages, id) else {
+        // otherwise be skipped silently and the reply would restart the hop count at 1. Another
+        // host cannot know what this bus still holds; its message carries the count itself.
+        let row = message_index_by_id(&state.messages, id).map(|idx| &state.messages[idx]);
+        if row.is_none() && prepared.origin != MessageOrigin::RemoteAgent {
             return Err(CommandError::from(format!(
                 "in_reply_to '{id}' names no message on the bus; it may have been evicted, so send without in_reply_to or name a retained msg_id"
             )));
-        };
-        inherit(&state.messages[idx]);
-    }
-    if let Some(tk) = prepared.t_key.as_ref().filter(|_| prepared.derive_hops) {
-        // Rows are in seq order, so the last one is where the thread stands; every row's
-        // ceiling counts, because the smallest one binds the whole thread.
-        let mut last = None;
-        for row in state
-            .messages
-            .iter()
-            .filter(|m| m.thread_key.as_deref() == Some(tk.as_str()))
-            // A delivery notice is no turn of the conversation: counting it would let one
-            // reset the hop climb to its own hop.
-            .filter(|m| m.kind != DELIVERY_NOTICE_KIND)
-        {
-            if let Some(row_max) = row.max_hops.filter(|_| binds_ceiling(row)) {
+        }
+        if let Some(row) = row {
+            hop_floor = row.hop.unwrap_or(0).saturating_add(1);
+            // A person's or the steward's row is hop 0 and carries a default ceiling nobody chose.
+            if let Some(row_max) = row.max_hops.filter(|_| row.hop != Some(0)) {
                 ceiling = ceiling.min(row_max.max(1));
             }
-            last = Some(row);
         }
-        if let Some(row) = last {
-            hop_floor = hop_floor.max(row.hop.unwrap_or(0).saturating_add(1));
+    }
+    if let Some(tk) = prepared.t_key.as_ref() {
+        let thread = ThreadHops::of(state.messages.iter().filter(|m| thread_of(m) == *tk));
+        if prepared.derive_hops {
+            hop_floor = hop_floor.max(thread.highest.saturating_add(1));
+            ceiling = ceiling.min(thread.ceiling.unwrap_or(ceiling));
+        } else if prepared.origin == MessageOrigin::Agent {
+            // A flat post states the ceiling the thread has, so that it reads the same after
+            // the rows that chose it are gone.
+            ceiling = thread.ceiling.unwrap_or(ceiling);
         }
     }
     let stored_hop = match prepared.origin {
-        MessageOrigin::Agent => prepared.hop.max(hop_floor).max(1),
+        MessageOrigin::Agent | MessageOrigin::RemoteAgent => prepared.hop.max(hop_floor).max(1),
         MessageOrigin::Person | MessageOrigin::SystemSteward => prepared.hop,
     };
+
+    let ends_or_opens = prepared.msg_kind == "ask" || closes_open_ask(&prepared.msg_kind);
+    let closes = prepared.t_key.as_deref().filter(|_| ends_or_opens);
+    let closes = closes.and_then(|key| {
+        // Without the registry a name is only itself.
+        let peers: PeersState =
+            read_json_bounded(&lanes_dir.join(PEERS_FILE), STATE_FILE_CAP).unwrap_or_default();
+        let rows = state.messages.iter().filter(|m| thread_of(m) == key);
+        asks::closed_by(rows, &peers.peers, &prepared)
+    });
 
     let seq = state.next_seq.saturating_add(1);
     if seq > MAX_JSON_SAFE_SEQ {
@@ -3589,10 +4418,19 @@ fn append_bus_message_in_lock(
         msg_id: Some(msg_id),
         read_by: Vec::new(),
         hop: Some(stored_hop),
-        max_hops: Some(ceiling),
+        // Another host's ceiling is not a choice made here, so the row states none: a reply is
+        // held to its sender's own, and no packet can lower it.
+        max_hops: (prepared.origin != MessageOrigin::RemoteAgent).then_some(ceiling),
+        job_id: prepared.labels.job_id,
+        from_role: prepared.labels.from_role,
+        from_callsign: prepared.labels.from_callsign,
+        change_brief: prepared.change_brief,
+        remote: prepared.remote,
+        closes,
     };
     state.messages.push(msg.clone());
     let bytes = compact_messages_for_write(&mut state, &messages_path, Some(seq))?;
+    let bytes = with_carried_fields(&state, &messages_path, bytes);
     devmap_query::write_atomic(&messages_path, &bytes).map_err(|e| {
         CommandError::from(format!("cannot write {}: {e}", messages_path.display()))
     })?;
@@ -3602,7 +4440,7 @@ fn append_bus_message_in_lock(
 
 /// The one writer behind [`post_thread_message`] and [`post_peer_message_in_reply_to`].
 /// `derive_hops` is the `gitpulse_agent_send` rule (see [`post_peer_message_in_reply_to`]);
-/// without it the stored hop and ceiling are the caller's, as every other agent post has them.
+/// without it the row is flat: the stored hop is the caller's, and the ceiling the thread's.
 #[allow(clippy::too_many_arguments)]
 fn post_message_locked(
     repo_path: &str,
@@ -3619,8 +4457,10 @@ fn post_message_locked(
     max_hops: u32,
     derive_hops: bool,
     system_notice: bool,
+    labels: MessageLabels,
+    change_brief: Option<ChangeBrief>,
 ) -> Result<AgentBusMessage, CommandError> {
-    let prepared = prepare_bus_message(
+    let mut prepared = prepare_bus_message(
         origin,
         from_agent,
         to_agent,
@@ -3634,18 +4474,23 @@ fn post_message_locked(
         max_hops,
         derive_hops,
         system_notice,
+        labels,
     )?;
+    prepared.change_brief = change_brief;
 
     let (_repo, lanes_dir) = lanes_dir_for_repo(repo_path)?;
     with_bus_lock(&lanes_dir, true, || {
         append_bus_message_in_lock(&lanes_dir, prepared)
     })
-    .inspect(|persisted| {
-        #[cfg(all(not(test), feature = "gui"))]
-        crate::workbench::notifications::sync_graft_inbox_message(persisted);
-        #[cfg(any(test, not(feature = "gui")))]
-        let _ = persisted;
-    })
+    .inspect(show_in_app_inbox)
+}
+
+/// Adds a stored row to the app's own inbox: an ask opens an entry and what ends it removes one.
+fn show_in_app_inbox(persisted: &AgentBusMessage) {
+    #[cfg(all(not(test), feature = "gui"))]
+    crate::workbench::notifications::sync_graft_inbox_message(persisted);
+    #[cfg(any(test, not(feature = "gui")))]
+    let _ = persisted;
 }
 
 /// Reads `messages.json` for a path that cannot repair it. An over-cap or corrupt file is
@@ -3673,14 +4518,44 @@ const MAX_JSON_SAFE_SEQ: u64 = (1 << 53) - 1;
 /// fresh bus can still issue about a million messages.
 const SEQ_RECOVERY_CEILING: u64 = MAX_JSON_SAFE_SEQ - (1 << 20);
 
-/// `next_seq` from the head of a `messages.json` that cannot be parsed, or `None`. Only the
-/// first key of the top-level object counts (that is where [`MessagesState`] writes it), and a
-/// number cut off by the end of the probe is not trusted.
+/// The end of the JSON string that `text` starts with, past its closing quote.
+fn json_string_end(text: &str) -> Option<usize> {
+    let bytes = text.as_bytes();
+    if bytes.first() != Some(&b'"') {
+        return None;
+    }
+    let mut at = 1;
+    while at < bytes.len() {
+        match bytes[at] {
+            b'\\' => at += 2,
+            b'"' => return Some(at + 1),
+            _ => at += 1,
+        }
+    }
+    None
+}
+
+/// `next_seq` from the head of a `messages.json` that cannot be parsed, or `None`. The scalar
+/// fields before the first list or object are read, in whatever order the writer had them: this
+/// build writes `version` first. The search stops there, because a message body further on can
+/// contain the same words. A number cut off by the end of the probe is not trusted.
 fn prefix_next_seq(head: &[u8]) -> Option<u64> {
     let text = String::from_utf8_lossy(head);
-    let rest = text.trim_start().strip_prefix('{')?.trim_start();
-    let rest = rest.strip_prefix("\"next_seq\"")?.trim_start();
-    let rest = rest.strip_prefix(':')?.trim_start();
+    let mut rest = text.trim_start().strip_prefix('{')?.trim_start();
+    loop {
+        let end = json_string_end(rest)?;
+        let name = &rest[..end];
+        rest = rest[end..].trim_start().strip_prefix(':')?.trim_start();
+        if name == "\"next_seq\"" {
+            break;
+        }
+        let end = match rest.as_bytes().first()? {
+            b'[' | b'{' => return None,
+            b'"' => json_string_end(rest)?,
+            _ => rest.find([',', '}'])?,
+        };
+        rest = rest[end..].trim_start().strip_prefix(',')?.trim_start();
+    }
     let digits = rest.bytes().take_while(u8::is_ascii_digit).count();
     if digits == 0 || digits == rest.len() {
         return None;
@@ -3893,9 +4768,17 @@ fn load_messages_for_write(
     Ok(state)
 }
 
-/// Whether a row of this kind ends the ask it answers on its thread: a reply, an answer, a
-/// typed result (the work the ask requested is done) or a withdrawal. One list for what the
-/// eviction pins as open and what the thread listing calls open.
+/// The thread a row is on: its key, or for a row without one `msg-<seq>`, a thread of its own.
+fn thread_of(message: &AgentBusMessage) -> String {
+    message
+        .thread_key
+        .clone()
+        .unwrap_or_else(|| format!("msg-{}", message.seq))
+}
+
+/// Whether a row of this kind can end an ask on its thread: a reply, an answer, a typed result
+/// (the work the ask requested is done) or a withdrawal. Which asks it ended is
+/// [`AgentBusMessage::closes`].
 fn closes_open_ask(kind: &str) -> bool {
     matches!(
         kind,
@@ -3929,17 +4812,12 @@ fn pinned_message_seqs(
     now_ms: u64,
     ended_handoff_threads: &HashSet<String>,
 ) -> BTreeSet<u64> {
-    let mut open_ask_seq_by_thread: HashMap<String, u64> = HashMap::new();
+    let mut ask_rows_by_thread: HashMap<String, Vec<&AgentBusMessage>> = HashMap::new();
     let mut open_handoff_seq_by_thread: HashMap<String, u64> = HashMap::new();
     for existing in messages {
-        let key = existing
-            .thread_key
-            .clone()
-            .unwrap_or_else(|| format!("msg-{}", existing.seq));
-        if existing.kind == "ask" {
-            open_ask_seq_by_thread.insert(key, existing.seq);
-        } else if closes_open_ask(&existing.kind) {
-            open_ask_seq_by_thread.remove(&key);
+        let key = thread_of(existing);
+        if existing.kind == "ask" || closes_open_ask(&existing.kind) {
+            ask_rows_by_thread.entry(key).or_default().push(existing);
         } else if existing.kind == "handoff" {
             // The record says whether the handoff ended; a row's own `status` is only read for
             // a row no record covers.
@@ -3950,7 +4828,11 @@ fn pinned_message_seqs(
             }
         }
     }
-    let mut open_asks: Vec<u64> = open_ask_seq_by_thread.into_values().collect();
+    let mut open_asks: Vec<u64> = ask_rows_by_thread
+        .into_values()
+        .flat_map(|rows| asks::open_asks(rows.into_iter()))
+        .map(|ask| ask.seq)
+        .collect();
     open_asks.sort_unstable();
     let mut pinned: BTreeSet<u64> = open_asks
         .into_iter()
@@ -3970,6 +4852,7 @@ fn pinned_message_seqs(
     let ttl_ms = u64::try_from(crate::agent_mailbox::PENDING_TTL.as_millis()).unwrap_or(u64::MAX);
     let mut per_recipient: HashMap<&str, usize> = HashMap::new();
     let mut unread: Vec<u64> = Vec::new();
+    let mut from_other_hosts = 0usize;
     for msg in messages.iter().rev() {
         let Some(to) = msg.to_agent.as_deref() else {
             continue;
@@ -3977,9 +4860,14 @@ fn pinned_message_seqs(
         if !msg.read_by.is_empty() || now_ms.saturating_sub(msg.created_at_ms) >= ttl_ms {
             continue;
         }
+        if msg.remote.is_some() && from_other_hosts >= MAX_PINNED_UNREAD_REMOTE {
+            continue;
+        }
         let taken = per_recipient.entry(to).or_insert(0);
         if *taken < MAX_PINNED_UNREAD_PER_RECIPIENT {
             *taken += 1;
+            // Only a row that is kept uses up the share of the other hosts.
+            from_other_hosts += usize::from(msg.remote.is_some());
             unread.push(msg.seq);
         }
     }
@@ -4095,6 +4983,13 @@ fn compact_messages_for_write(
     Ok(bytes)
 }
 
+/// `compacted`, the bytes [`compact_messages_for_write`] settled on for `state`, or those bytes
+/// with the fields of another build's rows that this one does not know. Where those do not fit,
+/// `compacted` does, and carries nothing over.
+fn with_carried_fields(state: &MessagesState, messages_path: &Path, compacted: Vec<u8>) -> Vec<u8> {
+    extras::encode(messages_path, MESSAGES_FILE_CAP, state, None).unwrap_or(compacted)
+}
+
 /// The one row an id names: the row whose `msg_id` is exactly `id`, else the legacy id-less
 /// row whose effective id `msg-<seq>` is `id`. A caller may choose "msg-5" as a real id, so an
 /// exact match always wins. Lookup and acknowledgement both resolve through here, so they
@@ -4123,8 +5018,24 @@ pub fn get_message_by_id(
     })
 }
 
-/// Expands `raw_aliases` across `peer_id`, canonical UUID `provider_session_id`,
-/// and `<provider>:<uuid>` forms using `peers.json` when available.
+/// Whether one of the rows `seqs` is about `job`, or that cannot be told: a row the bus no longer
+/// holds may have been.
+pub(crate) fn may_be_about_job(repo_path: &str, seqs: &[u64], job: &str) -> bool {
+    let read = || -> Result<bool, CommandError> {
+        let (_repo, lanes_dir) = lanes_dir_for_repo(repo_path)?;
+        with_bus_lock(&lanes_dir, false, || {
+            let state: MessagesState = read_messages_readonly(&lanes_dir.join(MESSAGES_FILE))?;
+            Ok(seqs.iter().any(|seq| {
+                let row = state.messages.iter().find(|m| m.seq == *seq);
+                row.is_none_or(|m| m.job_id.as_deref() == Some(job))
+            }))
+        })
+    };
+    read().unwrap_or(true)
+}
+
+/// Expands `raw_aliases` across `peer_id`, `provider_session_id`, the ids a renamed peer had
+/// before, and `<provider>:<session>` forms using `peers.json` when available.
 fn expand_peer_aliases(raw_aliases: &[String], peers: &[PeerRecord]) -> BTreeSet<String> {
     let mut out = BTreeSet::new();
     for raw in raw_aliases {
@@ -4144,17 +5055,14 @@ fn expand_peer_aliases(raw_aliases: &[String], peers: &[PeerRecord]) -> BTreeSet
         }
         for peer in peers {
             let matches_peer = peer.peer_id == trimmed
+                || peer.former_ids.iter().any(|id| id == trimmed)
                 || peer
                     .provider_session_id
                     .as_deref()
-                    .is_some_and(|s| s.eq_ignore_ascii_case(trimmed))
-                || uuid_suffix_if_canonical(trimmed).is_some_and(|u| {
-                    peer.provider_session_id
-                        .as_deref()
-                        .is_some_and(|s| s.eq_ignore_ascii_case(&u))
-                });
+                    .is_some_and(|s| names_session(trimmed, &peer.provider, s));
             if matches_peer {
                 out.insert(peer.peer_id.clone());
+                out.extend(peer.former_ids.iter().cloned());
                 if let Some(ref sid) = peer.provider_session_id {
                     let sid_lower = sid.to_ascii_lowercase();
                     out.insert(sid_lower.clone());
@@ -4162,11 +5070,37 @@ fn expand_peer_aliases(raw_aliases: &[String], peers: &[PeerRecord]) -> BTreeSet
                         "{}:{sid_lower}",
                         canonical_provider(&peer.provider)
                     ));
+                    out.insert(session_alias(&peer.provider, sid));
                 }
             }
         }
     }
     out
+}
+
+/// The entry of an alias set that says a session is known by record, so any case of its id names
+/// it. The NUL, which no name on the bus can hold, keeps it from being taken for a name: a name
+/// nobody registered is matched as it is spelled.
+fn session_alias(provider: &str, sid: &str) -> String {
+    format!(
+        "{}\0{}",
+        canonical_provider(provider),
+        sid.to_ascii_lowercase()
+    )
+}
+
+/// Whether `name` spells session `sid` of a `provider` peer: the id itself, or
+/// `<provider>:<sid>`. A UUID is unique by itself, so any prefix on one is accepted; another
+/// kind of id only counts under its own provider.
+fn names_session(name: &str, provider: &str, sid: &str) -> bool {
+    if name.eq_ignore_ascii_case(sid) {
+        return true;
+    }
+    name.split_once(':').is_some_and(|(prov, rest)| {
+        rest.eq_ignore_ascii_case(sid)
+            && (providers_match(provider, prov)
+                || crate::workbench::terminal_command::is_canonical_uuid(rest))
+    })
 }
 
 fn alias_matches_set(candidate: &str, aliases: &BTreeSet<String>) -> bool {
@@ -4177,11 +5111,13 @@ fn alias_matches_set(candidate: &str, aliases: &BTreeSet<String>) -> bool {
         return aliases.contains(&candidate.to_ascii_lowercase());
     }
     if let Some((prov, rest)) = candidate.split_once(':') {
+        // The bare tail counts only for a UUID: another kind of id may spell somebody's role.
         if crate::workbench::terminal_command::is_canonical_uuid(rest) {
             let lower = rest.to_ascii_lowercase();
             return aliases.contains(&lower)
                 || aliases.contains(&format!("{}:{lower}", canonical_provider(prov)));
         }
+        return aliases.contains(&session_alias(prov, rest));
     }
     false
 }
@@ -4208,6 +5144,34 @@ pub fn ack_messages(
     }
     let (_repo, lanes_dir) = lanes_dir_for_repo(repo_path)?;
     with_bus_lock(&lanes_dir, false, || {
+        let peers_state: PeersState =
+            read_json_bounded(&lanes_dir.join(PEERS_FILE), 4 * 1024 * 1024)?;
+        let reader_aliases = expand_peer_aliases(std::slice::from_ref(&reader), &peers_state.peers);
+        // Before the rows, which may be gone: the ledger is what answers the sending host. It may
+        // name the reader as the sender did, before anyone here was registered under it.
+        let mut addressed_as = reader_aliases.clone();
+        if let Some(record) = peers_state
+            .peers
+            .iter()
+            .find(|p| identity::answers_to_name(p, &reader))
+        {
+            addressed_as.extend(
+                [
+                    &record.callsign,
+                    &record.terminal_session_id,
+                    &record.run_id,
+                ]
+                .into_iter()
+                .flatten()
+                .cloned(),
+            );
+        }
+        if remote::note_read_in_lock(&lanes_dir, &wanted, &addressed_as).is_err() {
+            log::warn!(
+                target: "agent_bus",
+                "a message from another host was read, and its sender will not be told: the record of what came in could not be read or written"
+            );
+        }
         let messages_path = lanes_dir.join(MESSAGES_FILE);
         if !messages_path.is_file() {
             return Ok(0);
@@ -4219,9 +5183,6 @@ pub fn ack_messages(
                 CommandError::from(format!("cannot stat {}: {e}", messages_path.display()))
             })?
             .len();
-        let peers_state: PeersState =
-            read_json_bounded(&lanes_dir.join(PEERS_FILE), 4 * 1024 * 1024)?;
-        let reader_aliases = expand_peer_aliases(std::slice::from_ref(&reader), &peers_state.peers);
 
         let mut updated = 0usize;
         let mut acked_msg_ids: BTreeSet<String> = BTreeSet::new();
@@ -4300,6 +5261,7 @@ pub fn ack_messages(
         // A file over the byte cap is unreadable even when it re-serializes under it (padding,
         // fields serde drops), so it is rewritten whatever else changed.
         if updated > 0 || state.messages.len() != rows_before || file_len > MESSAGES_FILE_CAP {
+            let bytes = with_carried_fields(&state, &messages_path, bytes);
             devmap_query::write_atomic(&messages_path, &bytes).map_err(|e| {
                 CommandError::from(format!("cannot write {}: {e}", messages_path.display()))
             })?;
@@ -4329,6 +5291,11 @@ pub fn record_delivery_receipt(
         {
             existing.delivery_outcome = outcome;
             existing.mailbox_deposited = receipt.mailbox_deposited;
+            for session in receipt.mailbox_sessions {
+                if !existing.mailbox_sessions.contains(&session) {
+                    existing.mailbox_sessions.push(session);
+                }
+            }
             existing.delivered_at_ms = receipt
                 .delivered_at_ms
                 .or(existing.delivered_at_ms)
@@ -4347,6 +5314,7 @@ pub fn record_delivery_receipt(
                 recipient_peer: recipient,
                 delivery_outcome: outcome,
                 mailbox_deposited: receipt.mailbox_deposited,
+                mailbox_sessions: receipt.mailbox_sessions,
                 delivered_at_ms: receipt.delivered_at_ms.or(Some(now)),
                 read_at_ms: receipt.read_at_ms,
                 read_by: receipt.read_by,
@@ -4389,7 +5357,7 @@ pub fn get_delivery_receipts(
             read_json_bounded(&lanes_dir.join(PEERS_FILE), 4 * 1024 * 1024)?;
         let peer_aliases = peer_filter
             .as_ref()
-            .map(|p| expand_peer_aliases(std::slice::from_ref(p), &peers_state.peers));
+            .map(|p| names_on_rows(&peers_state.peers, p));
         let mut out: Vec<PeerDeliveryReceipt> = state
             .receipts
             .into_iter()
@@ -4434,18 +5402,47 @@ pub fn read_messages_for_peer(
     include_broadcasts: bool,
     unread_only: bool,
 ) -> Result<AgentInboxPage, CommandError> {
-    let raw_aliases: Vec<String> = peer_aliases
-        .iter()
-        .map(|s| s.trim().to_string())
-        .filter(|s| !s.is_empty())
-        .collect();
+    read_messages_addressed_to(
+        repo_path,
+        peer_aliases,
+        peer_aliases,
+        since_seq,
+        thread_key,
+        include_broadcasts,
+        unread_only,
+    )
+}
+
+/// [`read_messages_for_peer`] for a reader that is also addressed by names it shares.
+///
+/// `addressed` is every name its mail may carry, a role included. `own` is only what names this
+/// one peer: it decides which rows the reader wrote or read itself, and a role would answer that
+/// for everyone who holds it, hiding one reviewer's message from the other.
+pub fn read_messages_addressed_to(
+    repo_path: &str,
+    addressed: &[String],
+    own: &[String],
+    since_seq: u64,
+    thread_key: Option<&str>,
+    include_broadcasts: bool,
+    unread_only: bool,
+) -> Result<AgentInboxPage, CommandError> {
+    let clean = |names: &[String]| -> Vec<String> {
+        names
+            .iter()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .collect()
+    };
+    let (addressed, own) = (clean(addressed), clean(own));
     let t_filter = thread_key.map(str::trim).filter(|s| !s.is_empty());
     let (_repo, lanes_dir) = lanes_dir_for_repo(repo_path)?;
     with_bus_lock(&lanes_dir, false, || {
         let state: MessagesState = read_messages_readonly(&lanes_dir.join(MESSAGES_FILE))?;
         let peers_state: PeersState =
             read_json_bounded(&lanes_dir.join(PEERS_FILE), 4 * 1024 * 1024)?;
-        let aliases = expand_peer_aliases(&raw_aliases, &peers_state.peers);
+        let aliases = expand_peer_aliases(&addressed, &peers_state.peers);
+        let own = expand_peer_aliases(&own, &peers_state.peers);
         let latest_seq = state.next_seq;
         let filtered: Vec<AgentBusMessage> = state
             .messages
@@ -4455,8 +5452,8 @@ pub fn read_messages_for_peer(
                 Some(tk) => m.thread_key.as_deref() == Some(tk),
                 None => true,
             })
-            .filter(|m| !alias_matches_set(&m.from_agent, &aliases))
-            .filter(|m| !unread_only || !m.read_by.iter().any(|r| alias_matches_set(r, &aliases)))
+            .filter(|m| !alias_matches_set(&m.from_agent, &own))
+            .filter(|m| !unread_only || !m.read_by.iter().any(|r| alias_matches_set(r, &own)))
             .filter(|m| match &m.to_agent {
                 Some(to) => aliases.is_empty() || alias_matches_set(to, &aliases),
                 None => {
@@ -4501,6 +5498,24 @@ pub(crate) fn canonical_surface(raw: &str) -> String {
 
 pub(crate) fn providers_match(record_provider: &str, query_provider: &str) -> bool {
     canonical_provider(record_provider) == canonical_provider(query_provider)
+}
+
+/// Whether `p` is bound to session `sid` of `provider`. See [`is_same_session`].
+fn is_session_of(p: &PeerRecord, provider: &str, sid: &str) -> bool {
+    is_same_session(&p.provider, p.provider_session_id.as_deref(), provider, sid)
+}
+
+/// Whether the session a record holds is session `sid` of `provider`. A UUID is one session
+/// whichever provider is said to run it; another kind of id is only unique under its provider.
+pub(crate) fn is_same_session(
+    record_provider: &str,
+    record_sid: Option<&str>,
+    provider: &str,
+    sid: &str,
+) -> bool {
+    record_sid.is_some_and(|held| held.eq_ignore_ascii_case(sid))
+        && (crate::workbench::terminal_command::is_canonical_uuid(sid)
+            || providers_match(record_provider, provider))
 }
 
 /// Probes whether an Antigravity `<home>/presence/<conversationId>.lock` file is
@@ -4558,6 +5573,11 @@ pub(crate) fn ide_recently_active(updated_at_ms: u64, now_ms: u64) -> bool {
 
 /// A record untouched this long, and provably dead, is dropped by the next peer write.
 pub(crate) const PEER_PRUNE_AFTER_MS: u64 = 24 * 60 * 60 * 1000;
+/// How long the names of a peer whose process is gone stay its own after its last sign of life. A
+/// process of another container cannot be seen from here and looks gone, and an agent waiting for
+/// its person writes no heartbeat, so this is far over [`PEER_HEARTBEAT_WRITE_MIN_MS`]: no message
+/// sent to the name can still be waiting in a mailbox by then.
+const NAME_HELD_MS: u64 = crate::agent_mailbox::PENDING_TTL.as_secs() * 1000;
 /// Most dead-ness probes one peer write makes, so the hook's hot path stays bounded.
 const MAX_PRUNE_PROBES: usize = 32;
 
@@ -4756,10 +5776,250 @@ fn sanitize_workspace_paths(paths: &[String]) -> Result<Vec<String>, CommandErro
 /// What an upsert does to the stored records.
 enum PeerChange {
     /// The stored record already says this, and recently enough: nothing to write.
-    Unchanged(PeerRecord),
-    /// The record at this index becomes this one.
-    Replace(usize, PeerRecord),
-    Insert(PeerRecord),
+    Unchanged(Box<PeerRecord>),
+    Write(Box<PeerEdit>),
+}
+
+/// One write of the registry. Indexes are into the records it was decided on.
+struct PeerEdit {
+    record: PeerRecord,
+    /// The record it replaces, or `None` for a new one.
+    replaces: Option<usize>,
+    /// Records that end with this write: a second one for the same session, or one of a peer
+    /// proven dead whose id this one takes.
+    drops: BTreeSet<usize>,
+    /// Records of dead peers whose callsign this one takes.
+    unnamed: BTreeSet<usize>,
+    /// Records whose role is the id of the session this one registers. A role never keeps a
+    /// session from its own id.
+    unroled: BTreeSet<usize>,
+}
+
+/// A field an update leaves alone, clears or sets.
+#[derive(Debug, Clone)]
+enum FieldEdit {
+    Keep,
+    Clear,
+    Set(String),
+}
+
+impl FieldEdit {
+    fn of(value: Option<&str>) -> Self {
+        match value.map(str::trim) {
+            None => Self::Keep,
+            Some("") => Self::Clear,
+            Some(v) => Self::Set(v.to_string()),
+        }
+    }
+
+    /// Bounds a set value; the other two pass.
+    fn checked(
+        self,
+        check: impl FnOnce(&str) -> Result<String, CommandError>,
+    ) -> Result<Self, CommandError> {
+        Ok(match self {
+            Self::Set(v) => Self::Set(check(&v)?),
+            other => other,
+        })
+    }
+
+    fn merged(&self, held: Option<&String>) -> Option<String> {
+        match self {
+            Self::Keep => held.cloned(),
+            Self::Clear => None,
+            Self::Set(v) => Some(v.clone()),
+        }
+    }
+}
+
+/// The one registration guard: whether an update may use the names and ids it asks for.
+///
+/// It judges only what is new. What a record already holds stays usable, so a record from before
+/// these rules never fails its own heartbeat. A name held by a peer proven dead, and silent for
+/// [`NAME_HELD_MS`], may be taken: the guard notes what the dead record loses.
+struct NameGuard<'a> {
+    peers: &'a [PeerRecord],
+    /// The records this update is about; their own names never clash with it.
+    own: BTreeSet<usize>,
+    policy: NamePolicy,
+    is_dead: &'a dyn Fn(&PeerRecord) -> bool,
+    drops: BTreeSet<usize>,
+    unnamed: BTreeSet<usize>,
+}
+
+impl NameGuard<'_> {
+    /// `name` when it may be used as `field`, `Ok(None)` when the policy leaves it out.
+    fn admit(
+        &mut self,
+        field: &'static str,
+        name: &str,
+        wanted: NameUse,
+        max_len: usize,
+    ) -> Result<Option<String>, PeerWriteError> {
+        let shaped = match wanted {
+            NameUse::Callsign => callsign_from(name),
+            _ if identity::has_unseen_character(name) => {
+                Err("contains hidden or control characters")
+            }
+            _ => reserved_selector(name).map_or_else(|| Ok(name.to_string()), Err),
+        };
+        let name = match shaped {
+            Ok(name) => name,
+            Err(why) => {
+                return self.leave_out(PeerWriteError::NameRefused {
+                    field,
+                    name: name.escape_debug().take(80).collect(),
+                    why,
+                })
+            }
+        };
+        let holders: Vec<(usize, HeldAs)> = self
+            .peers
+            .iter()
+            .enumerate()
+            .filter(|(i, _)| !self.own.contains(i))
+            .filter_map(|(i, p)| name_clash(p, &name, wanted).map(|held| (i, held)))
+            .collect();
+        if let Some((i, held)) = holders
+            .iter()
+            .find(|(i, _)| !(self.is_dead)(&self.peers[*i]))
+        {
+            let taken = |n: &str| {
+                self.peers
+                    .iter()
+                    .any(|p| name_clash(p, n, wanted).is_some())
+            };
+            return self.leave_out(PeerWriteError::NameTaken {
+                field,
+                held_as: held.as_str(),
+                holder: self.peers[*i].peer_id.clone(),
+                // A session or terminal id is the host's to give, so there is no other to offer.
+                suggestion: matches!(field, "peer_id" | "callsign" | "role")
+                    .then(|| first_free(&name, max_len, &taken))
+                    .flatten(),
+                name,
+            });
+        }
+        for (i, held) in holders {
+            match held {
+                HeldAs::Id => self.drops.insert(i),
+                HeldAs::Callsign => self.unnamed.insert(i),
+                // A role or branch of a dead peer is no address of its own.
+                HeldAs::Role | HeldAs::Branch => false,
+            };
+        }
+        Ok(Some(name))
+    }
+
+    fn leave_out(&self, refusal: PeerWriteError) -> Result<Option<String>, PeerWriteError> {
+        match self.policy {
+            NamePolicy::Refuse => Err(refusal),
+            NamePolicy::Drop => {
+                // The refusal's text holds the name and who has it, and either may spell a session.
+                let (field, why) = match &refusal {
+                    PeerWriteError::NameTaken { field, .. } => (*field, "is another peer's"),
+                    PeerWriteError::NameRefused { field, why, .. } => (*field, *why),
+                    _ => ("name", "was refused"),
+                };
+                log::warn!(
+                    target: "agent_bus",
+                    "recorded a peer without the {field} it asked for, which {why}"
+                );
+                Ok(None)
+            }
+        }
+    }
+}
+
+/// Refuses the names `update` chooses when an agent that is here without having registered answers
+/// to one. The registry's own guard cannot see such an agent: only the listing does. `is_own`
+/// says which listed peers are the caller.
+pub(crate) fn refuse_names_of_listed_peers(
+    listed: &[ReconciledPeer],
+    update: &PeerUpsert,
+    is_own: &dyn Fn(&ReconciledPeer) -> bool,
+) -> Result<(), CommandError> {
+    let others: Vec<&PeerRecord> = listed
+        .iter()
+        .filter(|p| p.liveness != "exited" && !is_own(p))
+        .map(|p| &p.record)
+        .collect();
+    let (id, callsign, role) = (&update.peer_id, &update.callsign, &update.role);
+    for (field, asked, wanted, max_len) in [
+        ("peer_id", id, NameUse::Id, 128),
+        (
+            "callsign",
+            callsign,
+            NameUse::Callsign,
+            identity::MAX_CALLSIGN_LEN,
+        ),
+        ("role", role, NameUse::Role, MAX_ROLE_LEN),
+    ] {
+        let Some(name) = asked.as_deref().map(str::trim).filter(|n| !n.is_empty()) else {
+            continue;
+        };
+        let clash = others
+            .iter()
+            .find_map(|p| name_clash(p, name, wanted).map(|held| (p, held)));
+        if let Some((holder, held)) = clash {
+            let taken = |n: &str| others.iter().any(|p| name_clash(p, n, wanted).is_some());
+            return Err(PeerWriteError::NameTaken {
+                field,
+                name: name.escape_debug().take(128).collect(),
+                held_as: held.as_str(),
+                holder: holder.peer_id.clone(),
+                suggestion: first_free(name, max_len, &taken),
+            }
+            .into_command_error());
+        }
+    }
+    Ok(())
+}
+
+/// The ids a renamed or merged record answers to besides its own: at most [`MAX_FORMER_IDS`],
+/// newest last, so that the ones they had until now stay. The `<provider>:<session>` form of its
+/// own session is not kept, because it always answers to that.
+fn merged_former_ids<'a>(
+    record: &PeerRecord,
+    earlier: impl Iterator<Item = &'a PeerRecord> + Clone,
+) -> Vec<String> {
+    let session_form = record
+        .provider_session_id
+        .as_deref()
+        .map(|sid| format!("{}:{sid}", canonical_provider(&record.provider)));
+    let mut out: Vec<String> = Vec::new();
+    let older = earlier.clone().flat_map(|p| &p.former_ids);
+    for id in older.chain(earlier.map(|p| &p.peer_id)) {
+        if *id != record.peer_id && Some(id) != session_form.as_ref() {
+            out.retain(|seen| seen != id);
+            out.push(id.clone());
+        }
+    }
+    let excess = out.len().saturating_sub(MAX_FORMER_IDS);
+    out.drain(..excess);
+    out
+}
+
+/// Makes room for one more record. Records proven dead go first, whatever their age, because
+/// dropping one costs nobody anything; only a registry full of peers that may still be there
+/// loses its least recently seen one.
+fn make_room_for_peer(peers: &mut Vec<PeerRecord>, is_dead: &dyn Fn(&PeerRecord) -> bool) {
+    if peers.len() < MAX_PEER_RECORDS {
+        return;
+    }
+    peers.sort_by_key(|p| p.updated_at_ms);
+    let dead: Vec<usize> = peers
+        .iter()
+        .take(MAX_PRUNE_PROBES)
+        .enumerate()
+        .filter(|(_, p)| is_dead(p))
+        .map(|(i, _)| i)
+        .collect();
+    for i in dead.into_iter().rev() {
+        peers.remove(i);
+    }
+    let excess = (peers.len() + 1).saturating_sub(MAX_PEER_RECORDS);
+    peers.drain(..excess);
 }
 
 fn upsert_peer_checked(
@@ -4767,6 +6027,7 @@ fn upsert_peer_checked(
     rich: PeerRichUpsert,
     writer: Option<&PeerWriter>,
 ) -> Result<PeerRecord, PeerWriteError> {
+    let is_dead: &dyn Fn(&PeerRecord) -> bool = &peer_provably_dead;
     let update = rich.base;
     let provider = sanitize_token("provider", &canonical_provider(&update.provider), 32)?;
     let surface = sanitize_token("surface", &canonical_surface(&update.surface), 32)?;
@@ -4776,65 +6037,57 @@ fn upsert_peer_checked(
     } else {
         explicit_wt.to_string()
     };
-    let provider_sid = update
+    let asked_sid = update
         .provider_session_id
         .as_deref()
-        .map(str::trim)
-        .filter(|s| crate::workbench::terminal_command::is_canonical_uuid(s))
-        .map(|s| s.to_ascii_lowercase());
-    let term_sid = update
+        .and_then(|s| identity::provider_session_key(s, update.terminal_session_id.as_deref()));
+    let asked_term = update
         .terminal_session_id
         .as_deref()
         .map(str::trim)
         .filter(|s| !s.is_empty())
-        .map(|s| sanitize_token("terminal_session_id", s, 128))
+        .map(|s| identity_token("terminal_session_id", s, 128))
         .transpose()?;
-    let run_id = update
+    let asked_run = update
         .run_id
         .as_deref()
         .map(str::trim)
         .filter(|s| !s.is_empty())
-        .map(|s| sanitize_token("run_id", s, 128))
+        .map(|s| identity_token("run_id", s, 128))
         .transpose()?;
-    let derived_peer_id = match update
+    // Characters are judged with the names below: a record stored before that rule may have an
+    // id its own heartbeat must still find.
+    let asked_id = update
         .peer_id
         .as_deref()
         .map(str::trim)
         .filter(|s| !s.is_empty())
-    {
-        Some(explicit) => sanitize_token("peer_id", explicit, 128)?,
-        None => {
-            if let Some(ref sid) = provider_sid {
-                format!("{provider}:{sid}")
-            } else if let Some(ref tid) = term_sid {
-                format!("{provider}:{tid}")
-            } else if let Some(pid) = update.pid {
-                format!("{provider}:pid-{pid}")
-            } else {
-                return Err(CommandError::from(
-                    "peer registration requires peer_id, provider_session_id, terminal_session_id, or pid",
-                )
-                .into());
-            }
-        }
-    };
-    let role = update
-        .role
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(|s| sanitize_token("role", s, 64))
+        .map(|s| sanitize_token("peer_id", s, 128))
         .transpose()?;
+    let asked_role = FieldEdit::of(update.role.as_deref())
+        .checked(|r| sanitize_token("role", r, MAX_ROLE_LEN))?;
+    let asked_callsign = FieldEdit::of(update.callsign.as_deref());
+    let job_id = match FieldEdit::of(update.job_id.as_deref()) {
+        // A caller that chose the id is told the rule. A writer nobody would answer has a task
+        // key at hand, and its job id is computed from it.
+        FieldEdit::Set(raw) if update.names == NamePolicy::Drop => {
+            job_id_for_task(&raw).map_or(FieldEdit::Keep, FieldEdit::Set)
+        }
+        other => other.checked(job_id_from)?,
+    };
     require_agent_sender(&provider)?;
-    require_agent_sender(&derived_peer_id)?;
-    if let Some(ref r) = role {
-        require_role_not_steward(r)?;
+    if let FieldEdit::Set(ref r) = asked_role {
+        if is_reserved_steward_name(r) {
+            require_role_not_steward(r)?;
+        }
     }
+    // Git allows hidden characters in a branch name, and the hook passes Git's own: such a branch
+    // is left out, because failing here would lose the whole registration.
     let branch = update
         .branch
         .as_deref()
         .map(str::trim)
-        .filter(|s| !s.is_empty())
+        .filter(|s| !s.is_empty() && !identity::has_unseen_character(s))
         .map(|s| sanitize_token("branch", s, 256))
         .transpose()?;
     let turn_state = update
@@ -4844,6 +6097,14 @@ fn upsert_peer_checked(
         .filter(|s| !s.is_empty())
         .unwrap_or("running")
         .to_string();
+    let end_reason = rich
+        .end_reason
+        .as_deref()
+        .filter(|why| {
+            (1..=32).contains(&why.len())
+                && why.bytes().all(|b| b.is_ascii_lowercase() || b == b'_')
+        })
+        .map(str::to_string);
     let transcript_path = update
         .transcript_path
         .as_deref()
@@ -4876,20 +6137,10 @@ fn upsert_peer_checked(
         }
         None => None,
     };
-    let current_task_id = rich
-        .current_task_id
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(|s| sanitize_token("current_task_id", s, 128))
-        .transpose()?;
-    let current_task_summary = rich
-        .current_task_summary
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(|s| sanitize_token("current_task_summary", s, 512))
-        .transpose()?;
+    let current_task_id = FieldEdit::of(rich.current_task_id.as_deref())
+        .checked(|s| sanitize_token("current_task_id", s, 128))?;
+    let current_task_summary = FieldEdit::of(rich.current_task_summary.as_deref())
+        .checked(|s| sanitize_token("current_task_summary", s, 512))?;
     let workspace_paths = rich
         .workspace_paths
         .as_deref()
@@ -4906,14 +6157,147 @@ fn upsert_peer_checked(
     // What this update does to `peers`, without changing them. Decided once without the lock,
     // to find the heartbeat that has nothing to write, and again under it for a real write.
     let decide = |peers: &[PeerRecord], now: u64| -> Result<PeerChange, PeerWriteError> {
-        let matches_update = |p: &PeerRecord| {
-            p.peer_id == derived_peer_id
-                || (provider_sid.is_some() && p.provider_session_id == provider_sid)
+        let gave_up =
+            |p: &PeerRecord| now.saturating_sub(p.updated_at_ms) >= NAME_HELD_MS && is_dead(p);
+        let gave_up: &dyn Fn(&PeerRecord) -> bool = &gave_up;
+        // A session's id is its own, so another peer's role that spells it gives way. Only an id
+        // that is a session's beyond doubt has that right: a UUID, or one the host itself wrote.
+        let claimed_role = |p: &PeerRecord| {
+            asked_sid.as_deref().is_some_and(|sid| {
+                (update.names == NamePolicy::Drop
+                    || crate::workbench::terminal_command::is_canonical_uuid(sid))
+                    && p.provider_session_id.as_deref() != Some(sid)
+                    && p.role
+                        .as_deref()
+                        .is_some_and(|role| names_session(role, &provider, sid))
+            })
+        };
+        let has_session = |p: &PeerRecord, sid: &Option<String>| {
+            sid.as_deref()
+                .is_some_and(|sid| is_session_of(p, &provider, sid))
+        };
+        // What dead peers lose to these ids. It is part of this write: a record left with the id
+        // would still be found first by it.
+        let mut host_drops: BTreeSet<usize> = BTreeSet::new();
+        let mut host_unnamed: BTreeSet<usize> = BTreeSet::new();
+        // Exact ids are resolved first, so a new one a caller names may not spell a name another
+        // peer already answers to: it would take that peer's mail. Two peers may give one pane or
+        // run, since several agents can run in it. A writer nobody answers has these ids from the
+        // host and always keeps them. Otherwise an agent could part a session from its identity by
+        // taking that session's id as its own role.
+        let mut host_id = |field: &'static str,
+                           asked: &Option<String>,
+                           held: &dyn Fn(&PeerRecord) -> Option<&String>|
+         -> Result<Option<String>, PeerWriteError> {
+            let Some(id) = asked else { return Ok(None) };
+            if update.names == NamePolicy::Drop {
+                return Ok(Some(id.clone()));
+            }
+            // The records this update is about, as `by_binding` below: another agent in the same
+            // pane is not one of them, and its names stay its own.
+            let own = |p: &PeerRecord| {
+                asked_id.as_deref() == Some(p.peer_id.as_str())
+                    || has_session(p, &asked_sid)
+                    || (asked_term.is_some()
+                        && asked_sid.is_none()
+                        && p.terminal_session_id == asked_term
+                        && providers_match(&p.provider, &provider))
+            };
+            let mut guard = NameGuard {
+                peers,
+                own: peers
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, p)| {
+                        own(p)
+                            || held(p) == Some(id)
+                            || identity::only_runs_in(p, id)
+                            || claimed_role(p)
+                    })
+                    .map(|(i, _)| i)
+                    .collect(),
+                policy: NamePolicy::Refuse,
+                is_dead: gave_up,
+                drops: BTreeSet::new(),
+                unnamed: BTreeSet::new(),
+            };
+            let admitted = guard.admit(field, id, NameUse::Id, 128)?;
+            host_drops.extend(guard.drops);
+            host_unnamed.extend(guard.unnamed);
+            Ok(admitted)
+        };
+        let provider_sid = host_id("provider_session_id", &asked_sid, &|p| {
+            p.provider_session_id.as_ref()
+        })?;
+        let term_sid = host_id("terminal_session_id", &asked_term, &|p| {
+            p.terminal_session_id.as_ref()
+        })?;
+        let run_id = host_id("run_id", &asked_run, &|p| p.run_id.as_ref())?;
+
+        let by_binding = |p: &PeerRecord| {
+            has_session(p, &provider_sid)
                 || (term_sid.is_some()
                     && provider_sid.is_none()
                     && p.terminal_session_id == term_sid
                     && providers_match(&p.provider, &provider))
         };
+        let mut guard = NameGuard {
+            peers,
+            own: peers
+                .iter()
+                .enumerate()
+                .filter(|(_, p)| asked_id.as_deref() == Some(&p.peer_id) || by_binding(p))
+                .map(|(i, _)| i)
+                .collect(),
+            policy: update.names,
+            is_dead: gave_up,
+            drops: host_drops,
+            unnamed: host_unnamed,
+        };
+        let chosen_id = match asked_id.as_deref() {
+            None => None,
+            Some(id) if peers.iter().any(|p| p.peer_id == id) => Some(id.to_string()),
+            Some(id) => {
+                // A name that reads as a selector is the guard's to refuse, with the reason a
+                // registration gives for any other name.
+                if !identity::has_unseen_character(id) && identity::reserved_selector(id).is_none()
+                {
+                    require_agent_sender(id)?;
+                }
+                guard.admit("peer_id", id, NameUse::Id, 128)?
+            }
+        };
+        let derived_id = if let Some(ref sid) = provider_sid {
+            fitted_peer_id(format!("{provider}:{sid}"))
+        } else if let Some(ref tid) = term_sid {
+            fitted_peer_id(format!("{provider}:{tid}"))
+        } else if let Some(pid) = update.pid {
+            format!("{provider}:pid-{pid}")
+        } else if let Some(ref id) = chosen_id {
+            id.clone()
+        } else {
+            return Err(CommandError::from(
+                "peer registration requires peer_id, provider_session_id, terminal_session_id, or pid",
+            )
+            .into());
+        };
+        let wanted_id = chosen_id.clone().unwrap_or_else(|| derived_id.clone());
+        // An update that knows only the process: the peer keeps being that peer after it was
+        // renamed, or was given another id because this one was taken.
+        let by_process = |p: &PeerRecord| {
+            asked_id.is_none()
+                && provider_sid.is_none()
+                && term_sid.is_none()
+                && p.pid == update.pid
+                && p.proc_start_ns == update.proc_start_ns
+                && providers_match(&p.provider, &provider)
+                && (p.former_ids.contains(&derived_id)
+                    || p.peer_id
+                        .strip_prefix(derived_id.as_str())
+                        .is_some_and(|rest| rest.starts_with('-')))
+        };
+        let matches_update =
+            |p: &PeerRecord| p.peer_id == wanted_id || by_binding(p) || by_process(p);
 
         if let Some(w) = writer {
             // Every record the update matches by any key is checked, not just the one that is
@@ -4936,102 +6320,194 @@ fn upsert_peer_checked(
             }
         }
 
-        let Some(idx) = peers.iter().position(matches_update) else {
-            return Ok(PeerChange::Insert(PeerRecord {
-                peer_id: derived_peer_id.clone(),
-                provider: provider.clone(),
-                surface: surface.clone(),
-                provider_session_id: provider_sid.clone(),
-                terminal_session_id: term_sid.clone(),
-                run_id: run_id.clone(),
-                worktree_path: worktree_clean.clone(),
-                branch: branch.clone(),
-                role: role.clone(),
-                turn_state: turn_state.clone(),
-                auto_wake: update.auto_wake.unwrap_or(false),
-                pid: update.pid,
-                proc_start_ns: update.proc_start_ns,
-                proc_identity: update.proc_identity.clone(),
-                transcript_path: transcript_path.clone(),
-                skills: Vec::new(),
-                status_note: None,
-                updated_at_ms: now,
-                capabilities: rich.capabilities.clone(),
-                model: model.clone(),
-                availability: availability.clone(),
-                current_task_id: current_task_id.clone(),
-                current_task_summary: current_task_summary.clone(),
-                workspace_paths: workspace_paths.clone().unwrap_or_default(),
-                artifact_dir: artifact_dir.clone(),
-            }));
+        // Several records can match. The one the caller names is merged; without a name, the
+        // one somebody chose an id for, over the session's automatic one.
+        let matched: Vec<usize> = peers
+            .iter()
+            .enumerate()
+            .filter(|(_, p)| matches_update(p))
+            .map(|(i, _)| i)
+            .collect();
+        let target = matched
+            .iter()
+            .copied()
+            .find(|&i| chosen_id.as_deref() == Some(&peers[i].peer_id))
+            .or_else(|| {
+                matched
+                    .iter()
+                    .copied()
+                    .find(|&i| peers[i].peer_id != derived_id)
+            })
+            .or_else(|| matched.first().copied());
+        let prev = target.map(|i| &peers[i]);
+        guard.own.extend(target);
+        let unroled: BTreeSet<usize> = peers
+            .iter()
+            .enumerate()
+            .filter(|(i, p)| Some(*i) != target && claimed_role(p))
+            .map(|(i, _)| i)
+            .collect();
+        // Nobody chose this id, but another peer can answer to it all the same: it was that peer's
+        // before a rename. A writer nobody answers registers under one like it.
+        let derived_id = if chosen_id.is_none() && matched.is_empty() {
+            let kept = std::mem::take(&mut guard.own);
+            guard.own = kept.union(&unroled).copied().collect();
+            let admitted = guard.admit("peer_id", &derived_id, NameUse::Id, 128)?;
+            guard.own = kept;
+            admitted
+                .or_else(|| {
+                    first_free(&derived_id, 128, &|name| {
+                        peers
+                            .iter()
+                            .any(|p| name_clash(p, name, NameUse::Id).is_some())
+                    })
+                })
+                .unwrap_or(derived_id)
+        } else {
+            derived_id
         };
 
-        let prev = &peers[idx];
-        let next = PeerRecord {
-            peer_id: if update.peer_id.is_some() || provider_sid.is_some() {
-                derived_peer_id.clone()
-            } else {
-                prev.peer_id.clone()
-            },
+        let role = match &asked_role {
+            FieldEdit::Set(name) if prev.is_none_or(|p| p.role.as_ref() != Some(name)) => guard
+                .admit("role", name, NameUse::Role, MAX_ROLE_LEN)?
+                .map_or(FieldEdit::Keep, FieldEdit::Set),
+            other => other.clone(),
+        }
+        .merged(prev.and_then(|p| p.role.as_ref()));
+        let held_callsign = prev.and_then(|p| p.callsign.as_ref());
+        let callsign = match &asked_callsign {
+            FieldEdit::Set(name)
+                if held_callsign.is_none_or(|held| !held.eq_ignore_ascii_case(name)) =>
+            {
+                guard
+                    .admit(
+                        "callsign",
+                        name,
+                        NameUse::Callsign,
+                        identity::MAX_CALLSIGN_LEN,
+                    )?
+                    .or_else(|| held_callsign.cloned())
+            }
+            FieldEdit::Clear => None,
+            _ => held_callsign.cloned(),
+        };
+
+        let mut next = PeerRecord {
+            // An update that names no id never renames: the id may be one somebody chose, and
+            // mail, handoffs and claims are filed under it.
+            peer_id: chosen_id
+                .clone()
+                .or_else(|| prev.map(|p| p.peer_id.clone()))
+                .unwrap_or_else(|| derived_id.clone()),
             provider: provider.clone(),
-            surface: if update.surface.trim().is_empty() {
-                prev.surface.clone()
-            } else {
-                surface.clone()
+            surface: match prev {
+                Some(p) if update.surface.trim().is_empty() => p.surface.clone(),
+                _ => surface.clone(),
             },
             provider_session_id: provider_sid
                 .clone()
-                .or_else(|| prev.provider_session_id.clone()),
+                .or_else(|| prev.and_then(|p| p.provider_session_id.clone())),
             terminal_session_id: term_sid
                 .clone()
-                .or_else(|| prev.terminal_session_id.clone()),
-            run_id: run_id.clone().or_else(|| prev.run_id.clone()),
-            worktree_path: if explicit_wt.is_empty() && !prev.worktree_path.trim().is_empty() {
-                prev.worktree_path.clone()
-            } else {
-                worktree_clean.clone()
+                .or_else(|| prev.and_then(|p| p.terminal_session_id.clone())),
+            run_id: run_id
+                .clone()
+                .or_else(|| prev.and_then(|p| p.run_id.clone())),
+            worktree_path: match prev {
+                Some(p) if explicit_wt.is_empty() && !p.worktree_path.trim().is_empty() => {
+                    p.worktree_path.clone()
+                }
+                _ => worktree_clean.clone(),
             },
-            branch: branch.clone().or_else(|| prev.branch.clone()),
-            role: role.clone().or_else(|| prev.role.clone()),
-            turn_state: if update.turn_state.is_some() {
-                turn_state.clone()
-            } else {
-                prev.turn_state.clone()
+            branch: branch
+                .clone()
+                .or_else(|| prev.and_then(|p| p.branch.clone())),
+            role,
+            callsign,
+            job_id: job_id.merged(prev.and_then(|p| p.job_id.as_ref())),
+            former_ids: Vec::new(),
+            turn_state: match prev {
+                Some(p) if update.turn_state.is_none() => p.turn_state.clone(),
+                _ => turn_state.clone(),
             },
-            auto_wake: update.auto_wake.unwrap_or(prev.auto_wake),
-            pid: update.pid.or(prev.pid),
-            proc_start_ns: update.proc_start_ns.or(prev.proc_start_ns),
-            proc_identity: merged_proc_identity(prev, &update),
+            // Said of the end this update reports, so any other state clears it.
+            end_reason: match prev {
+                Some(p) if update.turn_state.is_none() => p.end_reason.clone(),
+                _ => end_reason.clone().filter(|_| turn_state == "exited"),
+            },
+            auto_wake: update
+                .auto_wake
+                .unwrap_or_else(|| prev.is_some_and(|p| p.auto_wake)),
+            pid: update.pid.or_else(|| prev.and_then(|p| p.pid)),
+            proc_start_ns: update
+                .proc_start_ns
+                .or_else(|| prev.and_then(|p| p.proc_start_ns)),
+            proc_identity: match prev {
+                Some(p) => merged_proc_identity(p, &update),
+                None => update.proc_identity.clone(),
+            },
             transcript_path: transcript_path
                 .clone()
-                .or_else(|| prev.transcript_path.clone()),
-            skills: prev.skills.clone(),
-            status_note: prev.status_note.clone(),
+                .or_else(|| prev.and_then(|p| p.transcript_path.clone())),
+            skills: prev.map(|p| p.skills.clone()).unwrap_or_default(),
+            status_note: prev.and_then(|p| p.status_note.clone()),
             updated_at_ms: now,
             capabilities: rich
                 .capabilities
                 .clone()
-                .or_else(|| prev.capabilities.clone()),
-            model: model.clone().or_else(|| prev.model.clone()),
-            availability: availability.clone().or_else(|| prev.availability.clone()),
-            current_task_id: current_task_id
+                .or_else(|| prev.and_then(|p| p.capabilities.clone())),
+            model: model.clone().or_else(|| prev.and_then(|p| p.model.clone())),
+            availability: availability
                 .clone()
-                .or_else(|| prev.current_task_id.clone()),
+                .or_else(|| prev.and_then(|p| p.availability.clone())),
+            current_task_id: current_task_id.merged(prev.and_then(|p| p.current_task_id.as_ref())),
             current_task_summary: current_task_summary
-                .clone()
-                .or_else(|| prev.current_task_summary.clone()),
+                .merged(prev.and_then(|p| p.current_task_summary.as_ref())),
             workspace_paths: workspace_paths
                 .clone()
-                .unwrap_or_else(|| prev.workspace_paths.clone()),
-            artifact_dir: artifact_dir.clone().or_else(|| prev.artifact_dir.clone()),
+                .or_else(|| prev.map(|p| p.workspace_paths.clone()))
+                .unwrap_or_default(),
+            artifact_dir: artifact_dir
+                .clone()
+                .or_else(|| prev.and_then(|p| p.artifact_dir.clone())),
         };
-        let mut next_cmp = next.clone();
-        next_cmp.updated_at_ms = prev.updated_at_ms;
-        if &next_cmp == prev && now.saturating_sub(prev.updated_at_ms) < PEER_HEARTBEAT_WRITE_MIN_MS
-        {
-            return Ok(PeerChange::Unchanged(next_cmp));
+        // One session is one peer: a second record for it, such as the automatic one beside the
+        // one somebody named, ends here and leaves its id behind.
+        let twins: Vec<usize> = matched
+            .iter()
+            .copied()
+            .filter(|&i| Some(i) != target && has_session(&peers[i], &next.provider_session_id))
+            .collect();
+        next.former_ids = merged_former_ids(&next, twins.iter().map(|&i| &peers[i]).chain(prev));
+        guard.drops.extend(twins);
+        if next.callsign.is_none() {
+            let taken = |name: &str| {
+                peers.iter().enumerate().any(|(i, p)| {
+                    Some(i) != target
+                        && !guard.drops.contains(&i)
+                        && name_clash(p, name, NameUse::Callsign).is_some()
+                }) || next.role.as_deref() == Some(name)
+            };
+            next.callsign = Some(derived_callsign(&next.peer_id, &taken));
         }
-        Ok(PeerChange::Replace(idx, next))
+
+        let alone = guard.drops.is_empty() && guard.unnamed.is_empty() && unroled.is_empty();
+        if let Some(prev) = prev.filter(|_| alone) {
+            let mut next_cmp = next.clone();
+            next_cmp.updated_at_ms = prev.updated_at_ms;
+            if &next_cmp == prev
+                && now.saturating_sub(prev.updated_at_ms) < PEER_HEARTBEAT_WRITE_MIN_MS
+            {
+                return Ok(PeerChange::Unchanged(Box::new(next_cmp)));
+            }
+        }
+        Ok(PeerChange::Write(Box::new(PeerEdit {
+            record: next,
+            replaces: target,
+            drops: guard.drops,
+            unnamed: guard.unnamed,
+            unroled,
+        })))
     };
 
     // Hooks heartbeat on every tool call, almost always with nothing to write, so that case is
@@ -5043,39 +6519,93 @@ fn upsert_peer_checked(
     if let Ok(state) = read_json_bounded::<PeersState>(&peers_path, 4 * 1024 * 1024) {
         if let Ok(PeerChange::Unchanged(record)) = decide(&state.peers, now_epoch_ms()) {
             sweep_stale_lane_temps(&lanes_dir);
-            return Ok(record);
+            return Ok(*record);
         }
     }
 
     with_bus_lock(&lanes_dir, true, || {
         let mut state: PeersState = read_json_bounded(&peers_path, 4 * 1024 * 1024)?;
         let now = now_epoch_ms();
-        let record = match decide(&state.peers, now) {
+        let edit = match decide(&state.peers, now) {
             Err(refusal) => return Ok(Err(refusal)),
-            Ok(PeerChange::Unchanged(record)) => return Ok(Ok(record)),
-            Ok(PeerChange::Replace(idx, next)) => {
-                state.peers[idx] = next.clone();
-                next
-            }
-            Ok(PeerChange::Insert(next)) => {
-                if state.peers.len() >= MAX_PEER_RECORDS {
-                    state.peers.sort_by_key(|p| p.updated_at_ms);
-                    state.peers.remove(0);
-                }
-                state.peers.push(next.clone());
-                next
-            }
+            Ok(PeerChange::Unchanged(record)) => return Ok(Ok(*record)),
+            Ok(PeerChange::Write(edit)) => *edit,
         };
-
-        prune_dead_peers(&mut state.peers, &record.peer_id, now, &peer_provably_dead);
+        let PeerEdit {
+            record,
+            replaces,
+            drops,
+            unnamed,
+            unroled,
+        } = edit;
+        for &i in &unnamed {
+            state.peers[i].callsign = None;
+        }
+        for &i in &unroled {
+            state.peers[i].role = None;
+        }
+        let earlier_id = replaces.map(|i| state.peers[i].peer_id.clone());
+        if let (Some(PeerWriter::Process { .. }), Some(i)) = (writer, replaces) {
+            lanes_follow_session(&lanes_dir, &state.peers[i], &record)?;
+        }
+        let mut index = 0usize;
+        state.peers.retain(|_| {
+            let gone = Some(index) == replaces || drops.contains(&index);
+            index += 1;
+            !gone
+        });
+        // Pruned before the cap is judged: evicting first would push out a live peer to keep a
+        // record that this same write then finds dead.
+        prune_dead_peers(&mut state.peers, &record.peer_id, now, is_dead);
+        make_room_for_peer(&mut state.peers, is_dead);
+        state.peers.push(record.clone());
         state.peers.sort_by(|a, b| a.peer_id.cmp(&b.peer_id));
-        let bytes = serde_json::to_vec_pretty(&state)
-            .map_err(|e| CommandError::from(format!("cannot serialize peers: {e}")))?;
+        fill_callsigns(state.peers.iter_mut());
+        let bytes = extras::encode(
+            &peers_path,
+            STATE_FILE_CAP,
+            &state,
+            earlier_id
+                .as_deref()
+                .map(|old| (old, record.peer_id.as_str())),
+        )?;
         write_ephemeral_atomic(&peers_path, &bytes).map_err(|e| {
             CommandError::from(format!("cannot write {}: {e}", peers_path.display()))
         })?;
         Ok(Ok(record))
     })?
+}
+
+/// Gives the claims an agent made in the session `earlier` had to the one `now` has. Its process
+/// says that it runs that session instead, so the claims are still its own; left with the old
+/// session they would be nobody's, and the next kickoff to the name would replace them. Runs under
+/// `.bus.lock`.
+fn lanes_follow_session(
+    lanes_dir: &Path,
+    earlier: &PeerRecord,
+    now: &PeerRecord,
+) -> Result<(), CommandError> {
+    let (Some(old), Some(new)) = (&earlier.provider_session_id, &now.provider_session_id) else {
+        return Ok(());
+    };
+    let claims_path = lanes_dir.join(CLAIMS_FILE);
+    if old == new || !claims_path.is_file() {
+        return Ok(());
+    }
+    let mut state: ClaimsState = read_json_bounded(&claims_path, 4 * 1024 * 1024)?;
+    let mut moved = false;
+    for lane in &mut state.lanes {
+        if lane.session_id.as_ref() == Some(old) {
+            lane.session_id = Some(new.clone());
+            moved = true;
+        }
+    }
+    if !moved {
+        return Ok(());
+    }
+    let bytes = extras::encode(&claims_path, STATE_FILE_CAP, &state, None)?;
+    write_durable_atomic_0600(&claims_path, &bytes)
+        .map_err(|e| CommandError::from(format!("cannot write {}: {e}", claims_path.display())))
 }
 
 /// Most capability tokens a peer may advertise.
@@ -5212,8 +6742,7 @@ pub fn update_peer_presence(
         }
         record.updated_at_ms = now_epoch_ms();
         let updated = record.clone();
-        let bytes = serde_json::to_vec_pretty(&state)
-            .map_err(|e| CommandError::from(format!("cannot serialize peers: {e}")))?;
+        let bytes = extras::encode(&peers_path, STATE_FILE_CAP, &state, None)?;
         write_ephemeral_atomic(&peers_path, &bytes).map_err(|e| {
             CommandError::from(format!("cannot write {}: {e}", peers_path.display()))
         })?;
@@ -5236,11 +6765,13 @@ pub fn list_stored_peers(repo_path: &str) -> Result<Vec<PeerRecord>, CommandErro
 /// [`DELIVERY_NOTICE_KIND`] from [`DELIVERY_NOTICE_SENDER`] to `to_agent`. Both names are reserved,
 /// so this is the only way such a row gets on the bus. It carries no hop of its own and is
 /// skipped when a thread's hop is derived (it uses none of the thread's budget and cannot reset
-/// it), and it is idempotent on `msg_id`: an exact retry returns the row already stored.
+/// it), and it is idempotent on `msg_id`: an exact retry returns the row already stored. `job_id` is
+/// the job of the message it is about, so a sender that reads its inbox by job finds it.
 pub fn post_delivery_notice(
     repo_path: &str,
     to_agent: &str,
     thread_key: Option<&str>,
+    job_id: Option<&str>,
     body: &str,
     msg_id: &str,
 ) -> Result<AgentBusMessage, CommandError> {
@@ -5259,6 +6790,11 @@ pub fn post_delivery_notice(
         DEFAULT_MAX_HOPS,
         false,
         true,
+        MessageLabels {
+            job_id: job_id.map(str::to_string),
+            ..MessageLabels::default()
+        },
+        None,
     )
 }
 
@@ -5269,6 +6805,10 @@ pub enum PeerWriter {
     Person,
     /// The agent session that holds `provider_session_id`: may write only its own record.
     Session { provider_session_id: String },
+    /// An agent process that runs one session after another and is recorded under each of
+    /// `provider_session_ids`: may write those records, and give one the session it runs now when
+    /// no record holds that session.
+    Process { provider_session_ids: Vec<String> },
     /// A caller whose identity is not proven: may create a record or update one that no session
     /// owns, and may never set `auto_wake`.
     Unproven,
@@ -5282,6 +6822,22 @@ pub enum PeerWriteError {
     },
     SessionMismatch,
     UnprovenAutoWake,
+    /// Another peer already answers to a name the update asks for.
+    NameTaken {
+        field: &'static str,
+        name: String,
+        /// How the holder has it: `id`, `callsign`, `role` or `branch`.
+        held_as: &'static str,
+        holder: String,
+        /// A name like it that nobody has.
+        suggestion: Option<String>,
+    },
+    /// The update asks for text that cannot be a name at all.
+    NameRefused {
+        field: &'static str,
+        name: String,
+        why: &'static str,
+    },
     /// An unproven caller tried to set a session, terminal, run or process binding.
     UnprovenBinding,
     Bus(CommandError),
@@ -5300,6 +6856,21 @@ impl PeerWriteError {
             Self::UnprovenBinding => CommandError::from(
                 "an unproven caller may not set provider_session_id, terminal_session_id, run_id or pid",
             ),
+            Self::NameTaken {
+                field,
+                name,
+                held_as,
+                holder,
+                suggestion,
+            } => CommandError::from(format!(
+                "name_taken: {field} '{name}' is already the {held_as} of peer {holder}{}",
+                suggestion
+                    .map(|free| format!("; '{free}' is free"))
+                    .unwrap_or_default()
+            )),
+            Self::NameRefused { field, name, why } => {
+                CommandError::from(format!("name_refused: {field} '{name}' {why}"))
+            }
             Self::UnprovenAutoWake => CommandError::from(
                 "an unproven caller may not set auto_wake; the session itself or the person opts in",
             ),
@@ -5341,10 +6912,10 @@ fn peer_write_refusal(
     binds: PeerBinding,
     auto_wake: Option<bool>,
 ) -> Option<PeerWriteError> {
-    let foreign = |me: Option<&str>| {
+    let foreign = |mine: &[String]| {
         matched.iter().find_map(|p| {
-            let owner = p.provider_session_id.as_deref()?;
-            (Some(owner) != me).then(|| PeerWriteError::OwnedByAnotherSession {
+            let owner = p.provider_session_id.as_ref()?;
+            (!mine.contains(owner)).then(|| PeerWriteError::OwnedByAnotherSession {
                 peer_id: p.peer_id.clone(),
             })
         })
@@ -5358,9 +6929,12 @@ fn peer_write_refusal(
             if update_session_id.is_some_and(|s| s != me) {
                 return Some(PeerWriteError::SessionMismatch);
             }
-            foreign(Some(&me))
+            foreign(&[me])
         }
-        PeerWriter::Unproven => foreign(None)
+        PeerWriter::Process {
+            provider_session_ids,
+        } => foreign(provider_session_ids),
+        PeerWriter::Unproven => foreign(&[])
             .or_else(|| binds.any().then_some(PeerWriteError::UnprovenBinding))
             .or_else(|| (auto_wake == Some(true)).then_some(PeerWriteError::UnprovenAutoWake)),
     }
@@ -5473,6 +7047,22 @@ fn deregister_peer_checked(
                         }));
                     }
                 }
+                PeerWriter::Process {
+                    provider_session_ids: mine,
+                } => {
+                    if uuid_suffix_if_canonical(&clean).is_some_and(|u| !mine.contains(&u)) {
+                        return Ok(Err(PeerWriteError::SessionMismatch));
+                    }
+                    if let Some(foreign) = matched.iter().find(|p| {
+                        p.provider_session_id
+                            .as_ref()
+                            .is_some_and(|owner| !mine.contains(owner))
+                    }) {
+                        return Ok(Err(PeerWriteError::OwnedByAnotherSession {
+                            peer_id: foreign.peer_id.clone(),
+                        }));
+                    }
+                }
                 PeerWriter::Unproven => {
                     if let Some(foreign) = matched.iter().find(|p| p.provider_session_id.is_some())
                     {
@@ -5493,8 +7083,7 @@ fn deregister_peer_checked(
             }
         });
         if !removed.is_empty() {
-            let bytes = serde_json::to_vec_pretty(&state)
-                .map_err(|e| CommandError::from(format!("cannot serialize peers: {e}")))?;
+            let bytes = extras::encode(&peers_path, STATE_FILE_CAP, &state, None)?;
             write_ephemeral_atomic(&peers_path, &bytes).map_err(|e| {
                 CommandError::from(format!("cannot write {}: {e}", peers_path.display()))
             })?;
@@ -5564,6 +7153,19 @@ pub struct PeerListing {
     /// unobserved kind with no process of its own to probe is `"unknown"`, never `"exited"`.
     pub scan_ok: bool,
     pub scan_error: Option<String>,
+    /// The other processes that run a listed peer's session, which are no peers: `--resume` can
+    /// open one in two terminals.
+    pub second_processes: Vec<SecondProcess>,
+}
+
+/// A process seen to run the session of a peer whose own process is another.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SecondProcess {
+    /// The peer the session is.
+    pub peer_id: String,
+    pub pid: u32,
+    pub terminal_session_id: Option<String>,
+    pub idle: bool,
 }
 
 /// Lists and reconciles all peers across all worktrees of `repo_path`. A caller that reports the
@@ -5584,6 +7186,24 @@ pub fn list_reconciled_peers_reporting(repo_path: &str) -> Result<PeerListing, C
         &crate::workbench::conversation::has_saved_transcript,
         &procscan_parent_of,
         &list_worktrees_for_peers,
+    )
+}
+
+/// [`list_reconciled_peers_reporting`] over a process scan and a worktree listing the caller
+/// already made for something else, so that answering both costs one of each.
+pub(crate) fn list_reconciled_peers_beside(
+    repo_path: &str,
+    observation: &crate::insights::live_sessions::Observation,
+    list_worktrees: &dyn Fn(&str) -> Result<Vec<WorktreeInfo>, CommandError>,
+) -> Result<PeerListing, CommandError> {
+    list_reconciled_peers_with_tree(
+        repo_path,
+        &crate::workbench::conversation::antigravity_homes(),
+        observation,
+        &crate::workbench::process_birth::running_since,
+        &crate::workbench::conversation::has_saved_transcript,
+        &procscan_parent_of,
+        list_worktrees,
     )
 }
 
@@ -5635,6 +7255,74 @@ fn scanned_start_ns(pid: u32, start_us: u64, birth_ns: impl Fn(u32) -> Option<u6
         .unwrap_or_else(|| start_us.saturating_mul(1_000))
 }
 
+/// [`scanned_start_ns`] of a scanned session, when the scan saw its start.
+fn session_start_ns(sess: &crate::insights::LiveSession) -> Option<u64> {
+    sess.start_us.map(|us| {
+        scanned_start_ns(
+            sess.pid,
+            us,
+            crate::workbench::process_birth::started_unix_nanos,
+        )
+    })
+}
+
+/// Whether a start stamp recorded for a scanned pid is that of the process the scan saw in it, as
+/// far as both are known.
+fn same_start(stored_ns: Option<u64>, sess: &crate::insights::LiveSession) -> bool {
+    match (stored_ns, sess.start_us) {
+        (Some(stored_ns), Some(live_us)) => stored_ns / 1_000 == live_us,
+        _ => true,
+    }
+}
+
+/// Where a scanned session runs and what its agent is doing, as far as the scan knows.
+fn seen_session(sess: &crate::insights::LiveSession) -> SeenSession {
+    SeenSession {
+        process: None,
+        terminal_session_id: sess.terminal_session_id.clone().or_else(|| {
+            sess.tree
+                .as_deref()
+                .and_then(|t| t.strip_prefix("session:"))
+                .map(str::to_string)
+        }),
+        turn_state: Some(crate::insights::live_sessions::normalize_registry_status(
+            &sess.status,
+        ))
+        .filter(|state| *state != "unknown"),
+        outlives_session: false,
+        leftover: false,
+    }
+}
+
+/// Whether the process `peer` records may still be the one that runs session `sid`. `seen` is the
+/// session the scan found in that pid. Anything not known to be otherwise counts as yes, so a
+/// second process with the same session id is not taken for the peer while the first is there.
+fn recorded_process_may_run(
+    peer: &PeerRecord,
+    sid: &str,
+    seen: Option<&crate::insights::LiveSession>,
+    alive_probe: &dyn Fn(u32, u128) -> crate::workbench::process_birth::Liveness,
+) -> bool {
+    let Some(pid) = peer.pid else { return false };
+    if let Some(seen) = seen.filter(|seen| same_start(peer.proc_start_ns, seen)) {
+        return seen
+            .session_id
+            .as_deref()
+            .is_none_or(|runs| runs.eq_ignore_ascii_case(sid));
+    }
+    peer.proc_start_ns.is_some_and(|start_ns| {
+        !matches!(
+            crate::workbench::process_birth::recorded_liveness(
+                pid,
+                start_ns,
+                peer.proc_identity.as_deref(),
+                alive_probe,
+            ),
+            crate::workbench::process_birth::Liveness::Gone
+        )
+    })
+}
+
 /// The parent of `pid` and the parent's start time in microseconds, from the process table.
 fn procscan_parent_of(pid: u32) -> Option<(u32, u64)> {
     let pid = i32::try_from(pid).ok()?;
@@ -5681,7 +7369,7 @@ impl Drop for PeerListerOverrideGuard {
 
 /// The worktrees the peer reconciliation attributes sessions to: one `git worktree list`, with no
 /// per-worktree counts.
-fn list_worktrees_for_peers(repo_path: &str) -> Result<Vec<WorktreeInfo>, CommandError> {
+pub(crate) fn list_worktrees_for_peers(repo_path: &str) -> Result<Vec<WorktreeInfo>, CommandError> {
     #[cfg(test)]
     {
         PEER_LISTINGS_STARTED.with(|c| c.set(c.get() + 1));
@@ -5869,6 +7557,20 @@ pub(crate) fn list_reconciled_peers_with_tree(
         }
     }
 
+    // Where Claude Code's registry says each session runs, in any repository: a session resumed
+    // elsewhere is still the peer's, and the process it left is not.
+    let claude_sessions = || {
+        live_obs
+            .iter()
+            .filter(|kind| kind.kind == "claude")
+            .flat_map(|kind| &kind.live)
+    };
+    let claude_by_pid: HashMap<u32, &crate::insights::LiveSession> =
+        claude_sessions().map(|sess| (sess.pid, sess)).collect();
+    let claude_by_sid: HashMap<String, &crate::insights::LiveSession> = claude_sessions()
+        .filter_map(|sess| Some((sess.session_id.as_deref()?.to_ascii_lowercase(), sess)))
+        .collect();
+
     let mut out = Vec::new();
     let mut covered_pids = BTreeSet::new();
     let mut covered_sids = BTreeSet::new();
@@ -5917,6 +7619,25 @@ pub(crate) fn list_reconciled_peers_with_tree(
         }
     }
 
+    // The session Claude Code says the recorded process of a peer runs itself.
+    let runs_itself = |peer: &PeerRecord| {
+        claude_by_pid
+            .get(&peer.pid?)
+            .filter(|sess| same_start(peer.proc_start_ns, sess))?
+            .session_id
+            .as_deref()
+    };
+    let went_on: BTreeSet<usize> = stored
+        .peers
+        .iter()
+        .enumerate()
+        .filter(|(_, peer)| {
+            let runs_one = runs_itself(peer).is_some();
+            outlives_its_session(&stored.peers, peer, runs_one, alive_probe)
+        })
+        .map(|(idx, _)| idx)
+        .collect();
+
     for (idx, mut peer) in stored.peers.into_iter().enumerate() {
         peer.provider = canonical_provider(&peer.provider);
         peer.surface = canonical_surface(&peer.surface);
@@ -5953,6 +7674,30 @@ pub(crate) fn list_reconciled_peers_with_tree(
             }
         }
 
+        // Only Claude Code names a session's process itself; the other kinds are matched by guess.
+        // A record can hold the shell above its agent, which is that same session.
+        let runs_in = sid_lower
+            .as_deref()
+            .filter(|_| peer.provider == "claude")
+            .and_then(|sid| claude_by_sid.get(sid).map(|sess| (sid, *sess)))
+            .filter(|(sid, sess)| {
+                let seen = peer.pid.and_then(|pid| claude_by_pid.get(&pid)).copied();
+                related_cover.get(&idx) == Some(&sess.pid)
+                    || !recorded_process_may_run(&peer, sid, seen, alive_probe)
+            })
+            .map(|(_, sess)| sess);
+        let mut seen = runs_in
+            .or_else(|| {
+                let (sess, _) = live_by_pid.get(&peer.pid?)?;
+                same_start(peer.proc_start_ns, sess).then_some(*sess)
+            })
+            .or_else(|| Some(live_by_pid.get(related_cover.get(&idx)?)?.0))
+            .or_else(|| Some(live_by_sid.get(sid_lower.as_deref()?)?.0))
+            .map(|sess| SeenSession {
+                process: runs_in.map(|sess| (sess.pid, session_start_ns(sess))),
+                ..seen_session(sess)
+            });
+
         let mut probed_gone = false;
         if !is_alive {
             if let (Some(pid), Some(start_ns)) = (peer.pid, peer.proc_start_ns) {
@@ -5986,11 +7731,26 @@ pub(crate) fn list_reconciled_peers_with_tree(
                 None
             };
 
+        let outlives_session = !is_alive && runs_in.is_none() && went_on.contains(&idx);
+        if outlives_session {
+            seen.get_or_insert_default().outlives_session = true;
+        }
+
         // Only mark a PID as covered when the stored peer actually owns that live process
         // (either alive with matching proc_start_ns, or Unknown, or no proc_start_ns on
         // a matching live_by_pid row). Never let a dead peer with a recycled PID hide a
         // brand-new live process sharing that OS PID!
-        if let Some(pid) = peer.pid {
+        // Nor one whose session has moved to another process: what runs in the old one now is a
+        // peer of its own. So is what runs in one that outlived this session, or that is seen to
+        // run another after this one ended.
+        let runs_another = peer.provider == "claude"
+            && runs_itself(&peer).is_some_and(|runs| Some(runs.to_ascii_lowercase()) != sid_lower);
+        if runs_another && runs_in.is_none() {
+            seen.get_or_insert_default().leftover = true;
+        }
+        let left =
+            runs_in.is_some() || outlives_session || (runs_another && peer.turn_state == "exited");
+        if let Some(pid) = peer.pid.filter(|_| !left) {
             let same_live_proc = live_by_pid.get(&pid).is_some_and(|(sess, _)| {
                 match (peer.proc_start_ns, sess.start_us) {
                     (Some(stored_ns), Some(live_us)) => stored_ns / 1_000 == live_us,
@@ -6062,8 +7822,13 @@ pub(crate) fn list_reconciled_peers_with_tree(
             record: peer,
             liveness,
             liveness_reason,
+            seen,
         });
     }
+
+    // A record an older build wrote has no callsign. It is shown with the one the next write
+    // stores, given before the scanned sessions below so that they cannot take it.
+    fill_callsigns(out.iter_mut().map(|p| &mut p.record));
 
     // Also include live process-scanned sessions in this repo that have not yet
     // written a `peers.json` record (for example a freshly opened CLI or IDE).
@@ -6083,12 +7848,8 @@ pub(crate) fn list_reconciled_peers_with_tree(
                 continue;
             }
             let provider = canonical_provider(&sess.kind);
-            let term_sid = sess.terminal_session_id.clone().or_else(|| {
-                sess.tree
-                    .as_deref()
-                    .and_then(|t| t.strip_prefix("session:"))
-                    .map(str::to_string)
-            });
+            let seen = seen_session(sess);
+            let term_sid = seen.terminal_session_id.clone();
             let surface = if term_sid.is_some() {
                 "terminal".to_string()
             } else if sess.ide_hosted {
@@ -6112,20 +7873,18 @@ pub(crate) fn list_reconciled_peers_with_tree(
                 worktree_path: wt.path.clone(),
                 branch: branch.clone(),
                 role: None,
+                callsign: None,
+                job_id: None,
+                former_ids: Vec::new(),
                 turn_state: if sess.status.is_empty() {
                     "running".into()
                 } else {
                     sess.status.clone()
                 },
+                end_reason: None,
                 auto_wake: false,
                 pid: Some(sess.pid),
-                proc_start_ns: sess.start_us.map(|us| {
-                    scanned_start_ns(
-                        sess.pid,
-                        us,
-                        crate::workbench::process_birth::started_unix_nanos,
-                    )
-                }),
+                proc_start_ns: session_start_ns(sess),
                 proc_identity: None,
                 transcript_path: None,
                 updated_at_ms: now_epoch_ms(),
@@ -6144,11 +7903,44 @@ pub(crate) fn list_reconciled_peers_with_tree(
                 record,
                 liveness: "live".into(),
                 liveness_reason: None,
+                seen: Some(seen),
             });
         }
     }
 
+    fill_callsigns(out.iter_mut().map(|p| &mut p.record));
     out.sort_by(|a, b| a.record.peer_id.cmp(&b.record.peer_id));
+
+    // Only a peer that is there accounts for a process: the record of one that ended still names
+    // the process it had, and another session can run in that.
+    let peer_pids: BTreeSet<u32> = out
+        .iter()
+        .filter(|p| matches!(p.liveness.as_str(), "live" | "unknown"))
+        .filter_map(|p| p.process().map(|(pid, _)| pid))
+        .chain(covered_pids)
+        .collect();
+    let second_processes = live_facet
+        .worktrees
+        .iter()
+        .flat_map(|wt| &wt.sessions)
+        .filter(|sess| !peer_pids.contains(&sess.pid))
+        .filter_map(|sess| {
+            let sid = sess.session_id.as_deref()?;
+            let peer = out.iter().find(|p| {
+                p.record
+                    .provider_session_id
+                    .as_deref()
+                    .is_some_and(|held| held.eq_ignore_ascii_case(sid))
+            })?;
+            let seen = seen_session(sess);
+            Some(SecondProcess {
+                peer_id: peer.record.peer_id.clone(),
+                pid: sess.pid,
+                terminal_session_id: seen.terminal_session_id,
+                idle: seen.turn_state.is_some_and(state_is_idle),
+            })
+        })
+        .collect();
     Ok(PeerListing {
         peers: out,
         worktrees_ok: worktrees_error.is_none(),
@@ -6156,13 +7948,19 @@ pub(crate) fn list_reconciled_peers_with_tree(
         worktrees_source,
         scan_ok: scan_errors.is_empty(),
         scan_error: (!scan_errors.is_empty()).then(|| scan_errors.join("; ")),
+        second_processes,
     })
 }
 
-/// Resolves a target selector (`peer_id`, `provider_session_id`, `terminal_session_id`,
-/// `run_id`, `role`, `branch`, or bare `provider`) against reconciled peers, failing
-/// closed with [`PeerResolutionError::AmbiguousPeer`] whenever multiple live (or
-/// resumable) sessions match.
+/// Resolves a target to the one peer it means, in this order:
+/// 1. an exact id (`peer_id`, provider session, terminal, run, or an id the peer had before it
+///    was renamed), whatever that peer's liveness. An exact id ends the search: a peer that
+///    cannot be reached is [`PeerResolutionError::Unreachable`], never another peer whose role
+///    or branch happens to be the same word;
+/// 2. a callsign, with or without `@`, in the same way;
+/// 3. a role, branch or bare provider that exactly one peer matches.
+///
+/// Several matches at the best liveness are [`PeerResolutionError::AmbiguousPeer`].
 pub fn resolve_target_peer(
     repo_path: &str,
     target: &str,
@@ -6190,60 +7988,85 @@ pub fn find_bus_sender(repo_path: &str, target: &str) -> Result<Option<String>, 
     })
 }
 
-/// The most live peers one provider-class fan-out may reach.
+/// The most live peers one fan-out to a group may reach.
 pub const MAX_FANOUT_TARGETS: usize = 32;
 
 /// The canonical provider a `provider:<name>` selector names, or `None` when `target` is not
 /// that form. `provider:` with no name is not a selector for any provider.
 pub fn provider_class_of(target: &str) -> Option<String> {
-    let clean = target.trim();
-    let head = clean.get(.."provider:".len())?;
-    if !head.eq_ignore_ascii_case("provider:") {
-        return None;
+    match selector_class_of(target) {
+        Some(SelectorClass::Provider(name)) => Some(name),
+        _ => None,
     }
-    let name = canonical_provider(&clean["provider:".len()..]);
-    (!name.is_empty()).then_some(name)
 }
 
-/// Resolves `provider:<name>` to every live peer of that provider except the sender (matched by
-/// peer id or role, as the `all` broadcast excludes it). It fails closed: no such peer is
-/// [`PeerResolutionError::NoLiveProviderPeers`], and more than [`MAX_FANOUT_TARGETS`] is
-/// [`PeerResolutionError::TooManyTargets`], never a silent empty or truncated send.
+/// [`resolve_peer_class`] for a caller that accepts only `provider:<name>`.
 pub fn resolve_provider_class(
     peers: &[ReconciledPeer],
     target: &str,
     from_peer: &str,
 ) -> Result<Vec<ReconciledPeer>, PeerResolutionError> {
-    let Some(provider) = provider_class_of(target) else {
+    if provider_class_of(target).is_none() {
         return Err(PeerResolutionError::NotFound {
             target: target.trim().to_string(),
         });
+    }
+    resolve_peer_class(peers, target, from_peer)
+}
+
+/// The one of `matched` that `target` means, or `None` when there is none to choose from. The
+/// peer whose id is exactly `target` is that peer, whoever else is running and says to answer to
+/// it; only another record of its own session stands for it. Then the best liveness wins, so an
+/// ended record never competes with a running one, and several at that liveness are ambiguous. One
+/// that nothing can be delivered to is [`PeerResolutionError::Unreachable`].
+fn best_named_peer(
+    matched: &[&ReconciledPeer],
+    target: &str,
+) -> Option<Result<ReconciledPeer, PeerResolutionError>> {
+    let rank = |p: &ReconciledPeer| match p.liveness.as_str() {
+        "live" => 0u8,
+        "dormant" => 1,
+        "resumable" => 2,
+        _ => 3,
     };
-    let from = from_peer.trim();
-    let matched: Vec<ReconciledPeer> = peers
+    let exact = matched.iter().find(|p| p.record.peer_id == target);
+    let matched: Vec<&ReconciledPeer> = matched
         .iter()
+        .copied()
         .filter(|p| {
-            p.liveness == "live"
-                && providers_match(&p.record.provider, &provider)
-                && p.record.peer_id != from
-                && p.record.role.as_deref() != Some(from)
+            exact.is_none_or(|one| {
+                p.record.peer_id == target
+                    || (one.record.provider_session_id.is_some()
+                        && p.record.provider_session_id == one.record.provider_session_id)
+            })
         })
-        .cloned()
         .collect();
-    if matched.is_empty() {
-        return Err(PeerResolutionError::NoLiveProviderPeers {
-            target: target.trim().to_string(),
-            provider,
-        });
-    }
-    if matched.len() > MAX_FANOUT_TARGETS {
-        return Err(PeerResolutionError::TooManyTargets {
-            target: target.trim().to_string(),
-            matched: matched.len(),
-            cap: MAX_FANOUT_TARGETS,
-        });
-    }
-    Ok(matched)
+    let best = matched.iter().map(|p| rank(p)).min()?;
+    let of_best: Vec<&ReconciledPeer> = matched
+        .iter()
+        .copied()
+        .filter(|p| rank(p) == best)
+        .collect();
+    let one = match of_best.as_slice() {
+        [one] => one,
+        several => match several.iter().find(|p| p.record.peer_id == target) {
+            Some(named) => named,
+            None => {
+                return Some(Err(PeerResolutionError::AmbiguousPeer {
+                    target: target.to_string(),
+                    candidates: several.iter().map(|p| (*p).clone()).collect(),
+                }))
+            }
+        },
+    };
+    Some(if best > 2 {
+        Err(PeerResolutionError::Unreachable {
+            target: target.to_string(),
+            peer: Box::new((*one).clone()),
+        })
+    } else {
+        Ok((*one).clone())
+    })
 }
 
 pub(crate) fn resolve_target_from_list(
@@ -6256,31 +8079,20 @@ pub(crate) fn resolve_target_from_list(
             target: String::new(),
         });
     }
-    let clean_lower = clean.to_ascii_lowercase();
 
-    let exact_matches = |p: &ReconciledPeer| -> bool {
-        p.record.peer_id == clean
-            || p.record
-                .provider_session_id
-                .as_deref()
-                .is_some_and(|s| s.eq_ignore_ascii_case(&clean_lower))
-            || p.record.terminal_session_id.as_deref() == Some(clean)
-            || p.record.run_id.as_deref() == Some(clean)
-    };
-
-    let exact_live: Vec<ReconciledPeer> = peers
+    let by_id: Vec<&ReconciledPeer> = peers
         .iter()
-        .filter(|p| p.liveness == "live" && exact_matches(p))
-        .cloned()
+        .filter(|p| answers_to_id(&p.record, clean))
         .collect();
-    if exact_live.len() == 1 {
-        return Ok(exact_live.into_iter().next().unwrap());
+    if let Some(answer) = best_named_peer(&by_id, clean) {
+        return answer;
     }
-    if exact_live.len() > 1 {
-        return Err(PeerResolutionError::AmbiguousPeer {
-            target: clean.to_string(),
-            candidates: exact_live,
-        });
+    let by_callsign: Vec<&ReconciledPeer> = peers
+        .iter()
+        .filter(|p| answers_to_callsign(&p.record, clean))
+        .collect();
+    if let Some(answer) = best_named_peer(&by_callsign, clean) {
+        return answer;
     }
 
     let selector_matches = |p: &ReconciledPeer| -> bool {
@@ -6288,79 +8100,27 @@ pub(crate) fn resolve_target_from_list(
             || p.record.role.as_deref() == Some(clean)
             || p.record.branch.as_deref() == Some(clean)
     };
-
-    let live_candidates: Vec<ReconciledPeer> = peers
-        .iter()
-        .filter(|p| p.liveness == "live" && selector_matches(p))
-        .cloned()
-        .collect();
-    if live_candidates.len() == 1 {
-        return Ok(live_candidates.into_iter().next().unwrap());
-    }
-    if live_candidates.len() > 1 {
-        return Err(PeerResolutionError::AmbiguousPeer {
-            target: clean.to_string(),
-            candidates: live_candidates,
-        });
-    }
-
-    // A dormant IDE conversation is only a fallback: it never competes with a live peer above,
-    // and a selector that matches several of them stays ambiguous instead of picking one.
-    for exact in [true, false] {
-        let dormant: Vec<ReconciledPeer> = peers
-            .iter()
-            .filter(|p| {
-                p.liveness == "dormant"
-                    && if exact {
-                        exact_matches(p)
-                    } else {
-                        selector_matches(p)
-                    }
-            })
-            .cloned()
-            .collect();
-        match dormant.len() {
-            0 => {}
-            1 => return Ok(dormant.into_iter().next().unwrap()),
-            _ => {
-                return Err(PeerResolutionError::AmbiguousPeer {
-                    target: clean.to_string(),
-                    candidates: dormant,
-                })
+    // `@name` is only ever a callsign. A dormant IDE conversation, then a resumable one (which a
+    // send reports as `delivery_outcome: "requires_resume"`), is a fallback: it never competes
+    // with a live peer, and a selector that matches several of one kind stays ambiguous.
+    if !clean.starts_with('@') {
+        for liveness in ["live", "dormant", "resumable"] {
+            let mut matched: Vec<ReconciledPeer> = peers
+                .iter()
+                .filter(|p| p.liveness == liveness && selector_matches(p))
+                .cloned()
+                .collect();
+            match matched.len() {
+                0 => {}
+                1 => return Ok(matched.remove(0)),
+                _ => {
+                    return Err(PeerResolutionError::AmbiguousPeer {
+                        target: clean.to_string(),
+                        candidates: matched,
+                    })
+                }
             }
         }
-    }
-
-    // Fall back to resumable conversations so `gitpulse_agent_send` can report
-    // `delivery_outcome: "requires_resume"` instead of losing track of an exited peer.
-    let resumable_exact: Vec<ReconciledPeer> = peers
-        .iter()
-        .filter(|p| p.liveness == "resumable" && exact_matches(p))
-        .cloned()
-        .collect();
-    if resumable_exact.len() == 1 {
-        return Ok(resumable_exact.into_iter().next().unwrap());
-    }
-    if resumable_exact.len() > 1 {
-        return Err(PeerResolutionError::AmbiguousPeer {
-            target: clean.to_string(),
-            candidates: resumable_exact,
-        });
-    }
-
-    let resumable_sel: Vec<ReconciledPeer> = peers
-        .iter()
-        .filter(|p| p.liveness == "resumable" && selector_matches(p))
-        .cloned()
-        .collect();
-    if resumable_sel.len() == 1 {
-        return Ok(resumable_sel.into_iter().next().unwrap());
-    }
-    if resumable_sel.len() > 1 {
-        return Err(PeerResolutionError::AmbiguousPeer {
-            target: clean.to_string(),
-            candidates: resumable_sel,
-        });
     }
 
     Err(PeerResolutionError::NotFound {
@@ -6400,6 +8160,14 @@ pub fn read_thread_messages(
     let (_repo, lanes_dir) = lanes_dir_for_repo_git_safe(repo_path)?;
     with_bus_lock(&lanes_dir, false, || {
         let state: MessagesState = read_messages_readonly(&lanes_dir.join(MESSAGES_FILE))?;
+        let aliases = match &target_filter {
+            Some(name) => {
+                let peers: PeersState =
+                    read_json_bounded(&lanes_dir.join(PEERS_FILE), STATE_FILE_CAP)?;
+                Some(names_on_rows(&peers.peers, name))
+            }
+            None => None,
+        };
         let latest_seq = state.next_seq;
         let filtered: Vec<AgentBusMessage> = state
             .messages
@@ -6409,10 +8177,12 @@ pub fn read_thread_messages(
                 Some(tk) => m.thread_key.as_deref() == Some(*tk),
                 None => true,
             })
-            .filter(|m| match (&target_filter, &m.to_agent) {
+            .filter(|m| match (&aliases, &m.to_agent) {
                 (None, _) => true,
                 (Some(_), None) => true, // broadcast reaches every agent
-                (Some(want), Some(to)) => want == to || &m.from_agent == want,
+                (Some(own), Some(to)) => {
+                    alias_matches_set(to, own) || alias_matches_set(&m.from_agent, own)
+                }
             })
             .collect();
 
@@ -6439,7 +8209,7 @@ pub fn read_messages(
     read_thread_messages(repo_path, None, agent_id, since_seq)
 }
 
-/// Withdraws an open structured ask under `thread_key`.
+/// [`withdraw_open_ask`] for a caller that only wants the stored row.
 pub fn withdraw_ask(
     repo_path: &str,
     origin: MessageOrigin,
@@ -6447,26 +8217,19 @@ pub fn withdraw_ask(
     thread_key: &str,
     reason: &str,
 ) -> Result<AgentBusMessage, CommandError> {
-    let clean_thread_key = sanitize_token("thread_key", thread_key, 80)?;
-    let clean_reason = sanitize_token("reason", reason, 600)?;
-    let body = serde_json::json!({
-        "status": "withdrawn",
-        "reason": clean_reason,
-    })
-    .to_string();
-    post_thread_message(
+    withdraw_open_ask(
         repo_path,
         origin,
         from_agent,
-        None,
-        Some(&clean_thread_key),
-        "withdraw",
-        &body,
-        None,
+        thread_key,
+        reason,
+        MessageLabels::default(),
     )
+    .map(|done| done.message)
 }
 
-/// Posts a developer or agent reply/answer to a thread or structured ask under `thread_key`.
+/// [`answer_open_ask`] for a caller that only wants the stored row: the first, when several
+/// agents had asked. An answer that did not reach all of them is an error.
 pub fn answer_ask(
     repo_path: &str,
     origin: MessageOrigin,
@@ -6474,17 +8237,19 @@ pub fn answer_ask(
     thread_key: &str,
     answer_body: &str,
 ) -> Result<AgentBusMessage, CommandError> {
-    let clean_thread_key = sanitize_token("thread_key", thread_key, 80)?;
-    post_thread_message(
+    let answer = answer_open_ask(
         repo_path,
         origin,
         from_agent,
-        None,
-        Some(&clean_thread_key),
-        "reply",
+        thread_key,
         answer_body,
-        None,
-    )
+        MessageLabels::default(),
+    )?;
+    match (answer.incomplete, answer.messages.into_iter().next()) {
+        (Some(why), _) => Err(why),
+        (None, Some(first)) => Ok(first),
+        (None, None) => Err(CommandError::from("the answer was not stored")),
+    }
 }
 
 fn sanitize_optional_list(
@@ -6514,7 +8279,7 @@ fn sanitize_optional_list(
     Ok(out)
 }
 
-fn handoff_bus_body(handoff: &AgentWorkHandoff, actor_peer: &str) -> String {
+fn handoff_bus_body(handoff: &AgentWorkHandoff, actor_peer: &str) -> serde_json::Value {
     serde_json::json!({
         "handoff_id": handoff.handoff_id,
         "status": handoff.status.as_str(),
@@ -6532,15 +8297,233 @@ fn handoff_bus_body(handoff: &AgentWorkHandoff, actor_peer: &str) -> String {
         "acceptance": handoff.acceptance,
         "verification_commands": handoff.verification_commands,
         "task_id": handoff.task_id,
+        "job_id": handoff.job_id,
         "result_summary": handoff.result_summary,
         "transfer_claims": handoff.transfer_claims,
         "dirty_files_warning": handoff.dirty_files_warning,
     })
-    .to_string()
+}
+
+/// What a text of an update row ends with when the row could not hold all of it.
+const UPDATE_TEXT_CUT: &str = " [cut here; the handoff record has it in full]";
+
+/// The body of an update row: [`handoff_bus_body`], made to fit one message. The record has every
+/// field in full and an offer may be larger than a message, so a row that repeated all of it could
+/// be refused, and the handoff could then neither be accepted nor ended. Every field stays and
+/// keeps its type. Lists lose entries at their end, `left_out` says how many of which list, and a
+/// text that is cut says so.
+fn handoff_update_body(handoff: &AgentWorkHandoff, actor_peer: &str) -> String {
+    // JSON may hold these as they are, and a message may not.
+    let text_of = |value: &serde_json::Value| -> String {
+        value.to_string().chars().fold(String::new(), |mut out, c| {
+            if c.is_control() {
+                out.push_str(&format!("\\u{:04x}", u32::from(c)));
+            } else {
+                out.push(c);
+            }
+            out
+        })
+    };
+    let stored = |value: &serde_json::Value| stored_body_len(&text_of(value));
+    let over = |body: &serde_json::Value| stored(body).saturating_sub(MAX_MESSAGE_BODY_BYTES);
+
+    let mut body = handoff_bus_body(handoff, actor_peer);
+    // The offer's own lists first, and last the one an update may be the only news of.
+    for list in [
+        "verification_commands",
+        "acceptance",
+        "symbols",
+        "files",
+        "dirty_files_warning",
+    ] {
+        let mut left_out = 0usize;
+        loop {
+            let excess = over(&body);
+            let Some(entries) = body[list].as_array_mut().filter(|e| !e.is_empty()) else {
+                break;
+            };
+            if excess == 0 {
+                break;
+            }
+            let mut freed = 0;
+            while freed < excess {
+                let Some(entry) = entries.pop() else {
+                    break;
+                };
+                freed += stored(&entry) + 1;
+                left_out += 1;
+            }
+            body["left_out"][list] = left_out.into();
+        }
+    }
+    for text in ["summary", "result_summary", "worktree_path"] {
+        let excess = over(&body);
+        let Some(whole) = body[text].as_str().map(str::to_string) else {
+            continue;
+        };
+        if excess == 0 || whole.len() <= UPDATE_TEXT_CUT.len() {
+            continue;
+        }
+        let cost = |text: &str| stored(&text.into());
+        let quotes = cost("");
+        let mut room = cost(&whole).saturating_sub(excess + UPDATE_TEXT_CUT.len() + quotes);
+        let mut kept: String = whole
+            .chars()
+            .take_while(|c| {
+                let bytes = cost(c.encode_utf8(&mut [0; 4])) - quotes;
+                let fits = bytes <= room;
+                room = room.saturating_sub(bytes);
+                fits
+            })
+            .collect();
+        kept.push_str(UPDATE_TEXT_CUT);
+        body[text] = kept.into();
+    }
+    text_of(&body)
+}
+
+/// Most lapsed offers one write closes. Each one posts a row, and a file of old offers closed at
+/// once would push newer messages off the bus. The rest close on later writes, oldest first.
+const MAX_LAPSED_PER_WRITE: usize = 8;
+
+/// Closes up to [`MAX_LAPSED_PER_WRITE`] offers nobody accepted in time, oldest first, and
+/// returns them as closed. The caller writes `state`, then calls [`announce_closed_offers`].
+fn close_lapsed_offers(state: &mut HandoffsState, now: u64) -> Vec<AgentWorkHandoff> {
+    let mut lapsed: Vec<usize> = (0..state.handoffs.len())
+        .filter(|&i| state.handoffs[i].has_lapsed(now))
+        .collect();
+    lapsed.sort_by_key(|&i| state.handoffs[i].expires_at_ms);
+    lapsed.truncate(MAX_LAPSED_PER_WRITE);
+    lapsed
+        .into_iter()
+        .map(|i| {
+            close_by_ttl(&mut state.handoffs[i], now);
+            state.handoffs[i].clone()
+        })
+        .collect()
+}
+
+impl AgentWorkHandoff {
+    /// Whether only the clock ended it. Nobody said the work is over, so its addressee may still
+    /// be on it: the row it answers and the commit it starts from stay, and a result counts.
+    fn ended_by_clock(&self) -> bool {
+        self.status == HandoffStatus::Cancelled && self.closed_by.as_deref() == Some(CLOSED_BY_TTL)
+    }
+}
+
+/// Ends a handoff whose time ran out.
+fn close_by_ttl(handoff: &mut AgentWorkHandoff, now: u64) {
+    handoff.status = HandoffStatus::Cancelled;
+    handoff.closed_by = Some(CLOSED_BY_TTL.to_string());
+    handoff.verified = Some(false);
+    handoff.commits_ahead = None;
+    handoff.updated_at_ms = now;
+}
+
+/// Tells both peers of each closed handoff what became of it, on the handoff's own thread: the
+/// addressee may be at work on it without having said so. Best effort: the record is already
+/// closed, and says so to anyone who reads it.
+fn announce_closed_offers(lanes_dir: &Path, closed: &[AgentWorkHandoff]) {
+    let told = closed.iter().flat_map(|handoff| {
+        let other = Some(&handoff.to_peer).filter(|to| **to != handoff.from_peer);
+        other
+            .into_iter()
+            .chain([&handoff.from_peer])
+            .map(move |peer| (handoff, peer))
+    });
+    for (handoff, peer) in told {
+        let posted = prepare_bus_message(
+            MessageOrigin::Agent,
+            DELIVERY_NOTICE_SENDER,
+            Some(peer),
+            Some(&handoff.thread_key),
+            crate::engine::handoff::HANDOFF_UPDATE_KIND,
+            &handoff_update_body(handoff, DELIVERY_NOTICE_SENDER),
+            handoff.branch.as_deref(),
+            None,
+            None,
+            1,
+            DEFAULT_MAX_HOPS,
+            false,
+            true,
+            handoff_labels(handoff),
+        )
+        .and_then(|prepared| append_bus_message_in_lock(lanes_dir, prepared));
+        // The id is an agent's word and the refusal may name peers and paths: neither is logged.
+        if posted.is_err() {
+            log::warn!(
+                target: "agent_bus",
+                "a handoff was closed by its time limit, and a peer was not told: the bus did not take the notice"
+            );
+        }
+    }
+}
+
+/// The labels of a row about `handoff`.
+fn handoff_labels(handoff: &AgentWorkHandoff) -> MessageLabels {
+    MessageLabels {
+        job_id: handoff.job(),
+        ..Default::default()
+    }
+}
+
+/// Bytes of a full handoffs file a new offer leaves free, so that an open handoff can still be
+/// ended there: more than the longest summary and the fields an end adds. An ended one can go, so
+/// that one end makes room again.
+const HANDOFF_END_ROOM: u64 = 16 * 1024;
+
+/// The bytes that replace the handoffs file with `state`, once [`extras::make_handoffs_fit`] has
+/// made it fit. `keep` is the handoff the write is about.
+fn encode_handoffs(
+    path: &Path,
+    state: &mut HandoffsState,
+    keep: &str,
+) -> Result<Vec<u8>, CommandError> {
+    extras::make_handoffs_fit(path, STATE_FILE_CAP, state, keep)?;
+    extras::encode(path, STATE_FILE_CAP, state, None)
+}
+
+/// Makes room for one more handoff in a full file: the oldest record that has ended goes, else
+/// the oldest open one that nobody can still be working on. That is one whose time has passed
+/// ([`AgentWorkHandoff::slot_until_ms`]) and whose addressee is not registered or is proven dead;
+/// it is returned, closed, so its offerer can be told. `Err` when every record is still wanted.
+fn make_room_for_handoff(
+    state: &mut HandoffsState,
+    peers: &[PeerRecord],
+    now: u64,
+    is_dead: &dyn Fn(&PeerRecord) -> bool,
+) -> Result<Option<AgentWorkHandoff>, CommandError> {
+    if state.handoffs.len() + state.unread.len() < MAX_HANDOFFS {
+        return Ok(None);
+    }
+    let oldest = |wanted: &dyn Fn(&AgentWorkHandoff) -> bool| {
+        state
+            .handoffs
+            .iter()
+            .enumerate()
+            .filter(|(_, h)| wanted(h))
+            .min_by_key(|(_, h)| h.updated_at_ms)
+            .map(|(i, _)| i)
+    };
+    if let Some(i) = oldest(&|h| h.status.is_terminal()) {
+        state.drop_record(i);
+        return Ok(None);
+    }
+    let abandoned = oldest(&|h| {
+        h.slot_until_ms() <= now && find_peer_for_selector(peers, &h.to_peer).is_none_or(is_dead)
+    });
+    let Some(i) = abandoned else {
+        return Err(CommandError::from(format!(
+            "active handoff cap ({MAX_HANDOFFS}) reached; complete or cancel open handoffs first"
+        )));
+    };
+    close_by_ttl(&mut state.handoffs[i], now);
+    Ok(Some(state.drop_record(i)))
 }
 
 /// Creates a durable structured work handoff in `lanes/handoffs.json` (`MAX_HANDOFFS = 128`, `0600`)
-/// and emits a pinned `kind: "handoff"` bus message onto `messages.json`.
+/// and emits a pinned `kind: "handoff"` bus message onto `messages.json`. It also closes offers
+/// whose time has passed, and tells whoever made them.
 pub fn create_work_handoff(
     repo_path: &str,
     origin: MessageOrigin,
@@ -6552,8 +8535,8 @@ pub fn create_work_handoff(
         require_agent_sender(&offer.from_peer)?;
     }
     require_agent_sender(&offer.to_peer)?;
-    let from_peer = sanitize_token("from_peer", &offer.from_peer, 128)?;
-    let to_peer = sanitize_token("to_peer", &offer.to_peer, 128)?;
+    let from_peer = identity_token("from_peer", &offer.from_peer, 128)?;
+    let to_peer = identity_token("to_peer", &offer.to_peer, 128)?;
     if from_peer == to_peer {
         return Err(CommandError::from(
             "from_peer and to_peer must be distinct for a work handoff",
@@ -6617,6 +8600,15 @@ pub fn create_work_handoff(
         .filter(|s| !s.is_empty())
         .map(|s| sanitize_token("task_id", s, 128))
         .transpose()?;
+    let job_id = match offer
+        .job_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        Some(id) => Some(job_id_from(id)?),
+        None => task_id.as_deref().and_then(job_id_for_task),
+    };
 
     let now = now_epoch_ms();
     let handoff_id = match offer
@@ -6686,27 +8678,20 @@ pub fn create_work_handoff(
     let (_repo, lanes_dir) = lanes_dir_for_repo(repo_path)?;
     let (handoff, msg) = with_bus_lock(&lanes_dir, true, || {
         let handoffs_path = lanes_dir.join(HANDOFFS_FILE);
-        let mut state: HandoffsState = read_json_bounded(&handoffs_path, 4 * 1024 * 1024)?;
-        if state.handoffs.iter().any(|h| h.handoff_id == handoff_id) {
+        let mut state = load_handoffs_for_write(&lanes_dir)?;
+        if state.has_id(&handoff_id) {
             return Err(CommandError::from(format!(
                 "handoff '{handoff_id}' already exists"
             )));
         }
-        if state.handoffs.len() >= MAX_HANDOFFS {
-            if let Some((idx, _)) = state
-                .handoffs
-                .iter()
-                .enumerate()
-                .filter(|(_, h)| h.status.is_terminal())
-                .min_by_key(|(_, h)| h.updated_at_ms)
-            {
-                state.handoffs.remove(idx);
-            } else {
-                return Err(CommandError::from(format!(
-                    "active handoff cap ({MAX_HANDOFFS}) reached; complete or cancel open handoffs first"
-                )));
-            }
-        }
+        let peers: PeersState = read_json_bounded(&lanes_dir.join(PEERS_FILE), STATE_FILE_CAP)?;
+        let mut closed = close_lapsed_offers(&mut state, now);
+        closed.extend(make_room_for_handoff(
+            &mut state,
+            &peers.peers,
+            now,
+            &peer_provably_dead,
+        )?);
 
         let mut handoff = AgentWorkHandoff {
             handoff_id: handoff_id.clone(),
@@ -6728,6 +8713,7 @@ pub fn create_work_handoff(
             work_ref: offer.work_ref.clone(),
             work_oid: offer.work_oid.clone(),
             task_id,
+            job_id,
             result_summary: None,
             closed_by: None,
             verified: None,
@@ -6737,13 +8723,23 @@ pub fn create_work_handoff(
             created_at_ms: now,
             updated_at_ms: now,
             expires_at_ms,
+            lapsed: false,
             thread_key: thread_key.clone(),
-            seq: 0,
+            // The widest there is, until the offer row gives the real one.
+            seq: MAX_JSON_SAFE_SEQ,
         };
+        // Settled before the offer row is posted: a refused offer must not reach its addressee.
+        state.handoffs.push(handoff.clone());
+        extras::make_handoffs_fit(
+            &handoffs_path,
+            STATE_FILE_CAP - HANDOFF_END_ROOM,
+            &mut state,
+            &handoff_id,
+        )?;
         let body = envelope_body
             .clone()
-            .unwrap_or_else(|| handoff_bus_body(&handoff, &from_peer));
-        let prepared = prepare_bus_message(
+            .unwrap_or_else(|| handoff_bus_body(&handoff, &from_peer).to_string());
+        let mut prepared = prepare_bus_message(
             origin,
             &from_peer,
             Some(&to_peer),
@@ -6757,15 +8753,19 @@ pub fn create_work_handoff(
             DEFAULT_MAX_HOPS,
             false,
             false,
+            handoff_labels(&handoff),
         )?;
+        prepared.change_brief = offer.change_brief.clone();
         let msg = append_bus_message_in_lock(&lanes_dir, prepared)?;
         handoff.seq = msg.seq;
-        state.handoffs.push(handoff.clone());
-        let bytes = serde_json::to_vec_pretty(&state)
-            .map_err(|e| CommandError::from(format!("cannot serialize handoffs: {e}")))?;
+        if let Some(stored) = state.handoffs.last_mut() {
+            stored.seq = msg.seq;
+        }
+        let bytes = extras::encode(&handoffs_path, STATE_FILE_CAP, &state, None)?;
         write_durable_atomic_0600(&handoffs_path, &bytes).map_err(|e| {
             CommandError::from(format!("cannot write {}: {e}", handoffs_path.display()))
         })?;
+        announce_closed_offers(&lanes_dir, &closed);
         Ok((handoff, msg))
     })?;
 
@@ -6784,6 +8784,9 @@ pub fn create_work_handoff(
 /// accepting with `transfer_claims: true`) performing non-nested atomic claim transfer.
 /// An agent actor is held to the record: only the addressee moves it forward, and only the
 /// offerer cancels, and only while it is open. A person is not.
+///
+/// An offer whose time has passed can be declined or cancelled but not taken up: it is closed
+/// and the error starts with `handoff_lapsed:`. Any transition also closes other lapsed offers.
 pub fn transition_work_handoff(
     repo_path: &str,
     origin: MessageOrigin,
@@ -6811,13 +8814,11 @@ pub fn transition_work_handoff(
 
     let (repo, lanes_dir) = lanes_dir_for_repo(repo_path)?;
     let now = now_epoch_ms();
-    let (mut handoff, msg, bus_transfer_opt) = with_bus_lock(&lanes_dir, true, || {
+    let moved = with_bus_lock(&lanes_dir, true, || {
         let handoffs_path = lanes_dir.join(HANDOFFS_FILE);
-        let mut state: HandoffsState = read_json_bounded(&handoffs_path, 4 * 1024 * 1024)?;
+        let mut state = load_handoffs_for_write(&lanes_dir)?;
         let Some(idx) = state.handoffs.iter().position(|h| h.handoff_id == clean_id) else {
-            return Err(CommandError::from(format!(
-                "handoff '{clean_id}' not found"
-            )));
+            return Err(state.missing(&clean_id));
         };
 
         if origin == MessageOrigin::Agent {
@@ -6838,6 +8839,17 @@ pub fn transition_work_handoff(
                 current.as_str(),
                 next_status.as_str()
             )));
+        }
+        if state.handoffs[idx].has_lapsed(now) && !next_status.is_terminal() {
+            close_by_ttl(&mut state.handoffs[idx], now);
+            let mut closed = vec![state.handoffs[idx].clone()];
+            closed.extend(close_lapsed_offers(&mut state, now));
+            let bytes = encode_handoffs(&handoffs_path, &mut state, &clean_id)?;
+            write_durable_atomic_0600(&handoffs_path, &bytes).map_err(|e| {
+                CommandError::from(format!("cannot write {}: {e}", handoffs_path.display()))
+            })?;
+            announce_closed_offers(&lanes_dir, &closed);
+            return Ok(None);
         }
 
         let mut updated = state.handoffs[idx].clone();
@@ -6867,31 +8879,19 @@ pub fn transition_work_handoff(
             updated.verified = None;
             updated.commits_ahead = None;
         }
-
-        let bus_transfer = if next_status == HandoffStatus::Accepted
-            && updated.transfer_claims
-            && (!updated.files.is_empty() || !updated.symbols.is_empty())
-        {
-            Some(transfer_lanes_claims_locked(
-                &lanes_dir,
-                repo_path,
-                &updated.from_peer,
-                &updated.to_peer,
-                &updated.files,
-                &updated.symbols,
-                updated.worktree_path.as_deref(),
-                now,
-            )?)
-        } else {
-            None
-        };
+        // Settled before the update is posted and the claims move: a refused one leaves nothing
+        // behind.
+        updated.seq = MAX_JSON_SAFE_SEQ;
+        state.handoffs[idx] = updated.clone();
+        let closed = close_lapsed_offers(&mut state, now);
+        extras::make_handoffs_fit(&handoffs_path, STATE_FILE_CAP, &mut state, &clean_id)?;
 
         let to_target = if actor == updated.from_peer {
             updated.to_peer.as_str()
         } else {
             updated.from_peer.as_str()
         };
-        let body = handoff_bus_body(&updated, &actor);
+        let body = handoff_update_body(&updated, &actor);
         let prepared = prepare_bus_message(
             origin,
             &actor,
@@ -6906,43 +8906,91 @@ pub fn transition_work_handoff(
             DEFAULT_MAX_HOPS,
             false,
             false,
+            handoff_labels(&updated),
         )?;
+        let planned_transfer = if next_status == HandoffStatus::Accepted
+            && updated.transfer_claims
+            && (!updated.files.is_empty() || !updated.symbols.is_empty())
+        {
+            Some(plan_lanes_claims_transfer_locked(
+                &lanes_dir,
+                repo_path,
+                &updated.from_peer,
+                &updated.to_peer,
+                &updated.files,
+                &updated.symbols,
+                updated.worktree_path.as_deref(),
+                now,
+            )?)
+        } else {
+            None
+        };
+        // The row goes first: the bus can still refuse it, and the two files after it are only
+        // written.
         let msg = append_bus_message_in_lock(&lanes_dir, prepared)?;
+        let bus_transfer = planned_transfer
+            .map(PlannedClaimTransfer::write)
+            .transpose()?;
         updated.seq = msg.seq;
-        state.handoffs[idx] = updated.clone();
+        for stored in &mut state.handoffs {
+            if stored.handoff_id == clean_id {
+                stored.seq = msg.seq;
+            }
+        }
 
-        let bytes = serde_json::to_vec_pretty(&state)
-            .map_err(|e| CommandError::from(format!("cannot serialize handoffs: {e}")))?;
+        let bytes = extras::encode(&handoffs_path, STATE_FILE_CAP, &state, None)?;
         write_durable_atomic_0600(&handoffs_path, &bytes).map_err(|e| {
             CommandError::from(format!("cannot write {}: {e}", handoffs_path.display()))
         })?;
-        Ok((updated, msg, bus_transfer))
+        announce_closed_offers(&lanes_dir, &closed);
+        Ok(Some((updated, msg, bus_transfer)))
     })?;
+    let Some((mut handoff, msg, bus_transfer_opt)) = moved else {
+        return Err(CommandError::from(format!(
+            "handoff_lapsed: the offer '{clean_id}' passed its time limit before anyone accepted it and is now cancelled; ask for a new one"
+        )));
+    };
 
     // Steps 2 & 3 of claim transfer run strictly outside `.bus.lock`.
     if let Some(bus_outcome) = bus_transfer_opt {
-        let (dirty_files_warning, _) =
-            finish_claim_transfer_unlocked(&repo, bus_outcome, &handoff.files, now)?;
+        // From here on the handoff is accepted and its offerer told: an error would send the caller
+        // to repeat what cannot be repeated. What went wrong is a warning in the answer.
+        let (mut dirty_files_warning, file_claims) =
+            finish_claim_transfer_unlocked(&repo, bus_outcome, &handoff.files, now);
+        if file_claims.is_err() {
+            log::warn!(
+                target: "agent_bus",
+                "a handoff was accepted and its lane claims moved, but the file-claims log could not be updated"
+            );
+            dirty_files_warning.push(
+                "The lane claims moved, but the file-claims log could not be updated: it may still name the offerer for these files"
+                    .to_string(),
+            );
+        }
         if !dirty_files_warning.is_empty() {
             handoff.dirty_files_warning = dirty_files_warning.clone();
-            with_bus_lock(&lanes_dir, false, || {
+            let stored = with_bus_lock(&lanes_dir, false, || {
                 let handoffs_path = lanes_dir.join(HANDOFFS_FILE);
-                let mut state: HandoffsState = read_json_bounded(&handoffs_path, 4 * 1024 * 1024)?;
+                let mut state = load_handoffs_for_write(&lanes_dir)?;
                 if let Some(existing) = state
                     .handoffs
                     .iter_mut()
                     .find(|h| h.handoff_id == handoff.handoff_id)
                 {
                     existing.dirty_files_warning = dirty_files_warning;
-                    let bytes = serde_json::to_vec_pretty(&state).map_err(|e| {
-                        CommandError::from(format!("cannot serialize handoffs: {e}"))
-                    })?;
+                    let bytes = encode_handoffs(&handoffs_path, &mut state, &handoff.handoff_id)?;
                     write_durable_atomic_0600(&handoffs_path, &bytes).map_err(|e| {
                         CommandError::from(format!("cannot write {}: {e}", handoffs_path.display()))
                     })?;
                 }
                 Ok(())
-            })?;
+            });
+            if stored.is_err() {
+                log::warn!(
+                    target: "agent_bus",
+                    "a handoff was accepted, and its record does not name the files with uncommitted changes: the handoffs file could not be written"
+                );
+            }
         }
     }
 
@@ -6954,9 +9002,10 @@ pub fn transition_work_handoff(
 
 /// The one place a handoff's snapshot ref is released when its record ends (completed, failed,
 /// cancelled or declined), whoever ended it: the result tool, an agent's transition or a person
-/// in the UI. A blocked handoff may resume, so its ref stays. Runs outside the bus lock.
+/// in the UI. A blocked handoff may resume, and one the clock ended may be at work, so their refs
+/// stay until the 14-day sweep. Runs outside the bus lock.
 fn release_work_ref_if_ended(repo: &Path, handoff: &AgentWorkHandoff) {
-    if handoff.status.is_terminal() {
+    if handoff.status.is_terminal() && !handoff.ended_by_clock() {
         crate::engine::handoff::drop_work_ref(repo, &handoff.handoff_id);
     }
 }
@@ -6969,9 +9018,8 @@ fn authorize_handoff_actor(
     actor: &str,
     next: HandoffStatus,
 ) -> Result<(), CommandError> {
-    let aliases = expand_peer_aliases(&[actor.to_string()], peers);
-    let is_addressee = alias_matches_set(&handoff.to_peer, &aliases);
-    let is_offerer = alias_matches_set(&handoff.from_peer, &aliases);
+    let is_addressee = acts_for(peers, &handoff.to_peer, actor);
+    let is_offerer = is_sender(peers, &handoff.from_peer, actor);
     if next == HandoffStatus::Cancelled && is_offerer && !is_addressee {
         if !handoff.status.is_open() {
             return Err(CommandError::from(format!(
@@ -6990,8 +9038,9 @@ fn authorize_handoff_actor(
         next.as_str(),
         if next == HandoffStatus::Cancelled {
             format!(
-                ", and only the offerer ({}) may cancel it",
-                handoff.from_peer
+                ", and only the offerer ({}) may cancel it{}",
+                handoff.from_peer,
+                role_sender_note(peers, &handoff.from_peer, actor)
             )
         } else {
             String::new()
@@ -7012,8 +9061,10 @@ pub struct RecordedResult {
 /// skip a step the record has not seen (`offered` straight to `blocked`, `blocked` straight to
 /// `completed`), so the intermediate state is passed through. A record already past the
 /// reported state (a cancelled handoff answered late) stays as it is and says so in `note`:
-/// the result row was posted either way. `Ok(None)` when no record exists (a kickoff row, or a
-/// handoff older than the records).
+/// the result row was posted either way. An offer only the clock closed is not past anything: its
+/// addressee was at work without saying so. `Ok(None)` when no record exists (a kickoff row, a
+/// handoff older than the records, or one whose record made room: [`handoff_status`] knows it, and
+/// says what the result reported when only the clock had closed it and the result ends it).
 pub fn record_handoff_result(
     repo_path: &str,
     handoff_id: &str,
@@ -7035,13 +9086,34 @@ pub fn record_handoff_result(
         .transpose()?;
     let (repo, lanes_dir) = lanes_dir_for_repo(repo_path)?;
     let now = now_epoch_ms();
+    let mut ended_without_record = false;
     let recorded = with_bus_lock(&lanes_dir, true, || {
         let handoffs_path = lanes_dir.join(HANDOFFS_FILE);
-        let mut state: HandoffsState = read_json_bounded(&handoffs_path, 4 * 1024 * 1024)?;
+        let mut state = load_handoffs_for_write(&lanes_dir)?;
         let Some(idx) = state.handoffs.iter().position(|h| h.handoff_id == clean_id) else {
+            if state.has_unread(&clean_id) {
+                return Err(state.missing(&clean_id));
+            }
+            let mut dropped = state.dropped.iter_mut();
+            if let Some(gone) = dropped
+                .find(|d| d.by_clock && d.handoff_id == clean_id)
+                .filter(|_| next.is_terminal())
+            {
+                gone.status = next;
+                gone.by_clock = false;
+                let bytes = encode_handoffs(&handoffs_path, &mut state, &clean_id)?;
+                write_durable_atomic_0600(&handoffs_path, &bytes).map_err(|e| {
+                    CommandError::from(format!("cannot write {}: {e}", handoffs_path.display()))
+                })?;
+                ended_without_record = true;
+            }
             return Ok(None);
         };
-        let current = state.handoffs[idx].status;
+        let current = if state.handoffs[idx].ended_by_clock() {
+            HandoffStatus::Offered
+        } else {
+            state.handoffs[idx].status
+        };
         let via = [HandoffStatus::Accepted, HandoffStatus::InProgress]
             .into_iter()
             .find(|mid| current.can_transition_to(*mid) && mid.can_transition_to(next));
@@ -7069,8 +9141,7 @@ pub fn record_handoff_result(
         if updated != state.handoffs[idx] {
             updated.updated_at_ms = now;
             state.handoffs[idx] = updated.clone();
-            let bytes = serde_json::to_vec_pretty(&state)
-                .map_err(|e| CommandError::from(format!("cannot serialize handoffs: {e}")))?;
+            let bytes = encode_handoffs(&handoffs_path, &mut state, &clean_id)?;
             write_durable_atomic_0600(&handoffs_path, &bytes).map_err(|e| {
                 CommandError::from(format!("cannot write {}: {e}", handoffs_path.display()))
             })?;
@@ -7083,41 +9154,71 @@ pub fn record_handoff_result(
     if let Some(done) = recorded.as_ref().filter(|r| r.note.is_none()) {
         release_work_ref_if_ended(&repo, &done.handoff);
     }
+    if ended_without_record {
+        crate::engine::handoff::drop_work_ref(&repo, &clean_id);
+    }
     Ok(recorded)
 }
 
 /// Ids of the handoffs whose record is still open: a snapshot ref of one is kept whatever its
-/// age.
+/// age. A record this build cannot read counts as open, because it may be.
 pub fn open_handoff_ids(repo_path: &str) -> Result<BTreeSet<String>, CommandError> {
     let (_repo, lanes_dir) = lanes_dir_for_repo(repo_path)?;
     with_bus_lock(&lanes_dir, false, || {
         let state: HandoffsState =
             read_json_bounded(&lanes_dir.join(HANDOFFS_FILE), 4 * 1024 * 1024)?;
-        Ok(state
-            .handoffs
-            .into_iter()
-            .filter(|h| h.status.is_open())
-            .map(|h| h.handoff_id)
-            .collect())
-    })
-}
-
-/// Thread keys of the handoffs whose record has ended, read best-effort beside `messages.json`
-/// (an unreadable file reads as none, which pins more rather than less).
-fn terminal_handoff_threads(lanes_dir: &Path) -> HashSet<String> {
-    read_json_bounded::<HandoffsState>(&lanes_dir.join(HANDOFFS_FILE), 4 * 1024 * 1024)
-        .map(|state| {
+        let unread = state.unread.iter().filter_map(unread_handoff_id);
+        let mut ids: BTreeSet<String> = unread.map(str::to_string).collect();
+        ids.extend(
             state
                 .handoffs
                 .into_iter()
-                .filter(|h| h.status.is_terminal())
-                .map(|h| h.thread_key)
-                .collect()
+                .filter(|h| h.status.is_open())
+                .map(|h| h.handoff_id),
+        );
+        Ok(ids)
+    })
+}
+
+/// Thread keys of the handoffs that have ended, their record dropped or not, read best-effort
+/// beside `messages.json` (an unreadable file reads as none, which pins more rather than less). One
+/// only the clock ended is not among them: a late result still has to find the offer it answers.
+fn terminal_handoff_threads(lanes_dir: &Path) -> HashSet<String> {
+    read_json_bounded::<HandoffsState>(&lanes_dir.join(HANDOFFS_FILE), 4 * 1024 * 1024)
+        .map(|state| {
+            let dropped = state.dropped.iter().filter(|d| !d.by_clock);
+            let mut threads: HashSet<String> = dropped.map(DroppedHandoff::thread).collect();
+            threads.extend(
+                state
+                    .handoffs
+                    .into_iter()
+                    .filter(|h| h.status.is_terminal() && !h.ended_by_clock())
+                    .map(|h| h.thread_key),
+            );
+            threads
         })
         .unwrap_or_default()
 }
 
-/// Reads a single durable work handoff by `handoff_id`.
+/// Thread keys of the handoffs that are not open, by the clock too, their record dropped or not.
+pub(crate) fn ended_handoff_threads(repo_path: &str) -> Result<HashSet<String>, CommandError> {
+    let (_repo, lanes_dir) = lanes_dir_for_repo(repo_path)?;
+    with_bus_lock(&lanes_dir, false, || {
+        let state: HandoffsState =
+            read_json_bounded(&lanes_dir.join(HANDOFFS_FILE), STATE_FILE_CAP)?;
+        let dropped = state.dropped.iter().map(DroppedHandoff::thread);
+        let mut threads: HashSet<String> = dropped.collect();
+        let ended = state
+            .handoffs
+            .into_iter()
+            .filter(|h| h.status.is_terminal());
+        threads.extend(ended.map(|h| h.thread_key));
+        Ok(threads)
+    })
+}
+
+/// Reads a single durable work handoff by `handoff_id`. One another build recorded in a form
+/// this one cannot read is an error that starts with `handoff_unreadable:`, not a missing one.
 pub fn get_work_handoff(
     repo_path: &str,
     handoff_id: &str,
@@ -7127,10 +9228,34 @@ pub fn get_work_handoff(
     with_bus_lock(&lanes_dir, false, || {
         let state: HandoffsState =
             read_json_bounded(&lanes_dir.join(HANDOFFS_FILE), 4 * 1024 * 1024)?;
+        if state.has_unread(&clean_id) {
+            return Err(state.missing(&clean_id));
+        }
+        let now = now_epoch_ms();
         Ok(state
             .handoffs
             .into_iter()
-            .find(|h| h.handoff_id == clean_id))
+            .find(|h| h.handoff_id == clean_id)
+            .map(|h| h.read_at(now)))
+    })
+}
+
+/// Where a handoff stands, or how it ended if its record made room for a newer one. `Ok(None)`
+/// when none is known by this id.
+pub(crate) fn handoff_status(
+    repo_path: &str,
+    handoff_id: &str,
+) -> Result<Option<HandoffStatus>, CommandError> {
+    if let Some(record) = get_work_handoff(repo_path, handoff_id)? {
+        return Ok(Some(record.status));
+    }
+    let (_repo, lanes_dir) = lanes_dir_for_repo(repo_path)?;
+    with_bus_lock(&lanes_dir, false, || {
+        let state: HandoffsState =
+            read_json_bounded(&lanes_dir.join(HANDOFFS_FILE), STATE_FILE_CAP)?;
+        let mut dropped = state.dropped.iter();
+        let found = dropped.find(|d| d.handoff_id == handoff_id.trim());
+        Ok(found.map(|d| d.status))
     })
 }
 
@@ -7141,7 +9266,28 @@ pub fn list_work_handoffs(
     peer_filter: Option<&str>,
     status_filter: Option<HandoffStatus>,
 ) -> Result<Vec<AgentWorkHandoff>, CommandError> {
-    let clean_peer = peer_filter
+    list_work_handoffs_filtered(
+        repo_path,
+        WorkHandoffFilter {
+            peer: peer_filter.map(str::to_string),
+            status: status_filter,
+            job_id: None,
+        },
+    )
+}
+
+/// [`list_work_handoffs`] with every filter. A job matches the id a handoff was offered under,
+/// or its task's for one recorded before handoffs named a job. An offer whose time has passed is
+/// still listed as offered, with `lapsed` set, until the next write closes it.
+pub fn list_work_handoffs_filtered(
+    repo_path: &str,
+    filter: WorkHandoffFilter,
+) -> Result<Vec<AgentWorkHandoff>, CommandError> {
+    let status_filter = filter.status;
+    let clean_job = filter.job_id.as_deref().and_then(job_id_for_task);
+    let clean_peer = filter
+        .peer
+        .as_deref()
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .map(|s| sanitize_token("peer", s, 128))
@@ -7154,17 +9300,24 @@ pub fn list_work_handoffs(
             read_json_bounded(&lanes_dir.join(PEERS_FILE), 4 * 1024 * 1024)?;
         let peer_aliases = clean_peer
             .as_ref()
-            .map(|p| expand_peer_aliases(std::slice::from_ref(p), &peers_state.peers));
+            .map(|p| names_on_rows(&peers_state.peers, p));
+        let now = now_epoch_ms();
         let mut out: Vec<AgentWorkHandoff> = state
             .handoffs
             .into_iter()
             .filter(|h| status_filter.is_none_or(|st| h.status == st))
+            .filter(|h| {
+                clean_job
+                    .as_ref()
+                    .is_none_or(|want| h.job().as_ref() == Some(want))
+            })
             .filter(|h| {
                 peer_aliases.as_ref().is_none_or(|aliases| {
                     alias_matches_set(&h.from_peer, aliases)
                         || alias_matches_set(&h.to_peer, aliases)
                 })
             })
+            .map(|h| h.read_at(now))
             .collect();
         out.sort_by_key(|h| std::cmp::Reverse((h.updated_at_ms, h.seq)));
         Ok(out)
@@ -7188,11 +9341,19 @@ pub fn list_inbox_threads(
     )
 }
 
-/// [`list_inbox_threads`] with `status`, `kind`, `peer`, and `limit` filters.
+/// [`list_inbox_threads`] with every filter of [`InboxThreadFilter`].
 pub fn list_inbox_threads_filtered(
     repo_path: &str,
     filter: InboxThreadFilter,
 ) -> Result<Vec<AgentInboxThread>, CommandError> {
+    list_inbox_threads_reporting(repo_path, filter).map(|listing| listing.threads)
+}
+
+/// [`list_inbox_threads_filtered`], with what the list leaves out.
+pub fn list_inbox_threads_reporting(
+    repo_path: &str,
+    filter: InboxThreadFilter,
+) -> Result<InboxThreadListing, CommandError> {
     let target_filter = match filter
         .agent_id
         .as_deref()
@@ -7223,6 +9384,12 @@ pub fn list_inbox_threads_filtered(
         .map(str::trim)
         .filter(|s| !s.is_empty() && *s != "all")
         .map(str::to_string);
+    let clean_job = filter.job_id.as_deref().and_then(job_id_for_task);
+    let unread_by = match filter.unread_by.as_deref().map(str::trim) {
+        Some("") => Some(None),
+        Some(reader) => Some(Some(sanitize_token("agent_id", reader, 128)?)),
+        None => None,
+    };
 
     let (_repo, lanes_dir) = lanes_dir_for_repo_git_safe(repo_path)?;
     with_bus_lock(&lanes_dir, false, || {
@@ -7231,37 +9398,61 @@ pub fn list_inbox_threads_filtered(
             read_json_bounded(&lanes_dir.join(PEERS_FILE), 4 * 1024 * 1024)?;
         // A handoff thread's standing is its record's, not the last row's: a blocked result is
         // still an open handoff, and an update row says nothing about how it ended.
-        let handoff_status_by_thread: HashMap<String, HandoffStatus> =
-            read_json_bounded::<HandoffsState>(&lanes_dir.join(HANDOFFS_FILE), 4 * 1024 * 1024)
-                .map(|s| {
-                    s.handoffs
-                        .into_iter()
-                        .map(|h| (h.thread_key, h.status))
-                        .collect()
-                })
-                .unwrap_or_default();
+        let records =
+            read_json_bounded::<HandoffsState>(&lanes_dir.join(HANDOFFS_FILE), STATE_FILE_CAP);
+        let (handoff_status_by_thread, handoffs_error): (HashMap<String, HandoffStatus>, _) =
+            match records {
+                Ok(state) => {
+                    let dropped = state.dropped.iter().map(|d| (d.thread(), d.status));
+                    let mut statuses: HashMap<String, HandoffStatus> = dropped.collect();
+                    let recorded = state.handoffs.into_iter();
+                    statuses.extend(recorded.map(|h| (h.thread_key, h.status)));
+                    (statuses, None)
+                }
+                Err(error) => (HashMap::new(), Some(error.into_message())),
+            };
+        let unread_aliases = unread_by.as_ref().map(|reader| {
+            reader
+                .as_ref()
+                .map(|name| names_on_rows(&peers_state.peers, name))
+        });
+        let target_aliases = target_filter
+            .as_ref()
+            .map(|name| names_on_rows(&peers_state.peers, name));
         let peer_aliases = peer_filter
             .as_ref()
-            .map(|p| expand_peer_aliases(std::slice::from_ref(p), &peers_state.peers));
+            .map(|p| names_on_rows(&peers_state.peers, p));
 
         let mut thread_map: HashMap<String, Vec<AgentBusMessage>> = HashMap::new();
         for msg in state.messages {
-            let key = msg
-                .thread_key
-                .clone()
-                .unwrap_or_else(|| format!("msg-{}", msg.seq));
+            let key = thread_of(&msg);
             thread_map.entry(key).or_default().push(msg);
         }
 
         let mut threads = Vec::new();
         for (key, mut msgs) in thread_map {
+            if filter.thread_key.as_ref().is_some_and(|want| *want != key) {
+                continue;
+            }
             msgs.sort_by_key(|m| m.seq);
+            let unread = |m: &AgentBusMessage| match &unread_aliases {
+                None => true,
+                Some(None) => m.read_by.is_empty(),
+                Some(Some(own)) => {
+                    !alias_matches_set(&m.from_agent, own)
+                        && !m.read_by.iter().any(|r| alias_matches_set(r, own))
+                }
+            };
+            if !msgs.iter().any(unread) {
+                continue;
+            }
 
-            if let Some(want) = &target_filter {
+            if let Some(aliases) = &target_aliases {
                 let touches_agent = msgs.iter().any(|m| {
-                    &m.from_agent == want
-                        || m.to_agent.as_deref() == Some(want.as_str())
-                        || m.to_agent.is_none()
+                    alias_matches_set(&m.from_agent, aliases)
+                        || m.to_agent
+                            .as_deref()
+                            .is_none_or(|to| alias_matches_set(to, aliases))
                 });
                 if !touches_agent {
                     continue;
@@ -7283,6 +9474,9 @@ pub fn list_inbox_threads_filtered(
                     continue;
                 }
             }
+            if clean_job.is_some() && !msgs.iter().any(|m| m.job_id == clean_job) {
+                continue;
+            }
 
             let from_agent = match msgs.first() {
                 Some(m) => m.from_agent.clone(),
@@ -7302,11 +9496,17 @@ pub fn list_inbox_threads_filtered(
             };
 
             let mut status = "settled".to_string();
+            // Whether a row that can end asks was the last to say how the thread stands.
+            let mut ended = false;
             let mut raw_handoff_status: Option<String> = None;
             let mut ask_type = None;
             let mut ask_title = None;
 
             for msg in &msgs {
+                ended = match msg.kind.as_str() {
+                    "ask" | crate::engine::handoff::HANDOFF_KIND => false,
+                    kind => ended || closes_open_ask(kind),
+                };
                 if msg.kind == "ask" {
                     status = "open".to_string();
                     if let Ok(val) = serde_json::from_str::<serde_json::Value>(&msg.body) {
@@ -7348,6 +9548,11 @@ pub fn list_inbox_threads_filtered(
                 } else if closes_open_ask(&msg.kind) {
                     status = "answered".to_string();
                 }
+            }
+
+            // It ended one asker's ask, and another's may still wait.
+            if ended && !asks::open_asks(msgs.iter()).is_empty() {
+                status = "open".to_string();
             }
 
             if let Some(recorded) = handoff_status_by_thread.get(&key) {
@@ -7414,10 +9619,15 @@ pub fn list_inbox_threads_filtered(
         }
 
         threads.sort_by_key(|t| std::cmp::Reverse((t.updated_at_ms, t.latest_msg.seq)));
+        let total = threads.len();
         if let Some(limit) = filter.limit {
             threads.truncate(limit.clamp(1, 256));
         }
-        Ok(threads)
+        Ok(InboxThreadListing {
+            threads,
+            total,
+            handoffs_error,
+        })
     })
 }
 
@@ -7897,6 +10107,8 @@ fn merge_file_claims_into_radar_holders(
             owner_proc_identity: None,
             owner_proc_start_ns: None,
             session_id,
+            handed_over_files: Vec::new(),
+            handed_over_symbols: Vec::new(),
         });
     }
     holders
@@ -9006,6 +11218,7 @@ pub mod watchdog {
                 hop: bus_msg.hop.unwrap_or(1),
                 max_hops: bus_msg.max_hops.unwrap_or(DEFAULT_MAX_HOPS),
                 truncated_in_bus: false,
+                labels: Default::default(),
                 repo_root: repo.to_string_lossy().into_owned(),
             };
             let _ = crate::mcp::a2a::deliver_agent_or_mailbox_fallback(
@@ -10584,6 +12797,9 @@ fn select_best_independent_set(
     search.dfs(0, 0, 0, eligible_mask);
     search.best_mask
 }
+
+#[cfg(test)]
+mod contract_tests;
 
 #[cfg(test)]
 mod tests {
@@ -12338,6 +14554,7 @@ mod tests {
                     branch: Some("main".into()),
                     role: Some("reviewer".into()),
                     turn_state: "idle".into(),
+                    end_reason: None,
                     auto_wake: false,
                     pid: Some(101),
                     proc_identity: None,
@@ -12353,9 +14570,13 @@ mod tests {
                     current_task_summary: None,
                     workspace_paths: Vec::new(),
                     artifact_dir: None,
+                    callsign: None,
+                    job_id: None,
+                    former_ids: Vec::new(),
                 },
                 liveness: "live".into(),
                 liveness_reason: None,
+                seen: None,
             },
             ReconciledPeer {
                 record: PeerRecord {
@@ -12369,6 +14590,7 @@ mod tests {
                     branch: Some("main".into()),
                     role: Some("implementer".into()),
                     turn_state: "running".into(),
+                    end_reason: None,
                     auto_wake: true,
                     pid: Some(102),
                     proc_identity: None,
@@ -12384,9 +14606,13 @@ mod tests {
                     current_task_summary: None,
                     workspace_paths: Vec::new(),
                     artifact_dir: None,
+                    callsign: None,
+                    job_id: None,
+                    former_ids: Vec::new(),
                 },
                 liveness: "live".into(),
                 liveness_reason: None,
+                seen: None,
             },
         ];
 
@@ -12654,6 +14880,7 @@ mod tests {
                 proc_identity: None,
                 proc_start_ns: Some(100),
                 transcript_path: Some("/tmp/ide.pb".into()),
+                ..Default::default()
             },
         )
         .unwrap();
@@ -12678,6 +14905,7 @@ mod tests {
                 proc_identity: None,
                 proc_start_ns: Some(100),
                 transcript_path: None,
+                ..Default::default()
             },
         )
         .unwrap();
@@ -12960,6 +15188,12 @@ mod tests {
             read_by: Vec::new(),
             hop: Some(1),
             max_hops: Some(6),
+            job_id: None,
+            from_role: None,
+            from_callsign: None,
+            change_brief: None,
+            remote: None,
+            closes: None,
         }
     }
 
@@ -13103,6 +15337,38 @@ mod tests {
             pinned.contains(&3),
             "an unanswered ask stays pinned: {pinned:?}"
         );
+    }
+
+    /// The share of other hosts' messages is for those that are kept, or one recipient with many
+    /// of them takes it from everybody else.
+    #[test]
+    fn a_remote_message_that_is_not_pinned_takes_no_other_recipients_share() {
+        let now = now_epoch_ms();
+        let from_afar = |seq: u64, to: &str| {
+            let mut row = bus_row(seq, Some(to), now, "from afar".into());
+            row.remote = Some(remote::RemoteOrigin {
+                host_id: "0123456789abcdef".into(),
+                host_label: None,
+                peer_id: "claude:far".into(),
+                msg_id: format!("m{seq}"),
+                kind: "note".into(),
+                sent_at_ms: now,
+                in_reply_to: None,
+            });
+            row
+        };
+        let mut rows = vec![from_afar(1, "claude:quiet")];
+        rows.extend((2..=17).map(|seq| from_afar(seq, "claude:busy")));
+        let pinned = pinned_message_seqs(&rows, now, &HashSet::new());
+        assert!(pinned.contains(&1), "{pinned:?}");
+        assert_eq!(pinned.len(), 1 + MAX_PINNED_UNREAD_PER_RECIPIENT);
+
+        // However many recipients there are, the share itself holds.
+        let many: Vec<AgentBusMessage> = (1..=40)
+            .map(|seq| from_afar(seq, &format!("claude:{seq}")))
+            .collect();
+        let pinned = pinned_message_seqs(&many, now, &HashSet::new());
+        assert_eq!(pinned.len(), MAX_PINNED_UNREAD_REMOTE);
     }
 
     #[test]
@@ -15165,12 +17431,17 @@ mod tests {
             ["agy:a", "agy:b"]
         );
         assert_eq!(ids("provider:claude", "agy:sender"), ["claude:x"]);
-        // The sender is also excluded by the role it registered under.
-        let with_role = vec![
+        // A sender that writes under a role only it holds is left out as that peer. One that
+        // shares the role is not: the others who hold it are peers like any other.
+        let mut with_role = vec![
             reconciled("claude:1", "claude", "live", Some("planner")),
             reconciled("claude:2", "claude", "live", None),
         ];
         let got = resolve_provider_class(&with_role, "provider:claude", "planner").unwrap();
+        assert_eq!(got.len(), 1);
+        assert_eq!(got[0].record.peer_id, "claude:2");
+        with_role[1].record.role = Some("planner".into());
+        let got = resolve_provider_class(&with_role, "provider:claude", "claude:1").unwrap();
         assert_eq!(got.len(), 1);
         assert_eq!(got[0].record.peer_id, "claude:2");
         // A bare provider name is still ambiguous, not a fan-out.
@@ -15301,6 +17572,7 @@ mod tests {
                 current_task_summary: Some("Implementing A2A bus".into()),
                 workspace_paths: Some(vec![anchor_str.into(), "/tmp/other".into()]),
                 artifact_dir: Some("/tmp/brain/123".into()),
+                end_reason: None,
             },
         )
         .unwrap();
@@ -15764,6 +18036,7 @@ mod tests {
                 recipient_peer: to_peer.clone(),
                 delivery_outcome: "queued_for_hook_boundary".into(),
                 mailbox_deposited: true,
+                mailbox_sessions: Vec::new(),
                 delivered_at_ms: Some(1_000),
                 read_at_ms: None,
                 read_by: None,
@@ -15793,8 +18066,9 @@ mod tests {
         assert_eq!(receipts[0].read_by.as_deref(), Some(S_B));
 
         // Dead-owner claim bound to crashed/recycled pid 999_888 + proc_start_ns 42
-        // must auto-expire in list_live_lanes and expire_dead_owner_lanes.
-        let (dead_lane, _) = register_or_update_lane_with_conflicts(
+        // must auto-expire in list_live_lanes and expire_dead_owner_lanes. It names that
+        // process itself: a claim for a peer that has ended is not bound to its old one.
+        let (dead_lane, _) = register_or_update_lane_with_owner(
             anchor_str,
             &to_peer,
             "main",
@@ -15802,6 +18076,9 @@ mod tests {
             &[],
             &["dead_owner.rs".into()],
             &[],
+            Some(999_888),
+            Some(42),
+            None,
         )
         .unwrap();
         assert_eq!(dead_lane.owner_pid, Some(999_888));
@@ -17372,6 +19649,8 @@ mod tests {
             owner_proc_start_ns: None,
             owner_proc_identity: None,
             session_id: None,
+            handed_over_files: Vec::new(),
+            handed_over_symbols: Vec::new(),
         };
         let mut scan_errors = Vec::new();
         let merged = merge_file_claims_into_radar_holders(

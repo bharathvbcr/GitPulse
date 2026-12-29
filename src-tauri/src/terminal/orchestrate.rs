@@ -983,6 +983,22 @@ struct OrchestratedRecord {
     /// The agent session the child's hooks first reported; only its reports
     /// count.
     owner: Option<String>,
+    /// When `owner` reported the start of the turn it is in, until it reports the end of it. An
+    /// agent it starts in this terminal reports a status here too, and ends, while it works on.
+    owner_turn: Option<Instant>,
+    /// A key that interrupts an agent was pressed since that turn began. No hook reports it.
+    owner_interrupted: bool,
+    /// The last agent session other than `owner` that reported a prompt here and not its end.
+    other_prompted: Option<String>,
+    /// The agent session whose hook reported the status last, when it said which. A second agent
+    /// in this terminal reports here too.
+    status_by: Option<String>,
+    /// When it did.
+    status_at: Option<Instant>,
+    /// A command of the shell ran when it did, so the status is over once the shell is back at its
+    /// line. An agent in the background reports with none running, and works on after that.
+    #[cfg_attr(not(unix), allow(dead_code))]
+    status_in_command: bool,
     /// A person typed into the open dialog, so a digit may now be text.
     dialog_typed: bool,
     last_agent_input_ms: Option<u64>,
@@ -1175,6 +1191,30 @@ fn apply_screen_batch(inner: &Mutex<RegistryInner>, feed: &ScreenFeed, batch: &B
                             &batch.bytes,
                             record.startup.as_mut(),
                         );
+                        // An agent that was killed reported no end, and the next one here is not
+                        // one that it started. How a turn that did end went is still news.
+                        let (lock, cvar) = &*record.telemetry;
+                        let mut tel = lock
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner);
+                        if shell_at_its_line(&tel) {
+                            if record.status_in_command
+                                && tel.herdr_status.as_ref().is_some_and(|s| at_work(s.state))
+                            {
+                                record.status_by = None;
+                                record.status_at = None;
+                                crate::terminal::apply_telemetry_events(
+                                    &mut tel,
+                                    vec![crate::alerts::scan::TelemetryEvent::Osc7501Clear],
+                                );
+                                cvar.notify_all();
+                            }
+                            record.status_in_command = false;
+                            record.owner = None;
+                            record.owner_turn = None;
+                            record.owner_interrupted = false;
+                            record.other_prompted = None;
+                        }
                     }
                 }
             }
@@ -1364,6 +1404,12 @@ impl OrchestrationRegistry {
                 asked: Vec::new(),
                 prompted_by: None,
                 owner: None,
+                owner_turn: None,
+                owner_interrupted: false,
+                other_prompted: None,
+                status_by: None,
+                status_at: None,
+                status_in_command: false,
                 dialog_typed: false,
                 last_agent_input_ms: None,
                 needs_transcript_refresh: false,
@@ -1561,6 +1607,12 @@ impl OrchestrationRegistry {
                     asked: Vec::new(),
                     prompted_by: None,
                     owner: None,
+                    owner_turn: None,
+                    owner_interrupted: false,
+                    other_prompted: None,
+                    status_by: None,
+                    status_at: None,
+                    status_in_command: false,
                     dialog_typed: false,
                     last_agent_input_ms: None,
                     needs_transcript_refresh: false,
@@ -1880,6 +1932,9 @@ impl OrchestrationRegistry {
                 if bytes.iter().any(|b| matches!(b, b'\r' | b'\n' | 0x03)) {
                     rec.unsubmitted = false;
                 }
+                if rec.owner_turn.is_some() && interrupts_agent(bytes) {
+                    rec.owner_interrupted = true;
+                }
                 match origin {
                     InputOrigin::Human => {
                         rec.last_human_input_ms = Some(now);
@@ -2056,6 +2111,9 @@ impl OrchestrationRegistry {
                 state.boot_ready = true;
             }
             if !events.is_empty() {
+                rec.status_by.clone_from(&notice.provider_session_id);
+                rec.status_at = Some(Instant::now());
+                rec.status_in_command = state.command_running;
                 crate::terminal::apply_telemetry_events(&mut state, events);
             }
             cvar.notify_all();
@@ -2078,8 +2136,41 @@ impl OrchestrationRegistry {
             if matches!(event_name, "session_start" | "permission_request") {
                 rec.hooks_wired = true;
             }
-            if event_name == "session_start" && rec.owner.is_none() {
+            if rec.owner.is_none()
+                && (event_name == "session_start"
+                    || (event_name == "prompt_submitted" && !notice.subagent))
+            {
                 rec.owner.clone_from(&notice.provider_session_id);
+            }
+            // An agent that is gone, or that went on to a new session, may never report the end of
+            // the old one. Another takes its place when it gets a prompt after the owner was
+            // interrupted, or a second one: an agent run as a tool call gets one and ends.
+            if event_name == "prompt_submitted"
+                && !notice.subagent
+                && notice.provider_session_id.is_some()
+                && !from_session(&rec.owner, notice)
+            {
+                let next = notice.provider_session_id.clone();
+                if rec.owner_interrupted || rec.other_prompted == next {
+                    // Should the old one be there after all, its next prompt takes the place back.
+                    rec.other_prompted = std::mem::replace(&mut rec.owner, next);
+                } else {
+                    rec.other_prompted = next;
+                }
+            }
+            if from_session(&rec.owner, notice) && !notice.subagent {
+                match event_name {
+                    "prompt_submitted" => {
+                        rec.owner_turn = Some(Instant::now());
+                        rec.owner_interrupted = false;
+                    }
+                    "turn_finished" | "agent_completed" | "idle_prompt" | "error"
+                    | "session_ended" => {
+                        rec.owner_turn = None;
+                        rec.owner_interrupted = false;
+                    }
+                    _ => {}
+                }
             }
             let over = match event_name {
                 "permission_request" => {
@@ -2112,8 +2203,42 @@ impl OrchestrationRegistry {
                     // What comes to this terminal next has to report itself.
                     if event_name == "session_ended" {
                         rec.hook_seen = false;
+                        // The status is its own if it reported it, or, where that is not known,
+                        // if the terminal is.
+                        let reporter = rec.status_by.as_ref().or(rec.owner.as_ref());
+                        let its_status =
+                            reporter == notice.provider_session_id.as_ref() && reporter.is_some();
                         if from_session(&rec.owner, notice) {
                             rec.owner = None;
+                        }
+                        if from_session(&rec.other_prompted, notice) {
+                            rec.other_prompted = None;
+                        }
+                        if its_status {
+                            rec.status_by = None;
+                            // Interrupted, it reported no end of its turn: an agent that is gone
+                            // is not at work. How a turn that did end went is still news.
+                            let (lock, cvar) = &*rec.telemetry;
+                            let mut tel = lock
+                                .lock()
+                                .unwrap_or_else(std::sync::PoisonError::into_inner);
+                            if tel.herdr_status.as_ref().is_some_and(|s| at_work(s.state)) {
+                                if rec.owner_turn.is_some() {
+                                    // The agent that started it is still in its own turn.
+                                    rec.status_by.clone_from(&rec.owner);
+                                    rec.status_at = rec.owner_turn;
+                                    tel.herdr_status = Some(crate::alerts::scan::HerdrStatus {
+                                        state: crate::alerts::scan::HerdrState::Working,
+                                        detail: None,
+                                    });
+                                } else {
+                                    crate::terminal::apply_telemetry_events(
+                                        &mut tel,
+                                        vec![crate::alerts::scan::TelemetryEvent::Osc7501Clear],
+                                    );
+                                    cvar.notify_all();
+                                }
+                            }
                         }
                     }
                     // A dialog whose session is not known was read off the
@@ -3418,6 +3543,12 @@ fn refuse_unseen_dialog(
     ))
 }
 
+/// Whether the keystrokes can interrupt an agent's turn: Escape or Ctrl-C, also as a terminal that
+/// reports keys by number sends them.
+fn interrupts_agent(bytes: &[u8]) -> bool {
+    bytes.contains(&0x03) || matches!(bytes, b"\x1b" | b"\x1b[27u" | b"\x1b[99;5u")
+}
+
 /// Whether a person's keystrokes leave something on the line: `None` when they
 /// change nothing about that.
 fn line_after(bytes: &[u8], shell: bool) -> Option<bool> {
@@ -3739,6 +3870,178 @@ fn write_checked(
 /// run nothing.
 fn busy_unmarked(state: &TerminalSessions, session_id: &str, launcher: &str) -> bool {
     !sees_agent_state() && launcher == "shell" && program_running(state, session_id) != Some(false)
+}
+
+/// Whether what an agent in terminal `session_id` reported says it is at work: it is working or
+/// blocked, a dialog of its waits for an answer, or it is in a turn while another agent it
+/// started there reports something else.
+fn agent_reports_work(
+    session_id: &str,
+    rec: &OrchestratedRecord,
+    tel: &crate::terminal::SessionTelemetry,
+    seen: &AgentsInTerminals,
+) -> bool {
+    use crate::alerts::scan::HerdrState;
+    let blocked = matches!(&tel.herdr_status, Some(h) if h.state == HerdrState::Blocked);
+    tel.agent_prompt.is_some() || blocked || agent_reports_turn(session_id, rec, tel, seen)
+}
+
+/// Whether an agent in terminal `session_id` reported the start of a turn and not its end.
+///
+/// No hook runs when a turn is interrupted, so a report that work began can outlast it. `seen`
+/// settles that for the session that made the report, unless a question of it is still open.
+fn agent_reports_turn(
+    session_id: &str,
+    rec: &OrchestratedRecord,
+    tel: &crate::terminal::SessionTelemetry,
+    seen: &AgentsInTerminals,
+) -> bool {
+    use crate::alerts::scan::HerdrState;
+    let over = |by: &Option<String>, since: Option<Instant>| {
+        rec.asked.is_empty()
+            && by
+                .as_deref()
+                .zip(since)
+                .is_some_and(|(agent, since)| seen.is_idle(session_id, agent, since))
+    };
+    // The hooks report no other state of work.
+    let status = matches!(&tel.herdr_status, Some(h) if h.state == HerdrState::Working)
+        && !over(&rec.status_by, rec.status_at);
+    let owner = owner_in_turn(rec, tel) && !over(&rec.owner, rec.owner_turn);
+    status || owner
+}
+
+/// Whether a turn reported in terminal `session_id` is still under way by what the session scan
+/// sees. The scan reads the process table, so it is asked only where the answer matters; where it
+/// cannot tell, the report stands.
+fn reported_turn_goes_on(state: &TerminalSessions, session_id: &str, canonical_repo: &str) -> bool {
+    let Ok(agents) = agents_in_terminals(canonical_repo) else {
+        return true;
+    };
+    if agents.at_work.contains_key(session_id) {
+        return true;
+    }
+    // Read after the scan, so that a turn that began during it is seen.
+    let inner = state.orchestration.lock();
+    inner.sessions.get(session_id).is_some_and(|rec| {
+        let tel = rec
+            .telemetry
+            .0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        agent_reports_turn(session_id, rec, &tel, &agents)
+    })
+}
+
+fn at_work(state: crate::alerts::scan::HerdrState) -> bool {
+    use crate::alerts::scan::HerdrState;
+    matches!(state, HerdrState::Working | HerdrState::Blocked)
+}
+
+/// Whether the first agent of the terminal is in a turn, whatever an agent it started there
+/// reported since. A shell that reports its prompts and runs nothing is back at its line, so an
+/// agent that was killed in it, and reported no end, is over.
+fn owner_in_turn(rec: &OrchestratedRecord, tel: &crate::terminal::SessionTelemetry) -> bool {
+    rec.owner_turn.is_some() && !shell_at_its_line(tel)
+}
+
+/// Whether the session is a shell that reports its prompts and is at one now.
+fn shell_at_its_line(tel: &crate::terminal::SessionTelemetry) -> bool {
+    tel.prompt_key.is_some() && !tel.command_running
+}
+
+/// How long after a hook reported the start of a turn the session scan is not believed when it
+/// calls that session idle: Claude Code writes its session list on its own time, after the hook.
+const TURN_START_GRACE: Duration = Duration::from_secs(10);
+
+/// The agents that run in the terminals of a repository.
+#[derive(Default)]
+struct AgentsInTerminals {
+    /// Those not known to be idle: the peer id of one, by terminal.
+    at_work: HashMap<String, String>,
+    /// Terminal and session of those that the session scan itself found between turns.
+    idle: BTreeSet<(String, String)>,
+    /// When the scan began; `None` when there was none.
+    looked_at: Option<Instant>,
+}
+
+impl AgentsInTerminals {
+    /// Whether agent session `agent` in terminal `session_id` was seen idle, late enough after it
+    /// reported at `since` that a turn began.
+    fn is_idle(&self, session_id: &str, agent: &str, since: Instant) -> bool {
+        self.looked_at
+            .is_some_and(|at| at.saturating_duration_since(since) >= TURN_START_GRACE)
+            && self
+                .idle
+                .contains(&(session_id.to_owned(), agent.to_ascii_lowercase()))
+    }
+}
+
+/// The terminals of the repository that a running agent is in, by what it does.
+///
+/// A tab launched straight into an agent has no shell to mark a command as
+/// running, so its telemetry can read as idle through a whole turn. The peer
+/// listing has the terminal and the state from the session scan where it sees
+/// the agent, else from what its hooks or registration recorded. An agent that
+/// reports nothing counts as at work.
+fn agents_in_terminals(repo_path: &str) -> Result<AgentsInTerminals, String> {
+    let looked_at = Some(Instant::now());
+    let listing = crate::engine::agent_bus::list_reconciled_peers_reporting(repo_path)
+        .map_err(|err| format!("cannot tell whether an agent is at work: {}", err.message()))?;
+    let session_of = |peer_id: &str| {
+        listing
+            .peers
+            .iter()
+            .find(|p| p.record.peer_id == peer_id)
+            .and_then(|p| p.record.provider_session_id.as_deref())
+    };
+    // What the scan saw, not what a record says, and of the session the record names, not of one
+    // its process went on to.
+    let seen_idle = listing
+        .peers
+        .iter()
+        .filter(|p| p.is_idle())
+        .filter_map(|p| {
+            let seen = p.seen.as_ref().filter(|seen| {
+                seen.turn_state.is_some() && !seen.outlives_session && !seen.leftover
+            })?;
+            Some((
+                seen.terminal_session_id.as_deref()?,
+                p.record.provider_session_id.as_deref()?,
+            ))
+        });
+    // A session open in two tabs is one peer, and either tab can be the busy one.
+    let second_idle = listing
+        .second_processes
+        .iter()
+        .filter(|second| second.idle)
+        .filter_map(|second| {
+            Some((
+                second.terminal_session_id.as_deref()?,
+                session_of(&second.peer_id)?,
+            ))
+        });
+    let idle = seen_idle
+        .chain(second_idle)
+        .map(|(terminal, agent)| (terminal.to_owned(), agent.to_ascii_lowercase()))
+        .collect();
+    let second = listing
+        .second_processes
+        .into_iter()
+        .filter(|second| !second.idle)
+        .filter_map(|second| Some((second.terminal_session_id?, second.peer_id)));
+    let at_work = listing
+        .peers
+        .into_iter()
+        .filter(|p| matches!(p.liveness.as_str(), "live" | "unknown") && !p.is_idle())
+        .filter_map(|p| Some((p.terminal()?.to_owned(), p.record.peer_id)))
+        .chain(second)
+        .collect();
+    Ok(AgentsInTerminals {
+        at_work,
+        idle,
+        looked_at,
+    })
 }
 
 /// Judges `text` as a shell would run it: each line, and where there is more
@@ -6479,7 +6782,8 @@ fn authorize_teardown_session(
 /// wrap-up (`waylode_terminal_close(allow_repo_session: true)` or
 /// `waylode_session_teardown`). Never closes the caller itself, respects
 /// protected sessions (`KillOutcome::SkippedProtected`), and refuses busy
-/// sessions unless `force_busy` is `true`.
+/// sessions, one that a running agent is at work in included, unless
+/// `force_busy` is `true`.
 ///
 /// A `caller_session_id` is checked against `caller_token`
 /// ([`authorize_teardown_caller`]) before it labels the record and spares that
@@ -6536,6 +6840,35 @@ pub(crate) fn close_repo_session(
             "terminal session {target_session_id} has a command currently running; its parent can close it with waylode_terminal_close without allow_repo_session, or pass force_busy: true to terminate it anyway"
         ));
     }
+    if !already_ended && !force_busy {
+        let agents = agents_in_terminals(&canonical_repo)?;
+        let agent = agents.at_work.get(target_session_id);
+        // Read after the scan, so that a turn that began during it is seen.
+        let agent_busy = {
+            let inner = state.orchestration.lock();
+            inner.sessions.get(target_session_id).is_some_and(|rec| {
+                let tel = rec
+                    .telemetry
+                    .0
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                !(rec.ended || tel.ended)
+                    && agent_reports_work(target_session_id, rec, &tel, &agents)
+            })
+        };
+        if agent_busy || agent.is_some() {
+            let (who, way_out) = match agent {
+                Some(peer) => (format!("agent '{peer}'"), ""),
+                None => (
+                    "an agent".to_owned(),
+                    ", or pass force_busy: true to terminate it anyway",
+                ),
+            };
+            return Err(format!(
+                "agent_at_work: {who} may be in the middle of a turn in terminal session {target_session_id}; ask it to finish and close the session once it is idle{way_out}"
+            ));
+        }
+    }
     if !already_ended {
         let actor = caller_session_id.unwrap_or("teardown");
         match crate::terminal::kill_session_as(
@@ -6586,7 +6919,13 @@ pub(crate) fn teardown_idle_repo_sessions(
     let repo_buf = canonical_trusted_repo(repo_path)?;
     let canonical_repo = repo_buf.to_string_lossy().into_owned();
     authorize_teardown_session(state, &canonical_repo, caller_session_id, caller_token)?;
-    let candidates: Vec<(String, bool, bool, bool, String, String, String)> = {
+    // Read before the registry lock: this scans the process table.
+    let agents = if force_busy {
+        AgentsInTerminals::default()
+    } else {
+        agents_in_terminals(&canonical_repo)?
+    };
+    let candidates: Vec<_> = {
         let inner = state.orchestration.lock();
         inner
             .sessions
@@ -6601,7 +6940,13 @@ pub(crate) fn teardown_idle_repo_sessions(
                     .lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner);
                 let ended = rec.ended || tel.ended;
-                let busy = !ended && tel.command_running;
+                let busy = if ended {
+                    None
+                } else if tel.command_running {
+                    Some("command_running")
+                } else {
+                    agent_reports_work(id, rec, &tel, &agents).then_some("agent_at_work")
+                };
                 let persons = rec.parent_session_id.is_none() && rec.launcher == "shell";
                 let parent = rec
                     .parent_session_id
@@ -6631,9 +6976,12 @@ pub(crate) fn teardown_idle_repo_sessions(
             skipped.push(json!({ "session_id": id, "reason": "opened_by_person" }));
             continue;
         }
-        let busy = busy || (!ended && busy_unmarked(state, &id, &launcher));
-        if busy && !force_busy {
-            skipped.push(json!({ "session_id": id, "reason": "command_running" }));
+        let busy = busy
+            .or_else(|| agents.at_work.contains_key(&id).then_some("agent_at_work"))
+            .or_else(|| busy_unmarked(state, &id, &launcher).then_some("command_running"))
+            .filter(|_| !ended && !force_busy);
+        if let Some(reason) = busy {
+            skipped.push(json!({ "session_id": id, "reason": reason }));
             continue;
         }
         if dry_run {
@@ -7567,7 +7915,7 @@ pub(crate) fn execute_with_shell_reads(
                 },
             );
 
-            let (launcher, effective_cwd, bracketed_paste_mode, child_busy) = {
+            let (launcher, effective_cwd, bracketed_paste_mode, child_busy, turn_reported) = {
                 let now_ms = clock_ms();
                 let inner = state.orchestration.lock();
                 let rec =
@@ -7581,16 +7929,13 @@ pub(crate) fn execute_with_shell_reads(
                     .lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner);
                 let busy = tel.command_running
-                    || matches!(
-                        tel.herdr_status.as_ref().map(|h| h.state),
-                        Some(crate::alerts::scan::HerdrState::Working)
-                    )
                     || (tel.last_output_ms > 0 && now_ms.saturating_sub(tel.last_output_ms) < 500);
                 (
                     rec.launcher.clone(),
                     tel.cwd.clone().unwrap_or_else(|| rec.cwd.clone()),
                     tel.bracketed_paste_mode,
                     busy,
+                    agent_reports_turn(&resolved_id, rec, &tel, &AgentsInTerminals::default()),
                 )
             };
 
@@ -7625,7 +7970,11 @@ pub(crate) fn execute_with_shell_reads(
                         bracketed_paste_mode && !allow_raw,
                     )?;
                 }
-                if if_idle.unwrap_or(false) && child_busy {
+                if if_idle.unwrap_or(false)
+                    && (child_busy
+                        || (turn_reported
+                            && reported_turn_goes_on(state, &resolved_id, &canonical_repo)))
+                {
                     return Err(
                         "child_not_idle: child session is currently active; retry once idle".into(),
                     );
@@ -11278,6 +11627,693 @@ pub(crate) mod tests {
             );
         });
         assert!(ui.closed.lock().unwrap().is_empty());
+    }
+
+    /// A tab launched straight into an agent runs no shell command, so nothing in its output
+    /// says it is busy: its peer record does.
+    #[test]
+    fn an_unforced_close_leaves_an_agent_at_work_alone() {
+        use crate::alerts::scan::{HerdrState, HerdrStatus};
+        let (_guard, repo) = init_trusted_repo();
+        let state = TerminalSessions::default();
+        let ui = TestUiSink::default();
+        let me = std::process::id();
+        let agent = |id: &str, turn: &str| {
+            crate::engine::agent_bus::upsert_peer(
+                &repo,
+                crate::engine::agent_bus::PeerUpsert {
+                    peer_id: Some(format!("claude:{turn}")),
+                    provider: "claude".into(),
+                    surface: "terminal".into(),
+                    terminal_session_id: Some(id.into()),
+                    worktree_path: repo.clone(),
+                    turn_state: Some(turn.into()),
+                    pid: Some(me),
+                    proc_start_ns: crate::workbench::process_birth::started_unix_nanos(me),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        };
+        let (working, idle, reports, asks, quiet) = (
+            "term-93000-1",
+            "term-93000-2",
+            "term-93000-3",
+            "term-93000-4",
+            "term-93000-5",
+        );
+        for (id, launcher) in [
+            (working, "claude"),
+            (idle, "claude"),
+            (reports, "grok"),
+            (asks, "agy"),
+            (quiet, "manvi"),
+        ] {
+            register_idle_child(&state, &repo, id, launcher);
+        }
+        agent(working, "running");
+        agent(idle, "idle");
+        for (id, reported) in [
+            (reports, HerdrState::Working),
+            (asks, HerdrState::Blocked),
+            (idle, HerdrState::Done),
+        ] {
+            state.orchestration.lock().sessions[id]
+                .telemetry
+                .0
+                .lock()
+                .unwrap()
+                .herdr_status = Some(HerdrStatus {
+                state: reported,
+                detail: None,
+            });
+        }
+
+        let close =
+            |id: &str| close_repo_session(&state, &ui, &repo, id, None, None, false).unwrap_err();
+        let err = close(working);
+        assert!(err.contains("agent 'claude:running'"));
+        for id in [reports, asks] {
+            let err = close(id);
+            assert!(err.contains("agent_at_work"), "{id}");
+        }
+        assert!([working, reports, asks]
+            .iter()
+            .all(|id| !state.orchestration.lock().sessions[*id].ended));
+
+        let sweep = |force: bool| {
+            let swept =
+                teardown_idle_repo_sessions(&state, &ui, &repo, None, None, force, true).unwrap();
+            let mut closed: Vec<String> =
+                serde_json::from_value(swept["closed_terminals"].clone()).unwrap();
+            closed.sort();
+            (closed, swept["skipped_terminals"].clone())
+        };
+        let (closed, skipped) = sweep(false);
+        assert_eq!(closed, [idle, quiet], "{skipped}");
+        for id in [working, reports, asks] {
+            let kept = json!({ "session_id": id, "reason": "agent_at_work" });
+            assert!(skipped.as_array().unwrap().contains(&kept), "{skipped}");
+        }
+        assert_eq!(sweep(true).0, [working, idle, reports, asks, quiet]);
+
+        // One that has ended is at work no more, whatever was last heard of it.
+        state.orchestration.mark_ended(working, None);
+        close_repo_session(&state, &ui, &repo, working, None, None, false).expect("it has ended");
+    }
+
+    /// Interrupted, an agent reports no end of its turn. Once its session is over the shell it
+    /// left is idle, and only that session says so.
+    #[cfg(unix)]
+    #[test]
+    fn an_agent_that_ended_keeps_its_terminal_open_no_longer() {
+        use crate::alerts::scan::HerdrState;
+        let state = TerminalSessions::default();
+        let ui = TestUiSink::default();
+        let (_guard, repo) = init_trusted_repo();
+        let id = "term-93100-1";
+        register_idle_child(&state, &repo, id, "claude");
+        let report = |event: &'static str, session: &str| {
+            let mut notice = hook_report(id, event, None);
+            notice.provider_session_id = Some(session.into());
+            state.orchestration.note_hook_lifecycle(&notice);
+        };
+        let status = || {
+            let inner = state.orchestration.lock();
+            let telemetry = inner.sessions[id].telemetry.0.lock().unwrap();
+            telemetry.herdr_status.as_ref().map(|s| s.state)
+        };
+        let close = || close_repo_session(&state, &ui, &repo, id, None, None, false);
+
+        // How a turn ended is news to whoever waits for it, also after the session.
+        for event in ["session_start", "prompt_submitted", "turn_finished"] {
+            report(event, "own");
+        }
+        report("session_ended", "own");
+        assert_eq!(status(), Some(HerdrState::Done));
+
+        report("session_start", "own");
+        report("prompt_submitted", "own");
+        report("session_ended", "another");
+        assert_eq!(status(), Some(HerdrState::Working));
+        let err = close().unwrap_err();
+        assert!(err.contains("agent_at_work"));
+        report("session_ended", "own");
+        assert_eq!(status(), None);
+
+        // Of two agents in one terminal, the end of the first is not the end of the second.
+        report("session_start", "own");
+        report("prompt_submitted", "own");
+        report("prompt_submitted", "second");
+        report("session_ended", "own");
+        assert_eq!(status(), Some(HerdrState::Working));
+        let err = close().unwrap_err();
+        assert!(err.contains("agent_at_work"));
+        report("session_ended", "second");
+        assert_eq!(status(), None);
+        close().expect("nobody works there");
+    }
+
+    /// Whether a send to `term-100-b` with `if_idle` finds it at work.
+    #[cfg(unix)]
+    fn not_idle(state: &TerminalSessions, repo: &str, token: &str) -> bool {
+        let sent = execute(
+            state,
+            &TestUiSink::default(),
+            OrchestrateCall::Send {
+                repo_path: repo.into(),
+                caller_session_id: Some("term-100-a".into()),
+                caller_token: Some(token.into()),
+                external_caller_id: None,
+                child_session_id: "term-100-b".into(),
+                input: "go on".into(),
+                append_newline: None,
+                submit: None,
+                key: None,
+                if_idle: Some(true),
+                allow_raw_multiline: Some(true),
+            },
+        );
+        sent.err().is_some_and(|why| why.contains("child_not_idle"))
+    }
+
+    /// Closes `term-100-b` as a caller that does not force it.
+    #[cfg(unix)]
+    fn close_child(state: &TerminalSessions, repo: &str) -> Result<Value, String> {
+        close_repo_session(
+            state,
+            &TestUiSink::default(),
+            repo,
+            "term-100-b",
+            None,
+            None,
+            false,
+        )
+    }
+
+    /// An agent starts another in its own terminal. Whatever that one reports, and however it
+    /// ends, the first is in its turn until it says otherwise.
+    #[cfg(unix)]
+    #[test]
+    fn an_agent_started_by_another_does_not_end_its_turn() {
+        use crate::alerts::scan::HerdrState;
+        // An app started again has not heard the first one start.
+        for first in ["session_start", "prompt_submitted"] {
+            let (state, _guard, repo, token) = idle_agent("claude");
+            let report = |event: &'static str, session: &str| {
+                let mut notice = hook_report("term-100-b", event, None);
+                notice.provider_session_id = Some(session.into());
+                state.orchestration.note_hook_lifecycle(&notice);
+            };
+            let status = || {
+                let inner = state.orchestration.lock();
+                let telemetry = inner.sessions["term-100-b"].telemetry.0.lock().unwrap();
+                telemetry.herdr_status.as_ref().map(|s| s.state)
+            };
+            let busy = || not_idle(&state, &repo, &token);
+            let close = || close_child(&state, &repo);
+
+            report(first, "own");
+            report("prompt_submitted", "own");
+            for ends in [&["session_ended"][..], &["turn_finished", "session_ended"]] {
+                report("session_start", "nested");
+                report("prompt_submitted", "nested");
+                for &event in ends {
+                    report(event, "nested");
+                    // Its end takes back what the hooks were known to see, until the next report.
+                    report("tool_finished", "own");
+                    assert!(busy(), "{first} {event}");
+                    let err = close().unwrap_err();
+                    assert!(err.contains("agent_at_work"), "{first} {event}");
+                }
+            }
+            report("prompt_submitted", "nested");
+            report("session_ended", "nested");
+            assert_eq!(status(), Some(HerdrState::Working));
+
+            report("turn_finished", "own");
+            assert_eq!(status(), Some(HerdrState::Done));
+            report("tool_finished", "own");
+            assert!(!busy(), "{first}");
+            close().expect("its turn is over");
+        }
+    }
+
+    /// An agent that was replaced never reports the end of its turn. The one in its place does.
+    #[cfg(unix)]
+    #[test]
+    fn an_agent_in_the_place_of_another_ends_the_turn_there() {
+        // Interrupted, then a new conversation: one turn of it is enough. Without a key, as after
+        // a kill, a second prompt says that it is not an agent the first one started.
+        for (keys, turns) in [
+            (&b"\x1b"[..], 1),
+            (&b"\x1b[27u"[..], 1),
+            (&b"\x03"[..], 1),
+            (&b""[..], 2),
+        ] {
+            let (state, _guard, repo, token) = idle_agent("codex");
+            let report = |event: &'static str, session: &str| {
+                let mut notice = hook_report("term-100-b", event, None);
+                notice.provider_session_id = Some(session.into());
+                state.orchestration.note_hook_lifecycle(&notice);
+            };
+            report("session_start", "own");
+            report("prompt_submitted", "own");
+            if !keys.is_empty() {
+                person_presses(&state, keys);
+            }
+            report("session_start", "next");
+            for turn in 1..=turns {
+                report("prompt_submitted", "next");
+                assert!(not_idle(&state, &repo, &token), "{keys:?} {turn}");
+                let err = close_child(&state, &repo).unwrap_err();
+                assert!(err.contains("agent_at_work"), "{keys:?} {turn}");
+                report("turn_finished", "next");
+            }
+            assert!(!not_idle(&state, &repo, &token), "{keys:?}");
+            // Its own turn is kept like the first one's was.
+            report("prompt_submitted", "next");
+            report("session_start", "nested");
+            report("prompt_submitted", "nested");
+            report("turn_finished", "nested");
+            assert!(not_idle(&state, &repo, &token), "{keys:?}");
+            report("turn_finished", "next");
+            close_child(&state, &repo).expect("its turn is over");
+        }
+    }
+
+    /// An agent killed in a shell reports no end of its turn. The shell's next prompt says it.
+    #[cfg(unix)]
+    #[test]
+    fn a_shell_back_at_its_prompt_is_in_no_agents_turn() {
+        let (state, _guard, _repo, _token) = idle_agent("shell");
+        for event in ["session_start", "prompt_submitted"] {
+            state
+                .orchestration
+                .note_hook_lifecycle(&hook_report("term-100-b", event, None));
+        }
+        let in_turn = |running: bool| {
+            let inner = state.orchestration.lock();
+            let rec = &inner.sessions["term-100-b"];
+            let mut tel = rec.telemetry.0.lock().unwrap();
+            tel.prompt_key = Some("key".into());
+            tel.command_running = running;
+            owner_in_turn(rec, &tel)
+        };
+        assert!(in_turn(true));
+        assert!(!in_turn(false));
+
+        // The next agent is not one it started, and leaves nothing of it behind.
+        let prints = |bytes: &[u8]| {
+            state
+                .orchestration
+                .observe_output_from_host("term-100-b", bytes);
+            let patient = crate::test_support::coverage_relaxed(Duration::from_secs(20));
+            let sync = state.orchestration.sync_screen("term-100-b", patient);
+            assert!(sync.caught_up);
+        };
+        prints(b"\x1b]133;D;137\x07\x1b]133;A\x07\x1b]6973;prompt;key\x07");
+        prints(b"\x1b]133;C\x07");
+        for event in ["session_start", "prompt_submitted", "session_ended"] {
+            let mut notice = hook_report("term-100-b", event, None);
+            notice.provider_session_id = Some("next".into());
+            state.orchestration.note_hook_lifecycle(&notice);
+        }
+        let inner = state.orchestration.lock();
+        let tel = inner.sessions["term-100-b"].telemetry.0.lock().unwrap();
+        assert!(tel.herdr_status.is_none());
+    }
+
+    /// An agent killed in a shell leaves its last status behind. The shell's next prompt ends one
+    /// of work, but not how a turn went, nor the status of an agent in the background.
+    #[cfg(unix)]
+    #[test]
+    fn a_shell_back_at_its_prompt_keeps_no_status_of_work() {
+        use crate::alerts::scan::HerdrState;
+        let (state, _guard, repo, _token) = idle_agent("shell");
+        let prints = |bytes: &[u8]| {
+            state
+                .orchestration
+                .observe_output_from_host("term-100-b", bytes);
+            let patient = crate::test_support::coverage_relaxed(Duration::from_secs(20));
+            let sync = state.orchestration.sync_screen("term-100-b", patient);
+            assert!(sync.caught_up);
+        };
+        let report = |event: &'static str| {
+            state
+                .orchestration
+                .note_hook_lifecycle(&hook_report("term-100-b", event, None));
+        };
+        let status = || {
+            let inner = state.orchestration.lock();
+            let telemetry = inner.sessions["term-100-b"].telemetry.0.lock().unwrap();
+            telemetry.herdr_status.as_ref().map(|s| s.state)
+        };
+        let starts = b"\x1b]133;C\x07";
+        let ends = b"\x1b]133;D;137\x07\x1b]133;A\x07\x1b]6973;prompt;key\x07";
+
+        prints(starts);
+        report("prompt_submitted");
+        report("turn_finished");
+        prints(ends);
+        assert_eq!(status(), Some(HerdrState::Done));
+
+        report("prompt_submitted");
+        prints(b"$ ");
+        assert_eq!(status(), Some(HerdrState::Working));
+
+        prints(starts);
+        report("prompt_submitted");
+        prints(b"thinking");
+        assert_eq!(status(), Some(HerdrState::Working));
+        prints(ends);
+        assert_eq!(status(), None);
+        close_child(&state, &repo).expect("nobody works there");
+    }
+
+    /// Interrupted after an agent it started had its turn, an agent never reports the end of its
+    /// own. Input for an idle child goes by the session scan then, like a close.
+    #[cfg(unix)]
+    #[test]
+    fn an_interrupted_turn_holds_back_input_for_an_idle_child_no_longer() {
+        use crate::insights::live_sessions::{claude_scan, scanned_claude, ObservationOverride};
+        use crate::mcp::a2a::StandInProcess;
+        let (state, _guard, repo, token) = idle_agent("claude");
+        let [own, nested] = [1, 2].map(|n| format!("55555555-5555-4555-8555-55555555515{n}"));
+        let process = StandInProcess::spawn();
+        let report = |event: &'static str, session: &str| {
+            let mut notice = hook_report("term-100-b", event, None);
+            notice.provider_session_id = Some(session.into());
+            state.orchestration.note_hook_lifecycle(&notice);
+        };
+        let seen = |status: &str| {
+            ObservationOverride::set(claude_scan(vec![crate::insights::LiveSession {
+                status: status.into(),
+                terminal_session_id: Some("term-100-b".into()),
+                ..scanned_claude(&repo, &own, process.pid())
+            }]))
+        };
+        report("session_start", &own);
+        report("prompt_submitted", &own);
+        report("prompt_submitted", &nested);
+        report("turn_finished", &nested);
+        {
+            // The list may not say yet that the turn began.
+            let _seen = seen("idle");
+            assert!(not_idle(&state, &repo, &token));
+        }
+        {
+            let mut inner = state.orchestration.lock();
+            let rec = inner.sessions.get_mut("term-100-b").unwrap();
+            rec.owner_turn = Instant::now().checked_sub(Duration::from_secs(60));
+            assert!(rec.owner_turn.is_some());
+        }
+        {
+            let _seen = seen("busy");
+            assert!(not_idle(&state, &repo, &token));
+        }
+        let _seen = seen("idle");
+        assert!(!not_idle(&state, &repo, &token));
+    }
+
+    /// Claude Code runs no hook when a turn is interrupted, so the last report says it works. Its
+    /// own session list knows better, except of a turn that has only just begun.
+    #[cfg(unix)]
+    #[test]
+    fn an_interrupted_turn_keeps_a_terminal_open_no_longer() {
+        use crate::insights::live_sessions::{claude_scan, scanned_claude, ObservationOverride};
+        use crate::mcp::a2a::StandInProcess;
+        let (_guard, repo) = init_trusted_repo();
+        let state = TerminalSessions::default();
+        let ui = TestUiSink::default();
+        let id = "term-94100-1";
+        let sid = "55555555-5555-4555-8555-555555555141";
+        let process = StandInProcess::spawn();
+        register_idle_child(&state, &repo, id, "claude");
+        let report = |event: &'static str| {
+            let mut notice = hook_report(id, event, None);
+            notice.provider_session_id = Some(sid.into());
+            state.orchestration.note_hook_lifecycle(&notice);
+        };
+        let a_minute_ago = || {
+            let mut inner = state.orchestration.lock();
+            let rec = inner.sessions.get_mut(id).unwrap();
+            let then = Instant::now().checked_sub(Duration::from_secs(60));
+            assert!(then.is_some());
+            rec.status_at = then;
+            rec.owner_turn = then;
+        };
+        let seen = |sid: &str, status: &str| {
+            ObservationOverride::set(claude_scan(vec![crate::insights::LiveSession {
+                status: status.into(),
+                terminal_session_id: Some(id.into()),
+                ..scanned_claude(&repo, sid, process.pid())
+            }]))
+        };
+        let left_open = || {
+            let swept =
+                teardown_idle_repo_sessions(&state, &ui, &repo, None, None, false, true).unwrap();
+            let kept = swept["skipped_terminals"]
+                == json!([{ "session_id": id, "reason": "agent_at_work" }]);
+            let closed = swept["closed_terminals"] == json!([id]);
+            assert!(kept != closed);
+            kept
+        };
+        report("session_start");
+        report("prompt_submitted");
+
+        // The list may not say yet that the turn began.
+        let idle = seen(sid, "idle");
+        assert!(left_open());
+        let err = close_repo_session(&state, &ui, &repo, id, None, None, false).unwrap_err();
+        assert!(err.contains("agent_at_work"));
+        drop(idle);
+
+        a_minute_ago();
+        // It works, it cannot be told, or it is another session that is idle there.
+        for (sid, status) in [
+            (sid, "busy"),
+            (sid, ""),
+            ("55555555-5555-4555-8555-555555555142", "idle"),
+        ] {
+            let _seen = seen(sid, status);
+            assert!(left_open(), "{status:?}");
+        }
+        let _idle = seen(sid, "idle");
+        assert!(!left_open());
+        // A question that waits for an answer is not over with the turn.
+        report("permission_request");
+        assert!(left_open());
+        state
+            .orchestration
+            .lock()
+            .sessions
+            .get_mut(id)
+            .unwrap()
+            .asked
+            .clear();
+        report("permission_prompt");
+        assert!(left_open());
+        state.orchestration.clear_prompt(id, false);
+        close_repo_session(&state, &ui, &repo, id, None, None, false).expect("it is idle");
+    }
+
+    /// An agent that registered without a hook to report for it: its record names no terminal, or
+    /// the one it was resumed from, and calls it running for as long as it lives. The session scan
+    /// knows both better.
+    #[test]
+    fn an_unforced_close_asks_the_session_scan_where_an_agent_is_and_whether_it_works() {
+        use crate::insights::live_sessions::{claude_scan, scanned_claude, ObservationOverride};
+        use crate::mcp::a2a::StandInProcess;
+        let (_guard, repo) = init_trusted_repo();
+        let state = TerminalSessions::default();
+        let ui = TestUiSink::default();
+        let [bare, moved, earlier, idle, waiting] =
+            [1, 2, 3, 4, 5].map(|n| format!("term-94000-{n}"));
+        let mut live = Vec::new();
+        let mut processes = Vec::new();
+        for (n, (tab, recorded, status)) in [
+            (&bare, None, "busy"),
+            (&moved, Some(&earlier), "busy"),
+            (&idle, Some(&idle), "idle"),
+            (&waiting, Some(&waiting), "waiting"),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let process = StandInProcess::spawn();
+            let sid = format!("55555555-5555-4555-8555-55555555510{n}");
+            crate::engine::agent_bus::upsert_peer(
+                &repo,
+                crate::engine::agent_bus::PeerUpsert {
+                    peer_id: Some(format!("claude:{n}")),
+                    provider: "claude".into(),
+                    surface: "terminal".into(),
+                    provider_session_id: Some(sid.clone()),
+                    terminal_session_id: recorded.cloned(),
+                    worktree_path: repo.clone(),
+                    turn_state: Some("running".into()),
+                    pid: Some(process.pid()),
+                    proc_start_ns: crate::workbench::process_birth::started_unix_nanos(
+                        process.pid(),
+                    ),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+            live.push(crate::insights::LiveSession {
+                status: status.into(),
+                terminal_session_id: Some(tab.clone()),
+                ..scanned_claude(&repo, &sid, process.pid())
+            });
+            processes.push(process);
+        }
+        for tab in [&bare, &moved, &earlier, &idle, &waiting] {
+            register_idle_child(&state, &repo, tab, "claude");
+        }
+        let _seen = ObservationOverride::set(claude_scan(live));
+
+        for tab in [&bare, &moved, &waiting] {
+            let err = close_repo_session(&state, &ui, &repo, tab, None, None, false).unwrap_err();
+            assert!(err.contains("agent_at_work"), "{tab}");
+        }
+        let swept =
+            teardown_idle_repo_sessions(&state, &ui, &repo, None, None, false, true).unwrap();
+        let mut closed: Vec<String> =
+            serde_json::from_value(swept["closed_terminals"].clone()).unwrap();
+        closed.sort();
+        assert_eq!(closed, [earlier, idle], "{swept}");
+        // Force does not end another agent, in the tab it is really in.
+        for (tab, refused) in [
+            (bare.as_str(), true),
+            (moved.as_str(), true),
+            ("term-94000-3", false),
+        ] {
+            let forced = crate::mcp::a2a::refuse_forced_close(&repo, Some(tab));
+            assert_eq!(forced.is_err(), refused, "{tab}: {forced:?}");
+        }
+    }
+
+    /// `--resume` can open one session in two tabs. It is one peer, in the tab its record names, and
+    /// an agent is in each.
+    #[test]
+    fn a_session_open_in_two_tabs_keeps_both_open() {
+        use crate::insights::live_sessions::{claude_scan, scanned_claude, ObservationOverride};
+        use crate::mcp::a2a::{refuse_forced_close, StandInProcess, TestAncestor};
+        let (_guard, repo) = init_trusted_repo();
+        let state = TerminalSessions::default();
+        let ui = TestUiSink::default();
+        let [first, second] = [1, 2].map(|n| format!("term-95000-{n}"));
+        let [one, two] = [(); 2].map(|()| StandInProcess::spawn());
+        let sid = "55555555-5555-4555-8555-555555555121";
+        crate::engine::agent_bus::upsert_peer(
+            &repo,
+            crate::engine::agent_bus::PeerUpsert {
+                provider: "claude".into(),
+                surface: "terminal".into(),
+                provider_session_id: Some(sid.into()),
+                terminal_session_id: Some(first.clone()),
+                worktree_path: repo.clone(),
+                pid: Some(one.pid()),
+                proc_start_ns: crate::workbench::process_birth::started_unix_nanos(one.pid()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        for tab in [&first, &second] {
+            register_idle_child(&state, &repo, tab, "claude");
+        }
+        let seen = |status: [&str; 2]| {
+            let session = |tab: &String, process: &StandInProcess, status: &str| {
+                crate::insights::LiveSession {
+                    status: status.into(),
+                    terminal_session_id: Some(tab.clone()),
+                    ..scanned_claude(&repo, sid, process.pid())
+                }
+            };
+            ObservationOverride::set(claude_scan(vec![
+                session(&first, &one, status[0]),
+                session(&second, &two, status[1]),
+            ]))
+        };
+        for (status, busy) in [(["busy", "idle"], &first), (["idle", "busy"], &second)] {
+            let _seen = seen(status);
+            let err = close_repo_session(&state, &ui, &repo, busy, None, None, false).unwrap_err();
+            assert!(err.contains("agent_at_work"), "{status:?}");
+            for tab in [&first, &second] {
+                refuse_forced_close(&repo, Some(tab)).expect_err("another agent is in it");
+            }
+            assert!(refuse_forced_close(&repo, Some("term-95000-3")).is_ok());
+            let listing = crate::engine::agent_bus::list_reconciled_peers_reporting(&repo).unwrap();
+            assert_eq!(listing.peers.len(), 1, "{listing:?}");
+        }
+        {
+            let _seen = seen(["idle", "idle"]);
+            let _ancestor = TestAncestor::bind(two.pid());
+            refuse_forced_close(&repo, Some(&second)).expect("its own tab");
+        }
+        let _seen = seen(["busy", "idle"]);
+        close_repo_session(&state, &ui, &repo, &second, None, None, false).expect("it is idle");
+    }
+
+    /// The process of the second tab had a session of its own before `/resume` opened the other
+    /// one's there. The record of that session is over, and hides nobody.
+    #[test]
+    fn a_session_resumed_in_a_tab_that_left_another_keeps_that_tab_open() {
+        use crate::insights::live_sessions::{claude_scan, scanned_claude, ObservationOverride};
+        use crate::mcp::a2a::{refuse_forced_close, StandInProcess};
+        for reason in [Some("resume"), Some("other"), None] {
+            let (_guard, repo) = init_trusted_repo();
+            let state = TerminalSessions::default();
+            let ui = TestUiSink::default();
+            let [first, second] = [1, 2].map(|n| format!("term-95100-{n}"));
+            let [one, two] = [(); 2].map(|()| StandInProcess::spawn());
+            let [shared, left] = [1, 2].map(|n| format!("55555555-5555-4555-8555-55555555513{n}"));
+            for (sid, tab, process, state) in [
+                (&left, &second, &two, "exited"),
+                (&shared, &first, &one, "working"),
+            ] {
+                crate::engine::agent_bus::upsert_peer_with_meta(
+                    &repo,
+                    crate::engine::agent_bus::PeerRichUpsert {
+                        base: crate::engine::agent_bus::PeerUpsert {
+                            provider: "claude".into(),
+                            surface: "terminal".into(),
+                            provider_session_id: Some(sid.clone()),
+                            terminal_session_id: Some(tab.clone()),
+                            worktree_path: repo.clone(),
+                            turn_state: Some(state.into()),
+                            pid: Some(process.pid()),
+                            proc_start_ns: crate::workbench::process_birth::started_unix_nanos(
+                                process.pid(),
+                            ),
+                            ..Default::default()
+                        },
+                        end_reason: reason.map(str::to_string),
+                        ..Default::default()
+                    },
+                )
+                .unwrap();
+            }
+            for tab in [&first, &second] {
+                register_idle_child(&state, &repo, tab, "claude");
+            }
+            let session = |tab: &String, process: &StandInProcess, status: &str| {
+                crate::insights::LiveSession {
+                    status: status.into(),
+                    terminal_session_id: Some(tab.clone()),
+                    ..scanned_claude(&repo, &shared, process.pid())
+                }
+            };
+            let _seen = ObservationOverride::set(claude_scan(vec![
+                session(&first, &one, "idle"),
+                session(&second, &two, "busy"),
+            ]));
+            let err =
+                close_repo_session(&state, &ui, &repo, &second, None, None, false).unwrap_err();
+            assert!(err.contains("agent_at_work"), "{reason:?}");
+            refuse_forced_close(&repo, Some(&second)).expect_err("another agent is in it");
+        }
     }
 
     /// On real Windows, with a real shell: the process table is what says

@@ -936,6 +936,20 @@ export async function answerInboxAsk(params: {
 }
 
 /**
+ * What a person should be told about a post they made, or an empty string when it went as they
+ * would expect. A post is kept on the bus whatever its recipient's name reaches, so the call
+ * succeeds either way and only the receipt says that nobody was handed it.
+ */
+export function undeliveredNote(receipt: InboxMessageReceipt | null | undefined): string {
+  const to = receipt?.message?.to_agent;
+  // Without a recipient the bus is where the message was meant to stay.
+  if (receipt?.delivery_outcome === "bus_only" && to) {
+    return `Posted, but not delivered to ${to}: it stays in the inbox for an agent of that name${receipt.note ? ` (${receipt.note})` : ""}`;
+  }
+  return receipt?.note ?? "";
+}
+
+/**
  * Reads the peer listing. By default it is the backend's default listing (exited, dormant and
  * day-old resumable sessions are counted in `peers_hidden`); `includeHidden` lists every peer.
  */

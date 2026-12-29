@@ -11,6 +11,145 @@ released version needs a heading of the form `## [x.y.z] - YYYY-MM-DD` (or
 
 ## [Unreleased]
 
+### Added
+
+- **Agents of two clones can write to each other.** `wl a2a export` writes a packet of
+  waiting messages for another clone and `wl a2a import` reads one, through `ssh`, a
+  file or any other channel you have. Waylode opens no connection for it. After a
+  first packet, `waylode_agent_peers` lists the other clone's agents under
+  `remote_peers`, and a message goes to `<callsign>@<host>`. A send says it is queued
+  until a packet is written, and read only when the other clone's receipt comes back.
+  Imported messages are shown as untrusted, are delivered once, and never wake an idle
+  agent. See [Agents](docs/AGENTS_GUIDE.md).
+- **A message can say what its sender changed.** With `include_change_brief: true`,
+  `waylode_agent_send` and `waylode_agent_handoff` have the server read the sender's
+  checkout and store the head, branch, changed files, DevMap impact and freshness,
+  and files other checkouts also changed. A part that was not read says so, names
+  that look like credentials are left out and counted, and a brief from another host
+  is marked as its claim.
+- **Insights show the agents at work.** `waylode_insights` has a `coordination`
+  section: live peers, jobs, open handoffs, messages waiting for the caller, and the
+  agents of other hosts with the age of what is known of them.
+  `waylode_active_changes` names the commit, branch and time it read.
+- **Pushed branches count in conflict checks.** `waylode_merge_conflicts` compares
+  worktrees with recent remote-tracking branches too, as last fetched, and says how
+  long ago that was. It never fetches.
+- **Inbox rows say whom to trust.** `waylode_agent_inbox`, `waylode_agent_peek` and
+  `waylode_agent_wait` mark each message as a person's, the steward's, an agent's of
+  this repository, or from another host.
+- **The agent inbox names agents.** An agent with a callsign is shown by it, with the
+  role and job it claims beside it and its id still on screen. A job, chosen from the
+  toolbar or by clicking its chip, filters threads, peers and handoffs together. The
+  search covers threads, and now also finds one by the callsign, role or job on it. An
+  offer nobody accepted in time now reads as lapsed.
+- **Agents have names, roles and jobs.** `waylode_agent_register` takes a `callsign`,
+  `role` and `job_id`, and an empty string clears one. A callsign works wherever a
+  peer is named, `role:<name>` and `job:<id>` reach a group, and the lists and
+  inboxes filter by job. All of it is what an agent says of itself: a message still
+  carries its sender's peer id, and shows the rest as claimed.
+- **A post says whether it reached anyone.** Inbox posts, answers, coordination
+  messages and kickoffs return a `delivery_outcome`, and a name that reaches nobody
+  is reported instead of passing as sent. A broadcast counts only the copies that
+  arrived. The app shows a warning when your own post was not delivered. A message to a
+  session that has exited says `requires_resume`, not that a hook will show it.
+
+### Changed
+
+- **An answer goes to whoever asked, and only they or you can withdraw an ask.** An
+  answer used to be posted for everyone. Withdrawing also takes back copies nobody
+  has read yet, but not one that `wl a2a export` already put in a packet: that one still
+  arrives. The asking agent's withdrawal follows it in the next packet, and one you make
+  yourself stays in this clone. When several agents asked on one thread, it stays open
+  until each of them is answered or takes its ask back. If an answer could be stored for
+  only some of them, those still get it, and the note says that the rest are waiting.
+- **An ask or handoff made under a role is yours to take back.** Waylode now keeps the
+  id of the agent that wrote it, not the role it gave. One that an agent made under its
+  role before this update cannot be told from another agent's with that name, so the agent
+  is refused, with the reason. Withdraw or cancel it in the agent inbox.
+
+### Fixed
+
+- **A message from outside can no longer mark a local one as read.** A teammate message
+  kept the id its sender chose, and reading one whose id matched a local message showed
+  and acknowledged that message instead. It now has an id no local message can have.
+- **An automatic fetch no longer opens a password window.** With the terminal question
+  off, Git still started `core.askPass` or the system's `SSH_ASKPASS` program for a remote
+  that wanted a credential. The timer's fetch now fails with the reason instead. A fetch
+  you click can still ask. A `core.sshCommand` of your own keeps working, also one that sets
+  a variable first, such as `SSH_AUTH_SOCK=... ssh -i ...`.
+- **A handoff says when its base commit exists only here.** The offer now carries
+  `base_on_remote`, as this clone last fetched it. A result that names a commit this clone
+  does not have says to fetch the branch, and an unknown base no longer reads as a broken
+  check.
+- **A cloud session is told which `devmap` it has.** The session hook said that a
+  default install had no install stamp. It now names the release, and says that its
+  match to the repository's pin is unverified. An argument `scripts/cloud/setup.sh`
+  does not know no longer stops the session from starting, unless you pass `--strict`.
+- **A kickoff no longer gives a worker the claims of its last task.**
+  `waylode_kickoff_agent` without `claimed_files` or `claimed_symbols` kept everything
+  the name still held, even from another branch. It now keeps what another agent
+  transferred to it and what it holds for the same branch, and says in `warnings` when
+  others were dropped. An empty list now means none. Claims for a worker that has ended
+  are no longer bound to its old process, which dropped them before the next one started.
+- **A Claude Code agent keeps its identity after `/clear` and `--resume`.** A cleared
+  session, or a resumed one whose record no Waylode hook updated, was refused as an
+  impostor of itself: it could not register, read its inbox or send. It can now, and its
+  claims come with it. While its process runs, a kickoff does not replace those claims,
+  also when a hook recorded the session as ended by `/clear` or `/resume`: the refusal
+  names the session the agent has now, and how to free the name. An agent that took
+  another name meanwhile gets the first one back by registering under it, and answers to
+  both. A registration no longer shows an ended session as running unless its agent runs
+  it again, and a session whose end no hook could record does not cost the agent its name
+  while Claude Code's own session list shows what its process runs. A session that ended in
+  another way is over, even if its process runs on for others. Only the process that runs a
+  session now speaks for it, in whichever repository that is, and the session of another
+  running Claude Code process, or the process of a running peer that cannot share it, is
+  refused in a registration. A peer that gave no session id has no such protection: any agent can
+  still remove its record.
+- **Closing idle terminals no longer interrupts an agent.** A tab opened straight into an
+  agent looked idle in the middle of a turn, so `waylode_terminal_close` (for a session
+  the caller did not spawn) and `waylode_session_teardown` closed it without
+  `force_busy`. Both now leave it open and name the agent, or give the reason
+  `agent_at_work`. For Claude Code they go by its own session list, so a tab that waits
+  for a prompt can be closed, also after `/clear` or an interrupted turn, and of two tabs
+  with the same session each is judged for itself. In the first ten seconds of a turn the
+  list may not show it yet, so the tab is left open. An agent of another kind that was
+  interrupted, or never says it is idle, is left open.
+- **An agent that starts another in its own terminal still counts as at work.** When the
+  second one ended or finished, the terminal read as idle, so `waylode_terminal_send` with
+  `if_idle` could type into the first one's turn, and a close could end it. The terminal now
+  stays busy until the first agent reports the end of its turn. An agent that takes its
+  place, after an interruption or in the shell of one that was killed, counts from then on.
+- **A result that arrives after its handoff ran out is shown**, also when the handoff's
+  record has made room for newer ones.
+- **`waylode_insights` answers in time while the agent bus is busy.** Its `coordination`
+  section no longer waits past the snapshot's deadline. It also shows what a Claude Code
+  session is seen doing, and counts older handoffs under their task's job.
+- **An agent you started outside Waylode is recorded as ended when it ends.** The
+  `SessionEnd` hook read nothing in a terminal that is not Waylode's, so the end and its
+  reason reached the agent list only for sessions Waylode had opened.
+- **Claims that do not fit are refused.** Many agents with long lists of claims could write
+  a claims file larger than any reader takes, and every later claim, release and transfer
+  then failed. Such a write now fails with `bus_file_full`, and the file stays as it was.
+- **Long handoffs that have ended make room for new ones.** When the handoffs file is full,
+  a new offer drops the oldest ended ones, and never an open one. An offer or an update
+  that still does not fit is refused before anyone is told of it.
+  A dropped one goes on reading as ended, and its id cannot be used again while its offer
+  can still be on the bus.
+- **A long handoff can be accepted, declined and cancelled.** An offer with many files,
+  symbols or commands could be posted, but its answer did not fit in one message and was
+  refused, sometimes after the claims had moved. The answer now leaves out what does not
+  fit and says how much, and claims move only after it is posted. An accept that went
+  through is no longer reported as failed when the file-claims log cannot be updated: the
+  answer carries a warning.
+
+### Security
+
+- **An agent's shell can no longer delete a handoff's work.** `refs/waylode/handoffs/*`
+  holds the only copy of uncommitted work shared with a handoff. It is now guarded like
+  `refs/gitpulse/*` and `refs/waylode/retired/*`, in the shell guard and in the branch and
+  tag actions, which guarded only the first.
+
 ## [0.2.0-beta.2] - 2026-12-27
 
 ### Upgrade

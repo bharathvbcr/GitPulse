@@ -294,6 +294,18 @@ fn test_agent_bus_payload_boundaries() {
     );
 
     // 5. withdraw reason max length 600 chars
+    // Only an open ask can be withdrawn.
+    post_thread_message(
+        repo_path,
+        waylode_lib::engine::agent_bus::MessageOrigin::Agent,
+        "agent-1",
+        None,
+        Some("thread-1"),
+        "ask",
+        "Which parser should stay?",
+        None,
+    )
+    .unwrap();
     let exact_reason = "r".repeat(600);
     assert!(withdraw_ask(
         repo_path,

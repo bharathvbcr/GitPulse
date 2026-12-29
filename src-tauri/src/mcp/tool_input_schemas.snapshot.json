@@ -894,9 +894,19 @@
         "minLength": 1,
         "type": "string"
       },
+      "include_change_brief": {
+        "description": "On 'offer', store a bounded summary of the checkout beside the offer, as change_brief, exactly as waylode_agent_send does; the checkout is worktree_path when given (default false)",
+        "type": "boolean"
+      },
       "include_uncommitted": {
         "description": "Share the sender's tracked changes plus the named files as a commit under refs/waylode/handoffs/<handoff_id>, without touching the sender's index, worktree or branch (default false)",
         "type": "boolean"
+      },
+      "job_id": {
+        "description": "Job this handoff belongs to (letters, digits, '.', '_', '-'); on 'offer' it is derived from task_id when omitted, and on 'list' it filters by job (at most 64 bytes, UTF-8)",
+        "maxLength": 64,
+        "minLength": 1,
+        "type": "string"
       },
       "notes": {
         "description": "Free-form context for the receiver (at most 4096 bytes, UTF-8)",
@@ -1012,6 +1022,12 @@
         "description": "Include broadcast coordination messages where to_agent is null (default false)",
         "type": "boolean"
       },
+      "job_id": {
+        "description": "Optional job filter: only messages about this job (at most 64 bytes, UTF-8)",
+        "maxLength": 64,
+        "minLength": 1,
+        "type": "string"
+      },
       "limit": {
         "description": "Maximum messages to return (default 50)",
         "maximum": 256,
@@ -1068,6 +1084,12 @@
         "description": "Include broadcast coordination messages where to_agent is null (default false)",
         "type": "boolean"
       },
+      "job_id": {
+        "description": "Optional job filter: only messages about this job (at most 64 bytes, UTF-8)",
+        "maxLength": 64,
+        "minLength": 1,
+        "type": "string"
+      },
       "limit": {
         "description": "Maximum messages to return (default 50)",
         "maximum": 256,
@@ -1118,6 +1140,12 @@
         "description": "Also list what the default listing hides: exited non-resumable peers, dormant Antigravity IDE conversations (nobody is in them right now), and resumable sessions idle for over 24 hours. The default listing counts what it hid under discovery (exited_hidden, dormant_hidden, stale_resumable_hidden) (default false)",
         "type": "boolean"
       },
+      "job_id": {
+        "description": "Optional job filter: only peers on this job, by job_id or by the task they registered (at most 64 bytes, UTF-8)",
+        "maxLength": 64,
+        "minLength": 1,
+        "type": "string"
+      },
       "provider": {
         "description": "Optional provider filter ('claude', 'agy', 'antigravity', 'codex', or 'cursor')",
         "enum": [
@@ -1125,7 +1153,8 @@
           "agy",
           "antigravity",
           "codex",
-          "cursor"
+          "cursor",
+          "grok"
         ],
         "maxLength": 32,
         "type": "string"
@@ -1133,6 +1162,12 @@
       "repo_path": {
         "description": "Absolute path to a git repository (at most 4096 characters)",
         "maxLength": 4096,
+        "minLength": 1,
+        "type": "string"
+      },
+      "role": {
+        "description": "Optional role filter: only peers registered with this role, in any case (at most 64 bytes, UTF-8)",
+        "maxLength": 64,
         "minLength": 1,
         "type": "string"
       },
@@ -1171,6 +1206,11 @@
         "minLength": 1,
         "type": "string"
       },
+      "callsign": {
+        "description": "Unique short name for this peer (2-32 characters: a letter, then letters, digits or '-'). A name another peer holds is refused with name_taken. One is derived from the peer id when none was chosen, and an empty string goes back to that (at most 32 bytes, UTF-8)",
+        "maxLength": 32,
+        "type": "string"
+      },
       "capabilities": {
         "description": "Optional capability tags ('idle_wake', 'ungated', 'gating:<label>', 'idle_wake_label:<label>', 'max_continuations:<n>') (each item at most 128 bytes, UTF-8)",
         "items": {
@@ -1199,15 +1239,18 @@
         "type": "array"
       },
       "current_task_id": {
-        "description": "Optional task identifier currently owned by this peer (at most 128 bytes, UTF-8)",
+        "description": "Optional task identifier currently owned by this peer; an empty string clears it (at most 128 bytes, UTF-8)",
         "maxLength": 128,
-        "minLength": 1,
         "type": "string"
       },
       "current_task_summary": {
-        "description": "Optional short summary of current task work (at most 512 bytes, UTF-8)",
+        "description": "Optional short summary of current task work; an empty string clears it (at most 512 bytes, UTF-8)",
         "maxLength": 512,
-        "minLength": 1,
+        "type": "string"
+      },
+      "job_id": {
+        "description": "Job this peer is on (letters, digits, '.', '_', '-'), so 'job:<id>' reaches everyone working on it; an empty string clears it (at most 64 bytes, UTF-8)",
+        "maxLength": 64,
         "type": "string"
       },
       "model": {
@@ -1234,7 +1277,8 @@
           "agy",
           "antigravity",
           "codex",
-          "cursor"
+          "cursor",
+          "grok"
         ],
         "maxLength": 32,
         "type": "string"
@@ -1252,9 +1296,8 @@
         "type": "string"
       },
       "role": {
-        "description": "Peer role label for addressing (e.g. 'reviewer', 'implementer', 'planner') (at most 64 bytes, UTF-8)",
+        "description": "Peer role label for addressing (e.g. 'reviewer', 'implementer', 'planner'). Several peers may hold one role, and 'role:<name>' reaches them all; an empty string clears it (at most 64 bytes, UTF-8)",
         "maxLength": 64,
-        "minLength": 1,
         "type": "string"
       },
       "run_id": {
@@ -1420,6 +1463,16 @@
         "minLength": 1,
         "type": "string"
       },
+      "include_change_brief": {
+        "description": "Read the checkout the sender is registered in (else repo_path) and store a bounded summary beside the body, as change_brief: head, branch, uncommitted files, DevMap impact and freshness, files other checkouts also changed (default false). It shares the 16 KiB of the body; credential-like names are left out and counted. The answer's message carries it",
+        "type": "boolean"
+      },
+      "job_id": {
+        "description": "Optional job this message is about (letters, digits, '.', '_', '-'). When omitted it is the job of the in_reply_to message, else of the handoff, else the sender's own (at most 64 bytes, UTF-8)",
+        "maxLength": 64,
+        "minLength": 1,
+        "type": "string"
+      },
       "kind": {
         "description": "Message kind ('note', 'ask', 'reply', or 'handoff'; default 'note') (at most 64 bytes, UTF-8)",
         "maxLength": 64,
@@ -1528,6 +1581,12 @@
       "include_broadcasts": {
         "description": "Wake on broadcast coordination messages where to_agent is null (default false)",
         "type": "boolean"
+      },
+      "job_id": {
+        "description": "Optional job filter: only messages about this job (at most 64 bytes, UTF-8)",
+        "maxLength": 64,
+        "minLength": 1,
+        "type": "string"
       },
       "kinds": {
         "description": "Optional message kind filter (e.g. ['ask', 'handoff', 'reply']) (each item at most 64 bytes, UTF-8)",
@@ -2291,6 +2350,12 @@
         "minLength": 1,
         "type": "string"
       },
+      "job_id": {
+        "description": "Optional job this message is about (letters, digits, '.', '_', '-'); the sender's own job when omitted (at most 64 bytes, UTF-8)",
+        "maxLength": 64,
+        "minLength": 1,
+        "type": "string"
+      },
       "kind": {
         "description": "Message kind: ask, note, or reply (default 'ask') (at most 64 bytes, UTF-8)",
         "maxLength": 64,
@@ -2342,6 +2407,12 @@
       "include_messages": {
         "description": "Include full message timeline in each thread (default true)",
         "type": "boolean"
+      },
+      "job_id": {
+        "description": "Optional job filter: only threads with a message on this job (at most 64 bytes, UTF-8)",
+        "maxLength": 64,
+        "minLength": 1,
+        "type": "string"
       },
       "kind": {
         "description": "Optional message kind filter (e.g. 'ask', 'reply', 'handoff') (at most 64 bytes, UTF-8)",
@@ -2499,6 +2570,12 @@
         "description": "Provision or reuse an isolated worktree for the target branch before registering the lane and spawning (default true)",
         "type": "boolean"
       },
+      "job_id": {
+        "description": "Job this work belongs to (letters, digits, '.', '_', '-'); derived from task_id when omitted (at most 64 bytes, UTF-8)",
+        "maxLength": 64,
+        "minLength": 1,
+        "type": "string"
+      },
       "permission_mode": {
         "description": "Permission mode for managed kickoff ('edit', 'auto_review', 'preapproved', 'ask', or 'inspect'; default 'edit'). While the person holds agents to the one that starts them, a mode above the caller's is refused, and leaving it out takes the most allowed up to 'edit'",
         "enum": [
@@ -2524,6 +2601,12 @@
       "repo_path": {
         "description": "Absolute path to a git repository (at most 4096 characters)",
         "maxLength": 4096,
+        "minLength": 1,
+        "type": "string"
+      },
+      "role": {
+        "description": "Role the worker is told to register with (e.g. 'reviewer') (at most 64 bytes, UTF-8)",
+        "maxLength": 64,
         "minLength": 1,
         "type": "string"
       },

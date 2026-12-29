@@ -112,7 +112,7 @@ const FACETS: &[Facet] = &[
     Facet {
         name: "peers",
         title: "Registered A2A peers",
-        description: "Registered and reconciled agent peers, live/resumable/exited liveness, capabilities, and active task summaries for this repository.",
+        description: "Registered and reconciled agent peers, live/resumable/exited liveness, capabilities, and active task summaries for this repository. Every record is listed, the exited, dormant and long idle ones waylode_agent_peers hides by default included. ok and worktrees_ok are false when the worktree listing failed and the list is a best effort; scan_ok is false, with scan_error, when an agent kind could not be observed.",
     },
     Facet {
         name: "threads",
@@ -503,7 +503,9 @@ pub fn ledger_query_page(
 pub fn insights_document(repo: &str) -> Value {
     let asking = std::time::Instant::now();
     match crate::hooks::insights_from_app(repo) {
-        Ok((snapshot, age_ms)) => served_document(&snapshot, age_ms),
+        Ok((snapshot, age_ms)) => {
+            super::coordination::beside(served_document(&snapshot, age_ms), &snapshot, asking)
+        }
         Err(why) => {
             let asked_ms = asking.elapsed().as_millis() as u64;
             log::debug!(target: "mcp", "insights: scanning here, the app did not: {why}");
@@ -511,7 +513,7 @@ pub fn insights_document(repo: &str) -> Value {
             snapshot.stages_ms.app_ask = Some(asked_ms);
             // The whole call, as on the served path, whose clock starts at the ask.
             snapshot.duration_ms = snapshot.duration_ms.saturating_add(asked_ms);
-            unserved_document(&snapshot, &why)
+            super::coordination::beside(unserved_document(&snapshot, &why), &snapshot, asking)
         }
     }
 }
@@ -538,7 +540,7 @@ pub(crate) fn insights_document_from_facets(
         let mut snapshot = crate::insights::snapshot(repo);
         snapshot.stages_ms.app_ask = Some(asked_ms);
         snapshot.duration_ms = snapshot.duration_ms.saturating_add(asked_ms);
-        unserved_document(&snapshot, &why)
+        super::coordination::beside(unserved_document(&snapshot, &why), &snapshot, started)
     };
     let facets = match facets_result {
         Ok(facets) => facets,
@@ -551,7 +553,9 @@ pub(crate) fn insights_document_from_facets(
         crate::insights::SNAPSHOT_DEADLINE,
         facets,
     ) {
-        Ok(snapshot) => served_document(&snapshot, age_ms),
+        Ok(snapshot) => {
+            super::coordination::beside(served_document(&snapshot, age_ms), &snapshot, started)
+        }
         Err(why) => fallback(why),
     }
 }
@@ -740,25 +744,23 @@ pub(super) fn repo_facet(facet: &str, repo: &str) -> Result<Value, ReadError> {
         "campaign" => crate::engine::campaign_formal::audit_repo_campaign(repo, None, None)
             .map(|report| json!(report))
             .map_err(|error| ReadError::Internal(error.into_message())),
-        "peers" => {
-            let peers = crate::engine::agent_bus::list_reconciled_peers(repo)
-                .map_err(|error| ReadError::Internal(error.into_message()))?;
-            Ok(json!({
-                "repo_path": repo,
-                "total": peers.len(),
-                "peers": peers,
-            }))
-        }
+        "peers" => super::a2a::peers_document(repo)
+            .map_err(|error| ReadError::Internal(error.into_message())),
         "threads" => {
-            let threads = crate::engine::agent_bus::list_inbox_threads(repo, None, None)
-                .map_err(|error| ReadError::Internal(error.into_message()))?;
+            let listing =
+                crate::engine::agent_bus::list_inbox_threads_reporting(repo, Default::default())
+                    .map_err(|error| ReadError::Internal(error.into_message()))?;
             let lanes = crate::engine::agent_bus::list_lanes(repo)
                 .map_err(|error| ReadError::Internal(error.into_message()))?;
             Ok(json!({
                 "repo_path": repo,
-                "total": threads.len(),
-                "threads": threads,
+                "shown": listing.threads.len(),
+                "truncated": listing.total > listing.threads.len(),
+                "total": listing.total,
+                "threads": listing.threads,
                 "lanes": lanes,
+                "handoffs_ok": listing.handoffs_error.is_none(),
+                "handoffs_error": listing.handoffs_error,
             }))
         }
         "handoffs" => {
