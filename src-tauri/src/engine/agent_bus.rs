@@ -4872,7 +4872,8 @@ fn handoff_body_is_terminal(body: &str) -> bool {
 }
 
 /// Seqs of the rows an eviction must keep while it can: open asks (newest
-/// `MAX_PINNED_OPEN_ASKS`), open handoffs (newest `MAX_PINNED_OPEN_HANDOFFS`),
+/// `MAX_PINNED_OPEN_ASKS`, where an ask sent to several agents counts once until every open ask
+/// has a place, and its other copies take the places left), open handoffs (newest `MAX_PINNED_OPEN_HANDOFFS`),
 /// and unread direct messages younger than the mailbox's pending TTL (newest
 /// `MAX_PINNED_UNREAD_PER_RECIPIENT` per recipient, newest
 /// `MAX_PINNED_UNREAD_DIRECT` overall).
@@ -4897,16 +4898,22 @@ fn pinned_message_seqs(
             }
         }
     }
-    let mut open_asks: Vec<u64> = ask_rows_by_thread
+    let mut open_asks: Vec<&AgentBusMessage> = ask_rows_by_thread
         .into_values()
         .flat_map(|rows| asks::open_asks(rows.into_iter()))
-        .map(|ask| ask.seq)
         .collect();
-    open_asks.sort_unstable();
-    let mut pinned: BTreeSet<u64> = open_asks
+    open_asks.sort_unstable_by_key(|ask| std::cmp::Reverse(ask.seq));
+    let mut sends: HashSet<&str> = HashSet::new();
+    let (asks, other_copies): (Vec<_>, Vec<_>) = open_asks.into_iter().partition(|ask| {
+        ask.send_id
+            .as_deref()
+            .is_none_or(|id| sends.insert(asks::send_group(id)))
+    });
+    let mut pinned: BTreeSet<u64> = asks
         .into_iter()
-        .rev()
+        .chain(other_copies)
         .take(MAX_PINNED_OPEN_ASKS)
+        .map(|ask| ask.seq)
         .collect();
 
     let mut open_handoffs: Vec<u64> = open_handoff_seq_by_thread.into_values().collect();
@@ -15432,6 +15439,26 @@ mod tests {
             pinned.contains(&3),
             "an unanswered ask stays pinned: {pinned:?}"
         );
+    }
+
+    /// Two asks to 32 agents each would take every place, and an older ask would lose its own.
+    #[test]
+    fn an_ask_to_many_agents_takes_no_other_asks_place() {
+        let now = now_epoch_ms();
+        let ask = |seq: u64, thread: &str, send_id: Option<&str>| {
+            let mut row = bus_row(seq, None, now, "which one?".into());
+            row.kind = "ask".into();
+            row.thread_key = Some(thread.into());
+            row.send_id = send_id.map(str::to_string);
+            row
+        };
+        let copies = MAX_FANOUT_TARGETS as u64;
+        let mut rows = vec![ask(1, "t-old", None)];
+        rows.extend((2..2 + copies).map(|seq| ask(seq, "t-one", Some("one.1"))));
+        rows.extend((2 + copies..2 + 2 * copies).map(|seq| ask(seq, "t-two", Some("two.1"))));
+        let pinned = pinned_message_seqs(&rows, now, &HashSet::new());
+        assert!(pinned.contains(&1), "{pinned:?}");
+        assert_eq!(pinned.len(), MAX_PINNED_OPEN_ASKS);
     }
 
     /// The share of other hosts' messages is for those that are kept, or one recipient with many
