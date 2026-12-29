@@ -1932,16 +1932,26 @@ fn an_answer_that_did_not_reach_every_asker_is_still_delivered_to_the_others() {
 
 /// One copy of an ask that `claude:lead` sends to several agents on thread `t`.
 fn ask_copy(bus: &Bus, send: &str, to: &str) -> Result<AgentBusMessage, CommandError> {
+    ask_copy_of(bus, "claude:lead", "t", send, to)
+}
+
+fn ask_copy_of(
+    bus: &Bus,
+    from: &str,
+    thread: &str,
+    send: &str,
+    to: &str,
+) -> Result<AgentBusMessage, CommandError> {
     post_message_with_brief(
         bus.repo(),
         MessageOrigin::Agent,
-        "claude:lead",
+        from,
         Some(to),
-        Some("t"),
+        Some(thread),
         "ask",
         "which one?",
         None,
-        Some(&format!("{send}-{}", to.replace(':', "-"))),
+        Some(&format!("{from}-{thread}-{send}-{to}").replace([':', '.'], "-")),
         None,
         1,
         DEFAULT_MAX_HOPS,
@@ -1996,6 +2006,37 @@ fn an_answer_from_one_recipient_ends_every_copy_of_an_ask() {
     assert_eq!(answer.messages[0].closes.as_ref().map(Vec::len), Some(3));
     assert!(open_askers(&bus, "t").is_empty());
     assert_eq!(thread_status(&bus, "t"), "answered");
+}
+
+/// The copies of one call are one turn. A repeat of the call, another sender and another thread
+/// each take the hop they are due, whatever the id says.
+#[test]
+fn only_the_copies_of_one_call_share_a_hop() {
+    let bus = Bus::new();
+    let hop = |from: &str, thread: &str, send: &str, to: &str| {
+        let row = ask_copy_of(&bus, from, thread, send, to).unwrap();
+        (row.hop, row.max_hops)
+    };
+    let limit = Some(DEFAULT_MAX_HOPS);
+    bus.post("claude:a", "claude:lead", "t");
+    for n in 0..MAX_FANOUT_TARGETS - 1 {
+        let to = format!("claude:{n}");
+        assert_eq!(hop("claude:lead", "t", "one.1", &to), (Some(2), limit));
+    }
+    // A turn taken meanwhile does not move the copies that are still to be stored.
+    bus.post("claude:a", "claude:lead", "t");
+    bus.post("claude:a", "claude:lead", "u");
+    assert_eq!(hop("claude:lead", "u", "one.1", "claude:b").0, Some(2));
+    assert_eq!(hop("claude:two", "t", "one.1", "claude:b").0, Some(4));
+    let last = hop("claude:lead", "t", "one.1", "claude:last");
+    assert_eq!(last, (Some(2), limit));
+
+    let bus = Bus::new();
+    let hop = |send: &str, to: &str| ask_copy(&bus, send, to).unwrap().hop;
+    assert_eq!(hop("one.1", "claude:a"), Some(1));
+    assert_eq!(hop("one.2", "claude:b"), Some(2));
+    assert_eq!(hop("one.2", "claude:c"), Some(2));
+    assert_eq!(open_askers(&bus, "t").len(), 3, "a repeat joins the ask");
 }
 
 /// A row of an earlier build says nothing about its send: the newest ask of its asker is open.

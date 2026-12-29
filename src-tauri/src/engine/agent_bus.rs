@@ -1140,9 +1140,12 @@ pub struct AgentBusMessage {
     /// asks and lacks this is an earlier build's, and ended every ask open on its thread.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub closes: Option<Vec<u64>>,
-    /// The same on every copy of an ask that one send put on a thread for several agents. The
-    /// copies are one ask: none replaces another, and what ends the ask ends them all. A row
-    /// without it, an earlier build's included, is an ask of its own.
+    /// The same on every copy that one send put on a thread for several agents, made by this
+    /// server and never given by a caller. The copies are one turn of the thread, with one hop and
+    /// one ceiling. The copies of an ask are one ask: none replaces another, and what ends the ask
+    /// ends them all. The part before the dot ([`asks::send_group`]) stays the same when the send
+    /// is repeated; the rest does not, so a repeat is a turn of its own. A row without it, an
+    /// earlier build's included, is a message of its own.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub send_id: Option<String>,
 }
@@ -4072,7 +4075,7 @@ struct PreparedBusMessage {
     change_brief: Option<ChangeBrief>,
     /// Set by [`remote::import_packet`] after the checks here.
     remote: Option<remote::RemoteOrigin>,
-    /// [`AgentBusMessage::send_id`], set after the checks here. Only on an ask with a thread.
+    /// [`AgentBusMessage::send_id`], set after the checks here. Only on a row with a thread.
     send_id: Option<String>,
     /// The asks [`withdraw_open_ask`] settled that this row ends. Any other row's are worked out
     /// when it is stored ([`asks::closed_by`]).
@@ -4359,19 +4362,31 @@ fn append_bus_message_in_lock(
         }
     }
 
-    // A repeated send may name other agents each time.
-    if let Some(send_id) = &prepared.send_id {
-        let copies = state
-            .messages
-            .iter()
-            .filter(|m| m.send_id.as_ref() == Some(send_id))
-            .count();
+    // The copies this send, or an earlier try of it, has on the thread.
+    let copies: Vec<&AgentBusMessage> = state
+        .messages
+        .iter()
+        .filter(|m| {
+            asks::one_send(m.send_id.as_deref(), prepared.send_id.as_deref())
+                && m.from_agent == prepared.from
+                && m.thread_key == prepared.t_key
+                && m.kind == prepared.msg_kind
+        })
+        .collect();
+    if prepared.msg_kind == "ask" {
+        // A repeated send may name other agents each time.
+        let copies = copies.len();
         if copies >= MAX_FANOUT_TARGETS {
             return Err(CommandError::from(format!(
                 "too_many_targets: this ask already went to {copies} agents, the most one send may reach; send another with a new msg_id"
             )));
         }
     }
+    // One send is one turn, however many it reaches: each copy after the first takes its hop.
+    let turn = copies
+        .iter()
+        .find(|m| m.send_id == prepared.send_id)
+        .and_then(|m| Some((m.hop?, m.max_hops?)));
 
     // The hop and the ceiling come from the rows as they are now, under the lock.
     let mut hop_floor = 0u32;
@@ -4413,6 +4428,7 @@ fn append_bus_message_in_lock(
         MessageOrigin::Agent | MessageOrigin::RemoteAgent => prepared.hop.max(hop_floor).max(1),
         MessageOrigin::Person | MessageOrigin::SystemSteward => prepared.hop,
     };
+    let (stored_hop, ceiling) = turn.unwrap_or((stored_hop, ceiling));
 
     let ends_or_opens = prepared.msg_kind == "ask" || closes_open_ask(&prepared.msg_kind);
     let closes = prepared.t_key.as_deref().filter(|_| ends_or_opens);
@@ -4512,7 +4528,7 @@ fn post_message_locked(
     )?;
     prepared.change_brief = change_brief;
     prepared.send_id = send_id
-        .filter(|_| prepared.msg_kind == "ask" && prepared.t_key.is_some())
+        .filter(|_| prepared.t_key.is_some())
         .map(str::to_string);
 
     let (_repo, lanes_dir) = lanes_dir_for_repo(repo_path)?;

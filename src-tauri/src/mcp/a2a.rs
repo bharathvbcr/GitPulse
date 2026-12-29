@@ -2764,24 +2764,27 @@ fn reached(delivery: &Value) -> bool {
         )
 }
 
-/// The id the copies of one send to several peers share. A repeat of the send (the same `msg_id`,
-/// thread and text) has the same one, so a copy that could not be stored joins the others then.
+/// The id the copies of one send to several peers share: a group and, after a dot, this call. A
+/// repeat of the send (the same `msg_id`, thread and text) has the same group, so a copy that
+/// could not be stored joins the others then. Only the copies of one call share a hop, so no
+/// caller can repeat a `msg_id` to stay under the thread's limit.
 fn send_id_of(from: &str, thread_key: Option<&str>, body: &str, msg_id: Option<&str>) -> String {
     static SENDS: AtomicUsize = AtomicUsize::new(0);
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_nanos());
+    let n = SENDS.fetch_add(1, Ordering::Relaxed);
+    let once = format!("{}-{nanos}-{n}", std::process::id());
     let send = match msg_id.map(str::trim).filter(|s| !s.is_empty()) {
         Some(id) => json!({ "msg_id": id }),
-        None => {
-            let nanos = SystemTime::now()
-                .duration_since(UNIX_EPOCH)
-                .map_or(0, |d| d.as_nanos());
-            let n = SENDS.fetch_add(1, Ordering::Relaxed);
-            json!({ "once": format!("{}-{nanos}-{n}", std::process::id()) })
-        }
+        None => json!({ "once": once }),
     };
     let whole = json!([from, thread_key, body, send]).to_string();
-    let mut id = crate::agent_mailbox::text_sha256_hex(&whole);
-    id.truncate(32);
-    id
+    let mut group = crate::agent_mailbox::text_sha256_hex(&whole);
+    group.truncate(32);
+    let mut call = crate::agent_mailbox::text_sha256_hex(&once);
+    call.truncate(16);
+    format!("{group}.{call}")
 }
 
 fn fanout_msg_id(base: Option<&str>, target_peer: &str) -> Option<String> {

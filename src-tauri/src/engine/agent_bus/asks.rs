@@ -39,9 +39,15 @@ pub struct AskWithdrawal {
     pub incomplete: Option<CommandError>,
 }
 
-/// Whether two rows are copies of one send to several agents, which are one ask.
-fn one_send(a: Option<&str>, b: Option<&str>) -> bool {
-    a.is_some() && a == b
+/// What a send and a repeat of it have in common ([`AgentBusMessage::send_id`]).
+pub(super) fn send_group(send_id: &str) -> &str {
+    send_id.split_once('.').map_or(send_id, |(group, _)| group)
+}
+
+/// Whether two rows are copies of one send to several agents, a repeat of it included. Such asks
+/// are one ask.
+pub(super) fn one_send(a: Option<&str>, b: Option<&str>) -> bool {
+    a.is_some() && a.map(send_group) == b.map(send_group)
 }
 
 /// The asks of one thread that nobody answered and nobody withdrew, the newest of each asker: one
