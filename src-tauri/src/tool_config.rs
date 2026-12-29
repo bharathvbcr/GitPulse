@@ -1117,10 +1117,11 @@ pub struct HostLoadLeases {
     /// default) and reads back as `false`.
     #[serde(default = "default_incremental_off")]
     pub incremental_off: bool,
-    /// Rollout gate for the unified `waylode-lease-env` shell shim
-    /// (`ZDOTDIR` / `BASH_ENV` / `ENV` bootstrap wrappers) and local OS
-    /// process-group registry (`<config>/relief/pgroups/`). Defaults to `false`
-    /// during rollout; overridable via `WAYLODE_LEASE_SHELL_SHIM=1|0`.
+    /// Whether agents Waylode launches get startup files that keep the lease
+    /// folder first on PATH (`hooks::lease_shim`) and links for every program
+    /// the wrapper knows, not `cargo` and `go` alone
+    /// (`sysload::lease::sync_extra_links`). Off by default;
+    /// `WAYLODE_LEASE_SHELL_SHIM=1|0` overrides it.
     #[serde(default)]
     pub shell_shim: bool,
 }
@@ -6744,14 +6745,12 @@ pub fn host_load_leases() -> HostLoadLeases {
     load().map(|cfg| cfg.host_load_leases).unwrap_or_default()
 }
 
-/// Environment variable override for the `waylode-lease-env` shell shim and
-/// local OS process-group registry rollout flag (`"1"`/`"true"` enables,
-/// `"0"`/`"false"` disables).
+/// Overrides `host_load_leases.shell_shim`: `1` or `true` for on, `0` or
+/// `false` for off.
 pub const LEASE_SHELL_SHIM_ENV: &str = "WAYLODE_LEASE_SHELL_SHIM";
 
-/// Whether the unified `waylode-lease-env` shell shim and OS process-group
-/// registry are enabled (honoring `WAYLODE_LEASE_SHELL_SHIM` override first,
-/// then `host_load_leases.shell_shim`).
+/// Whether `host_load_leases.shell_shim` is on, after
+/// [`LEASE_SHELL_SHIM_ENV`].
 pub fn lease_shell_shim_enabled() -> bool {
     if let Ok(raw) = std::env::var(LEASE_SHELL_SHIM_ENV) {
         let trimmed = raw.trim();

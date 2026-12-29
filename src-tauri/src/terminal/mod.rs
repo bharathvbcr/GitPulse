@@ -7232,9 +7232,16 @@ fn start_session_with<O: SessionObserver + ?Sized + 'static>(
     // starts with the app's `lease-bin` links. A plain shell tab is a person's
     // own and is not gated.
     if launcher_kind(&resolved).is_some() {
-        let existing = cmd.get_env("PATH").map(std::ffi::OsStr::to_os_string);
         crate::sysload::sampler::notify_launch_burst();
-        for (name, value) in crate::sysload::lease::agent_launch_env(existing.as_deref()) {
+        let reads_state_dir = isolation.as_ref().is_none_or(|spec| {
+            spec.posture != crate::isolation::policy::IsolationPosture::Container
+                && !spec.owner.is_waylode_os_sandbox()
+        });
+        let lease_env = crate::sysload::lease::agent_launch_env(
+            &|name| cmd.get_env(name).map(std::ffi::OsStr::to_os_string),
+            reads_state_dir,
+        );
+        for (name, value) in lease_env {
             match value {
                 Some(value) => cmd.env(name, value),
                 None => cmd.env_remove(name),

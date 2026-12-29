@@ -732,3 +732,159 @@ fn a_hook_that_cannot_be_asked_makes_and_takes_away_no_link() {
     let problem = links_problem(&bin_dir(&config), None).unwrap();
     assert!(problem.contains("not verified"), "{problem}");
 }
+
+/// Writes an executable called `name` into `dir`.
+#[cfg(unix)]
+fn installed(dir: &Path, name: &str) {
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::create_dir_all(dir).unwrap();
+    let program = dir.join(name);
+    std::fs::write(&program, "#!/bin/sh\n").unwrap();
+    std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o755)).unwrap();
+}
+
+/// The names in the folder of links, sorted.
+#[cfg(unix)]
+fn linked(bin: &Path) -> Vec<String> {
+    let mut names: Vec<String> = std::fs::read_dir(bin)
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+        .collect();
+    names.sort();
+    names
+}
+
+#[cfg(unix)]
+#[test]
+fn only_the_setting_links_more_than_cargo_and_go_and_only_what_is_installed() {
+    let serial = crate::test_support::env::env_serial();
+    let (home, _env, bin) = crate::test_support::lease_links(&serial);
+    let _flag = crate::test_support::env::bind_env(&serial)
+        .remove(crate::tool_config::LEASE_SHELL_SHIM_ENV);
+    let own = home.path().join("own-bin");
+    installed(&own, "npm");
+    installed(&own, "pytest");
+    let set = |on: bool| {
+        std::fs::write(
+            home.path().join("tools.json"),
+            format!(r#"{{"version":1,"host_load_leases":{{"shell_shim":{on}}}}}"#),
+        )
+        .unwrap();
+        crate::tool_config::invalidate_cache();
+    };
+    let launch = || {
+        let mut command = std::process::Command::new("agent");
+        command.env("PATH", &own).env("ZDOTDIR", "/theirs");
+        apply_agent_launch_env(&mut command);
+        let get = |name: &str| {
+            command
+                .get_envs()
+                .find(|(have, _)| *have == name)
+                .and_then(|(_, value)| value.map(PathBuf::from))
+        };
+        (
+            get("ZDOTDIR"),
+            get(crate::hooks::lease_shim::ORIG_ZDOTDIR_ENV),
+        )
+    };
+
+    // As installed: two links, and the shell's own startup.
+    assert_eq!(launch(), (Some("/theirs".into()), None));
+    assert_eq!(linked(&bin), ["cargo", "go"]);
+
+    // On: what this agent's PATH has. pnpm is not there, so nothing says it is.
+    set(true);
+    let (zdotdir, theirs) = launch();
+    assert!(zdotdir.unwrap().ends_with("lease-shim/zdotdir"));
+    assert_eq!(
+        theirs,
+        Some("/theirs".into()),
+        "the agent's, not this app's"
+    );
+    assert_eq!(linked(&bin), ["cargo", "go", "npm", "pytest"]);
+    assert_eq!(
+        std::fs::read_link(bin.join("npm")).unwrap(),
+        std::fs::read_link(bin.join("cargo")).unwrap()
+    );
+    // One in a sandbox that may not read the folder keeps its own startup.
+    let env_of = |name: &str| (name == "PATH").then(|| own.clone().into_os_string());
+    assert!(!agent_launch_env(&env_of, false)
+        .iter()
+        .any(|(name, _)| *name == "ZDOTDIR" || *name == "BASH_ENV"));
+
+    // Uninstalled: its link goes at the next launch.
+    std::fs::remove_file(own.join("npm")).unwrap();
+    launch();
+    assert_eq!(linked(&bin), ["cargo", "go", "pytest"]);
+
+    set(false);
+    assert_eq!(launch(), (Some("/theirs".into()), None));
+    assert_eq!(linked(&bin), ["cargo", "go"]);
+}
+
+#[cfg(unix)]
+#[test]
+fn a_hook_that_is_no_wrapper_takes_the_extra_links_away_too() {
+    let temp = tempfile::tempdir().unwrap();
+    let config = temp.path();
+    let hook = config.join("waylode-hook");
+    crate::test_support::fake_lease_hook(&hook);
+    ensure_links(config, &hook).unwrap();
+    let own = config.join("own-bin");
+    installed(&own, "npm");
+    let bin = bin_dir(config);
+    sync_extra_links(&bin, Some(own.as_os_str()), true);
+    assert_eq!(linked(&bin), ["cargo", "go", "npm"]);
+    std::fs::remove_file(&hook).unwrap();
+    ensure_links(config, &hook).unwrap_err();
+    assert_eq!(linked(&bin), Vec::<String>::new());
+}
+
+#[cfg(unix)]
+#[test]
+fn a_headless_server_makes_missing_links_and_leaves_working_ones() {
+    let temp = tempfile::tempdir().unwrap();
+    let config = temp.path().join("config");
+    let (first, second) = (temp.path().join("first"), temp.path().join("second"));
+    for dir in [&first, &second] {
+        std::fs::create_dir_all(dir).unwrap();
+        crate::test_support::fake_lease_hook(&dir.join("waylode-hook"));
+    }
+    fill_missing_links(&config, &first.join("wayloded")).unwrap();
+    let cargo = bin_dir(&config).join("cargo");
+    assert_eq!(
+        std::fs::read_link(&cargo).unwrap(),
+        first.join("waylode-hook")
+    );
+    // Another install's server does not take them over.
+    fill_missing_links(&config, &second.join("wayloded")).unwrap();
+    assert_eq!(
+        std::fs::read_link(&cargo).unwrap(),
+        first.join("waylode-hook")
+    );
+    std::fs::remove_file(first.join("waylode-hook")).unwrap();
+    fill_missing_links(&config, &second.join("wayloded")).unwrap();
+    assert_eq!(
+        std::fs::read_link(&cargo).unwrap(),
+        second.join("waylode-hook")
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn a_headless_server_makes_no_links_unless_the_setting_is_on() {
+    let serial = crate::test_support::env::env_serial();
+    let temp = tempfile::tempdir().unwrap();
+    let state = temp.path().join("state");
+    let _env = crate::test_support::env::bind_env(&serial)
+        .set("WAYLODE_STATE_DIR", &state)
+        .set(
+            crate::tool_config::TOOL_CONFIG_ENV,
+            temp.path().join("tools.json"),
+        )
+        .remove(crate::tool_config::LEASE_SHELL_SHIM_ENV)
+        .invalidating(crate::tool_config::invalidate_cache);
+    assert!(!crate::tool_config::lease_shell_shim_enabled());
+    install_headless_links();
+    assert!(!bin_dir(&state).exists());
+}

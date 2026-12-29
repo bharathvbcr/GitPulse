@@ -67,6 +67,8 @@ pub mod git_wrapper;
 mod heavy_commands;
 pub mod lease_env;
 #[cfg(unix)]
+pub mod lease_shim;
+#[cfg(unix)]
 pub mod lease_wrapper;
 pub mod permission_bridge;
 pub mod pre_push;

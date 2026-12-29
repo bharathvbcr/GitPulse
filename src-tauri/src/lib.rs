@@ -424,39 +424,23 @@ fn install_lease_links() {
         log::warn!(target: "leases", "no per-user config directory; build leases have no links");
         return;
     };
-    let hook = std::env::current_exe().ok().and_then(|exe| {
-        let dir = exe.parent()?;
-        let primary = dir.join("waylode-hook");
-        if primary.exists() {
-            Some(primary)
-        } else {
-            let legacy = dir.join("gitpulse-hook");
-            if legacy.exists() {
-                Some(legacy)
-            } else {
-                Some(primary)
-            }
+    let hook = std::env::current_exe()
+        .map_err(|error| format!("cannot locate this executable: {error}"))
+        .and_then(|exe| sysload::lease::hook_beside(&exe));
+    let hook = match hook {
+        Ok(hook) => hook,
+        Err(why) => {
+            log::warn!(target: "leases", "build lease links not installed: {why}");
+            return;
         }
-    });
-    let Some(hook) = hook else {
-        log::warn!(target: "leases", "cannot locate waylode-hook; build leases have no links");
-        return;
     };
-    if desktop::launch_agent::is_ephemeral_mount(&hook) {
-        let kind = if desktop::launch_agent::is_appimage_mount(&hook) {
-            "a Linux AppImage temporary mount; install a package (.deb/.rpm) or standalone binaries for persistent build lease links"
-        } else {
-            "a macOS App Translocation path; move Waylode.app into /Applications and reopen it"
-        };
-        log::warn!(
-            target: "leases",
-            "skipping build lease links: {} runs from {kind}",
-            hook.display()
-        );
-        return;
-    }
     if let Err(error) = sysload::lease::ensure_links(&config, &hook) {
         log::warn!(target: "leases", "build lease links not installed: {error}");
+    }
+    // Links for more programs are made as an agent is launched; ones left from
+    // when that was on would still be found by a session already on the folder.
+    if !tool_config::lease_shell_shim_enabled() {
+        sysload::lease::sync_extra_links(&sysload::lease::bin_dir(&config), None, false);
     }
     if let Err(error) = hooks::git_wrapper::ensure_link(&config, &hook) {
         log::warn!(target: "provenance", "git wrapper link not installed: {error}");

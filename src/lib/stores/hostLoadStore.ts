@@ -677,7 +677,7 @@ export interface HostLoadLeases {
   wait_max_s: number;
   wait_hard_s: number;
   incremental_off: boolean;
-  /** Rollout gate for the unified `waylode-lease-env` shell shim and OS process-group registry. */
+  /** Keeps the lease folder first through shell startup and links every program the wrapper knows. Off by default. */
   shell_shim?: boolean;
 }
 
