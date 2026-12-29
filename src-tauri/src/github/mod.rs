@@ -4443,7 +4443,8 @@ pub struct PrBranchProtectionSummary {
     /// Required approving review count from branch protection rules (`None` when unavailable).
     #[serde(default)]
     pub required_approving_review_count: Option<u64>,
-    /// Current count of approving reviews (`APPROVED`) on the pull request.
+    /// People with write access whose latest review that approves or asks for
+    /// changes is an approval.
     #[serde(default)]
     pub approving_review_count: u64,
     /// Whether branch protection requires review from CODEOWNERS (`None` when unavailable).
@@ -4467,6 +4468,15 @@ pub struct PrBranchProtectionSummary {
 }
 
 impl PrBranchProtectionSummary {
+    /// The approvals the branch protection rule requires, when too few were
+    /// counted. Where the details could not be read in full (`available` is
+    /// false) the count may be short, and GitHub's own approved decision counts.
+    pub(crate) fn approvals_missing(&self, review_decision: &str) -> Option<u64> {
+        let decided = !self.available && review_decision.trim().eq_ignore_ascii_case("APPROVED");
+        self.required_approving_review_count
+            .filter(|required| self.approving_review_count < *required && !decided)
+    }
+
     /// Whether open review threads hold a merge back: only where the branch
     /// protection rule asks for every conversation to be resolved.
     pub(crate) fn unresolved_threads_block(&self) -> bool {
@@ -4635,7 +4645,7 @@ fn build_pr_branch_protection_query(number: u64) -> String {
         "query($owner: String!, $name: String!) {{ \
            repository(owner: $owner, name: $name) {{ \
              pullRequest(number: {number}) {{ \
-               latestReviews(first: 50) {{ nodes {{ state }} }} \
+               latestOpinionatedReviews(first: 50, writersOnly: true) {{ nodes {{ state }} }} \
                reviewThreads(first: 100) {{ pageInfo {{ hasNextPage }} nodes {{ isResolved }} }} \
                baseRef {{ \
                  branchProtectionRule {{ \
@@ -4683,10 +4693,13 @@ pub(crate) fn parse_pr_branch_protection_graphql(
         return fallback(PR_BRANCH_PROTECTION_FALLBACK_NOTICE.to_string());
     };
 
-    let approving_review_count = pr
-        .get("latestReviews")
+    // The latest review of each writer that approves or asks for changes: a
+    // comment left after an approval does not take the approval back.
+    let latest_reviews = pr
+        .get("latestOpinionatedReviews")
         .and_then(|r| r.get("nodes"))
-        .and_then(Value::as_array)
+        .and_then(Value::as_array);
+    let approving_review_count = latest_reviews
         .map(|nodes| {
             nodes
                 .iter()
@@ -4758,8 +4771,10 @@ pub(crate) fn parse_pr_branch_protection_graphql(
             .get("requiresConversationResolution")
             .and_then(Value::as_bool);
 
+        // Reviews that were not read are not zero approvals.
+        let unread = has_graphql_errors || latest_reviews.is_none();
         PrBranchProtectionSummary {
-            available: !has_graphql_errors,
+            available: !unread,
             required_checks,
             required_approving_review_count,
             approving_review_count,
@@ -4768,7 +4783,7 @@ pub(crate) fn parse_pr_branch_protection_graphql(
             requires_conversation_resolution,
             unresolved_thread_count,
             unresolved_threads_truncated,
-            fallback_notice: if has_graphql_errors {
+            fallback_notice: if unread {
                 Some(PR_BRANCH_PROTECTION_FALLBACK_NOTICE.to_string())
             } else {
                 None
@@ -10383,10 +10398,10 @@ mod tests {
             "data": {
                 "repository": {
                     "pullRequest": {
-                        "latestReviews": {
+                        "latestOpinionatedReviews": {
                             "nodes": [
                                 { "state": "APPROVED" },
-                                { "state": "COMMENTED" }
+                                { "state": "CHANGES_REQUESTED" }
                             ]
                         },
                         "reviewThreads": {
@@ -10450,7 +10465,7 @@ mod tests {
             "data": {
                 "repository": {
                     "pullRequest": {
-                        "latestReviews": { "nodes": [] },
+                        "latestOpinionatedReviews": { "nodes": [] },
                         "reviewThreads": {
                             "pageInfo": { "hasNextPage": false },
                             "nodes": [{ "isResolved": false }]
@@ -10469,6 +10484,39 @@ mod tests {
         assert!(!degraded.available);
         assert_eq!(degraded.unresolved_thread_count, 1);
         assert!(degraded.fallback_notice.is_some());
+
+        // An approver who comments later still counts: `latestReviews` holds the
+        // comment, `latestOpinionatedReviews` the approval.
+        assert!(build_pr_branch_protection_query(7)
+            .contains("latestOpinionatedReviews(first: 50, writersOnly: true)"));
+        let mut commented = full.clone();
+        let pr = &mut commented["data"]["repository"]["pullRequest"];
+        pr["latestReviews"] = serde_json::json!({ "nodes": [{ "state": "COMMENTED" }] });
+        pr["latestOpinionatedReviews"] = serde_json::json!({ "nodes": [{ "state": "APPROVED" }] });
+        pr["baseRef"]["branchProtectionRule"]["requiredApprovingReviewCount"] =
+            serde_json::json!(1);
+        let approved = parse_pr_branch_protection_graphql(
+            commented.to_string().as_bytes(),
+            "APPROVED",
+            "CLEAN",
+        );
+        assert!(approved.available);
+        assert_eq!(approved.approving_review_count, 1);
+        assert_eq!(approved.approvals_missing("APPROVED"), None);
+
+        // Reviews that could not be read are not zero approvals: GitHub's decision
+        // stands in, and without one the requirement holds.
+        commented["data"]["repository"]["pullRequest"]["latestOpinionatedReviews"] = Value::Null;
+        let unread = parse_pr_branch_protection_graphql(
+            commented.to_string().as_bytes(),
+            "APPROVED",
+            "CLEAN",
+        );
+        assert!(!unread.available);
+        assert!(unread.fallback_notice.is_some());
+        assert_eq!(unread.approvals_missing("APPROVED"), None);
+        assert_eq!(unread.approvals_missing(""), Some(1));
+        assert_eq!(unread.approvals_missing("REVIEW_REQUIRED"), Some(1));
 
         // Malformed payload degrades cleanly without panicking.
         let bad = parse_pr_branch_protection_graphql(b"not-json", "", "BLOCKED");
