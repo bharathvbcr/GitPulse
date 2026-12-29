@@ -16,8 +16,9 @@
 //! - `grok` & raw shells: routed to Waylode's OS sandbox (`os_sandbox.rs`).
 
 use crate::isolation::policy::{
-    expand_protected_git_paths, expand_protected_home_paths, resolve_git_toplevel, EgressMode,
-    EgressPolicy, IsolationPolicy, IsolationPosture, IsolationSpawnSpec, SandboxOwner,
+    expand_protected_git_paths, expand_protected_home_paths, protected_record_dirs,
+    resolve_git_toplevel, EgressMode, EgressPolicy, IsolationPolicy, IsolationPosture,
+    IsolationSpawnSpec, SandboxOwner,
 };
 use crate::isolation::repo_env;
 use serde_json::{json, Value};
@@ -101,6 +102,7 @@ fn collect_deny_write(
     let included = crate::isolation::git_guard::named_by_settings(repo_root, &writable)?;
     let mut deny_write: Vec<String> = expand_protected_git_paths(repo_root, git_common_dir)
         .into_iter()
+        .chain(protected_record_dirs(Some(repo_root), git_common_dir))
         .chain(included.files)
         .chain(included.hooks)
         .map(|p| p.to_string_lossy().into_owned())

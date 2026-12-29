@@ -42,8 +42,8 @@ pub(crate) enum StandIn {
 ///
 /// `commondir` holding `.` says the Git directory shares its own files, which is what its
 /// absence says, as long as [`check_layout`] agrees. An empty one is an error to git.
-fn stand_in(path: &Path, is_hooks_path: bool, is_git_path: bool) -> Option<StandIn> {
-    if is_hooks_path {
+fn stand_in(path: &Path, is_folder: bool, is_git_path: bool) -> Option<StandIn> {
+    if is_folder {
         return Some(StandIn::Folder);
     }
     if !is_git_path {
@@ -307,12 +307,13 @@ pub(crate) fn named_by_settings(checkout: &Path, writable: &[PathBuf]) -> Result
 }
 
 /// Plans the protection of `protected` against a session that may write inside `writable`.
-/// `git_paths` are the ones Waylode derived from the repository, and `hooks_paths` the folders
-/// `core.hooksPath` names; any other is the person's own setting.
+/// `git_paths` are the ones Waylode derived from the repository, and `folders` those that an
+/// empty folder can stand in for: what `core.hooksPath` names and Waylode's own records. Any
+/// other is the person's own setting.
 pub(crate) fn plan(
     protected: &[PathBuf],
     git_paths: &[PathBuf],
-    hooks_paths: &[PathBuf],
+    folders: &[PathBuf],
     writable: &[PathBuf],
 ) -> GitGuard {
     let writable: Vec<PathBuf> = writable
@@ -346,8 +347,7 @@ pub(crate) fn plan(
         if path.exists() {
             read_only.insert(path.clone());
         } else if inside(&path) {
-            let is_hooks_path = hooks_paths.contains(raw);
-            match stand_in(&path, is_hooks_path, git_paths.contains(raw)) {
+            match stand_in(&path, folders.contains(raw), git_paths.contains(raw)) {
                 Some(kind) if !absent.iter().any(|(known, _)| *known == path) => {
                     absent.push((path.clone(), kind));
                 }

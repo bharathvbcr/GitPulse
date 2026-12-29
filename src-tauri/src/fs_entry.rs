@@ -1127,6 +1127,16 @@ pub(crate) enum BoundedRead {
     Grew,
 }
 
+impl std::fmt::Display for BoundedRead {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Io(error) => error.fmt(f),
+            Self::NotRegular => f.write_str("it is not a regular file"),
+            Self::TooLarge | Self::Grew => f.write_str("it is too large"),
+        }
+    }
+}
+
 /// Read a regular file of at most `cap` bytes without following a symlink.
 ///
 /// The open is non-blocking, so a FIFO substituted for the file cannot park

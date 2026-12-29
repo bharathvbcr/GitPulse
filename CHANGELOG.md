@@ -1434,6 +1434,13 @@ released version needs a heading of the form `## [x.y.z] - YYYY-MM-DD` (or
 
 ### Security
 
+- **Campaigns and restacks are recorded where agents can't write them.** The records say
+  which commit may land and where an undo moves a branch, and were kept in the
+  repository's `.git/gitpulse` folder. New ones are in Waylode's own state folder, and
+  a Contained Claude Code, Grok or shell session can write neither place. Campaigns
+  from 0.2.0-beta.2 and earlier stay in the list as `imported`: they can be cancelled,
+  and not started or landed. Their files are not deleted. If you move a repository to
+  another folder, its earlier campaigns and restack records no longer show there.
 - **A malformed certificate file is not quoted in the log.** When `SSL_CERT_FILE` or
   `SSL_CERT_DIR` named a private key that had lost its line breaks, the warning about
   root certificates, and the error shown when none could be used, held the key's bytes.
