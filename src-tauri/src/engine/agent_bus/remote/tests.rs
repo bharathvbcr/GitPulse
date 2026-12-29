@@ -1114,3 +1114,351 @@ fn a_copied_clone_gets_an_id_of_its_own() {
         .expect("UTF-8")
         .contains(head.trim()));
 }
+
+#[test]
+fn a_path_is_rewritten_wherever_it_is_written_and_a_longer_name_is_not() {
+    let home = "/Users/alice";
+    for (text, clean) in [
+        ("see file:///Users/alice/app/a.rs", "see file://~/app/a.rs"),
+        (
+            "vscode://file/Users/alice/app/x:3",
+            "vscode://file~/app/x:3",
+        ),
+        ("cc -I/Users/alice/app/inc", "cc -I~/app/inc"),
+        ("-L/Users/alice/lib -lx", "-L~/lib -lx"),
+        ("a=/Users/alice;b", "a=~;b"),
+        ("/mnt/Users/alice/x", "/mnt~/x"),
+        ("\u{201c}/Users/alice/x\u{201d}", "\u{201c}~/x\u{201d}"),
+        ("fixtures/Users/alice/app", "fixtures/Users/alice/app"),
+        ("./tests/Users/alice/app", "./tests/Users/alice/app"),
+        ("/Users/alice2/app", "/Users/alice2/app"),
+    ] {
+        assert_eq!(replace_path(text, home, "~"), clean, "{text}");
+    }
+}
+
+#[test]
+fn a_host_with_much_to_say_about_itself_stops_no_receipt_and_no_message() {
+    let (desk, laptop) = acquainted();
+    // 63 other hosts, with much to say each.
+    let mut registry = laptop.state(REMOTE_PEERS_FILE);
+    let filler = |n: usize, peers: usize| {
+        let peers: Vec<Value> = (0..peers)
+            .map(|p| {
+                json!({ "peer_id": format!("claude:{p}"), "provider": "claude",
+                        "status_note": "x".repeat(400), "skills": vec!["y".repeat(60); 8] })
+            })
+            .collect();
+        json!({ "host_id": format!("{n:016x}"), "label": null,
+                "last_seen_ms": now_epoch_ms() - 1000 - n as u64, "peers": peers })
+    };
+    let hosts = registry["hosts"].as_array_mut().expect("hosts");
+    for n in 1..MAX_REMOTE_HOSTS {
+        hosts.push(filler(n, 40));
+    }
+    laptop.put(REMOTE_PEERS_FILE, &registry);
+
+    let sent = desk.send("bob@laptop", "note", "still here", None);
+    let mut packet: Value = serde_json::from_slice(&desk.packet("laptop")).expect("JSON");
+    packet["created_at_ms"] = json!(now_epoch_ms());
+    let read = laptop.import(packet.to_string().as_bytes());
+    assert!(read.complete(), "{read:?}");
+    let size = std::fs::metadata(laptop.lanes().join(REMOTE_PEERS_FILE))
+        .expect("a registry")
+        .len();
+    assert!(size <= MAX_REGISTRY_BYTES as u64 + 1024, "{size}");
+    // The one just heard from stays; the ones heard from longest ago went.
+    let kept: RemotePeersState = read_state(&laptop.lanes(), REMOTE_PEERS_FILE).expect("reads");
+    assert!(kept.hosts.iter().any(|h| h.host_id == desk.id()));
+    assert!(kept.hosts.len() < MAX_REMOTE_HOSTS);
+    assert!(!kept
+        .hosts
+        .iter()
+        .any(|h| h.host_id == format!("{:016x}", MAX_REMOTE_HOSTS - 1)));
+    desk.import(&laptop.packet("desk"));
+    assert_eq!(desk.outcome(&sent).delivery_outcome, "received_by_host");
+}
+
+#[test]
+fn one_hosts_messages_push_out_no_other_hosts() {
+    let now = now_epoch_ms();
+    let entry = |host: &str, n: usize, stage: LedgerStage| LedgerEntry {
+        host_id: host.into(),
+        msg_id: format!("m{n}"),
+        local_id: format!("rmt-{host}-{n}"),
+        stage,
+        reason: None,
+        from_peer: String::new(),
+        kind: "note".into(),
+        to_peer: None,
+        created_at_ms: now - 1000 + n as u64,
+        changed_at_ms: now,
+        read_at_ms: None,
+        told: None,
+    };
+    let mut state = LedgerState::default();
+    // The other host's one message is the oldest, unread, and its envelope is still in a mailbox.
+    let mut quiet = entry("aaaaaaaaaaaaaaaa", 0, LedgerStage::Done);
+    quiet.created_at_ms = now - 60_000;
+    state.entries.push(quiet);
+    let noisy = "bbbbbbbbbbbbbbbb";
+    for n in 0..MAX_REFUSED_PER_HOST + 40 {
+        state.entries.push(entry(noisy, n, LedgerStage::Refused));
+    }
+    state.trim(now, MAX_LEDGER_ENTRIES);
+    assert_eq!(state.entries.len(), 1 + MAX_REFUSED_PER_HOST);
+    assert!(state.index_of("aaaaaaaaaaaaaaaa", "m0").is_some());
+    assert!(state.index_of(noisy, "m0").is_none(), "the oldest went");
+    // A refused message was never taken, so forgetting it closes nothing to later ones.
+    assert!(state.floors.is_empty(), "{:?}", state.floors);
+
+    // Over the cap as well: from the host that holds most, and never what is still needed.
+    for n in 0..20 {
+        let mut read = entry(noisy, 1000 + n, LedgerStage::Done);
+        read.read_at_ms = Some(now);
+        state.entries.push(read);
+    }
+    state.trim(now, 10);
+    assert_eq!(state.entries.len(), 10);
+    assert!(state.index_of("aaaaaaaaaaaaaaaa", "m0").is_some());
+    assert!(!state.floors.contains_key("aaaaaaaaaaaaaaaa"));
+    assert!(state.floors.contains_key(noisy));
+    state.trim(now, 0);
+    assert_eq!(state.entries.len(), 1, "unread within its time");
+    state.trim(now + pending_ttl_ms(), 0);
+    assert!(state.entries.is_empty());
+}
+
+#[test]
+fn a_senders_clock_a_little_ahead_changes_no_order_and_far_ahead_is_refused() {
+    let (desk, laptop) = acquainted();
+    desk.send("bob@laptop", "note", "from the future", None);
+    let good = desk.packet("laptop");
+    let ahead = now_epoch_ms() + MAX_CLOCK_AHEAD_MS / 2;
+    let stamped = |message: u64, packet: u64| {
+        edited(&good, |p| {
+            p["created_at_ms"] = json!(packet);
+            p["messages"][0]["created_at_ms"] = json!(message);
+        })
+    };
+    let packet = stamped(ahead, ahead);
+    let first = laptop.import(&packet);
+    assert!(first.complete(), "{first:?}");
+    let local = first.messages[0].local_id.clone().expect("id");
+    let ledger = laptop.state(LEDGER_FILE);
+    assert_eq!(ledger["entries"][0]["created_at_ms"], json!(ahead));
+    let shown = laptop.row(&local).expect("row").remote.expect("origin");
+    assert!(
+        shown.sent_at_ms <= now_epoch_ms(),
+        "shown as no later than now"
+    );
+
+    // Read, forgotten, and offered again: it is too old, though its stamp is not here yet.
+    ack_messages(laptop.repo(), &laptop.agent, std::slice::from_ref(&local)).expect("read");
+    let mut state: LedgerState = read_state(&laptop.lanes(), LEDGER_FILE).expect("ledger");
+    state.trim(now_epoch_ms(), 0);
+    write_state(&laptop.lanes(), LEDGER_FILE, &state).expect("write");
+    let again = laptop.import(&packet);
+    assert_eq!(again.messages[0].outcome, "too_old", "{again:?}");
+
+    // The same packet later is no newer sign of life, and an older one changes nothing.
+    let seen = |host: &Host| host.state(REMOTE_PEERS_FILE)["hosts"][0]["last_seen_ms"].clone();
+    let before = seen(&laptop);
+    laptop.import(&packet);
+    assert_eq!(seen(&laptop), before);
+    assert!(!laptop.import(&stamped(ahead, ahead - 1)).peers_updated);
+
+    let far = now_epoch_ms() + MAX_CLOCK_AHEAD_MS + 60_000;
+    let refused = laptop.refuses(&stamped(ahead, far));
+    assert!(refused.starts_with("packet_clock_ahead:"), "{refused}");
+    let odd = edited(&good, |p| {
+        p["messages"][0]["created_at_ms"] = json!(far);
+        p["messages"][0]["msg_id"] = json!("far-ahead");
+    });
+    let report = laptop.import(&odd);
+    assert_eq!(report.messages[0].outcome, "deferred", "{report:?}");
+    assert!(report.messages[0].reason.is_some());
+}
+
+#[test]
+fn a_message_in_a_packet_that_is_being_written_cannot_be_taken_back() {
+    let (desk, laptop) = acquainted();
+    let sent = desk.send("bob@laptop", "ask", "x", None);
+    let withdraw = || withdraw_from_outbox(desk.repo(), &sent).expect("answers");
+    let export = export_packet(desk.repo(), "laptop").expect("export");
+    assert_eq!(withdraw(), Some(false), "the bytes may be on their way");
+    assert_eq!(desk.outcome(&sent).delivery_outcome, "queued_for_export");
+    // They never got out, so it can.
+    forget_export(desk.repo(), &export).expect("forgotten");
+    assert_eq!(withdraw(), Some(true));
+
+    // This host stopped before it noted that the packet went out. The answer still counts.
+    let sent = desk.send("bob@laptop", "ask", "y", None);
+    let export = export_packet(desk.repo(), "laptop").expect("export");
+    laptop.import(&export.bytes);
+    desk.import(&laptop.packet("desk"));
+    assert_eq!(desk.outcome(&sent).delivery_outcome, "received_by_host");
+}
+
+#[test]
+fn a_label_two_hosts_have_names_neither_and_this_host_is_one_of_them() {
+    let (desk, laptop) = acquainted();
+    let packet = edited(&laptop.packet("desk"), |p| {
+        p["from_host"]["label"] = json!("desk");
+        p["created_at_ms"] = json!(now_epoch_ms());
+    });
+    let report = desk.import(&packet);
+    let note = report.note.expect("the person is told");
+    assert!(note.contains(&laptop.id()), "{note}");
+    let refused = resolve_remote_target(desk.repo(), "bob@desk")
+        .expect_err("refused")
+        .into_message();
+    assert!(refused.starts_with("ambiguous_host:"), "{refused}");
+    assert!(refused.contains(&laptop.id()), "{refused}");
+    // The address the registry gives is one that works.
+    let (_, peers) = remote_registry(desk.repo()).expect("registry");
+    assert_eq!(peers[0].address, format!("bob@{}", laptop.id()));
+    assert!(resolve_remote_target(desk.repo(), &peers[0].address)
+        .expect("resolves")
+        .is_some());
+    // A label only one has needs no word.
+    assert_eq!(laptop.import(&desk.packet("laptop")).note, None);
+}
+
+#[test]
+fn a_message_that_came_before_its_addressee_is_still_told_as_read() {
+    let (desk, laptop) = acquainted();
+    let sent = desk.send("bob@laptop", "note", "for the new one", None);
+    let packet = edited(&desk.packet("laptop"), |p| {
+        p["messages"][0]["to"] = json!("zed");
+    });
+    let report = laptop.import(&packet);
+    assert_eq!(report.messages[0].outcome, "bus_only");
+    let local = report.messages[0].local_id.clone().expect("id");
+    let ids = std::slice::from_ref(&local);
+    let read = |host: &Host| host.state(LEDGER_FILE)["entries"][0]["read_at_ms"].is_u64();
+    ack_messages(laptop.repo(), &laptop.agent, ids).expect("somebody else");
+    assert!(!read(&laptop));
+    let (zed, _) = laptop.register("zed");
+    ack_messages(laptop.repo(), &zed, ids).expect("read");
+    assert!(read(&laptop));
+    desk.import(&laptop.packet("desk"));
+    assert_eq!(desk.outcome(&sent).delivery_outcome, "read_by_remote");
+}
+
+#[test]
+fn finishing_a_stopped_import_keeps_what_was_known_of_the_message() {
+    let (desk, laptop) = acquainted();
+    desk.send("bob@laptop", "note", "once", None);
+    let packet = desk.packet("laptop");
+    let local = laptop.import(&packet).messages[0]
+        .local_id
+        .clone()
+        .expect("id");
+    ack_messages(laptop.repo(), &laptop.agent, std::slice::from_ref(&local)).expect("read");
+    let stop = || {
+        let mut ledger = laptop.state(LEDGER_FILE);
+        ledger["entries"][0]["stage"] = json!("posted");
+        laptop.put(LEDGER_FILE, &ledger);
+    };
+    let settled = || {
+        let ledger = laptop.state(LEDGER_FILE);
+        assert_eq!(ledger["entries"][0]["stage"], "done", "{ledger}");
+        assert!(ledger["entries"][0]["read_at_ms"].is_u64(), "{ledger}");
+    };
+    // What the packet says of it now does not undo the row that was made.
+    stop();
+    let hostile = edited(&packet, |p| p["messages"][0]["kind"] = json!("result"));
+    let resumed = laptop.import(&hostile);
+    assert_eq!(
+        resumed.messages[0].local_id.as_deref(),
+        Some(local.as_str())
+    );
+    assert!(resumed.complete(), "{resumed:?}");
+    settled();
+    // Nor does the row going.
+    stop();
+    let mut bus = laptop.state(MESSAGES_FILE);
+    bus["messages"] = json!([]);
+    laptop.put(MESSAGES_FILE, &bus);
+    laptop.import(&packet);
+    settled();
+    // Two under one id in one packet: the first is the message.
+    let twice = edited(&packet, |p| {
+        let mut other = p["messages"][0].clone();
+        p["messages"][0]["msg_id"] = json!("one-id");
+        other["msg_id"] = json!("one-id");
+        other["body"] = json!("another text");
+        p["messages"].as_array_mut().expect("messages").push(other);
+    });
+    let report = laptop.import(&twice);
+    assert!(report.messages[0].local_id.is_some(), "{report:?}");
+    assert_eq!(report.messages[1].outcome, "refused", "{report:?}");
+}
+
+#[test]
+fn a_cut_list_of_agents_says_so_and_loses_nobody_already_known() {
+    let (desk, laptop) = acquainted();
+    // The other host has more agents than one packet lists.
+    let full = edited(&desk.packet("laptop"), |p| {
+        let one = p["peers"][0].clone();
+        let peers: Vec<Value> = (0..MAX_PACKET_PEERS)
+            .map(|n| {
+                let mut peer = one.clone();
+                peer["peer_id"] = json!(format!("claude:n{n}"));
+                peer["callsign"] = json!(format!("agent-{n}"));
+                peer
+            })
+            .collect();
+        p["peers"] = json!(peers);
+        p["peers_truncated"] = json!(true);
+        p["created_at_ms"] = json!(now_epoch_ms());
+    });
+    assert!(laptop.import(&full).peers_updated);
+    // `ada` was in the packet before, and may well be there still.
+    assert!(resolve_remote_target(laptop.repo(), "ada@desk")
+        .expect("resolves")
+        .is_some());
+    let why = resolve_remote_target(laptop.repo(), "nobody@desk")
+        .expect_err("refused")
+        .into_message();
+    assert!(why.starts_with("remote_peer_not_found:"), "{why}");
+    assert!(why.contains("more agents than a packet lists"), "{why}");
+    // A whole list is the whole truth.
+    let whole = edited(&full, |p| {
+        p["peers_truncated"] = json!(false);
+        p["created_at_ms"] = json!(now_epoch_ms() + 1);
+    });
+    laptop.import(&whole);
+    assert!(resolve_remote_target(laptop.repo(), "ada@desk").is_err());
+}
+
+#[test]
+fn an_export_lists_first_who_the_other_host_is_writing_with() {
+    let (desk, laptop) = acquainted();
+    laptop.send("ada@desk", "note", "hi", None);
+    desk.import(&laptop.packet("desk"));
+    // `ada` sorts last among more agents than fit.
+    let mut peers = desk.state(super::super::PEERS_FILE);
+    let one = peers["peers"][0].clone();
+    let list = peers["peers"].as_array_mut().expect("peers");
+    for n in 0..MAX_PACKET_PEERS + 3 {
+        let mut peer = one.clone();
+        let session = uuid_v4();
+        peer["peer_id"] = json!(format!("claude:{session}"));
+        peer["provider_session_id"] = json!(session);
+        peer["callsign"] = json!(format!("agent-{n}"));
+        list.insert(0, peer);
+    }
+    desk.put(super::super::PEERS_FILE, &peers);
+    let export = export_packet(desk.repo(), "laptop").expect("export");
+    assert_eq!(export.report.peers, MAX_PACKET_PEERS);
+    assert_eq!(export.report.peers_left, 4);
+    let packet: Value = serde_json::from_slice(&export.bytes).expect("JSON");
+    assert_eq!(packet["peers_truncated"], json!(true));
+    assert!(packet["peers"]
+        .as_array()
+        .expect("peers")
+        .iter()
+        .any(|p| p["peer_id"] == json!(desk.agent)));
+}

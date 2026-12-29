@@ -321,16 +321,21 @@ fn export(repo: &str, to: &str, out: Option<&Path>, json: bool) -> Result<i32, F
         });
     }
     let packet = remote::export_packet(repo, to)?;
-    match out {
-        Some(path) => write_packet_file(path, &packet.bytes)?,
+    let written = match out {
+        // Written whole or not at all, so after a failure no packet holds the messages.
+        Some(path) => write_packet_file(path, &packet.bytes).inspect_err(|_| {
+            let _ = remote::forget_export(repo, &packet);
+        }),
+        // Some of it may have gone out before a pipe broke, so its messages stay noted.
         None => {
             let mut stdout = std::io::stdout().lock();
             stdout
                 .write_all(&packet.bytes)
                 .and_then(|()| stdout.flush())
-                .map_err(|e| format!("cannot write the packet: {e}"))?;
+                .map_err(|e| format!("cannot write the packet: {e}"))
         }
-    }
+    };
+    written?;
     remote::mark_exported(repo, &packet)?;
     if out.is_some() {
         print_answer(json, &packet.report, |w| write_export(w, &packet.report))?;
@@ -466,6 +471,13 @@ fn write_export(out: &mut dyn Write, r: &ExportReport) -> std::io::Result<()> {
             r.messages_left
         )?;
     }
+    if r.peers_left > 0 {
+        writeln!(
+            out,
+            "{} more agent(s) did not fit; the other host is told its list is partial",
+            r.peers_left
+        )?;
+    }
     match &r.note {
         Some(note) => writeln!(out, "note: {note}"),
         None => Ok(()),
@@ -493,6 +505,9 @@ fn write_import(out: &mut dyn Write, r: &ImportReport) -> std::io::Result<()> {
             "{} agent(s) left out: their names cannot be used here",
             r.peers_refused
         )?;
+    }
+    if let Some(note) = &r.note {
+        writeln!(out, "note: {note}")?;
     }
     for m in &r.messages {
         write!(out, "  {} {}", m.outcome, shown(&m.msg_id))?;

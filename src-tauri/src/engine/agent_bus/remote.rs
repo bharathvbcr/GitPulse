@@ -67,11 +67,22 @@ const LEDGER_FILE: &str = "remote_ledger.json";
 const OUTBOX_FILE: &str = "remote_outbox.json";
 
 const MAX_REMOTE_HOSTS: usize = 64;
+/// Room for one host's agents, and for every host's, in [`REMOTE_PEERS_FILE`]. Both are far
+/// under what the file may be, so a host with much to say about itself cannot fill it: a file
+/// that cannot be written would stop every other host's receipts and messages too.
+const MAX_HOST_BYTES: usize = 256 * 1024;
+const MAX_REGISTRY_BYTES: usize = 2 * 1024 * 1024;
+/// Agents kept of one host whose packets list only some of them.
+const MAX_HOST_PEERS: usize = 4 * MAX_PACKET_PEERS;
 /// Messages waiting for a host to say it has them. Past it a send says so instead of queueing.
 const MAX_OUTBOX_WAITING: usize = 128;
 /// Rows of the outbox, those already answered included: they are what a status reads.
 const MAX_OUTBOX_ENTRIES: usize = 512;
+/// Packets in the making that one message remembers it is in. More than one at a time is rare.
+const MAX_PACKETS_NOTED: usize = 8;
 const MAX_LEDGER_ENTRIES: usize = 4096;
+/// Refused messages remembered of one host. One that is forgotten is judged, and refused, again.
+const MAX_REFUSED_PER_HOST: usize = 256;
 /// Unread messages of other hosts on the bus at once. The rest wait on the sending host, which
 /// sends them again, so a packet can never push this clone's own messages out.
 const MAX_UNREAD_REMOTE_ROWS: usize = 64;
@@ -85,6 +96,9 @@ const MESSAGE_LIFETIME_MS: u64 = 30 * 24 * 60 * 60 * 1000;
 const LEDGER_LIFETIME_MS: u64 = 45 * 24 * 60 * 60 * 1000;
 /// How long the agents of a packet read as `remote`; after it they are `remote_stale`.
 pub const REMOTE_LEASE_MS: u64 = 30 * 60 * 1000;
+/// How far ahead of this clock a packet or message may say it was written. Within it the stamp is
+/// kept as sent, which is what puts packets in order; past it nothing could be put in order.
+const MAX_CLOCK_AHEAD_MS: u64 = 5 * 60 * 1000;
 
 const HOST_ID_LEN: usize = 16;
 const MAX_LABEL_LEN: usize = 32;
@@ -338,6 +352,9 @@ struct Packet {
     repo: PacketRepo,
     #[serde(default)]
     peers: Vec<PacketPeer>,
+    /// The host has more live agents than `peers` lists.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    peers_truncated: bool,
     #[serde(default)]
     messages: Vec<PacketMessage>,
     #[serde(default)]
@@ -381,8 +398,28 @@ struct RemoteHost {
     label: Option<String>,
     /// When the newest packet read from it was written, never later than when it was read.
     last_seen_ms: u64,
+    /// The same as that host's own clock has it: packets are put in order by this. 0 in a file an
+    /// earlier build wrote.
+    #[serde(default)]
+    packet_at_ms: u64,
     #[serde(default)]
     peers: Vec<PacketPeer>,
+    /// `peers` is not all of its live agents.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    partial: bool,
+}
+
+impl RemoteHost {
+    fn newest_packet_ms(&self) -> u64 {
+        match self.packet_at_ms {
+            0 => self.last_seen_ms,
+            at => at,
+        }
+    }
+
+    fn bytes(&self) -> usize {
+        serde_json::to_vec(self).map_or(usize::MAX, |bytes| bytes.len())
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -428,6 +465,7 @@ struct LedgerEntry {
     kind: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     to_peer: Option<String>,
+    /// When its host says it was sent, by that host's clock.
     created_at_ms: u64,
     changed_at_ms: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -446,6 +484,19 @@ impl LedgerEntry {
             LedgerStage::Refused => Some("refused"),
             LedgerStage::Done if self.read_at_ms.is_some() => Some("read"),
             LedgerStage::Done => Some("received"),
+        }
+    }
+
+    /// Whether [`LedgerState::trim`] may forget this one. Not while it is being taken in, and not
+    /// while its addressee may still read it from the mailbox: the sender would never be told.
+    fn may_go(&self, now: u64) -> bool {
+        match self.stage {
+            LedgerStage::Pending | LedgerStage::Posted => false,
+            LedgerStage::Refused => true,
+            LedgerStage::Done => {
+                self.read_at_ms.is_some()
+                    || now.saturating_sub(self.changed_at_ms) >= pending_ttl_ms()
+            }
         }
     }
 }
@@ -479,33 +530,57 @@ impl LedgerState {
             .position(|e| e.host_id == host_id && e.msg_id == msg_id)
     }
 
-    /// Forgets what no packet can still offer, then the oldest settled entries over `cap`. Those
-    /// raise their host's floor, so what is forgotten is refused as too old, not taken twice.
+    /// Forgets what no packet can still offer, each host's refused messages over their share, and
+    /// then what is over `cap`, always from the host that holds most: one host's messages never
+    /// push out what another's receipts are made from. A message that was taken raises its host's
+    /// floor as it goes, so it is refused as too old, not taken twice.
     fn trim(&mut self, now: u64, cap: usize) {
         self.entries
             .retain(|e| now.saturating_sub(e.created_at_ms) < LEDGER_LIFETIME_MS);
-        if self.entries.len() <= cap {
+
+        /// One host's entries: how many, and which may go, the next one last.
+        #[derive(Default)]
+        struct Share {
+            held: usize,
+            may_go: Vec<(bool, u64, usize)>,
+        }
+        let mut shares: BTreeMap<&str, Share> = BTreeMap::new();
+        for (at, entry) in self.entries.iter().enumerate() {
+            let share = shares.entry(&entry.host_id).or_default();
+            share.held += 1;
+            if entry.may_go(now) {
+                let taken = entry.stage != LedgerStage::Refused;
+                share.may_go.push((taken, entry.created_at_ms, at));
+            }
+        }
+        let mut gone: BTreeSet<usize> = BTreeSet::new();
+        for share in shares.values_mut() {
+            share.may_go.sort_unstable_by(|a, b| b.cmp(a));
+            let refused = share.may_go.iter().filter(|(taken, ..)| !taken).count();
+            for _ in MAX_REFUSED_PER_HOST..refused {
+                gone.extend(share.may_go.pop().map(|(.., at)| at));
+                share.held -= 1;
+            }
+        }
+        while self.entries.len() - gone.len() > cap {
+            let fullest = shares
+                .values_mut()
+                .filter(|share| !share.may_go.is_empty())
+                .max_by_key(|share| share.held);
+            // Everything left is still needed, and what may be unread at once is bounded.
+            let Some(share) = fullest else { break };
+            gone.extend(share.may_go.pop().map(|(.., at)| at));
+            share.held -= 1;
+        }
+        if gone.is_empty() {
             return;
         }
-        let mut settled: Vec<(u64, usize)> = self
-            .entries
-            .iter()
-            .enumerate()
-            .filter(|(_, e)| matches!(e.stage, LedgerStage::Done | LedgerStage::Refused))
-            .map(|(i, e)| (e.created_at_ms, i))
-            .collect();
-        settled.sort_unstable();
-        let gone: BTreeSet<usize> = settled
-            .into_iter()
-            .take(self.entries.len() - cap)
-            .map(|(_, i)| i)
-            .collect();
         let mut at = 0usize;
         let floors = &mut self.floors;
         self.entries.retain(|e| {
             let drop = gone.contains(&at);
             at += 1;
-            if drop {
+            if drop && e.stage != LedgerStage::Refused {
                 let floor = floors.entry(e.host_id.clone()).or_default();
                 *floor = (*floor).max(e.created_at_ms);
             }
@@ -552,6 +627,10 @@ struct OutboxEntry {
     queued_at_ms: u64,
     #[serde(default)]
     export_count: u32,
+    /// Packets that hold it and are being written. One of them may reach its host before
+    /// [`mark_exported`] says so, so from here on it cannot be taken back.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    in_packets: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     exported_at_ms: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -573,6 +652,13 @@ struct OutboxState {
     version: u32,
     #[serde(default)]
     entries: Vec<OutboxEntry>,
+}
+
+impl OutboxEntry {
+    /// Whether no packet that holds it has been made, so nobody elsewhere can have it.
+    fn never_left(&self) -> bool {
+        self.stage == OutboxStage::Queued && self.in_packets.is_empty()
+    }
 }
 
 impl Default for OutboxState {
@@ -867,6 +953,10 @@ impl Cleaner {
                 let text = text.trim_end_matches(['/', '\\']);
                 // "/" or a bare drive would rewrite every path there is.
                 if text.len() > 3 {
+                    // As a URL spells a Windows path.
+                    if text.contains('\\') {
+                        paths.insert((text.replace('\\', "/"), shown));
+                    }
                     paths.insert((text.to_string(), shown));
                 }
             }
@@ -942,6 +1032,18 @@ impl Cleaner {
     }
 }
 
+/// Whether an absolute path found after `before` is only the end of a longer relative one, as in
+/// `fixtures/home/me/app`. Other text that runs into a path is a flag (`-I/home`), a URL
+/// (`file:///home`, `vscode://file/home`), another root (`/mnt/home`) or prose, and the path is
+/// there.
+fn ends_a_relative_path(before: &str) -> bool {
+    let word = before
+        .rsplit(|c: char| !c.is_ascii_alphanumeric() && !"-_./\\~+%".contains(c))
+        .next()
+        .unwrap_or("");
+    !word.is_empty() && !word.starts_with(['/', '\\', '-']) && !word.ends_with('/')
+}
+
 /// `text` with every whole occurrence of `path` written as `shown`. `/home/me/app2` and
 /// `x/home/me/app` are not `/home/me/app`.
 fn replace_path(text: &str, path: &str, shown: &str) -> String {
@@ -952,10 +1054,6 @@ fn replace_path(text: &str, path: &str, shown: &str) -> String {
         let (before, found) = rest.split_at(at);
         let after = &found[path.len()..];
         out.push_str(before);
-        let starts = !out
-            .chars()
-            .next_back()
-            .is_some_and(|c| in_name(c) || matches!(c, '/' | '\\' | '.' | '~'));
         let mut next = after.chars();
         let ends = match next.next() {
             // The end of a sentence, or the `.git` of another directory.
@@ -963,7 +1061,8 @@ fn replace_path(text: &str, path: &str, shown: &str) -> String {
             Some(c) => !in_name(c),
             None => true,
         };
-        out.push_str(if starts && ends { shown } else { path });
+        let whole = ends && !ends_a_relative_path(&text[..text.len() - found.len()]);
+        out.push_str(if whole { shown } else { path });
         rest = after;
     }
     out.push_str(rest);
@@ -1013,9 +1112,22 @@ fn is_stale(last_seen_ms: u64, now: u64) -> bool {
     now.saturating_sub(last_seen_ms) >= REMOTE_LEASE_MS
 }
 
-fn remote_peers_of(host: &RemoteHost, now: u64) -> Vec<RemotePeer> {
+/// What an address calls `host`: its label, or its id when the label names another host as well.
+fn place_of<'a>(host: &'a RemoteHost, hosts: &[RemoteHost], own: &HostState) -> &'a str {
+    host.label
+        .as_deref()
+        .filter(|label| own.label.as_deref() != Some(label))
+        .filter(|label| {
+            !hosts
+                .iter()
+                .any(|h| h.host_id != host.host_id && h.label.as_deref() == Some(label))
+        })
+        .unwrap_or(&host.host_id)
+}
+
+/// The agents of `host`, which an address calls `place` ([`place_of`]).
+fn remote_peers_of(host: &RemoteHost, place: &str, now: u64) -> Vec<RemotePeer> {
     let stale = is_stale(host.last_seen_ms, now);
-    let place = host.label.as_deref().unwrap_or(&host.host_id);
     host.peers
         .iter()
         .map(|p| RemotePeer {
@@ -1044,8 +1156,11 @@ pub fn remote_registry(
     repo_path: &str,
 ) -> Result<(Vec<RemoteHostView>, Vec<RemotePeer>), CommandError> {
     let (_repo, lanes_dir) = lanes_dir_for_repo(repo_path)?;
-    let state: RemotePeersState = with_bus_lock(&lanes_dir, false, || {
-        read_state(&lanes_dir, REMOTE_PEERS_FILE)
+    let (own, state): (HostState, RemotePeersState) = with_bus_lock(&lanes_dir, false, || {
+        Ok((
+            read_state(&lanes_dir, HOST_FILE)?,
+            read_state(&lanes_dir, REMOTE_PEERS_FILE)?,
+        ))
     })?;
     let now = now_epoch_ms();
     let hosts = state
@@ -1062,7 +1177,7 @@ pub fn remote_registry(
     let peers = state
         .hosts
         .iter()
-        .flat_map(|h| remote_peers_of(h, now))
+        .flat_map(|h| remote_peers_of(h, place_of(h, &state.hosts, &own), now))
         .collect();
     Ok((hosts, peers))
 }
@@ -1106,8 +1221,18 @@ fn host_names(hosts: &[RemoteHost]) -> String {
     format!("known: {}", names.join(", "))
 }
 
-/// The host `name` means, by id or by label. Two hosts with one label are ambiguous: a label is
-/// what someone else chose, and a guess would send one host's mail to the other.
+/// What an answer that names nobody adds when the list it looked in was cut.
+fn partial_note(host: &RemoteHost) -> &'static str {
+    if host.partial {
+        ". That host has more agents than a packet lists, so this one may be there: answer a message of its, or import a later packet"
+    } else {
+        ""
+    }
+}
+
+/// The host `name` means, by id or by label. Two hosts with one label are ambiguous, this one
+/// included: a label is what someone else chose, and a guess would send one host's mail to the
+/// other.
 fn host_named<'a>(
     hosts: &'a [RemoteHost],
     own: &HostState,
@@ -1121,14 +1246,15 @@ fn host_named<'a>(
         .iter()
         .filter(|h| h.label.as_deref() == Some(name.as_str()))
         .collect();
-    if name == own.host_id || (labelled.is_empty() && own.label.as_deref() == Some(name.as_str())) {
+    let is_own_label = own.label.as_deref() == Some(name.as_str());
+    if name == own.host_id || (labelled.is_empty() && is_own_label) {
         return Err(refusal(
             "own_host",
             format!("'{name}' is this host; name an agent here without the @{name}"),
         ));
     }
     match labelled.as_slice() {
-        [one] => Ok(one),
+        [one] if !is_own_label => Ok(one),
         [] => Err(refusal(
             "unknown_host",
             format!(
@@ -1140,8 +1266,13 @@ fn host_named<'a>(
         several => Err(refusal(
             "ambiguous_host",
             format!(
-                "{} hosts are labelled '{name}'; name one by id: {}",
-                several.len(),
+                "{} hosts are labelled '{name}'{}; name one by id: {}",
+                several.len() + usize::from(is_own_label),
+                if is_own_label {
+                    ", this one included"
+                } else {
+                    ""
+                },
                 several
                     .iter()
                     .map(|h| h.host_id.as_str())
@@ -1180,7 +1311,7 @@ pub fn resolve_remote_target(
             if let Some(found) = state
                 .hosts
                 .iter()
-                .flat_map(|h| remote_peers_of(h, now))
+                .flat_map(|h| remote_peers_of(h, place_of(h, &state.hosts, &own), now))
                 .find(|p| p.peer_id == clean)
             {
                 return Ok(Some(found.into()));
@@ -1204,18 +1335,20 @@ pub fn resolve_remote_target(
                 }));
             }
             let host = clean[REMOTE_PREFIX.len()..].split(':').next().unwrap_or("");
-            host_named(&state.hosts, &own, host)?;
+            let host = host_named(&state.hosts, &own, host)?;
             return Err(refusal(
                 "remote_peer_not_found",
                 format!(
-                    "no agent '{}' in the last packet from its host",
-                    clean.escape_debug()
+                    "no agent '{}' in the last packet from its host{}",
+                    clean.escape_debug(),
+                    partial_note(host)
                 ),
             ));
         }
         let (name, host) = by_name.unwrap_or_default();
         let host = host_named(&state.hosts, &own, host)?;
-        let peers = remote_peers_of(host, now);
+        let place = place_of(host, &state.hosts, &own);
+        let peers = remote_peers_of(host, place, now);
         let named = |test: &dyn Fn(&RemotePeer) -> bool| -> Vec<RemotePeer> {
             peers.iter().filter(|p| test(p)).cloned().collect()
         };
@@ -1227,13 +1360,12 @@ pub fn resolve_remote_target(
                     .is_some_and(|c| c.eq_ignore_ascii_case(name))
             });
         }
-        let place = host.label.as_deref().unwrap_or(&host.host_id);
         match found.len() {
             1 => Ok(Some(found.remove(0).into())),
             0 => Err(refusal(
                 "remote_peer_not_found",
                 format!(
-                    "no agent '{}' on {place} in its last packet; there: {}",
+                    "no agent '{}' on {place} in its last packet; there: {}{}",
                     name.escape_debug(),
                     if peers.is_empty() {
                         "none".to_string()
@@ -1244,7 +1376,8 @@ pub fn resolve_remote_target(
                             .map(|p| p.address.as_str())
                             .collect::<Vec<_>>()
                             .join(", ")
-                    }
+                    },
+                    partial_note(host)
                 ),
             )),
             _ => Err(refusal(
@@ -1378,6 +1511,7 @@ pub fn queue_for_export(
             stage: OutboxStage::Queued,
             queued_at_ms: now,
             export_count: 0,
+            in_packets: Vec::new(),
             exported_at_ms: None,
             answered_at_ms: None,
             read_at_ms: None,
@@ -1432,7 +1566,7 @@ pub fn withdraw_from_outbox(repo_path: &str, msg_id: &str) -> Result<Option<bool
         else {
             return Ok(None);
         };
-        if state.entries[at].stage != OutboxStage::Queued {
+        if !state.entries[at].never_left() {
             return Ok(Some(false));
         }
         state.entries.remove(at);
@@ -1462,15 +1596,18 @@ pub struct ExportReport {
     pub messages: usize,
     pub receipts: usize,
     pub peers: usize,
+    /// Live agents there was no room to list. The other host is told that its list is partial.
+    pub peers_left: usize,
     /// Messages for that host left for the next packet.
     pub messages_left: usize,
     pub bytes: usize,
     pub note: Option<String>,
 }
 
-/// Builds the packet for host `to`, named by label or id. It changes nothing but this host's own
-/// id, made on first use: call [`mark_exported`] once the bytes are out, so a packet that was
-/// never written does not read as exported.
+/// Builds the packet for host `to`, named by label or id, and notes on each message in it that a
+/// packet holds it, so it cannot be taken back from here on. Call [`mark_exported`] once the bytes
+/// are out, or [`forget_export`] when they could not be written: a packet that was never written
+/// does not read as exported.
 ///
 /// A host nobody has a packet from yet is named by its label, and gets this host's agents only:
 /// that packet is how it learns whom to write to.
@@ -1484,11 +1621,10 @@ pub fn export_packet(repo_path: &str, to: &str) -> Result<Export, CommandError> 
         // The other side would refuse it; saying so here saves the trip.
         require_same_repo(&digests, &digests)?;
     }
-    let peers: Vec<PacketPeer> = listed
+    let mut live: Vec<&PeerRecord> = listed
         .iter()
         .filter(|p| p.liveness == "live")
-        .take(MAX_PACKET_PEERS)
-        .map(|p| wire_peer(&cleaner, &p.record))
+        .map(|p| &p.record)
         .collect();
     let now = now_epoch_ms();
     with_bus_lock(&lanes_dir, true, || {
@@ -1529,6 +1665,28 @@ pub fn export_packet(repo_path: &str, to: &str) -> Result<Export, CommandError> 
             .collect();
 
         let ledger: LedgerState = read_state(&lanes_dir, LEDGER_FILE)?;
+        let peers_left = live.len().saturating_sub(MAX_PACKET_PEERS);
+        if peers_left > 0 {
+            // Whoever that host is writing with goes first: it would lose the address otherwise.
+            let senders = outbox
+                .entries
+                .iter()
+                .filter(|e| Some(&e.host_id) == to_host_id.as_ref())
+                .map(|e| e.message.from.peer_id.as_str());
+            let addressees = ledger
+                .entries
+                .iter()
+                .filter(|e| Some(&e.host_id) == to_host_id.as_ref())
+                .filter_map(|e| e.to_peer.as_deref());
+            let talking: BTreeSet<&str> = senders.chain(addressees).collect();
+            live.sort_by_key(|p| {
+                !(talking.contains(p.peer_id.as_str())
+                    || p.callsign.as_deref().is_some_and(|c| talking.contains(c))
+                    || p.former_ids.iter().any(|id| talking.contains(id.as_str())))
+            });
+            live.truncate(MAX_PACKET_PEERS);
+        }
+        let peers: Vec<PacketPeer> = live.iter().map(|p| wire_peer(&cleaner, p)).collect();
         let mut answered: Vec<(&LedgerEntry, &'static str)> = ledger
             .entries
             .iter()
@@ -1574,6 +1732,7 @@ pub fn export_packet(repo_path: &str, to: &str) -> Result<Export, CommandError> 
             },
             repo: digests.clone(),
             peers,
+            peers_truncated: peers_left > 0,
             messages,
             receipts,
         };
@@ -1591,6 +1750,21 @@ pub fn export_packet(repo_path: &str, to: &str) -> Result<Export, CommandError> 
         } else {
             None
         };
+        let messages_left = waiting.len() - packet.messages.len();
+        let message_ids: Vec<String> = packet.messages.iter().map(|m| m.msg_id.clone()).collect();
+        if !message_ids.is_empty() {
+            for entry in &mut outbox.entries {
+                if Some(&entry.host_id) == to_host_id.as_ref()
+                    && message_ids.contains(&entry.message.msg_id)
+                {
+                    if entry.in_packets.len() >= MAX_PACKETS_NOTED {
+                        entry.in_packets.remove(0);
+                    }
+                    entry.in_packets.push(packet_id.clone());
+                }
+            }
+            write_state(&lanes_dir, OUTBOX_FILE, &outbox)?;
+        }
         Ok(Export {
             report: ExportReport {
                 packet_id,
@@ -1603,11 +1777,12 @@ pub fn export_packet(repo_path: &str, to: &str) -> Result<Export, CommandError> 
                 messages: packet.messages.len(),
                 receipts: packet.receipts.len(),
                 peers: packet.peers.len(),
-                messages_left: waiting.len() - packet.messages.len(),
+                peers_left,
+                messages_left,
                 bytes: bytes.len(),
                 note,
             },
-            message_ids: packet.messages.iter().map(|m| m.msg_id.clone()).collect(),
+            message_ids,
             told: packet
                 .receipts
                 .iter()
@@ -1682,6 +1857,7 @@ pub fn mark_exported(repo_path: &str, export: &Export) -> Result<(), CommandErro
                 if entry.stage == OutboxStage::Queued {
                     entry.stage = OutboxStage::Exported;
                 }
+                entry.in_packets.clear();
                 entry.export_count = entry.export_count.saturating_add(1);
                 entry.exported_at_ms = Some(now);
             }
@@ -1700,6 +1876,20 @@ pub fn mark_exported(repo_path: &str, export: &Export) -> Result<(), CommandErro
     })
 }
 
+/// Undoes what [`export_packet`] noted for a packet whose bytes could not be written, so its
+/// messages can be taken back again.
+pub fn forget_export(repo_path: &str, export: &Export) -> Result<(), CommandError> {
+    let packet_id = &export.report.packet_id;
+    let (_repo, lanes_dir) = lanes_dir_for_repo(repo_path)?;
+    with_bus_lock(&lanes_dir, true, || {
+        let mut outbox: OutboxState = read_state(&lanes_dir, OUTBOX_FILE)?;
+        for entry in &mut outbox.entries {
+            entry.in_packets.retain(|id| id != packet_id);
+        }
+        write_state(&lanes_dir, OUTBOX_FILE, &outbox)
+    })
+}
+
 // ---------------------------------------------------------------------------------------------
 // Import
 
@@ -1711,8 +1901,8 @@ pub struct ImportedMessage {
     pub local_id: Option<String>,
     pub to_peer: Option<String>,
     /// `mailbox` (a hook shows it to its addressee), `bus_only` (an inbox read finds it),
-    /// `duplicate`, `refused`, `deferred` (this bus is full; the sender offers it again) or
-    /// `too_old`.
+    /// `duplicate`, `refused`, `deferred` (this bus is full, or it is stamped later than this
+    /// host's clock; the sender offers it again) or `too_old`.
     pub outcome: String,
     pub reason: Option<String>,
 }
@@ -1729,6 +1919,8 @@ pub struct ImportReport {
     pub peers_refused: usize,
     pub receipts_applied: usize,
     pub messages: Vec<ImportedMessage>,
+    /// What the person should know about the host's label.
+    pub note: Option<String>,
 }
 
 impl ImportReport {
@@ -2023,6 +2215,16 @@ pub fn import_packet(repo_path: &str, bytes: &[u8]) -> Result<ImportReport, Comm
     require_addressed_here(&packet, &own)?;
     require_same_repo(&repo_digests(&repo), &packet.repo)?;
     let now = now_epoch_ms();
+    let ahead = packet.created_at_ms.saturating_sub(now);
+    if ahead > MAX_CLOCK_AHEAD_MS {
+        return Err(refusal(
+            "packet_clock_ahead",
+            format!(
+                "it says it was written {} minute(s) after now by this host's clock; set the clock that is wrong and export again",
+                ahead / 60_000
+            ),
+        ));
+    }
     packet.from_host.label = packet
         .from_host
         .label
@@ -2043,6 +2245,7 @@ pub fn import_packet(repo_path: &str, bytes: &[u8]) -> Result<ImportReport, Comm
         peers_refused: 0,
         receipts_applied: 0,
         messages: Vec::new(),
+        note: None,
     };
     let host_id = packet.from_host.host_id.clone();
     let mut to_deposit: Vec<(usize, Box<PeerRecord>, AgentBusMessage)> = Vec::new();
@@ -2055,6 +2258,7 @@ pub fn import_packet(repo_path: &str, bytes: &[u8]) -> Result<ImportReport, Comm
         let on_bus = read_messages_readonly(&lanes_dir.join(MESSAGES_FILE))?;
 
         record_host(&mut registry, &mut packet, now, &mut report);
+        report.note = label_clash(&registry, &own, &host_id);
         write_state(&lanes_dir, REMOTE_PEERS_FILE, &registry)?;
         report.receipts_applied = apply_receipts(&mut outbox, &host_id, &packet.receipts, now);
         if report.receipts_applied > 0 {
@@ -2078,6 +2282,7 @@ pub fn import_packet(repo_path: &str, bytes: &[u8]) -> Result<ImportReport, Comm
         ledger.trim(now, MAX_LEDGER_ENTRIES);
         let floor = ledger.floors.get(&host_id).copied().unwrap_or(0);
         let mut to_post: Vec<(usize, Incoming)> = Vec::new();
+        let mut seen: BTreeSet<&str> = BTreeSet::new();
         for m in &packet.messages {
             let at = report.messages.len();
             let mut row = ImportedMessage {
@@ -2094,7 +2299,14 @@ pub fn import_packet(repo_path: &str, bytes: &[u8]) -> Result<ImportReport, Comm
                 report.messages.push(row);
                 continue;
             }
-            let created = m.created_at_ms.min(now);
+            // The first of two under one id is the message, and what the sender is told is about it.
+            if !seen.insert(&m.msg_id) {
+                row.reason = Some("its id already carried another message".into());
+                report.messages.push(row);
+                continue;
+            }
+            // By the sender's clock throughout, or a repeat would look newer than the first copy.
+            let created = m.created_at_ms;
             let held = ledger.index_of(&host_id, &m.msg_id);
             if let Some(entry) = held.map(|i| &ledger.entries[i]) {
                 if matches!(entry.stage, LedgerStage::Done | LedgerStage::Refused) {
@@ -2106,6 +2318,14 @@ pub fn import_packet(repo_path: &str, bytes: &[u8]) -> Result<ImportReport, Comm
                     report.messages.push(row);
                     continue;
                 }
+            } else if created > now.saturating_add(MAX_CLOCK_AHEAD_MS) {
+                row.outcome = "deferred".into();
+                row.reason = Some(
+                    "it is stamped later than this host's clock; it is taken once that time has come"
+                        .into(),
+                );
+                report.messages.push(row);
+                continue;
             } else if now.saturating_sub(created) >= MESSAGE_LIFETIME_MS || created <= floor {
                 row.outcome = "too_old".into();
                 row.reason =
@@ -2113,10 +2333,38 @@ pub fn import_packet(repo_path: &str, bytes: &[u8]) -> Result<ImportReport, Comm
                 report.messages.push(row);
                 continue;
             }
+            let local_id = local_message_id(&host_id, &m.msg_id);
+            // An import that stopped after the row was made: the row is the message, whatever its
+            // addressee or the packet would make of it now.
+            let sender = remote_peer_id(&host_id, m.from.peer_id.trim());
+            let posted = held.and_then(|i| {
+                let made = on_bus
+                    .messages
+                    .iter()
+                    .find(|r| r.msg_id.as_ref() == Some(&local_id) && r.from_agent == sender)?;
+                Some((i, made))
+            });
+            if let Some((i, made)) = posted {
+                ledger.entries[i].stage = LedgerStage::Posted;
+                row.outcome = "bus_only".into();
+                row.to_peer.clone_from(&made.to_agent);
+                row.local_id = Some(local_id);
+                row.reason.clone_from(&ledger.entries[i].reason);
+                if let Some(peer) = made
+                    .to_agent
+                    .as_deref()
+                    .and_then(|to| addressee(&listed, to))
+                {
+                    to_deposit.push((at, Box::new(peer), made.clone()));
+                }
+                report.messages.push(row);
+                continue;
+            }
+            let before = held.map(|i| &ledger.entries[i]);
             let mut entry = LedgerEntry {
                 host_id: host_id.clone(),
                 msg_id: m.msg_id.clone(),
-                local_id: local_message_id(&host_id, &m.msg_id),
+                local_id,
                 stage: LedgerStage::Pending,
                 reason: None,
                 from_peer: String::new(),
@@ -2124,8 +2372,8 @@ pub fn import_packet(repo_path: &str, bytes: &[u8]) -> Result<ImportReport, Comm
                 to_peer: None,
                 created_at_ms: created,
                 changed_at_ms: now,
-                read_at_ms: None,
-                told: None,
+                read_at_ms: before.and_then(|e| e.read_at_ms),
+                told: before.and_then(|e| e.told.clone()),
             };
             match incoming(&packet.from_host, &own, &listed, m, now) {
                 Err(why) => {
@@ -2240,18 +2488,16 @@ fn record_host(
     now: u64,
     report: &mut ImportReport,
 ) {
-    let sent = packet.created_at_ms.min(now);
+    let written = packet.created_at_ms;
     let host_id = &packet.from_host.host_id;
-    if registry
-        .hosts
-        .iter()
-        .any(|h| h.host_id == *host_id && h.last_seen_ms > sent)
-    {
+    let known = registry.hosts.iter().position(|h| h.host_id == *host_id);
+    if known.is_some_and(|at| registry.hosts[at].newest_packet_ms() > written) {
         return;
     }
+    let known = known.map(|at| registry.hosts.remove(at));
     let offered = packet.peers.len();
     let mut seen = BTreeSet::new();
-    let peers: Vec<PacketPeer> = std::mem::take(&mut packet.peers)
+    let mut peers: Vec<PacketPeer> = std::mem::take(&mut packet.peers)
         .into_iter()
         .filter_map(accepted_peer)
         .filter(|p| seen.insert(remote_peer_id(host_id, &p.peer_id)))
@@ -2259,19 +2505,68 @@ fn record_host(
     report.peers_updated = true;
     report.peers = peers.len();
     report.peers_refused = offered - peers.len();
-    registry.hosts.retain(|h| h.host_id != *host_id);
-    if registry.hosts.len() >= MAX_REMOTE_HOSTS {
-        registry
-            .hosts
-            .sort_by_key(|h| std::cmp::Reverse(h.last_seen_ms));
-        registry.hosts.truncate(MAX_REMOTE_HOSTS - 1);
+    let last_seen_ms = match &known {
+        // The same packet again is no newer sign of life.
+        Some(host) if host.packet_at_ms == written => host.last_seen_ms,
+        _ => written.min(now),
+    };
+    if packet.peers_truncated {
+        // Who is missing from a list that was cut may still be there.
+        let before = known.map(|host| host.peers).unwrap_or_default();
+        peers.extend(
+            before
+                .into_iter()
+                .filter(|p| seen.insert(remote_peer_id(host_id, &p.peer_id))),
+        );
+        peers.truncate(MAX_HOST_PEERS);
     }
-    registry.hosts.push(RemoteHost {
+    let mut host = RemoteHost {
         host_id: host_id.clone(),
         label: packet.from_host.label.clone(),
-        last_seen_ms: sent,
+        last_seen_ms,
+        packet_at_ms: written,
         peers,
+        partial: packet.peers_truncated,
+    };
+    while host.bytes() > MAX_HOST_BYTES && host.peers.pop().is_some() {
+        host.partial = true;
+    }
+    // The others, the most recently seen first, for as long as there is room.
+    registry
+        .hosts
+        .sort_by_key(|h| std::cmp::Reverse(h.last_seen_ms));
+    registry.hosts.truncate(MAX_REMOTE_HOSTS - 1);
+    let mut room = MAX_REGISTRY_BYTES.saturating_sub(host.bytes());
+    let mut full = false;
+    registry.hosts.retain(|h| {
+        let size = h.bytes().saturating_add(1);
+        full = full || size > room;
+        if !full {
+            room -= size;
+        }
+        !full
     });
+    registry.hosts.push(host);
+}
+
+/// What to tell the person when the label of `host_id` names another host here too.
+fn label_clash(registry: &RemotePeersState, own: &HostState, host_id: &str) -> Option<String> {
+    let host = registry.hosts.iter().find(|h| h.host_id == host_id)?;
+    let label = host.label.as_deref()?;
+    let whose = if own.label.as_deref() == Some(label) {
+        "this host has too"
+    } else if registry
+        .hosts
+        .iter()
+        .any(|h| h.host_id != host_id && h.label.as_deref() == Some(label))
+    {
+        "another host has too"
+    } else {
+        return None;
+    };
+    Some(format!(
+        "that host is labelled '{label}', which {whose}; name its agents by its id, <callsign>@{host_id}, until one of them is renamed with `wl a2a host --label <name>`"
+    ))
 }
 
 /// Applies `receipts` to the messages this clone sent to `host_id`, and to no other's: a host
@@ -2299,7 +2594,10 @@ fn apply_receipts(
         };
         let news = match entry.stage {
             // Nothing was sent, so there is nothing to answer.
-            OutboxStage::Queued | OutboxStage::Read | OutboxStage::Refused => false,
+            OutboxStage::Queued if entry.in_packets.is_empty() => false,
+            OutboxStage::Read | OutboxStage::Refused => false,
+            // The packet arrived, and this host stopped before it could record that it went out.
+            OutboxStage::Queued => true,
             OutboxStage::Exported | OutboxStage::Unanswered => true,
             OutboxStage::Received => stage == OutboxStage::Read,
         };
@@ -2448,7 +2746,7 @@ pub fn imported_origin(repo_path: &str, msg_id: &str, from_peer: &str) -> Option
                 } else {
                     e.kind.clone()
                 },
-                sent_at_ms: e.created_at_ms,
+                sent_at_ms: e.created_at_ms.min(now_epoch_ms()),
                 in_reply_to: None,
             }))
     })

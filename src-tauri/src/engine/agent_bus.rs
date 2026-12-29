@@ -4730,8 +4730,26 @@ pub fn ack_messages(
         let peers_state: PeersState =
             read_json_bounded(&lanes_dir.join(PEERS_FILE), 4 * 1024 * 1024)?;
         let reader_aliases = expand_peer_aliases(std::slice::from_ref(&reader), &peers_state.peers);
-        // Before the rows, which may be gone: the ledger is what answers the sending host.
-        if let Err(e) = remote::note_read_in_lock(&lanes_dir, &wanted, &reader_aliases) {
+        // Before the rows, which may be gone: the ledger is what answers the sending host. It may
+        // name the reader as the sender did, before anyone here was registered under it.
+        let mut addressed_as = reader_aliases.clone();
+        if let Some(record) = peers_state
+            .peers
+            .iter()
+            .find(|p| identity::answers_to_name(p, &reader))
+        {
+            addressed_as.extend(
+                [
+                    &record.callsign,
+                    &record.terminal_session_id,
+                    &record.run_id,
+                ]
+                .into_iter()
+                .flatten()
+                .cloned(),
+            );
+        }
+        if let Err(e) = remote::note_read_in_lock(&lanes_dir, &wanted, &addressed_as) {
             log::warn!(
                 target: "agent_bus",
                 "a message from another host was read, and its sender will not be told: {}",
