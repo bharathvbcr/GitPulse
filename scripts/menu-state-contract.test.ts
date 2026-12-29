@@ -10,10 +10,12 @@ import {
   MENU_TONES,
   MENU_WATCH_STATUSES,
   RECENT_PREFIX,
+  REFUSED_ID_MAX_CHARS,
   REPOSITORY_PREFIX,
   TRAY_SUMMARY_IDS,
   isCheckable,
   menuStateProblem,
+  refusedIdDisplay,
 } from "../src/lib/desktop/menuContract";
 import type { MenuState } from "../src/lib/desktop/menuState";
 
@@ -120,9 +122,9 @@ describe("the frontend mirror matches MenuState::validate", () => {
 
   it("agrees on the actions the tray summary may invoke", () => {
     // The alternatives follow `as_str(),` one per line, until the line that
-    // closes the `matches!`.
+    // closes the `matches!` (`)`, or `))` where the negation wraps it).
     const lines = state.slice(state.indexOf("self.tray_summary.id.as_str(),")).split("\n").slice(1);
-    const end = lines.findIndex((line) => line.trim() === ")");
+    const end = lines.findIndex((line) => /^\)+$/.test(line.trim()));
     expect(end, "the tray-summary matches! no longer closes on its own line").toBeGreaterThan(0);
     const listed = [...lines.slice(0, end).join("\n").matchAll(/"([^"]*)"|actions::([A-Z_]+)/g)].map(
       (match) => (match[1] !== undefined ? match[1] : constant(match[2] as string)),
@@ -172,14 +174,43 @@ describe("the frontend mirror matches MenuState::validate", () => {
   });
 
   it("returns the same refusal messages Rust does", () => {
-    const rust = [...state.slice(state.indexOf("pub fn validate")).matchAll(/return Err\("([^"]+)"\.into\(\)\)/g)]
-      .map((match) => match[1] as string);
-    const typescript = [...mirror.matchAll(/^\s*return "([^"]+)";$/gm)].map((match) => match[1] as string);
+    // The unknown-action refusal names its id, so it is built from a constant
+    // on each side rather than spelled inline; read both constants in.
+    const rustUnknown = /pub const UNKNOWN_ACTION_ERROR: &str = "([^"]+)";/.exec(state)?.[1];
+    const tsUnknown = /export const UNKNOWN_ACTION_ERROR = "([^"]+)";/.exec(mirror)?.[1];
+    expect(rustUnknown, "state.rs no longer names UNKNOWN_ACTION_ERROR").toBeDefined();
+    expect(state.replace(/\s+/g, "")).toContain(
+      'returnErr(format!("{UNKNOWN_ACTION_ERROR}:{}",refused_id_display(id)));',
+    );
+    expect(mirror).toContain("return `${UNKNOWN_ACTION_ERROR}: ${refusedIdDisplay(unknown)}`;");
+    const rust = [
+      ...[...state.slice(state.indexOf("pub fn validate")).matchAll(/return Err\("([^"]+)"\.into\(\)\)/g)]
+        .map((match) => match[1] as string),
+      rustUnknown as string,
+    ];
+    const typescript = [
+      ...[...mirror.matchAll(/^\s*return "([^"]+)";$/gm)].map((match) => match[1] as string),
+      tsUnknown as string,
+    ];
     expect(rust.length).toBeGreaterThanOrEqual(6);
     expect(new Set(typescript)).toEqual(new Set(rust));
     // The message the shipped build reported, kept spelled the same on both
     // sides so a diagnostic can still be traced to the branch that raised it.
     expect(rust).toContain("Native menu active repository does not match its path");
+  });
+
+  it("shows a refused id the way Rust does", () => {
+    const max = /pub const REFUSED_ID_MAX_CHARS: usize = (\d+);/.exec(state)?.[1];
+    expect(max, "state.rs no longer names REFUSED_ID_MAX_CHARS").toBeDefined();
+    expect(REFUSED_ID_MAX_CHARS).toBe(Number(max));
+    // Rust's rule: chars().take(MAX), each `char::is_control` (Cc) → U+FFFD.
+    expect(state).toContain(".take(REFUSED_ID_MAX_CHARS)");
+    expect(state).toContain("if c.is_control() { '\\u{FFFD}' } else { c }");
+    expect(refusedIdDisplay("section:insights:health")).toBe("section:insights:health");
+    expect(refusedIdDisplay("x\ny\u0085z")).toBe("x\uFFFDy\uFFFDz");
+    // Code points, not UTF-16 units: an astral character counts once, as in Rust.
+    const astral = "😀".repeat(REFUSED_ID_MAX_CHARS + 5);
+    expect(Array.from(refusedIdDisplay(astral))).toHaveLength(REFUSED_ID_MAX_CHARS);
   });
 
   it("still refuses what Rust refuses", () => {
@@ -242,13 +273,13 @@ describe("the frontend mirror matches MenuState::validate", () => {
       "Native menu state exceeds its entry limit",
     );
     expect(broken((draft) => draft.enabled.push("not-an-action"))).toBe(
-      "Native menu state contains an unknown action",
+      "Native menu state contains an unknown action: not-an-action",
     );
     expect(broken((draft) => draft.checked.push("fetch"))).toBe(
-      "Native menu state contains an unknown action",
+      "Native menu state contains an unknown action: fetch",
     );
     expect(broken((draft) => (draft.traySummary.id = "fetch"))).toBe(
-      "Native menu state contains an unknown action",
+      "Native menu state contains an unknown action: fetch",
     );
     expect(broken((draft) => draft.labels.push({ id: "fetch", text: "a" }, { id: "fetch", text: "b" }))).toBe(
       "Native menu state contains an invalid label",

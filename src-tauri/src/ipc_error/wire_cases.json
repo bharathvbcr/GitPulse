@@ -82,5 +82,10 @@
   {
     "kind": "host_pressure",
     "message": "Agent launch refused (agent_spawn): host memory pressure is critical"
+  },
+  {
+    "kind": "menu_action_refused",
+    "message": "Native menu state contains an unknown action: section:insights:retired",
+    "detail": { "id": "section:insights:retired" }
   }
 ]

@@ -123,7 +123,9 @@ take ⌥⌘1–4 on macOS and Ctrl+Shift+1–4 elsewhere (`VIEW_TAB_BINDINGS_MAC
 `_OTHER`; Ctrl+Alt is AltGr on many layouts). `menuStateStore.ts` derives availability,
 checks, labels and optional status-icon contents from the existing stores.
 `menuSync.ts` serializes and coalesces updates to `cmd_set_menu_state`; Rust
-validates the payload and updates menu/tray objects on the GUI thread. Events
+validates the payload and updates menu/tray objects on the GUI thread. An action
+id Rust does not know is refused by name, and `menuSync.ts` resends without it.
+Events
 capture repository identity and `menuCommands.ts` revalidates context after
 prompts. Git work remains in the guarded `repoStore` mutation owner, which also
 publishes activity for menu state and bounded quit waits. With the icon enabled,

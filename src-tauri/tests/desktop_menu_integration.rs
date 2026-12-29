@@ -349,3 +349,67 @@ mod event_delivery {
         assert_eq!(*log.lock().unwrap(), ["late", "dropped", "dropped"]);
     }
 }
+
+/// A refusal of an unknown id names it, in the message for a person and as
+/// `MenuActionRefused` with `detail.id` for the frontend, which strips that
+/// one entry and resends. It used to be a bare sentence: when the view
+/// registry gained a section `SECTION_MENUS` lacked, every update was refused
+/// and the whole menu froze on stale data with nothing naming the culprit.
+#[test]
+fn an_unknown_action_refusal_names_the_id_it_refused() {
+    use waylode_lib::desktop::actions;
+    use waylode_lib::desktop::state::{
+        MenuState, MAX_REFUSED_ID_DETAIL_BYTES, REFUSED_ID_MAX_CHARS, UNKNOWN_ACTION_ERROR,
+    };
+    use waylode_lib::ipc_error::IpcErrorKind;
+
+    let refusal = |mutate: &dyn Fn(&mut MenuState)| {
+        let mut state = MenuState::default();
+        mutate(&mut state);
+        state.validate_for_ipc().unwrap_err()
+    };
+
+    for (mutate, id) in [
+        (
+            &(|s: &mut MenuState| s.enabled.push("section:insights:retired".into()))
+                as &dyn Fn(&mut MenuState),
+            "section:insights:retired",
+        ),
+        (
+            &|s: &mut MenuState| s.checked.push(actions::FETCH.into()),
+            "fetch",
+        ),
+        (
+            &|s: &mut MenuState| s.tray_summary.id = actions::FETCH.into(),
+            "fetch",
+        ),
+    ] {
+        let error = refusal(mutate);
+        assert_eq!(error.kind, IpcErrorKind::MenuActionRefused, "{id}");
+        assert_eq!(error.message, format!("{UNKNOWN_ACTION_ERROR}: {id}"));
+        assert_eq!(error.detail, Some(serde_json::json!({ "id": id })));
+    }
+
+    // A hostile id is bounded in the message and cannot split a log line;
+    // one too long to echo verbatim carries no detail, so nothing strips it.
+    let hostile = format!("x\n{}", "y".repeat(10_000));
+    let error = refusal(&|s: &mut MenuState| s.enabled.push(hostile.clone()));
+    let shown = error
+        .message
+        .strip_prefix(&format!("{UNKNOWN_ACTION_ERROR}: "))
+        .unwrap();
+    assert_eq!(shown.chars().count(), REFUSED_ID_MAX_CHARS);
+    assert!(shown.starts_with("x\u{FFFD}y"));
+    assert!(!error.message.contains('\n'));
+    assert!(hostile.len() > MAX_REFUSED_ID_DETAIL_BYTES);
+    assert_eq!(error.kind, IpcErrorKind::Unclassified);
+    assert_eq!(error.detail, None);
+
+    // Any other refusal stays unclassified, even when an unknown id is also present.
+    let error = refusal(&|s: &mut MenuState| {
+        s.enabled.push("not-an-action".into());
+        s.status.tone = "loud".into();
+    });
+    assert_eq!(error.kind, IpcErrorKind::Unclassified);
+    assert_eq!(error.message, "Invalid status card presentation");
+}
