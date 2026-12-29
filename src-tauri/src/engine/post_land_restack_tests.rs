@@ -1918,18 +1918,100 @@ fn a_conflict_stops_its_chain_only_and_runs_nothing_in_the_worktree() {
     }
 }
 
+/// `feat/parent` has landed, and then `feat/child` and main have both added an import.
+fn child_over_imports(child_in_worktree: bool) -> (Repo, Vec<StackedBranchNode>) {
+    let source = |name: &str| format!("use std::fmt;\n{name}\nfn main() {{}}\n");
+    let repo = Repo::new();
+    repo.commit("feat/parent", "src.rs", &source(""));
+    repo.cut("feat/child", "feat/parent");
+    repo.commit("feat/child", "src.rs", &source("use std::io;\n"));
+    if child_in_worktree {
+        repo.worktree("feat/child");
+    }
+    let stack = repo.land_parent();
+    repo.commit("main", "src.rs", &source("use std::fs;\n"));
+    (repo, stack)
+}
+
+const BY_RULE: Checks<'static> = Checks {
+    auto_resolve: true,
+    ..FREE
+};
+
+/// Killed after the branch moved, or the checkout cannot follow and the branch cannot
+/// go back either. The branch is on text nobody has read, and used to say only that
+/// something else had gone wrong.
+#[cfg(unix)]
+#[test]
+fn a_child_left_on_settled_files_still_names_them() {
+    let named = "src.rs (added imports)";
+    let (repo, stack) = child_over_imports(true);
+    crate::engine::git_writer::CRASH_AFTER_REFS.set(true);
+    let after = repo.after_with(PostLandRestackMode::Auto, Ok(stack), &BY_RULE);
+    assert!(after.note.is_some(), "{after:?}");
+    let found = records(repo.path()).unwrap().remove(0);
+    let step = &found.steps[0];
+    let note = step.note.as_deref().unwrap();
+    assert_eq!(step.settled[0].path, "src.rs");
+    assert!(
+        note.contains(named) && note.contains("may still show"),
+        "{note}"
+    );
+    // Seen and put aside, it keeps them. Put back, there are none.
+    acknowledge(repo.path(), &found.id).unwrap();
+    let kept = records(repo.path()).unwrap().remove(0);
+    assert_eq!(kept.steps[0].settled, step.settled);
+    let undone = undo(repo.arg(), repo.path(), &found.id, &FREE).unwrap();
+    assert!(undone.undone, "{undone:?}");
+    assert!(undone.steps[0].settled.is_empty(), "{undone:?}");
+
+    for stuck in [true, false] {
+        let (repo, stack) = child_over_imports(true);
+        let before = repo.tip("feat/child");
+        let (dir, path) = wrapped_git(
+            r#"case " $* " in
+*" read-tree "*) exit 128;;
+*" update-ref --stdin"*) if [ -e "$here/moved" ] && [ -e "$here/stuck" ]; then exit 1; fi; : > "$here/moved";;
+esac"#,
+        );
+        if stuck {
+            std::fs::write(dir.path().join("stuck"), "").unwrap();
+        }
+        let after = crate::engine::git_cli::with_test_git_path(&path, || {
+            repo.after_with(PostLandRestackMode::Auto, Ok(stack), &BY_RULE)
+        });
+        let (state, note) = status(&after, "feat/child");
+        assert_eq!(state, RestackStatus::Failed, "{note}");
+        assert_eq!(repo.tip("feat/child") != before, stuck, "{note}");
+        assert_eq!(note.contains(named), stuck, "{note}");
+        assert_eq!(after.steps[0].settled.is_empty(), !stuck, "{after:?}");
+        assert!(
+            note.contains("rollback") || note.contains("rolled back"),
+            "{note}"
+        );
+    }
+}
+
+/// A record that is too large to be read again is not written: it would hide the others.
+#[test]
+fn a_record_that_could_not_be_read_again_is_refused() {
+    let (repo, stack) = child_over_imports(false);
+    repo.after_with(PostLandRestackMode::Auto, Ok(stack), &BY_RULE);
+    let store = Store::open(repo.path()).unwrap();
+    let mut record = store.read_all().unwrap().remove(0);
+    let file = record.steps[0].settled[0].clone();
+    record.steps[0].settled = vec![file; RECORD_CAP_BYTES / 16];
+    let refused = store.write(&record).unwrap_err();
+    assert!(refused.message().contains("too large"), "{refused:?}");
+    assert_eq!(store.read_all().unwrap().len(), 1);
+}
+
 /// The child and main have both added an import. Its step names the file then.
 #[test]
 fn a_landing_settles_a_conflict_of_a_child_only_when_that_is_on() {
-    let source = |name: &str| format!("use std::fmt;\n{name}\nfn main() {{}}\n");
     for on in [false, true] {
-        let repo = Repo::new();
-        repo.commit("feat/parent", "src.rs", &source(""));
-        repo.cut("feat/child", "feat/parent");
-        repo.commit("feat/child", "src.rs", &source("use std::io;\n"));
+        let (repo, stack) = child_over_imports(false);
         let before = repo.tip("feat/child");
-        let stack = repo.land_parent();
-        repo.commit("main", "src.rs", &source("use std::fs;\n"));
         let checks = Checks {
             auto_resolve: on,
             ..FREE
@@ -2519,6 +2601,7 @@ fn a_record_id_is_one_file_name() {
                 new_tip: None,
                 status: RestackStatus::Suggested,
                 note: None,
+                settled: Vec::new(),
             }],
         };
         store
@@ -2576,6 +2659,7 @@ fn only_full_commit_ids_of_a_record_reach_git() {
                 new_tip: Some("HEAD".to_string()),
                 status: RestackStatus::Restacked,
                 note: None,
+                settled: Vec::new(),
             }],
         },
         stack_before: Vec::new(),
@@ -2630,6 +2714,7 @@ fn a_record_with_a_bad_field_is_neither_written_nor_read() {
             new_tip: Some(old_tip.clone()),
             status: RestackStatus::Restacked,
             note: None,
+            settled: Vec::new(),
         }],
     };
     store.write(&valid).expect("valid record must write");

@@ -26,6 +26,7 @@ use super::post_land_restack::{
     ByHand, Checks, PostLandRestackStep, RestackStatus,
 };
 use crate::engine::agent_bus::{restack_hold, same_worktree_path};
+use crate::engine::conflict_service::{auto_resolved_note, AutoResolvedFile};
 use crate::engine::git_cli::git_text;
 use crate::engine::git_writer::{repo_mutation_lock, BranchReplay, OpAsk};
 use crate::engine::restack_facts::{self, BY_HAND};
@@ -634,19 +635,26 @@ impl StackRestackPlan {
     }
 
     /// What a record says about the moves, with the commit each one goes to.
-    fn steps(&self, moved: &[MovedBranch], notes: &[Option<String>]) -> Vec<PostLandRestackStep> {
+    fn steps(
+        &self,
+        moved: &[MovedBranch],
+        settled: &[Vec<AutoResolvedFile>],
+    ) -> Vec<PostLandRestackStep> {
         let (mut onto, mut below) = (&self.onto, &self.base);
         let mut steps = Vec::with_capacity(moved.len());
-        for (to, note) in moved.iter().zip(notes) {
-            steps.push(PostLandRestackStep {
+        for (to, settled) in moved.iter().zip(settled) {
+            let mut step = PostLandRestackStep {
                 branch: to.branch.clone(),
                 onto: onto.clone(),
                 fork_point: below.clone(),
                 old_tip: to.old_tip.clone(),
                 new_tip: Some(to.new_tip.clone()),
                 status: RestackStatus::Rewriting,
-                note: note.clone(),
-            });
+                note: None,
+                settled: settled.clone(),
+            };
+            step.say(None);
+            steps.push(step);
             (onto, below) = (&to.branch, &to.old_tip);
         }
         steps
@@ -718,10 +726,10 @@ pub(crate) fn apply(
         plan.refused(format!("'{branches}': {}", error.message()))
     };
     let mut moved: Vec<MovedBranch> = Vec::with_capacity(plan.moves.len());
-    let mut notes: Vec<Option<String>> = Vec::with_capacity(plan.moves.len());
+    let mut settled: Vec<Vec<AutoResolvedFile>> = Vec::with_capacity(plan.moves.len());
     let (mut below, mut below_new) = (plan.base.clone(), plan.onto_tip.clone());
     for step in &plan.moves {
-        let mut settled = None;
+        let mut by_rule = Vec::new();
         let new_tip = if step.old_tip == below {
             below_new
         } else {
@@ -736,7 +744,7 @@ pub(crate) fn apply(
             match copied {
                 BranchReplay::NewTip(tip) => tip,
                 BranchReplay::Conflict => {
-                    let (tip, note) = checks
+                    let (tip, files) = checks
                         .settle_conflicts(repo, &below_new, &below, &step.old_tip)
                         .map_err(|left| {
                             plan.refused(format!(
@@ -744,7 +752,7 @@ pub(crate) fn apply(
                                 step.branch, plan.onto
                             ))
                         })?;
-                    settled = note;
+                    by_rule = files;
                     tip
                 }
             }
@@ -756,7 +764,7 @@ pub(crate) fn apply(
             old_tip: step.old_tip.clone(),
             new_tip,
         });
-        notes.push(settled);
+        settled.push(by_rule);
     }
     let targets: Vec<(&str, &str, &str)> = moved
         .iter()
@@ -774,26 +782,39 @@ pub(crate) fn apply(
     for (branch, path) in &linked {
         (checks.worktree_free)(path).map_err(|why| plan.refused(format!("'{branch}': {why}")))?;
     }
-    let record =
-        ByHand::begin(repo, &plan.onto, &backup, plan.steps(&moved, &notes)).map_err(|error| {
+    let record = ByHand::begin(repo, &plan.onto, &backup, plan.steps(&moved, &settled)).map_err(
+        |error| {
             plan.refused(format!(
                 "the way back could not be written down: {}",
                 error.message()
             ))
-        })?;
+        },
+    )?;
     let ran = allowed.run();
     let (there, record_id) = record.finish(repo, ran.as_ref().err());
+    // Only what is on a branch now.
+    let settled: Vec<String> = moved
+        .iter()
+        .zip(&settled)
+        .filter(|(to, _)| there.contains(&to.branch))
+        .filter_map(|(to, files)| Some(format!("'{}': {}", to.branch, auto_resolved_note(files)?)))
+        .collect();
+    let settled = (!settled.is_empty()).then(|| settled.join(" "));
     if let Err(error) = ran {
         if there.is_empty() {
             return Err(format!("{} No branch was moved.", error.message()).into());
         }
-        return Err(format!(
+        let mut said = format!(
             "{} These branches are on their new commits all the same: {}. \"Undo restack\" in the \
              Worktrees panel puts them back. Their old commits are kept in {backup}.",
             error.message(),
             there.join(", "),
-        )
-        .into());
+        );
+        if let Some(settled) = settled {
+            said.push(' ');
+            said.push_str(&settled);
+        }
+        return Err(said.into());
     }
     // The branches have moved. Whatever goes wrong now is a note, not a failure.
     let unrecorded = record_bases(repo, plan, &moved).err().map(|error| {
@@ -803,12 +824,6 @@ pub(crate) fn apply(
             error.message()
         )
     });
-    let settled: Vec<String> = moved
-        .iter()
-        .zip(notes)
-        .filter_map(|(to, note)| Some(format!("'{}': {}", to.branch, note?)))
-        .collect();
-    let settled = (!settled.is_empty()).then(|| settled.join(" "));
     let mut done = plan.done(moved);
     done.note = joined(settled, unrecorded);
     if !there.is_empty() {
