@@ -50,7 +50,7 @@ Use Waylode's A2A tools to coordinate parallel agents in the worktrees of one cl
 Use `waylode_agent_send`:
 
 - **Single target:** pass `to_peer: "<peer_id>"`. When a selector (role, branch or bare provider) matches several peers, the live one wins (then dormant, then resumable).
-- **Multi-peer fan-out:** pass `to_peers: ["<peer_a>", "<peer_b>"]`.
+- **Multi-peer fan-out:** pass `to_peers: ["<peer_a>", "<peer_b>"]`. With `kind: "ask"` and a `thread_key`, the copies are one ask, also when a group selector sent them: the first answer ends it, and `waylode_inbox_withdraw` takes back every copy and tells whoever has read one.
 - **Broadcast:** `to_peer: "all"` reaches every live peer except `from_peer`. Both return `delivered_count`, `failed_count` and per-peer `deliveries`.
 - **One provider's live peers:** pass `to_peer: "provider:<name>"` (e.g. `provider:agy`). It reaches each **live** peer of that provider except you, at most 32, and refuses rather than truncate or reach nobody.
 - **Another clone's agent** (another host, a cloud session): `"<callsign>@<host>"`, from `remote_peers`. There is no network carrier: it is `queued_for_export` until a person runs `wl a2a export` and `import`. `all` and the groups never include it, handoffs and claims do not cross, and commits need a push. An empty `remote_peers` does not mean nobody works elsewhere.

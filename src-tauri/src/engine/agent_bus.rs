@@ -1140,6 +1140,11 @@ pub struct AgentBusMessage {
     /// asks and lacks this is an earlier build's, and ended every ask open on its thread.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub closes: Option<Vec<u64>>,
+    /// The same on every copy of an ask that one send put on a thread for several agents. The
+    /// copies are one ask: none replaces another, and what ends the ask ends them all. A row
+    /// without it, an earlier build's included, is an ask of its own.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub send_id: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -3886,6 +3891,7 @@ pub fn post_thread_message(
         false,
         MessageLabels::default(),
         None,
+        None,
     )
 }
 
@@ -3999,10 +4005,12 @@ pub fn post_labelled_message(
         max_hops,
         labels,
         None,
+        None,
     )
 }
 
-/// [`post_labelled_message`] with what the sender had changed, as this server read it.
+/// [`post_labelled_message`] with what the sender had changed, as this server read it, and what the
+/// copies of one send have in common ([`AgentBusMessage::send_id`]).
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn post_message_with_brief(
     repo_path: &str,
@@ -4019,6 +4027,7 @@ pub(crate) fn post_message_with_brief(
     max_hops: u32,
     labels: MessageLabels,
     change_brief: Option<ChangeBrief>,
+    send_id: Option<&str>,
 ) -> Result<AgentBusMessage, CommandError> {
     post_message_locked(
         repo_path,
@@ -4037,6 +4046,7 @@ pub(crate) fn post_message_with_brief(
         false,
         labels,
         change_brief,
+        send_id,
     )
 }
 
@@ -4062,6 +4072,11 @@ struct PreparedBusMessage {
     change_brief: Option<ChangeBrief>,
     /// Set by [`remote::import_packet`] after the checks here.
     remote: Option<remote::RemoteOrigin>,
+    /// [`AgentBusMessage::send_id`], set after the checks here. Only on an ask with a thread.
+    send_id: Option<String>,
+    /// The asks [`withdraw_open_ask`] settled that this row ends. Any other row's are worked out
+    /// when it is stored ([`asks::closed_by`]).
+    closes: Option<Vec<u64>>,
 }
 
 /// Bytes of a message body as the file stores it: escaped, without its two quotes.
@@ -4211,6 +4226,8 @@ fn prepare_bus_message(
         labels,
         change_brief: None,
         remote: None,
+        send_id: None,
+        closes: None,
     })
 }
 
@@ -4342,6 +4359,20 @@ fn append_bus_message_in_lock(
         }
     }
 
+    // A repeated send may name other agents each time.
+    if let Some(send_id) = &prepared.send_id {
+        let copies = state
+            .messages
+            .iter()
+            .filter(|m| m.send_id.as_ref() == Some(send_id))
+            .count();
+        if copies >= MAX_FANOUT_TARGETS {
+            return Err(CommandError::from(format!(
+                "too_many_targets: this ask already went to {copies} agents, the most one send may reach; send another with a new msg_id"
+            )));
+        }
+    }
+
     // The hop and the ceiling come from the rows as they are now, under the lock.
     let mut hop_floor = 0u32;
     let mut ceiling = prepared.effective_max_hops;
@@ -4385,7 +4416,8 @@ fn append_bus_message_in_lock(
 
     let ends_or_opens = prepared.msg_kind == "ask" || closes_open_ask(&prepared.msg_kind);
     let closes = prepared.t_key.as_deref().filter(|_| ends_or_opens);
-    let closes = closes.and_then(|key| {
+    let closes = prepared.closes.clone().or_else(|| {
+        let key = closes?;
         // Without the registry a name is only itself.
         let peers: PeersState =
             read_json_bounded(&lanes_dir.join(PEERS_FILE), STATE_FILE_CAP).unwrap_or_default();
@@ -4427,6 +4459,7 @@ fn append_bus_message_in_lock(
         change_brief: prepared.change_brief,
         remote: prepared.remote,
         closes,
+        send_id: prepared.send_id,
     };
     state.messages.push(msg.clone());
     let bytes = compact_messages_for_write(&mut state, &messages_path, Some(seq))?;
@@ -4459,6 +4492,7 @@ fn post_message_locked(
     system_notice: bool,
     labels: MessageLabels,
     change_brief: Option<ChangeBrief>,
+    send_id: Option<&str>,
 ) -> Result<AgentBusMessage, CommandError> {
     let mut prepared = prepare_bus_message(
         origin,
@@ -4477,6 +4511,9 @@ fn post_message_locked(
         labels,
     )?;
     prepared.change_brief = change_brief;
+    prepared.send_id = send_id
+        .filter(|_| prepared.msg_kind == "ask" && prepared.t_key.is_some())
+        .map(str::to_string);
 
     let (_repo, lanes_dir) = lanes_dir_for_repo(repo_path)?;
     with_bus_lock(&lanes_dir, true, || {
@@ -6795,6 +6832,7 @@ pub fn post_delivery_notice(
             ..MessageLabels::default()
         },
         None,
+        None,
     )
 }
 
@@ -8209,7 +8247,8 @@ pub fn read_messages(
     read_thread_messages(repo_path, None, agent_id, since_seq)
 }
 
-/// [`withdraw_open_ask`] for a caller that only wants the stored row.
+/// [`withdraw_open_ask`] for a caller that only wants the stored row: the first, when the asks went
+/// to several places. A withdrawal that did not reach all of them is an error.
 pub fn withdraw_ask(
     repo_path: &str,
     origin: MessageOrigin,
@@ -8217,15 +8256,19 @@ pub fn withdraw_ask(
     thread_key: &str,
     reason: &str,
 ) -> Result<AgentBusMessage, CommandError> {
-    withdraw_open_ask(
+    let done = withdraw_open_ask(
         repo_path,
         origin,
         from_agent,
         thread_key,
         reason,
         MessageLabels::default(),
-    )
-    .map(|done| done.message)
+    )?;
+    match (done.incomplete, done.messages.into_iter().next()) {
+        (Some(why), _) => Err(why),
+        (None, Some(first)) => Ok(first),
+        (None, None) => Err(CommandError::from("the withdrawal was not stored")),
+    }
 }
 
 /// [`answer_open_ask`] for a caller that only wants the stored row: the first, when several
@@ -15213,6 +15256,7 @@ mod tests {
             change_brief: None,
             remote: None,
             closes: None,
+            send_id: None,
         }
     }
 

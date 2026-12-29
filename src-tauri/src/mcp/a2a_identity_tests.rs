@@ -373,6 +373,67 @@ fn only_the_asker_withdraws_an_ask_and_an_unread_copy_goes_with_it() {
     assert_eq!(helper.pending(), 0, "{silent}");
 }
 
+/// An ask sent to several agents at once is one ask: taking it back empties the mailbox of whoever
+/// has not read it and tells whoever has.
+#[test]
+fn an_ask_sent_to_several_agents_is_withdrawn_from_all_of_them() {
+    let (_dir, repo) = trusted_git_repo();
+    let asker = Agent::join(&repo, "1d000023-0000-4000-8000-000000000001", json!({}));
+    let helpers: Vec<Agent> = (2..5)
+        .map(|n| {
+            Agent::join(
+                &repo,
+                &format!("1d000023-0000-4000-8000-00000000000{n}"),
+                json!({"role": "helper"}),
+            )
+        })
+        .collect();
+    let pending = || helpers.iter().map(Agent::pending).collect::<Vec<_>>();
+    let withdraw = |thread: &str| {
+        asker.try_call(
+            "waylode_inbox_withdraw",
+            json!({"repo_path": repo, "from_agent": asker.peer_id, "thread_key": thread,
+                   "reason": "found it"}),
+        )
+    };
+    let ids: Vec<&str> = helpers.iter().map(|h| h.peer_id.as_str()).collect();
+    for (thread, to) in [
+        ("by-name", json!({"to_peers": ids})),
+        ("by-role", json!({"to_peer": "role:helper"})),
+    ] {
+        let mut args = json!({"repo_path": repo, "from_peer": asker.peer_id, "kind": "ask",
+                              "thread_key": thread, "body": "Where is it?"});
+        merge(&mut args, to);
+        let sent = asker.call("waylode_agent_send", args);
+        assert_eq!(sent["delivered_count"], 3, "{sent}");
+        assert_eq!(pending(), [1, 1, 1], "{sent}");
+        let read = |who: &Agent, ack: bool| {
+            who.call(
+                "waylode_agent_inbox",
+                json!({"repo_path": repo, "for_peer": who.peer_id, "thread_key": thread,
+                       "ack": ack}),
+            )
+        };
+        read(&helpers[0], true);
+
+        let done = withdraw(thread).expect("its own ask");
+        let ended = done["withdrawn_msg_ids"].as_array().map(Vec::len);
+        assert_eq!(ended, Some(3), "{done}");
+        assert_eq!(done["undelivered_copies_removed"], 2, "{done}");
+        assert_eq!(done["deliveries"].as_array().map(Vec::len), Some(1));
+        assert_eq!(done["deliveries"][0]["to_peer"], ids[0], "{done}");
+        assert_eq!(pending(), [1, 0, 0], "{done}");
+        for helper in &helpers {
+            let page = read(helper, true);
+            let rows = page["messages"].as_array().expect("messages");
+            assert!(rows.iter().any(|m| m["kind"] == "withdraw"), "{page}");
+        }
+        assert_eq!(pending(), [0, 0, 0]);
+        let again = withdraw(thread).expect_err("nothing is open");
+        assert!(again.starts_with("ask_not_found:"));
+    }
+}
+
 /// The agent keeps its record when its session changes; the copy stays where it was put.
 #[test]
 fn a_withdrawn_ask_is_taken_from_the_session_it_was_left_in() {

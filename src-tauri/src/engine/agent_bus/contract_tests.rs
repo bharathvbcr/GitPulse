@@ -1930,6 +1930,120 @@ fn an_answer_that_did_not_reach_every_asker_is_still_delivered_to_the_others() {
     assert!(note.starts_with("Not every agent that asked was answered"));
 }
 
+/// One copy of an ask that `claude:lead` sends to several agents on thread `t`.
+fn ask_copy(bus: &Bus, send: &str, to: &str) -> Result<AgentBusMessage, CommandError> {
+    post_message_with_brief(
+        bus.repo(),
+        MessageOrigin::Agent,
+        "claude:lead",
+        Some(to),
+        Some("t"),
+        "ask",
+        "which one?",
+        None,
+        Some(&format!("{send}-{}", to.replace(':', "-"))),
+        None,
+        1,
+        DEFAULT_MAX_HOPS,
+        MessageLabels::default(),
+        None,
+        Some(send),
+    )
+}
+
+fn ask_three(bus: &Bus, send: &str) {
+    for to in ["claude:a", "claude:b", "claude:c"] {
+        ask_copy(bus, send, to).unwrap();
+    }
+}
+
+/// Each copy used to replace the one before it, so that only the last was open, and a withdrawal
+/// ended and named just that one.
+#[test]
+fn a_withdrawal_ends_every_copy_of_an_ask_and_goes_to_each_recipient() {
+    let bus = Bus::new();
+    ask_three(&bus, "one");
+    assert_eq!(open_askers(&bus, "t").len(), 3);
+    // The same send again stores nothing new, and one that reaches another agent joins it.
+    ask_three(&bus, "one");
+    ask_copy(&bus, "one", "claude:d").unwrap();
+    assert_eq!(open_askers(&bus, "t").len(), 4);
+    // The next send replaces the whole of the last one.
+    ask_three(&bus, "two");
+    assert_eq!(open_askers(&bus, "t").len(), 3);
+
+    let done = withdraw_on(&bus, MessageOrigin::Agent, "claude:lead", "t");
+    assert!(done.incomplete.is_none());
+    assert_eq!(done.withdrawn.len(), 3);
+    let to: Vec<_> = done.messages.iter().map(|m| m.to_agent.clone()).collect();
+    assert_eq!(
+        to,
+        ["claude:a", "claude:b", "claude:c"].map(|to| Some(to.to_string()))
+    );
+    assert!(open_askers(&bus, "t").is_empty());
+    assert_eq!(thread_status(&bus, "t"), "withdrawn");
+}
+
+/// As for an ask that went to one agent: the first answer is the answer.
+#[test]
+fn an_answer_from_one_recipient_ends_every_copy_of_an_ask() {
+    let bus = Bus::new();
+    ask_three(&bus, "one");
+    let answer = answer_on(&bus, "claude:b", "t");
+    assert!(answer.open_ask);
+    assert_eq!(answer.messages.len(), 1);
+    assert_eq!(answer.messages[0].to_agent.as_deref(), Some("claude:lead"));
+    assert_eq!(answer.messages[0].closes.as_ref().map(Vec::len), Some(3));
+    assert!(open_askers(&bus, "t").is_empty());
+    assert_eq!(thread_status(&bus, "t"), "answered");
+}
+
+/// A row of an earlier build says nothing about its send: the newest ask of its asker is open.
+#[test]
+fn copies_an_earlier_build_stored_are_read_as_it_read_them() {
+    let bus = Bus::new();
+    ask_three(&bus, "one");
+    let mut earlier = bus.read(MESSAGES_FILE);
+    for row in earlier["messages"].as_array_mut().unwrap() {
+        assert!(row.as_object_mut().unwrap().remove("send_id").is_some());
+    }
+    bus.write(MESSAGES_FILE, &earlier);
+    let done = withdraw_on(&bus, MessageOrigin::Agent, "claude:lead", "t");
+    assert_eq!(done.withdrawn.len(), 1);
+    assert_eq!(done.messages[0].to_agent.as_deref(), Some("claude:c"));
+    assert!(open_askers(&bus, "t").is_empty());
+}
+
+#[test]
+fn one_ask_has_no_more_copies_than_a_send_may_reach() {
+    let bus = Bus::new();
+    for n in 0..MAX_FANOUT_TARGETS {
+        ask_copy(&bus, "one", &format!("claude:{n}")).unwrap();
+    }
+    let refused = ask_copy(&bus, "one", "claude:more").unwrap_err();
+    assert!(refused.message().starts_with("too_many_targets:"));
+    ask_copy(&bus, "one", "claude:0").expect("a copy it already has");
+    ask_copy(&bus, "two", "claude:more").expect("another send");
+}
+
+/// The copies whose withdrawal could not be stored stay open, so withdrawing again reaches them.
+#[test]
+fn a_withdrawal_that_did_not_reach_every_copy_leaves_the_rest_open() {
+    let bus = Bus::new();
+    ask_three(&bus, "one");
+    let mut state = bus.read(MESSAGES_FILE);
+    state["next_seq"] = (MAX_JSON_SAFE_SEQ - 1).into();
+    bus.write(MESSAGES_FILE, &state);
+
+    let done = withdraw_on(&bus, MessageOrigin::Agent, "claude:lead", "t");
+    assert!(done.incomplete.is_some());
+    assert_eq!((done.messages.len(), done.withdrawn.len()), (1, 1));
+    assert_eq!(open_askers(&bus, "t").len(), 2);
+    let told = crate::mcp::a2a::retract_withdrawn_asks(bus.repo(), &done);
+    let note = told["note"].as_str().unwrap();
+    assert!(note.starts_with("Not every copy of the ask was taken back"));
+}
+
 /// An asker reads its inbox by the job it asked for, so the answer has to carry that one.
 #[test]
 fn an_answer_carries_the_job_of_the_ask_it_answers() {
@@ -2017,7 +2131,7 @@ fn a_withdrawal_names_the_job_of_the_asks_when_that_is_one() {
         }
         let done = withdraw_on(&bus, MessageOrigin::Person, "user", thread);
         assert_eq!(done.withdrawn.len(), 2);
-        assert_eq!(done.message.job_id.as_deref(), named, "{thread}");
+        assert_eq!(done.messages[0].job_id.as_deref(), named, "{thread}");
     }
 }
 

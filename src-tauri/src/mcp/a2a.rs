@@ -2294,6 +2294,10 @@ pub(crate) fn retract_withdrawn_asks(repo_path: &str, done: &agent_bus::AskWithd
     let mut errors: Vec<String> = Vec::new();
     let mut told: Vec<Value> = Vec::new();
     for ask in &done.withdrawn {
+        // The one that went where the ask did.
+        let Some(notice) = done.messages.iter().find(|m| m.to_agent == ask.to_agent) else {
+            continue;
+        };
         let id = ask
             .msg_id
             .clone()
@@ -2313,7 +2317,7 @@ pub(crate) fn retract_withdrawn_asks(repo_path: &str, done: &agent_bus::AskWithd
                     Ok(Some(false)) => told.push(deliver_to_recipient(
                         repo_path,
                         &recipient_of(repo_path, Some(&peer)),
-                        &done.message,
+                        notice,
                     )),
                     Err(e) => errors.push(format!("{peer}: {}", e.into_message())),
                 }
@@ -2367,7 +2371,7 @@ pub(crate) fn retract_withdrawn_asks(repo_path: &str, done: &agent_bus::AskWithd
                 told.push(deliver_to_recipient(
                     repo_path,
                     &recipient_of(repo_path, Some(&peer)),
-                    &done.message,
+                    notice,
                 ));
             }
         }
@@ -2378,13 +2382,20 @@ pub(crate) fn retract_withdrawn_asks(repo_path: &str, done: &agent_bus::AskWithd
     } else {
         json!("bus_only")
     };
-    json!({
+    let mut out = json!({
         "withdrawn_msg_ids": done.withdrawn.iter().map(|ask| ask.msg_id.clone()).collect::<Vec<_>>(),
         "undelivered_copies_removed": taken_back,
         "deliveries": told,
         "delivery_outcome": outcome,
         "mailbox_error": (!errors.is_empty()).then(|| errors.join("; ")),
-    })
+    });
+    if let Some(why) = &done.incomplete {
+        out["note"] = json!(format!(
+            "Not every copy of the ask was taken back: {}. The rest are still open, and withdrawing again reaches just those.",
+            why.message()
+        ));
+    }
+    out
 }
 
 fn root_repo_of(repo_path: &str) -> String {
@@ -2690,6 +2701,8 @@ struct Outgoing<'a> {
     max_hops: u32,
     labels: agent_bus::MessageLabels,
     change_brief: Option<ChangeBrief>,
+    /// What marks the copies of a send to several peers as one ([`send_id_of`]).
+    send_id: Option<String>,
 }
 
 impl Outgoing<'_> {
@@ -2717,6 +2730,7 @@ impl Outgoing<'_> {
             self.max_hops,
             self.labels.clone(),
             self.change_brief.clone(),
+            self.send_id.as_deref(),
         )
         .map_err(CommandError::into_message)
     }
@@ -2748,6 +2762,26 @@ fn reached(delivery: &Value) -> bool {
             delivery["delivery_outcome"].as_str(),
             None | Some("bus_only" | "paused_hop_limit")
         )
+}
+
+/// The id the copies of one send to several peers share. A repeat of the send (the same `msg_id`,
+/// thread and text) has the same one, so a copy that could not be stored joins the others then.
+fn send_id_of(from: &str, thread_key: Option<&str>, body: &str, msg_id: Option<&str>) -> String {
+    static SENDS: AtomicUsize = AtomicUsize::new(0);
+    let send = match msg_id.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(id) => json!({ "msg_id": id }),
+        None => {
+            let nanos = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map_or(0, |d| d.as_nanos());
+            let n = SENDS.fetch_add(1, Ordering::Relaxed);
+            json!({ "once": format!("{}-{nanos}-{n}", std::process::id()) })
+        }
+    };
+    let whole = json!([from, thread_key, body, send]).to_string();
+    let mut id = crate::agent_mailbox::text_sha256_hex(&whole);
+    id.truncate(32);
+    id
 }
 
 fn fanout_msg_id(base: Option<&str>, target_peer: &str) -> Option<String> {
@@ -3459,7 +3493,7 @@ pub(crate) fn handle_agent_send(a: super::AgentSendArgs) -> Result<Value, String
     } else {
         None
     };
-    let send = Outgoing {
+    let mut send = Outgoing {
         repo_path: &a.repo_path,
         root_repo: &root_repo,
         from_peer: &actor.peer_id,
@@ -3471,6 +3505,7 @@ pub(crate) fn handle_agent_send(a: super::AgentSendArgs) -> Result<Value, String
         max_hops,
         labels,
         change_brief,
+        send_id: None,
     };
 
     // `provider:`, `role:` and `job:` are prefixes only (peer ids such as `remote:<handle>`
@@ -3491,6 +3526,14 @@ pub(crate) fn handle_agent_send(a: super::AgentSendArgs) -> Result<Value, String
 
     // Canonical broadcast (`to_peer: "all"`) OR multi-peer fan-out (`to_peers`).
     let is_broadcast = to_peer_opt.is_some_and(|s| s.eq_ignore_ascii_case("all"));
+    if !is_broadcast {
+        send.send_id = Some(send_id_of(
+            send.from_peer,
+            send.thread_key,
+            send.body,
+            a.msg_id.as_deref(),
+        ));
+    }
     let mut deliveries: Vec<Value> = Vec::new();
     let mut delivered_count = 0usize;
     let mut failed_count = 0usize;
@@ -4314,6 +4357,7 @@ fn collect_deduped_peer_inbox(
                                     change_brief: None,
                                     remote: imported,
                                     closes: None,
+                                    send_id: None,
                                 },
                                 false,
                                 false,
@@ -4353,6 +4397,7 @@ fn collect_deduped_peer_inbox(
                                     change_brief: None,
                                     remote: None,
                                     closes: None,
+                                    send_id: None,
                                 },
                                 false,
                                 bus_seq > 0,
@@ -4379,6 +4424,7 @@ fn collect_deduped_peer_inbox(
                             change_brief: None,
                             remote: None,
                             closes: None,
+                            send_id: None,
                         },
                         false,
                         false,
