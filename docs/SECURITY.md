@@ -772,10 +772,20 @@ opening it, so a preview cannot reach outside the repository or the opened folde
   same-uid process can still spawn under, or ptrace, an agent process and so
   acquire that agent's ancestry; Claude Code sessions that one `claude`
   process starts as its own children are all recorded with that process, so
-  while they run one can pass for another, and the only one listed for one that
-  `/clear` ended there; and an agent registered without a pid has no
+  while they run one can pass for another. For one that `/clear` or `/resume`
+  ended there, one of them can pass when it is the only one listed, or when
+  Claude Code's own session list shows that process running a session itself;
+  and an agent registered without a pid has no
   process to prove (it is treated as having no evidence, so it can be peeked
   but not acknowledged as itself until it registers with its pid).
+  A `SessionEnd` that no hook could record leaves the session listed as if it
+  still ran. Where Claude Code's session list shows which session the process
+  runs, that record does not count as a second one. Where it does not show the
+  process, or cannot be read, the process is taken to hold several sessions: an
+  agent cleared there is refused its earlier name, and a kickoff may take that
+  name and its claims. A claim is written without looking at the session list,
+  so one that such an agent makes before it registers again is bound to neither
+  its session nor its process, and lasts until it is released or expires.
   Two limits: an agent that reaches a remote or shared MCP server has no agent process above
   the call, so it cannot show who it is and can only refresh its record. Sessions that share
   one app process cannot be told apart by it, so one of them can change another's record.

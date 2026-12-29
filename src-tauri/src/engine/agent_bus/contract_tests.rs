@@ -665,6 +665,23 @@ fn two_records_of_one_session_become_one() {
     assert_eq!(list_stored_peers(bus.repo()).unwrap().len(), 1);
 }
 
+/// A record keeps few earlier ids. The one it takes over now is what mail and claims go by.
+#[test]
+fn a_record_that_takes_over_another_answers_to_its_id_however_many_came_before() {
+    let bus = Bus::new();
+    for n in 0..=identity::MAX_FORMER_IDS {
+        let on_session = |id: &str| PeerUpsert {
+            peer_id: Some(id.into()),
+            ..session(&format!("{}{n:02}", &SID_A[..SID_A.len() - 2]))
+        };
+        let other = format!("claude:other-{n}");
+        register(&bus, on_session(&other)).unwrap();
+        let one = register(&bus, on_session("claude:worker")).unwrap();
+        assert_eq!(one.former_ids.last(), Some(&other), "{one:?}");
+        assert_eq!(list_stored_peers(bus.repo()).unwrap().len(), 1);
+    }
+}
+
 #[test]
 fn an_empty_value_clears_a_label_and_an_absent_one_keeps_it() {
     let bus = Bus::new();

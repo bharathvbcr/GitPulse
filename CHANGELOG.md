@@ -86,7 +86,11 @@ released version needs a heading of the form `## [x.y.z] - YYYY-MM-DD` (or
   impostor of itself: it could not register, read its inbox or send. It can now, and its
   claims come with it. While its process runs, a kickoff does not replace those claims,
   also when a hook recorded the session as ended by `/clear` or `/resume`: the refusal
-  names the session the agent has now, and how to free the name. A session that ended in
+  names the session the agent has now, and how to free the name. An agent that took
+  another name meanwhile gets the first one back by registering under it, and answers to
+  both. A registration no longer shows an ended session as running unless its agent runs
+  it again, and a session whose end no hook could record does not cost the agent its name
+  while Claude Code's own session list shows what its process runs. A session that ended in
   another way is over, even if its process runs on for others. Only the process that runs a
   session now speaks for it, in whichever repository that is, and the session of another
   running Claude Code process, or the process of another running peer, is refused in a

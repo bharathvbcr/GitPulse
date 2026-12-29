@@ -387,6 +387,9 @@ pub struct SeenSession {
     /// The record says that its session ended, and its process runs on: `/clear` and `/resume` end
     /// a Claude Code session and start another in the same process.
     pub outlives_session: bool,
+    /// Claude Code's registry shows the recorded process running another session, and no process
+    /// running this one: nobody recorded that it ended.
+    pub leftover: bool,
 }
 
 impl ReconciledPeer {
@@ -407,6 +410,13 @@ impl ReconciledPeer {
     #[must_use]
     pub fn is_running(&self) -> bool {
         self.liveness == "live" || self.seen.as_ref().is_some_and(|seen| seen.outlives_session)
+    }
+
+    /// Whether the record is only left over from a session its process no longer runs
+    /// ([`SeenSession::leftover`]).
+    #[must_use]
+    pub fn is_leftover(&self) -> bool {
+        self.seen.as_ref().is_some_and(|seen| seen.leftover)
     }
 
     /// The terminal the agent runs in: where it is seen, else what its record says.
@@ -2316,7 +2326,8 @@ fn goes_on_after(reason: &str) -> bool {
 
 /// Whether the process `peer` records is seen in `peers` to hold more than one Claude Code session:
 /// two are there at once, or it went on after one ended for good. One that starts its sessions as
-/// direct children is recorded for all of them (see `ancestor_agent_identity`).
+/// direct children is recorded for all of them (see `ancestor_agent_identity`). The records alone
+/// cannot tell that from a session whose end no hook could write.
 fn process_holds_several_sessions(peers: &[PeerRecord], peer: &PeerRecord) -> bool {
     let beside = || {
         peers.iter().filter(|p| {
@@ -2341,17 +2352,20 @@ fn process_holds_several_sessions(peers: &[PeerRecord], peer: &PeerRecord) -> bo
 /// agent: `/clear` and `/resume` end the session and start another there. After any other end, or
 /// one nobody gave a reason for, the agent is gone, whatever its process does. So it is where the
 /// process holds several sessions, as those of the other hosts do: which of them replaced this one
-/// cannot be told. One that holds several and shows a single one passes for that one.
+/// cannot be told. One that holds several and shows a single one passes for that one. `runs_one` is
+/// whether Claude Code's registry shows that process itself running a session: then only that one
+/// runs there, whatever the other records say.
 fn outlives_its_session(
     peers: &[PeerRecord],
     peer: &PeerRecord,
+    runs_one: bool,
     alive_probe: &dyn Fn(u32, u128) -> crate::workbench::process_birth::Liveness,
 ) -> bool {
     use crate::workbench::process_birth::{recorded_liveness, Liveness};
     peer.turn_state == "exited"
         && peer.end_reason.as_deref().is_some_and(goes_on_after)
         && canonical_provider(&peer.provider) == "claude"
-        && !process_holds_several_sessions(peers, peer)
+        && (runs_one || !process_holds_several_sessions(peers, peer))
         && peer
             .pid
             .zip(peer.proc_start_ns)
@@ -2363,11 +2377,12 @@ fn outlives_its_session(
             })
 }
 
-/// Whether a peer is over: it said so, or its recorded process is gone.
+/// Whether a peer is over: it said so, or its recorded process is gone. Asked under the bus lock,
+/// where no scan may run, so an ended session is judged by the records alone.
 fn peer_has_ended(peers: &[PeerRecord], peer: &PeerRecord) -> bool {
     use crate::workbench::process_birth::{recorded_liveness, running_since, Liveness};
     if peer.turn_state == "exited" {
-        return !outlives_its_session(peers, peer, &running_since);
+        return !outlives_its_session(peers, peer, false, &running_since);
     }
     peer.pid.is_some_and(|pid| match peer.proc_start_ns {
         Some(start_ns) => matches!(
@@ -5702,18 +5717,19 @@ pub(crate) fn refuse_names_of_listed_peers(
 }
 
 /// The ids a renamed or merged record answers to besides its own: at most [`MAX_FORMER_IDS`],
-/// newest last. The `<provider>:<session>` form of its own session is not kept, because it
-/// always answers to that.
+/// newest last, so that the ones they had until now stay. The `<provider>:<session>` form of its
+/// own session is not kept, because it always answers to that.
 fn merged_former_ids<'a>(
     record: &PeerRecord,
-    earlier: impl Iterator<Item = &'a PeerRecord>,
+    earlier: impl Iterator<Item = &'a PeerRecord> + Clone,
 ) -> Vec<String> {
     let session_form = record
         .provider_session_id
         .as_deref()
         .map(|sid| format!("{}:{sid}", canonical_provider(&record.provider)));
     let mut out: Vec<String> = Vec::new();
-    for id in earlier.flat_map(|p| p.former_ids.iter().chain([&p.peer_id])) {
+    let older = earlier.clone().flat_map(|p| &p.former_ids);
+    for id in older.chain(earlier.map(|p| &p.peer_id)) {
         if *id != record.peer_id && Some(id) != session_form.as_ref() {
             out.retain(|seen| seen != id);
             out.push(id.clone());
@@ -7002,6 +7018,7 @@ fn seen_session(sess: &crate::insights::LiveSession) -> SeenSession {
         ))
         .filter(|state| *state != "unknown"),
         outlives_session: false,
+        leftover: false,
     }
 }
 
@@ -7330,11 +7347,22 @@ pub(crate) fn list_reconciled_peers_with_tree(
         }
     }
 
+    // The session Claude Code says the recorded process of a peer runs itself.
+    let runs_itself = |peer: &PeerRecord| {
+        claude_by_pid
+            .get(&peer.pid?)
+            .filter(|sess| same_start(peer.proc_start_ns, sess))?
+            .session_id
+            .as_deref()
+    };
     let went_on: BTreeSet<usize> = stored
         .peers
         .iter()
         .enumerate()
-        .filter(|(_, peer)| outlives_its_session(&stored.peers, peer, alive_probe))
+        .filter(|(_, peer)| {
+            let runs_one = runs_itself(peer).is_some();
+            outlives_its_session(&stored.peers, peer, runs_one, alive_probe)
+        })
         .map(|(idx, _)| idx)
         .collect();
 
@@ -7443,17 +7471,13 @@ pub(crate) fn list_reconciled_peers_with_tree(
         // Nor one whose session has moved to another process: what runs in the old one now is a
         // peer of its own. So is what runs in one that outlived this session, or that is seen to
         // run another after this one ended.
-        let runs_another = peer.turn_state == "exited"
-            && peer.provider == "claude"
-            && peer
-                .pid
-                .and_then(|pid| claude_by_pid.get(&pid))
-                .is_some_and(|sess| {
-                    same_start(peer.proc_start_ns, sess)
-                        && sess.session_id.is_some()
-                        && sess.session_id.as_deref().map(str::to_ascii_lowercase) != sid_lower
-                });
-        let left = runs_in.is_some() || outlives_session || runs_another;
+        let runs_another = peer.provider == "claude"
+            && runs_itself(&peer).is_some_and(|runs| Some(runs.to_ascii_lowercase()) != sid_lower);
+        if runs_another && runs_in.is_none() {
+            seen.get_or_insert_default().leftover = true;
+        }
+        let left =
+            runs_in.is_some() || outlives_session || (runs_another && peer.turn_state == "exited");
         if let Some(pid) = peer.pid.filter(|_| !left) {
             let same_live_proc = live_by_pid.get(&pid).is_some_and(|(sess, _)| {
                 match (peer.proc_start_ns, sess.start_us) {
