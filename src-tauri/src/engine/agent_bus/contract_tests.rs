@@ -2385,6 +2385,41 @@ fn a_transfer_leaves_the_lane_of_another_providers_session_with_the_same_id() {
     assert_eq!(holders, ["codex:shared", "cursor:shared"]);
 }
 
+/// The lane of a peer that was renamed since is under its earlier id, and still its own.
+#[test]
+fn a_transfer_leaves_the_lane_another_providers_peer_has_under_its_earlier_id() {
+    let bus = Bus::new();
+    for (provider, id) in [
+        ("codex", "zz-codex"),
+        ("codex", "codex:worker"),
+        ("cursor", "cursor:shared"),
+    ] {
+        register(
+            &bus,
+            PeerUpsert {
+                peer_id: Some(id.into()),
+                ..of_provider(provider, "shared")
+            },
+        )
+        .unwrap();
+        if id != "codex:worker" {
+            claim_file(&bus, id, "src/a.rs");
+        }
+    }
+    let holders = || -> Vec<String> { claimed(&bus).into_iter().map(|(id, _)| id).collect() };
+    assert_eq!(holders(), ["cursor:shared", "zz-codex"]);
+    let give = |from: &str, to: &str| {
+        transfer_claims_atomic(bus.repo(), from, to, &["src/a.rs".into()], &[], None).unwrap();
+    };
+    give("cursor:shared", "claude:taker");
+    assert_eq!(holders(), ["claude:taker", "zz-codex"]);
+    give("claude:taker", "cursor:shared");
+    assert_eq!(holders(), ["cursor:shared", "zz-codex"]);
+    // Its own peer still gives away what is in it.
+    give("codex:worker", "claude:taker");
+    assert_eq!(holders(), ["claude:taker", "cursor:shared"]);
+}
+
 /// Fills the handoffs file until `room` bytes are free: the oldest record is `first`, and
 /// all others are `rest`.
 fn fill_handoffs(bus: &Bus, first: HandoffStatus, rest: HandoffStatus, room: usize) {

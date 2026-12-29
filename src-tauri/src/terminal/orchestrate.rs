@@ -82,6 +82,8 @@ const DEFAULT_CHILD_ROWS: u16 = 28;
 const DEFAULT_CHILD_COLS: u16 = 100;
 const PARSER_SCROLLBACK_ROWS: usize = MAX_READ_LINES * 2;
 const MAX_ENDED_CHILDREN: usize = 32;
+/// Agent sessions of one terminal remembered as running in the background.
+const MAX_BACKGROUND_SESSIONS: usize = 16;
 /// How long a `Read`, `Send` or `Exec` waits for the screen to catch up with
 /// the output already delivered before it answers from what the screen has
 /// and says how far behind it is. The queue is bounded, so a healthy parse
@@ -995,10 +997,13 @@ struct OrchestratedRecord {
     status_by: Option<String>,
     /// When it did.
     status_at: Option<Instant>,
-    /// A command of the shell ran when it did, so the status is over once the shell is back at its
-    /// line. An agent in the background reports with none running, and works on after that.
+    /// It runs in the command of the shell that ran then, so the status is over once the shell is
+    /// back at its line. An agent in the background works on after that.
     #[cfg_attr(not(unix), allow(dead_code))]
     status_in_command: bool,
+    /// The agent sessions that started here with no command running, the latest last: a command
+    /// that runs beside one of them is not its own, unless the session starts again in it.
+    background: Vec<String>,
     /// A person typed into the open dialog, so a digit may now be text.
     dialog_typed: bool,
     last_agent_input_ms: Option<u64>,
@@ -1410,6 +1415,7 @@ impl OrchestrationRegistry {
                 status_by: None,
                 status_at: None,
                 status_in_command: false,
+                background: Vec::new(),
                 dialog_typed: false,
                 last_agent_input_ms: None,
                 needs_transcript_refresh: false,
@@ -1613,6 +1619,7 @@ impl OrchestrationRegistry {
                     status_by: None,
                     status_at: None,
                     status_in_command: false,
+                    background: Vec::new(),
                     dialog_typed: false,
                     last_agent_input_ms: None,
                     needs_transcript_refresh: false,
@@ -2110,10 +2117,23 @@ impl OrchestrationRegistry {
             if set_boot_ready {
                 state.boot_ready = true;
             }
+            if let (Some(id), "session_start") = (&notice.provider_session_id, event_name) {
+                rec.background.retain(|b| b != id);
+                if !state.command_running {
+                    if rec.background.len() >= MAX_BACKGROUND_SESSIONS {
+                        rec.background.remove(0);
+                    }
+                    rec.background.push(id.clone());
+                }
+            }
             if !events.is_empty() {
                 rec.status_by.clone_from(&notice.provider_session_id);
                 rec.status_at = Some(Instant::now());
-                rec.status_in_command = state.command_running;
+                rec.status_in_command = state.command_running
+                    && !notice
+                        .provider_session_id
+                        .as_ref()
+                        .is_some_and(|id| rec.background.contains(id));
                 crate::terminal::apply_telemetry_events(&mut state, events);
             }
             cvar.notify_all();
@@ -2203,6 +2223,8 @@ impl OrchestrationRegistry {
                     // What comes to this terminal next has to report itself.
                     if event_name == "session_ended" {
                         rec.hook_seen = false;
+                        rec.background
+                            .retain(|b| Some(b) != notice.provider_session_id.as_ref());
                         // The status is its own if it reported it, or, where that is not known,
                         // if the terminal is.
                         let reporter = rec.status_by.as_ref().or(rec.owner.as_ref());
@@ -2227,6 +2249,11 @@ impl OrchestrationRegistry {
                                     // The agent that started it is still in its own turn.
                                     rec.status_by.clone_from(&rec.owner);
                                     rec.status_at = rec.owner_turn;
+                                    rec.status_in_command = tel.command_running
+                                        && !rec
+                                            .owner
+                                            .as_ref()
+                                            .is_some_and(|own| rec.background.contains(own));
                                     tel.herdr_status = Some(crate::alerts::scan::HerdrStatus {
                                         state: crate::alerts::scan::HerdrState::Working,
                                         detail: None,
@@ -11985,6 +12012,43 @@ pub(crate) mod tests {
         prints(starts);
         report("prompt_submitted");
         prints(b"thinking");
+        assert_eq!(status(), Some(HerdrState::Working));
+        prints(ends);
+        assert_eq!(status(), None);
+        // An agent in the background goes on, whatever other command runs when it reports.
+        let report = |event: &'static str| {
+            let mut notice = hook_report("term-100-b", event, None);
+            notice.provider_session_id = Some("aside".into());
+            state.orchestration.note_hook_lifecycle(&notice);
+        };
+        report("session_start");
+        prints(starts);
+        report("prompt_submitted");
+        prints(ends);
+        assert_eq!(status(), Some(HerdrState::Working));
+
+        // Resumed as a command of its own it is in the foreground, and killed there.
+        prints(starts);
+        report("session_start");
+        report("prompt_submitted");
+        prints(ends);
+        assert_eq!(status(), None);
+
+        // One that ends hands the status back to the agent in the foreground, which has it no
+        // longer than its command.
+        let report_as = |event: &'static str, session: &str| {
+            let mut notice = hook_report("term-100-b", event, None);
+            notice.provider_session_id = Some(session.into());
+            state.orchestration.note_hook_lifecycle(&notice);
+        };
+        report_as("session_start", "aside");
+        prints(starts);
+        prints(ends);
+        prints(starts);
+        report_as("session_start", "front");
+        report_as("prompt_submitted", "front");
+        report_as("prompt_submitted", "aside");
+        report_as("session_ended", "aside");
         assert_eq!(status(), Some(HerdrState::Working));
         prints(ends);
         assert_eq!(status(), None);

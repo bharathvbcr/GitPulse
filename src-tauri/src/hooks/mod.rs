@@ -6527,7 +6527,10 @@ pub(crate) fn compaction_state_capsule(
     }
     let mut lane_aliases: Vec<String> = Vec::new();
     if let Some(ref sid) = session_norm {
-        lane_aliases.push(sid.clone());
+        // Another provider's agent can have an id that is no UUID as well.
+        if crate::workbench::terminal_command::is_canonical_uuid(sid) {
+            lane_aliases.push(sid.clone());
+        }
         lane_aliases.push(format!("{}:{sid}", peer_provider_and_surface(input).0));
     }
     if trusted {
@@ -6557,10 +6560,12 @@ pub(crate) fn compaction_state_capsule(
         if let Ok(peers) = crate::engine::agent_bus::list_reconciled_peers(&here) {
             for peer in peers {
                 let matches = session_norm.as_deref().is_some_and(|sid| {
-                    peer.record
-                        .provider_session_id
-                        .as_deref()
-                        .is_some_and(|s| s.eq_ignore_ascii_case(sid))
+                    crate::engine::agent_bus::may_be_same_session(
+                        &peer.record.provider,
+                        peer.record.provider_session_id.as_deref(),
+                        peer_provider_and_surface(input).0,
+                        sid,
+                    )
                 }) || same_path(&peer.record.worktree_path, &here);
                 if matches && !lane_aliases.contains(&peer.record.peer_id) {
                     lane_aliases.push(peer.record.peer_id);
@@ -6672,7 +6677,11 @@ pub(crate) fn compaction_state_capsule(
         if let Ok(mb) = crate::agent_mailbox::Mailbox::at_default() {
             if let Ok(pending) = mb.peek_pending(&input.session_id, 4, std::time::SystemTime::now())
             {
-                for env in pending {
+                let provider = peer_provider_and_surface(input).0;
+                for env in pending
+                    .into_iter()
+                    .filter(|e| e.provenance.is_for(provider))
+                {
                     let preview: String = env
                         .claim
                         .text
@@ -7722,18 +7731,17 @@ fn advance_turn_boundary(mailbox: &crate::agent_mailbox::Mailbox, input: &HookIn
 /// hop limit included (only a `Stop` waiter pauses at the limit, see
 /// [`deliver::wake_filter`]; this hook runs while the agent is already working).
 /// The one filter both for choosing what to prepare and for gating the claim.
-fn peer_inbox_accepts(_: &crate::agent_mailbox::EnvelopeProvenance) -> bool {
-    true
+fn peer_inbox_filter(provider: &'static str) -> PeerInboxFilter {
+    Box::new(move |provenance| provenance.is_for(provider))
 }
+
+type PeerInboxFilter = Box<dyn Fn(&crate::agent_mailbox::EnvelopeProvenance) -> bool + Send>;
 
 /// Messages read and rendered but not yet taken off the mailbox, and what
 /// [`peer_inbox_commit`] needs to take and acknowledge them.
 struct PeerInboxReady {
     mailbox: crate::agent_mailbox::Mailbox,
-    delivery: crate::agent_mailbox::PendingDelivery<
-        String,
-        fn(&crate::agent_mailbox::EnvelopeProvenance) -> bool,
-    >,
+    delivery: crate::agent_mailbox::PendingDelivery<String, PeerInboxFilter>,
     root: PathBuf,
     reader_id: String,
 }
@@ -7861,14 +7869,14 @@ fn peer_inbox_prepare(
         return (None, fresh_user_turn);
     }
 
-    let fallback_reader = format!("{}:{sid_key}", peer_provider_and_surface(input).0);
-    let reader_id = reader_id.unwrap_or(fallback_reader);
+    let provider = peer_provider_and_surface(input).0;
+    let reader_id = reader_id.unwrap_or_else(|| format!("{provider}:{sid_key}"));
     let announced = std::cell::Cell::new(false);
     let prepared = mailbox.prepare_delivery(
         &sid_key,
         8,
         std::time::SystemTime::now(),
-        peer_inbox_accepts as fn(&crate::agent_mailbox::EnvelopeProvenance) -> bool,
+        peer_inbox_filter(provider),
         |envelope| {
             if !announced.replace(true) {
                 checkpoint();
@@ -8060,12 +8068,11 @@ pub(crate) fn claim_stop_continuation(
     if mailbox.continuation_count(&sid_key)? >= crate::agent_mailbox::MAX_CONTINUATIONS {
         return Ok(None);
     }
-    let claimed = mailbox.try_claim_batch_filtered(
-        &sid_key,
-        8,
-        std::time::SystemTime::now(),
-        deliver::wake_filter,
-    )?;
+    let provider = peer_provider_and_surface(input).0;
+    let claimed =
+        mailbox.try_claim_batch_filtered(&sid_key, 8, std::time::SystemTime::now(), |prov| {
+            deliver::wake_filter(prov) && prov.is_for(provider)
+        })?;
     if claimed.is_empty() {
         return Ok(None);
     }
@@ -16709,8 +16716,10 @@ done
                             hop: 1,
                             max_hops: 6,
                             truncated_in_bus: false,
+                            withdrawal: false,
                             labels: Default::default(),
                             repo_root: repo.to_string_lossy().into_owned(),
+                            to_provider: String::new(),
                         },
                         SystemTime::now(),
                     )
@@ -16790,8 +16799,10 @@ done
                         hop: 1,
                         max_hops: 6,
                         truncated_in_bus: true,
+                        withdrawal: false,
                         labels: Default::default(),
                         repo_root: repo.to_string_lossy().into_owned(),
+                        to_provider: String::new(),
                     },
                     SystemTime::now(),
                 )
@@ -17000,8 +17011,10 @@ done
                             hop,
                             max_hops: 6,
                             truncated_in_bus: false,
+                            withdrawal: false,
                             labels: Default::default(),
                             repo_root: repo_str.clone(),
+                            to_provider: String::new(),
                         },
                         SystemTime::now(),
                     )
@@ -19315,8 +19328,10 @@ done
                     hop: 1,
                     max_hops: 6,
                     truncated_in_bus: false,
+                    withdrawal: false,
                     labels: Default::default(),
                     repo_root: repo_str.clone(),
+                    to_provider: String::new(),
                 },
                 std::time::SystemTime::now(),
             )

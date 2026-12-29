@@ -1426,8 +1426,10 @@ fn an_inbox_never_shows_or_consumes_an_agents_message_from_another_repository() 
         hop: 1,
         max_hops: 6,
         truncated_in_bus: false,
+        withdrawal: false,
         labels: Default::default(),
         repo_root: repo_a.clone(),
+        to_provider: String::new(),
     };
     let teammate = |msg_id: &str| EnvelopeProvenance::TeammatePeerAgent {
         msg_id: msg_id.into(),
@@ -1445,6 +1447,7 @@ fn an_inbox_never_shows_or_consumes_an_agents_message_from_another_repository() 
         repo_root: repo_a.clone(),
         truncated_in_bus: false,
         labels: Default::default(),
+        to_provider: String::new(),
     };
     let sent = [
         ("iso-peer", peer("iso-peer")),
@@ -2687,8 +2690,10 @@ fn paging_terminates_when_a_mailbox_envelope_names_a_bus_row_outside_the_page_re
                 hop: 1,
                 max_hops: 6,
                 truncated_in_bus: false,
+                withdrawal: false,
                 labels: Default::default(),
                 repo_root: repo.clone(),
+                to_provider: String::new(),
             },
             SystemTime::now(),
         )
@@ -4302,8 +4307,10 @@ fn deliver_agent_or_mailbox_fallback_deposits_to_mailbox_when_no_desktop_owner_r
         hop: 0,
         max_hops: crate::engine::agent_bus::DEFAULT_MAX_HOPS,
         truncated_in_bus: false,
+        withdrawal: false,
         labels: Default::default(),
         repo_root: repo.clone(),
+        to_provider: String::new(),
     };
     let outcome = super::a2a::deliver_agent_or_mailbox_fallback(
         &repo,

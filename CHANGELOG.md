@@ -50,7 +50,8 @@ released version needs a heading of the form `## [x.y.z] - YYYY-MM-DD` (or
   long ago that was. It never fetches.
 - **Inbox rows say whom to trust.** Every tool and resource that shows an agent stored
   messages marks each one as a person's, the steward's, an agent's of this repository,
-  or from another host. Only a message verified as yours reads as yours.
+  or from another host. Only a message verified as yours reads as yours, and an agent gets
+  none that is for another provider's agent with the same session id.
 - **An ask to several agents is one ask.** Sent on a thread, it reaches up to 32 agents
   as one turn. The first answer ends it, and withdrawing it takes back every unread copy
   and tells each agent that has read one.
@@ -911,7 +912,8 @@ released version needs a heading of the form `## [x.y.z] - YYYY-MM-DD` (or
 - **A cloud session is told which `devmap` it has.** The session hook said that a
   default install had no install stamp. It now names the release, and says that its
   match to the repository's pin is unverified. An argument `scripts/cloud/setup.sh`
-  does not know no longer stops the session from starting, unless you pass `--strict`.
+  does not know no longer stops the session from starting, but `devmap` is not
+  installed then. With `--strict` or `DEVMAP_SETUP_STRICT=1` it still ends in an error.
 - **A kickoff no longer gives a worker the claims of its last task.**
   `waylode_kickoff_agent` without `claimed_files` or `claimed_symbols` kept everything
   the name still held, even from another branch. It now keeps what another agent

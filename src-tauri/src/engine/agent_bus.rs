@@ -3315,11 +3315,12 @@ fn plan_lanes_claims_transfer_locked(
     let to_record = find_peer_for_selector(&peers_state.peers, to_peer);
 
     // A lane can match by its session alone, and an id that is no UUID may be a session of another
-    // provider too: a lane under the id of such a peer is that peer's.
+    // provider too: a lane under an id such a peer has, or had before a rename, is that peer's.
     let is_anothers = |lane: &AgentLaneClaim, record: Option<&PeerRecord>| {
         record.is_some_and(|own| {
+            let was_own = own.former_ids.contains(&lane.agent_id);
             peers_state.peers.iter().any(|p| {
-                p.peer_id == lane.agent_id
+                (p.peer_id == lane.agent_id || (!was_own && p.former_ids.contains(&lane.agent_id)))
                     && p.peer_id != own.peer_id
                     && !own
                         .provider_session_id
@@ -5592,6 +5593,48 @@ pub(crate) fn is_same_session(
     record_sid.is_some_and(|held| held.eq_ignore_ascii_case(sid))
         && (crate::workbench::terminal_command::is_canonical_uuid(sid)
             || providers_match(record_provider, provider))
+}
+
+/// As [`is_same_session`], but an agent called "claude" with an id that is no UUID may be any
+/// provider's: Claude Code's own ids are UUIDs, and a hook that cannot tell its host says "claude".
+pub(crate) fn may_be_same_session(
+    record_provider: &str,
+    record_sid: Option<&str>,
+    provider: &str,
+    sid: &str,
+) -> bool {
+    let unknown = |name: &str| canonical_provider(name) == "claude";
+    is_same_session(record_provider, record_sid, provider, sid)
+        || ((unknown(record_provider) || unknown(provider))
+            && record_sid.is_some_and(|held| held.eq_ignore_ascii_case(sid)))
+}
+
+/// The provider a message left in mailbox `sid` for `peer_id` is addressed to, or nothing where
+/// the id alone says whose it is: a mailbox goes by the session id, and one that is no UUID is
+/// only unique with its provider. See [`crate::agent_mailbox::EnvelopeProvenance::is_for`].
+pub(crate) fn mailbox_addressee(repo_path: &str, peer_id: &str, sid: Option<&str>) -> String {
+    if sid.is_none_or(crate::workbench::terminal_command::is_canonical_uuid) {
+        return String::new();
+    }
+    list_stored_peers(repo_path)
+        .unwrap_or_default()
+        .iter()
+        .find(|p| p.peer_id == peer_id)
+        .map_or_else(String::new, addressed_provider)
+}
+
+/// [`mailbox_addressee`] of a record at hand.
+pub(crate) fn addressed_provider(peer: &PeerRecord) -> String {
+    let opaque = peer
+        .provider_session_id
+        .as_deref()
+        .is_some_and(|sid| !crate::workbench::terminal_command::is_canonical_uuid(sid));
+    let provider = canonical_provider(&peer.provider);
+    if opaque && provider != "claude" {
+        provider
+    } else {
+        String::new()
+    }
 }
 
 /// Probes whether an Antigravity `<home>/presence/<conversationId>.lock` file is
@@ -11319,8 +11362,14 @@ pub mod watchdog {
                 hop: bus_msg.hop.unwrap_or(1),
                 max_hops: bus_msg.max_hops.unwrap_or(DEFAULT_MAX_HOPS),
                 truncated_in_bus: false,
+                withdrawal: false,
                 labels: Default::default(),
                 repo_root: repo.to_string_lossy().into_owned(),
+                to_provider: mailbox_addressee(
+                    &repo.to_string_lossy(),
+                    &finding.subject_id,
+                    session_id.as_deref(),
+                ),
             };
             let _ = crate::mcp::a2a::deliver_agent_or_mailbox_fallback(
                 &repo.to_string_lossy(),

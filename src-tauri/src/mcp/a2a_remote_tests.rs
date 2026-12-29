@@ -325,6 +325,7 @@ fn a_foreign_envelope_with_a_local_id_neither_shows_nor_reads_the_local_message(
         repo_root: desk.repo.clone(),
         truncated_in_bus: true,
         labels: Default::default(),
+        to_provider: String::new(),
     };
     Mailbox::at_default()
         .expect("mailbox")
