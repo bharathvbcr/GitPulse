@@ -105,13 +105,15 @@ impl Host {
 
     /// The packet for `to` as the channel gets it, recorded as written.
     fn packet(&self, to: &str) -> Vec<u8> {
-        let export = export_packet(self.repo(), to).unwrap_or_else(|e| panic!("{e:?}"));
+        let export = export_packet(self.repo(), to)
+            .unwrap_or_else(|e| panic!("the packet for {to}: {}", refusal_code(e.message())));
         mark_exported(self.repo(), &export).expect("recorded");
         export.bytes
     }
 
     fn import(&self, bytes: &[u8]) -> ImportReport {
-        import_packet(self.repo(), bytes).unwrap_or_else(|e| panic!("{e:?}"))
+        import_packet(self.repo(), bytes)
+            .unwrap_or_else(|e| panic!("the import: {}", refusal_code(e.message())))
     }
 
     fn refuses(&self, bytes: &[u8]) -> String {
@@ -507,7 +509,7 @@ fn what_the_other_host_would_refuse_for_its_sender_is_not_queued() {
     let why = queue_for_export(desk.repo(), &target, &row, None)
         .expect_err("not queued")
         .into_message();
-    assert!(why.starts_with("not_an_agent:"), "{why}");
+    assert!(why.starts_with("not_an_agent:"));
     assert!(outbox_states(desk.repo()).expect("outbox").is_empty());
 }
 
@@ -1278,7 +1280,7 @@ fn a_senders_clock_a_little_ahead_changes_no_order_and_far_ahead_is_refused() {
 
     let far = now_epoch_ms() + MAX_CLOCK_AHEAD_MS + 60_000;
     let refused = laptop.refuses(&stamped(ahead, far));
-    assert!(refused.starts_with("packet_clock_ahead:"), "{refused}");
+    assert!(refused.starts_with("packet_clock_ahead:"));
     let odd = edited(&good, |p| {
         p["messages"][0]["created_at_ms"] = json!(far);
         p["messages"][0]["msg_id"] = json!("far-ahead");
@@ -1380,8 +1382,8 @@ fn a_label_two_hosts_have_names_neither_and_this_host_is_one_of_them() {
     let refused = resolve_remote_target(desk.repo(), "bob@desk")
         .expect_err("refused")
         .into_message();
-    assert!(refused.starts_with("ambiguous_host:"), "{refused}");
-    assert!(refused.contains(&laptop.id()), "{refused}");
+    assert!(refused.starts_with("ambiguous_host:"));
+    assert!(refused.contains(&laptop.id()));
     // The address the registry gives is one that works.
     let (_, peers) = remote_registry(desk.repo()).expect("registry");
     assert_eq!(peers[0].address, format!("bob@{}", laptop.id()));
@@ -1494,8 +1496,8 @@ fn a_cut_list_of_agents_says_so_and_loses_nobody_already_known() {
     let why = resolve_remote_target(laptop.repo(), "nobody@desk")
         .expect_err("refused")
         .into_message();
-    assert!(why.starts_with("remote_peer_not_found:"), "{why}");
-    assert!(why.contains("more agents than a packet lists"), "{why}");
+    assert!(why.starts_with("remote_peer_not_found:"));
+    assert!(why.contains("more agents than a packet lists"));
     // A whole list is the whole truth.
     let whole = edited(&full, |p| {
         p["peers_truncated"] = json!(false);

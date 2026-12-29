@@ -956,7 +956,7 @@ fn a_handoff_status_of_another_build_costs_only_that_handoff() {
         get_work_handoff(bus.repo(), "h-1").map(|_| ()).unwrap_err(),
         transition.unwrap_err(),
     ] {
-        assert!(err.message().starts_with("handoff_unreadable:"), "{err:?}");
+        assert!(err.message().starts_with("handoff_unreadable:"));
     }
     // Another handoff is still written, and the row goes back as it was.
     bus.offer("h-3", "claude:b", None).unwrap();
@@ -1145,7 +1145,7 @@ fn a_lapsed_offer_cannot_be_taken_up_but_can_be_declined() {
     };
     bus.offer("h-1", "claude:b", Some(late)).unwrap();
     let err = to("h-1", HandoffStatus::Accepted).unwrap_err();
-    assert!(err.message().starts_with("handoff_lapsed:"), "{err:?}");
+    assert!(err.message().starts_with("handoff_lapsed:"));
     let closed = get_work_handoff(bus.repo(), "h-1").unwrap().unwrap();
     assert_eq!(closed.status, HandoffStatus::Cancelled);
 
@@ -1732,10 +1732,7 @@ fn claims_that_do_not_fit_are_refused_and_the_file_stays_readable() {
         None,
     )
     .unwrap_err();
-    assert!(
-        refused.message().starts_with("bus_file_full:"),
-        "{refused:?}"
-    );
+    assert!(refused.message().starts_with("bus_file_full:"));
     assert_eq!(fs::read(&path).unwrap(), full);
     assert!(release_lane(bus.repo(), "claude:001").unwrap());
     transfer_claims_atomic(

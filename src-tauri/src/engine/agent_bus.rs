@@ -4995,11 +4995,10 @@ pub fn ack_messages(
                 .cloned(),
             );
         }
-        if let Err(e) = remote::note_read_in_lock(&lanes_dir, &wanted, &addressed_as) {
+        if remote::note_read_in_lock(&lanes_dir, &wanted, &addressed_as).is_err() {
             log::warn!(
                 target: "agent_bus",
-                "a message from another host was read, and its sender will not be told: {}",
-                e.message()
+                "a message from another host was read, and its sender will not be told: the record of what came in could not be read or written"
             );
         }
         let messages_path = lanes_dir.join(MESSAGES_FILE);
@@ -8242,12 +8241,11 @@ fn announce_closed_offers(lanes_dir: &Path, closed: &[AgentWorkHandoff]) {
             handoff_labels(handoff),
         )
         .and_then(|prepared| append_bus_message_in_lock(lanes_dir, prepared));
-        if let Err(e) = posted {
+        // The id is an agent's word and the refusal may name peers and paths: neither is logged.
+        if posted.is_err() {
             log::warn!(
                 target: "agent_bus",
-                "handoff {} was closed by its time limit but the notice was not posted: {}",
-                handoff.handoff_id,
-                e.message()
+                "a handoff was closed by its time limit, and a peer was not told: the bus did not take the notice"
             );
         }
     }
