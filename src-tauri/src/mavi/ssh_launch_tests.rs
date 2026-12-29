@@ -101,8 +101,9 @@ exec sh -c "$last"
     /// Whether any ssh was given a variable it has no use for.
     fn assert_confined(&self) {
         let given = self.read("ssh-env");
-        assert!(given.contains("HOME="), "nothing was run: {given}");
-        assert!(!given.contains(LEAK), "{given}");
+        assert!(given.contains("HOME="), "nothing was run");
+        // Not printed: it may hold what the machine the test runs on keeps secret.
+        assert!(!given.contains(LEAK), "ssh was given more than it needs");
     }
 
     fn pipes(&self) -> Vec<String> {
@@ -187,7 +188,7 @@ fn no_batch_call_gives_ssh_the_apps_environment() {
         call();
         let given = host.read("ssh-env");
         assert!(given.contains("HOME="), "{what} ran no ssh");
-        assert!(!given.contains(LEAK), "{what}: {given}");
+        assert!(!given.contains(LEAK), "{what} gave ssh more than it needs");
     }
     // The calls above are all there are: nothing here starts ssh unconfined.
     let source = include_str!("ssh.rs");
