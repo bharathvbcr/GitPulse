@@ -1877,6 +1877,7 @@ pub async fn cmd_agent_handoff(
                     base_commit,
                     handoff_id,
                     transfer_claims: transfer_claims.unwrap_or(false),
+                    include_change_brief: false,
                     route: super::policy::app_route(),
                 },
             )

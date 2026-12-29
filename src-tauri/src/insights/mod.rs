@@ -10,6 +10,7 @@
 //! claims are a sidecar under the common git directory; see [`claims`].
 
 mod app_facets;
+pub mod change_brief;
 pub mod claims;
 mod collision_memo;
 pub mod collision_push;

@@ -23,6 +23,7 @@ use crate::engine::agent_bus::{
     PeerDeliveryReceipt, PeerPresence, PeerRecord, PeerResolutionError, PeerRichUpsert, PeerUpsert,
     PeerWriter, ReconciledPeer, SelectorClass,
 };
+use crate::insights::change_brief::ChangeBrief;
 use crate::ipc_error::CommandError;
 use notify::{Config, RecommendedWatcher, RecursiveMode, Watcher};
 use serde_json::{json, Value};
@@ -2212,6 +2213,7 @@ struct Outgoing<'a> {
     hop: u32,
     max_hops: u32,
     labels: agent_bus::MessageLabels,
+    change_brief: Option<ChangeBrief>,
 }
 
 impl Outgoing<'_> {
@@ -2224,7 +2226,7 @@ impl Outgoing<'_> {
     ) -> Result<AgentBusMessage, String> {
         // An MCP caller is always an agent: it is never the person using GitPulse, whatever
         // `from_peer` says. The post refuses the names reserved for a person.
-        agent_bus::post_labelled_message(
+        agent_bus::post_message_with_brief(
             self.repo_path,
             agent_bus::MessageOrigin::Agent,
             self.from_peer,
@@ -2238,6 +2240,7 @@ impl Outgoing<'_> {
             self.hop,
             self.max_hops,
             self.labels.clone(),
+            self.change_brief.clone(),
         )
         .map_err(CommandError::into_message)
     }
@@ -2387,6 +2390,8 @@ pub(super) fn require_caller_is(repo_path: &str, from_peer: &str) -> Result<(), 
 pub(super) struct Actor {
     pub(super) peer_id: String,
     pub(super) labels: agent_bus::MessageLabels,
+    /// The checkout the peer is registered in.
+    pub(super) worktree_path: Option<String>,
 }
 
 /// The peer `name` stands for, once [`refuse_spoofed_sender`] has let the caller use it: the
@@ -2423,10 +2428,12 @@ fn actor_among(caller: &CallerIdentity, reconciled: &[ReconciledPeer], name: &st
         Some(p) => Actor {
             peer_id: p.record.peer_id.clone(),
             labels: agent_bus::MessageLabels::of(&p.record),
+            worktree_path: Some(p.record.worktree_path.clone()).filter(|w| !w.trim().is_empty()),
         },
         None => Actor {
             peer_id: name.to_string(),
             labels: agent_bus::MessageLabels::default(),
+            worktree_path: None,
         },
     }
 }
@@ -2828,6 +2835,15 @@ pub(crate) fn handle_agent_send(a: super::AgentSendArgs) -> Result<Value, String
         .or_else(|| answered.as_ref().and_then(|m| m.job_id.clone()))
         .or_else(|| handoff.as_ref().and_then(|(_, h)| h.job_id.clone()))
         .or(labels.job_id);
+    let change_brief = if a.include_change_brief.unwrap_or(false) {
+        Some(ChangeBrief::read(
+            &a.repo_path,
+            actor.worktree_path.as_deref(),
+            &a.body,
+        )?)
+    } else {
+        None
+    };
     let send = Outgoing {
         repo_path: &a.repo_path,
         root_repo: &root_repo,
@@ -2839,6 +2855,7 @@ pub(crate) fn handle_agent_send(a: super::AgentSendArgs) -> Result<Value, String
         hop,
         max_hops,
         labels,
+        change_brief,
     };
 
     // `provider:`, `role:` and `job:` are prefixes only (peer ids such as `remote:<handle>`
@@ -3637,6 +3654,7 @@ fn collect_deduped_peer_inbox(
                                     job_id: sender_labels.job_id,
                                     from_role: sender_labels.from_role,
                                     from_callsign: sender_labels.from_callsign,
+                                    change_brief: None,
                                     remote: imported,
                                 },
                                 false,
@@ -3674,6 +3692,7 @@ fn collect_deduped_peer_inbox(
                                     job_id: None,
                                     from_role: None,
                                     from_callsign: None,
+                                    change_brief: None,
                                     remote: None,
                                 },
                                 false,
@@ -3698,6 +3717,7 @@ fn collect_deduped_peer_inbox(
                             job_id: None,
                             from_role: None,
                             from_callsign: None,
+                            change_brief: None,
                             remote: None,
                         },
                         false,
@@ -4427,7 +4447,7 @@ pub(crate) fn handle_agent_status(a: super::AgentStatusArgs) -> Result<Value, St
                 })
             })
             .collect();
-        messages.push(json!({
+        let mut row = json!({
             "seq": m.seq,
             "msg_id": id,
             "kind": m.kind,
@@ -4442,7 +4462,13 @@ pub(crate) fn handle_agent_status(a: super::AgentStatusArgs) -> Result<Value, St
             "read_by": m.read_by,
             "recipients": recipients,
             "delivery_expired": first_notice.or(older_notice),
-        }));
+        });
+        // Reading a message takes it out of the inbox, and a hook shows one line of its brief.
+        // Left out of a thread listing, which is about delivery.
+        if let Some(brief) = m.change_brief.as_ref().filter(|_| msg_id.is_some()) {
+            row["change_brief"] = json!(brief);
+        }
+        messages.push(row);
     }
     Ok(json!({
         "ok": true,
@@ -5050,6 +5076,7 @@ mod unit_tests {
             max_hops: None,
             handoff_id: None,
             job_id: None,
+            include_change_brief: None,
         })
         .unwrap();
         assert_eq!(resp["ok"], true);
@@ -5150,6 +5177,7 @@ mod unit_tests {
             max_hops: None,
             handoff_id: None,
             job_id: None,
+            include_change_brief: None,
         })
         .expect_err("baseline agent_send must refuse spoofed caller");
         assert!(

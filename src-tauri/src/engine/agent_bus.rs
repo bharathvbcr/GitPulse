@@ -31,6 +31,7 @@ use crate::engine::worktree::{
     admit_worktree_pair_git_safe, head_branch_from_metadata, list_worktrees_lite, WorktreeInfo,
 };
 use crate::engine::worktree_move::Relocated;
+use crate::insights::change_brief::ChangeBrief;
 use crate::ipc_error::CommandError;
 use devmap_query::RoaringBitmap;
 use serde::{Deserialize, Serialize};
@@ -703,6 +704,8 @@ pub struct WorkHandoffOffer {
     pub job_id: Option<String>,
     pub transfer_claims: bool,
     pub expires_at_ms: Option<u64>,
+    /// What the offerer had changed, to go with the offer row.
+    pub change_brief: Option<ChangeBrief>,
 }
 
 /// Request payload for atomic non-nested file/symbol claim transfer between two peers.
@@ -871,7 +874,7 @@ impl PeerResolutionError {
                 ))
             }
             Self::NotFound { target } => CommandError::from(format!(
-                "peer_not_found: no live or resumable peer matched '{target}'"
+                "peer_not_found: no live or resumable peer of this clone matched '{target}'; an agent of another clone or host is written to as <callsign>@<host>, once a packet from it was imported"
             )),
             Self::NoLiveProviderPeers { target, provider } => CommandError::from(format!(
                 "no_live_provider_peers: '{target}' matched no live '{provider}' peer other than the sender; nothing was sent"
@@ -932,6 +935,9 @@ pub struct AgentBusMessage {
     pub from_role: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub from_callsign: Option<String>,
+    /// What the sender had changed, when it asked for that to go with the message.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub change_brief: Option<ChangeBrief>,
     /// Set when the message came in a packet from another host: where from, and what it was there.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub remote: Option<remote::RemoteOrigin>,
@@ -3497,6 +3503,7 @@ pub fn post_thread_message(
         false,
         false,
         MessageLabels::default(),
+        None,
     )
 }
 
@@ -3595,6 +3602,42 @@ pub fn post_labelled_message(
     max_hops: u32,
     labels: MessageLabels,
 ) -> Result<AgentBusMessage, CommandError> {
+    post_message_with_brief(
+        repo_path,
+        origin,
+        from_agent,
+        to_agent,
+        thread_key,
+        kind,
+        body,
+        branch,
+        explicit_msg_id,
+        in_reply_to,
+        hop,
+        max_hops,
+        labels,
+        None,
+    )
+}
+
+/// [`post_labelled_message`] with what the sender had changed, as this server read it.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn post_message_with_brief(
+    repo_path: &str,
+    origin: MessageOrigin,
+    from_agent: &str,
+    to_agent: Option<&str>,
+    thread_key: Option<&str>,
+    kind: &str,
+    body: &str,
+    branch: Option<&str>,
+    explicit_msg_id: Option<&str>,
+    in_reply_to: Option<&str>,
+    hop: u32,
+    max_hops: u32,
+    labels: MessageLabels,
+    change_brief: Option<ChangeBrief>,
+) -> Result<AgentBusMessage, CommandError> {
     post_message_locked(
         repo_path,
         origin,
@@ -3611,6 +3654,7 @@ pub fn post_labelled_message(
         true,
         false,
         labels,
+        change_brief,
     )
 }
 
@@ -3630,6 +3674,10 @@ struct PreparedBusMessage {
     effective_max_hops: u32,
     derive_hops: bool,
     labels: MessageLabels,
+    /// Set after the checks here, like `remote`: the server or [`remote`] made it, not the caller.
+    /// It is no part of what makes a retry the same message, because the checkout moves between
+    /// two tries; the row keeps the first.
+    change_brief: Option<ChangeBrief>,
     /// Set by [`remote::import_packet`] after the checks here.
     remote: Option<remote::RemoteOrigin>,
 }
@@ -3777,6 +3825,7 @@ fn prepare_bus_message(
         effective_max_hops,
         derive_hops,
         labels,
+        change_brief: None,
         remote: None,
     })
 }
@@ -3972,6 +4021,7 @@ fn append_bus_message_in_lock(
         job_id: prepared.labels.job_id,
         from_role: prepared.labels.from_role,
         from_callsign: prepared.labels.from_callsign,
+        change_brief: prepared.change_brief,
         remote: prepared.remote,
     };
     state.messages.push(msg.clone());
@@ -4004,8 +4054,9 @@ fn post_message_locked(
     derive_hops: bool,
     system_notice: bool,
     labels: MessageLabels,
+    change_brief: Option<ChangeBrief>,
 ) -> Result<AgentBusMessage, CommandError> {
-    let prepared = prepare_bus_message(
+    let mut prepared = prepare_bus_message(
         origin,
         from_agent,
         to_agent,
@@ -4021,6 +4072,7 @@ fn post_message_locked(
         system_notice,
         labels,
     )?;
+    prepared.change_brief = change_brief;
 
     let (_repo, lanes_dir) = lanes_dir_for_repo(repo_path)?;
     with_bus_lock(&lanes_dir, true, || {
@@ -6093,6 +6145,7 @@ pub fn post_delivery_notice(
         false,
         true,
         MessageLabels::default(),
+        None,
     )
 }
 
@@ -7706,7 +7759,7 @@ pub fn create_work_handoff(
         let body = envelope_body
             .clone()
             .unwrap_or_else(|| handoff_bus_body(&handoff, &from_peer));
-        let prepared = prepare_bus_message(
+        let mut prepared = prepare_bus_message(
             origin,
             &from_peer,
             Some(&to_peer),
@@ -7722,6 +7775,7 @@ pub fn create_work_handoff(
             false,
             handoff_labels(&handoff),
         )?;
+        prepared.change_brief = offer.change_brief.clone();
         let msg = append_bus_message_in_lock(&lanes_dir, prepared)?;
         handoff.seq = msg.seq;
         state.handoffs.push(handoff.clone());
@@ -13938,6 +13992,7 @@ mod tests {
             job_id: None,
             from_role: None,
             from_callsign: None,
+            change_brief: None,
             remote: None,
         }
     }

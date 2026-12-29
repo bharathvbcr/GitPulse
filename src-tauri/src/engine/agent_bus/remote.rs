@@ -33,6 +33,7 @@ use super::{
 };
 use crate::agent_mailbox::{valid_request_id, EnvelopeProvenance, Mailbox, MailboxError};
 use crate::engine::git_cli::{find_git_root, git_captured};
+use crate::insights::change_brief::ChangeBrief;
 use crate::ipc_error::CommandError;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -302,6 +303,16 @@ struct PacketMessage {
     job_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     in_reply_to: Option<MessageRef>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    change_brief: Option<ChangeBrief>,
+}
+
+impl PacketMessage {
+    /// Drops the text of a message nobody will be sent again. Its ids stay, for its status.
+    fn forget_text(&mut self) {
+        self.body = String::new();
+        self.change_brief = None;
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -580,7 +591,7 @@ impl OutboxState {
                 && now.saturating_sub(entry.message.created_at_ms) >= MESSAGE_LIFETIME_MS
             {
                 entry.stage = OutboxStage::Unanswered;
-                entry.message.body = String::new();
+                entry.message.forget_text();
             }
         }
         let excess = self.entries.len().saturating_sub(MAX_OUTBOX_ENTRIES);
@@ -1388,6 +1399,7 @@ pub fn queue_for_export(
                 hop: message.hop.unwrap_or(1),
                 job_id: message.job_id.clone(),
                 in_reply_to: parent,
+                change_brief: message.change_brief.clone(),
             },
         };
         let view = OutboxView::from(&entry);
@@ -1644,6 +1656,10 @@ fn wire_message(cleaner: &Cleaner, message: &PacketMessage) -> PacketMessage {
         hop: message.hop,
         job_id: cleaner.option(message.job_id.as_ref()),
         in_reply_to: message.in_reply_to.clone(),
+        change_brief: message
+            .change_brief
+            .as_ref()
+            .map(|brief| brief.mapped(&|text| cleaner.text(text))),
     }
 }
 
@@ -1943,6 +1959,7 @@ fn incoming(
             .callsign
             .as_deref()
             .and_then(|c| identity::callsign_from(c).ok()),
+        change: None,
     };
     let in_reply_to = m
         .in_reply_to
@@ -1976,6 +1993,10 @@ fn incoming(
         labels,
     )
     .map_err(CommandError::into_message)?;
+    prepared.change_brief = m
+        .change_brief
+        .as_ref()
+        .and_then(|brief| brief.received(now));
     prepared.remote = Some(RemoteOrigin {
         host_id: host.host_id.clone(),
         host_label: host.label.clone(),
@@ -2295,7 +2316,7 @@ fn apply_receipts(
                 .take(200)
                 .collect()
         });
-        entry.message.body = String::new();
+        entry.message.forget_text();
         applied += 1;
     }
     applied

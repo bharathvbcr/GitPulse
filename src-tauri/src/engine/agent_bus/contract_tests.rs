@@ -820,6 +820,7 @@ fn a_message_and_a_handoff_carry_their_job() {
             job_id: Some("T-7".into()),
             from_role: Some("planner".into()),
             from_callsign: Some("amber-otter".into()),
+            change: None,
         },
     )
     .unwrap();

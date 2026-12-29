@@ -425,6 +425,7 @@ fn claimed_label_attrs(labels: &MessageLabels) -> String {
         ("claimed_callsign", &labels.from_callsign),
         ("claimed_role", &labels.from_role),
         ("job_id", &labels.job_id),
+        ("claimed_change", &labels.change),
     ]
     .into_iter()
     .filter_map(|(name, value)| {

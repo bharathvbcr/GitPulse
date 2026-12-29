@@ -585,12 +585,19 @@ pub struct MessageLabels {
     pub from_role: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub from_callsign: Option<String>,
+    /// The one-line form of the change brief on the message, for a reader that is shown the text
+    /// only. Taken from the stored message, never from a caller.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub change: Option<String>,
 }
 
 impl MessageLabels {
     #[must_use]
     pub fn is_empty(&self) -> bool {
-        self.job_id.is_none() && self.from_role.is_none() && self.from_callsign.is_none()
+        self.job_id.is_none()
+            && self.from_role.is_none()
+            && self.from_callsign.is_none()
+            && self.change.is_none()
     }
 
     /// The labels a stored message carries.
@@ -600,6 +607,10 @@ impl MessageLabels {
             job_id: message.job_id.clone(),
             from_role: message.from_role.clone(),
             from_callsign: message.from_callsign.clone(),
+            change: message
+                .change_brief
+                .as_ref()
+                .map(crate::insights::change_brief::ChangeBrief::headline),
         }
     }
 
@@ -610,6 +621,7 @@ impl MessageLabels {
             job_id: peer.job_id.clone(),
             from_role: peer.role.clone(),
             from_callsign: peer.callsign.clone(),
+            change: None,
         }
     }
 
@@ -624,6 +636,7 @@ impl MessageLabels {
             from_callsign: given(self.from_callsign)
                 .map(|c| identity_token("from_callsign", &c, MAX_CALLSIGN_LEN))
                 .transpose()?,
+            change: None,
         })
     }
 }
@@ -933,6 +946,7 @@ mod tests {
             job_id: Some(" T-7 ".into()),
             from_role: Some(" ".into()),
             from_callsign: Some("amber-otter".into()),
+            change: None,
         }
         .checked()
         .unwrap();

@@ -1850,6 +1850,7 @@ mod tests {
             job_id: None,
             from_role: None,
             from_callsign: None,
+            change_brief: None,
             remote: None,
         };
         sync_graft_inbox_message(&ask);
@@ -1881,6 +1882,7 @@ mod tests {
             job_id: None,
             from_role: None,
             from_callsign: None,
+            change_brief: None,
             remote: None,
         };
         sync_graft_inbox_message(&reply);

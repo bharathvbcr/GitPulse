@@ -894,6 +894,10 @@
         "minLength": 1,
         "type": "string"
       },
+      "include_change_brief": {
+        "description": "On 'offer', store a bounded summary of the checkout beside the offer, as change_brief, exactly as waylode_agent_send does; the checkout is worktree_path when given (default false)",
+        "type": "boolean"
+      },
       "include_uncommitted": {
         "description": "Share the sender's tracked changes plus the named files as a commit under refs/waylode/handoffs/<handoff_id>, without touching the sender's index, worktree or branch (default false)",
         "type": "boolean"
@@ -1458,6 +1462,10 @@
         "maxLength": 64,
         "minLength": 1,
         "type": "string"
+      },
+      "include_change_brief": {
+        "description": "Read the checkout the sender is registered in (else repo_path) and store a bounded summary beside the body, as change_brief: head, branch, uncommitted files, DevMap impact and freshness, files other checkouts also changed (default false). It shares the 16 KiB of the body; credential-like names are left out and counted. The answer's message carries it",
+        "type": "boolean"
       },
       "job_id": {
         "description": "Optional job this message is about (letters, digits, '.', '_', '-'). When omitted it is the job of the in_reply_to message, else of the handoff, else the sender's own (at most 64 bytes, UTF-8)",

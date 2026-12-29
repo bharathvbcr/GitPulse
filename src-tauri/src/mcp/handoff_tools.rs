@@ -14,6 +14,7 @@ use crate::engine::handoff::{
     self, HandoffEnvelope, OpenHandoff, ResultEnvelope, ResultStatus, RESULT_KIND,
 };
 use crate::harness::{HostRoute, McpTool};
+use crate::insights::change_brief::ChangeBrief;
 use crate::ipc_error::CommandError;
 use crate::workbench::intake;
 use serde_json::{json, Value};
@@ -86,6 +87,7 @@ pub(crate) struct OfferParams {
     pub base_commit: Option<String>,
     pub handoff_id: Option<String>,
     pub transfer_claims: bool,
+    pub include_change_brief: bool,
     /// How the command that keeps the uncommitted work is judged.
     pub route: HostRoute,
 }
@@ -108,6 +110,8 @@ pub(crate) fn record_offer(p: &OfferParams) -> Result<Offered, String> {
     crate::repository_trust::require(Path::new(&p.repo_path))
         .map_err(CommandError::into_message)?;
     let agent = p.origin == MessageOrigin::Agent;
+    // The checkout the offerer works in, for a change brief that names no other.
+    let mut registered_in: Option<String> = None;
     // The record, the envelope and the row all name the offerer by its peer id, so the peer that
     // offered as "reviewer" is found, and answers, at every later step.
     let from_peer = if agent {
@@ -116,7 +120,9 @@ pub(crate) fn record_offer(p: &OfferParams) -> Result<Offered, String> {
             // Accepting the offer can move these claims, on this offer's authority.
             a2a::require_claims_owner(&p.repo_path, &p.from_peer)?;
         }
-        a2a::require_actor(&p.repo_path, &p.from_peer)?.peer_id
+        let actor = a2a::require_actor(&p.repo_path, &p.from_peer)?;
+        registered_in = actor.worktree_path;
+        actor.peer_id
     } else {
         p.from_peer.clone()
     };
@@ -186,7 +192,19 @@ pub(crate) fn record_offer(p: &OfferParams) -> Result<Offered, String> {
         notes: p.notes.clone(),
     };
     // Validated and sized with a stand-in work_oid, before any snapshot or ref exists.
-    envelope.to_body()?;
+    let body = envelope.to_body()?;
+    let change_brief = if p.include_change_brief {
+        let checkout = p.worktree_path.as_deref().map(str::trim);
+        Some(ChangeBrief::read(
+            &p.repo_path,
+            checkout
+                .filter(|w| !w.is_empty())
+                .or(registered_in.as_deref()),
+            &body,
+        )?)
+    } else {
+        None
+    };
 
     let snapshot = if p.include_uncommitted {
         let snap = handoff::snapshot_work(
@@ -230,6 +248,7 @@ pub(crate) fn record_offer(p: &OfferParams) -> Result<Offered, String> {
             task_id: p.task_id.clone(),
             transfer_claims: p.transfer_claims,
             expires_at_ms: None,
+            change_brief,
             ..Default::default()
         },
     )
@@ -336,6 +355,7 @@ pub(super) fn handle_agent_handoff(a: AgentHandoffArgs) -> Result<Value, String>
                 base_commit: a.base_commit.clone(),
                 handoff_id: a.handoff_id.clone(),
                 transfer_claims: a.transfer_claims.unwrap_or(false),
+                include_change_brief: a.include_change_brief.unwrap_or(false),
                 route: HostRoute::tool(McpTool::AgentHandoff, a.force_ignored.unwrap_or(false)),
                 repo_path: a.repo_path.clone(),
             })

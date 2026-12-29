@@ -16,8 +16,8 @@
  *   (c) a shared field whose normalized wire type or backend-required
  *       presence no longer agrees.
  *
- * SCOPE: see CONTRACTS below for exactly what is checked — 237 contracts over
- * 648 structs, spanning both wire surfaces: command returns and event payloads.
+ * SCOPE: see CONTRACTS below for exactly what is checked — 238 contracts over
+ * 655 structs, spanning both wire surfaces: command returns and event payloads.
  * Enums are still skipped here and covered separately, by
  * scripts/enum-variant-contract.test.ts. That is most, not all, of the named types crossing the IPC
  * boundary: the ones still missing declare their TypeScript interface inside a
@@ -442,6 +442,7 @@ export const CONTRACTS = Object.freeze([
   // Agent Inbox & Coordination Bus IPC contracts.
   { label: "agent-bus", rustPath: rust("engine", "agent_bus.rs"), tsPath: ts("agents", "inboxTypes.ts"), structs: ["AgentLaneClaim", "AgentBusMessage", "AgentInboxThread", "PeerCapabilities", "ReconciledPeer", "AgentWorkHandoff", "ClaimTransferResult"] },
   { label: "agent-bus-remote", rustPath: rust("engine", "agent_bus", "remote.rs"), tsPath: ts("agents", "inboxTypes.ts"), structs: ["RemoteOrigin"] },
+  { label: "agent-change-brief", rustPath: rust("insights", "change_brief.rs"), tsPath: ts("agents", "inboxTypes.ts"), structs: ["ChangeBrief", "BriefFile", "BriefSymbol", "BriefImpact", "BriefFreshness", "BriefCollision", "BriefCollisions"] },
   { label: "launch-preflight", rustPath: rust("engine", "agent_bus.rs"), tsPath: ts("insights", "preflightTypes.ts"), structs: ["RadarScanError", "PreflightClaimHit", "PreflightDirtyHit", "PreflightSemanticHit", "PreflightOdbHit", "PreflightBranchDivergence", "LaunchPreflightVerdict"] },
   { label: "agent-inbox-ipc", rustPath: rust("commands", "worktrees.rs"), tsPath: ts("agents", "inboxTypes.ts"), structs: ["InboxSnapshot", "InboxMessageReceipt", "AgentPeersSnapshot", "AgentHandoffReceipt"] },
   { label: "agent-peer-listing", rustPath: rust("mcp", "a2a.rs"), tsPath: ts("agents", "inboxTypes.ts"), structs: ["HiddenPeerCounts"] },

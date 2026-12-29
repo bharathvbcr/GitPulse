@@ -769,3 +769,102 @@ fn a_post_or_an_answer_from_the_app_reaches_the_agent() {
     assert_eq!(answered.note, None);
     assert_eq!(worker.pending(), 2);
 }
+
+/// MCP-2: the server reads what the sender changed; the message, the hook text and the status all
+/// say so, and reading it does not make an inbox answer incomplete.
+#[test]
+fn a_change_brief_is_stored_shown_and_named_where_only_the_text_is_seen() {
+    let (dir, repo) = trusted_git_repo();
+    std::fs::write(dir.path().join("a.rs"), "fn a() {}\n").unwrap();
+    std::fs::write(dir.path().join("server.pem"), "x").unwrap();
+    let sender = Agent::join(&repo, "c0050000-0000-4000-8000-000000000001", json!({}));
+    let reader = Agent::join(&repo, "c0050000-0000-4000-8000-000000000002", json!({}));
+    let send = |brief: Option<bool>, id: &str| {
+        let mut args = json!({"repo_path": repo, "from_peer": sender.peer_id,
+            "to_peer": reader.peer_id, "body": "I changed a.rs", "msg_id": id});
+        if let Some(brief) = brief {
+            args["include_change_brief"] = json!(brief);
+        }
+        sender.call("waylode_agent_send", args)["message"].clone()
+    };
+    assert!(send(None, "brief-0").get("change_brief").is_none());
+    let sent = send(Some(true), "brief-1");
+    let brief = &sent["change_brief"];
+    assert_eq!(brief["v"], 1, "{sent}");
+    assert_eq!(brief["trust"], "computed_in_this_clone");
+    assert_eq!(brief["files"][0]["path"], "a.rs", "{brief}");
+    assert_eq!(brief["files_total"], 2);
+    assert_eq!(brief["withheld"], 1);
+    assert!(!brief.to_string().contains("server.pem"), "{brief}");
+    assert_eq!(brief["impact"]["ok"], false);
+    assert_ne!(brief["impact"]["error"], "");
+
+    // The same message sent again is the same message, whatever changed since.
+    std::fs::write(dir.path().join("b.rs"), "fn b() {}\n").unwrap();
+    assert_eq!(send(Some(true), "brief-1")["change_brief"], *brief);
+
+    let row = crate::engine::agent_bus::get_message_by_id(&repo, "brief-1")
+        .unwrap()
+        .unwrap();
+    let labels = crate::engine::agent_bus::MessageLabels::on(&row);
+    let line = labels.change.expect("a line for the hook text");
+    assert!(line.contains("2 uncommitted file(s)"), "{line}");
+    assert!(line.contains("impact not known"), "{line}");
+
+    for tool in ["waylode_agent_peek", "waylode_agent_inbox"] {
+        let mut args = json!({"repo_path": repo, "for_peer": reader.peer_id});
+        if tool == "waylode_agent_inbox" {
+            args["ack"] = json!(true);
+        }
+        let inbox = reader.call(tool, args);
+        let rows = inbox["messages"].as_array().unwrap();
+        let shown = rows.iter().find(|m| m["msg_id"] == "brief-1").unwrap();
+        assert_eq!(shown["change_brief"], *brief, "{tool}");
+    }
+    // Read, so no inbox lists it; the status still has it.
+    let status = reader.call(
+        "waylode_agent_status",
+        json!({"repo_path": repo, "msg_id": "brief-1"}),
+    );
+    assert_eq!(status["messages"][0]["change_brief"], *brief, "{status}");
+}
+
+#[test]
+fn an_offer_carries_the_brief_of_the_checkout_it_names() {
+    let (dir, repo) = trusted_git_repo();
+    let lane = dir.path().join("lane");
+    let lane = lane.to_string_lossy().into_owned();
+    crate::test_support::git_in(dir.path(), &["worktree", "add", "-q", "-b", "side", &lane]);
+    std::fs::write(std::path::Path::new(&lane).join("only-there.rs"), "x").unwrap();
+    let sender = Agent::join(&repo, "c0050000-0000-4000-8000-000000000003", json!({}));
+    let reader = Agent::join(&repo, "c0050000-0000-4000-8000-000000000004", json!({}));
+    let offered = sender.call(
+        "waylode_agent_handoff",
+        json!({"repo_path": repo, "action": "offer", "from_peer": sender.peer_id,
+               "to_peer": reader.peer_id, "title": "Finish", "acceptance": ["it is done"],
+               "worktree_path": lane, "include_change_brief": true}),
+    );
+    let brief = &offered["message"]["change_brief"];
+    assert_eq!(brief["branch"], "side", "{offered}");
+    assert_eq!(brief["files"][0]["path"], "only-there.rs", "{brief}");
+    assert_eq!(brief["files_total"], 1);
+}
+
+#[test]
+fn a_body_that_leaves_no_room_for_a_brief_is_refused_and_nothing_is_stored() {
+    let (_dir, repo) = trusted_git_repo();
+    let sender = Agent::join(&repo, "c0050000-0000-4000-8000-000000000005", json!({}));
+    let reader = Agent::join(&repo, "c0050000-0000-4000-8000-000000000006", json!({}));
+    let refused = sender
+        .try_call(
+            "waylode_agent_send",
+            json!({"repo_path": repo, "from_peer": sender.peer_id, "to_peer": reader.peer_id,
+                   "body": "x".repeat(crate::engine::agent_bus::MAX_MESSAGE_BODY_BYTES), "msg_id": "full",
+                   "include_change_brief": true}),
+        )
+        .unwrap_err();
+    assert!(refused.contains("change_brief_too_large"), "{refused}");
+    assert!(crate::engine::agent_bus::get_message_by_id(&repo, "full")
+        .unwrap()
+        .is_none());
+}

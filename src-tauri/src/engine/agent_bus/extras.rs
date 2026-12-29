@@ -105,6 +105,7 @@ impl BusRow for AgentBusMessage {
         "read_by",
         "hop",
         "max_hops",
+        "change_brief",
         "remote",
     ];
     const KEY: &'static str = "seq";
@@ -451,6 +452,7 @@ mod tests {
             read_by: v(),
             hop: Some(1),
             max_hops: Some(1),
+            change_brief: Some(Default::default()),
             remote: Some(crate::engine::agent_bus::remote::RemoteOrigin {
                 host_id: "0123456789abcdef".into(),
                 host_label: s(),

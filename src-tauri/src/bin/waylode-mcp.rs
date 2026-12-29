@@ -2181,6 +2181,11 @@ fn incomplete_parts(payload: &Value) -> Vec<String> {
                     } else {
                         format!("{path}.{key}")
                     };
+                    // What a sender had changed, as it was when it sent the message: a list cut
+                    // there is part of the message, and this answer is whole.
+                    if key == "change_brief" {
+                        continue;
+                    }
                     if says_partial(key, field, in_row) {
                         found.add(&at);
                     }
@@ -3143,6 +3148,19 @@ mod cli_tests {
                 "ok": true,
                 "claims_error": null,
                 "scan_errors": []
+            }),
+            // A message about a change whose graph was not read is still the
+            // whole message, in an inbox and in the answer to a send.
+            json!({
+                "ok": true,
+                "messages": [{ "change_brief": {
+                    "truncated": true,
+                    "impact": { "ok": false, "error": "no index" }
+                } }]
+            }),
+            json!({
+                "ok": true,
+                "message": { "change_brief": { "collisions": { "ok": false, "error": "x" } } }
             }),
         ] {
             let out = call_outcome(&text_result(&clean), true);

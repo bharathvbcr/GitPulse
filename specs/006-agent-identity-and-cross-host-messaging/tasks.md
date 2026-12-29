@@ -36,7 +36,7 @@ A box is ticked only when the change and its test are on the branch. Finding ids
 - [x] [T-34] A two-clone end-to-end test through the real binary
 
 ## Phase 5: Insights and DevMap for changes
-- [ ] [T-40] A change brief on messages: head, branch, files, impact, freshness (MCP-2)
+- [x] [T-40] A change brief on messages: head, branch, files, impact, freshness (MCP-2)
 - [x] [T-41] `waylode_active_changes` carries head, branch and capture time (MCP-10)
 - [x] [T-42] A coordination section in `waylode_insights` (MCP-7)
 - [x] [T-43] The peers resource keeps its completeness flags (MCP-8)

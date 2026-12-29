@@ -2083,6 +2083,7 @@ mod tests {
             job_id: None,
             from_role: None,
             from_callsign: None,
+            change_brief: None,
             remote: None,
         };
         let xml = managed_peer_xml("m-1", &m, "managed:run_1");

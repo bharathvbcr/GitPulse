@@ -394,3 +394,38 @@ fn an_ask_taken_back_before_it_was_exported_never_leaves() {
     assert_eq!(answer["delivery_outcome"], "queued_for_export", "{answer}");
     assert_eq!(pending_for(&laptop.session), 1);
 }
+
+/// MCP-2 across hosts: the brief goes in the packet, and here it is only what the other host says.
+#[test]
+fn a_change_brief_crosses_as_a_claim_and_is_dropped_once_answered() {
+    let (desk, laptop) = two_sides(40);
+    std::fs::write(std::path::Path::new(&desk.repo).join("wip.rs"), "x").unwrap();
+    let sent = desk.send(json!({ "to_peer": "bob@laptop", "include_change_brief": true }));
+    let made = &sent["message"]["change_brief"];
+    assert_eq!(made["trust"], "computed_in_this_clone", "{sent}");
+    let packet = remote::export_packet(&desk.repo, "laptop").expect("export");
+    let text = String::from_utf8(packet.bytes).expect("text");
+    assert!(text.contains("wip.rs"), "{text}");
+    assert!(!text.contains("computed_in_this_clone"), "{text}");
+
+    desk.carry("laptop", &laptop);
+    let inbox = laptop
+        .call("waylode_agent_inbox", json!({ "for_peer": laptop.peer }))
+        .expect("inbox");
+    let got = &inbox["messages"][0];
+    assert_eq!(got["trust"], "untrusted_teammate_agent", "{got}");
+    let brief = &got["change_brief"];
+    assert_eq!(brief["trust"], "unverified_claim", "{got}");
+    assert_eq!(brief["head_oid"], made["head_oid"]);
+    assert_eq!(brief["files"], made["files"]);
+    assert_eq!(brief["impact"]["ok"], false, "{brief}");
+    // Why there is no answer crosses; where this clone sits on its machine does not.
+    let why = brief["impact"]["error"].as_str().expect("a reason");
+    assert!(why.contains("No devmap database"), "{why}");
+    assert!(!why.contains(&desk.repo), "{why}");
+
+    laptop.carry("desk", &desk);
+    let outbox = std::path::Path::new(&desk.repo).join(".git/gitpulse/lanes/remote_outbox.json");
+    let outbox = std::fs::read_to_string(outbox).expect("outbox");
+    assert!(!outbox.contains("wip.rs"), "{outbox}");
+}

@@ -144,6 +144,77 @@ export interface RemoteOrigin {
   in_reply_to?: string;
 }
 
+/** `unverified_claim`: it came from another host, and nothing here computed or checked it. */
+export type BriefTrust = "computed_in_this_clone" | "unverified_claim";
+
+export interface BriefFile {
+  path: string;
+  /** The two letters `git status --porcelain` gives it. */
+  status: string;
+}
+
+export interface BriefSymbol {
+  name: string;
+  file: string;
+  distance: number;
+}
+
+/** What DevMap said the change reaches. `ok: false` is "not looked at", never "nothing". */
+export interface BriefImpact {
+  ok: boolean;
+  error: string;
+  /** False when the counts are a floor. */
+  complete: boolean;
+  symbols_total: number;
+  files_total: number;
+  unattributed: number;
+  symbols: BriefSymbol[];
+  tests: string[];
+  tests_total: number;
+  incomplete_because?: string;
+}
+
+export interface BriefFreshness {
+  is_fresh: boolean | null;
+  indexed_head: string | null;
+  reason?: string;
+}
+
+export interface BriefCollision {
+  path: string;
+  branches: string[];
+}
+
+/** `ok: false` is a scan that did not reach every checkout. */
+export interface BriefCollisions {
+  ok: boolean;
+  error: string;
+  total: number;
+  files: BriefCollision[];
+}
+
+/** What a message's sender had changed when it sent it (Rust `ChangeBrief`). */
+export interface ChangeBrief {
+  v: number;
+  trust: BriefTrust;
+  head_oid: string | null;
+  branch: string | null;
+  head_note?: string;
+  /** Null when it could not be told. */
+  base_on_remote: boolean | null;
+  captured_at_ms: number;
+  /** Set when the working tree could not be read, so `files` says nothing. */
+  files_error?: string;
+  files: BriefFile[];
+  files_total: number;
+  /** Names left out because they look like credentials. */
+  withheld: number;
+  truncated: boolean;
+  impact: BriefImpact;
+  freshness?: BriefFreshness;
+  collisions: BriefCollisions;
+}
+
 export interface AgentBusMessage {
   seq: number;
   from_agent: string;
@@ -161,6 +232,8 @@ export interface AgentBusMessage {
   read_by?: string[];
   hop?: number;
   max_hops?: number;
+  /** What the sender had changed, when it asked for that to be sent. */
+  change_brief?: ChangeBrief;
   /** Set when the message came in a packet from another host. */
   remote?: RemoteOrigin;
 }

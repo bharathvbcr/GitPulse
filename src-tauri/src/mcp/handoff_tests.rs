@@ -993,6 +993,7 @@ mod judged {
             base_commit: None,
             handoff_id: Some(id.into()),
             transfer_claims: false,
+            include_change_brief: false,
             route,
         }
     }
