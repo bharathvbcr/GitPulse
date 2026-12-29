@@ -11,20 +11,6 @@ released version needs a heading of the form `## [x.y.z] - YYYY-MM-DD` (or
 
 ## [Unreleased]
 
-## [0.2.0-beta.2] - 2026-12-27
-
-### Upgrade
-
-- **The DevMap store moves one way from schema 29 to schema 48.** The reader
-  floor is 30, so a `devmap` CLI or `waylode-mcp` that reads only schema 29
-  (including the beta.1 builds) cannot read an index that beta.2 writes. After
-  updating the app, update a separately installed `devmap` CLI too. Run
-  **Settings → Agents → Connect your agent** again so agents start the
-  `waylode-mcp` that ships with this version.
-- **The task board moves one way to dc-store schema 12 and workbench schema 20**
-  (from 11 and 17). Older programs refuse it, so update Waylode, Manvi, `dcstore`
-  and DevCouncil together. Waylode keeps a backup beside the board.
-
 ### Added
 
 - **Agents of two clones can write to each other.** `wl a2a export` writes a packet of
@@ -64,6 +50,54 @@ released version needs a heading of the form `## [x.y.z] - YYYY-MM-DD` (or
   messages and kickoffs return a `delivery_outcome`, and a name that reaches nobody
   is reported instead of passing as sent. A broadcast counts only the copies that
   arrived. The app shows a warning when your own post was not delivered.
+
+### Changed
+
+- **An answer goes to whoever asked, and only they or you can withdraw an ask.** An
+  answer used to be posted for everyone. Withdrawing also takes back copies nobody
+  has read yet.
+
+### Fixed
+
+- **A message from outside can no longer mark a local one as read.** A teammate message
+  kept the id its sender chose, and reading one whose id matched a local message showed
+  and acknowledged that message instead. It now has an id no local message can have.
+- **An automatic fetch no longer opens a password window.** With the terminal question
+  off, Git still started `core.askPass` or the system's `SSH_ASKPASS` program for a remote
+  that wanted a credential. The timer's fetch now fails with the reason instead. A fetch
+  you click can still ask.
+- **A handoff says when its base commit exists only here.** The offer now carries
+  `base_on_remote`, as this clone last fetched it. A result that names a commit this clone
+  does not have says to fetch the branch, and an unknown base no longer reads as a broken
+  check.
+- **A cloud session is told which `devmap` it has.** The session hook said that a
+  default install had no install stamp. It now names the release, and says that its
+  match to the repository's pin is unverified. An argument `scripts/cloud/setup.sh`
+  does not know no longer stops the session from starting.
+
+### Security
+
+- **An agent's shell can no longer delete a handoff's work.** `refs/waylode/handoffs/*`
+  holds the only copy of uncommitted work shared with a handoff. It is now guarded like
+  `refs/gitpulse/*` and `refs/waylode/retired/*`, in the shell guard and in the branch and
+  tag actions, which guarded only the first.
+
+## [0.2.0-beta.2] - 2026-12-27
+
+### Upgrade
+
+- **The DevMap store moves one way from schema 29 to schema 48.** The reader
+  floor is 30, so a `devmap` CLI or `waylode-mcp` that reads only schema 29
+  (including the beta.1 builds) cannot read an index that beta.2 writes. After
+  updating the app, update a separately installed `devmap` CLI too. Run
+  **Settings → Agents → Connect your agent** again so agents start the
+  `waylode-mcp` that ships with this version.
+- **The task board moves one way to dc-store schema 12 and workbench schema 20**
+  (from 11 and 17). Older programs refuse it, so update Waylode, Manvi, `dcstore`
+  and DevCouncil together. Waylode keeps a backup beside the board.
+
+### Added
+
 - **A Mavi thread can hand work to other Mavi threads.** Once you allow it, its agent
   starts them with `waylode_thread_delegate`, each in a worktree of its own and with
   no more permission than its parent, or has one review what another finished. Results come back to the parent as messages, and only you answer a
@@ -562,9 +596,6 @@ released version needs a heading of the form `## [x.y.z] - YYYY-MM-DD` (or
 
 ### Changed
 
-- **An answer goes to whoever asked, and only they or you can withdraw an ask.** An
-  answer used to be posted for everyone. Withdrawing also takes back copies nobody
-  has read yet.
 - **Searching files in the palette no longer stalls typing in large repositories.**
   Files are ranked in native code on another thread instead of in the window, and the
   list is prepared before you open the palette. Text typed with no prefix now
@@ -802,21 +833,6 @@ released version needs a heading of the form `## [x.y.z] - YYYY-MM-DD` (or
 
 ### Fixed
 
-- **A message from outside can no longer mark a local one as read.** A teammate message
-  kept the id its sender chose, and reading one whose id matched a local message showed
-  and acknowledged that message instead. It now has an id no local message can have.
-- **An automatic fetch no longer opens a password window.** With the terminal question
-  off, Git still started `core.askPass` or the system's `SSH_ASKPASS` program for a remote
-  that wanted a credential. The timer's fetch now fails with the reason instead. A fetch
-  you click can still ask.
-- **A handoff says when its base commit exists only here.** The offer now carries
-  `base_on_remote`, as this clone last fetched it. A result that names a commit this clone
-  does not have says to fetch the branch, and an unknown base no longer reads as a broken
-  check.
-- **A cloud session is told which `devmap` it has.** The session hook said that a
-  default install had no install stamp. It now names the release, and says that its
-  match to the repository's pin is unverified. An argument `scripts/cloud/setup.sh`
-  does not know no longer stops the session from starting.
 - **A Mavi agent you stopped could be shown as failed.** If it ended while the
   stop was still under way, its exit was not yet known to be yours.
 - **`install.sh` no longer names a winget package that does not exist.** On Windows it
@@ -1259,10 +1275,6 @@ released version needs a heading of the form `## [x.y.z] - YYYY-MM-DD` (or
 
 ### Security
 
-- **An agent's shell can no longer delete a handoff's work.** `refs/waylode/handoffs/*`
-  holds the only copy of uncommitted work shared with a handoff. It is now guarded like
-  `refs/gitpulse/*` and `refs/waylode/retired/*`, in the shell guard and in the branch and
-  tag actions, which guarded only the first.
 - **A malformed certificate file is not quoted in the log.** When `SSL_CERT_FILE` or
   `SSL_CERT_DIR` named a private key that had lost its line breaks, the warning about
   root certificates, and the error shown when none could be used, held the key's bytes.
