@@ -57,6 +57,10 @@ released version needs a heading of the form `## [x.y.z] - YYYY-MM-DD` (or
 - **An answer goes to whoever asked, and only they or you can withdraw an ask.** An
   answer used to be posted for everyone. Withdrawing also takes back copies nobody
   has read yet.
+- **An ask or handoff made under a role is yours to take back.** Waylode now keeps the
+  id of the agent that wrote it, not the role it gave. One that an agent made under its
+  role before this update cannot be told from another agent's with that name, so the agent
+  is refused, with the reason. Withdraw or cancel it in the agent inbox.
 
 ### Fixed
 

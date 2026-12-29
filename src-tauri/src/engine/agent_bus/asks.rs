@@ -8,7 +8,7 @@
 //! the bus lock, in the same step that writes the answer, so an ask that arrives or is withdrawn
 //! meanwhile is not answered by mistake.
 
-use super::identity::{answers_for_role, is_sender, peer_of_its_own_name};
+use super::identity::{answers_for_role, is_sender, peer_of_its_own_name, role_sender_note};
 use super::*;
 
 /// What [`answer_open_ask`] wrote.
@@ -40,7 +40,7 @@ fn open_asks<'a>(
     peers: &[PeerRecord],
 ) -> Vec<&'a AgentBusMessage> {
     let same = |a: &str, b: &str| is_sender(peers, a, b) || is_sender(peers, b, a);
-    // A reply may name its addressee by a role it holds; a sender is never named that way.
+    // A reply may name its addressee by a role it holds. A sender's role does not say who it was.
     let answered = |asker: &str, to: &str| {
         same(asker, to)
             || peer_of_its_own_name(peers, asker)
@@ -73,7 +73,8 @@ fn open_asks<'a>(
 /// Posts an answer to the ask open on `thread_key` and names the asker as its recipient.
 ///
 /// The answerer's own ask is not one it answers, so an agent that closes its own thread posts a
-/// row for everyone, as before. Each answer carries the job of the ask it answers, and the
+/// row for everyone, as before. One stored under its role is not known to be its own, and is
+/// answered to that name. Each answer carries the job of the ask it answers, and the
 /// answerer's own only where the ask names none. An agent's answer is a turn of the thread, so its
 /// hop is derived like any other reply's: two agents that answer each other reach the thread's
 /// ceiling.
@@ -168,7 +169,8 @@ pub fn answer_open_ask(
 
 /// Withdraws the ask `from_agent` has open on `thread_key`.
 ///
-/// Only whoever asked may take an ask back, and a person may take back any. A thread with no such
+/// Only whoever asked may take an ask back, and a person may take back any. An ask stored under a
+/// role is nobody's who holds it (see [`peer_of_its_own_name`]). A thread with no such
 /// ask is refused: a stored withdrawal would mark an answered thread withdrawn, and a mistyped
 /// key would read as done.
 pub fn withdraw_open_ask(
@@ -228,8 +230,13 @@ pub fn withdraw_open_ask(
             .collect();
         if withdrawn.is_empty() {
             let askers: Vec<&str> = open.iter().map(|ask| ask.from_agent.as_str()).collect();
+            let note = askers
+                .iter()
+                .map(|asker| role_sender_note(&peers.peers, asker, &prepared.from))
+                .find(|note| !note.is_empty())
+                .unwrap_or_default();
             return Err(CommandError::from(format!(
-                "ask_not_yours: the open ask on thread '{clean_thread_key}' is from {}; only its asker or a person may withdraw it",
+                "ask_not_yours: the open ask on thread '{clean_thread_key}' is from {}; only its asker or a person may withdraw it{note}",
                 askers.join(", ")
             )));
         }

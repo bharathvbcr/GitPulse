@@ -982,13 +982,18 @@ pub fn authorize_result(
         }
         return Ok(from.to_string());
     }
+    let note = if status == ResultStatus::Cancelled {
+        agent_bus::identity::role_sender_note(peers, &ask.from_agent, from)
+    } else {
+        ""
+    };
     Err(match to {
         Some(to) => format!(
-            "from_peer {from} is not the peer this handoff was addressed to ({to}); only that peer may answer it, and the delegator ({}) may only cancel it. from_peer is self-asserted on this bus, so this guards against mistakes, not impersonation",
+            "from_peer {from} is not the peer this handoff was addressed to ({to}); only that peer may answer it, and the delegator ({}) may only cancel it. from_peer is self-asserted on this bus, so this guards against mistakes, not impersonation{note}",
             ask.from_agent
         ),
         None => format!(
-            "this handoff names no addressee, so only its delegator ({}) may close it, and only as cancelled",
+            "this handoff names no addressee, so only its delegator ({}) may close it, and only as cancelled{note}",
             ask.from_agent
         ),
     })

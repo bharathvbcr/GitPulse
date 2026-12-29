@@ -294,8 +294,14 @@ pub(super) fn peer_named<'a>(peers: &'a [PeerRecord], name: &str) -> Option<&'a 
     })
 }
 
-/// [`peer_named`] for the names that are a peer's own. A row names its sender by one of these and
-/// never by a role, so a sender nobody has registered is not whoever holds that word as a role.
+/// [`peer_named`] for the names that are a peer's own: how the sender on a row is looked up.
+///
+/// A row usually has its sender's peer id. It has a bare word when nobody was registered under it,
+/// when the caller could not be tied to the peer in that role, and when an older build stored the
+/// role an agent called itself. Neither the row nor the peer's record says which: no session is on
+/// the row and no time on the role. So the word is nobody's but a peer's that has it as its own
+/// name, and an agent that wrote under its role is not told apart from one that took that role
+/// later ([`role_sender_note`]).
 pub(super) fn peer_of_its_own_name<'a>(
     peers: &'a [PeerRecord],
     name: &str,
@@ -352,7 +358,8 @@ pub(super) fn answers_for_role(peers: &[PeerRecord], p: &PeerRecord, stored: &st
 }
 
 /// Whether `actor` is who `stored` names as the sender of a message or a handoff. As
-/// [`acts_for`], but a role is no sender: whoever holds the word is not the agent that sent it.
+/// [`acts_for`], but holding the word as a role does not show who sent it: see
+/// [`peer_of_its_own_name`].
 pub(crate) fn is_sender(peers: &[PeerRecord], stored: &str, actor: &str) -> bool {
     let (stored, actor) = (stored.trim(), actor.trim());
     if stored == actor
@@ -365,6 +372,18 @@ pub(crate) fn is_sender(peers: &[PeerRecord], stored: &str, actor: &str) -> bool
         stored,
         &super::expand_peer_aliases(&[actor.to_string()], peers),
     )
+}
+
+/// What the refusal of `actor` ends with when the sender `stored` is its role: it may be the one
+/// that sent the row, so it is told why that is not enough and who can still take the row back.
+/// Empty for anyone else.
+pub(crate) fn role_sender_note(peers: &[PeerRecord], stored: &str, actor: &str) -> &'static str {
+    let in_role = peer_of_its_own_name(peers, actor)
+        .is_some_and(|p| answers_for_role(peers, p, stored.trim()));
+    if !in_role || is_sender(peers, stored, actor) {
+        return "";
+    }
+    "; that name is your role, which another agent may have had too, so it does not show that you sent this. If you sent it before Waylode was updated, ask the person to take it back in the agent inbox"
 }
 
 /// `raw` as a callsign, or `None` when it cannot be one.

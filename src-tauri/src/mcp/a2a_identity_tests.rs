@@ -239,6 +239,50 @@ fn an_answer_is_addressed_to_the_agent_that_asked_and_reaches_it() {
         .is_some_and(|n| n.contains("no open ask")));
 }
 
+/// This build keeps the peer id of an agent that asks as its role, so it can take the ask back.
+/// A row an older build left has the role alone, which any agent may take as its own.
+#[test]
+fn an_ask_made_as_a_role_is_withdrawn_unless_only_the_role_is_on_it() {
+    let (_dir, repo) = trusted_git_repo();
+    let lead = Agent::join(
+        &repo,
+        "1d000004-0000-4000-8000-000000000003",
+        json!({"role": "lead"}),
+    );
+    let withdraw = |name: &str| {
+        lead.try_call(
+            "waylode_inbox_withdraw",
+            json!({"repo_path": repo, "from_agent": name, "thread_key": "t", "reason": "found it"}),
+        )
+    };
+    for name in ["lead", lead.peer_id.as_str()] {
+        let asked = lead.call(
+            "waylode_inbox_post",
+            json!({"repo_path": repo, "from_agent": "lead", "thread_key": "t", "body": "Where?"}),
+        );
+        assert_eq!(asked["message"]["from_agent"], lead.peer_id.as_str());
+        assert!(withdraw(name).is_ok(), "its own ask");
+    }
+
+    use crate::engine::agent_bus::{post_thread_message, MessageOrigin};
+    post_thread_message(
+        &repo,
+        MessageOrigin::Agent,
+        "lead",
+        None,
+        Some("t"),
+        "ask",
+        "Where?",
+        None,
+    )
+    .expect("a row as an older build wrote it");
+    for name in ["lead", lead.peer_id.as_str()] {
+        let refused = withdraw(name).expect_err("not known to be its own");
+        assert!(refused.starts_with("ask_not_yours:"));
+        assert!(refused.contains("ask the person to take it back"));
+    }
+}
+
 #[test]
 fn only_the_asker_withdraws_an_ask_and_an_unread_copy_goes_with_it() {
     let (_dir, repo) = trusted_git_repo();

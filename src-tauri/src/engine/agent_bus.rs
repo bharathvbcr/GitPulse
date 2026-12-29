@@ -53,7 +53,7 @@ pub use asks::{answer_open_ask, withdraw_open_ask, AskAnswer, AskWithdrawal};
 use identity::{
     acts_for, answers_to_callsign, answers_to_id, callsign_from, derived_callsign, fill_callsigns,
     first_free, fitted_peer_id, identity_token, is_sender, job_id_from, name_clash, names_on_rows,
-    reserved_selector, HeldAs, NameUse, MAX_FORMER_IDS, MAX_ROLE_LEN,
+    reserved_selector, role_sender_note, HeldAs, NameUse, MAX_FORMER_IDS, MAX_ROLE_LEN,
 };
 pub use identity::{
     is_group_selector, job_id_for_task, live_peers_except, resolve_peer_class, selector_class_of,
@@ -8627,8 +8627,9 @@ fn authorize_handoff_actor(
         next.as_str(),
         if next == HandoffStatus::Cancelled {
             format!(
-                ", and only the offerer ({}) may cancel it",
-                handoff.from_peer
+                ", and only the offerer ({}) may cancel it{}",
+                handoff.from_peer,
+                role_sender_note(peers, &handoff.from_peer, actor)
             )
         } else {
             String::new()

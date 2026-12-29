@@ -1475,8 +1475,8 @@ fn a_person_may_withdraw_any_ask_and_an_answered_one_cannot_be_withdrawn() {
     assert_eq!(before, after, "a refusal stores nothing");
 }
 
-/// A stored sender is a peer or a name nobody registered, and never a role. So whoever holds that
-/// word as a role is another agent: it gets no answer meant for the asker, and takes nothing back.
+/// Holding the word on a row as a role does not make an agent its sender: that may be a name nobody
+/// has registered. Such an agent gets no answer meant for the asker, and takes nothing back.
 #[test]
 fn whoever_holds_an_askers_name_as_a_role_is_not_the_asker() {
     let bus = Bus::new();
@@ -1519,6 +1519,80 @@ fn whoever_holds_an_askers_name_as_a_role_is_not_the_asker() {
     let cancel = |by: &str| authorize_result(&asked, &peers, by, ResultStatus::Cancelled);
     assert!(cancel("claude:holder").is_err());
     assert!(cancel("old-asker").is_ok());
+}
+
+/// Rows of an older build name their sender by the role it gave, and nothing on them says whose it
+/// was. Its holder is told so and who can still take them back; under a name of its own it can.
+#[test]
+fn what_an_agent_wrote_under_its_role_is_taken_back_by_a_person() {
+    let bus = Bus::new();
+    let lead = PeerUpsert {
+        role: Some("lead".into()),
+        ..named("claude:one")
+    };
+    register(&bus, lead).unwrap();
+    let withdraw = |origin, by: &str| {
+        withdraw_open_ask(
+            bus.repo(),
+            origin,
+            by,
+            "t",
+            "not needed",
+            MessageLabels::default(),
+        )
+    };
+    let says_why = |refused: &str| {
+        refused.contains("does not show that you sent this")
+            && refused.contains("ask the person to take it back")
+    };
+    let asked = ask_on(&bus, "lead", "t");
+    let refused = withdraw(MessageOrigin::Agent, "claude:one").unwrap_err();
+    assert!(refused.message().starts_with("ask_not_yours:"));
+    assert!(says_why(refused.message()));
+    // Whoever does not hold the role is not told that it might be its own.
+    let other = withdraw(MessageOrigin::Agent, "claude:two").unwrap_err();
+    assert!(other.message().starts_with("ask_not_yours:"));
+    assert!(!says_why(other.message()));
+    withdraw(MessageOrigin::Person, "user").expect("a person may");
+    // A caller that cannot be tied to a peer asks and withdraws under the word it gave.
+    ask_on(&bus, "lead", "t");
+    withdraw(MessageOrigin::Agent, "lead").expect("the same name");
+    ask_on(&bus, "claude:one", "t");
+    withdraw(MessageOrigin::Agent, "claude:one").expect("its own name");
+
+    // The same for an offer: its result, and its record.
+    use crate::engine::handoff::{authorize_result, ResultStatus};
+    let peers = list_stored_peers(bus.repo()).unwrap();
+    let result = |status| authorize_result(&asked, &peers, "claude:one", status).unwrap_err();
+    assert!(says_why(&result(ResultStatus::Cancelled)));
+    assert!(!says_why(&result(ResultStatus::Done)));
+    create_work_handoff(
+        bus.repo(),
+        MessageOrigin::Agent,
+        WorkHandoffOffer {
+            handoff_id: Some("h-1".into()),
+            title: "title".into(),
+            summary: "summary".into(),
+            from_peer: "lead".into(),
+            to_peer: "claude:b".into(),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let cancel = |origin, by: &str| {
+        transition_work_handoff(
+            bus.repo(),
+            origin,
+            by,
+            "h-1",
+            HandoffStatus::Cancelled,
+            None,
+            None,
+        )
+    };
+    let refused = cancel(MessageOrigin::Agent, "claude:one").unwrap_err();
+    assert!(says_why(refused.message()));
+    cancel(MessageOrigin::Person, "developer").expect("a person may");
 }
 
 /// An ask may be answered to the role its asker holds: that closes it.
