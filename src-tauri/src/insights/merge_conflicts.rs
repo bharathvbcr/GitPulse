@@ -23,6 +23,7 @@ use crate::engine::object_quarantine::{
 };
 use crate::engine::validate_repo_git_safe;
 use crate::engine::worktree::{self, WorktreeInfo};
+use crate::insights::remote_lanes::{self, Lane, RemoteBranch, RemoteBranches};
 use crate::lru_map::LruMap;
 use serde::Serialize;
 use std::collections::{HashMap, HashSet};
@@ -163,6 +164,11 @@ pub struct MergeConflicts {
     /// of them. So a pair that is not here merges cleanly only if `truncated` is
     /// false.
     pub items: Vec<PairVerdict>,
+    /// The branches other clones pushed that were compared as lanes, how many
+    /// were left out, and the age of the fetch they stand on. Absent when the
+    /// caller chose the lanes itself.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub remote_branches: Option<RemoteBranches>,
 }
 
 impl MergeConflicts {
@@ -181,6 +187,7 @@ impl MergeConflicts {
             unknown: 0,
             truncated: false,
             items: Vec::new(),
+            remote_branches: None,
         }
     }
 }
@@ -211,8 +218,29 @@ pub(crate) fn merge_conflicts_within(
         Err(error) => return MergeConflicts::failed(error.into_message()),
     };
     listing.extend(discover_pr_ref_lanes(&repo));
+    // After every checkout and pull request, and only as many as leave those
+    // their pairs: a pushed branch must not be why two checkouts here go
+    // unanswered.
+    let room = remote_lane_room(
+        listing.len(),
+        crate::tool_config::fleet_limits().max_merge_worktrees,
+        max_pairs,
+    );
+    let lanes: Vec<Lane<'_>> = listing.iter().map(Lane::from).collect();
+    let remote = remote_lanes::remote_branches(&repo, &lanes, room);
+    listing.extend(remote.items.iter().map(RemoteBranch::as_lane));
     let refs: Vec<&WorktreeInfo> = listing.iter().collect();
-    merge_conflicts_from_lanes(&repo, &refs, None, max_pairs, budget)
+    let mut read = merge_conflicts_from_lanes(&repo, &refs, None, max_pairs, budget);
+    read.remote_branches = Some(remote);
+    read
+}
+
+/// How many more lanes fit beside `lanes` without passing the lane cap or
+/// making more than `max_pairs` pairs.
+fn remote_lane_room(lanes: usize, max_lanes: usize, max_pairs: usize) -> usize {
+    (lanes + 1..=max_lanes)
+        .take_while(|n| n * (n - 1) / 2 <= max_pairs)
+        .count()
 }
 
 /// Discovers locally fetched PR refs (`refs/waylode/pr/*/head` and

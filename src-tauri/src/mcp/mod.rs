@@ -49,6 +49,7 @@ mod adversarial_probe_tests;
 mod adversarial_tests;
 mod budget;
 pub mod complete;
+mod coordination;
 pub mod devmap_parity;
 #[cfg(test)]
 mod git_argv_injection_tests;
@@ -3736,12 +3737,46 @@ pub(crate) fn maybe_trigger_claim_collision_push(repo_path: &str) {
     }
 }
 
+/// The branches other clones pushed, as `waylode_insights` and
+/// `waylode_merge_conflicts` report them.
+fn remote_branches_output() -> Value {
+    ok_error_output(
+        json!({
+            "deferred": deferred_property(),
+            "retry_after_ms": retry_after_property(),
+            "total": { "type": "integer", "minimum": 0 },
+            "left_out_old": { "type": "integer", "minimum": 0 },
+            "left_out_cap": { "type": "integer", "minimum": 0 },
+            "last_fetch_age_ms": { "type": ["integer", "null"], "minimum": 0 },
+            "items": {
+                "type": "array",
+                "items": {
+                    "type": "object",
+                    "properties": {
+                        "ref_name": { "type": "string" },
+                        "head": { "type": "string" },
+                        "tip_age_ms": { "type": "integer", "minimum": 0 }
+                    },
+                    "required": ["ref_name", "head", "tip_age_ms"]
+                }
+            }
+        }),
+        &[
+            "total",
+            "left_out_old",
+            "left_out_cap",
+            "last_fetch_age_ms",
+            "items",
+        ],
+    )
+}
+
 fn build_tools() -> Vec<Value> {
     let mut tools = vec![
         tool(
             "waylode_insights",
             "Repository insights",
-            "One-shot snapshot of worktrees, agent sessions (agents.live: running Claude Code and Codex sessions per worktree path, found by executable in the process table; a kind that could not be observed is reported unknown, never zero), uncommitted changes, overlapping dirty files, ledger, and code-graph availability. Facets fail independently so a missed scan never looks clean. When the GitPulse app is running its worktrees, changes, collisions and agent counts may come from the app's shared reads instead of a scan made at call time; such a document carries served_by {source: \"app\", age_ms}. age_ms is the age, when the answer was assembled, of the oldest read it stands on: the worktree listing, the status of this checkout (changes) and the status of each worktree. It is at most about 4 seconds (an older answer is not used). A collision reported absent may therefore have begun up to age_ms ago, and so may dirty files in a worktree shared by two sessions that was clean when last read; a collision between worktrees, and a shared worktree that was dirty, were read again for this call. No served_by means this call scanned for itself, and app_unserved then says why the app's answer was not used. stages_ms gives the milliseconds each stage took (app_ask, observe, listing, main_status, worktree_status, derive, ledger, codeintel); a stage that did not run in this process is absent.",
+            "One-shot snapshot of worktrees, agent sessions (agents.live: running Claude Code and Codex sessions per worktree path, found by executable in the process table; a kind that could not be observed is reported unknown, never zero), uncommitted changes, overlapping dirty files, ledger, and code-graph availability. Facets fail independently so a missed scan never looks clean. When the GitPulse app is running its worktrees, changes, collisions and agent counts may come from the app's shared reads instead of a scan made at call time; such a document carries served_by {source: \"app\", age_ms}. age_ms is the age, when the answer was assembled, of the oldest read it stands on: the worktree listing, the status of this checkout (changes) and the status of each worktree. It is at most about 4 seconds (an older answer is not used). A collision reported absent may therefore have begun up to age_ms ago, and so may dirty files in a worktree shared by two sessions that was clean when last read; a collision between worktrees, and a shared worktree that was dirty, were read again for this call. No served_by means this call scanned for itself, and app_unserved then says why the app's answer was not used. stages_ms gives the milliseconds each stage took (app_ask, observe, listing, main_status, worktree_status, derive, ledger, codeintel, coordination); a stage that did not run in this process is absent. coordination says who else is at work here, read by this process from the agent bus of this clone: peers (live and unknown ones, with how many are hidden), jobs, open_handoffs, unread (messages the calling agent has not read; null with unread_note when the caller is not a registered peer) and remote_peers (agents of other hosts, only as the last imported packet described them, with age_ms: never proof that one still runs). It has its own ok and error, and a part that could not be read is null, never empty; needs_approval says that the mail, handoffs and remote peers of a repository nobody approved were not read. remote_branches lists the unmerged branches other clones pushed, as last fetched (last_fetch_age_ms, null when no fetch is on record).",
             RepoArgs::properties(),
             &RepoArgs::required(),
             json!({
@@ -3754,6 +3789,20 @@ fn build_tools() -> Vec<Value> {
                     "collisions": collision_risk_output(),
                     "ledger": ledger_facet_output(),
                     "codeintel": { "type": "object" },
+                    "coordination": ok_error_output(
+                        json!({
+                            "peers": { "type": ["object", "null"] },
+                            "jobs": { "type": ["array", "null"] },
+                            "open_handoffs": { "type": ["object", "null"] },
+                            "unread": { "type": ["object", "null"] },
+                            "unread_note": { "type": "string" },
+                            "remote_peers": { "type": ["object", "null"] },
+                            "needs_approval": { "type": "string" },
+                            "scan_error": { "type": "string" }
+                        }),
+                        &["peers", "jobs", "open_handoffs", "unread", "remote_peers"],
+                    ),
+                    "remote_branches": remote_branches_output(),
                     "served_by": {
                         "type": "object",
                         "properties": {
@@ -3768,7 +3817,7 @@ fn build_tools() -> Vec<Value> {
                         "additionalProperties": { "type": "integer", "minimum": 0 }
                     }
                 },
-                "required": ["repo_path", "worktrees", "agents", "changes", "collisions", "ledger", "codeintel"]
+                "required": ["repo_path", "worktrees", "agents", "changes", "collisions", "ledger", "codeintel", "coordination", "remote_branches"]
             }),
         ),
         tool(
@@ -3861,13 +3910,17 @@ fn build_tools() -> Vec<Value> {
         tool(
             "waylode_active_changes",
             "Active changes",
-            "Working-tree file list for a worktree (path, staged, conflicted, churn), capped. A failed read is reported rather than an empty list.",
+            "Working-tree file list for a worktree (path, staged, conflicted, churn), capped, with the commit and branch it is measured against (head_oid, branch) and when the read began (captured_at_ms). The commit and the list are one moment: a HEAD that moved during the read is read again. head_oid is null, with head_note, before the first commit or when HEAD could not be read or never held still; branch alone is null on a detached HEAD. A failed read is reported rather than an empty list.",
             ActiveChangesArgs::properties(),
             &ActiveChangesArgs::required(),
             ok_error_output(
                 json!({
                     "repo_path": { "type": "string" },
                     "worktree_path": { "type": "string" },
+                    "head_oid": { "type": ["string", "null"] },
+                    "branch": { "type": ["string", "null"] },
+                    "head_note": { "type": "string" },
+                    "captured_at_ms": { "type": "integer", "minimum": 0 },
                     "files": { "type": "array" },
                     "total": { "type": "integer" },
                     "shown": { "type": "integer" },
@@ -3875,7 +3928,7 @@ fn build_tools() -> Vec<Value> {
                     "deferred": deferred_property(),
                     "retry_after_ms": retry_after_property()
                 }),
-                &["repo_path", "files", "total", "shown", "truncated"],
+                &["repo_path", "head_oid", "branch", "captured_at_ms", "files", "total", "shown", "truncated"],
             ),
         ),
         tool(
@@ -3889,7 +3942,7 @@ fn build_tools() -> Vec<Value> {
         tool(
             "waylode_merge_conflicts",
             "Merge conflicts between worktrees",
-            "Would the checkouts' committed work merge? For each pair of worktrees whose HEAD commits differ (detached ones included), an inverted index over `git diff-tree` relative to a verified common base filters provably path-disjoint pairs (counted in `disjoint_skipped`), and every other pair gets the verdict `git merge-tree` gives: files both sides changed are merged by git once however many pairs share them, and a pair that takes more than that is merged whole. The answer survives a commit where `waylode_collision_risk` (uncommitted files only) does not. `items` lists the pairs that do not merge cleanly, and `clean` only counts the ones that do: a pair that is not listed merges cleanly, shares no changed path, or is on the same commit, provided `truncated` is false and the list was not cut to fit the reply. Each listed pair's `verdict.state` is `conflict` with `paths` (the first 200 of `paths_total`; a path is UTF-8 text as it is, a byte that is not UTF-8 is a three-digit octal escape such as `\\377`, and a backslash is doubled, so two different paths are never the same string), or `unknown` with a `reason` (a git failure, unrelated histories, a deadline, a git older than 2.38, a partial clone): an unknown pair is never clean. At most 8128 candidate pairs, every pair of 128 checkouts, are answered: above that `ok` is false, `truncated` is true, `pairs_total` is how many distinct-HEAD pairs there were, `disjoint_skipped` is how many were proven path-disjoint, and `pairs_checked` is how many were looked at, so the counts are a floor. `not_tried` is how many of the `unknown` pairs the time ran out for before a merge began; what was worked out is kept in memory, so asking again goes on from there. Fetched pull requests are included, newest first, except those the default branch already contains. `ok` is true only when every checked pair was `clean` or `conflict`: any `unknown` pair makes it false, with `error` naming how many (and `deferred` with `retry_after_ms` when each was the spawn gate deferring under load). Worktrees on the very same commit need no merge and are counted in `same_head_pairs`. Read-only: the merge writes its trees and blobs to a scratch object directory that is deleted afterwards (the repository reads through it as an alternate), so no ref, index, working-tree file or repository object is written.",
+            "Would the checkouts' committed work merge? For each pair of worktrees whose HEAD commits differ (detached ones included), an inverted index over `git diff-tree` relative to a verified common base filters provably path-disjoint pairs (counted in `disjoint_skipped`), and every other pair gets the verdict `git merge-tree` gives: files both sides changed are merged by git once however many pairs share them, and a pair that takes more than that is merged whole. The answer survives a commit where `waylode_collision_risk` (uncommitted files only) does not. `items` lists the pairs that do not merge cleanly, and `clean` only counts the ones that do: a pair that is not listed merges cleanly, shares no changed path, or is on the same commit, provided `truncated` is false and the list was not cut to fit the reply. Each listed pair's `verdict.state` is `conflict` with `paths` (the first 200 of `paths_total`; a path is UTF-8 text as it is, a byte that is not UTF-8 is a three-digit octal escape such as `\\377`, and a backslash is doubled, so two different paths are never the same string), or `unknown` with a `reason` (a git failure, unrelated histories, a deadline, a git older than 2.38, a partial clone): an unknown pair is never clean. At most 8128 candidate pairs, every pair of 128 checkouts, are answered: above that `ok` is false, `truncated` is true, `pairs_total` is how many distinct-HEAD pairs there were, `disjoint_skipped` is how many were proven path-disjoint, and `pairs_checked` is how many were looked at, so the counts are a floor. `not_tried` is how many of the `unknown` pairs the time ran out for before a merge began; what was worked out is kept in memory, so asking again goes on from there. Fetched pull requests are included, newest first, except those the default branch already contains. So are the branches other clones pushed (`refs/remotes/...`, newest first, at most 32, no commit older than thirty days), as this clone last fetched them: `remote_branches` lists them, says how many were left out and why, and gives `last_fetch_age_ms` (null when no fetch is on record); this call never fetches. A remote branch is left out without being counted when a lane already stands for it: the default branch and what it contains, the upstream of a branch checked out here, and a commit a checkout or pull request already has. `ok` is true only when every checked pair was `clean` or `conflict`: any `unknown` pair makes it false, with `error` naming how many (and `deferred` with `retry_after_ms` when each was the spawn gate deferring under load). Worktrees on the very same commit need no merge and are counted in `same_head_pairs`. Read-only: the merge writes its trees and blobs to a scratch object directory that is deleted afterwards (the repository reads through it as an alternate), so no ref, index, working-tree file or repository object is written.",
             RepoArgs::properties(),
             &RepoArgs::required(),
             ok_error_output(
@@ -3904,6 +3957,7 @@ fn build_tools() -> Vec<Value> {
                     "conflict": { "type": "integer" },
                     "unknown": { "type": "integer" },
                     "truncated": { "type": "boolean" },
+                    "remote_branches": remote_branches_output(),
                     "items": {
                         "type": "array",
                         "items": {

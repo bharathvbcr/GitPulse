@@ -8776,6 +8776,7 @@ mod tests {
             deadline_expired: false,
             duration_ms: 12,
             stages_ms: Default::default(),
+            observation: None,
         }
     }
 

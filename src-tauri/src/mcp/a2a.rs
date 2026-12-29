@@ -1136,11 +1136,83 @@ pub(crate) fn retain_default_visible_peers(
     hidden
 }
 
+/// How completely a peer listing was made, as the fields of an answer that carries it. The one
+/// owner for `waylode_agent_peers` and the `peers` resource: a list without them reads as "these
+/// are all the peers" when it is "these are the ones that could be seen".
+///
+/// A listing that could not ask git for the worktrees is a best effort, so it is not `ok`: a
+/// peer in a worktree the fallback could not see is missing, not absent. A scan that could not
+/// observe a kind leaves `ok` alone (it would be false on every platform where a kind cannot be
+/// scanned) and is reported per peer as `liveness: "unknown"`, never `"exited"`. It is named in
+/// `scan_error`, not `error`: a non-empty `error` marks the whole answer incomplete.
+pub(super) fn peer_completeness(listing: &agent_bus::PeerListing) -> Value {
+    let error = listing.worktrees_error.as_ref().map(|e| {
+        format!(
+            "the worktree listing failed ({e}); worktrees came from {}",
+            listing.worktrees_source
+        )
+    });
+    json!({
+        "ok": listing.worktrees_ok,
+        "worktrees_ok": listing.worktrees_ok,
+        "worktrees_source": listing.worktrees_source,
+        "scan_ok": listing.scan_ok,
+        "scan_error": listing.scan_error,
+        "error": error,
+    })
+}
+
+/// The `peers` resource: every record, with [`peer_completeness`].
+pub(super) fn peers_document(repo_path: &str) -> Result<Value, CommandError> {
+    let listing = agent_bus::list_reconciled_peers_reporting(repo_path)?;
+    let mut document = peer_completeness(&listing);
+    document["repo_path"] = json!(repo_path);
+    document["total"] = json!(listing.peers.len());
+    document["peers"] = json!(listing.peers);
+    Ok(document)
+}
+
+/// The registered peer whose mail the calling agent reads, and how that is known: its agent
+/// process is the one the peer is registered under, else its environment names the peer's
+/// session, which is a claim. It decides whose unread count is shown, never what may be done.
+pub(super) fn caller_among(reconciled: &[ReconciledPeer]) -> Option<(&PeerRecord, &'static str)> {
+    let caller = resolve_caller_identity();
+    let by_process = reconciled
+        .iter()
+        .find(|p| p.liveness == "live" && caller_is_peer_process(&caller, p));
+    if let Some(peer) = by_process {
+        return Some((&peer.record, "process"));
+    }
+    let claimed = caller.env_session_id.as_deref()?;
+    reconciled
+        .iter()
+        .find(|p| p.record.provider_session_id.as_deref() == Some(claimed))
+        .map(|p| (&p.record, "session_id"))
+}
+
+/// Messages on the bus `reader` has not read, by the names its inbox answers to. A role counts
+/// as an address but not as the reader itself: another holder's read is not this one's.
+pub(super) fn unread_on_the_bus(
+    repo_path: &str,
+    reader: &PeerRecord,
+) -> Result<usize, CommandError> {
+    let mut own = vec![reader.peer_id.clone()];
+    own.extend(reader.former_ids.iter().cloned());
+    own.extend(reader.provider_session_id.clone());
+    own.extend(reader.callsign.clone());
+    own.extend(reader.terminal_session_id.clone());
+    own.extend(reader.run_id.clone());
+    let addressed: Vec<String> = own.iter().cloned().chain(reader.role.clone()).collect();
+    agent_bus::read_messages_addressed_to(repo_path, &addressed, &own, 0, None, true, true)
+        .map(|page| page.messages.len())
+}
+
 pub(crate) fn handle_agent_peers(a: super::AgentPeersArgs) -> Result<Value, String> {
     crate::repository_trust::require(Path::new(&a.repo_path))
         .map_err(CommandError::into_message)?;
     let listing = agent_bus::list_reconciled_peers_reporting(&a.repo_path)
         .map_err(CommandError::into_message)?;
+    let mut answer = peer_completeness(&listing);
     let mut peers = listing.peers;
     // Counted before any filter, so an empty answer can say what the filters hid.
     let known = peers.clone();
@@ -1242,37 +1314,16 @@ pub(crate) fn handle_agent_peers(a: super::AgentPeersArgs) -> Result<Value, Stri
             }
         }
     }
-    // A listing that could not ask git for the worktrees is a best effort, so it is not `ok`: a
-    // peer in a worktree the fallback could not see is missing, not absent. A scan that could not
-    // observe a kind leaves `ok` alone (it would be false on every platform where a kind cannot be
-    // scanned) and is reported per peer as `liveness: "unknown"`, never `"exited"`. It is named in
-    // `scan_error`, not `error`: a non-empty `error` marks the whole answer incomplete.
-    let error = listing
-        .worktrees_error
-        .as_ref()
-        .map(|e| {
-            format!(
-                "the worktree listing failed ({e}); worktrees came from {}",
-                listing.worktrees_source
-            )
-        })
-        .or_else(|| {
-            split_unknown
-                .as_ref()
-                .map(|why| format!("split_unknown: {why}"))
-        });
-    let mut answer = json!({
-        "ok": listing.worktrees_ok && split_unknown.is_none(),
-        "repo_path": a.repo_path,
-        "total": peers.len(),
-        "peers": peers,
-        "worktrees_ok": listing.worktrees_ok,
-        "worktrees_source": listing.worktrees_source,
-        "scan_ok": listing.scan_ok,
-        "scan_error": listing.scan_error,
-        "error": error,
-        "discovery": discovery,
-    });
+    if let Some(why) = &split_unknown {
+        answer["ok"] = json!(false);
+        if answer["error"].is_null() {
+            answer["error"] = json!(format!("split_unknown: {why}"));
+        }
+    }
+    answer["repo_path"] = json!(a.repo_path);
+    answer["total"] = json!(peers.len());
+    answer["peers"] = json!(peers);
+    answer["discovery"] = discovery;
     // Apart from `peers`, and never counted with them: nothing here can see whether an agent of
     // another host still runs, and work that needs this machine cannot go to one. A split is a
     // window of this machine, so nobody elsewhere is in it.

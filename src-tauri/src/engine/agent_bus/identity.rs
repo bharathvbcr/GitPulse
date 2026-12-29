@@ -486,16 +486,16 @@ pub fn is_group_selector(target: &str) -> bool {
     target.trim().eq_ignore_ascii_case("all") || selector_class_of(target).is_some()
 }
 
-/// Whether a peer is on `job`: the job it named, else the task it named, as a job id.
+/// The job a peer is on: the one it named, else the task it named, as a job id.
+pub(crate) fn job_of(p: &PeerRecord) -> Option<String> {
+    p.job_id
+        .clone()
+        .or_else(|| p.current_task_id.as_deref().and_then(job_id_for_task))
+}
+
+/// Whether a peer is on `job` (see [`job_of`]).
 pub(crate) fn is_on_job(p: &PeerRecord, job: &str) -> bool {
-    match p.job_id.as_deref() {
-        Some(id) => id == job,
-        None => p
-            .current_task_id
-            .as_deref()
-            .and_then(job_id_for_task)
-            .is_some_and(|id| id == job),
-    }
+    job_of(p).is_some_and(|id| id == job)
 }
 
 /// The peer a sender's name stands for: the holder of that exact id or callsign, else the only

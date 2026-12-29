@@ -16,8 +16,8 @@
  *   (c) a shared field whose normalized wire type or backend-required
  *       presence no longer agrees.
  *
- * SCOPE: see CONTRACTS below for exactly what is checked — 236 contracts over
- * 646 structs, spanning both wire surfaces: command returns and event payloads.
+ * SCOPE: see CONTRACTS below for exactly what is checked — 237 contracts over
+ * 648 structs, spanning both wire surfaces: command returns and event payloads.
  * Enums are still skipped here and covered separately, by
  * scripts/enum-variant-contract.test.ts. That is most, not all, of the named types crossing the IPC
  * boundary: the ones still missing declare their TypeScript interface inside a
@@ -241,6 +241,7 @@ export const CONTRACTS = Object.freeze([
   // clean, complete answer. `MergeCandidate` (the `verdict` of each pair) is an
   // enum, covered by scripts/enum-variant-contract.test.ts.
   { label: "merge-conflicts", rustPath: rust("insights", "merge_conflicts.rs"), tsPath: ts("insights", "types.ts"), structs: ["MergeConflicts", "PairVerdict"] },
+  { label: "remote-lanes", rustPath: rust("insights", "remote_lanes.rs"), tsPath: ts("insights", "types.ts"), structs: ["RemoteBranches", "RemoteBranch"] },
   // The Fleet grid's two wire surfaces. The metrics row is the one that must
   // not drift: every field is nullable ON PURPOSE — a null value with a null
   // timestamp is "never scanned", and a field that silently became

@@ -37,10 +37,10 @@ A box is ticked only when the change and its test are on the branch. Finding ids
 
 ## Phase 5: Insights and DevMap for changes
 - [ ] [T-40] A change brief on messages: head, branch, files, impact, freshness (MCP-2)
-- [ ] [T-41] `waylode_active_changes` carries head, branch and capture time (MCP-10)
-- [ ] [T-42] A coordination section in `waylode_insights` (MCP-7)
-- [ ] [T-43] The peers resource keeps its completeness flags (MCP-8)
-- [ ] [T-44] Pushed branches of other hosts appear in `waylode_merge_conflicts` as last fetched (CLOUD-7)
+- [x] [T-41] `waylode_active_changes` carries head, branch and capture time (MCP-10)
+- [x] [T-42] A coordination section in `waylode_insights` (MCP-7)
+- [x] [T-43] The peers resource keeps its completeness flags (MCP-8)
+- [x] [T-44] Pushed branches of other hosts appear in `waylode_merge_conflicts` as last fetched (CLOUD-7)
 - [x] [T-45] A handoff says when its base exists only here, and an unknown commit names the fetch (MCP-3)
 
 ## Phase 6: Cloud, guards and documents

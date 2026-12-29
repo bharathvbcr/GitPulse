@@ -6451,6 +6451,24 @@ pub fn list_reconciled_peers_reporting(repo_path: &str) -> Result<PeerListing, C
     )
 }
 
+/// [`list_reconciled_peers_reporting`] over a process scan and a worktree listing the caller
+/// already made for something else, so that answering both costs one of each.
+pub(crate) fn list_reconciled_peers_beside(
+    repo_path: &str,
+    observation: &crate::insights::live_sessions::Observation,
+    list_worktrees: &dyn Fn(&str) -> Result<Vec<WorktreeInfo>, CommandError>,
+) -> Result<PeerListing, CommandError> {
+    list_reconciled_peers_with_tree(
+        repo_path,
+        &crate::workbench::conversation::antigravity_homes(),
+        observation,
+        &crate::workbench::process_birth::running_since,
+        &crate::workbench::conversation::has_saved_transcript,
+        &procscan_parent_of,
+        list_worktrees,
+    )
+}
+
 /// The reconciliation with stand-in probes and a fresh scan, for tests.
 #[cfg(test)]
 pub(crate) fn list_reconciled_peers_with(

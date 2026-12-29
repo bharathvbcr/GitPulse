@@ -123,7 +123,13 @@ fn adv_every_surface_validates_against_its_declared_output_schema() {
 #[test]
 fn adv_a_served_insights_document_meets_the_schema_that_declares_served_by() {
     let (_dir, repo) = trusted_repo();
-    let document = resources::served_document(&crate::insights::snapshot(&repo), 1234);
+    // As the tool answers: the served part, with this process's own read of the agent bus.
+    let snapshot = crate::insights::snapshot(&repo);
+    let document = super::coordination::beside(
+        resources::served_document(&snapshot, 1234),
+        &snapshot,
+        std::time::Instant::now(),
+    );
     let schema = schema_of("waylode_insights");
     assert_eq!(
         schema["properties"]["served_by"]["properties"]["source"]["enum"],

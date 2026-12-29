@@ -10,14 +10,14 @@ use super::handle_tool_call;
 use serde_json::{json, Value};
 
 /// A registered agent with a process of its own, which proves it is the caller.
-struct Agent {
+pub(super) struct Agent {
     process: StandInProcess,
     sid: String,
-    peer_id: String,
+    pub(super) peer_id: String,
 }
 
 impl Agent {
-    fn join(repo: &str, sid: &str, extra: Value) -> Self {
+    pub(super) fn join(repo: &str, sid: &str, extra: Value) -> Self {
         let process = StandInProcess::spawn();
         let mut args = json!({
             "repo_path": repo, "provider": "claude", "surface": "terminal",
@@ -42,7 +42,7 @@ impl Agent {
         handle_tool_call(tool, &args)
     }
 
-    fn call(&self, tool: &str, args: Value) -> Value {
+    pub(super) fn call(&self, tool: &str, args: Value) -> Value {
         self.try_call(tool, args)
             .unwrap_or_else(|e| panic!("{tool}: {e}"))
     }
