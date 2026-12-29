@@ -360,7 +360,7 @@
       case "cmd_mavi_list_remote_files":
         return { files: ["src/main.rs", "README.md"], truncated: false };
       case "cmd_mavi_read_remote_file":
-        return { content: "// remote preview\n", truncated: false, bytes: 18 };
+        return { content: "// remote preview\n", truncated: false, binary: false, bytes: 18 };
       case "cmd_mavi_file_diff":
         calls.diffs.push(args.path); show();
         return { patch: SNAPSHOT_PATCH, truncated: false };

@@ -6,12 +6,14 @@ import { describe, expect, it, vi } from "vitest";
 import { compile } from "svelte/compiler";
 import { render } from "svelte/server";
 import MaviChanges from "./MaviChanges.svelte";
+import MaviRemoteFilePreview from "./MaviRemoteFilePreview.svelte";
 import { emptyThread, applyLine } from "../../mavi/reduce";
 
 const newThreadSource = readFileSync(new URL("./MaviNewThread.svelte", import.meta.url), "utf8");
 const composerSource = readFileSync(new URL("./MaviComposer.svelte", import.meta.url), "utf8");
 const changesSource = readFileSync(new URL("./MaviChanges.svelte", import.meta.url), "utf8");
 const paneSource = readFileSync(new URL("./MaviPane.svelte", import.meta.url), "utf8");
+const previewSource = readFileSync(new URL("./MaviRemoteFilePreview.svelte", import.meta.url), "utf8");
 const viewSource = readFileSync(new URL("./MaviView.svelte", import.meta.url), "utf8");
 const typesSource = readFileSync(new URL("../../mavi/types.ts", import.meta.url), "utf8");
 const clientSource = readFileSync(new URL("../../mavi/client.ts", import.meta.url), "utf8");
@@ -33,7 +35,7 @@ describe("Mavi unified SSH parity — fail-before-fix frontend suite", () => {
     expect(paneSource).not.toContain("repoPath={root ?? $currentRepoPath}");
   });
 
-  it("MaviChanges exposes remote file preview and diff inspection when root is null and remoteTarget is provided", () => {
+  it("MaviChanges offers a remote file preview, and the preview shows the file and its diff", () => {
     const { warnings } = compile(changesSource, { generate: "client", filename: "MaviChanges.svelte" });
     expect(warnings).toEqual([]);
 
@@ -68,11 +70,11 @@ describe("Mavi unified SSH parity — fail-before-fix frontend suite", () => {
       1000,
     );
 
-    const html = render(MaviChanges, {
+    const changes = (more: object) => render(MaviChanges, {
       props: {
         thread,
         root: null,
-        remoteTarget: { host: "devbox", dir: "/srv/app", runnerId: "runner-1" },
+        ...more,
         threadKey: "thread-ssh-1",
         sessionId: "mavi-ssh-1",
         focus: "/srv/app/src/main.rs",
@@ -81,9 +83,25 @@ describe("Mavi unified SSH parity — fail-before-fix frontend suite", () => {
       } as never,
     }).body;
 
-    expect(html).toContain('data-testid="mavi-change-preview-remote"');
-    expect(html).toContain('data-testid="mavi-change-diff-remote"');
-    expect(viewSource).toContain("remoteTarget=");
+    expect(changes({ onPreviewRemote: vi.fn() })).toContain('data-testid="mavi-change-preview-remote"');
+    expect(changes({})).not.toContain('data-testid="mavi-change-preview-remote"');
+    expect(viewSource).toContain("onPreviewRemote={remoteTarget ?");
+    expect(viewSource).toContain("<MaviRemoteFilePreview");
+
+    const compiled = compile(previewSource, { generate: "client", filename: "MaviRemoteFilePreview.svelte" });
+    expect(compiled.warnings).toEqual([]);
+    const preview = (sessionId: string | null) =>
+      render(MaviRemoteFilePreview, {
+        props: { target: { host: "devbox", dir: "/srv/app" }, path: "src/main.rs", sessionId, onclose: vi.fn() },
+      }).body;
+    expect(preview("mavi-ssh-1")).toContain("src/main.rs");
+    expect(preview("mavi-ssh-1")).toContain('data-testid="mavi-remote-preview-diff"');
+    // No session knows the changes of a thread that is not running.
+    expect(preview(null)).not.toContain('data-testid="mavi-remote-preview-diff"');
+  });
+
+  it("offers no container runner: a thread there would run on the machine around it", () => {
+    expect(newThreadSource).toContain("list.filter((r) => !r.container)");
   });
 
   it("Mavi types and client expose runner_id on SSH target, and remote file IPC commands", () => {
