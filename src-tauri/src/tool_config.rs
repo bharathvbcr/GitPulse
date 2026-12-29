@@ -3011,6 +3011,22 @@ pub struct ToolConfig {
         skip_serializing_if = "std::ops::Not::not"
     )]
     pub mavi_manvi_threads: bool,
+    /// Whether a Codex or custom agent thread may run on an ssh host. Off by
+    /// default; only a real `true` turns it on.
+    #[serde(
+        default,
+        deserialize_with = "lenient_opt_in",
+        skip_serializing_if = "std::ops::Not::not"
+    )]
+    pub mavi_remote_agents: bool,
+    /// Whether chats may list and show files of an ssh host's folder. Off by
+    /// default; only a real `true` turns it on.
+    #[serde(
+        default,
+        deserialize_with = "lenient_opt_in",
+        skip_serializing_if = "std::ops::Not::not"
+    )]
+    pub mavi_remote_files: bool,
     /// Whether `git commit` in an agent terminal records the session as a local
     /// note, through a `git` wrapper first on that terminal's `PATH`
     /// (`hooks::git_wrapper`). Off by default; only a real `true` turns it on.
@@ -3351,6 +3367,8 @@ impl Default for ToolConfig {
             continue_after_usage_limit: false,
             mavi_conversation_index: false,
             mavi_manvi_threads: false,
+            mavi_remote_agents: false,
+            mavi_remote_files: false,
             agent_git_wrapper: false,
             mavi_mcp_actions: false,
             mavi_user_commands: false,
@@ -6424,6 +6442,18 @@ pub fn mavi_manvi_threads() -> bool {
     load().is_ok_and(|cfg| cfg.mavi_manvi_threads)
 }
 
+/// Whether Codex and custom agents may run on ssh hosts. A file that cannot be
+/// read is "no".
+pub fn mavi_remote_agents() -> bool {
+    load().is_ok_and(|cfg| cfg.mavi_remote_agents)
+}
+
+/// Whether chats may list and show files of an ssh host's folder. A file that
+/// cannot be read is "no".
+pub fn mavi_remote_files() -> bool {
+    load().is_ok_and(|cfg| cfg.mavi_remote_files)
+}
+
 /// Whether agent terminals run `git` through Waylode's wrapper. A file that
 /// cannot be read is "no". Read by the wrapper itself too, at each commit.
 pub fn agent_git_wrapper() -> bool {
@@ -8071,6 +8101,33 @@ mod tests {
             save_confirmed_from(&next, Some(&base), &|_, _| true).unwrap();
             assert!(!mavi_manvi_threads(), "an old copy turned it on");
         });
+    }
+
+    #[test]
+    fn mavi_reaches_ssh_hosts_in_new_ways_only_for_a_real_true() {
+        type Read = fn() -> bool;
+        for (name, read) in [
+            ("mavi_remote_agents", mavi_remote_agents as Read),
+            ("mavi_remote_files", mavi_remote_files as Read),
+        ] {
+            with_temp_config(|path| {
+                assert!(!read(), "{name} is off by default");
+                for (value, on) in [("true", true), ("1", false), ("\"true\"", false)] {
+                    write_raw(path, &format!(r#"{{"version":1,"{name}":{value}}}"#));
+                    assert_eq!(read(), on, "{name}: {value}");
+                }
+                write_raw(path, &format!(r#"{{"version":1,"{name}":true"#));
+                assert!(!read(), "{name}: a file that cannot be read");
+                // Another setting saved from a page read while this was on.
+                write_raw(path, &format!(r#"{{"version":1,"{name}":true}}"#));
+                let base = load().unwrap();
+                write_raw(path, r#"{"version":1}"#);
+                let mut next = base.clone();
+                next.cursor_command_gate = true;
+                save_confirmed_from(&next, Some(&base), &|_, _| true).unwrap();
+                assert!(!read(), "{name}: an old copy turned it on");
+            });
+        }
     }
 
     #[test]
