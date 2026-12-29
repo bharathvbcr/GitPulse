@@ -191,11 +191,28 @@ export interface MaviMcpWorkspaceServer {
   readonly transport: string;
 }
 
+/** One imported MCP server saved from another tool (`mavi/mcp.rs`). */
+export interface MaviImportedMcpServer {
+  readonly name: string;
+  readonly source: string;
+  readonly command: string;
+  readonly args: readonly string[];
+  readonly enabled: boolean;
+}
+
+/** Control actions supported by `cmd_mavi_mcp_action`. */
+export type MaviMcpAction =
+  | "reconnect"
+  | "reload_plugins"
+  | "enable_imported"
+  | "disable_imported";
+
 /** What the MCP panel shows beside the agent's own report (`cmd_mavi_mcp_context`). */
 export interface MaviMcpContext {
   /** Whether reconnecting and reloading are turned on; the host checks again. */
   readonly actionsAllowed: boolean;
   readonly workspaceServers: MaviMcpWorkspaceServer[];
+  readonly importedServers?: MaviImportedMcpServer[];
 }
 
 /** Outcome of `cmd_mavi_mcp_action`. */

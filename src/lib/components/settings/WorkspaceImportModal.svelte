@@ -26,13 +26,18 @@
     waitingReason,
   } from "../../settings/workspaceImportRun";
   import {
+    applyImportedPortableSettings,
     buildWorkspaceImportApplyRequest,
+    currentWaylodeSettingValue,
     detectMcpConflicts,
+    formatSettingValue,
     IMPORT_SOURCE_OPTIONS,
     mcpEntryKey,
     MCP_STORED_NOTE,
     mcpStoredSummary,
     PICKED_SOURCES_NOTE,
+    sessionEntryKey,
+    settingEntryKey,
     suggestedMcpRename,
     WIZARD_STEPS,
     WIZARD_SUMMARY,
@@ -70,6 +75,8 @@
 
   let selected = $state.raw<ReadonlySet<string>>(new Set());
   let selectedMcps = $state.raw<ReadonlySet<string>>(new Set());
+  let selectedSettings = $state.raw<ReadonlySet<string>>(new Set());
+  let selectedSessions = $state.raw<ReadonlySet<string>>(new Set());
   let mcpOverrides = $state<Record<string, McpConflictOverride>>({});
   let keepGroups = $state(true);
 
@@ -86,6 +93,8 @@
       preview = await previewWorkspaceImport(sourceKind || null, customPath || null);
       selected = new Set();
       selectedMcps = new Set();
+      selectedSettings = new Set();
+      selectedSessions = new Set();
       mcpOverrides = {};
       applyReceipt = null;
       applyError = null;
@@ -119,6 +128,23 @@
   const mcpConflicts = $derived(
     detectMcpConflicts(mcps, selectedMcps, existingMcpNames, mcpOverrides),
   );
+  const portableSettings = $derived(preview?.settings ?? []);
+  const chosenSettings = $derived(
+    portableSettings.filter((setting) => selectedSettings.has(settingEntryKey(setting))),
+  );
+  const allSettingsChosen = $derived(
+    portableSettings.length > 0 && chosenSettings.length === portableSettings.length,
+  );
+  const sessions = $derived(preview?.sessions ?? []);
+  const chosenSessions = $derived(
+    sessions.filter((session) => selectedSessions.has(sessionEntryKey(session))),
+  );
+  const allSessionsChosen = $derived(
+    sessions.length > 0 && chosenSessions.length === sessions.length,
+  );
+  const totalSelectedItems = $derived(
+    chosen.length + chosenMcps.length + chosenSettings.length + chosenSessions.length,
+  );
   const detectedClients = $derived(preview?.detected_clients ?? []);
   const currentStepMeta = $derived(WIZARD_STEPS[step - 1] ?? WIZARD_STEPS[0]);
 
@@ -140,6 +166,30 @@
 
   function toggleAllMcps() {
     selectedMcps = new Set(allMcpsChosen ? [] : mcps.map((mcp) => mcpEntryKey(mcp)));
+  }
+
+  function toggleSetting(key: string) {
+    const next = new Set(selectedSettings);
+    if (!next.delete(key)) next.add(key);
+    selectedSettings = next;
+  }
+
+  function toggleAllSettings() {
+    selectedSettings = new Set(
+      allSettingsChosen ? [] : portableSettings.map((setting) => settingEntryKey(setting)),
+    );
+  }
+
+  function toggleSession(key: string) {
+    const next = new Set(selectedSessions);
+    if (!next.delete(key)) next.add(key);
+    selectedSessions = next;
+  }
+
+  function toggleAllSessions() {
+    selectedSessions = new Set(
+      allSessionsChosen ? [] : sessions.map((session) => sessionEntryKey(session)),
+    );
   }
 
   function setMcpPolicy(key: string, policy: "skip" | "rename", fallbackRename: string) {
@@ -165,13 +215,23 @@
   }
 
   async function applyMigration() {
-    if (running || (chosen.length === 0 && chosenMcps.length === 0)) return;
+    if (running || totalSelectedItems === 0) return;
     applying = true;
     applyError = null;
     try {
-      const req = buildWorkspaceImportApplyRequest(chosen, chosenMcps, mcpOverrides);
+      const req = buildWorkspaceImportApplyRequest(
+        chosen,
+        chosenMcps,
+        mcpOverrides,
+        chosenSettings,
+        chosenSessions,
+      );
       const receipt = await applyWorkspaceImport(req);
       applyReceipt = receipt;
+
+      if ((receipt.imported_settings?.length ?? 0) > 0) {
+        applyImportedPortableSettings(receipt.imported_settings ?? []);
+      }
 
       const validPaths = new Set(receipt.validated_repositories.map((r) => r.path));
       const rowsToOpen = chosen.filter((row) => validPaths.has(row.path));
@@ -335,6 +395,12 @@
                       </div>
                       <div class="text-micro text-textMuted">
                         {client.repositories} {client.repositories === 1 ? "repository" : "repositories"} · {client.mcp_servers} MCP
+                        {#if (client.settings ?? 0) > 0}
+                          · {client.settings} {client.settings === 1 ? "setting" : "settings"}
+                        {/if}
+                        {#if (client.sessions ?? 0) > 0}
+                          · {client.sessions} {client.sessions === 1 ? "session" : "sessions"}
+                        {/if}
                         {#if client.warnings > 0}
                           · {client.warnings} warn
                         {/if}
@@ -439,7 +505,7 @@
             {#if mcps.length === 0}
               <p class="text-meta text-textMuted">No MCP server definitions discovered.</p>
             {:else}
-              <ul class="flex flex-col gap-1.5 max-h-72 overflow-y-auto">
+              <ul class="flex flex-col gap-1.5 max-h-56 overflow-y-auto">
                 {#each mcps as mcp (`${mcp.source}\u0000${mcp.name}\u0000${mcp.command}`)}
                   {@const key = mcpEntryKey(mcp)}
                   {@const isSelected = selectedMcps.has(key)}
@@ -508,6 +574,119 @@
                 {/each}
               </ul>
             {/if}
+
+            <div class="pt-2 flex flex-col gap-2" data-testid="import-settings-section">
+              <div class="flex items-center justify-between gap-2">
+                <h4 class="gp-label">Portable Settings ({portableSettings.length})</h4>
+                {#if portableSettings.length > 0}
+                  <button
+                    type="button"
+                    class="gp-btn"
+                    data-size="sm"
+                    disabled={running}
+                    onclick={toggleAllSettings}
+                    data-testid="import-settings-select-all"
+                  >
+                    {allSettingsChosen ? "Select none" : "Select all"}
+                  </button>
+                {/if}
+              </div>
+              <p class="text-micro text-textMuted">
+                Only portable appearance and editor preferences are shown. Repository trust, command gates, policy locks, protection modes and secrets are never imported.
+              </p>
+              {#if portableSettings.length === 0}
+                <p class="text-meta text-textMuted">No portable settings discovered.</p>
+              {:else}
+                <ul class="flex flex-col gap-1.5 max-h-48 overflow-y-auto">
+                  {#each portableSettings as setting (settingEntryKey(setting))}
+                    {@const key = settingEntryKey(setting)}
+                    {@const currentVal = currentWaylodeSettingValue(setting.target_key)}
+                    <li class="gp-card p-2 bg-background/40" data-testid="imported-setting-row">
+                      <label class="flex items-center gap-2">
+                        <Checkbox
+                          checked={selectedSettings.has(key)}
+                          disabled={running}
+                          ariaLabel={`Import setting ${setting.label} from ${setting.source}`}
+                          onchange={() => toggleSetting(key)}
+                        />
+                        <span class="min-w-0 flex-1">
+                          <span class="text-xs font-medium text-textPrimary flex items-center gap-1.5 flex-wrap">
+                            <span>{setting.label}</span>
+                            <span class="gp-chip" data-tone="neutral">{setting.source}</span>
+                          </span>
+                          <span class="block text-micro text-textMuted font-mono truncate">
+                            {formatSettingValue(currentVal)} → {formatSettingValue(setting.value)}
+                          </span>
+                        </span>
+                      </label>
+                    </li>
+                  {/each}
+                </ul>
+              {/if}
+            </div>
+
+            <div class="pt-2 flex flex-col gap-2" data-testid="import-sessions-section">
+              <div class="flex items-center justify-between gap-2">
+                <h4 class="gp-label">Archived Sessions ({sessions.length})</h4>
+                {#if sessions.length > 0}
+                  <button
+                    type="button"
+                    class="gp-btn"
+                    data-size="sm"
+                    disabled={running}
+                    onclick={toggleAllSessions}
+                    data-testid="import-sessions-select-all"
+                  >
+                    {allSessionsChosen ? "Select none" : "Select all"}
+                  </button>
+                {/if}
+              </div>
+              <p class="text-micro text-textMuted">
+                Selected sessions are stored as view-only archives in Mavi's search index and never resume external agent processes.
+              </p>
+              {#if sessions.length === 0}
+                <p class="text-meta text-textMuted">No past sessions discovered.</p>
+              {:else}
+                <ul class="flex flex-col gap-1.5 max-h-56 overflow-y-auto">
+                  {#each sessions as session (sessionEntryKey(session))}
+                    {@const key = sessionEntryKey(session)}
+                    <li class="gp-card p-2 bg-background/40" data-testid="imported-session-row">
+                      <label class="flex items-start gap-2">
+                        <Checkbox
+                          checked={selectedSessions.has(key)}
+                          disabled={running}
+                          ariaLabel={`Archive session ${session.title} from ${session.source}`}
+                          onchange={() => toggleSession(key)}
+                        />
+                        <span class="min-w-0 flex-1 flex flex-col gap-0.5">
+                          <span class="text-xs font-medium text-textPrimary flex items-center gap-1.5 flex-wrap">
+                            <span class="truncate">{session.title}</span>
+                            <span class="gp-chip" data-tone="neutral">{session.source}</span>
+                            <span class="gp-chip" data-tone="neutral">
+                              {session.turn_count} {session.turn_count === 1 ? "turn" : "turns"}
+                            </span>
+                            {#if session.redacted}
+                              <span class="gp-chip" data-tone="warn">
+                                <ShieldAlert size={10} />
+                                Secret removed
+                              </span>
+                            {/if}
+                          </span>
+                          {#if session.repo_path}
+                            <span class="block text-micro text-textMuted font-mono truncate" title={session.repo_path}>
+                              {session.repo_path}
+                            </span>
+                          {/if}
+                          {#if session.preview_excerpt}
+                            <span class="block text-micro text-textMuted truncate">{session.preview_excerpt}</span>
+                          {/if}
+                        </span>
+                      </label>
+                    </li>
+                  {/each}
+                </ul>
+              {/if}
+            </div>
           </div>
         {:else}
           <div class="flex flex-col gap-2 text-meta text-textPrimary" role="status" data-testid="import-result">
@@ -582,6 +761,42 @@
                   <p class="text-danger break-words">Refused MCP “{entry.name}”: {entry.error}</p>
                 {/each}
               </div>
+
+              {#if (applyReceipt.imported_settings?.length ?? 0) > 0 || (applyReceipt.skipped_settings?.length ?? 0) > 0 || (applyReceipt.failed_settings?.length ?? 0) > 0}
+                <div class="gp-card p-3 bg-background/40 flex flex-col gap-1" data-testid="import-settings-receipt">
+                  <h4 class="gp-label">Portable Settings</h4>
+                  {#if (applyReceipt.imported_settings?.length ?? 0) > 0}
+                    <p class="break-words">
+                      Applied {applyReceipt.imported_settings?.length} {applyReceipt.imported_settings?.length === 1 ? "setting" : "settings"}:
+                      {(applyReceipt.imported_settings ?? []).map((entry) => `${entry.target_key} = ${formatSettingValue(entry.value)}`).join(", ")}.
+                    </p>
+                  {/if}
+                  {#each applyReceipt.skipped_settings ?? [] as entry, index (index)}
+                    <p class="text-textMuted break-words">Skipped setting “{entry.target_key}”: {entry.reason}</p>
+                  {/each}
+                  {#each applyReceipt.failed_settings ?? [] as entry, index (index)}
+                    <p class="text-danger break-words">Refused setting “{entry.target_key}”: {entry.error}</p>
+                  {/each}
+                </div>
+              {/if}
+
+              {#if (applyReceipt.imported_sessions?.length ?? 0) > 0 || (applyReceipt.skipped_sessions?.length ?? 0) > 0 || (applyReceipt.failed_sessions?.length ?? 0) > 0}
+                <div class="gp-card p-3 bg-background/40 flex flex-col gap-1" data-testid="import-sessions-receipt">
+                  <h4 class="gp-label">Archived Sessions</h4>
+                  {#if (applyReceipt.imported_sessions?.length ?? 0) > 0}
+                    <p class="break-words">
+                      Archived {applyReceipt.imported_sessions?.length} {applyReceipt.imported_sessions?.length === 1 ? "session" : "sessions"} into Mavi's search index:
+                      {(applyReceipt.imported_sessions ?? []).map((entry) => entry.title).join(", ")}.
+                    </p>
+                  {/if}
+                  {#each applyReceipt.skipped_sessions ?? [] as entry, index (index)}
+                    <p class="text-textMuted break-words">Skipped session “{entry.id}”: {entry.reason}</p>
+                  {/each}
+                  {#each applyReceipt.failed_sessions ?? [] as entry, index (index)}
+                    <p class="text-danger break-words">Refused session “{entry.id}”: {entry.error}</p>
+                  {/each}
+                </div>
+              {/if}
             {/if}
 
             {#if allMissingPaths.length > 0}
@@ -601,11 +816,11 @@
       <footer class="flex items-center justify-between gap-2 px-4 py-3 bg-background/40">
         <div class="text-micro text-textMuted">
           {#if step === 1}
-            {rows.length} {rows.length === 1 ? "repository" : "repositories"} · {mcps.length} MCP servers discovered
+            {rows.length} {rows.length === 1 ? "repository" : "repositories"} · {mcps.length} MCP · {portableSettings.length} settings · {sessions.length} sessions
           {:else if step === 2}
             {chosen.length} of {available.length} repositories selected
           {:else if step === 3}
-            {chosen.length} {chosen.length === 1 ? "repository" : "repositories"} · {chosenMcps.length} MCP servers queued
+            {chosen.length} {chosen.length === 1 ? "repository" : "repositories"} · {chosenMcps.length} MCP · {chosenSettings.length} settings · {chosenSessions.length} sessions
           {:else}
             External client files were not modified
           {/if}
@@ -643,7 +858,7 @@
               class="gp-btn"
               data-variant="primary"
               data-size="sm"
-              disabled={running || (chosen.length === 0 && chosenMcps.length === 0)}
+              disabled={running || totalSelectedItems === 0}
               onclick={() => void applyMigration()}
               data-testid="import-open-selected"
             >
@@ -652,7 +867,7 @@
               {:else if applying}
                 Importing…
               {:else}
-                Import {chosen.length} {chosen.length === 1 ? "repository" : "repositories"} &amp; {chosenMcps.length} MCP
+                Import selected ({totalSelectedItems})
               {/if}
             </button>
           {:else}

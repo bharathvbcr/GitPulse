@@ -60,6 +60,7 @@ import type {
   MaviEntry,
   MaviHistoryRequest,
   MaviHistoryStatus,
+  MaviMcpAction,
   MaviMcpActionResult,
   MaviSummary,
   MaviSummaryEngine,
@@ -1504,10 +1505,10 @@ class MaviStore {
     if (thread) thread.sessionRules = rules;
   }
 
-  /** Dispatches a live MCP control action (`reload_plugins` or `reconnect`) to a running session. */
+  /** Dispatches a live MCP control action to a running session. */
   async mcpAction(
     key: string,
-    action: "reload_plugins" | "reconnect",
+    action: MaviMcpAction,
     serverName?: string,
   ): Promise<MaviMcpActionResult> {
     const record = this.record(key);
