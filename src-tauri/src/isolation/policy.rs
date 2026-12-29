@@ -2208,7 +2208,8 @@ mod tests {
     #[test]
     fn only_the_record_folders_of_the_shared_git_directory_are_protected() {
         let tmp = tempfile::tempdir().unwrap();
-        let root = tmp.path().canonicalize().unwrap();
+        // As the folders are given: on Windows not behind `\\?\`, which would name each twice.
+        let root = crate::engine::process::canonicalize_plain(tmp.path()).unwrap();
         let (main, linked) = (root.join("main"), root.join("linked"));
         std::fs::create_dir(&main).unwrap();
         crate::test_support::git_in(&main, &["init", "-q"]);

@@ -932,6 +932,8 @@ released version needs a heading of the form `## [x.y.z] - YYYY-MM-DD` (or
 
 ### Fixed
 
+- **A check of a merge candidate no longer fails because another worktree is being added.**
+  Git can stop at the other one's unfinished record. Waylode then tries again, a few times.
 - **Notifications no longer keep a processor core busy.** Where Waylode could not find
   its state folder, the first notice left the notification worker running without a pause.
 - **The merge box and a pull request with conflicts.** It no longer says that Waylode does

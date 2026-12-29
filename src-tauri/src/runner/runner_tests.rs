@@ -4938,6 +4938,7 @@ fn runner_service_pins_host_key_and_resolves_ssh_env_for_mavi() {
 
 /// A thread runs through plain ssh, so a container runner, or another host than
 /// the runner's, is refused rather than reached around.
+#[cfg(unix)]
 #[test]
 fn a_chat_thread_never_reaches_the_machine_around_a_container() {
     use super::provision::RunnerTransport;
@@ -4978,6 +4979,7 @@ fn a_chat_thread_never_reaches_the_machine_around_a_container() {
 /// A thread keeps the id of the runner it started with. Once that runner is
 /// removed, or removed and added again under a new id, the thread goes on by its
 /// host's alias, and the refusals of a runner found by its alias still hold.
+#[cfg(unix)]
 #[test]
 fn a_chat_thread_outlives_the_saved_runner_it_started_with() {
     use super::provision::RunnerTransport;
