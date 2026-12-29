@@ -24,12 +24,13 @@
  *
  * Usage:
  *   node scripts/parity-matrix.mjs                 # regenerate the tables
- *   node scripts/parity-matrix.mjs --check         # fail on invalid data or drift
+ *   node scripts/parity-matrix.mjs --check         # fail on invalid data, owners or drift
+ *   node scripts/parity-matrix.mjs --coverage      # print verified/unverified cell counts
  *   node scripts/parity-matrix.mjs --stale [days]  # list web sources due a re-check
  *   node scripts/parity-matrix.mjs --verify-quotes [product]
  *                                                  # fetch each source, look for its quote
  *
- * `--check` never looks at the clock or the network, so an unchanged commit
+ * `--check` and `--coverage` never look at the clock or the network, so an unchanged commit
  * cannot start failing. `--stale` and `--verify-quotes` do, and are run by hand
  * or by the monthly re-check.
  */
@@ -40,9 +41,17 @@ import { fileURLToPath } from "node:url";
 
 const REPO_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 export const STATUSES = ["yes", "partial", "no", "na", "unverified"];
+export const OWNER_STATUSES = ["assigned", "handed_over", "unassigned"];
 const SYMBOLS = { yes: "✅", partial: "◐", no: "❌", na: "n/a", unverified: "?" };
 const DEFAULT_STALE_DAYS = 31;
 const DAY_MS = 86_400_000;
+
+/** @param {string} root */
+export function loadOwners(root = REPO_ROOT) {
+  const file = path.join(root, "docs", "parity", "owners.json");
+  if (!existsSync(file)) return undefined;
+  return JSON.parse(readFileSync(file, "utf8"));
+}
 
 /** @param {string} root */
 export function loadMatrix(root = REPO_ROOT) {
@@ -54,7 +63,8 @@ export function loadMatrix(root = REPO_ROOT) {
     if (!file.endsWith(".json")) continue;
     products[file.slice(0, -5)] = JSON.parse(readFileSync(path.join(dir, "data", file), "utf8"));
   }
-  return { criteria, products };
+  const owners = loadOwners(root);
+  return owners === undefined ? { criteria, products } : { criteria, products, owners };
 }
 
 /** @param {unknown} value */
@@ -65,14 +75,62 @@ function isDate(value) {
 }
 
 /**
+ * Validates `docs/parity/owners.json` against the area list in `criteria.json`.
+ * @param {any} owners
+ * @param {any} criteria
+ * @returns {string[]}
+ */
+export function validateOwners(owners, criteria) {
+  /** @type {string[]} */
+  const problems = [];
+  if (!owners || typeof owners !== "object") return ["owners.json: must be a JSON object"];
+  if (owners.schema !== 1) problems.push(`owners.json: unsupported schema '${owners.schema}'`);
+  if (!isDate(owners.updated)) problems.push("owners.json: updated is not a YYYY-MM-DD date");
+  const areas = owners.areas;
+  if (!areas || typeof areas !== "object" || Array.isArray(areas)) {
+    problems.push("owners.json: areas must be an object keyed by criteria area id");
+    return problems;
+  }
+  const areaIds = new Set((criteria?.areas ?? []).map((/** @type {any} */ a) => a.id));
+  for (const id of areaIds) {
+    if (!Object.hasOwn(areas, id)) problems.push(`owners.json: missing area '${id}'`);
+  }
+  for (const [id, entry] of Object.entries(areas)) {
+    const at = `owners.json: area '${id}'`;
+    if (!areaIds.has(id)) problems.push(`${at} is not listed in criteria.json`);
+    if (!entry || typeof entry !== "object") {
+      problems.push(`${at} must be an object`);
+      continue;
+    }
+    if (typeof entry.loopName !== "string" || !entry.loopName.trim()) {
+      problems.push(`${at} needs a non-empty loopName`);
+    }
+    if (entry.loopId !== null && (typeof entry.loopId !== "string" || !entry.loopId.trim())) {
+      problems.push(`${at} loopId must be a non-empty string or null`);
+    }
+    if (!OWNER_STATUSES.includes(entry.status)) {
+      problems.push(`${at} has unknown status '${entry.status}'`);
+    }
+    if (entry.handedOverDate !== undefined && !isDate(entry.handedOverDate)) {
+      problems.push(`${at} handedOverDate is not a YYYY-MM-DD date`);
+    }
+    if (entry.gapsSection !== null && entry.gapsSection !== undefined && (typeof entry.gapsSection !== "string" || !entry.gapsSection.trim())) {
+      problems.push(`${at} gapsSection must be a non-empty string or null`);
+    }
+  }
+  return problems;
+}
+
+/**
  * Returns every problem found; an empty list means the data is valid.
- * @param {{ criteria: any, products: Record<string, any> }} matrix
+ * @param {{ criteria: any, products: Record<string, any>, owners?: any }} matrix
  * @param {(relative: string) => boolean} [pathExists]
  */
 export function validateMatrix(matrix, pathExists = (p) => existsSync(path.join(REPO_ROOT, p))) {
   /** @type {string[]} */
   const problems = [];
-  const { criteria, products } = matrix;
+  const { criteria, products, owners } = matrix;
+  if (owners !== undefined) problems.push(...validateOwners(owners, criteria));
   const all = criteria.areas.flatMap((/** @type {any} */ a) => a.criteria);
   const ids = new Set(all.map((/** @type {any} */ c) => c.id));
   if (ids.size !== all.length) problems.push("criteria.json: duplicate criterion id");
@@ -477,6 +535,93 @@ async function verifyQuotes({ products }, only) {
   return failed;
 }
 
+/**
+ * Computes total, per-area, and per-group verified/unverified cell counts.
+ * @param {{ criteria: any, products: Record<string, any> }} matrix
+ */
+export function computeCoverage({ criteria, products }) {
+  const productIds = Object.keys(products).sort();
+  let total = 0;
+  let unverified = 0;
+  const areas = criteria.areas.map((/** @type {any} */ area) => {
+    let areaTotal = 0;
+    let areaUnverified = 0;
+    for (const c of area.criteria) {
+      for (const pid of productIds) {
+        areaTotal += 1;
+        total += 1;
+        if (products[pid].cells[c.id].status === "unverified") {
+          areaUnverified += 1;
+          unverified += 1;
+        }
+      }
+    }
+    const verified = areaTotal - areaUnverified;
+    return {
+      id: area.id,
+      title: area.title,
+      total: areaTotal,
+      verified,
+      unverified: areaUnverified,
+      verifiedPct: areaTotal ? Number(((verified / areaTotal) * 100).toFixed(1)) : 0,
+    };
+  });
+  const allCriteria = criteria.areas.flatMap((/** @type {any} */ a) => a.criteria);
+  const groups = (criteria.groups ?? []).map((/** @type {any} */ group) => {
+    let groupTotal = 0;
+    let groupUnverified = 0;
+    for (const pid of group.products) {
+      for (const c of allCriteria) {
+        groupTotal += 1;
+        if (products[pid].cells[c.id].status === "unverified") groupUnverified += 1;
+      }
+    }
+    const verified = groupTotal - groupUnverified;
+    return {
+      title: group.title,
+      total: groupTotal,
+      verified,
+      unverified: groupUnverified,
+      verifiedPct: groupTotal ? Number(((verified / groupTotal) * 100).toFixed(1)) : 0,
+    };
+  });
+  const verified = total - unverified;
+  return {
+    total,
+    verified,
+    unverified,
+    verifiedPct: total ? Number(((verified / total) * 100).toFixed(1)) : 0,
+    areas,
+    groups,
+  };
+}
+
+/**
+ * Formats coverage counts as a human-readable summary.
+ * @param {ReturnType<typeof computeCoverage>} coverage
+ */
+export function formatCoverage(coverage) {
+  const lines = [
+    `Total: ${coverage.verified}/${coverage.total} verified (${coverage.verifiedPct.toFixed(1)}%), ${coverage.unverified} unverified`,
+    "",
+    "By area:",
+  ];
+  for (const area of coverage.areas) {
+    lines.push(
+      `  ${area.id.padEnd(10)} ${String(area.unverified).padStart(3)} unverified / ${String(area.total).padStart(3)} total (${area.verifiedPct.toFixed(1)}% verified)  ${area.title}`,
+    );
+  }
+  if (coverage.groups.length) {
+    lines.push("", "By product group:");
+    for (const group of coverage.groups) {
+      lines.push(
+        `  ${group.title.padEnd(18)} ${String(group.unverified).padStart(3)} unverified / ${String(group.total).padStart(3)} total (${group.verifiedPct.toFixed(1)}% verified)`,
+      );
+    }
+  }
+  return lines.join("\n");
+}
+
 /** @param {string[]} argv */
 export async function main(argv, root = REPO_ROOT) {
   const matrix = loadMatrix(root);
@@ -486,6 +631,10 @@ export async function main(argv, root = REPO_ROOT) {
     return 1;
   }
   const [mode, value] = argv;
+  if (mode === "--coverage") {
+    console.log(formatCoverage(computeCoverage(matrix)));
+    return 0;
+  }
   if (mode === "--stale") {
     const days = value === undefined ? DEFAULT_STALE_DAYS : Number(value);
     if (!Number.isInteger(days) || days < 0) {

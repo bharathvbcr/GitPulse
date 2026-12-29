@@ -274,7 +274,13 @@
       ]
     },
     "agents.multi_vendor": {
-      "status": "unverified"
+      "status": "no",
+      "basis": "structural",
+      "note": "The ChatGPT desktop app runs OpenAI's Codex coding agent only, not coding agents from other vendors.",
+      "quote": "For coding tasks, choose Codex in the sidebar.",
+      "sources": [
+        "inst"
+      ]
     },
     "agents.messaging": {
       "status": "unverified"
