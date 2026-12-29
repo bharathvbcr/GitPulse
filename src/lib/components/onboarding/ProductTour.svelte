@@ -40,7 +40,7 @@
     WELCOME_PILLARS,
     workspaceSurfaces,
   } from "../../tools/productTourContent";
-  import { observeTourTarget, type TourRect } from "../../tools/productTourTarget";
+  import { observeTourTarget, selectorForStep, type TourRect } from "../../tools/productTourTarget";
   import { hostPlatform } from "../../stores/platformStore";
   import { repositoryAccessGuidance, shortcutTextLabel } from "../../ui/platformCopy";
   import { fade } from "svelte/transition";
@@ -165,14 +165,9 @@
   const step = $derived(TOUR_STEPS[$tour.step] ?? "welcome");
   const chapter = $derived(TOUR_CHAPTERS[step]);
   const live = $derived(step !== "welcome" && step !== "ready");
-  const selector = $derived.by(() => {
-    if (step === "views" && !repositoryVisible) return "[data-tour='unavailable']";
-    if (step === "workspace") return agentsOpen && !fleetOpen ? "[data-tour='agents']" : "[data-tour='fleet']";
-    if (step === "agents-setup") return "[data-tour='agents']";
-    if (step === "permissions") return "[data-tour='settings']";
-    if (step === "tips") return "[data-tour='palette']";
-    return `[data-tour='${step}']`;
-  });
+  const selector = $derived(
+    selectorForStep(step, { repositoryVisible, agentsOpen, fleetOpen }),
+  );
   const achieved = $derived(
     step === "repository"
       ? !!repositoryPath
@@ -322,7 +317,7 @@
     const previous = document.activeElement instanceof HTMLElement ? document.activeElement : null;
     heading?.focus();
     $effect(() => {
-      if (live) return observeTourTarget(selector, node, (rect, next) => { target = rect; position = next; });
+      if (live && selector) return observeTourTarget(selector, node, (rect, next) => { target = rect; position = next; });
       target = null;
       const trap = trapFocus(node, { autofocus: false });
       return () => trap.destroy();
@@ -396,6 +391,7 @@
   }
 
   function focusTarget() {
+    if (!selector) return;
     const element = Array.from(document.querySelectorAll<HTMLElement>(selector)).find(
       (el) => el.getClientRects().length > 0,
     );

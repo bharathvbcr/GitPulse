@@ -2,8 +2,28 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
 import { clampMenuPosition } from "../branches/menuPosition";
+import type { TourStepId } from "./productTour";
 
 export interface TourRect { left: number; top: number; width: number; height: number }
+
+export interface TourSelectorState {
+  repositoryVisible?: boolean;
+  agentsOpen?: boolean;
+  fleetOpen?: boolean;
+}
+
+/** Resolve the live DOM target selector for a walkthrough step, or null for modal steps.
+ *  Shared between ProductTour.svelte and onboarding contract tests so runtime and tests
+ *  cannot drift apart. */
+export function selectorForStep(step: TourStepId, state: TourSelectorState = {}): string | null {
+  if (step === "welcome" || step === "ready") return null;
+  if (step === "views" && state.repositoryVisible === false) return "[data-tour='unavailable']";
+  if (step === "workspace") return state.agentsOpen && !state.fleetOpen ? "[data-tour='agents']" : "[data-tour='fleet']";
+  if (step === "agents-setup") return "[data-tour='agents']";
+  if (step === "permissions") return "[data-tour='settings']";
+  if (step === "tips") return "[data-tour='palette']";
+  return `[data-tour='${step}']`;
+}
 
 /** Prefer space below the control, then above it; keep the card inside the viewport. */
 export function tourPosition(target: TourRect | null, card: { width: number; height: number }, width: number, height: number) {
