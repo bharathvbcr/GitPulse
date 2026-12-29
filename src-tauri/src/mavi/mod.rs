@@ -2434,8 +2434,8 @@ pub async fn cmd_mavi_ssh_probe(
     .await
 }
 
-/// Lists tracked and untracked files in a remote SSH repository over the
-/// multiplexed `runner::ssh::SshEnv` control socket.
+/// Lists the names of the files below a folder of an ssh host, never what is in
+/// one: the new-thread form asks before there is a thread.
 #[tauri::command(async)]
 pub async fn cmd_mavi_list_remote_files(
     host: String,
@@ -2449,24 +2449,39 @@ pub async fn cmd_mavi_list_remote_files(
     .await
 }
 
-/// Reads a bounded preview of a single file inside a remote SSH repository.
+/// Reads a bounded preview of one file below the folder of thread `id`. The host
+/// and the folder are the thread's own, never the page's.
 #[tauri::command(async)]
 pub async fn cmd_mavi_read_remote_file(
-    host: String,
-    dir: String,
+    state: tauri::State<'_, MaviState>,
+    id: String,
     path: String,
-    runner_id: Option<String>,
 ) -> Result<ssh::MaviRemoteFilePreview, IpcError> {
-    off_thread(move || {
-        require_remote_files()?;
-        Ok(ssh::read_remote_file(
-            &host,
-            runner_id.as_deref(),
-            &dir,
-            &path,
-        )?)
-    })
-    .await
+    let state = state.inner().clone();
+    off_thread(move || read_thread_file(&state, &id, &path)).await
+}
+
+fn read_thread_file(
+    state: &MaviState,
+    id: &str,
+    path: &str,
+) -> Result<ssh::MaviRemoteFilePreview, CommandError> {
+    require_remote_files()?;
+    let session = state.get(id)?;
+    let MaviTarget::Ssh {
+        host,
+        dir,
+        runner_id,
+    } = &session.target
+    else {
+        return Err(CommandError::plain("That chat is not on an ssh host."));
+    };
+    Ok(ssh::read_remote_file(
+        host,
+        runner_id.as_deref(),
+        dir,
+        path,
+    )?)
 }
 
 /// Summarizes a Mavi thread's session work with a small model.

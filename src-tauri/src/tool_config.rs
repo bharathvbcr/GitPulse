@@ -5763,6 +5763,7 @@ pub fn save_confirmed_from(
     ) {
         return Err("Automatic restacking was not turned on: the change was not confirmed".into());
     }
+    confirm_more_on_ssh_hosts(&current, &asked, confirm)?;
     save_with(config, |path, next| {
         let own = read_disk(path);
         if let Some(base) = base {
@@ -5782,6 +5783,39 @@ pub fn save_confirmed_from(
         next.browser = own.map_or(BrowserSettings { local_only: true }, |cfg| cfg.browser);
         Ok(())
     })
+}
+
+/// Asks before chats may do more on ssh hosts: each of the two settings lets the
+/// page reach further on every host the person's ssh does.
+fn confirm_more_on_ssh_hosts(
+    current: &ToolConfig,
+    next: &ToolConfig,
+    confirm: &dyn Fn(&str, &str) -> bool,
+) -> Result<(), String> {
+    if next.mavi_remote_agents
+        && !current.mavi_remote_agents
+        && !confirm(
+            "Run Codex and custom agents on SSH hosts?",
+            "Chats will be able to start Codex and custom agents on the SSH hosts you can reach. \
+             They run there as the user you sign in as.\n\nOnly continue if you chose this.",
+        )
+    {
+        return Err("Agents on SSH hosts were not turned on: the change was not confirmed".into());
+    }
+    if next.mavi_remote_files
+        && !current.mavi_remote_files
+        && !confirm(
+            "Read files from SSH hosts?",
+            "Waylode will be able to list the files in folders of the SSH hosts you can reach, and \
+             chats will be able to read files in their own folder there.\n\nOnly continue if you \
+             chose this.",
+        )
+    {
+        return Err(
+            "Reading files from SSH hosts was not turned on: the change was not confirmed".into(),
+        );
+    }
+    Ok(())
 }
 
 /// Asks before automatic restacking is turned on. It rewrites branches, so the
@@ -8157,6 +8191,44 @@ mod tests {
                 next.cursor_command_gate = true;
                 save_confirmed_from(&next, Some(&base), &|_, _| true).unwrap();
                 assert!(!read(), "{name}: an old copy turned it on");
+            });
+        }
+    }
+
+    /// Each widens what the page can reach on a host, so turning one on needs the
+    /// system dialog, and a no saves nothing. Turning one off does not.
+    #[test]
+    fn turning_on_more_on_ssh_hosts_needs_a_yes_the_page_cannot_give() {
+        type Pick = fn(&mut ToolConfig) -> &mut bool;
+        let settings: [(Pick, &str); 2] = [
+            (|cfg| &mut cfg.mavi_remote_agents, "Codex and custom agents"),
+            (|cfg| &mut cfg.mavi_remote_files, "read files"),
+        ];
+        for (pick, about) in settings {
+            with_temp_config(|_| {
+                let asked = std::cell::RefCell::new(Vec::new());
+                let save = |on: bool, with_base: bool, yes: bool| {
+                    let base = load().unwrap();
+                    let mut next = base.clone();
+                    *pick(&mut next) = on;
+                    save_confirmed_from(&next, with_base.then_some(&base), &|title, body| {
+                        asked.borrow_mut().push(format!("{title} {body}"));
+                        yes
+                    })
+                };
+                let saved = || *pick(&mut load().unwrap());
+                for with_base in [true, false] {
+                    asked.borrow_mut().clear();
+                    let refused = save(true, with_base, false).expect_err("a no");
+                    assert!(refused.contains("not confirmed"), "{refused}");
+                    assert!(!saved(), "a no saves nothing");
+                    assert!(asked.borrow()[0].contains(about), "{asked:?}");
+                    save(true, with_base, true).expect("confirmed");
+                    assert_eq!((saved(), asked.borrow().len()), (true, 2));
+                    save(true, with_base, false).expect("it is on already");
+                    save(false, with_base, false).expect("off needs no question");
+                    assert_eq!((saved(), asked.borrow().len()), (false, 2));
+                }
             });
         }
     }

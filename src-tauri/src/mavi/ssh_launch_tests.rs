@@ -495,18 +495,25 @@ fn remote_files_are_read_only_when_turned_on() {
             None,
         ))
     };
-    let read = || {
-        tauri::async_runtime::block_on(cmd_mavi_read_remote_file(
-            "devbox".into(),
-            "~/repo".into(),
-            "a.txt".into(),
-            None,
-        ))
-    };
+    // A file is read by the thread it belongs to: the host and the folder are
+    // that thread's, and there is none to read before one exists.
+    let state = MaviState::default();
+    let id = start(&state, over_ssh(json!({}))).unwrap().id;
+    assert!(wait_until(LIMIT, || {
+        state.summary(&id).unwrap().phase == MaviPhase::Ended
+    }));
+    std::fs::remove_file(host.root.join("ssh-args")).unwrap();
+    let read = |id: &str, path: &str| read_thread_file(&state, id, path);
     std::fs::write(host.root.join("home/repo/a.txt"), "a\n").unwrap();
-    assert!(list().is_err() && read().is_err());
+    std::fs::write(host.root.join("home/other.txt"), "other\n").unwrap();
+    assert!(list().is_err() && read(&id, "a.txt").is_err());
     assert_eq!(host.read("ssh-args"), "", "the host was reached");
     host.settings(json!({"version": 1, "mavi_remote_files": true}));
     assert_eq!(list().unwrap().files, ["a.txt"]);
-    assert_eq!(read().unwrap().content, "a\n");
+    assert_eq!(read(&id, "a.txt").unwrap().content, "a\n");
+    let outside = host.root.join("home/other.txt");
+    assert!(read(&id, outside.to_str().unwrap()).is_err());
+    let _ = std::fs::remove_file(host.root.join("ssh-args"));
+    assert!(read("mavi-no-such-thread", "a.txt").is_err());
+    assert_eq!(host.read("ssh-args"), "", "the host was reached");
 }

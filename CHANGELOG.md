@@ -42,7 +42,11 @@ released version needs a heading of the form `## [x.y.z] - YYYY-MM-DD` (or
 - **More on SSH hosts in Manvi.** A chat thread can run on a saved runner, with its pinned
   host key and, where you approved it, your Mac's Claude sign-in. Two settings under
   **Settings → Agents**, both off by default, let Codex and custom agents run on SSH hosts,
-  and let chats list and preview the files there. See [Manvi](docs/MANVI_CHAT.md#ssh).
+  and let chats list and preview the files there. Turning either on asks you in a system
+  dialog. A chat reads files only below its own folder, and `@` names them from there. If a
+  saved runner is removed or added again, its chats go on: over your own ssh settings,
+  without the Mac's sign-in, while the host is not saved. See
+  [Manvi](docs/MANVI_CHAT.md#ssh).
 - **Screen reader mode.** **Settings → Terminal → Screen reader mode** is Auto, On or
   Off, and replaces **Terminal screen reader support**. Auto, the default, turns the
   accessible terminal tree on while VoiceOver runs. Plain shells then also get a

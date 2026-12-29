@@ -100,6 +100,9 @@ describe("Mavi unified SSH parity — fail-before-fix frontend suite", () => {
     expect(preview("mavi-ssh-1")).toContain('data-testid="mavi-remote-preview-diff"');
     // No session knows the changes of a thread that is not running.
     expect(preview(null)).not.toContain('data-testid="mavi-remote-preview-diff"');
+    // Nor does the host read a file for a chat it has no session of.
+    expect(preview(null)).toContain("Resume this chat to read its files on devbox.");
+    expect(preview("mavi-ssh-1")).not.toContain("Resume this chat");
   });
 
   it("offers to save a host in plain words, and only as a button until it is asked for", () => {

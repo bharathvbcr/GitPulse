@@ -660,8 +660,11 @@ variables saved with a custom launcher are not sent there. If the connection
 drops, the thread ends; it does not reconnect.
 
 **Files on the host.** Off by default: **Settings → Agents → Read files from SSH
-hosts in chats**. `@` then lists the files of the thread's folder there, and
-**Preview remote file** in the changes panel opens one, read only, with its diff.
+hosts in chats**. `@` then lists the files of the thread's folder there, named from
+that folder, and **Preview remote file** in the changes panel opens one, read only,
+with its diff. Only files below the thread's folder can be opened, and a stopped
+thread is resumed first. Turning on this setting or the one above asks you in a
+system dialog.
 At most 256 KiB is read, and what looks like a secret is hidden.
 
 **Attachments on an SSH host.** Images go inline, as they do locally. Any other

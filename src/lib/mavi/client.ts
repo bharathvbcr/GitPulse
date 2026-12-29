@@ -148,13 +148,9 @@ export const maviClient = {
       dir,
       runnerId: runnerId ?? null,
     }),
-  readRemoteFile: (host: string, dir: string, path: string, runnerId?: string | null) =>
-    invoke<MaviRemoteFilePreview>("cmd_mavi_read_remote_file", {
-      host,
-      dir,
-      path,
-      runnerId: runnerId ?? null,
-    }),
+  /** One file below the folder of the ssh thread whose session is `id`. */
+  readRemoteFile: (id: string, path: string) =>
+    invoke<MaviRemoteFilePreview>("cmd_mavi_read_remote_file", { id, path }),
   conversationCheck: (repoPath: string, conversationId: string) =>
     invoke<MaviConversationCheck>("cmd_mavi_conversation_check", { repoPath, conversationId }),
   listCommands: (repoPath: string) => invoke<MaviProjectCommand[]>("cmd_mavi_list_commands", { repoPath }),
