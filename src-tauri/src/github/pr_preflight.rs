@@ -229,6 +229,12 @@ fn resolve_base_oid(repo: &Path, base_ref: &str, remote_name: Option<&str>) -> O
     None
 }
 
+/// The commit a pull request into `base_ref` is compared with, as the preflight
+/// reads it: the chosen GitHub remote's branch, else the local one.
+pub(crate) fn base_commit(repo: &Path, base_ref: &str) -> Option<String> {
+    resolve_base_oid(repo, base_ref, discover_remote_name(repo).as_deref())
+}
+
 /// The commit the local branch `branch` is at. A branch that is not here cannot
 /// be checked, so it is an error rather than a report about something else.
 fn local_branch_tip(repo: &Path, branch: &str) -> Result<String, CommandError> {

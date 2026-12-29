@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
 import { describe, expect, it } from "vitest";
-import { authorName, checksFact, ciFact, mergeFact, pullRequestLine, reviewFact, stateFact } from "./prPresentation";
+import { authorName, checksFact, ciFact, draftNotice, mergeFact, pullRequestLine, reviewFact, stateFact } from "./prPresentation";
 import type { PullRequestInfo } from "./types";
 
 const pr: PullRequestInfo = {
@@ -35,6 +35,17 @@ describe("pull request facts", () => {
     expect(checks({ checks_passed: 97, checks_failed: 3 })).toEqual({ label: "97/100 checks (3 failed)", tone: "danger" });
     expect(checks({ ci_status: "pending", checks_passed: 97, checks_pending: 3 }).tone).toBe("warn");
     expect(checks({ ci_status: "none", checks_passed: 0, checks_total: 0 })).toEqual(ciFact("none"));
+  });
+
+  it("says a draft is from the newest commits when there are more", () => {
+    const draft = { title: "t", body: "", commit_count: 50, truncated: true, provider: "qwen", fallback: false, warnings: [] as string[] };
+    expect(draftNotice(draft, "commits")).toBe("Filled from the newest 50 local commits.");
+    expect(draftNotice(draft, "ai")).toBe("Draft generated with qwen from the newest 50 commits.");
+    expect(draftNotice({ ...draft, fallback: true, warnings: ["No model."] }, "ai")).toBe("No model. Only the newest 50 commits were read.");
+    const whole = { ...draft, commit_count: 1, truncated: false };
+    expect(draftNotice(whole, "commits")).toBe("Filled from 1 local commit.");
+    expect(draftNotice(whole, "ai")).toBe("Draft generated with qwen from 1 commit.");
+    expect(draftNotice({ ...whole, warnings: ["No model."] }, "ai")).toBe("No model.");
   });
 
   it("says a review with changes requested is not a good sign, and a bare review is only neutral", () => {

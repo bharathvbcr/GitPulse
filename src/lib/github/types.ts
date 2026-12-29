@@ -860,6 +860,8 @@ export interface PrDraftSuggestion {
   title: string;
   body: string;
   commit_count: number;
+  /** There are more commits: the text is from the newest `commit_count`. */
+  truncated: boolean;
   provider: string;
   fallback: boolean;
   warnings: string[];

@@ -12,7 +12,7 @@
  * A value no table names is `unknown`, never a pass.
  */
 
-import type { PullRequestInfo } from "./types";
+import type { PrDraftSuggestion, PullRequestInfo } from "./types";
 
 export type PrTone = "neutral" | "ok" | "warn" | "danger" | "unknown";
 
@@ -66,6 +66,16 @@ export function checksFact(
   return worse
     ? { label: `${label}${PAST_THE_COUNTS[ci.tone] ?? ""}`, tone: ci.tone }
     : { label, tone: counted };
+}
+
+/** What the form says once a title and description were filled in, by `asked`. */
+export function draftNotice(draft: PrDraftSuggestion, asked: "commits" | "ai"): string {
+  const count = draft.truncated ? `the newest ${draft.commit_count}` : `${draft.commit_count}`;
+  const commits = `commit${draft.commit_count === 1 ? "" : "s"}`;
+  if (asked === "commits") return `Filled from ${count} local ${commits}.`;
+  if (!draft.fallback && draft.warnings.length === 0) return `Draft generated with ${draft.provider} from ${count} ${commits}.`;
+  const why = draft.warnings.join(" ") || "AI provider unavailable; filled from local commits instead.";
+  return draft.truncated ? `${why} Only ${count} ${commits} were read.` : why;
 }
 
 /** A login as people read it: `gh` writes an app's as `app/renovate`. */

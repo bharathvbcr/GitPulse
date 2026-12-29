@@ -22,6 +22,7 @@
   import { repoStore } from "../../stores/repoStore";
   import { askConfirm } from "../../stores/modalStore";
   import { confirmAndRunPrAction, readPushDestination } from "../../github/prActions";
+  import { draftNotice as draftNoticeFor } from "../../github/prPresentation";
   import type {
     PrDraftSuggestion,
     PrPreflightReport,
@@ -245,7 +246,7 @@
       title = suggestion.title;
       body = suggestion.body;
       userEditedBody = true;
-      draftNotice = `Filled from ${suggestion.commit_count} local commit${suggestion.commit_count === 1 ? "" : "s"}.`;
+      draftNotice = draftNoticeFor(suggestion, "commits");
     } catch (err) {
       if (!stillAsked()) return;
       const copy = describeFailure({ verb: "fill", object: "from local commits" }, err);
@@ -279,11 +280,7 @@
       title = suggestion.title;
       body = suggestion.body;
       userEditedBody = true;
-      if (suggestion.fallback || suggestion.warnings.length > 0) {
-        draftNotice = suggestion.warnings.join(" ") || "AI provider unavailable; filled from local commits instead.";
-      } else {
-        draftNotice = `Draft generated with ${suggestion.provider} from ${suggestion.commit_count} commit${suggestion.commit_count === 1 ? "" : "s"}.`;
-      }
+      draftNotice = draftNoticeFor(suggestion, "ai");
     } catch (err) {
       if (!stillAsked()) return;
       const copy = describeFailure({ verb: "generate", object: "pull request draft with AI" }, err);
