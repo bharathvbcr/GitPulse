@@ -149,3 +149,48 @@ fn every_shipped_cursor_hook_runs_peer_inbox_and_a_cursor_payload_gets_additiona
         "cursor-hooks.json must register preToolUse collision-guard"
     );
 }
+
+/// A session id that is no UUID belongs to its provider. Only a hook that cannot tell its host, and
+/// says "claude", goes by the record that has the id.
+#[test]
+fn a_hook_updates_the_peer_of_its_own_provider() {
+    let serial = crate::test_support::env::env_serial();
+    let _env = crate::test_support::env::bind_env(&serial)
+        .remove(crate::alerts::bridge::SESSION_ENV)
+        .remove(crate::alerts::bridge::LEGACY_SESSION_ENV);
+    let dir = crate::test_support::git_repo();
+    let input = HookInput {
+        session_id: "shared".into(),
+        ..HookInput::default()
+    };
+    let beat = |provider: &str| {
+        upsert_hook_peer_on(
+            dir.path(),
+            &input,
+            "idle",
+            provider,
+            "external_cli",
+            None,
+            None,
+            None,
+            &[],
+        )
+        .unwrap()
+    };
+    let stored = || -> Vec<(String, String)> {
+        read_hook_peers(dir.path())
+            .unwrap()
+            .into_iter()
+            .map(|p| (p.peer_id, p.provider))
+            .collect()
+    };
+    let codex = ("codex:shared".to_string(), "codex".to_string());
+    assert_eq!(beat("codex"), codex.0);
+    assert_eq!(beat("claude"), codex.0);
+    assert_eq!(stored(), std::slice::from_ref(&codex));
+    assert_eq!(beat("cursor"), "cursor:shared");
+    assert_eq!(
+        stored(),
+        [codex, ("cursor:shared".to_string(), "cursor".to_string())]
+    );
+}

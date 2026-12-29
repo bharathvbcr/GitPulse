@@ -1171,8 +1171,7 @@ pub(crate) fn handle_agent_register(a: super::AgentRegisterArgs) -> Result<Value
     agent_bus::refuse_names_of_listed_peers(&reconciled, &rich.base, &|p| {
         let given = &rich.base;
         given.peer_id.as_deref() == Some(p.record.peer_id.as_str())
-            || (given.provider_session_id.is_some()
-                && p.record.provider_session_id == given.provider_session_id)
+            || holds_session_of(&p.record, given)
             || (given.provider_session_id.is_none()
                 && given.terminal_session_id.is_some()
                 && p.record.terminal_session_id == given.terminal_session_id
@@ -1309,7 +1308,7 @@ fn registered_as<'a>(
         &update.terminal_session_id,
     );
     find(&|p| Some(&p.peer_id) == id.as_ref())
-        .or_else(|| find(&|p| sid.is_some() && p.provider_session_id == *sid))
+        .or_else(|| find(&|p| holds_session_of(p, update)))
         .or_else(|| {
             find(&|p| {
                 sid.is_none()
@@ -1318,6 +1317,14 @@ fn registered_as<'a>(
                     && agent_bus::providers_match(&p.provider, &update.provider)
             })
         })
+}
+
+/// Whether `held` is bound to the session `update` gives, by the rule the upsert uses.
+fn holds_session_of(held: &PeerRecord, update: &PeerUpsert) -> bool {
+    update.provider_session_id.as_deref().is_some_and(|sid| {
+        let own = held.provider_session_id.as_deref();
+        agent_bus::is_same_session(&held.provider, own, &update.provider, sid)
+    })
 }
 
 /// Whether `held` is bound to a session that is over, and `update` gives it no other one.
@@ -1439,7 +1446,7 @@ fn refuse_peer_takeover(
         let matched = peer_id
             .as_ref()
             .is_some_and(|id| held.peer_id == *id || held.former_ids.contains(id))
-            || (sid.is_some() && held.provider_session_id == sid)
+            || holds_session_of(held, update)
             || (tid.is_some()
                 && sid.is_none()
                 && held.terminal_session_id == tid
@@ -2318,35 +2325,50 @@ pub(crate) fn retract_withdrawn_asks(repo_path: &str, done: &agent_bus::AskWithd
                 }
                 continue;
             }
-            let session = status_recipient_session(&peer, &stored);
-            if let (Some(mb), Some(sid)) = (&mailbox, &session) {
-                match mb.withdraw_pending(sid, &id) {
-                    Ok(true) => {
-                        taken_back += 1;
-                        continue;
-                    }
-                    Ok(false) => {
-                        // Read from the mailbox, or handed over by the app without one. The
-                        // mailbox forgets a read copy long before its receipt does.
-                        let shown = mb.status(sid, &id) == crate::agent_mailbox::Delivery::Claimed
-                            || receipts.iter().any(|r| {
-                                r.msg_id == id
-                                    && r.recipient_peer == peer
-                                    && (r.read_at_ms.is_some()
-                                        || (!r.mailbox_deposited
-                                            && !matches!(
-                                                r.delivery_outcome.as_str(),
-                                                "bus_only" | "paused_hop_limit"
-                                            )))
-                            });
-                        if !shown {
-                            continue;
+            let receipt = receipts
+                .iter()
+                .find(|r| r.msg_id == id && r.recipient_peer == peer);
+            // An agent keeps its record when its session changes (after `/clear`, say), and a copy
+            // left for the earlier session stays in that one's mailbox.
+            let mut sessions: BTreeSet<String> = receipt
+                .map(|r| r.mailbox_sessions.iter().cloned().collect())
+                .unwrap_or_default();
+            sessions.extend(status_recipient_session(&peer, &stored));
+            if let (Some(mb), false) = (&mailbox, sessions.is_empty()) {
+                let mut taken = false;
+                let mut claimed = false;
+                let mut failed = false;
+                for sid in &sessions {
+                    match mb.withdraw_pending(sid, &id) {
+                        Ok(true) => {
+                            taken = true;
+                            taken_back += 1;
+                        }
+                        Ok(false) => {
+                            claimed |=
+                                mb.status(sid, &id) == crate::agent_mailbox::Delivery::Claimed;
+                        }
+                        Err(e) => {
+                            failed = true;
+                            errors.push(format!("{peer}: {e}"));
                         }
                     }
-                    Err(e) => {
-                        errors.push(format!("{peer}: {e}"));
-                        continue;
-                    }
+                }
+                // Read from a mailbox, or handed over by the app without one. The mailbox forgets
+                // a read copy long before its receipt does.
+                let shown = claimed
+                    || receipt.is_some_and(|r| {
+                        r.read_at_ms.is_some()
+                            || (!taken
+                                && !failed
+                                && !r.mailbox_deposited
+                                && !matches!(
+                                    r.delivery_outcome.as_str(),
+                                    "bus_only" | "paused_hop_limit"
+                                ))
+                    });
+                if !shown {
+                    continue;
                 }
                 told.push(deliver_to_recipient(
                     repo_path,
@@ -2535,6 +2557,13 @@ pub(super) fn deliver_existing_bus_message_to_target(
             recipient_peer: target.peer_id.clone(),
             delivery_outcome: delivery_outcome.clone(),
             mailbox_deposited: deposited,
+            mailbox_sessions: target
+                .session_id
+                .as_deref()
+                .filter(|_| deposited)
+                .and_then(|sid| provider_session_key(sid, None))
+                .into_iter()
+                .collect(),
             delivered_at_ms: Some(now_ms),
             read_at_ms: None,
             read_by: None,
@@ -4411,7 +4440,20 @@ fn collect_deduped_peer_inbox(
         }
     }
     if let Some(job) = job_filter.and_then(agent_bus::job_id_for_task) {
-        combined.retain(|m| m.job_id.as_deref() == Some(job.as_str()));
+        // A withdrawal that names no job may take back asks of several, this one among them, and
+        // whoever read one of those has to learn that it is off. One that cannot be told is shown.
+        let takes_back_one = |m: &AgentBusMessage| {
+            let sent_as = m.remote.as_ref().map_or(&m.kind, |origin| &origin.kind);
+            m.job_id.is_none()
+                && matches!(sent_as.as_str(), "withdraw" | "withdrawn")
+                && match &m.closes {
+                    Some(asks) if m.remote.is_none() => {
+                        agent_bus::may_be_about_job(repo_path, asks, &job)
+                    }
+                    _ => true,
+                }
+        };
+        combined.retain(|m| m.job_id.as_deref() == Some(job.as_str()) || takes_back_one(m));
     }
     if let Some(from_aliases) = from_aliases {
         combined.retain(|m| {
@@ -4667,10 +4709,16 @@ fn post_expired_delivery_notices(mb: &Mailbox, repo_path: &str, now: SystemTime)
         );
         let thread = Some(notice.thread_key.as_str()).filter(|t| !t.trim().is_empty());
         let notice_id = expiry_notice_msg_id(&notice.msg_id, &notice.session);
+        // The job comes from a file: one the bus would refuse must not keep the notice from it.
+        let job_id = notice
+            .job_id
+            .clone()
+            .filter(|job| agent_bus::identity::is_valid_job_id(job));
         match agent_bus::post_delivery_notice(
             repo_path,
             &notice.from_peer,
             thread,
+            job_id.as_deref(),
             &body,
             &notice_id,
         ) {
@@ -4694,7 +4742,10 @@ fn post_expired_delivery_notices(mb: &Mailbox, repo_path: &str, now: SystemTime)
                                 hop: limit,
                                 max_hops: limit,
                                 truncated_in_bus: false,
-                                labels: Default::default(),
+                                labels: agent_bus::MessageLabels {
+                                    job_id,
+                                    ..Default::default()
+                                },
                                 repo_root: repo_root.to_string(),
                             },
                             now,

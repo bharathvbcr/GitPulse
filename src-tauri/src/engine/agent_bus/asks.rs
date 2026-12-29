@@ -528,8 +528,21 @@ pub fn withdraw_open_ask(
             [one] => (*one).clone(),
             _ => None,
         };
-        let message =
-            append_bus_message_in_lock(&lanes_dir, PreparedBusMessage { to, ..prepared })?;
+        // It is about their job, not the withdrawer's, when that is one job. One that names none is
+        // shown by an inbox read for any job.
+        let mut jobs: Vec<&Option<String>> = withdrawn.iter().map(|ask| &ask.job_id).collect();
+        jobs.dedup();
+        let mut labels = prepared.labels.clone();
+        labels.job_id = match jobs.as_slice() {
+            [one] => (*one).clone(),
+            _ => None,
+        };
+        let row = PreparedBusMessage {
+            to,
+            labels,
+            ..prepared
+        };
+        let message = append_bus_message_in_lock(&lanes_dir, row)?;
         Ok(AskWithdrawal { message, withdrawn })
     })?;
     show_in_app_inbox(&lanes_dir, &done.message);

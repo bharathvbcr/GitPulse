@@ -570,6 +570,9 @@ pub(crate) struct ExpiredPeerNotice {
     pub repo_root: String,
     pub hop: u32,
     pub max_hops: u32,
+    /// The job the message was about. Absent from a record an earlier build left.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub job_id: Option<String>,
 }
 
 impl ExpiredPeerNotice {
@@ -1281,6 +1284,7 @@ impl Mailbox {
             hop,
             max_hops,
             repo_root,
+            labels,
             ..
         }) = self.read_provenance(session_uuid, request_id)
         else {
@@ -1294,6 +1298,7 @@ impl Mailbox {
             repo_root,
             hop,
             max_hops,
+            job_id: labels.job_id,
         };
         let dir = self.expired_dir();
         if private_dir(&dir).is_err() {

@@ -580,9 +580,11 @@ fn sender_among<'a>(peers: &'a [ReconciledPeer], from: &str) -> Option<&'a Recon
     if from.is_empty() {
         return None;
     }
+    // The peer id first: a terminal or run id is one that several peers can share.
     if let Some(p) = peers
         .iter()
-        .find(|p| answers_to_id(&p.record, from))
+        .find(|p| p.record.peer_id == from)
+        .or_else(|| peers.iter().find(|p| answers_to_id(&p.record, from)))
         .or_else(|| peers.iter().find(|p| answers_to_callsign(&p.record, from)))
     {
         return Some(p);
@@ -964,6 +966,26 @@ mod tests {
             assert!(err.starts_with(prefix), "{sel}");
             assert!(err.contains("nothing was sent"), "{sel}");
         }
+    }
+
+    #[test]
+    fn a_sender_whose_id_is_another_peers_terminal_is_left_out_as_itself() {
+        let on_pane = |id: &str| {
+            let mut p = peer(id, "claude", None);
+            p.record.terminal_session_id = Some("zz".into());
+            p
+        };
+        let others = |peers: &[ReconciledPeer], from: &str| -> Vec<String> {
+            live_peers_except(peers, from)
+                .into_iter()
+                .map(|p| p.record.peer_id)
+                .collect()
+        };
+        assert_eq!(others(&[on_pane("aa"), on_pane("zz")], "zz"), ["aa"]);
+        assert_eq!(others(&[on_pane("zz"), on_pane("aa")], "zz"), ["aa"]);
+        // With no peer of that id, the terminal still says who is writing.
+        let peers = [on_pane("aa"), peer("bb", "claude", None)];
+        assert_eq!(others(&peers, "zz"), ["bb"]);
     }
 
     #[test]

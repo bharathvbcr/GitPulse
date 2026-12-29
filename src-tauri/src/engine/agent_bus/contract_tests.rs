@@ -409,6 +409,48 @@ fn a_name_held_by_a_dead_peer_may_be_taken() {
     assert!(gone.callsign.is_some() && gone.callsign != heir.callsign);
 }
 
+/// The pane or run id of a new peer may be a name a dead one had. The dead one then loses it in the
+/// same write, or a message to that name would still go to it.
+#[test]
+fn a_dead_peers_name_that_becomes_a_pane_or_run_is_not_the_dead_peers_any_more() {
+    let bus = Bus::new();
+    for (id, callsign) in [("pane-7", None), ("claude:gone", Some("amber-otter"))] {
+        register(
+            &bus,
+            PeerUpsert {
+                callsign: callsign.map(Into::into),
+                pid: Some(NO_PROCESS),
+                proc_start_ns: Some(1),
+                ..named(id)
+            },
+        )
+        .unwrap();
+    }
+    let mut file = bus.read(PEERS_FILE);
+    for n in 0..2 {
+        file["peers"][n]["updated_at_ms"] = (now_epoch_ms() - NAME_HELD_MS).into();
+    }
+    bus.write(PEERS_FILE, &file);
+    let heir = register(
+        &bus,
+        PeerUpsert {
+            terminal_session_id: Some("pane-7".into()),
+            run_id: Some("amber-otter".into()),
+            names: NamePolicy::Refuse,
+            ..session(SID_A)
+        },
+    )
+    .unwrap();
+    assert_eq!(bus.stored("pane-7"), None, "its id is a pane now");
+    let gone = bus.stored("claude:gone").expect("only its name was taken");
+    assert_ne!(gone.callsign.as_deref(), Some("amber-otter"));
+    let peers = list_stored_peers(bus.repo()).unwrap();
+    for name in ["pane-7", "amber-otter"] {
+        let found = identity::peer_named(&peers, name).unwrap();
+        assert_eq!(found.peer_id, heir.peer_id, "{name}");
+    }
+}
+
 #[test]
 fn another_peers_id_is_no_pane_or_run_of_a_new_one() {
     let bus = Bus::new();
@@ -761,6 +803,44 @@ fn a_session_id_that_is_no_uuid_is_a_session() {
         !alias_matches_set("claude:planner", &role),
         "an id is not the role its tail spells"
     );
+}
+
+fn of_provider(provider: &str, sid: &str) -> PeerUpsert {
+    PeerUpsert {
+        provider: provider.into(),
+        ..session(sid)
+    }
+}
+
+/// Only a UUID is one session whichever provider is said to run it.
+#[test]
+fn a_session_id_two_providers_use_is_two_sessions() {
+    for names in [NamePolicy::Drop, NamePolicy::Refuse] {
+        let bus = Bus::new();
+        let on = |provider: &str| {
+            register(
+                &bus,
+                PeerUpsert {
+                    names,
+                    ..of_provider(provider, "shared")
+                },
+            )
+            .unwrap()
+        };
+        let codex = on("codex");
+        assert_eq!(on("cursor").peer_id, "cursor:shared");
+        assert_eq!(bus.stored("codex:shared"), Some(codex));
+        on("cursor");
+        assert_eq!(list_stored_peers(bus.repo()).unwrap().len(), 2);
+    }
+    // One provider under two names, and one UUID.
+    for (first, then, sid) in [("agy", "antigravity", "conv.1"), ("codex", "claude", SID_A)] {
+        let bus = Bus::new();
+        let one = register(&bus, of_provider(first, sid)).unwrap();
+        let same = register(&bus, of_provider(then, sid)).unwrap();
+        assert_eq!(same.peer_id, one.peer_id);
+        assert_eq!(list_stored_peers(bus.repo()).unwrap().len(), 1);
+    }
 }
 
 // Addressing
@@ -2235,6 +2315,78 @@ fn an_answer_carries_the_job_of_the_ask_it_answers() {
     );
 }
 
+/// The withdrawal of asks of one job is about that job. Of several it names none, since a row has
+/// room for one and the others' readers would not find it.
+#[test]
+fn a_withdrawal_names_the_job_of_the_asks_when_that_is_one() {
+    let bus = Bus::new();
+    for (thread, jobs, named) in [
+        ("one", ["build", "build"], Some("build")),
+        ("two", ["build", "docs"], None),
+    ] {
+        for (from, job) in ["claude:one", "claude:two"].into_iter().zip(jobs) {
+            post_labelled_message(
+                bus.repo(),
+                MessageOrigin::Agent,
+                from,
+                None,
+                Some(thread),
+                "ask",
+                "which one?",
+                None,
+                None,
+                None,
+                1,
+                DEFAULT_MAX_HOPS,
+                MessageLabels {
+                    job_id: Some(job.into()),
+                    ..MessageLabels::default()
+                },
+            )
+            .unwrap();
+        }
+        let done = withdraw_on(&bus, MessageOrigin::Person, "user", thread);
+        assert_eq!(done.withdrawn.len(), 2);
+        assert_eq!(done.message.job_id.as_deref(), named, "{thread}");
+    }
+}
+
+/// An ask without a thread key is listed under `msg-<seq>`, and is answered and withdrawn there.
+#[test]
+fn an_ask_without_a_thread_key_is_answered_and_withdrawn_where_it_is_listed() {
+    let bus = Bus::new();
+    let ask = || {
+        let asked = post_peer_message(
+            bus.repo(),
+            MessageOrigin::Agent,
+            "claude:one",
+            None,
+            None,
+            "ask",
+            "which one?",
+            None,
+            None,
+            1,
+            DEFAULT_MAX_HOPS,
+        )
+        .unwrap();
+        assert_eq!(asked.thread_key, None);
+        (asked.seq, format!("msg-{}", asked.seq))
+    };
+    let (_, thread) = ask();
+    assert_eq!(thread_status(&bus, &thread), "open");
+    let answer = answer_on(&bus, "claude:two", &thread);
+    assert!(answer.open_ask);
+    assert_eq!(answer.messages[0].to_agent.as_deref(), Some("claude:one"));
+    assert_eq!(answer.messages[0].hop, Some(2), "one past the ask");
+    assert_eq!(thread_status(&bus, &thread), "answered");
+
+    let (seq, thread) = ask();
+    let done = withdraw_on(&bus, MessageOrigin::Person, "user", &thread);
+    assert_eq!(done.withdrawn[0].seq, seq);
+    assert_eq!(thread_status(&bus, &thread), "withdrawn");
+}
+
 /// A claims file over its cap is one no reader takes, so a write that would make one is refused
 /// and the file that is there goes on working.
 #[test]
@@ -2299,6 +2451,84 @@ fn claims_that_do_not_fit_are_refused_and_the_file_stays_readable() {
         None,
     )
     .expect("there is room again");
+}
+
+fn claim_file(bus: &Bus, agent: &str, file: &str) {
+    register_or_update_lane(bus.repo(), agent, "main", None, &[], &[file.into()], &[]).unwrap();
+}
+
+fn claimed(bus: &Bus) -> Vec<(String, Vec<String>)> {
+    list_lanes(bus.repo())
+        .unwrap()
+        .into_iter()
+        .map(|l| (l.agent_id, l.claimed_files))
+        .collect()
+}
+
+#[test]
+fn a_transfer_takes_the_file_from_whichever_lane_of_a_renamed_peer_has_it() {
+    let bus = Bus::new();
+    for id in ["claude:a", "claude:b"] {
+        claim_file(&bus, id, &format!("src/{}.rs", &id[7..]));
+        register(
+            &bus,
+            PeerUpsert {
+                peer_id: Some(id.into()),
+                ..session(SID_A)
+            },
+        )
+        .unwrap();
+    }
+    let moved = transfer_claims_atomic(
+        bus.repo(),
+        "claude:b",
+        "claude:taker",
+        &["src/b.rs".into()],
+        &[],
+        None,
+    )
+    .unwrap();
+    assert_eq!(
+        claimed(&bus),
+        [
+            ("claude:a".to_string(), vec!["src/a.rs".to_string()]),
+            ("claude:taker".to_string(), vec!["src/b.rs".to_string()]),
+        ]
+    );
+    assert_eq!(moved.from_lane_remaining.unwrap().agent_id, "claude:a");
+}
+
+#[test]
+fn a_transfer_leaves_the_lane_of_another_providers_session_with_the_same_id() {
+    let bus = Bus::new();
+    for provider in ["codex", "cursor"] {
+        register(&bus, of_provider(provider, "shared")).unwrap();
+        claim_file(&bus, &format!("{provider}:shared"), "src/a.rs");
+    }
+    transfer_claims_atomic(
+        bus.repo(),
+        "cursor:shared",
+        "claude:taker",
+        &["src/a.rs".into()],
+        &[],
+        None,
+    )
+    .unwrap();
+    let holders: Vec<String> = claimed(&bus).into_iter().map(|(id, _)| id).collect();
+    assert_eq!(holders, ["claude:taker", "codex:shared"]);
+
+    // Nor is that lane the one that receives.
+    transfer_claims_atomic(
+        bus.repo(),
+        "claude:taker",
+        "cursor:shared",
+        &["src/a.rs".into()],
+        &[],
+        None,
+    )
+    .unwrap();
+    let holders: Vec<String> = claimed(&bus).into_iter().map(|(id, _)| id).collect();
+    assert_eq!(holders, ["codex:shared", "cursor:shared"]);
 }
 
 /// Fills the handoffs file until `room` bytes are free: the oldest record is `first`, and

@@ -405,26 +405,15 @@ impl AgentsHere {
         &mut self.list[at]
     }
 
-    /// Makes room in a full list: an agent that works is the last to go, and the first of those
-    /// after the others, because it is the likeliest to be the agent that they belong to.
+    /// Makes room in a full list. The ones in no turn go first, then those not heard of for the
+    /// longest: a killed agent reports nothing more. The one that has the person's line and the
+    /// first one, which the others are likeliest to belong to, stay the longest.
     fn forget_one(&mut self) {
         let order = |(n, agent): &(usize, &AgentHere)| {
-            let kept = match (agent.turn.is_some(), agent.in_doubt, agent.line) {
-                (false, _, false) => 0,
-                (true, true, _) => 1,
-                (false, _, true) => 2,
-                (true, false, _) => 3,
-            };
-            (kept, *n == 0)
+            (agent.turn.is_some(), agent.line, *n == 0, agent.heard)
         };
-        let Some((over, _)) = self.list.iter().enumerate().min_by_key(order) else {
-            return;
-        };
-        if self.list.remove(over).line {
-            let mut others = self.list.iter_mut();
-            if let Some(next) = others.find(|agent| agent.turn.is_some() && !agent.in_doubt) {
-                next.line = true;
-            }
+        if let Some((over, _)) = self.list.iter().enumerate().min_by_key(order) {
+            self.list.remove(over);
         }
     }
 
@@ -3722,6 +3711,10 @@ fn line_after(bytes: &[u8], shell: bool) -> Option<bool> {
     // A paste holds its line endings until Enter is pressed after it.
     if bytes.windows(6).any(|w| w == b"\x1b[200~") && !bytes.ends_with(b"\r") {
         return Some(true);
+    }
+    // Escape alone types nothing.
+    if matches!(bytes, b"\x1b") {
+        return None;
     }
     let ended = bytes.iter().rposition(ends_line);
     let rest = &bytes[ended.map_or(0, |at| at + 1)..];
@@ -11805,6 +11798,8 @@ pub(crate) mod tests {
         // A cursor report and a sideways arrow put nothing there.
         assert_eq!(line_after(b"\x1b[12;4R", true), None);
         assert_eq!(line_after(b"\x1b[C", true), None);
+        assert_eq!(line_after(b"\x1b", true), None);
+        assert_eq!(line_after(b"\x1b", false), None);
         // An agent's own menu is walked with the same keys.
         assert_eq!(line_after(b"\x1b[A", false), None);
     }
@@ -12637,6 +12632,7 @@ pub(crate) mod tests {
         said(&mut agents, "own", &started);
         for n in 0..MAX_AGENTS_HERE + 4 {
             said(&mut agents, &format!("killed-{n}"), &started);
+            said(&mut agents, "own", &["tool_finished"]);
         }
         assert!(works(&agents, "own"));
 
@@ -13006,6 +13002,93 @@ pub(crate) mod tests {
             drop(runs);
             assert_eq!(close_child(&state, &repo).is_ok(), closes, "{status}");
         }
+    }
+
+    /// An agent killed in a shell leaves its last status behind. The shell's next prompt ends one
+    /// of work, but not how a turn went, nor the status of an agent in the background.
+    #[cfg(unix)]
+    #[test]
+    fn a_shell_back_at_its_prompt_keeps_no_status_of_work() {
+        use crate::alerts::scan::HerdrState;
+        let (state, _guard, repo, _token) = idle_agent("shell");
+        let prints = |bytes: &[u8]| {
+            state
+                .orchestration
+                .observe_output_from_host("term-100-b", bytes);
+            let patient = crate::test_support::coverage_relaxed(Duration::from_secs(20));
+            let sync = state.orchestration.sync_screen("term-100-b", patient);
+            assert!(sync.caught_up);
+        };
+        let report = |event: &'static str| {
+            state
+                .orchestration
+                .note_hook_lifecycle(&hook_report("term-100-b", event, None));
+        };
+        let status = || {
+            let inner = state.orchestration.lock();
+            let telemetry = inner.sessions["term-100-b"].telemetry.0.lock().unwrap();
+            telemetry.herdr_status.as_ref().map(|s| s.state)
+        };
+        let starts = b"\x1b]133;C\x07";
+        let ends = b"\x1b]133;D;137\x07\x1b]133;A\x07\x1b]6973;prompt;key\x07";
+
+        prints(starts);
+        report("prompt_submitted");
+        report("turn_finished");
+        prints(ends);
+        assert_eq!(status(), Some(HerdrState::Done));
+
+        report("prompt_submitted");
+        prints(b"$ ");
+        assert_eq!(status(), Some(HerdrState::Working));
+
+        prints(starts);
+        report("prompt_submitted");
+        prints(b"thinking");
+        assert_eq!(status(), Some(HerdrState::Working));
+        prints(ends);
+        assert_eq!(status(), None);
+        close_child(&state, &repo).expect("nobody works there");
+    }
+
+    /// Interrupted after an agent it started had its turn, an agent never reports the end of its
+    /// own. Input for an idle child goes by the session scan then, like a close.
+    #[cfg(unix)]
+    #[test]
+    fn an_interrupted_turn_holds_back_input_for_an_idle_child_no_longer() {
+        use crate::insights::live_sessions::{claude_scan, scanned_claude, ObservationOverride};
+        use crate::mcp::a2a::StandInProcess;
+        let (state, _guard, repo, token) = idle_agent("claude");
+        let [own, nested] = [1, 2].map(|n| format!("55555555-5555-4555-8555-55555555515{n}"));
+        let process = StandInProcess::spawn();
+        let report = |event: &'static str, session: &str| {
+            let mut notice = hook_report("term-100-b", event, None);
+            notice.provider_session_id = Some(session.into());
+            state.orchestration.note_hook_lifecycle(&notice);
+        };
+        let seen = |status: &str| {
+            ObservationOverride::set(claude_scan(vec![crate::insights::LiveSession {
+                status: status.into(),
+                terminal_session_id: Some("term-100-b".into()),
+                ..scanned_claude(&repo, &own, process.pid())
+            }]))
+        };
+        report("session_start", &own);
+        report("prompt_submitted", &own);
+        report("prompt_submitted", &nested);
+        report("turn_finished", &nested);
+        {
+            // The list may not say yet that the turn began.
+            let _seen = seen("idle");
+            assert!(not_idle(&state, &repo, &token));
+        }
+        began_a_minute_ago(&state, "term-100-b");
+        {
+            let _seen = seen("busy");
+            assert!(not_idle(&state, &repo, &token));
+        }
+        let _seen = seen("idle");
+        assert!(!not_idle(&state, &repo, &token));
     }
 
     /// Claude Code runs no hook when a turn is interrupted, so the last report says it works. Its
