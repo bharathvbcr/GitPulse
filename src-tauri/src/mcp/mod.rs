@@ -13528,6 +13528,7 @@ mod tests {
             "issued_by": "me", "key_id": "0".repeat(16), "signature": "c2ln",
         });
         let head = "a".repeat(40);
+        let plan = "d".repeat(64);
         for (name, more) in [
             ("waylode_pr_create", json!({"title": "t", "base": "main"})),
             (
@@ -13537,6 +13538,10 @@ mod tests {
             (
                 "waylode_pr_merge",
                 json!({"number": 1, "method": "merge", "head_oid": head}),
+            ),
+            (
+                "waylode_pr_execute_plan",
+                json!({"plan_hash": plan, "approval_receipt": format!("approve {plan}")}),
             ),
         ] {
             let mut arguments = more;

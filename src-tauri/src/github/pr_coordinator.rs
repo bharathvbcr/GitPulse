@@ -461,13 +461,11 @@ pub fn evaluate_preflight_gate(
             _ => {}
         }
         if let Some(ref bp) = report.branch_protection {
-            if let Some(required) = bp.required_approving_review_count {
-                if required > 0 && bp.approving_review_count < required {
-                    bp_issues.push(format!(
-                        "branch protection requires {required} approving review(s) ({} approved)",
-                        bp.approving_review_count
-                    ));
-                }
+            if let Some(required) = bp.approvals_missing(&report.review_decision) {
+                bp_issues.push(format!(
+                    "branch protection requires {required} approving review(s) ({} approved)",
+                    bp.approving_review_count
+                ));
             }
             if bp.requires_code_owner_reviews == Some(true)
                 && bp.code_owner_approval_satisfied != Some(true)
@@ -1801,6 +1799,31 @@ mod tests {
         assert!(eval.allowed);
         assert!(eval.overridden);
         assert_eq!(eval.override_reason.as_deref(), Some("Maintainer override"));
+    }
+
+    /// Counted approvals decide; where the reviews could not be read, GitHub's
+    /// own decision does. The preflight goes by the same rule.
+    #[test]
+    fn unread_reviews_go_by_the_review_decision() {
+        let policy = PrGatePolicy::default();
+        let action = PrGateAction::Merge {
+            number: 42,
+            expected_head_oid: sample_preflight().head_oid,
+        };
+        let mut report = sample_preflight();
+        for (available, allowed) in [(false, true), (true, false)] {
+            report.branch_protection = Some(crate::github::PrBranchProtectionSummary {
+                available,
+                required_approving_review_count: Some(1),
+                ..Default::default()
+            });
+            assert_eq!(
+                evaluate_preflight_gate(&report, &policy, &action, false, None)
+                    .is_ok_and(|gate| gate.allowed),
+                allowed,
+                "available: {available}"
+            );
+        }
     }
 
     /// An open bot comment on an unprotected repository does not hold a merge

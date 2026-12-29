@@ -33,6 +33,8 @@ export function runCommand(program, args, input) {
 /** One installer download may take this long and be this large; both bound the verify job. */
 export const DOWNLOAD_TIMEOUT_MS = 120_000;
 export const MAX_ASSET_BYTES = 512 * 1024 * 1024;
+/** GitHub refuses a release body of more than 125,000 characters; counted here in bytes. */
+export const MAX_RELEASE_NOTES_BYTES = 125_000;
 /** Bounded transient retry count for idempotent GET asset downloads inside verify. */
 export const MAX_DOWNLOAD_ATTEMPTS = 3;
 /** Bounded transient retry count for supplement asset uploads inside attest. */
@@ -421,7 +423,7 @@ export function runReleaseStage(options, run = runCommand) {
   const prerelease = parsed.prerelease;
   if (!/^[a-f0-9]{40}$/.test(commit)) throw new Error("Expected the full preflight commit SHA");
   if (stage !== "prepare" && stage !== "ready" && !/^[1-9]\d*$/.test(releaseId ?? "")) throw new Error("Expected the prepared release ID");
-  if (stage === "finalize" && (!notes || Buffer.byteLength(notes) > 125_000)) throw new Error("Missing or oversized release notes");
+  if (stage === "finalize" && (!notes || Buffer.byteLength(notes) > MAX_RELEASE_NOTES_BYTES)) throw new Error("Missing or oversized release notes");
   if (stage === "finalize" && (typeof downloadDir !== "string" || downloadDir === "")) throw new Error("finalize needs RELEASE_DOWNLOAD_DIR to open the bundles");
   if (stage === "finalize" && (!Array.isArray(binaries) || binaries.length === 0)) throw new Error("finalize needs the declared [[bin]] names to look for");
   if (stage === "attest") validateSbomDocuments(sboms);

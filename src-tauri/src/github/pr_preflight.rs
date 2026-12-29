@@ -784,13 +784,11 @@ pub(crate) fn report_branch_protection(
     }
 
     if let Some(bp) = branch_protection {
-        if let Some(required) = bp.required_approving_review_count {
-            if required > 0 && bp.approving_review_count < required {
-                blockers.push(format!(
-                    "Branch protection requires {required} approving review(s) ({} approved)",
-                    bp.approving_review_count
-                ));
-            }
+        if let Some(required) = bp.approvals_missing(review_decision) {
+            blockers.push(format!(
+                "Branch protection requires {required} approving review(s) ({} approved)",
+                bp.approving_review_count
+            ));
         }
         if bp.requires_code_owner_reviews == Some(true)
             && bp.code_owner_approval_satisfied != Some(true)
@@ -1303,6 +1301,26 @@ mod tests {
                 &mut warnings,
             );
             assert!(none.is_empty(), "{required:?}: {none:?}");
+        }
+
+        // Counted approvals decide; where the reviews could not be read, GitHub's
+        // own decision does. The merge gate goes by the same rule.
+        for (available, blocked) in [(false, false), (true, true)] {
+            let unapproved = PrBranchProtectionSummary {
+                available,
+                required_approving_review_count: Some(1),
+                ..PrBranchProtectionSummary::default()
+            };
+            let mut found = Vec::new();
+            report_branch_protection(
+                "CLEAN",
+                "APPROVED",
+                &[],
+                Some(&unapproved),
+                &mut found,
+                &mut Vec::new(),
+            );
+            assert_eq!(!found.is_empty(), blocked, "available: {available}");
         }
 
         // Fallback mode still blocks on BEHIND / CHANGES_REQUESTED and warns on unavailable GraphQL.
