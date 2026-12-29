@@ -20,8 +20,10 @@ use crate::engine::campaign_formal::{
 use crate::engine::git_cli::{resolve_git_common_dir, validate_repo};
 use crate::ipc_error::CommandError;
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
-use std::path::PathBuf;
+use std::io::Write as _;
+use std::path::{Path, PathBuf};
 
 /// Default maximum concurrency cap accepted for a Campaign DAG (configurable via `fleet_limits.max_campaign_concurrency`).
 pub const MAX_CAMPAIGN_CONCURRENCY: usize = 128;
@@ -1165,7 +1167,88 @@ pub struct CampaignWatchdogSweep {
     pub paused_nodes: Vec<String>,
 }
 
-/// Resolves `<git-common-dir>/gitpulse/campaigns/<dag_id>.json` safely.
+/// Computes a deterministic SHA-256 hex key for a repository's canonical `<git-common-dir>`.
+fn repo_key_for_common_dir(common: &Path) -> String {
+    let canonical = std::fs::canonicalize(common).unwrap_or_else(|_| common.to_path_buf());
+    let digest = Sha256::digest(canonical.to_string_lossy().as_bytes());
+    let mut hex = String::with_capacity(64);
+    for byte in digest {
+        use std::fmt::Write as _;
+        let _ = write!(&mut hex, "{byte:02x}");
+    }
+    hex
+}
+
+/// Resolves Waylode's host-only campaign directory `<state_dir>/campaigns/<repo-key>` for `repo`.
+pub(crate) fn campaign_store_dir(repo: &Path) -> Result<PathBuf, CampaignDagError> {
+    let common = resolve_git_common_dir(repo)
+        .map_err(|e: CommandError| CampaignDagError::Io(e.into_message()))?;
+    let state_dir = crate::path_layout::state_dir()
+        .ok_or_else(|| CampaignDagError::Io("unable to resolve Waylode state directory".into()))?;
+    let repo_key = repo_key_for_common_dir(&common);
+    Ok(state_dir.join("campaigns").join(repo_key))
+}
+
+#[cfg(unix)]
+fn create_private_campaign_dir(dir: &Path) -> Result<(), CampaignDagError> {
+    use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
+    if let Some(campaigns_root) = dir.parent() {
+        let mut builder = std::fs::DirBuilder::new();
+        builder.recursive(true).mode(0o700);
+        builder
+            .create(campaigns_root)
+            .map_err(|e| CampaignDagError::Io(e.to_string()))?;
+        std::fs::set_permissions(campaigns_root, std::fs::Permissions::from_mode(0o700))
+            .map_err(|e| CampaignDagError::Io(e.to_string()))?;
+    }
+    let mut builder = std::fs::DirBuilder::new();
+    builder.recursive(true).mode(0o700);
+    builder
+        .create(dir)
+        .map_err(|e| CampaignDagError::Io(e.to_string()))?;
+    std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700))
+        .map_err(|e| CampaignDagError::Io(e.to_string()))?;
+    Ok(())
+}
+
+#[cfg(not(unix))]
+fn create_private_campaign_dir(dir: &Path) -> Result<(), CampaignDagError> {
+    std::fs::create_dir_all(dir).map_err(|e| CampaignDagError::Io(e.to_string()))
+}
+
+#[cfg(unix)]
+fn write_private_file(path: &Path, bytes: &[u8]) -> Result<(), CampaignDagError> {
+    use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+    let mut file = std::fs::OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(true)
+        .mode(0o600)
+        .open(path)
+        .map_err(|e| CampaignDagError::Io(e.to_string()))?;
+    file.set_permissions(std::fs::Permissions::from_mode(0o600))
+        .map_err(|e| CampaignDagError::Io(e.to_string()))?;
+    file.write_all(bytes)
+        .and_then(|()| file.sync_all())
+        .map_err(|e| CampaignDagError::Io(e.to_string()))?;
+    Ok(())
+}
+
+#[cfg(not(unix))]
+fn write_private_file(path: &Path, bytes: &[u8]) -> Result<(), CampaignDagError> {
+    let mut file = std::fs::OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(true)
+        .open(path)
+        .map_err(|e| CampaignDagError::Io(e.to_string()))?;
+    file.write_all(bytes)
+        .and_then(|()| file.sync_all())
+        .map_err(|e| CampaignDagError::Io(e.to_string()))?;
+    Ok(())
+}
+
+/// Resolves `<state_dir>/campaigns/<repo-key>/<dag_id>.json` safely.
 pub fn resolve_campaign_dag_path(
     repo_path: &str,
     dag_id: &str,
@@ -1175,29 +1258,24 @@ pub fn resolve_campaign_dag_path(
     }
     let repo = validate_repo(repo_path)
         .map_err(|e: CommandError| CampaignDagError::Io(e.into_message()))?;
-    let common = resolve_git_common_dir(&repo)
-        .map_err(|e: CommandError| CampaignDagError::Io(e.into_message()))?;
-    Ok(common
-        .join("gitpulse")
-        .join("campaigns")
-        .join(format!("{dag_id}.json")))
+    Ok(campaign_store_dir(&repo)?.join(format!("{dag_id}.json")))
 }
 
-/// Persists a [`CampaignDagSupervisor`] under `<git-common-dir>/gitpulse/campaigns/<dag_id>.json`.
+/// Persists a [`CampaignDagSupervisor`] under `<state_dir>/campaigns/<repo-key>/<dag_id>.json`.
 pub fn save_supervisor(supervisor: &CampaignDagSupervisor) -> Result<PathBuf, CampaignDagError> {
     let path = resolve_campaign_dag_path(&supervisor.dag.repo_path, &supervisor.dag.id)?;
     if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent).map_err(|e| CampaignDagError::Io(e.to_string()))?;
+        create_private_campaign_dir(parent)?;
     }
     let json = serde_json::to_string_pretty(supervisor)
         .map_err(|e| CampaignDagError::Io(format!("serialize campaign supervisor: {e}")))?;
     let tmp = path.with_extension("json.tmp");
-    std::fs::write(&tmp, json.as_bytes()).map_err(|e| CampaignDagError::Io(e.to_string()))?;
+    write_private_file(&tmp, json.as_bytes())?;
     std::fs::rename(&tmp, &path).map_err(|e| CampaignDagError::Io(e.to_string()))?;
     Ok(path)
 }
 
-/// Loads a [`CampaignDagSupervisor`] from `<git-common-dir>/gitpulse/campaigns/<dag_id>.json`.
+/// Loads a [`CampaignDagSupervisor`] from `<state_dir>/campaigns/<repo-key>/<dag_id>.json`.
 pub fn load_supervisor(
     repo_path: &str,
     dag_id: &str,
@@ -1216,15 +1294,13 @@ pub fn load_supervisor(
     }
 }
 
-/// Lists all persisted campaign DAG supervisors for a repository.
+/// Lists all persisted campaign DAG supervisors for a repository from `<state_dir>/campaigns/<repo-key>/`.
 pub fn list_supervisor_records(
     repo_path: &str,
 ) -> Result<Vec<CampaignDagSupervisor>, CampaignDagError> {
     let repo = validate_repo(repo_path)
         .map_err(|e: CommandError| CampaignDagError::Io(e.into_message()))?;
-    let common = resolve_git_common_dir(&repo)
-        .map_err(|e: CommandError| CampaignDagError::Io(e.into_message()))?;
-    let dir = common.join("gitpulse").join("campaigns");
+    let dir = campaign_store_dir(&repo)?;
     let Ok(entries) = std::fs::read_dir(&dir) else {
         return Ok(Vec::new());
     };

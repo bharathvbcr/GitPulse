@@ -450,7 +450,7 @@ fn an_approval_is_the_repositorys_wherever_its_worktrees_are() {
 fn a_worktree_of_a_campaign_that_is_not_finished_stays() {
     let at = Fixture::new(1);
     let old = &at.worktrees[0];
-    let dir = Path::new(&at.repo).join(".git/gitpulse/campaigns");
+    let dir = crate::campaigns::dag::campaign_store_dir(Path::new(&at.repo)).unwrap();
     std::fs::create_dir_all(&dir).unwrap();
     let record = |landed: bool| {
         let step = serde_json::json!({"status": "passed", "worktree_path": old});

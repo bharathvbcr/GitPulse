@@ -398,6 +398,8 @@ fn collect_effective_deny_write(spec: &IsolationSpawnSpec) -> Vec<PathBuf> {
         let toplevel = resolve_git_toplevel(Path::new(repo)).unwrap_or_else(|| PathBuf::from(repo));
         let common = spec.git_common_dir.as_deref().map(Path::new);
         out.extend(expand_protected_git_paths(&toplevel, common));
+    } else if let Some(common) = &spec.git_common_dir {
+        out.push(Path::new(common).join("gitpulse"));
     }
     let mut seen = BTreeSet::new();
     out.retain(|p| seen.insert(canonicalize_for_sandbox(p)));
@@ -4826,6 +4828,53 @@ print("PROXIED_ALLOWED_OK")
         assert!(
             profile.contains(&format!("(literal \"{}\")", link.display())),
             "{profile}"
+        );
+    }
+
+    #[test]
+    fn seatbelt_profile_denies_gitpulse_dir_after_shared_git_allow_rule() {
+        let tmp = tempfile::tempdir().unwrap();
+        let repo = tmp.path().canonicalize().unwrap().join("repo");
+        std::fs::create_dir_all(&repo).unwrap();
+        crate::test_support::git_in(&repo, &["init", "-q", "-b", "main"]);
+        crate::test_support::trust_repo(&repo);
+        let git_common = repo.join(".git");
+        let ssh = tmp.path().join("ssh");
+        let spec = IsolationSpawnSpec {
+            egress: EgressPolicy {
+                mode: EgressMode::DenyAll,
+                ..Default::default()
+            },
+            ..sample_spec(&repo, &git_common, &ssh)
+        };
+
+        let deny_write = collect_effective_deny_write(&spec);
+        let gitpulse = canonicalize_for_sandbox(&git_common.join("gitpulse"));
+        assert!(
+            deny_write
+                .iter()
+                .any(|p| canonicalize_for_sandbox(p) == gitpulse),
+            "collect_effective_deny_write must include .git/gitpulse: {deny_write:?}"
+        );
+
+        let profile = build_macos_sbpl_profile(&spec).expect("seatbelt profile");
+        let allow_common = format!(
+            "(allow file-write* (subpath \"{}\"))",
+            escape_sbpl_string(&canonicalize_for_sandbox(&git_common).to_string_lossy())
+        );
+        let deny_gitpulse = format!(
+            "(subpath \"{}\")",
+            escape_sbpl_string(&gitpulse.to_string_lossy())
+        );
+        let allow_pos = profile
+            .find(&allow_common)
+            .unwrap_or_else(|| panic!("expected shared git allow rule in profile:\n{profile}"));
+        let deny_pos = profile
+            .rfind(&deny_gitpulse)
+            .unwrap_or_else(|| panic!("expected .git/gitpulse deny rule in profile:\n{profile}"));
+        assert!(
+            deny_pos > allow_pos,
+            "explicit .git/gitpulse deny must appear after shared .git allow rule in Seatbelt profile:\n{profile}"
         );
     }
 }
