@@ -6,10 +6,10 @@
 //!   across all 5 action types (`create`, `review`, `api_mutation`, `merge`, `close`).
 //! - Mandatory `head_oid` pinning on `merge` and `close`.
 //! - End-to-end Rust -> `manvi serve --posture host --approval-public-key` verification
-//!   when `MANVI_TEST_BIN` points to a compiled `manvi` binary.
+//!   with the compiled `manvi` that `MANVI_TEST_BIN` names. It is an ignored test:
+//!   run it with `--ignored`.
 
 use std::io::{BufRead as _, BufReader, Write as _};
-use std::path::Path;
 use std::process::{Command, Stdio};
 use std::time::{Duration, SystemTime};
 
@@ -168,13 +168,9 @@ fn compute_plan_digest_requires_head_oid_for_merge_and_close_and_verifies_signat
 }
 
 #[test]
+#[ignore = "needs MANVI_TEST_BIN=/path/to/a manvi that takes approval tickets"]
 fn rust_signed_tickets_verify_end_to_end_against_manvi_serve_binary() {
-    let Ok(manvi_bin) = std::env::var("MANVI_TEST_BIN") else {
-        return;
-    };
-    if !Path::new(&manvi_bin).exists() {
-        return;
-    }
+    let manvi_bin = std::env::var("MANVI_TEST_BIN").expect("MANVI_TEST_BIN");
 
     let dir = tempfile::TempDir::new().expect("tempdir");
     let repo_dir = dir.path().join("repo");

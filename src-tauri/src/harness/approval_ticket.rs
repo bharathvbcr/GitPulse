@@ -656,13 +656,9 @@ key_id=0123456789abcdef\n"
     }
 
     #[test]
+    #[ignore = "needs MANVI_TEST_BIN=/path/to/a manvi that takes approval tickets"]
     fn rust_signed_tickets_verify_end_to_end_against_manvi_serve_binary() {
-        let Ok(manvi_bin) = std::env::var("MANVI_TEST_BIN") else {
-            return;
-        };
-        if !Path::new(&manvi_bin).exists() {
-            return;
-        }
+        let manvi_bin = std::env::var("MANVI_TEST_BIN").expect("MANVI_TEST_BIN");
         use crate::procguard::LockedSpawn as _;
         use std::io::{BufRead as _, BufReader, Write as _};
         use std::process::{Command, Stdio};
