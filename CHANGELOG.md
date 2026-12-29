@@ -667,6 +667,11 @@ released version needs a heading of the form `## [x.y.z] - YYYY-MM-DD` (or
 
 ### Changed
 
+- **A push goes where you chose, and says where.** The first push of a branch follows
+  `branch.<name>.pushRemote` and `remote.pushDefault`, as git does; Waylode ignored both
+  before, so with either set it can now go to another remote. A branch that is not checked
+  out no longer follows the checked-out one: where two remotes could be meant, the branch
+  list asks, and stack sync stops before it pushes anything.
 - **An answer goes to whoever asked, and only they or you can withdraw an ask.** An
   answer used to be posted for everyone. Withdrawing also takes back copies nobody
   has read yet, but not one that `wl a2a export` already put in a packet: that one still
@@ -882,6 +887,15 @@ released version needs a heading of the form `## [x.y.z] - YYYY-MM-DD` (or
 
 ### Fixed
 
+- **A new pull request's branch goes only where you confirmed.** The question names the
+  remote and its address. If that changed since, or GitHub cannot open the pull request
+  from there, nothing is pushed.
+- **Checks on a pull request are never shown as better than they are.** Over 100, the total
+  reads "100+". An approval still counts after its author comments.
+- **A pull request's text comes from its own commits.** "Fill from commits" and "Generate
+  with AI" compare with the fetched base, and say so when they used only the newest 50.
+- **Restart and Try again ask first** when something may still run in the terminal. A
+  session taken over from Sessions is no longer ended when it answers slowly.
 - **A message from outside can no longer mark a local one as read.** A teammate message
   kept the id its sender chose, and reading one whose id matched a local message showed
   and acknowledged that message instead. It now has an id no local message can have.
