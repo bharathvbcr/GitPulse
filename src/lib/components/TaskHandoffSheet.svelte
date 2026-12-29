@@ -158,7 +158,7 @@
       {:else}
         <span class="meta gate">{gate.ok ? `${shortcutTextLabel("⌘↩", $hostPlatform.os)} to run` : gate.reason}</span>
         <button type="button" class="gp-btn" data-variant="secondary" disabled={busy} onclick={onClose}>Cancel</button>
-        <button type="button" class="gp-btn" data-variant="secondary" data-testid="task-handoff-mavi" disabled={busy || pending || toMavi} title={MAVI_HINT} onclick={() => void sendToMavi()}>{toMavi ? "Opening Mavi…" : "Send to Mavi"}</button>
+        <button type="button" class="gp-btn" data-variant="secondary" data-testid="task-handoff-mavi" disabled={busy || pending || toMavi} title={MAVI_HINT} onclick={() => void sendToMavi()}>{toMavi ? "Opening Manvi…" : "Send to Manvi"}</button>
         <button type="button" class="gp-btn" data-variant="primary" disabled={!gate.ok || toMavi} onclick={launch}>
           {busy ? "Preparing…" : pending ? "Try preparing again" : settings.kind === "managed" ? `Start managed ${PROVIDER_LABELS[settings.provider]}` : `Run in ${PROVIDER_LABELS[settings.provider]}`}
         </button>

@@ -35,6 +35,15 @@ non-withdrawn releases, and a channel never moves to a lower version than the fi
 (or its staged `<channel>.json.next`) already holds: a rerun, a late older release
 or a wrong tag cannot roll a channel back. Only `withdraw` may lower one.
 
+**Labs builds are offered only from a private repository.** Before it writes anything,
+the publisher asks GitHub whether the target repository is private. Unless it is, a
+Labs build (a `labs-*` release, or any whose signed metadata names an edition other than
+`oss`) cannot be published, resumed or widened there, and is never picked as a
+channel's head when another release is published. If GitHub does not answer, the run
+fails without writing. `halt` and `withdraw` are allowed everywhere; `halt` does not ask,
+so it is the one to use when GitHub cannot say. A repository that is made public while a
+channel holds a Labs build refuses to publish until that build is withdrawn. A nightly built from this repository is not a Labs build and is unaffected.
+
 **A channel file can be briefly absent.** A write stages `<channel>.json.next`,
 deletes the old asset, renames the staged one into place and reads it back, so a
 client that fetches in that window gets a 404. A client must treat a 404 on a
@@ -114,12 +123,17 @@ The key is **environment-only**, and exactly two jobs read it: `sign` in
 release's updater manifest (see [RELEASE_SIGNING.md](RELEASE_SIGNING.md)). Each
 declares `environment: release-signing`, holds only `contents: read`, and reads
 `secrets.TAURI_SIGNING_PRIVATE_KEY` and `secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD`
-itself, in one step. `sign-installers.yml` has no `secrets:` input and neither
-`release.yml` nor `nightly.yml` passes one, and a test
-(`scripts/channel-workflows.test.ts`) fails if `TAURI_SIGNING_*` appears in any
-other job or step. The password is optional: GitHub refuses to store an empty secret,
-so an unencrypted key has no password secret, and tauri-cli assumes an empty
-password when it is unset and stdin is not a terminal.
+itself, in one step. GitHub gives a called workflow an environment secret only
+when its caller passes that name; an unpassed one is empty, with no error. So the
+`sign` jobs of `release.yml` and `nightly.yml` pass `sign-installers.yml` each
+secret it reads, by name and never with `secrets: inherit`, which would hand over
+every repository secret as well. The calling job runs in no environment: the
+value comes from the environment of the job that declares it. A test
+(`scripts/channel-workflows.test.ts`) refuses any other name, caller or value,
+and fails if `TAURI_SIGNING_*` appears in any other job or step. The password is
+optional: GitHub refuses to store an empty secret, so an unencrypted key has no
+password secret, and tauri-cli assumes an empty password when it is unset and
+stdin is not a terminal.
 
 `--app-version` puts the version into the signed trusted comment, so an updater
 that requires a signed version rejects a manifest that pairs another version with
@@ -128,23 +142,38 @@ this payload.
 ### Owner's checklist (repository settings; a workflow cannot do these)
 
 1. **Create the environment** `release-signing` (Settings, Environments) and set
-   Deployment branches and tags to selected patterns: `main`, `v*`, `labs-*`, `nightly-*`.
-   A run from any other ref is refused before the job starts, so a workflow edited
-   on a feature branch cannot read the key.
-2. **Add both secrets to that environment**: `TAURI_SIGNING_PRIVATE_KEY` (the key's
-   content, not a path) and, if the key is encrypted,
-   `TAURI_SIGNING_PRIVATE_KEY_PASSWORD`.
-3. **Delete any repository-level copies** of those two secrets. A repository secret
-   is readable by a workflow on any branch; only the environment copy is gated.
-4. **Add a tag ruleset** (Settings, Rules, Rulesets, target tags) for `v*`, `labs-*`, and
-   `nightly-*` that restricts creation to the owner. The environment rule admits
-   those tag patterns, so anyone who can push such a tag could otherwise run the
-   signing job on a workflow of their choosing.
+   Deployment branches and tags to selected patterns with one entry, the tag
+   pattern `v*`. That is how it is set. A run from any other ref is refused before
+   the job starts, so a workflow edited on a branch cannot read the keys. It also
+   means **nightlies cannot sign**: they only run on `main`, and the environment
+   admits only `v*` tags. That stays so until the owner decides otherwise. Never
+   add `main` as a routine step: it would open the keys to every workflow that runs
+   on `main`.
+2. **Add the signing secrets to that environment.** Always needed:
+   `APPLE_CERTIFICATE`, `APPLE_CERTIFICATE_PASSWORD`, `APPLE_SIGNING_IDENTITY`,
+   `GPG_PRIVATE_KEY` and `TAURI_SIGNING_PRIVATE_KEY` (the key's content, not a
+   path). For notarization one whole set: `APPLE_API_KEY`, `APPLE_API_KEY_ID`
+   and `APPLE_API_ISSUER`, or `APPLE_ID`, `APPLE_PASSWORD` and `APPLE_TEAM_ID`.
+   For stable and beta, which build a `.pkg`: `APPLE_INSTALLER_IDENTITY`. For
+   signed Windows installers: `WINDOWS_SIGNING_CERT_BASE64` and
+   `WINDOWS_SIGNING_CERT_PASSWORD` (step 5 says how to declare them unsigned).
+   Only when they apply: `GPG_PASSPHRASE` and
+   `TAURI_SIGNING_PRIVATE_KEY_PASSWORD` for an encrypted key, and
+   `APPLE_INSTALLER_CERTIFICATE` with `APPLE_INSTALLER_CERTIFICATE_PASSWORD`
+   when the installer identity is in a `.p12` of its own.
+3. **Delete any repository-level copies** of any of the signing names. A repository
+   secret is readable by a workflow on any branch; only the environment copy is gated.
+4. **Restrict who can create `v*` tags** (Settings, Rules, Rulesets, target tags).
+   **Recommended, and not done:** the ruleset there today stops `v*` tags from
+   being moved or deleted, not created. The environment admits any `v*` tag, so
+   anyone who can push a new one can run the signing job on a workflow of their
+   choosing.
 5. Keep the Apple secrets in the environment: the Developer ID certificate, and an App Store Connect API key for notarization (see [Release signing](RELEASE_SIGNING.md)). `WINDOWS_AUTHENTICODE=unsigned` declares that the Windows installers ship without a signature.
 
-*Unverified:* that an environment secret reaches a job in a *called* reusable
-workflow. The job declares the environment itself, which is the documented
-pattern, but it has not been exercised here; check the first real run.
+*Unverified:* the signing jobs have not run here with real secrets. GitHub
+[documents](https://docs.github.com/en/actions/how-tos/reuse-automations/reuse-workflows#passing-inputs-and-secrets-to-a-reusable-workflow)
+that a secret passed by name takes its value from the called job's environment;
+check the first real run.
 
 ### Homebrew cask
 
@@ -271,8 +300,10 @@ gh workflow run nightly.yml                 # as the schedule would: only if mai
 gh workflow run nightly.yml -f force=true   # even though main has not moved since the last nightly
 ```
 
-`nightly.yml` always builds the default branch, whatever ref it is dispatched
-from. It never commits to `main`: the version bump exists only in a detached
+`nightly.yml` runs only on `main`: dispatched from any other ref (`--ref` with a
+branch or a tag) it fails at its first step, and its `sign` job carries the same
+condition. Nightlies cannot sign today: the environment admits only `v*` tags. It
+never commits to `main`: the version bump exists only in a detached
 commit that the tag `nightly-YYYYMMDD` points at. To see exactly what it will do
 without running it:
 

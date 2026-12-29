@@ -11,10 +11,10 @@ use serde::{Deserialize, Serialize};
 use crate::analyzer::CommitFilter;
 use crate::graph::{
     coarsen_history, collapse_linear_runs, decode_graph_binary, encode_graph_binary,
-    encode_solved_graph_binary, mainline_chain_ids, simplify_history_reporting, BinaryGraphError,
-    CoarsenOptions, GraphPayloadMeta, LaneHint, LaneRowHint, LaneSolver, LinearRunCollapseOptions,
-    MainlineHint, RawCommitNode, RefDecoration, RefKind, SolvedGraph, SolverFrontier,
-    VisualCommitRow,
+    encode_solved_graph_binary, head_chain_ids, mainline_chain_ids, simplify_history_reporting,
+    BinaryGraphError, CoarsenOptions, GraphPayloadMeta, LaneHint, LanePolicy, LaneRowHint,
+    LaneSolver, LinearRunCollapseOptions, MainlineHint, RawCommitNode, RefDecoration, RefKind,
+    RefPriority, SolvedGraph, SolverFrontier, VisualCommitRow,
 };
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -233,6 +233,32 @@ pub fn resolve_mainline_hint(
         },
         tips,
     }
+}
+
+/// The [`LanePolicy`] that draws HEAD beside the mainline and local branches
+/// before remote ones.
+pub fn resolve_lane_policy(refs: &[RefDecoration], head_id: Option<&str>) -> LanePolicy {
+    let mut policy = LanePolicy {
+        head_tip: head_id
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(String::from),
+        ..LanePolicy::default()
+    };
+    for r in refs.iter().filter(|r| !r.commit_id.is_empty()) {
+        let priority = match r.kind {
+            RefKind::Local | RefKind::Head => RefPriority::Local,
+            RefKind::Remote => RefPriority::Remote,
+            RefKind::Tag => RefPriority::Tag,
+            RefKind::Other => RefPriority::Other,
+        };
+        policy
+            .tip_priorities
+            .entry(r.commit_id.clone())
+            .and_modify(|best| *best = priority.min(*best))
+            .or_insert(priority);
+    }
+    policy
 }
 
 /// Turns one page of raw history into the graph payload.
@@ -567,6 +593,7 @@ pub fn assemble_commit_graph_full_with_row_hints(
         prior_rows,
         coarsen,
         collapse_options,
+        LanePolicy::default(),
     );
     (solved.into_payload(), frontier, assembly_notices)
 }
@@ -574,6 +601,8 @@ pub fn assemble_commit_graph_full_with_row_hints(
 /// Sparse counterpart to [`assemble_commit_graph_full_with_row_hints`] that
 /// returns a compact [`SolvedCommitGraphPayload`] directly without
 /// materializing dense per-row `active_lanes` / `active_lane_colors`.
+///
+/// `lane_policy` places the branches; the empty one leaves that to the solver.
 #[allow(clippy::too_many_arguments)]
 pub fn assemble_commit_graph_full_solved_with_row_hints(
     mut raw_commits: Vec<RawCommitNode>,
@@ -586,6 +615,7 @@ pub fn assemble_commit_graph_full_solved_with_row_hints(
     prior_rows: &[impl LaneRowHint],
     coarsen: &CoarsenOptions,
     collapse_options: &LinearRunCollapseOptions,
+    mut lane_policy: LanePolicy,
 ) -> (SolvedCommitGraphPayload, SolverFrontier, Vec<String>) {
     let has_more = raw_commits.len() > max_commits;
     if has_more {
@@ -603,6 +633,7 @@ pub fn assemble_commit_graph_full_solved_with_row_hints(
             .collect();
         if keep.iter().any(|kept| !kept) {
             let chain = mainline_chain_ids(&raw_commits, &hint);
+            let head_chain = head_chain_ids(&raw_commits, &hint, lane_policy.head_tip.as_deref());
             let simplified = simplify_history_reporting(&raw_commits, &keep);
             if let Some(note) = simplified.notice() {
                 assembly_notices.push(note.clone());
@@ -614,6 +645,7 @@ pub fn assemble_commit_graph_full_solved_with_row_hints(
             if survivor.is_some() {
                 label_tip = chain.first().cloned();
             }
+            lane_policy.head_tip = head_chain.into_iter().find(|id| kept.contains(id.as_str()));
             hint = MainlineHint {
                 branch_tips: survivor.into_iter().collect(),
                 fallback_tip: None,
@@ -625,6 +657,9 @@ pub fn assemble_commit_graph_full_solved_with_row_hints(
         || (!coarsen.should_activate(raw_commits.len())
             && collapse_options.should_collapse(raw_commits.len()));
 
+    // A commit HEAD's lane was moved to is kept out of a folded run, as HEAD is.
+    let kept_head = lane_policy.head_tip.clone().or_else(|| head_id.clone());
+    let mut solver = LaneSolver::new(12).with_policy(lane_policy);
     let (graph, frontier) = if run_linear_collapse {
         let mut pinned_ids: HashSet<&str> =
             HashSet::with_capacity(refs.len() + hint.branch_tips.len() + 2);
@@ -633,7 +668,7 @@ pub fn assemble_commit_graph_full_solved_with_row_hints(
                 pinned_ids.insert(r.commit_id.as_str());
             }
         }
-        if let Some(head) = head_id.as_deref().filter(|s| !s.is_empty()) {
+        if let Some(head) = kept_head.as_deref().filter(|s| !s.is_empty()) {
             pinned_ids.insert(head);
         }
         for tip in &hint.branch_tips {
@@ -650,7 +685,7 @@ pub fn assemble_commit_graph_full_solved_with_row_hints(
             notes.notices.push(note);
         }
         let (mut solved, frontier) =
-            LaneSolver::new(12).solve_sparse_with_row_hints(collapsed.commits, &hint, prior_rows);
+            solver.solve_sparse_with_row_hints(collapsed.commits, &hint, prior_rows);
         if collapsed.run_metadata.len() == solved.rows.len() {
             for (row, meta) in solved.rows.iter_mut().zip(collapsed.run_metadata) {
                 row.collapsed_run = meta;
@@ -659,14 +694,14 @@ pub fn assemble_commit_graph_full_solved_with_row_hints(
         (solved, frontier)
     } else if coarsen.should_activate(raw_commits.len()) {
         let mut coarsened =
-            coarsen_history(&raw_commits, &refs, head_id.as_deref(), &hint, coarsen);
+            coarsen_history(&raw_commits, &refs, kept_head.as_deref(), &hint, coarsen);
         if let Some(note) = coarsened.notice() {
             assembly_notices.push(note.clone());
             notes.notices.push(note);
         }
 
         let (mut solved, frontier) =
-            LaneSolver::new(12).solve_sparse_with_row_hints(coarsened.commits, &hint, prior_rows);
+            solver.solve_sparse_with_row_hints(coarsened.commits, &hint, prior_rows);
         if !coarsened.supernodes.is_empty() {
             for row in &mut solved.rows {
                 if let Some(meta) = coarsened.supernodes.remove(&row.id) {
@@ -676,7 +711,7 @@ pub fn assemble_commit_graph_full_solved_with_row_hints(
         }
         (solved, frontier)
     } else {
-        LaneSolver::new(12).solve_sparse_with_row_hints(raw_commits, &hint, prior_rows)
+        solver.solve_sparse_with_row_hints(raw_commits, &hint, prior_rows)
     };
     let mainline_id = graph
         .rows

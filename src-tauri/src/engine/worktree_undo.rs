@@ -22,7 +22,8 @@
 
 use super::git_cli::{git_captured_inner, git_text};
 use super::process::MAX_OUTPUT_BYTES;
-use super::worktree::{remove_worktree_after_check, remove_worktree_argv, WorktreeRemoval};
+use super::worktree::{remove_made_worktree, remove_worktree_argv, WorktreeRemoval};
+use super::worktree_hooks::HookCaller;
 use crate::harness::HostCommand;
 use crate::ipc_error::CommandError;
 use std::path::Path;
@@ -222,10 +223,15 @@ fn named(files: &[String]) -> String {
 ///
 /// `new_branch` is the branch this call made too and deletes next. One that may
 /// not be deleted keeps the worktree, so half of the pair is never left.
+///
+/// `caller` is who asked for the worktree that is undone. When the isolation level
+/// keeps the `pre_remove` hook from running for them, the worktree still goes and
+/// the removal says so: no hook of that request ran in it.
 pub(crate) fn undo_new_worktree(
     repo: &str,
     made: &MadeWorktree,
     new_branch: Option<&str>,
+    caller: HookCaller,
     gate: &mut dyn FnMut(&HostCommand) -> Result<(), String>,
 ) -> Result<WorktreeRemoval, CommandError> {
     if let Some(kept) = new_branch
@@ -249,7 +255,7 @@ pub(crate) fn undo_new_worktree(
     };
     refuse_foreign()?;
     // And again last: a `pre_remove` hook can run for minutes in between.
-    let removal = remove_worktree_after_check(repo, &made.path, false, &mut |_| refuse_foreign())?;
+    let removal = remove_made_worktree(repo, &made.path, caller, &mut |_| refuse_foreign())?;
     if made.found_dir {
         let _ = std::fs::create_dir(&made.path);
     }
@@ -359,14 +365,58 @@ mod tests {
             let lane = lane.to_str().unwrap();
             git_in(repo.path(), &["worktree", "add", "-q", "-b", branch, lane]);
             let made = MadeWorktree::new(lane, false);
-            let undone = undo_new_worktree(root, &made, ours.then_some(branch), &mut |_| {
-                asked += 1;
-                Ok(())
-            });
+            let undone = undo_new_worktree(
+                root,
+                &made,
+                ours.then_some(branch),
+                HookCaller::Person,
+                &mut |_| {
+                    asked += 1;
+                    Ok(())
+                },
+            );
             assert_eq!(undone.is_err(), stays, "{branch}: {undone:?}");
             assert_eq!(Path::new(lane).is_dir(), stays, "{branch}");
         }
         assert_eq!(asked, 2, "a worktree that stays is not judged for removal");
+    }
+
+    /// The level that holds an agent's `pre_remove` hook back held back the
+    /// `post_create` of the same request too, so there is nothing to take down,
+    /// and a worktree nobody was given goes.
+    #[test]
+    fn an_undone_creation_goes_where_its_pre_remove_hook_may_not_run() {
+        let repo = crate::test_support::git_repo();
+        git_in(
+            repo.path(),
+            &["commit", "-q", "--allow-empty", "-m", "base"],
+        );
+        let hooks = r#"{"worktree":{"pre_remove":["exit 1"]}}"#;
+        std::fs::create_dir_all(repo.path().join(".gitpulse")).unwrap();
+        std::fs::write(repo.path().join(".gitpulse/hooks.json"), hooks).unwrap();
+        crate::engine::approve_worktree_hooks(repo.path(), hooks).expect("approved");
+        let elsewhere = tempfile::tempdir().unwrap();
+        let lane = elsewhere.path().join("undone");
+        let lane = lane.to_str().unwrap();
+        git_in(
+            repo.path(),
+            &["worktree", "add", "-q", "-b", "feat/undone", lane],
+        );
+        let _policy = crate::isolation::effective::SavedPolicyForTest::posture("contained");
+        let removal = undo_new_worktree(
+            repo.path().to_str().unwrap(),
+            &MadeWorktree::new(lane, false),
+            Some("feat/undone"),
+            HookCaller::Agent,
+            &mut |_| Ok(()),
+        )
+        .expect("undone");
+        assert!(!Path::new(lane).exists());
+        let said = removal.hook_notice.expect("the skip is reported");
+        assert!(
+            said.contains("pre_remove") && said.contains("contained"),
+            "{said}"
+        );
     }
 
     #[test]

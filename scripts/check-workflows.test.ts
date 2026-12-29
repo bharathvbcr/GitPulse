@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
 import { spawnSync } from "node:child_process";
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
@@ -759,6 +759,35 @@ describe("check:workflows", () => {
     expect(parallel).toMatch(/^\s*schedule:/m);
   });
 
+  it("installs every pip package in CI from a hashed requirements file", () => {
+    const root = new URL("../", import.meta.url);
+    const files = new Set<string>();
+    const dir = fileURLToPath(new URL(".github/workflows/", root));
+    for (const name of readdirSync(dir).filter((file) => file.endsWith(".yml"))) {
+      for (const line of readFileSync(path.join(dir, name), "utf8").split("\n")) {
+        if (line.trim().startsWith("#") || !/\bpip3? install\b/.test(line)) continue;
+        // Without --require-hashes pip takes whatever the index serves for a name and version.
+        expect(line, name).toContain(" --require-hashes ");
+        const file = / --requirement (\S+)$/.exec(line)?.[1];
+        expect(file, `${name}: ${line.trim()}`).toBeDefined();
+        files.add(file ?? "");
+      }
+    }
+    expect([...files]).toEqual([".github/requirements/reuse.txt"]);
+
+    const read = (file: string) => readFileSync(fileURLToPath(new URL(file, root)), "utf8");
+    // One block per requirement: the pin on the first line, its hashes on the indented lines below.
+    const blocks = read(".github/requirements/reuse.txt").replace(/^\s*#.*\n/gm, "").trim().split(/\n(?=\S)/);
+    expect(blocks.length).toBeGreaterThan(1);
+    for (const block of blocks) {
+      expect(block).toMatch(/^[a-z0-9][a-z0-9.-]*==[0-9][^\s;]*(?: ; [^\n]+)? \\\n(?: {4}--hash=sha256:[0-9a-f]{64}(?: \\\n|$))+$/);
+    }
+    // The generated list still answers to the pin it was generated from.
+    const pin = read(".github/requirements/reuse.in").split("\n").filter((line) => line !== "" && !line.startsWith("#"));
+    expect(pin).toEqual(["reuse==6.3.0"]);
+    expect(blocks.map((block) => block.split(" ")[0])).toContain(pin[0]);
+  });
+
   it("scopes rust-cache to the runner image so native artifacts are not reused across MSVC upgrades", () => {
     for (const name of ["ci.yml", "coverage.yml", "release.yml", "e2e-desktop.yml"]) {
       const source = readFileSync(
@@ -1460,5 +1489,20 @@ describe("check:workflows release-gate rule: a trusted check must not be able to
     const contract = inspectHeadlessProvisioningContract();
     expect(contract.violations).toEqual([]);
     expect(contract.ok).toBe(true);
+  });
+});
+
+describe("parseWorkflowYaml and a quoted value broken over lines", () => {
+  const value = (yaml: string) => ((parseWorkflowYaml(yaml) as Map<string, unknown>).get("a") as { value: string }).value;
+
+  it("joins at a backslash with nothing between, as YAML does", () => {
+    expect(value('a: "sec\\\n  rets.X"\n')).toBe("secrets.X");
+    expect(value('a: "one\\\\\\\n  two"\n')).toBe("one\\two");
+  });
+
+  it("joins with one space otherwise", () => {
+    expect(value('a: "sec\n  rets"\n')).toBe("sec rets");
+    expect(value('a: "end\\\\\n  next"\n')).toBe("end\\ next");
+    expect(value("a: 'sec\\\n  rets'\n")).toBe("sec\\ rets");
   });
 });

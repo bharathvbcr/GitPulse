@@ -63,4 +63,29 @@ describe("which stacked branches need a push before their PR", () => {
       ["s/d", true],
     ]);
   });
+
+  it("rewrites the remote only for a branch that left commits behind there", () => {
+    const names = ["s/a", "s/b", "s/c", "s/d", "s/e"];
+    const nodes = [node("main", null, ["s/a"]), ...names.map((name, i) => node(name, names[i - 1] ?? "main", names.slice(i + 1, i + 2)))];
+    const plan = planStackPrChain(
+      nodes,
+      "main",
+      [
+        branch("s/a", { ahead_count: 2 }),
+        branch("s/b", { ahead_count: 1, behind_count: 3, upstream: "team/s/b" }),
+        branch("s/c", { behind_count: 4 }),
+        branch("s/d", { ahead_count: 1, behind_count: 2, is_gone: true }),
+        // Started from the default branch and still tracking it.
+        branch("s/e", { ahead_count: 1, behind_count: 5, upstream: "origin/main" }),
+      ],
+      [],
+    );
+    expect(plan.items.map((item) => [item.branch, item.needsPush, item.rewrites])).toEqual([
+      ["s/a", true, null],
+      ["s/b", true, { remote: "team", dropped: 3 }],
+      ["s/c", false, null],
+      ["s/d", true, null],
+      ["s/e", true, null],
+    ]);
+  });
 });

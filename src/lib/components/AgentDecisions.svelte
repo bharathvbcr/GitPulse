@@ -8,8 +8,10 @@
   import Skeleton from "./Skeleton.svelte";
   import MessageSquare from "@lucide/svelte/icons/message-square";
   import MaviHunks from "./mavi/MaviHunks.svelte";
+  import MaviScrollText from "./mavi/MaviScrollText.svelte";
   import { createAdaptiveTimer } from "../runtime/adaptiveTimer";
-  import { isDecisionExpired, summarizeDecision } from "../workbench/decisionPresentation";
+  import { decisionNotice, isDecisionExpired, scrollNote, summarizeDecision } from "../workbench/decisionPresentation";
+  import { writtenOut } from "../text/unseenCharacters";
   import { mergeLoadedPage } from "../workbench/pageMerge";
   import { decisionWrite, decisionQuestions, structuredDecisionAnswer, listAgentDecisions, listPendingDecisions, saveAgentDecision, WorkbenchError, type AgentDecision, type DecisionQuestion, type DecisionWrite, type TaskRun } from "../workbench/client";
   let { run, refreshToken = 0, active = true }: { run: TaskRun; refreshToken?: number; active?: boolean } = $props();
@@ -97,34 +99,40 @@
   {:else if !rows.length && !error}<EmptyState compact icon={MessageSquare} title="No agent requests" hint="Terminal handoffs ask in the provider’s terminal." />{/if}
   {#each rows as item (item.id)}
     {@const summary = summarizeDecision(item)}
+    {@const unseen = decisionNotice(item, questions[item.id] ?? [])}
+    {@const payloadNote = scrollNote(item.payload)}
     {@const expired = isDecisionExpired(item, nowMs)}
     <article>
       <strong>{item.kind === "permission" ? "Permission request" : "Question"} · {labels[item.state]}</strong>
       <p>Repository {item.repository_id} · saved task revision {item.source_revision} · policy revision {item.policy_revision}</p>
-      <p>{item.cwd}</p>
+      <p>{writtenOut(item.cwd)}</p>
+      {#if unseen}<div class="gp-notice" data-tone="warn" role="note" data-unseen-warning>{unseen}</div>{/if}
       {#if summary}
         <div class="summary">
-          <p class="headline">{summary.headline}</p>
-          {#if summary.subject}<pre>{summary.subject}</pre>{/if}
-          {#if summary.hunks.length}<div class="changes"><MaviHunks hunks={summary.hunks} numbered={false} maxLines={200} /></div>{/if}
-          {#if summary.cwd}<p>Runs in {summary.cwd}</p>{/if}
-          {#if summary.why}<p>The agent says: {summary.why}</p>{/if}
-          {#if summary.unshown.length}<p class="unshown">Not summarized: {summary.unshown.join(", ")}. Read the full request below.</p>{/if}
+          <p class="headline">{writtenOut(summary.headline)}</p>
+          {#if summary.subject}<MaviScrollText kind="command" label="What the agent asks to run or open" text={writtenOut(summary.subject)} />{/if}
+          <!-- Justified: a scrollable region must be focusable so the keyboard can scroll it. -->
+          <!-- svelte-ignore a11y_no_noninteractive_tabindex -->
+          {#if summary.hunks.length}<div class="changes" tabindex="0" role="group" aria-label="Proposed change"><MaviHunks hunks={summary.hunks} numbered={false} maxLines={200} warnUnseen={false} /></div>{/if}
+          {#if summary.cwd}<p>Runs in {writtenOut(summary.cwd)}</p>{/if}
+          {#if summary.why}<p>The agent says: {writtenOut(summary.why)}</p>{/if}
+          {#if summary.unshown.length}<p class="unshown">Not summarized: {writtenOut(summary.unshown.join(", "))}. Read the full request below.</p>{/if}
         </div>
       {/if}
-      <textarea class="payload gp-field gp-field-multi" readonly rows="8" aria-label="Complete agent request" value={item.payload}></textarea>
+      <textarea class="payload gp-field gp-field-multi" readonly rows="8" aria-label="Complete agent request" value={writtenOut(item.payload)}></textarea>
+      {#if payloadNote}<p class="scroll-note">{payloadNote}</p>{/if}
       <details><summary>Request identity</summary><p>Run {item.run_id} · session {item.session_id}</p><p>Provider task {item.provider_thread_id} · turn {item.provider_turn_id} · request {item.protocol_request_id}</p><p>SHA-256 {item.payload_digest}</p></details>
       <p>Expires {new Date(item.expires_at * 1000).toLocaleString()}</p>
-      {#if item.reason}<p>{item.reason}</p>{/if}
-      {#if item.decision}<p>Saved response: {item.decision === "allow_once" ? "Allow once" : item.decision === "deny" ? "Deny" : item.answer}</p>{/if}
+      {#if item.reason}<p>{writtenOut(item.reason)}</p>{/if}
+      {#if item.decision}<p>Saved response: {item.decision === "allow_once" ? "Allow once" : item.decision === "deny" ? "Deny" : writtenOut(item.answer ?? "")}</p>{/if}
       {#if item.state === "pending" && item.actionable}
         <fieldset disabled={busy || !!pending || !active || expired}>
           {#if item.kind === "question"}
             {#if questions[item.id]?.length}
               {#each questions[item.id] as question (question.id)}
-                <label>{question.question}<textarea class="gp-field gp-field-multi" value={structured[item.id]?.[question.id] ?? ""} oninput={(event) => { structured[item.id] = {...structured[item.id], [question.id]:event.currentTarget.value}; }} maxlength="4096" rows="3"></textarea></label>
+                <label>{writtenOut(question.question)}<textarea class="gp-field gp-field-multi" value={structured[item.id]?.[question.id] ?? ""} oninput={(event) => { structured[item.id] = {...structured[item.id], [question.id]:event.currentTarget.value}; }} maxlength="4096" rows="3"></textarea></label>
                 {#each question.options as option}
-                  <button class="gp-btn" type="button" title={option.description} onclick={() => { structured[item.id] = {...structured[item.id], [question.id]:option.label}; }}>{option.label}</button>
+                  <button class="gp-btn" type="button" title={writtenOut(option.description)} onclick={() => { structured[item.id] = {...structured[item.id], [question.id]:option.label}; }}>{writtenOut(option.label)}</button>
                 {/each}
               {/each}
               <button class="gp-btn" type="button" onclick={() => decide(item, "answer")} disabled={!questions[item.id].every((q) => structured[item.id]?.[q.id]?.trim())}>Save answers</button>
@@ -150,10 +158,11 @@
   article{display:flex;flex-direction:column;gap:6px;padding:12px;border-radius:var(--gp-r-md);background:var(--mac-fill-bg,rgb(var(--c-bg)))}
   .summary{display:flex;flex-direction:column;gap:6px}
   .headline{color:rgb(var(--c-text));font-weight:500}
-  .summary pre{margin:0;padding:8px 10px;border:1px solid var(--gp-edge);border-radius:var(--gp-r-sm);max-height:14rem;overflow:auto;white-space:pre-wrap;overflow-wrap:anywhere;font-size:var(--text-meta)}
-  .unshown{color:rgb(var(--c-warn))}
+  .unshown,.scroll-note{color:rgb(var(--c-warn))}
   .changes{max-height:14rem;overflow:auto}
   .payload{font-family:monospace;max-height:280px;overflow:auto;white-space:pre-wrap;overflow-wrap:anywhere;font-size:var(--text-meta)}
+  /* Boxes to scroll, not to type in. Transparent, so that forced colours still draw an outline. */
+  .changes:focus-visible,.payload:focus-visible{outline:2px solid transparent;box-shadow:var(--ring-focus)}
   fieldset{padding:0;border:0}
   fieldset button{margin:4px 6px 4px 0}
   label{display:grid;gap:6px}

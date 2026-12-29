@@ -978,6 +978,38 @@ fn forget_pooled_record(repo: &Path, checkout_dir: &str) {
     }
 }
 
+/// How often a `git worktree add` is tried that another one got in the way of.
+const ADD_ATTEMPTS: u32 = 4;
+/// What the other one needs to finish its record: it writes one short line.
+const ADD_PAUSE: std::time::Duration = std::time::Duration::from_millis(25);
+
+/// Runs `add`, a `git worktree add`, and tries again when another worktree was being
+/// added at that moment.
+///
+/// Git looks through every worktree's record first and gives up at one whose `commondir`
+/// is made and not yet written: "failed to read .git/worktrees/x/commondir: Success". It
+/// has made nothing by then. Any other error is an answer, and so is this one when it
+/// stays.
+fn add_beside_others(
+    mut add: impl FnMut() -> Result<String, CommandError>,
+) -> Result<String, CommandError> {
+    for _ in 1..ADD_ATTEMPTS {
+        match add() {
+            Err(error) if met_an_unfinished_record(error.message()) => {
+                std::thread::sleep(ADD_PAUSE);
+            }
+            answer => return answer,
+        }
+    }
+    add()
+}
+
+fn met_an_unfinished_record(message: &str) -> bool {
+    message.lines().any(|line| {
+        line.contains("failed to read ") && line.contains("worktrees") && line.contains("commondir")
+    })
+}
+
 /// Returns `Ok(true)` if the pooled worktree is ready at `candidate`, `Ok(false)`
 /// if pooled setup failed non-fatally and the caller should fall back to
 /// `temp_dir()`, or `Err` on a `gate` refusal.
@@ -1009,7 +1041,10 @@ fn prepare_pooled_worktree(
             .path(path_str)
             .revision(candidate);
         gate(&add.args()).map_err(refused)?;
-        if let Err(err) = git_text_with_alternate_objects(repo, &add.args(), alternate_objects) {
+        let added = add_beside_others(|| {
+            git_text_with_alternate_objects(repo, &add.args(), alternate_objects)
+        });
+        if let Err(err) = added {
             log::warn!(
                 "Pooled verify worktree add failed at {} ({}); falling back to temp_dir",
                 checkout_dir.display(),
@@ -1121,7 +1156,8 @@ fn verify_in_detached_temp_dir(
         .revision(candidate);
     gate(&add.args()).map_err(refused)?;
     let absent = Absent::at(path);
-    git_text_with_alternate_objects(repo, &add.args(), alternate_objects).map_err(refused)?;
+    add_beside_others(|| git_text_with_alternate_objects(repo, &add.args(), alternate_objects))
+        .map_err(refused)?;
     let made = absent.and_then(Absent::created);
 
     let ran = verify.is_some();
@@ -2374,5 +2410,58 @@ mod cache_policy_tests {
             matches!(err, IntegrateFailure::Conflict { .. }),
             "expected IntegrateFailure::Conflict, got {err:?}"
         );
+    }
+}
+
+#[cfg(test)]
+mod add_beside_others_tests {
+    use super::*;
+
+    /// Git itself, beside a record that is made and not yet written.
+    #[test]
+    fn an_add_is_tried_again_when_another_worktree_is_being_added() {
+        let dir = tempfile::tempdir().unwrap();
+        let repo = dir.path().join("repo");
+        std::fs::create_dir(&repo).unwrap();
+        crate::test_support::git_in(&repo, &["init", "-q", "-b", "main", "."]);
+        crate::test_support::git_in(&repo, &["commit", "-q", "--allow-empty", "-m", "first"]);
+        let record = repo.join(".git/worktrees/other");
+        std::fs::create_dir_all(&record).unwrap();
+        std::fs::write(record.join("gitdir"), "/away/.git\n").unwrap();
+        let common = record.join("commondir");
+        let lane = dir.path().join("lane");
+        let lane = lane.to_str().unwrap();
+        let add = || git_text(&repo, &["worktree", "add", "--detach", lane, "HEAD"]);
+
+        // It is written while the second try is waited for.
+        std::fs::write(&common, "").unwrap();
+        let mut tries = 0;
+        let added = add_beside_others(|| {
+            tries += 1;
+            if tries == 2 {
+                std::fs::write(&common, "../..\n").unwrap();
+            }
+            add()
+        });
+        assert!(added.is_ok(), "{:?}", added.err());
+        assert_eq!(tries, 2);
+        assert!(Path::new(lane).join(".git").exists());
+
+        // One that stays unwritten is told, as is any other error, which is not tried again.
+        std::fs::write(&common, "").unwrap();
+        for (path, expected) in [("again", ADD_ATTEMPTS), ("lane", 1)] {
+            let path = dir.path().join(path);
+            let path = path.to_str().unwrap();
+            if expected == 1 {
+                std::fs::write(&common, "../..\n").unwrap();
+            }
+            let mut tries = 0;
+            let refused = add_beside_others(|| {
+                tries += 1;
+                git_text(&repo, &["worktree", "add", "--detach", path, "HEAD"])
+            });
+            assert!(refused.is_err());
+            assert_eq!(tries, expected, "{}", refused.unwrap_err().message());
+        }
     }
 }

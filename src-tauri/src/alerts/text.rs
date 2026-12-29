@@ -31,6 +31,8 @@ pub(super) const MAX_TEXT_CHARS: usize = 240;
 struct Classes {
     drop: Vec<(u32, u32)>,
     space: Vec<(u32, u32)>,
+    ignorable: Vec<(u32, u32)>,
+    pictographic: Vec<(u32, u32)>,
 }
 
 fn classes() -> &'static Classes {
@@ -59,6 +61,8 @@ fn classes() -> &'static Classes {
         Classes {
             drop: ranges("drop"),
             space: ranges("space"),
+            ignorable: ranges("ignorable"),
+            pictographic: ranges("pictographic"),
         }
     })
 }
@@ -133,4 +137,73 @@ pub fn printable(text: &str, max: usize) -> String {
         .filter(|c| !is_hidden(*c) && !is_separator(*c))
         .take(max)
         .collect()
+}
+
+/// Emoji a joiner may join.
+fn is_pictographic(c: char) -> bool {
+    within(&classes().pictographic, c)
+}
+
+/// The first character of `line` that a reader cannot see, or that changes how
+/// the text around it reads: for a line of text somebody else wrote, before it
+/// goes into a file. `line` is one line without its ending.
+///
+/// That is every control character but the tab, the line and paragraph
+/// separators, the format and private use characters ([`is_hidden`]) and the
+/// others that show as nothing. `src/lib/text/unseenCharacters.ts` applies the
+/// same rule, and `scripts/fixtures/unseen-cases.json` tests both.
+///
+/// Emoji need some of them, so these are not reported, and only here:
+/// - a variation selector or a skin tone right after an emoji;
+/// - a zero-width joiner between two emoji, as in a family;
+/// - the selector inside a keycap: a digit, `#` or `*`, then U+FE0F U+20E3.
+///
+/// The same characters anywhere else are reported. Persian and Indic words,
+/// the flags of England, Scotland and Wales, and Han variants can hold them
+/// for good reason, but no short rule tells those from text made to mislead,
+/// so a person has to type them in.
+pub fn first_unseen(line: &str) -> Option<char> {
+    let chars: Vec<char> = line.chars().collect();
+    let mut at = 0;
+    while let Some(&c) = chars.get(at) {
+        if is_pictographic(c) {
+            at = after_emoji(&chars, at);
+            continue;
+        }
+        if matches!(c, '0'..='9' | '#' | '*')
+            && chars.get(at + 1) == Some(&'\u{FE0F}')
+            && chars.get(at + 2) == Some(&'\u{20E3}')
+        {
+            at += 3;
+            continue;
+        }
+        let unseen = (c.is_control() && c != '\t')
+            || matches!(c, '\u{2028}' | '\u{2029}')
+            || is_hidden(c)
+            || within(&classes().ignorable, c);
+        if unseen {
+            return Some(c);
+        }
+        at += 1;
+    }
+    None
+}
+
+/// Where the emoji that starts at `at` ends, with all that is joined to it.
+fn after_emoji(chars: &[char], mut at: usize) -> usize {
+    loop {
+        at += 1;
+        if matches!(
+            chars.get(at).copied(),
+            Some('\u{FE0E}' | '\u{FE0F}' | '\u{1F3FB}'..='\u{1F3FF}')
+        ) {
+            at += 1;
+        }
+        let joined = chars.get(at) == Some(&'\u{200D}')
+            && chars.get(at + 1).is_some_and(|next| is_pictographic(*next));
+        if !joined {
+            return at;
+        }
+        at += 1;
+    }
 }

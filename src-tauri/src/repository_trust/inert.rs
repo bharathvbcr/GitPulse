@@ -36,7 +36,9 @@
 //!   embedded repository or submodule) and is in a shape this can read
 //!   ([`assess_repository`]). Git reads a nested repository's own configuration
 //!   and runs what it names during an ordinary `status`, so the outer
-//!   repository being plain proves nothing about it.
+//!   repository being plain proves nothing about it;
+//! * the folder the checkout is in can be named to Git ([`ceiling`]), so that Git
+//!   does not go on to a repository above the one judged here.
 //!
 //! Anything this cannot read, bound or understand is "not inert", never inert.
 //!
@@ -113,7 +115,26 @@ pub(crate) fn assess_repository(
     checkout: &Path,
 ) -> Result<(), NotInert> {
     assess(common)?;
-    embedded(common, git_dir, checkout)
+    embedded(common, git_dir, checkout)?;
+    ceiling(checkout).map(|_| ())
+}
+
+/// The folder a Git started in `checkout` may not look for a repository in, nor above
+/// it: the one `checkout` is in, for `GIT_CEILING_DIRECTORIES`. `checkout` has to be
+/// canonical, because Git compares it with the folder it finds itself in. `None` for
+/// the root of the disk, which has nothing above it.
+///
+/// That variable is a list separated by `:` with no way to write one in a path, so a
+/// folder with a `:` is refused rather than left without a ceiling.
+#[cfg(unix)]
+pub(crate) fn ceiling(checkout: &Path) -> Result<Option<&Path>, NotInert> {
+    let Some(above) = checkout.parent() else {
+        return Ok(None);
+    };
+    if above.as_os_str().as_encoded_bytes().contains(&b':') {
+        return no("the path of the folder it is in has a ':', which Git cannot be given");
+    }
+    Ok(Some(above))
 }
 
 #[cfg(not(unix))]
@@ -745,6 +766,15 @@ pub(crate) fn allowed(
         ("gc", None) if key == "auto" => Ok(()),
         ("lfs", None) if key == "repositoryformatversion" => Ok(()),
         ("feature", None) if key == "manyfiles" => Ok(()),
+        ("waylode", None) if key == "provenancetrailers" => Ok(()),
+        // Names no program, but on it sends notes with every push: a person
+        // decides that for a repository that arrives with it on.
+        ("waylode", None) if key == "provenancenotessync" => {
+            match value.map(str::to_ascii_lowercase).as_deref() {
+                Some("false" | "no" | "off" | "0") => Ok(()),
+                _ => no("config turns on waylode.provenancenotessync, which sends notes"),
+            }
+        }
         ("remote", Some(nick)) if !plain_nick(nick) => no(format!(
             "remote.{nick}.{key}: the remote's name is not a plain name"
         )),
@@ -810,6 +840,19 @@ mod tests {
         assess_config(PLAIN).expect("git init's own config is inert");
         assess_config("").expect("an empty config configures nothing");
         assess_config("# only a comment\n; and another\n").expect("comments configure nothing");
+    }
+
+    #[test]
+    fn a_repository_that_arrives_with_notes_sync_on_is_not_inert() {
+        for off in ["= false", "= off", "= 0"] {
+            assess_config(&format!("[waylode]\n\tprovenanceNotesSync {off}\n"))
+                .expect("off sends nothing");
+        }
+        assess_config("[waylode]\n\tprovenanceTrailers = true\n").expect("only a message line");
+        for on in ["= true", "= yes", ""] {
+            let reason = refused(&format!("[waylode]\n\tprovenanceNotesSync {on}\n"));
+            assert!(reason.contains("provenancenotessync"), "{reason}");
+        }
     }
 
     #[test]

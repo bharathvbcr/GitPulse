@@ -1156,7 +1156,7 @@
             "attributed_commits": 100,
             "branches": 100,
             "collisions_caught_before_landing": 128,
-            "git_processes": 941,
+            "git_processes": 924,
             "landed_branches": 80,
             "lanes_updated": 100,
             "lost_or_conflicting_work": 20,
@@ -1178,7 +1178,7 @@
             "attributed_commits": 10,
             "branches": 10,
             "collisions_caught_before_landing": 2,
-            "git_processes": 122,
+            "git_processes": 126,
             "landed_branches": 8,
             "lanes_updated": 10,
             "lost_or_conflicting_work": 2,
@@ -1200,7 +1200,7 @@
             "attributed_commits": 50,
             "branches": 50,
             "collisions_caught_before_landing": 90,
-            "git_processes": 484,
+            "git_processes": 481,
             "landed_branches": 40,
             "lanes_updated": 50,
             "lost_or_conflicting_work": 10,
@@ -2287,9 +2287,9 @@
           "time_gated": false,
           "min_ns": 1,
           "counters": {
-            "bytes": 91895,
+            "bytes": 92066,
             "commits": 20,
-            "lines": 1000
+            "lines": 1060
           }
         },
         "push range 20 commits (null pair)": {
@@ -2297,9 +2297,9 @@
           "time_gated": false,
           "min_ns": 1,
           "counters": {
-            "bytes": 91895,
+            "bytes": 92066,
             "commits": 20,
-            "lines": 1000
+            "lines": 1060
           }
         },
         "push range 500 commits": {
@@ -2307,9 +2307,9 @@
           "time_gated": false,
           "min_ns": 1,
           "counters": {
-            "bytes": 2327945,
+            "bytes": 2332837,
             "commits": 500,
-            "lines": 25000
+            "lines": 26500
           }
         },
         "staged typical": {
@@ -3451,7 +3451,7 @@
           "counters": {
             "branch_deleted": 1,
             "entries": 0,
-            "git_processes": 46,
+            "git_processes": 50,
             "worktree_removed": 1
           }
         },
@@ -3462,7 +3462,7 @@
           "counters": {
             "branch_deleted": 1,
             "entries": 100000,
-            "git_processes": 46,
+            "git_processes": 50,
             "worktree_removed": 1
           }
         },

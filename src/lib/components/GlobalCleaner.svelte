@@ -46,6 +46,7 @@
   const uncheckedCount = $derived(inventory?.kept?.filter((item) => item.reason.startsWith(COULD_NOT_CHECK)).length ?? 0);
   const GIB = 1073741824;
   const IDLE_DAY_CHOICES = [7, 14, 30, 90];
+  const CACHE_IDLE_DAY_CHOICES = [1, 2, 3, 7, 14, 30, 90];
   const CLONE_CHOICES = [2, 4, 8, 16];
   const PRIVATE_BYTE_CHOICES = [0, 50 * GIB, 100 * GIB, 200 * GIB];
   /** The draft's scopes and budget with the backend defaults filled in; the wire omits them while at default. */
@@ -169,6 +170,11 @@
       {#if scopesAwaitPreview}<p role="status" class="gp-notice" data-tone="warn">No run, scheduled or manual, uses these scopes until you inspect saved roots with this exact set. Saving a change to them clears that.</p>{/if}
       <label class="flex items-center gap-2"><Checkbox ariaLabel="Reclaim build caches in idle linked worktrees" checked={scopes.worktree_caches} onchange={(next) => setScope("worktree_caches", next)} />Reclaim build caches in idle linked worktrees</label>
       <p class="text-textMuted">Deletes regenerable build caches (<span class="font-mono">target</span>, <span class="font-mono">.turbo</span>) inside linked worktrees that no process is using, whose tree is clean and whose cache has been untouched for the idle period below. The worktree and its source stay.</p>
+      <div class="pl-6 space-y-2">
+        <label class="flex items-center gap-2"><Checkbox ariaLabel="Also clean caches in worktrees with uncommitted work" checked={scopes.dirty_worktree_caches} disabled={!scopes.worktree_caches} onchange={(next) => setScope("dirty_worktree_caches", next)} />Also clean caches in worktrees with uncommitted work</label>
+        <p class="text-textMuted">Adds caches from Next.js, Vite, Gradle, CMake, Go and Python tools. Only folders Git ignores and that no process is using are deleted. Your edits, installed dependencies and virtual environments stay. This doesn't run until you inspect saved roots again.</p>
+        {#if scopes.worktree_caches && scopes.dirty_worktree_caches}<label>Cache idle period <select aria-label="Worktree cache idle days" class="gp-select ml-1" value={scopes.worktree_cache_idle_days} onchange={(e) => setScope("worktree_cache_idle_days", Number(e.currentTarget.value))}>{#each withCurrent(CACHE_IDLE_DAY_CHOICES, scopes.worktree_cache_idle_days) as days}<option value={days}>{days === 1 ? "1 day" : `${days} days`}</option>{/each}</select></label>{/if}
+      </div>
       <label class="flex items-center gap-2"><Checkbox ariaLabel="Judge uncommitted work per directory, not per repository" checked={scopes.per_tree_vetoes} onchange={(next) => setScope("per_tree_vetoes", next)} />Judge uncommitted work per directory, not per repository</label>
       <p class="text-textMuted">Makes uncommitted changes protect only the directory that produced the output, so an unrelated dirty file elsewhere in a monorepo no longer blocks cleaning it. This can make more output eligible for permanent removal.</p>
       <label class="flex items-center gap-2"><Checkbox ariaLabel="Remove stale linked worktrees" checked={scopes.prune_worktrees} onchange={(next) => setScope("prune_worktrees", next)} />Remove stale linked worktrees</label>

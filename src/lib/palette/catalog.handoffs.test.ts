@@ -33,7 +33,7 @@ afterEach(() => {
   vi.unstubAllGlobals();
 });
 
-describe("Mavi entries", () => {
+describe("Manvi entries", () => {
   it("starts a thread, about the open file when asked to", async () => {
     await find("mavi:new").action();
     expect(composeMaviThread).toHaveBeenLastCalledWith();
@@ -47,7 +47,7 @@ describe("Mavi entries", () => {
       ({ key, title: key, lastActivityAt, target: { kind: "local", root: "/repo" } }) as never;
     maviStore.records = [record("old", 1), record("new", 2)];
     const threads = buildCommands(state(), () => {}).filter((item) => item.id.startsWith("mavi:thread:"));
-    expect(threads.map((item) => item.label)).toEqual(["Open Mavi thread: new", "Open Mavi thread: old"]);
+    expect(threads.map((item) => item.label)).toEqual(["Open Manvi thread: new", "Open Manvi thread: old"]);
     await threads[1]!.action();
     expect(showMaviThread).toHaveBeenCalledExactlyOnceWith("old");
   });

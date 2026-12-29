@@ -9,6 +9,12 @@ import { render } from "svelte/server";
 import DockHeader from "./DockHeader.svelte";
 import { dockStatus } from "../terminal/dockSections";
 
+/** A complete overlap scan that found nothing. */
+const scan = {
+  ok: true, overlapping_files: 0, shared_worktree_files: 0,
+  scanned_worktrees: 2, unscanned_worktrees: 0, failed_worktrees: 0, truncated: false, shared_worktrees: [],
+};
+
 const source = readFileSync(join(dirname(fileURLToPath(import.meta.url)), "DockHeader.svelte"), "utf8");
 
 const base = {
@@ -149,7 +155,7 @@ describe("DockHeader context and status", () => {
   });
 
   it("shows only the primary status, with the testid of its kind, and lists the rest in the tooltip", () => {
-    const status = dockStatus({ conflictedCount: 2, collision: { ok: true, overlapping_files: 3, shared_worktree_files: 0 } });
+    const status = dockStatus({ conflictedCount: 2, collision: { ...scan, ok: true, overlapping_files: 3 } });
     const body = html({ status, statusDetail: null });
     const chip = tagOf(body, 'data-testid="terminal-conflict-pill"');
     expect(chip).toContain('data-tone="danger"');
@@ -159,10 +165,10 @@ describe("DockHeader context and status", () => {
   });
 
   it("maps collision and unverified to their own testids and tones", () => {
-    const warn = html({ status: dockStatus({ conflictedCount: 0, collision: { ok: true, overlapping_files: 1, shared_worktree_files: 0 } }) });
+    const warn = html({ status: dockStatus({ conflictedCount: 0, collision: { ...scan, ok: true, overlapping_files: 1 } }) });
     expect(tagOf(warn, 'data-testid="terminal-collision-pill"')).toContain('data-tone="warn"');
     const quiet = html({
-      status: dockStatus({ conflictedCount: 0, collision: { ok: false, overlapping_files: 0, shared_worktree_files: 0 } }),
+      status: dockStatus({ conflictedCount: 0, collision: { ...scan, ok: false, overlapping_files: 0 } }),
       statusDetail: "git unavailable",
     });
     const chip = tagOf(quiet, 'data-testid="terminal-collision-unverified"');

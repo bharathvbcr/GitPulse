@@ -110,9 +110,10 @@ describe("model fields", () => {
     invoke.mockResolvedValue(
       answer({ defaults: { permission: {}, models: { claude: { model: "sonnet" } } }, model_fields: { claude: ["model", "effort"] } }),
     );
+    await loadAgentDefaults();
     const view = await saveAgentDefaults({ permission: {}, models: { claude: { model: "opus" } } });
     expect(view.defaults.models).toEqual({ claude: { model: "sonnet" } });
     expect(agentDefaults().defaults.models).toEqual({ claude: { model: "sonnet" } });
-    expect(invoke).toHaveBeenCalledWith("cmd_agent_defaults_save", { defaults: { permission: {}, models: { claude: { model: "opus" } } } });
+    expect(invoke).toHaveBeenCalledWith("cmd_agent_defaults_save", expect.objectContaining({ defaults: { permission: {}, models: { claude: { model: "opus" } } } }));
   });
 });

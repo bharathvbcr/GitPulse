@@ -30,6 +30,16 @@ export interface ImportedMcpEntry {
   command: string;
   args: string[];
   source: string;
+  redacted?: boolean;
+}
+
+export interface DetectedClientSummary {
+  id: string;
+  label: string;
+  detected: boolean;
+  repositories: number;
+  mcp_servers: number;
+  warnings: number;
 }
 
 export interface WorkspaceImportPreview {
@@ -37,6 +47,70 @@ export interface WorkspaceImportPreview {
   repositories: ImportedRepoEntry[];
   mcp_servers: ImportedMcpEntry[];
   warnings: string[];
+  detected_clients?: DetectedClientSummary[];
+  existing_mcp_names?: string[];
+}
+
+export type McpConflictPolicy = "skip" | "rename";
+
+export interface BatchRepoImportItem {
+  path: string;
+  name?: string | null;
+  group?: string | null;
+  group_id?: string | null;
+}
+
+export interface McpImportItem {
+  name: string;
+  target_name?: string | null;
+  command: string;
+  args: string[];
+  source: string;
+  on_conflict: McpConflictPolicy;
+}
+
+export interface WorkspaceImportApplyRequest {
+  repositories: BatchRepoImportItem[];
+  mcp_servers: McpImportItem[];
+}
+
+export interface SavedMcpServerEntry {
+  name: string;
+  command: string;
+  args: string[];
+  source: string;
+}
+
+export interface ValidatedRepoImport {
+  path: string;
+  name: string;
+  group: string | null;
+  group_id: string | null;
+}
+
+export interface SkippedRepoImport {
+  path: string;
+  reason: string;
+}
+
+export interface SkippedMcpImport {
+  name: string;
+  source: string;
+  reason: string;
+}
+
+export interface FailedMcpImport {
+  name: string;
+  source: string;
+  error: string;
+}
+
+export interface WorkspaceImportApplyReceipt {
+  validated_repositories: ValidatedRepoImport[];
+  missing_repositories: SkippedRepoImport[];
+  imported_mcp_servers: SavedMcpServerEntry[];
+  skipped_mcp_servers: SkippedMcpImport[];
+  failed_mcp_servers: FailedMcpImport[];
 }
 
 export interface DiagnosticsBundleReceipt {
@@ -84,6 +158,14 @@ export function previewWorkspaceImport(
   return invoke<WorkspaceImportPreview>("cmd_workspace_import_preview", {
     sourceKind: sourceKind?.trim() ? sourceKind.trim() : null,
     customPath: customPath?.trim() ? customPath.trim() : null,
+  });
+}
+
+export function applyWorkspaceImport(
+  request: WorkspaceImportApplyRequest,
+): Promise<WorkspaceImportApplyReceipt> {
+  return invoke<WorkspaceImportApplyReceipt>("cmd_workspace_import_apply", {
+    request,
   });
 }
 

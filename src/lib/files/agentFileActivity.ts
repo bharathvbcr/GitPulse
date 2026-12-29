@@ -41,7 +41,7 @@ const NO_EDITS: CheckoutEdits = { files: new Map(), dropped: 0 };
 const pathOptions = (): PathIdentityOptions => ({ caseInsensitive: isCaseInsensitiveFs() });
 
 function agentNamed(id: string): string {
-  if (id.startsWith("mavi:")) return "a Mavi thread";
+  if (id.startsWith("mavi:")) return "a Manvi thread";
   const session = sessionByNativeId(get(terminalSessions), id);
   if (!session) return "an agent session";
   return session.title ? `${session.label} (${session.title})` : session.label;

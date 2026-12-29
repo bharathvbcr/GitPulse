@@ -9,7 +9,7 @@
  */
 import { readFileSync } from "node:fs";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import type { MaviAttachmentDraft, MaviAttachmentInput, MaviEntry, MaviSummary } from "./types";
+import type { MaviAttachmentDraft, MaviAttachmentInput, MaviDiscoveredSession, MaviEntry, MaviSummary } from "./types";
 import { MAX_SHARED_CONTEXTS as MAX_SHARES } from "./sharedContext";
 
 /** Mirrors `MAX_MAVI_PANES`; the store module is imported fresh per test, so the constant is restated. */
@@ -35,6 +35,10 @@ const host = vi.hoisted(() => {
     setModeError: null as Error | null,
     setModels: [] as { id: string; model: string | null }[],
     setModelError: null as Error | null,
+    discovered: [] as unknown[],
+    discoverPartial: false,
+    discoverError: null as Error | null,
+    discoverCalls: [] as unknown[],
   };
   return state;
 });
@@ -51,12 +55,12 @@ vi.mock("./client", () => ({
   },
   maviClient: {
     list: vi.fn(async () => host.live),
-    start: vi.fn(async (request: { repoPath?: string; host?: string; dir?: string; mode: string; resume?: string }) => {
+    start: vi.fn(async (request: { repoPath?: string; host?: string; dir?: string; runnerId?: string; mode: string; resume?: string }) => {
       host.started.push(request);
       host.nextId += 1;
       const id = `s${host.nextId}`;
       host.modes.set(id, request.mode);
-      const target = request.repoPath ? { kind: "local", root: request.repoPath } : { kind: "ssh", host: request.host, dir: request.dir };
+      const target = request.repoPath ? { kind: "local", root: request.repoPath } : { kind: "ssh", host: request.host, dir: request.dir, runner_id: request.runnerId ?? null };
       return summary(id, { target, mode: request.mode, conversation_id: request.resume ?? null });
     }),
     events: vi.fn(async (id: string) => ({
@@ -94,7 +98,14 @@ vi.mock("./client", () => ({
       return summary(id, { model, phase: "idle" });
     }),
     interrupt: vi.fn(async () => {}),
+    scheduleResume: vi.fn(async (id: string) => summary(id, { resume: { at_ms: 9, attempt: 1, max: 3 } })),
+    cancelResume: vi.fn(async (id: string) => summary(id)),
     stop: vi.fn(async () => {}),
+    discoverSessions: vi.fn(async (request: unknown) => {
+      host.discoverCalls.push(request);
+      if (host.discoverError) throw host.discoverError;
+      return { sessions: host.discovered, partial: host.discoverPartial };
+    }),
   },
 }));
 
@@ -625,6 +636,50 @@ describe("maviStore", () => {
     expect(store.timelines[key]!.items.map((i) => i.kind)).toEqual(["notice"]);
   });
 
+  it("resumes an ssh thread with the runner and the Mac sign-in it was started with", async () => {
+    const store = await freshStore();
+    const key = await store.create({
+      target: { kind: "ssh", host: "gpu", dir: "~/app", runnerId: "r1", signinAccount: "work" },
+      mode: "ask",
+      firstMessage: "go",
+    });
+    // After a relaunch too, when only the saved record is left.
+    const again = await freshStore();
+    expect(again.record(key)?.signinAccount).toBe("work");
+    await again.resume(key);
+    expect(host.started.at(-1)).toMatchObject({ host: "gpu", runnerId: "r1", signinAccount: "work" });
+  });
+
+  it("keeps the runner the host found, and no account once the runner is gone", async () => {
+    const store = await freshStore();
+    const { maviClient } = await import("./client");
+    const key = await store.create({
+      target: { kind: "ssh", host: "gpu", dir: "~/app", runnerId: "r1", signinAccount: "work" },
+      mode: "ask",
+      firstMessage: "go",
+    });
+    const answers = (runner_id: string | null) => {
+      const id = `s-${runner_id}`;
+      vi.mocked(maviClient.start).mockImplementationOnce(async (request) => {
+        host.started.push(request);
+        return summary(id, { target: { kind: "ssh", host: "gpu", dir: "~/app", runner_id } });
+      });
+    };
+    // Added again under a new id: that one is sent from now on.
+    answers("r2");
+    await store.resume(key);
+    const again = await freshStore();
+    expect(again.record(key)).toMatchObject({ target: { runner_id: "r2" }, signinAccount: "work" });
+
+    // Removed: neither its id nor its account is asked for again.
+    answers(null);
+    await again.resume(key);
+    expect(host.started.at(-1)).toMatchObject({ runnerId: "r2", signinAccount: "work" });
+    await again.resume(key);
+    expect(host.started.at(-1)).not.toHaveProperty("runnerId");
+    expect(host.started.at(-1)).not.toHaveProperty("signinAccount");
+  });
+
   it("shows a thread's first replay all at once, not a line at a time", async () => {
     const store = await freshStore();
     const record = { target: { kind: "local", repoPath: "/repo" }, mode: "ask", firstMessage: "go" } as const;
@@ -927,6 +982,15 @@ describe("maviStore", () => {
     store.forget(key);
     expect(store.draftAttachments[key]).toBeUndefined();
     expect(store.queuedAttachments[key]).toBeUndefined();
+  });
+
+  it("shows at once whether a thread at its limit will continue", async () => {
+    const store = await freshStore();
+    const key = await store.create({ target: { kind: "local", repoPath: "/repo" }, mode: "ask", firstMessage: "go" });
+    await store.setResume(key, true);
+    expect(store.summaries.s1?.resume).toEqual({ at_ms: 9, attempt: 1, max: 3 });
+    await store.setResume(key, false);
+    expect(store.summaries.s1?.resume).toBeUndefined();
   });
 
   it("updates permission mode live on running threads, locally on ended threads, and syncs from mavi-status", async () => {
@@ -1294,7 +1358,7 @@ describe("maviStore panes and shared context", () => {
     await vi.waitFor(() => expect(store.timelines.b?.items.some((i) => i.kind === "user")).toBe(true));
   });
 
-  it("initMetadata issues zero cmd_mavi_events calls while Mavi is closed and setViewing(true) replays restored panes", async () => {
+  it("initMetadata issues zero cmd_mavi_events calls while Manvi is closed and setViewing(true) replays restored panes", async () => {
     const { THREADS_STORAGE_KEY } = await import("./threads");
     const record = (key: string, sessionId: string) => ({
       key,
@@ -1663,5 +1727,88 @@ describe("panes and the shell facade", () => {
     await opening;
     expect(store.historyStatus.old).toBeUndefined();
     expect(store.timelines.old!.items).toMatchObject([{ kind: "user", text: "From the session" }]);
+  });
+});
+
+describe("saved sessions", () => {
+  const saved = (over: Partial<MaviDiscoveredSession> = {}): MaviDiscoveredSession => ({
+    resumeId: "11111111-2222-3333-4444-555555555555",
+    backend: "claude",
+    repoRoot: "/repo",
+    title: "Add retry backoff",
+    sourcePath: "/home/.claude/projects/-repo/1.jsonl",
+    updatedAtMs: 5_000,
+    turnCount: 4,
+    model: null,
+    ...over,
+  });
+  beforeEach(() => {
+    host.discovered = [];
+    host.discoverPartial = false;
+    host.discoverError = null;
+    host.discoverCalls = [];
+  });
+
+  it("reads none at start, and none at all while the index is off", async () => {
+    const store = await freshStore();
+    expect(store.conversationIndex).toBe(false);
+    await store.listSaved("/repo");
+    store.setConversationIndex(true);
+    expect(host.discoverCalls).toEqual([]);
+  });
+
+  it("lists them when asked, says when some were not read, and forgets them when turned off", async () => {
+    const store = await freshStore();
+    store.setConversationIndex(true);
+    host.discovered = [saved()];
+    host.discoverPartial = true;
+    await store.listSaved("/repo");
+    expect(host.discoverCalls).toEqual([{ repoPath: "/repo", refresh: true }]);
+    expect(store.savedSessions).toHaveLength(1);
+    expect(store.savedState).toBe("partial");
+    host.discoverError = new Error("The conversation index is off.");
+    await store.listSaved("/repo");
+    expect(store).toMatchObject({ savedState: "failed", savedError: "The conversation index is off.", savedSessions: [] });
+    store.setConversationIndex(false);
+    expect(store).toMatchObject({ savedFor: null, savedState: "ready", savedError: null });
+  });
+
+  it("shows one as a stopped thread without starting an agent, which only Resume does", async () => {
+    const store = await freshStore();
+    const started = host.started.length;
+    const key = store.threadForSaved(saved())!;
+    await store.open(key);
+    expect(host.started).toHaveLength(started);
+    expect(host.historyCalls.at(-1)).toEqual({ conversationId: saved().resumeId, repoPath: "/repo" });
+    expect(store.record(key)).toMatchObject({ sessionId: null, title: "Add retry backoff", mode: "ask", conversationId: saved().resumeId });
+    // The same conversation again is the same thread.
+    expect(store.threadForSaved(saved({ title: "Later title" }))).toBe(key);
+    await store.resume(key);
+    expect(host.started).toHaveLength(started + 1);
+    expect(host.started.at(-1)).toMatchObject({ repoPath: "/repo", mode: "ask", resume: saved().resumeId });
+  });
+
+  it("keeps a Codex one with its own id beyond 60 stored threads, without dropping history", async () => {
+    const { THREADS_STORAGE_KEY, readThreadRecords } = await import("./threads");
+    const seeded = Array.from({ length: 65 }, (_, i) => ({
+      key: `existing-${i}`,
+      sessionId: null,
+      title: `Existing thread ${i}`,
+      target: { kind: "local", root: "/repo" },
+      mode: "ask",
+      model: null,
+      conversationId: `00000000-0000-4000-8000-${String(i).padStart(12, "0")}`,
+      createdAt: i + 1,
+      lastActivityAt: i + 1,
+      seenAt: i + 1,
+      movedToTerminalAt: null,
+    }));
+    storage.setItem(THREADS_STORAGE_KEY, JSON.stringify(seeded));
+    const store = await freshStore();
+    expect(store.records).toHaveLength(65);
+    const key = store.threadForSaved(saved({ backend: "codex", resumeId: "codex-rollout-2026-01" }))!;
+    const persisted = readThreadRecords(storage);
+    expect(persisted).toHaveLength(66);
+    expect(persisted.find((r) => r.key === key)).toMatchObject({ backend: "codex", conversationId: "codex-rollout-2026-01" });
   });
 });

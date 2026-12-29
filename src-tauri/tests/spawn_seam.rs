@@ -100,6 +100,14 @@ const ALLOWED: &[(&str, &str)] = &[
          tears down the entire sandbox PID namespace if the host exits",
     ),
     (
+        "src/hooks/git_wrapper.rs",
+        "`waylode-hook` PATH `git` wrapper: passthrough wrapper for plain \
+         `git commit` in managed terminals that inherits PTY stdio/TTY, waits \
+         for the real `git` binary, preserves its exact exit code, and writes \
+         a deterministic session note under `repo_mutation_lock` if `HEAD` \
+         advanced; all non-commit calls `execve` directly",
+    ),
+    (
         "src/procguard/mod.rs",
         "the Windows arm of the tree kill (`taskkill /T /F`), which moved here \
          from `git_cli::kill_process_tree` when process-group teardown became \
@@ -115,6 +123,13 @@ const ALLOWED: &[(&str, &str)] = &[
          are not git; every `Command` is handed to `process::run_bounded_capped` \
          so the timeout and stdout/stderr caps still apply. Holding a gate \
          permit for a multi-minute `cargo install` would starve every git call",
+    ),
+    (
+        "src/tool_install/runtime_catalog.rs",
+        "package-manager installs and version probes for the setup wizard. Not \
+         git: every `Command` goes to `process::run_observed` or \
+         `process::run_bounded_capped` with a deadline and an output cap, and \
+         runs in `std::env::temp_dir()`",
     ),
     (
         "src/tool_install/release.rs",
@@ -791,6 +806,23 @@ const OUTSIDE_THE_SEAM: &[(&str, &str, usize, Outside, &str)] = &[
         "Windows only: `waylode-rustc` hands an invocation it does not cache to the compiler or \
          the person's own wrapper with inherited stdio and waits for it (Unix replaces itself \
          with `exec`)",
+    ),
+    (
+        "src/hooks/git_wrapper.rs",
+        ".status_locked(",
+        1,
+        Outside::Passthrough,
+        "`waylode-hook git-wrapper`, off until chosen: runs the `git commit` it stands for with \
+         inherited stdio, waits for it and returns its status, in the terminal's process group",
+    ),
+    (
+        "src/hooks/git_wrapper.rs",
+        ".output_locked(",
+        3,
+        Outside::Passthrough,
+        "the same wrapper's short git calls around that commit (HEAD before and after, and the \
+         session note, once more with a stand-in identity): each is waited for in the terminal's \
+         process group and ends with the command",
     ),
     (
         "src/terminal/mod.rs",

@@ -1334,7 +1334,7 @@
             compact
             icon={Bot}
             title="Nothing matches this filter"
-            hint="It hides {plural(maviHiddenByFilter, "Mavi thread", "Mavi threads")}."
+            hint="It hides {plural(maviHiddenByFilter, "Manvi thread", "Manvi threads")}."
             action={{
               label: "Show all",
               onClick: () => interfaceStore.setAgentsFilter("all"),

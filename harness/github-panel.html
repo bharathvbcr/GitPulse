@@ -173,6 +173,7 @@
           return c ? { kind: "git_hub", host: c.host, owner: c.owner, name: c.repo, full_path: `${c.owner}/${c.repo}` } : null;
         },
         cmd_get_status: () => [],
+        cmd_tool_config_get: () => ({ config: { version: 1, devmap: {}, manvi: {}, onboarding: { skipped_tools: [], dismissed: true } }, path: "/fixture/tools.json", stale: [] }),
         cmd_list_tags: () => ({ tags: [], truncated: false }),
         cmd_repo_operation: () => null,
         cmd_stash_list: () => ({ entries: [], truncated: false }),
@@ -211,6 +212,13 @@
           pull_requests: a.search === "nothing" ? [] : [pr(31, { state: a.prState.toUpperCase(), title: "Found by its description" })],
           truncated: false,
         }),
+        cmd_github_cross_repo_inbox: (a) => {
+          if (a.scope !== "authored") throw new Error("gh: network is unreachable");
+          return { scope: a.scope, truncated: false, items: [{
+            repo_slug: "acme/app", number: 4, title: "Written by me", state: "OPEN", url: "https://github.com/acme/app/pull/4",
+            is_draft: false, author: "ada", updated_at: iso(60),
+          }] };
+        },
         cmd_github_pr_diff: (a) => ({ number: a.number, patch: "", truncated: false, total_bytes: 0, head_oid: "c".repeat(40) }),
         cmd_github_pr_threads: (a) => ({ number: a.number, threads: [], total_count: 0, truncated: false, head_oid: "" }),
         cmd_github_pr_page: (a) => {
@@ -252,6 +260,7 @@
             state: a.prState,
           };
         },
+        cmd_github_pr_commits: (a) => ({ number: a.number, truncated: false, commits: [] }),
         cmd_github_pr_viewed_files: (a) => ({ number: a.number, pull_request_id: "PR_1", truncated: false, files: [] }),
         // A merge takes the pull request out of the next listing, as on GitHub.
         cmd_github_pr_action: async (a) => {
@@ -612,9 +621,9 @@
             text().includes("Showing 8 of 8 open pull requests") &&
             !button("Load 50 more"));
 
-          const stateSelect = $('select[aria-label="Pull request state"]', stage);
-          stateSelect.value = "merged";
-          stateSelect.dispatchEvent(new Event("change", { bubbles: true }));
+          /** Picks a tab of the state switch by the word it shows. */
+          const pickState = (label) => $$('[role="tablist"][aria-label="Pull request state"] [role="tab"]', stage).find((el) => words(el).startsWith(label)).click();
+          pickState("Merged");
           await until(() => text().includes("Merged lookup fix"));
           await settle();
           check("switching PR state fetches merged pull requests and updates the heading", () =>
@@ -626,8 +635,7 @@
             !text().includes("median open") && !text().includes("awaiting review") && !text().includes("no review yet") &&
             !$('[role="tablist"][aria-label="Pull request filter"]', stage));
 
-          stateSelect.value = "open";
-          stateSelect.dispatchEvent(new Event("change", { bubbles: true }));
+          pickState("Open");
           await until(() => !!section("Open pull requests") && text().includes("PR 1"));
           await settle();
           check("switching back to Open restores open pull requests", () =>
@@ -649,8 +657,7 @@
           button("Clear search").click();
           await settle();
           check("Clear search brings the merged listing back", () => text().includes("Merged lookup fix"));
-          stateSelect.value = "open";
-          stateSelect.dispatchEvent(new Event("change", { bubbles: true }));
+          pickState("Open");
           await until(() => !!section("Open pull requests") && text().includes("PR 1"));
           await settle();
           await input($('input[aria-label="Filter issues"]', stage), "zzz");
@@ -716,6 +723,47 @@
             lastArgs("cmd_github_open_pr_worktree")?.runHooks === false &&
             verdicts.at(-1)?.verdict?.status === "warned");
           filterStore.clear();
+
+          // ---- Enter in the pull request list -------------------------------------
+          // A key press as the browser runs it: a focused button is clicked by Enter
+          // unless a handler prevents that.
+          const pressEnter = async (el) => {
+            el.focus();
+            const allowed = el.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", bubbles: true, cancelable: true }));
+            if (allowed && el instanceof HTMLButtonElement) el.click();
+            await settle();
+          };
+          const rowDetail = (n) => $(`[data-pr-detail="${n}"]`, rowOf(n));
+          await pressEnter(rowOf(2));
+          await until(() => !!rowDetail(2) && !!button("Open on GitHub", rowDetail(2)));
+          check("Enter on a focused pull request row opens it", () => document.activeElement === rowOf(2) && !!rowDetail(2));
+          const openedBefore = opened.length;
+          await pressEnter(button("Open on GitHub", rowDetail(2)));
+          check("Enter on a button in the open row runs the button and leaves the row open", () =>
+            opened.length === openedBefore + 1 && opened.at(-1) === "https://github.com/acme/app/pull/2" && !!rowDetail(2));
+          const contextsBeforeEnter = count("cmd_github_context");
+          await pressEnter(button("Refresh"));
+          await until(() => count("cmd_github_context") > contextsBeforeEnter && !button("Refresh").disabled, 2000);
+          check("Enter on a button outside the list runs it and toggles no row", () =>
+            count("cmd_github_context") > contextsBeforeEnter && !!rowDetail(2));
+          await pressEnter(rowOf(2));
+          check("Enter on the open row closes it", () => !rowDetail(2));
+
+          // ---- the inbox shows only the scope it names -----------------------------
+          const inboxRows = () => $$('[data-testid="inbox-pr-row"]', stage);
+          const inboxScope = (id) => $(`[data-testid="inbox-scope-${id}"]`, stage);
+          $('[data-testid="pr-view-inbox"]', stage).click();
+          await until(() => inboxRows().length === 1);
+          inboxScope("review_requested").click();
+          await until(() => text().includes("gh: network is unreachable"));
+          check("a scope that could not be loaded shows the error, not the rows of the scope before it", () =>
+            inboxScope("review_requested").getAttribute("aria-selected") === "true" && inboxRows().length === 0 && text().includes("gh: network is unreachable"));
+          check("and does not claim there are no pull requests", () => !text().includes("No pull requests in this cross-repository view"));
+          inboxScope("authored").click();
+          await until(() => inboxRows().length === 1 && !text().includes("gh: network is unreachable"));
+          check("the scope that loads shows its rows again", () => inboxRows().length === 1 && text().includes("Written by me"));
+          $('[data-testid="pr-view-repo"]', stage).click();
+          await settle();
 
           // ---- external links --------------------------------------------------
           button("Compare on GitHub", $("[data-page-header]", stage)).click();

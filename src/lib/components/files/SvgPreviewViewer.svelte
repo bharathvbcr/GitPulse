@@ -1125,7 +1125,7 @@
               <Code size={12} />
               <span>Open Code</span>
             </button>
-            {#if !readOnly}
+            {#if !readOnly && !folderMode}
             <button type="button" class="gp-btn text-meta" data-variant="primary" data-size="sm" onclick={openExternally}>
               <ExternalLink size={12} />
               <span>Open in app</span>
@@ -1389,7 +1389,7 @@
             {/if}
           </button>
 
-          {#if !readOnly}
+          {#if !readOnly && !folderMode}
           <button
             type="button"
             onclick={openExternally}
@@ -1528,7 +1528,7 @@
     {:else if viewMode === "code"}
       <div class="grid grid-rows-[minmax(0,1fr)] grid-cols-[minmax(0,1fr)] flex-1 min-h-0 min-w-0 overflow-hidden">
         <CodeViewer
-          repoPath={extracted.fromBase64 ? null : repoPath}
+          repoPath={extracted.fromBase64 || folderMode ? null : repoPath}
           {filePath}
           content={sourceContent}
           eol={blob.eol ?? null}
@@ -1564,7 +1564,7 @@
           data-svg-split-code
         >
           <CodeViewer
-            repoPath={extracted.fromBase64 ? null : repoPath}
+            repoPath={extracted.fromBase64 || folderMode ? null : repoPath}
             {filePath}
             content={sourceContent}
             eol={blob.eol ?? null}

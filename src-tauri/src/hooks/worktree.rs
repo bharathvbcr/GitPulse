@@ -56,6 +56,9 @@
 //!   that could not run refuses.
 //! * A `post_create` hook that fails leaves the worktree in place, as the
 //!   Worktrees panel does; the failure is said on stderr.
+//! * What Claude Code asks for is an agent's request, so the repository's hooks
+//!   run for it only at the native isolation level. At any other the worktree is
+//!   made or removed without them, and that is said too.
 //! * The command-hook `timeout` defaults to 600 s. The plugin declares that
 //!   number explicitly ([`HOST_TIMEOUT_SECS`]) and the work stops at
 //!   [`WORKTREE_BUDGET`], inside it.
@@ -94,10 +97,12 @@ use crate::engine::cow_clone::CacheSelection;
 use crate::engine::worktree::{
     add_worktree_argv, make_worktree, remove_worktree, remove_worktree_argv, DevmapMode, TargetDir,
 };
+use crate::engine::worktree_hooks::{HookCaller, SKIPPED_FOR_AGENT};
 use crate::engine::worktree_undo::{undo_new_worktree, MadeWorktree};
 use crate::engine::GitWriter;
 use crate::harness::host_route::HookRoute;
 use crate::harness::{GateArgv, HostCommand, HostRoute, PolicyVerdict};
+use crate::ipc_error::IpcErrorKind;
 
 /// The subcommand registered for `WorktreeCreate`.
 pub const CREATE: &str = "worktree-create";
@@ -438,9 +443,9 @@ pub(crate) fn create(input: &HookInput, gate: Gate<'_>, progress: &AtomicI32) ->
         plan.base.as_deref(),
         false,
         Some(&selection),
-        // Approved hooks only: an unapproved or changed file runs nothing and
-        // says so in `hook_notice`.
-        true,
+        // Approved hooks only, and for an agent only at the native isolation
+        // level: otherwise nothing runs and `hook_notice` says so.
+        Some(HookCaller::Agent),
         // Zero-copy canonical `StackedStore` lease (`stack_lease.json` +
         // sealed `0444` shared base snapshot) with automatic `DevmapMode::Copy`
         // fallback if stacked provisioning is skipped or unsupported by the
@@ -468,6 +473,12 @@ pub(crate) fn create(input: &HookInput, gate: Gate<'_>, progress: &AtomicI32) ->
     };
     if let Some(notice) = &created.hook_notice {
         notes.push(format!("post_create hooks did not run: {notice}"));
+        // What the isolation level held back is told to the session as well.
+        if notice.starts_with(SKIPPED_FOR_AGENT) {
+            if let Err(why) = record_setup_failure(&plan.target, notice) {
+                notes.push(format!("the session will not be told: {why}"));
+            }
+        }
     }
     if let Some(hook_error) = &created.hook_error {
         // Kept, as the Worktrees panel keeps it (`cmd_add_worktree` reports
@@ -542,14 +553,36 @@ fn already_made(root: &Path, common: &Path, name: &str) -> Option<PathBuf> {
     (head.trim() == format!("ref: refs/heads/{BRANCH_PREFIX}{name}")).then_some(target)
 }
 
-/// The file a failed `post_create` leaves in the new worktree's own git
-/// directory (beside the task lanes' `gitpulse-setup-complete`), holding the
-/// failure. Out of the working tree, so it is never committed and never shows
+/// The file a failed `post_create`, or one the isolation level held back, leaves
+/// in the new worktree's own git directory (beside the task lanes'
+/// `gitpulse-setup-complete`), holding the reason. Out of the working tree, so it is never committed and never shows
 /// in `git status`, and gone with the worktree.
 pub const SETUP_FAILED: &str = "gitpulse-post-create-failed";
 
-/// Most bytes of the failure kept in [`SETUP_FAILED`] and read back.
-const MAX_SETUP_FAILED_BYTES: usize = 2000;
+/// Most bytes [`write_setup_note`] keeps and [`read_setup_note`] gives back.
+const MAX_SETUP_NOTE_BYTES: usize = 2000;
+
+/// Writes what is to be remembered about the setup of `worktree` into `file` of
+/// its own git directory, cut to [`MAX_SETUP_NOTE_BYTES`]. It goes with the
+/// worktree.
+pub(crate) fn write_setup_note(worktree: &Path, file: &str, note: &str) -> Result<(), String> {
+    let gitdir = crate::engine::git_cli::resolve_git_dir(worktree).map_err(|e| e.into_message())?;
+    let kept = &note[..note.floor_char_boundary(MAX_SETUP_NOTE_BYTES)];
+    let cut = if kept.len() < note.len() { "…" } else { "" };
+    std::fs::write(gitdir.join(file), format!("{kept}{cut}"))
+        .map_err(|e| format!("could not record it for the session ({e})"))
+}
+
+/// What [`write_setup_note`] left in `file`, no longer than it writes. `None`
+/// when there is nothing.
+pub(crate) fn read_setup_note(worktree: &Path, file: &str) -> Option<String> {
+    let gitdir = crate::engine::git_cli::resolve_git_dir(worktree).ok()?;
+    let mut note = std::fs::read_to_string(gitdir.join(file)).ok()?;
+    if note.len() > MAX_SETUP_NOTE_BYTES + '…'.len_utf8() {
+        note.truncate(note.floor_char_boundary(MAX_SETUP_NOTE_BYTES));
+    }
+    Some(note)
+}
 
 /// Why the marker exists: Claude Code shows nothing a `WorktreeCreate` hook
 /// writes to stderr when it succeeds (2.1.319 logs only the exit status, even
@@ -557,31 +590,19 @@ const MAX_SETUP_FAILED_BYTES: usize = 2000;
 /// never learn it. The `SessionStart` brief, which does reach the model, reads
 /// the marker back ([`setup_failure`]).
 fn record_setup_failure(worktree: &Path, failure: &str) -> Result<(), String> {
-    let gitdir = crate::engine::git_cli::resolve_git_dir(worktree).map_err(|e| e.into_message())?;
-    let mut text = failure.to_string();
-    if text.len() > MAX_SETUP_FAILED_BYTES {
-        let mut cut = MAX_SETUP_FAILED_BYTES;
-        while !text.is_char_boundary(cut) {
-            cut -= 1;
-        }
-        text.truncate(cut);
-        text.push('…');
-    }
-    std::fs::write(gitdir.join(SETUP_FAILED), text)
-        .map_err(|e| format!("could not record it for the session ({e})"))
+    write_setup_note(worktree, SETUP_FAILED, failure)
 }
 
 /// The line a session brief opens with when the worktree at `root` was handed
-/// over with its `post_create` setup failed, `None` otherwise.
+/// over with its `post_create` setup failed or held back, `None` otherwise.
 pub fn setup_failure(root: &Path) -> Option<String> {
-    let gitdir = crate::engine::git_cli::resolve_git_dir(root).ok()?;
-    let mut text = std::fs::read_to_string(gitdir.join(SETUP_FAILED)).ok()?;
-    if text.len() > MAX_SETUP_FAILED_BYTES + '…'.len_utf8() {
-        let mut cut = MAX_SETUP_FAILED_BYTES;
-        while !text.is_char_boundary(cut) {
-            cut -= 1;
-        }
-        text.truncate(cut);
+    let text = read_setup_note(root, SETUP_FAILED)?;
+    if text.starts_with(SKIPPED_FOR_AGENT) {
+        return Some(format!(
+            "WARNING: this worktree's setup did not run, so dependencies or other setup it does \
+             may be missing. {}",
+            text.trim()
+        ));
     }
     Some(format!(
         "WARNING: this worktree's setup did not finish. The repository's post_create hook failed \
@@ -752,7 +773,13 @@ fn discard(plan: &CreatePlan, made: &MadeWorktree, gate: Gate<'_>) -> String {
     };
     let mut judge =
         |command: &HostCommand| refusal(gate(root, &command.line())).map_or(Ok(()), Err);
-    if let Err(why) = undo_new_worktree(root, made, Some(&plan.branch), &mut judge) {
+    if let Err(why) = undo_new_worktree(
+        root,
+        made,
+        Some(&plan.branch),
+        HookCaller::Agent,
+        &mut judge,
+    ) {
         return format!(
             "it is left at {} on {}: {}",
             made.path,
@@ -928,7 +955,7 @@ pub(crate) fn remove(input: &HookInput, gate: Gate<'_>, progress: &AtomicI32) ->
         return Finished::failed(notes, format!("refused: {refused}"));
     }
     mark_write_started(progress);
-    match remove_worktree(main_text, worktree_text, force) {
+    match remove_worktree(main_text, worktree_text, force, HookCaller::Agent) {
         Ok(removal) => {
             if let Some(cleanup) = removal.cleanup_error {
                 notes.push(cleanup);
@@ -936,6 +963,10 @@ pub(crate) fn remove(input: &HookInput, gate: Gate<'_>, progress: &AtomicI32) ->
             notes.extend(removal.sweep_problems);
             notes.extend(removal.hook_error);
             notes.extend(removal.hook_notice);
+        }
+        // Git was not asked, and the text says why.
+        Err(error) if error.kind() == IpcErrorKind::PreRemoveHookFailed => {
+            return Finished::failed(notes, error.into_message())
         }
         Err(error) => {
             return Finished::failed(notes, format!("git failed: {}", error.into_message()))

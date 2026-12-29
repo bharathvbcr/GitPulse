@@ -13,7 +13,13 @@
   import { isTauri } from "../platform";
   import { isImeComposition } from "../keyboard/imeGuard";
   import { nextRovingIndex, type RovingKey } from "../dom/rovingFocus";
-  import { classifyShortcut, shouldSkipWebviewShortcut } from "../ui/webviewShortcuts";
+  import {
+    classifyShortcut,
+    resolveRepoTabCycleDirection,
+    resolveRepoTabJumpDigit,
+    shouldSkipWebviewShortcut,
+  } from "../ui/webviewShortcuts";
+  import { keymapStore } from "../stores/keymapStore";
   import { LAYERS } from "../ui/layers";
   import { popover, popoverExit } from "../ui/popover";
   import { focusAdjacentToMenuOpener } from "../ui/focusTrap";
@@ -584,19 +590,21 @@
         // above); this is the browser and harness path. A key a terminal or
         // editor already consumed is not ours.
         if (e.defaultPrevented) return;
-        const digit = e.code.match(/^Digit([1-9])$/);
-        if (!digit) return;
+        const digit = resolveRepoTabJumpDigit(e);
+        if (digit === null) return;
         e.preventDefault();
         revealRepository();
         // 9 is the last repository however many are open, as in a browser:
         // there is no ninth to reach for once there are more than nine.
-        void repoStore.activateTabByDigit(Number(digit[1]));
+        void repoStore.activateTabByDigit(digit);
         return;
       }
       case "cycleTabs": {
+        const direction = resolveRepoTabCycleDirection(e);
+        if (direction === null) return;
         e.preventDefault();
         revealRepository();
-        if (e.shiftKey) void repoStore.prevTab();
+        if (direction < 0) void repoStore.prevTab();
         else void repoStore.nextTab();
         return;
       }
@@ -807,19 +815,18 @@
       onStripContext(e);
       return;
     }
+    const reorderHit = keymapStore.resolve(e, "global");
     if (
-      (e.key === "ArrowLeft" || e.key === "ArrowRight") &&
-      e.ctrlKey &&
-      e.shiftKey &&
-      !e.metaKey &&
-      !e.altKey
+      reorderHit?.kind === "action" &&
+      (reorderHit.action === "repo.move_tab_left" || reorderHit.action === "repo.move_tab_right")
     ) {
       const id = tabIdUnderFocus();
       if (!id) return;
       e.preventDefault();
-      moveFocusedTabBy(id, e.key === "ArrowLeft" ? -1 : 1);
+      moveFocusedTabBy(id, reorderHit.action === "repo.move_tab_left" ? -1 : 1);
       return;
     }
+    if (reorderHit?.kind === "unbound") return;
     if (e.ctrlKey || e.altKey || e.metaKey) return;
     const key = e.key as RovingKey;
     if (key !== "ArrowLeft" && key !== "ArrowRight" && key !== "Home" && key !== "End") return;

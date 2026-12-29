@@ -7,7 +7,7 @@
 - **agy has no gate:** no PreToolUse hook is registered (`src-tauri/src/workbench/agy_plugin.rs:36`). Antigravity ≤ 2.32.1 denies every non-`allow` answer.
 - **Trust identity:** repository trust binds path + inode + birth time and fails closed without birth time (`src-tauri/src/repository_trust.rs:258`).
 - **OSC 52:** parsed without regard to the session's origin (`src/lib/terminal/copyActions.ts` `parseOsc52`).
-- **Mavi SSH bypass:** readiness requires only the acknowledgement (`src/lib/components/mavi/MaviNewThread.svelte:338`).
+- **Manvi SSH bypass:** readiness requires only the acknowledgement (`src/lib/components/mavi/MaviNewThread.svelte:338`).
 - **Unrestricted `send`:** `send` to a child whose launcher is not `shell` is ungated by design (`src-tauri/src/terminal/orchestrate.rs:5297`).
 - **ssh is outside signal_guard:** `ssh` to another host is a stated, silent limit of `signal_guard` (`src-tauri/src/hooks/signal_guard.rs:166-171`).
 - **Ledger versioning:** the session ledger refuses unknown versions per row (`src-tauri/src/terminal/session_ledger.rs:190`, `LEDGER_SCHEMA_VERSION = 1`).
@@ -139,7 +139,7 @@
 
 ## Checked against OpenSSH 10.5p1 (2026-11-29, [T-06])
 
-- `-o SendEnv=-*` does not clear the `SendEnv` names a config file adds. `ssh -G -F cfg -o 'SendEnv=-*' host` still lists the config's `sendenv` entries, because command-line options are read before the config files and `-*` removes only names already on the list. `Match command` and `Match sessiontype exec` blocks add names that a bare `ssh -G host` does not show, and a `ProxyJump` host applies its own block. So Mavi starts ssh with its environment cleared to `PATH`, `HOME`, `USER`, `LOGNAME`, `SHELL`, `TMPDIR`, `SSH_AUTH_SOCK` and the locale (`mavi::ssh::confine_env`); a `ProxyCommand` that needs another variable has to set it in the ssh config.
+- `-o SendEnv=-*` does not clear the `SendEnv` names a config file adds. `ssh -G -F cfg -o 'SendEnv=-*' host` still lists the config's `sendenv` entries, because command-line options are read before the config files and `-*` removes only names already on the list. `Match command` and `Match sessiontype exec` blocks add names that a bare `ssh -G host` does not show, and a `ProxyJump` host applies its own block. So Manvi starts ssh with its environment cleared to `PATH`, `HOME`, `USER`, `LOGNAME`, `SHELL`, `TMPDIR`, `SSH_AUTH_SOCK` and the locale (`mavi::ssh::confine_env`); a `ProxyCommand` that needs another variable has to set it in the ssh config.
 
 ## Unverified
 

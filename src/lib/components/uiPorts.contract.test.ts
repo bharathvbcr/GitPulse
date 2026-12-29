@@ -21,7 +21,7 @@ const between = (source: string, from: string, to: string): string => {
   return source.slice(start, end);
 };
 
-describe("Mavi approval shortcuts", () => {
+describe("Manvi approval shortcuts", () => {
   it("answers only from the focused, uncovered pane", () => {
     const card = read("mavi/MaviApproval.svelte");
     const handler = between(card, "function onKeymapAction(", "$effect(");
@@ -35,7 +35,7 @@ describe("Mavi approval shortcuts", () => {
   });
 });
 
-describe("Mavi find chord", () => {
+describe("Manvi find chord", () => {
   it("is taken only for the focused pane in use, before the app's window handler", () => {
     const pane = read("mavi/MaviPane.svelte");
     const handler = between(pane, "function onFindChord(", "onMount(");
@@ -67,6 +67,23 @@ describe("split broadcast input", () => {
   it("gives each pane a paste in the form it takes", () => {
     const send = between(read("TerminalSession.svelte"), "export function sendRawInput(", "return true;");
     expect(send).toContain("typeRaw(binary ? data : adaptBroadcastInput(data, (term ?? leaving)?.modes.bracketedPasteMode ?? false), binary);");
+  });
+
+  it("types nothing of a pasted block into a pane that would run it line by line, and says so", () => {
+    const send = between(read("TerminalSession.svelte"), "export function sendRawInput(", "return true;");
+    const held = send.indexOf('if (!binary && broadcastLeavesOut(data, (term ?? leaving)?.modes.bracketedPasteMode ?? false)) return "left-out";');
+    expect(held).toBeGreaterThan(-1);
+    expect(held).toBeLessThan(send.indexOf("typeRaw("));
+    const panel = read("TerminalPanel.svelte");
+    const fanOut = between(panel, "function handlePanePtyInput(", "let recipeBranchSeq");
+    expect(fanOut).toContain('=== "left-out"');
+    expect(fanOut).toContain("if (!data.includes(PASTE_START)) return;");
+    expect(fanOut).toContain("broadcastLeftOut = leftOut.length > 0 ? leftOutNote(leftOut) : null;");
+    expect(between(panel, 'data-testid="terminal-broadcast-banner"', "Turn off")).toContain("{broadcastLeftOut}");
+  });
+
+  it("tells the paste question that broadcast is on", () => {
+    expect(read("TerminalSession.svelte")).toContain("const plan = planPaste(raw, bracketed, broadcasting);");
   });
 
   it("asks who receives an answer before the answered pane stops waiting", () => {
@@ -153,7 +170,7 @@ describe("detached windows", () => {
   });
 });
 
-describe("Mavi rail Enter", () => {
+describe("Manvi rail Enter", () => {
   it("leaves Enter on a rail control to that control", () => {
     const rail = read("mavi/MaviRail.svelte");
     const handler = between(rail, "function handleRailKeydown(", "async function startRename");
@@ -162,7 +179,7 @@ describe("Mavi rail Enter", () => {
   });
 });
 
-describe("Mavi review of a pending question", () => {
+describe("Manvi review of a pending question", () => {
   it("tracks and reviews open question cards as well as approvals", () => {
     const pane = read("mavi/MaviPane.svelte");
     expect(pane).toContain('.mavi-question[data-state="open"][data-request]');

@@ -1573,12 +1573,16 @@ fn with_lock_if_free<T>(
     wait: Duration,
     body: impl FnOnce() -> Result<T, String>,
 ) -> Result<Option<T>, String> {
-    // The lock file orders processes. Compaction also takes this mutex so two
-    // threads of one process do not both rewrite; appends do not, so they do
-    // not queue behind each other. Where there is no file lock, the mutex is
-    // the only ordering there is and every writer takes it.
+    // The lock file orders every writer of this store. A compaction that may
+    // wait also takes this mutex, so two threads of one process queue instead of
+    // both rewriting. An append does not, so appends do not queue behind each
+    // other. Nor does a repair, which never waits: the mutex is one for all
+    // stores, so a compaction of another repository's store would stop it, and
+    // the lock file alone already says whether this store is free. Where there
+    // is no file lock, the mutex is the only ordering there is and every writer
+    // takes it.
     static LOCAL: std::sync::Mutex<()> = std::sync::Mutex::new(());
-    let _local = if cfg!(not(unix)) || mode == Mode::Exclusive {
+    let _local = if cfg!(not(unix)) || (mode == Mode::Exclusive && !wait.is_zero()) {
         let guard = if wait.is_zero() {
             match LOCAL.try_lock() {
                 Ok(guard) => guard,
@@ -2155,6 +2159,32 @@ mod tests {
         let read = read_store(&store, 102, DEFAULT_TTL_MS, 8).unwrap();
         let paths: Vec<_> = read.rows.iter().map(|row| row.path.as_str()).collect();
         assert_eq!((paths, read.skipped), (vec!["a.rs", "b.rs"], 0));
+    }
+
+    /// A repair of one store does not depend on another store being idle. It
+    /// gave up while any store in the process was being compacted, and the row
+    /// appended next then shared its line with the fragment and was lost.
+    #[cfg(unix)]
+    #[test]
+    fn a_compaction_of_another_store_does_not_stop_a_repair() {
+        let dir = tempfile::tempdir().unwrap();
+        let (store, other) = (dir.path().join("a.jsonl"), dir.path().join("b.jsonl"));
+        append_claim(&store, &claim("a.rs", 100), 8, DEFAULT_TTL_MS, 100).unwrap();
+        let mut file = OpenOptions::new().append(true).open(&store).unwrap();
+        file.write_all(b"{\"source\":\"observed\",\"ses").unwrap();
+        drop(file);
+        with_lock(&other, Mode::Exclusive, wait(), || {
+            append_claim(&store, &claim("b.rs", 101), 8, DEFAULT_TTL_MS, 101)
+        })
+        .unwrap();
+        assert_eq!(on_disk_paths(&store), ["a.rs", "b.rs"]);
+        // This store's own lock still stops one.
+        with_lock(&store, Mode::Exclusive, wait(), || {
+            let attempt = with_lock_if_free(&store, Mode::Exclusive, Duration::ZERO, || Ok(()))?;
+            assert!(attempt.is_none(), "two writers held one store");
+            Ok(())
+        })
+        .unwrap();
     }
 
     /// M1. A full-size store compacts rarely: a compaction keeps half the cap,

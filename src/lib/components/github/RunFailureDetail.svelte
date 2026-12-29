@@ -155,7 +155,7 @@
             {/if}
             <div class="flex flex-wrap items-center gap-2">
               <button type="button" class="gp-btn" data-size="sm" data-testid="run-send-to-agent" disabled={sending || !text} onclick={() => void send(text, "terminal")}>Send to agent</button>
-              <button type="button" class="gp-btn" data-size="sm" disabled={sending || !text} onclick={() => void send(text, "mavi")}>Send to Mavi</button>
+              <button type="button" class="gp-btn" data-size="sm" disabled={sending || !text} onclick={() => void send(text, "mavi")}>Send to Manvi</button>
             </div>
           {/if}
         {/if}

@@ -439,6 +439,11 @@ pub(crate) struct Record {
     /// changed: the server is replaced as soon as it holds no run.
     #[serde(default)]
     pub restart: bool,
+    /// Set when the Claude key was replaced or removed: a check does not go to
+    /// this server any more. Left out while unset, so that an older app can
+    /// still read the record.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub key_changed: bool,
     /// The server process's start time as the operating system reported it
     /// when GitPulse started it, in microseconds; 0 when it could not be read.
     /// What lets a later signal tell this process from a pid that was reused.
@@ -506,6 +511,7 @@ impl Record {
             selection: selection.to_string(),
             profile: profile.display().to_string(),
             restart: false,
+            key_changed: false,
             start_us: i32::try_from(status.process_id)
                 .ok()
                 .and_then(start_of)
@@ -585,6 +591,20 @@ pub(crate) fn mark_restart(paths: &HostPaths) -> Result<(), String> {
     match read_record(paths)? {
         Some(mut record) if !record.restart => {
             record.restart = true;
+            write_record(paths, &record)
+        }
+        _ => Ok(()),
+    }
+}
+
+/// [`mark_restart`] for a Claude key that was replaced or removed. A server on
+/// a local model holds no key and is left as it is.
+#[cfg(unix)]
+pub(crate) fn mark_key_changed(paths: &HostPaths) -> Result<(), String> {
+    match read_record(paths)? {
+        Some(mut record) if !record.key_changed && !record.selection.starts_with("local|") => {
+            record.restart = true;
+            record.key_changed = true;
             write_record(paths, &record)
         }
         _ => Ok(()),
@@ -757,9 +777,22 @@ pub(crate) type Launcher =
 pub(crate) struct HostPlan {
     pub paths: HostPaths,
     pub launch: Launcher,
+    /// Manvi's choice as read for a server that names no model.
+    #[cfg_attr(not(unix), allow(dead_code))]
+    pub default_use: Option<String>,
 }
 
 impl HostPlan {
+    /// `wanted`, with what a server that names no model was started under, so
+    /// that one started under another choice is not taken for it.
+    #[cfg(unix)]
+    pub(crate) fn tell_apart(&self, selection: Option<&ModelSelection>, wanted: String) -> String {
+        match (selection, &self.default_use) {
+            (None, Some(record)) => wanted.replacen("default", &format!("default|use={record}"), 1),
+            _ => wanted,
+        }
+    }
+
     /// The plan the app runs under when the person has chosen to keep agents
     /// running, or `None`: no choice, or nowhere to keep a server.
     pub(crate) fn from_settings() -> Option<Self> {
@@ -788,6 +821,7 @@ impl HostPlan {
         Self {
             paths,
             launch: Arc::new(launch_detached),
+            default_use: None,
         }
     }
 }

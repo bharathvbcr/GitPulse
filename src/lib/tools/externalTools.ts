@@ -93,6 +93,63 @@ export interface InstallOutcome {
 export type SharedCheckoutGuardMode = "off" | "ask" | "enforce";
 export type PostLandRestackMode = "off" | "suggest" | "auto";
 
+/** `agent_starts` in `tools.json`. */
+export interface AgentStartsBlock {
+  hold_to_caller?: boolean;
+  limits?: boolean;
+  per_minute?: number | null;
+  per_task?: number | null;
+  depth?: number | null;
+  checks_per_card?: number | null;
+}
+
+/** The numbers used while `limits` is on and none are set; `AgentStartSettings` has the same. */
+const START_LIMITS = { per_minute: 6, per_task: 8, depth: 2, checks_per_card: 3 } as const;
+type StartLimit = keyof typeof START_LIMITS;
+
+/**
+ * What `agent_starts` amounts to, read as the backend reads it
+ * (`tool_config::AgentStartSettings`): a block that is there and has a value of
+ * the wrong type counts as on. Holding agents to their caller is on unless the
+ * file says `false`; the limits are off unless it says `true`. `block` is what to change and save.
+ */
+export function agentStarts(config: ToolConfigView["config"] | undefined): {
+  holdToCaller: boolean;
+  limited: boolean;
+  /** The limits in force, or the ones that would be. */
+  numbers: Record<StartLimit, number>;
+  unreadable: boolean;
+  block: AgentStartsBlock;
+} {
+  const raw: unknown = config?.agent_starts;
+  if (raw === undefined || raw === null) {
+    return { holdToCaller: true, limited: false, numbers: START_LIMITS, unreadable: false, block: {} };
+  }
+  const block = raw as AgentStartsBlock;
+  const flag = (value: unknown) => value === undefined || typeof value === "boolean";
+  const count = (value: unknown) =>
+    value === undefined || value === null || (Number.isInteger(value) && Number(value) >= 0 && Number(value) < 2 ** 32);
+  const names = Object.keys(START_LIMITS) as StartLimit[];
+  const readable =
+    typeof raw === "object" &&
+    !Array.isArray(raw) &&
+    flag(block.hold_to_caller) &&
+    flag(block.limits) &&
+    names.every((name) => count(block[name]));
+  if (!readable) {
+    return {
+      holdToCaller: true,
+      limited: true,
+      numbers: START_LIMITS,
+      unreadable: true,
+      block: { hold_to_caller: true, limits: true },
+    };
+  }
+  const numbers = { ...START_LIMITS } as Record<StartLimit, number>;
+  for (const name of names) numbers[name] = Math.min(100, Math.max(1, block[name] ?? START_LIMITS[name]));
+  return { holdToCaller: block.hold_to_caller !== false, limited: block.limits === true, numbers, unreadable: false, block };
+}
+
 export interface ToolConfigView {
   config: {
     version: number;
@@ -106,6 +163,32 @@ export interface ToolConfigView {
     shared_checkout_guard?: SharedCheckoutGuardMode;
     cross_worktree_claim_guard?: SharedCheckoutGuardMode;
     turn_checkpoints?: { enabled: boolean };
+    /** What the CI watch follows beyond tasks' branches; absent is off. */
+    ci_watch?: { mavi_branches?: boolean };
+    /** Whether Waylode's Cursor plugin judges shell commands; absent is off. */
+    cursor_command_gate?: boolean;
+    /** Whether races, campaigns and Codex threads are checked against other agents' work; absent is off. */
+    launch_guard?: boolean;
+    /** What agents may start on their own; absent holds them to the one that starts them, without limits. Read with `agentStarts`. */
+    agent_starts?: AgentStartsBlock;
+    /** Whether pull requests offer a review by Manvi; absent is off. */
+    manvi_pr_review?: boolean;
+    /** Whether a Mavi thread continues by itself after a usage limit; absent is off. */
+    continue_after_usage_limit?: boolean;
+    /** Whether saved agent conversations are read into a searchable index; absent is off. */
+    mavi_conversation_index?: boolean;
+    /** Whether Mavi offers threads that Manvi runs; absent is off. */
+    mavi_manvi_threads?: boolean;
+    /** Whether Codex and custom agents may run on ssh hosts; absent is off. */
+    mavi_remote_agents?: boolean;
+    /** Whether chats may list and show files of an ssh host's folder; absent is off. */
+    mavi_remote_files?: boolean;
+    /** Whether a commit in an agent terminal gets a local session note; absent is off. */
+    agent_git_wrapper?: boolean;
+    /** Whether Mavi may reconnect MCP servers and reload plugins; absent is off. */
+    mavi_mcp_actions?: boolean;
+    /** Whether Mavi's `/` menu lists the home folder's commands and skills; absent is off. */
+    mavi_user_commands?: boolean;
     /** Which tool families agents are given; the page changes only `delegation`. */
     mcp?: { delegation?: boolean; [family: string]: boolean | undefined };
     land_queue?: {

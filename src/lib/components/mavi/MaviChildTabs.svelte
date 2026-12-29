@@ -83,7 +83,7 @@
           <button class="gp-btn" data-variant={card.state === "needs_input" ? "primary" : undefined} onclick={() => open(card)}>
             <SquareTerminal size={12} aria-hidden="true" /> Open tab
           </button>
-          <button class="gp-btn" onclick={() => ask(card)}>Ask Mavi to read it</button>
+          <button class="gp-btn" onclick={() => ask(card)}>Ask Manvi to read it</button>
           {#if notes[card.sessionId]}<span class="text-meta text-danger" role="alert">{notes[card.sessionId]}</span>{/if}
         </footer>
       </section>

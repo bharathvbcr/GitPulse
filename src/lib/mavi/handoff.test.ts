@@ -1,8 +1,9 @@
 // SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
-import { describe, expect, it } from "vitest";
-import { canContinueInTerminal, terminalHolding } from "./handoff";
+import { afterEach, describe, expect, it, vi } from "vitest";
+import { canContinueInTerminal, canRestartAgent, restartAgent, terminalHolding } from "./handoff";
+import { maviStore } from "./store.svelte";
 import type { ThreadRecord } from "./threads";
 import type { TerminalSessionRecord } from "../terminal/sessionRegistry";
 
@@ -54,6 +55,50 @@ describe("canContinueInTerminal", () => {
     expect(canContinueInTerminal(record({ target: { kind: "ssh", host: "h", dir: "~" } })).ok).toBe(false);
     expect(canContinueInTerminal(record({ conversationId: null })).ok).toBe(false);
     expect(canContinueInTerminal(record({ movedToTerminalAt: 1 })).ok).toBe(false);
+  });
+});
+
+describe("restartAgent", () => {
+  afterEach(() => {
+    vi.restoreAllMocks();
+    maviStore.records = [];
+    maviStore.queues = {};
+  });
+
+  const phase = (value: string) =>
+    vi.spyOn(maviStore, "summaryOf").mockReturnValue({ phase: value } as ReturnType<typeof maviStore.summaryOf>);
+
+  it("never confirms Bypass mode for the person, and stops nothing then", async () => {
+    maviStore.records = [record({ mode: "bypass" })];
+    phase("idle");
+    const stop = vi.spyOn(maviStore, "stop").mockResolvedValue();
+    const resume = vi.spyOn(maviStore, "resume").mockResolvedValue();
+    expect((await restartAgent("k")).ok).toBe(false);
+    expect(stop).not.toHaveBeenCalled();
+    expect(resume).not.toHaveBeenCalled();
+  });
+
+  it("waits for a running turn, queued messages and another backend's thread", () => {
+    phase("working");
+    expect(canRestartAgent(record()).ok).toBe(false);
+    phase("idle");
+    expect(canRestartAgent(record())).toEqual({ ok: true });
+    expect(canRestartAgent(record({ backend: "codex" })).ok).toBe(false);
+    maviStore.queues = { k: [{}] } as unknown as typeof maviStore.queues;
+    expect(canRestartAgent(record()).ok).toBe(false);
+  });
+
+  it("resumes only once the old agent has ended", async () => {
+    maviStore.records = [record()];
+    phase("idle");
+    vi.spyOn(maviStore, "stop").mockResolvedValue();
+    const resume = vi.spyOn(maviStore, "resume").mockResolvedValue();
+    const ended = vi.spyOn(maviStore, "waitForEnd").mockResolvedValue(false);
+    expect((await restartAgent("k")).ok).toBe(false);
+    expect(resume).not.toHaveBeenCalled();
+    ended.mockResolvedValue(true);
+    expect(await restartAgent("k")).toEqual({ ok: true });
+    expect(resume).toHaveBeenCalledWith("k", false);
   });
 });
 

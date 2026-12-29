@@ -288,6 +288,7 @@
   import PanelLeftOpen from "@lucide/svelte/icons/panel-left-open";
   import PictureInPicture2 from "@lucide/svelte/icons/picture-in-picture-2";
   import Send from "@lucide/svelte/icons/send";
+  import Sparkles from "@lucide/svelte/icons/sparkles";
   import Trash2 from "@lucide/svelte/icons/trash-2";
   import WrapText from "@lucide/svelte/icons/wrap-text";
   import { openPopoutOrReport } from "../windowing/popout";
@@ -408,6 +409,9 @@
   import type { CodeintelRung, CodeintelRungHistogram } from "../codeintel/types";
   import BlastRadiusPanel from "./BlastRadiusPanel.svelte";
   import RungFilterControl from "./RungFilterControl.svelte";
+  import AiReviewPanel from "./AiReviewPanel.svelte";
+  import type { AiReviewFinding } from "../diff/aiReview";
+  import { aiReadiness, describeAiTarget } from "../stores/harnessStore";
   import { loadAgentCommitMenu } from "./lazyLoaders";
   import { copyText } from "../desktop/clipboard";
   import { openInPreferredEditor, reportEditorFailure } from "../desktop/openInEditor";
@@ -1273,6 +1277,30 @@
     return { filePath, lineNumber, side, snippet: line.content };
   }
 
+  /** Counts the clicks on "Review with AI"; 0 while no review is open. */
+  let aiReviewRun = $state(0);
+  /** The diff on screen is of uncommitted work, so the whole of that can be reviewed. */
+  const reviewsWorkingTree = $derived(selectionKind === "file" && currentCommitId === null && repoStatuses.length > 0);
+  // Leaving the working tree closes the review: coming back to it is not a click.
+  $effect(() => {
+    if (!reviewsWorkingTree) aiReviewRun = 0;
+  });
+
+  /** Shows a finding: its line when this file is on screen, otherwise its file. */
+  function jumpToFinding(finding: AiReviewFinding): void {
+    const index = lines.findIndex((_, i) => {
+      const at = lineAnchorInfo(i);
+      return (
+        at !== null &&
+        at.filePath === finding.file_path &&
+        at.lineNumber === finding.start_line &&
+        (at.side === "old") === (finding.side === "old")
+      );
+    });
+    if (index >= 0) scrollToLine(index);
+    else if (finding.file_path !== currentFilePath) void repoStore.selectFileDiff(finding.file_path);
+  }
+
   async function openCommentForAnchor(next: DiffCommentAnchor): Promise<void> {
     if (commentComposer && sameCommentAnchor(commentComposer, next)) return;
     if (commentComposer && commentDraftNote.trim().length > 0) {
@@ -1890,10 +1918,18 @@
   });
 
   const DIFF_OWNED_ACTIONS = new Set([
+    "diff.find",
+    "diff.find_next",
+    "diff.find_prev",
+    "diff.open_in_editor",
+    "diff.toggle_history",
+    "diff.toggle_turns",
     "diff.next_file",
     "diff.prev_file",
     "diff.next_hunk",
     "diff.prev_hunk",
+    "diff.rail_next_file",
+    "diff.rail_prev_file",
     "diff.stage_line",
     "diff.unstage_line",
     "git.stage_file",
@@ -1912,6 +1948,30 @@
 
   function runDiffKeyAction(action: string): boolean {
     switch (action) {
+      case "diff.find":
+        if (searchScope) return false;
+        if (showingImage) {
+          if (!isTextSvgDiff) return false;
+          svgDiffView = "code";
+        }
+        openSearch();
+        return true;
+      case "diff.find_next":
+        stepSearch(1);
+        return true;
+      case "diff.find_prev":
+        stepSearch(-1);
+        return true;
+      case "diff.open_in_editor":
+        void openActiveInPreferredEditor();
+        return true;
+      case "diff.toggle_history":
+        toggleHistory();
+        return true;
+      case "diff.toggle_turns":
+        if ($repoStore.currentPath === null) return false;
+        toggleTurns();
+        return true;
       case "diff.next_file":
         stepUnviewed(1);
         return true;
@@ -1923,6 +1983,14 @@
         return true;
       case "diff.prev_hunk":
         stepChange(-1);
+        return true;
+      case "diff.rail_next_file":
+        if (!nextFile) return false;
+        openRailEntry(nextFile);
+        return true;
+      case "diff.rail_prev_file":
+        if (!prevFile) return false;
+        openRailEntry(prevFile);
         return true;
       case "diff.stage_line":
         if (!isWorkingTreeFile || isStaged || stagingBlocked) return false;
@@ -2005,15 +2073,18 @@
     const onControl =
       target?.closest?.('button, a, input, textarea, select, [role="button"], [contenteditable="true"]') != null;
 
-    // As a page's pane, ⌘F is the view bar field's (App routes it there).
-    if (!searchScope && (event.metaKey || event.ctrlKey) && !event.altKey && event.key.toLowerCase() === "f") {
-      if (showingImage) {
-        if (!isTextSvgDiff) return;
-        svgDiffView = "code";
+    // Diff search and match-stepping actions (allowed while typing when focused in diff).
+    const diffInputHit = keymapStore.resolve(event, "diff", macos);
+    if (
+      diffInputHit?.kind === "action" &&
+      (diffInputHit.action === "diff.find" ||
+        diffInputHit.action === "diff.find_next" ||
+        diffInputHit.action === "diff.find_prev")
+    ) {
+      if (runDiffKeyAction(diffInputHit.action)) {
+        event.preventDefault();
+        return;
       }
-      event.preventDefault();
-      openSearch();
-      return;
     }
     if (event.key === "Escape" && searchOpen && !searchScope && (nothingFocused || inPane)) {
       event.preventDefault();
@@ -2028,7 +2099,7 @@
       event.key === "Enter" &&
       !onControl &&
       (nothingFocused || (target instanceof Node && bodyEl?.contains(target) === true));
-    if (event.key === "F3" || enterInDiff) {
+    if (enterInDiff) {
       event.preventDefault();
       stepSearch(event.shiftKey ? -1 : 1);
       return;
@@ -2146,53 +2217,24 @@
         return;
       }
       bracketPrefix = null;
-      if (lower === "o") {
-        event.preventDefault();
-        void openActiveInPreferredEditor();
-        return;
-      }
-      if (lower === "s" && isWorkingTreeFile && !isStaged && !stagingBlocked) {
-        event.preventDefault();
-        if (selectedLines.size > 0) void stageSelected(true);
-        else if (currentHunk) void stageHunk(currentHunk.index);
-        return;
-      }
-      if (lower === "u" && isWorkingTreeFile && isStaged && !stagingBlocked) {
-        event.preventDefault();
-        if (selectedLines.size > 0) void stageSelected(false);
-        else if (currentHunk) void stageHunk(currentHunk.index);
-        return;
-      }
     } else if (!event.altKey) {
       bracketPrefix = null;
     }
-    if (!event.altKey || event.ctrlKey || event.metaKey) return;
-    // ⌥H: the rail's History tab, and back. By physical key: on macOS Option+H
-    // types "˙", so `event.key` never reads "h".
-    if (event.code === "KeyH" && !event.shiftKey) {
-      if (typing) return;
-      event.preventDefault();
-      toggleHistory();
-      return;
+    // Non-typing diff-scoped chords with modifiers (e.g. Alt+H/T/PgUp/PgDn/Arrows
+    // or custom rebinds) when focus is anywhere in the diff pane.
+    if (!typing && (event.altKey || event.metaKey || event.ctrlKey)) {
+      const modHit = keymapStore.resolve(event, "diff", macos);
+      if (modHit?.kind === "unbound") {
+        event.preventDefault();
+        return;
+      }
+      if (modHit?.kind === "action" && DIFF_OWNED_ACTIONS.has(modHit.action)) {
+        if (runDiffKeyAction(modHit.action)) {
+          event.preventDefault();
+          return;
+        }
+      }
     }
-    if (event.code === "KeyT" && !event.shiftKey && $repoStore.currentPath !== null) {
-      if (typing) return;
-      event.preventDefault();
-      toggleTurns();
-      return;
-    }
-    if (event.key === "PageDown" || event.key === "PageUp") {
-      if (typing) return;
-      event.preventDefault();
-      stepChange(event.key === "PageDown" ? 1 : -1);
-      return;
-    }
-    if (event.key !== "ArrowUp" && event.key !== "ArrowDown") return;
-    if (typing) return;
-    const entry = event.key === "ArrowDown" ? nextFile : prevFile;
-    if (!entry) return;
-    event.preventDefault();
-    openRailEntry(entry);
   }
 
   /**
@@ -3272,6 +3314,24 @@
           <span class="hidden md:inline">Editor</span>
         </button>
 
+        {#if reviewsWorkingTree}
+          <button
+            type="button"
+            onclick={() => (aiReviewRun += 1)}
+            disabled={!$aiReadiness.ready}
+            title={$aiReadiness.ready
+              ? `Review all uncommitted changes with ${describeAiTarget($aiReadiness)}`
+              : ($aiReadiness.reason || "No model is available to review these changes.")}
+            class="gp-btn text-textMuted"
+            data-size="sm"
+            data-testid="diff-ai-review"
+            aria-label="Review uncommitted changes with AI"
+          >
+            <Sparkles size={13} />
+            <span class="hidden md:inline">Review with AI</span>
+          </button>
+        {/if}
+
         {#if reviewComments.length > 0}
           <button
             type="button"
@@ -3471,6 +3531,22 @@
         {/if}
       </span>
     </div>
+  {/if}
+
+  {#if reviewsWorkingTree && aiReviewRun > 0}
+    <!-- Keyed by the click: pressing the button again asks again. -->
+    {#key aiReviewRun}
+      <div class="mx-3 mt-2 max-h-80 shrink-0 overflow-y-auto font-sans" data-testid="diff-ai-review-panel">
+        <AiReviewPanel
+          repoPath={$currentRepoPath}
+          target={{ kind: "working_tree" }}
+          subject="your uncommitted changes"
+          autostart
+          onJump={jumpToFinding}
+          onClose={() => (aiReviewRun = 0)}
+        />
+      </div>
+    {/key}
   {/if}
 
   {#if rail.entries.length > 0}
@@ -4046,7 +4122,7 @@
             data-testid="diff-send-review-comments-mavi"
             onclick={() => void sendReviewComments("mavi")}
           >
-            Send to Mavi
+            Send to Manvi
           </button>
           <button
             type="button"

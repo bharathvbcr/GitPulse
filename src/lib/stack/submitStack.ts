@@ -1,6 +1,7 @@
 // SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
+import { planForcePush } from "../branches/forcePush";
 import type { BranchInfo } from "../branches/types";
 import type { GitHubContext, PrAction, PullRequestDetail, PullRequestInfo } from "../github/types";
 import { pullRequestsByHead } from "../github/pullRequestMatch";
@@ -17,6 +18,11 @@ export interface StackPrPlanItem {
   readonly existingPr: PullRequestInfo | null;
   readonly action: StackPrSyncAction;
   readonly needsPush: boolean;
+  /**
+   * The remote branch a push replaces and how many of its commits the local
+   * branch no longer has, as after a restack; null when a plain push is enough.
+   */
+  readonly rewrites: { readonly remote: string; readonly dropped: number } | null;
   readonly suggestedTitle: string;
 }
 
@@ -25,8 +31,29 @@ export interface StackPrPlan {
   readonly items: readonly StackPrPlanItem[];
 }
 
-export const STACK_NAV_START = "<!-- waylode:stack-nav:start -->";
-export const STACK_NAV_END = "<!-- waylode:stack-nav:end -->";
+export const STACK_NAV_START = "<!-- waylode:stack -->";
+export const STACK_NAV_END = "<!-- /waylode:stack -->";
+export const LEGACY_STACK_NAV_START = "<!-- waylode:stack-nav:start -->";
+export const LEGACY_STACK_NAV_END = "<!-- waylode:stack-nav:end -->";
+
+const STACK_NAV_MARKER_PAIRS: readonly (readonly [string, string])[] = [
+  [STACK_NAV_START, STACK_NAV_END],
+  [LEGACY_STACK_NAV_START, LEGACY_STACK_NAV_END],
+];
+
+function findStackNavBlock(
+  text: string,
+): { start: number; end: number; endMarkerLength: number } | null {
+  for (const [startMarker, endMarker] of STACK_NAV_MARKER_PAIRS) {
+    const start = text.indexOf(startMarker);
+    if (start < 0) continue;
+    const end = text.indexOf(endMarker, start + startMarker.length);
+    if (end > start) {
+      return { start, end, endMarkerLength: endMarker.length };
+    }
+  }
+  return null;
+}
 
 function humanizeBranchTitle(branch: string): string {
   const leaf = branch.split("/").pop() ?? branch;
@@ -94,6 +121,9 @@ export function planStackPrChain(
     const existingPr = prByHead.get(node.branch_name) ?? null;
     const info = branchInfoByName.get(node.branch_name);
     const needsPush = !info?.upstream || info.is_gone || info.ahead_count > 0;
+    // Asked of the same plan as every other force push, which leaves alone a
+    // branch that tracks one of another name (its base, often).
+    const forced = needsPush ? planForcePush(info) : null;
     const action: StackPrSyncAction = !existingPr
       ? "create"
       : existingPr.base_ref !== baseBranch
@@ -107,6 +137,7 @@ export function planStackPrChain(
       existingPr,
       action,
       needsPush,
+      rewrites: forced?.ok ? { remote: forced.remote, dropped: info?.behind_count ?? 0 } : null,
       suggestedTitle: existingPr?.title ?? humanizeBranchTitle(node.branch_name),
     };
   });
@@ -168,11 +199,10 @@ export function buildStackNavigationTable(
 /** Inserts or updates the stack navigation block inside an existing PR description. */
 export function upsertStackNavigationBody(existingBody: string, navBlock: string): string {
   const trimmed = existingBody.trim();
-  const startIdx = trimmed.indexOf(STACK_NAV_START);
-  const endIdx = trimmed.indexOf(STACK_NAV_END);
-  if (startIdx >= 0 && endIdx > startIdx) {
-    const before = trimmed.slice(0, startIdx).trimEnd();
-    const after = trimmed.slice(endIdx + STACK_NAV_END.length).trimStart();
+  const block = findStackNavBlock(trimmed);
+  if (block) {
+    const before = trimmed.slice(0, block.start).trimEnd();
+    const after = trimmed.slice(block.end + block.endMarkerLength).trimStart();
     return [before, navBlock, after].filter(Boolean).join("\n\n");
   }
   return trimmed ? `${trimmed}\n\n${navBlock}` : navBlock;
@@ -180,7 +210,9 @@ export function upsertStackNavigationBody(existingBody: string, navBlock: string
 
 /** The branches a description's stack table lists, bottom first. */
 function listedBranches(body: string): string[] {
-  const table = body.slice(body.indexOf(STACK_NAV_START), body.indexOf(STACK_NAV_END));
+  const block = findStackNavBlock(body);
+  if (!block) return [];
+  const table = body.slice(block.start, block.end);
   // The branch is the first name in backticks of its row; the heading rows have none.
   const rows = table.split("\n").filter((line) => line.startsWith("| "));
   return rows.flatMap((line) => /`([^`]+)`/.exec(line)?.[1] ?? []);
@@ -217,7 +249,7 @@ export async function fillStackTables(
     if (!number) continue;
     try {
       const { body, body_truncated } = await io.read(number);
-      if (body_truncated || !body.includes(STACK_NAV_START) || !body.includes(STACK_NAV_END)) continue;
+      if (body_truncated || !findStackNavBlock(body)) continue;
       const top = listedBranches(body).at(-1);
       if (top !== undefined && !branches.has(top)) continue;
       const next = upsertStackNavigationBody(body, buildStackNavigationTable(plan, item.branch, created));
@@ -229,4 +261,35 @@ export async function fillStackTables(
     }
   }
   return { updated, failed };
+}
+
+/** Why the plan can't be run with these choices, or null. Asked before anything is pushed. */
+export function stackSyncRefusal(plan: StackPrPlan, choices: { push: boolean; force: boolean }): string | null {
+  if (!choices.push || choices.force) return null;
+  const rewritten = plan.items.filter((item) => item.rewrites).map((item) => item.branch);
+  if (rewritten.length === 0) return null;
+  return `Nothing was pushed or changed: ${rewritten.join(", ")} no longer contain${rewritten.length === 1 ? "s" : ""} what is on the remote, so only a force push can update ${rewritten.length === 1 ? "it" : "them"}. Turn on the force push, or turn off pushing.`;
+}
+
+/** The confirmation for the plan's force pushes, or null when it has none. */
+export function describeStackForcePush(
+  plan: StackPrPlan,
+): { title: string; message: string; confirmLabel: string; destructive: true } | null {
+  const rows = plan.items.flatMap(({ branch, rewrites }) =>
+    rewrites
+      ? [`${rewrites.remote}/${branch}: ${rewrites.dropped} commit${rewrites.dropped === 1 ? "" : "s"} there will be dropped`]
+      : [],
+  );
+  if (rows.length === 0) return null;
+  const count = rows.length === 1 ? "1 branch" : `${rows.length} branches`;
+  return {
+    title: `Force push ${count}?`,
+    message: [
+      "This replaces these remote branches with your local ones:",
+      rows.join("\n"),
+      "Git refuses a push if the remote branch has work you have not fetched and seen (--force-with-lease --force-if-includes).",
+    ].join("\n\n"),
+    confirmLabel: "Force push and sync",
+    destructive: true,
+  };
 }

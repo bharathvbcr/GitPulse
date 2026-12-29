@@ -32,7 +32,19 @@ import { adoptOutput, pushOutput, pushedBytes, emitExit } from "./tauriMocks";
       const sessions = new Map();
       /** Every `cmd_terminal_ack` the view sent, so a painted chunk that never released its credit fails a check. */
       const acks = [];
+      /** The dock's first overlap scan fails; a check reads what it says then, and turns this off. */
+      let overlapScanFails = true;
+      /** What the host last found: the panel scans again by itself, and has to hear the same as was pushed. */
+      let lastOverlapScan = {};
+      /** How often the page asked the host for an overlap scan. */
+      let overlapScans = 0;
+      const overlapScan = (over) => ({
+        ok: true, error: "", overlapping_files: 0, worktrees_involved: 0, scanned_worktrees: 128, unscanned_worktrees: 0,
+        failed_worktrees: 0, truncated: false, items: [], shared_worktree_files: 0, shared_worktrees: [], sessions_ok: true, sessions_error: "", ...over,
+      });
       let written = [];
+      /** The same writes with the session each went to. */
+      const writeLog = [];
       /** The session the visible terminal last wrote to. */
       let lastWriteId = "";
       /** Next spawn emits a trimmed backlog and a clean exit before it returns an id. */
@@ -208,6 +220,10 @@ import { adoptOutput, pushOutput, pushedBytes, emitExit } from "./tauriMocks";
           case "cmd_agent_defaults":
             if (!bypassDefaults) throw new Error(`Unimplemented fixture: ${cmd}`);
             return { defaults: { permission: { claude: "bypass" } }, modes: ["inspect", "ask", "edit", "auto_review", "preapproved", "bypass"], launchers: ["claude", "codex", "grok", "agy"] };
+          case "cmd_collision_risk":
+            overlapScans++;
+            if (overlapScanFails) throw new Error("the overlap scan did not start");
+            return overlapScan(lastOverlapScan);
           case "cmd_terminal_ack":
             acks.push({ sessionId: args.sessionId, bytes: args.bytes });
             if (rings.has(args.sessionId) && detachedIds.has(args.sessionId)) refusedAcks.push(args);
@@ -228,6 +244,7 @@ import { adoptOutput, pushOutput, pushedBytes, emitExit } from "./tauriMocks";
             lastWriteId = args.sessionId;
             if (new TextEncoder().encode(args.data).length > 65536) throw new Error("PTY input limit");
             written.push(args.data);
+            writeLog.push([args.sessionId, args.data]);
             showReport(); return output(args.sessionId, args.data === "\r" ? "\r\nsimulated $ " : args.data);
           case "cmd_terminal_resize":
             // Real shells repaint the prompt after SIGWINCH. xterm deliberately
@@ -676,6 +693,39 @@ import { adoptOutput, pushOutput, pushedBytes, emitExit } from "./tauriMocks";
 
           const ackDeadline = performance.now() + 2000;
           while (performance.now() < ackDeadline && !acks.some((row) => row.sessionId === "fixture-1" && Number.isInteger(row.bytes) && row.bytes >= 1 && row.bytes <= 4096)) await wait(20);
+          // The dock, fed the way the app feeds it: by the backend's event.
+          const { emit } = await import("@tauri-apps/api/event");
+          /** Pushes a scan and waits, bounded, until `shown`: a busy machine draws it later than any fixed wait. */
+          const pushScan = async (over, shown) => {
+            lastOverlapScan = over;
+            await emit("collision-risk-updated", { repo_path: "/fixture/GitPulse", risk: overlapScan(over) });
+            await settled(shown, 10_000);
+          };
+          {
+            const chip = () => visible('[data-testid^="terminal-collision-"]').map((el) => `${el.textContent.trim()} | ${el.title}`).join();
+            const scanned = async (over, want) => {
+              await pushScan(over, () => chip().startsWith(want) && (want !== "" || chip() === ""));
+              return chip();
+            };
+            await settled(() => chip() !== "", 10_000);
+            const failed = chip();
+            overlapScanFails = false;
+            check("a failed overlap scan does not leave the dock looking clear",
+              () => failed.startsWith("Collisions unverified | Collisions unverified — ") && failed.length > 60, () => failed);
+            // Nothing is pushed here: new props from the dock are enough for the panel to ask again.
+            button("Expand the dock").click(); await wait(); button("Restore dock size").click();
+            await settled(() => chip() === "", 10_000);
+            check("a failed overlap scan is tried again, with nothing pushed", () => chip() === "", chip);
+            const short = { unscanned_worktrees: 12, truncated: true };
+            const clear = [await scanned(short, "Collisions unverified | Collisions unverified — 128"), await scanned({}, "")];
+            const overlap = await scanned({ ...short, overlapping_files: 1, worktrees_involved: 2,
+              items: [{ path: "src/a.ts", worktrees: [{ path: "/w/a", branch: "a", agent_kind: "claude" }, { path: "/w/b", branch: "b", agent_kind: "claude" }] }] }, "1+");
+            await scanned({}, "");
+            check("an overlap scan that stopped short does not leave the dock looking clear",
+              () => clear[0] === "Collisions unverified | Collisions unverified — 128 of 140 worktrees checked" && clear[1] === "", () => JSON.stringify(clear));
+            check("and an overlap it did find is named, as a minimum",
+              () => overlap === "1+ cross-worktree collisions | 1+ cross-worktree collisions — src/a.ts (128 of 140 worktrees checked)", () => overlap);
+          }
           check("painted output is acknowledged to the PTY", () => {
             const rows = acks.filter((row) => row.sessionId === "fixture-1");
             if (!rows.length) throw new Error(`cmd_terminal_ack was not called; saw ${JSON.stringify(acks.slice(0, 4))}`);
@@ -1427,20 +1477,29 @@ import { adoptOutput, pushOutput, pushedBytes, emitExit } from "./tauriMocks";
               const natural = Math.floor(rootEl.getBoundingClientRect().width);
               const base = natural - 40;
               const steps = 22;
+              const colsAt = async (i, ms) => { rootEl.style.maxWidth = `${base + i}px`; await wait(ms); return gridCols(); };
               const sweep = async (renderer) => {
                 const cols = [];
-                for (let i = 0; i < steps; i++) {
-                  rootEl.style.maxWidth = `${base + i}px`; await wait(200);
-                  cols.push(gridCols());
-                }
+                for (let i = 0; i < steps; i++) cols.push(await colsAt(i, 200));
                 return { renderer: target.dataset.renderer, cols };
+              };
+              // A slow machine can fit the grid after the 200 ms, which reads as one box too many with the old
+              // columns. A box where the two differ is reached and read again with more time, from the box before it,
+              // so with the same columns held. A difference that is real is there again.
+              const readAgain = async (swept, boxes) => {
+                for (const i of boxes) { if (i > 0) await colsAt(i - 1, 1000); swept.cols[i] = await colsAt(i, 1000); }
               };
               rootEl.style.maxWidth = `${base}px`; await wait(500);
               const gl = await sweep("webgl");
               interfaceStore.setTerminalGpu(false); await wait(400);
               rootEl.style.maxWidth = `${base}px`; await wait(500);
               const dom = await sweep("dom");
+              const differ = gl.cols.flatMap((c, i) => (c === dom.cols[i] ? [] : [i]));
+              // More than a few is no late fit, and reading them all again would take minutes.
+              const boxes = differ.length <= 4 ? differ : [];
+              await readAgain(dom, boxes);
               interfaceStore.setTerminalGpu(true); await wait(400);
+              await readAgain(gl, boxes);
               rootEl.style.maxWidth = savedMax; rootEl.style.width = savedWidth;
               await fontFit(12);
               fontsReached("of the width sweep");
@@ -1451,7 +1510,7 @@ import { adoptOutput, pushOutput, pushedBytes, emitExit } from "./tauriMocks";
               // boxes where a DOM cell taken as the CSS cell would stop one column short of WebGL.
               const oddToEven = gl.cols.some((c, i) => i > 0 && gl.cols[i - 1] % 2 === 1 && c === gl.cols[i - 1] + 1);
               const mustDiscriminate = dpr === 2;
-              report.widen = { dpr, base, gl: gl.cols, dom: dom.cols, oddToEven };
+              report.widen = { dpr, base, gl: gl.cols, dom: dom.cols, oddToEven, readAgain: boxes };
               check(`a DOM terminal holding a grid and widened 1 px at a time (${steps} px from ${base}) fits the columns WebGL does, at font 16 and pixel ratio ${dpr}${dpr === 1 ? " (ratio 1: the CSS cell is the device cell, nothing to tell apart)" : ""} (webgl ${gl.renderer} ${JSON.stringify(gl.cols)}, dom ${dom.renderer} ${JSON.stringify(dom.cols)})`,
                 () => gl.renderer === "webgl" && dom.renderer === "dom" && moved >= 1 && gl.cols.every((c) => c > 0) && JSON.stringify(gl.cols) === JSON.stringify(dom.cols));
               check(`the widening sweep can discriminate: at pixel ratio 2 (WebKit) its WebGL column list holds an odd -> even step, else cannot discriminate (ratio ${dpr}${mustDiscriminate ? "" : ", not required here"}; webgl ${JSON.stringify(gl.cols)})`,
@@ -1874,6 +1933,19 @@ import { adoptOutput, pushOutput, pushedBytes, emitExit } from "./tauriMocks";
           [...document.querySelectorAll('[data-testid="dock-section-console"]')].find((el) => el.getClientRects().length).click(); await wait();
           check("the console command field has an accessible name", () => !!label("Console command"));
           {
+            const chips = () => visible('[data-testid^="dock-console-ctx-collision"]').map((el) => `${el.textContent.trim()} | ${el.title}`).join();
+            await pushScan({ unscanned_worktrees: 12, truncated: true }, () => chips() !== "");
+            // Growing the dock gives the panel new props. What it was pushed about this repository still stands.
+            const scansBefore = overlapScans;
+            button("Expand the dock").click(); await wait(); button("Restore dock size").click(); await wait();
+            check("resizing the dock asks for no new overlap scan", () => overlapScans === scansBefore, () => `${overlapScans - scansBefore} scans; ${chips()}`);
+            const short = chips();
+            await pushScan({}, () => chips() === "");
+            const clean = chips();
+            check("the Console says so too when an overlap scan stopped short",
+              () => short === "Collisions unverified | 128 of 140 worktrees checked" && clean === "", () => JSON.stringify([short, clean]));
+          }
+          {
             // Console has no tabs: a tab chord there belongs to the command
             // field, so it must open nothing and must not be swallowed.
             const spawnedBefore = report.spawned;
@@ -1984,6 +2056,43 @@ import { adoptOutput, pushOutput, pushedBytes, emitExit } from "./tauriMocks";
           const paneScroller = visible('.terminal-panes')[0];
           check("short stacked panes scroll without overlap", () => Math.min(shortPanes[0].bottom, shortPanes[1].bottom) <= Math.max(shortPanes[0].top, shortPanes[1].top) + 1 && paneScroller.scrollHeight > paneScroller.clientHeight);
           button("Close find").click(); interfaceStore.setTerminalDockHeight(400); await wait();
+          // Two panes with broadcast on. Return typed in one, right behind a paste into the other, arrives
+          // behind that paste, also while the other pane has output it has not read.
+          {
+            const writesAtStart = report.writes;
+            const [inA, inB] = visible("[data-terminal-session]").map((pane) => pane.querySelector("textarea"));
+            const enter = (field) => field.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", code: "Enter", keyCode: 13, bubbles: true, cancelable: true }));
+            /** Which session a pane writes to, asked while nothing is broadcast. */
+            const sessionOf = async (field) => {
+              writeLog.length = 0;
+              enter(field);
+              await settled(() => writeLog.length > 0, 5000);
+              return writeLog[0]?.[0];
+            };
+            const idA = await sessionOf(inA), idB = await sessionOf(inB);
+            const toggle = () => visible('[data-testid="terminal-broadcast-toggle"]')[0];
+            toggle().click(); await wait();
+            await output(idA, "\u001b[?2004h");
+            await output(idB, "\u001b[?2004h");
+            await wait();
+            const clipboardData = new DataTransfer();
+            clipboardData.setData("text/plain", "make\nmake install");
+            writeLog.length = 0;
+            void output(idB, "working");
+            inB.dispatchEvent(new ClipboardEvent("paste", { bubbles: true, cancelable: true, clipboardData }));
+            enter(inA);
+            const toB = () => writeLog.filter(([id]) => id === idB).map(([, data]) => data).join("");
+            await settled(() => toB().includes("\r") && toB().includes("\u001b[201~"), 5000);
+            await wait();
+            check("Return broadcast from the other pane arrives behind a paste still on its way",
+              () => Boolean(idA && idB) && idA !== idB && toB() === "\u001b[200~make\rmake install\u001b[201~\r", () => JSON.stringify({ idA, idB, writeLog }));
+            toggle().click();
+            await output(idA, "\u001b[?2004l");
+            await output(idB, "\u001b[?2004l");
+            await wait();
+            // What this block typed on purpose does not count against the controls below.
+            writesBefore += report.writes - writesAtStart;
+          }
           button("Close split view").click(); await wait();
           check("closing split preserves both sessions", () => visible('[role="tabpanel"]').length === 1 && report.killed === 0);
           await dockMenu("terminal-session-count");
@@ -2291,7 +2400,7 @@ import { adoptOutput, pushOutput, pushedBytes, emitExit } from "./tauriMocks";
           while (performance.now() < hangDeadline && !get(promptState)) await wait(100);
           const unsure = get(promptState);
           check("closing a terminal whose context read never answers asks first, saying it could not tell",
-            () => unsure?.options.mode === "confirm" && unsure.options.message.includes("couldn't tell") && report.killed === killedBeforeHang);
+            () => unsure?.options.mode === "confirm" && unsure.options.message.includes("didn't answer in time, so Waylode can't tell") && report.killed === killedBeforeHang);
           completePrompt(false);
           await wait(200);
           check("declining that question keeps the session running",
@@ -2411,6 +2520,56 @@ import { adoptOutput, pushOutput, pushedBytes, emitExit } from "./tauriMocks";
         return results;
       }
 
+      /** Screen reader mode: the command input bar and its direct-input bypass. Its own section, after those that use
+       * the panes opened so far: the mode moves every open pane to xterm, and turning it off does not move one back. The
+       * two sections after it open their own and check that those run on the Rust engine. */
+      async function runScreenReader() {
+        const { results, check, stopped } = createChecks();
+        try {
+          interfaceStore.setScreenReaderMode("on");
+          try {
+            // The bar comes with the setting, the other engine a little later: it takes over what was printed first.
+            const srEngine = () => visible("[data-terminal-session]")[0]?.dataset.engine;
+            const barReady = await settled(() => visible('[data-testid="accessible-terminal-bar"]').length > 0 && visible('[data-testid="accessible-terminal-input"]').length > 0 && srEngine() === "xterm", 5000);
+            const srPane = visible("[data-terminal-session]")[0];
+            check("enabling screen reader mode switches the terminal to xterm with the accessible command input bar", () =>
+              barReady && srPane?.dataset.engine === "xterm" && visible('[data-testid="accessible-terminal-input"]').length === 1,
+              () => JSON.stringify({ engine: srEngine(), bars: visible('[data-testid="accessible-terminal-bar"]').length, inputs: visible('[data-testid="accessible-terminal-input"]').length }));
+            const cmdInput = visible('[data-testid="accessible-terminal-input"]')[0];
+            if (cmdInput) {
+              const writesBefore = written.length;
+              cmdInput.focus();
+              cmdInput.value = "echo accessible-ok";
+              cmdInput.dispatchEvent(new Event("input", { bubbles: true }));
+              cmdInput.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", bubbles: true, cancelable: true }));
+              const sent = await settled(() => written.length > writesBefore && written.at(-1) === "echo accessible-ok\r" && cmdInput.value === "", 3000);
+              check("submitting a command from the accessible input bar writes it to the PTY and clears the input", () =>
+                sent && cmdInput.value === "", () => JSON.stringify({ last: written.at(-1), value: cmdInput.value }));
+              cmdInput.dispatchEvent(new KeyboardEvent("keydown", { key: "ArrowUp", bubbles: true, cancelable: true }));
+              await wait(40);
+              check("ArrowUp in the accessible input bar recalls the previous command", () => cmdInput.value === "echo accessible-ok", () => cmdInput.value);
+              const directToggle = () => visible('[data-testid="accessible-terminal-direct-toggle"]')[0];
+              directToggle()?.click();
+              await wait(60);
+              const barAfterToggle = visible('[data-testid="accessible-terminal-bar"]')[0];
+              check("Direct input bypass toggles off the command input for full-screen TUIs", () =>
+                barAfterToggle?.dataset.directMode === "true" && directToggle()?.getAttribute("aria-pressed") === "true" && visible('[data-testid="accessible-terminal-input"]').length === 0);
+              directToggle()?.click();
+              await wait(60);
+              check("toggling Direct input off restores the accessible command input", () =>
+                visible('[data-testid="accessible-terminal-input"]').length === 1);
+            }
+          } finally {
+            interfaceStore.setScreenReaderMode("auto");
+            await settled(() => visible('[data-testid="accessible-terminal-bar"]').length === 0, 5000);
+          }
+          check("no runtime errors", () => report.errors.length === 0);
+        } catch (error) {
+          stopped(error);
+        }
+        return results;
+      }
+
       /** Input-path stress: exact large paste, chunk bound, atomic refusal,
        * and a held chord that must not repeat. Reported as rows so a failure
        * here fails the run rather than only recolouring a button. */
@@ -2461,8 +2620,10 @@ import { adoptOutput, pushOutput, pushedBytes, emitExit } from "./tauriMocks";
             const refused = await terminalLaunchRequests.requestReference(repo, "File: a.ts, lines 1-2\n```\nx\ny\n```", repo).then(() => null, (error) => error.message);
             await wait(100);
             check("a block of lines is refused, with the reason, by a shell that is not in bracketed-paste mode, and nothing is typed", () => /bracketed-paste/.test(refused ?? "") && written.join("") === "");
-            if (rustEngine) {
-              // Brackets go on and off again between the page's last picture and the paste: it must ask after all.
+            const engineHere = field.closest("[data-engine]")?.dataset.engine;
+            check("the pane under test runs on the engine this page is for", () => engineHere === (rustEngine ? "rust" : "xterm"), () => String(engineHere));
+            {
+              // Brackets go on and off again between what the page last read and the paste: it must ask after all.
               await output(lastWriteId, "\u001b[?2004h");
               await wait(100);
               written = [];
@@ -2473,15 +2634,29 @@ import { adoptOutput, pushOutput, pushedBytes, emitExit } from "./tauriMocks";
               check("a paste planned for brackets that are gone by its turn asks first and sends nothing", () => lateAsk?.options.title === "Paste 2 lines?" && written.join("") === "", () => JSON.stringify({ asked: lateAsk?.options.title, written }));
               completePrompt(false);
               await wait(100);
+              // What is typed right behind a paste stays behind it.
+              await output(lastWriteId, "\u001b[?2004h");
+              await wait(100);
+              written = [];
+              void output(lastWriteId, "working");
+              paste("make\nmake install");
+              field.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", code: "Enter", keyCode: 13, bubbles: true, cancelable: true }));
+              await wait(300);
+              check("Return pressed right after a paste arrives behind it", () => written.join("") === "\u001b[200~make\rmake install\u001b[201~\r", () => JSON.stringify(written));
+              await output(lastWriteId, "\u001b[?2004l");
+              await wait(100);
             }
             // The same block once the shell has asked for bracketed paste: one paste, never typed line by line.
             const block = "File: a.ts, lines 1-2\n```\nx\ny\n```";
             await output(lastWriteId, "\u001b[?2004h");
             await wait(100);
             written = [];
-            const delivered = await terminalLaunchRequests.requestReference(repo, block, repo).then(() => null, (error) => error.message);
+            const deliver = () => terminalLaunchRequests.requestReference(repo, block, repo).then(() => null, (error) => error.message);
+            // A busy page takes the mode later than 100 ms; until then the block is refused and nothing is typed.
+            let delivered = await deliver(), refusals = 0;
+            for (; refusals < 50 && /bracketed-paste/.test(delivered ?? ""); refusals += 1) { await wait(100); delivered = await deliver(); }
             await wait(150);
-            check(`with bracketed paste on, the block arrives as one bracketed paste (${delivered ?? "ok"})`, () =>
+            check(`with bracketed paste on, the block arrives as one bracketed paste (${delivered ?? "ok"}; refused ${refusals} times before)`, () =>
               delivered === null && written.join("") === `\u001b[200~${block.replaceAll("\n", "\r")}\u001b[201~`);
             await output(lastWriteId, "\u001b[?2004l");
             await wait(100);
@@ -3817,10 +3992,13 @@ import { adoptOutput, pushOutput, pushedBytes, emitExit } from "./tauriMocks";
             () => `${JSON.stringify(written.slice(from))} | ${box.querySelector('[data-testid="agent-composer-note"]')?.textContent}`);
 
           await output(claudeId, "\u001b[?2004h");
-          await wait(100);
           from = written.length;
-          key({ key: "Enter", metaKey: true });
-          await waitFor(() => written.slice(from).includes("\r"), 2000, 10);
+          // A busy machine reads the mode later than any fixed wait. Until then the box refuses the
+          // block and keeps it, and once it is sent the box is empty, so asking again sends nothing twice.
+          for (const until = Date.now() + 10_000; !written.slice(from).includes("\r") && Date.now() < until;) {
+            key({ key: "Enter", metaKey: true });
+            await waitFor(() => written.slice(from).includes("\r"), 250, 10);
+          }
           await wait(100);
           const block = written.slice(from);
           check("with bracketed paste on, the block goes as one paste, then Return", () => {
@@ -3863,6 +4041,15 @@ import { adoptOutput, pushOutput, pushedBytes, emitExit } from "./tauriMocks";
         const kinds = ["scroll", "resize", "focusin", "focusout", "blur"];
         for (const kind of kinds) window.addEventListener(kind, note, { capture: true, passive: true });
         return () => { for (const kind of kinds) window.removeEventListener(kind, note, { capture: true }); return seen; };
+      }
+      /** Waits until `el` has kept its place for 30 frames, up to 5 s. */
+      async function atRest(el) {
+        for (let last = "", same = 0, end = performance.now() + 5000; same < 30 && performance.now() < end;) {
+          await new Promise(requestAnimationFrame);
+          const at = JSON.stringify(el.getBoundingClientRect());
+          same = at === last ? same + 1 : 0;
+          last = at;
+        }
       }
       async function waitFor(predicate, timeoutMs = 2000, stepMs = 40) {
         const deadline = Date.now() + timeoutMs;
@@ -4078,7 +4265,10 @@ import { adoptOutput, pushOutput, pushedBytes, emitExit } from "./tauriMocks";
           await waitFor(() => visible('[role="tabpanel"]').length === 1);
 
           pushOutput(ptyB, "\r\nhidden-sibling-line\r\n\u001b]7501;status;blocked;Approve migration\u0007");
-          const hiddenAlertEl = await waitFor(() => visible('[data-testid="terminal-hidden-split-alert"]')[0]);
+          // The alert is up for the unread output first; the engine reads the status out of that output a little later.
+          await waitFor(() => ["hidden-split", "zoomed-hidden"].every((kind) =>
+            (visible(`[data-testid="terminal-${kind}-alert"]`)[0]?.textContent ?? "").includes("Needs input")));
+          const hiddenAlertEl = visible('[data-testid="terminal-hidden-split-alert"]')[0];
 
           check("C1: zoomed pane shows hidden unread badge and Needs input banners for off-screen sibling", () => {
             const panes = visible('[role="tabpanel"]');
@@ -4117,9 +4307,12 @@ import { adoptOutput, pushOutput, pushedBytes, emitExit } from "./tauriMocks";
           const besideTerminal = [...paneBox(tabA).querySelectorAll('[data-testid="terminal-split-pane-header"] button')].find((el) => el.getClientRects().length);
           if (!besideTerminal) throw new Error(`Missing header button on ${tabA}`);
           besideTerminal.focus();
+          // Chromium sends no focus events while its window is not in front, and on a CI machine another window can
+          // take that place. The event is then given here: without it the pane stays inactive and C4 selects nothing.
+          if (!document.hasFocus()) besideTerminal.dispatchEvent(new FocusEvent("focusin", { bubbles: true }));
           await waitFor(() => paneBox(tabA)?.getAttribute("data-split-active") === "true");
           await wait(120);
-          check("C3: focus moved to a control of the other pane activates the pane and stays on the control", () => document.activeElement === besideTerminal);
+          check("C3: focus moved to a control of the other pane activates the pane and stays on the control", () => document.activeElement === besideTerminal && paneBox(tabA)?.getAttribute("data-split-active") === "true", () => JSON.stringify({ active: document.activeElement?.id || document.activeElement?.className, pane: paneBox(tabA)?.getAttribute("data-split-active"), windowFocused: document.hasFocus() }));
           const outside = document.getElementById(`terminal-tab-${tabA}`);
           outside.focus();
           pushOutput(findSessionEntry(get(terminalSessions), tabA)?.sessionId, "\u001b]0;a new title\u0007");
@@ -4129,7 +4322,10 @@ import { adoptOutput, pushOutput, pushedBytes, emitExit } from "./tauriMocks";
           document.getElementById(`terminal-tab-${tabB}`).click();
           await waitFor(() => paneBox(tabB)?.getAttribute("data-split-active") === "true");
           await wait(120);
-          check("C4: selecting a pane from the tab strip still focuses its terminal", () => paneBox(tabB).contains(document.activeElement) && document.activeElement.classList.contains("xterm-helper-textarea"));
+          check("C4: selecting a pane from the tab strip still focuses its terminal", () => paneBox(tabB).contains(document.activeElement) && document.activeElement.classList.contains("xterm-helper-textarea"), () => {
+            const at = document.activeElement;
+            return JSON.stringify({ at: `${at?.tagName} ${at?.id} ${at?.className}`, pane: at?.closest("[data-pane-id]")?.getAttribute("data-pane-id"), wanted: tabB, active: paneBox(tabB)?.getAttribute("data-split-active"), textarea: Boolean(paneBox(tabB)?.querySelector("textarea.xterm-helper-textarea")), windowFocused: document.hasFocus() });
+          });
 
           // Broadcast: never into a pane that waits for an answer, and a paste in the form each pane takes.
           document.getElementById(`terminal-tab-${tabA}`).click();
@@ -4523,12 +4719,7 @@ import { adoptOutput, pushOutput, pushedBytes, emitExit } from "./tauriMocks";
           // Right-click tab context menu + keyboard focus + Escape dismissal
           // The strip may still bring the moved tab into view, some frames after the drop (dom/stripFollow.ts), and
           // the menu closes when it scrolls.
-          for (let last = "", same = 0, end = performance.now() + 5000; same < 30 && performance.now() < end;) {
-            await new Promise(requestAnimationFrame);
-            const at = JSON.stringify(groupedTabCard.getBoundingClientRect());
-            same = at === last ? same + 1 : 0;
-            last = at;
-          }
+          await atRest(groupedTabCard);
           const menuSpot = groupedTabCard.getBoundingClientRect(), menuEvents = sinceNow();
           groupedTabCard.dispatchEvent(new MouseEvent("contextmenu", { bubbles: true, cancelable: true, clientX: menuSpot.left + 12, clientY: menuSpot.bottom + 2 }));
           const ctxMenu = await waitFor(() => visible('[data-testid="terminal-tab-context-menu"]')[0]);
@@ -4604,8 +4795,10 @@ import { adoptOutput, pushOutput, pushedBytes, emitExit } from "./tauriMocks";
 
           // Pair badge & split pane header right-click menus
           const g4Pair1Badge = visible(`[data-testid="terminal-tab-group"][data-group-id="${group1Id}"] [data-testid="terminal-tab-group-badge"]`)[0];
-          const g4Pair1BadgeRect = g4Pair1Badge?.getBoundingClientRect();
-          if (!g4Pair1Badge || !g4Pair1BadgeRect) throw new Error("Missing Pair 1 badge for G4c");
+          if (!g4Pair1Badge) throw new Error("Missing Pair 1 badge for G4c");
+          // The split was just turned twice, and these menus too close when something scrolls or changes size.
+          await atRest(g4Pair1Badge);
+          const g4Pair1BadgeRect = g4Pair1Badge.getBoundingClientRect(), pairMenuEvents = sinceNow();
           g4Pair1Badge.dispatchEvent(
             new MouseEvent("contextmenu", {
               bubbles: true,
@@ -4621,8 +4814,9 @@ import { adoptOutput, pushOutput, pushedBytes, emitExit } from "./tauriMocks";
           await waitFor(() => visible('[data-testid="terminal-group-context-menu"]').length === 0);
 
           const splitPaneHeader = visible('[data-testid="terminal-split-pane-header"]')[0];
-          const splitHeaderRect = splitPaneHeader?.getBoundingClientRect();
-          if (!splitPaneHeader || !splitHeaderRect) throw new Error("Missing split pane header for G4c");
+          if (!splitPaneHeader) throw new Error("Missing split pane header for G4c");
+          await atRest(splitPaneHeader);
+          const splitHeaderRect = splitPaneHeader.getBoundingClientRect();
           splitPaneHeader.dispatchEvent(
             new MouseEvent("contextmenu", {
               bubbles: true,
@@ -4636,6 +4830,7 @@ import { adoptOutput, pushOutput, pushedBytes, emitExit } from "./tauriMocks";
           document.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", code: "Escape", bubbles: true, cancelable: true }));
           await waitFor(() => visible('[data-testid="terminal-tab-context-menu"]').length === 0);
 
+          const sincePairMenu = pairMenuEvents();
           check("G4c: right-clicking a pair badge opens group context menu and right-clicking a split pane header opens tab context menu", () => {
             return (
               Boolean(groupCtxMenu) &&
@@ -4647,7 +4842,7 @@ import { adoptOutput, pushOutput, pushedBytes, emitExit } from "./tauriMocks";
               headerTabCtxText.includes("Flip Split Orientation") &&
               headerTabCtxText.includes("Swap Split Panes")
             );
-          });
+          }, () => JSON.stringify({ pair: groupCtxMenu ? groupCtxText : null, header: headerTabCtxMenu ? headerTabCtxText : null, pageFocus: document.hasFocus(), events: sincePairMenu }));
 
           // Collapsing a 3rd File Explorer split pane into the docked File Explorer sidebar
           {
@@ -6275,17 +6470,19 @@ import { adoptOutput, pushOutput, pushedBytes, emitExit } from "./tauriMocks";
 
           // zsh's answer, for a prompt of two lines whose first is longer than the narrow pane.
           const grid = () => Number(pane().closest("[data-grid]")?.dataset.grid.split("x")[0] ?? pane().querySelector("[data-grid]").dataset.grid.split("x")[0]);
-          const info = `PROMPT ${"~/a/long/path".repeat(5)} END`, typed = "% echo TYPED";
-          const draw = `\x1b[0m\x1b[J${info}\r\n${typed}`;
           let was = grid();
           const wide = was, told = [];
+          // As long as the pane lets it be on one row, so that every narrower one breaks it: WebKitGTK's has 55 columns, Chrome's 190.
+          const info = `PROMPT ${"~/a/long/path".repeat(wide).slice(0, Math.max(0, wide - 13))} END`, typed = "% echo TYPED";
+          const draw = `\x1b[0m\x1b[J${info}\r\n${typed}`;
           shellAnswers = (session, cols) => {
             if (session !== id) return;
             told.push(cols);
             void output(id, `\r\r${"\x1b[A".repeat(Math.ceil(info.length / was))}${draw}`);
             was = cols;
           };
-          await output(id, `\x1b]133;A\x07${draw}`);
+          // From the start of the row, as a shell does: the fixture may have answered an earlier width there.
+          await output(id, `\r\x1b]133;A\x07${draw}`);
           await until(() => text().includes("TYPED"), 5000);
           const seen = [];
           for (const width of [Math.floor(app.clientWidth * 0.3), Math.floor(app.clientWidth * 0.5), null]) {
@@ -6435,9 +6632,10 @@ import { adoptOutput, pushOutput, pushedBytes, emitExit } from "./tauriMocks";
         const first = composer.length && composer.every((row) => row.pass) ? await timed("first", runFirstCommand) : [];
         const zoom = first.length && first.every((row) => row.pass) ? await timed("winzoom", runWinZoomHosted) : { results: [], errors: [], diagnostics: "" };
         const prompt = zoom.results.length && zoom.results.every((row) => row.pass) ? await timed("prompt", runPromptAndPage) : [];
-        const many = rustEngine && prompt.length && prompt.every((row) => row.pass) ? await timed("many", runManyTerminals) : [];
+        const reader = prompt.length && prompt.every((row) => row.pass) ? await timed("reader", runScreenReader) : [];
+        const many = rustEngine && reader.length && reader.every((row) => row.pass) ? await timed("many", runManyTerminals) : [];
         const loss = many.length && many.every((row) => row.pass) ? await timed("loss", runEngineLoss) : [];
-        const results = [...checks, ...stress, ...fit, ...sync.results, ...bypass, ...splitUx, ...warm, ...adopt, ...drain, ...composer, ...first, ...zoom.results, ...prompt, ...many, ...loss];
+        const results = [...checks, ...stress, ...fit, ...sync.results, ...bypass, ...splitUx, ...warm, ...adopt, ...drain, ...composer, ...first, ...zoom.results, ...prompt, ...reader, ...many, ...loss];
         const diagnostics = `fitDrag ${JSON.stringify(report.fitDrag ?? null)}; sync ${JSON.stringify(sync.numbers)}; skipped in this engine ${JSON.stringify(report.skipped)}; dock churn ${JSON.stringify(report.churn ?? null)}; calm wait ms ${report.calmWaitMs ?? null} (clock moved ${report.calmJumpMs ?? 0} ms); widen ${JSON.stringify(report.widen ?? null)}; section ms ${JSON.stringify(stageMs)}`;
         document.documentElement.dataset.gpResult = encodeURIComponent(JSON.stringify({ results, errors: [...report.errors, ...zoom.errors], diagnostics: `${diagnostics}${zoom.diagnostics ? `; winzoom ${zoom.diagnostics}` : ""}` }));
         await flushProgress();

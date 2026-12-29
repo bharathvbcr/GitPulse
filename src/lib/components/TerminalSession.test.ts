@@ -120,17 +120,21 @@ describe("TerminalSession PTY contracts", () => {
     expect(source.match(/new XTerm\(/g)?.length).toBe(1);
   });
 
-  it("switches xterm to the Unicode 11 width table where it builds the terminal, before anything is written", () => {
+  it("starts on Unicode 11 widths, with Mode 2027 on offer, where it builds the terminal, before anything is written", () => {
     const buildBody = source.slice(source.indexOf("function buildXterm"), source.indexOf("function ensureTerm"));
-    expect(source.match(/new Unicode11Addon\(\)/g)?.length).toBe(1);
-    expect(source.match(/unicode\.activeVersion = "11"/g)?.length).toBe(1);
-    const load = buildBody.indexOf("created.loadAddon(new Unicode11Addon());");
-    const activate = buildBody.indexOf('created.unicode.activeVersion = "11";');
-    expect(load).toBeGreaterThan(-1);
-    expect(activate).toBeGreaterThan(load);
-    // Nothing is written, resized or opened before the table is active.
+    expect(source.match(/installUnicodeGraphemesAndMode2027\(/g)?.length).toBe(1);
+    const install = buildBody.indexOf("installUnicodeGraphemesAndMode2027(");
+    expect(install).toBeGreaterThan(-1);
+    expect(buildBody).toContain("Unicode11Addon");
+    expect(buildBody).toContain("UnicodeGraphemesAddon");
+    // The Rust engine counts by Unicode 11, and a screen can be handed from one to the other.
+    expect(buildBody).toMatch(/UnicodeGraphemesAddon,\s+false,\s+\);/);
+    // Its font parser must not be able to keep a terminal from opening.
+    expect(source).not.toMatch(/^\s*import [^;]*"@xterm\/addon-ligatures"/m);
+    expect(source).toContain('await import("@xterm/addon-ligatures")');
+    // Nothing is written, resized or opened before the width table is active.
     const firstUse = buildBody.search(/created\.(write|input|open|resize)\(/);
-    expect(firstUse === -1 || firstUse > activate).toBe(true);
+    expect(firstUse === -1 || firstUse > install).toBe(true);
   });
 
   it("builds its xterm options from the shared owners, not literals", () => {
@@ -484,11 +488,22 @@ describe("TerminalSession prompt box", () => {
 });
 
 describe("TerminalSession accessibility", () => {
-  it("takes screen reader mode from the preference and applies it live", () => {
-    expect(source).toContain("screenReaderMode: get(interfaceStore).terminalScreenReader");
+  it("takes screen reader mode from the app-wide setting and OS detection, applies it live, and mounts the accessible command bar", () => {
+    expect(source).toContain("screenReaderMode: resolveScreenReaderActive(");
     // Someone enabling it has assistive technology running now; making them
     // restart every shell to be read is not an answer.
     expect(source).toContain("term.options.screenReaderMode = on");
+    expect(source).toContain("<AccessibleTerminalInput");
+  });
+
+  it("gives the command bar to plain shells only, and holds it while an agent inside the shell is asking", () => {
+    expect(source).toContain("{:else if screenReaderSetting && plainShell}");
+    expect(source).not.toContain("{:else if screenReaderSetting}");
+    const start = source.indexOf("export function submitAccessibleCommand(");
+    expect(source.slice(start, source.indexOf("const payload", start))).toContain(
+      "if (disposed || exited || !plainShell || commandHoldReason !== null) return false;",
+    );
+    expect(source).toContain("hold={commandHoldReason}");
   });
 });
 
@@ -596,7 +611,7 @@ describe("TerminalSession bypass prompt and status announcements", () => {
     // Present and empty while nothing is spawning or ended: the region exists
     // first, and the words arrive in it.
     expect(body).toMatch(/<span class="sr-only" role="status" aria-live="polite" data-terminal-announcer="">\s*<\/span>/);
-    expect(source).toContain("const statusAnnouncement = $derived(spawning ? startingLabel : !error && exited ? endedLabel : \"\");");
+    expect(source).toContain("const statusAnnouncement = $derived(spawning ? startingLabel : !error && exited ? endedLabel : error ? \"\" : startNoticeLabel);");
     const region = source.indexOf("data-terminal-announcer");
     expect(region).toBeGreaterThan(source.indexOf("<div class=\"h-full w-full flex flex-col min-h-0 min-w-0\">"));
     expect(region).toBeLessThan(source.indexOf("{#if spawning}"));

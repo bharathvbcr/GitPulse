@@ -269,6 +269,12 @@ and a macOS **Window wallpaper** picker (`WallpaperSettings.svelte`,
   contrast guard and material floor as imported theme files. The material floor
   is computed over the active palette (`materialModel.ts`), so high-contrast dark
   palettes like *Pure Black* enforce their own minimum veil (`0.55`).
+- **Hold title and status bar contrast (off by default).** The title, view and
+  status bars normally paint no fill of their own. Turned on, they get a backing
+  in the ground's colour and thin glass is thickened, each to its own 4.5:1 floor
+  measured over the palette and hue field in force (`measureTierFloors`). The
+  measurement is a model over a pure white and a pure black desktop, not a pixel
+  sample.
 - **My themes shelf.** Saves the current look or retains imported
   `waylode-theme/1` / `gitpulse-theme/1` files (bounded to 24 entries, re-validated on read, and
   preserved across **Reset appearance**).

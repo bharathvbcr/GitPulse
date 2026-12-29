@@ -23,12 +23,12 @@ env:
   # re-vendor moves this with it: `bun run check:vendor-schema` below fails the
   # job when the schema numbers disagree, and scripts/devmap-pin-contract.test.ts
   # fails when this is not the commit VENDOR.json records for the devmap crates.
-  DEVMAP_REV: 3401f3eef1b9b5c63724f0ea8587da694efef782
+  DEVMAP_REV: 0f40db7d9290ddb566f9099502103e0ebc7ca231
   # The Manvi commit the MANVI gate tests run against (see the manvi steps),
   # kept in lockstep with sidecar-pins.json. Its own scripts/module-pins.txt
   # pins the DevCouncil and gusset it builds with, and manvi/go.mod must have
   # no local `replace` directives so Rung 3 `go install` succeeds.
-  MANVI_REV: 3b258553b7418f476a5b101ba44fd6703ff4956c
+  MANVI_REV: 89b2c1fec908531ac768e836931e78ef9a2f42f8
 
 jobs:
   # One job per OS used to run everything in a row: the contract checks, the
@@ -354,8 +354,11 @@ jobs:
       # build with no Tauri in the graph (spec 004 T-25). The stand-ins that make
       # that possible (desktop_headless.rs, workbench/*_headless.rs) are compiled
       # only here, so without this step they drift from the real modules unnoticed.
+      # Linux and macOS here. Windows runs the programs' half in e2e-desktop.yml,
+      # which no branch rule requires: waylode-worktree, the other half, is in no
+      # release download and has never been compiled on Windows.
       - name: Headless Build Check
-        if: ${{ !cancelled() && runner.os == 'Linux' }}
+        if: ${{ !cancelled() && runner.os != 'Windows' }}
         run: bun run check:headless
 
       # check:headless only compiles. This runs the headless build's own tests
@@ -465,6 +468,54 @@ jobs:
         if: ${{ !cancelled() && runner.os == 'Linux' }}
         run: cargo clippy --manifest-path crates/waylode-cred-broker/Cargo.toml --locked --all-targets -- -D warnings
 
+  # The release downloads include command-line programs linked against musl, and
+  # nothing else here compiles for it: a libc type that differs from glibc's was
+  # first seen in a release build. This builds what release.yml's headless-cli
+  # job builds, for one of its two Linux targets (scripts/headless-build-contract.test.ts
+  # holds them together). It builds rather than checks: a function musl does not
+  # export type checks and fails only at the link. The dev profile links the same
+  # code in much less time and memory than the release's.
+  headless-musl:
+    name: Headless Programs Compile (musl)
+    runs-on: ubuntu-22.04
+    timeout-minutes: 45
+    steps:
+      - name: Checkout Repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+
+      - name: Install musl toolchain
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y musl-tools
+
+      - name: Setup Rust Toolchain
+        uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec # stable
+        with:
+          toolchain: '1.100.0'
+          targets: x86_64-unknown-linux-musl
+
+      - name: Key the Rust cache to this runner image
+        shell: bash
+        run: echo "RUST_CACHE_PREFIX=${ImageOS:-unknown}-${ImageVersion:-unknown}-gp3" >> "$GITHUB_ENV"
+
+      - name: Rust Cache
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        with:
+          workspaces: src-tauri
+          prefix-key: ${{ env.RUST_CACHE_PREFIX }}
+          cache-on-failure: true
+
+      - name: Build Headless Binaries
+        shell: bash
+        env:
+          CC_x86_64_unknown_linux_musl: musl-gcc
+          CARGO_PROFILE_DEV_DEBUG: '0'
+        run: |
+          cargo build --manifest-path src-tauri/Cargo.toml --locked --no-default-features --target x86_64-unknown-linux-musl \
+            --bin wl --bin wayloded --bin waylode-mcp --bin waylode-hook --bin waylode-ptyd --bin waylode-rustc
+
   # All three OSes run the Rust suite as serial `cargo nextest` shards
   # (`--partition hash:M/N`, `--profile ci` in src-tauri/.config/nextest.toml):
   # macOS timed out at 120 minutes unsharded (run 43351016929), Windows hit the
@@ -532,7 +583,7 @@ jobs:
           cache-on-failure: true
 
       - name: Install cargo-nextest
-        uses: taiki-e/install-action@cb21635faa06ceaf680d847699fdb2eecaf38b39 # v2
+        uses: taiki-e/install-action@f3a5dec8ce3745cc672898b7480dc5425573cb87 # v2
         with:
           tool: cargo-nextest@0.9.150
 
@@ -647,9 +698,18 @@ jobs:
       # One after the other, each with its own step and time stamps: built in
       # one go, rustc compiled the library and its test harness side by side and
       # runners were lost mid-build. See scripts/ci-linux-rust-build.sh.
+      - name: Build the dependencies and the library first
+        if: ${{ !cancelled() }}
+        shell: bash
+        run: bash scripts/ci-linux-rust-build.sh cargo test --manifest-path src-tauri/Cargo.toml --locked --test acl_contract --no-run
+
+      # One compile job, which also limits rustc to one code generation thread:
+      # this is the build with the highest peak.
       - name: Build the library's unit tests first
         if: ${{ !cancelled() }}
         shell: bash
+        env:
+          CARGO_BUILD_JOBS: "1"
         run: bash scripts/ci-linux-rust-build.sh cargo test --manifest-path src-tauri/Cargo.toml --locked --lib --no-run
 
       - name: Build the rest of the test suite
@@ -721,7 +781,7 @@ jobs:
           cache-on-failure: true
 
       - name: Install cargo-nextest
-        uses: taiki-e/install-action@cb21635faa06ceaf680d847699fdb2eecaf38b39 # v2
+        uses: taiki-e/install-action@f3a5dec8ce3745cc672898b7480dc5425573cb87 # v2
         with:
           tool: cargo-nextest@0.9.150
 
@@ -770,9 +830,18 @@ jobs:
       # One after the other, each with its own step and time stamps: built in
       # one go, rustc compiled the library and its test harness side by side and
       # runners were lost mid-build. See scripts/ci-linux-rust-build.sh.
+      - name: Build the dependencies and the library first
+        if: ${{ !cancelled() }}
+        shell: bash
+        run: bash scripts/ci-linux-rust-build.sh cargo test --manifest-path src-tauri/Cargo.toml --locked --test acl_contract --no-run
+
+      # One compile job, which also limits rustc to one code generation thread:
+      # this is the build with the highest peak.
       - name: Build the library's unit tests first
         if: ${{ !cancelled() }}
         shell: bash
+        env:
+          CARGO_BUILD_JOBS: "1"
         run: bash scripts/ci-linux-rust-build.sh cargo test --manifest-path src-tauri/Cargo.toml --locked --lib --no-run
 
       - name: Rust Doctests
@@ -884,7 +953,7 @@ jobs:
           cache-on-failure: true
 
       - name: Install cargo-nextest
-        uses: taiki-e/install-action@cb21635faa06ceaf680d847699fdb2eecaf38b39 # v2
+        uses: taiki-e/install-action@f3a5dec8ce3745cc672898b7480dc5425573cb87 # v2
         with:
           tool: cargo-nextest@0.9.150
 
@@ -1059,7 +1128,7 @@ jobs:
           cache-on-failure: true
 
       - name: Install cargo-nextest
-        uses: taiki-e/install-action@cb21635faa06ceaf680d847699fdb2eecaf38b39 # v2
+        uses: taiki-e/install-action@f3a5dec8ce3745cc672898b7480dc5425573cb87 # v2
         with:
           tool: cargo-nextest@0.9.150
 
@@ -1143,7 +1212,7 @@ jobs:
 
       # The same pin as the shards: an archive is read by the nextest that runs it.
       - name: Install cargo-nextest
-        uses: taiki-e/install-action@cb21635faa06ceaf680d847699fdb2eecaf38b39 # v2
+        uses: taiki-e/install-action@f3a5dec8ce3745cc672898b7480dc5425573cb87 # v2
         with:
           tool: cargo-nextest@0.9.150
 
@@ -1235,7 +1304,7 @@ jobs:
       # nextest release cannot change the partition hash or the report between
       # two pushes and move a test to a different shard.
       - name: Install cargo-nextest
-        uses: taiki-e/install-action@cb21635faa06ceaf680d847699fdb2eecaf38b39 # v2
+        uses: taiki-e/install-action@f3a5dec8ce3745cc672898b7480dc5425573cb87 # v2
         with:
           tool: cargo-nextest@0.9.150
 
@@ -1394,7 +1463,10 @@ jobs:
   rust-test-macos-extras:
     name: Rust Tests (macOS, doctests and one-off checks)
     runs-on: macos-latest
-    timeout-minutes: 120
+    # 76-106 min in the runs that passed. Run 52086346226 found no Rust cache and
+    # used up 120 while still compiling the library's unit tests, 54 min into a
+    # step that otherwise takes 16-38.
+    timeout-minutes: 180
     steps:
       - name: Checkout Repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
@@ -1424,7 +1496,7 @@ jobs:
           cache-on-failure: true
 
       - name: Install cargo-nextest
-        uses: taiki-e/install-action@cb21635faa06ceaf680d847699fdb2eecaf38b39 # v2
+        uses: taiki-e/install-action@f3a5dec8ce3745cc672898b7480dc5425573cb87 # v2
         with:
           tool: cargo-nextest@0.9.150
 
@@ -1659,6 +1731,11 @@ jobs:
           echo "Extra tauri build args for $PLATFORM: ${args:-(none)}"
           echo "args=$args" >> "$GITHUB_OUTPUT"
 
+      # As the release build: see build-installers.yml.
+      - name: Make Room in Memory for the Release Build (Linux)
+        if: runner.os == 'Linux'
+        run: bash scripts/ci-linux-rust-build.sh
+
       # No release inputs: tauri-action builds and bundles without uploading.
       - name: Build Tauri Bundles
         id: tauri
@@ -1687,8 +1764,8 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 20
     env:
-      DEVCOUNCIL_PIN: 3b58dd7ce790fedb8510fa581cba492727e749ad
-      GUSSET_PIN: 92c205609f02ab116a12844a074a8b424c121359
+      DEVCOUNCIL_PIN: 0f40db7d9290ddb566f9099502103e0ebc7ca231
+      GUSSET_PIN: 4bf426aeaa18a3f70908b87f7385835be553bd9a
     steps:
       - name: Checkout Repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
@@ -1828,7 +1905,9 @@ jobs:
         run: |
           set -euo pipefail
           python3 -m venv /tmp/reuse-venv
-          /tmp/reuse-venv/bin/pip install --quiet reuse==6.3.0
+          # Every package is pinned by sha256 and installed from a wheel, so no
+          # setup script runs. reuse.in says how to regenerate the list.
+          /tmp/reuse-venv/bin/pip install --quiet --require-hashes --only-binary :all: --requirement .github/requirements/reuse.txt
           /tmp/reuse-venv/bin/reuse lint
 
       - name: Reject proprietary Labs license annotations

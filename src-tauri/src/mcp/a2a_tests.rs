@@ -520,8 +520,14 @@ fn kickoff_agent_spawn_routes_to_desktop_owner_over_instance_socket() {
 
     assert_eq!(res["spawn_outcome"], "woken_immediately");
     let captured = seen.lock().unwrap();
-    assert_eq!(captured.len(), 1);
-    match &captured[0] {
+    // First whether it may start, then the start.
+    assert_eq!(captured.len(), 2);
+    assert!(matches!(
+        &captured[0],
+        Request::AgentDeliver { spawn: None, peer_id, .. }
+            if peer_id == "kickoff-check:terminal:"
+    ));
+    match &captured[1] {
         Request::AgentDeliver {
             spawn,
             provider,
@@ -537,6 +543,179 @@ fn kickoff_agent_spawn_routes_to_desktop_owner_over_instance_socket() {
 
     drop(owner);
     crate::browser::TEST_PROFILE.with(|slot| *slot.borrow_mut() = None);
+}
+
+/// Runs a kickoff of `task` with a caller's session against an app that answers
+/// with `answer`, and returns the result with the requests the app saw.
+#[cfg(unix)]
+fn kickoff_against_an_app(
+    repo: &str,
+    task: &str,
+    branch: &str,
+    answer: impl Fn(&crate::desktop::instance::Request) -> Result<serde_json::Value, String>
+        + Send
+        + Sync
+        + 'static,
+) -> (
+    Result<serde_json::Value, String>,
+    Vec<crate::desktop::instance::Request>,
+) {
+    use crate::desktop::instance::{claim, Claim};
+    let profile = tempfile::Builder::new()
+        .prefix("gpko")
+        .tempdir()
+        .expect("short socket tempdir");
+    crate::browser::TEST_PROFILE
+        .with(|slot| *slot.borrow_mut() = Some(profile.path().to_path_buf()));
+    let owner = match claim(profile.path(), Duration::from_secs(2)) {
+        Claim::Primary(owner) => owner,
+        _ => panic!("test must claim primary socket"),
+    };
+    let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    let sink = std::sync::Arc::clone(&seen);
+    owner.attach_agent_deliver(std::sync::Arc::new(move |req| {
+        sink.lock().unwrap().push(req.clone());
+        answer(req)
+    }));
+    let result = handle_tool_call(
+        "waylode_kickoff_agent",
+        &json!({
+            "repo_path": repo,
+            "from_agent": "claude:lead",
+            "to_agent": "agy:worker",
+            "task_id": task,
+            "provider": "agy",
+            "branch": branch,
+            "spawn": "managed",
+            "permission_mode": "preapproved",
+            "caller_session_id": "term-1-1",
+            "caller_token": "t".repeat(16),
+            "claimed_symbols": [task],
+        }),
+    );
+    drop(owner);
+    crate::browser::TEST_PROFILE.with(|slot| *slot.borrow_mut() = None);
+    let requests = seen.lock().unwrap().clone();
+    (result, requests)
+}
+
+#[cfg(unix)]
+#[test]
+fn a_kickoff_the_app_refuses_leaves_no_worktree_or_claim() {
+    use crate::procguard::LockedSpawn;
+    let (_dir, repo) = trusted_git_repo();
+    let why =
+        "kickoff_permission_denied: a session in 'inspect' may start agy in 'inspect' at most";
+    let (result, requests) = kickoff_against_an_app(&repo, "gp-held", "feat/held", move |_| {
+        Ok(json!({ "ok": true, "effective_mode": null, "refusal": why }))
+    });
+    let result = result.expect("a refusal is an answer");
+    assert_eq!(result["refused"], true, "{result}");
+    assert_eq!(result["code"], "kickoff_permission_denied", "{result}");
+    assert_eq!(result["reason"], why, "{result}");
+    assert_eq!(requests.len(), 1, "asked, and never told to start");
+
+    let mut worktrees = std::process::Command::new("git");
+    crate::test_support::pin_git(&mut worktrees);
+    let listed = worktrees
+        .args(["-C", &repo, "worktree", "list", "--porcelain"])
+        .output_locked()
+        .unwrap();
+    let listed = String::from_utf8_lossy(&listed.stdout).into_owned();
+    assert_eq!(listed.matches("worktree ").count(), 1, "{listed}");
+    let (files, symbols) = super::a2a::claims_held_by(&repo, "agy:worker").unwrap();
+    assert!(
+        files.is_empty() && symbols.is_empty(),
+        "{files:?} {symbols:?}"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn a_kickoff_starts_in_the_mode_the_app_decided_on_and_passes_its_warnings_on() {
+    use crate::desktop::instance::Request;
+    let (_dir, repo) = trusted_git_repo();
+    let (result, requests) = kickoff_against_an_app(&repo, "gp-lowered", "main", |request| {
+        let Request::AgentDeliver { spawn, .. } = request else {
+            return Err("not a delivery".into());
+        };
+        Ok(match spawn {
+            None => json!({ "ok": true, "effective_mode": "ask", "held": true }),
+            Some(_) => json!({
+                "ok": true,
+                "delivery_outcome": "spawn_requested",
+                "warnings": ["the person was told"],
+            }),
+        })
+    });
+    let result = result.expect("kickoff");
+    assert_eq!(result["spawn_outcome"], "spawn_requested", "{result}");
+    assert_eq!(
+        result["warnings"],
+        json!([
+            "The agent starts in 'ask', not in 'preapproved': that is the most it may have here.",
+            "the person was told"
+        ]),
+        "{result}"
+    );
+    assert_eq!(requests.len(), 2);
+    assert!(matches!(
+        &requests[1],
+        Request::AgentDeliver { peer_id, caller_session_id: Some(session), caller_token: Some(_), .. }
+            if peer_id == "kickoff:ask" && session == "term-1-1"
+    ));
+}
+
+/// An app that predates the check refuses to read a frame with the caller in it,
+/// and starts the same kickoff once it is sent without.
+#[cfg(unix)]
+#[test]
+fn an_older_app_still_starts_a_kickoff_and_only_a_refused_frame_is_sent_again() {
+    use crate::desktop::instance::Request;
+    let (_dir, repo) = trusted_git_repo();
+    let (result, requests) = kickoff_against_an_app(&repo, "gp-older", "main", |request| {
+        let Request::AgentDeliver {
+            caller_session_id, ..
+        } = request
+        else {
+            return Err("not a delivery".into());
+        };
+        if caller_session_id.is_some() {
+            return Err(
+                "malformed request: unknown field `caller_session_id`, expected one of `id`".into(),
+            );
+        }
+        Ok(json!({ "ok": true, "delivery_outcome": "spawn_requested" }))
+    });
+    let result = result.expect("an older app starts it as before");
+    assert_eq!(result["spawn_outcome"], "spawn_requested", "{result}");
+    assert!(
+        result["warnings"][0]
+            .as_str()
+            .is_some_and(|warning| warning.contains("older than these tools")),
+        "{result}"
+    );
+    assert_eq!(requests.len(), 3, "the check, the refused start, the start");
+    assert!(matches!(
+        &requests[2],
+        Request::AgentDeliver { peer_id, caller_session_id: None, caller_token: None, .. }
+            if peer_id == "kickoff:preapproved"
+    ));
+
+    // Any other refusal is the answer.
+    let (_dir, repo) = trusted_git_repo();
+    let (refused, requests) = kickoff_against_an_app(&repo, "gp-refusing", "main", |request| {
+        let Request::AgentDeliver { spawn, .. } = request else {
+            return Err("not a delivery".into());
+        };
+        match spawn {
+            None => Ok(json!({ "ok": true, "delivery_outcome": "queued_for_hook_boundary" })),
+            Some(_) => Err("kickoff_permission_denied: no".into()),
+        }
+    });
+    let refused = refused.unwrap_err();
+    assert!(refused.contains("kickoff_permission_denied"), "{refused}");
+    assert_eq!(requests.len(), 2);
 }
 
 #[test]
@@ -3626,6 +3805,7 @@ fn a_kickoff_with_no_desktop_owner_reports_this_builds_unreached_outcome() {
         "gp-a2a-unreached",
         "msg-unreached",
         None,
+        &super::a2a::DeliverCaller::default(),
     )
     .expect("an unreachable owner is an outcome, not an error");
     // Literals per build, not `unreached_spawn_outcome(cfg!(..))`: that compares

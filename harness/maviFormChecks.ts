@@ -33,6 +33,7 @@ export async function maviFormChecks(page: {
   const { mount, check, settle } = page;
   const starts: Record<string, unknown>[] = [];
   const sends: unknown[] = [];
+  let savedHosts: { id: string; label: string; alias: string; container: boolean }[] = [];
   let finishWorktree: (() => void) | null = null;
   mockIPC((cmd, payload) => {
     const args = (payload ?? {}) as Record<string, unknown>;
@@ -44,6 +45,15 @@ export async function maviFormChecks(page: {
         starts.push(args.request as Record<string, unknown>);
         return summary(MAIN_SESSION, "idle");
       case "cmd_mavi_send": sends.push(args); return 1;
+      case "cmd_mavi_ssh_probe": return { kind: "ok", message: "Ready.", root: "/home/me/app", millis: 1 };
+      case "cmd_runner_list": return savedHosts;
+      case "cmd_runner_add": return { id: `r-${args.alias}`, label: String(args.alias), alias: args.alias, container: false };
+      case "cmd_runner_probe": throw new Error("the host refused the sign-in");
+      case "cmd_runner_approval_list": return {
+        approvals: savedHosts.map((r) => ({ id: `a-${r.id}`, runner_id: r.id, use_mac_signin: true })),
+        ended: [], refused: 0, truncated: false, mac_signin_token_saved: true,
+        signin_accounts: [{ name: "work", saved: true }],
+      };
       case "cmd_mavi_ssh_hosts": case "cmd_list_branches": case "cmd_get_status": case "cmd_mavi_list": return [];
       case "cmd_list_tags": return { tags: [], truncated: false };
       case "cmd_stash_list": return { entries: [], truncated: false };
@@ -251,6 +261,69 @@ export async function maviFormChecks(page: {
   await sendIt();
   for (let i = 0; i < 50 && alpha.length === 0; i++) await settle();
   check("and the first repository's draft still does", () => alpha.length === 1, () => JSON.stringify(alpha));
+  await unmount(form);
+
+  // A saved host's sign-in account does not follow the form to another host.
+  savedHosts = [{ id: "r-gpu", label: "GPU", alias: "gpu", container: false }];
+  composerDraftStore.clear();
+  composerDraftStore.set(keyA, draft({ message: "profile it", where: "ssh", host: "gpu", dir: "~/app" }));
+  form = await open();
+  const part = <T extends HTMLElement>(id: string) => stage.querySelector<T>(`[data-testid="${id}"]`);
+  for (let i = 0; i < 50 && !part("mavi-ssh-signin-account"); i++) await settle();
+  const change = async (field: HTMLInputElement | HTMLSelectElement, value: string) => {
+    field.value = value;
+    field.dispatchEvent(new Event(field instanceof HTMLSelectElement ? "change" : "input", { bubbles: true }));
+    await settle();
+  };
+  const hostBox = () => stage.querySelector<HTMLInputElement>('input[list="mavi-ssh-hosts"]')!;
+  const checked = async () => {
+    [...stage.querySelectorAll("button")].find((b) => b.textContent?.includes("Check connection"))!.click();
+    await settle();
+  };
+  const account = () => part<HTMLSelectElement>("mavi-ssh-signin-account");
+  check("a saved host offers its account", () => account() !== null);
+  await change(account()!, "work");
+  await change(hostBox(), "devbox");
+  check("a host that is not saved offers no account", () => !account());
+  await checked();
+  await submit();
+  check("and a start there names neither the runner nor its account", () =>
+    starts[0]?.host === "devbox" && !("signinAccount" in starts[0]) && !("runnerId" in starts[0]), () => JSON.stringify(starts));
+  await unmount(form);
+  composerDraftStore.clear();
+  composerDraftStore.set(keyA, draft({ message: "profile it", where: "ssh", host: "gpu", dir: "~/app" }));
+  form = await open();
+  for (let i = 0; i < 50 && !account(); i++) await settle();
+  await change(account()!, "work");
+  await change(hostBox(), "devbox");
+  await change(hostBox(), "gpu");
+  check("back on the saved host the account is picked again", () => account()?.value === "", () => account()?.value);
+  await change(account()!, "work");
+  await checked();
+  await submit();
+  check("an account that is on screen is sent", () => starts[0]?.signinAccount === "work" && starts[0]?.runnerId === "r-gpu", () => JSON.stringify(starts));
+  await unmount(form);
+
+  composerDraftStore.clear();
+  composerDraftStore.set(keyA, draft({ message: "profile it", where: "ssh", host: "gpu", dir: "~/app" }));
+  form = await open();
+  for (let i = 0; i < 50 && !account(); i++) await settle();
+  check("a saved host is not offered to be saved", () => !part("mavi-ssh-save-host"));
+  await change(hostBox(), "devbox");
+  // Nor is saving it asked for before the person wants it.
+  check("saving a host is one button until it is asked for", () =>
+    Boolean(part("mavi-ssh-save-host")) && !part("mavi-ssh-hostkey-recovery"));
+  part("mavi-ssh-save-host")!.click();
+  await settle();
+  check("and then takes the host's key", () => Boolean(part("mavi-ssh-hostkey-recovery")));
+  await change(hostBox(), "other");
+  check("another host is asked about again", () => !part("mavi-ssh-hostkey-recovery"));
+  part("mavi-ssh-save-host")!.click();
+  await settle();
+  [...part("mavi-ssh-hostkey-recovery")!.querySelectorAll("button")].find((b) => b.textContent?.includes("Save host"))!.click();
+  for (let i = 0; i < 50 && !stage.textContent!.includes("the host refused the sign-in"); i++) await settle();
+  check("a host saved before its check failed is not offered to be saved again", () =>
+    stage.textContent!.includes("the host refused the sign-in") && !part("mavi-ssh-hostkey-recovery") && !part("mavi-ssh-save-host"));
   await unmount(form);
 
   composerDraftStore.clear();

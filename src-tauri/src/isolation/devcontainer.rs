@@ -665,7 +665,25 @@ fn classify_mount_source(
             "mount exposes .git administrative directory",
         ));
     }
-    for rel in default_protected_home_rel_paths() {
+    // Waylode's own state, wherever the environment puts it: a mount can be written, and the
+    // records in there say what a campaign may land.
+    let state = crate::path_layout::state_dir()
+        .map(|dir| normalize_mount_path(&dir.to_string_lossy().to_ascii_lowercase()));
+    if state.is_some_and(|state| {
+        lower
+            .strip_prefix(&state)
+            .is_some_and(|rest| rest.is_empty() || rest.starts_with('/'))
+    }) {
+        return Some((
+            FindingSeverity::Block,
+            "mount exposes Waylode's own state directory",
+        ));
+    }
+    // The usual place on Linux too, for a mount that names it from the home folder.
+    for rel in default_protected_home_rel_paths()
+        .iter()
+        .chain(&[".local/state/waylode"])
+    {
         let rel_l = rel.to_ascii_lowercase();
         if lower.contains(&format!("/{rel_l}"))
             || lower.contains(&format!("~/{rel_l}"))
@@ -1661,6 +1679,36 @@ mod tests {
             "${localworkspacefolder}/src"
         );
         assert_eq!(normalize_mount_path("cargo-cache"), "cargo-cache");
+    }
+
+    #[test]
+    fn a_mount_of_waylodes_own_state_is_blocked_wherever_it_is() {
+        let serial = crate::test_support::env::env_serial();
+        let state = std::path::PathBuf::from(if cfg!(windows) {
+            "D:\\Work\\Own-State"
+        } else {
+            "/work/Own-State"
+        });
+        let _env = crate::test_support::env::bind_env(&serial)
+            .set(crate::path_layout::WAYLODE_STATE_DIR_ENV, &state);
+        for source in [
+            state.to_string_lossy().into_owned(),
+            state.join("campaigns").to_string_lossy().into_owned(),
+            "${localEnv:HOME}/.local/state/waylode".to_owned(),
+            "~/.local/state/waylode/restacks".to_owned(),
+        ] {
+            let found = classify_mount_source(&source, Some("bind"), false);
+            assert!(
+                matches!(found, Some((FindingSeverity::Block, _))),
+                "{source}: {found:?}"
+            );
+        }
+        let beside = format!("{}-other", state.to_string_lossy());
+        let found = classify_mount_source(&beside, Some("bind"), false);
+        assert!(
+            !matches!(found, Some((FindingSeverity::Block, _))),
+            "{found:?}"
+        );
     }
 
     #[test]

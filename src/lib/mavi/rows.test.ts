@@ -4,7 +4,7 @@
 /** A row is handed back as the same object until something it was made from changes. */
 import { describe, expect, it } from "vitest";
 import { applyLine, emptyThread } from "./reduce";
-import { toolInputText, toRows, type Row } from "./rows";
+import { parseMcpToolName, toolInputText, toRows, type Row } from "./rows";
 import type { ThreadState } from "./types";
 
 const apply = (state: ThreadState, value: unknown) => applyLine(state, JSON.stringify(value));
@@ -161,5 +161,21 @@ describe("toolInputText", () => {
     const cut = toolInputText({ input: { content: "x".repeat(5000) }, partialInput: "", result: "" });
     expect(cut).toHaveLength(3002);
     expect(cut.endsWith("\n…")).toBe(true);
+  });
+});
+
+describe("MCP tool summaries", () => {
+  it("preserves server:tool provenance for mcp__<server>__<tool> calls", () => {
+    expect(parseMcpToolName("mcp__github__list_issues")).toEqual({
+      server: "github",
+      tool: "list_issues",
+    });
+    expect(parseMcpToolName("Read")).toBeNull();
+
+    const state = emptyThread();
+    apply(state, call("m1", "mcp__github__list_issues", { repo: "GitPulse" }));
+    apply(state, result("m1"));
+    const rows = toRows(state.items, "/repo");
+    expect(tools(rows, 0)).toMatchObject({ summary: "Used github:list_issues" });
   });
 });

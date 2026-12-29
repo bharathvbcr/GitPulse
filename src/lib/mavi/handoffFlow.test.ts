@@ -142,7 +142,7 @@ beforeEach(() => {
 });
 
 describe("continueInTerminal", () => {
-  it("marks the thread moved, ends the Mavi agent, then starts the tab resuming the conversation", async () => {
+  it("marks the thread moved, ends the Manvi agent, then starts the tab resuming the conversation", async () => {
     fake.phases.set("k", "idle");
     expect(await continueInTerminal("k")).toEqual({ ok: true });
     expect(fake.log).toEqual(["open /r", "moved k true", "stop k", `launch claude /r resume ${UUID}`, "dock true"]);
@@ -168,7 +168,7 @@ describe("continueInTerminal", () => {
     expect(await continueInTerminal("gone")).toEqual({ ok: false, reason: "That thread is gone." });
   });
 
-  it("with the conversation already in a tab, ends the Mavi side and shows the tab instead of running both", async () => {
+  it("with the conversation already in a tab, ends the Manvi side and shows the tab instead of running both", async () => {
     fake.phases.set("k", "idle");
     fake.hosted.set("pty-1", { sessionId: UUID, repoPath: "/r", startDir: null, mode: null });
     tabs.set([{ key: "tab-1", repoPath: "/r", label: "Claude", launcher: "claude", status: "running", sessionId: "pty-1" }]);
@@ -225,7 +225,7 @@ describe("continueInMavi", () => {
     tabs.set([claudeTab()]);
   });
 
-  it("checks, asks, ends the tab, and only then starts the Mavi agent", async () => {
+  it("checks, asks, ends the tab, and only then starts the Manvi agent", async () => {
     const confirm = vi.fn(async () => true);
     expect(await continueInMavi("tab-1", confirm)).toEqual({ ok: true, key: "new-key" });
     expect(confirm).toHaveBeenCalledWith(expect.objectContaining({ root: "/r", mode: "ask", conversationId: UUID, title: "Port the CLI" }));

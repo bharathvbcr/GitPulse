@@ -28,7 +28,7 @@ import { identityKey, isCaseInsensitiveFs } from "../repos/paths";
 import { formatError } from "../ui/formatError";
 import type { Guarded } from "../stores/harnessStore";
 import { recordEditorDrafts } from "./editorDraftRegistry";
-import { getFolderFileBlob, isExplorerBrowseFolder } from "./explorerFolder";
+import { getFolderFileBlob, isExplorerBrowseFolder, isWritableBrowseFolder } from "./explorerFolder";
 import { readFileWriteError, saveBase, UnbasedDraft } from "./fileWrite";
 import { editorFileSaveQueue, fileSaveKey } from "./serialSave";
 import type { ChangeKind, RepoChange } from "../repos/events";
@@ -72,8 +72,14 @@ export interface OpenDocument {
   readonly draft: DocumentDraft | null;
   /** Set by a refused save; belongs to the draft it refused and goes with it. */
   readonly refusal: DocumentConflict | null;
-  /** True when loaded from a read-only non-git browse folder; edits and saves are refused. */
+  /** True when loaded from a non-git browse folder nobody allowed editing in; edits and saves are refused. */
   readonly readOnly: boolean;
+  /**
+   * True when it is a file of a plain folder. It stays so after the Explorer
+   * has left the folder, so a draft kept from there is never sent down the
+   * repository's save path.
+   */
+  readonly folder: boolean;
 }
 
 export type DocumentLoad =
@@ -85,7 +91,7 @@ export type DocumentLoad =
 export interface LoadDocumentOptions {
   force?: boolean;
   remount?: boolean;
-  /** Explicitly route reads through `cmd_get_folder_file_blob` in read-only browse mode. */
+  /** Explicitly route reads through `cmd_get_folder_file_blob`. */
   folderMode?: boolean;
   /** Request an optional digest from `cmd_get_folder_file_blob` when in folder mode. */
   withDigest?: boolean;
@@ -172,7 +178,8 @@ function emptyDocument(repo: string, path: string): OpenDocument {
     error: null,
     draft: null,
     refusal: null,
-    readOnly: isExplorerBrowseFolder(repo),
+    readOnly: isExplorerBrowseFolder(repo) && !isWritableBrowseFolder(repo),
+    folder: isExplorerBrowseFolder(repo),
   };
 }
 
@@ -182,7 +189,7 @@ export function isDocumentReadOnly(
   path?: string | null,
 ): boolean {
   if (!repo) return false;
-  if (isExplorerBrowseFolder(repo)) return true;
+  if (isExplorerBrowseFolder(repo) && !isWritableBrowseFolder(repo)) return true;
   if (path) return getDocument(repo, path)?.readOnly ?? false;
   return false;
 }
@@ -270,9 +277,10 @@ export function loadDocument(
   const target = normalizeDocumentPath(path);
   const key = documentKey(repo, target);
   const useFolderMode = options.folderMode ?? isExplorerBrowseFolder(repo);
+  const readOnly = useFolderMode && !isWritableBrowseFolder(repo);
   if (!options.force) {
     const doc = documents.get(key);
-    if (doc?.blob && !doc.loading && !doc.error && doc.readOnly === useFolderMode) {
+    if (doc?.blob && !doc.loading && !doc.error && doc.folder === useFolderMode && doc.readOnly === readOnly) {
       return Promise.resolve({ status: "loaded", blob: doc.blob });
     }
     const pending = inflight.get(key);
@@ -285,13 +293,16 @@ export function loadDocument(
     loading: true,
     // With a draft the last failure stays said until a read succeeds.
     error: doc.draft ? doc.error : null,
-    readOnly: useFolderMode,
+    // Text read without a digest has no base to save against: it stays
+    // read-only until the read that brings one lands.
+    readOnly: readOnly || (useFolderMode && doc.readOnly),
+    folder: useFolderMode,
     blob: options.remount ? null : doc.blob,
   }));
   const answer = async (): Promise<DocumentLoad> => {
     try {
       const blob = useFolderMode
-        ? await getFolderFileBlob(repo, target, options.withDigest)
+        ? await getFolderFileBlob(repo, target, options.withDigest ?? (readOnly ? undefined : true))
         : await invoke<FileBlob>("cmd_get_file_blob", {
             repoPath: repo,
             filePath: target,
@@ -303,7 +314,7 @@ export function loadDocument(
         blob,
         loading: false,
         error: null,
-        readOnly: useFolderMode,
+        readOnly,
         // Kept only while the file was away: text undone to the original is no draft.
         ...(doc.draft && doc.draft.content === doc.draft.sourceContent ? { draft: null, refusal: null } : {}),
       }));
@@ -318,7 +329,7 @@ export function loadDocument(
         blob: doc.draft ? doc.blob : null,
         loading: false,
         error,
-        readOnly: useFolderMode,
+        readOnly,
       }));
       return { status: "failed", error };
     }
@@ -496,20 +507,32 @@ export async function saveDocument(
   if (options.folderMode || isDocumentReadOnly(repo, target)) {
     throw new Error("Cannot save files in read-only folder browse mode");
   }
+  const inFolder = getDocument(repo, target)?.folder ?? isExplorerBrowseFolder(repo);
   try {
     await editorFileSaveQueue.run(fileSaveKey(repo, target), async () => {
       options.beforeWrite?.();
       const doc = documents.get(documentKey(repo, target));
       const judged = saveBase(doc?.draft ?? undefined, doc?.blob?.disk_base ?? null, options.overrideBase);
       if (judged === "unbased") throw new UnbasedDraft(target);
-      const saved = await invoke<Guarded<SavedFile>>("cmd_write_file_content", {
-        repoPath: repo,
-        filePath: target,
-        content,
-        expectedBase: judged.base,
-        // Sent only for Overwrite, so an ordinary save's payload is unchanged.
-        ...(options.overwrite ? { overwrite: true } : {}),
-      });
+      // One or the other, never one after the other: a refusal by either is final.
+      const saved = inFolder
+        ? {
+            output: await invoke<SavedFile>("cmd_write_folder_file", {
+              folderPath: repo,
+              filePath: target,
+              content,
+              expectedBase: judged.base,
+              // Sent only for Overwrite, so an ordinary save's payload is unchanged.
+              ...(options.overwrite ? { overwrite: true } : {}),
+            }),
+          }
+        : await invoke<Guarded<SavedFile>>("cmd_write_file_content", {
+            repoPath: repo,
+            filePath: target,
+            content,
+            expectedBase: judged.base,
+            ...(options.overwrite ? { overwrite: true } : {}),
+          });
       completeSave(repo, target, content, saved.output.disk_base);
       await options.afterSave?.();
     });
@@ -553,6 +576,7 @@ export async function saveDraftAsNewFile(repo: string, path: string, as: string)
     throw new Error(`Use a path inside this checkout, not ${as}. Nothing was written.`);
   }
   if (isDocumentReadOnly(repo, target)) throw new Error("Cannot save files in read-only folder browse mode");
+  if (doc.folder) throw new Error("New files can't be made in a folder outside Git. Copy the text instead.");
   // The editor hands back LF, in the draft and its baseline alike; the kept
   // blob says what the file had. A mixed one is written as it stands, as
   // Overwrite writes it.

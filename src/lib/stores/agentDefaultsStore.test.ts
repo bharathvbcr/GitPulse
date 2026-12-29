@@ -21,6 +21,7 @@ const {
   agentDefaults,
   loadAgentDefaults,
   saveAgentDefaults,
+  saveAgyModelDefault,
   resetAgentDefaultsForTests,
   DEFAULT_AGENT_DEFAULTS_VIEW,
 } = await import("./agentDefaultsStore");
@@ -152,16 +153,39 @@ describe("saveAgentDefaults", () => {
       modes: [...PERMISSION_MODES],
       launchers: [...PERMISSION_LAUNCHERS],
     });
+    await loadAgentDefaults();
     const view = await saveAgentDefaults({ permission: { claude: BYPASS_MODE } });
     expect(view.defaults.permission.claude).toBe("edit");
     expect(agentDefaults().defaults.permission.claude).toBe("edit");
   });
 
   it("propagates a refusal rather than reporting a save that did not happen", async () => {
+    invoke.mockResolvedValueOnce({ defaults: { permission: {} } });
+    await loadAgentDefaults();
     invoke.mockRejectedValue(new Error("Too many agent permission defaults"));
     await expect(saveAgentDefaults({ permission: {} })).rejects.toThrow(
       "Too many agent permission defaults",
     );
+  });
+
+  it("saves nothing while the saved settings have not been read", async () => {
+    await expect(saveAgentDefaults({ permission: {} })).rejects.toThrow(/nothing was saved/);
+    invoke.mockRejectedValue(new Error("unreadable"));
+    await loadAgentDefaults();
+    await expect(saveAgentDefaults({ permission: {} })).rejects.toThrow(/nothing was saved/);
+    await expect(saveAgyModelDefault("gemini")).rejects.toThrow(/nothing was saved/);
+    expect(invoke.mock.calls.map(([command]) => command)).not.toContain("cmd_agent_defaults_save");
+  });
+
+  it("reads before it saves Antigravity's model, and says what it read", async () => {
+    const saved = { permission: { claude: "edit" }, command_deny_rules: ["git push"] };
+    invoke.mockResolvedValue({ defaults: saved, model_fields: { agy: ["model"] } });
+    await saveAgyModelDefault("gemini");
+    expect(invoke.mock.calls.map(([command]) => command)).toEqual(["cmd_agent_defaults", "cmd_agent_defaults_save"]);
+    const sent = invoke.mock.calls[1][1];
+    expect(sent.defaults).toMatchObject({ ...saved, models: { agy: { model: "gemini" } } });
+    expect(sent.base).toMatchObject(saved);
+    expect(sent.base.models?.agy).toBeUndefined();
   });
 
   it("updates in-memory only outside Tauri", async () => {

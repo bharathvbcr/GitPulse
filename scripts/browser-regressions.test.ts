@@ -3,11 +3,12 @@
 
 import { describe, expect, it } from "vitest";
 import { spawn } from "node:child_process";
+import { EventEmitter } from "node:events";
 import { existsSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
-import { BROWSER_HARNESSES, DEFAULT_DEADLINE_SECONDS, HARNESS_DEADLINE_SECONDS, chromeBinary, engineDisplayName, harnessDeadlineSeconds, harnessQuery, nativeRunnerBinary, nativeRunnerEnv, pageOf, readBrowserVerdict, resolveEngine, verdictRowFloor, waitForProcessClose } from "./browser-regressions.mjs";
+import { BROWSER_HARNESSES, DEFAULT_DEADLINE_SECONDS, HARNESS_DEADLINE_SECONDS, chromeBinary, engineDisplayName, harnessDeadlineSeconds, harnessQuery, nativeRunnerBinary, nativeRunnerEnv, pageOf, readBrowserVerdict, requestLog, resolveEngine, verdictRowFloor, waitForProcessClose } from "./browser-regressions.mjs";
 import { wallClockBudget } from "../src/lib/testing/wallClock";
 
 describe("browser regression gate", () => {
@@ -75,6 +76,7 @@ describe("browser regression gate", () => {
   });
   it("gives a long page its own deadline and keeps the minute for every other page", () => {
     expect(harnessDeadlineSeconds("tasks")).toBe(480);
+    expect(harnessDeadlineSeconds("terminal")).toBe(580);
     expect(harnessDeadlineSeconds("terminal-rust")).toBe(harnessDeadlineSeconds("terminal"));
     expect(harnessDeadlineSeconds("health")).toBe(120);
     for (const harness of BROWSER_HARNESSES.filter(name => !(name in HARNESS_DEADLINE_SECONDS))) expect(harnessDeadlineSeconds(harness)).toBe(DEFAULT_DEADLINE_SECONDS);
@@ -148,6 +150,21 @@ describe("browser regression gate", () => {
 });
 
 describe("failure reporting a CI reader can see", () => {
+  it("says which requests a stopped page still waits for", () => {
+    const log = requestLog(() => "1.5");
+    const reply = (writableFinished: boolean) => Object.assign(new EventEmitter(), { writableFinished });
+    const [answered, waiting, dropped] = [reply(true), reply(false), reply(false)];
+    log.seen({ url: "/a.js" }, answered);
+    log.seen({ url: "/b.js" }, waiting);
+    log.seen({ url: "/c.js" }, dropped);
+    answered.emit("close");
+    dropped.emit("close");
+    expect(log.summary()).toBe("3 HTTP requests; last: /c.js at 1.5s; not answered: /b.js; 1 cut off");
+    waiting.writableFinished = true;
+    waiting.emit("close");
+    expect(log.summary()).toBe("3 HTTP requests; last: /c.js at 1.5s; all answered; 1 cut off");
+  });
+
   it("names the failing checks, crashes and unexpected commands", async () => {
     const { failedCheckNames } = await import("./browser-regressions.mjs");
     const rows = Array.from({ length: 24 }, (_, i) => ({ name: `check ${i}`, pass: i !== 3 }));

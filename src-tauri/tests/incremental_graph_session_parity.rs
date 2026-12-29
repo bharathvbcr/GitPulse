@@ -546,6 +546,8 @@ fn cmd_get_commit_graph_multi_tip_incremental_and_coarsened_ref_only_unchanged()
                 Some(false),
                 None,
                 None,
+                None,
+                None,
             ))
             .expect("initial load"),
         );
@@ -599,6 +601,8 @@ fn cmd_get_commit_graph_multi_tip_incremental_and_coarsened_ref_only_unchanged()
                 Some(false),
                 None,
                 None,
+                None,
+                None,
             ))
             .expect("incremental multi-tip load"),
         );
@@ -621,6 +625,8 @@ fn cmd_get_commit_graph_multi_tip_incremental_and_coarsened_ref_only_unchanged()
                 None,
                 None,
                 Some(false),
+                None,
+                None,
                 None,
                 None,
             ))
@@ -675,6 +681,8 @@ fn cmd_get_commit_graph_multi_tip_incremental_and_coarsened_ref_only_unchanged()
                 Some(false),
                 None,
                 None,
+                None,
+                None,
             ))
             .expect("initial coarsened load"),
         );
@@ -707,6 +715,8 @@ fn cmd_get_commit_graph_multi_tip_incremental_and_coarsened_ref_only_unchanged()
                 None,
                 None,
                 Some(false),
+                None,
+                None,
                 None,
                 None,
             ))
@@ -745,6 +755,8 @@ fn cmd_get_commit_graph_multi_tip_incremental_and_coarsened_ref_only_unchanged()
                 None,
                 None,
                 Some(false),
+                None,
+                None,
                 None,
                 None,
             ))

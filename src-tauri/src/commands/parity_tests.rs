@@ -1025,6 +1025,278 @@ fn a_pull_request_action_goes_only_to_the_repository_shown() {
     );
 }
 
+/// A pull request opens from the branch it names, not the one checked out, and
+/// it can be refused before that branch is pushed.
+#[cfg(unix)]
+#[test]
+fn a_new_pull_request_is_judged_by_its_own_branch_before_any_push() {
+    for reply in [ALLOW, DENY] {
+        let fx = Fixture::new(reply);
+        let bin = tempfile::TempDir::new().unwrap();
+        let log = bin.path().join("gh.log");
+        crate::test_support::write_path_stub(
+            bin.path(),
+            "gh",
+            &format!(
+                "#!/bin/sh\n\
+                 case \"$1\" in --version) echo 'gh version 2.102.0'; exit 0;; esac\n\
+                 echo \"$*\" >> {}\n",
+                crate::test_support::sh_quote(&log)
+            ),
+            "",
+        );
+        let _env = crate::test_support::env::bind_env(&fx._serial)
+            .set("PATH", crate::test_support::prepend_path_dir(bin.path()));
+        let github = "https://github.com/acme/app.git";
+        git(fx.path(), &["remote", "set-url", "origin", github]);
+        for (branch, name) in [("feat/clean", "new.txt"), ("feat/conflict", "app.txt")] {
+            git(fx.path(), &["checkout", "-b", branch, "main"]);
+            std::fs::write(fx.path().join(name), branch).unwrap();
+            git(fx.path(), &["add", name]);
+            git(fx.path(), &["commit", "-m", branch]);
+        }
+        git(fx.path(), &["checkout", "main"]);
+        std::fs::write(fx.path().join("app.txt"), "two\n").unwrap();
+        git(fx.path(), &["commit", "-am", "main moves"]);
+        git(
+            fx.path(),
+            &["update-ref", "refs/remotes/origin/main", "main"],
+        );
+
+        let create = |head: &str| crate::github::PrAction::Create {
+            title: "t".into(),
+            body: String::new(),
+            base: "main".into(),
+            draft: false,
+            override_preflight: false,
+            override_reason: None,
+            head: Some(head.into()),
+            reviewers: Vec::new(),
+            labels: Vec::new(),
+            assignees: Vec::new(),
+        };
+        let check = |head: &str| {
+            fx.observe(cmd_github_pr_create_check(
+                fx.repo.clone(),
+                create(head),
+                "acme/app".into(),
+                false,
+            ))
+        };
+
+        // `main` is checked out, which is the base of all of them.
+        let (refused, seen) = check("feat/conflict");
+        let refused = refused.unwrap_err().message;
+        assert!(refused.contains("app.txt"), "{refused}");
+        assert!(seen.judged.is_empty(), "{:?}", seen.judged);
+        seen.assert_nothing_mutated("a conflicting head");
+
+        let (checked, seen) = check("feat/clean");
+        assert_eq!(checked.is_ok(), reply == ALLOW);
+        assert_eq!(seen.judged.len(), 1, "{:?}", seen.judged);
+        let at = seen.judged[0].iter().position(|w| w == "--head").unwrap();
+        assert_eq!(seen.judged[0][at + 1], "feat/clean");
+        seen.assert_nothing_mutated("a check");
+        assert!(!log.exists(), "gh ran for a check");
+
+        let (sent, seen) = fx.observe(cmd_github_pr_action(
+            fx.repo.clone(),
+            create("feat/clean"),
+            "acme/app".into(),
+        ));
+        assert_eq!(sent.is_ok(), reply == ALLOW);
+        seen.assert_nothing_mutated("a create");
+        let calls = std::fs::read_to_string(&log).unwrap_or_default();
+        assert_eq!(
+            calls.contains("--head feat/clean"),
+            reply == ALLOW,
+            "{calls}"
+        );
+    }
+}
+
+/// Runs `body` with a checkout of `me/app`, a gate that allows everything and
+/// a `gh` that logs its arguments and then runs `script` with them.
+#[cfg(unix)]
+fn with_stub_gh(script: &str, body: impl FnOnce(&Path, &Path)) {
+    let serial = sidecar::test_serial();
+    let fixture = tempfile::TempDir::new().unwrap();
+    let log = fixture.path().join("gh.log");
+    let bin = fixture.path().join("bin");
+    let gate = crate::test_support::write_path_stub(
+        &bin,
+        "fake-gate",
+        &FAKE_GATE.replace("@REPLY@", ALLOW),
+        "",
+    );
+    crate::test_support::write_path_stub(
+        &bin,
+        "gh",
+        &format!(
+            "#!/bin/sh\n\
+             case \"$1\" in --version) echo 'gh version 2.108.0'; exit 0;; esac\n\
+             echo \"$*\" >> {}\n{script}\n",
+            crate::test_support::sh_quote(&log)
+        ),
+        "",
+    );
+    let _gate = sidecar::bind_test_binary(&serial, gate.to_string_lossy());
+    let _env = crate::test_support::env::bind_env(&serial)
+        .set("PATH", crate::test_support::prepend_path_dir(&bin));
+    let repo = crate::test_support::git_repo();
+    crate::test_support::git_in(
+        repo.path(),
+        &["remote", "add", "origin", "https://github.com/me/app.git"],
+    );
+    std::fs::write(&log, "").unwrap();
+    body(repo.path(), &log);
+}
+
+/// Turning auto-merge on can merge at once, so it is off until the repository
+/// allows it, and then asks the same gate a merge does. Turning it off is free.
+#[cfg(unix)]
+#[test]
+fn auto_merge_is_off_by_default_and_passes_the_merge_gate() {
+    let head = "a".repeat(40);
+    // A draft: something the merge gate refuses whatever else it finds.
+    let view = format!(
+        r#"case "$2" in view) echo '{{"number":7,"title":"t","state":"OPEN","url":"u","isDraft":true,"headRefName":"fix","baseRefName":"main","headRefOid":"{head}"}}';; esac"#
+    );
+    with_stub_gh(&view, |repo, log| {
+        let send = |action: crate::github::PrAction| {
+            tauri::async_runtime::block_on(cmd_github_pr_action(
+                repo.to_string_lossy().into_owned(),
+                action,
+                "me/app".to_string(),
+            ))
+            .map(|_| ())
+            .map_err(|e| e.message)
+        };
+        let enable = |override_preflight: bool| crate::github::PrAction::EnableAutoMerge {
+            number: 7,
+            method: crate::github::PrMergeMethod::Squash,
+            head_oid: head.clone(),
+            override_preflight,
+            override_reason: None,
+        };
+        let merges = || {
+            let calls = std::fs::read_to_string(log).unwrap();
+            calls
+                .lines()
+                .filter(|l| l.starts_with("pr merge"))
+                .map(str::to_string)
+                .collect::<Vec<_>>()
+        };
+
+        for override_preflight in [false, true] {
+            let off = send(enable(override_preflight)).unwrap_err();
+            assert!(off.contains("Auto-merge is off"), "{off}");
+        }
+        std::fs::create_dir_all(repo.join(".gitpulse")).unwrap();
+        std::fs::write(
+            repo.join(".gitpulse/pr-gate-policy.json"),
+            r#"{"allow_auto_merge":true}"#,
+        )
+        .unwrap();
+        let refused = send(enable(false)).unwrap_err();
+        assert!(refused.contains("draft"), "{refused}");
+        assert_eq!(merges(), Vec::<String>::new());
+
+        send(enable(true)).expect("an override admits it, as it does a merge");
+        send(crate::github::PrAction::DisableAutoMerge { number: 7 }).expect("off again");
+        assert_eq!(
+            merges(),
+            vec![
+                format!("pr merge 7 --auto --squash --match-head-commit {head} --repo me/app"),
+                "pr merge 7 --disable-auto --repo me/app".to_string(),
+            ]
+        );
+    });
+}
+
+/// The preflight says what the merge gate would answer under the repository's
+/// policy, so the app does not hold back a merge the host treats as allowed.
+#[cfg(unix)]
+#[test]
+fn the_preflight_says_whether_the_merge_gate_lets_it_through() {
+    let answers = tempfile::TempDir::new().unwrap();
+    let view = answers.path().join("view.json");
+    let script = format!(
+        r#"case "$2" in view) cat {};; esac"#,
+        crate::test_support::sh_quote(&view)
+    );
+    with_stub_gh(&script, |repo, _log| {
+        crate::test_support::git_in(repo, &["commit", "--allow-empty", "-m", "base"]);
+        crate::test_support::git_in(repo, &["branch", "-M", "main"]);
+        let head = crate::engine::git_cli::git_text(repo, &["rev-parse", "HEAD"]).unwrap();
+        let answer = |draft: bool| {
+            std::fs::write(
+                &view,
+                format!(
+                    r#"{{"number":7,"title":"t","state":"OPEN","url":"u","isDraft":{draft},"headRefName":"fix","baseRefName":"main","headRefOid":"{}","mergeable":"MERGEABLE","mergeStateStatus":"BLOCKED","reviewDecision":"REVIEW_REQUIRED"}}"#,
+                    head.trim()
+                ),
+            )
+            .unwrap();
+        };
+        let preflight = || {
+            crate::github::pr_preflight::preflight_pull_request(
+                &repo.to_string_lossy(),
+                Some(7),
+                None,
+            )
+            .unwrap()
+        };
+
+        answer(false);
+        let strict = preflight();
+        assert_eq!(strict.verdict, "blocked");
+        assert!(!strict.merge_gate_passes);
+
+        std::fs::create_dir_all(repo.join(".gitpulse")).unwrap();
+        std::fs::write(
+            repo.join(".gitpulse/pr-gate-policy.json"),
+            r#"{"block_on_branch_protection":false}"#,
+        )
+        .unwrap();
+        let advisory = preflight();
+        assert_eq!(advisory.verdict, "blocked");
+        assert!(advisory.merge_gate_passes, "{:?}", advisory.blockers);
+
+        // The policy relaxes branch protection only.
+        answer(true);
+        assert!(!preflight().merge_gate_passes);
+    });
+}
+
+/// gh 2.108 refuses to print a job log with colors in it unless told to, and
+/// older ones do not know the flag, so it is passed only after such a refusal.
+#[cfg(unix)]
+#[test]
+fn a_job_log_with_colors_is_read_from_a_gh_that_refuses_them() {
+    let script = r#"case "$*" in
+  *--allow-escape-sequences*) printf '##[group]Run make\n##[endgroup]\n\033[31merror: no\033[0m\n';;
+  *logs*) echo 'the response contains terminal escape sequences; pass --allow-escape-sequences to output it anyway' >&2; exit 1;;
+esac"#;
+    with_stub_gh(script, |repo, log| {
+        let report = tauri::async_runtime::block_on(cmd_github_pr_check_logs(
+            repo.to_string_lossy().into_owned(),
+            9,
+            "a".repeat(40),
+            Some(true),
+        ));
+        assert!(report.available, "{:?}", report.error);
+        assert_eq!(report.steps[0].lines, vec!["error: no"]);
+        assert!(report.steps[0].has_error);
+        let calls = std::fs::read_to_string(log).unwrap();
+        assert_eq!(calls.lines().count(), 2, "{calls}");
+        assert!(
+            !calls.lines().next().unwrap().contains("--allow-escape"),
+            "{calls}"
+        );
+    });
+}
+
 /// A rule about approving reads an approval, although it is sent through the
 /// API with its verdict on stdin.
 #[cfg(unix)]
@@ -1154,6 +1426,8 @@ fn a_checkout_by_number_goes_only_to_the_repository_shown() {
             fx.repo.clone(),
             7,
             "me/app".to_string(),
+            None,
+            None,
         )),
         fx.observe(cmd_github_cancel_run(
             fx.repo.clone(),

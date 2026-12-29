@@ -83,6 +83,16 @@ function plural(n: number, one: string, many: string): string {
   return `${n} ${n === 1 ? one : many}`;
 }
 
+/**
+ * Extracts `<server>` and `<tool>` from a Claude Code MCP tool identifier
+ * (`mcp__<server>__<tool>`), or null for non-MCP tools.
+ */
+export function parseMcpToolName(name: string): { readonly server: string; readonly tool: string } | null {
+  const match = /^mcp__(.+?)__(.+)$/.exec(name);
+  if (!match) return null;
+  return { server: match[1]!, tool: match[2]! };
+}
+
 /** One phrase per verb, in the order the agent first did each. */
 export function summarize(tools: readonly ToolItem[]): string {
   const order: ToolVerb[] = [];
@@ -99,7 +109,10 @@ export function summarize(tools: readonly ToolItem[]): string {
       set.add(path);
       files.set(verb, set);
     }
-    if (verb === "other") others.add(tool.name.replace(/^mcp__[^_]+__/, ""));
+    if (verb === "other") {
+      const mcp = parseMcpToolName(tool.name);
+      others.add(mcp ? `${mcp.server}:${mcp.tool}` : tool.name);
+    }
   }
   return order
     .map((verb) => {

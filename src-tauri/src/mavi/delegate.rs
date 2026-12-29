@@ -974,17 +974,21 @@ fn live_parent(state: &MaviState, key: &str) -> Result<MaviSummary, String> {
     let parent = state
         .summary_for_thread(key)
         .filter(|s| s.phase != MaviPhase::Ended)
-        .ok_or("That Mavi thread's agent is not running. Start or resume the thread first.")?;
+        .ok_or("That Manvi thread's agent is not running. Start or resume the thread first.")?;
+    if parent.backend == MaviBackend::Manvi {
+        return Err("A Manvi thread cannot delegate.".into());
+    }
     if !matches!(parent.target, MaviTarget::Local { .. }) {
         return Err("A thread on another machine cannot delegate: its delegated threads would run here, without its files.".into());
     }
     Ok(parent)
 }
 
-/// What a session is now, as far as what it may do goes.
+/// What a session is now, as far as what it may do goes. An agent delegation
+/// does not know is taken for a custom one nobody set up, which may do nothing.
 fn agent_of(summary: &MaviSummary) -> Agent<'_> {
     Agent {
-        backend: summary.backend.into(),
+        backend: DelegateBackend::try_from(summary.backend).unwrap_or(DelegateBackend::Acp),
         launcher_id: summary.launcher_id.as_deref(),
         mode: &summary.mode,
     }
@@ -1220,7 +1224,7 @@ fn delegate(
             return Err(CLOSED.to_owned());
         }
         if inner.ended.contains(&parent.id) {
-            return Err("That Mavi thread was ended.".to_owned());
+            return Err("That Manvi thread was ended.".to_owned());
         }
         has_room(inner, &key)?;
         inner.prune();
@@ -1435,7 +1439,7 @@ fn message(
         }
         // Its threads were stopped with it, and nothing would stop this one.
         if parent_ended && (from_agent || child.is_none()) {
-            return Err("That Mavi thread was ended.".into());
+            return Err("That Manvi thread was ended.".into());
         }
         if let Some(open) = &child {
             // The person opened it again. It takes the message there.
@@ -1690,7 +1694,7 @@ fn hold_to(state: &MaviState, session: &str, parent: Agent) -> bool {
     let lower = child_mode(
         parent,
         Wanted {
-            backend: found.backend.into(),
+            backend: agent_of(&found).backend,
             launcher_id: found.launcher_id.as_deref(),
             asked: None,
             had: Some(&found.mode),
@@ -2636,7 +2640,7 @@ fn start_child(host: &Arc<Host>, id: &str) -> Result<(), NoStart> {
     let worktree = match &d.worktree {
         Some(path) => path.clone(),
         None => {
-            let (path, warning) = make_worktree(&d).map_err(failed)?;
+            let (path, warning) = make_worktree(&d, by_person).map_err(failed)?;
             // Written down even when it was stopped: the worktree is there.
             host.state.delegates.edit(|inner| {
                 if let Some(e) = inner.find(id) {
@@ -2813,7 +2817,8 @@ fn agent_process(host: &Host, session: &str) -> Option<u32> {
 /// Makes the child's worktree at the commit the delegation names, the way every
 /// worktree of Waylode's is made. Returns its path and what the person should
 /// know about it.
-fn make_worktree(d: &Delegation) -> Result<(String, Option<String>), String> {
+fn make_worktree(d: &Delegation, by_person: bool) -> Result<(String, Option<String>), String> {
+    use crate::engine::worktree_hooks::HookCaller;
     use crate::engine::worktree_tool::{create_worktree, Contents, NewWorktree};
     let (Some(branch), Some(base)) = (d.branch.as_deref(), d.base_oid.as_deref()) else {
         return Err("The delegation names no branch or commit to start from.".into());
@@ -2825,6 +2830,11 @@ fn make_worktree(d: &Delegation) -> Result<(String, Option<String>), String> {
         target: None,
         contents: Contents::Delegated {
             devmap: crate::engine::worktree::DevmapMode::Stacked,
+        },
+        caller: if by_person {
+            HookCaller::Person
+        } else {
+            HookCaller::Agent
         },
     })
     .map_err(|why| format!("Its worktree could not be made: {}", why.into_message()))?;
@@ -2839,7 +2849,8 @@ fn make_worktree(d: &Delegation) -> Result<(String, Option<String>), String> {
     Ok((
         made.path,
         made.hook_error
-            .map(|why| format!("A hook failed while its worktree was made: {why}")),
+            .map(|why| format!("A hook failed while its worktree was made: {why}"))
+            .or(made.hook_notice),
     ))
 }
 

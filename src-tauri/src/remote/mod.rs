@@ -10,6 +10,7 @@
 
 pub mod codex_app_server;
 pub mod config;
+pub mod mavi_chat;
 
 #[cfg(test)]
 mod tests;

@@ -16,6 +16,7 @@
  */
 
 import type { TerminalContext } from "./runResult";
+import { TerminalTimeoutError } from "./inputQueue";
 import { relativeStartDir } from "./tabs";
 export type { TerminalContext };
 
@@ -32,10 +33,23 @@ export type { TerminalContext };
 export type ContextRead =
   | { readonly kind: "known"; readonly context: TerminalContext }
   | { readonly kind: "none" }
-  | { readonly kind: "unknown" };
+  | { readonly kind: "unknown"; readonly why?: UnknownWhy };
+
+/**
+ * Why nothing is known, when the tab can say. It changes the words of the
+ * question, never whether it is asked.
+ *
+ * - `starting`: the process is still being started.
+ * - `timed_out`: the host did not answer within the read's deadline.
+ * - `not_connected`: the tab has no view of its session to ask.
+ */
+export type UnknownWhy = "starting" | "timed_out" | "not_connected";
 
 const NO_PROCESS: ContextRead = Object.freeze({ kind: "none" });
 export const CONTEXT_UNKNOWN: ContextRead = Object.freeze({ kind: "unknown" });
+export const CONTEXT_STARTING: ContextRead = Object.freeze({ kind: "unknown", why: "starting" });
+export const CONTEXT_TIMED_OUT: ContextRead = Object.freeze({ kind: "unknown", why: "timed_out" });
+export const CONTEXT_NOT_CONNECTED: ContextRead = Object.freeze({ kind: "unknown", why: "not_connected" });
 
 /** What the tab itself knows about its session, independent of any read. */
 export interface SessionVantage {
@@ -62,12 +76,12 @@ export async function readSessionContext(
   read: (sessionId: string) => Promise<unknown>,
 ): Promise<ContextRead> {
   if (vantage.exited) return NO_PROCESS;
-  if (!vantage.sessionId) return vantage.spawning ? CONTEXT_UNKNOWN : NO_PROCESS;
+  if (!vantage.sessionId) return vantage.spawning ? CONTEXT_STARTING : NO_PROCESS;
   if (!vantage.current) return CONTEXT_UNKNOWN;
   try {
     return contextReadOf(await read(vantage.sessionId));
-  } catch {
-    return CONTEXT_UNKNOWN;
+  } catch (error) {
+    return error instanceof TerminalTimeoutError ? CONTEXT_TIMED_OUT : CONTEXT_UNKNOWN;
   }
 }
 
@@ -189,7 +203,7 @@ export function closeQuestion(
   }
   if (read.kind === "none") return null;
   const title = `Close ${tabLabel}?`;
-  if (read.kind === "unknown") return { title, message: COULD_NOT_TELL };
+  if (read.kind === "unknown") return { title, message: read.why ? UNKNOWN_BECAUSE[read.why] : COULD_NOT_TELL };
   const { context } = read;
   if (context.busy === true) {
     const program = context.process?.trim() || "A program";
@@ -207,3 +221,9 @@ export function closeQuestion(
 }
 
 const COULD_NOT_TELL = "Waylode couldn't tell whether something is still running in this terminal. Close it anyway?";
+
+const UNKNOWN_BECAUSE: Record<UnknownWhy, string> = {
+  starting: "This terminal is still starting, so Waylode can't tell yet what runs in it. Closing it stops whatever has started.",
+  timed_out: "The terminal didn't answer in time, so Waylode can't tell whether something is still running in it. Close it anyway?",
+  not_connected: "This tab isn't connected to its terminal, so Waylode can't tell whether something is still running in it. Close it anyway?",
+};

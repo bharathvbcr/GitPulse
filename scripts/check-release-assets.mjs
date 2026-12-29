@@ -161,8 +161,9 @@ export function bundleArgs(platform, version) {
 }
 
 /**
- * The 15 binaries shipped in each unified headless suite archive:
- * 6 Waylode headless binaries + 6 DevCouncil binaries + 3 Manvi binaries.
+ * The programs in every unified headless suite archive: 6 of Waylode, 7 of
+ * DevCouncil and 3 of Manvi. Linux archives also hold `manvi-proxy-bridge`.
+ * The one list: check-suite-lock.mjs takes it from here.
  *
  * @type {readonly string[]}
  */
@@ -179,6 +180,7 @@ export const SUITE_BINARIES = Object.freeze([
   "dcverify",
   "dcgrep",
   "dcredact",
+  "dc-compat",
   "manvi",
   "manvi-desktop",
   "anthropic-account",

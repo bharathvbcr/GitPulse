@@ -56,7 +56,7 @@ deferred tour or replays a finished one.
 | Question | Go to | Shortcut |
 | --- | --- | --- |
 | What is in flight, blocked, or ready to push? | **Work → Dashboard / Remote / Tasks** | `F10` |
-| How is a coding agent conversation progressing, and what did each turn change? | **Mavi** | `⌥⌘4` / `Ctrl+Shift+4` |
+| How is a coding agent conversation progressing, and what did each turn change? | **Manvi** | `⌥⌘4` / `Ctrl+Shift+4` |
 | Where is this code, and who changed it? | **Code → Explorer** (Search & Blame toggles) · **Map** | `⌥⌘1` / `Ctrl+Shift+1` |
 | What changed in this commit, reflog, or suspect rank? | **History → Graph**, select a commit, then **Diff** | `⌥⌘2` / `Ctrl+Shift+2` |
 | What do the repository's measurements say? | **Insights → Pulse / Coverage / Health / Storage** | `⌥⌘3` / `Ctrl+Shift+3` |
@@ -133,7 +133,7 @@ not guard.
    explains both.
 7. **Finish.** An agent calls `waylode_complete_task` when its work is done and
    verified. The card moves to Done only when Manvi has recorded a passed verification
-   for the head the worktree is still on; otherwise it moves to Review, and you decide. Merge or remove the worktree from
+   for the head the worktree is still on; otherwise it moves to Review, and you decide. With no model chosen in Manvi, Waylode asks before it has the work checked. Merge or remove the worktree from
    **Worktrees** when you have reviewed the result.
 
 ## 6. Add optional capabilities when you need them

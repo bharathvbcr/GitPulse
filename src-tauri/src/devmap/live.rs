@@ -5193,6 +5193,7 @@ exit 2
                 self.main.path().to_str().unwrap(),
                 self.wt.to_str().unwrap(),
                 true,
+                crate::engine::HookCaller::Person,
                 &mut |aside: &std::path::Path| std::fs::remove_dir_all(aside),
             )
         }
@@ -6135,6 +6136,7 @@ exit 2
             main_text,
             main_text,
             true,
+            crate::engine::HookCaller::Person,
             &mut |aside: &std::path::Path| std::fs::remove_dir_all(aside),
         )
         .expect_err("the primary checkout is never removed")

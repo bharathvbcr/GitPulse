@@ -24,7 +24,7 @@ Run multiple coding agents in parallel across isolated worktrees without file co
 
 Before every wave:
 
-1. Call `waylode_insights`, `waylode_sessions`, and `waylode_worktree_radar`. Check every facet's `ok` / `truncated` / `unscanned_worktrees` field — an unscanned facet is unknown, never clean.
+1. Call `waylode_insights`, `waylode_sessions`, `waylode_worktree_radar`, and `waylode_launch_preflight` (read-only). Check every facet's `ok` / `truncated` / `unscanned_worktrees` field — an unscanned facet is unknown, never clean.
 2. Call `waylode_host_load` (`repo_path`):
    - Inspect `tier` (`clear` | `elevated` | `severe`), `binding`, `defer_background`, `recommended_max_workers`, and `disk_free_bytes`.
    - Cap wave concurrency at `min(recommended_max_workers, MAX_CHILDREN_PER_PARENT)` (`MAX_CHILDREN_PER_PARENT = 8`; typical cap is 2–4 workers on `clear`, 1–2 on `elevated`, and **0 new spawns** when `tier == "severe"` or `defer_background == true`). Follow `waylode:load`.
@@ -37,6 +37,7 @@ Before every wave:
 3. Exclude cards that are `done`, archived, already `in_progress` under another live session, blocked on an owner decision, or colliding with dirty/claimed files in `waylode_collision_risk` / `waylode_worktree_radar`.
 4. Order by priority (`0` urgent first), severity, then dependencies.
 5. Partition each wave by file ownership AND blast radius:
+   - Call `waylode_plan_wave_batch` (read-only, up to 20 candidates) to compute deterministic conflict-free wave batches from the files and symbols each candidate declares and DevMap 1-hop call-graph links (without DevMap, from files and symbols alone, and `degraded` says so). It does not look at claims or uncommitted work: check each lane with `waylode_launch_preflight`.
    - Run `devmap_impact` and `devmap_affected_tests` on each candidate's planned files/symbols.
    - Put tasks with overlapping files or tight call-graph coupling into **sequential waves**, never the same wave.
 
@@ -45,7 +46,7 @@ Before every wave:
 Each parallel worker gets its own branch and worktree (see `waylode:worktrees`):
 
 1. Create the lane with `waylode_worktree_create`:
-   - Pass `branch` (e.g., `task/<slug>`), `share_cache: true` (CoW dependency/build caches), `zero_copy: true` (fast DevMap base pointer + delta overlay), optional `sparse_paths` for monorepo cones, and `layout` (`"nested"` or `"sibling"` — `waylode_terminal_spawn` accepts `cwd` in any registered git worktree of the same repository).
+   - Pass `branch` (e.g., `task/<slug>`), `candidate_files` and optional `candidate_symbols` / `task_id` so the lane is checked against the others before it is created. Read `preflight.state` in the answer: `warning` means the worktree exists and its scope collides or could not be fully checked. Pass `require_preflight: true` to have nothing created in that case (`force: true` with `override_reason` then overrides it and is recorded). Also pass `share_cache: true` (CoW dependency/build caches), `zero_copy: true` (fast DevMap base pointer + delta overlay), optional `sparse_paths` for monorepo cones, and `layout` (`"nested"` or `"sibling"` — `waylode_terminal_spawn` accepts `cwd` in any registered git worktree of the same repository).
    - If the worktree already exists and its DevMap overlay lags, refresh with `waylode_worktree_overlay_sync`.
 2. Record the lane's planned file/symbol scope with `waylode_worktree_claim` (`claimed_files`, `claimed_symbols`) so `waylode_worktree_radar` and `waylode_collision_risk` warn other sessions immediately.
 
@@ -57,19 +58,21 @@ Choose the launch path that matches the task:
 
 Use when launching directly from a Waylode board card (accepts both internal `ft-*` `item_id` and external `gp-*` `task_id` slugs):
 
-- Pass `repo_path`, `task_id`, `branch`, `isolate_worktree: true` (default), `spawn: "terminal" | "managed"`, and `permission_mode` (`"edit"` default for implementation; `"auto_review"`, `"preapproved"`, `"ask"`, or `"inspect"` for read-only review — `"inspect"` strips write tools).
+- Pass `repo_path`, `task_id`, `branch`, `isolate_worktree: true` (default), `spawn: "terminal" | "managed"`, and `permission_mode` (`"edit"` default for implementation, or less if you may do less; `"auto_review"`, `"preapproved"`, `"ask"`, or `"inspect"` for read-only review — `"inspect"` strips write tools).
+- Unless the person turned it off, agents are held to the permissions of the one that starts them: a mode above your own (`ask`, if Waylode cannot identify you) is refused with `kickoff_permission_denied` and the most you may ask for. Ask for that mode or tell the person; do not start the agent another way.
+- `kickoff_rate_limited`, `kickoff_task_cap_reached` and `kickoff_depth_exceeded` are limits the person set. Wait a minute for the first; for the others do the work yourself or tell the person.
 - Read the returned `worktree_path` and `run_id` so you can track the worker in `waylode_sessions` and `waylode_agent_peers`.
 
 ### Path B — Scoped child PTY (`waylode_terminal_spawn`)
 
 Use when spawning custom worker slices (implementer, adversarial tester, reviewer) from inside a Waylode terminal:
 
-- Pass `launcher` (`"claude"` | `"agy"` | `"codex"` | `"manvi"` | `"grok"`), `cwd` (the worker's worktree path), `prompt` (refused for `"manvi"`, whose terminal takes no opening prompt; a prompt for any other launcher is passed after `--` or as a flag value, never as a bare option), `model` (note: `model` is refused for `"manvi"`), `mode` (`"edit"` | `"ask"` | `"inspect"` — `"bypass"` is refused over MCP), optional repo-relative `settings`, and `title`.
+- Pass `launcher` (`"claude"` | `"agy"` | `"codex"` | `"manvi"` | `"grok"`), `cwd` (the worker's worktree path), `prompt` (refused for `"manvi"`, whose terminal takes no opening prompt; a prompt for any other launcher is passed after `--` or as a flag value, never as a bare option), `model` and `mode` (both refused for `"manvi"`; `mode` is `"edit"` | `"ask"` | `"inspect"` — `"bypass"` is refused over MCP), for `"claude"` only an optional repo-relative `settings` file (see `waylode:terminal`), and `title`.
 - **Mandatory Guideline 1a (`waylode:terminal`):** NEVER spawn `launcher: "shell"` and hand-run `agy`, `claude`, or `codex` as a shell command. Always use the dedicated agent `launcher` so Waylode tracks session identity, launch policy, and `needs_input` prompts.
 
-### Path C — Delegated Mavi thread (`waylode_thread_delegate`)
+### Path C — Delegated Manvi thread (`waylode_thread_delegate`)
 
-Use when **you run in a Mavi thread**. Anywhere else these tools answer that they work from a Mavi thread only; use Path B there. They are off until the person turns on **Settings → Agents → Let agents start other agent threads**: if they are not listed or are refused, do not work around it; say so to the person. The person sees each delegated thread beside yours, and its result comes back to you as a message.
+Use when **you run in a Manvi thread**. Anywhere else these tools answer that they work from a Manvi thread only; use Path B there. They are off until the person turns on **Settings → Agents → Let agents start other agent threads**: if they are not listed or are refused, do not work around it; say so to the person. The person sees each delegated thread beside yours, and its result comes back to you as a message.
 
 - Pass `repo_path`, `agent` (`"claude"` | `"codex"` | `"acp"` with a `launcher_id`), a `task` that is complete in itself (the thread sees nothing of your conversation), and the `files` it will touch. Optional: `model`, `mode` (the thread may do nothing you cannot; omitted, it takes your mode or the nearest one that fits; `"bypass"` is refused; `"acp"` is refused in `"inspect"` and `"ask"` and for `review_of`), `role`, `title`, `task_id`.
 - The host makes the worktree and branch from your **last commit**. Commit first if the work needs your changes: uncommitted ones are not included, and `scope.warnings` says so. Do not make a worktree yourself (section 3).
@@ -93,7 +96,7 @@ Use when **you run in a Mavi thread**. Anywhere else these tools answer that the
 - **Child PTYs:** call `waylode_terminal_wait` (never `sleep`-poll).
   - If `matched_reason == "needs_input"` (Guideline 1b), call `waylode_terminal_read` to inspect the question/permission prompt and escalate to the user with the tab `title` and `child_session_id`. **Never** approve a permission prompt via `waylode_terminal_send`.
   - When a child finishes (`"ended"` or `"herdr_status": "idle"`/`"done"`), read its summary with `waylode_terminal_read`, verify its commits, and release its slot with `waylode_terminal_close`.
-- **Delegated Mavi threads:** end your turn; results arrive as messages. Check `outcome` (`impact_available: false` means unknown, not none; run the full suite when `run_full_suite` is true) before you land a branch.
+- **Delegated Manvi threads:** end your turn; results arrive as messages. Check `outcome` (`impact_available: false` means unknown, not none; run the full suite when `run_full_suite` is true) before you land a branch.
 - **External / kickoff peers:** use bounded `<= 45s` `waylode_agent_wait` or read-only `waylode_agent_peek` loops (`since_seq`), checking `waylode_sessions` and `waylode_inbox_read` between iterations (see `waylode:a2a`).
 - **Interface changes:** broadcast breaking signatures or shared-contract updates with `waylode_agent_send` (`to_peer: "all"` or `to_peers`) and `waylode_worktree_send_message`.
 

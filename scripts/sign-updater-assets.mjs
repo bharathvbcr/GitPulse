@@ -57,7 +57,7 @@ const TAURI_CONF = path.join(path.dirname(fileURLToPath(import.meta.url)), "..",
  */
 
 /** @param {string} text @param {string} what */
-function strictBase64(text, what) {
+export function strictBase64(text, what) {
   if (!/^[A-Za-z0-9+/]+={0,2}$/.test(text) || text.length % 4 !== 0) throw new Error(`${what} is not base64`);
   return Buffer.from(text, "base64");
 }
@@ -146,7 +146,7 @@ export const UPDATE_META_SCHEMA = 1;
 
 /**
  * @typedef {{
- *   schema: 1, version: string, channels: string[], min_supported: string | null, critical: boolean,
+ *   schema: 1, version: string, edition?: unknown, channels: string[], min_supported: string | null, critical: boolean,
  *   notes_sha256: string, platforms: Record<string, { file: string, sha256: string }>,
  * }} UpdateMeta
  */

@@ -26,7 +26,7 @@ beforeEach(() => {
 });
 
 describe("sendTaskToMavi", () => {
-  it("opens the task's checkout, then Mavi with the saved revision's brief", async () => {
+  it("opens the task's checkout, then Manvi with the saved revision's brief", async () => {
     await expect(sendTaskToMavi({ id: "t1", revision: 3 }, "/work/app")).resolves.toBe(true);
     expect(getTaskBrief).toHaveBeenCalledWith("t1", 3);
     expect(openAttemptCheckout).toHaveBeenCalledWith({ cwd: "/work/app" });
@@ -62,7 +62,7 @@ describe("sendTaskToMavi", () => {
   });
 });
 
-describe("the Send to Mavi buttons", () => {
+describe("the Send to Manvi buttons", () => {
   const read = (name: string) => readFileSync(new URL(`../components/${name}.svelte`, import.meta.url), "utf8");
 
   it("send through the form, whose checkout and worktree choice they use", () => {

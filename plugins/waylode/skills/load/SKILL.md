@@ -3,7 +3,7 @@ name: load
 description: Check host load before heavy builds, tests, or parallel agent fan-out, and handle load refusals or deferred MCP reads. Use before cargo/go/vitest/pytest runs, before spawning multiple parallel workers, or whenever host load is elevated, severe, or UNKNOWN.
 argument-hint: "[check | budget]"
 license: MIT
-compatibility: Cross-host (Claude Code, Antigravity, Codex, Cursor, Manvi). Uses waylode_host_load over MCP (all hosts) and waylode-hook command-gate (Claude Code) while Waylode is running.
+compatibility: Cross-host (Claude Code, Antigravity, Codex, Cursor, Manvi). Uses waylode_host_load over MCP (all hosts) and waylode-hook command-gate (Claude Code, and Cursor when the person turned it on) while Waylode is running.
 metadata:
   mcp-protocol: "2026-07-28"
   agent-plugins: "1.0.0"

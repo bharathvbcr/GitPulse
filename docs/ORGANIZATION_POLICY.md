@@ -28,6 +28,29 @@ lets every user add files: turn off inheritance on `Waylode` and give `Users` re
 access only. The file must not be a symbolic link. A `policy.json` that fails this,
 or is not valid, is **rejected**. One exception: on Windows a file that does not
 belong to an administrator is ignored, so a user cannot refuse the policy for everyone.
+Waylode lists such a file as not in force.
+
+`wl policy install <file>` puts a policy there with the right permissions. Run it as
+an administrator, or with `sudo`. It does not install a policy that would be rejected,
+and it does not repair folders: if others can change one that is there already, or
+users cannot open it, it stops without changing it.
+
+On Windows, run `wl.exe` by its full path, from a folder that only administrators can
+change. A Waylode installed for all users has it in its folder, normally
+`C:\Program Files\Waylode`. Without one, take it from the `waylode-cli` archive of a
+stable or beta release (nightly releases have none) and unpack it in such a folder. Do
+not run as administrator the copy of a Waylode installed for one user, normally in
+`%LOCALAPPDATA%\Waylode`: that account can change it without being an administrator.
+
+On Windows, a program that has the installed `policy.json` open, of any user, can
+prevent that it is replaced. The command then fails, or waits for that program, and the
+file stays as it was: close the program or restart the machine, and run it again.
+
+If `ProgramData` itself is a link, because it was moved to another drive, the command
+refuses it, since others may be able to change where the link leads. Waylode does read a
+policy there. To put one in place yourself, first make sure that only administrators can
+change or rename the link, the folder it leads to and the folder above that. Then give
+the folders and the file the permissions above, and look at `wl policy status`.
 
 ## `policy.json`
 
@@ -67,6 +90,12 @@ belong to an administrator is ignored, so a user cannot refuse the policy for ev
 | `review_gate.default_on` | `true` or `false`. Repository overrides do not apply while it is locked |
 | `browser.local_only` | `true` limits Browser sessions to this machine's addresses |
 | `shared_checkout_guard`, `cross_worktree_claim_guard` | `"off"`, `"ask"` or `"enforce"` |
+| `cursor_command_gate` | `true` or `false`: whether Waylode's Cursor plugin judges shell commands. The plugin has to be updated once from **Connect your agent** after this turns on |
+| `launch_guard` | `true` or `false`: whether the agents of races and campaigns, and Codex threads in Manvi chat, are checked against other agents' work |
+| `manvi_pr_review` | `false` only: whether pull requests offer a review by Manvi, which sends their changes to a model. An administrator may forbid it, not turn it on for the person |
+| `ai_review_ended_runs` | `false` only: keeps finished agent runs from being sent to a model on their own, in every repository. A person can still ask for one review at a time |
+| `agent_starts.hold_to_caller` | `true` or `false`: whether an agent is refused when it starts one that may do more than it can |
+| `agent_starts.limits` | `true` or `false`: whether the limits on how many agents agents can start are on. The numbers are the person's |
 | `commit_trailers.assisted_by` | `true` or `false` |
 | `lappi.ask_on_ambiguous_commit_type`, `lappi.ask_on_pr_triage` | `true` or `false` |
 | `lappi.record_caller_data` | `false` only: `LAPPI_COLLECT=0` can stop recording even when the setting is on |
@@ -77,6 +106,9 @@ Any other setting is **not** locked and is reported as not in force. Its value s
 replaces the one in `tools.json`, but something else may override it. The list is
 short on purpose: a value that an environment variable or a single launch can
 override is not accepted, so that a lock is never claimed where it would not hold.
+
+One exception: `auto_verify` and `manvi_steward.claude_allowed` can only be `false`.
+A yes to sending something to a model is the person's, and a policy does not give it.
 
 ### How a lock behaves
 
@@ -120,7 +152,9 @@ refused until it is fixed.
   entry that is not in force, and the isolation floor.
 - `wl policy status` prints the same; `--json` is for your management tool. It
   exits 0 when there is no policy or all of it is in force, and 1 when the policy
-  is rejected, part of it is not in force, or the floor cannot be verified.
+  is rejected, part of it is not in force, or the floor cannot be verified. On
+  Windows it also exits 1 when either file is ignored because it does not belong to
+  an administrator.
 - `wl policy check <file>` validates a file before you roll it out. It does not
   check ownership, because the file is not installed yet.
 

@@ -15,6 +15,9 @@ describe("Settings Wave-3 Platform Ops & Custom Launchers UI", () => {
     const { body } = render(WorkspaceImportModal, { props: { isOpen: true } });
     expect(body).toContain('data-testid="workspace-import-modal"');
     expect(body).toContain("Import from Cursor / VS Code / GitKraken");
+    // Step 3 can store definitions in tools.json, so only the other tools are untouched.
+    expect(body).toContain("never changes their files");
+    expect(body.toLowerCase()).not.toContain("read-only");
     expect(body).toContain('data-testid="workspace-import-scan-btn"');
   });
 

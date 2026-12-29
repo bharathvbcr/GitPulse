@@ -31,12 +31,49 @@ describe("SpendBreakerSettings", () => {
     expect(body).toContain('data-testid="spend-breakers-save"');
   });
 
-  it("does not claim the caps block anything, because nothing enforces them yet", () => {
+  it("says nothing is blocked until stopping agents is turned on, and offers that switched off", () => {
     const body = render(SpendBreakerSettings, {
       props: { active: true, repoPath: "/tmp/demo-repo" },
     }).body;
     expect(body).toContain("Nothing is blocked.");
-    expect(body).not.toMatch(/refuse|fail-closed/i);
+    expect(body).toMatch(/<button[^>]*aria-checked="false"[^>]*aria-label="Stop agents at these caps"|<button[^>]*aria-label="Stop agents at these caps"[^>]*aria-checked="false"/);
+    expect(body).toContain("Off by default. On, Waylode refuses new agent runs");
+    const src = readFileSync(new URL("./SpendBreakerSettings.svelte", import.meta.url), "utf8");
+    // The claim goes away only with both switches on, as the backend enforces.
+    expect(src).toContain('{#if !(enabled && enforce)}{" "}Nothing is blocked.{/if}');
+    expect(src).toContain("disabled={!loaded || !enabled}");
+    // With no cap set nothing is stopped, so a save does not say it is.
+    expect(src).toMatch(
+      /saved\.enforce && \(saved\.daily_cap_usd !== null \|\| saved\.session_cap_usd !== null\)\s+\? "Saved\. Agents stop at these caps\."/,
+    );
+  });
+
+  it("can turn stopping agents off with an unreadable usage record or no repository", () => {
+    const src = readFileSync(new URL("./SpendBreakerSettings.svelte", import.meta.url), "utf8");
+    const load = src.slice(src.indexOf("export async function load()"), src.indexOf("async function save()"));
+    const caps = load.indexOf("spendApi.breakers()");
+    const loaded = load.indexOf("loaded = true;");
+    const usage = load.indexOf("spendApi.summary(repoPath)");
+    expect(caps).toBeGreaterThan(-1);
+    expect(loaded).toBeGreaterThan(caps);
+    expect(usage).toBeGreaterThan(loaded);
+    expect(load.slice(usage)).toContain("summaryError = describeError(");
+  });
+
+  it("mentions Manvi's caps only while agents stop at them, and never says Manvi enforces them", () => {
+    const body = render(SpendBreakerSettings, { props: { active: true, repoPath: "/tmp/demo-repo" } }).body;
+    expect(body).not.toContain("Manvi");
+    const src = readFileSync(new URL("./SpendBreakerSettings.svelte", import.meta.url), "utf8");
+    const at = src.indexOf('data-testid="spend-breakers-manvi"');
+    expect(src.lastIndexOf("{#if enabled && enforce}", at)).toBeGreaterThan(-1);
+    expect(src.slice(at, at + 400)).toContain("an older Manvi may ignore them");
+  });
+
+  it("reads the caps without naming a repository", async () => {
+    const settings = { config: { enabled: true, daily_cap_usd: 25, session_cap_usd: 5, enforce: true } };
+    invokeMock.mockResolvedValueOnce(settings);
+    await expect(spendApi.breakers()).resolves.toEqual(settings);
+    expect(invokeMock).toHaveBeenCalledWith("cmd_spend_breakers_get");
   });
 
   it("keeps saving disabled until the stored caps have been read", () => {
@@ -84,11 +121,11 @@ describe("SpendBreakerSettings", () => {
     const daily = parseOptionalUsd(40, "Daily");
     const session = parseOptionalUsd(null, "Session");
     if (!daily.ok || !session.ok) throw new Error("valid caps were refused");
-    const config = { enabled: true, daily_cap_usd: daily.value, session_cap_usd: session.value };
+    const config = { enabled: true, daily_cap_usd: daily.value, session_cap_usd: session.value, enforce: false };
     invokeMock.mockResolvedValueOnce(config);
     await spendApi.saveBreakers(config);
     expect(invokeMock).toHaveBeenCalledWith("cmd_spend_breakers_save", {
-      config: { enabled: true, daily_cap_usd: 40, session_cap_usd: null },
+      config: { enabled: true, daily_cap_usd: 40, session_cap_usd: null, enforce: false },
     });
     const src = readFileSync(new URL("./SpendBreakerSettings.svelte", import.meta.url), "utf8");
     expect(src).toContain('parseOptionalUsd(dailyCapText, "Daily spend cap")');
@@ -96,7 +133,7 @@ describe("SpendBreakerSettings", () => {
   });
 
   it("persists spend breaker caps through cmd_spend_breakers_save", async () => {
-    const config = { enabled: true, daily_cap_usd: 15, session_cap_usd: 4.5 };
+    const config = { enabled: true, daily_cap_usd: 15, session_cap_usd: 4.5, enforce: false };
     invokeMock.mockResolvedValueOnce(config);
     const saved = await spendApi.saveBreakers(config);
     expect(invokeMock).toHaveBeenCalledWith("cmd_spend_breakers_save", { config });

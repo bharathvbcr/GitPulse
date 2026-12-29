@@ -333,6 +333,20 @@ impl Bench {
     }
 
     fn open_with(&self, repo: &Path, key: &str, mode: &str, backend: &str) -> String {
+        self.start(repo, key, mode, backend, Arc::new(|_, _| {}))
+            .unwrap()
+            .id
+    }
+
+    /// A person's start, with `page` hearing what the thread emits.
+    fn start(
+        &self,
+        repo: &Path,
+        key: &str,
+        mode: &str,
+        backend: &str,
+        page: Emit,
+    ) -> Result<MaviSummary, CommandError> {
         let request = serde_json::from_value(json!({
             "repoPath": repo, "mode": mode, "threadKey": key,
             "acknowledged": mode == "bypass", "backend": backend,
@@ -341,12 +355,10 @@ impl Bench {
         super::super::person_starts(
             &self.state,
             request,
-            watching(&self.state, Arc::new(|_, _| {})),
+            watching(&self.state, page),
             self.host.program.clone(),
             Some(&native()),
         )
-        .unwrap()
-        .id
     }
 
     /// `cmd_mavi_send`.
@@ -481,6 +493,16 @@ impl Bench {
 
     fn live(&self) -> usize {
         super::super::MAX_LIVE - self.state.available_slots()
+    }
+
+    /// Its end was taken in, so its worktree is free. `has_exited` is true a
+    /// moment earlier, at the reap; a start goes by the phase.
+    fn has_ended(session: &super::super::session::Session) -> bool {
+        !session.is_live()
+    }
+
+    fn until_ended(&self, session: &super::super::session::Session) {
+        assert!(wait_until(LIMIT, || Self::has_ended(session)));
     }
 }
 
@@ -1078,7 +1100,7 @@ fn resuming_the_parent_in_a_lower_mode_lowers_its_running_children() {
     assert!(wait_until(LIMIT, || bench.mode(&bench.parent) == "inspect"));
     let parent = bench.state.get(&bench.parent).unwrap();
     parent.stop();
-    assert!(wait_until(LIMIT, || parent.has_exited()));
+    bench.until_ended(&parent);
     let modes = || sessions.iter().map(|s| bench.mode(s)).collect::<Vec<_>>();
     assert_eq!(modes(), ["edit", "auto_review"]);
 
@@ -1099,7 +1121,7 @@ fn resuming_a_bypass_parent_lower_stops_its_child_of_another_agent() {
     bench.working(&id);
     let parent = bench.state.get(&bench.parent).unwrap();
     parent.stop();
-    assert!(wait_until(LIMIT, || parent.has_exited()));
+    bench.until_ended(&parent);
     bench.open(&bench.repo, PARENT, "edit");
     let stopped = bench.settled(&id);
     assert_eq!(stopped.status, DelegationStatus::Stopped);
@@ -1112,7 +1134,7 @@ fn a_codex_parent_resumed_lower_stops_its_codex_child() {
     let bench = Bench::new();
     let claude = bench.state.get(&bench.parent).unwrap();
     claude.stop();
-    assert!(wait_until(LIMIT, || claude.has_exited()));
+    bench.until_ended(&claude);
     let open = |mode: &str| {
         let session = bench.open_with(&bench.repo, PARENT, mode, "codex");
         assert!(wait_until(LIMIT, || bench
@@ -1128,7 +1150,7 @@ fn a_codex_parent_resumed_lower_stops_its_codex_child() {
     let d = bench.working(&id);
     assert_eq!(bench.mode(d.session_id.as_ref().unwrap()), "edit");
     parent.stop();
-    assert!(wait_until(LIMIT, || parent.has_exited()));
+    bench.until_ended(&parent);
     open("ask");
     let stopped = bench.settled(&id);
     assert_eq!(stopped.status, DelegationStatus::Stopped);
@@ -1162,7 +1184,7 @@ fn a_lower_mode_chosen_while_nothing_ran_is_not_held_against_a_thread_opened_lat
     let d = bench.settled(&id);
     let parent = bench.state.get(&bench.parent).unwrap();
     parent.stop();
-    assert!(wait_until(LIMIT, || parent.has_exited()));
+    bench.until_ended(&parent);
     bench.open(&bench.repo, PARENT, "ask");
     bench.pause();
 
@@ -1808,7 +1830,7 @@ fn results_the_parent_did_not_take_stay_undelivered() {
         bench.state.summary(&bench.parent).unwrap().phase == MaviPhase::Idle
     });
     parent.stop();
-    wait_until(LIMIT, || parent.has_exited());
+    bench.until_ended(&parent);
     let gone = send_results(
         &bench.host,
         &bench.parent,
@@ -1835,7 +1857,7 @@ fn results_a_codex_parent_refuses_are_held_for_the_person() {
     let id = bench.delegate("HOLDIT");
     bench.working(&id);
     parent.stop();
-    assert!(wait_until(LIMIT, || parent.has_exited()));
+    bench.until_ended(&parent);
     let codex = bench.open_with(&bench.repo, PARENT, "ask", "codex");
     assert!(wait_until(LIMIT, || bench
         .state
@@ -1877,7 +1899,7 @@ fn a_result_refused_after_the_child_was_sent_more_comes_with_the_next() {
         bench.working(&id);
         let parent = bench.state.get(&bench.parent).unwrap();
         parent.stop();
-        assert!(wait_until(LIMIT, || parent.has_exited()));
+        bench.until_ended(&parent);
         let codex = bench.open_with(&bench.repo, PARENT, "ask", "codex");
         assert!(wait_until(LIMIT, || bench
             .state
@@ -2049,7 +2071,7 @@ fn results_are_held_when_the_parents_agent_is_gone() {
     // It ends by itself: its threads go on.
     let parent = bench.state.get(&bench.parent).unwrap();
     parent.stop();
-    wait_until(LIMIT, || parent.has_exited());
+    bench.until_ended(&parent);
     bench.release();
     bench.until(&id, |d| d.delivery == DelegationDelivery::Held);
     let refused = deliver(&bench.host, &id).unwrap_err();
@@ -2297,7 +2319,7 @@ fn nothing_is_added_for_a_parent_that_was_just_ended() {
         .ended
         .insert(bench.parent.clone());
     let refused = bench.ask("Look", json!({})).unwrap_err();
-    assert_eq!(refused, "That Mavi thread was ended.");
+    assert_eq!(refused, "That Manvi thread was ended.");
 }
 
 /// The same for one that had finished: nothing would stop it once it ran.
@@ -2312,7 +2334,7 @@ fn a_finished_child_is_not_started_again_for_a_parent_that_was_just_ended() {
         .insert(bench.parent.clone());
     let send = json!({"op": "message", "delegation_id": id, "message": "Go on"});
     let refused = bench.call(send).unwrap_err();
-    assert_eq!(refused, "That Mavi thread was ended.");
+    assert_eq!(refused, "That Manvi thread was ended.");
     assert!(message(&bench.host, &Asker::Person, &id, "Go on", false).is_err());
     assert_eq!(bench.now(&id).status, DelegationStatus::Completed);
     assert_eq!(bench.now(&id).delivery, DelegationDelivery::Pending);
@@ -2855,4 +2877,50 @@ fn what_is_not_known_is_never_shown_as_clean() {
     assert!(sent.contains("Changes: unknown."));
     assert!(sent.contains("Review: not verified. It said nothing."));
     assert!(!sent.contains("passed"));
+}
+
+#[test]
+fn a_worktree_is_free_once_the_end_was_taken_in_not_at_the_reap() {
+    let bench = Bench::new();
+    let first = bench.state.get(&bench.parent).unwrap();
+    first.stop();
+    bench.until_ended(&first);
+
+    let (parked_tx, parked) = std::sync::mpsc::channel::<()>();
+    let (go_on, wait) = std::sync::mpsc::channel::<()>();
+    let hold = Mutex::new(Some((parked_tx, wait)));
+    // Holds the thread that takes the end in, at its first status.
+    let page: Emit = Arc::new(move |name, _| {
+        if name != STATUS_EVENT {
+            return;
+        }
+        let once = lock(&hold).take();
+        if let Some((parked, wait)) = once {
+            let _ = parked.send(());
+            let _ = wait.recv_timeout(LIMIT);
+        }
+    });
+    let id = bench
+        .start(&bench.repo, PARENT, "ask", "claude", page)
+        .unwrap()
+        .id;
+    let session = bench.state.get(&id).unwrap();
+    parked.recv_timeout(LIMIT).unwrap();
+    session.stop();
+    assert!(wait_until(LIMIT, || session.has_exited()));
+
+    // Reaped, and its end not taken in: it still has the worktree.
+    assert!(!Bench::has_ended(&session));
+    let refused = bench
+        .start(&bench.repo, PARENT, "ask", "codex", Arc::new(|_, _| {}))
+        .unwrap_err()
+        .into_message();
+    assert!(
+        refused.contains("already working in this worktree"),
+        "{refused}"
+    );
+
+    go_on.send(()).unwrap();
+    bench.until_ended(&session);
+    bench.open_with(&bench.repo, PARENT, "ask", "codex");
 }

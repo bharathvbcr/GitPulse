@@ -41,6 +41,9 @@ use std::time::{Duration, Instant};
 const LOST: &str = "The connection to the terminal host was lost; the terminal kept running there.";
 /// What a connect that the app's quit overtook is told.
 const QUIT: &str = "Waylode is quitting and has let the terminal host go.";
+/// What a session whose credentials were to be withheld is told by a host that
+/// cannot withhold them. A terminal opened since the update is in that host too.
+const TOKENS_WOULD_PASS: &str = "This session was not started, because your tokens would have been passed to it. \"Do not pass my tokens to Claude, Codex and Antigravity\" is on, but terminals still open from before the last Waylode update keep an older terminal host running, and it cannot do that. Close those terminals and any opened since, then try again, or turn the switch off in Settings → Agents.";
 /// The longest an ordinary request waits for its answer.
 const CALL_DEADLINE: Duration = Duration::from_secs(10);
 /// A spawn checks the repository and its trust and forks.
@@ -180,6 +183,8 @@ struct Connection {
     host_pid: std::sync::atomic::AtomicU32,
     /// The host's [`Hello::reports_prompts`]; false until it has answered.
     reports_prompts: AtomicBool,
+    /// The host's [`Hello::withholds_env`]; false until it has answered.
+    withholds_env: AtomicBool,
     /// Frames the reader has queued for delivery, and how many the delivery
     /// thread has finished. A reply is resolved on the reader, so a call
     /// whose answer must not overtake what the host sent before it (an
@@ -215,6 +220,7 @@ impl Connection {
             closed: AtomicBool::new(false),
             host_pid: std::sync::atomic::AtomicU32::new(0),
             reports_prompts: AtomicBool::new(false),
+            withholds_env: AtomicBool::new(false),
             queued: AtomicU64::new(0),
             delivered: Mutex::new(0),
             caught_up: std::sync::Condvar::new(),
@@ -941,7 +947,14 @@ impl HostClient {
         observer: Option<Arc<dyn SessionObserver>>,
     ) -> Result<super::super::Started, String> {
         self.set_events(events);
-        let conn = self.conn()?;
+        let mut conn = self.conn()?;
+        if request
+            .isolation
+            .as_ref()
+            .is_some_and(|spec| spec.withholds_credentials())
+        {
+            conn = self.inner.withholding(conn)?;
+        }
         let reports_prompts = conn.reports_prompts.load(Ordering::Acquire);
         if !reports_prompts {
             // Its shells would hand the key on to every program they start.
@@ -1715,14 +1728,15 @@ impl Inner {
         };
         let (mut conn, hello) = self.open_with_hello(stream)?;
         // On a same-protocol app upgrade, an idle host from another build (one
-        // that does not say it encrypts, or that its shells report their
-        // prompt, is older, whatever its version) is
+        // that does not say it encrypts, that its shells report their prompt,
+        // or that it withholds credentials, is older, whatever its version) is
         // retired and replaced immediately so patched daemon binaries take
         // effect without waiting for a reboot; one holding live sessions stays
         // up so no terminal is killed, and surfaces a non-fatal notice.
         if hello.build != crate::updates::CURRENT_VERSION
             || !hello.encrypts_saved_output
             || !hello.reports_prompts
+            || !hello.withholds_env
         {
             if hello.sessions == 0 {
                 let stale_build = hello.build.clone();
@@ -1827,6 +1841,33 @@ impl Inner {
         Ok(conn)
     }
 
+    /// `conn`, or the connection that replaces it, to a host that withholds
+    /// credentials from a session told to. An older host drops that part of the
+    /// request unread, so asking it would pass them on in silence. It is kept
+    /// only for the terminals it holds: once there are none, connecting again
+    /// replaces it (see [`Self::connect`]).
+    fn withholding(self: &Arc<Self>, conn: Arc<Connection>) -> Result<Arc<Connection>, String> {
+        let withholds = |conn: &Connection| conn.withholds_env.load(Ordering::Acquire);
+        if withholds(&conn) {
+            return Ok(conn);
+        }
+        // A start still in flight is a terminal its list may not name yet.
+        let starting = !lock(&self.vouched).starting.is_empty();
+        let idle = !starting
+            && conn
+                .call(Request::List, &[], CALL_DEADLINE)
+                .is_ok_and(|listed| listed.as_array().is_some_and(Vec::is_empty));
+        // Closed: another start may have just replaced it.
+        if idle || conn.is_closed() {
+            self.drop_connection(&conn);
+            let fresh = self.ensure_connected()?;
+            if withholds(&fresh) {
+                return Ok(fresh);
+            }
+        }
+        Err(TOKENS_WOULD_PASS.into())
+    }
+
     /// Opens a connection on `stream`: its reader, its deadline sweeper, and
     /// the introduction. A host that answers the hello as retiring (another
     /// app was granted its `Retire` between this app's accept and its hello)
@@ -1924,6 +1965,8 @@ impl Inner {
         conn.host_pid.store(hello.pid, Ordering::Release);
         conn.reports_prompts
             .store(hello.reports_prompts, Ordering::Release);
+        conn.withholds_env
+            .store(hello.withholds_env, Ordering::Release);
         if hello.build != crate::updates::CURRENT_VERSION {
             log::info!(target: "terminal", "terminal host build {} (pid {}) serves app build {}", hello.build, hello.pid, crate::updates::CURRENT_VERSION);
         }

@@ -28,7 +28,7 @@
       ],
       "files": {
         "CHANGELOG.md": "57591b369384e5e0793e3e92813998b13d3c02b3db6cf5451f0f414ebfd8e3c5",
-        "Cargo.toml": "9e5337cc46dbc483d1a5e483d223caa8f96d5c2f915f5c400320dfc1c82a82b9",
+        "Cargo.toml": "c3a0120ed007e0c386b26c85775e9f4bbc8e4d00179c45bcf95f1767e8135bc9",
         "LICENSE-APACHE-2.0": "0d542e0c8804e39aa7f37eb00da5a762149dc682d7829451287e11b938e94594",
         "LICENSE-MIT": "9dd42ea92cff2ede5cd477cbfcce051b2d0115c0ac7f368ee88cb545055dff1d",
         "README.md": "d53737b76e569ea9d7af01d69be6fb729959b97bc08d0564a421c3917b584070",
@@ -173,7 +173,7 @@
       "changes": {
         "Cargo.toml": {
           "upstream": "44948b49e130088fb1ea731e3f60d09a8d8a69e592d1053780e89149d255a03a",
-          "patched": "9e5337cc46dbc483d1a5e483d223caa8f96d5c2f915f5c400320dfc1c82a82b9"
+          "patched": "c3a0120ed007e0c386b26c85775e9f4bbc8e4d00179c45bcf95f1767e8135bc9"
         },
         "mobile/android/build.gradle.kts": {
           "upstream": "7cd902e29c3d5e495600f98669fb67a2b7983d58e69e627fc7d8778be58802d4",

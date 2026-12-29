@@ -28,7 +28,7 @@ window is shown otherwise.
 | `waylode_complete_task` | write | Move your task to `done` when the work is finished (or `review`, or `in_progress`), with a summary. |
 | `waylode_delete_task` | write, destructive | Delete a task card that should not exist, with a reason. |
 | `waylode_merge_tasks` | write, destructive | Fold duplicate or overlapping tasks into one that stays, and delete the rest, with a reason. |
-| `waylode_kickoff_agent` | write | Provision an isolated worktree (`isolate_worktree: true`) and launch a terminal or Manvi managed agent run (`permission_mode`, default `"edit"`) for a task card (accepts `ft-*` or `gp-*` `task_id`). |
+| `waylode_kickoff_agent` | write | Provision an isolated worktree (`isolate_worktree: true`) and launch a terminal or Manvi managed agent run (`permission_mode`, default `"edit"`) for a task card (accepts `ft-*` or `gp-*` `task_id`). `kickoff_permission_denied` means the mode is above your own, or above `ask` if Waylode cannot identify you: ask for the mode it names. |
 
 Every task tool, reads included, requires the repository to be **trusted**; an
 inert repository (one whose own Git setup runs no program, which Git and most

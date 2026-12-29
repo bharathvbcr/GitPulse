@@ -9,7 +9,8 @@
   import { describeFailure } from "../ui/copy/describeFailure";
   import { priorityLabel } from "../workbench/taskOrganize";
   import { plural } from "../format";
-  import { beginWave, currentWave, leftoverWave, resumeLeftover, stopLeftover, stopUnreadable, type LeftoverWave } from "../workbench/waveHost";
+  import { beginWave, currentWave, leftoverWave, resumeLeftover, stopLeftover, stopUnreadable, WaveChecksRefused, type LeftoverWave } from "../workbench/waveHost";
+  import AutoVerifyQuestion from "./AutoVerifyQuestion.svelte";
   import type { UnreadableWave } from "../workbench/waveStore";
   import { DEFAULT_WAVES, DEFAULT_WAVE_SIZE, MAX_WAVES, MAX_WAVE_SIZE, clampWaveSize, clampWaves, type MemberPhase, type WaveRecord, type WaveRunner } from "../workbench/waveLaunch";
 
@@ -36,6 +37,8 @@
   let runner = $state.raw<WaveRunner | null>(currentWave());
   let record = $state<WaveRecord | null>(currentWave()?.record() ?? null);
   let error = $state("");
+  /** A start was refused because the question about checks has no answer yet. */
+  let asks = $state(false);
   let partial = $state(false);
   /** A wave the board says is running that nothing here runs: only shown, until the person answers. */
   let left = $state<LeftoverWave | null>(null);
@@ -130,16 +133,27 @@
 
   async function start() {
     if (!repositoryId || busy || running || waiting) return;
-    busy = true; error = "";
+    busy = true; error = ""; asks = false;
     try { watch(await beginWave({ repositoryId, n: clampWaveSize(size), waves: clampWaves(waves), acceptUnchecked, ...(overridePreflight ? { overridePreflight: true } : {}), ...(maxPriority === "all" ? {} : { maxPriority }) })); }
-    catch (cause) { if (!disposed) error = failure("start", "the wave", cause); }
+    catch (cause) {
+      if (disposed) return;
+      if (cause instanceof WaveChecksRefused && cause.state === "ask") asks = true;
+      // A refusal is already a sentence that says what to do.
+      else error = cause instanceof WaveChecksRefused ? cause.message : failure("start", "the wave", cause);
+    }
     finally { if (!disposed) busy = false; }
   }
   async function resume() {
     if (!left || busy || running) return;
-    busy = true; error = "";
+    busy = true; error = ""; asks = false;
     try { watch(await resumeLeftover(left)); left = null; }
-    catch (cause) { if (!disposed) { error = failure("resume", "the wave", cause); await look(); } }
+    catch (cause) {
+      if (disposed) return;
+      if (cause instanceof WaveChecksRefused && cause.state === "ask") asks = true;
+      // A refusal is already a sentence that says what to do.
+      else error = cause instanceof WaveChecksRefused ? cause.message : failure("resume", "the wave", cause);
+      await look();
+    }
     finally { if (!disposed) busy = false; }
   }
   async function stopLeft() {
@@ -191,6 +205,8 @@
   <p class="note" data-testid="wave-priority">Asks for {maxPriority === "all" ? "tasks of any priority" : `tasks at priority ${priorityLabel(maxPriority)} or higher`}, as Suggest next does.</p>
   {#if stopping && record?.members.some((m) => m.phase === "merging" || m.phase === "verifying_merge")}<p class="note" role="status" data-testid="wave-stopping">Stopping after the current merge: it finishes or rolls back first, and nothing else is launched or merged.</p>{/if}
   {#if error}<p class="note" role="alert" data-testid="wave-error">{error}</p>{/if}
+  <!-- Answering starts nothing: a wave begins only on its own button. -->
+  {#if asks}<AutoVerifyQuestion onanswered={() => { asks = false; }} />{/if}
   {#if partial}<p class="note" role="status" data-testid="wave-partial">Not every task was read while looking for a wave left running, so none being shown is not proof there is none.</p>{/if}
   {#if left}
     <div class="left" data-testid="wave-left" role="group" aria-label="A wave was left running">

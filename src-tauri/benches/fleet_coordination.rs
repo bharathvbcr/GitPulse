@@ -323,7 +323,7 @@ fn build_waylode_fixture(branches: usize) -> FleetArmFixture {
             Some(branch),
             false,
             Some(&cache_selection),
-            false,
+            None,
         )
         .unwrap_or_else(|e| panic!("add_worktree_cached failed for {branch}: {e:?}"));
         trust_repo(&wt_dir);
@@ -429,9 +429,12 @@ fn run_waylode_arm(fixture: &FleetArmFixture) -> WaylodeOutcome {
     // Reset target ref and construct a fresh LandQueueRegistry OUTSIDE the timed span.
     reset_target_ref(&fixture.main, &fixture.base_sha);
     let config = LandQueueConfig {
-        window: Duration::from_millis(2),
-        initial_max_size: n.max(10),
-        hard_cap: n.max(100),
+        // Room for all `n` requests to join one batch, which closes as soon as the
+        // last one does. A host too slow for a short window splits them, and every
+        // extra batch starts more git processes, so the counter would vary.
+        window: Duration::from_secs(5),
+        initial_max_size: n,
+        hard_cap: n,
         speculative_train_enabled: false,
         speculative_lookahead: false,
         ..LandQueueConfig::default()

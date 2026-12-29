@@ -228,6 +228,7 @@ fn intercepts_off() -> Switches {
         ed1_first_row: false,
         end_pending_wrap: false,
         dch_clamp_count: false,
+        grapheme_clustering: false,
     }
 }
 
