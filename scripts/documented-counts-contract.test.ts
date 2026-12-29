@@ -26,6 +26,7 @@ const TRACKED_DOCS = [
   "CONTRIBUTING.md",
   "docs/ARCHITECTURE.md",
   "docs/FEATURES.md",
+  "wiki/Architecture.md",
 ] as const;
 
 /**

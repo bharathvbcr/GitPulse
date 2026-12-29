@@ -49,7 +49,9 @@ export const DEFAULT_SKILL_ENTRIES = [
 
 export const DEFAULT_COUNT_TRACKED_FILES = [
   "README.md",
+  "CONTRIBUTING.md",
   "docs/AGENTS_GUIDE.md",
+  "docs/ARCHITECTURE.md",
   "docs/FEATURES.md",
   "docs/WHY_WAYLODE.md",
   "docs/launch/MIGRATING_FROM_CONDUCTOR.md",
@@ -415,7 +417,8 @@ export function checkStaleToolCounts({
 }
 
 /**
- * Detect stale "<N> resources (<F> facets" counts in tracked documentation files.
+ * Detect stale "<N> resources (<F> facets" and "<N> `waylode://` resources" counts
+ * in tracked documentation files.
  *
  * Matched over the whole text, because the phrase wraps across lines, and in every
  * row: no published build is described with a count of its own, so there is no
@@ -431,8 +434,11 @@ export function checkStaleResourceCounts({ rootDir, trackedFiles, total, facetCo
     const absPath = path.join(rootDir, relPath);
     if (!existsSync(absPath)) continue;
     const text = maskFencedCodeLines(readFileSync(absPath, "utf8")).join("\n");
-    for (const m of text.matchAll(/\b(\d+)\s+(?:`?waylode:\/\/`?\s+)?resources\s+\((\d+)\s+facets\b/g)) {
-      if (Number(m[1]) === total && Number(m[2]) === facetCount) continue;
+    // A count of `waylode://` resources is read with or without its facets.
+    const claims = /\b(\d+)\s+(?:`?waylode:\/\/`?\s+resources\b(?:\s+\((\d+)\s+facets\b)?|resources\s+\((\d+)\s+facets\b)/g;
+    for (const m of text.matchAll(claims)) {
+      const facets = m[2] ?? m[3];
+      if (Number(m[1]) === total && (facets === undefined || Number(facets) === facetCount)) continue;
       issues.push({
         file: relPath,
         line: text.slice(0, m.index).split("\n").length,

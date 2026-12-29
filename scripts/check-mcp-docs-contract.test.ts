@@ -6,6 +6,7 @@ import { tmpdir } from "node:os";
 import path from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
 import {
+  DEFAULT_COUNT_TRACKED_FILES,
   checkRelativeLinksInFile,
   checkStaleResourceCounts,
   checkStaleToolCounts,
@@ -145,13 +146,19 @@ describe("check-mcp-docs-contract", () => {
         "| 77 or 87 MCP tools | 4 prompts, 12 resources (10 facets, a manifest and a health document) |",
         "Now 17 resources (15 facets, a manifest and a health document).",
         "The insights snapshot reports 7 facets ok.",
+        "4 prompts, and 12 `waylode://` resources. Now 17 `waylode://` resources.",
       ].join("\n"),
     );
     const issues = checkStaleResourceCounts({ rootDir: root, trackedFiles: ["README.md"], total: 17, facetCount: 15 });
     expect(issues.map((issue) => [issue.line, issue.expected])).toEqual([
       [1, "17 resources (15 facets"],
       [3, "17 resources (15 facets"],
+      [6, "17 resources (15 facets"],
     ]);
+  });
+
+  it("reads the resource count of every document that states one", () => {
+    expect(DEFAULT_COUNT_TRACKED_FILES).toEqual(expect.arrayContaining(["CONTRIBUTING.md", "docs/ARCHITECTURE.md"]));
   });
 
   it("checks relative links, skips fenced code blocks, and URL-decodes spaces", () => {
