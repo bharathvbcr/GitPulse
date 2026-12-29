@@ -662,6 +662,8 @@ export function createSessionLifecycle(options: {
     /** The user's Close: ends the process. A view going away uses `dispose`. */
     close,
     isCurrent: (sessionId: string) => !disposed && id === sessionId,
+    /** Whether a process is held or may yet be: one that `started` never announced, or a start still unanswered. */
+    holding: () => id !== null || starting !== null,
     dispose() {
       disposed = true;
       input?.dispose();

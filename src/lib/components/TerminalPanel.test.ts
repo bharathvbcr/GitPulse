@@ -893,6 +893,7 @@ describe("TerminalPanel reload restore wiring", () => {
     expect(source.includes('running: ending === "restart" || status === "starting"')).toBe(true);
     expect(source.includes('confirmLabel: ending === "restart" ? "Restart" : "Close"')).toBe(true);
     expect(session.includes("confirmClose: confirmCloseSelf,")).toBe(true);
+    expect(session.includes("holding: lifecycle?.holding() ?? false }")).toBe(true);
     // A taken-over tab says only `shell`, whatever its program is.
     expect(session.includes('launcher === "shell" && attachSessionId && !isShellProgram(program) ? busyWithOwnProgram(read, program) : read')).toBe(true);
   });
