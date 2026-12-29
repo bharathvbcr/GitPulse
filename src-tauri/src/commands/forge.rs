@@ -586,8 +586,9 @@ pub async fn cmd_github_pr_execute_plan(
             expected_head_shas: expected_head_shas.unwrap_or_default(),
             rate_limit_delay_ms,
             admin: admin.unwrap_or(false),
+            approval_ticket: None,
         };
-        crate::github::orchestrate::execute_plan(&req)
+        crate::github::orchestrate::execute_plan_with_desktop_approval(&req, app_action())
     })
     .await
 }
@@ -795,7 +796,21 @@ pub async fn cmd_github_pr_action(
         // of an approval.
         crate::github::ensure_approval_head(&repo_path, &remote, &action)?;
         let lines = crate::github::pr_action_gate_lines(&remote, &action, &argv);
-        let policy = crate::github::judge_pr_action(&lines, |words| guard(&repo_path, words))?;
+        let repo_slug = remote.slug();
+        let desktop_proof = app_action();
+        let policy = crate::github::judge_pr_action(&lines, |words| {
+            if let Some(item) = desktop_ticket_item_for_pr_action(&action, words) {
+                let ticket = crate::harness::approval_ticket::mint_desktop_ticket(
+                    desktop_proof,
+                    &repo_slug,
+                    vec![item],
+                    None,
+                )?;
+                guard_with_ticket(&repo_path, words, &ticket)
+            } else {
+                guard(&repo_path, words)
+            }
+        })?;
         let output = crate::github::run_pr_action(&repo_path, &argv, stdin.as_deref())?;
         crate::lappi::pr_triage::record_pr_triage_outcome(&repo_path, &action);
         Ok(Guarded { policy, output })
@@ -850,6 +865,70 @@ pub async fn cmd_github_pr_create_check(
         Ok(())
     })
     .await
+}
+
+/// Builds the single-item `BulkPlanItem` for a desktop-confirmed PR write gate
+/// line (`create`, `review`, `api_mutation`, or `merge`). Returns `None` for
+/// actions that do not require an Ed25519 PR write approval ticket.
+fn desktop_ticket_item_for_pr_action(
+    action: &crate::github::PrAction,
+    words: &[&str],
+) -> Option<crate::harness::approval_ticket::BulkPlanItem> {
+    let is_gh_api = words.len() >= 2 && words[0] == "gh" && words[1] == "api";
+    let is_gh_pr = words.len() >= 3 && words[0] == "gh" && words[1] == "pr";
+    match action {
+        crate::github::PrAction::Create { .. } if is_gh_pr && words[2] == "create" => {
+            Some(crate::harness::approval_ticket::BulkPlanItem {
+                number: 0,
+                action: "create".to_string(),
+                head_oid: String::new(),
+                method: String::new(),
+                delete_branch: false,
+                comment: String::new(),
+            })
+        }
+        crate::github::PrAction::Review {
+            number, commit_id, ..
+        } => {
+            let ticket_action = if is_gh_api {
+                "api_mutation"
+            } else if is_gh_pr && words[2] == "review" {
+                "review"
+            } else {
+                return None;
+            };
+            Some(crate::harness::approval_ticket::BulkPlanItem {
+                number: *number,
+                action: ticket_action.to_string(),
+                head_oid: commit_id.clone().unwrap_or_default(),
+                method: String::new(),
+                delete_branch: false,
+                comment: String::new(),
+            })
+        }
+        crate::github::PrAction::Merge {
+            number,
+            method,
+            delete_branch,
+            head_oid,
+            ..
+        } if is_gh_pr && words[2] == "merge" => {
+            let method_str = match method {
+                crate::github::PrMergeMethod::Merge => "merge",
+                crate::github::PrMergeMethod::Squash => "squash",
+                crate::github::PrMergeMethod::Rebase => "rebase",
+            };
+            Some(crate::harness::approval_ticket::BulkPlanItem {
+                number: *number,
+                action: "merge".to_string(),
+                head_oid: head_oid.clone(),
+                method: method_str.to_string(),
+                delete_branch: *delete_branch,
+                comment: String::new(),
+            })
+        }
+        _ => None,
+    }
 }
 
 /// Makes the remote called `name` the one every GitHub feature uses, through

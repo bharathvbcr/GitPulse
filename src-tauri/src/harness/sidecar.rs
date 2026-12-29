@@ -2014,8 +2014,11 @@ fn sidecar_command(
     for (name, value) in sidecar_ambient_env(std::env::vars_os()) {
         command.env(name, value);
     }
+    command.args(["serve", "--posture", "host"]);
+    if let Ok(pubkey_b64) = super::approval_ticket::desktop_public_key_base64() {
+        command.args(["--approval-public-key", &pubkey_b64]);
+    }
     command
-        .args(["serve", "--posture", "host"])
         .current_dir(dir)
         // Both of these keep the harness out of the working tree: the first
         // stops it preparing a repository at all, the second keeps its state
@@ -5973,6 +5976,42 @@ done
         };
         let plain = sidecar_command("/opt/bin/manvi", dir.path(), Some(&local), Some(&account));
         assert_eq!(plain.get_program(), std::ffi::OsStr::new("/opt/bin/manvi"));
+    }
+
+    #[test]
+    fn sidecar_command_passes_approval_public_key_and_never_private_key() {
+        use base64::Engine as _;
+        let dir = tempfile::TempDir::new().unwrap();
+        let command = sidecar_command("/opt/bin/manvi", dir.path(), None, None);
+        let args: Vec<String> = command
+            .get_args()
+            .map(|a| a.to_string_lossy().into_owned())
+            .collect();
+        let flag_idx = args
+            .iter()
+            .position(|a| a == "--approval-public-key")
+            .expect("sidecar_command must pass --approval-public-key");
+        let pub_b64 = args
+            .get(flag_idx + 1)
+            .expect("--approval-public-key must have a value");
+        let decoded = base64::engine::general_purpose::STANDARD
+            .decode(pub_b64)
+            .expect("public key must be valid base64");
+        assert_eq!(decoded.len(), 32, "Ed25519 public key must be 32 bytes");
+        for (name, value) in command.get_envs() {
+            let upper = name.to_string_lossy().to_ascii_uppercase();
+            assert!(
+                !upper.contains("APPROVAL_PRIVATE") && !upper.contains("SIGNING_KEY"),
+                "sidecar env must never contain private signing key: {upper}"
+            );
+            if let Some(v) = value {
+                let vs = v.to_string_lossy();
+                assert!(
+                    !vs.contains("pr_approval_ed25519.key"),
+                    "sidecar env must never reference private key path: {upper}"
+                );
+            }
+        }
     }
 
     #[test]
