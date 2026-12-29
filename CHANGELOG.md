@@ -1034,7 +1034,9 @@ released version needs a heading of the form `## [x.y.z] - YYYY-MM-DD` (or
   "Collisions unverified" and the tooltip says what was left out. They say so too
   when the check itself failed. An overlap it did find shows as a minimum,
   such as "3+ cross-worktree collisions".
-- **A file claim could be lost after a crash.** If a crash had cut off the last claim
+- **The last line of a terminal could be missing.** On Linux, and perhaps on a Mac, what a program
+  printed right before it exited was sometimes left out of the terminal and its saved output.
+- **A file claim could be lost after a crash, on Mac and Linux.** If a crash had cut off the last claim
   on file, the next one was lost too when another repository's claims were being
   compacted at that moment.
 - **The phone and the desktop speak the same protocol.** The phone's own types had
