@@ -41,6 +41,8 @@ use std::time::{Duration, Instant};
 
 /// Wall-clock budget for a full local dry-run simulation batch.
 const DRY_RUN_BUDGET: Duration = Duration::from_secs(60);
+/// What looking for conflicts that rules would settle may take after that.
+const RULES_BUDGET: Duration = Duration::from_secs(30);
 
 /// Canonical ref namespace for locally fetched PR heads.
 pub const PR_REF_PREFIX: &str = "refs/waylode/pr/";
@@ -1022,14 +1024,16 @@ fn plan_dry_run_within(
     req: &PrPlanRequest,
     budget: Duration,
 ) -> Result<PrDryRunPlan, CommandError> {
-    plan_dry_run_within_options(req, budget, MAX_ORCHESTRATION_ORDER_PRS)
+    plan_dry_run_within_options(req, budget, MAX_ORCHESTRATION_ORDER_PRS, RULES_BUDGET)
 }
 
-/// [`plan_dry_run`] with explicit wall-clock budget and PR ordering cap.
+/// [`plan_dry_run`] with explicit wall-clock budgets, for the plan and for the
+/// conflict rules after it, and PR ordering cap.
 fn plan_dry_run_within_options(
     req: &PrPlanRequest,
     budget: Duration,
     max_order_prs: usize,
+    rules_budget: Duration,
 ) -> Result<PrDryRunPlan, CommandError> {
     let dependency_policy = req.dependency_policy.policy();
     let clustered = cluster_prs(&PrClusterRequest {
@@ -1169,13 +1173,13 @@ fn plan_dry_run_within_options(
     let mut cumulative_tip = base_sha.clone();
     let mut speculative_tips: HashMap<u64, String> = HashMap::new();
     let mut pr_outcomes: HashMap<u64, PrPlanActionKind> = HashMap::new();
-    let mut rules = req.auto_resolve.then(|| AutoResolveBudget::until(deadline));
+    // Each conflicting pull request, by its place in `actions`, and what it was merged into.
+    let mut conflicting: Vec<(usize, String)> = Vec::new();
 
     for (idx, pr_num) in ordered_nums.into_iter().enumerate() {
         let (entry, patch_id, is_empty_diff, dup_of) = &pr_map[&pr_num];
         let mut has_conflicts = false;
         let mut conflict_files = Vec::new();
-        let mut auto_resolvable = Vec::new();
         let mut blocked_by = Vec::new();
 
         let (action, reason) = if *is_empty_diff {
@@ -1263,37 +1267,11 @@ fn plan_dry_run_within_options(
                     has_conflicts = true;
                     conflict_files = paths;
                     skipped += 1;
-                    let mut reason = format!(
+                    conflicting.push((actions.len(), sim_base.to_string()));
+                    let reason = format!(
                         "local merge-tree conflict in {} file(s)",
                         conflict_files.len()
                     );
-                    if let Some(budget) = rules.as_mut() {
-                        let settled = without_lazy_fetch(|| {
-                            merge_in_quarantine(
-                                &repo,
-                                &quarantine,
-                                sim_base,
-                                &entry.head_sha,
-                                None,
-                                budget,
-                            )
-                        });
-                        let left = match settled {
-                            Ok(OdbMerge::Settled { files, .. }) => {
-                                reason.push_str(
-                                    "; rules would settle all of them in a merge done here",
-                                );
-                                auto_resolvable = files;
-                                None
-                            }
-                            Ok(OdbMerge::Left { why }) => Some(why),
-                            Ok(OdbMerge::Clean { .. }) => None,
-                            Err(error) => Some(error.into_message()),
-                        };
-                        if let Some(why) = left {
-                            reason.push_str(&format!("; no rule settles it: {why}"));
-                        }
-                    }
                     (PrPlanActionKind::SkipConflict, reason)
                 }
                 Err(err) => {
@@ -1342,7 +1320,7 @@ fn plan_dry_run_within_options(
             patch_id: patch_id.clone(),
             has_conflicts,
             conflict_files,
-            auto_resolvable,
+            auto_resolvable: Vec::new(),
             is_locked_in: entry.is_locked_in,
             delete_branch,
             reason,
@@ -1367,6 +1345,19 @@ fn plan_dry_run_within_options(
         dependency_policy,
         &actions,
     );
+    // After everything the plan consists of: it is the same plan however long this takes.
+    if req.auto_resolve {
+        let mut budget = AutoResolveBudget::lasting(rules_budget);
+        for (at, merged_into) in &conflicting {
+            say_what_rules_would_settle(
+                &repo,
+                &quarantine,
+                merged_into,
+                &mut actions[*at],
+                &mut budget,
+            );
+        }
+    }
 
     Ok(PrDryRunPlan {
         ok: true,
@@ -1389,6 +1380,43 @@ fn plan_dry_run_within_options(
         warnings,
         order_from_cache: order_report.from_cache,
     })
+}
+
+/// Adds to a skipped pull request whether the conflict rules would settle it. Only what
+/// is said about it changes, and nothing that the plan's hash covers.
+fn say_what_rules_would_settle(
+    repo: &Path,
+    quarantine: &ObjectQuarantine,
+    merged_into: &str,
+    action: &mut PrPlanAction,
+    budget: &mut AutoResolveBudget,
+) {
+    let settled = without_lazy_fetch(|| {
+        merge_in_quarantine(
+            repo,
+            quarantine,
+            merged_into,
+            &action.head_sha,
+            None,
+            budget,
+        )
+    });
+    let left = match settled {
+        Ok(OdbMerge::Settled { files, .. }) => {
+            action.auto_resolvable = files;
+            action
+                .reason
+                .push_str("; rules would settle all of them in a merge done here");
+            return;
+        }
+        Ok(OdbMerge::Clean { .. }) => return,
+        Ok(OdbMerge::Left { why }) => format!("; no rule settles it: {why}"),
+        Err(error) => format!(
+            "; whether rules would settle it was not found out: {}",
+            error.message()
+        ),
+    };
+    action.reason.push_str(&left);
 }
 
 fn format_pr_list(prs: &[u64]) -> String {
@@ -3852,6 +3880,57 @@ pub fn compute_score(items: &[i64], factor: i64) -> i64 {
         );
     }
 
+    /// #1 merges, #2 conflicts with it over an import, and #3 merges after that. What the
+    /// rules make of #2 is looked at when #3 has its place already: it used to take from
+    /// the time that #3 needs, which was then skipped, and the plan had another hash.
+    #[test]
+    fn the_rules_take_no_time_from_the_plan_and_cannot_change_it() {
+        let dir = init_repo();
+        let root = dir.path();
+        let source = |import: &str| format!("use std::fmt;\n{import}\nfn main() {{}}\n");
+        fs::write(root.join("src.rs"), source("")).unwrap();
+        run_git(root, &["add", "src.rs"]);
+        run_git(root, &["commit", "-m", "source"]);
+        let io = source("use std::io;\n");
+        create_pr_ref(root, "main", 1, "src.rs", &source("use std::fs;\n"), "PR 1");
+        create_pr_ref(root, "main", 2, "src.rs", &io, "PR 2");
+        create_pr_ref(root, "main", 3, "three.txt", "three\n", "PR 3");
+        let plan = |auto_resolve: bool, rules_budget: Duration| {
+            let request = PrPlanRequest {
+                repo_path: root.to_string_lossy().to_string(),
+                base_ref: Some("main".to_string()),
+                auto_resolve,
+                ..Default::default()
+            };
+            crate::engine::process::spawn_labels_during(|| {
+                plan_dry_run_within_options(&request, DRY_RUN_BUDGET, 10, rules_budget).unwrap()
+            })
+        };
+        let (off, _) = plan(false, RULES_BUDGET);
+        let kinds = |plan: &PrDryRunPlan| -> Vec<(u64, PrPlanActionKind)> {
+            let actions = plan.actions.iter();
+            actions.map(|a| (a.pr_number, a.action)).collect()
+        };
+        use PrPlanActionKind::{Merge, SkipConflict};
+        assert_eq!(kinds(&off), [(1, Merge), (2, SkipConflict), (3, Merge)]);
+
+        let (on, ran) = plan(true, RULES_BUDGET);
+        assert_eq!((kinds(&on), &on.plan_hash), (kinds(&off), &off.plan_hash));
+        assert_eq!(on.actions[1].auto_resolvable.len(), 1, "{on:?}");
+        let rules = ran.iter().position(|label| label == "git check-attr");
+        let planned = ran.iter().rposition(|label| label == "git commit-tree");
+        assert!(planned.unwrap() < rules.unwrap(), "{ran:?}");
+
+        let (late, _) = plan(true, Duration::ZERO);
+        assert_eq!(
+            (kinds(&late), &late.plan_hash),
+            (kinds(&off), &off.plan_hash)
+        );
+        let said = &late.actions[1].reason;
+        assert!(said.contains("not found out: the time allowed"), "{said}");
+        assert!(late.actions[1].auto_resolvable.is_empty());
+    }
+
     #[test]
     fn plan_dry_run_reports_truncation_warning_when_prs_exceed_cap() {
         let dir = init_repo();
@@ -3878,6 +3957,7 @@ pub fn compute_score(items: &[i64], factor: i64) -> i64 {
             },
             DRY_RUN_BUDGET,
             2,
+            RULES_BUDGET,
         )
         .expect("plan_dry_run_within_options");
 

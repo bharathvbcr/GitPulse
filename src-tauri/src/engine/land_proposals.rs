@@ -29,7 +29,7 @@
 
 use crate::diff::conflict_session::refuse_conflict_markers;
 use crate::engine::git_cli::{
-    git_captured, git_captured_with_stdin, git_spawn_quarantined_streaming, git_text,
+    git_captured, git_captured_quarantined, git_captured_with_stdin, git_text,
     resolve_git_common_dir, without_lazy_fetch,
 };
 use crate::engine::git_writer::{
@@ -37,14 +37,13 @@ use crate::engine::git_writer::{
 };
 use crate::engine::land_queue::{ScratchVerificationPolicy, ScratchVerifyOutcome};
 use crate::engine::object_quarantine::{parse_merge_tree_message_count, ObjectQuarantine};
-use crate::engine::process::{DEFAULT_TIMEOUT, MAX_OUTPUT_BYTES};
+use crate::engine::process::DEFAULT_TIMEOUT;
 use crate::harness::{GateArgv, HostCommand};
 use crate::ipc_error::CommandError;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::ffi::OsStr;
-use std::io::{Read, Write};
 use std::path::{Component, Path, PathBuf};
 use std::sync::{Arc, Condvar, Mutex, OnceLock, RwLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -67,7 +66,6 @@ pub const MECHANICAL_RESOLVER_ID: &str = "mechanical-pre-resolver";
 
 const BRANCH_HASH_HEX_LEN: usize = 16;
 const MAX_TRAILER_BYTES: usize = 1024;
-const MAX_STDERR_BYTES: usize = 64 * 1024;
 
 // ── Ref Naming & Validation ──────────────────────────────────────────────────
 
@@ -861,26 +859,7 @@ fn quarantine_alternates(repo: &Path) -> Result<std::ffi::OsString, CommandError
         .map_err(|e| format!("Failed to construct alternates path: {e}").into())
 }
 
-fn read_bounded_stream<R: Read>(mut reader: R, cap: usize) -> Result<(Vec<u8>, bool), String> {
-    let mut buf = Vec::new();
-    let mut chunk = [0u8; 8192];
-    loop {
-        match reader.read(&mut chunk) {
-            Ok(0) => return Ok((buf, false)),
-            Ok(n) => {
-                if buf.len().saturating_add(n) > cap {
-                    let take = cap.saturating_sub(buf.len());
-                    buf.extend_from_slice(&chunk[..take]);
-                    return Ok((buf, true));
-                }
-                buf.extend_from_slice(&chunk[..n]);
-            }
-            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
-            Err(e) => return Err(e.to_string()),
-        }
-    }
-}
-
+/// Runs git with its object writes in `quarantine`, and stops it at `timeout`.
 pub(crate) fn run_quarantined_with_stdin(
     repo: &Path,
     quarantine: &ObjectQuarantine,
@@ -889,62 +868,26 @@ pub(crate) fn run_quarantined_with_stdin(
     stdin_bytes: &[u8],
     timeout: Duration,
 ) -> Result<Vec<u8>, CommandError> {
-    let mut child =
-        git_spawn_quarantined_streaming(repo, args, quarantine.path(), alternates, timeout)?;
-    let Some(mut stdin) = child.take_stdin() else {
-        return Err("Quarantined git command missing stdin pipe".into());
-    };
-    let Some(stdout) = child.take_stdout() else {
-        return Err("Quarantined git command missing stdout pipe".into());
-    };
-    let stderr = child.take_stderr();
-
-    let (write_res, stdout_res, stderr_res) = std::thread::scope(|scope| {
-        let writer = scope.spawn(move || -> Result<(), String> {
-            let res = stdin.write_all(stdin_bytes).and_then(|()| stdin.flush());
-            drop(stdin);
-            res.map_err(|e| e.to_string())
-        });
-        let err_reader = scope.spawn(move || -> Vec<u8> {
-            match stderr {
-                Some(pipe) => read_bounded_stream(pipe, MAX_STDERR_BYTES)
-                    .map(|(b, _)| b)
-                    .unwrap_or_default(),
-                None => Vec::new(),
-            }
-        });
-        let out_res = read_bounded_stream(stdout, MAX_OUTPUT_BYTES);
-        let write_res = writer
-            .join()
-            .unwrap_or_else(|_| Err("stdin writer panicked".to_string()));
-        let err_bytes = err_reader.join().unwrap_or_default();
-        (write_res, out_res, err_bytes)
-    });
-
-    let status = child
-        .wait_and_reap()
-        .map_err(|e| format!("Failed waiting for quarantined git command: {e}"))?;
-    let (out_bytes, truncated) =
-        stdout_res.map_err(|e| format!("Failed reading quarantined git stdout: {e}"))?;
-    if truncated {
-        return Err("Quarantined git output exceeded cap".into());
-    }
-    if !status.success() {
-        let err_text = String::from_utf8_lossy(&stderr_res).trim().to_string();
-        let write_note = write_res.err().unwrap_or_default();
+    let run = git_captured_quarantined(
+        repo,
+        args,
+        quarantine.path(),
+        alternates,
+        None,
+        Some(stdin_bytes),
+        timeout,
+    )?
+    .require_complete("Quarantined git")?;
+    if !run.success {
         return Err(format!(
-            "Quarantined git {:?} failed (exit {:?}): {} {}",
+            "Quarantined git {:?} failed (exit {}): {}",
             args.first().copied().unwrap_or("git"),
-            status.code(),
-            err_text,
-            write_note
+            run.status_code,
+            String::from_utf8_lossy(&run.stderr).trim()
         )
-        .trim()
-        .to_string()
         .into());
     }
-    write_res.map_err(|e| format!("Failed writing stdin to quarantined git command: {e}"))?;
-    Ok(out_bytes)
+    Ok(run.stdout)
 }
 
 // ── Path & Tree Building ─────────────────────────────────────────────────────
@@ -1222,7 +1165,7 @@ pub fn create_proposal(
     }
     commit_args.extend(["-F", "-"]);
 
-    // `git_spawn_quarantined_streaming` strips GIT_AUTHOR_DATE and
+    // `git_captured_quarantined` strips GIT_AUTHOR_DATE and
     // GIT_COMMITTER_DATE via `pin_git_environment`, so Git records server `now`.
     let commit_out = run_quarantined_with_stdin(
         repo,
