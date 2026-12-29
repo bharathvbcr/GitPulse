@@ -661,7 +661,8 @@
           plus15(22).dispatchEvent(new MouseEvent("click", { bubbles: true, shiftKey: true })); await tick();
           check("and Shift-click in another hunk leaves the range as it was", () => composer15()?.textContent.includes("src/two.ts:4-5 "));
           in15("pr-diff-mode-split").click();
-          await until(() => all15("pr-diff-split-comment-right").length > 0);
+          // The list draws its first rows before it has measured its height.
+          await until(() => all15("pr-diff-split-comment-right").length === 5);
           const cell15 = number => pane(15).querySelector(`[data-testid="pr-diff-split-row"][data-line-new="${number}"]`);
           check("the split layout offers none on a revealed line either", () =>
             all15("pr-diff-split-comment-right").length === 5 && !!cell15(6) && !cell15(6).querySelector("button"));
