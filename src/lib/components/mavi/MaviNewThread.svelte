@@ -752,10 +752,8 @@
     agent = opt.agent;
     launcherId = opt.launcherId ?? null;
     model = opt.model ?? defaultModelOf(opt.agent);
-    if (opt.agent !== "claude") {
-      where = "local";
-      acknowledged = false;
-    }
+    if (!runsOverSsh(opt.agent)) where = "local";
+    if (opt.agent !== "claude") acknowledged = false;
     await applyReplacement("");
   }
 
