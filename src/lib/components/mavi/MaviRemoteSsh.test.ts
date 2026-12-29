@@ -7,6 +7,8 @@ import { compile } from "svelte/compiler";
 import { render } from "svelte/server";
 import MaviChanges from "./MaviChanges.svelte";
 import MaviRemoteFilePreview from "./MaviRemoteFilePreview.svelte";
+import MaviNewThread from "./MaviNewThread.svelte";
+import { composerDraftStore, maviNewThreadDraftKey } from "../../stores/composerDraftStore";
 import { emptyThread, applyLine } from "../../mavi/reduce";
 
 const newThreadSource = readFileSync(new URL("./MaviNewThread.svelte", import.meta.url), "utf8");
@@ -98,6 +100,24 @@ describe("Mavi unified SSH parity — fail-before-fix frontend suite", () => {
     expect(preview("mavi-ssh-1")).toContain('data-testid="mavi-remote-preview-diff"');
     // No session knows the changes of a thread that is not running.
     expect(preview(null)).not.toContain('data-testid="mavi-remote-preview-diff"');
+  });
+
+  it("offers to save a host in plain words, and only as a button until it is asked for", () => {
+    const key = maviNewThreadDraftKey(null);
+    composerDraftStore.set(key, {
+      kind: "mavi-new-thread", message: "go", where: "ssh", host: "devbox", dir: "~/app",
+      newWorktree: false, agent: "claude", mode: "ask", attachments: [],
+    });
+    try {
+      const { body } = render(MaviNewThread, { props: { onStarted: vi.fn() } });
+      expect(body).toContain('data-testid="mavi-ssh-save-host"');
+      expect(body).not.toContain('data-testid="mavi-ssh-hostkey-recovery"');
+      expect(body).not.toMatch(/RunnerService|TOFU/);
+    } finally {
+      composerDraftStore.delete(key);
+    }
+    const markup = newThreadSource.slice(newThreadSource.indexOf("</script>"));
+    expect(markup).not.toMatch(/RunnerService|TOFU|cert-authority<\/code>/);
   });
 
   it("offers no container runner: a thread there would run on the machine around it", () => {

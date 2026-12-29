@@ -303,4 +303,20 @@ export async function maviFormChecks(page: {
   await unmount(form);
 
   composerDraftStore.clear();
+  composerDraftStore.set(keyA, draft({ message: "profile it", where: "ssh", host: "gpu", dir: "~/app" }));
+  form = await open();
+  for (let i = 0; i < 50 && !account(); i++) await settle();
+  check("a saved host is not offered to be saved", () => !part("mavi-ssh-save-host"));
+  await change(hostBox(), "devbox");
+  // Nor is saving it asked for before the person wants it.
+  check("saving a host is one button until it is asked for", () =>
+    Boolean(part("mavi-ssh-save-host")) && !part("mavi-ssh-hostkey-recovery"));
+  part("mavi-ssh-save-host")!.click();
+  await settle();
+  check("and then takes the host's key", () => Boolean(part("mavi-ssh-hostkey-recovery")));
+  await change(hostBox(), "other");
+  check("another host is asked about again", () => !part("mavi-ssh-hostkey-recovery"));
+  await unmount(form);
+
+  composerDraftStore.clear();
 }
