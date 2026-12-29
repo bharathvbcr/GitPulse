@@ -56,7 +56,7 @@ Interleaved A/B rounds (`n=5`, `noise_floor_ns=268083` / `0.27 ms`, 0 paid accou
 | `noise_floor null A` | 5 | 5.36 ms | 5.57 ms | 8.18 ms | 2.82 ms | — |
 | `noise_floor null B` | 5 | 5.63 ms | 5.73 ms | 5.83 ms | 0.20 ms | — |
 
-On dedicated Apple Silicon (`dedicated-macos-aarch64`), the Tier 2 scheduled workflow in `.github/workflows/benches.yml` runs `scripts/bench-competitor-parity.mjs --rounds 7`, `scripts/bench-startup.mjs --rounds 7`, and `scripts/bench-idle-soak.mjs --live-footprint` (capturing live `footprint -v` `phys_footprint_bytes` and `WebKit Malloc` deltas) alongside the 33-benchmark full-mode (`N=7`) suite.
+On dedicated Apple Silicon (`dedicated-macos-aarch64`), the manually started Tier 2 job in `.github/workflows/benches.yml` runs `scripts/bench-competitor-parity.mjs --rounds 7`, `scripts/bench-startup.mjs --rounds 7`, and `scripts/bench-idle-soak.mjs --live-footprint` (capturing live `footprint -v` `phys_footprint_bytes` and `WebKit Malloc` deltas) alongside the 33-benchmark full-mode (`N=7`) suite.
 
 ## Six capabilities other ADEs lack (or don't combine)
 
