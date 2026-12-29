@@ -548,7 +548,9 @@ describe("annotated but unregistered commands", { timeout: 30_000 }, () => {
     expect(found.has("cmd_github_pr_create_check")).toBe(true);
     // 656 with cmd_mavi_list_remote_files and cmd_mavi_read_remote_file (a remote
     // thread's files, off by default).
-    expect(found.size).toBe(656);
+    // 657 with cmd_set_auto_resolve_conflicts (settling conflicts by rule, off by default).
+    expect(found.size).toBe(657);
+    expect(found.has("cmd_set_auto_resolve_conflicts")).toBe(true);
     expect(found.has("cmd_mavi_list_remote_files")).toBe(true);
     expect(found.has("cmd_mavi_read_remote_file")).toBe(true);
     expect(found.has("cmd_runner_signin_end")).toBe(true);

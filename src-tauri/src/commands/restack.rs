@@ -84,3 +84,15 @@ pub async fn cmd_set_post_land_restack(
     })
     .await
 }
+
+/// Saves the person's own choice whether merges and restacks settle conflicts by
+/// rule. Turning it on is confirmed in a system dialog, as in
+/// [`cmd_set_post_land_restack`]. Returns what is saved.
+#[tauri::command(async)]
+pub async fn cmd_set_auto_resolve_conflicts(on: bool) -> Result<bool, IpcError> {
+    off_thread(move || {
+        crate::tool_config::save_auto_resolve_conflicts(on, &crate::desktop::confirm::native)
+            .map_err(CommandError::from)
+    })
+    .await
+}

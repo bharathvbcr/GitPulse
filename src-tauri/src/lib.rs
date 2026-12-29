@@ -1310,6 +1310,7 @@ pub fn run_with_extension<E: core_extension::DesktopExtensionHook>(extension: &E
             cmd_undo_post_land_restack,
             cmd_acknowledge_post_land_restack,
             cmd_set_post_land_restack,
+            cmd_set_auto_resolve_conflicts,
             cmd_worktree_cow_sync,
             cmd_worktree_routes,
             cmd_worktree_ai_summary,

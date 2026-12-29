@@ -605,6 +605,7 @@
     "allow-cmd-undo-post-land-restack",
     "allow-cmd-acknowledge-post-land-restack",
     "allow-cmd-set-post-land-restack",
+    "allow-cmd-set-auto-resolve-conflicts",
     "allow-cmd-worktree-routes",
     "allow-cmd-worktree-send-message",
     "allow-cmd-worktree-task",
