@@ -239,6 +239,29 @@ pub(super) fn answers_to_id(p: &PeerRecord, name: &str) -> bool {
         || p.former_ids.iter().any(|id| id == name)
 }
 
+impl PeerRecord {
+    /// Whether nobody chose this peer's id: it is still the one its session gives.
+    pub(crate) fn has_automatic_id(&self) -> bool {
+        names_session_of(self, &self.peer_id)
+    }
+}
+
+/// Whether `p` is only in the pane or run `name` names, and `name` is no id of the peer itself.
+pub(super) fn only_runs_in(p: &PeerRecord, name: &str) -> bool {
+    (p.terminal_session_id.as_deref() == Some(name) || p.run_id.as_deref() == Some(name))
+        && p.peer_id != name
+        && !p.former_ids.iter().any(|id| id == name)
+        && !names_session_of(p, name)
+}
+
+/// Whether `name` spells this peer's own session, bare or as `<provider>:<session>`.
+fn names_session_of(p: &PeerRecord, name: &str) -> bool {
+    is_session_form(p, name)
+        || p.provider_session_id
+            .as_deref()
+            .is_some_and(|s| s.eq_ignore_ascii_case(name))
+}
+
 /// The callsign `target` spells, with or without `@`, or `None` when it cannot be one.
 pub(super) fn spelled_callsign(target: &str) -> Option<String> {
     let clean = target.trim();
@@ -266,7 +289,8 @@ pub(super) fn peer_named<'a>(peers: &'a [PeerRecord], name: &str) -> Option<&'a 
     }
     peers
         .iter()
-        .find(|p| answers_to_id(p, name))
+        .find(|p| p.peer_id == name)
+        .or_else(|| peers.iter().find(|p| answers_to_id(p, name)))
         .or_else(|| peers.iter().find(|p| answers_to_callsign(p, name)))
         .or_else(|| {
             let mut holders = peers.iter().filter(|p| p.role.as_deref() == Some(name));
@@ -290,17 +314,23 @@ pub(super) fn names_on_rows(peers: &[PeerRecord], name: &str) -> BTreeSet<String
     names
 }
 
-/// Whether `actor` is who `stored` names on a message or a handoff. A stored name may be any the
-/// peer answers to, the role it holds included: a sender could always address a role, and
-/// whoever holds one may answer for it. `actor` has to name one peer.
+/// Whether `actor` is who `stored` names on a message or a handoff: by its peer id, an earlier
+/// one, its session or its callsign. A sender could always address a role, and whoever holds one
+/// may answer for it, but only while the word is nobody's own name. A terminal or run id is what a
+/// peer says it runs in and authorizes nothing. `actor` has to name one peer.
 pub(crate) fn acts_for(peers: &[PeerRecord], stored: &str, actor: &str) -> bool {
     let (stored, actor) = (stored.trim(), actor.trim());
     if stored == actor {
         return true;
     }
-    if peer_named(peers, actor)
-        .is_some_and(|p| answers_to_name(p, stored) || p.role.as_deref() == Some(stored))
-    {
+    if peer_named(peers, actor).is_some_and(|p| {
+        p.peer_id == stored
+            || p.former_ids.iter().any(|id| id == stored)
+            || names_session_of(p, stored)
+            || answers_to_callsign(p, stored)
+            || (p.role.as_deref() == Some(stored)
+                && !peers.iter().any(|other| answers_to_name(other, stored)))
+    }) {
         return true;
     }
     // One session, spelled one way on the row and another by the actor.

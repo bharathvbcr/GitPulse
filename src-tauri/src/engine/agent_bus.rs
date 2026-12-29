@@ -5133,6 +5133,11 @@ pub(crate) fn ide_recently_active(updated_at_ms: u64, now_ms: u64) -> bool {
 
 /// A record untouched this long, and provably dead, is dropped by the next peer write.
 pub(crate) const PEER_PRUNE_AFTER_MS: u64 = 24 * 60 * 60 * 1000;
+/// How long the names of a peer whose process is gone stay its own after its last sign of life. A
+/// process of another container cannot be seen from here and looks gone, and an agent waiting for
+/// its person writes no heartbeat, so this is far over [`PEER_HEARTBEAT_WRITE_MIN_MS`]: no message
+/// sent to the name can still be waiting in a mailbox by then.
+const NAME_HELD_MS: u64 = crate::agent_mailbox::PENDING_TTL.as_secs() * 1000;
 /// Most dead-ness probes one peer write makes, so the hook's hot path stays bounded.
 const MAX_PRUNE_PROBES: usize = 32;
 
@@ -5331,7 +5336,7 @@ fn sanitize_workspace_paths(paths: &[String]) -> Result<Vec<String>, CommandErro
 /// What an upsert does to the stored records.
 enum PeerChange {
     /// The stored record already says this, and recently enough: nothing to write.
-    Unchanged(PeerRecord),
+    Unchanged(Box<PeerRecord>),
     Write(Box<PeerEdit>),
 }
 
@@ -5345,6 +5350,9 @@ struct PeerEdit {
     drops: BTreeSet<usize>,
     /// Records of dead peers whose callsign this one takes.
     unnamed: BTreeSet<usize>,
+    /// Records whose role is the id of the session this one registers. A role never keeps a
+    /// session from its own id.
+    unroled: BTreeSet<usize>,
 }
 
 /// A field an update leaves alone, clears or sets.
@@ -5387,8 +5395,8 @@ impl FieldEdit {
 /// The one registration guard: whether an update may use the names and ids it asks for.
 ///
 /// It judges only what is new. What a record already holds stays usable, so a record from before
-/// these rules never fails its own heartbeat. A name held by a peer proven dead may be taken:
-/// the guard notes what the dead record loses.
+/// these rules never fails its own heartbeat. A name held by a peer proven dead, and silent for
+/// [`NAME_HELD_MS`], may be taken: the guard notes what the dead record loses.
 struct NameGuard<'a> {
     peers: &'a [PeerRecord],
     /// The records this update is about; their own names never clash with it.
@@ -5476,6 +5484,51 @@ impl NameGuard<'_> {
             }
         }
     }
+}
+
+/// Refuses the names `update` chooses when an agent that is here without having registered answers
+/// to one. The registry's own guard cannot see such an agent: only the listing does. `is_own`
+/// says which listed peers are the caller.
+pub(crate) fn refuse_names_of_listed_peers(
+    listed: &[ReconciledPeer],
+    update: &PeerUpsert,
+    is_own: &dyn Fn(&ReconciledPeer) -> bool,
+) -> Result<(), CommandError> {
+    let others: Vec<&PeerRecord> = listed
+        .iter()
+        .filter(|p| p.liveness != "exited" && !is_own(p))
+        .map(|p| &p.record)
+        .collect();
+    let (id, callsign, role) = (&update.peer_id, &update.callsign, &update.role);
+    for (field, asked, wanted, max_len) in [
+        ("peer_id", id, NameUse::Id, 128),
+        (
+            "callsign",
+            callsign,
+            NameUse::Callsign,
+            identity::MAX_CALLSIGN_LEN,
+        ),
+        ("role", role, NameUse::Role, MAX_ROLE_LEN),
+    ] {
+        let Some(name) = asked.as_deref().map(str::trim).filter(|n| !n.is_empty()) else {
+            continue;
+        };
+        let clash = others
+            .iter()
+            .find_map(|p| name_clash(p, name, wanted).map(|held| (p, held)));
+        if let Some((holder, held)) = clash {
+            let taken = |n: &str| others.iter().any(|p| name_clash(p, n, wanted).is_some());
+            return Err(PeerWriteError::NameTaken {
+                field,
+                name: name.escape_debug().take(128).collect(),
+                held_as: held.as_str(),
+                holder: holder.peer_id.clone(),
+                suggestion: first_free(name, max_len, &taken),
+            }
+            .into_command_error());
+        }
+    }
+    Ok(())
 }
 
 /// The ids a renamed or merged record answers to besides its own: at most [`MAX_FORMER_IDS`],
@@ -5650,16 +5703,32 @@ fn upsert_peer_checked(
     // What this update does to `peers`, without changing them. Decided once without the lock,
     // to find the heartbeat that has nothing to write, and again under it for a real write.
     let decide = |peers: &[PeerRecord], now: u64| -> Result<PeerChange, PeerWriteError> {
+        let gave_up =
+            |p: &PeerRecord| now.saturating_sub(p.updated_at_ms) >= NAME_HELD_MS && is_dead(p);
+        let gave_up: &dyn Fn(&PeerRecord) -> bool = &gave_up;
+        // A session's id is its own, so another peer's role that spells it gives way. Only an id
+        // that is a session's beyond doubt has that right: a UUID, or one the host itself wrote.
+        let claimed_role = |p: &PeerRecord| {
+            asked_sid.as_deref().is_some_and(|sid| {
+                (update.names == NamePolicy::Drop
+                    || crate::workbench::terminal_command::is_canonical_uuid(sid))
+                    && p.provider_session_id.as_deref() != Some(sid)
+                    && p.role
+                        .as_deref()
+                        .is_some_and(|role| names_session(role, &provider, sid))
+            })
+        };
         // Exact ids are resolved first, so a new one a caller names may not spell a name another
-        // peer already answers to: it would take that peer's mail. A writer nobody answers has
-        // these ids from the host and always keeps them. Otherwise an agent could part a session
-        // from its identity by taking that session's id as its own role.
+        // peer already answers to: it would take that peer's mail. Two peers may give one pane or
+        // run, since several agents can run in it. A writer nobody answers has these ids from the
+        // host and always keeps them. Otherwise an agent could part a session from its identity by
+        // taking that session's id as its own role.
         let host_id = |field: &'static str,
                        asked: &Option<String>,
                        held: &dyn Fn(&PeerRecord) -> Option<&String>|
          -> Result<Option<String>, PeerWriteError> {
             let Some(id) = asked else { return Ok(None) };
-            if update.names == NamePolicy::Drop || peers.iter().any(|p| held(p) == Some(id)) {
+            if update.names == NamePolicy::Drop {
                 return Ok(Some(id.clone()));
             }
             let own = |p: &PeerRecord| {
@@ -5672,11 +5741,16 @@ fn upsert_peer_checked(
                 own: peers
                     .iter()
                     .enumerate()
-                    .filter(|(_, p)| own(p) || name_clash(p, id, NameUse::Role) == Some(HeldAs::Id))
+                    .filter(|(_, p)| {
+                        own(p)
+                            || held(p) == Some(id)
+                            || identity::only_runs_in(p, id)
+                            || claimed_role(p)
+                    })
                     .map(|(i, _)| i)
                     .collect(),
                 policy: NamePolicy::Refuse,
-                is_dead,
+                is_dead: gave_up,
                 drops: BTreeSet::new(),
                 unnamed: BTreeSet::new(),
             };
@@ -5706,7 +5780,7 @@ fn upsert_peer_checked(
                 .map(|(i, _)| i)
                 .collect(),
             policy: update.names,
-            is_dead,
+            is_dead: gave_up,
             drops: BTreeSet::new(),
             unnamed: BTreeSet::new(),
         };
@@ -5738,7 +5812,22 @@ fn upsert_peer_checked(
             .into());
         };
         let wanted_id = chosen_id.clone().unwrap_or_else(|| derived_id.clone());
-        let matches_update = |p: &PeerRecord| p.peer_id == wanted_id || by_binding(p);
+        // An update that knows only the process: the peer keeps being that peer after it was
+        // renamed, or was given another id because this one was taken.
+        let by_process = |p: &PeerRecord| {
+            asked_id.is_none()
+                && provider_sid.is_none()
+                && term_sid.is_none()
+                && p.pid == update.pid
+                && p.proc_start_ns == update.proc_start_ns
+                && providers_match(&p.provider, &provider)
+                && (p.former_ids.contains(&derived_id)
+                    || p.peer_id
+                        .strip_prefix(derived_id.as_str())
+                        .is_some_and(|rest| rest.starts_with('-')))
+        };
+        let matches_update =
+            |p: &PeerRecord| p.peer_id == wanted_id || by_binding(p) || by_process(p);
 
         if let Some(w) = writer {
             // Every record the update matches by any key is checked, not just the one that is
@@ -5782,6 +5871,31 @@ fn upsert_peer_checked(
             .or_else(|| matched.first().copied());
         let prev = target.map(|i| &peers[i]);
         guard.own.extend(target);
+        let unroled: BTreeSet<usize> = peers
+            .iter()
+            .enumerate()
+            .filter(|(i, p)| Some(*i) != target && claimed_role(p))
+            .map(|(i, _)| i)
+            .collect();
+        // Nobody chose this id, but another peer can answer to it all the same: it was that peer's
+        // before a rename. A writer nobody answers registers under one like it.
+        let derived_id = if chosen_id.is_none() && matched.is_empty() {
+            let kept = std::mem::take(&mut guard.own);
+            guard.own = kept.union(&unroled).copied().collect();
+            let admitted = guard.admit("peer_id", &derived_id, NameUse::Id, 128)?;
+            guard.own = kept;
+            admitted
+                .or_else(|| {
+                    first_free(&derived_id, 128, &|name| {
+                        peers
+                            .iter()
+                            .any(|p| name_clash(p, name, NameUse::Id).is_some())
+                    })
+                })
+                .unwrap_or(derived_id)
+        } else {
+            derived_id
+        };
 
         let role = match &asked_role {
             FieldEdit::Set(name) if prev.is_none_or(|p| p.role.as_ref() != Some(name)) => guard
@@ -5906,13 +6020,14 @@ fn upsert_peer_checked(
             next.callsign = Some(derived_callsign(&next.peer_id, &taken));
         }
 
-        if let Some(prev) = prev.filter(|_| guard.drops.is_empty() && guard.unnamed.is_empty()) {
+        let alone = guard.drops.is_empty() && guard.unnamed.is_empty() && unroled.is_empty();
+        if let Some(prev) = prev.filter(|_| alone) {
             let mut next_cmp = next.clone();
             next_cmp.updated_at_ms = prev.updated_at_ms;
             if &next_cmp == prev
                 && now.saturating_sub(prev.updated_at_ms) < PEER_HEARTBEAT_WRITE_MIN_MS
             {
-                return Ok(PeerChange::Unchanged(next_cmp));
+                return Ok(PeerChange::Unchanged(Box::new(next_cmp)));
             }
         }
         Ok(PeerChange::Write(Box::new(PeerEdit {
@@ -5920,6 +6035,7 @@ fn upsert_peer_checked(
             replaces: target,
             drops: guard.drops,
             unnamed: guard.unnamed,
+            unroled,
         })))
     };
 
@@ -5932,7 +6048,7 @@ fn upsert_peer_checked(
     if let Ok(state) = read_json_bounded::<PeersState>(&peers_path, 4 * 1024 * 1024) {
         if let Ok(PeerChange::Unchanged(record)) = decide(&state.peers, now_epoch_ms()) {
             sweep_stale_lane_temps(&lanes_dir);
-            return Ok(record);
+            return Ok(*record);
         }
     }
 
@@ -5941,7 +6057,7 @@ fn upsert_peer_checked(
         let now = now_epoch_ms();
         let edit = match decide(&state.peers, now) {
             Err(refusal) => return Ok(Err(refusal)),
-            Ok(PeerChange::Unchanged(record)) => return Ok(Ok(record)),
+            Ok(PeerChange::Unchanged(record)) => return Ok(Ok(*record)),
             Ok(PeerChange::Write(edit)) => *edit,
         };
         let PeerEdit {
@@ -5949,9 +6065,13 @@ fn upsert_peer_checked(
             replaces,
             drops,
             unnamed,
+            unroled,
         } = edit;
         for &i in &unnamed {
             state.peers[i].callsign = None;
+        }
+        for &i in &unroled {
+            state.peers[i].role = None;
         }
         let earlier_id = replaces.map(|i| state.peers[i].peer_id.clone());
         let mut index = 0usize;
@@ -7183,8 +7303,9 @@ pub fn resolve_provider_class(
 }
 
 /// The one of `matched` that `target` means, or `None` when there is none to choose from. The
-/// best liveness wins, so an ended record never competes with a running one; several at that
-/// liveness are ambiguous, except that the peer whose id is exactly `target` is that peer. One
+/// peer whose id is exactly `target` is that peer, whoever else is running and says to answer to
+/// it; only another record of its own session stands for it. Then the best liveness wins, so an
+/// ended record never competes with a running one, and several at that liveness are ambiguous. One
 /// that nothing can be delivered to is [`PeerResolutionError::Unreachable`].
 fn best_named_peer(
     matched: &[&ReconciledPeer],
@@ -7196,6 +7317,18 @@ fn best_named_peer(
         "resumable" => 2,
         _ => 3,
     };
+    let exact = matched.iter().find(|p| p.record.peer_id == target);
+    let matched: Vec<&ReconciledPeer> = matched
+        .iter()
+        .copied()
+        .filter(|p| {
+            exact.is_none_or(|one| {
+                p.record.peer_id == target
+                    || (one.record.provider_session_id.is_some()
+                        && p.record.provider_session_id == one.record.provider_session_id)
+            })
+        })
+        .collect();
     let best = matched.iter().map(|p| rank(p)).min()?;
     let of_best: Vec<&ReconciledPeer> = matched
         .iter()
@@ -7480,6 +7613,14 @@ fn close_lapsed_offers(state: &mut HandoffsState, now: u64) -> Vec<AgentWorkHand
         .collect()
 }
 
+impl AgentWorkHandoff {
+    /// Whether only the clock ended it. Nobody said the work is over, so its addressee may still
+    /// be on it: the row it answers and the commit it starts from stay, and a result counts.
+    fn ended_by_clock(&self) -> bool {
+        self.status == HandoffStatus::Cancelled && self.closed_by.as_deref() == Some(CLOSED_BY_TTL)
+    }
+}
+
 /// Ends a handoff whose time ran out.
 fn close_by_ttl(handoff: &mut AgentWorkHandoff, now: u64) {
     handoff.status = HandoffStatus::Cancelled;
@@ -7639,14 +7780,6 @@ pub fn create_work_handoff(
         .as_deref()
         .map(str::trim)
         .filter(|s| !s.is_empty())
-impl AgentWorkHandoff {
-    /// Whether only the clock ended it. Nobody said the work is over, so its addressee may still
-    /// be on it: the row it answers and the commit it starts from stay, and a result counts.
-    fn ended_by_clock(&self) -> bool {
-        self.status == HandoffStatus::Cancelled && self.closed_by.as_deref() == Some(CLOSED_BY_TTL)
-    }
-}
-
         .map(|s| sanitize_token("base_commit", s, 128))
         .transpose()?;
     let head_commit = offer
@@ -8081,7 +8214,8 @@ pub struct RecordedResult {
 /// skip a step the record has not seen (`offered` straight to `blocked`, `blocked` straight to
 /// `completed`), so the intermediate state is passed through. A record already past the
 /// reported state (a cancelled handoff answered late) stays as it is and says so in `note`:
-/// the result row was posted either way. `Ok(None)` when no record exists (a kickoff row, or a
+/// the result row was posted either way. An offer only the clock closed is not past anything: its
+/// addressee was at work without saying so. `Ok(None)` when no record exists (a kickoff row, or a
 /// handoff older than the records).
 pub fn record_handoff_result(
     repo_path: &str,

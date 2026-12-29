@@ -388,17 +388,168 @@ fn a_name_held_by_a_dead_peer_may_be_taken() {
         },
     )
     .unwrap();
-    let heir = register(
-        &bus,
-        PeerUpsert {
-            callsign: Some("amber-otter".into()),
-            ..named("claude:heir")
-        },
-    )
-    .unwrap();
+    let take = || {
+        register(
+            &bus,
+            PeerUpsert {
+                callsign: Some("amber-otter".into()),
+                ..named("claude:heir")
+            },
+        )
+    };
+    // A process of another container looks the same from here, so the name is kept a while.
+    let refused = error_of(take());
+    assert!(refused.starts_with("name_taken:"), "{refused}");
+    let mut file = bus.read(PEERS_FILE);
+    file["peers"][0]["updated_at_ms"] = (now_epoch_ms() - NAME_HELD_MS).into();
+    bus.write(PEERS_FILE, &file);
+    let heir = take().unwrap();
     assert_eq!(heir.callsign.as_deref(), Some("amber-otter"));
     let gone = bus.stored("claude:gone").expect("the record stays");
     assert!(gone.callsign.is_some() && gone.callsign != heir.callsign);
+}
+
+#[test]
+fn another_peers_id_is_no_pane_or_run_of_a_new_one() {
+    let bus = Bus::new();
+    register(&bus, named("claude:victim")).unwrap();
+    for (terminal, run) in [(None, Some("claude:victim")), (Some("claude:victim"), None)] {
+        let refused = error_of(register(
+            &bus,
+            PeerUpsert {
+                terminal_session_id: terminal.map(Into::into),
+                run_id: run.map(Into::into),
+                names: NamePolicy::Refuse,
+                ..session(SID_A)
+            },
+        ));
+        assert!(refused.starts_with("name_taken:"), "{refused}");
+        assert!(refused.contains("claude:victim"), "{refused}");
+    }
+    // Two agents may run in one pane.
+    for sid in [SID_A, SID_B] {
+        register(
+            &bus,
+            PeerUpsert {
+                terminal_session_id: Some("pane-1".into()),
+                run_id: Some("run-1".into()),
+                names: NamePolicy::Refuse,
+                ..session(sid)
+            },
+        )
+        .unwrap();
+    }
+
+    // A file that holds such a record all the same gives it nothing.
+    let mut victim = known("claude:victim", "resumable", None);
+    let mut squatter = known("claude:squatter", "live", None);
+    squatter.record.run_id = Some("claude:victim".into());
+    let peers = [squatter.record.clone(), victim.record.clone()];
+    assert!(!acts_for(&peers, "claude:victim", "claude:squatter"));
+    assert!(acts_for(&peers, "claude:victim", "claude:victim"));
+    let found = |peers: &[ReconciledPeer]| {
+        resolve_target_from_list(peers, "claude:victim")
+            .unwrap()
+            .record
+            .peer_id
+            .clone()
+    };
+    assert_eq!(found(&[squatter.clone(), victim.clone()]), "claude:victim");
+    victim.liveness = "live".into();
+    assert_eq!(found(&[squatter, victim]), "claude:victim");
+}
+
+#[test]
+fn a_role_that_spells_another_peers_name_gives_it_nothing() {
+    // The role was taken before its owner was registered.
+    let bus = Bus::new();
+    let id = format!("claude:{SID_A}");
+    for role in [id.as_str(), SID_A] {
+        register(
+            &bus,
+            PeerUpsert {
+                role: Some(role.into()),
+                ..named("claude:squatter")
+            },
+        )
+        .unwrap();
+        let owner = register(
+            &bus,
+            PeerUpsert {
+                names: NamePolicy::Refuse,
+                ..session(SID_A)
+            },
+        )
+        .expect("a session always gets its own id");
+        assert_eq!(owner.peer_id, id);
+        assert_eq!(bus.stored("claude:squatter").unwrap().role, None);
+        bus.write(PEERS_FILE, &serde_json::json!({ "peers": [] }));
+    }
+
+    let owner = known(&id, "live", None);
+    let squatter = known("claude:squatter", "live", Some(&id));
+    let peers = [squatter.record, owner.record.clone()];
+    assert!(!acts_for(&peers, &id, "claude:squatter"));
+    assert!(acts_for(&peers, &id, &id));
+    // A word that is only a role is still answered for by whoever holds it.
+    let reviewer = known("claude:r", "live", Some("reviewer")).record;
+    assert!(acts_for(&[reviewer], "reviewer", "claude:r"));
+
+    // An agent that is listed and has not registered keeps its names as well.
+    let mut listed = owner;
+    listed.record.callsign = Some("amber-otter".into());
+    let listed = [listed];
+    let asks = |update: PeerUpsert| {
+        refuse_names_of_listed_peers(&listed, &update, &|p| {
+            update.peer_id.as_ref() == Some(&p.record.peer_id)
+        })
+    };
+    for update in [
+        PeerUpsert {
+            role: Some(id.clone()),
+            ..named("claude:new")
+        },
+        PeerUpsert {
+            callsign: Some("amber-otter".into()),
+            ..named("claude:new")
+        },
+        named("amber-otter"),
+    ] {
+        let refused = asks(update).unwrap_err().into_message();
+        assert!(refused.starts_with("name_taken:"), "{refused}");
+    }
+    assert!(asks(named(&id)).is_ok());
+    assert!(asks(named("claude:new")).is_ok());
+}
+
+#[test]
+fn an_id_made_from_a_session_is_not_another_peers_earlier_one() {
+    let bus = Bus::new();
+    for id in ["claude:early", "claude:late"] {
+        register(
+            &bus,
+            PeerUpsert {
+                peer_id: Some(id.into()),
+                ..session(SID_A)
+            },
+        )
+        .unwrap();
+    }
+    let refused = error_of(register(
+        &bus,
+        PeerUpsert {
+            names: NamePolicy::Refuse,
+            ..session("early")
+        },
+    ));
+    assert!(refused.starts_with("name_taken:"), "{refused}");
+    assert!(refused.contains("claude:late"), "{refused}");
+    // A hook cannot be refused: its agent gets an id beside it, and keeps that one.
+    let hook = register(&bus, session("early")).unwrap();
+    assert_eq!(hook.peer_id, "claude:early-2");
+    assert_eq!(register(&bus, session("early")).unwrap(), hook);
+    let peers = list_stored_peers(bus.repo()).unwrap();
+    assert!(acts_for(&peers, "claude:early", "claude:late"));
 }
 
 #[test]
@@ -881,6 +1032,75 @@ fn a_lapsed_offer_is_reported_by_a_read_and_closed_by_the_next_write() {
 }
 
 #[test]
+fn work_done_on_an_offer_the_clock_closed_still_counts() {
+    let bus = Bus::new();
+    let root = bus.dir.path();
+    crate::test_support::commit_at(root, "base", 1_700_000_000, "a@b.test");
+    let work_ref = |id: &str| format!("{}{id}", crate::engine::handoff::REF_PREFIX);
+    let has_ref = |id: &str| {
+        !crate::test_support::git_stdout(root, &["for-each-ref", &work_ref(id)])
+            .trim()
+            .is_empty()
+    };
+    for id in ["h-late", "h-off"] {
+        crate::test_support::git_in(root, &["update-ref", &work_ref(id), "HEAD"]);
+        bus.offer(id, "claude:b", Some(now_epoch_ms() - 1)).unwrap();
+    }
+    transition_work_handoff(
+        bus.repo(),
+        MessageOrigin::Agent,
+        "claude:lead",
+        "h-off",
+        HandoffStatus::Cancelled,
+        None,
+        None,
+    )
+    .unwrap();
+    assert!(!has_ref("h-off"), "a party ended it");
+
+    // Its addressee is at work and never said so. An unrelated write closes it.
+    bus.offer("h-next", "claude:c", None).unwrap();
+    let closed = get_work_handoff(bus.repo(), "h-late").unwrap().unwrap();
+    assert_eq!(closed.closed_by.as_deref(), Some(CLOSED_BY_TTL));
+    assert!(has_ref("h-late"), "the work it starts from stays");
+    let told: Vec<Option<String>> =
+        read_thread_messages(bus.repo(), Some("handoff-h-late"), None, 0)
+            .unwrap()
+            .messages
+            .into_iter()
+            .filter(|m| m.kind == crate::engine::handoff::HANDOFF_UPDATE_KIND)
+            .map(|m| m.to_agent)
+            .collect();
+    assert_eq!(
+        told,
+        [
+            Some("claude:b".to_string()),
+            Some("claude:lead".to_string())
+        ]
+    );
+    assert!(!terminal_handoff_threads(&bus.lanes()).contains("handoff-h-late"));
+
+    let done = record_handoff_result(
+        bus.repo(),
+        "h-late",
+        HandoffStatus::Completed,
+        Some("done"),
+        None,
+        ResultCheck {
+            verified: true,
+            commits_ahead: None,
+        },
+    )
+    .unwrap()
+    .unwrap();
+    assert_eq!(done.note, None);
+    assert_eq!(done.handoff.status, HandoffStatus::Completed);
+    assert_eq!(done.handoff.verified, Some(true));
+    assert!(!has_ref("h-late"), "now it has ended");
+    assert!(terminal_handoff_threads(&bus.lanes()).contains("handoff-h-late"));
+}
+
+#[test]
 fn a_lapsed_offer_cannot_be_taken_up_but_can_be_declined() {
     let bus = Bus::new();
     let late = now_epoch_ms() - 1;
@@ -1031,75 +1251,6 @@ fn agents_that_answer_each_other_reach_the_limit() {
     let mut hops = Vec::new();
     for turn in 0..DEFAULT_MAX_HOPS + 2 {
         let from = if turn % 2 == 0 {
-#[test]
-fn work_done_on_an_offer_the_clock_closed_still_counts() {
-    let bus = Bus::new();
-    let root = bus.dir.path();
-    crate::test_support::commit_at(root, "base", 1_700_000_000, "a@b.test");
-    let work_ref = |id: &str| format!("{}{id}", crate::engine::handoff::REF_PREFIX);
-    let has_ref = |id: &str| {
-        !crate::test_support::git_stdout(root, &["for-each-ref", &work_ref(id)])
-            .trim()
-            .is_empty()
-    };
-    for id in ["h-late", "h-off"] {
-        crate::test_support::git_in(root, &["update-ref", &work_ref(id), "HEAD"]);
-        bus.offer(id, "claude:b", Some(now_epoch_ms() - 1)).unwrap();
-    }
-    transition_work_handoff(
-        bus.repo(),
-        MessageOrigin::Agent,
-        "claude:lead",
-        "h-off",
-        HandoffStatus::Cancelled,
-        None,
-        None,
-    )
-    .unwrap();
-    assert!(!has_ref("h-off"), "a party ended it");
-
-    // Its addressee is at work and never said so. An unrelated write closes it.
-    bus.offer("h-next", "claude:c", None).unwrap();
-    let closed = get_work_handoff(bus.repo(), "h-late").unwrap().unwrap();
-    assert_eq!(closed.closed_by.as_deref(), Some(CLOSED_BY_TTL));
-    assert!(has_ref("h-late"), "the work it starts from stays");
-    let told: Vec<Option<String>> =
-        read_thread_messages(bus.repo(), Some("handoff-h-late"), None, 0)
-            .unwrap()
-            .messages
-            .into_iter()
-            .filter(|m| m.kind == crate::engine::handoff::HANDOFF_UPDATE_KIND)
-            .map(|m| m.to_agent)
-            .collect();
-    assert_eq!(
-        told,
-        [
-            Some("claude:b".to_string()),
-            Some("claude:lead".to_string())
-        ]
-    );
-    assert!(!terminal_handoff_threads(&bus.lanes()).contains("handoff-h-late"));
-
-    let done = record_handoff_result(
-        bus.repo(),
-        "h-late",
-        HandoffStatus::Completed,
-        Some("done"),
-        None,
-        ResultCheck {
-            verified: true,
-            commits_ahead: None,
-        },
-    )
-    .unwrap()
-    .unwrap();
-    assert_eq!(done.note, None);
-    assert_eq!(done.handoff.status, HandoffStatus::Completed);
-    assert_eq!(done.handoff.verified, Some(true));
-    assert!(!has_ref("h-late"), "now it has ended");
-    assert!(terminal_handoff_threads(&bus.lanes()).contains("handoff-h-late"));
-}
-
             "claude:a"
         } else {
             "claude:b"

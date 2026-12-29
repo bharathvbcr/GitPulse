@@ -690,6 +690,27 @@ pub(crate) fn handle_agent_register(a: super::AgentRegisterArgs) -> Result<Value
     let unlisted = listing.as_ref().err().map(|e| e.message().to_owned());
     let reconciled = listing.unwrap_or_default();
     let proven_sid = proven_caller_session(&caller, &reconciled);
+    // An agent that gives only the name it was launched as is still the session it runs in: its
+    // record gets that name, and with it a mailbox. One process of the hosts below holds several
+    // sessions, and an agent that already chose an id is registering somebody else.
+    if provider_session_id.is_none() && terminal_session_id.is_none() && pid.is_none() {
+        let own = reconciled
+            .iter()
+            .find(|p| proven_sid.is_some() && p.record.provider_session_id == proven_sid);
+        if let (Some(asked), Some(own)) = (peer_id.as_deref(), own) {
+            let same_provider = a
+                .provider
+                .as_deref()
+                .is_none_or(|p| agent_bus::providers_match(&own.record.provider, p));
+            if same_provider
+                && !matches!(own.record.provider.as_str(), "codex" | "cursor" | "agy")
+                && (own.record.peer_id == asked || own.record.has_automatic_id())
+            {
+                provider_session_id.clone_from(&proven_sid);
+                terminal_session_id.clone_from(&own.record.terminal_session_id);
+            }
+        }
+    }
     let inferred_from_id = peer_id.as_deref().and_then(|id| {
         id.split_once(':')
             .map(|(prefix, _)| prefix)
@@ -717,7 +738,7 @@ pub(crate) fn handle_agent_register(a: super::AgentRegisterArgs) -> Result<Value
         .or(inferred_from_id)
         .or_else(|| explicit_match.map(|p| agent_bus::canonical_provider(&p.record.provider)))
         .or_else(|| {
-            (peer_id.is_none() && provider_session_id.is_none() && terminal_session_id.is_none())
+            (provider_session_id.is_none() && terminal_session_id.is_none())
                 .then_some(())
                 .and(caller.anc_provider.map(str::to_string))
         });
@@ -849,7 +870,6 @@ pub(crate) fn handle_agent_register(a: super::AgentRegisterArgs) -> Result<Value
             transcript_path: None,
             // The caller chose its names and is there to choose others.
             names: agent_bus::NamePolicy::Refuse,
-            ..Default::default()
         },
         capabilities,
         model: a.model.clone(),
@@ -879,6 +899,19 @@ pub(crate) fn handle_agent_register(a: super::AgentRegisterArgs) -> Result<Value
             || rich.current_task_summary.is_some()
             || rich.workspace_paths.is_some(),
     )?;
+    agent_bus::refuse_names_of_listed_peers(&reconciled, &rich.base, &|p| {
+        let given = &rich.base;
+        given.peer_id.as_deref() == Some(p.record.peer_id.as_str())
+            || (given.provider_session_id.is_some()
+                && p.record.provider_session_id == given.provider_session_id)
+            || (given.provider_session_id.is_none()
+                && given.terminal_session_id.is_some()
+                && p.record.terminal_session_id == given.terminal_session_id
+                && agent_bus::providers_match(&p.record.provider, &given.provider))
+            || (proven_sid.is_some() && p.record.provider_session_id == proven_sid)
+            || caller_is_peer_process(&caller, p)
+    })
+    .map_err(CommandError::into_message)?;
 
     // An agent usually gives only its ids. Its process is what proves it later, so the one
     // found above this call is kept, unless the record is another's to prove.
@@ -1029,7 +1062,9 @@ fn refuse_peer_takeover(
     let mut matched_another = false;
     for peer in reconciled {
         let held = &peer.record;
-        let matched = Some(held.peer_id.as_str()) == peer_id.as_deref()
+        let matched = peer_id
+            .as_ref()
+            .is_some_and(|id| held.peer_id == *id || held.former_ids.contains(id))
             || (sid.is_some() && held.provider_session_id == sid)
             || (tid.is_some()
                 && sid.is_none()
@@ -2320,8 +2355,13 @@ fn refuse_spoofed_sender(
         .then(|| from_uuid.to_ascii_lowercase());
     let proven_sid = proven_caller_session(caller, reconciled);
 
-    // One peer's own name, against a role that several may hold.
+    // One peer's own name, against a role that several may hold. The peer registered under exactly
+    // this id is who the caller would act as, whatever another one says it answers to.
+    let exact = reconciled.iter().any(|p| p.record.peer_id == from_clean);
     let named = |p: &agent_bus::ReconciledPeer| {
+        if exact {
+            return p.record.peer_id == from_clean;
+        }
         answers_to_name(&p.record, from_clean)
             || (from_uuid.is_some()
                 && p.record
@@ -2330,7 +2370,9 @@ fn refuse_spoofed_sender(
                     .map(str::to_ascii_lowercase)
                     == from_uuid)
     };
-    let in_role = |p: &agent_bus::ReconciledPeer| p.record.role.as_deref() == Some(from_clean);
+    let own_name = reconciled.iter().any(named);
+    let in_role =
+        |p: &agent_bus::ReconciledPeer| !own_name && p.record.role.as_deref() == Some(from_clean);
     // A caller proven to hold the role acts in it; the others who hold it do not make that
     // false. A name stays one peer's, whoever holds it as a role.
     let caller_in_role = reconciled.iter().any(|p| {
@@ -3385,6 +3427,13 @@ fn resolve_inbox_reader(
             .collect();
         // A named session id is the disambiguator the refusal below asks for, so it narrows
         // several matches down to the peer that owns that session.
+        if matching.iter().any(|p| p.record.peer_id == clean_peer) {
+            matching.retain(|p| {
+                p.record.peer_id == clean_peer
+                    || (resolved_session_id.is_some()
+                        && p.record.provider_session_id == resolved_session_id)
+            });
+        }
         if matching.len() > 1 && resolved_session_id.is_some() {
             matching.retain(|p| p.record.provider_session_id == resolved_session_id);
         }

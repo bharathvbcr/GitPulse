@@ -719,6 +719,85 @@ fn a_kicked_off_worker_that_registers_as_told_finds_its_ask_and_can_report() {
     assert_eq!(reported["mailbox"]["deposited"], true, "{reported}");
 }
 
+/// `claude:worker` and `Worker_1` cannot be callsigns, so the prompt says to register them as the
+/// peer id, and names nothing else. The session's hook has registered it by then.
+#[test]
+fn a_worker_told_only_a_peer_id_gets_its_mail_under_it() {
+    let (_dir, repo) = trusted_git_repo();
+    let lead = Agent::join(&repo, "1d000011-0000-4000-8000-000000000001", json!({}));
+    for (n, name) in ["claude:worker", "Worker_1"].into_iter().enumerate() {
+        let sid = format!("1d000011-0000-4000-8000-00000000001{n}");
+        let worker = Agent::join(&repo, &sid, json!({}));
+        assert_eq!(worker.peer_id, format!("claude:{sid}"));
+        let job = format!("gp-2{n}");
+        let told = json!({"repo_path": repo, "peer_id": name, "role": "implementer",
+                          "job_id": job});
+        for _ in 0..2 {
+            let out = worker.call("waylode_agent_register", told.clone());
+            assert_eq!(out["peer"]["peer_id"], name, "{out}");
+            assert_eq!(out["peer"]["provider"], "claude", "{out}");
+            assert_eq!(out["peer"]["provider_session_id"], sid.as_str(), "{out}");
+        }
+        let listed = call(
+            "waylode_agent_peers",
+            json!({"repo_path": repo, "job_id": job}),
+        );
+        assert_eq!(listed["total"], 1, "one record, and it is live: {listed}");
+        let sent = lead.call(
+            "waylode_agent_send",
+            json!({"repo_path": repo, "from_peer": lead.peer_id, "to_peer": name,
+                   "body": "are you there?"}),
+        );
+        assert_eq!(sent["mailbox"]["deposited"], true, "{sent}");
+        assert_eq!(worker.pending(), 1);
+        // It has a name of its own now: another one is somebody else it registers.
+        let other = worker.call(
+            "waylode_agent_register",
+            json!({"repo_path": repo, "peer_id": format!("claude:helper-{n}"),
+                   "provider": "claude"}),
+        );
+        assert_ne!(
+            other["peer"]["provider_session_id"],
+            sid.as_str(),
+            "{other}"
+        );
+    }
+}
+
+/// A run or terminal id is where an agent runs, and never another agent's name.
+#[test]
+fn an_agent_cannot_take_anothers_mail_by_calling_its_run_the_same() {
+    let (_dir, repo) = trusted_git_repo();
+    let owner = Agent::join(
+        &repo,
+        "1d000012-0000-4000-8000-000000000001",
+        json!({"peer_id": "claude:owner"}),
+    );
+    let sid = "1d000012-0000-4000-8000-000000000002";
+    let other = Agent::join(&repo, sid, json!({}));
+    for field in [
+        "run_id",
+        "terminal_session_id",
+        "role",
+        "callsign",
+        "peer_id",
+    ] {
+        let mut args = json!({"repo_path": repo, "provider": "claude", "provider_session_id": sid,
+                              "surface": "terminal"});
+        args[field] = json!(owner.peer_id);
+        other
+            .try_call("waylode_agent_register", args)
+            .expect_err(field);
+    }
+    let sent = other.call(
+        "waylode_agent_send",
+        json!({"repo_path": repo, "from_peer": other.peer_id, "to_peer": "claude:owner",
+               "body": "for the owner"}),
+    );
+    assert_eq!(sent["to_peer"], "claude:owner", "{sent}");
+    assert_eq!((owner.pending(), other.pending()), (1, 0));
+}
+
 /// What a person writes in the app reaches the agent it names, as a peer message: it carries no
 /// more authority than the same words from another agent.
 #[test]
