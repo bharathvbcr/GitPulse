@@ -1099,6 +1099,9 @@ pub struct LandOutcome {
     pub would_refuse: Option<String>,
     /// Set when the secret scan did not read everything this landing added.
     pub scan_note: Option<String>,
+    /// The conflicted files of this branch that were settled by rule. The checks have
+    /// passed with them, and nobody has read them.
+    pub auto_resolved_paths: Vec<String>,
     pub telemetry: LandTelemetry,
 }
 
@@ -7024,6 +7027,10 @@ impl LandQueueRegistry {
 
             cur = next_cur;
             cur_tree_oid = Some(merged_tree);
+            let settled = step_auto_verdicts
+                .iter()
+                .map(|verdict| verdict.key.path.clone())
+                .collect();
             if !step_auto_verdicts.is_empty() {
                 auto_resolved_verdicts.extend(step_auto_verdicts);
                 auto_resolved_members.insert(orig_idx);
@@ -7040,6 +7047,7 @@ impl LandQueueRegistry {
                 orig_idx,
                 StepResult::Merged {
                     landed_oid: cur.clone(),
+                    settled,
                 },
             ));
         }
@@ -7587,6 +7595,8 @@ fn left_behind_step(repo: &Path, target: &str, tip: &str) -> Result<Option<StepR
 enum StepResult {
     Merged {
         landed_oid: String,
+        /// See [`LandOutcome::auto_resolved_paths`].
+        settled: Vec<String>,
     },
     AlreadyLanded {
         landed_oid: String,
@@ -7611,7 +7621,10 @@ impl StepResult {
         telemetry: LandTelemetry,
     ) -> Result<LandOutcome, LandError> {
         match self {
-            Self::Merged { landed_oid } => Ok(LandOutcome {
+            Self::Merged {
+                landed_oid,
+                settled,
+            } => Ok(LandOutcome {
                 branch: req.branch.clone(),
                 target_branch: req.target_branch.clone(),
                 source_oid: req.source_oid.clone(),
@@ -7624,6 +7637,7 @@ impl StepResult {
                 green_ref_note: None,
                 would_refuse: None,
                 scan_note: None,
+                auto_resolved_paths: settled.clone(),
                 telemetry,
             }),
             Self::AlreadyLanded {
@@ -7642,6 +7656,7 @@ impl StepResult {
                 green_ref_note: None,
                 would_refuse: None,
                 scan_note: None,
+                auto_resolved_paths: Vec::new(),
                 telemetry,
             }),
             Self::Conflict {
@@ -18178,7 +18193,7 @@ exit 0
 
         let mut req_a = app_request(repo, "agent-a", "integration", &oid_a);
         req_a.verify_in_scratch = false;
-        registry
+        let landed_a = registry
             .submit(req_a)
             .expect("agent-a lands cleanly without verification on non-protected branch");
         // Explicitly set verify_in_scratch = false on agent-b to verify
@@ -18196,6 +18211,13 @@ exit 0
         assert_eq!(
             git(repo, &["rev-parse", "refs/heads/integration"]),
             outcome.landed_oid
+        );
+
+        assert_eq!(landed_a.auto_resolved_paths, Vec::<String>::new());
+        assert_eq!(
+            outcome.auto_resolved_paths,
+            ["Cargo.lock", "package.json", "src/main.rs"],
+            "the lane names what nobody has read"
         );
 
         let merged_rs = git(repo, &["show", "refs/heads/integration:src/main.rs"]);
