@@ -677,7 +677,7 @@ impl RunnerService {
         }
     }
 
-    #[cfg(test)]
+    #[cfg(all(test, unix))]
     pub(crate) fn for_test(data_dir: PathBuf, ssh_bin: PathBuf) -> Self {
         let _ = std::fs::create_dir_all(&data_dir);
         let control_dir = data_dir.join("ctl");

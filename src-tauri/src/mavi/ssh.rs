@@ -330,7 +330,7 @@ pub(crate) fn end_remote_agents_in_env(
 }
 
 /// [`end_remote_agents_in_env`] with `program` as ssh (used by existing unit tests).
-#[cfg(test)]
+#[cfg(all(test, unix))]
 pub(crate) fn end_remote_agents_with(
     program: &str,
     host: &str,
