@@ -797,19 +797,8 @@ pub async fn cmd_github_pr_action(
         crate::github::ensure_approval_head(&repo_path, &remote, &action)?;
         let lines = crate::github::pr_action_gate_lines(&remote, &action, &argv);
         let repo_slug = remote.slug();
-        let desktop_proof = app_action();
         let policy = crate::github::judge_pr_action(&lines, |words| {
-            if let Some(item) = desktop_ticket_item_for_pr_action(&action, words) {
-                if let Some(ticket) = crate::harness::approval_ticket::mint_desktop_ticket(
-                    desktop_proof,
-                    &repo_slug,
-                    vec![item],
-                    None,
-                )? {
-                    return guard_with_ticket(&repo_path, words, &ticket);
-                }
-            }
-            guard(&repo_path, words)
+            guard_confirmed_pr_line(&repo_path, &repo_slug, &action, words)
         })?;
         let output = crate::github::run_pr_action(&repo_path, &argv, stdin.as_deref())?;
         crate::lappi::pr_triage::record_pr_triage_outcome(&repo_path, &action);
@@ -861,10 +850,33 @@ pub async fn cmd_github_pr_create_check(
             },
         )?;
         let words: Vec<&str> = argv.iter().map(String::as_str).collect();
-        guard(&repo_path, &words)?;
+        guard_confirmed_pr_line(&repo_path, &remote.slug(), &named, &words)?;
         Ok(())
     })
     .await
+}
+
+/// Asks the gate about one line of a pull request action a person confirmed,
+/// with a ticket signed for that line when the action takes one. The check before
+/// a push and the action itself both come here, so that the check answers what
+/// the action will be told. A ticket is good for one question: each signs its own.
+fn guard_confirmed_pr_line(
+    repo_path: &str,
+    repo_slug: &str,
+    action: &crate::github::PrAction,
+    words: &[&str],
+) -> Result<crate::harness::PolicyVerdict, crate::ipc_error::CommandError> {
+    if let Some(item) = desktop_ticket_item_for_pr_action(action, words) {
+        if let Some(ticket) = crate::harness::approval_ticket::mint_desktop_ticket(
+            app_action(),
+            repo_slug,
+            vec![item],
+            None,
+        )? {
+            return guard_with_ticket(repo_path, words, &ticket);
+        }
+    }
+    guard(repo_path, words)
 }
 
 /// Builds the single-item `BulkPlanItem` for a desktop-confirmed PR write gate
