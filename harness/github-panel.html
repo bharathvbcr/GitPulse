@@ -212,6 +212,13 @@
           pull_requests: a.search === "nothing" ? [] : [pr(31, { state: a.prState.toUpperCase(), title: "Found by its description" })],
           truncated: false,
         }),
+        cmd_github_cross_repo_inbox: (a) => {
+          if (a.scope !== "authored") throw new Error("gh: network is unreachable");
+          return { scope: a.scope, truncated: false, items: [{
+            repo_slug: "acme/app", number: 4, title: "Written by me", state: "OPEN", url: "https://github.com/acme/app/pull/4",
+            is_draft: false, author: "ada", updated_at: iso(60),
+          }] };
+        },
         cmd_github_pr_diff: (a) => ({ number: a.number, patch: "", truncated: false, total_bytes: 0, head_oid: "c".repeat(40) }),
         cmd_github_pr_threads: (a) => ({ number: a.number, threads: [], total_count: 0, truncated: false, head_oid: "" }),
         cmd_github_pr_page: (a) => {
@@ -741,6 +748,22 @@
             count("cmd_github_context") > contextsBeforeEnter && !!rowDetail(2));
           await pressEnter(rowOf(2));
           check("Enter on the open row closes it", () => !rowDetail(2));
+
+          // ---- the inbox shows only the scope it names -----------------------------
+          const inboxRows = () => $$('[data-testid="inbox-pr-row"]', stage);
+          const inboxScope = (id) => $(`[data-testid="inbox-scope-${id}"]`, stage);
+          $('[data-testid="pr-view-inbox"]', stage).click();
+          await until(() => inboxRows().length === 1);
+          inboxScope("review_requested").click();
+          await until(() => text().includes("gh: network is unreachable"));
+          check("a scope that could not be loaded shows the error, not the rows of the scope before it", () =>
+            inboxScope("review_requested").getAttribute("aria-selected") === "true" && inboxRows().length === 0 && text().includes("gh: network is unreachable"));
+          check("and does not claim there are no pull requests", () => !text().includes("No pull requests in this cross-repository view"));
+          inboxScope("authored").click();
+          await until(() => inboxRows().length === 1 && !text().includes("gh: network is unreachable"));
+          check("the scope that loads shows its rows again", () => inboxRows().length === 1 && text().includes("Written by me"));
+          $('[data-testid="pr-view-repo"]', stage).click();
+          await settle();
 
           // ---- external links --------------------------------------------------
           button("Compare on GitHub", $("[data-page-header]", stage)).click();

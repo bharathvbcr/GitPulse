@@ -603,9 +603,12 @@
     }
   }
 
+  /** What was read for the selected scope; another scope's rows are not shown under its name. */
+  const shownInbox = $derived(inboxData?.scope === inboxScope ? inboxData : null);
+
   function openCrossRepoInbox() {
     prViewMode = "inbox";
-    if (!inboxData || inboxData.scope !== inboxScope) {
+    if (!shownInbox) {
       void loadCrossRepoInbox(inboxScope);
     }
   }
@@ -2127,9 +2130,9 @@
                   </button>
                 {/each}
               </div>
-              {#if inboxData}
+              {#if shownInbox}
                 <span class="text-meta text-textMuted font-mono">
-                  {inboxData.items.length} PR{inboxData.items.length === 1 ? "" : "s"}{inboxData.truncated ? "+" : ""}
+                  {shownInbox.items.length} PR{shownInbox.items.length === 1 ? "" : "s"}{shownInbox.truncated ? "+" : ""}
                 </span>
               {/if}
             </div>
@@ -2138,16 +2141,16 @@
               <div class="gp-notice mb-2" data-tone="danger" role="alert">{inboxError}</div>
             {/if}
 
-            {#if inboxLoading && !inboxData}
+            {#if inboxLoading && !shownInbox}
               <div class="space-y-2" aria-busy="true">
                 <Skeleton class="h-16 w-full" />
                 <Skeleton class="h-16 w-full" />
               </div>
-            {:else if !inboxData || inboxData.items.length === 0}
+            {:else if shownInbox?.items.length === 0}
               <EmptyState icon={GitPullRequest} title="No pull requests in this cross-repository view" compact />
-            {:else}
+            {:else if shownInbox}
               <div class="space-y-2">
-                {#each inboxData.items as item (`${item.repo_slug}#${item.number}`)}
+                {#each shownInbox.items as item (`${item.repo_slug}#${item.number}`)}
                   {@const itemState = stateFact(item.state, item.is_draft)}
                   {@const localPath = inboxCheckouts.get(item.repo_slug.toLowerCase()) ?? null}
                   <div
