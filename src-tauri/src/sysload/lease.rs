@@ -1154,6 +1154,10 @@ pub fn install_headless_links() {
 /// [`ensure_links`] to the hook beside `exe`, only where there are no links or
 /// one is certainly broken: links another install made and that work are its
 /// own, and get only what [`link_installed`] adds.
+///
+/// Links to that same hook without [`HOOK_LINK`] are from a version that linked
+/// `cargo` and `go` whether or not they were installed. They are made anew
+/// once, which takes away the one that is not.
 #[cfg(unix)]
 fn fill_missing_links(config_dir: &Path, exe: &Path, path: &std::ffi::OsStr) -> Result<(), String> {
     let bin = bin_dir(config_dir);
@@ -1161,11 +1165,14 @@ fn fill_missing_links(config_dir: &Path, exe: &Path, path: &std::ffi::OsStr) -> 
     let broken = links
         .iter()
         .any(|link| matches!(link_state(link, None), LinkState::Broken(_)));
-    if !broken && !links.is_empty() {
+    let hook = hook_beside(exe);
+    let from_before = bin.join(HOOK_LINK).symlink_metadata().is_err()
+        && linked_hook(&bin).is_some_and(|linked| hook.as_ref() == Ok(&linked));
+    if !broken && !links.is_empty() && !from_before {
         link_installed(&bin, path);
         return Ok(());
     }
-    ensure_links(config_dir, &hook_beside(exe)?, path)
+    ensure_links(config_dir, &hook?, path)
 }
 
 #[cfg(unix)]

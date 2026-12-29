@@ -965,6 +965,35 @@ fn a_headless_server_makes_missing_links_and_leaves_working_ones() {
 
 #[cfg(unix)]
 #[test]
+fn a_headless_server_takes_away_what_an_older_version_linked_without_looking() {
+    use std::ffi::OsStr;
+    let temp = tempfile::tempdir().unwrap();
+    let config = temp.path().join("config");
+    let bin = bin_dir(&config);
+    let (own, other) = (temp.path().join("own"), temp.path().join("other"));
+    for dir in [&own, &other] {
+        std::fs::create_dir_all(dir).unwrap();
+        crate::test_support::fake_lease_hook(&dir.join("waylode-hook"));
+    }
+    std::fs::create_dir_all(&config).unwrap();
+    crate::hooks::advisory_once::private_dir(&bin).unwrap();
+    for name in LINKED_PROGRAMS {
+        std::os::unix::fs::symlink(own.join("waylode-hook"), bin.join(name)).unwrap();
+    }
+    let tools = temp.path().join("tools");
+    installed(&tools, "cargo");
+    // Another install's links are not this one's to take away.
+    fill_missing_links(&config, &other.join("wayloded"), tools.as_os_str()).unwrap();
+    assert_eq!(linked(&bin), ["cargo", "go"]);
+    fill_missing_links(&config, &own.join("wayloded"), tools.as_os_str()).unwrap();
+    assert_eq!(linked(&bin), ["cargo"]);
+    // Once: a server that a host started with a short PATH takes nothing.
+    fill_missing_links(&config, &own.join("wayloded"), OsStr::new("/nowhere")).unwrap();
+    assert_eq!(linked(&bin), ["cargo"]);
+}
+
+#[cfg(unix)]
+#[test]
 fn a_headless_server_makes_no_links_unless_the_setting_is_on() {
     let serial = crate::test_support::env::env_serial();
     let temp = tempfile::tempdir().unwrap();
