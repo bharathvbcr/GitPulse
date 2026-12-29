@@ -425,6 +425,47 @@ fn the_probe_looks_for_the_agent_that_was_picked() {
     assert!(ssh::AgentProgram::of(MaviBackend::Manvi, None).is_err());
 }
 
+/// The saved runner a thread started with is gone: the thread goes on over plain
+/// ssh, signed in as the host is, and says so. It is no way to pick an account on
+/// a host that never was a saved runner.
+#[test]
+fn a_thread_whose_runner_was_removed_goes_on_without_the_macs_sign_in() {
+    let host = Host::new();
+    let state = MaviState::default();
+    let id = start(
+        &state,
+        over_ssh(json!({"runnerId": "r-000000000000", "signinAccount": "work"})),
+    )
+    .unwrap()
+    .id;
+    let session = state.get(&id).unwrap();
+    assert!(
+        matches!(
+            &session.target,
+            MaviTarget::Ssh {
+                runner_id: None,
+                ..
+            }
+        ),
+        "{:?}",
+        session.target
+    );
+    assert!(
+        wait_until(LIMIT, || !host.read("home/claude-saw").is_empty()),
+        "the agent did not run"
+    );
+    assert_eq!(host.read("home/claude-saw"), "none 0\n");
+    let said = session.replay(0).0;
+    assert!(
+        said.iter()
+            .any(|entry| entry.line.contains("no longer a saved runner")),
+        "{said:?}"
+    );
+
+    let refused = start(&state, over_ssh(json!({"signinAccount": "work"}))).unwrap_err();
+    assert!(refused.contains("used only on a saved runner"), "{refused}");
+}
+
 /// The list and the preview of a host's files are answered only once the person
 /// turned them on.
 #[test]

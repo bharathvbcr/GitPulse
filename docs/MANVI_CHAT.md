@@ -644,7 +644,10 @@ in that config and in the files it `Include`s.
 key and ssh config. A container runner is not offered and is refused: a thread
 there would run on the machine around the container. On a host that asks for a
 password or a second factor, sign in from the Runners panel first: the agent then
-runs over that connection, and ends when it closes.
+runs over that connection, and ends when it closes. A thread follows its host: if
+the runner is removed, the thread goes on over your own ssh settings, without the
+Mac's sign-in, and says so. If the host is saved again, the thread uses it. **Save
+this host** in the new-thread form saves one; a chat does not need it.
 
 **The Mac's Claude sign-in.** A saved runner set to use it gets it for a Claude Code
 thread under the same approval as a runner session, asked for again each time an
