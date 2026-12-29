@@ -95,7 +95,7 @@ pub mod validate;
 mod worktree_seed_tests;
 
 use crate::engine::worktree_hooks::HookCaller;
-use crate::harness::{HostCommand, HostRoute, McpTool};
+use crate::harness::{HostRoute, McpTool};
 use crate::ipc_error::CommandError;
 use devmap_query::contract::with_repository_output;
 use serde::{Deserialize, Serialize};
@@ -3290,6 +3290,9 @@ tool_args! {
             64,
             256,
         ),
+        auto_resolve: Option<bool> = Spec::flag(
+            "Also report, as auto_resolvable, which conflicting pull requests the conflict rules would settle (default false). Read-only: such a pull request is skipped all the same, and the plan_hash does not change",
+        ),
     }
 }
 
@@ -4616,6 +4619,7 @@ fn build_tools() -> Vec<Value> {
                     "worktree_kept_reason": { "type": ["string", "null"], "description": "Why the source worktree and its branch were kept although remove_worktree was true: an agent session or process still works in it, the command gate refused, or git could not remove it. The merge itself still happened" },
                     "scan_note": { "type": ["string", "null"], "description": "Set when the secret scan did not read everything the merge added" },
                     "hook_notice": { "type": ["string", "null"], "description": "Why the repository's pre_remove hook did not run or finish in the worktree that was removed" },
+                    "auto_resolved": { "type": "array", "items": { "type": "object" }, "description": "Conflicted files that were settled by rule, each with its path and tier; empty when there are none. Only happens when the person turned that on. Read each of them" },
                     "error": { "type": ["string", "null"] }
                 },
                 "required": ["ok", "source_branch", "target_branch", "worktree_removed"]
@@ -6103,7 +6107,7 @@ fn build_tools() -> Vec<Value> {
         mutating_tool(
             "waylode_resolve_conflicts",
             "Preview or apply deterministic Tier 1 / Tier 2 conflict resolution",
-            "Runs 100% local-first deterministic conflict resolution (Tier 1 imports/manifests/lockfiles and Tier 2 DevMap symbol-disjoint edits) with zero LLM calls. Preview mode (apply: false, default) returns per-file verdicts, tiers, and revision tokens without modifying the working tree or index. Apply mode (apply: true) verifies every eligible file's revision token against expected_revisions and writes/stages only verified marker-free files under repository trust and harness file/command policy gating.",
+            "Runs 100% local-first deterministic conflict resolution (Tier 1 imports/manifests/lockfiles and Tier 2 DevMap symbol-disjoint edits) with zero LLM calls. Preview mode (apply: false, default) returns per-file verdicts, tiers, and revision tokens without modifying the working tree or index. Apply mode (apply: true) verifies every eligible file's revision token against expected_revisions and writes/stages only verified marker-free files under repository trust and harness file/command policy gating. A file edited since the merge, a binary, deleted or submodule conflict, and a file with a merge driver of its own are left alone, each with its reason.",
             ResolveConflictsArgs::properties(),
             &ResolveConflictsArgs::required(),
             json!({
@@ -8203,6 +8207,7 @@ pub(crate) fn handle_tool_call(requested: &str, arguments: &Value) -> Result<Val
                 "worktree_kept_reason": res.worktree_kept_reason,
                 "scan_note": res.scan_note,
                 "hook_notice": res.hook_notice,
+                "auto_resolved": res.auto_resolved,
                 "error": res.error
             }))
         }
@@ -9819,6 +9824,7 @@ pub(crate) fn handle_tool_call(requested: &str, arguments: &Value) -> Result<Val
                 delete_branch: a.delete_branch.unwrap_or(false),
                 locked_branches: a.locked_branches.unwrap_or_default(),
                 dependency_policy: Default::default(),
+                auto_resolve: a.auto_resolve.unwrap_or(false),
             };
             let plan = crate::github::orchestrate::plan_dry_run(&req)
                 .map_err(CommandError::into_message)?;
@@ -11138,13 +11144,11 @@ fn handle_land_proposals(a: LandProposalsArgs) -> Result<Value, String> {
             }))
         }
         "land" => {
-            use crate::diff::conflict_session::{
-                build_proposal_tree_for_landing, BuildProposalTreeRequest,
+            use crate::engine::conflict_service::{
+                land_proposal_with_resolutions, LandProposalServiceRequest,
+                ProposalChunkChoiceInput, ProposalRefusal, ProposalResolutionInput,
             };
-            use crate::engine::land_queue::{
-                global_land_queue, LandError, ResolvedProposalLandRequest,
-            };
-            use std::collections::HashMap;
+            use crate::engine::land_queue::LandError;
 
             let target_branch = a
                 .target_branch
@@ -11174,154 +11178,46 @@ fn handle_land_proposals(a: LandProposalsArgs) -> Result<Value, String> {
                 lp::proposal_ref_name(&target_branch, oid).map_err(CommandError::into_message)?
             };
 
-            let target_ref = format!("refs/heads/{target_branch}");
-            route.guard(
-                &a.repo_path,
-                &HostCommand::git(["update-ref"])
-                    .reference(&target_ref)
-                    .line(),
-            )?;
-
-            let pkg = lp::read_proposal_by_ref(&repo, &exact_ref)
-                .map_err(CommandError::into_message)?
-                .ok_or_else(|| format!("proposal ref {exact_ref} does not exist"))?;
-
-            let resolution_args = a.resolutions.unwrap_or_default();
-            if resolution_args.is_empty() {
-                return Err(
-                    "action 'land' requires per-file resolutions; tree_oid only checks the tree they build".to_string(),
-                );
-            }
-
-            let mut parsed_resolutions = Vec::with_capacity(resolution_args.len());
-            let mut choice_by_path: HashMap<String, (&str, Option<String>)> =
-                HashMap::with_capacity(resolution_args.len());
-            for item in &resolution_args {
-                let svc_input = crate::engine::conflict_service::ProposalResolutionInput {
-                    file_path: item.file_path.clone(),
-                    choice: item.choice.clone(),
-                    revision: item.revision.clone(),
-                    content: item.content.clone(),
-                    chunks: item.chunks.as_ref().map(|chunks| {
+            let resolutions = a
+                .resolutions
+                .unwrap_or_default()
+                .into_iter()
+                .map(|item| ProposalResolutionInput {
+                    file_path: item.file_path,
+                    choice: item.choice,
+                    revision: item.revision,
+                    content: item.content,
+                    chunks: item.chunks.map(|chunks| {
                         chunks
-                            .iter()
-                            .map(
-                                |c| crate::engine::conflict_service::ProposalChunkChoiceInput {
-                                    choice: c.choice.clone(),
-                                    custom: c.custom.clone(),
-                                },
-                            )
+                            .into_iter()
+                            .map(|chunk| ProposalChunkChoiceInput {
+                                choice: chunk.choice,
+                                custom: chunk.custom,
+                            })
                             .collect()
                     }),
-                    hold_reason: item.hold_reason.clone(),
-                };
-                parsed_resolutions.push(
-                    crate::engine::conflict_service::parse_proposal_resolution_input(&svc_input)?,
-                );
-                choice_by_path.insert(
-                    item.file_path.clone(),
-                    (item.choice.as_str(), item.hold_reason.clone()),
-                );
-            }
-
-            let built = build_proposal_tree_for_landing(
-                &a.repo_path,
-                &BuildProposalTreeRequest {
-                    proposal_ref: exact_ref.clone(),
-                    expected_proposal_commit_oid: a.expected_proposal_commit_oid.clone(),
-                    target_tip_oid: a.expected_target_tip_oid.clone(),
-                    resolutions: parsed_resolutions,
-                },
-                a.tree_oid.as_deref(),
-            )
-            .map_err(CommandError::into_message)?;
-
-            let global_held = a.held.unwrap_or(false);
-            let mut verdicts: Vec<lp::FileResolutionVerdict> = built
-                .keys
-                .into_iter()
-                .map(|key| {
-                    let entry = choice_by_path.get(&key.path);
-                    let hold = entry
-                        .and_then(|(_, h)| h.as_deref())
-                        .map(str::trim)
-                        .filter(|s| !s.is_empty());
-                    if let Some(reason) = hold {
-                        lp::FileResolutionVerdict::held(
-                            key,
-                            lp::ResolutionOrigin::Model,
-                            reason.to_string(),
-                        )
-                    } else if global_held {
-                        lp::FileResolutionVerdict::held(
-                            key,
-                            lp::ResolutionOrigin::Model,
-                            "held for manual review",
-                        )
-                    } else if matches!(
-                        entry.map(|(c, _)| *c),
-                        Some("ours" | "theirs" | "content" | "chunks")
-                    ) {
-                        lp::FileResolutionVerdict::resolved_by_rule(key, None, None)
-                    } else {
-                        lp::FileResolutionVerdict::proposed_by_model(key, None, None)
-                    }
+                    hold_reason: item.hold_reason,
                 })
                 .collect();
-            if verdicts.is_empty() {
-                let dummy_key = lp::ConflictFileKey::new(
-                    "proposal",
-                    "0".repeat(40),
-                    "0".repeat(40),
-                    "0".repeat(40),
-                    "100644",
-                    "100644",
-                    "100644",
-                );
-                let v = if global_held {
-                    lp::FileResolutionVerdict::held(
-                        dummy_key,
-                        lp::ResolutionOrigin::Model,
-                        "held for manual review",
-                    )
-                } else {
-                    lp::FileResolutionVerdict::proposed_by_model(dummy_key, None, None)
-                };
-                verdicts.push(v);
-            }
-
-            let resolver = a
-                .resolver
-                .filter(|s| !s.trim().is_empty())
-                .or_else(|| {
-                    (!pkg.summary.resolver.trim().is_empty()).then(|| pkg.summary.resolver.clone())
-                })
-                .unwrap_or_else(|| "waylode-mcp".to_string());
-            let requested_by = a
-                .requested_by
-                .filter(|s| !s.trim().is_empty())
-                .or_else(|| {
-                    (!pkg.summary.requested_by.trim().is_empty())
-                        .then(|| pkg.summary.requested_by.clone())
-                })
-                .unwrap_or_else(|| "mcp-agent".to_string());
-
-            match global_land_queue().land_resolved_proposal(ResolvedProposalLandRequest {
-                repo,
+            let request = LandProposalServiceRequest {
+                repo_path: a.repo_path.clone(),
                 proposal_ref: exact_ref,
                 target_branch,
                 expected_proposal_commit_oid: a.expected_proposal_commit_oid,
-                expected_target_tip_oid: built.target_tip_oid,
-                tree_oid: built.tree_oid,
-                answer: lp::LandAnswer { files: verdicts },
-                resolver,
-                requested_by,
+                expected_target_tip_oid: a.expected_target_tip_oid,
+                tree_oid: a.tree_oid,
+                resolutions,
+                held: a.held.unwrap_or(false),
+                resolver: a.resolver,
+                default_resolver: "waylode-mcp".to_string(),
+                requested_by: a.requested_by,
+                default_requested_by: "mcp-agent".to_string(),
                 commit_message: a.commit_message,
                 session: a.session.map(Into::into),
                 resolver_session: a.resolver_session.map(Into::into),
-                route,
-                cancel: None,
-            }) {
+            };
+
+            match land_proposal_with_resolutions(request, route) {
                 Ok(outcome) => Ok(json!({
                     "ok": true,
                     "action": "land",
@@ -11334,12 +11230,12 @@ fn handle_land_proposals(a: LandProposalsArgs) -> Result<Value, String> {
                     },
                     "error": null,
                 })),
-                Err(
+                Err(ProposalRefusal::Land(
                     err @ (LandError::Rejected { .. }
                     | LandError::CasExhausted { .. }
                     | LandError::Held { .. }
                     | LandError::Failed { .. }),
-                ) => {
+                )) => {
                     let msg = err.to_string();
                     Ok(json!({
                         "ok": false,
@@ -11391,20 +11287,7 @@ fn handle_resolve_conflicts(a: ResolveConflictsArgs) -> Result<Value, String> {
     )
     .map_err(CommandError::into_message)?;
 
-    let ok = outcome.stopped_on_error.is_none();
-    Ok(json!({
-        "ok": ok,
-        "repo_path": a.repo_path,
-        "apply": outcome.apply,
-        "total_conflicted": outcome.total_conflicted,
-        "resolved_count": outcome.resolved_count,
-        "applied_count": outcome.applied_count,
-        "unresolved_count": outcome.unresolved_count,
-        "stopped_on_error": outcome.stopped_on_error,
-        "policy": outcome.policy,
-        "files": outcome.files,
-        "error": outcome.stopped_on_error,
-    }))
+    outcome.to_answer(&a.repo_path)
 }
 
 /// How many commits a stack is first read from here. What forks off further down is

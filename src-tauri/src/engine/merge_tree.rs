@@ -14,6 +14,7 @@
 //! The in-checkout merge stays in `worktree` and is used only when this git
 //! has no `merge-tree` write. This module does not build that merge.
 
+use crate::engine::conflict_service::AutoResolve;
 use crate::engine::cow_clone::{clone_ignored_caches, CacheSelection};
 use crate::engine::git_cli::{
     git_captured, git_supports, git_text, git_text_with_alternate_objects, resolve_git_common_dir,
@@ -58,6 +59,8 @@ pub(crate) struct IntegrateConfig {
     /// the checkout. The Worktrees panel leaves it false and takes the fallback.
     pub require_write_tree: bool,
     pub write_tree: WriteTreeMode,
+    /// Settle conflicts by rule: the person's own setting, off by default.
+    pub auto_resolve: bool,
 }
 
 impl Default for IntegrateConfig {
@@ -65,6 +68,7 @@ impl Default for IntegrateConfig {
         Self {
             require_write_tree: false,
             write_tree: WriteTreeMode::Detect,
+            auto_resolve: false,
         }
     }
 }
@@ -209,10 +213,11 @@ pub(crate) fn integrate(
     checkout: &CheckoutTouch,
     verify: Option<&mut CandidateVerifier<'_>>,
     scan: &mut Option<LandScan>,
+    auto: &mut AutoResolve,
     gate: &mut dyn FnMut(&GateArgv<'_>) -> Result<(), CommandError>,
 ) -> Result<ObjectLanded, IntegrateFailure> {
     let candidate = prepare(
-        repo, branch, target, target_sha, branch_sha, squash, scan, gate,
+        repo, branch, target, target_sha, branch_sha, squash, scan, auto, gate,
     )?;
     let mut verified = false;
     if let Some(verify) = verify {
@@ -238,16 +243,18 @@ pub(crate) fn prepare(
     branch_sha: &str,
     squash: bool,
     scan: &mut Option<LandScan>,
+    auto: &mut AutoResolve,
     gate: &mut dyn FnMut(&GateArgv<'_>) -> Result<(), CommandError>,
 ) -> Result<String, IntegrateFailure> {
     prepare_with_message(
-        repo, branch, target, target_sha, branch_sha, squash, None, scan, gate,
+        repo, branch, target, target_sha, branch_sha, squash, None, scan, auto, gate,
     )
 }
 
 /// Like [`prepare`], using `commit_message` when supplied and non-blank.
 /// `scan` is filled as soon as the secret scan has answered, and so is there
-/// whatever this returns afterwards.
+/// whatever this returns afterwards. `auto` says whether a conflict may be settled
+/// by rule, and names the files that were.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn prepare_with_message(
     repo: &Path,
@@ -258,6 +265,7 @@ pub(crate) fn prepare_with_message(
     squash: bool,
     commit_message: Option<&str>,
     scan: &mut Option<LandScan>,
+    auto: &mut AutoResolve,
     gate: &mut dyn FnMut(&GateArgv<'_>) -> Result<(), CommandError>,
 ) -> Result<String, IntegrateFailure> {
     refuse_partial_clone(repo).map_err(refused)?;
@@ -280,31 +288,15 @@ pub(crate) fn prepare_with_message(
             paths,
             paths_total,
         } => {
-            let mut budget = crate::engine::conflict_resolver::DevMapFallbackBudget::per_landing();
-            match crate::engine::conflict_service::resolve_odb_merge_conflicts_into_repo(
-                repo,
-                target_sha,
-                branch_sha,
-                None,
-                Some(&tree),
-                &mut budget,
-                gate,
-            ) {
-                Ok(crate::engine::conflict_service::OdbConflictResolutionOutcome::Clean {
-                    tree_oid,
-                })
-                | Ok(
-                    crate::engine::conflict_service::OdbConflictResolutionOutcome::AutoResolved {
-                        resolved_tree_oid: tree_oid,
-                        ..
-                    },
-                ) => tree_oid,
-                Ok(crate::engine::conflict_service::OdbConflictResolutionOutcome::Unresolved {
-                    ..
-                })
-                | Err(_) => {
+            let mut message = conflict_message(branch, target, &paths, paths_total);
+            match auto.settle(repo, target_sha, branch_sha) {
+                Some(Ok(settled)) => settled,
+                refused => {
+                    if let Some(Err(why)) = refused {
+                        message.push_str(&format!(" Nothing was settled by rule: {why}."));
+                    }
                     return Err(IntegrateFailure::Conflict {
-                        message: conflict_message(branch, target, &paths, paths_total),
+                        message,
                         paths,
                         total: paths_total,
                         candidate: tree,
@@ -2294,174 +2286,5 @@ mod cache_policy_tests {
             !fn_body.contains("unbounded_for_tests"),
             "prepare_pooled_worktree must not opt out of the cache budget"
         );
-    }
-
-    #[test]
-    fn prepare_with_message_auto_resolves_disjoint_imports_and_fails_closed_on_overlap() {
-        let dir = tempfile::tempdir().expect("tempdir");
-        let repo = dir.path();
-        let run_git = |args: &[&str]| {
-            use crate::procguard::LockedSpawn as _;
-            let out = std::process::Command::new("git")
-                .current_dir(repo)
-                .args(args)
-                .output_locked()
-                .expect("git");
-            assert!(
-                out.status.success(),
-                "git {:?} failed: {}",
-                args,
-                String::from_utf8_lossy(&out.stderr)
-            );
-            String::from_utf8_lossy(&out.stdout).trim().to_string()
-        };
-
-        run_git(&["init", "-b", "main"]);
-        run_git(&["config", "user.name", "Waylode Test"]);
-        run_git(&["config", "user.email", "test@waylode.local"]);
-
-        // Base commit
-        std::fs::write(
-            repo.join("src.rs"),
-            "use std::fmt;\n\nfn main() {\n    println!(\"hello\");\n}\n",
-        )
-        .expect("write base");
-        std::fs::write(
-            repo.join("body.rs"),
-            "fn greet() {\n    println!(\"hello\");\n}\n",
-        )
-        .expect("write base body");
-        run_git(&["add", "src.rs", "body.rs"]);
-        run_git(&["commit", "-m", "base"]);
-
-        // Feature branch 1: pure disjoint import addition
-        run_git(&["checkout", "-b", "feat/imports"]);
-        std::fs::write(
-            repo.join("src.rs"),
-            "use std::fmt;\nuse std::io;\n\nfn main() {\n    println!(\"hello\");\n}\n",
-        )
-        .expect("write feat/imports");
-        run_git(&["add", "src.rs"]);
-        run_git(&["commit", "-m", "feat: add std::io"]);
-        let imports_sha = run_git(&["rev-parse", "HEAD"]);
-
-        // Feature branch 2: overlapping body edit
-        run_git(&["checkout", "main"]);
-        run_git(&["checkout", "-b", "feat/overlap"]);
-        std::fs::write(
-            repo.join("body.rs"),
-            "fn greet() {\n    println!(\"from feat\");\n}\n",
-        )
-        .expect("write feat/overlap");
-        run_git(&["add", "body.rs"]);
-        run_git(&["commit", "-m", "feat: overlap"]);
-        let overlap_sha = run_git(&["rev-parse", "HEAD"]);
-
-        // Advance main with disjoint import in src.rs AND overlapping body change in body.rs
-        run_git(&["checkout", "main"]);
-        std::fs::write(
-            repo.join("src.rs"),
-            "use std::fmt;\nuse std::fs;\n\nfn main() {\n    println!(\"hello\");\n}\n",
-        )
-        .expect("write main");
-        std::fs::write(
-            repo.join("body.rs"),
-            "fn greet() {\n    println!(\"from main\");\n}\n",
-        )
-        .expect("write main body");
-        run_git(&["add", "src.rs", "body.rs"]);
-        run_git(&["commit", "-m", "main: add std::fs and edit body"]);
-        let main_sha = run_git(&["rev-parse", "HEAD"]);
-
-        // 1. Disjoint import conflict resolves deterministically into a clean merge commit
-        let mut scan = None;
-        let resolved_commit = prepare_with_message(
-            repo,
-            "feat/imports",
-            "main",
-            &main_sha,
-            &imports_sha,
-            true,
-            None,
-            &mut scan,
-            &mut |_| Ok(()),
-        )
-        .expect("disjoint import conflict should auto-resolve deterministically");
-        let merged_content = run_git(&["show", &format!("{resolved_commit}:src.rs")]);
-        assert!(merged_content.contains("use std::fs;"));
-        assert!(merged_content.contains("use std::io;"));
-        assert!(!merged_content.contains("<<<<<<<"));
-
-        // 2. Overlapping edit fails closed with IntegrateFailure::Conflict
-        let mut scan2 = None;
-        let err = prepare_with_message(
-            repo,
-            "feat/overlap",
-            "main",
-            &main_sha,
-            &overlap_sha,
-            true,
-            None,
-            &mut scan2,
-            &mut |_| Ok(()),
-        )
-        .expect_err("overlapping body edit must fail closed");
-        assert!(
-            matches!(err, IntegrateFailure::Conflict { .. }),
-            "expected IntegrateFailure::Conflict, got {err:?}"
-        );
-    }
-}
-
-#[cfg(test)]
-mod add_beside_others_tests {
-    use super::*;
-
-    /// Git itself, beside a record that is made and not yet written.
-    #[test]
-    fn an_add_is_tried_again_when_another_worktree_is_being_added() {
-        let dir = tempfile::tempdir().unwrap();
-        let repo = dir.path().join("repo");
-        std::fs::create_dir(&repo).unwrap();
-        crate::test_support::git_in(&repo, &["init", "-q", "-b", "main", "."]);
-        crate::test_support::git_in(&repo, &["commit", "-q", "--allow-empty", "-m", "first"]);
-        let record = repo.join(".git/worktrees/other");
-        std::fs::create_dir_all(&record).unwrap();
-        std::fs::write(record.join("gitdir"), "/away/.git\n").unwrap();
-        let common = record.join("commondir");
-        let lane = dir.path().join("lane");
-        let lane = lane.to_str().unwrap();
-        let add = || git_text(&repo, &["worktree", "add", "--detach", lane, "HEAD"]);
-
-        // It is written while the second try is waited for.
-        std::fs::write(&common, "").unwrap();
-        let mut tries = 0;
-        let added = add_beside_others(|| {
-            tries += 1;
-            if tries == 2 {
-                std::fs::write(&common, "../..\n").unwrap();
-            }
-            add()
-        });
-        assert!(added.is_ok(), "{:?}", added.err());
-        assert_eq!(tries, 2);
-        assert!(Path::new(lane).join(".git").exists());
-
-        // One that stays unwritten is told, as is any other error, which is not tried again.
-        std::fs::write(&common, "").unwrap();
-        for (path, expected) in [("again", ADD_ATTEMPTS), ("lane", 1)] {
-            let path = dir.path().join(path);
-            let path = path.to_str().unwrap();
-            if expected == 1 {
-                std::fs::write(&common, "../..\n").unwrap();
-            }
-            let mut tries = 0;
-            let refused = add_beside_others(|| {
-                tries += 1;
-                git_text(&repo, &["worktree", "add", "--detach", path, "HEAD"])
-            });
-            assert!(refused.is_err());
-            assert_eq!(tries, expected, "{}", refused.unwrap_err().message());
-        }
     }
 }

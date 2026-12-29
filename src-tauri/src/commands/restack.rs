@@ -47,6 +47,7 @@ pub async fn cmd_undo_post_land_restack(
         let checks = Checks {
             gate: &|argv| guard_argv(&repo_path, argv).map(|verdict| fold.record(verdict)),
             worktree_free: &|path| worktree_free(&workbench, &repo_path, path),
+            auto_resolve: false,
         };
         let output = post_land_restack::undo(&repo_path, &repo, &id, &checks)?;
         Ok(Guarded {

@@ -20,7 +20,7 @@ USAGE:
     wl pr sync    [--repo <path>] [--remote <name>] [--pr <n>...] [--offline] [--json]
     wl pr list    [--repo <path>] [--base <ref>] [--lock <branch>...] [--json]
     wl pr cluster [--repo <path>] [--base <ref>] [--lock <branch>...] [--json]
-    wl pr plan    [--repo <path>] [--base <ref>] [--method <squash|merge|rebase>] [--delete-branch] [--lock <branch>...] [--json]
+    wl pr plan    [--repo <path>] [--base <ref>] [--method <squash|merge|rebase>] [--delete-branch] [--lock <branch>...] [--auto-resolve] [--json]
     wl pr execute [--repo <path>] --plan-hash <sha256> --approval-receipt <id> [--approved-by <name>] [--base <ref>] [--method <squash|merge|rebase>] [--delete-branch] [--lock <branch>...] [--expect-head <n=sha>...] [--rate-limit-ms <ms>] [--admin] [--json]
 
 SUBCOMMANDS:
@@ -44,6 +44,7 @@ OPTIONS:
     --method <strategy>        Merge method: squash (default), merge, or rebase
     --delete-branch            Delete non-locked head branches after merge
     --lock <branch>            Extra branch name to treat as locked-in (repeatable)
+    --auto-resolve             Also say in `plan` which conflicts the conflict rules would settle; changes no action
     --plan-hash <sha256>       Expected SHA-256 plan_hash from `wl pr plan`
     --approval-receipt <id>    Human approval receipt for `execute`; must contain the whole plan_hash `wl pr plan` printed
     --approved-by <name>       Optional approver identity recorded with the receipt
@@ -81,6 +82,7 @@ pub enum PrCommand {
         merge_method: PrMergeMethod,
         delete_branch: bool,
         locked_branches: Vec<String>,
+        auto_resolve: bool,
         json: bool,
     },
     Execute {
@@ -284,6 +286,7 @@ fn parse_plan(args: &[OsString]) -> Result<PrCommand, String> {
     let mut merge_method = PrMergeMethod::default();
     let mut delete_branch = false;
     let mut locked_branches = Vec::new();
+    let mut auto_resolve = false;
     let mut json = false;
     let mut i = 0usize;
     while i < args.len() {
@@ -296,6 +299,8 @@ fn parse_plan(args: &[OsString]) -> Result<PrCommand, String> {
             json = true;
         } else if arg == "--delete-branch" {
             delete_branch = true;
+        } else if arg == "--auto-resolve" {
+            auto_resolve = true;
         } else if arg == "--repo" {
             repo = Some(take_value(args, &mut i, "--repo")?);
         } else if let Some(val) = strip_eq_value(arg, "--repo=")? {
@@ -326,6 +331,7 @@ fn parse_plan(args: &[OsString]) -> Result<PrCommand, String> {
         merge_method,
         delete_branch,
         locked_branches,
+        auto_resolve,
         json,
     })
 }
@@ -623,6 +629,7 @@ pub fn run(cmd: PrCommand) -> i32 {
             merge_method,
             delete_branch,
             locked_branches,
+            auto_resolve,
             json,
         } => {
             let repo_path = match resolve_repo_path(repo.as_deref()) {
@@ -636,6 +643,7 @@ pub fn run(cmd: PrCommand) -> i32 {
                 delete_branch,
                 locked_branches,
                 dependency_policy: RequestedDependencyPolicy::default(),
+                auto_resolve,
             };
             match plan_dry_run(&req) {
                 Ok(plan) => {
@@ -673,7 +681,6 @@ pub fn run(cmd: PrCommand) -> i32 {
                         for step in &plan.actions {
                             let label = match step.action {
                                 PrPlanActionKind::Merge => "merge",
-                                PrPlanActionKind::AutoResolve => "auto_resolve",
                                 PrPlanActionKind::CloseDuplicate => "close_duplicate",
                                 PrPlanActionKind::SkipConflict => "skip_conflict",
                                 PrPlanActionKind::SkipDependency => "skip_dependency",
@@ -860,6 +867,7 @@ mod tests {
                 "--method",
                 "rebase",
                 "--delete-branch",
+                "--auto-resolve",
                 "--json"
             ])),
             Ok(PrCommand::Plan {
@@ -868,6 +876,7 @@ mod tests {
                 merge_method: PrMergeMethod::Rebase,
                 delete_branch: true,
                 locked_branches: Vec::new(),
+                auto_resolve: true,
                 json: true,
             })
         );

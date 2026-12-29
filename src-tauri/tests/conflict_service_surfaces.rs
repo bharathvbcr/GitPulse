@@ -16,7 +16,6 @@ use serde_json::{json, Value};
 
 use waylode_lib::cli::conflict::{self, ConflictCommand};
 use waylode_lib::cli::proposals::{self, ProposalsCommand, ProposalsOptions};
-use waylode_lib::engine::conflict_resolver::ResolutionTier;
 use waylode_lib::engine::land_proposals::{
     create_proposal, CreateProposalRequest, ProposedFileInput,
 };
@@ -279,6 +278,10 @@ fn mcp_land_proposals_supports_content_chunks_and_session_trailers() {
         }),
     );
     assert!(!is_err, "{landed}");
+    assert_eq!(
+        landed["landed"]["proposes"], true,
+        "text from the caller is a proposal, not the work of a rule: {landed}"
+    );
     let commit_oid = landed["landed_oid"]
         .as_str()
         .or_else(|| landed["landed"]["landed_oid"].as_str())
@@ -371,15 +374,44 @@ fn unified_cli_conflict_and_proposals_execute_end_to_end() {
     assert_eq!(read["ok"], true);
     assert_eq!(read["proposal"]["files"][0]["content"], "proposed\n");
 
+    let land = |resolutions: String| {
+        proposals::execute_json(&ProposalsCommand::Land(Box::new(ProposalsOptions {
+            repo: Some(repo_str.clone()),
+            ref_name: Some(summary.ref_name.clone()),
+            target_branch: Some("main".into()),
+            resolutions_json: Some(resolutions),
+            json: true,
+            ..Default::default()
+        })))
+        .expect_err("refused before anything is built")
+    };
+    let none = land("[]".into());
+    assert!(none.contains("requires per-file resolutions"), "{none}");
+    let one = json!({ "file_path": "src.rs", "choice": "ours" });
+    let many = land(serde_json::to_string(&vec![one; 513]).unwrap());
+    assert!(many.contains("at most 512 files"), "{many}");
+
+    // Manvi, where there is one, judges a command line as the agent's that typed it.
+    let plumbing = ["git", "update-ref", "-d", summary.ref_name.as_str()];
+    let gated = waylode_lib::harness::guard_command(&repo_str, &plumbing).is_err();
+    if hermetic_env::manvi_under_test().is_some() {
+        assert!(gated, "the Manvi under test lets a command line move a ref");
+    }
     let dropped = proposals::execute_json(&ProposalsCommand::Drop(Box::new(ProposalsOptions {
         repo: Some(repo_str.clone()),
         ref_name: Some(summary.ref_name.clone()),
         json: true,
         ..Default::default()
-    })))
-    .expect("cli proposals drop");
-    assert_eq!(dropped["ok"], true);
-    assert_eq!(dropped["dropped"], true);
+    })));
+    let kept = run_git(repo, &["for-each-ref", &summary.ref_name]);
+    if gated {
+        let refused = dropped.expect_err("a ref moved past the gate");
+        assert!(refused.contains("waylode_land_proposals"), "{refused}");
+        assert!(!kept.is_empty());
+    } else {
+        assert_eq!(dropped.expect("cli proposals drop")["dropped"], true);
+        assert!(kept.is_empty(), "{kept}");
+    }
 
     // 2. Unified CLI conflict preview + apply
     let merge = Command::new("git")
@@ -410,13 +442,23 @@ fn unified_cli_conflict_and_proposals_execute_end_to_end() {
         json: true,
     })
     .expect("cli conflict apply");
-    assert_eq!(applied["ok"], true);
-    assert_eq!(applied["applied_count"], 1);
-    assert_eq!(applied["files"][0]["staged"], true);
+    let on_disk = std::fs::read_to_string(repo.join("src.rs")).unwrap();
+    if gated {
+        assert_eq!(applied["ok"], false, "{applied}");
+        assert_eq!(applied["applied_count"], 0, "{applied}");
+        let refused = applied["error"].as_str().unwrap();
+        assert!(refused.contains("waylode_resolve_conflicts"), "{refused}");
+        assert!(on_disk.contains("<<<<<<<"), "{on_disk}");
+    } else {
+        assert_eq!(applied["ok"], true, "{applied}");
+        assert_eq!(applied["applied_count"], 1, "{applied}");
+        assert_eq!(applied["files"][0]["staged"], true, "{applied}");
+        assert!(!on_disk.contains("<<<<<<<"), "{on_disk}");
+    }
 }
 
 #[test]
-fn pr_dry_run_reports_auto_resolve_and_skip_conflict() {
+fn the_dry_run_names_what_rules_would_settle_only_when_asked_and_changes_no_action() {
     let dir = init_repo();
     let repo = dir.path();
 
@@ -466,24 +508,64 @@ fn pr_dry_run_reports_auto_resolve_and_skip_conflict() {
         "PR 73",
     );
 
-    let plan = plan_dry_run(&PrPlanRequest {
-        repo_path: repo.to_string_lossy().to_string(),
-        base_ref: Some("main".to_string()),
-        ..Default::default()
-    })
-    .expect("plan_dry_run");
+    let plan = |auto_resolve: bool| {
+        plan_dry_run(&PrPlanRequest {
+            repo_path: repo.to_string_lossy().to_string(),
+            base_ref: Some("main".to_string()),
+            auto_resolve,
+            ..Default::default()
+        })
+        .expect("plan_dry_run")
+    };
+    let (off, on) = (plan(false), plan(true));
+    assert_eq!(off.plan_hash, on.plan_hash);
+    for plan in [&off, &on] {
+        let kinds: Vec<_> = plan
+            .actions
+            .iter()
+            .map(|a| (a.pr_number, a.action))
+            .collect();
+        assert_eq!(
+            kinds,
+            [
+                (70, PrPlanActionKind::Merge),
+                (71, PrPlanActionKind::SkipConflict),
+                (72, PrPlanActionKind::Merge),
+                (73, PrPlanActionKind::SkipConflict),
+            ]
+        );
+    }
+    assert!(off.actions.iter().all(|a| a.auto_resolvable.is_empty()));
+    assert!(off.actions.iter().all(|a| !a.reason.contains("rule")));
 
-    let a70 = plan.actions.iter().find(|a| a.pr_number == 70).unwrap();
-    let a71 = plan.actions.iter().find(|a| a.pr_number == 71).unwrap();
-    let a72 = plan.actions.iter().find(|a| a.pr_number == 72).unwrap();
-    let a73 = plan.actions.iter().find(|a| a.pr_number == 73).unwrap();
+    let of = |pr: u64| on.actions.iter().find(|a| a.pr_number == pr).unwrap();
+    assert_eq!(
+        serde_json::to_value(&of(71).auto_resolvable).unwrap(),
+        json!([{ "path": "src.rs", "tier": "Tier1Imports" }])
+    );
+    assert!(of(71).reason.contains("rules would settle"));
+    assert!(of(73).auto_resolvable.is_empty());
+    assert!(
+        of(73).reason.contains("no rule settles it"),
+        "{}",
+        of(73).reason
+    );
 
-    assert_eq!(a70.action, PrPlanActionKind::Merge);
-    assert_eq!(a71.action, PrPlanActionKind::AutoResolve);
-    assert_eq!(a71.auto_resolve_tiers, vec![ResolutionTier::Tier1Imports]);
-    assert_eq!(a72.action, PrPlanActionKind::Merge);
-    assert_eq!(a73.action, PrPlanActionKind::SkipConflict);
-    assert!(a73.auto_resolve_tiers.is_empty());
+    // The MCP tool takes the same flag, and leaves it off.
+    let _trust = trust_repo(repo);
+    for (asked, says) in [(json!({}), false), (json!({ "auto_resolve": true }), true)] {
+        let mut arguments = asked;
+        arguments["repo_path"] = repo.to_string_lossy().into();
+        arguments["base_ref"] = "main".into();
+        let (is_err, answer) = call_mcp_tool("waylode_pr_plan_dry_run", arguments);
+        assert!(!is_err, "{answer}");
+        assert_eq!(answer["plan_hash"], on.plan_hash.as_str());
+        assert_eq!(
+            answer.to_string().contains("auto_resolvable"),
+            says,
+            "{answer}"
+        );
+    }
 }
 
 #[test]
@@ -532,7 +614,7 @@ fn mcp_tools_list_advertises_resolve_conflicts_and_extended_land_proposals() {
 }
 
 #[test]
-fn single_branch_merge_auto_resolves_disjoint_imports_and_fails_closed_on_overlap() {
+fn a_merge_settles_imports_only_after_the_person_turned_it_on_and_never_an_overlap() {
     let dir = init_repo();
     let repo = dir.path();
     let _trust = trust_repo(repo);
@@ -594,24 +676,39 @@ fn single_branch_merge_auto_resolves_disjoint_imports_and_fails_closed_on_overla
 
     let repo_str = repo.to_string_lossy().to_string();
 
-    // 1. Disjoint import conflict merges cleanly via MCP waylode_worktree_merge
-    let (is_err, merged) = call_mcp_tool(
-        "waylode_worktree_merge",
-        json!({
-            "repo_path": repo_str,
-            "source_branch": "feat/imports",
-            "target_branch": "main",
-            "remove_worktree": false
-        }),
-    );
+    let merge = || {
+        call_mcp_tool(
+            "waylode_worktree_merge",
+            json!({
+                "repo_path": repo_str,
+                "source_branch": "feat/imports",
+                "target_branch": "main",
+                "remove_worktree": false
+            }),
+        )
+    };
+
+    // 1. Off, as it is until somebody turns it on: the conflict stops the merge
+    let before = run_git(repo, &["rev-parse", "main"]);
+    let (off_err, off) = merge();
+    assert!(off_err || off["ok"] == false, "{off}");
+    assert_eq!(run_git(repo, &["rev-parse", "main"]), before);
+
+    // 2. On, the merge settles it and names the file
+    waylode_lib::tool_config::save_auto_resolve_conflicts(true, &|_, _| true).unwrap();
+    let (is_err, merged) = merge();
     assert!(!is_err, "{merged}");
     assert_eq!(merged["ok"], true, "{merged}");
+    assert_eq!(
+        merged["auto_resolved"],
+        json!([{ "path": "src.rs", "tier": "Tier1Imports" }])
+    );
     let merged_src = run_git(repo, &["show", "main:src.rs"]);
     assert!(merged_src.contains("use std::fs;"), "{merged_src}");
     assert!(merged_src.contains("use std::io;"), "{merged_src}");
     assert!(!merged_src.contains("<<<<<<<"), "{merged_src}");
 
-    // 2. Overlapping edit fails closed with conflict
+    // 3. An overlap stays a conflict
     let (overlap_err, overlap_resp) = call_mcp_tool(
         "waylode_worktree_merge",
         json!({
@@ -625,4 +722,5 @@ fn single_branch_merge_auto_resolves_disjoint_imports_and_fails_closed_on_overla
         overlap_err || overlap_resp["ok"] == false,
         "overlapping single-branch merge must fail closed: err={overlap_err} body={overlap_resp}"
     );
+    waylode_lib::tool_config::save_auto_resolve_conflicts(false, &|_, _| false).unwrap();
 }

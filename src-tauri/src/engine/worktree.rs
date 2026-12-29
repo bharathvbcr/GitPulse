@@ -6305,6 +6305,10 @@ pub struct MergeTeardownResult {
     /// Shown to the person.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub scan_note: Option<String>,
+    /// Conflicted files settled by rule, which the person turned on. Empty when
+    /// it is off.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub auto_resolved: Vec<crate::engine::conflict_service::AutoResolvedFile>,
 }
 
 /// Why a merge and teardown did not merge. It crosses the IPC boundary as
@@ -6604,6 +6608,7 @@ pub(crate) fn merge_and_teardown_verified(
         crate::engine::merge_tree::IntegrateConfig {
             require_write_tree,
             write_tree: crate::engine::merge_tree::WriteTreeMode::Detect,
+            auto_resolve: crate::tool_config::personal_auto_resolve_conflicts(),
         },
         verify,
         gate,
@@ -6837,6 +6842,7 @@ pub(crate) fn merge_and_teardown_configured(
     let candidate_oid = integrated.candidate_oid;
     let checkout_note = integrated.checkout_note;
     let scan_note = integrated.scan_note;
+    let auto_resolved = integrated.auto_resolved;
     let checkout_advanced = integrated.checkout_advanced;
     let checkout_fallback = integrated.checkout_fallback;
     let branch_ref = format!("refs/heads/{branch}");
@@ -7019,6 +7025,7 @@ pub(crate) fn merge_and_teardown_configured(
         checkout_fallback,
         checkout_note,
         scan_note,
+        auto_resolved,
     })
 }
 
@@ -7062,6 +7069,7 @@ struct IntegrateBranchOutcome {
     checkout_note: Option<String>,
     /// What the secret scan has to say about a landing made here.
     scan_note: Option<String>,
+    auto_resolved: Vec<crate::engine::conflict_service::AutoResolvedFile>,
 }
 
 /// Canonical locked branch integration path backed by `merge_tree`
@@ -7324,6 +7332,7 @@ fn integrate_branch_locked<'a>(
                     matched.landed_oid
                 )),
                 scan_note: None,
+                auto_resolved: Vec::new(),
             },
             guard,
         ));
@@ -7345,6 +7354,7 @@ fn integrate_branch_locked<'a>(
                     checkout_fallback: false,
                     checkout_note: None,
                     scan_note: None,
+                    auto_resolved: Vec::new(),
                 },
                 guard,
             ));
@@ -7356,6 +7366,7 @@ fn integrate_branch_locked<'a>(
     let checkout_advanced: bool;
     let mut checkout_fallback = false;
     let mut scan = None;
+    let mut auto = crate::engine::conflict_service::AutoResolve::when(req.config.auto_resolve);
     if object_db {
         let integrate_result = if verify.is_none() && req.commit_message.is_none() {
             let touch = checkout_holders(repo, target)?;
@@ -7369,6 +7380,7 @@ fn integrate_branch_locked<'a>(
                 &touch,
                 None,
                 &mut scan,
+                &mut auto,
                 gate,
             )
         } else {
@@ -7382,6 +7394,7 @@ fn integrate_branch_locked<'a>(
                     req.squash,
                     req.commit_message,
                     &mut scan,
+                    &mut auto,
                     gate,
                 )
             } else {
@@ -7393,6 +7406,7 @@ fn integrate_branch_locked<'a>(
                     &merged_tip,
                     req.squash,
                     &mut scan,
+                    &mut auto,
                     gate,
                 )
             };
@@ -7569,6 +7583,18 @@ fn integrate_branch_locked<'a>(
         );
     }
 
+    // In the checkout git merges on its own, and stops at every conflict.
+    let auto_resolved = if checkout_fallback {
+        Vec::new()
+    } else {
+        auto.files
+    };
+    let settled = crate::engine::conflict_service::auto_resolved_note(&auto_resolved);
+    let checkout_note = match (settled, checkout_note) {
+        (Some(settled), Some(note)) => Some(format!("{settled} {note}")),
+        (settled, note) => settled.or(note),
+    };
+
     let squashed_commit = if req.squash {
         landed_oid.filter(|tip| tip != &before_oid)
     } else {
@@ -7587,6 +7613,7 @@ fn integrate_branch_locked<'a>(
             checkout_fallback,
             checkout_note,
             scan_note,
+            auto_resolved,
         },
         guard,
     ))
@@ -11041,6 +11068,9 @@ pub struct WorktreeMergeResult {
     /// worktree that was removed.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub hook_notice: Option<String>,
+    /// As [`MergeTeardownResult::auto_resolved`].
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub auto_resolved: Vec<crate::engine::conflict_service::AutoResolvedFile>,
 }
 
 /// Returns `true` when `rel_path` names a machine-generated runtime state file
@@ -11438,7 +11468,7 @@ pub(crate) fn merge_worktree_pipeline_verified(
     crate::harness::guard_command(anchor_str, &["git", "merge", merge_flag, source_branch])
         .map_err(CommandError::from)?;
 
-    let (source_sha, source_wt_path, squashed_sha, final_sha, scan_note) = {
+    let (source_sha, source_wt_path, squashed_sha, final_sha, scan_note, auto_resolved) = {
         let repo_lock = repo_mutation_lock(&anchor);
         let guard = repo_lock.lock()?;
 
@@ -11472,7 +11502,10 @@ pub(crate) fn merge_worktree_pipeline_verified(
                 squash,
                 commit_message,
                 expected_tip: None,
-                config: crate::engine::merge_tree::IntegrateConfig::default(),
+                config: crate::engine::merge_tree::IntegrateConfig {
+                    auto_resolve: crate::tool_config::personal_auto_resolve_conflicts(),
+                    ..Default::default()
+                },
                 check_six_point: true,
                 filter_runtime_artifacts_on_source: true,
                 allow_dirty_main_hooks_fallback: false,
@@ -11496,6 +11529,7 @@ pub(crate) fn merge_worktree_pipeline_verified(
             integrated.squashed_commit,
             final_sha,
             integrated.scan_note,
+            integrated.auto_resolved,
         )
     };
 
@@ -11632,6 +11666,7 @@ pub(crate) fn merge_worktree_pipeline_verified(
         error: None,
         scan_note,
         hook_notice,
+        auto_resolved,
     })
 }
 
@@ -16684,6 +16719,7 @@ some-future-field whatever
             } else {
                 crate::engine::merge_tree::WriteTreeMode::ForceUnsupported
             },
+            auto_resolve: false,
         }
     }
 
@@ -16757,6 +16793,64 @@ some-future-field whatever
             2,
             "the scratch worktree was left registered"
         );
+    }
+
+    /// The conflict is one that a rule settles, and that changes nothing until the
+    /// setting is on.
+    #[test]
+    fn a_conflict_is_settled_by_rule_only_when_the_setting_is_on() {
+        for (on, squash) in [(false, false), (true, false), (true, true)] {
+            let (dir, wt) = teardown_fixture(None);
+            let repo = dir.path();
+            let source = |name: &str| format!("use std::{name};\n\nfn main() {{}}\n");
+            std::fs::write(repo.join("src.rs"), source("fmt")).unwrap();
+            crate::test_support::git_in(repo, &["add", "src.rs"]);
+            crate::test_support::git_in(repo, &["commit", "-qm", "source"]);
+            crate::test_support::git_in(wt.path(), &["merge", "-q", "--no-edit", "main"]);
+            for (at, name) in [
+                (repo, "fmt;\nuse std::fs"),
+                (wt.path(), "fmt;\nuse std::io"),
+            ] {
+                std::fs::write(at.join("src.rs"), source(name)).unwrap();
+                crate::test_support::git_in(at, &["commit", "-qam", "an import"]);
+            }
+            let before = rev(repo, "HEAD");
+            let merged = merge_and_teardown_configured(
+                repo.to_str().unwrap(),
+                wt.path().to_str().unwrap(),
+                Some("main"),
+                squash,
+                None,
+                HookCaller::Person,
+                crate::engine::merge_tree::IntegrateConfig {
+                    auto_resolve: on,
+                    ..object_config(true, true)
+                },
+                None,
+                &mut allow_all,
+                &mut |_| {},
+                &mut delete_dir_tree,
+            );
+            if !on {
+                assert!(
+                    matches!(merged, Err(MergeTeardownError::Conflict { .. })),
+                    "{merged:?}"
+                );
+                assert_eq!(rev(repo, "HEAD"), before);
+                continue;
+            }
+            let merged = merged.unwrap();
+            let settled = std::fs::read_to_string(repo.join("src.rs")).unwrap();
+            assert!(
+                settled.contains("std::fs;") && settled.contains("std::io;"),
+                "{settled}"
+            );
+            assert!(!settled.contains("<<<<<<<"), "{settled}");
+            let files: Vec<&str> = merged.auto_resolved.iter().map(|f| &*f.path).collect();
+            assert_eq!(files, ["src.rs"]);
+            let note = merged.checkout_note.unwrap();
+            assert!(note.contains("settled by rule"), "{note}");
+        }
     }
 
     /// A verifier that accepts a combined tree lets the ref move, and the
@@ -17266,6 +17360,7 @@ some-future-field whatever
             checkout_fallback: false,
             checkout_note: Some("checkout not advanced".into()),
             scan_note: None,
+            auto_resolved: Vec::new(),
         };
         let value = serde_json::to_value(&result).unwrap();
         assert_eq!(
@@ -19086,6 +19181,7 @@ some-future-field whatever
                 crate::engine::merge_tree::IntegrateConfig {
                     require_write_tree: false,
                     write_tree: crate::engine::merge_tree::WriteTreeMode::ForceUnsupported,
+                    auto_resolve: false,
                 },
                 None,
                 &mut |argv: &GateArgv<'_>| {

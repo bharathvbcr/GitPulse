@@ -13,7 +13,17 @@ use serde_json::json;
 use crate::engine::conflict_service::{
     auto_resolve_conflicts_with_gate, AutoResolveAllRequest, AutoResolveBatchFileInput,
 };
+use crate::harness::HostRoute;
 use crate::ipc_error::CommandError;
+
+use super::resolve_repo_arg;
+
+/// Judged as an agent's own command line, which Manvi does not let write to the
+/// index past `git add`.
+const BY_COMMAND_LINE: HostRoute = HostRoute::PersonsOwn(
+    "Settle the conflicts in the Waylode app instead, or with the MCP tool \
+     waylode_resolve_conflicts.",
+);
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ConflictCommand {
@@ -159,83 +169,46 @@ pub fn parse(args: &[OsString]) -> Result<ConflictCommand, String> {
 }
 
 pub fn execute_json(cmd: &ConflictCommand) -> Result<serde_json::Value, String> {
-    match cmd {
-        ConflictCommand::Help => Ok(json!({ "ok": true, "help": USAGE })),
-        ConflictCommand::Preview { repo, file, .. } => {
-            let repo_path = resolve_repo_arg(repo.as_deref())?;
-            crate::repository_trust::require(Path::new(&repo_path))
-                .map_err(CommandError::into_message)?;
-            let outcome = auto_resolve_conflicts_with_gate(
-                &repo_path,
-                &AutoResolveAllRequest {
-                    apply: false,
-                    expected_revisions: Vec::new(),
-                },
-                file.as_deref(),
-                |f, op| crate::harness::guard_file(&repo_path, f, op),
-                |argv| crate::harness::guard_argv(&repo_path, argv),
-            )
-            .map_err(CommandError::into_message)?;
-            Ok(json!({
-                "ok": outcome.stopped_on_error.is_none(),
-                "repo_path": repo_path,
-                "apply": false,
-                "total_conflicted": outcome.total_conflicted,
-                "resolved_count": outcome.resolved_count,
-                "applied_count": outcome.applied_count,
-                "unresolved_count": outcome.unresolved_count,
-                "stopped_on_error": outcome.stopped_on_error,
-                "policy": outcome.policy,
-                "files": outcome.files,
-            }))
-        }
-        ConflictCommand::Apply {
-            repo,
-            file,
-            expected_revisions,
-            revisions_json,
-            ..
-        } => {
-            let repo_path = resolve_repo_arg(repo.as_deref())?;
-            crate::repository_trust::require(Path::new(&repo_path))
-                .map_err(CommandError::into_message)?;
-            let mut parsed_revisions: Vec<AutoResolveBatchFileInput> = expected_revisions
+    let (repo, file, apply) = match cmd {
+        ConflictCommand::Help => return Ok(json!({ "ok": true, "help": USAGE })),
+        ConflictCommand::Preview { repo, file, .. } => (repo, file, false),
+        ConflictCommand::Apply { repo, file, .. } => (repo, file, true),
+    };
+    let mut seen = Vec::new();
+    if let ConflictCommand::Apply {
+        expected_revisions,
+        revisions_json,
+        ..
+    } = cmd
+    {
+        seen.extend(
+            expected_revisions
                 .iter()
-                .map(|(p, r)| AutoResolveBatchFileInput {
-                    file_path: p.clone(),
-                    revision: r.clone(),
-                })
-                .collect();
-            if let Some(raw) = revisions_json {
-                let extra: Vec<AutoResolveBatchFileInput> = serde_json::from_str(raw)
-                    .map_err(|e| format!("invalid `--revisions-json`: {e}"))?;
-                parsed_revisions.extend(extra);
-            }
-            let outcome = auto_resolve_conflicts_with_gate(
-                &repo_path,
-                &AutoResolveAllRequest {
-                    apply: true,
-                    expected_revisions: parsed_revisions,
-                },
-                file.as_deref(),
-                |f, op| crate::harness::guard_file(&repo_path, f, op),
-                |argv| crate::harness::guard_argv(&repo_path, argv),
-            )
-            .map_err(CommandError::into_message)?;
-            Ok(json!({
-                "ok": outcome.stopped_on_error.is_none(),
-                "repo_path": repo_path,
-                "apply": true,
-                "total_conflicted": outcome.total_conflicted,
-                "resolved_count": outcome.resolved_count,
-                "applied_count": outcome.applied_count,
-                "unresolved_count": outcome.unresolved_count,
-                "stopped_on_error": outcome.stopped_on_error,
-                "policy": outcome.policy,
-                "files": outcome.files,
-            }))
+                .map(|(path, revision)| AutoResolveBatchFileInput {
+                    file_path: path.clone(),
+                    revision: revision.clone(),
+                }),
+        );
+        if let Some(raw) = revisions_json {
+            let more: Vec<AutoResolveBatchFileInput> = serde_json::from_str(raw)
+                .map_err(|e| format!("invalid `--revisions-json`: {e}"))?;
+            seen.extend(more);
         }
     }
+    let repo_path = resolve_repo_arg(repo.as_deref())?;
+    crate::repository_trust::require(Path::new(&repo_path)).map_err(CommandError::into_message)?;
+    auto_resolve_conflicts_with_gate(
+        &repo_path,
+        &AutoResolveAllRequest {
+            apply,
+            expected_revisions: seen,
+        },
+        file.as_deref(),
+        |f, op| crate::harness::guard_file(&repo_path, f, op),
+        |argv| BY_COMMAND_LINE.guard(&repo_path, argv),
+    )
+    .map_err(CommandError::into_message)?
+    .to_answer(&repo_path)
 }
 
 pub fn run(cmd: ConflictCommand) -> i32 {
@@ -264,6 +237,21 @@ pub fn run(cmd: ConflictCommand) -> i32 {
                     out,
                     "conflicted={total} resolved={resolved} applied={applied} unresolved={unresolved}"
                 );
+                for file in payload["files"].as_array().into_iter().flatten() {
+                    let path = file["file_path"].as_str().unwrap_or("?");
+                    let state = if file["staged"] == true {
+                        "settled and staged"
+                    } else if file["resolved"] == true {
+                        "a rule settles it"
+                    } else {
+                        "left"
+                    };
+                    let detail = file["reason"].as_str().or(file["tier"].as_str());
+                    let _ = writeln!(out, "  {path}: {state} ({})", detail.unwrap_or("-"));
+                    if let Some(revision) = file["revision"].as_str().filter(|r| !r.is_empty()) {
+                        let _ = writeln!(out, "    revision: {revision}");
+                    }
+                }
                 if let Some(err) = payload["stopped_on_error"].as_str() {
                     let _ = writeln!(out, "error: {err}");
                 }
@@ -285,15 +273,4 @@ pub fn run(cmd: ConflictCommand) -> i32 {
             1
         }
     }
-}
-
-fn resolve_repo_arg(repo: Option<&str>) -> Result<String, String> {
-    if let Some(path) = repo.map(str::trim).filter(|s| !s.is_empty()) {
-        return Ok(path.to_string());
-    }
-    std::env::current_dir()
-        .map_err(|e| format!("cannot determine current directory: {e}"))?
-        .to_str()
-        .map(str::to_string)
-        .ok_or_else(|| "current directory path is not valid UTF-8".to_string())
 }

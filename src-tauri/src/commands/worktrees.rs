@@ -1215,6 +1215,7 @@ pub(crate) fn worktree_merge_batch_guarded_with_mode(
         &crate::engine::post_land_restack::Checks {
             gate: &|argv| judge(repo_path, argv).map(|verdict| fold.record(verdict)),
             worktree_free: &|path| super::restack::worktree_free(workbench, repo_path, path),
+            auto_resolve: crate::tool_config::personal_auto_resolve_conflicts(),
         },
     );
 
@@ -3220,6 +3221,7 @@ mod tests {
             "undo-post-land-restack",
             "acknowledge-post-land-restack",
             "set-post-land-restack",
+            "set-auto-resolve-conflicts",
             // Undoing a whole operation takes every branch back, a restack included.
             "list-op-snapshots",
             "undo-op-snapshot",

@@ -13,6 +13,7 @@
 //! single-PR merge uses. They never pass `--admin`, never force-push PR heads,
 //! preserve locked-in branches, and respect forge rate limits.
 
+use crate::engine::conflict_service::{merge_in_quarantine, AutoResolveBudget, OdbMerge};
 use crate::engine::git_cli::{
     git, git_text, git_text_network, git_with_stdin, validate_repo, validate_repo_git_safe,
     without_lazy_fetch,
@@ -154,9 +155,6 @@ impl From<RequestedDependencyPolicy> for PrDependencyPolicy {
 #[serde(rename_all = "snake_case")]
 pub enum PrPlanActionKind {
     Merge,
-    /// Local merge-tree had conflicts, but all conflicted files are
-    /// deterministically auto-resolvable (Tier 1 / Tier 2 / Tier 3).
-    AutoResolve,
     CloseDuplicate,
     SkipConflict,
     SkipDependency,
@@ -355,10 +353,11 @@ pub struct PrPlanAction {
     pub patch_id: String,
     pub has_conflicts: bool,
     pub conflict_files: Vec<String>,
-    /// Deterministic resolution tiers that resolved conflicts during dry-run
-    /// (populated when `action == PrPlanActionKind::AutoResolve`).
+    /// The conflicted files, when rules would settle every one of them. The pull
+    /// request is skipped all the same: its host still sees the conflict, and
+    /// nothing that waits for it may count on it. Not part of the plan's hash.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub auto_resolve_tiers: Vec<crate::engine::conflict_resolver::ResolutionTier>,
+    pub auto_resolvable: Vec<crate::engine::conflict_service::AutoResolvedFile>,
     pub is_locked_in: bool,
     pub delete_branch: bool,
     pub reason: String,
@@ -396,6 +395,10 @@ pub struct PrPlanRequest {
     /// Which dependencies hold a pull request back; `strict` when absent.
     #[serde(default)]
     pub dependency_policy: RequestedDependencyPolicy,
+    /// Also try the conflict rules on each pull request that conflicts, and say
+    /// which would be settled. Changes no action. Off when absent.
+    #[serde(default)]
+    pub auto_resolve: bool,
 }
 
 /// Deterministic dry-run plan with SHA-256 `plan_hash`.
@@ -1166,13 +1169,13 @@ fn plan_dry_run_within_options(
     let mut cumulative_tip = base_sha.clone();
     let mut speculative_tips: HashMap<u64, String> = HashMap::new();
     let mut pr_outcomes: HashMap<u64, PrPlanActionKind> = HashMap::new();
-    let mut resolve_budget = crate::engine::conflict_resolver::DevMapFallbackBudget::per_landing();
+    let mut rules = req.auto_resolve.then(|| AutoResolveBudget::until(deadline));
 
     for (idx, pr_num) in ordered_nums.into_iter().enumerate() {
         let (entry, patch_id, is_empty_diff, dup_of) = &pr_map[&pr_num];
         let mut has_conflicts = false;
         let mut conflict_files = Vec::new();
-        let mut auto_resolve_tiers = Vec::new();
+        let mut auto_resolvable = Vec::new();
         let mut blocked_by = Vec::new();
 
         let (action, reason) = if *is_empty_diff {
@@ -1259,86 +1262,39 @@ fn plan_dry_run_within_options(
                 Ok(MergeOutcome::Conflicted { paths, .. }) => {
                     has_conflicts = true;
                     conflict_files = paths;
-                    let resolved = without_lazy_fetch(|| {
-                        crate::engine::conflict_service::resolve_odb_merge_conflicts_in_quarantine(
-                            &repo,
-                            &quarantine,
-                            quarantine.alternates(),
-                            sim_base,
-                            &entry.head_sha,
-                            None,
-                            &mut resolve_budget,
-                        )
-                    });
-                    match resolved {
-                        Ok(
-                            crate::engine::conflict_service::OdbConflictResolutionOutcome::AutoResolved {
-                                resolved_tree_oid,
-                                files,
-                            },
-                        ) => {
-                            let mut tiers = Vec::new();
-                            for f in &files {
-                                if !tiers.contains(&f.tier) {
-                                    tiers.push(f.tier);
-                                }
-                            }
-                            auto_resolve_tiers = tiers;
-                            if let Ok(synthetic_oid) = without_lazy_fetch(|| {
-                                create_speculative_commit(
-                                    &quarantine,
-                                    &repo,
-                                    &resolved_tree_oid,
-                                    sim_base,
-                                    &entry.head_sha,
-                                    entry.number,
-                                    deadline,
-                                )
-                            }) {
-                                speculative_tips.insert(entry.number, synthetic_oid.clone());
-                                cumulative_tip = synthetic_oid;
-                            }
-                            skipped += 1;
-                            let tier_labels: Vec<&str> = auto_resolve_tiers
-                                .iter()
-                                .map(|t| match t {
-                                    crate::engine::conflict_resolver::ResolutionTier::Tier1Imports => {
-                                        "tier1_imports"
-                                    }
-                                    crate::engine::conflict_resolver::ResolutionTier::Tier1ManifestJson => {
-                                        "tier1_manifest_json"
-                                    }
-                                    crate::engine::conflict_resolver::ResolutionTier::Tier1ManifestToml => {
-                                        "tier1_manifest_toml"
-                                    }
-                                    crate::engine::conflict_resolver::ResolutionTier::Tier1Lockfile => {
-                                        "tier1_lockfile"
-                                    }
-                                    crate::engine::conflict_resolver::ResolutionTier::Tier2DevMapSymbolDisjoint => {
-                                        "tier2_devmap_symbol_disjoint"
-                                    }
-                                })
-                                .collect();
-                            (
-                                PrPlanActionKind::AutoResolve,
-                                format!(
-                                    "auto-resolvable conflict in {} file(s) via {}",
-                                    conflict_files.len(),
-                                    tier_labels.join(", ")
-                                ),
+                    skipped += 1;
+                    let mut reason = format!(
+                        "local merge-tree conflict in {} file(s)",
+                        conflict_files.len()
+                    );
+                    if let Some(budget) = rules.as_mut() {
+                        let settled = without_lazy_fetch(|| {
+                            merge_in_quarantine(
+                                &repo,
+                                &quarantine,
+                                sim_base,
+                                &entry.head_sha,
+                                None,
+                                budget,
                             )
-                        }
-                        _ => {
-                            skipped += 1;
-                            (
-                                PrPlanActionKind::SkipConflict,
-                                format!(
-                                    "local merge-tree conflict in {} file(s)",
-                                    conflict_files.len()
-                                ),
-                            )
+                        });
+                        let left = match settled {
+                            Ok(OdbMerge::Settled { files, .. }) => {
+                                reason.push_str(
+                                    "; rules would settle all of them in a merge done here",
+                                );
+                                auto_resolvable = files;
+                                None
+                            }
+                            Ok(OdbMerge::Left { why }) => Some(why),
+                            Ok(OdbMerge::Clean { .. }) => None,
+                            Err(error) => Some(error.into_message()),
+                        };
+                        if let Some(why) = left {
+                            reason.push_str(&format!("; no rule settles it: {why}"));
                         }
                     }
+                    (PrPlanActionKind::SkipConflict, reason)
                 }
                 Err(err) => {
                     skipped += 1;
@@ -1386,7 +1342,7 @@ fn plan_dry_run_within_options(
             patch_id: patch_id.clone(),
             has_conflicts,
             conflict_files,
-            auto_resolve_tiers,
+            auto_resolvable,
             is_locked_in: entry.is_locked_in,
             delete_branch,
             reason,
@@ -1469,9 +1425,7 @@ fn is_upstream_satisfied(
         return true;
     }
     match pr_outcomes.get(&upstream).copied() {
-        Some(
-            PrPlanActionKind::Merge | PrPlanActionKind::AutoResolve | PrPlanActionKind::SkipEmpty,
-        ) => true,
+        Some(PrPlanActionKind::Merge | PrPlanActionKind::SkipEmpty) => true,
         Some(PrPlanActionKind::CloseDuplicate) => {
             let Some(canonical) = pr_map.get(&upstream).and_then(|(_, _, _, dup)| *dup) else {
                 return false;
@@ -1479,11 +1433,7 @@ fn is_upstream_satisfied(
             speculative_tips.contains_key(&canonical)
                 || matches!(
                     pr_outcomes.get(&canonical).copied(),
-                    Some(
-                        PrPlanActionKind::Merge
-                            | PrPlanActionKind::AutoResolve
-                            | PrPlanActionKind::SkipEmpty
-                    )
+                    Some(PrPlanActionKind::Merge | PrPlanActionKind::SkipEmpty)
                 )
         }
         Some(
@@ -1624,8 +1574,7 @@ fn validate_plan_dependency_order(
                     satisfied_so_far.insert(action.pr_number);
                 }
             }
-            PrPlanActionKind::AutoResolve
-            | PrPlanActionKind::SkipConflict
+            PrPlanActionKind::SkipConflict
             | PrPlanActionKind::SkipDependency
             | PrPlanActionKind::SkipCycle
             | PrPlanActionKind::SkipUnknown => {}
@@ -1763,6 +1712,8 @@ where
         delete_branch: req.delete_branch,
         locked_branches: req.locked_branches.clone(),
         dependency_policy: req.dependency_policy,
+        // What rules would settle is not in the hash, so it is not asked again.
+        auto_resolve: false,
     })?;
 
     // Check explicit pinned head SHAs first so stale-SHA errors are reported specifically.
@@ -1891,8 +1842,7 @@ where
                     &action.patch_id,
                 ),
             )),
-            PrPlanActionKind::AutoResolve
-            | PrPlanActionKind::SkipConflict
+            PrPlanActionKind::SkipConflict
             | PrPlanActionKind::SkipDependency
             | PrPlanActionKind::SkipCycle
             | PrPlanActionKind::SkipEmpty
@@ -1940,8 +1890,7 @@ where
 
     for action in &plan.actions {
         let status = match action.action {
-            PrPlanActionKind::AutoResolve
-            | PrPlanActionKind::SkipConflict
+            PrPlanActionKind::SkipConflict
             | PrPlanActionKind::SkipDependency
             | PrPlanActionKind::SkipCycle
             | PrPlanActionKind::SkipEmpty
@@ -2009,8 +1958,7 @@ where
                             },
                         );
                     }
-                    PrPlanActionKind::AutoResolve
-                    | PrPlanActionKind::SkipConflict
+                    PrPlanActionKind::SkipConflict
                     | PrPlanActionKind::SkipDependency
                     | PrPlanActionKind::SkipCycle
                     | PrPlanActionKind::SkipEmpty
@@ -3473,66 +3421,6 @@ pub fn compute_score(items: &[i64], factor: i64) -> i64 {
     }
 
     #[test]
-    fn plan_dry_run_reports_auto_resolve_for_disjoint_imports_and_skip_conflict_for_overlap() {
-        let dir = init_repo();
-        let base_rs = "use std::fmt;\n\nfn main() {\n    println!(\"hello\");\n}\n";
-        std::fs::write(dir.path().join("src.rs"), base_rs).expect("write base");
-        run_git(dir.path(), &["add", "src.rs"]);
-        run_git(dir.path(), &["commit", "-m", "add src.rs"]);
-
-        // PR 70 adds `use std::fs;`
-        let pr70 = "use std::fmt;\nuse std::fs;\n\nfn main() {\n    println!(\"hello\");\n}\n";
-        // PR 71 adds `use std::io;` (disjoint import -> Tier1Imports auto-resolvable against PR 70)
-        let pr71 = "use std::fmt;\nuse std::io;\n\nfn main() {\n    println!(\"hello\");\n}\n";
-        // PR 72 edits the same line in main() as PR 73 (overlapping -> SkipConflict)
-        let pr72 = "use std::fmt;\n\nfn main() {\n    println!(\"from 72\");\n}\n";
-        let pr73 = "use std::fmt;\n\nfn main() {\n    println!(\"from 73\");\n}\n";
-
-        let _ = create_pr_ref(dir.path(), "main", 70, "src.rs", pr70, "PR 70");
-        let _ = create_pr_ref(dir.path(), "main", 71, "src.rs", pr71, "PR 71");
-        let _ = create_pr_ref(dir.path(), "main", 72, "src.rs", pr72, "PR 72");
-        let _ = create_pr_ref(dir.path(), "main", 73, "src.rs", pr73, "PR 73");
-
-        let plan = plan_dry_run(&PrPlanRequest {
-            repo_path: dir.path().to_string_lossy().to_string(),
-            base_ref: Some("main".to_string()),
-            ..Default::default()
-        })
-        .expect("plan_dry_run");
-
-        let a70 = plan
-            .actions
-            .iter()
-            .find(|a| a.pr_number == 70)
-            .expect("PR 70");
-        let a71 = plan
-            .actions
-            .iter()
-            .find(|a| a.pr_number == 71)
-            .expect("PR 71");
-        let a72 = plan
-            .actions
-            .iter()
-            .find(|a| a.pr_number == 72)
-            .expect("PR 72");
-        let a73 = plan
-            .actions
-            .iter()
-            .find(|a| a.pr_number == 73)
-            .expect("PR 73");
-
-        assert_eq!(a70.action, PrPlanActionKind::Merge);
-        assert_eq!(a71.action, PrPlanActionKind::AutoResolve);
-        assert_eq!(
-            a71.auto_resolve_tiers,
-            vec![crate::engine::conflict_resolver::ResolutionTier::Tier1Imports]
-        );
-        assert_eq!(a72.action, PrPlanActionKind::Merge);
-        assert_eq!(a73.action, PrPlanActionKind::SkipConflict);
-        assert!(a73.auto_resolve_tiers.is_empty());
-    }
-
-    #[test]
     fn stage2_ast_type1_python_separates_scoping_changes_and_merges_comment_duplicates() {
         let dir = init_repo();
         let base_py = "def calc(x):\n    return x\n";
@@ -4075,6 +3963,7 @@ pub fn compute_score(items: &[i64], factor: i64) -> i64 {
             delete_branch: false,
             locked_branches: vec![],
             dependency_policy: RequestedDependencyPolicy::default(),
+            auto_resolve: false,
         })
         .expect("strict plan");
 
@@ -4117,6 +4006,7 @@ pub fn compute_score(items: &[i64], factor: i64) -> i64 {
             delete_branch: false,
             locked_branches: vec![],
             dependency_policy: IGNORING_GUESSES,
+            auto_resolve: false,
         })
         .expect("stacked_only plan");
 
@@ -4370,6 +4260,7 @@ pub fn compute_score(items: &[i64], factor: i64) -> i64 {
             delete_branch: false,
             locked_branches: vec![],
             dependency_policy: RequestedDependencyPolicy::default(),
+            auto_resolve: false,
         })
         .expect("strict cycle plan");
 
@@ -4399,6 +4290,7 @@ pub fn compute_score(items: &[i64], factor: i64) -> i64 {
             delete_branch: false,
             locked_branches: vec![],
             dependency_policy: IGNORING_GUESSES,
+            auto_resolve: false,
         })
         .expect("stacked_only cycle plan");
 
@@ -4568,6 +4460,7 @@ pub fn compute_score(items: &[i64], factor: i64) -> i64 {
                 delete_branch: false,
                 locked_branches: vec![],
                 dependency_policy: RequestedDependencyPolicy::default(),
+                auto_resolve: false,
             },
             Duration::ZERO,
         )
@@ -4599,7 +4492,7 @@ pub fn compute_score(items: &[i64], factor: i64) -> i64 {
             patch_id: "pid".to_string(),
             has_conflicts: false,
             conflict_files: vec![],
-            auto_resolve_tiers: vec![],
+            auto_resolvable: vec![],
             is_locked_in: false,
             delete_branch: false,
             reason: String::new(),

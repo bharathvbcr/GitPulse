@@ -262,6 +262,9 @@ pub(crate) struct QuarantinedMergeInspection {
     /// split between two new ones, and when a file is in the way of one that is
     /// to follow a renamed folder.
     pub conflict_without_file: bool,
+    /// The first kind of conflict git names that is not two edits of one text
+    /// file, such as `CONFLICT (modify/delete)` or one about a rename.
+    pub other_kind: Option<String>,
 }
 
 /// Origin of a conflict resolution verdict.
@@ -838,7 +841,7 @@ pub struct SweepReport {
 
 // ── Quarantined Git Plumbing Helpers ─────────────────────────────────────────
 
-pub(crate) fn quarantine_alternates(repo: &Path) -> Result<std::ffi::OsString, CommandError> {
+fn quarantine_alternates(repo: &Path) -> Result<std::ffi::OsString, CommandError> {
     let objects = resolve_git_common_dir(repo)?.join("objects");
     if !objects.is_absolute() || !objects.is_dir() {
         return Err(format!(
@@ -878,7 +881,7 @@ fn read_bounded_stream<R: Read>(mut reader: R, cap: usize) -> Result<(Vec<u8>, b
     }
 }
 
-fn run_quarantined_with_stdin(
+pub(crate) fn run_quarantined_with_stdin(
     repo: &Path,
     quarantine: &ObjectQuarantine,
     alternates: &OsStr,
@@ -1557,7 +1560,7 @@ pub fn drop_proposal_by_ref(repo: &Path, ref_name: &str) -> Result<bool, Command
 /// none there, so the ref is read again right before it. Another process could
 /// still move it between the two; once Manvi knows a form with the old value,
 /// this should use it.
-pub fn drop_proposal_with_gate(
+pub(crate) fn drop_proposal_with_gate(
     repo: &Path,
     ref_name: &str,
     gate: &mut dyn FnMut(&GateArgv<'_>) -> Result<(), CommandError>,
@@ -1920,12 +1923,16 @@ pub(crate) fn inspect_merge_conflicts_in_quarantine(
         ours_commit,
         theirs_commit,
         None,
+        usize::MAX,
     )
 }
 
 /// Inspects a 3-way merge `(ours_commit, theirs_commit)` inside an existing
 /// [`ObjectQuarantine`], optionally overriding the merge base via
 /// `--merge-base=<base_commit>` (used for 3-way cherry-pick / restack replay).
+///
+/// More than `max_files` conflicted files are an error, found before any of
+/// them is read.
 pub(crate) fn inspect_merge_conflicts_in_quarantine_with_base(
     repo: &Path,
     quarantine: &ObjectQuarantine,
@@ -1933,6 +1940,7 @@ pub(crate) fn inspect_merge_conflicts_in_quarantine_with_base(
     ours_commit: &str,
     theirs_commit: &str,
     merge_base_override: Option<&str>,
+    max_files: usize,
 ) -> Result<QuarantinedMergeInspection, CommandError> {
     if !is_full_oid(ours_commit) || !is_full_oid(theirs_commit) {
         return Err("Merge operands must be full commit OIDs".into());
@@ -1976,6 +1984,7 @@ pub(crate) fn inspect_merge_conflicts_in_quarantine_with_base(
             merged_tree_oid,
             conflicts: Vec::new(),
             conflict_without_file: false,
+            other_kind: None,
         });
     }
 
@@ -2012,8 +2021,15 @@ pub(crate) fn inspect_merge_conflicts_in_quarantine_with_base(
             });
     }
 
-    let conflict_without_file =
-        per_path.is_empty() || names_conflict_without_file(fields, &per_path)?;
+    if per_path.len() > max_files {
+        return Err(format!(
+            "{} files conflict, and at most {max_files} are looked at",
+            per_path.len()
+        )
+        .into());
+    }
+    let named = read_conflict_messages(fields, &per_path)?;
+    let conflict_without_file = per_path.is_empty() || named.without_file;
 
     let mut conflicts = Vec::with_capacity(per_path.len());
     for (path, mut stages) in per_path {
@@ -2054,18 +2070,29 @@ pub(crate) fn inspect_merge_conflicts_in_quarantine_with_base(
         merged_tree_oid,
         conflicts,
         conflict_without_file,
+        other_kind: named.other_kind,
     })
 }
 
-/// Whether one of git's messages is about a conflict in none of the `unmerged`
-/// files. The messages of `merge-tree -z` are each a number of paths, the paths,
-/// a kind and a text. Every kind of conflict begins with `CONFLICT`, one of them
+/// How git names two edits of one text file that overlap.
+const CONTENT_CONFLICT: &[u8] = b"CONFLICT (contents)";
+
+#[derive(Debug, Default)]
+struct ConflictMessages {
+    /// One is about a conflict in none of the unmerged files.
+    without_file: bool,
+    /// See [`QuarantinedMergeInspection::other_kind`].
+    other_kind: Option<String>,
+}
+
+/// What git's messages say about the conflicts. The messages of `merge-tree -z`
+/// are each a number of paths, the paths, a kind and a text. Every kind of conflict begins with `CONFLICT`, one of them
 /// (`CONFLICT(directory rename unclear split)`) without a space after it.
-fn names_conflict_without_file<'a>(
+fn read_conflict_messages<'a>(
     mut fields: impl Iterator<Item = &'a [u8]>,
     unmerged: &BTreeMap<String, Vec<MergeStageEntry>>,
-) -> Result<bool, CommandError> {
-    let mut found = false;
+) -> Result<ConflictMessages, CommandError> {
+    let mut said = ConflictMessages::default();
     while let Some(count) = fields.next().filter(|count| !count.is_empty()) {
         let count = parse_merge_tree_message_count(count)
             .map_err(|e| CommandError::plain(e.to_string()))?;
@@ -2076,9 +2103,14 @@ fn names_conflict_without_file<'a>(
         let has_file = paths
             .iter()
             .any(|path| std::str::from_utf8(path).is_ok_and(|path| unmerged.contains_key(path)));
-        found |= kind.starts_with(b"CONFLICT") && !has_file;
+        if kind.starts_with(b"CONFLICT") {
+            said.without_file |= !has_file;
+            if kind != CONTENT_CONFLICT && said.other_kind.is_none() {
+                said.other_kind = Some(String::from_utf8_lossy(kind).into_owned());
+            }
+        }
     }
-    Ok(found)
+    Ok(said)
 }
 
 /// Reads a single blob by OID inside `quarantine` (reading through `alternates`),
@@ -2291,193 +2323,6 @@ pub(crate) fn materialize_resolved_tree_in_quarantine(
         Some(base_merged_tree_oid),
         &root_patch,
     )
-}
-
-/// Materializes a resolved candidate tree directly in `repo`'s ODB by
-/// replacing the specified conflicted paths in `base_merged_tree_oid` with
-/// their verified, marker-free resolved blobs. Every ODB write (`hash-object`,
-/// `mktree`) is gated through `gate`, and neither `.git/index` nor the working
-/// tree is touched.
-pub(crate) fn materialize_resolved_tree_in_repo(
-    repo: &Path,
-    base_merged_tree_oid: &str,
-    resolved_files: &[ProposedFileInput],
-    gate: &mut dyn FnMut(&GateArgv<'_>) -> Result<(), CommandError>,
-) -> Result<String, CommandError> {
-    if !is_full_lowercase_oid(base_merged_tree_oid) {
-        return Err(format!("Invalid base merged tree OID: {base_merged_tree_oid:?}").into());
-    }
-    if resolved_files.is_empty() {
-        return Ok(base_merged_tree_oid.to_string());
-    }
-    for file in resolved_files {
-        refuse_conflict_markers(repo, &file.path, &file.mode, &file.bytes)?;
-    }
-
-    #[derive(Default)]
-    struct TreePatch {
-        files: BTreeMap<String, (String, String)>,
-        dirs: BTreeMap<String, TreePatch>,
-    }
-
-    fn insert_patch(
-        node: &mut TreePatch,
-        segments: &[&str],
-        mode: String,
-        blob_oid: String,
-        full_path: &str,
-    ) -> Result<(), CommandError> {
-        let Some((head, tail)) = segments.split_first() else {
-            return Err(format!("Empty path segments for {full_path:?}").into());
-        };
-        if tail.is_empty() {
-            if node.dirs.contains_key(*head) || node.files.contains_key(*head) {
-                return Err(format!("Duplicate or colliding resolved path: {full_path:?}").into());
-            }
-            node.files.insert((*head).to_string(), (mode, blob_oid));
-            Ok(())
-        } else {
-            if node.files.contains_key(*head) {
-                return Err(
-                    format!("File/directory collision in resolved path: {full_path:?}").into(),
-                );
-            }
-            let child = node.dirs.entry((*head).to_string()).or_default();
-            insert_patch(child, tail, mode, blob_oid, full_path)
-        }
-    }
-
-    fn apply_patch_in_repo(
-        repo: &Path,
-        base_tree_oid: Option<&str>,
-        patch: &TreePatch,
-        gate: &mut dyn FnMut(&GateArgv<'_>) -> Result<(), CommandError>,
-    ) -> Result<String, CommandError> {
-        let mut entries: BTreeMap<String, (String, String, String)> = BTreeMap::new();
-        if let Some(tree_oid) = base_tree_oid {
-            let ls = without_lazy_fetch(|| {
-                crate::engine::git_cli::git_captured(repo, &["ls-tree", "-z", tree_oid])
-            })?
-            .require_complete("git ls-tree")?;
-            if !ls.success {
-                return Err(format!(
-                    "ls-tree failed for {tree_oid}: {}",
-                    String::from_utf8_lossy(&ls.stderr).trim()
-                )
-                .into());
-            }
-            for record in ls.stdout.split(|&b| b == 0) {
-                if record.is_empty() {
-                    continue;
-                }
-                let Some(tab) = record.iter().position(|&b| b == b'\t') else {
-                    return Err("Malformed ls-tree record while materializing resolved tree".into());
-                };
-                let meta = std::str::from_utf8(&record[..tab])
-                    .map_err(|e| format!("Invalid UTF-8 in ls-tree header: {e}"))?;
-                let name = std::str::from_utf8(&record[tab + 1..])
-                    .map_err(|e| format!("Invalid UTF-8 in ls-tree name: {e}"))?;
-                let mut parts = meta.split_whitespace();
-                let mode = parts.next().unwrap_or_default().to_string();
-                let obj_type = parts.next().unwrap_or_default().to_string();
-                let oid = parts.next().unwrap_or_default().to_string();
-                if mode.is_empty() || obj_type.is_empty() || !is_full_lowercase_oid(&oid) {
-                    return Err(format!("Invalid ls-tree entry: {meta}").into());
-                }
-                entries.insert(name.to_string(), (mode, obj_type, oid));
-            }
-        }
-
-        for (name, (mode, blob_oid)) in &patch.files {
-            entries.insert(
-                name.clone(),
-                (mode.clone(), "blob".to_string(), blob_oid.clone()),
-            );
-        }
-
-        for (dir_name, sub_patch) in &patch.dirs {
-            let existing_subtree_oid = entries
-                .get(dir_name)
-                .filter(|(_, obj_type, _)| obj_type == "tree")
-                .map(|(_, _, oid)| oid.as_str());
-            let new_subtree_oid = apply_patch_in_repo(repo, existing_subtree_oid, sub_patch, gate)?;
-            entries.insert(
-                dir_name.clone(),
-                ("040000".to_string(), "tree".to_string(), new_subtree_oid),
-            );
-        }
-
-        let mut mktree_input = Vec::new();
-        for (name, (mode, obj_type, oid)) in &entries {
-            mktree_input.extend_from_slice(format!("{mode} {obj_type} {oid}\t{name}\0").as_bytes());
-        }
-        let mktree_cmd = HostCommand::git(["mktree", "-z"]);
-        gate(&mktree_cmd.line())?;
-        let out = crate::engine::git_cli::git_captured_with_stdin_timeout(
-            repo,
-            &["mktree", "-z"],
-            &mktree_input,
-            DEFAULT_TIMEOUT,
-        )?
-        .require_complete("git mktree")?;
-        if !out.success {
-            return Err(format!(
-                "git mktree failed: {}",
-                String::from_utf8_lossy(&out.stderr).trim()
-            )
-            .into());
-        }
-        let new_tree_oid = String::from_utf8_lossy(&out.stdout).trim().to_string();
-        if !is_full_lowercase_oid(&new_tree_oid) {
-            return Err(format!("mktree returned invalid tree OID: {new_tree_oid:?}").into());
-        }
-        Ok(new_tree_oid)
-    }
-
-    let mut root_patch = TreePatch::default();
-    let hash_cmd = HostCommand::git(["hash-object", "-w", "--stdin"]);
-    for file in resolved_files {
-        if !matches!(file.mode.as_str(), "100644" | "100755" | "120000") {
-            return Err(format!("Invalid Git mode {:?} for {}", file.mode, file.path).into());
-        }
-        if file.bytes.len() > MAX_PROPOSAL_FILE_BYTES {
-            return Err(format!(
-                "Resolved blob for {} exceeds {MAX_PROPOSAL_FILE_BYTES} bytes",
-                file.path
-            )
-            .into());
-        }
-        let segments = validate_proposed_path(&file.path)?;
-        gate(&hash_cmd.line())?;
-        let out = crate::engine::git_cli::git_captured_with_stdin_timeout(
-            repo,
-            &["hash-object", "-w", "--stdin"],
-            &file.bytes,
-            DEFAULT_TIMEOUT,
-        )?
-        .require_complete("git hash-object")?;
-        if !out.success {
-            return Err(format!(
-                "git hash-object failed for {}: {}",
-                file.path,
-                String::from_utf8_lossy(&out.stderr).trim()
-            )
-            .into());
-        }
-        let blob_oid = String::from_utf8_lossy(&out.stdout).trim().to_string();
-        if !is_full_lowercase_oid(&blob_oid) {
-            return Err(format!("hash-object returned invalid blob OID: {blob_oid:?}").into());
-        }
-        insert_patch(
-            &mut root_patch,
-            &segments,
-            file.mode.clone(),
-            blob_oid,
-            &file.path,
-        )?;
-    }
-
-    apply_patch_in_repo(repo, Some(base_merged_tree_oid), &root_patch, gate)
 }
 
 fn read_blob_from_quarantined_tree(

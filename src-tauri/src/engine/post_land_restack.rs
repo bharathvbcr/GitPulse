@@ -13,7 +13,9 @@
 //!   written [`RestackRecord`] before the first branch moves.
 //! - A branch is rewritten only as `git replay` plus one ref update that names
 //!   the expected old tip. There is no fallback to `git rebase`: whatever replay
-//!   cannot do is left for the person. So no checkout is ever mid-rebase.
+//!   cannot do is left for the person. So no checkout is ever mid-rebase. Only for
+//!   a person who turned that on as well, a conflict is settled by rule
+//!   ([`crate::engine::conflict_service`]), and the step names each such file.
 //! - It stays away from the main checkout, a worktree in use or with changes, a
 //!   branch in a rebase or bisect, and one that moved. A branch with a merge or a
 //!   signed commit, one already pushed, one whose restack would leave commits out,
@@ -241,11 +243,35 @@ pub(crate) struct Checks<'a> {
     /// `Err` with the reason while anything works in the worktree, or when that
     /// cannot be told.
     pub worktree_free: &'a dyn Fn(&str) -> Result<(), String>,
+    /// Whether conflicts may be settled by rule: the person's own setting.
+    pub auto_resolve: bool,
 }
 
 impl Checks<'_> {
     pub(super) fn ask(&self, argv: &GateArgv<'_>) -> Result<(), CommandError> {
         (self.gate)(argv).map_err(CommandError::plain)
+    }
+
+    /// The new tip of a branch that `git replay` could not copy, with a note on what
+    /// was settled by rule. `Err` is what to add to the conflict: nothing when that
+    /// is off.
+    pub(super) fn settle_conflicts(
+        &self,
+        repo: &Path,
+        onto: &str,
+        base: &str,
+        old_tip: &str,
+    ) -> Result<(String, Option<String>), String> {
+        use crate::engine::conflict_service::{auto_resolved_note, replay_by_rule, RuleReplay};
+        if !self.auto_resolve {
+            return Err(String::new());
+        }
+        let why = match replay_by_rule(repo, onto, base, old_tip) {
+            Ok(RuleReplay::NewTip { tip, files }) => return Ok((tip, auto_resolved_note(&files))),
+            Ok(RuleReplay::Left { why }) => why,
+            Err(error) => error.into_message(),
+        };
+        Err(format!(". Nothing was settled by rule: {why}"))
     }
 }
 
@@ -818,6 +844,7 @@ fn rewrite(
         status: RestackStatus::Failed,
         why: error.message().to_string(),
     };
+    let mut settled = None;
     let new_tip = if onto_oid == fork_point {
         // Already where it should be: a replay would only change its commit ids.
         old_tip.clone()
@@ -831,24 +858,16 @@ fn rewrite(
             .map_err(failed)?
         {
             BranchReplay::NewTip(tip) => tip,
-            BranchReplay::Conflict => match GitWriter::replay_branch_with_deterministic_resolution(
-                repo,
-                onto_oid,
-                &fork_point,
-                &branch,
-                &old_tip,
-                &mut |argv| checks.ask(argv),
-            )
-            .map_err(failed)?
-            {
-                BranchReplay::NewTip(tip) => tip,
-                BranchReplay::Conflict => {
-                    return Err(Stopped {
+            BranchReplay::Conflict => {
+                let (tip, note) = checks
+                    .settle_conflicts(repo, onto_oid, &fork_point, &old_tip)
+                    .map_err(|left| Stopped {
                         status: RestackStatus::Conflict,
-                        why: format!("its commits conflict with '{onto}'"),
-                    })
-                }
-            },
+                        why: format!("its commits conflict with '{onto}'{left}"),
+                    })?;
+                settled = note;
+                tip
+            }
         }
     };
     if new_tip != old_tip {
@@ -869,16 +888,23 @@ fn rewrite(
         allowed.run().map_err(failed)?;
     }
     record.steps[index].new_tip = Some(new_tip);
-    Ok(
-        GitWriter::set_stack_parent(repo, &branch, &onto, Some(onto_oid))
-            .err()
-            .map(|error| {
-                format!(
-                    "restacked, but its new base could not be recorded: {}",
-                    error.message()
-                )
-            }),
-    )
+    let unrecorded = GitWriter::set_stack_parent(repo, &branch, &onto, Some(onto_oid))
+        .err()
+        .map(|error| {
+            format!(
+                "restacked, but its new base could not be recorded: {}",
+                error.message()
+            )
+        });
+    Ok(joined(settled, unrecorded))
+}
+
+/// Two things to say about one restack, either of which there may be.
+pub(super) fn joined(first: Option<String>, second: Option<String>) -> Option<String> {
+    match (first, second) {
+        (Some(first), Some(second)) => Some(format!("{first} {second}")),
+        (first, second) => first.or(second),
+    }
 }
 
 /// Leaves a worktree alone that has uncommitted work or an operation under way.
@@ -1417,7 +1443,9 @@ impl ByHand {
                 Some(_) => RestackStatus::Failed,
                 None => RestackStatus::Restacked,
             };
-            step.note = failed.map(|error| error.message().to_string());
+            if let Some(error) = failed {
+                step.note = Some(error.message().to_string());
+            }
             if elsewhere {
                 step.new_tip = None;
             }

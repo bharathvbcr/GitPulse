@@ -2052,6 +2052,7 @@ impl BestOfNCoordinator {
             checkout_fallback: false,
             checkout_note: landed.checkout_note,
             scan_note: landed.scan_note,
+            auto_resolved: Vec::new(),
         };
 
         let promoted_sha = merge

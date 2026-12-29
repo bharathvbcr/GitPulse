@@ -1,21 +1,26 @@
 // SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
-//! Shared local-first deterministic conflict resolution and proposal landing service.
+//! Settling conflicts by rule, and landing parked conflict proposals, for every
+//! surface: the desktop commands, MCP (`waylode_resolve_conflicts`,
+//! `waylode_land_proposals`), `waylode-worktree`, the `waylode` command line,
+//! single merges, restacks and the pull request dry run.
 //!
-//! Used across desktop Tauri commands, MCP (`waylode_resolve_conflicts`,
-//! `waylode_land_proposals`), `waylode-worktree`, the unified `waylode` CLI,
-//! single-branch merges, stack restacks, and PR merge-train dry-runs.
+//! The rules themselves are in [`crate::engine::conflict_resolver`]. This module
+//! decides when they may be used and what is said about it:
 //!
-//! All resolution runs 100% locally on Git blobs and local DevMap spans with
-//! zero network calls and zero LLM invocations, failing closed on binary files,
-//! size limits, stale DevMap hashes, overlapping edits, budget exhaustion, or
-//! remaining conflict markers.
+//! - A merge or a restack uses them only when the person turned that on
+//!   (`land_queue.auto_resolve_conflicts` in `tools.json`, off by default), and
+//!   the dry run only when it is asked to. The caller passes that in.
+//! - One file no rule settles leaves the whole merge a conflict. So does any
+//!   conflict git does not call one between two edits of a text file: binary,
+//!   modify/delete, renames, submodules, modes.
+//! - Whatever was settled is returned with its path and rule, to be shown.
+//! - Files, bytes, commits and time are bounded for the operation as a whole.
 
-use std::cell::RefCell;
-use std::collections::HashMap;
-use std::ffi::OsStr;
+use std::collections::{HashMap, HashSet};
 use std::path::Path;
+use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
 
@@ -25,60 +30,103 @@ use crate::diff::conflict_session::{
     ConflictSaveOutcome, ConflictSaveRequest, ProposalFileResolution, ProposalResolutionChoice,
 };
 use crate::engine::conflict_resolver::{
-    resolve_conflict_file_with_reason, resolve_conflict_file_within, DevMapFallbackBudget,
-    ResolutionTier,
+    resolve_with_budget, DeterministicResolution, DevMapFallbackBudget, ResolutionTier,
 };
-use crate::engine::git_cli::{git_captured, validate_repo, without_lazy_fetch};
+use crate::engine::git_cli::{git_text, resolve_git_common_dir, validate_repo};
 use crate::engine::git_writer::CommitSessionContext;
 use crate::engine::land_proposals::{
     self, inspect_merge_conflicts_in_quarantine_with_base, is_full_lowercase_oid,
-    materialize_resolved_tree_in_quarantine, materialize_resolved_tree_in_repo,
-    quarantine_alternates, read_blob_from_quarantine, ConflictFileKey, FileResolutionVerdict,
-    LandAnswer, ProposedFileInput, ResolutionOrigin, MAX_PROPOSAL_FILE_BYTES,
+    materialize_resolved_tree_in_quarantine, read_blob_from_quarantine, run_quarantined_with_stdin,
+    ConflictFileKey, ExtractedConflictFile, FileResolutionVerdict, LandAnswer, ProposedFileInput,
+    ResolutionOrigin, MAX_PROPOSAL_FILES, MAX_PROPOSAL_FILE_BYTES,
 };
 use crate::engine::land_queue::{
-    global_land_queue, ResolvedProposalLandOutcome, ResolvedProposalLandRequest,
+    global_land_queue, migrate_quarantine, LandError, ResolvedProposalLandOutcome,
+    ResolvedProposalLandRequest,
 };
 use crate::engine::object_quarantine::ObjectQuarantine;
-use crate::harness::{GateArgv, HostCommand, HostRoute, PolicyStatus, PolicyVerdict};
-use crate::ipc_error::CommandError;
+use crate::harness::{GateArgv, HostCommand, HostRoute, PolicyVerdict, VerdictFold};
+use crate::ipc_error::{CommandError, IpcErrorKind};
 
-/// Strictest-verdict accumulator shared across desktop, MCP, and CLI conflict
-/// resolution flows so a warning or block on an early file is never masked by
-/// a later clean verdict.
-#[derive(Default)]
-pub struct ServiceVerdictFold(RefCell<Option<PolicyVerdict>>);
+/// Most conflicted files one merge, restack or dry run settles by rule.
+pub(crate) const MAX_AUTO_RESOLVE_FILES: usize = 64;
+/// Most bytes of base, ours and theirs together it reads for that.
+pub(crate) const MAX_AUTO_RESOLVE_BYTES: usize = 32 * 1024 * 1024;
+/// Most commits of one branch a restack copies one by one.
+pub(crate) const MAX_AUTO_RESOLVE_COMMITS: usize = 64;
+/// How long all of it may take. A merge holds the repository lock meanwhile.
+const AUTO_RESOLVE_TIME: Duration = Duration::from_secs(60);
+/// Most conflicted files of a checkout that are looked at in one call.
+pub(crate) const MAX_CHECKOUT_CONFLICTS: usize = 512;
+const MAX_CHECKOUT_BYTES: usize = 128 * 1024 * 1024;
+/// Files named in a note. The structured list has all of them.
+const NAMED_IN_NOTE: usize = 10;
 
-impl ServiceVerdictFold {
-    pub fn record(&self, verdict: PolicyVerdict) {
-        let mut slot = self.0.borrow_mut();
-        *slot = Some(match slot.take() {
-            Some(previous) => strictest_verdict(previous, verdict),
-            None => verdict,
-        });
+/// What is left of the limits of one operation. Every file is charged before a
+/// rule looks at it, and what does not fit stays a conflict.
+#[derive(Debug)]
+pub(crate) struct AutoResolveBudget {
+    devmap: DevMapFallbackBudget,
+    files: usize,
+    bytes: usize,
+    deadline: Instant,
+}
+
+impl AutoResolveBudget {
+    fn new(files: usize, bytes: usize) -> Self {
+        Self {
+            devmap: DevMapFallbackBudget::per_landing(),
+            files,
+            bytes,
+            deadline: Instant::now() + AUTO_RESOLVE_TIME,
+        }
     }
 
-    pub fn finish(self) -> Option<PolicyVerdict> {
-        self.0.into_inner()
+    pub(crate) fn per_operation() -> Self {
+        Self::new(MAX_AUTO_RESOLVE_FILES, MAX_AUTO_RESOLVE_BYTES)
+    }
+
+    /// [`Self::per_operation`] for one that has its own deadline as well.
+    pub(crate) fn until(deadline: Instant) -> Self {
+        let mut budget = Self::per_operation();
+        budget.deadline = budget.deadline.min(deadline);
+        budget
+    }
+
+    fn check_time(&self) -> Result<(), String> {
+        if Instant::now() >= self.deadline {
+            return Err("the time allowed for it is used up".into());
+        }
+        Ok(())
+    }
+
+    fn charge(&mut self, sides: [Option<&[u8]>; 3]) -> Result<(), String> {
+        self.check_time()?;
+        self.files = self
+            .files
+            .checked_sub(1)
+            .ok_or("too many files conflict to settle them in one go")?;
+        let size = sides.into_iter().flatten().map(<[u8]>::len).sum();
+        self.bytes = self
+            .bytes
+            .checked_sub(size)
+            .ok_or("the conflicting files are too large to settle them in one go")?;
+        Ok(())
     }
 }
 
-fn strictest_verdict(a: PolicyVerdict, b: PolicyVerdict) -> PolicyVerdict {
-    use PolicyStatus::*;
-    let rank = |v: &PolicyVerdict| match v.status {
-        Blocked => 8,
-        Warned => 7,
-        Widened => 6,
-        Granted => 5,
-        Degraded => 4,
-        Demoted => 3,
-        Unchecked => 2,
-        Allowed => 1,
-    };
-    if rank(&a) >= rank(&b) {
-        a
-    } else {
-        b
+/// Why the repository's own settings keep a rule away from `file`: it names a
+/// merge driver, or says that the file is not to be merged as text. That covers
+/// generated files and Git LFS pointers.
+fn own_merge_driver(repo: &Path, file: &str) -> Result<Option<String>, CommandError> {
+    let raw = git_text(repo, &["check-attr", "-z", "merge", "--", file])?;
+    let value = raw.split('\0').nth(2).unwrap_or_default();
+    match value {
+        "unspecified" | "set" | "text" => Ok(None),
+        "" => Err(format!("The merge attribute of {file} could not be read").into()),
+        driver => Ok(Some(format!(
+            "its merge attribute in .gitattributes is `{driver}`"
+        ))),
     }
 }
 
@@ -144,7 +192,7 @@ pub fn save_conflict_with_verdict(
     judge_file: impl Fn(&str, &str) -> Result<PolicyVerdict, String>,
     judge_command: impl Fn(&GateArgv<'_>) -> Result<PolicyVerdict, String>,
 ) -> Result<(PolicyVerdict, ConflictSaveOutcome), CommandError> {
-    let fold = ServiceVerdictFold::default();
+    let fold = VerdictFold::default();
     let output = conflict_session::save_with_gate(
         repo_path,
         request,
@@ -163,72 +211,75 @@ pub fn save_conflict_with_verdict(
     Ok((policy, output))
 }
 
-/// Evaluates deterministic Tier 1 / Tier 2 conflict resolution for one
-/// conflicted working-tree file without modifying the working tree or index.
+/// What a rule makes of one conflicted file of the checkout. Changes nothing.
 pub fn evaluate_auto_resolve_file(
     repo_path: &str,
     repo: &Path,
     file_path: &str,
-) -> Result<(AutoResolveFilePreview, Option<String>), CommandError> {
-    let snap = conflict_session::snapshot(repo_path, file_path)?;
-    let (key, base_bytes, ours_bytes, theirs_bytes) =
-        conflict_session::extract_stage_blobs(repo_path, &snap)?;
-    let (res, reason) = resolve_conflict_file_with_reason(
-        repo,
-        &key,
-        base_bytes.as_deref(),
-        ours_bytes.as_deref(),
-        theirs_bytes.as_deref(),
-    );
-    if res.verdict.is_resolved_by_rule() {
-        if let Some(bytes) = res.verdict.resolved_bytes {
-            if let Ok(text) = String::from_utf8(bytes) {
-                return Ok((
-                    AutoResolveFilePreview {
-                        file_path: snap.file_path,
-                        revision: snap.revision,
-                        resolved: true,
-                        tier: res.tier,
-                        reason: None,
-                        resolved_text: Some(text.clone()),
-                    },
-                    Some(text),
-                ));
-            }
-        }
-    }
-    Ok((
-        AutoResolveFilePreview {
-            file_path: snap.file_path,
-            revision: snap.revision,
-            resolved: false,
-            tier: None,
-            reason: reason.or_else(|| {
-                Some("Deterministic auto-resolution could not safely merge this file".into())
-            }),
-            resolved_text: None,
-        },
-        None,
-    ))
+) -> Result<AutoResolveFilePreview, CommandError> {
+    let mut budget = AutoResolveBudget::new(1, MAX_CHECKOUT_BYTES);
+    evaluate_within(repo_path, repo, file_path, &mut budget)
 }
 
-/// Previews or applies deterministic Tier 1 / Tier 2 auto-resolution across all
-/// conflicted files in a worktree.
-pub fn auto_resolve_all_conflicts_with_gate(
+fn evaluate_within(
     repo_path: &str,
-    request: &AutoResolveAllRequest,
-    judge_file: impl Fn(&str, &str) -> Result<PolicyVerdict, String>,
-    judge_command: impl Fn(&GateArgv<'_>) -> Result<PolicyVerdict, String>,
-) -> Result<AutoResolveAllOutcome, CommandError> {
-    auto_resolve_conflicts_with_gate(repo_path, request, None, judge_file, judge_command)
+    repo: &Path,
+    file_path: &str,
+    budget: &mut AutoResolveBudget,
+) -> Result<AutoResolveFilePreview, CommandError> {
+    let snap = conflict_session::snapshot(repo_path, file_path)?;
+    let (key, base, ours, theirs) = conflict_session::extract_stage_blobs(repo_path, &snap)?;
+    let sides = [base.as_deref(), ours.as_deref(), theirs.as_deref()];
+    let settled = match budget.charge(sides) {
+        Err(limit) => Err(limit),
+        Ok(()) => match own_merge_driver(repo, file_path)? {
+            Some(driver) => Err(driver),
+            None => {
+                let [base, ours, theirs] = sides;
+                settled_by_rule(resolve_with_budget(
+                    repo,
+                    &key,
+                    base,
+                    ours,
+                    theirs,
+                    &mut budget.devmap,
+                ))
+            }
+        },
+    };
+    let settled = match settled {
+        // Asked last: it merges the file once more.
+        Ok(settled) => match conflict_session::edited_since_the_merge(repo_path, &snap)? {
+            Some(edited) => Err(edited),
+            None => String::from_utf8(settled.bytes)
+                .map(|text| (settled.tier, text))
+                .map_err(|_| "The settled text is not UTF-8".to_string()),
+        },
+        Err(why) => Err(why),
+    };
+    let (tier, resolved_text, reason) = match settled {
+        Ok((tier, text)) => (Some(tier), Some(text), None),
+        Err(why) => (None, None, Some(why)),
+    };
+    Ok(AutoResolveFilePreview {
+        file_path: snap.file_path,
+        revision: snap.revision,
+        resolved: resolved_text.is_some(),
+        tier,
+        reason,
+        resolved_text,
+    })
 }
 
-/// Previews or applies deterministic Tier 1 / Tier 2 auto-resolution across all
-/// conflicted files in a worktree, or a single `file_filter` path when given.
+/// Previews or applies the rules across the conflicted files of a checkout, or
+/// the one file `file_filter` names.
 ///
-/// When `request.apply` is `true`, validates every eligible file's revision
-/// token before writing any file so stale previews fail closed cleanly, and
-/// routes every write and index update through `judge_file` and `judge_command`.
+/// With `request.apply`, every file that would be written has to be at the
+/// revision the caller saw in a preview before the first one is written, and every
+/// write goes through `judge_file` and `judge_command`. A file that cannot be read
+/// as a conflict is reported as unresolved and does not hide the others. At most
+/// [`MAX_CHECKOUT_CONFLICTS`] files are looked at; the rest are named as not
+/// looked at.
 pub fn auto_resolve_conflicts_with_gate(
     repo_path: &str,
     request: &AutoResolveAllRequest,
@@ -237,501 +288,542 @@ pub fn auto_resolve_conflicts_with_gate(
     judge_command: impl Fn(&GateArgv<'_>) -> Result<PolicyVerdict, String>,
 ) -> Result<AutoResolveAllOutcome, CommandError> {
     let repo = validate_repo(repo_path)?;
-    let all_conflicted = conflict_session::list_conflicted_paths(repo_path)?;
-    let conflicted_paths: Vec<String> = match file_filter.map(str::trim).filter(|s| !s.is_empty()) {
-        Some(target) => {
-            if !all_conflicted.iter().any(|p| p == target) {
-                return Err(CommandError::plain(format!(
-                    "File {target:?} is not currently conflicted in this worktree"
-                )));
-            }
-            vec![target.to_string()]
+    let mut paths = conflict_session::list_conflicted_paths(repo_path)?;
+    if let Some(target) = file_filter.map(str::trim).filter(|s| !s.is_empty()) {
+        paths.retain(|path| path == target);
+        if paths.is_empty() {
+            return Err(CommandError::plain(format!(
+                "File {target:?} is not currently conflicted in this worktree"
+            )));
         }
-        None => all_conflicted,
-    };
-
-    let mut evaluated: Vec<(AutoResolveFilePreview, Option<String>)> =
-        Vec::with_capacity(conflicted_paths.len());
-    for path in &conflicted_paths {
-        evaluated.push(evaluate_auto_resolve_file(repo_path, &repo, path)?);
     }
 
-    if !request.apply {
-        let mut resolved_count = 0usize;
-        let mut unresolved_count = 0usize;
-        let files = evaluated
-            .into_iter()
-            .map(|(preview, _)| {
-                if preview.resolved {
-                    resolved_count += 1;
-                } else {
-                    unresolved_count += 1;
-                }
-                AutoResolveFileOutcome {
-                    file_path: preview.file_path,
-                    revision: preview.revision,
-                    resolved: preview.resolved,
-                    applied: false,
-                    staged: false,
-                    tier: preview.tier,
-                    reason: preview.reason,
-                }
-            })
-            .collect();
-        return Ok(AutoResolveAllOutcome {
-            apply: false,
-            total_conflicted: conflicted_paths.len(),
-            resolved_count,
-            applied_count: 0,
-            unresolved_count,
-            stopped_on_error: None,
-            policy: None,
-            files,
+    let mut budget = AutoResolveBudget::new(MAX_CHECKOUT_CONFLICTS, MAX_CHECKOUT_BYTES);
+    let mut previews = Vec::with_capacity(paths.len());
+    for (at, path) in paths.iter().enumerate() {
+        let unread = |reason: String| AutoResolveFilePreview {
+            file_path: path.clone(),
+            revision: String::new(),
+            resolved: false,
+            tier: None,
+            reason: Some(reason),
+            resolved_text: None,
+        };
+        previews.push(if at >= MAX_CHECKOUT_CONFLICTS {
+            unread(format!(
+                "Not looked at: only the first {MAX_CHECKOUT_CONFLICTS} of {} conflicted files are. \
+                 Name it to look at it alone",
+                paths.len()
+            ))
+        } else {
+            match evaluate_within(repo_path, &repo, path, &mut budget) {
+                Ok(preview) => preview,
+                // Try again later is the answer for all of them, not for this file.
+                Err(error) if error.kind() == IpcErrorKind::DeferredUnderLoad => return Err(error),
+                Err(error) => unread(error.into_message()),
+            }
         });
     }
 
-    // Apply mode: validate every eligible file's revision token before writing
-    // any file so stale previews fail closed cleanly.
-    let expected_by_path: HashMap<&str, &str> = request
-        .expected_revisions
-        .iter()
-        .map(|entry| (entry.file_path.as_str(), entry.revision.as_str()))
-        .collect();
-
-    let mut revision_mismatch: Option<String> = None;
-    for (preview, _) in &evaluated {
-        if !preview.resolved {
-            continue;
-        }
-        match expected_by_path.get(preview.file_path.as_str()) {
-            Some(expected) if *expected == preview.revision => {}
-            Some(_) => {
-                revision_mismatch = Some(format!(
-                    "Revision token changed for {} since preview; refresh before applying",
-                    preview.file_path
-                ));
-                break;
-            }
-            None => {
-                revision_mismatch = Some(format!(
-                    "Missing preview revision token for {}; preview all conflicts before applying",
-                    preview.file_path
-                ));
-                break;
-            }
+    let mut stopped_on_error = None;
+    if request.apply {
+        let expected: HashMap<&str, &str> = request
+            .expected_revisions
+            .iter()
+            .map(|entry| (entry.file_path.as_str(), entry.revision.as_str()))
+            .collect();
+        for preview in previews.iter_mut().filter(|preview| preview.resolved) {
+            let (stop, reason) = match expected.get(preview.file_path.as_str()) {
+                Some(seen) if *seen == preview.revision => continue,
+                Some(_) => (
+                    format!(
+                        "Revision token changed for {} since preview; refresh before applying",
+                        preview.file_path
+                    ),
+                    "Revision changed since preview",
+                ),
+                None => (
+                    format!(
+                        "Missing preview revision token for {}; preview all conflicts before applying",
+                        preview.file_path
+                    ),
+                    "Missing expected revision token",
+                ),
+            };
+            preview.reason = Some(reason.into());
+            stopped_on_error.get_or_insert(stop);
         }
     }
 
-    if let Some(err_msg) = revision_mismatch {
-        let mut resolved_count = 0usize;
-        let mut unresolved_count = 0usize;
-        let files = evaluated
-            .into_iter()
-            .map(|(preview, _)| {
-                let reason = if preview.resolved {
-                    resolved_count += 1;
-                    match expected_by_path.get(preview.file_path.as_str()) {
-                        Some(expected) if *expected == preview.revision => None,
-                        Some(_) => Some("Revision changed since preview".into()),
-                        None => Some("Missing expected revision token".into()),
-                    }
-                } else {
-                    unresolved_count += 1;
-                    preview.reason
+    let write = request.apply && stopped_on_error.is_none();
+    let resolved_count = previews.iter().filter(|preview| preview.resolved).count();
+    let fold = VerdictFold::default();
+    let mut files = Vec::with_capacity(previews.len());
+    for mut preview in previews {
+        let text = preview.resolved_text.take();
+        let mut file = AutoResolveFileOutcome {
+            file_path: preview.file_path,
+            revision: preview.revision,
+            resolved: preview.resolved,
+            applied: false,
+            staged: false,
+            tier: preview.tier,
+            reason: preview.reason,
+        };
+        if let Some(text) = text.filter(|_| write) {
+            if stopped_on_error.is_some() {
+                file.reason = Some("Skipped because an earlier file failed to apply".into());
+            } else {
+                let save = ConflictSaveRequest {
+                    file_path: file.file_path.clone(),
+                    revision: file.revision.clone(),
+                    choice: ConflictFileChoice::Content(text),
                 };
-                AutoResolveFileOutcome {
-                    file_path: preview.file_path,
-                    revision: preview.revision,
-                    resolved: preview.resolved,
-                    applied: false,
-                    staged: false,
-                    tier: preview.tier,
-                    reason,
+                match save_conflict_with_verdict(repo_path, &save, &judge_file, &judge_command) {
+                    Ok((verdict, saved)) => {
+                        fold.record(verdict);
+                        file.applied = saved.written;
+                        file.staged = saved.staged;
+                        file.reason = (!saved.staged).then_some(saved.message);
+                    }
+                    Err(error) => file.reason = Some(error.into_message()),
                 }
-            })
-            .collect();
-        return Ok(AutoResolveAllOutcome {
-            apply: true,
-            total_conflicted: conflicted_paths.len(),
-            resolved_count,
-            applied_count: 0,
-            unresolved_count,
-            stopped_on_error: Some(err_msg),
-            policy: None,
-            files,
-        });
-    }
-
-    let fold = ServiceVerdictFold::default();
-    let mut resolved_count = 0usize;
-    let mut applied_count = 0usize;
-    let mut unresolved_count = 0usize;
-    let mut stopped_on_error: Option<String> = None;
-    let mut files = Vec::with_capacity(evaluated.len());
-
-    for (preview, merged_opt) in evaluated {
-        if !preview.resolved {
-            unresolved_count += 1;
-            files.push(AutoResolveFileOutcome {
-                file_path: preview.file_path,
-                revision: preview.revision,
-                resolved: false,
-                applied: false,
-                staged: false,
-                tier: None,
-                reason: preview.reason,
-            });
-            continue;
-        }
-        resolved_count += 1;
-        if stopped_on_error.is_some() {
-            files.push(AutoResolveFileOutcome {
-                file_path: preview.file_path,
-                revision: preview.revision,
-                resolved: true,
-                applied: false,
-                staged: false,
-                tier: preview.tier,
-                reason: Some("Skipped because an earlier file failed to apply".into()),
-            });
-            continue;
-        }
-        let Some(merged_text) = merged_opt else {
-            stopped_on_error = Some(format!(
-                "Missing synthesized text for {}",
-                preview.file_path
-            ));
-            files.push(AutoResolveFileOutcome {
-                file_path: preview.file_path,
-                revision: preview.revision,
-                resolved: true,
-                applied: false,
-                staged: false,
-                tier: preview.tier,
-                reason: Some("Missing synthesized text".into()),
-            });
-            continue;
-        };
-
-        let save_req = ConflictSaveRequest {
-            file_path: preview.file_path.clone(),
-            revision: preview.revision.clone(),
-            choice: ConflictFileChoice::Content(merged_text),
-        };
-        match save_conflict_with_verdict(repo_path, &save_req, &judge_file, &judge_command) {
-            Ok((verdict, output)) => {
-                fold.record(verdict);
-                let staged = output.staged;
-                let written = output.written;
-                if staged {
-                    applied_count += 1;
-                } else {
-                    stopped_on_error = Some(format!("{}: {}", preview.file_path, output.message));
+                if let Some(why) = file.reason.as_ref().filter(|_| !file.staged) {
+                    stopped_on_error = Some(format!("{}: {why}", file.file_path));
                 }
-                files.push(AutoResolveFileOutcome {
-                    file_path: preview.file_path,
-                    revision: preview.revision,
-                    resolved: true,
-                    applied: written,
-                    staged,
-                    tier: preview.tier,
-                    reason: (!staged).then_some(output.message),
-                });
-            }
-            Err(err) => {
-                let msg = err.into_message();
-                stopped_on_error = Some(format!("{}: {msg}", preview.file_path));
-                files.push(AutoResolveFileOutcome {
-                    file_path: preview.file_path,
-                    revision: preview.revision,
-                    resolved: true,
-                    applied: false,
-                    staged: false,
-                    tier: preview.tier,
-                    reason: Some(msg),
-                });
             }
         }
+        files.push(file);
     }
 
     Ok(AutoResolveAllOutcome {
-        apply: true,
-        total_conflicted: conflicted_paths.len(),
+        apply: request.apply,
+        total_conflicted: files.len(),
         resolved_count,
-        applied_count,
-        unresolved_count,
+        applied_count: files.iter().filter(|file| file.staged).count(),
+        unresolved_count: files.len() - resolved_count,
         stopped_on_error,
         policy: fold.finish(),
         files,
     })
 }
 
-// ── Shared ODB Deterministic Conflict Resolution ─────────────────────────────
+impl AutoResolveAllOutcome {
+    /// The answer of MCP and the command line.
+    pub(crate) fn to_answer(&self, repo_path: &str) -> Result<serde_json::Value, String> {
+        let mut answer = serde_json::to_value(self).map_err(|e| e.to_string())?;
+        answer["ok"] = self.stopped_on_error.is_none().into();
+        answer["repo_path"] = repo_path.into();
+        answer["error"] = self.stopped_on_error.clone().into();
+        Ok(answer)
+    }
+}
 
-/// One file deterministically resolved in an ODB merge or restack replay.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct OdbResolvedFile {
+// ── Merges, restacks and the dry run ─────────────────────────────────────────
+
+/// One conflicted file a rule settled.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AutoResolvedFile {
     pub path: String,
     pub tier: ResolutionTier,
-    pub mode: String,
-    pub bytes: Vec<u8>,
 }
 
-/// Outcome of attempting deterministic Tier 1 / Tier 2 resolution on an ODB
-/// 3-way merge.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum OdbConflictResolutionOutcome {
-    /// Merge had no conflicts at all.
-    Clean { tree_oid: String },
-    /// Every conflicted file resolved deterministically and a marker-free tree
-    /// was materialized.
-    AutoResolved {
-        resolved_tree_oid: String,
-        files: Vec<OdbResolvedFile>,
-    },
-    /// At least one conflicted file could not be resolved deterministically
-    /// (or the conflict had no file-level stage entries). Failed closed.
-    Unresolved {
-        conflict_files: Vec<String>,
-        reason: String,
-    },
+/// What to tell somebody about `files`, if there are any.
+pub(crate) fn auto_resolved_note(files: &[AutoResolvedFile]) -> Option<String> {
+    if files.is_empty() {
+        return None;
+    }
+    let mut named: Vec<String> = files
+        .iter()
+        .take(NAMED_IN_NOTE)
+        .map(|file| format!("{} ({})", file.path, file.tier.label()))
+        .collect();
+    if files.len() > NAMED_IN_NOTE {
+        named.push(format!("and {} more", files.len() - NAMED_IN_NOTE));
+    }
+    Some(format!(
+        "Conflicts were settled by rule, so look these over: {}.",
+        named.join(", ")
+    ))
 }
 
-/// Runs read-only deterministic Tier 1 / Tier 2 conflict resolution inside an
-/// existing [`ObjectQuarantine`] (never mutating the main repo ODB, index, or
-/// working tree).
-///
-/// When all conflicted files resolve deterministically, materializes the
-/// resolved tree inside `quarantine` so callers (such as `plan_dry_run`) can
-/// build speculative commits on top of it.
-pub(crate) fn resolve_odb_merge_conflicts_in_quarantine(
+struct SettledFile {
+    tier: ResolutionTier,
+    mode: String,
+    bytes: Vec<u8>,
+}
+
+/// The rule's text for one file, or why there is none.
+fn settled_by_rule(
+    (outcome, reason): (DeterministicResolution, Option<String>),
+) -> Result<SettledFile, String> {
+    let verdict = outcome.verdict;
+    let by_rule = verdict.is_resolved_by_rule();
+    match (outcome.tier, verdict.resolved_mode, verdict.resolved_bytes) {
+        (Some(tier), Some(mode), Some(bytes)) if by_rule => Ok(SettledFile { tier, mode, bytes }),
+        _ => Err(reason.unwrap_or_else(|| "no rule settles it".into())),
+    }
+}
+
+/// Reads the three versions of `conflict` out of `quarantine`, one after the
+/// other, for as long as they can be read.
+pub(crate) fn read_conflict_sides(
     repo: &Path,
     quarantine: &ObjectQuarantine,
-    alternates: &OsStr,
-    ours_commit: &str,
-    theirs_commit: &str,
-    merge_base_override: Option<&str>,
-    budget: &mut DevMapFallbackBudget,
-) -> Result<OdbConflictResolutionOutcome, CommandError> {
+    conflict: &ExtractedConflictFile,
+) -> [Option<Vec<u8>>; 3] {
+    let key = &conflict.key;
+    [&key.base_oid, &key.ours_oid, &key.theirs_oid].map(|oid| {
+        read_blob_from_quarantine(repo, quarantine, quarantine.alternates(), oid)
+            .ok()
+            .flatten()
+    })
+}
+
+/// What the rules make of one merge.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum OdbMerge {
+    Clean {
+        tree_oid: String,
+    },
+    /// Every conflicted file was settled. The tree has no conflict markers.
+    Settled {
+        tree_oid: String,
+        files: Vec<AutoResolvedFile>,
+    },
+    /// At least one was not, so none is.
+    Left {
+        why: String,
+    },
+}
+
+/// Merges two commits inside `quarantine` and settles by rule what conflicts.
+/// Everything it writes stays in there.
+pub(crate) fn merge_in_quarantine(
+    repo: &Path,
+    quarantine: &ObjectQuarantine,
+    ours: &str,
+    theirs: &str,
+    merge_base: Option<&str>,
+    budget: &mut AutoResolveBudget,
+) -> Result<OdbMerge, CommandError> {
+    budget.check_time()?;
+    let alternates = quarantine.alternates();
     let inspection = inspect_merge_conflicts_in_quarantine_with_base(
         repo,
         quarantine,
         alternates,
-        ours_commit,
-        theirs_commit,
-        merge_base_override,
+        ours,
+        theirs,
+        merge_base,
+        budget.files,
     )?;
-
     if inspection.clean {
-        return Ok(OdbConflictResolutionOutcome::Clean {
+        return Ok(OdbMerge::Clean {
             tree_oid: inspection.merged_tree_oid,
         });
     }
-
+    let left = |why: String| Ok(OdbMerge::Left { why });
+    if let Some(kind) = inspection.other_kind {
+        return left(format!("git reports a `{kind}`, which no rule settles"));
+    }
     if inspection.conflict_without_file || inspection.conflicts.is_empty() {
-        return Ok(OdbConflictResolutionOutcome::Unresolved {
-            conflict_files: inspection
-                .conflicts
-                .iter()
-                .map(|c| c.key.path.clone())
-                .collect(),
-            reason:
-                "Merge conflict includes structural/non-file conflicts that cannot be auto-resolved"
-                    .into(),
-        });
+        return left("git reports a conflict that is in none of the files".into());
     }
 
-    let mut resolved_files: Vec<OdbResolvedFile> = Vec::with_capacity(inspection.conflicts.len());
-    let mut resolved_inputs: Vec<ProposedFileInput> =
-        Vec::with_capacity(inspection.conflicts.len());
-    let mut unresolved_paths: Vec<String> = Vec::new();
+    // Git takes a file for a renamed one by how alike the two are, and then calls the
+    // rest a conflict of the contents.
+    for commit in [ours, theirs] {
+        if let Some(path) = missing_from(repo, quarantine, commit, &inspection.conflicts)? {
+            return left(format!("{path}: it was renamed on one side"));
+        }
+    }
 
+    let mut files = Vec::with_capacity(inspection.conflicts.len());
+    let mut inputs = Vec::with_capacity(inspection.conflicts.len());
     for conflict in &inspection.conflicts {
-        let base_bytes =
-            read_blob_from_quarantine(repo, quarantine, alternates, &conflict.key.base_oid)
-                .ok()
-                .flatten();
-        let ours_bytes =
-            read_blob_from_quarantine(repo, quarantine, alternates, &conflict.key.ours_oid)
-                .ok()
-                .flatten();
-        let theirs_bytes =
-            read_blob_from_quarantine(repo, quarantine, alternates, &conflict.key.theirs_oid)
-                .ok()
-                .flatten();
-
-        let outcome = resolve_conflict_file_within(
+        let path = &conflict.key.path;
+        let sides = read_conflict_sides(repo, quarantine, conflict);
+        let [base, ours, theirs] = [0, 1, 2].map(|side| sides[side].as_deref());
+        budget.charge([base, ours, theirs])?;
+        if let Some(driver) = own_merge_driver(repo, path)? {
+            return left(format!("{path}: {driver}"));
+        }
+        let settled = settled_by_rule(resolve_with_budget(
             repo,
             &conflict.key,
-            base_bytes.as_deref(),
-            ours_bytes.as_deref(),
-            theirs_bytes.as_deref(),
-            budget,
-        );
-
-        if outcome.verdict.is_resolved_by_rule() {
-            if let (Some(tier), Some(bytes)) = (outcome.tier, outcome.verdict.resolved_bytes) {
-                let mode = outcome
-                    .verdict
-                    .resolved_mode
-                    .filter(|m| matches!(m.as_str(), "100644" | "100755" | "120000"))
-                    .unwrap_or_else(|| "100644".to_string());
-                resolved_inputs.push(ProposedFileInput {
-                    path: conflict.key.path.clone(),
-                    mode: mode.clone(),
-                    bytes: bytes.clone(),
-                });
-                resolved_files.push(OdbResolvedFile {
-                    path: conflict.key.path.clone(),
+            base,
+            ours,
+            theirs,
+            &mut budget.devmap,
+        ));
+        match settled {
+            Ok(SettledFile { tier, mode, bytes }) => {
+                files.push(AutoResolvedFile {
+                    path: path.clone(),
                     tier,
+                });
+                inputs.push(ProposedFileInput {
+                    path: path.clone(),
                     mode,
                     bytes,
                 });
-                continue;
             }
+            Err(why) => return left(format!("{path}: {why}")),
         }
-        unresolved_paths.push(conflict.key.path.clone());
     }
-
-    if !unresolved_paths.is_empty() {
-        return Ok(OdbConflictResolutionOutcome::Unresolved {
-            conflict_files: unresolved_paths,
-            reason: "One or more conflicted files require manual resolution".into(),
-        });
-    }
-
-    let resolved_tree_oid = materialize_resolved_tree_in_quarantine(
+    let tree_oid = materialize_resolved_tree_in_quarantine(
         repo,
         quarantine,
         alternates,
         &inspection.merged_tree_oid,
-        &resolved_inputs,
+        &inputs,
     )?;
-
-    Ok(OdbConflictResolutionOutcome::AutoResolved {
-        resolved_tree_oid,
-        files: resolved_files,
-    })
+    Ok(OdbMerge::Settled { tree_oid, files })
 }
 
-/// Evaluates deterministic Tier 1 / Tier 2 conflict resolution in a fresh
-/// [`ObjectQuarantine`], and ONLY when every conflicted file resolves
-/// deterministically, writes the resolved blobs and tree into `repo`'s ODB
-/// under `gate`.
-///
-/// If `existing_repo_merged_tree` is `Some(tree_oid)`, patches that tree in
-/// `repo` directly. If `None`, runs a gated `git merge-tree --write-tree` in
-/// `repo` only after quarantine confirms full resolution.
-pub(crate) fn resolve_odb_merge_conflicts_into_repo(
+/// The first conflicted file that `commit` does not have under that name.
+fn missing_from<'a>(
     repo: &Path,
-    ours_commit: &str,
-    theirs_commit: &str,
-    merge_base_override: Option<&str>,
-    existing_repo_merged_tree: Option<&str>,
-    budget: &mut DevMapFallbackBudget,
-    gate: &mut dyn FnMut(&GateArgv<'_>) -> Result<(), CommandError>,
-) -> Result<OdbConflictResolutionOutcome, CommandError> {
-    let quarantine = ObjectQuarantine::new(repo).map_err(|e| CommandError::plain(e.to_string()))?;
-    let alternates = quarantine_alternates(repo)?;
+    quarantine: &ObjectQuarantine,
+    commit: &str,
+    conflicts: &'a [ExtractedConflictFile],
+) -> Result<Option<&'a str>, CommandError> {
+    let mut args = vec![
+        "--literal-pathspecs",
+        "ls-tree",
+        "-z",
+        "--name-only",
+        "--full-tree",
+        commit,
+        "--",
+    ];
+    args.extend(conflicts.iter().map(|conflict| conflict.key.path.as_str()));
+    let listed = quarantined(repo, quarantine, &args)?;
+    let has: HashSet<&str> = listed.split('\0').collect();
+    let mut paths = conflicts.iter().map(|conflict| conflict.key.path.as_str());
+    Ok(paths.find(|path| !has.contains(path)))
+}
 
-    let quarantined = resolve_odb_merge_conflicts_in_quarantine(
+/// Moves what `quarantine` holds into the repository, as the land queue does. No
+/// ref names it yet: that is a command of its own, which the gate is asked about.
+fn keep_objects(repo: &Path, quarantine: &ObjectQuarantine) -> Result<(), CommandError> {
+    let objects = resolve_git_common_dir(repo)?.join("objects");
+    migrate_quarantine(
         repo,
-        &quarantine,
-        &alternates,
-        ours_commit,
-        theirs_commit,
-        merge_base_override,
-        budget,
-    )?;
+        quarantine,
+        &objects,
+        Instant::now() + AUTO_RESOLVE_TIME,
+    )
+    .map_err(|error| CommandError::plain(error.to_string()))
+}
 
-    match quarantined {
-        OdbConflictResolutionOutcome::Unresolved { .. } => Ok(quarantined),
-        OdbConflictResolutionOutcome::Clean { .. } => {
-            if let Some(tree) = existing_repo_merged_tree {
-                return Ok(OdbConflictResolutionOutcome::Clean {
-                    tree_oid: tree.to_string(),
-                });
-            }
-            let repo_tree = run_gated_merge_tree_in_repo(
-                repo,
-                ours_commit,
-                theirs_commit,
-                merge_base_override,
-                gate,
-            )?;
-            Ok(OdbConflictResolutionOutcome::Clean {
-                tree_oid: repo_tree,
-            })
+/// Whether one merge may settle its conflicts by rule, and what it settled.
+#[derive(Debug, Default)]
+pub(crate) struct AutoResolve {
+    on: bool,
+    pub files: Vec<AutoResolvedFile>,
+}
+
+impl AutoResolve {
+    pub(crate) fn when(on: bool) -> Self {
+        Self {
+            on,
+            files: Vec::new(),
         }
-        OdbConflictResolutionOutcome::AutoResolved { files, .. } => {
-            let base_tree = match existing_repo_merged_tree {
-                Some(tree) => tree.to_string(),
-                None => run_gated_merge_tree_in_repo(
-                    repo,
-                    ours_commit,
-                    theirs_commit,
-                    merge_base_override,
-                    gate,
-                )?,
-            };
-            let resolved_inputs: Vec<ProposedFileInput> = files
-                .iter()
-                .map(|f| ProposedFileInput {
-                    path: f.path.clone(),
-                    mode: f.mode.clone(),
-                    bytes: f.bytes.clone(),
-                })
-                .collect();
-            let resolved_tree_oid =
-                materialize_resolved_tree_in_repo(repo, &base_tree, &resolved_inputs, gate)?;
-            Ok(OdbConflictResolutionOutcome::AutoResolved {
-                resolved_tree_oid,
-                files,
-            })
+    }
+
+    /// The tree of `theirs` merged into `ours`, after git found conflicts there.
+    /// `None` when it is off, and `Err` with the reason when it stays a conflict.
+    pub(crate) fn settle(
+        &mut self,
+        repo: &Path,
+        ours: &str,
+        theirs: &str,
+    ) -> Option<Result<String, String>> {
+        self.on.then(|| {
+            self.try_settle(repo, ours, theirs)
+                .map_err(CommandError::into_message)
+        })
+    }
+
+    fn try_settle(
+        &mut self,
+        repo: &Path,
+        ours: &str,
+        theirs: &str,
+    ) -> Result<String, CommandError> {
+        let quarantine =
+            ObjectQuarantine::new(repo).map_err(|e| CommandError::plain(e.to_string()))?;
+        let mut budget = AutoResolveBudget::per_operation();
+        match merge_in_quarantine(repo, &quarantine, ours, theirs, None, &mut budget)? {
+            OdbMerge::Settled { tree_oid, files } => {
+                keep_objects(repo, &quarantine)?;
+                self.files = files;
+                Ok(tree_oid)
+            }
+            OdbMerge::Left { why } => Err(why.into()),
+            // Git called it a conflict a moment ago.
+            OdbMerge::Clean { .. } => Err("git no longer reports the conflict".into()),
         }
     }
 }
 
-fn run_gated_merge_tree_in_repo(
-    repo: &Path,
-    ours_commit: &str,
-    theirs_commit: &str,
-    merge_base_override: Option<&str>,
-    gate: &mut dyn FnMut(&GateArgv<'_>) -> Result<(), CommandError>,
-) -> Result<String, CommandError> {
-    let mut cmd = HostCommand::git(["merge-tree", "--write-tree", "--no-messages"]);
-    let mut args: Vec<&str> = vec!["merge-tree", "--write-tree", "--no-messages"];
-    if let Some(base) = merge_base_override {
-        cmd = cmd.word("--merge-base").oid(base);
-        args.push("--merge-base");
-        args.push(base);
-    }
-    cmd = cmd.oid(ours_commit).oid(theirs_commit);
-    args.push(ours_commit);
-    args.push(theirs_commit);
-    gate(&cmd.args())?;
+/// A branch copied commit by commit, with its conflicts settled by rule.
+pub(crate) enum RuleReplay {
+    NewTip {
+        tip: String,
+        files: Vec<AutoResolvedFile>,
+    },
+    Left {
+        why: String,
+    },
+}
 
-    let run =
-        without_lazy_fetch(|| git_captured(repo, &args))?.require_complete("git merge-tree")?;
-    if !matches!(run.status_code, 0 | 1) {
-        return Err(CommandError::plain(format!(
-            "git merge-tree exited {}: {}",
-            run.status_code,
-            String::from_utf8_lossy(&run.stderr).trim()
-        )));
+/// Copies `base..old_tip` onto `onto` after `git replay` of the same range has
+/// reported a conflict. The caller has asked the gate about that replay, and asks
+/// about moving the branch; until then nothing names the copies.
+///
+/// A copy is what `git replay` makes: the same author, date, message and extra
+/// headers, without the signature, except that a message in another encoding stays
+/// in it. A commit whose changes are all there already is
+/// left out, as it is by `git replay`.
+pub(crate) fn replay_by_rule(
+    repo: &Path,
+    onto: &str,
+    base: &str,
+    old_tip: &str,
+) -> Result<RuleReplay, CommandError> {
+    let left = |why: String| Ok(RuleReplay::Left { why });
+    let range = format!("{base}..{old_tip}");
+    let most = format!("--max-count={}", MAX_AUTO_RESOLVE_COMMITS + 1);
+    let listed = git_text(
+        repo,
+        &["rev-list", "--topo-order", "--parents", &most, &range, "--"],
+    )?;
+    let mut commits: Vec<&str> = listed.lines().collect();
+    if commits.len() > MAX_AUTO_RESOLVE_COMMITS {
+        return left(format!(
+            "it has more than {MAX_AUTO_RESOLVE_COMMITS} commits"
+        ));
     }
-    let tree_oid = String::from_utf8_lossy(&run.stdout)
-        .lines()
-        .next()
-        .unwrap_or_default()
-        .trim()
-        .to_string();
-    if !is_full_lowercase_oid(&tree_oid) {
-        return Err(CommandError::plain(format!(
-            "git merge-tree returned invalid tree OID {tree_oid:?}"
-        )));
+    commits.reverse();
+    let committer = git_text(repo, &["var", "GIT_COMMITTER_IDENT"])?;
+    let quarantine = ObjectQuarantine::new(repo).map_err(|e| CommandError::plain(e.to_string()))?;
+    let mut budget = AutoResolveBudget::per_operation();
+    let mut tip = onto.to_string();
+    let mut expected_parent = base;
+    let mut files: Vec<AutoResolvedFile> = Vec::new();
+    for line in commits {
+        let Some((commit, parent)) = line.split_once(' ') else {
+            return left("it has a commit without a parent".into());
+        };
+        if parent != expected_parent {
+            return left("its commits are not one after the other".into());
+        }
+        expected_parent = commit;
+        let merged =
+            merge_in_quarantine(repo, &quarantine, &tip, commit, Some(parent), &mut budget)?;
+        let tree = match merged {
+            OdbMerge::Clean { tree_oid } => tree_oid,
+            OdbMerge::Settled {
+                tree_oid,
+                files: settled,
+            } => {
+                for file in settled {
+                    if !files.contains(&file) {
+                        files.push(file);
+                    }
+                }
+                tree_oid
+            }
+            OdbMerge::Left { why } => {
+                return left(format!("{}: {why}", commit.get(..9).unwrap_or(commit)))
+            }
+        };
+        let tree_of = |commit: &str| {
+            quarantined(
+                repo,
+                &quarantine,
+                &["rev-parse", &format!("{commit}^{{tree}}")],
+            )
+        };
+        if tree == tree_of(&tip)? && tree_of(commit)? != tree_of(parent)? {
+            continue;
+        }
+        let raw = run_quarantined_with_stdin(
+            repo,
+            &quarantine,
+            quarantine.alternates(),
+            &["cat-file", "commit", commit],
+            b"",
+            AUTO_RESOLVE_TIME,
+        )?;
+        let copy = copied_commit(&raw, &tree, &tip, committer.trim())
+            .ok_or_else(|| format!("Commit {commit} could not be read"))?;
+        let written = run_quarantined_with_stdin(
+            repo,
+            &quarantine,
+            quarantine.alternates(),
+            &["hash-object", "-t", "commit", "-w", "--stdin"],
+            &copy,
+            AUTO_RESOLVE_TIME,
+        )?;
+        tip = String::from_utf8_lossy(&written).trim().to_string();
+        if !is_full_lowercase_oid(&tip) {
+            return Err(format!("git hash-object answered {tip:?} for a copy of {commit}").into());
+        }
     }
-    Ok(tree_oid)
+    if tip == onto {
+        return left("nothing of its own would be left of it".into());
+    }
+    keep_objects(repo, &quarantine)?;
+    Ok(RuleReplay::NewTip { tip, files })
+}
+
+/// The answer of a git command that reads through `quarantine`.
+fn quarantined(
+    repo: &Path,
+    quarantine: &ObjectQuarantine,
+    args: &[&str],
+) -> Result<String, CommandError> {
+    let out = run_quarantined_with_stdin(
+        repo,
+        quarantine,
+        quarantine.alternates(),
+        args,
+        b"",
+        AUTO_RESOLVE_TIME,
+    )?;
+    Ok(String::from_utf8_lossy(&out).trim().to_string())
+}
+
+/// The commit object `raw` with another tree, parent and committer, and without a
+/// signature. A header can go on over lines that begin with a space.
+fn copied_commit(raw: &[u8], tree: &str, parent: &str, committer: &str) -> Option<Vec<u8>> {
+    let end = raw.windows(2).position(|two| two == b"\n\n")?;
+    let mut copy = format!("tree {tree}\nparent {parent}\n").into_bytes();
+    let mut keep = false;
+    let mut author = false;
+    for line in raw[..end].split(|&byte| byte == b'\n') {
+        if !line.starts_with(b" ") {
+            let name = line.split(|&byte| byte == b' ').next()?;
+            author |= name == b"author";
+            keep = !matches!(
+                name,
+                b"tree" | b"parent" | b"committer" | b"gpgsig" | b"gpgsig-sha256" | b"mergetag"
+            );
+        }
+        if keep {
+            copy.extend_from_slice(line);
+            copy.push(b'\n');
+        }
+        if line.starts_with(b"author ") {
+            copy.extend_from_slice(format!("committer {committer}\n").as_bytes());
+        }
+    }
+    copy.extend_from_slice(&raw[end + 1..]);
+    author.then_some(copy)
 }
 
 // ── Shared Proposal Resolution & Landing Helpers ─────────────────────────────
@@ -866,23 +958,78 @@ pub struct LandProposalServiceRequest {
     pub resolver_session: Option<CommitSessionContext>,
 }
 
+/// Why a proposal was not landed.
+#[derive(Debug)]
+pub(crate) enum ProposalRefusal {
+    /// It never got to the land queue: the request, the gate or the proposal.
+    Request(String),
+    Land(LandError),
+}
+
+impl From<String> for ProposalRefusal {
+    fn from(why: String) -> Self {
+        Self::Request(why)
+    }
+}
+
+impl From<CommandError> for ProposalRefusal {
+    fn from(error: CommandError) -> Self {
+        Self::Request(error.into_message())
+    }
+}
+
+impl std::fmt::Display for ProposalRefusal {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Request(why) => f.write_str(why),
+            Self::Land(error) => error.fmt(f),
+        }
+    }
+}
+
+/// Longest session, actor, transcript path or summary a caller may record.
+const MAX_SESSION_FIELD_BYTES: usize = 4096;
+
+fn check_session(name: &str, session: Option<&CommitSessionContext>) -> Result<(), String> {
+    let Some(session) = session else {
+        return Ok(());
+    };
+    if session.session_id.trim().is_empty() {
+        return Err(format!("{name} needs a session_id"));
+    }
+    let longest = [
+        Some(&session.session_id),
+        Some(&session.actor_kind),
+        session.transcript_path.as_ref(),
+        session.summary.as_ref(),
+    ]
+    .into_iter()
+    .flatten()
+    .map(String::len)
+    .max();
+    if longest.is_some_and(|len| len > MAX_SESSION_FIELD_BYTES) {
+        return Err(format!(
+            "a field of {name} exceeds {MAX_SESSION_FIELD_BYTES} bytes"
+        ));
+    }
+    Ok(())
+}
+
 /// Verifies, builds, gates, and CAS-lands a parked ODB conflict proposal with
 /// full support for `accept_proposal`, `ours`, `theirs`, `content`, and
 /// `chunks` choices plus `session` and `resolver_session` attribution.
-pub fn land_proposal_with_resolutions(
-    req: LandProposalServiceRequest,
-) -> Result<ResolvedProposalLandOutcome, String> {
-    land_proposal_with_resolutions_on_route(req, HostRoute::Unmarked)
-}
-
-pub(crate) fn land_proposal_with_resolutions_on_route(
+///
+/// `route` is how the caller's commands are judged.
+pub(crate) fn land_proposal_with_resolutions(
     req: LandProposalServiceRequest,
     route: HostRoute,
-) -> Result<ResolvedProposalLandOutcome, String> {
-    crate::repository_trust::require(Path::new(&req.repo_path))
-        .map_err(CommandError::into_message)?;
-    let repo = validate_repo(&req.repo_path).map_err(CommandError::into_message)?;
-    land_proposals::validate_proposal_ref(&req.proposal_ref).map_err(CommandError::into_message)?;
+) -> Result<ResolvedProposalLandOutcome, ProposalRefusal> {
+    crate::repository_trust::require(Path::new(&req.repo_path))?;
+    let repo = validate_repo(&req.repo_path)?;
+    land_proposals::validate_proposal_ref(&req.proposal_ref)?;
+
+    check_session("session", req.session.as_ref())?;
+    check_session("resolver_session", req.resolver_session.as_ref())?;
 
     let target_branch = req
         .target_branch
@@ -891,7 +1038,25 @@ pub(crate) fn land_proposal_with_resolutions_on_route(
         .unwrap_or_else(|| req.target_branch.trim())
         .to_string();
     if target_branch.is_empty() {
-        return Err("target_branch must be non-empty".to_string());
+        return Err("target_branch must be non-empty".to_string().into());
+    }
+
+    let pkg = land_proposals::read_proposal_by_ref(&repo, &req.proposal_ref)?
+        .ok_or_else(|| format!("proposal ref {} does not exist", req.proposal_ref))?;
+
+    if req.resolutions.is_empty() {
+        return Err(
+            "action 'land' requires per-file resolutions; tree_oid only checks the tree they build"
+                .to_string()
+                .into(),
+        );
+    }
+    if req.resolutions.len() > MAX_PROPOSAL_FILES {
+        return Err(format!(
+            "{} resolutions were given, and a proposal has at most {MAX_PROPOSAL_FILES} files",
+            req.resolutions.len()
+        )
+        .into());
     }
 
     let target_ref = format!("refs/heads/{target_branch}");
@@ -901,17 +1066,6 @@ pub(crate) fn land_proposal_with_resolutions_on_route(
             .reference(&target_ref)
             .line(),
     )?;
-
-    let pkg = land_proposals::read_proposal_by_ref(&repo, &req.proposal_ref)
-        .map_err(CommandError::into_message)?
-        .ok_or_else(|| format!("proposal ref {} does not exist", req.proposal_ref))?;
-
-    if req.resolutions.is_empty() {
-        return Err(
-            "action 'land' requires per-file resolutions; tree_oid only checks the tree they build"
-                .to_string(),
-        );
-    }
 
     let mut parsed_resolutions = Vec::with_capacity(req.resolutions.len());
     let mut choice_by_path: HashMap<String, (&str, Option<String>)> =
@@ -933,8 +1087,7 @@ pub(crate) fn land_proposal_with_resolutions_on_route(
             resolutions: parsed_resolutions,
         },
         req.tree_oid.as_deref(),
-    )
-    .map_err(CommandError::into_message)?;
+    )?;
 
     let mut verdicts: Vec<FileResolutionVerdict> = built
         .keys
@@ -949,12 +1102,11 @@ pub(crate) fn land_proposal_with_resolutions_on_route(
                 FileResolutionVerdict::held(key, ResolutionOrigin::Model, reason.to_string())
             } else if req.held {
                 FileResolutionVerdict::held(key, ResolutionOrigin::Model, "held for manual review")
-            } else if matches!(
-                entry.map(|(c, _)| *c),
-                Some("ours" | "theirs" | "content" | "chunks")
-            ) {
+            } else if matches!(entry.map(|(c, _)| *c), Some("ours" | "theirs")) {
                 FileResolutionVerdict::resolved_by_rule(key, None, None)
             } else {
+                // Text from the caller is a proposal, whoever wrote it: only a
+                // whole side is taken as it is.
                 FileResolutionVerdict::proposed_by_model(key, None, None)
             }
         })
@@ -1011,5 +1163,9 @@ pub(crate) fn land_proposal_with_resolutions_on_route(
             route,
             cancel: None,
         })
-        .map_err(|err| err.to_string())
+        .map_err(ProposalRefusal::Land)
 }
+
+#[cfg(test)]
+#[path = "conflict_service_tests.rs"]
+mod tests;

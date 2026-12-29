@@ -104,8 +104,6 @@
     switch (kind) {
       case "merge":
         return "ok";
-      case "auto_resolve":
-        return "accent";
       case "close_duplicate":
         return "accent";
       case "skip_conflict":
@@ -125,8 +123,6 @@
     switch (kind) {
       case "merge":
         return "merge";
-      case "auto_resolve":
-        return "auto resolve";
       case "close_duplicate":
         return "close duplicate";
       case "skip_conflict":
