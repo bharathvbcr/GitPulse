@@ -96,6 +96,28 @@ describe("agent identity", () => {
     expect(agentIdentity("codex:1", [renamed, peer("codex:1", { callsign: "calm-lynx" })]).name).toBe("calm-lynx");
   });
 
+  it("never names an agent of another host by its bare callsign", () => {
+    const id = "remote:2f4c1d0e9a8b7c6d:claude:1";
+    const remote = {
+      host_id: "2f4c1d0e9a8b7c6d",
+      host_label: "laptop",
+      peer_id: "claude:1",
+      msg_id: "m1",
+      kind: "note",
+      sent_at_ms: 1,
+    };
+    const sent = message(1, id, { from_callsign: "amber-otter", remote });
+    const here = peer("claude:1", { callsign: "amber-otter" });
+    expect(messageIdentity(sent)).toMatchObject({ id, name: "amber-otter@laptop", named: true, host: "laptop" });
+    expect(threadIdentity(thread([sent]), [here])).toMatchObject({ name: "amber-otter@laptop", host: "laptop" });
+    // Without a label, and without a callsign or role, it is still another host's.
+    const bare = message(1, id, { remote: { ...remote, host_label: undefined } });
+    expect(threadIdentity(thread([bare]), [here])).toMatchObject({ name: "claude:1@2f4c1d0e9a8b7c6d", host: remote.host_id });
+    expect(messageIdentity(message(1, id))).toMatchObject({ name: "claude:1@2f4c1d0e9a8b7c6d", host: remote.host_id });
+    expect(agentIdentity(id, [here])).toMatchObject({ id, host: remote.host_id });
+    expect(messageIdentity(message(1, "claude:1", { from_callsign: "amber-otter" })).host).toBeUndefined();
+  });
+
   it("lists a thread's jobs newest first, once each, and matches a job exactly", () => {
     const t = thread([
       message(1, "claude:1", { job_id: "T-7" }),

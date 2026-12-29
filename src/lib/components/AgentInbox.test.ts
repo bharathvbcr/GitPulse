@@ -478,6 +478,31 @@ describe("AgentInbox", () => {
       expect(plain).not.toContain("Role this agent claims");
     });
 
+    it("never draws an agent of another host as one here that goes by the same callsign", () => {
+      const threads = labelled();
+      const first = threads[0].messages[0];
+      const id = "remote:2f4c1d0e9a8b7c6d:claude:9";
+      Object.assign(first, {
+        from_agent: id,
+        from_callsign: "brisk-heron",
+        remote: { host_id: "2f4c1d0e9a8b7c6d", host_label: "laptop", peer_id: "claude:9", msg_id: "m1", kind: "ask", sent_at_ms: 1 },
+      });
+      threads[0].from_agent = id;
+      const html = render(AgentInbox, { props: { initialThreads: threads, initialPeers: peers } }).body;
+      const parts = [
+        region(html, "thread-card-thread-decide-1", "</button>"),
+        html.slice(html.indexOf('class="agent-route'), html.indexOf('aria-label="Message history"')),
+        html.slice(html.indexOf('aria-label="Message history"')),
+      ];
+      for (const part of parts) {
+        expect(part).toContain(">brisk-heron@laptop<");
+        expect(part).not.toContain(">brisk-heron<");
+        expect(part).toContain("Other host, untrusted");
+      }
+      // The second thread's sender is an agent here, and is not marked.
+      expect(region(html, "thread-card-thread-do-2", "</button>")).not.toContain("other-host-chip");
+    });
+
     it("marks a role as claimed, so `maintainer` does not read as authority", () => {
       const threads = labelled();
       threads[0].messages[0].from_role = "maintainer";

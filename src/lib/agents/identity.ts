@@ -9,7 +9,7 @@
  * id, which stays on screen next to the name so that a callsign cannot stand in
  * for another agent.
  */
-import type { AgentBusMessage, AgentInboxThread, AgentWorkHandoff, ReconciledPeer } from "./inboxTypes";
+import type { AgentBusMessage, AgentInboxThread, AgentWorkHandoff, ReconciledPeer, RemoteOrigin } from "./inboxTypes";
 
 export interface AgentIdentity {
   /** The peer id: what the bus addresses. */
@@ -22,6 +22,22 @@ export interface AgentIdentity {
   role: string;
   /** Empty when the agent claimed none. */
   jobId: string;
+  /**
+   * The host it wrote from, as that host's person labels it, else the host's id. Set only for
+   * an agent of another host: nothing here vouches for who it is.
+   */
+  host?: string;
+}
+
+/** What the id of every sender on another host starts with: `remote:<host id>:<peer id>`. */
+const REMOTE_PREFIX = "remote:";
+
+function remoteIdentity(id: string, origin?: RemoteOrigin, callsign?: string, role?: string, jobId?: string): AgentIdentity {
+  const [hostId, ...peer] = id.startsWith(REMOTE_PREFIX) ? id.slice(REMOTE_PREFIX.length).split(":") : [""];
+  const host = origin?.host_label?.trim() || origin?.host_id || hostId || "another host";
+  const own = callsign?.trim() || origin?.peer_id || peer.join(":") || id;
+  // Never the bare callsign: an agent here may go by the same one.
+  return { ...identity(id, `${own}@${host}`, role, jobId), host };
 }
 
 function identity(id: string, callsign?: string, role?: string, jobId?: string): AgentIdentity {
@@ -35,6 +51,9 @@ export function peerIdentity(peer: ReconciledPeer): AgentIdentity {
 
 /** The sender as it named itself when it sent this, which the registry may no longer say. */
 export function messageIdentity(message: AgentBusMessage): AgentIdentity {
+  if (message.remote || message.from_agent.startsWith(REMOTE_PREFIX)) {
+    return remoteIdentity(message.from_agent, message.remote, message.from_callsign, message.from_role, message.job_id);
+  }
   return identity(message.from_agent, message.from_callsign, message.from_role, message.job_id);
 }
 
@@ -44,6 +63,7 @@ export function messageIdentity(message: AgentBusMessage): AgentIdentity {
  * bare label is an address somebody wrote, not one peer, and stays as written.
  */
 export function agentIdentity(id: string, peers: readonly ReconciledPeer[]): AgentIdentity {
+  if (id.startsWith(REMOTE_PREFIX)) return remoteIdentity(id);
   const peer = peers.find((p) => p.peer_id === id) ?? peers.find((p) => p.former_ids?.includes(id));
   return peer ? identity(id, peer.callsign, peer.role, peer.job_id) : identity(id);
 }

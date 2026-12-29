@@ -1184,6 +1184,16 @@
   {/if}
 {/snippet}
 
+<!-- An agent of another host is named by what its packet said, so a row of its own is never
+     to pass for one of an agent here. -->
+{#snippet hostChip(host: string | undefined)}
+  {#if host}
+    <span class="gp-chip" data-tone="warn" data-kind="label" data-testid="other-host-chip" title="Sent from another host ({host}). Its name, role and claims were not checked here">
+      Other host, untrusted
+    </span>
+  {/if}
+{/snippet}
+
 <!-- `filter` makes the job a button; inside a thread card, itself a button, it is not one. -->
 {#snippet jobChip(jobId: string, filter: boolean)}
   {#if jobId && filter}
@@ -1841,6 +1851,7 @@
                       <Bot class="w-2.5 h-2.5 shrink-0" />
                       <span class="agent-name-text">{from.name}</span>
                     </span>
+                    {@render hostChip(from.host)}
                     {#if isMobileOriginated(thread.from_agent)}
                       <span class="gp-chip" data-tone="accent" data-kind="label" data-testid="mobile-origin-badge" title="Sent from Graft Mobile on phone">
                         Phone · Graft Mobile
@@ -1905,6 +1916,7 @@
                   <span title={selectedThread.to_agent}>{agentIdentity(selectedThread.to_agent, peers).name}</span>
                 {/if}
               </span>
+              {@render hostChip(selectedFrom?.host)}
               {#each threadJobs(selectedThread) as job (job)}
                 {@render jobChip(job, true)}
               {/each}
@@ -2278,6 +2290,7 @@
                       {#if from.named}
                         <span class="sender-id font-mono" title={msg.from_agent} data-testid="sender-id">{msg.from_agent}</span>
                       {/if}
+                      {@render hostChip(from.host)}
                       {@render roleChip(from.role)}
                       {@render jobChip(from.jobId, true)}
                     {/if}
