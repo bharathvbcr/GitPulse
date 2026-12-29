@@ -1909,9 +1909,9 @@
                 hits {out.speculative_train_hits ?? 0} · inv {out.train_invalidations ?? 0} · bisect {out.bisection_steps ?? 0} (d{out.bisection_depth ?? 0}) · cache {out.tree_verify_cache_hits ?? 0} · cas {out.cas_attempts ?? 0}
               </div>
             {/if}
-            {#if out.ok && out.auto_resolved_paths?.length}
+            {#if out.ok && out.auto_resolved?.length}
               <div class="text-micro text-warn" role="status" data-testid="worktrees-outcome-settled">
-                {withUnseenShown(settledByRule(out.auto_resolved_paths) ?? "")}
+                {withUnseenShown(settledByRule(out.auto_resolved) ?? "")}
               </div>
             {/if}
             {#if out.ok && out.scan_note}

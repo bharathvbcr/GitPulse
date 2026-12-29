@@ -28,6 +28,7 @@
 //!   verified.
 
 use crate::diff::conflict_session::refuse_conflict_markers;
+use crate::engine::conflict_resolver::ResolutionTier;
 use crate::engine::git_cli::{
     git_captured, git_captured_quarantined, git_captured_with_stdin, git_text,
     resolve_git_common_dir, without_lazy_fetch,
@@ -295,6 +296,8 @@ pub struct FileResolutionVerdict {
     /// Optional resolved blob mode and bytes cached for reuse.
     pub resolved_mode: Option<String>,
     pub resolved_bytes: Option<Vec<u8>>,
+    /// The rule that settled it, as far as the Land Queue has asked one.
+    pub(crate) tier: Option<ResolutionTier>,
 }
 
 impl FileResolutionVerdict {
@@ -310,6 +313,7 @@ impl FileResolutionVerdict {
             hold_reason: None,
             resolved_mode,
             resolved_bytes,
+            tier: None,
         }
     }
 
@@ -325,6 +329,7 @@ impl FileResolutionVerdict {
             hold_reason: None,
             resolved_mode,
             resolved_bytes,
+            tier: None,
         }
     }
 
@@ -341,6 +346,7 @@ impl FileResolutionVerdict {
             hold_reason: Some(reason.into()),
             resolved_mode: None,
             resolved_bytes: None,
+            tier: None,
         }
     }
 
@@ -352,6 +358,7 @@ impl FileResolutionVerdict {
             hold_reason: None,
             resolved_mode: None,
             resolved_bytes: None,
+            tier: None,
         }
     }
 

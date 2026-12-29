@@ -663,7 +663,10 @@ fn a_batch_landing_names_the_files_it_settled() {
     assert!(!is_err, "{landed}");
     let outcome = &landed["outcomes"][0];
     assert_eq!(outcome["status"], "landed", "{landed}");
-    assert_eq!(outcome["auto_resolved_paths"], json!(["src.rs"]));
+    assert_eq!(
+        outcome["auto_resolved"],
+        json!([{ "path": "src.rs", "tier": "Tier1Imports" }])
+    );
 }
 
 #[test]

@@ -32,9 +32,9 @@ released version needs a heading of the form `## [x.y.z] - YYYY-MM-DD` (or
 
 ### Changed
 
-- **Landing a batch names the files it settled by rule**, in the Worktrees panel, on a
-  finished task, in `waylode_worktree_merge_batch` and in `waylode-worktree`. It used
-  to settle them without saying so.
+- **Landing a batch or the winner of a race names the files it settled by rule**, in the
+  app, in `waylode_worktree_merge_batch` and in `waylode-worktree`. It used to settle
+  them without saying so.
 
 ## [0.2.0-beta.2] - 2026-12-27
 

@@ -33,6 +33,7 @@ use rusqlite::{params, Connection};
 use serde::{Deserialize, Serialize};
 
 use crate::engine::conflict_resolver::{resolve_conflict_file_within, DevMapFallbackBudget};
+use crate::engine::conflict_service::AutoResolvedFile;
 use crate::engine::git_cli::{
     git_captured, git_captured_quarantined, git_spawn_quarantined_streaming, git_supports,
     resolve_git_common_dir, without_lazy_fetch, MERGE_TREE_STDIN_ANSWERS,
@@ -1101,7 +1102,7 @@ pub struct LandOutcome {
     pub scan_note: Option<String>,
     /// The conflicted files of this branch that were settled by rule. The checks have
     /// passed with them, and nobody has read them.
-    pub auto_resolved_paths: Vec<String>,
+    pub auto_resolved: Vec<AutoResolvedFile>,
     pub telemetry: LandTelemetry,
 }
 
@@ -7029,7 +7030,12 @@ impl LandQueueRegistry {
             cur_tree_oid = Some(merged_tree);
             let settled = step_auto_verdicts
                 .iter()
-                .map(|verdict| verdict.key.path.clone())
+                .filter_map(|verdict| {
+                    Some(AutoResolvedFile {
+                        path: verdict.key.path.clone(),
+                        tier: verdict.tier?,
+                    })
+                })
                 .collect();
             if !step_auto_verdicts.is_empty() {
                 auto_resolved_verdicts.extend(step_auto_verdicts);
@@ -7595,8 +7601,8 @@ fn left_behind_step(repo: &Path, target: &str, tip: &str) -> Result<Option<StepR
 enum StepResult {
     Merged {
         landed_oid: String,
-        /// See [`LandOutcome::auto_resolved_paths`].
-        settled: Vec<String>,
+        /// See [`LandOutcome::auto_resolved`].
+        settled: Vec<AutoResolvedFile>,
     },
     AlreadyLanded {
         landed_oid: String,
@@ -7637,7 +7643,7 @@ impl StepResult {
                 green_ref_note: None,
                 would_refuse: None,
                 scan_note: None,
-                auto_resolved_paths: settled.clone(),
+                auto_resolved: settled.clone(),
                 telemetry,
             }),
             Self::AlreadyLanded {
@@ -7656,7 +7662,7 @@ impl StepResult {
                 green_ref_note: None,
                 would_refuse: None,
                 scan_note: None,
-                auto_resolved_paths: Vec::new(),
+                auto_resolved: Vec::new(),
                 telemetry,
             }),
             Self::Conflict {
@@ -8945,7 +8951,7 @@ fn attempt_tiered_conflict_resolution(
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
             cache
                 .get_current(&conflict.key)
-                .filter(|v| v.is_resolved_by_rule())
+                .filter(|v| v.is_resolved_by_rule() && v.tier.is_some())
                 .cloned()
         };
 
@@ -8959,7 +8965,7 @@ fn attempt_tiered_conflict_resolution(
                     conflict,
                 );
 
-            let outcome = resolve_conflict_file_within(
+            let mut outcome = resolve_conflict_file_within(
                 repo,
                 &conflict.key,
                 base_bytes.as_deref(),
@@ -8967,6 +8973,7 @@ fn attempt_tiered_conflict_resolution(
                 theirs_bytes.as_deref(),
                 &mut fallback_budget,
             );
+            outcome.verdict.tier = outcome.tier;
             if outcome.verdict.is_resolved_by_rule() {
                 let mut cache = conflict_cache
                     .lock()
@@ -9129,7 +9136,7 @@ fn create_conflict_proposal_best_effort(
         let base_bytes = read_stage_blob_for_proposal(repo, &conflict.key.base_oid);
         let ours_bytes = read_stage_blob_for_proposal(repo, &conflict.key.ours_oid);
         let theirs_bytes = read_stage_blob_for_proposal(repo, &conflict.key.theirs_oid);
-        let outcome = resolve_conflict_file_within(
+        let mut outcome = resolve_conflict_file_within(
             repo,
             &conflict.key,
             base_bytes.as_deref(),
@@ -9137,6 +9144,7 @@ fn create_conflict_proposal_best_effort(
             theirs_bytes.as_deref(),
             &mut fallback_budget,
         );
+        outcome.verdict.tier = outcome.tier;
         if outcome.verdict.is_resolved_by_rule() {
             if let (Some(mode), Some(bytes)) = (
                 outcome
@@ -18213,10 +18221,19 @@ exit 0
             outcome.landed_oid
         );
 
-        assert_eq!(landed_a.auto_resolved_paths, Vec::<String>::new());
+        assert_eq!(landed_a.auto_resolved, []);
+        use crate::engine::conflict_resolver::ResolutionTier;
         assert_eq!(
-            outcome.auto_resolved_paths,
-            ["Cargo.lock", "package.json", "src/main.rs"],
+            outcome.auto_resolved,
+            [
+                ("Cargo.lock", ResolutionTier::Tier1Lockfile),
+                ("package.json", ResolutionTier::Tier1ManifestJson),
+                ("src/main.rs", ResolutionTier::Tier1Imports),
+            ]
+            .map(|(path, tier)| AutoResolvedFile {
+                path: path.to_string(),
+                tier,
+            }),
             "the lane names what nobody has read"
         );
 

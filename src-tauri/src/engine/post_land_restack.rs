@@ -920,7 +920,7 @@ fn rewrite(
 }
 
 /// Two things to say about one restack, either of which there may be.
-pub(super) fn joined(first: Option<String>, second: Option<String>) -> Option<String> {
+pub(crate) fn joined(first: Option<String>, second: Option<String>) -> Option<String> {
     match (first, second) {
         (Some(first), Some(second)) => Some(format!("{first} {second}")),
         (first, second) => first.or(second),
