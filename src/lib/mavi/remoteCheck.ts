@@ -7,9 +7,13 @@ export interface RemotePlace {
   readonly dir: string;
 }
 
-/** Whether the form offers to save `host`: a runner that is `saved` already cannot be added again. */
-export function offersSaveHost(host: string, saved: boolean): boolean {
-  return host.trim() !== "" && !saved;
+/**
+ * Whether the form offers to save `host` as a runner. Never where that is always
+ * refused: one that is `saved` already, an OS without runners (`supported`), and
+ * `user@host`, since a runner is named by an ssh config alias.
+ */
+export function offersSaveHost(host: string, saved: boolean, supported: boolean): boolean {
+  return host.trim() !== "" && !host.includes("@") && !saved && supported;
 }
 
 /**
