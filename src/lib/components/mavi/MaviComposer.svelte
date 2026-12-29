@@ -33,7 +33,7 @@
   import { extractClipboardImageFiles } from "../../mavi/attachments";
   import { acpLaunchers } from "../../mavi/launchers.svelte";
   import { maviClient, type MaviModeId } from "../../mavi/client";
-  import type { MaviAttachmentDraft, MaviProjectCommand } from "../../mavi/types";
+  import type { MaviAttachmentDraft, MaviBackend, MaviProjectCommand } from "../../mavi/types";
   import {
     agentSlashCommands,
     applyTriggerReplacement,
@@ -76,6 +76,7 @@
     onDropFiles,
     mode = "ask",
     remote = false,
+    backend = "claude",
     onChangeMode,
     model = null,
     onChangeModel,
@@ -120,6 +121,8 @@
     mode?: MaviModeId;
     /** The thread runs over ssh, so the mode pill offers only the remote modes. */
     remote?: boolean;
+    /** The thread's agent, for what the mode pill says. */
+    backend?: MaviBackend;
     onChangeMode?: (mode: MaviModeId, acknowledged: boolean) => Promise<void>;
     /** The thread's model; `null` is the agent's own default. */
     model?: string | null;
@@ -942,6 +945,7 @@
               place="above"
               requireBypassAck={true}
               {remote}
+              {backend}
               {disabled}
               busy={changingMode}
               testId="mavi-composer-mode-pill"

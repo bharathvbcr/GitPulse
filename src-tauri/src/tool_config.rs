@@ -5797,7 +5797,9 @@ fn confirm_more_on_ssh_hosts(
         && !confirm(
             "Run Codex and custom agents on SSH hosts?",
             "Chats will be able to start Codex and custom agents on the SSH hosts you can reach. \
-             They run there as the user you sign in as.\n\nOnly continue if you chose this.",
+             They run there as the user you sign in as.\n\nCodex asks before it changes files, \
+             except for commands its own rules on the host allow. A custom agent decides itself \
+             what it asks you, whatever the mode.\n\nOnly continue if you chose this.",
         )
     {
         return Err("Agents on SSH hosts were not turned on: the change was not confirmed".into());
@@ -8223,6 +8225,12 @@ mod tests {
                     assert!(refused.contains("not confirmed"), "{refused}");
                     assert!(!saved(), "a no saves nothing");
                     assert!(asked.borrow()[0].contains(about), "{asked:?}");
+                    // Whose word it is that a step is asked about.
+                    assert_eq!(
+                        asked.borrow()[0].contains("A custom agent decides itself what it asks"),
+                        about == "Codex and custom agents",
+                        "{asked:?}"
+                    );
                     save(true, with_base, true).expect("confirmed");
                     assert_eq!((saved(), asked.borrow().len()), (true, 2));
                     save(true, with_base, false).expect("it is on already");

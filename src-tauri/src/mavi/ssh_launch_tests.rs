@@ -373,6 +373,47 @@ fn start_inner_accepts_non_claude_backends_over_ssh() {
     }
 }
 
+/// Codex on a host asks before each edit in the one mode there that lets it
+/// write. The modes that only read are what they are on this computer.
+#[test]
+fn codex_on_a_host_asks_before_it_edits() {
+    for (mode, approval, sandbox) in [
+        ("inspect", "never", "read-only"),
+        ("ask", "on-request", "read-only"),
+        ("edit", "untrusted", "workspace-write"),
+    ] {
+        let host = Host::new();
+        host.install("codex", &codex_script("", ""));
+        host.settings(json!({"version": 1, "mavi_remote_agents": true}));
+        let state = MaviState::default();
+        let request = over_ssh(json!({"backend": "codex", "mode": mode}));
+        let id = start(&state, request).unwrap().id;
+        assert!(
+            wait_until(LIMIT, || state
+                .summary(&id)
+                .unwrap()
+                .conversation_id
+                .is_some()),
+            "{mode}: {:?}",
+            state.summary(&id)
+        );
+        let asked = host.read("home/.local/bin/asked");
+        let start = asked
+            .lines()
+            .map(|line| serde_json::from_str::<Value>(line).unwrap())
+            .find(|call| call["method"] == "thread/start")
+            .expect("thread/start");
+        let params = &start["params"];
+        assert_eq!(params["approvalPolicy"], approval, "{mode}");
+        assert_eq!(params["sandbox"], sandbox, "{mode}");
+        assert_eq!(params["approvalsReviewer"], "user", "{mode}");
+        state.get(&id).unwrap().stop();
+        assert!(wait_until(LIMIT, || {
+            state.summary(&id).unwrap().phase == MaviPhase::Ended
+        }));
+    }
+}
+
 /// No agent runs unattended on a host, whichever it is: Waylode's command gate
 /// is not there. Nothing is asked of the host first.
 #[test]
@@ -423,6 +464,35 @@ fn the_probe_looks_for_the_agent_that_was_picked() {
     let codex = named("waylode-test-no-such-codex", &codex.label);
     assert!(missing(&codex).starts_with("Codex is not installed on the host"));
     assert!(ssh::AgentProgram::of(MaviBackend::Manvi, None).is_err());
+}
+
+/// A saved runner's key is checked against its own pin, which a terminal does
+/// not change, so that is not what a refusal sends the person to do.
+#[test]
+fn a_key_other_than_the_pinned_one_is_put_right_under_runners() {
+    let host = Host::new();
+    let refusing = host.root.join("refusing-ssh");
+    script(
+        &refusing,
+        "#!/bin/sh\necho 'Host key verification failed.' >&2\nexit 255\n",
+    );
+    let mut env = host.env.clone();
+    env.ssh = refusing;
+    let claude = ssh::AgentProgram::of(MaviBackend::Claude, None).unwrap();
+    for pinned in [false, true] {
+        env.known_hosts_file = pinned.then(|| host.root.join("pinned_hosts"));
+        let probe = ssh::probe_in_env(&env, "devbox", "~/repo", &claude);
+        assert_eq!(probe.kind, ssh::MaviProbeKind::HostKey, "{probe:?}");
+        let said = &probe.message;
+        assert_eq!(
+            said.contains("remove the runner under Runners and add it again"),
+            pinned,
+            "{said}"
+        );
+        assert_eq!(said.contains("from a terminal"), !pinned, "{said}");
+        let start = ssh::resolve_agent_dir(&env, "devbox", "~/repo", &claude).unwrap_err();
+        assert_eq!(&start, said);
+    }
 }
 
 /// The saved runner a thread started with is gone: the thread goes on over plain
