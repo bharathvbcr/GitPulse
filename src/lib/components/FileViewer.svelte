@@ -53,7 +53,7 @@
   import PanelLeftOpen from "@lucide/svelte/icons/panel-left-open";
   import Activity from "@lucide/svelte/icons/activity";
   import { describeError } from "../ui/copy/describeFailure";
-  import { isSurfaceShortcutEligible, isSurfaceShortcutVisible } from "../ui/shortcutGuards";
+  import { registerViewScope } from "../keyboard/viewDispatcher";
   import { copyText } from "../desktop/clipboard";
   import { openInPreferredEditor, reportEditorFailure } from "../desktop/openInEditor";
   import { askConfirm } from "../stores/modalStore";
@@ -99,8 +99,6 @@
   import { safeText } from "../terminal/agentPromptText";
   import { LAYERS } from "../ui/layers";
   import { observeResize } from "../dom/observeResize";
-  import { isCommitSearchChord } from "../views/commitFilter";
-  import { isImeComposition } from "../keyboard/imeGuard";
   import { extractSelectionSeed, triggerFileSearch } from "../files/fileSearchTarget";
   import {
     EDITOR_GROUP_MIN_WIDTH,
@@ -849,51 +847,6 @@
     setDivider(index, left);
   }
 
-  function handleWindowKeydown(e: KeyboardEvent) {
-    // A key another surface already handled is not ours, and neither is one
-    // pressed while this page is covered: a maximized terminal leaves Code
-    // mounted but `inert`, and a chord it does not consume (⌘⇧D outside shell
-    // mode) would otherwise flip a column nobody can see — and Live pulse's
-    // visibility is remembered, so the flip would outlive the session.
-    if (
-      e.defaultPrevented ||
-      !fileViewRoot ||
-      fileViewRoot.closest("[inert]") ||
-      !isSurfaceShortcutVisible(fileViewRoot)
-    ) return;
-    if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === "b" && !e.shiftKey) {
-      e.preventDefault();
-      toggleSidePane("explorer");
-    } else if ((e.metaKey || e.ctrlKey) && e.shiftKey && e.key.toLowerCase() === "d") {
-      e.preventDefault();
-      toggleSidePane("dashboard");
-    } else if ((e.metaKey || e.ctrlKey) && !e.altKey && !e.shiftKey && e.key === "\\" && activeTab) {
-      // Not from the dock, whose shell reads Ctrl+\ as quit.
-      if (e.target instanceof Element && e.target.closest("[data-terminal-dock]")) return;
-      e.preventDefault();
-      arrange(splitEditorGroup(editorGroups, editorGroups.activeId, editorTabKey(activeTab)));
-    } else if (e.altKey && e.shiftKey && !e.metaKey && !e.ctrlKey && (e.code === "KeyT" || e.code === "KeyG")) {
-      // By physical key: Option types another character on macOS.
-      if (!isSurfaceShortcutEligible(fileViewRoot, e.target)) return;
-      e.preventDefault();
-      if (e.code === "KeyT") reopenClosed();
-      else focusNextGroup();
-    } else if (
-      e.altKey && e.shiftKey && !e.metaKey && !e.ctrlKey &&
-      (e.code === "KeyH" || e.code === "BracketLeft" || e.code === "BracketRight")
-    ) {
-      // The open file's history: show or hide it, and step to an older or newer version.
-      if (!isSurfaceShortcutEligible(fileViewRoot, e.target)) return;
-      const view = groupViews[editorGroups.activeId];
-      if (e.code === "KeyH" ? view?.toggleHistory() : view?.stepHistory(e.code === "BracketLeft" ? 1 : -1)) e.preventDefault();
-    } else if (!e.metaKey && !e.ctrlKey && !e.altKey && e.key.toLowerCase() === "o" && activeTabPath && !isBrowseFolder) {
-      if (isSurfaceShortcutEligible(fileViewRoot, e.target)) {
-        e.preventDefault();
-        void openPathInPreferredEditor(activeTabPath);
-      }
-    }
-  }
-
   async function openOtherRepo(repoRoot: string, relativePath: string | null) {
     clearExplorerBrowseFolder();
     const opened = await repoStore.openRepo(repoRoot);
@@ -1142,38 +1095,59 @@
   });
 
   onMount(() => {
-    const handleDocumentSearchChords = (e: KeyboardEvent) => {
-      if (
-        e.defaultPrevented ||
-        isImeComposition(e) ||
-        !fileViewRoot ||
-        fileViewRoot.closest("[inert], [hidden], .hidden")
-      ) {
-        return;
-      }
+    const activeInBlockedOverlay = () => {
       const active = document.activeElement;
-      if (
-        active instanceof Element &&
-        active.closest("[data-terminal-dock], [role='dialog'], [data-page-search]")
-      ) {
-        return;
-      }
-      // Find and Go to line act on the active group, not on the first one.
-      const searchRoot = groupElement(editorGroups.activeId) ?? fileViewRoot;
-      if (isCommitSearchChord(e)) {
-        if (triggerFileSearch(searchRoot, "find", extractSelectionSeed(null, searchRoot))) {
-          e.preventDefault();
-        }
-        return;
-      }
-      if ((e.metaKey || e.ctrlKey) && !e.altKey && !e.shiftKey && e.key.toLowerCase() === "g") {
-        if (triggerFileSearch(searchRoot, "line")) {
-          e.preventDefault();
-        }
-      }
+      return active instanceof Element && Boolean(active.closest("[data-terminal-dock], [role='dialog'], [data-page-search]"));
     };
-    document.addEventListener("keydown", handleDocumentSearchChords);
-    window.addEventListener("keydown", handleWindowKeydown);
+    const unregisterViewShortcuts = registerViewScope({
+      scope: "view:code",
+      getRoot: () => fileViewRoot,
+      handlers: {
+        "code.toggle_explorer": () => {
+          toggleSidePane("explorer");
+          return true;
+        },
+        "code.toggle_dashboard": () => {
+          toggleSidePane("dashboard");
+          return true;
+        },
+        "code.split_editor": (e) => {
+          if (!activeTab) return false;
+          // Not from the dock, whose shell reads Ctrl+\ as quit.
+          if (e.target instanceof Element && e.target.closest("[data-terminal-dock]")) return false;
+          arrange(splitEditorGroup(editorGroups, editorGroups.activeId, editorTabKey(activeTab)));
+          return true;
+        },
+        "code.reopen_closed_tab": () => {
+          reopenClosed();
+          return true;
+        },
+        "code.next_group": () => {
+          focusNextGroup();
+          return true;
+        },
+        "code.toggle_history": () => Boolean(groupViews[editorGroups.activeId]?.toggleHistory()),
+        "code.history_older": () => Boolean(groupViews[editorGroups.activeId]?.stepHistory(1)),
+        "code.history_newer": () => Boolean(groupViews[editorGroups.activeId]?.stepHistory(-1)),
+        "code.open_in_editor": () => {
+          if (!activeTabPath || isBrowseFolder) return false;
+          void openPathInPreferredEditor(activeTabPath);
+          return true;
+        },
+        "code.find": () => {
+          if (activeInBlockedOverlay()) return false;
+          const searchRoot = groupElement(editorGroups.activeId) ?? fileViewRoot;
+          if (!searchRoot) return false;
+          return triggerFileSearch(searchRoot, "find", extractSelectionSeed(null, searchRoot));
+        },
+        "code.goto_line": () => {
+          if (activeInBlockedOverlay()) return false;
+          const searchRoot = groupElement(editorGroups.activeId) ?? fileViewRoot;
+          if (!searchRoot) return false;
+          return triggerFileSearch(searchRoot, "line");
+        },
+      },
+    });
     const stopResize = fileViewRoot
       ? observeResize(fileViewRoot, (entries) => {
           const measured = entries.find((entry) => entry.target === fileViewRoot)?.contentRect.width;
@@ -1186,8 +1160,7 @@
       fileViewWidth = fileViewRoot.clientWidth || 0;
     }
     return () => {
-      document.removeEventListener("keydown", handleDocumentSearchChords);
-      window.removeEventListener("keydown", handleWindowKeydown);
+      unregisterViewShortcuts();
       stopResize();
     };
   });

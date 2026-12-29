@@ -24,6 +24,7 @@
   } from "../stores/keymapStore";
   import { validateKeybindingsJson } from "../keyboard/keybindingsBridge";
   import { validateScopedRebind } from "../keyboard/keymapEditing";
+  import type { KeyActionScope } from "../keyboard/keymap";
   import {
     exportWaylodeConfig,
     importWaylodeConfig,
@@ -39,7 +40,7 @@
     mode?: "all" | "editor" | "portability";
   } = $props();
 
-  type EditableScope = "global" | "diff" | "terminal" | "tasks" | "leader";
+  type EditableScope = KeyActionScope;
   let selectedScope = $state<EditableScope>("global");
   let recordingAction = $state<string | null>(null);
   let recordError = $state<string | null>(null);
@@ -58,8 +59,12 @@
   const ALL_SCOPE_OPTIONS: readonly { value: EditableScope; label: string }[] = [
     { value: "global", label: "Global" },
     { value: "diff", label: "Diff" },
-    { value: "terminal", label: "Terminal" },
+    { value: "view:code", label: "Code" },
     { value: "tasks", label: "Tasks" },
+    { value: "view:conflicts", label: "Conflicts" },
+    { value: "view:github", label: "GitHub" },
+    { value: "view:mavi", label: "Manvi" },
+    { value: "terminal", label: "Terminal" },
     { value: "leader", label: "Leader" },
   ];
 
@@ -144,7 +149,7 @@
       scope,
       actionId,
       chord,
-      $keymapStore.keys[scope],
+      effectiveScopeMap($keymapStore.keys, scope, currentPlatformId),
       $hostPlatform.os,
       canonicalAction,
     );

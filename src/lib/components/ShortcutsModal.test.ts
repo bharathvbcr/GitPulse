@@ -133,5 +133,32 @@ describe("ShortcutsModal", () => {
       expect(body).toContain("Toggle dark / light appearance");
       expect(body).toContain("Find in this diff");
     });
+
+    it("renders live catalog sections and supports rebinding/unbinding across all six view panels", () => {
+      const initial = render(ShortcutsModal, { props: { isOpen: true } }).body;
+      expect(initial).toContain("Code editor");
+      expect(initial).toContain("Tasks Board");
+      expect(initial).toContain("Conflict Editor");
+      expect(initial).toContain("GitHub &amp; Pull Requests");
+      expect(initial).toContain("Manvi");
+      expect(initial).toContain("Show or hide the file explorer sidebar");
+      expect(initial).toContain("Save resolved conflict file");
+      expect(initial).toContain("Focus pull request filter input");
+      expect(initial).toContain("Find in the active Manvi conversation");
+      expect(initial).toContain("Focus next thread in the Manvi rail");
+
+      keymapStore.rebindAction("view:code", "code.toggle_explorer", "CmdOrCtrl+Alt+E");
+      keymapStore.rebindAction("tasks", "tasks.create", "c");
+      keymapStore.rebindAction("view:conflicts", "conflicts.save", "CmdOrCtrl+Alt+S");
+      keymapStore.unbindAction("view:github", "github.next_pr");
+      keymapStore.rebindAction("view:mavi", "mavi.rail_next_thread", "n");
+
+      const updated = render(ShortcutsModal, { props: { isOpen: true } }).body;
+      expect(updated).toContain("Unbound");
+      expect(updated).toContain("Toggle file explorer");
+      expect(updated).toContain("Create new task");
+      expect(updated).toContain("Save resolved conflicts");
+      expect(updated).toContain("Next thread in rail");
+    });
   });
 });

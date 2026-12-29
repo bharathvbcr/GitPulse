@@ -87,12 +87,13 @@ describe("LeaderHud, KeybindingsSettings, and Focus Mode", () => {
       props: { mode: "all" },
     });
     expect(body).toContain("Git Keyboard");
-    // Default preset has bindings in global, diff, and leader — not empty terminal/tasks
+    // Default preset has bindings in global, diff, tasks, view:* scopes, and leader — not empty terminal
     expect(body).toContain('data-testid="keybindings-scope-global"');
     expect(body).toContain('data-testid="keybindings-scope-diff"');
+    expect(body).toContain('data-testid="keybindings-scope-tasks"');
+    expect(body).toContain('data-testid="keybindings-scope-view:code"');
     expect(body).toContain('data-testid="keybindings-scope-leader"');
     expect(body).not.toContain('data-testid="keybindings-scope-terminal"');
-    expect(body).not.toContain('data-testid="keybindings-scope-tasks"');
 
     // Adding a terminal-scoped binding makes the Terminal tab appear dynamically
     keymapStore.rebindAction("terminal", "terminal.dock", "Ctrl+Shift+`");
