@@ -212,7 +212,7 @@ describe("closing when it cannot be told whether anything is running", () => {
 });
 
 describe("reading a session's context", () => {
-  const live: SessionVantage = { sessionId: "term-1", current: true, spawning: false, exited: false };
+  const live: SessionVantage = { sessionId: "term-1", current: true, spawning: false, exited: false, holding: true };
   const answers = (raw: unknown) => async () => raw;
 
   it("is known when the host answers with a well-formed context", async () => {
@@ -250,8 +250,15 @@ describe("reading a session's context", () => {
 
   it("is none only on the tab's own evidence that no process exists", async () => {
     const read = vi.fn(answers(idle));
-    expect(await readSessionContext({ ...live, exited: true }, read)).toEqual(NONE);
-    expect(await readSessionContext({ ...live, sessionId: "" }, read)).toEqual(NONE);
+    expect(await readSessionContext({ ...live, holding: false, exited: true }, read)).toEqual(NONE);
+    expect(await readSessionContext({ ...live, holding: false, sessionId: "" }, read)).toEqual(NONE);
+    expect(read).not.toHaveBeenCalled();
+  });
+
+  it("is unknown, not none, while a process is held that the tab has no session for", async () => {
+    const read = vi.fn(answers(idle));
+    expect(await readSessionContext({ ...live, sessionId: "", current: false }, read)).toEqual(CONTEXT_UNKNOWN);
+    expect(await readSessionContext({ ...live, exited: true }, read)).toEqual(CONTEXT_UNKNOWN);
     expect(read).not.toHaveBeenCalled();
   });
 });

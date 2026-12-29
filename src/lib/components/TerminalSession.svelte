@@ -3490,7 +3490,7 @@
     const sessionId = nativeSessionId;
     const program = shellPath;
     const read = await readSessionContext(
-      { sessionId, current: Boolean(sessionId && lifecycle?.isCurrent(sessionId)), spawning, exited },
+      { sessionId, current: Boolean(sessionId && lifecycle?.isCurrent(sessionId)), spawning, exited, holding: lifecycle?.holding() ?? false },
       (id) => terminalDeadline(invoke<unknown>("cmd_terminal_context", { sessionId: id }), CONTEXT_READ_MS, "Reading terminal context"),
     );
     // Taken over from Sessions, a saved launcher's tab says only `shell`: its program is the work.

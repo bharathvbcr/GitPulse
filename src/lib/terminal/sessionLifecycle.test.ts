@@ -10,7 +10,7 @@ import { createSessionRegistry } from "./sessionRegistry";
 import type { PtySessionHandlers } from "./ptyBus";
 import { DEFAULT_TERMINAL_SESSIONS } from "./sessionLimit";
 import { CONTEXT_READ_MS, KILL_HARD_MS } from "./inputQueue";
-import { TASK_TERMINAL_STARTING } from "./sessionMessages";
+import { TASK_TERMINAL_STARTING, TERMINAL_ATTACH_SLOW } from "./sessionMessages";
 import type { EffectiveIsolation } from "../isolation/types";
 import { closeQuestion, readSessionContext } from "./sessionContext";
 
@@ -85,7 +85,9 @@ describe("restarting a session whose process is still running", () => {
     const f = fixture(overrides, createSessionRegistry(), "tab-a", false, {
       ...extras,
       confirmClose: async (ending) => {
-        const read = await readSessionContext({ sessionId: "native-a", current: f.owner.isCurrent("native-a"), spawning: false, exited: false }, context);
+        // As the tab does: it knows a session only once `started` announced it.
+        const sessionId = f.hooks.started.mock.lastCall?.[0].id ?? "";
+        const read = await readSessionContext({ sessionId, current: f.owner.isCurrent(sessionId), spawning: false, exited: false, holding: f.owner.holding() }, context);
         const question = closeQuestion(read, "Shell", null, ending);
         if (!question) return true;
         asked.push(question.title);
@@ -130,6 +132,73 @@ describe("restarting a session whose process is still running", () => {
     expect(f.owner.write("x")).toBe(true);
     expect(f.hooks.state).toHaveBeenLastCalledWith("running", undefined);
     f.owner.dispose(); await flush();
+  });
+
+  it("asks before Try again ends a late process whose close failed", async () => {
+    vi.useFakeTimers();
+    try {
+      const pending = deferred<{ id: string; shell: string; cwd: string }>();
+      const f = asking(async () => idle, {}, { spawn: () => pending.promise });
+      f.transport.kill.mockRejectedValueOnce(new Error("host busy"));
+      const started = f.owner.start(); await flush();
+      await vi.advanceTimersByTimeAsync(15000);
+      pending.resolve({ id: "late", shell: "sh", cwd: "/repo" }); await started;
+      expect(f.transport.kill).toHaveBeenCalledTimes(1);
+      expect(f.hooks.started).not.toHaveBeenCalled();
+      expect(f.owner.holding()).toBe(true);
+
+      const restarted = f.owner.restart(); await flush();
+      expect(f.asked).toEqual(["Restart Shell?"]);
+      expect(f.transport.kill).toHaveBeenCalledTimes(1);
+      expect(f.transport.spawn).toHaveBeenCalledTimes(1);
+      f.answer(true);
+      expect(await restarted).toBe("started");
+      expect(f.transport.kill).toHaveBeenCalledTimes(2);
+      f.owner.dispose(); await flush();
+    } finally { vi.useRealTimers(); }
+  });
+
+  it("does not call a start that is still unanswered after its limit nothing to end", async () => {
+    vi.useFakeTimers();
+    try {
+      const pending = deferred<{ id: string; shell: string; cwd: string }>();
+      const f = asking(async () => idle, {}, { spawn: () => pending.promise });
+      const started = f.owner.start(); await flush();
+      await vi.advanceTimersByTimeAsync(15000);
+      const allowed = get(f.registry)[0].confirmClose?.(); await flush();
+      expect(f.asked).toEqual(["Close Shell?"]);
+      f.answer(false);
+      expect(await allowed).toBe(false);
+      pending.resolve({ id: "late", shell: "sh", cwd: "/repo" }); await started;
+      expect(f.owner.holding()).toBe(false);
+      f.owner.dispose(); await flush();
+    } finally { vi.useRealTimers(); }
+  });
+
+  it("shows a taken-over session that answers late, and ends it only after a yes", async () => {
+    vi.useFakeTimers();
+    try {
+      const pending = deferred<{ id: string; shell: string; cwd: string }>();
+      let taking = true;
+      const f = asking(async () => ({ ...idle, busy: true }), { adopting: () => taking }, { spawn: () => { taking = false; return pending.promise; } });
+      f.transport.kill.mockRejectedValueOnce(new Error("host busy"));
+      const started = f.owner.start(); await flush();
+      await vi.advanceTimersByTimeAsync(15000);
+      expect(f.hooks.state).toHaveBeenLastCalledWith("error", TERMINAL_ATTACH_SLOW);
+      pending.resolve({ id: "late", shell: "sh", cwd: "/repo" }); await started;
+      expect(f.transport.kill).not.toHaveBeenCalled();
+      expect(f.hooks.state).toHaveBeenLastCalledWith("running", undefined);
+      expect(f.owner.write("x")).toBe(true);
+
+      const restarted = f.owner.restart(); await flush();
+      expect(f.asked).toEqual(["Restart Shell?"]);
+      expect(f.transport.kill).not.toHaveBeenCalled();
+      f.answer(true);
+      expect(await restarted).toBe("failed");
+      expect(f.transport.kill).toHaveBeenCalledTimes(1);
+      expect(f.owner.isCurrent("late")).toBe(true);
+      f.owner.dispose(); await flush();
+    } finally { vi.useRealTimers(); }
   });
 
   it("asks once however often Restart is pressed", async () => {

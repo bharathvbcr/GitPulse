@@ -8,7 +8,7 @@ import {
   TerminalTimeoutError, createTerminalInput, sessionIsGone, terminalDeadline, type DeadlineClock,
 } from "./inputQueue";
 import { SessionCapacityError, type createSessionRegistry } from "./sessionRegistry";
-import { TASK_TERMINAL_STARTING } from "./sessionMessages";
+import { TASK_TERMINAL_STARTING, TERMINAL_ATTACH_SLOW } from "./sessionMessages";
 import type { LauncherKind } from "./tabs";
 import type { SessionEnding } from "./sessionContext";
 import { describeError } from "../ui/copy/describeFailure";
@@ -376,16 +376,18 @@ export function createSessionLifecycle(options: {
       state("starting");
       ready = await bus.prepare();
       if (disposed) { release(); return; }
-      // A timeout is visible, but an unresolved spawn still owns its slot. A
-      // retry must not spawn a duplicate, and a late success must be reclaimed.
-      watchdog = setTimeout(() => {
-        timedOut = !options.singleAttempt;
-        state("error", options.singleAttempt
-          ? TASK_TERMINAL_STARTING
-          : "Starting terminal timed out; awaiting native cleanup");
-      }, 15000);
       // Asked before the spawn, which is what takes the pending attach.
       const takingOver = Boolean(options.adopting?.());
+      // A timeout is visible, but an unresolved spawn still owns its slot. A
+      // retry must not spawn a duplicate, and a late success must be reclaimed.
+      // A session taken over was running before this tab: late, it is shown, never ended.
+      watchdog = setTimeout(() => {
+        timedOut = !options.singleAttempt && !takingOver;
+        state("error", options.singleAttempt
+          ? TASK_TERMINAL_STARTING
+          : takingOver ? TERMINAL_ATTACH_SLOW
+          : "Starting terminal timed out; awaiting native cleanup");
+      }, 15000);
       const spawned = await transport.spawn();
       clearTimeout(watchdog); watchdog = null;
       if (id && id !== spawned.id) throw new Error("Reconnect returned a different terminal. The existing session remains owned.");
@@ -662,6 +664,8 @@ export function createSessionLifecycle(options: {
     /** The user's Close: ends the process. A view going away uses `dispose`. */
     close,
     isCurrent: (sessionId: string) => !disposed && id === sessionId,
+    /** Whether a process is held or may yet be: one that `started` never announced, or a start still unanswered. */
+    holding: () => id !== null || starting !== null,
     dispose() {
       disposed = true;
       input?.dispose();

@@ -61,6 +61,8 @@ export interface SessionVantage {
   spawning: boolean;
   /** The host reported the process gone. */
   exited: boolean;
+  /** The tab's lifecycle still holds a process, even one that was never shown here. */
+  holding: boolean;
 }
 
 /**
@@ -70,14 +72,17 @@ export interface SessionVantage {
  * `terminalDeadline`); a rejection, a timeout and a malformed answer all land
  * on `unknown`. `none` is returned only on the tab's own evidence that no
  * process exists: the host reported the exit, or no spawn was ever started.
+ * A process still held is never `none`: a start that answered too late and
+ * could not be closed leaves one that the tab has no session id for.
  */
 export async function readSessionContext(
   vantage: SessionVantage,
   read: (sessionId: string) => Promise<unknown>,
 ): Promise<ContextRead> {
-  if (vantage.exited) return NO_PROCESS;
-  if (!vantage.sessionId) return vantage.spawning ? CONTEXT_STARTING : NO_PROCESS;
-  if (!vantage.current) return CONTEXT_UNKNOWN;
+  if (vantage.exited && !vantage.holding) return NO_PROCESS;
+  if (!vantage.sessionId && vantage.spawning) return CONTEXT_STARTING;
+  if (!vantage.sessionId) return vantage.holding ? CONTEXT_UNKNOWN : NO_PROCESS;
+  if (!vantage.current || vantage.exited) return CONTEXT_UNKNOWN;
   try {
     return contextReadOf(await read(vantage.sessionId));
   } catch (error) {
