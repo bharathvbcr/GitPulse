@@ -33,6 +33,41 @@ export function ciFact(status: string | null | undefined): PrFact {
   return CI[(status ?? "").trim().toLowerCase()] ?? { label: "Checks unknown", tone: "unknown" };
 }
 
+/** Best first: a check chip never has a better tone than `ci_status`. */
+const CHECK_TONES: readonly PrTone[] = ["ok", "neutral", "unknown", "warn", "danger"];
+
+const PAST_THE_COUNTS: Partial<Record<PrTone, string>> = {
+  danger: " (failing)",
+  warn: " (running)",
+  unknown: " (unknown)",
+};
+
+/**
+ * How many checks passed. The counts can be of the first page only, so the tone
+ * is the worse of theirs and that of `ci_status`, and a total that was cut is
+ * written with a `+`.
+ */
+export function checksFact(
+  pr: Pick<
+    PullRequestInfo,
+    "ci_status" | "checks_passed" | "checks_failed" | "checks_pending" | "checks_total" | "checks_truncated"
+  >,
+): PrFact {
+  const ci = ciFact(pr.ci_status);
+  const total = pr.checks_total ?? 0;
+  if (total <= 0) return ci;
+  const passed = pr.checks_passed ?? 0;
+  const failed = pr.checks_failed ?? 0;
+  const counted: PrTone =
+    failed > 0 ? "danger" : (pr.checks_pending ?? 0) > 0 ? "warn" : passed === total ? "ok" : ci.tone;
+  const worse = CHECK_TONES.indexOf(ci.tone) > CHECK_TONES.indexOf(counted);
+  const label = `${passed}/${total}${pr.checks_truncated ? "+" : ""} checks`;
+  if (failed > 0) return { label: `${label} (${failed} failed)`, tone: "danger" };
+  return worse
+    ? { label: `${label}${PAST_THE_COUNTS[ci.tone] ?? ""}`, tone: ci.tone }
+    : { label, tone: counted };
+}
+
 /** A login as people read it: `gh` writes an app's as `app/renovate`. */
 export function authorName(login: string | null | undefined): string {
   return (login ?? "").replace(/^app\//, "");

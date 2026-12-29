@@ -222,6 +222,8 @@ export interface PullRequestInfo {
   checks_failed?: number;
   checks_pending?: number;
   checks_total?: number;
+  /** The head has more checks than were read: the counts are of the first ones only. */
+  checks_truncated?: boolean;
 }
 
 /** Mirrors `PullRequestCheckRun` in src-tauri/src/github/mod.rs. */

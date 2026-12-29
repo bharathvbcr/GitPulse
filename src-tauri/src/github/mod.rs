@@ -113,6 +113,10 @@ pub struct PullRequestInfo {
     pub checks_pending: u32,
     #[serde(default)]
     pub checks_total: u32,
+    /// The head has more checks than were read, so the counts are of the first
+    /// ones only; `ci_status` takes the rest into account.
+    #[serde(default)]
+    pub checks_truncated: bool,
 }
 
 /// Pull request state filter accepted by paginated listings across GitHub,
@@ -1367,6 +1371,7 @@ struct CheckCounts {
     failed: u32,
     pending: u32,
     total: u32,
+    truncated: bool,
 }
 
 fn summarize_check_counts(value: &Option<serde_json::Value>) -> CheckCounts {
@@ -2173,7 +2178,8 @@ struct GqlCheckContextConnection {
 ///
 /// GitHub's own `state` is judged as one more check only when the head has more
 /// checks than one page holds: the rows then cannot show a failure past the page,
-/// and a partial read must not come out green.
+/// and a partial read must not come out green. The counts are then marked
+/// `truncated`.
 fn summarize_graphql_rollup(commits: &Option<GqlCommitConnection>) -> (String, CheckCounts) {
     let head = commits
         .as_ref()
@@ -2190,6 +2196,7 @@ fn summarize_graphql_rollup(commits: &Option<GqlCommitConnection>) -> (String, C
             checks.extend(contexts.nodes.iter().flatten().cloned());
             counts = summarize_check_counts(&Some(Value::Array(checks.clone())));
             complete = !contexts.page_info.has_next_page;
+            counts.truncated = !complete;
         }
         if !complete {
             checks.push(serde_json::json!({ "state": rollup.state }));
@@ -2258,6 +2265,7 @@ pub fn parse_pr_graphql_page(stdout: &[u8], state: PrState) -> Result<PullReques
                 checks_failed: check_counts.failed,
                 checks_pending: check_counts.pending,
                 checks_total: check_counts.total,
+                checks_truncated: check_counts.truncated,
             }
         })
         .collect();
@@ -2409,6 +2417,7 @@ fn parse_pr_list(
                 checks_failed: check_counts.failed,
                 checks_pending: check_counts.pending,
                 checks_total: check_counts.total,
+                checks_truncated: check_counts.truncated,
             }
         })
         .collect();
@@ -13475,6 +13484,39 @@ mod tests {
             .0,
             "failure"
         );
+    }
+
+    /// A page that was cut keeps its own counts, marked as partial, beside a
+    /// status that knows what is past the page.
+    #[test]
+    fn a_cut_page_of_checks_is_marked_and_keeps_the_rollup_state() {
+        for (state, status) in [("FAILURE", "failure"), ("PENDING", "pending")] {
+            let checks: Vec<Value> = (0..100)
+                .map(|_| serde_json::json!({ "conclusion": "SUCCESS", "status": "COMPLETED" }))
+                .collect();
+            let row = |cut: bool| {
+                let payload = serde_json::json!({ "data": { "repository": { "pullRequests": {
+                    "totalCount": 1, "pageInfo": { "hasNextPage": false },
+                    "nodes": [{
+                        "number": 7, "title": "T", "state": "OPEN", "headRefName": "a",
+                        "baseRefName": "main", "url": "u",
+                        "commits": { "nodes": [{ "commit": { "statusCheckRollup": {
+                            "state": state,
+                            "contexts": { "pageInfo": { "hasNextPage": cut }, "nodes": checks }
+                        } } }] }
+                    }]
+                } } } });
+                parse_pr_graphql_page(payload.to_string().as_bytes(), PrState::Open)
+                    .unwrap()
+                    .pull_requests
+                    .remove(0)
+            };
+            let cut = row(true);
+            assert_eq!(cut.ci_status, status);
+            assert_eq!((cut.checks_passed, cut.checks_total), (100, 100));
+            assert!(cut.checks_truncated);
+            assert!(!row(false).checks_truncated);
+        }
     }
 
     #[test]

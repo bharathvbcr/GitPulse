@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
 import { describe, expect, it } from "vitest";
-import { authorName, ciFact, mergeFact, pullRequestLine, reviewFact, stateFact } from "./prPresentation";
+import { authorName, checksFact, ciFact, mergeFact, pullRequestLine, reviewFact, stateFact } from "./prPresentation";
 import type { PullRequestInfo } from "./types";
 
 const pr: PullRequestInfo = {
@@ -21,6 +21,20 @@ describe("pull request facts", () => {
 
   it("tones each check state", () => {
     expect(["success", "FAILURE", "pending", "none"].map((s) => ciFact(s).tone)).toEqual(["ok", "danger", "warn", "neutral"]);
+  });
+
+  it("never shows checks as better than the status, and marks a total that was cut", () => {
+    const checks = (over: Partial<PullRequestInfo>) => checksFact({ ...pr, checks_passed: 100, checks_total: 100, ...over });
+    // The first 100 passed; what failed or still runs is past them.
+    expect(checks({ ci_status: "failure", checks_truncated: true })).toEqual({ label: "100/100+ checks (failing)", tone: "danger" });
+    expect(checks({ ci_status: "pending", checks_truncated: true })).toEqual({ label: "100/100+ checks (running)", tone: "warn" });
+    expect(checks({ ci_status: "unknown", checks_truncated: true }).tone).toBe("unknown");
+    expect(checks({ ci_status: "success", checks_truncated: true })).toEqual({ label: "100/100+ checks", tone: "ok" });
+    // A page that was read whole.
+    expect(checks({ ci_status: "success" })).toEqual({ label: "100/100 checks", tone: "ok" });
+    expect(checks({ checks_passed: 97, checks_failed: 3 })).toEqual({ label: "97/100 checks (3 failed)", tone: "danger" });
+    expect(checks({ ci_status: "pending", checks_passed: 97, checks_pending: 3 }).tone).toBe("warn");
+    expect(checks({ ci_status: "none", checks_passed: 0, checks_total: 0 })).toEqual(ciFact("none"));
   });
 
   it("says a review with changes requested is not a good sign, and a bare review is only neutral", () => {
