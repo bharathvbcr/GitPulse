@@ -1052,7 +1052,7 @@ mod tests {
 
     #[test]
     fn open_repo_does_not_hold_pool_mutex_during_config_stamp_capture_and_invalidates() {
-        use std::sync::{Arc, Barrier};
+        use std::sync::{mpsc, Arc};
 
         let _guard = crate::test_support::env::env_serial();
         // Tests beside this one lock and empty the shared pool, and a failure below would leave
@@ -1077,10 +1077,11 @@ mod tests {
         drop(first);
         assert!(contains_worktree(&repo));
 
-        let entered = Arc::new(Barrier::new(2));
-        let release = Arc::new(Barrier::new(2));
-        let entered_hook = Arc::clone(&entered);
-        let release_hook = Arc::clone(&release);
+        // A failure on either thread must not leave the other waiting: this one waits for a
+        // limited time, and the paused one goes on when `release` is dropped.
+        let (entered_hook, entered) = mpsc::channel();
+        let (release, paused) = mpsc::channel::<()>();
+        let paused = Mutex::new(paused);
         let hook_fired = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let hook_fired_clone = Arc::clone(&hook_fired);
         // Every test's captures reach this hook, so it answers for this repository only.
@@ -1094,8 +1095,8 @@ mod tests {
                     pool().try_lock().is_ok(),
                     "pool mutex must not be held during ConfigStamp::capture"
                 );
-                entered_hook.wait();
-                release_hook.wait();
+                let _ = entered_hook.send(());
+                let _ = paused.lock().unwrap_or_else(PoisonError::into_inner).recv();
             }
         }));
 
@@ -1107,13 +1108,15 @@ mod tests {
 
         // Wait until thread 1 is paused inside ConfigStamp::capture, then verify
         // another thread can acquire the pool mutex without blocking.
-        entered.wait();
+        entered
+            .recv_timeout(std::time::Duration::from_secs(60))
+            .expect("the other thread reaches ConfigStamp::capture");
         assert!(
             pool().try_lock().is_ok(),
             "pool mutex remained locked while another thread ran ConfigStamp::capture"
         );
         assert!(contains_worktree(&repo));
-        release.wait();
+        drop(release);
 
         let second = handle.join().expect("join").expect("open_repo");
         assert!(second.is_some());
