@@ -1,6 +1,7 @@
 // SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
+import { readFileSync } from "node:fs";
 import { describe, expect, it } from "vitest";
 import {
   askAndRestack,
@@ -10,6 +11,7 @@ import {
   describePlans,
   describeRestacks,
   describeUndo,
+  hasNewTip,
   parseProposal,
   RESTACK_MODE_EXPLAINED,
   restacksToShow,
@@ -89,6 +91,21 @@ describe("post-land restack", () => {
     const all = [record("3", { undo_held: true }), record("2"), record("1")];
     expect(restacksToShow(all, null).map((r) => r.id)).toEqual(["3", "2"]);
     expect(restacksToShow(all, "3").map((r) => r.id)).toEqual(["2"]);
+  });
+
+  it("shows an interrupted restack without a new tip, and offers no undo for it", () => {
+    // What the host sends for a record that an earlier version left in the repository.
+    const old = record("2", {
+      finished: false,
+      interrupted: true,
+      steps: [step("feat/a", "main", { status: "rewriting" })],
+    });
+    expect(restacksToShow([old], null)).toEqual([old]);
+    expect(hasNewTip(old)).toBe(false);
+    expect(hasNewTip(record("3"))).toBe(true);
+    const panel = readFileSync(new URL("../components/WorktreesPanel.svelte", import.meta.url), "utf8");
+    const undo = panel.slice(0, panel.indexOf("undoRestack(record.id)"));
+    expect(undo.slice(undo.lastIndexOf("{#if"))).toContain("{#if hasNewTip(record)}");
   });
 
   it("says after an undo what there is still to look at", () => {

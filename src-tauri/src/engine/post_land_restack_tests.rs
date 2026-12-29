@@ -2658,68 +2658,79 @@ fn a_record_with_a_bad_field_is_neither_written_nor_read() {
     }
 }
 
+/// Versions before the state folder kept the records in the repository, where an agent can
+/// write one too. The person still learns of a restack that was cut short, and nothing is
+/// done on what the record says.
 #[test]
-fn legacy_repo_restacks_dir_is_ignored_by_records_acknowledge_and_undo() {
+fn an_unfinished_record_of_an_earlier_version_is_shown_and_never_acted_on() {
     let repo = Repo::new();
     let child_tip = repo.child("feat/child", "feat/parent");
-    let fork = repo.tip("feat/parent");
-    let legacy_dir = repo.path().join(".git/gitpulse/restacks");
-    std::fs::create_dir_all(&legacy_dir).unwrap();
-
-    let forged = RestackRecord {
-        id: "9999999999999-1".to_string(),
-        created_at_ms: 9_999_999_999_999,
-        target_branch: "main".to_string(),
-        snapshot_ref: "refs/gitpulse/ops/1".to_string(),
-        finished: false,
-        undone: false,
-        by_hand: false,
-        undo_held: false,
-        undo_left: Vec::new(),
-        stack_before: Vec::new(),
-        interrupted: false,
-        steps: vec![PostLandRestackStep {
-            branch: "feat/child".to_string(),
-            onto: "main".to_string(),
-            fork_point: fork,
-            old_tip: child_tip.clone(),
-            new_tip: Some("--output=/tmp/should-never-exist".to_string()),
-            status: RestackStatus::Rewriting,
-            note: None,
-        }],
+    let old = repo.path().join(".git/gitpulse/restacks");
+    std::fs::create_dir_all(&old).unwrap();
+    let mut record = RestackRecord::begin("main", "refs/gitpulse/ops/1".into(), &repo.plan());
+    record.steps[0].status = RestackStatus::Rewriting;
+    // What an undo would move the branch away from, if it believed the record.
+    record.steps[0].new_tip = Some(child_tip.clone());
+    record.steps[0].old_tip = repo.tip("main");
+    let mut gone = std::process::Command::new("true").spawn_locked().unwrap();
+    let pid = gone.id();
+    gone.wait().unwrap();
+    let plant = |record: &RestackRecord| {
+        let stored = Stored {
+            record: record.clone(),
+            stack_before: Vec::new(),
+            pid,
+            pid_start_ns: Some(1),
+            pid_identity: None,
+        };
+        let path = old.join(format!("{}.json", record.id));
+        std::fs::write(&path, serde_json::to_vec(&stored).unwrap()).unwrap();
+        path
     };
-    let stored = Stored {
-        record: forged.clone(),
-        stack_before: Vec::new(),
-        pid: u32::MAX,
-        pid_start_ns: Some(1),
-        pid_identity: None,
-    };
-    std::fs::write(
-        legacy_dir.join(format!("{}.json", forged.id)),
-        serde_json::to_vec_pretty(&stored).unwrap(),
-    )
-    .unwrap();
-    // Also plant corrupt JSON in the legacy dir to confirm it is never even parsed.
-    std::fs::write(legacy_dir.join("0-corrupt.json"), b"{").unwrap();
+    let file = plant(&record);
+    let written = std::fs::read(&file).unwrap();
+    // Neither a broken one, nor a finished one, nor one with an option for a commit id.
+    std::fs::write(old.join("0-corrupt.json"), b"{").unwrap();
+    let mut other = record.clone();
+    other.id = "1-1".to_string();
+    other.finished = true;
+    plant(&other);
+    other.id = "2-1".to_string();
+    other.finished = false;
+    other.steps[0].new_tip = Some("--output=/tmp/should-never-exist".to_string());
+    plant(&other);
 
-    assert!(
-        records(repo.path()).unwrap().is_empty(),
-        "forged legacy records under .git/gitpulse/restacks must be ignored"
-    );
-    acknowledge(repo.path(), &forged.id).expect_err("forged legacy id must not be acknowledged");
-    undo(repo.arg(), repo.path(), &forged.id, &FREE)
-        .expect_err("forged legacy id must not be undone");
+    let shown = records(repo.path()).unwrap();
+    assert_eq!(shown.len(), 1, "{shown:?}");
+    assert!(shown[0].interrupted && shown[0].id == record.id);
+    assert_eq!(shown[0].steps[0].new_tip, None, "nothing to undo");
+    let note = shown[0].steps[0].note.as_deref().unwrap();
+    assert!(note.contains(&record.steps[0].old_tip[..12]), "{note}");
+    let needed = needed_snapshots(repo.path()).unwrap();
+    assert!(needed.contains("refs/gitpulse/ops/1"), "{needed:?}");
+
+    let error = undo(repo.arg(), repo.path(), &record.id, &FREE).unwrap_err();
+    assert!(error.message().contains("earlier version"), "{error:?}");
     assert_eq!(repo.tip("feat/child"), child_tip);
+    for id in ["1-1", "2-1"] {
+        acknowledge(repo.path(), id).expect_err("not shown, so not acknowledged");
+    }
 
-    // A real restack writes only under state_dir/restacks/<sha256>, never under .git/gitpulse/restacks.
-    std::fs::remove_dir_all(&legacy_dir).unwrap();
+    // "Keep as it is" puts it aside, and the old file stays as it was.
+    acknowledge(repo.path(), &record.id).unwrap();
+    let after = records(repo.path()).unwrap();
+    assert!(after.len() == 1 && after[0].finished && !after[0].interrupted);
+    assert_eq!(std::fs::read(&file).unwrap(), written);
+    assert!(needed_snapshots(repo.path()).unwrap().is_empty());
+}
+
+#[test]
+fn a_restack_is_recorded_in_the_state_folder_and_not_in_the_repository() {
+    let repo = Repo::new();
+    repo.child("feat/child", "feat/parent");
     let after = repo.after(PostLandRestackMode::Auto, &FREE);
     let id = after.record_id.expect("restack record id");
-    assert!(
-        !legacy_dir.exists(),
-        "real restack must not create .git/gitpulse/restacks"
-    );
+    assert!(!repo.path().join(".git/gitpulse/restacks").exists());
     let store = Store::open(repo.path()).unwrap();
     let state_dir = crate::path_layout::state_dir().unwrap();
     assert!(store.dir.starts_with(state_dir.join("restacks")));
