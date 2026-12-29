@@ -133,6 +133,15 @@ const mockThreads: AgentInboxThread[] = [
   },
 ];
 
+/** The markup without the comments Svelte leaves in it. Repeated, since removing one can join another. */
+function withoutComments(html: string): string {
+  for (let before = ""; before !== html; ) {
+    before = html;
+    html = html.replace(/<!--[\s\S]*?-->/g, "");
+  }
+  return html;
+}
+
 describe("AgentInbox", () => {
   it("renders the inbox root element with data-testid", () => {
     const html = render(AgentInbox, { props: { initialThreads: [] } }).body;
@@ -402,7 +411,7 @@ describe("AgentInbox", () => {
 
   it("says when the backend cut the thread list, and nothing when it is whole", () => {
     const at = (initialThreadTotal?: number) =>
-      render(AgentInbox, { props: { initialThreads: mockThreads, initialThreadTotal } }).body.replace(/<!--.*?-->/g, "");
+      withoutComments(render(AgentInbox, { props: { initialThreads: mockThreads, initialThreadTotal } }).body);
     expect(at(140)).toContain("Only the newest 3 of 140 threads are loaded");
     expect(at()).not.toContain("threads-cut-note");
     expect(at(3)).not.toContain("threads-cut-note");
@@ -525,7 +534,7 @@ describe("AgentInbox", () => {
       const html = render(AgentInbox, { props: { initialThreads: labelled(), initialPeers: peers } }).body;
       const select = region(html, "job-filter", "</select>");
       expect(html).toMatch(/<select[^>]*aria-label="Filter by job"/);
-      expect(select.replace(/<!--.*?-->/g, "").match(/<option[^>]*>[^<]*/g)?.map((o) => o.replace(/^[^>]*>/, ""))).toEqual(["All jobs", "T-7", "T-8"]);
+      expect(withoutComments(select).match(/<option[^>]*>[^<]*/g)?.map((o) => o.replace(/^[^>]*>/, ""))).toEqual(["All jobs", "T-7", "T-8"]);
     });
 
     it("shows the filtered job on a thread that spans jobs, not its newest one", () => {
