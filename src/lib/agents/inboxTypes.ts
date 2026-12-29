@@ -241,6 +241,8 @@ export interface AgentBusMessage {
   change_brief?: ChangeBrief;
   /** Set when the message came in a packet from another host. */
   remote?: RemoteOrigin;
+  /** The seqs of the asks this row ended on its thread. A row of an earlier build says nothing. */
+  closes?: number[];
 }
 
 export type BusMessage = AgentBusMessage;

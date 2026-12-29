@@ -156,6 +156,67 @@ fn jobs_past_the_room_are_counted() {
     assert_eq!(found["items"].as_array().unwrap().len(), MAX_ROWS);
 }
 
+/// A handoff recorded before handoffs named a job belongs to its task's, as it does in
+/// `waylode_agent_handoff list`.
+#[test]
+fn a_handoff_that_names_only_a_task_counts_for_the_tasks_job() {
+    let mut handoff: agent_bus::AgentWorkHandoff = serde_json::from_value(json!({
+        "handoff_id": "h-1", "title": "t", "summary": "s", "from_peer": "a", "to_peer": "b",
+        "status": "offered", "created_at_ms": 1, "updated_at_ms": 1, "task_id": "T-7",
+        "thread_key": "handoff-h-1", "seq": 1,
+    }))
+    .unwrap();
+    let job = agent_bus::job_id_for_task("T-7").unwrap();
+    let found = jobs(&[], std::slice::from_ref(&handoff));
+    assert_eq!(found["total"], 1, "{found}");
+    assert_eq!(found["items"][0]["job_id"], job.as_str(), "{found}");
+    assert_eq!(handoff_row(&handoff)["job_id"], job.as_str());
+    handoff.job_id = Some("gp-7".into());
+    assert_eq!(handoff_row(&handoff)["job_id"], "gp-7");
+}
+
+/// What Claude Code says a session is doing goes before what its record last said: nothing writes
+/// the record when a turn is interrupted.
+#[test]
+fn a_peer_is_shown_doing_what_it_was_seen_doing() {
+    let mut peer: ReconciledPeer = serde_json::from_value(json!({
+        "peer_id": "claude:1", "provider": "claude", "surface": "terminal",
+        "worktree_path": "/r", "turn_state": "running", "updated_at_ms": 1, "liveness": "live",
+    }))
+    .unwrap();
+    assert_eq!(peer_row(&peer)["turn_state"], "running");
+    peer.seen = Some(agent_bus::SeenSession::default());
+    assert_eq!(peer_row(&peer)["turn_state"], "running");
+    peer.seen = Some(agent_bus::SeenSession {
+        turn_state: Some("idle"),
+        ..Default::default()
+    });
+    assert_eq!(peer_row(&peer)["turn_state"], "idle");
+}
+
+/// The section reads the bus several times. A writer that holds it must not make each read wait
+/// as long as a write may.
+#[test]
+fn a_bus_that_stays_locked_does_not_hold_the_answer_past_its_deadline() {
+    let (_dir, repo) = trusted_git_repo();
+    let _peer = Agent::join(&repo, "c0040000-0000-4000-8000-0000000000bb", json!({}));
+    let snapshot = crate::insights::snapshot(&repo);
+    let lock = Path::new(&repo).join(".git/gitpulse/lanes/.bus.lock");
+    assert!(lock.exists(), "the bus's own lock file");
+    let held = agent_bus::exclusive_file_lock(&lock, Duration::from_secs(5), "test").unwrap();
+
+    let began = Instant::now();
+    let within = Duration::from_millis(1500);
+    let document = beside_within(json!(snapshot), &snapshot, began, within);
+    let took = began.elapsed();
+    drop(held);
+
+    assert!(took < Duration::from_secs(8), "{took:?}");
+    let section = &document["coordination"];
+    assert_eq!(section["ok"], false);
+    assert_ne!(section["error"], "");
+}
+
 #[test]
 fn past_the_snapshots_deadline_both_sections_say_they_were_not_read() {
     let (_dir, repo) = trusted_git_repo();

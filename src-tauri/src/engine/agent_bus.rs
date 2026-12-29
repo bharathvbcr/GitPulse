@@ -40,7 +40,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fs;
 use std::io::Read;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex, OnceLock, PoisonError};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError, TryLockError};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 mod asks;
@@ -430,9 +430,20 @@ impl ReconciledPeer {
             .or(self.record.terminal_session_id.as_deref())
     }
 
-    /// Whether the agent is known to be between turns. Claude Code's registry is asked first: a
+    /// What the agent is doing, in the words of Claude Code's registry when that says so
+    /// ([`SeenSession::turn_state`]), else what its record says. The registry is asked first: a
     /// record says what a hook or a registration last wrote, and neither runs when a turn is
     /// interrupted.
+    #[must_use]
+    pub fn turn_state(&self) -> &str {
+        match self.seen.as_ref().and_then(|seen| seen.turn_state) {
+            Some(state) => state,
+            None => &self.record.turn_state,
+        }
+    }
+
+    /// Whether the agent is known to be between turns. The registry is asked first, as in
+    /// [`ReconciledPeer::turn_state`].
     #[must_use]
     pub fn is_idle(&self) -> bool {
         match self.seen.as_ref().and_then(|seen| seen.turn_state) {
@@ -684,6 +695,14 @@ impl AgentWorkHandoff {
             .max(self.updated_at_ms.saturating_add(HANDOFF_DEFAULT_TTL_MS))
     }
 
+    /// The job the work belongs to: its own, else its task's for one recorded before handoffs
+    /// named a job.
+    pub(crate) fn job(&self) -> Option<String> {
+        self.job_id
+            .clone()
+            .or_else(|| self.task_id.as_deref().and_then(job_id_for_task))
+    }
+
     /// This record as a read at `now_ms` returns it.
     fn read_at(mut self, now_ms: u64) -> Self {
         self.lapsed = self.has_lapsed(now_ms);
@@ -709,7 +728,8 @@ impl DroppedHandoff {
     }
 }
 
-/// Dropped handoffs remembered. Each had an offer row, and the bus holds no more rows than this.
+/// Dropped handoffs remembered. Each had an offer row, and the bus holds no more rows than this, so
+/// past it at least one has no row left ([`HandoffsState::drop_record`]).
 const MAX_DROPPED_HANDOFFS: usize = MAX_BUS_MESSAGES;
 
 #[derive(Debug, Clone, Serialize)]
@@ -723,6 +743,10 @@ struct HandoffsState {
     /// are and written back. One of them must not make every other handoff unreadable.
     #[serde(skip)]
     unread: Vec<serde_json::Value>,
+    /// Threads whose offer row was on the bus when a write read this file, and only filled when the
+    /// write could forget a dropped handoff: see [`load_handoffs_for_write`].
+    #[serde(skip)]
+    offers_on_bus: HashSet<String>,
 }
 
 impl Default for HandoffsState {
@@ -732,6 +756,7 @@ impl Default for HandoffsState {
             handoffs: Vec::new(),
             dropped: Vec::new(),
             unread: Vec::new(),
+            offers_on_bus: HashSet::new(),
         }
     }
 }
@@ -786,6 +811,8 @@ impl HandoffsState {
     }
 
     /// Takes the ended record at `index` out to make room, and remembers its id and how it ended.
+    /// Past [`MAX_DROPPED_HANDOFFS`] the oldest is forgotten whose offer row is not on the bus: a
+    /// row without what is remembered here would read as an open offer again.
     fn drop_record(&mut self, index: usize) -> AgentWorkHandoff {
         let gone = self.handoffs.remove(index);
         self.dropped.push(DroppedHandoff {
@@ -793,8 +820,11 @@ impl HandoffsState {
             status: gone.status,
             by_clock: gone.ended_by_clock(),
         });
-        let excess = self.dropped.len().saturating_sub(MAX_DROPPED_HANDOFFS);
-        self.dropped.drain(..excess);
+        while self.dropped.len() > MAX_DROPPED_HANDOFFS {
+            let mut oldest = self.dropped.iter();
+            let forget = oldest.position(|d| !self.offers_on_bus.contains(&d.thread()));
+            self.dropped.remove(forget.unwrap_or(0));
+        }
         gone
     }
 
@@ -814,6 +844,24 @@ impl HandoffsState {
             format!("handoff '{id}' not found")
         })
     }
+}
+
+/// Reads the handoffs file for a write, under the bus lock. When the write could take what is
+/// remembered of dropped handoffs past its bound, the bus is read too, for the offers it still has.
+fn load_handoffs_for_write(lanes_dir: &Path) -> Result<HandoffsState, CommandError> {
+    let mut state: HandoffsState =
+        read_json_bounded(&lanes_dir.join(HANDOFFS_FILE), STATE_FILE_CAP)?;
+    if state.dropped.len() + state.handoffs.len() >= MAX_DROPPED_HANDOFFS {
+        // A bus that cannot be read is replaced by the next post, and its offers with it.
+        if let Ok(bus) = read_messages_readonly(&lanes_dir.join(MESSAGES_FILE)) {
+            let offers = bus.messages.into_iter();
+            state.offers_on_bus = offers
+                .filter(|m| m.kind == crate::engine::handoff::HANDOFF_KIND)
+                .filter_map(|m| m.thread_key)
+                .collect();
+        }
+    }
+    Ok(state)
 }
 
 /// Input parameters to offer a new structured work handoff.
@@ -1083,6 +1131,11 @@ pub struct AgentBusMessage {
     /// Set when the message came in a packet from another host: where from, and what it was there.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub remote: Option<remote::RemoteOrigin>,
+    /// The seqs of the asks this row ended on its thread, settled when it was stored: roles change
+    /// afterwards, and who withdrew is not on the row. Read by [`asks::open_asks`]. A row that ends
+    /// asks and lacks this is an earlier build's, and ended every ask open on its thread.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub closes: Option<Vec<u64>>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -1529,6 +1582,55 @@ pub(crate) fn now_epoch_ms() -> u64 {
 const BUS_LOCK_FILE: &str = ".bus.lock";
 const BUS_LOCK_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
 
+thread_local! {
+    /// Set by [`waiting_for_bus_until`].
+    static BUS_WAIT_UNTIL: std::cell::Cell<Option<Instant>> = const { std::cell::Cell::new(None) };
+}
+
+/// Runs `f`, in which no call on this thread waits for the bus lock past `until`: for a reader
+/// that has to answer in time. The lock is still taken where it is free, and one that is not in
+/// time is the error it always was.
+pub(crate) fn waiting_for_bus_until<T>(until: Instant, f: impl FnOnce() -> T) -> T {
+    struct Restore(Option<Instant>);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            BUS_WAIT_UNTIL.set(self.0);
+        }
+    }
+    let _restore = Restore(BUS_WAIT_UNTIL.replace(Some(until)));
+    f()
+}
+
+/// How long to wait for the bus lock now.
+fn bus_lock_wait() -> Duration {
+    BUS_WAIT_UNTIL.get().map_or(BUS_LOCK_TIMEOUT, |until| {
+        until
+            .saturating_duration_since(Instant::now())
+            .min(BUS_LOCK_TIMEOUT)
+    })
+}
+
+/// The part of the bus lock that holds off the other threads of this process. It is waited for
+/// without a limit, except within [`waiting_for_bus_until`].
+fn lock_in_process(lock: &Mutex<()>) -> Result<MutexGuard<'_, ()>, CommandError> {
+    if BUS_WAIT_UNTIL.get().is_none() {
+        return Ok(lock.lock().unwrap_or_else(PoisonError::into_inner));
+    }
+    loop {
+        match lock.try_lock() {
+            Ok(held) => return Ok(held),
+            Err(TryLockError::Poisoned(poisoned)) => return Ok(poisoned.into_inner()),
+            Err(TryLockError::WouldBlock) => {}
+        }
+        if bus_lock_wait().is_zero() {
+            return Err(CommandError::from(
+                "timed out waiting for the coordination bus, which this process is using",
+            ));
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
+}
+
 fn bus_lock_for(common_dir: &Path) -> Arc<Mutex<()>> {
     static LOCKS: OnceLock<Mutex<HashMap<PathBuf, Arc<Mutex<()>>>>> = OnceLock::new();
     let map_mutex = LOCKS.get_or_init(|| Mutex::new(HashMap::new()));
@@ -1775,7 +1877,7 @@ fn acquire_bus_file_lock(
             )))
         }
     };
-    lock_exclusive_within(file, &lock_path, BUS_LOCK_TIMEOUT, "coordination bus").map(Some)
+    lock_exclusive_within(file, &lock_path, bus_lock_wait(), "coordination bus").map(Some)
 }
 
 /// Takes an exclusive lock on the already-open `file`, retrying with backoff
@@ -1806,8 +1908,8 @@ fn lock_exclusive_within(
         }
         if std::time::Instant::now() >= deadline {
             return Err(CommandError::from(format!(
-                "timed out after {}s waiting for {what} lock {}",
-                timeout.as_secs(),
+                "timed out after {:.1}s waiting for {what} lock {}",
+                timeout.as_secs_f64(),
                 lock_path.display()
             )));
         }
@@ -1978,7 +2080,7 @@ fn with_bus_lock<T>(
     f: impl FnOnce() -> Result<T, CommandError>,
 ) -> Result<T, CommandError> {
     let lock = bus_lock_for(lanes_dir);
-    let _in_proc = lock.lock().unwrap_or_else(PoisonError::into_inner);
+    let _in_proc = lock_in_process(&lock)?;
     let _cross_proc = acquire_bus_file_lock(lanes_dir, create_dir)?;
     if create_dir {
         sweep_stale_lane_temps(lanes_dir);
@@ -4094,11 +4196,12 @@ fn prepare_bus_message(
 
 /// Where a thread stands on the hop climb, read from its retained rows in seq order.
 ///
-/// Rows that are no turn of the conversation count for nothing: a delivery notice, and a
-/// handoff's updates, which its state machine already bounds and which would otherwise use up
-/// the budget its result needs. A flat post ([`post_thread_message`]) is stored at hop 1 beside
-/// rows that have climbed past it; it cannot take the thread back, and its ceiling is a default
-/// nobody chose, so it lowers nothing either.
+/// A delivery notice is no turn of the conversation and counts for nothing. A handoff's own updates
+/// are posted flat and the state machine bounds them, so together they take one hop at the most and
+/// leave the rest to its result. An agent may also send that kind as an ordinary message; those
+/// climb from each other as any other turn does. A flat post ([`post_thread_message`]) is stored at
+/// hop 1 beside rows that have climbed past it; it cannot take the thread back, and its ceiling is
+/// a default nobody chose, so it lowers nothing either.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 struct ThreadHops {
     /// Highest hop since a person last wrote on the thread. A person's message starts the climb
@@ -4112,9 +4215,19 @@ impl ThreadHops {
     fn of<'a>(rows: impl Iterator<Item = &'a AgentBusMessage>) -> Self {
         let mut at = Self::default();
         for row in rows {
-            if row.kind == DELIVERY_NOTICE_KIND
-                || row.kind == crate::engine::handoff::HANDOFF_UPDATE_KIND
-            {
+            if row.kind == DELIVERY_NOTICE_KIND {
+                continue;
+            }
+            let hop = row.hop.unwrap_or(0);
+            // Nothing on a flat update says whether the state machine or an agent wrote it.
+            if row.kind == crate::engine::handoff::HANDOFF_UPDATE_KIND && hop <= 1 {
+                at.highest = at.highest.max(hop);
+                // The state machine states the thread's ceiling or the default, so one below the
+                // default was chosen on this thread.
+                let chosen = |max: &u32| hop == 1 && *max < DEFAULT_MAX_HOPS;
+                if let Some(max) = row.max_hops.filter(chosen) {
+                    at.lower_ceiling(max);
+                }
                 continue;
             }
             if row.hop == Some(0) {
@@ -4124,15 +4237,18 @@ impl ThreadHops {
                 }
                 continue;
             }
-            let hop = row.hop.unwrap_or(0);
             // Every derived row is past the ones before it, so hop 1 here was posted flat.
             let flat = hop <= 1 && at.highest >= 1;
             at.highest = at.highest.max(hop);
             if let Some(max) = row.max_hops.filter(|_| !flat) {
-                at.ceiling = Some(at.ceiling.map_or(max, |c| c.min(max)).max(1));
+                at.lower_ceiling(max);
             }
         }
         at
+    }
+
+    fn lower_ceiling(&mut self, max: u32) {
+        self.ceiling = Some(self.ceiling.map_or(max, |c| c.min(max)).max(1));
     }
 }
 
@@ -4252,6 +4368,16 @@ fn append_bus_message_in_lock(
         MessageOrigin::Person | MessageOrigin::SystemSteward => prepared.hop,
     };
 
+    let ends_or_opens = prepared.msg_kind == "ask" || closes_open_ask(&prepared.msg_kind);
+    let closes = prepared.t_key.as_deref().filter(|_| ends_or_opens);
+    let closes = closes.and_then(|key| {
+        // Without the registry a name is only itself.
+        let peers: PeersState =
+            read_json_bounded(&lanes_dir.join(PEERS_FILE), STATE_FILE_CAP).unwrap_or_default();
+        let rows = state.messages.iter().filter(|m| thread_of(m) == key);
+        asks::closed_by(rows, &peers.peers, &prepared)
+    });
+
     let seq = state.next_seq.saturating_add(1);
     if seq > MAX_JSON_SAFE_SEQ {
         return Err(CommandError::from(format!(
@@ -4285,6 +4411,7 @@ fn append_bus_message_in_lock(
         from_callsign: prepared.labels.from_callsign,
         change_brief: prepared.change_brief,
         remote: prepared.remote,
+        closes,
     };
     state.messages.push(msg.clone());
     let bytes = compact_messages_for_write(&mut state, &messages_path, Some(seq))?;
@@ -4626,9 +4753,17 @@ fn load_messages_for_write(
     Ok(state)
 }
 
-/// Whether a row of this kind ends the ask it answers on its thread: a reply, an answer, a
-/// typed result (the work the ask requested is done) or a withdrawal. One list for what the
-/// eviction pins as open and what the thread listing calls open.
+/// The thread a row is on: its key, or for a row without one `msg-<seq>`, a thread of its own.
+fn thread_of(message: &AgentBusMessage) -> String {
+    message
+        .thread_key
+        .clone()
+        .unwrap_or_else(|| format!("msg-{}", message.seq))
+}
+
+/// Whether a row of this kind can end an ask on its thread: a reply, an answer, a typed result
+/// (the work the ask requested is done) or a withdrawal. Which asks it ended is
+/// [`AgentBusMessage::closes`].
 fn closes_open_ask(kind: &str) -> bool {
     matches!(
         kind,
@@ -4662,17 +4797,12 @@ fn pinned_message_seqs(
     now_ms: u64,
     ended_handoff_threads: &HashSet<String>,
 ) -> BTreeSet<u64> {
-    let mut open_ask_seq_by_thread: HashMap<String, u64> = HashMap::new();
+    let mut ask_rows_by_thread: HashMap<String, Vec<&AgentBusMessage>> = HashMap::new();
     let mut open_handoff_seq_by_thread: HashMap<String, u64> = HashMap::new();
     for existing in messages {
-        let key = existing
-            .thread_key
-            .clone()
-            .unwrap_or_else(|| format!("msg-{}", existing.seq));
-        if existing.kind == "ask" {
-            open_ask_seq_by_thread.insert(key, existing.seq);
-        } else if closes_open_ask(&existing.kind) {
-            open_ask_seq_by_thread.remove(&key);
+        let key = thread_of(existing);
+        if existing.kind == "ask" || closes_open_ask(&existing.kind) {
+            ask_rows_by_thread.entry(key).or_default().push(existing);
         } else if existing.kind == "handoff" {
             // The record says whether the handoff ended; a row's own `status` is only read for
             // a row no record covers.
@@ -4683,7 +4813,11 @@ fn pinned_message_seqs(
             }
         }
     }
-    let mut open_asks: Vec<u64> = open_ask_seq_by_thread.into_values().collect();
+    let mut open_asks: Vec<u64> = ask_rows_by_thread
+        .into_values()
+        .flat_map(|rows| asks::open_asks(rows.into_iter()))
+        .map(|ask| ask.seq)
+        .collect();
     open_asks.sort_unstable();
     let mut pinned: BTreeSet<u64> = open_asks
         .into_iter()
@@ -8028,7 +8162,7 @@ pub fn withdraw_ask(
 }
 
 /// [`answer_open_ask`] for a caller that only wants the stored row: the first, when several
-/// agents had asked.
+/// agents had asked. An answer that did not reach all of them is an error.
 pub fn answer_ask(
     repo_path: &str,
     origin: MessageOrigin,
@@ -8036,18 +8170,19 @@ pub fn answer_ask(
     thread_key: &str,
     answer_body: &str,
 ) -> Result<AgentBusMessage, CommandError> {
-    answer_open_ask(
+    let answer = answer_open_ask(
         repo_path,
         origin,
         from_agent,
         thread_key,
         answer_body,
         MessageLabels::default(),
-    )?
-    .messages
-    .into_iter()
-    .next()
-    .ok_or_else(|| CommandError::from("the answer was not stored"))
+    )?;
+    match (answer.incomplete, answer.messages.into_iter().next()) {
+        (Some(why), _) => Err(why),
+        (None, Some(first)) => Ok(first),
+        (None, None) => Err(CommandError::from("the answer was not stored")),
+    }
 }
 
 fn sanitize_optional_list(
@@ -8260,7 +8395,7 @@ fn announce_closed_offers(lanes_dir: &Path, closed: &[AgentWorkHandoff]) {
 /// The labels of a row about `handoff`.
 fn handoff_labels(handoff: &AgentWorkHandoff) -> MessageLabels {
     MessageLabels {
-        job_id: handoff.job_id.clone(),
+        job_id: handoff.job(),
         ..Default::default()
     }
 }
@@ -8476,7 +8611,7 @@ pub fn create_work_handoff(
     let (_repo, lanes_dir) = lanes_dir_for_repo(repo_path)?;
     let (handoff, msg) = with_bus_lock(&lanes_dir, true, || {
         let handoffs_path = lanes_dir.join(HANDOFFS_FILE);
-        let mut state: HandoffsState = read_json_bounded(&handoffs_path, 4 * 1024 * 1024)?;
+        let mut state = load_handoffs_for_write(&lanes_dir)?;
         if state.has_id(&handoff_id) {
             return Err(CommandError::from(format!(
                 "handoff '{handoff_id}' already exists"
@@ -8614,7 +8749,7 @@ pub fn transition_work_handoff(
     let now = now_epoch_ms();
     let moved = with_bus_lock(&lanes_dir, true, || {
         let handoffs_path = lanes_dir.join(HANDOFFS_FILE);
-        let mut state: HandoffsState = read_json_bounded(&handoffs_path, 4 * 1024 * 1024)?;
+        let mut state = load_handoffs_for_write(&lanes_dir)?;
         let Some(idx) = state.handoffs.iter().position(|h| h.handoff_id == clean_id) else {
             return Err(state.missing(&clean_id));
         };
@@ -8769,7 +8904,7 @@ pub fn transition_work_handoff(
             handoff.dirty_files_warning = dirty_files_warning.clone();
             let stored = with_bus_lock(&lanes_dir, false, || {
                 let handoffs_path = lanes_dir.join(HANDOFFS_FILE);
-                let mut state: HandoffsState = read_json_bounded(&handoffs_path, 4 * 1024 * 1024)?;
+                let mut state = load_handoffs_for_write(&lanes_dir)?;
                 if let Some(existing) = state
                     .handoffs
                     .iter_mut()
@@ -8861,7 +8996,8 @@ pub struct RecordedResult {
 /// reported state (a cancelled handoff answered late) stays as it is and says so in `note`:
 /// the result row was posted either way. An offer only the clock closed is not past anything: its
 /// addressee was at work without saying so. `Ok(None)` when no record exists (a kickoff row, a
-/// handoff older than the records, or one whose record made room: [`handoff_status`] knows it).
+/// handoff older than the records, or one whose record made room: [`handoff_status`] knows it, and
+/// says what the result reported when only the clock had closed it and the result ends it).
 pub fn record_handoff_result(
     repo_path: &str,
     handoff_id: &str,
@@ -8883,12 +9019,26 @@ pub fn record_handoff_result(
         .transpose()?;
     let (repo, lanes_dir) = lanes_dir_for_repo(repo_path)?;
     let now = now_epoch_ms();
+    let mut ended_without_record = false;
     let recorded = with_bus_lock(&lanes_dir, true, || {
         let handoffs_path = lanes_dir.join(HANDOFFS_FILE);
-        let mut state: HandoffsState = read_json_bounded(&handoffs_path, 4 * 1024 * 1024)?;
+        let mut state = load_handoffs_for_write(&lanes_dir)?;
         let Some(idx) = state.handoffs.iter().position(|h| h.handoff_id == clean_id) else {
             if state.has_unread(&clean_id) {
                 return Err(state.missing(&clean_id));
+            }
+            let mut dropped = state.dropped.iter_mut();
+            if let Some(gone) = dropped
+                .find(|d| d.by_clock && d.handoff_id == clean_id)
+                .filter(|_| next.is_terminal())
+            {
+                gone.status = next;
+                gone.by_clock = false;
+                let bytes = encode_handoffs(&handoffs_path, &mut state, &clean_id)?;
+                write_durable_atomic_0600(&handoffs_path, &bytes).map_err(|e| {
+                    CommandError::from(format!("cannot write {}: {e}", handoffs_path.display()))
+                })?;
+                ended_without_record = true;
             }
             return Ok(None);
         };
@@ -8936,6 +9086,9 @@ pub fn record_handoff_result(
     })?;
     if let Some(done) = recorded.as_ref().filter(|r| r.note.is_none()) {
         release_work_ref_if_ended(&repo, &done.handoff);
+    }
+    if ended_without_record {
+        crate::engine::handoff::drop_work_ref(&repo, &clean_id);
     }
     Ok(recorded)
 }
@@ -9087,13 +9240,9 @@ pub fn list_work_handoffs_filtered(
             .into_iter()
             .filter(|h| status_filter.is_none_or(|st| h.status == st))
             .filter(|h| {
-                clean_job.as_ref().is_none_or(|want| {
-                    h.job_id
-                        .clone()
-                        .or_else(|| h.task_id.as_deref().and_then(job_id_for_task))
-                        .as_ref()
-                        == Some(want)
-                })
+                clean_job
+                    .as_ref()
+                    .is_none_or(|want| h.job().as_ref() == Some(want))
             })
             .filter(|h| {
                 peer_aliases.as_ref().is_none_or(|aliases| {
@@ -9209,10 +9358,7 @@ pub fn list_inbox_threads_reporting(
 
         let mut thread_map: HashMap<String, Vec<AgentBusMessage>> = HashMap::new();
         for msg in state.messages {
-            let key = msg
-                .thread_key
-                .clone()
-                .unwrap_or_else(|| format!("msg-{}", msg.seq));
+            let key = thread_of(&msg);
             thread_map.entry(key).or_default().push(msg);
         }
 
@@ -9283,11 +9429,17 @@ pub fn list_inbox_threads_reporting(
             };
 
             let mut status = "settled".to_string();
+            // Whether a row that can end asks was the last to say how the thread stands.
+            let mut ended = false;
             let mut raw_handoff_status: Option<String> = None;
             let mut ask_type = None;
             let mut ask_title = None;
 
             for msg in &msgs {
+                ended = match msg.kind.as_str() {
+                    "ask" | crate::engine::handoff::HANDOFF_KIND => false,
+                    kind => ended || closes_open_ask(kind),
+                };
                 if msg.kind == "ask" {
                     status = "open".to_string();
                     if let Ok(val) = serde_json::from_str::<serde_json::Value>(&msg.body) {
@@ -9329,6 +9481,11 @@ pub fn list_inbox_threads_reporting(
                 } else if closes_open_ask(&msg.kind) {
                     status = "answered".to_string();
                 }
+            }
+
+            // It ended one asker's ask, and another's may still wait.
+            if ended && !asks::open_asks(msgs.iter()).is_empty() {
+                status = "open".to_string();
             }
 
             if let Some(recorded) = handoff_status_by_thread.get(&key) {
@@ -14969,6 +15126,7 @@ mod tests {
             from_callsign: None,
             change_brief: None,
             remote: None,
+            closes: None,
         }
     }
 

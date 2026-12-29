@@ -690,11 +690,12 @@ impl MessageLabels {
         }
     }
 
-    /// The labels a peer's own record gives its messages.
+    /// The labels a peer's own record gives its messages. The job is the one the peer is listed
+    /// under ([`job_of`]).
     #[must_use]
     pub fn of(peer: &PeerRecord) -> Self {
         Self {
-            job_id: peer.job_id.clone(),
+            job_id: job_of(peer),
             from_role: peer.role.clone(),
             from_callsign: peer.callsign.clone(),
             change: None,
@@ -1014,6 +1015,18 @@ mod tests {
                 .len(),
             32
         );
+    }
+
+    /// A peer is found by its task's job id, so its messages carry that one too.
+    #[test]
+    fn a_peers_labels_carry_the_job_it_is_listed_under() {
+        let mut of_task = peer("claude:1", "claude", None).record;
+        of_task.current_task_id = Some("T-7".into());
+        let label = |p: &PeerRecord| MessageLabels::of(p).job_id;
+        assert_eq!(label(&of_task), job_id_for_task("T-7"));
+        assert!(label(&of_task).is_some());
+        of_task.job_id = Some("gp-9".into());
+        assert_eq!(label(&of_task).as_deref(), Some("gp-9"));
     }
 
     #[test]

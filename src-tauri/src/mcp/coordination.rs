@@ -47,7 +47,10 @@ fn beside_within(
             .get_or_init(|| listed_worktrees(&snapshot.worktrees, repo))
             .clone()
     };
-    let coordination = coordination(snapshot, &checkouts, &late);
+    // Each read of the bus would wait for its lock as long as a write may, one after the other.
+    let coordination = agent_bus::waiting_for_bus_until(started + deadline, || {
+        coordination(snapshot, &checkouts, &late)
+    });
     let remote = if late() {
         RemoteBranches::failed(LATE.to_string())
     } else {
@@ -214,17 +217,7 @@ fn coordination(
             section["open_handoffs"] = json!({
                 // Counts a record of another build that this one cannot list.
                 "total": total,
-                "items": rows.iter().take(MAX_ROWS).map(|h| json!({
-                    "handoff_id": h.handoff_id,
-                    "title": h.title,
-                    "from_peer": h.from_peer,
-                    "to_peer": h.to_peer,
-                    "status": h.status,
-                    "lapsed": h.lapsed,
-                    "job_id": h.job_id,
-                    "branch": h.branch,
-                    "updated_at_ms": h.updated_at_ms,
-                })).collect::<Vec<_>>(),
+                "items": rows.iter().take(MAX_ROWS).map(handoff_row).collect::<Vec<_>>(),
             });
         }
         Err(error) => problems.push(format!("open handoffs: {}", error.message())),
@@ -287,8 +280,22 @@ fn peer_row(peer: &ReconciledPeer) -> Value {
         "job_id": agent_bus::identity::job_of(record),
         "branch": record.branch,
         "worktree_path": record.worktree_path,
-        "turn_state": record.turn_state,
+        "turn_state": peer.turn_state(),
         "liveness": peer.liveness,
+    })
+}
+
+fn handoff_row(handoff: &agent_bus::AgentWorkHandoff) -> Value {
+    json!({
+        "handoff_id": handoff.handoff_id,
+        "title": handoff.title,
+        "from_peer": handoff.from_peer,
+        "to_peer": handoff.to_peer,
+        "status": handoff.status,
+        "lapsed": handoff.lapsed,
+        "job_id": handoff.job(),
+        "branch": handoff.branch,
+        "updated_at_ms": handoff.updated_at_ms,
     })
 }
 
@@ -302,8 +309,8 @@ fn jobs(peers: &[ReconciledPeer], handoffs: &[agent_bus::AgentWorkHandoff]) -> V
         }
     }
     for handoff in handoffs {
-        if let Some(job) = &handoff.job_id {
-            jobs.entry(job.clone()).or_default().1 += 1;
+        if let Some(job) = handoff.job() {
+            jobs.entry(job).or_default().1 += 1;
         }
     }
     let total = jobs.len();

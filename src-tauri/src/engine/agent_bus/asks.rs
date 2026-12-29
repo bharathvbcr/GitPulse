@@ -21,6 +21,10 @@ pub struct AskAnswer {
     /// agent that asked there when there is one, since a thread may be followed up after its
     /// answer; the caller says so, because the thread key may also be a mistyped one.
     pub open_ask: bool,
+    /// Why some of the agents that asked have no answer yet, when a row after the first could not
+    /// be stored. `messages` are on the bus and still to be delivered. The other asks stay open, so
+    /// answering again reaches just those.
+    pub incomplete: Option<CommandError>,
 }
 
 /// What [`withdraw_open_ask`] wrote, and the asks it ended.
@@ -32,13 +36,42 @@ pub struct AskWithdrawal {
 
 /// The asks of one thread that nobody answered and nobody withdrew, the newest of each asker.
 ///
-/// A reply names whose ask it answers, and ends that one. One with no recipient, as earlier
-/// builds stored every answer, ends them all, and so does a withdrawal by somebody who did not
-/// ask: only a person may do that.
-fn open_asks<'a>(
+/// Each row says which asks it ended ([`AgentBusMessage::closes`]). One an earlier build stored
+/// does not, and ended them all.
+pub(super) fn open_asks<'a>(
+    rows: impl Iterator<Item = &'a AgentBusMessage>,
+) -> Vec<&'a AgentBusMessage> {
+    let mut open: Vec<&AgentBusMessage> = Vec::new();
+    for row in rows {
+        let closes = row.closes.as_deref();
+        if row.kind == "ask" {
+            open.retain(|ask| {
+                ask.from_agent != row.from_agent && !closes.unwrap_or_default().contains(&ask.seq)
+            });
+            open.push(row);
+        } else if closes_open_ask(&row.kind) {
+            match closes {
+                Some(seqs) => open.retain(|ask| !seqs.contains(&ask.seq)),
+                None => open.clear(),
+            }
+        }
+    }
+    open
+}
+
+/// What [`AgentBusMessage::closes`] is to say on the row `prepared` becomes, on a thread with
+/// `rows`. Only for a row that can end an ask, or is one. `None` for an ask that replaces none.
+///
+/// An ask replaces the one its asker had open. A reply names whose ask it answers, and ends that
+/// one; one with no recipient ends them all. A result does the same, and ends the ask of its own
+/// sender too: that is how a delegator calls off what it asked for. Who a withdrawal ends the asks
+/// of is [`withdraws`].
+pub(super) fn closed_by<'a>(
     rows: impl Iterator<Item = &'a AgentBusMessage>,
     peers: &[PeerRecord],
-) -> Vec<&'a AgentBusMessage> {
+    prepared: &PreparedBusMessage,
+) -> Option<Vec<u64>> {
+    let (kind, from) = (prepared.msg_kind.as_str(), prepared.from.as_str());
     let same = |a: &str, b: &str| is_sender(peers, a, b) || is_sender(peers, b, a);
     // A reply may name its addressee by a role it holds. A sender's role does not say who it was.
     let answered = |asker: &str, to: &str| {
@@ -46,28 +79,30 @@ fn open_asks<'a>(
             || peer_of_its_own_name(peers, asker)
                 .is_some_and(|p| answers_for_role(peers, p, to.trim()))
     };
-    let mut open: Vec<&AgentBusMessage> = Vec::new();
-    for row in rows {
-        if row.kind == "ask" {
-            open.retain(|ask| !same(&ask.from_agent, &row.from_agent));
-            open.push(row);
-        } else if matches!(row.kind.as_str(), "withdraw" | "withdrawn") {
-            if open
-                .iter()
-                .any(|ask| same(&ask.from_agent, &row.from_agent))
-            {
-                open.retain(|ask| !same(&ask.from_agent, &row.from_agent));
-            } else {
-                open.clear();
+    let seqs: Vec<u64> = open_asks(rows)
+        .into_iter()
+        .filter(|ask| match (kind, prepared.to.as_deref()) {
+            ("ask", _) => same(&ask.from_agent, from),
+            ("withdraw" | "withdrawn", _) => withdraws(prepared.origin, peers, from, ask),
+            (_, None) => true,
+            (_, Some(to)) => {
+                answered(&ask.from_agent, to)
+                    || (kind == crate::engine::handoff::RESULT_KIND && same(&ask.from_agent, from))
             }
-        } else if closes_open_ask(&row.kind) {
-            match row.to_agent.as_deref() {
-                Some(to) => open.retain(|ask| !answered(&ask.from_agent, to)),
-                None => open.clear(),
-            }
-        }
-    }
-    open
+        })
+        .map(|ask| ask.seq)
+        .collect();
+    (kind != "ask" || !seqs.is_empty()).then_some(seqs)
+}
+
+/// Whether `from` may take `ask` back: whoever asked may, and a person may take back any.
+fn withdraws(
+    origin: MessageOrigin,
+    peers: &[PeerRecord],
+    from: &str,
+    ask: &AgentBusMessage,
+) -> bool {
+    origin == MessageOrigin::Person || is_sender(peers, &ask.from_agent, from)
 }
 
 /// Posts an answer to the ask open on `thread_key` and names the asker as its recipient.
@@ -115,7 +150,7 @@ pub fn answer_open_ask(
         };
         let from = prepared.from.clone();
         let own = |ask: &AgentBusMessage| is_sender(&peers.peers, &ask.from_agent, &from);
-        let open = open_asks(rows(), &peers.peers);
+        let open = open_asks(rows());
         let mut askers: Vec<(String, Option<String>)> = Vec::new();
         let last_asker = || {
             rows()
@@ -143,6 +178,7 @@ pub fn answer_open_ask(
                 .collect()
         };
         let mut messages: Vec<AgentBusMessage> = Vec::new();
+        let mut incomplete = None;
         for (to, asked_for) in recipients {
             // One answer is one turn, however many it reaches: the copies take its hop.
             if let Some(first) = messages.first() {
@@ -156,11 +192,19 @@ pub fn answer_open_ask(
             if asked_for.is_some() {
                 row.labels.job_id = asked_for;
             }
-            messages.push(append_bus_message_in_lock(&lanes_dir, row)?);
+            match append_bus_message_in_lock(&lanes_dir, row) {
+                Ok(message) => messages.push(message),
+                Err(error) if messages.is_empty() => return Err(error),
+                Err(error) => {
+                    incomplete = Some(error);
+                    break;
+                }
+            }
         }
         Ok(AskAnswer {
             messages,
             open_ask: !open.is_empty(),
+            incomplete,
         })
     })?;
     answer.messages.iter().for_each(show_in_app_inbox);
@@ -213,7 +257,6 @@ pub fn withdraw_open_ask(
                 .messages
                 .iter()
                 .filter(|m| m.thread_key.as_deref() == Some(clean_thread_key.as_str())),
-            &peers.peers,
         );
         if open.is_empty() {
             return Err(CommandError::from(format!(
@@ -222,10 +265,7 @@ pub fn withdraw_open_ask(
         }
         let withdrawn: Vec<AgentBusMessage> = open
             .iter()
-            .filter(|ask| {
-                origin == MessageOrigin::Person
-                    || is_sender(&peers.peers, &ask.from_agent, &prepared.from)
-            })
+            .filter(|ask| withdraws(origin, &peers.peers, &prepared.from, ask))
             .map(|ask| (*ask).clone())
             .collect();
         if withdrawn.is_empty() {

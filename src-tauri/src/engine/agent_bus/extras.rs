@@ -112,6 +112,7 @@ impl BusRow for AgentBusMessage {
         "max_hops",
         "change_brief",
         "remote",
+        "closes",
     ];
     const KEY: &'static str = "seq";
     fn key(&self) -> String {
@@ -541,6 +542,7 @@ mod tests {
                 sent_at_ms: 1,
                 in_reply_to: s(),
             }),
+            closes: Some(vec![1]),
         };
         let lane = AgentLaneClaim {
             agent_id: "a".into(),
@@ -730,6 +732,22 @@ mod tests {
         }
         assert_eq!(state.dropped.len(), MAX_DROPPED_HANDOFFS);
         assert!(!state.has_id("d-0") && state.has_id("d-1"));
+        // One whose offer row is still on the bus would read as open again without it.
+        state.offers_on_bus = ["handoff-d-1".to_string(), "handoff-d-2".to_string()].into();
+        for n in 1..=2 {
+            state.handoffs.push(
+                serde_json::from_value(json!({
+                    "handoff_id": format!("e-{n}"), "title": "t", "summary": "s",
+                    "from_peer": "a", "to_peer": "b", "status": "failed", "created_at_ms": 1,
+                    "updated_at_ms": 1, "thread_key": format!("handoff-e-{n}"), "seq": 1,
+                }))
+                .unwrap(),
+            );
+            state.drop_record(0);
+        }
+        assert_eq!(state.dropped.len(), MAX_DROPPED_HANDOFFS);
+        assert!(state.has_id("d-1") && state.has_id("d-2"));
+        assert!(!state.has_id("d-3") && !state.has_id("d-4") && state.has_id("d-5"));
     }
 
     #[test]

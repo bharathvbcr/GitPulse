@@ -682,6 +682,10 @@ pub(crate) fn report_result(p: ResultParams) -> Result<Value, String> {
         Ok(None) => {
             out["handoff"] = Value::Null;
             out["record_note"] = match agent_bus::handoff_status(&p.repo_path, &p.handoff_id) {
+                Ok(Some(ended)) if ended == handoff_status_of(status) => json!(format!(
+                    "the record made room for a newer handoff; the handoff counts as {}",
+                    ended.as_str()
+                )),
                 Ok(Some(ended)) => json!(format!(
                     "the record made room for a newer handoff and its end stays {}; the reported {} was posted as a result row only",
                     ended.as_str(),

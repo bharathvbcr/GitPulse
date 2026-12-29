@@ -1852,6 +1852,7 @@ mod tests {
             from_callsign: None,
             change_brief: None,
             remote: None,
+            closes: None,
         };
         sync_graft_inbox_message(&ask);
 
@@ -1884,6 +1885,7 @@ mod tests {
             from_callsign: None,
             change_brief: None,
             remote: None,
+            closes: None,
         };
         sync_graft_inbox_message(&reply);
 

@@ -1273,6 +1273,55 @@ fn a_flat_post_neither_resets_nor_lowers_a_threads_hop_limit() {
     assert_eq!((after.hop, after.max_hops), (Some(1), Some(9)));
 }
 
+/// An agent may send the kind a handoff's transitions use, and such messages climb like any other.
+#[test]
+fn messages_of_the_update_kind_climb_and_a_handoffs_own_updates_do_not() {
+    let bus = Bus::new();
+    let update = |from: &str, thread: &str, max_hops: u32| {
+        let sent = post_peer_message(
+            bus.repo(),
+            MessageOrigin::Agent,
+            from,
+            None,
+            Some(thread),
+            crate::engine::handoff::HANDOFF_UPDATE_KIND,
+            "text",
+            None,
+            None,
+            1,
+            max_hops,
+        )
+        .unwrap();
+        (sent.hop, sent.max_hops)
+    };
+    let sent = ["claude:a", "claude:b", "claude:a", "claude:b"]
+        .map(|from| update(from, "t", DEFAULT_MAX_HOPS).0);
+    assert_eq!(sent, [Some(1), Some(2), Some(3), Some(4)]);
+    // The limit the first one chose holds for the thread.
+    update("claude:a", "short", 2);
+    let next = update("claude:b", "short", DEFAULT_MAX_HOPS);
+    assert_eq!(next, (Some(2), Some(2)));
+
+    bus.offer("h-1", "claude:b", None).unwrap();
+    let to = |origin, by: &str, next| {
+        transition_work_handoff(bus.repo(), origin, by, "h-1", next, None, None).unwrap()
+    };
+    let agent = MessageOrigin::Agent;
+    to(agent, "claude:b", HandoffStatus::Accepted);
+    to(agent, "claude:b", HandoffStatus::InProgress);
+    to(agent, "claude:b", HandoffStatus::Blocked);
+    let first = bus.post("claude:b", "claude:lead", "handoff-h-1");
+    assert_eq!(first.hop, Some(2), "three updates took nothing");
+    // A person who moves the handoff on does not start the climb again.
+    to(
+        MessageOrigin::Person,
+        "developer",
+        HandoffStatus::InProgress,
+    );
+    let next = bus.post("claude:lead", "claude:b", "handoff-h-1");
+    assert_eq!(next.hop, Some(3));
+}
+
 #[test]
 fn agents_that_answer_each_other_reach_the_limit() {
     let bus = Bus::new();
@@ -1622,7 +1671,151 @@ fn a_reply_to_the_role_of_the_asker_answers_its_ask() {
         DEFAULT_MAX_HOPS,
     )
     .unwrap();
+    // What the reply answered was settled when it was stored: the role is given up afterwards.
+    register(
+        &bus,
+        PeerUpsert {
+            role: Some("reviewer".into()),
+            ..named("claude:one")
+        },
+    )
+    .unwrap();
+    assert_eq!(thread_status(&bus, "t"), "answered");
     assert!(!answer_on(&bus, "claude:three", "t").open_ask);
+}
+
+fn thread_status(bus: &Bus, thread: &str) -> String {
+    list_inbox_threads(bus.repo(), None, None)
+        .unwrap()
+        .into_iter()
+        .find(|t| t.thread_key == thread)
+        .unwrap()
+        .status
+}
+
+/// The askers whose ask is still open on `thread`.
+fn open_askers(bus: &Bus, thread: &str) -> Vec<String> {
+    let rows = read_messages(bus.repo(), None, 0).unwrap().messages;
+    let on_thread = rows.iter().filter(|m| thread_of(m) == thread);
+    let open = asks::open_asks(on_thread);
+    open.iter().map(|ask| ask.from_agent.clone()).collect()
+}
+
+fn withdraw_on(bus: &Bus, origin: MessageOrigin, from: &str, thread: &str) -> AskWithdrawal {
+    withdraw_open_ask(
+        bus.repo(),
+        origin,
+        from,
+        thread,
+        "not needed",
+        MessageLabels::default(),
+    )
+    .unwrap()
+}
+
+/// A person may take back every ask of a thread, also when one of them is that person's own.
+#[test]
+fn a_person_who_withdraws_a_thread_ends_every_ask_on_it() {
+    let bus = Bus::new();
+    post_thread_message(
+        bus.repo(),
+        MessageOrigin::Person,
+        "user",
+        None,
+        Some("t"),
+        "ask",
+        "which one?",
+        None,
+    )
+    .unwrap();
+    ask_on(&bus, "claude:one", "t");
+    let done = withdraw_on(&bus, MessageOrigin::Person, "user", "t");
+    assert_eq!(done.withdrawn.len(), 2);
+    assert!(open_askers(&bus, "t").is_empty());
+    assert_eq!(thread_status(&bus, "t"), "withdrawn");
+    assert!(!answer_on(&bus, "claude:three", "t").open_ask);
+}
+
+/// One asker's withdrawal leaves the other's ask waiting, and the thread, its list and the
+/// eviction all say so.
+#[test]
+fn a_thread_stays_open_while_another_askers_ask_waits() {
+    let bus = Bus::new();
+    let gone = ask_on(&bus, "claude:one", "t");
+    let waits = ask_on(&bus, "claude:two", "t");
+    withdraw_on(&bus, MessageOrigin::Agent, "claude:one", "t");
+    assert_eq!(open_askers(&bus, "t"), ["claude:two"]);
+    assert_eq!(thread_status(&bus, "t"), "open");
+    let open = list_inbox_threads(bus.repo(), None, Some("open")).unwrap();
+    assert_eq!(open.len(), 1);
+    let rows = read_messages(bus.repo(), None, 0).unwrap().messages;
+    let pinned = pinned_message_seqs(&rows, u64::MAX, &HashSet::new());
+    assert!(pinned.contains(&waits.seq) && !pinned.contains(&gone.seq));
+
+    // An earlier build stored the same rows without saying which ask it ended, and meant all.
+    let written = bus.read(MESSAGES_FILE);
+    let mut earlier = written.clone();
+    for row in earlier["messages"].as_array_mut().unwrap() {
+        row.as_object_mut().unwrap().remove("closes");
+    }
+    assert_ne!(earlier, written);
+    bus.write(MESSAGES_FILE, &earlier);
+    assert_eq!(thread_status(&bus, "t"), "withdrawn");
+    assert!(open_askers(&bus, "t").is_empty());
+    bus.write(MESSAGES_FILE, &written);
+
+    let answer = answer_on(&bus, "claude:three", "t");
+    assert_eq!(answer.messages.len(), 1);
+    assert_eq!(answer.messages[0].to_agent.as_deref(), Some("claude:two"));
+    assert_eq!(thread_status(&bus, "t"), "answered");
+}
+
+/// A delegator calls its own ask off with a result it sends to the worker.
+#[test]
+fn a_result_ends_the_ask_of_whoever_sends_it() {
+    let bus = Bus::new();
+    ask_on(&bus, "claude:lead", "t");
+    let result = |to: &str| {
+        post_peer_message(
+            bus.repo(),
+            MessageOrigin::Agent,
+            "claude:lead",
+            Some(to),
+            Some("t"),
+            crate::engine::handoff::RESULT_KIND,
+            "text",
+            None,
+            None,
+            1,
+            DEFAULT_MAX_HOPS,
+        )
+        .unwrap()
+    };
+    result("claude:worker");
+    assert!(open_askers(&bus, "t").is_empty());
+}
+
+/// The rows stored before one failed are on the bus. They are returned, so the caller delivers
+/// them, and whoever got none keeps an open ask.
+#[test]
+fn an_answer_that_did_not_reach_every_asker_is_still_delivered_to_the_others() {
+    let bus = Bus::new();
+    ask_on(&bus, "claude:one", "t");
+    ask_on(&bus, "claude:two", "t");
+    let mut state = bus.read(MESSAGES_FILE);
+    state["next_seq"] = (MAX_JSON_SAFE_SEQ - 1).into();
+    bus.write(MESSAGES_FILE, &state);
+
+    let answer = answer_on(&bus, "claude:three", "t");
+    assert!(answer.incomplete.is_some());
+    assert_eq!(answer.messages.len(), 1);
+    assert_eq!(answer.messages[0].to_agent.as_deref(), Some("claude:one"));
+    assert_eq!(open_askers(&bus, "t"), ["claude:two"]);
+
+    let delivery = crate::mcp::a2a::deliver_answer(bus.repo(), &answer);
+    assert_eq!(delivery["deliveries"].as_array().unwrap().len(), 1);
+    let note = delivery["note"].as_str().unwrap();
+    assert!(note.starts_with("Not every agent that asked was answered"));
 }
 
 /// An asker reads its inbox by the job it asked for, so the answer has to carry that one.
@@ -2283,4 +2476,110 @@ fn a_handoff_whose_record_made_room_does_not_open_again() {
     )
     .unwrap();
     assert_eq!(open(), expected);
+}
+
+/// The clock closed the offer and its record made room, and then its addressee reports. The offerer
+/// reads what came of it, as it would with the record there.
+#[test]
+fn a_result_ends_a_dropped_handoff_that_only_the_clock_had_closed() {
+    let bus = Bus::new();
+    bus.offer("h-late", "claude:b", Some(now_epoch_ms() - 1))
+        .unwrap();
+    bus.offer("h-no", "claude:b", None).unwrap();
+    let mut state = bus.read(HANDOFFS_FILE);
+    state["handoffs"] = serde_json::json!([]);
+    state["dropped"] = serde_json::json!([
+        {"handoff_id": "h-late", "status": "cancelled", "by_clock": true},
+        {"handoff_id": "h-no", "status": "declined"},
+    ]);
+    bus.write(HANDOFFS_FILE, &state);
+    let report = |id: &str, status: HandoffStatus| {
+        let recorded =
+            record_handoff_result(bus.repo(), id, status, None, None, ResultCheck::default());
+        assert!(recorded.unwrap().is_none(), "there is no record");
+        handoff_status(bus.repo(), id).unwrap().unwrap()
+    };
+    assert_eq!(
+        report("h-late", HandoffStatus::Blocked),
+        HandoffStatus::Cancelled,
+        "work that may go on ends nothing"
+    );
+    assert_eq!(
+        report("h-late", HandoffStatus::Completed),
+        HandoffStatus::Completed
+    );
+    assert_eq!(thread_status(&bus, "handoff-h-late"), "answered");
+    assert!(terminal_handoff_threads(&bus.lanes()).contains("handoff-h-late"));
+    // It ended now, and so did the one its addressee had declined.
+    assert_eq!(
+        report("h-late", HandoffStatus::Failed),
+        HandoffStatus::Completed
+    );
+    assert_eq!(
+        report("h-no", HandoffStatus::Completed),
+        HandoffStatus::Declined
+    );
+}
+
+/// The list of dropped handoffs is bounded. One whose offer is still on the bus is not the one to
+/// go, however old: its offer would be open again.
+#[test]
+fn a_dropped_handoff_is_remembered_while_its_offer_is_on_the_bus() {
+    let bus = Bus::new();
+    bus.offer("h-old", "claude:b", Some(now_epoch_ms() - 1))
+        .unwrap();
+    let path = bus.lanes().join(HANDOFFS_FILE);
+    let mut state: HandoffsState = read_json_bounded(&path, STATE_FILE_CAP).unwrap();
+    let old = state.handoffs.remove(0);
+    state.dropped = (0..MAX_DROPPED_HANDOFFS)
+        .map(|n| DroppedHandoff {
+            handoff_id: if n == 0 {
+                "h-old".into()
+            } else {
+                format!("d-{n}")
+            },
+            status: HandoffStatus::Cancelled,
+            by_clock: n == 0,
+        })
+        .collect();
+    state.handoffs = (0..MAX_HANDOFFS)
+        .map(|n| AgentWorkHandoff {
+            handoff_id: format!("h-{n}"),
+            thread_key: format!("handoff-h-{n}"),
+            status: HandoffStatus::Completed,
+            ..old.clone()
+        })
+        .collect();
+    fs::write(&path, serde_json::to_vec_pretty(&state).unwrap()).unwrap();
+
+    bus.offer("h-new", "claude:b", None).unwrap();
+    let stands = |id: &str| handoff_status(bus.repo(), id).unwrap();
+    assert_eq!(stands("h-old"), Some(HandoffStatus::Cancelled));
+    assert_eq!(stands("d-1"), None, "the oldest without an offer went");
+    assert_eq!(stands("d-2"), Some(HandoffStatus::Cancelled));
+    assert_eq!(thread_status(&bus, "handoff-h-old"), "withdrawn");
+}
+
+/// A reader that has to answer in time waits for the bus no longer than it may, whether another
+/// process holds it or this one does. Afterwards the thread waits as before.
+#[test]
+fn a_reader_with_a_deadline_gives_up_on_a_bus_that_stays_locked() {
+    let bus = Bus::new();
+    let lanes = bus.lanes();
+    let read = || {
+        let started = Instant::now();
+        let until = started + Duration::from_millis(100);
+        let read = waiting_for_bus_until(until, || with_bus_lock(&lanes, true, || Ok(())));
+        (read.is_ok(), started.elapsed() < BUS_LOCK_TIMEOUT / 2)
+    };
+    assert_eq!(read(), (true, true), "a free bus is read");
+    let file = exclusive_file_lock(&lanes.join(BUS_LOCK_FILE), Duration::ZERO, "test").unwrap();
+    assert_eq!(read(), (false, true), "another process has it");
+    drop(file);
+    let in_process = bus_lock_for(&lanes);
+    let held = in_process.lock().unwrap();
+    let (got_it, in_time) = std::thread::scope(|s| s.spawn(read).join().unwrap());
+    assert_eq!((got_it, in_time), (false, true), "this process has it");
+    drop(held);
+    assert_eq!(bus_lock_wait(), BUS_LOCK_TIMEOUT);
 }

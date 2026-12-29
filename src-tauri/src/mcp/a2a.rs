@@ -2259,7 +2259,12 @@ pub(crate) fn deliver_answer(repo_path: &str, answer: &agent_bus::AskAnswer) -> 
         .map(|message| deliver_posted_message(repo_path, message))
         .collect();
     let mut out = each.first().cloned().unwrap_or_else(|| json!({}));
-    if !answer.open_ask {
+    if let Some(why) = &answer.incomplete {
+        out["note"] = json!(format!(
+            "Not every agent that asked was answered: {}. The rest still wait, and answering again reaches just those.",
+            why.message()
+        ));
+    } else if !answer.open_ask {
         out["note"] = json!(
             "The thread has no open ask: it was answered or withdrawn before, or the thread_key names another thread. The answer is posted on it."
         );
@@ -3414,7 +3419,7 @@ pub(crate) fn handle_agent_send(a: super::AgentSendArgs) -> Result<Value, String
         .clone()
         .filter(|j| !j.trim().is_empty())
         .or_else(|| answered.as_ref().and_then(|m| m.job_id.clone()))
-        .or_else(|| handoff.as_ref().and_then(|(_, h)| h.job_id.clone()))
+        .or_else(|| handoff.as_ref().and_then(|(_, h)| h.job()))
         .or(labels.job_id);
     let change_brief = if a.include_change_brief.unwrap_or(false) {
         Some(ChangeBrief::read(
@@ -4253,6 +4258,7 @@ fn collect_deduped_peer_inbox(
                                     from_callsign: sender_labels.from_callsign,
                                     change_brief: None,
                                     remote: imported,
+                                    closes: None,
                                 },
                                 false,
                                 false,
@@ -4291,6 +4297,7 @@ fn collect_deduped_peer_inbox(
                                     from_callsign: None,
                                     change_brief: None,
                                     remote: None,
+                                    closes: None,
                                 },
                                 false,
                                 bus_seq > 0,
@@ -4316,6 +4323,7 @@ fn collect_deduped_peer_inbox(
                             from_callsign: None,
                             change_brief: None,
                             remote: None,
+                            closes: None,
                         },
                         false,
                         false,

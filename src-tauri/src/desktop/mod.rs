@@ -2376,6 +2376,7 @@ mod tests {
             from_callsign: None,
             change_brief: None,
             remote: None,
+            closes: None,
         };
         let xml = managed_peer_xml("m-1", &m, "managed:run_1");
         assert!(xml.contains(" to=\"managed:run_1\""), "{xml}");

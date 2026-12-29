@@ -328,6 +328,15 @@ fn an_ended_handoff_whose_record_made_room_is_not_cancelled_again() {
     let late = result(&fx, "ho-gone-1", "blocked", None).expect("the addressee may still answer");
     let note = late["record_note"].as_str().unwrap();
     assert!(note.contains("its end stays declined"), "{note}");
+
+    // One that only the clock ended takes the result it was waiting for.
+    state["dropped"] =
+        json!([{"handoff_id": "ho-gone-1", "status": "cancelled", "by_clock": true}]);
+    std::fs::write(&path, state.to_string()).unwrap();
+    let late = result(&fx, "ho-gone-1", "failed", None).expect("the addressee reports");
+    let note = late["record_note"].as_str().unwrap();
+    assert!(note.contains("the handoff counts as failed"), "{note}");
+    assert_eq!(thread_status(&fx, "ho-gone-1"), "failed");
 }
 
 #[test]
