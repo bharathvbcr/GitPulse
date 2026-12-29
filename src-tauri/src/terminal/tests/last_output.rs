@@ -18,8 +18,25 @@ fn contains(bytes: &[u8], what: &[u8]) -> bool {
 ///
 /// The program prints it here while the reader is still delivering the line
 /// before, which is after the read that found nothing more and before the question.
+#[cfg(target_os = "linux")]
 #[test]
 fn output_printed_just_before_the_exit_is_noticed_is_not_lost() {
+    assert!(print_a_line_as_the_reader_asks(), "the exit was not raced");
+}
+
+/// Not the regression test: this passes with or without the reader's extra read.
+/// A Mac lets a program exit only once its output is read, so the race above does
+/// not happen there. It checks that both lines arrive and the session still ends.
+#[cfg(not(target_os = "linux"))]
+#[test]
+fn the_last_line_arrives_where_the_exit_race_is_not_exercised() {
+    let raced = print_a_line_as_the_reader_asks();
+    eprintln!("exit raced: {raced}");
+}
+
+/// Runs the program above and checks that both its lines were delivered. Returns
+/// whether it had exited while the reader was still delivering the first.
+fn print_a_line_as_the_reader_asks() -> bool {
     let dir = tempfile::tempdir().unwrap();
     init_test_repo(dir.path());
     let (first, second) = (dir.path().join("first"), dir.path().join("second"));
@@ -117,13 +134,11 @@ fn output_printed_just_before_the_exit_is_noticed_is_not_lost() {
             .is_empty()),
         "the session did not end"
     );
-    if cfg!(target_os = "linux") {
-        assert!(raced.load(Ordering::SeqCst), "the exit was not raced");
-    }
     let seen = seen.lock().unwrap();
     assert!(
         contains(&seen, b"line-one") && contains(&seen, b"line-two"),
         "{:?}",
         String::from_utf8_lossy(&seen)
     );
+    raced.load(Ordering::SeqCst)
 }
