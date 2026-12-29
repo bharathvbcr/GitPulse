@@ -5679,6 +5679,15 @@ read never
     #[cfg(unix)]
     #[test]
     fn a_session_relays_lines_tracks_approvals_and_records_the_turn() {
+        // A turn asks the spend caps, which other tests set through the environment.
+        let serial = crate::test_support::env::env_serial();
+        let config = tempfile::tempdir().unwrap();
+        let _env = crate::test_support::env::bind_env(&serial)
+            .set(
+                crate::tool_config::TOOL_CONFIG_ENV,
+                config.path().join("tools.json"),
+            )
+            .invalidating(crate::tool_config::invalidate_cache);
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path();
         let git = |args: &[&str]| {
