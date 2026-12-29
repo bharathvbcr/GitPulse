@@ -452,20 +452,22 @@ fn degraded_warnings(degraded: &Value) -> Vec<String> {
 }
 
 /// How many of the texts Manvi couldn't place on a line are not among the
-/// findings shown. Each shown finding accounts for one text.
+/// findings shown. Each shown finding accounts for one text, and the longest
+/// summaries match first, so one inside another does not take its text.
 fn unlisted(unanchored: &Value, shown: &[ManviReviewFinding]) -> usize {
     let mut summaries: Vec<&str> = shown
         .iter()
         .map(|finding| finding.summary.trim_end_matches('…'))
         .filter(|summary| !summary.is_empty())
         .collect();
+    summaries.sort_by_key(|summary| std::cmp::Reverse(summary.len()));
     rows(unanchored)
         .map(|text| line(Some(text), 4_000))
         .filter(|text| !text.is_empty())
         .filter(
             |text| match summaries.iter().position(|summary| text.contains(summary)) {
                 Some(at) => {
-                    summaries.swap_remove(at);
+                    summaries.remove(at);
                     false
                 }
                 None => true,
@@ -693,6 +695,16 @@ mod tests {
             warnings(json!({"unanchored_findings": ["Bad call here", "Bad call there"]})).len(),
             1
         );
+        // A summary inside a longer one does not take the longer one's text.
+        let mut record = answer(&pull, "anthropic_api")["review_record"].take();
+        record["reviewers"] = json!(null);
+        record["findings"][1]["summary"] = json!("Race");
+        record["findings"][0]["summary"] = json!("Race in the cache");
+        let nested = json!({
+            "review_record": record,
+            "unanchored_findings": ["Race in the cache", "Race"],
+        });
+        assert_eq!(warnings(nested), Vec::<String>::new());
 
         let many: Vec<Value> = (0..50)
             .map(|n| json!({"code": format!("{n}{}", "x".repeat(5_000)), "detail": "y".repeat(5_000)}))
