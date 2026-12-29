@@ -215,17 +215,9 @@ fn caller_terminal_session(
     {
         return Some(tid.to_string());
     }
-    let apid = caller.anc_pid?;
     reconciled
         .iter()
-        .find(|p| {
-            p.liveness == "live"
-                && p.record.pid == Some(apid)
-                && match (p.record.proc_start_ns, caller.anc_start_ns) {
-                    (Some(a), Some(b)) => a == b,
-                    _ => true,
-                }
-        })
+        .find(|p| p.liveness == "live" && caller_is_peer_process(caller, p))
         .and_then(|p| p.record.terminal_session_id.clone())
         .filter(|t| split_groups::is_plain_id(t))
 }
@@ -250,16 +242,20 @@ fn caller_split(
     }
 }
 
-/// Whether the caller's own agent ancestor process is the process `peer` is registered under: the
-/// same pid and, where both sides recorded one, the same start stamp (a reused pid has another).
+/// Whether the caller's own agent ancestor process is the process `peer` is registered under, or
+/// the one its session was seen to run in instead (`--resume` gives a session another process):
+/// the same pid and, where both sides recorded one, the same start stamp (a reused pid has
+/// another).
 fn caller_is_peer_process(caller: &CallerIdentity, peer: &agent_bus::ReconciledPeer) -> bool {
-    caller.anc_pid.is_some_and(|apid| {
-        peer.record.pid == Some(apid)
-            && match (peer.record.proc_start_ns, caller.anc_start_ns) {
+    let is_caller = |(pid, start): (u32, Option<u64>)| {
+        caller.anc_pid == Some(pid)
+            && match (start, caller.anc_start_ns) {
                 (Some(a), Some(b)) => a == b,
                 _ => true,
             }
-    })
+    };
+    let recorded = peer.record.pid.map(|pid| (pid, peer.record.proc_start_ns));
+    recorded.is_some_and(is_caller) || peer.session_process.is_some_and(is_caller)
 }
 
 /// The provider session the caller provably holds, or `None`.
@@ -283,6 +279,50 @@ fn proven_caller_session(
                 && caller_is_peer_process(caller, p)
         })
         .and_then(|p| p.record.provider_session_id.clone())
+}
+
+/// Every session a Claude Code caller's process is registered under. Claude Code runs one session
+/// at a time and `/clear` starts another in the same process, so all of them are that one agent's.
+/// Empty for the other hosts: a process of theirs holds several sessions at once.
+fn own_claude_sessions(
+    caller: &CallerIdentity,
+    reconciled: &[agent_bus::ReconciledPeer],
+) -> Vec<String> {
+    if caller.anc_provider != Some("claude") {
+        return Vec::new();
+    }
+    reconciled
+        .iter()
+        .filter(|p| {
+            p.liveness == "live"
+                && p.record.provider == "claude"
+                && caller_is_peer_process(caller, p)
+        })
+        .filter_map(|p| p.record.provider_session_id.clone())
+        .collect()
+}
+
+/// The process other than the caller's that `observation` shows running session `sid`, in any
+/// repository. A mailbox goes by the session alone, so registering a session id that another
+/// process runs would open that session's mail, and this repository's peers do not name it when it
+/// runs elsewhere.
+fn session_runs_elsewhere(
+    caller: &CallerIdentity,
+    observation: &crate::insights::live_sessions::Observation,
+    sid: &str,
+) -> Option<u32> {
+    let mut running = observation
+        .iter()
+        .flat_map(|kind| &kind.live)
+        .filter(|sess| {
+            sess.session_id
+                .as_deref()
+                .is_some_and(|runs| runs.eq_ignore_ascii_case(sid))
+        })
+        .map(|sess| sess.pid)
+        .peekable();
+    let first = *running.peek()?;
+    (!running.any(|pid| caller.anc_pid == Some(pid))).then_some(first)
 }
 
 fn parse_capabilities_tags(
@@ -760,21 +800,13 @@ pub(crate) fn handle_agent_register(a: super::AgentRegisterArgs) -> Result<Value
             .cloned()
             .collect();
         if live_in_wt.len() > 1 {
-            if let Some(cpid) = caller.anc_pid {
-                let by_anc: Vec<_> = live_in_wt
-                    .iter()
-                    .filter(|p| {
-                        p.record.pid == Some(cpid)
-                            && match (p.record.proc_start_ns, caller.anc_start_ns) {
-                                (Some(a), Some(b)) => a == b,
-                                _ => true,
-                            }
-                    })
-                    .cloned()
-                    .collect();
-                if by_anc.len() == 1 {
-                    live_in_wt = by_anc;
-                }
+            let by_anc: Vec<_> = live_in_wt
+                .iter()
+                .filter(|p| caller_is_peer_process(&caller, p))
+                .cloned()
+                .collect();
+            if by_anc.len() == 1 {
+                live_in_wt = by_anc;
             }
         }
         if live_in_wt.len() > 1 {
@@ -790,12 +822,16 @@ pub(crate) fn handle_agent_register(a: super::AgentRegisterArgs) -> Result<Value
             peer_id = Some(found.record.peer_id);
             provider_session_id = found.record.provider_session_id;
             terminal_session_id = found.record.terminal_session_id;
-            pid = found.record.pid;
-            if found.record.proc_start_ns.is_some() {
+            if found.session_process.is_some() {
+                // The process it holds is not its session's any more: left out, so that the
+                // caller's own is recorded below when the session is the caller's.
+            } else if found.record.proc_start_ns.is_some() {
+                pid = found.record.pid;
                 // The record's own (pid, start, identity), exactly as it holds them.
                 proc_start_ns = found.record.proc_start_ns;
                 proc_identity = found.record.proc_identity.clone();
             } else {
+                pid = found.record.pid;
                 let stamp = pid.and_then(crate::workbench::process_birth::stamp);
                 proc_start_ns = stamp.as_ref().map(|stamp| stamp.start_ns);
                 proc_identity = stamp.map(|stamp| stamp.identity);
@@ -934,6 +970,24 @@ pub(crate) fn handle_agent_register(a: super::AgentRegisterArgs) -> Result<Value
         !matches!(rich.base.provider.as_str(), "codex" | "cursor" | "agy")
             || provider_session_id.as_ref().is_none_or(|sid| sid == held)
     });
+    // A Claude Code process has a new session after `/clear` or `/resume`, and says which. It may
+    // give any record of its own that session, but not one a record or a process of another has.
+    let own_sessions = if rich.base.provider == "claude" {
+        own_claude_sessions(&caller, &reconciled)
+    } else {
+        Vec::new()
+    };
+    if let Some(sid) = provider_session_id
+        .as_deref()
+        .filter(|sid| !own_sessions.is_empty() && !own_sessions.iter().any(|own| own == sid))
+    {
+        let observed = crate::insights::live_sessions::observe();
+        if let Some(pid) = session_runs_elsewhere(&caller, &observed, sid) {
+            return Err(format!(
+                "session_in_use: session '{sid}' runs in process {pid}, which is not the caller's; register with your own provider_session_id"
+            ));
+        }
+    }
 
     let has_bindings = provider_session_id.is_some()
         || terminal_session_id.is_some()
@@ -941,14 +995,17 @@ pub(crate) fn handle_agent_register(a: super::AgentRegisterArgs) -> Result<Value
         || pid.is_some()
         || auto_wake == Some(true);
     let mut peer = if let Some(sid) = proven_sid {
-        agent_bus::upsert_peer_with_meta_as(
-            &a.repo_path,
-            rich,
+        let writer = if own_sessions.is_empty() {
             PeerWriter::Session {
                 provider_session_id: sid,
-            },
-        )
-        .map_err(|e| e.into_command_error().into_message())?
+            }
+        } else {
+            PeerWriter::Process {
+                provider_session_ids: own_sessions,
+            }
+        };
+        agent_bus::upsert_peer_with_meta_as(&a.repo_path, rich, writer)
+            .map_err(|e| e.into_command_error().into_message())?
     } else if !has_bindings {
         agent_bus::upsert_peer_with_meta_as(&a.repo_path, rich, PeerWriter::Unproven)
             .map_err(|e| e.into_command_error().into_message())?
@@ -1521,14 +1578,18 @@ pub(crate) fn handle_agent_deregister(a: super::AgentDeregisterArgs) -> Result<V
     // Asked before the record goes: afterwards nothing says who held the role.
     let owns_claims = require_claims_owner(&a.repo_path, &a.peer_id).is_ok();
     let removed_peer_ids = if let Some(sid) = proven_caller_session(&caller, &reconciled) {
-        agent_bus::deregister_peer_as(
-            &a.repo_path,
-            &a.peer_id,
+        let own_sessions = own_claude_sessions(&caller, &reconciled);
+        let writer = if own_sessions.is_empty() {
             PeerWriter::Session {
                 provider_session_id: sid,
-            },
-        )
-        .map_err(|e| e.into_command_error().into_message())?
+            }
+        } else {
+            PeerWriter::Process {
+                provider_session_ids: own_sessions,
+            }
+        };
+        agent_bus::deregister_peer_as(&a.repo_path, &a.peer_id, writer)
+            .map_err(|e| e.into_command_error().into_message())?
     } else {
         require_caller_is(&a.repo_path, &a.peer_id)?;
         agent_bus::deregister_peer(&a.repo_path, &a.peer_id).map_err(CommandError::into_message)?
@@ -3319,7 +3380,10 @@ fn caller_may_acknowledge_reader(
     };
     let proven_sid = proven_caller_session(caller, reconciled);
     if let (Some(caller_sid), Some(reader_sid)) = (proven_sid.as_deref(), reader_session_id) {
-        if !caller_sid.eq_ignore_ascii_case(reader_sid) {
+        let own = own_claude_sessions(caller, reconciled);
+        if !caller_sid.eq_ignore_ascii_case(reader_sid)
+            && !own.iter().any(|sid| sid.eq_ignore_ascii_case(reader_sid))
+        {
             return refuse(format!(
                 "caller session '{caller_sid}' is not session '{reader_sid}'"
             ));
@@ -4831,6 +4895,7 @@ mod unit_tests {
             record,
             liveness: liveness.into(),
             liveness_reason: None,
+            session_process: None,
         }
     }
 
@@ -5890,6 +5955,267 @@ mod unit_tests {
         register(json!({ "provider": "claude", "peer_id": "claude:helper" })).unwrap();
         assert_eq!(stored("claude:helper").pid, None);
         TEST_ANCESTOR_KIND.with(|cell| cell.set("claude"));
+    }
+
+    /// `/clear` starts another session in the same process, and with no hook to say so the
+    /// agent says it itself, under the name it had or a new one.
+    #[test]
+    fn an_agent_can_register_the_session_a_clear_gave_it() {
+        let repo = crate::test_support::git_repo();
+        crate::test_support::trust_repo(repo.path());
+        let repo_str = repo.path().to_string_lossy().into_owned();
+        let sid = |n: u8| format!("55555555-5555-4555-8555-5555555559{n:02}");
+        let call = |tool: &str, args: Value| {
+            let mut args = args;
+            args["repo_path"] = json!(repo_str);
+            super::super::handle_tool_call(tool, &args)
+        };
+        let register = |peer: &str, n: u8| {
+            call(
+                "waylode_agent_register",
+                json!({ "provider": "claude", "peer_id": peer, "provider_session_id": sid(n),
+                    "claimed_files": ["src/a.rs"] }),
+            )
+        };
+        let process = StandInProcess::spawn();
+        let ancestor = TestAncestor::bind(process.pid());
+        register("claude:one", 1).expect("a first registration");
+        register("claude:one", 2).expect("the same name after /clear");
+        register("claude:two", 3).expect("another name after /clear");
+        register("claude:two", 3).expect("and again");
+        for (peer, n) in [("claude:one", 2), ("claude:two", 3)] {
+            let stored = agent_bus::list_stored_peers(&repo_str).unwrap();
+            let record = stored.iter().find(|p| p.peer_id == peer).unwrap();
+            assert_eq!(record.provider_session_id, Some(sid(n)), "{peer}");
+            assert_eq!(record.pid, Some(process.pid()), "{peer}");
+            require_caller_is(&repo_str, peer).expect(peer);
+        }
+        // Each name is the agent's in full, whichever session its process is found under first.
+        for (peer, n) in [("claude:one", 2), ("claude:two", 3)] {
+            call(
+                "waylode_agent_register",
+                json!({ "provider": "claude", "peer_id": peer, "role": "builder" }),
+            )
+            .unwrap_or_else(|e| panic!("{peer} by its name alone: {e}"));
+            let read = call(
+                "waylode_agent_inbox",
+                json!({ "for_peer": peer, "provider_session_id": sid(n), "ack": true }),
+            )
+            .unwrap_or_else(|e| panic!("{peer} reads its inbox: {e}"));
+            assert!(read["ack_error"].is_null(), "{peer}: {read}");
+        }
+
+        drop(ancestor);
+        let stranger = StandInProcess::spawn();
+        let ancestor = TestAncestor::bind(stranger.pid());
+        for (peer, n) in [("claude:one", 4), ("claude:two", 3), ("claude:other", 2)] {
+            let err = register(peer, n).expect_err("it is running");
+            assert!(err.contains("peer_takeover_refused"), "{peer}: {err}");
+        }
+        drop(ancestor);
+
+        let _ancestor = TestAncestor::bind(process.pid());
+        for peer in ["claude:two", "claude:one"] {
+            let gone = call("waylode_agent_deregister", json!({ "peer_id": peer }))
+                .unwrap_or_else(|e| panic!("{peer} signs off: {e}"));
+            assert_eq!(gone["removed_peer_ids"], json!([peer]), "{gone}");
+        }
+    }
+
+    /// Saying that one has a new session is not a way to another agent's: neither its session
+    /// nor its name, running or not.
+    #[test]
+    fn a_new_session_opens_no_other_agents_record() {
+        let repo = crate::test_support::git_repo();
+        crate::test_support::trust_repo(repo.path());
+        let repo_str = repo.path().to_string_lossy().into_owned();
+        let sid = |n: u8| format!("55555555-5555-4555-8555-5555555557{n:02}");
+        let (me, running, ended) = (
+            StandInProcess::spawn(),
+            StandInProcess::spawn(),
+            StandInProcess::spawn(),
+        );
+        for (peer, n, process) in [
+            ("claude:me", 1, &me),
+            ("claude:running", 2, &running),
+            ("claude:ended", 3, &ended),
+        ] {
+            register_test_peer(
+                &repo_str,
+                peer,
+                Some(&sid(n)),
+                process.pid(),
+                crate::workbench::process_birth::started_unix_nanos(process.pid()),
+            );
+        }
+        drop(ended);
+        let stored = || agent_bus::list_stored_peers(&repo_str).unwrap();
+        let before = stored();
+        let _ancestor = TestAncestor::bind(me.pid());
+        for (peer, n) in [
+            ("claude:me", 2),
+            ("claude:me", 3),
+            ("claude:new", 2),
+            ("claude:new", 3),
+            ("claude:running", 9),
+            ("claude:ended", 9),
+        ] {
+            super::super::handle_tool_call(
+                "waylode_agent_register",
+                &json!({ "repo_path": repo_str, "provider": "claude", "peer_id": peer,
+                    "provider_session_id": sid(n) }),
+            )
+            .expect_err(&format!("{peer} with session {n} is another agent's"));
+            assert_eq!(stored(), before, "{peer} {n}");
+        }
+        super::super::handle_tool_call(
+            "waylode_agent_deregister",
+            &json!({ "repo_path": repo_str, "peer_id": "claude:ended" }),
+        )
+        .expect_err("another agent's record");
+        assert_eq!(stored(), before);
+    }
+
+    fn scanned_claude(cwd: &str, sid: &str, pid: u32) -> crate::insights::LiveSession {
+        crate::insights::LiveSession {
+            kind: "claude".into(),
+            pid,
+            entrypoint: "cli".into(),
+            status: "busy".into(),
+            cwd: cwd.into(),
+            tree: None,
+            run_id: None,
+            parent_pid: None,
+            session_id: Some(sid.into()),
+            proc_start: None,
+            registry_cwd: None,
+            start_us: crate::workbench::process_birth::started_unix_nanos(pid).map(|ns| ns / 1_000),
+            is_caller: false,
+            ide_hosted: false,
+            terminal_session_id: None,
+        }
+    }
+
+    fn claude_scan(
+        live: Vec<crate::insights::LiveSession>,
+    ) -> crate::insights::live_sessions::Observation {
+        vec![crate::insights::live_sessions::KindObservation {
+            kind: "claude".into(),
+            ok: true,
+            live,
+            ..Default::default()
+        }]
+    }
+
+    fn claude_caller(pid: u32) -> CallerIdentity {
+        CallerIdentity {
+            anc_pid: Some(pid),
+            anc_start_ns: crate::workbench::process_birth::started_unix_nanos(pid),
+            anc_provider: Some("claude"),
+            ..anonymous_caller()
+        }
+    }
+
+    /// A session that runs in another repository has no record here, only a process.
+    #[test]
+    fn a_session_another_process_runs_is_not_the_callers_new_one() {
+        let (mine, theirs) = (
+            "55555555-5555-4555-8555-555555555951",
+            "55555555-5555-4555-8555-555555555952",
+        );
+        let seen = claude_scan(vec![
+            scanned_claude("/elsewhere", theirs, 41),
+            scanned_claude("/here", mine, 42),
+        ]);
+        let me = claude_caller(42);
+        assert_eq!(session_runs_elsewhere(&me, &seen, theirs), Some(41));
+        assert_eq!(session_runs_elsewhere(&me, &seen, mine), None);
+        assert_eq!(
+            session_runs_elsewhere(&me, &seen, "55555555-5555-4555-8555-555555555953"),
+            None,
+            "nobody is seen to run it"
+        );
+    }
+
+    /// `--resume` runs the same session in another process. Claude Code's registry says which,
+    /// so the session is live, and the process its record holds is gone.
+    #[test]
+    fn a_resumed_session_is_proven_by_the_process_it_runs_in_now() {
+        let repo = crate::test_support::git_repo();
+        crate::test_support::trust_repo(repo.path());
+        let repo_str = repo.path().to_string_lossy().into_owned();
+        let sid = "55555555-5555-4555-8555-555555555961";
+        let next_sid = "55555555-5555-4555-8555-555555555962";
+        let first = StandInProcess::spawn();
+        {
+            let _ancestor = TestAncestor::bind(first.pid());
+            super::super::handle_tool_call(
+                "waylode_agent_register",
+                &json!({ "repo_path": repo_str, "provider": "claude",
+                    "peer_id": "claude:one", "provider_session_id": sid }),
+            )
+            .unwrap();
+        }
+        let (resumed, stranger) = (StandInProcess::spawn(), StandInProcess::spawn());
+        let listed = |live: Vec<crate::insights::LiveSession>| {
+            agent_bus::list_reconciled_peers_from_observation(
+                &repo_str,
+                &[],
+                &claude_scan(live),
+                &crate::workbench::process_birth::running_since,
+                &|_, _| false,
+            )
+            .unwrap()
+        };
+        let update = PeerUpsert {
+            peer_id: Some("claude:one".into()),
+            provider: "claude".into(),
+            provider_session_id: Some(sid.into()),
+            worktree_path: repo_str.clone(),
+            ..Default::default()
+        };
+        let refused = |pid: u32, peers: &[ReconciledPeer], why: &str| {
+            let other = claude_caller(pid);
+            refuse_spoofed_sender(&other, peers, "claude:one").expect_err(why);
+            refuse_peer_takeover(&other, peers, &update, true).expect_err(why);
+            assert!(own_claude_sessions(&other, peers).is_empty(), "{why}");
+        };
+        let accepted = |pid: u32, peers: &[ReconciledPeer]| {
+            let me = claude_caller(pid);
+            refuse_spoofed_sender(&me, peers, "claude:one").expect("its own name");
+            assert_eq!(proven_caller_session(&me, peers).as_deref(), Some(sid));
+            // Not another's record, so registering again records the process it has now.
+            assert_eq!(refuse_peer_takeover(&me, peers, &update, true), Ok(false));
+            assert!(speaks_for_its_process(&me, peers, &update));
+        };
+        let here =
+            |sid: &str, process: &StandInProcess| scanned_claude(&repo_str, sid, process.pid());
+
+        // While the first process runs the session, a second one with it is not the peer,
+        // whether or not the scan sees the first.
+        let both = listed(vec![here(sid, &first), here(sid, &resumed)]);
+        refused(resumed.pid(), &both, "the first process still runs it");
+        refused(
+            resumed.pid(),
+            &listed(vec![here(sid, &resumed)]),
+            "the first process is running, unseen",
+        );
+        // Once the first is seen in another session, it does not run this one.
+        let cleared = listed(vec![here(next_sid, &first), here(sid, &resumed)]);
+        accepted(resumed.pid(), &cleared);
+        refused(stranger.pid(), &cleared, "a running session");
+
+        let first_pid = first.pid();
+        drop(first);
+        let peers = listed(vec![here(sid, &resumed)]);
+        let peer = peers
+            .iter()
+            .find(|p| p.record.peer_id == "claude:one")
+            .unwrap();
+        assert_eq!(peer.liveness, "live", "{peer:?}");
+        assert_eq!(peer.record.pid, Some(first_pid), "the record is as stored");
+        accepted(resumed.pid(), &peers);
+        refused(stranger.pid(), &peers, "a running session");
     }
 
     /// Knowing a peer's ids is not being it: a caller that cannot show it is the peer may say

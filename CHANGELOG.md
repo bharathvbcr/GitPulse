@@ -74,6 +74,10 @@ released version needs a heading of the form `## [x.y.z] - YYYY-MM-DD` (or
   default install had no install stamp. It now names the release, and says that its
   match to the repository's pin is unverified. An argument `scripts/cloud/setup.sh`
   does not know no longer stops the session from starting.
+- **A Claude Code agent keeps its identity after `/clear` and `--resume`.** Where no
+  Waylode hook updated its record, a cleared or resumed session was refused as an
+  impostor of itself: it could not register, read its inbox or send. It can now, and
+  another agent's session or record is still refused.
 - **Closing idle terminals no longer interrupts an agent.** A tab opened straight into an
   agent looked idle in the middle of a turn, so `waylode_terminal_close` (for a session
   the caller did not spawn) and `waylode_session_teardown` closed it without

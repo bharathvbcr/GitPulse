@@ -608,6 +608,7 @@ fn a_renamed_peer_still_answers_to_its_earlier_id_and_nobody_else_may_have_it() 
         record: renamed.clone(),
         liveness: "live".into(),
         liveness_reason: None,
+        session_process: None,
     }];
     assert_eq!(
         resolve_target_from_list(&peers, "claude:early")

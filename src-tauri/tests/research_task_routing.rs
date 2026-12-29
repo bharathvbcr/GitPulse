@@ -193,6 +193,7 @@ fn adaptive_fanout_recommendations_are_deterministic_and_bounded() {
                     record,
                     liveness: "live".to_string(),
                     liveness_reason: None,
+                    session_process: None,
                 }
             })
             .collect();

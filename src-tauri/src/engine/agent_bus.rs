@@ -355,6 +355,12 @@ pub struct ReconciledPeer {
     pub liveness: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub liveness_reason: Option<String>,
+    /// The process (pid and start) Claude Code's own registry says the record's session runs in
+    /// now, when the one the record holds no longer runs it: `--resume` gives a session another
+    /// process, and only a hook would have updated the record. Beside the record, which stays as
+    /// stored.
+    #[serde(skip)]
+    pub session_process: Option<(u32, Option<u64>)>,
 }
 
 /// What an upsert does with a name that may not be used: one another peer answers to, a selector
@@ -6294,6 +6300,10 @@ pub enum PeerWriter {
     Person,
     /// The agent session that holds `provider_session_id`: may write only its own record.
     Session { provider_session_id: String },
+    /// An agent process that runs one session after another and is recorded under each of
+    /// `provider_session_ids`: may write those records, and give one the session it runs now when
+    /// no record holds that session.
+    Process { provider_session_ids: Vec<String> },
     /// A caller whose identity is not proven: may create a record or update one that no session
     /// owns, and may never set `auto_wake`.
     Unproven,
@@ -6397,10 +6407,10 @@ fn peer_write_refusal(
     binds: PeerBinding,
     auto_wake: Option<bool>,
 ) -> Option<PeerWriteError> {
-    let foreign = |me: Option<&str>| {
+    let foreign = |mine: &[String]| {
         matched.iter().find_map(|p| {
-            let owner = p.provider_session_id.as_deref()?;
-            (Some(owner) != me).then(|| PeerWriteError::OwnedByAnotherSession {
+            let owner = p.provider_session_id.as_ref()?;
+            (!mine.contains(owner)).then(|| PeerWriteError::OwnedByAnotherSession {
                 peer_id: p.peer_id.clone(),
             })
         })
@@ -6414,9 +6424,12 @@ fn peer_write_refusal(
             if update_session_id.is_some_and(|s| s != me) {
                 return Some(PeerWriteError::SessionMismatch);
             }
-            foreign(Some(&me))
+            foreign(&[me])
         }
-        PeerWriter::Unproven => foreign(None)
+        PeerWriter::Process {
+            provider_session_ids,
+        } => foreign(provider_session_ids),
+        PeerWriter::Unproven => foreign(&[])
             .or_else(|| binds.any().then_some(PeerWriteError::UnprovenBinding))
             .or_else(|| (auto_wake == Some(true)).then_some(PeerWriteError::UnprovenAutoWake)),
     }
@@ -6523,6 +6536,22 @@ fn deregister_peer_checked(
                         p.provider_session_id
                             .as_deref()
                             .is_some_and(|owner| owner != me)
+                    }) {
+                        return Ok(Err(PeerWriteError::OwnedByAnotherSession {
+                            peer_id: foreign.peer_id.clone(),
+                        }));
+                    }
+                }
+                PeerWriter::Process {
+                    provider_session_ids: mine,
+                } => {
+                    if uuid_suffix_if_canonical(&clean).is_some_and(|u| !mine.contains(&u)) {
+                        return Ok(Err(PeerWriteError::SessionMismatch));
+                    }
+                    if let Some(foreign) = matched.iter().find(|p| {
+                        p.provider_session_id
+                            .as_ref()
+                            .is_some_and(|owner| !mine.contains(owner))
                     }) {
                         return Ok(Err(PeerWriteError::OwnedByAnotherSession {
                             peer_id: foreign.peer_id.clone(),
@@ -6706,6 +6735,52 @@ fn scanned_start_ns(pid: u32, start_us: u64, birth_ns: impl Fn(u32) -> Option<u6
     birth_ns(pid)
         .filter(|ns| ns / 1_000 == start_us)
         .unwrap_or_else(|| start_us.saturating_mul(1_000))
+}
+
+/// [`scanned_start_ns`] of a scanned session, when the scan saw its start.
+fn session_start_ns(sess: &crate::insights::LiveSession) -> Option<u64> {
+    sess.start_us.map(|us| {
+        scanned_start_ns(
+            sess.pid,
+            us,
+            crate::workbench::process_birth::started_unix_nanos,
+        )
+    })
+}
+
+/// Whether the process `peer` records may still be the one that runs session `sid`. `seen` is the
+/// session the scan found in that pid. Anything not known to be otherwise counts as yes, so a
+/// second process with the same session id is not taken for the peer while the first is there.
+fn recorded_process_may_run(
+    peer: &PeerRecord,
+    sid: &str,
+    seen: Option<&crate::insights::LiveSession>,
+    alive_probe: &dyn Fn(u32, u128) -> crate::workbench::process_birth::Liveness,
+) -> bool {
+    let Some(pid) = peer.pid else { return false };
+    if let Some(seen) = seen {
+        let same_start = match (peer.proc_start_ns, seen.start_us) {
+            (Some(stored_ns), Some(live_us)) => stored_ns / 1_000 == live_us,
+            _ => true,
+        };
+        if same_start {
+            return seen
+                .session_id
+                .as_deref()
+                .is_none_or(|runs| runs.eq_ignore_ascii_case(sid));
+        }
+    }
+    peer.proc_start_ns.is_some_and(|start_ns| {
+        !matches!(
+            crate::workbench::process_birth::recorded_liveness(
+                pid,
+                start_ns,
+                peer.proc_identity.as_deref(),
+                alive_probe,
+            ),
+            crate::workbench::process_birth::Liveness::Gone
+        )
+    })
 }
 
 /// The parent of `pid` and the parent's start time in microseconds, from the process table.
@@ -7026,6 +7101,25 @@ pub(crate) fn list_reconciled_peers_with_tree(
             }
         }
 
+        // Only Claude Code names a session's process itself; the other kinds are matched by guess.
+        // A record can hold the shell above its agent, which is that same session.
+        let session_process = sid_lower
+            .as_deref()
+            .filter(|_| peer.provider == "claude")
+            .and_then(|sid| live_by_sid.get(sid).map(|(sess, _)| (sid, *sess)))
+            .filter(|(sid, sess)| {
+                let seen = peer.pid.and_then(|pid| live_by_pid.get(&pid));
+                sess.kind == "claude"
+                    && (related_cover.get(&idx) == Some(&sess.pid)
+                        || !recorded_process_may_run(
+                            &peer,
+                            sid,
+                            seen.map(|(sess, _)| *sess),
+                            alive_probe,
+                        ))
+            })
+            .map(|(_, sess)| (sess.pid, session_start_ns(sess)));
+
         let mut probed_gone = false;
         if !is_alive {
             if let (Some(pid), Some(start_ns)) = (peer.pid, peer.proc_start_ns) {
@@ -7135,6 +7229,7 @@ pub(crate) fn list_reconciled_peers_with_tree(
             record: peer,
             liveness,
             liveness_reason,
+            session_process,
         });
     }
 
@@ -7199,13 +7294,7 @@ pub(crate) fn list_reconciled_peers_with_tree(
                 },
                 auto_wake: false,
                 pid: Some(sess.pid),
-                proc_start_ns: sess.start_us.map(|us| {
-                    scanned_start_ns(
-                        sess.pid,
-                        us,
-                        crate::workbench::process_birth::started_unix_nanos,
-                    )
-                }),
+                proc_start_ns: session_start_ns(sess),
                 proc_identity: None,
                 transcript_path: None,
                 updated_at_ms: now_epoch_ms(),
@@ -7224,6 +7313,7 @@ pub(crate) fn list_reconciled_peers_with_tree(
                 record,
                 liveness: "live".into(),
                 liveness_reason: None,
+                session_process: None,
             });
         }
     }
@@ -13548,6 +13638,7 @@ mod tests {
                 },
                 liveness: "live".into(),
                 liveness_reason: None,
+                session_process: None,
             },
             ReconciledPeer {
                 record: PeerRecord {
@@ -13582,6 +13673,7 @@ mod tests {
                 },
                 liveness: "live".into(),
                 liveness_reason: None,
+                session_process: None,
             },
         ];
 
