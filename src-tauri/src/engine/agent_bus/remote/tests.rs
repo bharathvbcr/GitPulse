@@ -1200,6 +1200,7 @@ fn one_hosts_messages_push_out_no_other_hosts() {
         from_peer: String::new(),
         kind: "note".into(),
         to_peer: None,
+        in_reply_to: None,
         created_at_ms: now - 1000 + n as u64,
         changed_at_ms: now,
         read_at_ms: None,
@@ -1535,4 +1536,139 @@ fn an_export_lists_first_who_the_other_host_is_writing_with() {
         .expect("peers")
         .iter()
         .any(|p| p["peer_id"] == json!(desk.agent)));
+}
+
+#[test]
+fn a_repeated_msg_id_answers_for_its_own_addressee_only() {
+    let (desk, laptop) = acquainted();
+    laptop.register("carol");
+    desk.import(&laptop.packet("desk"));
+    let sent = desk.send("bob@laptop", "note", "for bob", None);
+    let row = desk.row(&sent).expect("a row");
+    let queue = |name: &str| {
+        let target = resolve_remote_target(desk.repo(), name)
+            .expect("resolves")
+            .expect("a remote address");
+        queue_for_export(desk.repo(), &target, &row, None)
+    };
+    assert_eq!(queue("bob@laptop").expect("a repeat").msg_id, sent);
+    let refused = queue("carol@laptop").expect_err("it went to bob");
+    assert!(refused.message().starts_with("msg_id_used"));
+    assert_eq!(outbox_states(desk.repo()).expect("outbox").len(), 1);
+}
+
+#[test]
+fn a_repeat_of_a_message_no_longer_offered_says_so() {
+    let (desk, _laptop) = acquainted();
+    let sent = desk.send("bob@laptop", "note", "a month ago", None);
+    desk.packet("laptop");
+    let target = resolve_remote_target(desk.repo(), "bob@laptop")
+        .expect("resolves")
+        .expect("a remote address");
+    let row = desk.row(&sent).expect("a row");
+    let repeat = || queue_for_export(desk.repo(), &target, &row, None).expect("a repeat");
+    assert_eq!(repeat().delivery_outcome, "exported");
+
+    let mut outbox = desk.state(OUTBOX_FILE);
+    outbox["entries"][0]["message"]["created_at_ms"] = json!(now_epoch_ms() - MESSAGE_LIFETIME_MS);
+    desk.put(OUTBOX_FILE, &outbox);
+    assert_eq!(repeat().delivery_outcome, "export_unanswered");
+
+    // The oldest answered entry of a full outbox is the next to go, and not before its repeat.
+    outbox["entries"][0]["stage"] = json!("read");
+    let oldest = outbox["entries"][0].clone();
+    let entries = outbox["entries"].as_array_mut().expect("entries");
+    for n in 0..MAX_OUTBOX_ENTRIES {
+        let mut later = oldest.clone();
+        later["queued_at_ms"] = json!(now_epoch_ms());
+        later["message"]["msg_id"] = json!(format!("later-{n}"));
+        entries.push(later);
+    }
+    desk.put(OUTBOX_FILE, &outbox);
+    assert_eq!(repeat().delivery_outcome, "read_by_remote");
+}
+
+/// An import held up between its row and the mailbox, while another took the same message in, the
+/// addressee read it and the mailbox forgot it.
+#[test]
+fn an_import_that_was_held_up_does_not_deposit_what_was_read_meanwhile() {
+    let (desk, laptop) = acquainted();
+    desk.send("bob@laptop", "note", "once", None);
+    let mut report = laptop.import(&desk.packet("laptop"));
+    let local = report.messages[0].local_id.clone().expect("id");
+    let unread = laptop.row(&local).expect("a row");
+    assert!(unread.read_by.is_empty());
+    let peer = crate::engine::agent_bus::list_reconciled_peers(laptop.repo())
+        .expect("peers")
+        .into_iter()
+        .find(|p| p.record.peer_id == laptop.agent)
+        .expect("the addressee")
+        .record;
+    let held_up = [(0, Box::new(peer), unread)];
+    let forget = || {
+        Mailbox::at_default()
+            .expect("mailbox")
+            .withdraw_pending(&laptop.session, &local)
+            .expect("taken out")
+    };
+    let mut resume = || {
+        report.messages[0].outcome = "bus_only".into();
+        finish_import(&laptop.lanes(), laptop.dir.path(), &held_up, &mut report).expect("ends");
+        (
+            report.messages[0].outcome.clone(),
+            laptop.envelope_status(&local),
+        )
+    };
+    let posted_again = || {
+        let mut ledger = laptop.state(LEDGER_FILE);
+        ledger["entries"][0]["stage"] = json!("posted");
+        laptop.put(LEDGER_FILE, &ledger);
+    };
+    assert!(forget());
+
+    // The other import stopped before it said "done", and nobody has read the message: this one
+    // still delivers it.
+    posted_again();
+    assert_eq!(resume(), ("mailbox".to_string(), Delivery::Pending));
+    assert_eq!(laptop.state(LEDGER_FILE)["entries"][0]["stage"], "done");
+    assert!(forget());
+    // It is done, so whether it was read is no longer this import's question.
+    assert_eq!(resume(), ("duplicate".to_string(), Delivery::Absent));
+
+    ack_messages(laptop.repo(), &laptop.agent, std::slice::from_ref(&local)).expect("read");
+    posted_again();
+    assert_eq!(resume().1, Delivery::Absent);
+    assert_eq!(laptop.state(LEDGER_FILE)["entries"][0]["stage"], "done");
+}
+
+#[test]
+fn a_message_whose_row_is_gone_still_says_what_it_answers() {
+    let (desk, laptop) = acquainted();
+    let asked = desk.send("bob@laptop", "ask", "which port?", None);
+    let there = laptop.import(&desk.packet("laptop")).messages[0]
+        .local_id
+        .clone()
+        .expect("id");
+    let from = laptop.row(&there).expect("a row").from_agent;
+    laptop.send(&from, "reply", "8080", Some(&there));
+    let here = desk.import(&laptop.packet("desk")).messages[0]
+        .local_id
+        .clone()
+        .expect("id");
+    let sender = desk.row(&here).expect("a row").from_agent;
+
+    let mut bus = desk.state(MESSAGES_FILE);
+    bus["messages"] = json!([]);
+    desk.put(MESSAGES_FILE, &bus);
+    let origin = || imported_origin(desk.repo(), &here, &sender).expect("the ledger knows it");
+    assert_eq!(origin().in_reply_to.as_deref(), Some(asked.as_str()));
+
+    // An entry an earlier build wrote does not have it, and is still read.
+    let mut ledger = desk.state(LEDGER_FILE);
+    ledger["entries"][0]
+        .as_object_mut()
+        .expect("an entry")
+        .remove("in_reply_to");
+    desk.put(LEDGER_FILE, &ledger);
+    assert_eq!(origin().in_reply_to, None);
 }

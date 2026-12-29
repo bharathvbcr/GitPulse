@@ -468,6 +468,9 @@ struct LedgerEntry {
     kind: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     to_peer: Option<String>,
+    /// The local id of the message it answers. Not in an entry an earlier build wrote.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    in_reply_to: Option<String>,
     /// When its host says it was sent, by that host's clock.
     created_at_ms: u64,
     changed_at_ms: u64,
@@ -676,7 +679,8 @@ impl Default for OutboxState {
 }
 
 impl OutboxState {
-    fn trim(&mut self, now: u64) {
+    /// Settles what nobody answered in time, and forgets nothing.
+    fn expire(&mut self, now: u64) {
         for entry in &mut self.entries {
             if entry.stage.waiting()
                 && now.saturating_sub(entry.message.created_at_ms) >= MESSAGE_LIFETIME_MS
@@ -685,6 +689,10 @@ impl OutboxState {
                 entry.message.forget_text();
             }
         }
+    }
+
+    fn trim(&mut self, now: u64) {
+        self.expire(now);
         let excess = self.entries.len().saturating_sub(MAX_OUTBOX_ENTRIES);
         if excess > 0 {
             let mut settled: Vec<(u64, usize)> = self
@@ -1448,8 +1456,9 @@ impl From<&OutboxEntry> for OutboxView {
 
 /// Queues `message`, a row already on this bus, for the host of `target`. The copy is kept apart
 /// from the bus, whose rows go when it is full, until the other host says it has the message.
-/// Queueing one message twice is one entry, and answers what became of it. `Err` is that it was
-/// not queued.
+/// Queueing one message twice is one entry, and answers what became of it: an id that went to
+/// another agent of that host is refused, not answered with that agent's receipt. `Err` is that it
+/// was not queued.
 pub fn queue_for_export(
     repo_path: &str,
     target: &RemoteTarget,
@@ -1472,14 +1481,23 @@ pub fn queue_for_export(
     with_bus_lock(&lanes_dir, true, || {
         let own = host_in_lock(&lanes_dir)?;
         let mut state: OutboxState = read_state(&lanes_dir, OUTBOX_FILE)?;
+        let now = now_epoch_ms();
+        // Before the lookup, or a repeat would promise a packet to a message no longer offered.
+        // `trim` waits: it can drop the very entry the repeat is of.
+        state.expire(now);
         if let Some(held) = state
             .entries
             .iter()
             .find(|e| e.host_id == target.host_id && e.message.msg_id == msg_id)
         {
+            if held.to_peer != target.peer_id {
+                return Err(refusal(
+                    "msg_id_used",
+                    "this msg_id already carried a message to another agent of that host; send this one with a new msg_id",
+                ));
+            }
             return Ok(held.into());
         }
-        let now = now_epoch_ms();
         state.trim(now);
         if state.entries.iter().filter(|e| e.stage.waiting()).count() >= MAX_OUTBOX_WAITING {
             return Err(refusal(
@@ -2389,6 +2407,7 @@ pub fn import_packet(repo_path: &str, bytes: &[u8]) -> Result<ImportReport, Comm
                 from_peer: String::new(),
                 kind: String::new(),
                 to_peer: None,
+                in_reply_to: None,
                 created_at_ms: created,
                 changed_at_ms: now,
                 read_at_ms: before.and_then(|e| e.read_at_ms),
@@ -2412,12 +2431,10 @@ pub fn import_packet(repo_path: &str, bytes: &[u8]) -> Result<ImportReport, Comm
                 Ok(ready) => {
                     room = room.saturating_sub(1);
                     entry.from_peer.clone_from(&ready.prepared.from);
-                    entry.kind = ready
-                        .prepared
-                        .remote
-                        .as_ref()
-                        .map(|o| o.kind.clone())
-                        .unwrap_or_default();
+                    if let Some(origin) = &ready.prepared.remote {
+                        entry.kind.clone_from(&origin.kind);
+                        entry.in_reply_to.clone_from(&origin.in_reply_to);
+                    }
                     entry.to_peer = Some(ready.to.id().to_string());
                     row.to_peer.clone_from(&entry.to_peer);
                     row.local_id = Some(entry.local_id.clone());
@@ -2469,16 +2486,42 @@ pub fn import_packet(repo_path: &str, bytes: &[u8]) -> Result<ImportReport, Comm
     })?;
 
     let root = find_git_root(&repo).unwrap_or(repo);
-    for (at, peer, row) in &to_deposit {
-        if row.read_by.is_empty() {
-            match deposit(peer, row, &root) {
-                Ok(()) => report.messages[*at].outcome = "mailbox".into(),
-                Err(why) => report.messages[*at].reason = Some(why),
+    finish_import(&lanes_dir, &root, &to_deposit, &mut report)?;
+    Ok(report)
+}
+
+/// The last step of an import: leaves each posted message in its addressee's mailbox and records
+/// that it is done.
+///
+/// Another import can have finished one of them since its row was made, and its addressee can have
+/// read it: the mailbox forgets a message that was read long before the ledger does. So the ledger
+/// is asked again here, and the bus stays locked until it says "done", which leaves no moment in
+/// which two imports deposit one message. No reader holds a mailbox while it waits for the bus.
+fn finish_import(
+    lanes_dir: &Path,
+    root: &Path,
+    to_deposit: &[(usize, Box<PeerRecord>, AgentBusMessage)],
+    report: &mut ImportReport,
+) -> Result<(), CommandError> {
+    with_bus_lock(lanes_dir, true, || {
+        let mut ledger: LedgerState = read_state(lanes_dir, LEDGER_FILE)?;
+        for (at, peer, row) in to_deposit {
+            let Some(entry) = ledger
+                .entries
+                .iter()
+                .find(|e| Some(&e.local_id) == row.msg_id.as_ref())
+            else {
+                continue;
+            };
+            if entry.stage != LedgerStage::Posted {
+                report.messages[*at].outcome = "duplicate".into();
+            } else if entry.read_at_ms.is_none() && row.read_by.is_empty() {
+                match deposit(peer, row, root) {
+                    Ok(()) => report.messages[*at].outcome = "mailbox".into(),
+                    Err(why) => report.messages[*at].reason = Some(why),
+                }
             }
         }
-    }
-    with_bus_lock(&lanes_dir, true, || {
-        let mut ledger: LedgerState = read_state(&lanes_dir, LEDGER_FILE)?;
         let mut changed = false;
         for m in &report.messages {
             if let Some(entry) = ledger.entries.iter_mut().find(|e| {
@@ -2489,11 +2532,10 @@ pub fn import_packet(repo_path: &str, bytes: &[u8]) -> Result<ImportReport, Comm
             }
         }
         if changed {
-            write_state(&lanes_dir, LEDGER_FILE, &ledger)?;
+            write_state(lanes_dir, LEDGER_FILE, &ledger)?;
         }
         Ok(())
-    })?;
-    Ok(report)
+    })
 }
 
 fn pending_ttl_ms() -> u64 {
@@ -2739,8 +2781,7 @@ pub(super) fn note_read_in_lock(
 /// an id its sender chose, which may spell a local message's, so it is neither looked up nor
 /// acknowledged on this bus.
 ///
-/// Read from the ledger, so it also answers for a message whose row is gone; what the message
-/// answered is on the row only.
+/// Read from the ledger, so it also answers for a message whose row is gone.
 pub fn imported_origin(repo_path: &str, msg_id: &str, from_peer: &str) -> Option<RemoteOrigin> {
     if !msg_id.starts_with(LOCAL_ID_PREFIX) || !is_remote_peer_id(from_peer) {
         return None;
@@ -2767,7 +2808,7 @@ pub fn imported_origin(repo_path: &str, msg_id: &str, from_peer: &str) -> Option
                     e.kind.clone()
                 },
                 sent_at_ms: e.created_at_ms.min(now_epoch_ms()),
-                in_reply_to: None,
+                in_reply_to: e.in_reply_to.clone(),
             }))
     })
     .ok()
