@@ -56,15 +56,17 @@
     createdPullRequest,
     fillStackTables,
     planStackPrChain,
-    returnToStartBranch,
+    describeStackForcePush,
+    stackSyncRefusal,
     stackReadNote,
     upsertStackNavigationBody,
     type StackPrPlan,
+    type StackPrPlanItem,
   } from "../stack/submitStack";
   import { changePage, compareRef, explainRefusal } from "../github/manviRefusal";
   import { invalidateGitHubContext, readGitHubContext } from "../ipc/githubContext";
   import type { GitHubContext, GitHubWriteTarget, PrAction, PullRequestDetail } from "../github/types";
-  import { elsewhereNotice, readWriteTarget, repositoryRef } from "../github/prActions";
+  import { checkPullRequestCreate, elsewhereNotice, readWriteTarget, repositoryRef } from "../github/prActions";
   import { localBranchPullRequests } from "../github/branchPullRequests";
   import { currentPullRequests } from "../github/currentPullRequests";
   import PullRequestChip from "./github/PullRequestChip.svelte";
@@ -165,6 +167,8 @@
   let stackPrTitles = $state<Record<string, string>>({});
   let stackPrDraft = $state(false);
   let pushBeforeCreate = $state(true);
+  /** Off until the person turns it on for the plan on screen. */
+  let allowForcePush = $state(false);
 
   const hasSubmittableStack = $derived(
     stackNodes.some((node) => node.parent_branch_name !== null),
@@ -203,6 +207,7 @@
       stackPrPlan = plan;
       stackPrTarget = target;
       stackPrCreated = new Map();
+      allowForcePush = false;
       const titles: Record<string, string> = {};
       for (const item of plan.items) {
         titles[item.branch] = item.suggestedTitle;
@@ -227,6 +232,18 @@
     }
   }
 
+  /** The pull request a "create" item of the plan opens. */
+  function createActionFor(plan: StackPrPlan, item: StackPrPlanItem, created: typeof stackPrCreated): Extract<PrAction, { kind: "create" }> {
+    return {
+      kind: "create",
+      title: (stackPrTitles[item.branch] ?? item.suggestedTitle).trim() || item.branch,
+      body: upsertStackNavigationBody("", buildStackNavigationTable(plan, item.branch, created)),
+      base: item.baseBranch,
+      head: item.branch,
+      draft: stackPrDraft,
+    };
+  }
+
   async function executeSubmitStack() {
     const repoPath = $repoStore.currentPath;
     const plan = stackPrPlan;
@@ -240,6 +257,12 @@
       submitError = "Waylode couldn't confirm which GitHub repository this stack goes to, so nothing was pushed or changed. Close this and open stack sync again.";
       return;
     }
+    const push = pushBeforeCreate;
+    const refusal = stackSyncRefusal(plan, { push, force: allowForcePush });
+    if (refusal) {
+      submitError = refusal;
+      return;
+    }
     submitSyncing = true;
     submitError = null;
     submitNotice = null;
@@ -247,36 +270,33 @@
     let pushedCount = 0;
     let retargetedCount = 0;
     const created = stackPrCreated;
-    const startBranch = $repoStore.currentBranch;
-    let switched = false;
 
     try {
+      const forcePush = push ? describeStackForcePush(plan) : null;
+      if (forcePush && !(await askConfirm(forcePush))) return;
+      // Every pull request is checked before the first push, so a refusal
+      // leaves none of the stack published.
+      const pushedHere = new Set(plan.items.filter((item) => push && item.needsPush).map((item) => item.branch));
       for (const item of plan.items) {
-        if (pushBeforeCreate && item.needsPush) {
+        if (item.action !== "create" || created.has(item.branch)) continue;
+        submitProgress = `Checking ${item.branch} → ${item.baseBranch}…`;
+        await checkPullRequestCreate(repoPath, repository, createActionFor(plan, item, created), pushedHere.has(item.baseBranch));
+      }
+      for (const item of plan.items) {
+        if (push && item.needsPush) {
           submitProgress = `Pushing ${item.branch}…`;
           // Through the store, which files the policy verdict and the action
-          // with the harness and offers a push past a secret-scan refusal.
-          const pushed = await repoStore.push(undefined, item.branch, false, target);
+          // with the harness and offers a push past a secret-scan refusal. A
+          // force push names the remote it rewrites, as the person agreed to.
+          const pushed = item.rewrites
+            ? await repoStore.push(item.rewrites.remote, item.branch, true, target)
+            : await repoStore.push(undefined, item.branch, false, target);
           if (!pushed.ok) throw pushed.cause ?? new Error(pushed.error ?? `Failed to push ${item.branch}.`);
           pushedCount += 1;
         }
         if (item.action === "create" && !created.has(item.branch)) {
           submitProgress = `Creating PR for ${item.branch} → ${item.baseBranch}…`;
-          if ($repoStore.currentBranch !== item.branch) {
-            switched = true;
-            const outcome = await repoStore.checkoutBranch(item.branch);
-            if (!outcome.ok) {
-              throw new Error(`Failed to check out ${item.branch} before opening PR.`);
-            }
-          }
-          const navTable = buildStackNavigationTable(plan, item.branch);
-          const action: PrAction = {
-            kind: "create",
-            title: (stackPrTitles[item.branch] ?? item.suggestedTitle).trim() || item.branch,
-            body: upsertStackNavigationBody("", navTable),
-            base: item.baseBranch,
-            draft: stackPrDraft,
-          };
+          const action = createActionFor(plan, item, created);
           const output = await sendPrAction(repoPath, repository, action, `pr create ${item.branch} -> ${item.baseBranch}`, compareRef(item.branch, stackPrRemotes));
           const pr = createdPullRequest(output);
           if (pr) created.set(item.branch, pr);
@@ -319,15 +339,6 @@
       invalidateGitHubContext(repoPath);
       submitError = reportPanelError("stack", err);
     } finally {
-      // Also after a failure part-way: the sync checked out branches of its own.
-      if (switched) {
-        const stranded = await returnToStartBranch(startBranch, {
-          isShown: () => repoStore.targetIsActive(target ?? null),
-          current: () => $repoStore.currentBranch,
-          checkout: (branch) => repoStore.checkoutBranch(branch),
-        });
-        if (stranded) submitError = [submitError, stranded].filter(Boolean).join(" ");
-      }
       submitSyncing = false;
       submitProgress = null;
     }
@@ -845,7 +856,7 @@
                 </span>
                 <div class="flex items-center gap-1.5">
                   {#if item.needsPush}
-                    <span class="gp-chip font-mono" data-tone="warn">push</span>
+                    <span class="gp-chip font-mono" data-tone={item.rewrites ? "danger" : "warn"}>{item.rewrites ? "force push" : "push"}</span>
                   {/if}
                   {#if item.existingPr}
                     <PullRequestChip pr={item.existingPr} repoPath={$currentRepoPath ?? ""} />
@@ -881,6 +892,14 @@
             onchange={(next) => (pushBeforeCreate = next)}
             label="Push unpushed branches first"
           />
+          {#if stackPrPlan.items.some((item) => item.rewrites)}
+            <Checkbox
+              checked={allowForcePush}
+              disabled={!pushBeforeCreate}
+              onchange={(next) => (allowForcePush = next)}
+              label="Force push rewritten branches (replaces their history on the remote)"
+            />
+          {/if}
           <Checkbox
             checked={stackPrDraft}
             onchange={(next) => (stackPrDraft = next)}

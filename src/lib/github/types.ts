@@ -215,6 +215,13 @@ export interface PullRequestInfo {
   changed_files?: number;
   /** Logins of the accounts it is assigned to; absent from a build older than the field. */
   assignees?: string[];
+  /** Label names attached to the pull request. */
+  labels?: string[];
+  /** Counts of individual checks derived from `statusCheckRollup`. */
+  checks_passed?: number;
+  checks_failed?: number;
+  checks_pending?: number;
+  checks_total?: number;
 }
 
 /** Mirrors `PullRequestCheckRun` in src-tauri/src/github/mod.rs. */
@@ -794,7 +801,46 @@ export interface PrReviewComment {
 }
 
 /** Mirrors `PrState` in src-tauri/src/github/mod.rs. */
-export type PrState = "open" | "closed" | "merged";
+export type PrState = "open" | "closed" | "merged" | "all";
+
+/** Mirrors `PrTemplateInfo` in src-tauri/src/github/mod.rs (`cmd_github_pr_templates`). */
+export interface PrTemplateInfo {
+  name: string;
+  path: string;
+  content: string;
+}
+
+/** Mirrors `PrDraftSuggestion` in src-tauri/src/github/mod.rs. */
+export interface PrDraftSuggestion {
+  title: string;
+  body: string;
+  commit_count: number;
+  provider: string;
+  fallback: boolean;
+  warnings: string[];
+}
+
+/** Mirrors `CrossRepoInboxScope` in src-tauri/src/github/mod.rs. */
+export type CrossRepoInboxScope = "authored" | "review_requested" | "involves";
+
+/** Mirrors `CrossRepoPrItem` in src-tauri/src/github/mod.rs. */
+export interface CrossRepoPrItem {
+  repo_slug: string;
+  number: number;
+  title: string;
+  state: string;
+  is_draft: boolean;
+  author: string;
+  updated_at: string;
+  url: string;
+}
+
+/** Mirrors `CrossRepoPrInbox` in src-tauri/src/github/mod.rs (`cmd_github_cross_repo_inbox`). */
+export interface CrossRepoPrInbox {
+  scope: CrossRepoInboxScope;
+  items: CrossRepoPrItem[];
+  truncated: boolean;
+}
 
 /** Mirrors `IssueTextInfo` in src-tauri/src/github/mod.rs (`cmd_github_issue_texts`). */
 export interface IssueTextInfo {
@@ -861,6 +907,10 @@ export type PrAction =
       draft: boolean;
       override_preflight?: boolean;
       override_reason?: string;
+      head?: string;
+      reviewers?: string[];
+      labels?: string[];
+      assignees?: string[];
     }
   | {
       kind: "review";

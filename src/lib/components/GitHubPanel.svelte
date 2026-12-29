@@ -48,6 +48,8 @@
   import Search from "@lucide/svelte/icons/search";
   import X from "@lucide/svelte/icons/x";
   import ChevronDown from "@lucide/svelte/icons/chevron-down";
+  import Layers from "@lucide/svelte/icons/layers";
+  import { buildPrStackIndex, groupPullRequestsByStack } from "../github/prStackChain";
   import { openExternal as openExternalUrl } from "../desktop/openExternal";
   import PullRequestDetail from "./github/PullRequestDetail.svelte";
   import PullRequestCreate from "./github/PullRequestCreate.svelte";
@@ -65,6 +67,9 @@
   import { createAsyncGuard, type AsyncGuard } from "../async/guard";
   import { harnessStore, verdictLabel, type Guarded } from "../stores/harnessStore";
   import type {
+    CrossRepoInboxScope,
+    CrossRepoPrInbox,
+    CrossRepoPrItem,
     WorkflowInfo,
     WorkflowRunInfo,
     CiLocalReport,
@@ -78,7 +83,12 @@
   import { mergeContext } from "../github/contextMerge";
   import { createMergeOrderLoader, NO_MERGE_ORDER, type MergeOrderState } from "../github/mergeOrderLoader";
   import { authorName, ciFact, reviewFact, stateFact } from "../github/prPresentation";
-  import { pullRequestFocusRequest, takePullRequestFocus, type PullRequestTab } from "../github/pullRequestFocus";
+  import {
+    pullRequestFocusRequest,
+    requestPullRequestFocus,
+    takePullRequestFocus,
+    type PullRequestTab,
+  } from "../github/pullRequestFocus";
   import {
     closePinnedPullRequest,
     NOTHING_OPEN,
@@ -112,6 +122,7 @@
     repositoryRef,
     withVerdict,
   } from "../github/prActions";
+  import { checkoutsByRepository } from "../github/localCheckout";
   import {
     filterIssues,
     filterPullRequests,
@@ -121,6 +132,8 @@
     parseDirectPrNumber,
     PR_FACET_LABELS,
     PR_FACETS,
+    PR_ME_PRESETS,
+    prQueryNeedsGitHub,
     PR_SORT_LABELS,
     PR_SORT_ORDERS,
     PR_STATE_HEADINGS,
@@ -425,7 +438,9 @@
 
   const prCounts = $derived(prFacetCounts(activePrs));
   // GitHub matched its own rows (descriptions and qualifiers too), so they are not matched again here.
-  const filteredPrs = $derived(prSearch ? listedPrs : filterPullRequests(activePrs, prFacet, prQuery));
+  const filteredPrs = $derived(
+    prSearch ? listedPrs : filterPullRequests(activePrs, prFacet, prQuery, ctx?.viewer_login),
+  );
   const visiblePrs = $derived(
     prSort === "risk"
       ? sortPullRequestsByRisk(
@@ -434,13 +449,197 @@
         )
       : filteredPrs,
   );
+
+  // --- PR list keyboard navigation & @me presets --------------------------
+  let prFilterInput = $state<HTMLInputElement | null>(null);
+  let focusedPrNumber = $state<number | null>(null);
+
+  function hasPrPreset(token: string): boolean {
+    const lower = token.toLowerCase();
+    return prQuery
+      .trim()
+      .split(/\s+/)
+      .some((part) => part.toLowerCase() === lower);
+  }
+
+  function togglePrPreset(token: string) {
+    const lower = token.toLowerCase();
+    const parts = prQuery.trim().split(/\s+/).filter(Boolean);
+    const exists = parts.some((part) => part.toLowerCase() === lower);
+    prQuery = exists
+      ? parts.filter((part) => part.toLowerCase() !== lower).join(" ")
+      : [...parts, token].join(" ");
+    if (prQueryNeedsGitHub(prQuery)) void searchPrs();
+  }
+
+  function formatChecksChip(
+    pr: PullRequestInfo,
+    fallback: { readonly label: string; readonly tone: string },
+  ): { label: string; tone: string } {
+    const total = pr.checks_total ?? 0;
+    if (total <= 0) return { label: fallback.label, tone: fallback.tone };
+    const passed = pr.checks_passed ?? 0;
+    const failed = pr.checks_failed ?? 0;
+    const pending = pr.checks_pending ?? 0;
+    const tone =
+      failed > 0 ? "danger" : pending > 0 ? "warn" : passed === total ? "ok" : fallback.tone;
+    const label =
+      failed > 0 ? `${passed}/${total} checks (${failed} failed)` : `${passed}/${total} checks`;
+    return { label, tone };
+  }
+
+  function focusPrRowElement(number: number) {
+    const row = panelRoot?.querySelector<HTMLElement>(`[data-pr-row="${number}"]`);
+    row?.scrollIntoView({ block: "nearest" });
+    row?.focus({ preventScroll: true });
+  }
+
+  function handlePrListKeydown(e: KeyboardEvent) {
+    if (!panelActive || prViewMode !== "repo") return;
+    if (e.ctrlKey || e.metaKey || e.altKey) return;
+    const target = e.target as HTMLElement | null;
+    // A dialog, the command palette or a terminal beside this panel keeps its own keys.
+    if (e.defaultPrevented || (target && target !== document.body && !panelRoot?.contains(target))) return;
+    const tag = target?.tagName ?? "";
+    const isEditable =
+      tag === "INPUT" ||
+      tag === "TEXTAREA" ||
+      tag === "SELECT" ||
+      Boolean(target?.isContentEditable);
+
+    if (e.key === "Escape") {
+      if (isEditable) {
+        target?.blur();
+        e.preventDefault();
+      } else if (creatingPr) {
+        creatingPr = false;
+        e.preventDefault();
+      } else if (placement.row !== null) {
+        placement = { ...placement, row: null };
+        e.preventDefault();
+      } else if (prFilterOn) {
+        clearPrFilter();
+        e.preventDefault();
+      }
+      return;
+    }
+
+    if (isEditable) return;
+
+    if (e.key === "/") {
+      e.preventDefault();
+      prFilterInput?.focus();
+      prFilterInput?.select();
+      return;
+    }
+
+    if (e.key === "j" || e.key === "k") {
+      if (visiblePrs.length === 0) return;
+      e.preventDefault();
+      const idx = focusedPrNumber === null
+        ? -1
+        : visiblePrs.findIndex((pr) => pr.number === focusedPrNumber);
+      const nextIdx =
+        e.key === "j"
+          ? idx < 0
+            ? 0
+            : Math.min(idx + 1, visiblePrs.length - 1)
+          : idx < 0
+            ? visiblePrs.length - 1
+            : Math.max(idx - 1, 0);
+      const nextNum = visiblePrs[nextIdx]?.number ?? null;
+      if (nextNum !== null) {
+        focusedPrNumber = nextNum;
+        focusPrRowElement(nextNum);
+      }
+      return;
+    }
+
+    if (e.key === "Enter" && focusedPrNumber !== null) {
+      if (visiblePrs.some((pr) => pr.number === focusedPrNumber)) {
+        e.preventDefault();
+        togglePr(focusedPrNumber);
+      }
+    }
+  }
+
+  // --- Lazy cross-repo PR inbox -------------------------------------------
+  const INBOX_SCOPES: readonly { id: CrossRepoInboxScope; label: string }[] = [
+    { id: "authored", label: "Authored by me" },
+    { id: "review_requested", label: "Review requested" },
+    { id: "involves", label: "Involving me" },
+  ];
+  let prViewMode = $state<"repo" | "inbox">("repo");
+  let inboxScope = $state<CrossRepoInboxScope>("authored");
+  let inboxData = $state<CrossRepoPrInbox | null>(null);
+  let inboxLoading = $state(false);
+  let inboxError = $state<string | null>(null);
+  /** The open repositories an inbox row can be opened in, by GitHub repository. */
+  let inboxCheckouts = $state.raw<ReadonlyMap<string, string>>(new Map());
+  let inboxInflight: AsyncGuard | null = null;
+
+  async function loadCrossRepoInbox(scope: CrossRepoInboxScope = inboxScope) {
+    inboxInflight?.cancel();
+    const guard = createAsyncGuard();
+    inboxInflight = guard;
+    inboxLoading = true;
+    inboxError = null;
+    try {
+      const result = await invoke<CrossRepoPrInbox>("cmd_github_cross_repo_inbox", {
+        scope,
+        limit: 30,
+      });
+      if (!guard.isLive()) return;
+      inboxData = result;
+      const open = get(repoStore.openTabs).map((tab) => tab.path);
+      const here = $currentRepoPath;
+      const checkouts = await checkoutsByRepository(here ? [here, ...open.filter((path) => path !== here)] : open);
+      if (guard.isLive()) inboxCheckouts = checkouts;
+    } catch (err) {
+      if (!guard.isLive()) return;
+      inboxError = failure("load", "the cross-repo pull request inbox", err);
+    } finally {
+      if (guard.isLive()) inboxLoading = false;
+    }
+  }
+
+  function openCrossRepoInbox() {
+    prViewMode = "inbox";
+    if (!inboxData || inboxData.scope !== inboxScope) {
+      void loadCrossRepoInbox(inboxScope);
+    }
+  }
+
+  function selectInboxScope(scope: CrossRepoInboxScope) {
+    inboxScope = scope;
+    void loadCrossRepoInbox(scope);
+  }
+
+  async function openInboxPrLocally(item: CrossRepoPrItem, localPath: string) {
+    if (localPath === $currentRepoPath) {
+      prViewMode = "repo";
+      void revealPr(item.number);
+      return;
+    }
+    requestPullRequestFocus(localPath, item.number);
+    await repoStore.openRepo(localPath);
+  }
+  let groupByStack = $state(false);
+  const prStackIndex = $derived(prState === "open" ? buildPrStackIndex(ctx?.pull_requests ?? []) : null);
+  const displayPrRows = $derived(
+    groupByStack && prState === "open" && !prSearch
+      ? groupPullRequestsByStack(visiblePrs)
+      : visiblePrs.map((pr) => ({ pr, depth: 0, parentNumber: null, stackPosition: 1, stackSize: 1 })),
+  );
   const directLookupNumber = $derived(parseDirectPrNumber(prQuery));
   const directLookupAvailable = $derived(
     directLookupNumber !== null && !activePrs.some((p) => p.number === directLookupNumber),
   );
   /** A search reaches only GitHub; other forges are filtered over what is loaded. */
+  const searchesGitHub = $derived(discoveredForge === null || discoveredForge.kind === "git_hub");
+  const prPresets = $derived(PR_ME_PRESETS.filter((preset) => searchesGitHub || !prQueryNeedsGitHub(preset.query)));
   const prSearchOffered = $derived(
-    prQuery.trim() !== "" && prSearch === null && (discoveredForge === null || discoveredForge.kind === "git_hub"),
+    prQuery.trim() !== "" && prSearch === null && searchesGitHub,
   );
   const visibleIssues = $derived(filterIssues(ctx?.issues ?? [], issueQuery));
 
@@ -1529,8 +1728,12 @@
     onCheckedOut={(message) => void checkedOutInPlace(message)}
     onWorktreeOpened={(message) => openedInWorktree(message)}
     onBusyChange={busyReporter(number)}
+    stackContext={prStackIndex?.byNumber.get(number) ?? null}
+    onSelectPr={(target) => void revealPr(target)}
   />
 {/snippet}
+
+<svelte:window onkeydown={handlePrListKeydown} />
 
 <div class="flex-1 flex flex-col bg-background h-full text-xs font-sans" bind:this={panelRoot}>
   <PageHeader title="Remote">
@@ -1824,23 +2027,174 @@
     <div class="grid grid-cols-1 @4xl:grid-cols-3 gap-5 items-start">
       <div class="@4xl:col-span-2 space-y-5 min-w-0">
         <section>
-          <div class="flex items-center justify-between gap-3 mb-2">
-            <h3 class="gp-label">{PR_STATE_HEADINGS[prState]}</h3>
+          <div class="flex flex-wrap items-center justify-between gap-2 mb-2">
             <div class="flex items-center gap-2">
-              {#if prFilterOn && !prSearch}
+              <h3 class="gp-label">{prViewMode === "inbox" ? "Cross-repository PR inbox" : PR_STATE_HEADINGS[prState]}</h3>
+              <div class="gp-segmented" class:gp-liquid-tabs={macos} role="tablist" aria-label="Pull request view" data-testid="pr-view-switcher">
+                <button
+                  type="button"
+                  role="tab"
+                  aria-selected={prViewMode === "repo"}
+                  data-active={prViewMode === "repo" ? "true" : "false"}
+                  class="gp-seg-btn"
+                  data-testid="pr-view-repo"
+                  onclick={() => (prViewMode = "repo")}
+                >
+                  {#if macos && prViewMode === "repo"}
+                    <span
+                      class="gp-liquid-selection gp-gpu"
+                      aria-hidden="true"
+                      in:receiveSelection={{ key: "pr-view" }}
+                      out:sendSelection={{ key: "pr-view" }}
+                    ></span>
+                  {/if}
+                  <span>Repository</span>
+                </button>
+                <button
+                  type="button"
+                  role="tab"
+                  aria-selected={prViewMode === "inbox"}
+                  data-active={prViewMode === "inbox" ? "true" : "false"}
+                  class="gp-seg-btn"
+                  data-testid="pr-view-inbox"
+                  onclick={openCrossRepoInbox}
+                >
+                  {#if macos && prViewMode === "inbox"}
+                    <span
+                      class="gp-liquid-selection gp-gpu"
+                      aria-hidden="true"
+                      in:receiveSelection={{ key: "pr-view" }}
+                      out:sendSelection={{ key: "pr-view" }}
+                    ></span>
+                  {/if}
+                  <span>Cross-repository inbox</span>
+                </button>
+              </div>
+            </div>
+            <div class="flex items-center gap-2">
+              {#if prViewMode === "repo" && prFilterOn && !prSearch}
                 <span class="text-meta text-textMuted font-mono">
                   {visiblePrs.length} of {activePrs.length}
                 </span>
               {/if}
-              <button
-                type="button"
-                class="gp-btn flex items-center gap-1"
-                data-size="sm"
-                aria-expanded={creatingPr}
-                onclick={() => (creatingPr = !creatingPr)}
-              ><Plus size={12} /> New pull request</button>
+              {#if prViewMode === "repo"}
+                <button
+                  type="button"
+                  class="gp-btn flex items-center gap-1"
+                  data-size="sm"
+                  aria-expanded={creatingPr}
+                  onclick={() => (creatingPr = !creatingPr)}
+                ><Plus size={12} /> New pull request</button>
+              {:else}
+                <button
+                  type="button"
+                  class="gp-btn flex items-center gap-1"
+                  data-size="sm"
+                  disabled={inboxLoading}
+                  onclick={() => void loadCrossRepoInbox(inboxScope)}
+                >
+                  {#if inboxLoading}
+                    <LoaderCircle size={12} class="animate-spin" /> Loading…
+                  {:else}
+                    Refresh inbox
+                  {/if}
+                </button>
+              {/if}
             </div>
           </div>
+          {#if prViewMode === "inbox"}
+            <div class="mb-2 flex flex-wrap items-center gap-2" data-testid="cross-repo-inbox">
+              <div class="gp-segmented" class:gp-liquid-tabs={macos} role="tablist" aria-label="Cross-repository inbox scope">
+                {#each INBOX_SCOPES as scopeOption (scopeOption.id)}
+                  <button
+                    type="button"
+                    role="tab"
+                    aria-selected={inboxScope === scopeOption.id}
+                    data-active={inboxScope === scopeOption.id ? "true" : "false"}
+                    class="gp-seg-btn"
+                    data-testid={`inbox-scope-${scopeOption.id}`}
+                    onclick={() => selectInboxScope(scopeOption.id)}
+                  >
+                    {#if macos && inboxScope === scopeOption.id}
+                      <span
+                        class="gp-liquid-selection gp-gpu"
+                        aria-hidden="true"
+                        in:receiveSelection={{ key: "inbox-scope" }}
+                        out:sendSelection={{ key: "inbox-scope" }}
+                      ></span>
+                    {/if}
+                    <span>{scopeOption.label}</span>
+                  </button>
+                {/each}
+              </div>
+              {#if inboxData}
+                <span class="text-meta text-textMuted font-mono">
+                  {inboxData.items.length} PR{inboxData.items.length === 1 ? "" : "s"}{inboxData.truncated ? "+" : ""}
+                </span>
+              {/if}
+            </div>
+
+            {#if inboxError}
+              <div class="gp-notice mb-2" data-tone="danger" role="alert">{inboxError}</div>
+            {/if}
+
+            {#if inboxLoading && !inboxData}
+              <div class="space-y-2" aria-busy="true">
+                <Skeleton class="h-16 w-full" />
+                <Skeleton class="h-16 w-full" />
+              </div>
+            {:else if !inboxData || inboxData.items.length === 0}
+              <EmptyState icon={GitPullRequest} title="No pull requests in this cross-repository view" compact />
+            {:else}
+              <div class="space-y-2">
+                {#each inboxData.items as item (`${item.repo_slug}#${item.number}`)}
+                  {@const itemState = stateFact(item.state, item.is_draft)}
+                  {@const localPath = inboxCheckouts.get(item.repo_slug.toLowerCase()) ?? null}
+                  <div
+                    class="gp-card p-3.5 flex items-start justify-between gap-3 transition-colors hover:border-accent/35"
+                    data-testid="inbox-pr-row"
+                  >
+                    <div class="min-w-0">
+                      <div class="flex items-center gap-2 text-textPrimary font-medium flex-wrap">
+                        <span class="gp-chip font-mono" data-tone="neutral">{item.repo_slug}</span>
+                        <span class="truncate">#{item.number} {item.title}</span>
+                        <span class="gp-chip" data-tone={itemState.tone}>{itemState.label}</span>
+                      </div>
+                      <div class="mt-1 text-meta text-textMuted font-mono">
+                        {#if item.author}<span>by {authorName(item.author)}</span>{/if}
+                        {#if relativeAge(item.updated_at, clockTick)}
+                          <span class="ml-2">updated {relativeAge(item.updated_at, clockTick)}</span>
+                        {/if}
+                      </div>
+                    </div>
+                    <div class="flex items-center gap-1 shrink-0">
+                      {#if localPath}
+                        <button
+                          type="button"
+                          class="gp-btn"
+                          data-size="sm"
+                          data-testid="inbox-open-local"
+                          onclick={() => void openInboxPrLocally(item, localPath)}
+                          title={`Open ${item.repo_slug} #${item.number} in Waylode`}
+                        >
+                          Open in repository
+                        </button>
+                      {/if}
+                      <button
+                        type="button"
+                        class="gp-icon-btn"
+                        onclick={() => openExternal(item.url)}
+                        title="Open on GitHub"
+                        aria-label={`Open ${item.repo_slug} #${item.number} on GitHub`}
+                      >
+                        <ExternalLink size={14} />
+                      </button>
+                    </div>
+                  </div>
+                {/each}
+              </div>
+            {/if}
+          {:else}
           {#if creatingPr && $currentRepoPath}
             <PullRequestCreate
               repoPath={$currentRepoPath}
@@ -1902,19 +2256,38 @@
             </div>
           {/if}
 
-          <!-- The state picker and the filter box stay when nothing is listed: a
+          <!-- The state tabs and the filter box stay when nothing is listed: a
                number typed here opens a pull request no page has loaded. -->
           <div class="mb-2 flex flex-wrap items-center gap-2">
-            <select
+            <div
+              class="gp-segmented"
+              class:gp-liquid-tabs={macos}
+              role="tablist"
               aria-label="Pull request state"
-              class="gp-select"
-              value={prState}
-              onchange={(e) => void selectPrState((e.currentTarget as HTMLSelectElement).value as PrState)}
+              data-testid="pr-state-tabs"
             >
               {#each PR_STATES as candidateState (candidateState)}
-                <option value={candidateState}>{PR_STATE_LABELS[candidateState]}</option>
+                <button
+                  type="button"
+                  role="tab"
+                  aria-selected={prState === candidateState}
+                  data-active={prState === candidateState ? "true" : "false"}
+                  data-testid={`pr-state-${candidateState}`}
+                  class="gp-seg-btn"
+                  onclick={() => void selectPrState(candidateState)}
+                >
+                  {#if macos && prState === candidateState}
+                    <span
+                      class="gp-liquid-selection gp-gpu"
+                      aria-hidden="true"
+                      in:receiveSelection={{ key: "pr-state" }}
+                      out:sendSelection={{ key: "pr-state" }}
+                    ></span>
+                  {/if}
+                  <span>{PR_STATE_LABELS[candidateState]}</span>
+                </button>
               {/each}
-            </select>
+            </div>
             <!-- The queue's own counts, as the way into it. "4 awaiting
                  review" used to be a number the reader then had to go find.
                  They describe a queue, so only the open listing has them. -->
@@ -1966,13 +2339,29 @@
                   </button>
                 {/each}
               </div>
+              <button
+                type="button"
+                class="gp-btn flex items-center gap-1"
+                data-size="sm"
+                aria-pressed={groupByStack}
+                data-active={groupByStack ? "true" : "false"}
+                data-testid="pr-group-stack-toggle"
+                title={ctx?.prs_truncated
+                  ? "Group stacked pull requests by base/head branch (unloaded PRs remain flat)"
+                  : "Group stacked pull requests by base/head branch"}
+                onclick={() => (groupByStack = !groupByStack)}
+              >
+                <Layers size={12} />
+                <span>Group by stack</span>
+              </button>
             {/if}
             <label class="relative flex-1 min-w-44">
               <Search size={12} class="absolute left-2.5 top-1/2 -translate-y-1/2 text-textMuted pointer-events-none" />
               <input
+                bind:this={prFilterInput}
                 class="gp-field w-full pl-7!"
                 type="search"
-                placeholder="Filter by #number, title or branch"
+                placeholder="Filter by #number, title, branch, author:, label:, or @me"
                 aria-label="Filter pull requests"
                 bind:value={prQuery}
                 onkeydown={(e) => {
@@ -2017,6 +2406,30 @@
                 Clear
               </button>
             {/if}
+          </div>
+
+          <div
+            class="mb-2 flex flex-wrap items-center gap-1.5"
+            data-testid="pr-me-presets"
+            role="group"
+            aria-label="Quick pull request presets"
+          >
+            {#each prPresets as preset (preset.id)}
+              {@const activePreset = hasPrPreset(preset.query)}
+              <button
+                type="button"
+                class="gp-chip cursor-pointer"
+                data-tone={activePreset ? "accent" : "neutral"}
+                aria-pressed={activePreset}
+                data-testid={`pr-preset-${preset.id}`}
+                onclick={() => togglePrPreset(preset.query)}
+              >
+                {preset.label}
+              </button>
+            {/each}
+            <span class="ml-auto text-micro text-textMuted font-mono hidden @xl:inline">
+              j/k move · Enter open · / filter · Esc close
+            </span>
           </div>
 
           {#if prSearchError && prQuery.trim() !== ""}
@@ -2071,19 +2484,26 @@
               />
             {:else}
               <div class="space-y-2">
-                {#each visiblePrs as pr (pr.number)}
+                {#each displayPrRows as row (row.pr.number)}
+                  {@const pr = row.pr}
                   {@const orderEntry = orderByPr.get(pr.number) ?? null}
                   {@const rowTriage = cachedTriageFor($currentRepoPath, pr)}
                   {@const rowRisk = rowTriage?.deterministic_risk ?? "unknown"}
                   {@const rowReview = reviewFact(pr)}
                   {@const rowCi = ciFact(pr.ci_status)}
+                  {@const checksBadge = formatChecksChip(pr, rowCi)}
                   {@const rowOpen = placement.row?.number === pr.number && placement.pin?.number !== pr.number}
+                  {@const rowFocused = focusedPrNumber === pr.number}
                   <div
-                    class="gp-card scroll-mt-2 p-3.5 transition-colors hover:border-accent/35 focus-visible:outline-2 focus-visible:outline-accent"
+                    class="gp-card scroll-mt-2 p-3.5 transition-colors hover:border-accent/35 focus-visible:outline-2 focus-visible:outline-accent {rowFocused ? 'border-accent/65' : ''}"
+                    style:margin-left={row.depth > 0 ? `${Math.min(row.depth, 4) * 1.25}rem` : undefined}
                     data-pr-row={pr.number}
+                    data-focused={rowFocused ? "true" : undefined}
+                    data-stack-depth={row.depth}
                     role="group"
                     aria-label="Pull request #{pr.number}"
                     tabindex="-1"
+                    onfocusin={() => (focusedPrNumber = pr.number)}
                   >
                   <div class="flex items-start justify-between gap-3">
                     <div class="min-w-0">
@@ -2097,15 +2517,30 @@
                           data-tip-pr-repo={$currentRepoPath}
                           onclick={() => togglePr(pr.number)}
                         >#{pr.number} {pr.title}</button>
+                        {#if groupByStack && row.stackSize > 1}
+                          <span
+                            class="gp-chip font-mono"
+                            data-tone="accent"
+                            data-testid="pr-row-stack-pos"
+                            title={row.parentNumber !== null ? `Stacked on #${row.parentNumber}` : "Stack root pull request"}
+                          >
+                            stack {row.stackPosition}/{row.stackSize}{#if row.parentNumber !== null} · ↳ #{row.parentNumber}{/if}
+                          </span>
+                        {/if}
                         {#if pr.is_draft}
                           <span class="gp-chip" data-tone={stateFact(pr.state, true).tone}>{stateFact(pr.state, true).label}</span>
                         {/if}
                         {#if isForkPr(pr)}
                           <span class="gp-chip" data-tone="warn" title={FORK_CHIP_TITLE}>fork</span>
                         {/if}
-                        <span class="gp-chip" data-tone={rowCi.tone} data-testid="pr-row-checks">{rowCi.label}</span>
+                        <span class="gp-chip" data-tone={checksBadge.tone} data-testid="pr-row-checks">{checksBadge.label}</span>
                         {#if rowReview}
                           <span class="gp-chip" data-tone={rowReview.tone} data-testid="pr-row-review">{rowReview.label}</span>
+                        {/if}
+                        {#if pr.labels && pr.labels.length > 0}
+                          {#each pr.labels.slice(0, 4) as label (label)}
+                            <span class="gp-chip" data-tone="neutral" data-testid="pr-row-label">{label}</span>
+                          {/each}
                         {/if}
                         {#if prState === "open"}
                           <span
@@ -2165,11 +2600,11 @@
                       <div class="mt-1 text-meta text-textMuted font-mono">
                         <span class="[overflow-wrap:anywhere]">{prHeadLabel(pr)} → {pr.base_ref}</span>
                         {#if pr.author}<span class="ml-2">by {authorName(pr.author)}</span>{/if}
-                        {#if pr.changed_files}
+                        {#if pr.changed_files !== undefined && pr.changed_files > 0}
                           <span class="ml-2 tabular-nums" data-testid="pr-row-size">
                             <span class="text-ok">+{pr.additions ?? 0}</span>
                             <span class="text-danger">−{pr.deletions ?? 0}</span>
-                            in {pr.changed_files} file{pr.changed_files === 1 ? "" : "s"}
+                            ({pr.changed_files} file{pr.changed_files === 1 ? "" : "s"})
                           </span>
                         {/if}
                         <span class="ml-2" title="{prState === "open" ? "Open for" : "Opened"} {formatAge(openHours(pr, velocityNow))}{prState === "open" ? "" : " ago"}">
@@ -2269,6 +2704,7 @@
                 {prsPageError}
               </div>
             {/if}
+          {/if}
           {/if}
         </section>
 

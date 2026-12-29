@@ -21,19 +21,42 @@ import { isAwaitingFirstReview, parseTimestamp } from "./prVelocity";
 import { triageRiskRank } from "../stores/lappiStore";
 
 /** Remote pull request states supported by the state selector. */
-export const PR_STATES: readonly PrState[] = ["open", "closed", "merged"] as const;
+export const PR_STATES: readonly PrState[] = ["open", "closed", "merged", "all"] as const;
 
 export const PR_STATE_LABELS: Readonly<Record<PrState, string>> = {
   open: "Open",
   closed: "Closed",
   merged: "Merged",
+  all: "All",
 };
 
 export const PR_STATE_HEADINGS: Readonly<Record<PrState, string>> = {
   open: "Open pull requests",
   closed: "Closed pull requests",
   merged: "Merged pull requests",
+  all: "All pull requests",
 };
+
+/** Quick `@me` filter presets shown above the pull request list. */
+export interface PrMePreset {
+  readonly id: "authored" | "review_requested" | "involves";
+  readonly label: string;
+  readonly query: string;
+}
+
+export const PR_ME_PRESETS: readonly PrMePreset[] = [
+  { id: "authored", label: "Authored by me", query: "author:@me" },
+  { id: "review_requested", label: "Review requested", query: "review-requested:@me" },
+  { id: "involves", label: "Involving me", query: "involves:@me" },
+] as const;
+
+/** Who was asked for a review, and who a thread mentions, is not in a loaded pull request. */
+const GITHUB_ONLY_TOKEN = /^(?:review-requested|involves):/i;
+
+/** Whether part of `query` can only be answered by a search on GitHub. */
+export function prQueryNeedsGitHub(query: string): boolean {
+  return tokenizePrQuery(query).some((token) => GITHUB_ONLY_TOKEN.test(token));
+}
 
 /** Which subset of the open pull requests is on screen. */
 export type PrFacet = "all" | "awaitingReview" | "failing" | "drafts";
@@ -100,20 +123,79 @@ export function prFacetCounts(
   return counts;
 }
 
-/** Text a pull request query is matched against: number, title and both refs. */
+/** Text a pull request query is matched against: number, title, refs, author, labels, and assignees. */
 export function prSearchText(pr: PullRequestInfo): string {
-  return `#${pr.number} ${pr.title} ${prHeadLabel(pr)} ${pr.base_ref}`.toLowerCase();
+  const parts = [`#${pr.number}`, pr.title, prHeadLabel(pr), pr.base_ref];
+  if (pr.author) parts.push(pr.author, `@${pr.author}`);
+  if (pr.labels?.length) parts.push(...pr.labels);
+  if (pr.assignees?.length) parts.push(...pr.assignees);
+  return parts.join(" ").toLowerCase();
 }
 
-/** Open pull requests narrowed by facet and query, in payload order. */
+/** Splits a filter query into tokens while keeping quoted phrases intact. */
+function tokenizePrQuery(query: string): string[] {
+  const tokens: string[] = [];
+  const regex = /([a-zA-Z-]+:"[^"]*"|"[^"]*"|\S+)/g;
+  let match: RegExpExecArray | null;
+  while ((match = regex.exec(query)) !== null) {
+    tokens.push(match[1]);
+  }
+  return tokens;
+}
+
+function unquote(value: string): string {
+  return value.length >= 2 && value.startsWith('"') && value.endsWith('"')
+    ? value.slice(1, -1)
+    : value;
+}
+
+function matchesPrToken(pr: PullRequestInfo, rawToken: string, viewerLogin?: string | null): boolean {
+  const lower = rawToken.toLowerCase();
+  const me = viewerLogin?.trim().toLowerCase() ?? "";
+
+  if (lower.startsWith("author:")) {
+    const wanted = unquote(lower.slice("author:".length)).replace(/^@/, "");
+    const target = wanted === "me" ? me : wanted;
+    if (!target) return false;
+    return (pr.author ?? "").trim().toLowerCase() === target;
+  }
+  if (lower.startsWith("label:")) {
+    const wanted = unquote(lower.slice("label:".length));
+    if (!wanted) return true;
+    return (pr.labels ?? []).some((label) => label.trim().toLowerCase() === wanted || label.trim().toLowerCase().includes(wanted));
+  }
+  if (lower.startsWith("assignee:")) {
+    const wanted = unquote(lower.slice("assignee:".length)).replace(/^@/, "");
+    const target = wanted === "me" ? me : wanted;
+    if (!target) return false;
+    return (pr.assignees ?? []).some((a) => a.trim().toLowerCase() === target);
+  }
+  if (lower === "@me") {
+    if (!me) return false;
+    return (
+      (pr.author ?? "").trim().toLowerCase() === me ||
+      (pr.assignees ?? []).some((a) => a.trim().toLowerCase() === me)
+    );
+  }
+  // Matching nothing sends the reader to the search; a guess would list
+  // pull requests nobody asked them to review.
+  if (GITHUB_ONLY_TOKEN.test(rawToken)) return false;
+  return prSearchText(pr).includes(unquote(lower));
+}
+
+/** Pull requests narrowed by facet and query (supporting `author:`, `label:`, `@me`), in payload order. */
 export function filterPullRequests(
   pullRequests: readonly PullRequestInfo[],
   facet: PrFacet,
   query: string,
+  viewerLogin?: string | null,
 ): PullRequestInfo[] {
-  const needle = query.trim().toLowerCase();
+  const trimmed = query.trim();
+  const tokens = trimmed === "" ? [] : tokenizePrQuery(trimmed);
   return pullRequests.filter(
-    (pr) => prInFacet(pr, facet) && (needle === "" || prSearchText(pr).includes(needle)),
+    (pr) =>
+      prInFacet(pr, facet) &&
+      (tokens.length === 0 || tokens.every((token) => matchesPrToken(pr, token, viewerLogin))),
   );
 }
 
@@ -158,7 +240,7 @@ export function prSearchRequest(query: string, picked: PrState): { state: PrStat
     .map((part, index) =>
       index % 2 === 1
         ? part
-        : part.replace(/(^|\s)(?:is|state):(open|closed|merged)(?=\s|$)/gi, (_match, before: string, named: string) => {
+        : part.replace(/(^|\s)(?:is|state):(open|closed|merged|all)(?=\s|$)/gi, (_match, before: string, named: string) => {
             state = named.toLowerCase() as PrState;
             return before;
           }),

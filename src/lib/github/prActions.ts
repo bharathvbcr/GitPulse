@@ -158,6 +158,21 @@ export async function setPullRequestFileViewed(
 }
 
 /**
+ * Asks the host whether this pull request may be opened, and sends nothing.
+ * Rejects with the refusal. Asked before its branch is pushed: a refusal after
+ * the push would leave the branch published. `basePushed` is for a base that is
+ * pushed in the same go, as in a stack.
+ */
+export async function checkPullRequestCreate(
+  repoPath: string,
+  repository: string,
+  action: Extract<PrAction, { kind: "create" }>,
+  basePushed = false,
+): Promise<void> {
+  await invoke<void>("cmd_github_pr_create_check", { repoPath, action, repository, baseIsPushed: basePushed });
+}
+
+/**
  * Confirms, sends and journals one published pull-request action — the only way
  * the panel sends one. Resolves `null` when the person cancels; a refusal or a
  * gh failure rejects with gh's own message. `repository` is the one on screen:
@@ -172,10 +187,13 @@ export async function confirmAndRunPrAction(
   const confirmation = describePrAction(action, repository, context);
   const confirmed = await askConfirm(confirmation);
   if (!confirmed) return null;
-  // Only after the yes: that dialog is where the person agreed to the push.
-  if (context.publish && !(await context.publish())) return null;
   const label = action.kind === "create" ? `pr create ${action.base}` : `pr ${action.kind} #${action.number}`;
   try {
+    if (action.kind === "create" && context.publish) {
+      // Only after the yes: that dialog is where the person agreed to the push.
+      await checkPullRequestCreate(repoPath, repository, action);
+      if (!(await context.publish())) return null;
+    }
     const result = await invoke<Guarded<string>>("cmd_github_pr_action", { repoPath, action, repository });
     harnessStore.recordVerdict(result.policy, repoPath);
     harnessStore.recordAction({ repoPath, kind: `pr-${action.kind}`, label, ok: true });
@@ -322,20 +340,29 @@ export function describePrAction(
 ): PrActionConfirmation {
   const published = `This is published on GitHub (${slug}) under your account.`;
   switch (action.kind) {
-    case "create":
+    case "create": {
+      const headName = action.head?.trim() || context.headBranch || "the current branch";
+      const willPush = Boolean(context.publish);
+      const lines = [
+        `Open ${action.draft ? "a draft" : "a"} pull request from ${headName} into ${action.base}?`,
+        `Title: ${action.title.trim()}`,
+      ];
+      if (action.reviewers?.length) lines.push(`Reviewers: ${action.reviewers.join(", ")}`);
+      if (action.labels?.length) lines.push(`Labels: ${action.labels.join(", ")}`);
+      if (action.assignees?.length) lines.push(`Assignees: ${action.assignees.join(", ")}`);
+      lines.push(
+        willPush
+          ? `${headName} does not track an existing remote branch, so Waylode pushes it first.`
+          : "Waylode does not push: the branch must already be on GitHub, or gh refuses.",
+      );
+      lines.push(published);
       return {
         title: "Open Pull Request",
-        message: [
-          `Open ${action.draft ? "a draft" : "a"} pull request from ${context.headBranch ?? "the current branch"} into ${action.base}?`,
-          `Title: ${action.title.trim()}`,
-          context.publish
-            ? `${context.headBranch ?? "The branch"} does not track an existing remote branch, so Waylode pushes it first.`
-            : "Waylode does not push: the branch must already be on GitHub, or gh refuses.",
-          published,
-        ].join("\n\n"),
-        confirmLabel: context.publish ? "Push and Open Pull Request" : "Open Pull Request",
+        message: lines.join("\n\n"),
+        confirmLabel: willPush ? "Push and Open Pull Request" : "Open Pull Request",
         destructive: false,
       };
+    }
     case "review": {
       const subject = context.pr ? `#${action.number} ${context.pr.title}` : `#${action.number}`;
       const inlineCount = action.comments?.length ?? 0;

@@ -542,7 +542,11 @@ describe("annotated but unregistered commands", { timeout: 30_000 }, () => {
     // cmd_mavi_delete_session_index (the index of saved conversations, off by default).
     // 649 with cmd_runner_signin_end (closes the connection a sign-in left open),
     // cmd_auto_verify_status and cmd_auto_verify_save (automatic verification).
-    expect(found.size).toBe(649);
+    // 653 with cmd_github_pr_templates, cmd_github_pr_fill_from_commits,
+    // cmd_github_generate_pr_draft and cmd_github_cross_repo_inbox.
+    // 654 with cmd_github_pr_create_check (asked before the head branch is pushed).
+    expect(found.size).toBe(654);
+    expect(found.has("cmd_github_pr_create_check")).toBe(true);
     expect(found.has("cmd_runner_signin_end")).toBe(true);
     expect(found.has("cmd_mavi_mcp_action")).toBe(true);
     expect(found.has("cmd_mavi_mcp_context")).toBe(true);

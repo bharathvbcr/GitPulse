@@ -210,6 +210,26 @@ fn resolve_base_oid(repo: &Path, base_ref: &str, remote_name: Option<&str>) -> O
     None
 }
 
+/// The commit the local branch `branch` is at. A branch that is not here cannot
+/// be checked, so it is an error rather than a report about something else.
+fn local_branch_tip(repo: &Path, branch: &str) -> Result<String, CommandError> {
+    validate_ref_name(branch)?;
+    git_text(
+        repo,
+        &[
+            "rev-parse",
+            "--verify",
+            &format!("refs/heads/{branch}^{{commit}}"),
+        ],
+    )
+    .map(|oid| oid.trim().to_string())
+    .map_err(|_| {
+        CommandError::plain(format!(
+            "There is no local branch `{branch}`, so it can't be checked"
+        ))
+    })
+}
+
 fn inspect_ci_note(repo_path: &str, head_oid: &str) -> PrPreflightCiNote {
     if !is_full_oid(head_oid) {
         return PrPreflightCiNote {
@@ -712,17 +732,31 @@ pub fn preflight_pull_request(
     number: Option<u64>,
     base_ref_override: Option<&str>,
 ) -> Result<PrPreflightReport, CommandError> {
-    preflight_against(repo_path, number, base_ref_override, None)
+    preflight_against(repo_path, number, base_ref_override, BaseSource::Read, None)
 }
 
-/// [`preflight_pull_request`] for a pull request opened in a repository other
-/// than the one pull requests are read from. The base is then `base_remote`'s
-/// branch and nothing stands in for it: unfetched, mergeability is unknown.
+/// Where [`preflight_against`] reads the base branch.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BaseSource<'a> {
+    /// The repository pull requests are read from, as last fetched; the local
+    /// branch of that name stands in for one that was never fetched.
+    Read,
+    /// This Git remote's branch. Nothing stands in for it: unfetched,
+    /// mergeability is unknown.
+    Remote(&'a str),
+    /// The local branch, for one that is pushed before the pull request opens.
+    Local,
+}
+
+/// [`preflight_pull_request`] with the base read from `base_source`. Without a
+/// `number`, `head_ref` names the local branch a pull request would open from;
+/// it need not be checked out. `None` is the checked-out branch.
 pub(crate) fn preflight_against(
     repo_path: &str,
     number: Option<u64>,
     base_ref_override: Option<&str>,
-    base_remote: Option<&str>,
+    base_source: BaseSource<'_>,
+    head_ref: Option<&str>,
 ) -> Result<PrPreflightReport, CommandError> {
     let repo = validate_repo_git_safe(repo_path)?;
     let (working_tree_clean, dirty_files_count) = check_working_tree_clean(&repo)
@@ -732,7 +766,23 @@ pub(crate) fn preflight_against(
     let mut warnings: Vec<String> = Vec::new();
     let mut blockers: Vec<String> = Vec::new();
 
-    if !working_tree_clean {
+    let named_head = head_ref.map(str::trim).filter(|head| !head.is_empty());
+    if number.is_some() && named_head.is_some() {
+        return Err("A pull request number already names the head branch".into());
+    }
+    let named_head = named_head
+        .map(|branch| local_branch_tip(&repo, branch).map(|oid| (branch.to_string(), oid)))
+        .transpose()?;
+    let checked_out = match number {
+        Some(_) => None,
+        None => GitReader::current_branch(repo_path)?,
+    };
+    // Uncommitted files say nothing about a branch that is not checked out.
+    let is_checked_out = named_head
+        .as_ref()
+        .is_none_or(|(branch, _)| checked_out.as_deref() == Some(branch.as_str()));
+
+    if !working_tree_clean && is_checked_out {
         warnings.push(format!(
             "Working tree has {dirty_files_count} uncommitted change(s)"
         ));
@@ -855,10 +905,13 @@ pub(crate) fn preflight_against(
             pending,
         )
     } else {
-        let head_branch = GitReader::current_branch(repo_path)?.unwrap_or_default();
-        let head_oid = git_text(&repo, &["rev-parse", "HEAD"])
-            .map(|s| s.trim().to_string())
-            .unwrap_or_default();
+        let named = named_head.is_some();
+        let (head_branch, head_oid) = named_head.unwrap_or_else(|| {
+            let head_oid = git_text(&repo, &["rev-parse", "HEAD"])
+                .map(|s| s.trim().to_string())
+                .unwrap_or_default();
+            (checked_out.unwrap_or_default(), head_oid)
+        });
         let base = base_ref_override
             .filter(|s| !s.is_empty())
             .map(str::to_string)
@@ -867,7 +920,8 @@ pub(crate) fn preflight_against(
         if head_branch.is_empty() {
             blockers.push("HEAD is detached; checkout a branch before opening a PR".into());
         } else if head_branch == base {
-            blockers.push(format!("Current branch and base branch are both {base}"));
+            let which = if named { "Head" } else { "Current" };
+            blockers.push(format!("{which} branch and base branch are both {base}"));
         }
         (
             head_branch,
@@ -879,14 +933,17 @@ pub(crate) fn preflight_against(
         )
     };
 
-    let base_oid = match base_remote {
-        Some(remote) => {
+    let base_oid = match base_source {
+        BaseSource::Remote(remote) => {
             let tracked = format!("refs/remotes/{remote}/{base_ref}^{{commit}}");
             git_text(&repo, &["rev-parse", "--verify", &tracked])
                 .map(|oid| oid.trim().to_string())
                 .unwrap_or_default()
         }
-        None => resolve_base_oid(&repo, &base_ref, remote_name.as_deref()).unwrap_or_default(),
+        BaseSource::Local => local_branch_tip(&repo, &base_ref)?,
+        BaseSource::Read => {
+            resolve_base_oid(&repo, &base_ref, remote_name.as_deref()).unwrap_or_default()
+        }
     };
     let ci_note = inspect_ci_note(repo_path, &head_oid);
     match ci_note.status.as_str() {
@@ -902,10 +959,13 @@ pub(crate) fn preflight_against(
 
     let mut mergeability =
         quarantined_merge_check(&repo, &base_oid, &head_oid, PREFLIGHT_MERGE_BUDGET);
-    if let Some(remote) = base_remote.filter(|_| base_oid.is_empty()) {
-        mergeability.reason = Some(format!(
-            "`{base_ref}` of the `{remote}` remote has not been fetched, so the merge was not checked against it"
-        ));
+    match base_source {
+        BaseSource::Remote(remote) if base_oid.is_empty() => {
+            mergeability.reason = Some(format!(
+                "`{base_ref}` of the `{remote}` remote has not been fetched, so the merge was not checked against it"
+            ));
+        }
+        _ => {}
     }
     match mergeability.state.as_str() {
         "conflict" => blockers.push(format!(
@@ -1074,7 +1134,8 @@ mod tests {
         let path = root.to_str().unwrap();
 
         // The local branch of that name is there and does merge cleanly.
-        let report = preflight_against(path, None, Some(&base), Some("origin")).unwrap();
+        let report =
+            preflight_against(path, None, Some(&base), BaseSource::Remote("origin"), None).unwrap();
         assert_eq!(report.mergeability.state, "unknown");
         assert_eq!(report.base_oid, "");
         assert!(
@@ -1089,8 +1150,113 @@ mod tests {
 
         let tracked = format!("refs/remotes/origin/{base}");
         git_in(root, &["update-ref", &tracked, &base]);
-        let report = preflight_against(path, None, Some(&base), Some("origin")).unwrap();
+        let report =
+            preflight_against(path, None, Some(&base), BaseSource::Remote("origin"), None).unwrap();
         assert_eq!(report.mergeability.state, "clean");
+    }
+
+    /// `main`, and three branches off it: `feat/a` and `feat/c` merge cleanly,
+    /// `feat/b` conflicts. `main` is checked out.
+    fn three_branches() -> tempfile::TempDir {
+        let dir = git_repo();
+        let root = dir.path();
+        make_commit(root, "shared.txt", "line1\n", "base");
+        git_in(root, &["branch", "-M", "main"]);
+        for (branch, file) in [
+            ("feat/a", "a.txt"),
+            ("feat/b", "shared.txt"),
+            ("feat/c", "c.txt"),
+        ] {
+            git_in(root, &["checkout", "-b", branch, "main"]);
+            make_commit(root, file, branch, branch);
+        }
+        git_in(root, &["checkout", "main"]);
+        make_commit(root, "shared.txt", "main change\n", "main moves");
+        dir
+    }
+
+    #[test]
+    fn a_named_head_is_judged_instead_of_the_checked_out_branch() {
+        let dir = three_branches();
+        let root = dir.path();
+        let path = root.to_str().unwrap();
+        let judge = |head| preflight_against(path, None, Some("main"), BaseSource::Read, head);
+
+        git_in(root, &["checkout", "feat/a"]);
+        fs::write(root.join("untracked.txt"), "dirty").unwrap();
+        let conflicting = judge(Some("feat/b")).unwrap();
+        assert_eq!(conflicting.head_ref, "feat/b");
+        assert_eq!(conflicting.verdict, "blocked");
+        assert_eq!(conflicting.mergeability.state, "conflict");
+        assert!(
+            !conflicting
+                .warnings
+                .iter()
+                .any(|w| w.contains("uncommitted")),
+            "another branch's files: {:?}",
+            conflicting.warnings
+        );
+        let here = judge(None).unwrap();
+        assert_eq!(here.head_ref, "feat/a");
+        assert_eq!(here.mergeability.state, "clean");
+        assert!(here.warnings.iter().any(|w| w.contains("uncommitted")));
+
+        // Neither the base branch nor a detached HEAD checked out refuses it.
+        for at in [["checkout", "main"], ["checkout", "--detach"]] {
+            git_in(root, &at);
+            let clean = judge(Some("feat/c")).unwrap();
+            assert_eq!(clean.blockers, Vec::<String>::new(), "{at:?}");
+            assert_eq!(clean.mergeability.state, "clean", "{at:?}");
+        }
+        assert!(judge(Some("main"))
+            .unwrap()
+            .blockers
+            .iter()
+            .any(|b| b == "Head branch and base branch are both main"));
+    }
+
+    #[test]
+    fn a_head_that_is_not_a_local_branch_is_an_error() {
+        let dir = three_branches();
+        let path = dir.path().to_str().unwrap();
+        for head in ["feat/none", "me:feat/a", "-x"] {
+            assert!(
+                preflight_against(path, None, Some("main"), BaseSource::Read, Some(head)).is_err(),
+                "{head}"
+            );
+        }
+        assert!(
+            preflight_against(path, Some(7), None, BaseSource::Read, Some("feat/a")).is_err(),
+            "a number names its own head"
+        );
+    }
+
+    #[test]
+    fn a_base_that_is_pushed_first_is_judged_as_it_is_here() {
+        let dir = three_branches();
+        let root = dir.path();
+        let path = root.to_str().unwrap();
+        git_in(
+            root,
+            &["remote", "add", "origin", "https://github.com/acme/app.git"],
+        );
+        // `feat/b` was published, then rewritten here; `feat/top` sits on the rewrite.
+        git_in(
+            root,
+            &["update-ref", "refs/remotes/origin/feat/b", "feat/b"],
+        );
+        git_in(root, &["checkout", "-B", "feat/b", "feat/a"]);
+        make_commit(root, "shared.txt", "rewritten\n", "rewritten");
+        git_in(root, &["checkout", "-b", "feat/top"]);
+        make_commit(root, "shared.txt", "on top\n", "top");
+        let judge = |from| {
+            preflight_against(path, None, Some("feat/b"), from, Some("feat/top"))
+                .unwrap()
+                .mergeability
+                .state
+        };
+        assert_eq!(judge(BaseSource::Read), "conflict");
+        assert_eq!(judge(BaseSource::Local), "clean");
     }
 
     #[test]

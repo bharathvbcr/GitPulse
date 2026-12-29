@@ -5,6 +5,7 @@
 
 use super::policy::guard_naming_rule as guard;
 use super::*;
+use crate::github::pr_preflight::BaseSource;
 use crate::harness::GateArgv;
 use crate::ipc_error::CommandError;
 
@@ -253,6 +254,34 @@ pub async fn cmd_github_review_requests(
     off_thread(crate::github::inbox_sync::load_review_requests).await
 }
 
+/// Lists pull request templates in `.github/` and `docs/` for the inline PR composer.
+#[tauri::command(async)]
+pub async fn cmd_github_pr_templates(
+    repo_path: String,
+) -> Result<Vec<crate::github::PrTemplateInfo>, IpcError> {
+    off_thread(move || crate::github::list_pr_templates(&repo_path)).await
+}
+
+/// Builds a deterministic PR title and body from local `base..head` commits.
+#[tauri::command(async)]
+pub async fn cmd_github_pr_fill_from_commits(
+    repo_path: String,
+    base: String,
+    head: String,
+) -> Result<crate::github::PrDraftSuggestion, IpcError> {
+    off_thread(move || crate::github::fill_pr_draft_from_commits(&repo_path, &base, &head)).await
+}
+
+/// Cross-repository open PR inbox backed by `gh search prs` (`author:@me`,
+/// `review-requested:@me`, `involves:@me`), loaded lazily on tab switch.
+#[tauri::command(async)]
+pub async fn cmd_github_cross_repo_inbox(
+    scope: crate::github::CrossRepoInboxScope,
+    limit: Option<usize>,
+) -> Result<crate::github::CrossRepoPrInbox, IpcError> {
+    off_thread(move || crate::github::load_cross_repo_pr_inbox(scope, limit)).await
+}
+
 /// Asks GitHub for the pull requests in `pr_state` that match `search`, when a
 /// person submits one. Read-only and ungated, like [`cmd_github_pr_page`].
 #[tauri::command(async)]
@@ -416,9 +445,16 @@ pub async fn cmd_github_pr_preflight(
     repo_path: String,
     number: Option<u64>,
     base_ref: Option<String>,
+    head_ref: Option<String>,
 ) -> Result<crate::github::pr_preflight::PrPreflightReport, IpcError> {
     off_thread(move || {
-        crate::github::pr_preflight::preflight_pull_request(&repo_path, number, base_ref.as_deref())
+        crate::github::pr_preflight::preflight_against(
+            &repo_path,
+            number,
+            base_ref.as_deref(),
+            BaseSource::Read,
+            head_ref.as_deref(),
+        )
     })
     .await
 }
@@ -643,6 +679,7 @@ pub async fn cmd_github_pr_action(
 ) -> Result<Guarded<String>, IpcError> {
     off_thread(move || {
         let remote = crate::github::shown_github_remote(&repo_path, &repository)?;
+        let mut created_from = None;
         let argv = match &action {
             crate::github::PrAction::ToggleChecklistItem {
                 number,
@@ -679,10 +716,10 @@ pub async fn cmd_github_pr_action(
                 crate::github::pr_action_argv(&remote, &edit, None)?
             }
             crate::github::PrAction::Create { .. } => {
-                let head = GitReader::current_branch(&repo_path)?
-                    .map(|branch| crate::github::pull_request_head(&repo_path, &remote, &branch))
-                    .transpose()?;
-                crate::github::pr_action_argv(&remote, &action, head.as_deref())?
+                let (named, branch) =
+                    crate::github::resolve_create_head(&repo_path, &remote, &action)?;
+                created_from = Some(branch);
+                crate::github::pr_action_argv(&remote, &named, None)?
             }
             _ => crate::github::pr_action_argv(&remote, &action, None)?,
         };
@@ -698,11 +735,14 @@ pub async fn cmd_github_pr_action(
             } => {
                 coordinator.enforce_create_gate(
                     &repo_path,
-                    base,
-                    None,
-                    draft,
-                    override_preflight,
-                    override_reason.as_deref(),
+                    &crate::github::PrCreateGate {
+                        head_ref: created_from.as_deref(),
+                        base_ref: base,
+                        base_source: BaseSource::Read,
+                        is_draft: draft,
+                        override_preflight,
+                        override_reason: override_reason.as_deref(),
+                    },
                 )?;
             }
             crate::github::PrAction::Merge {
@@ -740,6 +780,55 @@ pub async fn cmd_github_pr_action(
         let output = crate::github::run_pr_action(&repo_path, &argv, stdin.as_deref())?;
         crate::lappi::pr_triage::record_pr_triage_outcome(&repo_path, &action);
         Ok(Guarded { policy, output })
+    })
+    .await
+}
+
+/// Asks whether `action` could open its pull request, and sends nothing: the
+/// create gate reads the branch it opens from, and policy judges the
+/// `gh pr create` line. Asked before that branch is pushed, so a refusal leaves
+/// nothing published. [`cmd_github_pr_action`] asks both again when it sends.
+/// `base_is_pushed` says the base branch is pushed in the same go, as in a
+/// stack, so the local one is what the merge is checked against.
+#[tauri::command(async)]
+pub async fn cmd_github_pr_create_check(
+    repo_path: String,
+    action: crate::github::PrAction,
+    repository: String,
+    base_is_pushed: bool,
+) -> Result<(), IpcError> {
+    off_thread(move || {
+        let remote = crate::github::shown_github_remote(&repo_path, &repository)?;
+        let (named, branch) = crate::github::resolve_create_head(&repo_path, &remote, &action)?;
+        let argv = crate::github::pr_action_argv(&remote, &named, None)?;
+        let crate::github::PrAction::Create {
+            base,
+            draft,
+            override_preflight,
+            override_reason,
+            ..
+        } = &action
+        else {
+            return Err("Only a new pull request is checked before it is sent".into());
+        };
+        crate::github::PrCoordinator::for_repo(&repo_path).check_create_gate(
+            &repo_path,
+            &crate::github::PrCreateGate {
+                head_ref: Some(&branch),
+                base_ref: base,
+                base_source: if base_is_pushed {
+                    BaseSource::Local
+                } else {
+                    BaseSource::Read
+                },
+                is_draft: *draft,
+                override_preflight: *override_preflight,
+                override_reason: override_reason.as_deref(),
+            },
+        )?;
+        let words: Vec<&str> = argv.iter().map(String::as_str).collect();
+        guard(&repo_path, &words)?;
+        Ok(())
     })
     .await
 }

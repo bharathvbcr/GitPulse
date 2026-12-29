@@ -28,6 +28,7 @@ beforeEach(() => {
   confirmed.value = true;
   invoke.mockImplementation(async (command: string) => {
     if (command === "cmd_github_context") return context;
+    if (command === "cmd_github_pr_create_check") return null;
     if (command === "cmd_github_pr_action") return { output: "merged", policy: null };
     throw new Error(`unexpected ${command}`);
   });
@@ -124,6 +125,33 @@ describe("a create that publishes its branch first", () => {
     confirmed.value = false;
     await expect(confirmAndRunPrAction("/repo", create, "o/r", { publish })).resolves.toBeNull();
     expect(publish).not.toHaveBeenCalled();
+  });
+
+  it("asks the host whether it may be opened before the push, and pushes nothing when it may not", async () => {
+    const order: string[] = [];
+    let refuse = false;
+    invoke.mockImplementation(async (command: string) => {
+      order.push(command);
+      if (command === "cmd_github_pr_create_check" && refuse) throw new Error("policy refuses it");
+      return { policy: null, output: "done" };
+    });
+    const publish = async () => {
+      order.push("push");
+      return true;
+    };
+    await confirmAndRunPrAction("/repo", create, "o/r", { publish });
+    expect(order).toEqual(["cmd_github_pr_create_check", "push", "cmd_github_pr_action"]);
+    expect(invoke).toHaveBeenCalledWith("cmd_github_pr_create_check", {
+      repoPath: "/repo",
+      action: create,
+      repository: "o/r",
+      baseIsPushed: false,
+    });
+
+    order.length = 0;
+    refuse = true;
+    await expect(confirmAndRunPrAction("/repo", create, "o/r", { publish })).rejects.toThrow("policy refuses it");
+    expect(order).toEqual(["cmd_github_pr_create_check"]);
   });
 
   it("opens nothing when the push did not happen", async () => {

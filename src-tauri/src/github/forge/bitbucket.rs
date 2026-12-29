@@ -111,6 +111,7 @@ impl BitbucketProvider {
             PrState::Open => "OPEN",
             PrState::Closed => "DECLINED",
             PrState::Merged => "MERGED",
+            PrState::All => "OPEN&state=DECLINED&state=MERGED",
         };
         let page: u32 = match cursor.map(str::trim).filter(|c| !c.is_empty()) {
             None => 1,

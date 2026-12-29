@@ -109,6 +109,12 @@ describe("describePrAction", () => {
     expect(published.message).toContain("feat/search does not track an existing remote branch, so Waylode pushes it first.");
     expect(published.message).not.toContain("does not push");
     expect(published.confirmLabel).toBe("Push and Open Pull Request");
+    const explicitHead = describePrAction(
+      { kind: "create", title: "Part 2", body: "", base: "feat/b1", head: "feat/b2", draft: false },
+      "acme/gitpulse",
+      { headBranch: "main" },
+    );
+    expect(explicitHead.message).toContain("Open a pull request from feat/b2 into feat/b1?");
     const review = describePrAction(
       { kind: "review", number: 7, verdict: "request_changes", body: "Please add tests" },
       "acme/gitpulse",
@@ -117,6 +123,32 @@ describe("describePrAction", () => {
     expect(review.message).toContain("Request changes on #7 Add search?");
     expect(review.message).toContain("Please add tests");
     expect(review.destructive).toBe(false);
+  });
+
+  it("discloses the head branch, the push, reviewers, labels, and assignees", () => {
+    const confirmation = describePrAction(
+      {
+        kind: "create",
+        title: "Add PR composer",
+        body: "Summary",
+        base: "main",
+        head: "feat/pr-composer",
+        reviewers: ["alice"],
+        labels: ["enhancement"],
+        assignees: ["bharath"],
+        draft: false,
+      },
+      "acme/gitpulse",
+      { headBranch: "feat/pr-composer", publish: async () => true },
+    );
+    expect(confirmation.message).toContain("Open a pull request from feat/pr-composer into main?");
+    expect(confirmation.message).toContain("so Waylode pushes it first.");
+    // The push goes where the branch is configured to, which need not be origin.
+    expect(confirmation.message).not.toContain("origin");
+    expect(confirmation.message).toContain("Reviewers: alice");
+    expect(confirmation.message).toContain("Labels: enhancement");
+    expect(confirmation.message).toContain("Assignees: bharath");
+    expect(confirmation.confirmLabel).toBe("Push and Open Pull Request");
   });
 
   it("includes inline comment count, repo slug, and pinned short SHA in review confirmation", () => {

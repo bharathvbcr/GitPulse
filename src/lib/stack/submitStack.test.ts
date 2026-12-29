@@ -1,16 +1,21 @@
 // SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
-import { readFileSync } from "node:fs";
 import { describe, expect, it, vi } from "vitest";
 import {
-  returnToStartBranch,
   buildStackNavigationTable,
   createdPullRequest,
+  describeStackForcePush,
   fillStackTables,
+  LEGACY_STACK_NAV_END,
+  LEGACY_STACK_NAV_START,
   planStackPrChain,
+  STACK_NAV_END,
+  STACK_NAV_START,
   stackReadNote,
+  stackSyncRefusal,
   upsertStackNavigationBody,
+  type StackPrPlanItem,
 } from "./submitStack";
 import type { StackedBranchNode } from "./types";
 import type { PullRequestInfo } from "../github/types";
@@ -162,6 +167,56 @@ describe("submitStack", () => {
     });
   });
 
+  it("uses canonical GitPulse Labs stack markers and replaces legacy blocks cleanly", async () => {
+    expect(STACK_NAV_START).toBe("<!-- waylode:stack -->");
+    expect(STACK_NAV_END).toBe("<!-- /waylode:stack -->");
+
+    const plan = planStackPrChain(NODES, "main", [], []);
+    const created = new Map([
+      ["feat/b1", { number: 1, url: "https://github.com/o/r/pull/1" }],
+      ["feat/b2", { number: 2, url: "https://github.com/o/r/pull/2" }],
+      ["feat/b3", { number: 3, url: "https://github.com/o/r/pull/3" }],
+    ]);
+    const canonical = buildStackNavigationTable(plan, "feat/b1", created);
+    expect(canonical.startsWith("<!-- waylode:stack -->")).toBe(true);
+    expect(canonical.endsWith("<!-- /waylode:stack -->")).toBe(true);
+
+    const legacyBody = [
+      "Intro paragraph.",
+      "",
+      LEGACY_STACK_NAV_START,
+      "| # | Branch | Base | PR |",
+      "| --- | --- | --- | --- |",
+      "| 1 | `feat/b1` | `main` | _this PR_ |",
+      "| 2 | `feat/b2` | `feat/b1` | _pending_ |",
+      LEGACY_STACK_NAV_END,
+      "",
+      "Footer notes.",
+    ].join("\n");
+
+    const replaced = upsertStackNavigationBody(legacyBody, canonical);
+    expect(replaced).toContain("Intro paragraph.");
+    expect(replaced).toContain("Footer notes.");
+    expect(replaced).not.toContain(LEGACY_STACK_NAV_START);
+    expect(replaced).not.toContain(LEGACY_STACK_NAV_END);
+    expect(replaced.match(/<!-- waylode:stack -->/g)).toHaveLength(1);
+    expect(replaced).not.toContain("_pending_");
+
+    // fillStackTables also migrates legacy blocks in place.
+    const bodies: Record<number, string> = { 1: legacyBody };
+    const edit = vi.fn(async (action: { number: number; body?: string }) => {
+      bodies[action.number] = action.body ?? "";
+    });
+    const res = await fillStackTables(plan, created, {
+      read: async (number) => ({ body: bodies[number] ?? "", body_truncated: false }),
+      edit,
+    });
+    expect(res).toEqual({ updated: 1, failed: [] });
+    expect(bodies[1]).not.toContain(LEGACY_STACK_NAV_START);
+    expect(bodies[1]).toContain("<!-- waylode:stack -->");
+    expect(bodies[1]).toContain("[#3](https://github.com/o/r/pull/3)");
+  });
+
   it("does not take a fork's pull request as this branch's own", () => {
     const fork = pullRequestFixture({ number: 9, head_ref: "feat/b1", base_ref: "main", is_cross_repository: true });
     const plan = planStackPrChain(NODES, "main", [], [fork]);
@@ -191,46 +246,38 @@ describe("stackReadNote", () => {
   });
 });
 
-describe("after a stack sync checked out other branches", () => {
-  function checkoutOf(now: string | null, ok = true, shown = true) {
-    const calls: string[] = [];
-    let current = now;
-    return {
-      calls,
-      repo: {
-        isShown: () => shown,
-        current: () => current,
-        checkout: async (branch: string) => {
-          calls.push(branch);
-          if (ok) current = branch;
-          return { ok, error: ok ? null : "local changes would be overwritten" };
-        },
-      },
-    };
-  }
+describe("stack sync of rewritten branches", () => {
+  const item = (branch: string, rewrites: StackPrPlanItem["rewrites"]): StackPrPlanItem => ({
+    branch,
+    baseBranch: "main",
+    depth: 1,
+    commitCountAhead: 1,
+    existingPr: null,
+    action: "create",
+    needsPush: true,
+    rewrites,
+    suggestedTitle: branch,
+  });
+  const plain = { rootBranch: "main", items: [item("feat/a", null)] };
+  const rewritten = {
+    rootBranch: "main",
+    items: [item("feat/a", null), item("feat/b", { remote: "team", dropped: 1 }), item("feat/c", { remote: "origin", dropped: 3 })],
+  };
 
-  it("goes back to the branch the person was on", async () => {
-    const { repo, calls } = checkoutOf("feat/top");
-    expect(await returnToStartBranch("work", repo)).toBeNull();
-    expect(calls).toEqual(["work"]);
+  it("asks for a force push by name, and for nothing when a plain push will do", () => {
+    expect(describeStackForcePush(plain)).toBeNull();
+    const asked = describeStackForcePush(rewritten);
+    expect(asked?.title).toBe("Force push 2 branches?");
+    expect(asked?.message).toContain("team/feat/b: 1 commit there will be dropped");
+    expect(asked?.message).toContain("origin/feat/c: 3 commits there will be dropped");
+    expect(asked?.message).not.toContain("feat/a");
+    expect(asked?.destructive).toBe(true);
   });
 
-  it("says where it is when it cannot", async () => {
-    expect(await returnToStartBranch("work", checkoutOf("feat/top", false).repo)).toBe(
-      "Couldn't switch back to work (local changes would be overwritten), so feat/top is still checked out.",
-    );
-    const detached = checkoutOf("feat/top");
-    expect(await returnToStartBranch(null, detached.repo)).toContain("feat/top is still checked out");
-    const elsewhere = checkoutOf("main", true, false);
-    expect(await returnToStartBranch("work", elsewhere.repo)).toContain("was not switched back to work");
-    expect([...detached.calls, ...elsewhere.calls]).toEqual([]);
-  });
-
-  it("is what a sync does on every way out", () => {
-    const viewer = readFileSync(new URL("../components/CodeStackViewer.svelte", import.meta.url), "utf8");
-    const sync = viewer.slice(viewer.indexOf("async function executeSubmitStack"), viewer.indexOf("async function loadStack"));
-    expect(sync.indexOf("switched = true;")).toBeLessThan(sync.indexOf("repoStore.checkoutBranch(item.branch)"));
-    expect(sync.slice(sync.indexOf("} finally {"))).toContain("await returnToStartBranch(startBranch, {");
-    expect(sync).not.toContain("force");
+  it("runs a plan with rewritten branches only once the force push is on, or without pushing", () => {
+    expect(stackSyncRefusal(rewritten, { push: true, force: false })).toContain("feat/b, feat/c no longer contain what");
+    expect(stackSyncRefusal(rewritten, { push: true, force: true })).toBeNull();
+    expect(stackSyncRefusal(rewritten, { push: false, force: false })).toBeNull();
+    expect(stackSyncRefusal(plain, { push: true, force: false })).toBeNull();
   });
 });
