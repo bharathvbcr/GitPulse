@@ -9896,6 +9896,7 @@ pub(crate) fn handle_tool_call(requested: &str, arguments: &Value) -> Result<Val
                 override_preflight,
                 override_reason: override_reason.clone(),
                 head: None,
+                head_remote: None,
                 reviewers: Vec::new(),
                 labels: Vec::new(),
                 assignees: Vec::new(),

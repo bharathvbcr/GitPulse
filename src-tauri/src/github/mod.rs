@@ -113,6 +113,10 @@ pub struct PullRequestInfo {
     pub checks_pending: u32,
     #[serde(default)]
     pub checks_total: u32,
+    /// The head has more checks than were read, so the counts are of the first
+    /// ones only; `ci_status` takes the rest into account.
+    #[serde(default)]
+    pub checks_truncated: bool,
 }
 
 /// Pull request state filter accepted by paginated listings across GitHub,
@@ -1123,16 +1127,39 @@ pub fn pull_request_head(
     ))
 }
 
+/// [`pull_request_head`] of a branch that is pushed to the remote `pushed_to`.
+fn published_head(
+    repo_path: &str,
+    base: &GitHubRepoRef,
+    branch: &str,
+    pushed_to: &str,
+) -> Result<String, CommandError> {
+    let repo = validate_repo(repo_path)?;
+    crate::engine::remotes::require_configured(&repo, pushed_to)?;
+    let remote_v = git_text(&repo, &["remote", "-v"])?;
+    Ok(remote_choice::published_head(
+        &remote_v,
+        base,
+        branch,
+        pushed_to,
+        &ssh_alias::resolve_ssh_host,
+    ))
+}
+
 /// A [`PrAction::Create`] ready to send, and the local branch it opens from:
 /// the one the action names, or the checked-out one. The `--head` in the action
-/// is that branch as GitHub finds it ([`pull_request_head`]).
+/// is that branch as GitHub finds it: on the remote the action says it is pushed
+/// to, else where git's configuration has it ([`pull_request_head`]).
 pub fn resolve_create_head(
     repo_path: &str,
     remote: &GitHubRepoRef,
     action: &PrAction,
 ) -> Result<(PrAction, String), CommandError> {
     let mut named = action.clone();
-    let PrAction::Create { head, .. } = &mut named else {
+    let PrAction::Create {
+        head, head_remote, ..
+    } = &mut named
+    else {
         return Err("Only a new pull request has a head branch to choose".into());
     };
     let chosen = head
@@ -1146,7 +1173,10 @@ pub fn resolve_create_head(
     };
     crate::engine::git_writer::validate_ref_name(&branch)
         .map_err(|e| e.wrap(|e| format!("Head branch: {e}")))?;
-    *head = Some(pull_request_head(repo_path, remote, &branch)?);
+    *head = Some(match head_remote.as_deref() {
+        Some(pushed_to) => published_head(repo_path, remote, &branch, pushed_to)?,
+        None => pull_request_head(repo_path, remote, &branch)?,
+    });
     Ok((named, branch))
 }
 
@@ -1341,6 +1371,7 @@ struct CheckCounts {
     failed: u32,
     pending: u32,
     total: u32,
+    truncated: bool,
 }
 
 fn summarize_check_counts(value: &Option<serde_json::Value>) -> CheckCounts {
@@ -2147,7 +2178,8 @@ struct GqlCheckContextConnection {
 ///
 /// GitHub's own `state` is judged as one more check only when the head has more
 /// checks than one page holds: the rows then cannot show a failure past the page,
-/// and a partial read must not come out green.
+/// and a partial read must not come out green. The counts are then marked
+/// `truncated`.
 fn summarize_graphql_rollup(commits: &Option<GqlCommitConnection>) -> (String, CheckCounts) {
     let head = commits
         .as_ref()
@@ -2164,6 +2196,7 @@ fn summarize_graphql_rollup(commits: &Option<GqlCommitConnection>) -> (String, C
             checks.extend(contexts.nodes.iter().flatten().cloned());
             counts = summarize_check_counts(&Some(Value::Array(checks.clone())));
             complete = !contexts.page_info.has_next_page;
+            counts.truncated = !complete;
         }
         if !complete {
             checks.push(serde_json::json!({ "state": rollup.state }));
@@ -2232,6 +2265,7 @@ pub fn parse_pr_graphql_page(stdout: &[u8], state: PrState) -> Result<PullReques
                 checks_failed: check_counts.failed,
                 checks_pending: check_counts.pending,
                 checks_total: check_counts.total,
+                checks_truncated: check_counts.truncated,
             }
         })
         .collect();
@@ -2383,6 +2417,7 @@ fn parse_pr_list(
                 checks_failed: check_counts.failed,
                 checks_pending: check_counts.pending,
                 checks_total: check_counts.total,
+                checks_truncated: check_counts.truncated,
             }
         })
         .collect();
@@ -6273,6 +6308,11 @@ pub enum PrAction {
         /// where GitHub needs that.
         #[serde(default)]
         head: Option<String>,
+        /// The remote `head` is pushed to just before this, as the person
+        /// confirmed; `--head` then names the branch there. Absent when nothing
+        /// is pushed.
+        #[serde(default)]
+        head_remote: Option<String>,
         /// Optional reviewer logins or `org/team` handles (`--reviewer`).
         #[serde(default)]
         reviewers: Vec<String>,
@@ -7562,7 +7602,11 @@ fn read_pr_template(
 pub struct PrDraftSuggestion {
     pub title: String,
     pub body: String,
+    /// How many commits the text is from.
     pub commit_count: usize,
+    /// There are more commits: these are the newest ones.
+    #[serde(default)]
+    pub truncated: bool,
     /// `"commits"` when built deterministically, or the AI provider name.
     pub provider: String,
     /// True when AI generation was requested but fell back to commit-log fill.
@@ -7571,6 +7615,9 @@ pub struct PrDraftSuggestion {
     pub warnings: Vec<String>,
 }
 
+/// The most commits a pull request draft is written from.
+const MAX_PR_DRAFT_COMMITS: usize = 50;
+
 /// Builds a deterministic pull request title and Markdown summary from local
 /// `base..head` commits without making any network calls.
 pub fn fill_pr_draft_from_commits(
@@ -7578,6 +7625,16 @@ pub fn fill_pr_draft_from_commits(
     base: &str,
     head: &str,
 ) -> Result<PrDraftSuggestion, CommandError> {
+    pr_draft_and_base(repo_path, base, head).map(|(draft, _)| draft)
+}
+
+/// [`fill_pr_draft_from_commits`], and the commit it took `base` to be: the one
+/// the preflight compares with, so a local base that is behind adds nothing.
+pub(crate) fn pr_draft_and_base(
+    repo_path: &str,
+    base: &str,
+    head: &str,
+) -> Result<(PrDraftSuggestion, String), CommandError> {
     let repo = validate_repo(repo_path)?;
     let base = base.trim();
     let head = head.trim();
@@ -7589,19 +7646,23 @@ pub fn fill_pr_draft_from_commits(
         return Err(format!("The head and base branch are both {head}").into());
     }
 
-    let range = format!("{base}..{head}");
+    let base_oid = pr_preflight::base_commit(&repo, base).ok_or_else(|| {
+        format!("The base branch {base} is not in this checkout. Fetch it first.")
+    })?;
+    let range = format!("{base_oid}..{head}");
+    let limit = format!("--max-count={}", MAX_PR_DRAFT_COMMITS + 1);
     let raw = git_text(
         &repo,
         &[
             "log",
             "--no-merges",
-            "--max-count=50",
+            &limit,
             "--format=%s%x1f%b%x1e",
             &range,
         ],
     )?;
 
-    let commits: Vec<(String, String)> = raw
+    let mut commits: Vec<(String, String)> = raw
         .split('\x1e')
         .filter_map(|rec| {
             let trimmed = rec.trim();
@@ -7621,6 +7682,8 @@ pub fn fill_pr_draft_from_commits(
         return Err(format!("No commits found in {base}..{head}").into());
     }
 
+    let truncated = commits.len() > MAX_PR_DRAFT_COMMITS;
+    commits.truncate(MAX_PR_DRAFT_COMMITS);
     let commit_count = commits.len();
     let (title, body) = if commit_count == 1 {
         let (ref subject, ref commit_body) = commits[0];
@@ -7648,14 +7711,16 @@ pub fn fill_pr_draft_from_commits(
         (title, lines.join("\n"))
     };
 
-    Ok(PrDraftSuggestion {
+    let draft = PrDraftSuggestion {
         title,
         body,
         commit_count,
+        truncated,
         provider: "commits".into(),
         fallback: false,
         warnings: Vec::new(),
-    })
+    };
+    Ok((draft, base_oid))
 }
 
 fn humanize_branch_title(branch: &str) -> Option<String> {
@@ -7861,6 +7926,7 @@ pub fn pr_action_argv(
             override_preflight: _,
             override_reason: _,
             head: action_head,
+            head_remote: _,
             reviewers,
             labels,
             assignees,
@@ -10061,6 +10127,7 @@ mod tests {
             override_preflight: false,
             override_reason: None,
             head: None,
+            head_remote: None,
             reviewers: Vec::new(),
             labels: Vec::new(),
             assignees: Vec::new(),
@@ -10168,6 +10235,7 @@ mod tests {
             body: "<!-- waylode:stack -->\n<!-- /waylode:stack -->".into(),
             base: "feat/b1".into(),
             head: Some(head.into()),
+            head_remote: None,
             draft: false,
             override_preflight: false,
             override_reason: None,
@@ -10570,6 +10638,7 @@ mod tests {
             override_preflight: false,
             override_reason: None,
             head: None,
+            head_remote: None,
             reviewers: Vec::new(),
             labels: Vec::new(),
             assignees: Vec::new(),
@@ -13490,6 +13559,39 @@ mod tests {
         );
     }
 
+    /// A page that was cut keeps its own counts, marked as partial, beside a
+    /// status that knows what is past the page.
+    #[test]
+    fn a_cut_page_of_checks_is_marked_and_keeps_the_rollup_state() {
+        for (state, status) in [("FAILURE", "failure"), ("PENDING", "pending")] {
+            let checks: Vec<Value> = (0..100)
+                .map(|_| serde_json::json!({ "conclusion": "SUCCESS", "status": "COMPLETED" }))
+                .collect();
+            let row = |cut: bool| {
+                let payload = serde_json::json!({ "data": { "repository": { "pullRequests": {
+                    "totalCount": 1, "pageInfo": { "hasNextPage": false },
+                    "nodes": [{
+                        "number": 7, "title": "T", "state": "OPEN", "headRefName": "a",
+                        "baseRefName": "main", "url": "u",
+                        "commits": { "nodes": [{ "commit": { "statusCheckRollup": {
+                            "state": state,
+                            "contexts": { "pageInfo": { "hasNextPage": cut }, "nodes": checks }
+                        } } }] }
+                    }]
+                } } } });
+                parse_pr_graphql_page(payload.to_string().as_bytes(), PrState::Open)
+                    .unwrap()
+                    .pull_requests
+                    .remove(0)
+            };
+            let cut = row(true);
+            assert_eq!(cut.ci_status, status);
+            assert_eq!((cut.checks_passed, cut.checks_total), (100, 100));
+            assert!(cut.checks_truncated);
+            assert!(!row(false).checks_truncated);
+        }
+    }
+
     #[test]
     fn a_pull_request_search_is_one_bounded_argument() {
         let search = "crash --repo other/repo author:alice";
@@ -15340,6 +15442,7 @@ mod non_ascii_tail_tests {
                 override_preflight: false,
                 override_reason: None,
                 head: Some("feat/composer".into()),
+                head_remote: None,
                 reviewers: words(reviewers),
                 labels: words(labels),
                 assignees: words(assignees),
@@ -15529,6 +15632,57 @@ mod non_ascii_tail_tests {
         assert_eq!(found[0].content.len(), MAX_PR_TEMPLATE_BYTES);
     }
 
+    /// `feat` is cut from a fetched `origin/main` that is ahead of the local
+    /// `main`: only its own commits are its text.
+    #[test]
+    fn a_draft_from_commits_starts_at_the_fetched_base() {
+        let repo = crate::test_support::git_repo();
+        let root = repo.path().to_string_lossy().to_string();
+        let git = |args: &[&str]| crate::test_support::git_in(repo.path(), args);
+        let commit = |subject: &str| git(&["commit", "--allow-empty", "-q", "-m", subject]);
+        git(&["remote", "add", "origin", "https://github.com/me/app.git"]);
+        commit("base");
+        git(&["checkout", "-q", "-b", "feat"]);
+        commit("merged by someone else");
+        git(&["update-ref", "refs/remotes/origin/main", "HEAD"]);
+        git(&["update-ref", "refs/remotes/origin/release", "HEAD"]);
+        commit("mine");
+
+        // `release` is only on the remote.
+        for base in ["main", "release"] {
+            let draft = fill_pr_draft_from_commits(&root, base, "feat").unwrap();
+            assert_eq!((draft.title.as_str(), draft.commit_count), ("mine", 1));
+            assert!(!draft.truncated);
+            let (_, from) = pr_draft_and_base(&root, base, "feat").unwrap();
+            let preflight = pr_preflight::base_commit(repo.path(), base);
+            assert_eq!(Some(from), preflight);
+        }
+        let missing = fill_pr_draft_from_commits(&root, "gone", "feat").unwrap_err();
+        assert!(missing.contains("not in this checkout"), "{missing:?}");
+    }
+
+    #[test]
+    fn a_draft_from_more_commits_than_it_lists_says_so() {
+        let repo = crate::test_support::git_repo();
+        let root = repo.path().to_string_lossy().to_string();
+        let git = |args: &[&str]| crate::test_support::git_in(repo.path(), args);
+        git(&["commit", "--allow-empty", "-q", "-m", "base"]);
+        git(&["checkout", "-q", "-b", "feat"]);
+        let commit = |n: usize| {
+            let subject = format!("change {n}.");
+            git(&["commit", "--allow-empty", "-q", "-m", &subject]);
+        };
+        (1..=MAX_PR_DRAFT_COMMITS).for_each(commit);
+        let whole = fill_pr_draft_from_commits(&root, "main", "feat").unwrap();
+        assert_eq!((whole.commit_count, whole.truncated), (50, false));
+
+        commit(51);
+        let cut = fill_pr_draft_from_commits(&root, "main", "feat").unwrap();
+        assert_eq!((cut.commit_count, cut.truncated), (50, true));
+        assert!(cut.body.contains("- change 51."), "{}", cut.body);
+        assert!(!cut.body.contains("- change 1."), "{}", cut.body);
+    }
+
     #[test]
     fn a_chosen_head_is_named_as_github_finds_it() {
         let repo = crate::test_support::git_repo();
@@ -15548,6 +15702,7 @@ mod non_ascii_tail_tests {
             override_preflight: false,
             override_reason: None,
             head: head.map(String::from),
+            head_remote: None,
             reviewers: Vec::new(),
             labels: Vec::new(),
             assignees: Vec::new(),
@@ -15560,5 +15715,62 @@ mod non_ascii_tail_tests {
         // Only a branch of this checkout can be checked before it is sent.
         assert!(resolve_create_head(&root, &parent, &create(Some("me:feat/b"))).is_err());
         assert!(resolve_create_head(&root, &parent, &PrAction::Close { number: 1 }).is_err());
+    }
+
+    /// `--head` names the branch on the remote it was pushed to, whatever git's
+    /// configuration says about the branch.
+    #[test]
+    fn a_pushed_head_is_named_on_the_remote_it_was_pushed_to() {
+        let repo = crate::test_support::git_repo();
+        let root = repo.path().to_string_lossy().to_string();
+        let git = |args: &[&str]| crate::test_support::git_in(repo.path(), args);
+        git(&["remote", "add", "origin", "https://github.com/me/app.git"]);
+        let parent = parse_github_remote_url("https://github.com/acme/app.git").unwrap();
+        let head_on = |remote: &str| {
+            let action = PrAction::Create {
+                title: "t".into(),
+                body: String::new(),
+                base: "main".into(),
+                draft: false,
+                override_preflight: false,
+                override_reason: None,
+                head: Some("feat/b".into()),
+                head_remote: Some(remote.into()),
+                reviewers: Vec::new(),
+                labels: Vec::new(),
+                assignees: Vec::new(),
+            };
+            resolve_create_head(&root, &parent, &action).map(|(named, _)| match named {
+                PrAction::Create { head, .. } => head.unwrap_or_default(),
+                other => panic!("{other:?}"),
+            })
+        };
+        git(&[
+            "remote",
+            "add",
+            "upstream",
+            "https://github.com/acme/app.git",
+        ]);
+        // The remote an unpublished branch goes to here is the parent, so the
+        // branch is not looked for on the fork.
+        git(&["commit", "--allow-empty", "-q", "-m", "base"]);
+        git(&["branch", "feat/b"]);
+        git(&["config", "checkout.defaultRemote", "upstream"]);
+        let to = crate::engine::git_writer::GitWriter::push_destination(&root, "feat/b").unwrap();
+        assert_eq!(to.remote, "upstream");
+        assert_eq!(head_on(&to.remote).unwrap(), "feat/b");
+        assert_eq!(head_on("origin").unwrap(), "me:feat/b");
+        assert!(head_on("gone").is_err());
+
+        // One remote, fetched from the parent and pushed to the fork.
+        git(&["remote", "remove", "origin"]);
+        git(&[
+            "remote",
+            "set-url",
+            "--push",
+            "upstream",
+            "https://github.com/me/app.git",
+        ]);
+        assert_eq!(head_on("upstream").unwrap(), "me:feat/b");
     }
 }

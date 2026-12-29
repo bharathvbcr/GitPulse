@@ -1199,6 +1199,7 @@ pub fn run_with_extension<E: core_extension::DesktopExtensionHook>(extension: &E
             cmd_git_identity,
             cmd_set_git_identity,
             cmd_push,
+            cmd_push_destination,
             cmd_merge_branch,
             cmd_restack,
             cmd_plan_restack,

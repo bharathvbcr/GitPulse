@@ -222,6 +222,8 @@ export interface PullRequestInfo {
   checks_failed?: number;
   checks_pending?: number;
   checks_total?: number;
+  /** The head has more checks than were read: the counts are of the first ones only. */
+  checks_truncated?: boolean;
 }
 
 /** Mirrors `PullRequestCheckRun` in src-tauri/src/github/mod.rs. */
@@ -858,6 +860,8 @@ export interface PrDraftSuggestion {
   title: string;
   body: string;
   commit_count: number;
+  /** There are more commits: the text is from the newest `commit_count`. */
+  truncated: boolean;
   provider: string;
   fallback: boolean;
   warnings: string[];
@@ -951,6 +955,8 @@ export type PrAction =
       override_preflight?: boolean;
       override_reason?: string;
       head?: string;
+      /** The remote `head` is pushed to just before, as the person confirmed. */
+      head_remote?: string;
       reviewers?: string[];
       labels?: string[];
       assignees?: string[];
