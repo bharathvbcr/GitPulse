@@ -1080,6 +1080,7 @@ fn a_message_and_a_handoff_carry_their_job() {
             from_role: Some("planner".into()),
             from_callsign: Some("amber-otter".into()),
             change: None,
+            kind: None,
         },
     )
     .unwrap();
@@ -2529,6 +2530,38 @@ fn a_transfer_leaves_the_lane_of_another_providers_session_with_the_same_id() {
     .unwrap();
     let holders: Vec<String> = claimed(&bus).into_iter().map(|(id, _)| id).collect();
     assert_eq!(holders, ["codex:shared", "cursor:shared"]);
+}
+
+/// Its own id, or the one its session gave it: a renamed peer's lane can be under either.
+#[test]
+fn a_transfer_leaves_the_lane_that_another_providers_peer_had_before_it_was_renamed() {
+    for first in ["codex:early", "codex:shared"] {
+        let bus = Bus::new();
+        for id in [first, "codex:worker"] {
+            let named = PeerUpsert {
+                peer_id: Some(id.into()),
+                ..of_provider("codex", "shared")
+            };
+            assert_eq!(register(&bus, named).unwrap().peer_id, id);
+            if id == first {
+                claim_file(&bus, first, "src/a.rs");
+            }
+        }
+        register(&bus, of_provider("cursor", "shared")).unwrap();
+        claim_file(&bus, "cursor:shared", "src/a.rs");
+        let gives = |from: &str, to: &str| {
+            let files = ["src/a.rs".to_string()];
+            transfer_claims_atomic(bus.repo(), from, to, &files, &[], None).unwrap();
+            let holders = claimed(&bus).into_iter().map(|(id, _)| id);
+            holders.collect::<Vec<_>>()
+        };
+        assert_eq!(
+            gives("cursor:shared", "claude:taker"),
+            ["claude:taker", first]
+        );
+        // The peer itself still gives away what it holds there.
+        assert_eq!(gives("codex:worker", "claude:taker"), ["claude:taker"]);
+    }
 }
 
 /// Fills the handoffs file until `room` bytes are free: the oldest record is `first`, and

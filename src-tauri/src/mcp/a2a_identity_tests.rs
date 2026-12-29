@@ -408,7 +408,7 @@ fn a_withdrawn_ask_is_taken_from_the_session_it_was_left_in() {
 /// job finds the withdrawal under either.
 #[test]
 fn a_withdrawal_of_asks_of_several_jobs_is_read_under_each() {
-    use crate::engine::agent_bus::{withdraw_open_ask, MessageOrigin};
+    use crate::engine::agent_bus::{self, withdraw_open_ask, MessageOrigin};
     let (_dir, repo) = trusted_git_repo();
     let helper = Agent::join(&repo, "1d000022-0000-4000-8000-000000000001", json!({}));
     let read = |job: &str, ack: bool| {
@@ -437,12 +437,17 @@ fn a_withdrawal_of_asks_of_several_jobs_is_read_under_each() {
     .expect("a person may");
     assert_eq!(done.withdrawn.len(), 2);
     super::a2a::retract_withdrawn_asks(&repo, &done);
-    for job in ["build", "docs"] {
-        let page = read(job, false);
-        let rows = page["messages"].as_array().expect("messages");
-        assert_eq!(rows.len(), 1, "{page}");
-        assert_eq!(rows[0]["kind"], "withdraw", "{page}");
-    }
+    assert_eq!(helper.pending(), 1);
+    let is_read_under_each = || {
+        for job in ["build", "docs"] {
+            let page = read(job, false);
+            let rows = page["messages"].as_array().expect("messages");
+            assert_eq!(rows.len(), 1, "{page}");
+            assert_eq!(rows[0]["kind"], "withdraw", "{page}");
+        }
+    };
+    is_read_under_each();
+    let of_both = done.message.msg_id.expect("an id");
 
     // The withdrawal of an ask about no job is nothing to a reader of one.
     let asker = Agent::join(&repo, "1d000022-0000-4000-8000-000000000013", json!({}));
@@ -459,6 +464,27 @@ fn a_withdrawal_of_asks_of_several_jobs_is_read_under_each() {
     assert_eq!(done.withdrawn.len(), 1);
     let page = read("build", false);
     assert_eq!(page["messages"].as_array().map(Vec::len), Some(1), "{page}");
+
+    // The bus drops the row, and the copy in the mailbox is all that is left of it.
+    for n in 0..agent_bus::MAX_BUS_MESSAGES + 4 {
+        agent_bus::post_peer_message(
+            &repo,
+            MessageOrigin::Agent,
+            "claude:chatter",
+            Some(&helper.peer_id),
+            None,
+            "note",
+            &format!("filler {n}"),
+            None,
+            None,
+            1,
+            6,
+        )
+        .expect("posted");
+    }
+    let row = agent_bus::get_message_by_id(&repo, &of_both).expect("the bus");
+    assert!(row.is_none());
+    is_read_under_each();
 }
 
 #[test]

@@ -2212,6 +2212,8 @@ fn incoming(
             .as_deref()
             .and_then(|c| identity::callsign_from(c).ok()),
         change: None,
+        // The import record keeps it.
+        kind: None,
     };
     let in_reply_to = m
         .in_reply_to

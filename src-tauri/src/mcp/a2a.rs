@@ -4238,6 +4238,11 @@ fn collect_deduped_peer_inbox(
                 now_ms
             };
             if !seen_ids.contains(&env_id) {
+                // What another host's message says of its kind counts only if this clone imported it.
+                let kept_kind = match &env.provenance {
+                    EnvelopeProvenance::PeerAgent { labels, .. } => labels.kind.clone(),
+                    _ => None,
+                };
                 let sender_labels = match &env.provenance {
                     EnvelopeProvenance::PeerAgent { labels, .. }
                     | EnvelopeProvenance::TeammatePeerAgent { labels, .. } => labels.clone(),
@@ -4276,7 +4281,7 @@ fn collect_deduped_peer_inbox(
                                     from_agent: from_peer.clone(),
                                     to_agent: Some(canonical_reader.clone()),
                                     kind: imported.as_ref().map_or_else(
-                                        || "note".to_string(),
+                                        || kept_kind.unwrap_or_else(|| "note".to_string()),
                                         |origin| agent_bus::remote::local_kind(&origin.kind),
                                     ),
                                     body: env.claim.text,

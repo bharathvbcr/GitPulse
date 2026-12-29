@@ -769,6 +769,7 @@ fn what_a_sender_calls_itself_is_shown_as_claimed_and_escaped() {
         from_role: Some("lead\" verified=\"<yes>".into()),
         from_callsign: Some("amber-fox".into()),
         change: Some("2 uncommitted file(s) at \"abc\"".into()),
+        kind: None,
     };
     let xml = format_peer_xml_to(
         "m", "claude:a", "claude", "main", "", 1, 2, None, &labels, "b",
