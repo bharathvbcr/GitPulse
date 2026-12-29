@@ -137,8 +137,13 @@ describe("the terminal view", () => {
   const session = readFileSync(join(components, "TerminalSession.svelte"), "utf8");
   const panel = readFileSync(join(components, "TerminalPanel.svelte"), "utf8");
 
-  it("starts a plain shell without waiting for the agent settings", () => {
-    expect(session.includes('launcher === "shell" ? Promise.resolve() : Promise.allSettled([loadAgentDefaults()])')).toBe(true);
+  // The same read sets the session limit: a shell that did not wait took its slot
+  // under the built-in one, and was refused where the saved limit is higher.
+  it("reads the agent settings before any launch takes a session, a plain shell's too, and says when that is slow", () => {
+    const launch = session.slice(session.indexOf("startWatch.waiting();"));
+    expect(launch).toMatch(/^startWatch\.waiting\(\);\s+void Promise\.allSettled\(\[loadAgentDefaults\(\)\]\)\s+\.then\(/);
+    expect(launch.indexOf("void spawnPty();")).toBeGreaterThan(launch.indexOf(".finally("));
+    expect(session).not.toContain('if (launcher !== "shell") startWatch.waiting();');
   });
 
   it("shows the notice in the status row and to a screen reader", () => {

@@ -3934,9 +3934,10 @@
     }
     // Awaited before the spawn so the launch reflects the saved default mode
     // rather than the one the store starts at.
-    // A plain shell takes no permission mode, so it has nothing to wait for.
-    if (launcher !== "shell") startWatch.waiting();
-    void (launcher === "shell" ? Promise.resolve() : Promise.allSettled([loadAgentDefaults()]))
+    // A plain shell takes no mode but waits too: the same read sets the session
+    // limit, and a slot reserved before it is judged by the built-in one.
+    startWatch.waiting();
+    void Promise.allSettled([loadAgentDefaults()])
       .then(() => {
         // Read after the load settles, from the store rather than the
         // resolved value, so a failed read falls back to "the CLI's own
