@@ -620,17 +620,20 @@ fn a_state_file_whose_deletion_is_not_over_is_looked_at_again() {
     let (_dir, repo) = repo_dir();
     drop(open(&ledger_path(&repo)).unwrap());
     let shm = ledger_path(&repo).with_extension("sqlite-shm");
-    std::fs::write(&shm, b"").unwrap();
-    let mut looks = 0;
-    let found = checked_state_file_metadata_with(&shm, Some(Path::new(&repo)), |path| {
-        looks += 1;
-        if looks == 3 {
-            std::fs::remove_file(path).unwrap();
-        }
-        Err(std::io::Error::from_raw_os_error(5))
-    });
-    assert!(found.unwrap().is_none());
-    assert_eq!(looks, 3);
+    // ERROR_ACCESS_DENIED and ERROR_DELETE_PENDING.
+    for denial in [5, 303] {
+        std::fs::write(&shm, b"").unwrap();
+        let mut looks = 0;
+        let found = checked_state_file_metadata_with(&shm, Some(Path::new(&repo)), |path| {
+            looks += 1;
+            if looks == 3 {
+                std::fs::remove_file(path).unwrap();
+            }
+            Err(std::io::Error::from_raw_os_error(denial))
+        });
+        assert!(found.unwrap().is_none(), "{denial}");
+        assert_eq!(looks, 3, "{denial}");
+    }
 }
 
 /// The deletion ends when whoever has the file open lets go of it, which can take far
