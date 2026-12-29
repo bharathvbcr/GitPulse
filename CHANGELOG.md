@@ -11,6 +11,20 @@ released version needs a heading of the form `## [x.y.z] - YYYY-MM-DD` (or
 
 ## [Unreleased]
 
+## [0.2.0-beta.2] - 2026-12-27
+
+### Upgrade
+
+- **The DevMap store moves one way from schema 29 to schema 48.** The reader
+  floor is 30, so a `devmap` CLI or `waylode-mcp` that reads only schema 29
+  (including the beta.1 builds) cannot read an index that beta.2 writes. After
+  updating the app, update a separately installed `devmap` CLI too. Run
+  **Settings → Agents → Connect your agent** again so agents start the
+  `waylode-mcp` that ships with this version.
+- **The task board moves one way to dc-store schema 12 and workbench schema 20**
+  (from 11 and 17). Older programs refuse it, so update Waylode, Manvi, `dcstore`
+  and DevCouncil together. Waylode keeps a backup beside the board.
+
 ### Added
 
 - **Agents of two clones can write to each other.** `wl a2a export` writes a packet of
@@ -366,6 +380,185 @@ released version needs a heading of the form `## [x.y.z] - YYYY-MM-DD` (or
   required only where gh's default repository is not the one `origin` points at.
   An approval through `waylode_pr_review` also needs `head_oid`, the commit that
   was reviewed.
+- **Runtime isolation** (Settings → Agents → Runtime isolation level): Native
+  (trust and hook gates, not an OS sandbox), Contained (each provider's own
+  sandbox, with Grok and raw shells in `sandbox-exec` or `bwrap`), and
+  Container (an ephemeral OCI container or Apple microVM against a one-commit
+  shallow clone, with open, allowlist or offline egress). Managed Manvi runs
+  refuse to start under Contained or Container. Mavi is not covered by the
+  terminal posture. Limits are in [Security](docs/SECURITY.md).
+- **Keep Awake** on macOS (Settings → Keep Awake): a timed session, optional
+  auto-start while agents run, and lid-closed power changes behind a
+  person-installed sudoers rule for four `pmset` commands. Battery and thermal
+  floors end the session. `waylode_awake_status` and `waylode_awake_session`
+  stay off until `"mcp": {"awake": true}` in `tools.json`.
+- **What stays on is a setting.** Settings → Views hides a view from the header
+  and leaves it in the command palette. Settings → Features turns views,
+  sections, surfaces and background work off and closes every door. Settings →
+  Mods installs declarative mods that stay off until enabled, and Help →
+  Enable Safe Mode (Disable Mods) turns them all off. Settings → Profiles & Sync switches Full
+  Agentic, Pure Git and Minimal, and exports a `waylode-profile/1` file. The
+  shortcuts window records a replacement chord.
+- **Idle memory efficiency** (Settings → Agents, Balanced by default) frees
+  off-screen GPU contexts and caches, then hibernates an idle window after 10
+  minutes. Shells and agent sessions stay in `waylode-ptyd`.
+- **Two hygiene reclaim scopes ship on:** build caches in idle linked
+  worktrees, and agent scratch builds. Neither deletes anything until a person
+  previews the set with Inspect saved roots. A policy saved before the default
+  changed shows the scopes on and still waits for a new preview.
+- **Leased builds compile without incremental by default.**
+  `host_load_leases.incremental_off` (default true) sets `CARGO_INCREMENTAL=0`
+  for a build that holds a slot. Turning the setting off keeps incremental
+  compilation. Nothing is deleted.
+- **Plain-text logs kept for 7 days**, one live file per binary, rotated near
+  2 MB or at the UTC day, credentials redacted before the line is written.
+  Diagnostics → Log files opens the folder. [Logs](docs/LOGS.md).
+- **`waylode_stack_info` answers for an inert repository.** It is a Git read.
+  The stacks file is not followed through a symlink.
+
+- **A prompt box under agent terminals, for dictation and proofreading.** Turn
+  on **Settings → Appearance → Prompt box under agent terminals**, or **Prompt
+  box** in an agent tab's options. A terminal's input line is not a text field,
+  so dictation and writing tools that edit the focused field (macOS dictation,
+  Writing Tools, DevType's voice and proofread actions) cannot work inside it.
+  This box is an ordinary text field for them to edit. While the agent is
+  asking a permission question, Send waits and says why, because typed text
+  would answer that question. Return types the prompt into the session through the
+  same path as your own typing (a block of lines as one bracketed paste), then
+  presses Return after the same 40 ms settle that `waylode_terminal_send` uses.
+  Shift+Return adds a line, and Escape goes back to the terminal. The box has a
+  fixed height, so typing never resizes the agent's screen. Off by default.
+
+- **Mavi over SSH lists Other changes and resumes with its history.** A
+  thread running on an SSH host now takes the same turn fingerprint a local
+  one does, read over ssh, so files a command, formatter or generator changed
+  on the host show as Other changes with their patches. Resuming a remote
+  thread reads the conversation's transcript from the host (the same locator
+  rule and 16 MiB bound as a local resume) instead of starting empty, and a
+  conversation saved for another directory there is refused, as it is locally.
+  The fingerprint, transcript and patch reads share one ssh spawn path with
+  the probe's options and confined environment. A patch is read only for a
+  file under the thread's repository (or its directory outside Git), now also
+  by the absolute path the agent's edit tools use; a path that leaves it,
+  directly or through a symbolic link to a directory, is refused
+  ([Mavi](docs/MAVI.md)).
+
+- **Allowed automatically: repositories whose Git setup runs nothing.** A
+  repository whose own Git files name no program to run (no hooks but samples,
+  no `include`, no program-naming key, no submodule or embedded repository)
+  opens with no prompt on Unix hosts (not Windows), and Git and the repository read
+  tools work in it, including over MCP and the file watch. Everything that
+  runs the repository's own code still asks: staging, committing, stashing,
+  scripts, installs, agents, terminals, the task board and the agent-to-agent
+  reads. The sidebar says so and offers **Trust**; a refused terminal, stage,
+  stash or commit offers the prompt and retries. Security impact: this widens
+  who can run Git without asking, but only against a configuration that names
+  no program, and a process running as the same user could already write the
+  trust store ([Security](docs/SECURITY.md)).
+- **Trusted folders.** **Settings → Agents → Trusted folders**, the `Trust
+  <parent folder>` choice in the trust prompt, or `waylode-mcp trust --folder
+  <dir>` trusts every repository inside a folder, including ones added later.
+  The home folder and what contains it, temporary and shared folders,
+  Downloads, the Trash and the folders that hold drives cannot be trusted; a
+  folder another account owns or can write is refused; at most 32 can be
+  trusted. Security impact: a repository cloned into the folder later is
+  trusted, including its hooks and scripts, which the confirmation says.
+- **Revoking a repository means "always ask".** The repository asks every time
+  until you trust it again, even where it is inert or sits in a trusted
+  folder, so Git and the read tools stop working in it too. The prompt says why
+  a repository asks.
+- **`waylode-mcp trust` for hosts with no desktop.** In the headless build
+  (from source; no Linux build is published) the person who owns the host
+  grants trust in a terminal with `waylode-mcp trust <path>`, `--folder <dir>`,
+  `--list` (which shows when and by which surface each grant was made) and
+  `--revoke`, each change written to the durable log; its grant forms
+  (`<path>` and `--folder`, `--yes` for a setup script included) refuse inside
+  an agent session, while `--list` and `--revoke` are not gated. On a host where the agent runs as the same
+  user that check is a speed bump, not a gate. The MCP server still never grants trust,
+  the refusal names the command and the parent folder when it may be trusted,
+  and a kickoff with no desktop reports `no_desktop_on_host` instead of a
+  queued spawn that can never happen. [Cloud, SSH and Remote Control
+  sessions](docs/CLOUD_SESSIONS.md) says how to set a host up by hand.
+
+- **Several Claude accounts for remote runners.** Save each `claude setup-token`
+  token under a name in the Runners panel (one Keychain item each); pick the
+  account each approved host uses beside its "Use my Mac's Claude sign-in"
+  switch, and optionally another saved account when a session starts. Turning
+  the switch on or moving a host to another account asks in a native dialog,
+  and so does every start that picks an account the host was not confirmed
+  for; picking an account for a start never turns the switch on.
+- **Mavi**, a chat-first view for coding agents ([docs/MAVI.md](docs/MAVI.md)).
+  Claude Code runs in its structured stream-json mode, here or on an SSH host,
+  and its work reads as a timeline: tool runs collapsed by what they did,
+  permission requests answered in place against the change they propose, a
+  queue for messages written while a turn runs, Stop, and Resume of the
+  conversation after a quit. SSH uses the system `ssh` with `BatchMode` and
+  strict host keys, and checks a host before starting with a typed answer.
+- **Live changes per turn.** Mavi's Changes column shows, per file, the edit an
+  agent is asking to make, the exact hunks of each edit it made, and paths that
+  changed during the turn outside its edit tools ("Other", from a read-only
+  worktree fingerprint at each turn boundary), for one turn or the whole thread.
+- **Mavi is part of the app and the terminal dock.** The Mavi tab carries a
+  count of threads waiting for you; a thread that starts waiting or fails
+  raises a toast with Open; the command palette starts, asks about the open
+  file, and opens threads; new threads take Claude's defaults from Settings →
+  Agents and can start in a new worktree. In the dock: New Mavi thread in the
+  + menu, live threads in the terminal pill's menu, open file panes reload
+  (and Follow agent works) as a Mavi agent edits, Open a terminal here, and
+  **Continue in terminal / Bring back to Mavi**, which moves a conversation
+  between Mavi and a Claude Code tab without ever running it twice. Running
+  Mavi threads are named in the quit question.
+- **Continue in Mavi, with the conversation's history.** A Claude Code tab's
+  menu moves its conversation into a Mavi thread, checked before the tab ends
+  and started only after it has exited. Every resume (after a quit, Bring back
+  to Mavi, Continue in Mavi) now shows the earlier turns, read from Claude
+  Code's own transcript and rendered like live ones, edits and their hunks
+  included, instead of an empty timeline.
+- **The Agents window lists Mavi threads**, under the plane's rows and in its
+  columns, counted in the headline, and following its filter and repository
+  scope, with Open and End.
+- **Mavi audit pass.** Permission requests: no single-key Allow, a subagent's
+  request is always shown, withheld inputs are labelled, and a request closes
+  when its tool finishes or is cancelled; the "waiting for you" bar appears only
+  when the card is off screen. Per-thread drafts; queued messages survive a
+  refused send and return to the composer when the agent ends; threads can be
+  renamed, and removing one asks first. Turn footers and the Changes column no
+  longer count proposed edits or show zero counts, and turn totals are computed
+  in one pass. The host refuses SSH diffs of absolute paths, never shows a
+  tracked unchanged file as new, keeps oversized permission requests
+  answerable, and reserves a worktree and conversation while a thread starts.
+- **Mavi: the rest of the audit.** Windows paths match their worktree (edit
+  chips, the Changes column, file reloads); a thread is not marked seen under
+  an expanded terminal dock; drafts and queued messages survive a quit, and the
+  quit question names queued messages; a subagent's streamed output is kept
+  apart from the main agent's and its prose stays with its Task; one quiet
+  screen-reader announcement per state change; tool groups keep their key (and
+  their expanded state) when an answered request joins them.
+- **Live pulse knows which agent is editing.** Explorer's Live pulse shows the
+  Mavi threads working in the repository, badges and lists first the files they
+  touched, and warns before discarding a file an agent is editing right now.
+- **Skills for landing work: `gitpulse:commit-and-merge`, `gitpulse:merge-prs`
+  and `gitpulse:wrap-up`.**
+  - `commit-and-merge` commits finished worktrees and merges the verified
+    branches into the default branch. It keeps every locked-in branch: locked
+    worktrees, branches a live agent holds, protected and `archive/**` names,
+    and the repository's own list in `git config gitpulse.lockedBranch`.
+    A locked-in branch may merge once it verifies, and is never deleted,
+    rewritten or committed into.
+  - `merge-prs` merges open pull requests with `gh`. Each merge is pinned to
+    the head commit that was checked, and none happens without the owner's yes
+    on the list.
+  - `wrap-up` lets running agents finish, fixes the critical bugs found,
+    reviews every branch with the strongest model, then merges, prunes stale
+    and regressed branches behind backup refs, and updates the task board.
+
+  A repository can store its gate, integration worktree and disk floor in
+  `gitpulse.*` git config, so no skill carries any one repository's names or
+  paths.
+
+- **The managed Antigravity plugin installs `gitpulse-merge-train`**, with its
+  `failset` helper, beside `gitpulse-commit-and-merge`, `gitpulse-merge-prs` and
+  `gitpulse-wrap-up`, so the landing skills' references to it resolve there too.
 
 ### Changed
 
@@ -427,9 +620,9 @@ released version needs a heading of the form `## [x.y.z] - YYYY-MM-DD` (or
   only looked at before the landing in the app, and only for agents through MCP.
 - **The DevMap store moves one way to schema 48.** Waylode now reads and expects
   the DevMap at DevCouncil `3401f3ee`. A repository's index is rebuilt once. The
-  reader floor stays 30, so an earlier Waylode still reads the new index, but an
-  earlier `devmap` refuses to write it: update a separately installed `devmap`
-  with the app. Manvi moves to the version that expects the same DevMap.
+  reader floor stays 30, so a build that reads schema 30 or later still reads the new
+  index (beta.1 does not), but an earlier `devmap` refuses to write it: update a
+  separately installed `devmap` with the app. Manvi moves to the version that expects the same DevMap.
 - The code map draws large graphs in far fewer strokes. When more than 12,000
   unselected links are in view (6,000 when zoomed far out), it draws an even
   sample of them. Links of a selected symbol are always all drawn.
@@ -458,19 +651,19 @@ released version needs a heading of the form `## [x.y.z] - YYYY-MM-DD` (or
 
 - **The release workflow compiles the two macOS architectures side by side.** The
   macOS build was one job that compiled arm64 and then x86_64: 189m05s in the
-  v0.2.0-beta.2 run (47635513607), the longest job of the release. It is now three
-  jobs. One builds the frontend once, two compile one architecture each against
+  6 December attempt at this release (run 47635513607), its longest job. It is
+  now three jobs. One builds the frontend once, two compile one architecture each against
   that frontend, and one stitches the binaries and bundles the app without
   compiling. In two trial runs of those jobs the compiles took 117 and 98 minutes,
   then 89 and 95, so the macOS build takes about as long as its slower
   architecture, plus the wait for a macOS runner at each of the three steps. The
   app from the second trial (run 47702893706) has the same file list, binary sizes
-  and `Info.plist` as the shipped beta.2 app, and both halves embed the same
-  frontend. Not yet run on a tag.
+  and `Info.plist` as the app from that attempt, and both halves embed the same
+  frontend. No tag was released this way before this one.
 
 - **The release workflow runs its tests beside the platform builds, not in front
   of them.** Pre-flight used to run every gate and the full test suites before any
-  build started: 86 minutes in the v0.2.0-beta.2 run (47635513607), followed by a
+  build started: 86 minutes on 6 December (run 47635513607), followed by a
   189-minute macOS build. Pre-flight is now only the tag identity, version and
   changelog checks (9 seconds in that run). A new `tests` job runs the gates and
   suites while the build jobs run. The build jobs hold no token and only
@@ -480,7 +673,7 @@ released version needs a heading of the form `## [x.y.z] - YYYY-MM-DD` (or
   "Re-run failed jobs" re-runs them and the release jobs skipped behind them, and
   those use the installers the first attempt built, which are now kept for 7 days
   (was 1). That was checked on a stand-in workflow with the same job graph (run
-  47701378742). The release workflow itself has not yet run on a tag.
+  47701378742). No tag was released this way before this one.
 
 - **Mobile app on Expo SDK 58, waylode-core on TypeScript 6.0.3.** `apps/mobile`
   moves to Expo SDK 58 (with `expo-linking` as a direct dependency for
@@ -559,6 +752,53 @@ released version needs a heading of the form `## [x.y.z] - YYYY-MM-DD` (or
   or not at all, and the preview says so.
 - **`portable.sh` uses programs from outside the repository.** If a program is
   only inside it, the script stops and names it.
+- **Windows hook and setup commands stay in the plain-word subset (breaking on Windows).** A hook
+  (`post_create`, `pre_merge`, `post_merge`) or setup command that runs through
+  `cmd /C` is judged by the command gate, which admits only plain words joined
+  by `&`, `&&`, `|` and `||`, with the redirections `>`, `>>`, `<` and `N>&M`.
+  It refuses, hard, `:` (so any absolute drive path), `\`, quotes, `%`
+  expansions and the built-ins it does not model (`type`, `set`, `start`). A
+  refused `post_merge` hook is reported in `hook_error` after the merge and
+  teardown have landed, naming what the gate refused. Name files in the hook's
+  working directory (the repository root for `post_merge`) rather than by an
+  absolute path, and create a marker file with `echo x> file` (it writes `x`)
+  instead of `type nul > C:\...`. The gate's model of `cmd` is to be extended
+  in DevCouncil issue #71 (https://github.com/bharathvbcr/DevCouncil/issues/71).
+
+- **The app's name is Waylode.** The window title, in-app text, README and
+  docs use it. The binaries are `waylode`, `waylode-mcp`, `waylode-hook`,
+  `waylode-ptyd` and `wayloded`, and the old `gitpulse*` names remain as
+  compatibility links. MCP still accepts `gitpulse_*` tool names and
+  `gitpulse://` addresses. `GITPULSE_*` variables and `gitpulse.*` git config
+  keys still work. `node scripts/brand-rename.mjs` applies the rename, and its
+  contract test fails if the old name comes back in the app's text.
+- **GitPulse's branch cleanup keeps locked-in branches.** The dead-branch scan
+  marks every branch under a `git config gitpulse.lockedBranch` value or under
+  `archive/` as protected, a clean refuses to delete one, the Ops cleanup plan
+  never proposes one, and `gitpulse_worktree_prune` skips its worktree even with
+  `force`. Values match as `git for-each-ref` matches them, the same as the
+  landing skills. A config GitPulse cannot read refuses the delete.
+
+- **The plugin manifests no longer say GitPulse "never writes git".** Its
+  worktree tools and landing skills do write; the description now says it never
+  runs `git push`, and that the skills that change the default branch or the
+  remote act only after you approve their plan.
+
+- **`gitpulse:merge-train` no longer names particular repositories or paths.**
+  It reads each repository's gate from its settings or its own instructions.
+  Logs and reports now go under `<git-common-dir>/gitpulse/`, which no
+  repository tracks. `failset` reports the two step-header runner formats as
+  `ci-local-steps` and `local-ci-js`.
+
+- **Plugin skills drop the repeated `gitpulse-` prefix.** Hosts already put the
+  plugin's name in front of its skills, so they showed as
+  `gitpulse:gitpulse-insights`. They are now `gitpulse:insights`,
+  `gitpulse:collisions`, `gitpulse:tasks`, `gitpulse:terminal`, `gitpulse:load`
+  and `gitpulse:merge-train` (`plugins/gitpulse/skills/<name>`). Antigravity runs
+  a plugin's skill as a bare `/<name>` with no plugin namespace, so the managed
+  Antigravity plugin keeps the prefixed names (`/gitpulse-insights`) and its
+  copies name each other that way; a GitPulse terminal launch tells each agent
+  the spelling its host uses.
 
 ### Fixed
 
@@ -897,8 +1137,8 @@ released version needs a heading of the form `## [x.y.z] - YYYY-MM-DD` (or
 - **The release workflow can attach its checksums and SBOMs.** The step that adds
   `SHA256SUMS.txt` and the two SBOMs to the draft sent each file to GitHub's upload
   host with `gh api --input -`. `gh` sends a piped body without a `Content-Length`,
-  and the upload host answers `400 Bad Content-Length`, so the v0.2.0-beta.2 run
-  built and uploaded all ten installers and then failed at this step on every
+  and the upload host answers `400 Bad Content-Length`, so the 6 December
+  attempt at this release built and uploaded all ten installers and then failed at this step on every
   attempt (run 47635513607). The three files were attached outside the workflow.
   The step now sends each body from a temporary file, as the installer upload
   already did. A GitHub call that fails after its status line is printed now
@@ -906,12 +1146,12 @@ released version needs a heading of the form `## [x.y.z] - YYYY-MM-DD` (or
   three times. A 408 request timeout is still retried, like a 5xx.
 
 - **The release workflow's macOS leg has its own limit, sized for a cold universal
-  build.** The build matrix shared one 90-minute limit, and the v0.2.0-beta.2
-  macOS leg was cancelled at it. A cold universal build at the release profile's
-  single codegen unit later measured 139 minutes (two passes of 73 and 63 minutes
+  build.** The build matrix shared one 90-minute limit, and the macOS leg of
+  the first attempt at this release was cancelled at it. A cold universal build at
+  the release profile's single codegen unit later measured 139 minutes (two passes of 73 and 63 minutes
   on a 7 GiB runner). Each matrix leg
   now sets `limit`: macOS 240, the others 90. Pre-flight, which took 100 of its
-  120 minutes in that release run, now has 180. The v0.2.0-beta.2 macOS installers
+  120 minutes in that release run, now has 180. The macOS installers of that attempt
   were built outside the workflow because of the old limit.
 
 - **Landing, worktrees, stash, undo and checkpoint restore work with Manvi installed.**
@@ -966,6 +1206,56 @@ released version needs a heading of the form `## [x.y.z] - YYYY-MM-DD` (or
   `git worktree prune` only for one that is really gone.
 - **The Antigravity plugin says when `waylode-mcp` or `waylode-hook` is missing**
   and how to set it up again.
+- **The Agents inbox counts only live peers as live.** The "Live peers" strip,
+  the **Peers** button and the **Inbox** tab badge counted every session the
+  registry held (239 on a busy repository, 26 of them live). The app's inbox
+  and peers reads now apply the same default listing as `waylode_agent_peers`
+  (exited, dormant and resumable-but-idle-over-a-day sessions are left out and
+  counted; **Show them** in the Peers panel lists every peer, so an exited one
+  that still holds claims can be named), the strip shows chips for live peers only, with a "N not live" count that opens
+  the panel, and the panel lists live peers first, then the rest. Thread
+  selection, "Select visible" (now a select-all box that shows a partial
+  selection), checklist steps and "Transfer claims with handoff" are checkboxes
+  instead of switches.
+- **Old dead peers are pruned again.** A peer write probes at most 32 old
+  records, and always the same first 32 in id order. Resumable sessions, which a
+  saved transcript always keeps, filled that budget, so provably dead records
+  sorted after them were never removed. The probe window now rotates with each
+  write, so every old record is checked within a few writes.
+- **`REPOSITORY_DIRECTORY_IS_SHARED` no longer refuses every directory under a
+  `umask 002` home on Linux** (the headless source build; no Linux build is
+  published). A group-write bit counts as private when the group is one only
+  you can be in (your own primary group, no other member, no other local
+  account), which Ubuntu's default 775 directories are. Other write never
+  counts, and every lookup that fails, every directory-service account and
+  every platform other than Linux still answers "shared".
+- **`waylode-mcp` reports a non-UTF-8 argument as a usage error** (exit 2,
+  naming its position) instead of panicking with status 101.
+- **A config, cache, state or home directory taken from the environment is
+  used only when it is absolute and non-empty**, so the trust store and the
+  durable log no longer move with the working directory.
+- **Linux: a live agent no longer reads as gone, and loses its lane claim, after
+  the system clock is stepped.** Peers and claims record the process's creation
+  identity beside its start stamp.
+
+- File claims are no longer lost when several hooks compact or repair the claim
+  store at once. A compaction recognised the file it had read by its device and
+  inode number, and once that file was replaced the number could be reused by a
+  newer one; the stale compaction then took the newer file for its own and
+  renamed its older rows over it, dropping every claim appended in between,
+  each of them having been reported as written. A compaction now keeps the file
+  it read open until it is done, so the number cannot be reused meanwhile.
+- **Linux bundling of a beta.** A beta's version (`X.Y.Z-beta.N`) is not a legal
+  RPM version, and Tauri takes the rpm's version straight from the app version, so
+  bundling failed at the `.rpm` (`invalid version "0.2.0-beta.1": contains invalid
+  character`) on the release's Linux legs and CI's ARM Bundle job. A beta's Linux
+  legs now bundle the `.deb` and the AppImage only, and the release manifest expects
+  ten installers for a beta; a stable release still ships both rpms (twelve).
+- **A folder named Manvi or DevCouncil is no longer taken for its checkout.**
+  The tool-install search took the first parent directory with the tool's name,
+  so Manvi's own data folder (`%LOCALAPPDATA%\Manvi`, beside Waylode's) read as
+  a checkout and the install reported a missing `go.mod` instead of "no Manvi
+  checkout found". A directory now counts only if it has the tool's layout.
 
 ### Security
 
@@ -1071,308 +1361,6 @@ released version needs a heading of the form `## [x.y.z] - YYYY-MM-DD` (or
   spend limits and runners. In Bypass, Waylode only says so.
 - **An agent's command may not write the repository's `.codex` folder**, and
   agents' settings files are not copied into a delegated worktree.
-
-## [0.2.0-beta.2] - 2026-12-05
-
-### Upgrade
-
-- **The DevMap store moves one way from schema 29 to schema 48.** The reader
-  floor is 30, so a `devmap` CLI or `waylode-mcp` that reads only schema 29
-  (including the beta.1 builds) cannot read an index beta.2 writes. After
-  updating the app, update a separately installed `devmap` CLI too. Run
-  **Settings → Agents → Connect your agent** again so agents start the
-  `waylode-mcp` that ships with this version.
-- **The task board moves one way to dc-store schema 12 and workbench schema 20**
-  (from 11 and 17). Older programs refuse it, so update Waylode, Manvi, `dcstore`
-  and DevCouncil together. Waylode keeps a backup beside the board.
-
-### Added
-
-- **Runtime isolation** (Settings → Agents → Runtime isolation level): Native
-  (trust and hook gates, not an OS sandbox), Contained (each provider's own
-  sandbox, with Grok and raw shells in `sandbox-exec` or `bwrap`), and
-  Container (an ephemeral OCI container or Apple microVM against a one-commit
-  shallow clone, with open, allowlist or offline egress). Managed Manvi runs
-  refuse to start under Contained or Container. Mavi is not covered by the
-  terminal posture. Limits are in [Security](docs/SECURITY.md).
-- **Keep Awake** on macOS (Settings → Keep Awake): a timed session, optional
-  auto-start while agents run, and lid-closed power changes behind a
-  person-installed sudoers rule for four `pmset` commands. Battery and thermal
-  floors end the session. `waylode_awake_status` and `waylode_awake_session`
-  stay off until `"mcp": {"awake": true}` in `tools.json`.
-- **What stays on is a setting.** Settings → Views hides a view from the header
-  and leaves it in the command palette. Settings → Features turns views,
-  sections, surfaces and background work off and closes every door. Settings →
-  Mods installs declarative mods that stay off until enabled, and Help →
-  Enable Safe Mode (Disable Mods) turns them all off. Settings → Profiles & Sync switches Full
-  Agentic, Pure Git and Minimal, and exports a `waylode-profile/1` file. The
-  shortcuts window records a replacement chord.
-- **Idle memory efficiency** (Settings → Agents, Balanced by default) frees
-  off-screen GPU contexts and caches, then hibernates an idle window after 10
-  minutes. Shells and agent sessions stay in `waylode-ptyd`.
-- **Two hygiene reclaim scopes ship on:** build caches in idle linked
-  worktrees, and agent scratch builds. Neither deletes anything until a person
-  previews the set with Inspect saved roots. A policy saved before the default
-  changed shows the scopes on and still waits for a new preview.
-- **Leased builds compile without incremental by default.**
-  `host_load_leases.incremental_off` (default true) sets `CARGO_INCREMENTAL=0`
-  for a build that holds a slot. Turning the setting off keeps incremental
-  compilation. Nothing is deleted.
-- **Plain-text logs kept for 7 days**, one live file per binary, rotated near
-  2 MB or at the UTC day, credentials redacted before the line is written.
-  Diagnostics → Log files opens the folder. [Logs](docs/LOGS.md).
-- **`waylode_stack_info` answers for an inert repository.** It is a Git read.
-  The stacks file is not followed through a symlink.
-
-- **A prompt box under agent terminals, for dictation and proofreading.** Turn
-  on **Settings → Appearance → Prompt box under agent terminals**, or **Prompt
-  box** in an agent tab's options. A terminal's input line is not a text field,
-  so dictation and writing tools that edit the focused field (macOS dictation,
-  Writing Tools, DevType's voice and proofread actions) cannot work inside it.
-  This box is an ordinary text field for them to edit. While the agent is
-  asking a permission question, Send waits and says why, because typed text
-  would answer that question. Return types the prompt into the session through the
-  same path as your own typing (a block of lines as one bracketed paste), then
-  presses Return after the same 40 ms settle that `waylode_terminal_send` uses.
-  Shift+Return adds a line, and Escape goes back to the terminal. The box has a
-  fixed height, so typing never resizes the agent's screen. Off by default.
-
-- **Mavi over SSH lists Other changes and resumes with its history.** A
-  thread running on an SSH host now takes the same turn fingerprint a local
-  one does, read over ssh, so files a command, formatter or generator changed
-  on the host show as Other changes with their patches. Resuming a remote
-  thread reads the conversation's transcript from the host (the same locator
-  rule and 16 MiB bound as a local resume) instead of starting empty, and a
-  conversation saved for another directory there is refused, as it is locally.
-  The fingerprint, transcript and patch reads share one ssh spawn path with
-  the probe's options and confined environment. A patch is read only for a
-  file under the thread's repository (or its directory outside Git), now also
-  by the absolute path the agent's edit tools use; a path that leaves it,
-  directly or through a symbolic link to a directory, is refused
-  ([Mavi](docs/MAVI.md)).
-
-- **Allowed automatically: repositories whose Git setup runs nothing.** A
-  repository whose own Git files name no program to run (no hooks but samples,
-  no `include`, no program-naming key, no submodule or embedded repository)
-  opens with no prompt on Unix hosts (not Windows), and Git and the repository read
-  tools work in it, including over MCP and the file watch. Everything that
-  runs the repository's own code still asks: staging, committing, stashing,
-  scripts, installs, agents, terminals, the task board and the agent-to-agent
-  reads. The sidebar says so and offers **Trust**; a refused terminal, stage,
-  stash or commit offers the prompt and retries. Security impact: this widens
-  who can run Git without asking, but only against a configuration that names
-  no program, and a process running as the same user could already write the
-  trust store ([Security](docs/SECURITY.md)).
-- **Trusted folders.** **Settings → Agents → Trusted folders**, the `Trust
-  <parent folder>` choice in the trust prompt, or `waylode-mcp trust --folder
-  <dir>` trusts every repository inside a folder, including ones added later.
-  The home folder and what contains it, temporary and shared folders,
-  Downloads, the Trash and the folders that hold drives cannot be trusted; a
-  folder another account owns or can write is refused; at most 32 can be
-  trusted. Security impact: a repository cloned into the folder later is
-  trusted, including its hooks and scripts, which the confirmation says.
-- **Revoking a repository means "always ask".** The repository asks every time
-  until you trust it again, even where it is inert or sits in a trusted
-  folder, so Git and the read tools stop working in it too. The prompt says why
-  a repository asks.
-- **`waylode-mcp trust` for hosts with no desktop.** In the headless build
-  (from source; no Linux build is published) the person who owns the host
-  grants trust in a terminal with `waylode-mcp trust <path>`, `--folder <dir>`,
-  `--list` (which shows when and by which surface each grant was made) and
-  `--revoke`, each change written to the durable log; its grant forms
-  (`<path>` and `--folder`, `--yes` for a setup script included) refuse inside
-  an agent session, while `--list` and `--revoke` are not gated. On a host where the agent runs as the same
-  user that check is a speed bump, not a gate. The MCP server still never grants trust,
-  the refusal names the command and the parent folder when it may be trusted,
-  and a kickoff with no desktop reports `no_desktop_on_host` instead of a
-  queued spawn that can never happen. [Cloud, SSH and Remote Control
-  sessions](docs/CLOUD_SESSIONS.md) says how to set a host up by hand.
-
-- **Several Claude accounts for remote runners.** Save each `claude setup-token`
-  token under a name in the Runners panel (one Keychain item each); pick the
-  account each approved host uses beside its "Use my Mac's Claude sign-in"
-  switch, and optionally another saved account when a session starts. Turning
-  the switch on or moving a host to another account asks in a native dialog,
-  and so does every start that picks an account the host was not confirmed
-  for; picking an account for a start never turns the switch on.
-- **Mavi**, a chat-first view for coding agents ([docs/MAVI.md](docs/MAVI.md)).
-  Claude Code runs in its structured stream-json mode, here or on an SSH host,
-  and its work reads as a timeline: tool runs collapsed by what they did,
-  permission requests answered in place against the change they propose, a
-  queue for messages written while a turn runs, Stop, and Resume of the
-  conversation after a quit. SSH uses the system `ssh` with `BatchMode` and
-  strict host keys, and checks a host before starting with a typed answer.
-- **Live changes per turn.** Mavi's Changes column shows, per file, the edit an
-  agent is asking to make, the exact hunks of each edit it made, and paths that
-  changed during the turn outside its edit tools ("Other", from a read-only
-  worktree fingerprint at each turn boundary), for one turn or the whole thread.
-- **Mavi is part of the app and the terminal dock.** The Mavi tab carries a
-  count of threads waiting for you; a thread that starts waiting or fails
-  raises a toast with Open; the command palette starts, asks about the open
-  file, and opens threads; new threads take Claude's defaults from Settings →
-  Agents and can start in a new worktree. In the dock: New Mavi thread in the
-  + menu, live threads in the terminal pill's menu, open file panes reload
-  (and Follow agent works) as a Mavi agent edits, Open a terminal here, and
-  **Continue in terminal / Bring back to Mavi**, which moves a conversation
-  between Mavi and a Claude Code tab without ever running it twice. Running
-  Mavi threads are named in the quit question.
-- **Continue in Mavi, with the conversation's history.** A Claude Code tab's
-  menu moves its conversation into a Mavi thread, checked before the tab ends
-  and started only after it has exited. Every resume (after a quit, Bring back
-  to Mavi, Continue in Mavi) now shows the earlier turns, read from Claude
-  Code's own transcript and rendered like live ones, edits and their hunks
-  included, instead of an empty timeline.
-- **The Agents window lists Mavi threads**, under the plane's rows and in its
-  columns, counted in the headline, and following its filter and repository
-  scope, with Open and End.
-- **Mavi audit pass.** Permission requests: no single-key Allow, a subagent's
-  request is always shown, withheld inputs are labelled, and a request closes
-  when its tool finishes or is cancelled; the "waiting for you" bar appears only
-  when the card is off screen. Per-thread drafts; queued messages survive a
-  refused send and return to the composer when the agent ends; threads can be
-  renamed, and removing one asks first. Turn footers and the Changes column no
-  longer count proposed edits or show zero counts, and turn totals are computed
-  in one pass. The host refuses SSH diffs of absolute paths, never shows a
-  tracked unchanged file as new, keeps oversized permission requests
-  answerable, and reserves a worktree and conversation while a thread starts.
-- **Mavi: the rest of the audit.** Windows paths match their worktree (edit
-  chips, the Changes column, file reloads); a thread is not marked seen under
-  an expanded terminal dock; drafts and queued messages survive a quit, and the
-  quit question names queued messages; a subagent's streamed output is kept
-  apart from the main agent's and its prose stays with its Task; one quiet
-  screen-reader announcement per state change; tool groups keep their key (and
-  their expanded state) when an answered request joins them.
-- **Live pulse knows which agent is editing.** Explorer's Live pulse shows the
-  Mavi threads working in the repository, badges and lists first the files they
-  touched, and warns before discarding a file an agent is editing right now.
-- **Skills for landing work: `gitpulse:commit-and-merge`, `gitpulse:merge-prs`
-  and `gitpulse:wrap-up`.**
-  - `commit-and-merge` commits finished worktrees and merges the verified
-    branches into the default branch. It keeps every locked-in branch: locked
-    worktrees, branches a live agent holds, protected and `archive/**` names,
-    and the repository's own list in `git config gitpulse.lockedBranch`.
-    A locked-in branch may merge once it verifies, and is never deleted,
-    rewritten or committed into.
-  - `merge-prs` merges open pull requests with `gh`. Each merge is pinned to
-    the head commit that was checked, and none happens without the owner's yes
-    on the list.
-  - `wrap-up` lets running agents finish, fixes the critical bugs found,
-    reviews every branch with the strongest model, then merges, prunes stale
-    and regressed branches behind backup refs, and updates the task board.
-
-  A repository can store its gate, integration worktree and disk floor in
-  `gitpulse.*` git config, so no skill carries any one repository's names or
-  paths.
-
-- **The managed Antigravity plugin installs `gitpulse-merge-train`**, with its
-  `failset` helper, beside `gitpulse-commit-and-merge`, `gitpulse-merge-prs` and
-  `gitpulse-wrap-up`, so the landing skills' references to it resolve there too.
-
-### Changed
-
-- **Windows hook and setup commands stay in the plain-word subset (breaking on Windows).** A hook
-  (`post_create`, `pre_merge`, `post_merge`) or setup command that runs through
-  `cmd /C` is judged by the command gate, which admits only plain words joined
-  by `&`, `&&`, `|` and `||`, with the redirections `>`, `>>`, `<` and `N>&M`.
-  It refuses, hard, `:` (so any absolute drive path), `\`, quotes, `%`
-  expansions and the built-ins it does not model (`type`, `set`, `start`). A
-  refused `post_merge` hook is reported in `hook_error` after the merge and
-  teardown have landed, naming what the gate refused. Name files in the hook's
-  working directory (the repository root for `post_merge`) rather than by an
-  absolute path, and create a marker file with `echo x> file` (it writes `x`)
-  instead of `type nul > C:\...`. The gate's model of `cmd` is to be extended
-  in DevCouncil issue #71 (https://github.com/bharathvbcr/DevCouncil/issues/71).
-
-- **The app's name is Waylode.** The window title, in-app text, README and
-  docs use it. The binaries are `waylode`, `waylode-mcp`, `waylode-hook`,
-  `waylode-ptyd` and `wayloded`, and the old `gitpulse*` names remain as
-  compatibility links. MCP still accepts `gitpulse_*` tool names and
-  `gitpulse://` addresses. `GITPULSE_*` variables and `gitpulse.*` git config
-  keys still work. `node scripts/brand-rename.mjs` applies the rename, and its
-  contract test fails if the old name comes back in the app's text.
-- **GitPulse's branch cleanup keeps locked-in branches.** The dead-branch scan
-  marks every branch under a `git config gitpulse.lockedBranch` value or under
-  `archive/` as protected, a clean refuses to delete one, the Ops cleanup plan
-  never proposes one, and `gitpulse_worktree_prune` skips its worktree even with
-  `force`. Values match as `git for-each-ref` matches them, the same as the
-  landing skills. A config GitPulse cannot read refuses the delete.
-
-- **The plugin manifests no longer say GitPulse "never writes git".** Its
-  worktree tools and landing skills do write; the description now says it never
-  runs `git push`, and that the skills that change the default branch or the
-  remote act only after you approve their plan.
-
-- **`gitpulse:merge-train` no longer names particular repositories or paths.**
-  It reads each repository's gate from its settings or its own instructions.
-  Logs and reports now go under `<git-common-dir>/gitpulse/`, which no
-  repository tracks. `failset` reports the two step-header runner formats as
-  `ci-local-steps` and `local-ci-js`.
-
-- **Plugin skills drop the repeated `gitpulse-` prefix.** Hosts already put the
-  plugin's name in front of its skills, so they showed as
-  `gitpulse:gitpulse-insights`. They are now `gitpulse:insights`,
-  `gitpulse:collisions`, `gitpulse:tasks`, `gitpulse:terminal`, `gitpulse:load`
-  and `gitpulse:merge-train` (`plugins/gitpulse/skills/<name>`). Antigravity runs
-  a plugin's skill as a bare `/<name>` with no plugin namespace, so the managed
-  Antigravity plugin keeps the prefixed names (`/gitpulse-insights`) and its
-  copies name each other that way; a GitPulse terminal launch tells each agent
-  the spelling its host uses.
-
-### Fixed
-
-- **The Agents inbox counts only live peers as live.** The "Live peers" strip,
-  the **Peers** button and the **Inbox** tab badge counted every session the
-  registry held (239 on a busy repository, 26 of them live). The app's inbox
-  and peers reads now apply the same default listing as `waylode_agent_peers`
-  (exited, dormant and resumable-but-idle-over-a-day sessions are left out and
-  counted; **Show them** in the Peers panel lists every peer, so an exited one
-  that still holds claims can be named), the strip chips only live peers with a "N not live" count that opens
-  the panel, and the panel lists live peers first, then the rest. Thread
-  selection, "Select visible" (now a select-all box that shows a partial
-  selection), checklist steps and "Transfer claims with handoff" are checkboxes
-  instead of switches.
-- **Old dead peers are pruned again.** A peer write probes at most 32 old
-  records, and always the same first 32 in id order. Resumable sessions, which a
-  saved transcript always keeps, filled that budget, so provably dead records
-  sorted after them were never removed. The probe window now rotates with each
-  write, so every old record is checked within a few writes.
-- **`REPOSITORY_DIRECTORY_IS_SHARED` no longer refuses every directory under a
-  `umask 002` home on Linux** (the headless source build; no Linux build is
-  published). A group-write bit counts as private when the group is one only
-  you can be in (your own primary group, no other member, no other local
-  account), which Ubuntu's default 775 directories are. Other write never
-  counts, and every lookup that fails, every directory-service account and
-  every platform other than Linux still answers "shared".
-- **`waylode-mcp` reports a non-UTF-8 argument as a usage error** (exit 2,
-  naming its position) instead of panicking with status 101.
-- **A config, cache, state or home directory taken from the environment is
-  used only when it is absolute and non-empty**, so the trust store and the
-  durable log no longer move with the working directory.
-- **Linux: a live agent no longer reads as gone, and loses its lane claim, after
-  the system clock is stepped.** Peers and claims record the process's creation
-  identity beside its start stamp.
-
-- File claims are no longer lost when several hooks compact or repair the claim
-  store at once. A compaction recognised the file it had read by its device and
-  inode number, and once that file was replaced the number could be reused by a
-  newer one; the stale compaction then took the newer file for its own and
-  renamed its older rows over it, dropping every claim appended in between,
-  each of them having been reported as written. A compaction now keeps the file
-  it read open until it is done, so the number cannot be reused meanwhile.
-- **Linux bundling of a beta.** A beta's version (`X.Y.Z-beta.N`) is not a legal
-  RPM version, and Tauri takes the rpm's version straight from the app version, so
-  bundling failed at the `.rpm` (`invalid version "0.2.0-beta.1": contains invalid
-  character`) on the release's Linux legs and CI's ARM Bundle job. A beta's Linux
-  legs now bundle the `.deb` and the AppImage only, and the release manifest expects
-  ten installers for a beta; a stable release still ships both rpms (twelve).
-- **A folder named Manvi or DevCouncil is no longer taken for its checkout.**
-  The tool-install search took the first parent directory with the tool's name,
-  so Manvi's own data folder (`%LOCALAPPDATA%\Manvi`, beside Waylode's) read as
-  a checkout and the install reported a missing `go.mod` instead of "no Manvi
-  checkout found". A directory now counts only if it has the tool's layout.
-
-### Security
-
 - **snow 0.10.3** (`waylode-protocol`'s Noise tunnel) for RUSTSEC-2026-0626
   and two low-severity snow fixes (GHSA-5396-6p4r-5hxg, GHSA-wgf2-rcv2-vhhr).
   It depends on curve25519-dalek 5.1, so the 4.1.3 copy left under RUSTSEC-2026-0620
