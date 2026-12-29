@@ -125,13 +125,14 @@
     type FollowPaneCandidate,
     type FollowTarget,
   } from "../terminal/followAgent";
-  import { CONTEXT_UNKNOWN, closeQuestion, startDirFrom } from "../terminal/sessionContext";
+  import { CONTEXT_NOT_CONNECTED, CONTEXT_UNKNOWN, closeQuestion, startDirFrom } from "../terminal/sessionContext";
   import { stopChildrenQuestion } from "../terminal/stopChildren";
   import LegacySessions from "./LegacySessions.svelte";
   import { protectedSkipOf, type KillOrigin } from "../terminal/killOrigin";
   import { noteProtection, partitionByProtection, protectedSessions, setSessionProtected, sparedNotice } from "../terminal/protection";
   import { askConfirm, askText } from "../stores/modalStore";
   import { toastStore } from "../stores/toastStore";
+  import { diagnostics } from "../diagnostics/diagnostics";
   import { openTaskForRun } from "../workbench/taskOpen";
   import { groupSessionsByRepository, sessionRow, summarizeCheckout, type CheckoutTab } from "../terminal/checkoutLabel";
   import { sessionCountLabel, sessionIsLive, sessionListCommand, sessionListNotice, sessionStatusLabel } from "../terminal/sessionList";
@@ -141,6 +142,7 @@
   import { scrollbackSnapshots } from "../terminal/scrollbackSnapshot";
   import { createPrewarmLedger, pageWarmCount, whenIdle, PREWARM_GAP_MS, PREWARM_SETTLE_MAX_MS, PREWARM_START_DELAY_MS } from "../terminal/prewarm";
   import { hasRenderedBox } from "../terminal/viewControls";
+  import { createPaneWatch, paneFaultText, reopenShellTab } from "../terminal/paneWatch";
   import {
     nextSplitChildGrids,
     SplitSeqBook,
@@ -2305,10 +2307,12 @@
   // Two bounds, each saying itself: live sessions (the user's limit, across
   // repositories) and this strip's tabs, ended ones included (`MAX_STRIP_TABS`).
   const stripFull = $derived(!canOpenTab(tabState, MAX_STRIP_TABS));
-  const canCreate = $derived(!stripFull && $terminalSessions.length < $terminalSessionLimit);
+  const sessionsFull = $derived($terminalSessions.length >= $terminalSessionLimit);
+  const sessionsFullTitle = $derived(`All ${$terminalSessionLimit} terminal sessions are open — close one under ⋯ → All sessions, or raise the limit in Settings → Agents`);
+  const canCreate = $derived(!stripFull && !sessionsFull);
   const capacityTitle = $derived(canCreate ? "New terminal session" : stripFull
     ? `This repository's terminal holds ${MAX_STRIP_TABS} tabs, the most it can — close ended ones to open another`
-    : `All ${$terminalSessionLimit} terminal sessions are open — close one under ⋯ → All sessions, or raise the limit in Settings → Agents`);
+    : sessionsFullTitle);
   /**
    * A browser session holds a tab but no process slot, so only the strip
    * bounds it here; the backend caps open pages (`browser::MAX_PANES`) and
@@ -3184,7 +3188,76 @@
     if (purpose) tabState = setTabPurpose(tabState, created.id, purpose);
     if (permissionMode) tabState = setTabPermissionMode(tabState, created.id, permissionMode);
     if (resume) tabState = setTabResume(tabState, created.id, resume, customName);
+    // Armed here as well as by the effect: an update that lost the pane could lose the effect too.
+    paneWatch.look();
     return created.id;
+  }
+
+  /** Tabs opened by the notice's Try again, so a second failure says something else. */
+  const retriedPanes = new Set<string>();
+  const paneElement = (id: string) => panesContainerEl?.querySelector<HTMLElement>(`[data-pane-id="${CSS.escape(id)}"]`) ?? null;
+  /** The terminal tabs whose panes should be on screen. */
+  const watchedPanes = () => visible && mode === "shell"
+    ? tabState.tabs.filter((tab) => tab.launcher !== "browser" && tab.launcher !== "file" && visibleIds.includes(tab.id) && !deferredTabs.has(tab.id)).map((tab) => tab.id)
+    : [];
+  /** The same as text, so that a new title, which replaces `tabState`, is no change. */
+  const watchedPanesKey = $derived(watchedPanes().join(" "));
+  /** Says so when a terminal tab is on show and its pane is not (see `paneWatch.ts`). */
+  const paneWatch = createPaneWatch({
+    shown: watchedPanes,
+    facts: (id) => {
+      if (!panesContainerEl || !hasRenderedBox(panesContainerEl)) return null;
+      const pane = paneElement(id);
+      return { inDocument: pane !== null, hasBox: hasRenderedBox(pane), mounted: Boolean(sessions[id]) };
+    },
+    onFault: (id, fault, facts) => {
+      const tab = tabState.tabs.find((candidate) => candidate.id === id);
+      if (!tab) return;
+      diagnostics.warn("terminal:pane", `${id} (${tab.launcher}) is on show without its pane: ${fault}, in document ${facts.inDocument}, laid out ${facts.hasBox}, session mounted ${facts.mounted}, split ${splitIds?.length ?? 0}, tabs ${tabState.tabs.length}, panes ${panesContainerEl?.querySelectorAll("[data-pane-id]").length ?? 0}, attached ${Boolean(tab.attachSessionId)}, retry ${retriedPanes.has(id)}`);
+      const retried = retriedPanes.has(id);
+      // Only a plain shell opens again as it was: any other tab carries a prompt, a command, a task or a running process.
+      const retry = fault === "unopened" && !retried && tab.launcher === "shell"
+        && !tab.customLauncher && !tab.attachSessionId && !tab.taskRunId && !tab.initialCommand && !tab.insertCommand;
+      toastStore.add({
+        kind: "error",
+        message: paneFaultText(fault, tabLabel(tab), { retry, retried }),
+        action: retry ? { label: "Try again", onClick: () => reopenShell(id) } : undefined,
+        duration: 0,
+      });
+    },
+  });
+  onDestroy(() => paneWatch.stop());
+  $effect(() => {
+    void watchedPanesKey;
+    untrack(() => paneWatch.look());
+  });
+
+  /**
+   * Opens a shell whose pane never opened again, where it stands: same place in
+   * the strip and the split, same checkout and folder. One that opened after
+   * all is left alone. With no session free the tab stays, and so does the offer.
+   */
+  function reopenShell(id: string) {
+    const tab = tabState.tabs.find((candidate) => candidate.id === id);
+    if (!tab || sessions[id]) return;
+    if (sessionsFull) {
+      toastStore.add({
+        kind: "error",
+        message: `${tabLabel(tab)} wasn't opened again. ${sessionsFullTitle}.`,
+        action: { label: "Try again", onClick: () => reopenShell(id) },
+        duration: 0,
+      });
+      return;
+    }
+    const replaced = reopenShellTab(tabState, splitGroups, id);
+    if (!replaced) return;
+    retriedPanes.add(replaced.id);
+    tabState = replaced.state;
+    splitGroups = replaced.groups;
+    if (zoomedPaneId === id) zoomedPaneId = replaced.id;
+    // Already out of the strip and the split: this forgets what else was kept for it.
+    dropTab(id);
+    paneWatch.look();
   }
 
   /** A tab running a saved launcher, at the repository root like any agent CLI. */
@@ -3324,7 +3397,7 @@
       taskAttempt: Boolean(tab.taskRunId),
     };
     // A tab with no mounted session to ask is unknown, not idle.
-    const question = closeQuestion((await sessions[id]?.readContext()) ?? CONTEXT_UNKNOWN, tabLabel(tab), agent);
+    const question = closeQuestion((await sessions[id]?.readContext()) ?? CONTEXT_NOT_CONNECTED, tabLabel(tab), agent);
     return !question || (await askConfirm({ ...question, confirmLabel: "Close", destructive: true }));
   }
 
@@ -8827,6 +8900,9 @@
               onIsolation={(isolation) => { tabIsolation = { ...tabIsolation, [tab.id]: isolation }; }}
               onActivity={() => { if (paneOnScreen({ visible, mode, splitIds, activeId: tabState.activeId, tabId: tab.id })) return; if (!unread.has(tab.id)) unread = new Set([...unread, tab.id]); }}
             />
+            {:else}
+            <!-- Shown before its session was taken over: said, never a blank pane. -->
+            <p role="status" class="px-4 py-2 text-meta text-textMuted" data-testid="terminal-not-connected">Connecting to {tabLabel(tab)}…</p>
             {/if}
             </div>
             {#if tabDropHint?.paneId === tab.id}

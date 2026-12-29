@@ -23,7 +23,7 @@ with it.
 
 The **shared-cache review** is host-wide, not per repository. It measures caches
 owned by the host — the Cargo registry, `GOCACHE`, the npm cache and their peers
-— which `cmd_cache_inventory` reports without taking a repository argument.
+— which `cmd_cache_inventory` reports the same from every repository.
 One switch and one weekly stamp therefore serve the whole host: enabling it
 anywhere enables it everywhere, and reviewing from one repository satisfies the
 week for all of them. It is measurement only; nothing is removed without a
@@ -35,6 +35,15 @@ and the other `workbench.sqlite.<stamp>.bak` copies), with size and age. They
 are the only way back from an upgrade, so they are removed only through a
 `backup:<file name>` preview you confirm: no retention age, scheduled hygiene run
 or agent-driven cleanup selects them.
+
+**Old compiler caches** are in the list too. 0.2.0-beta.1 and 0.2.0-beta.2 kept
+compiled Rust dependencies in `<git-common-dir>/gitpulse/build-cache`; the cache is
+per user now and nothing uses those folders. The list has the one of the repository
+on screen and those of the repositories under the cleaner's roots, exclusions left
+out, each with its size. **Remove this old cache** previews an
+`old-compiler-cache:<folder>` target, and the removal asks in a native dialog. The
+backend accepts only such a folder of a repository in that list. No schedule,
+steward or agent run can remove one.
 
 Settings written by an earlier build were a single flat record per repository.
 Each one is adopted the next time its repository is opened: a retention that

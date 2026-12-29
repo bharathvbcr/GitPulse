@@ -581,6 +581,23 @@ fn a_folder_that_takes_anothers_place_is_known_by_its_number() {
     }
 }
 
+/// A root that was moved is known again where the question is asked for a folder inside it.
+#[test]
+fn a_folder_moved_with_the_root_in_it_is_still_inside() {
+    let disk = Disk::new();
+    let (tools, outside) = (disk.at("tools/bin"), disk.at("usr/bin"));
+    std::fs::create_dir_all(disk.at("project/.devcouncil")).unwrap();
+    std::fs::create_dir_all(disk.at("project/sub/deep")).unwrap();
+    for dir in ["project/bin", "usr/bin"] {
+        tool_in(&disk.at(dir));
+    }
+    let dirs = [tools, outside.clone()];
+    let ask = || find(&disk.at("project/sub/deep"), &dirs);
+    assert_found(&ask(), &outside, &dirs);
+    std::fs::rename(disk.at("project"), disk.at("tools")).unwrap();
+    assert_found(&ask(), &outside, std::slice::from_ref(&outside));
+}
+
 /// A folder made where a root in no repository was is that root from the next question on,
 /// not only when what was read about the old one has aged.
 #[test]

@@ -956,6 +956,19 @@ released version needs a heading of the form `## [x.y.z] - YYYY-MM-DD` (or
 - **The upgrade note written on first launch no longer checks the macOS Keychain.**
   It used to record whether six Waylode items existed. It read no values, and
   nothing used the answer.
+- **Old compiler caches can be removed.** Beta 1 and beta 2 kept compiled Rust
+  dependencies inside each repository's Git folder, where nothing uses them any more.
+  **Insights → Storage → Inspect shared caches** lists the ones it finds with their size,
+  and removes one only after you review and confirm it.
+- **A terminal with nothing on it says so.** A tab whose program is running but has
+  shown no text for four seconds now says that, with **Restart** for a shell, and the
+  app log records what the tab knew. A tab still waiting for the agent settings says so
+  too. If Waylode can't tell what a tab is running when you close it, the question says
+  why: still starting, no answer in time, or not connected.
+- **A terminal that never opened says so.** A new tab could be left with an empty half
+  of the dock: no title bar, no program and no word about it. After about four seconds
+  Waylode now says the terminal didn't open, offers **Try again** for a plain shell,
+  which opens it in the same place, and writes what it saw to the app log.
 - **A Manvi agent you stopped could be shown as failed.** If it ended while the
   stop was still under way, its exit was not yet known to be yours.
 - **`install.sh` no longer names a winget package that does not exist.** On Windows it
