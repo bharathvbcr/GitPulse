@@ -2134,8 +2134,65 @@ fn an_accept_stands_when_its_warning_does_not_fit_the_record() {
     assert_eq!(list_lanes(bus.repo()).unwrap()[0].agent_id, "claude:b");
 }
 
+/// The offerer has been told of the accept by the time the file-claims log is written, so a log
+/// that cannot be written is a warning, not a refusal the caller would answer by accepting again.
+#[test]
+fn an_accept_stands_when_the_file_claims_log_cannot_be_written() {
+    let bus = Bus::new();
+    let files = vec!["src/a.rs".to_string()];
+    register_or_update_lane(
+        bus.repo(),
+        "claude:lead",
+        "main",
+        Some(bus.repo()),
+        &[],
+        &files,
+        &[],
+    )
+    .unwrap();
+    create_work_handoff(
+        bus.repo(),
+        MessageOrigin::Agent,
+        WorkHandoffOffer {
+            handoff_id: Some("h-1".into()),
+            title: "title".into(),
+            summary: "summary".into(),
+            from_peer: "claude:lead".into(),
+            to_peer: "claude:b".into(),
+            files,
+            transfer_claims: true,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let log = bus.lanes().parent().unwrap().join("file-claims.jsonl");
+    let _ = fs::remove_file(&log);
+    fs::create_dir(&log).unwrap();
+
+    let accepted = transition_work_handoff(
+        bus.repo(),
+        MessageOrigin::Agent,
+        "claude:b",
+        "h-1",
+        HandoffStatus::Accepted,
+        None,
+        None,
+    );
+    let (answer, _) = accepted.expect("it was accepted");
+    let warned = |h: &AgentWorkHandoff| {
+        let mut lines = h.dirty_files_warning.iter();
+        lines.any(|w| w.contains("file-claims log could not be updated"))
+    };
+    assert!(warned(&answer), "the caller is warned");
+    let stored = get_work_handoff(bus.repo(), "h-1").unwrap().unwrap();
+    assert_eq!(stored.status, HandoffStatus::Accepted);
+    assert!(warned(&stored));
+    assert_eq!(list_lanes(bus.repo()).unwrap()[0].agent_id, "claude:b");
+}
+
 /// A record that ended gives way to a newer one while its offer is still on the bus. The handoff
-/// stays ended, and its id used. Only what the clock ended may still be answered.
+/// stays ended, and its id used. The offer of one that only the clock ended stays on the bus: a
+/// late result still has to find it.
 #[test]
 fn a_handoff_whose_record_made_room_does_not_open_again() {
     let bus = Bus::new();
@@ -2181,7 +2238,7 @@ fn a_handoff_whose_record_made_room_does_not_open_again() {
             .map(crate::engine::handoff::OpenHandoff::handoff_id)
             .collect()
     };
-    let expected = ["h-late", "h-live", "h-new-0", "h-new-1", "h-new-2"];
+    let expected = ["h-live", "h-new-0", "h-new-1", "h-new-2"];
     assert_eq!(open(), expected);
     let ended = terminal_handoff_threads(&bus.lanes());
     let rows = read_messages(bus.repo(), None, 0).unwrap().messages;
@@ -2191,7 +2248,7 @@ fn a_handoff_whose_record_made_room_does_not_open_again() {
         .filter(|m| pinned.contains(&m.seq))
         .map(|m| m.msg_id.as_deref().unwrap())
         .collect();
-    assert_eq!(pinned, expected);
+    assert_eq!(pinned, [&["h-late"], &expected[..]].concat());
     let status = |id: &str| -> String {
         list_inbox_threads(bus.repo(), None, None)
             .unwrap()
@@ -2202,8 +2259,13 @@ fn a_handoff_whose_record_made_room_does_not_open_again() {
     };
     assert_eq!(
         ["h-no", "h-done", "h-late"].map(status),
-        ["withdrawn", "answered", "open"]
+        ["withdrawn", "answered", "withdrawn"]
     );
+    let ended = |id: &str| handoff_status(bus.repo(), id).unwrap();
+    assert_eq!(ended("h-no"), Some(HandoffStatus::Declined));
+    assert_eq!(ended("h-late"), Some(HandoffStatus::Cancelled));
+    assert_eq!(ended("h-live"), Some(HandoffStatus::Offered));
+    assert_eq!(ended("h-unknown"), None);
 
     // Anybody can write that a handoff ended. That does not end it.
     post_peer_message(

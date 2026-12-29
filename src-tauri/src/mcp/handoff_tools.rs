@@ -588,11 +588,11 @@ pub(crate) fn report_result(p: ResultParams) -> Result<Value, String> {
         .is_some_and(|to| agent_bus::identity::acts_for(&peers, to, &from_peer));
     if status == ResultStatus::Cancelled && !is_addressee {
         // The offerer is cancelling: it may only while the handoff is open.
-        if let Ok(Some(record)) = agent_bus::get_work_handoff(&p.repo_path, &p.handoff_id) {
-            if !record.status.is_open() {
+        if let Ok(Some(standing)) = agent_bus::handoff_status(&p.repo_path, &p.handoff_id) {
+            if !standing.is_open() {
                 return Err(format!(
                     "the offerer may cancel a handoff only while it is open; this one is {}",
-                    record.status.as_str()
+                    standing.as_str()
                 ));
             }
         }
@@ -681,7 +681,14 @@ pub(crate) fn report_result(p: ResultParams) -> Result<Value, String> {
         }
         Ok(None) => {
             out["handoff"] = Value::Null;
-            out["record_note"] = json!("no handoff record exists for this id (a kickoff row)");
+            out["record_note"] = match agent_bus::handoff_status(&p.repo_path, &p.handoff_id) {
+                Ok(Some(ended)) => json!(format!(
+                    "the record made room for a newer handoff and its end stays {}; the reported {} was posted as a result row only",
+                    ended.as_str(),
+                    handoff_status_of(status).as_str()
+                )),
+                _ => json!("no handoff record exists for this id (a kickoff row)"),
+            };
         }
         Err(error) => {
             out["handoff"] = Value::Null;

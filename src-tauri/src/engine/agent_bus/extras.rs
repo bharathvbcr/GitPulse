@@ -462,7 +462,8 @@ pub(super) fn encode<S: BusState>(
 #[cfg(test)]
 mod tests {
     use super::super::{
-        HandoffStatus, PeerCapabilities, AGENT_BUS_SCHEMA_VERSION, MAX_DROPPED_HANDOFFS,
+        DroppedHandoff, HandoffStatus, PeerCapabilities, AGENT_BUS_SCHEMA_VERSION,
+        MAX_DROPPED_HANDOFFS,
     };
     use super::*;
     use serde_json::json;
@@ -694,15 +695,18 @@ mod tests {
             &json!({ "handoffs": [], "later": 1, "dropped": [
                 { "handoff_id": "h-1", "status": "declined" },
                 { "handoff_id": "h-2", "status": "a status of a later build" },
-                { "handoff_id": "h-3" },
+                { "handoff_id": "h-3", "status": "cancelled", "by_clock": true },
             ] }),
         );
         let mut state: HandoffsState = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
         assert!(state.has_id("h-1") && state.has_id("h-3"));
-        let threads: Vec<_> = state.dropped_threads().collect();
+        let read = |d: &DroppedHandoff| (d.thread(), d.status, d.by_clock);
         assert_eq!(
-            threads,
-            [("handoff-h-1".to_string(), HandoffStatus::Declined)]
+            state.dropped.iter().map(read).collect::<Vec<_>>(),
+            [
+                ("handoff-h-1".to_string(), HandoffStatus::Declined, false),
+                ("handoff-h-3".to_string(), HandoffStatus::Cancelled, true),
+            ]
         );
         let written = |state: &HandoffsState| -> Value {
             serde_json::from_slice(&encode(&path, 1 << 20, state, None).unwrap()).unwrap()

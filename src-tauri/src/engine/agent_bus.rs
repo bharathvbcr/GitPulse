@@ -694,10 +694,17 @@ impl AgentWorkHandoff {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 struct DroppedHandoff {
     handoff_id: String,
-    /// How a party or a person ended it. Absent when only the clock did: its addressee may still
-    /// be on it, so its offer goes on reading as open.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    status: Option<HandoffStatus>,
+    /// How it ended.
+    status: HandoffStatus,
+    /// Only the clock ended it: its addressee may still be on it, so its offer row stays.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    by_clock: bool,
+}
+
+impl DroppedHandoff {
+    fn thread(&self) -> String {
+        crate::engine::handoff::thread_key(&self.handoff_id)
+    }
 }
 
 /// Dropped handoffs remembered. Each had an offer row, and the bus holds no more rows than this.
@@ -776,24 +783,17 @@ impl HandoffsState {
             || self.dropped.iter().any(|d| d.handoff_id == id)
     }
 
-    /// Takes the record at `index` out to make room, and remembers its id and how it ended.
+    /// Takes the ended record at `index` out to make room, and remembers its id and how it ended.
     fn drop_record(&mut self, index: usize) -> AgentWorkHandoff {
         let gone = self.handoffs.remove(index);
         self.dropped.push(DroppedHandoff {
             handoff_id: gone.handoff_id.clone(),
-            status: (gone.status.is_terminal() && !gone.ended_by_clock()).then_some(gone.status),
+            status: gone.status,
+            by_clock: gone.ended_by_clock(),
         });
         let excess = self.dropped.len().saturating_sub(MAX_DROPPED_HANDOFFS);
         self.dropped.drain(..excess);
         gone
-    }
-
-    /// The threads of the dropped handoffs that somebody ended, and how.
-    fn dropped_threads(&self) -> impl Iterator<Item = (String, HandoffStatus)> + '_ {
-        self.dropped.iter().filter_map(|d| {
-            let thread = crate::engine::handoff::thread_key(&d.handoff_id);
-            d.status.map(|status| (thread, status))
-        })
     }
 
     fn has_unread(&self, id: &str) -> bool {
@@ -3435,12 +3435,14 @@ fn check_dirty_files_in_worktree(worktree_path: &str, files: &[String]) -> Vec<S
     parse_porcelain_z_dirty_matches(&text, files)
 }
 
+/// The part of a claim transfer that runs after the lanes are written: which of the files hold
+/// uncommitted changes, and how many entries of the file-claims log moved.
 fn finish_claim_transfer_unlocked(
     repo: &Path,
     bus_outcome: BusClaimTransferOutcome,
     files_clean: &[String],
     now: u64,
-) -> Result<(Vec<String>, usize), CommandError> {
+) -> (Vec<String>, Result<usize, CommandError>) {
     let dirty_files_warning = match bus_outcome.from_worktree.as_deref() {
         Some(from_wt)
             if !files_clean.is_empty()
@@ -3452,7 +3454,7 @@ fn finish_claim_transfer_unlocked(
         _ => Vec::new(),
     };
     let file_claims_updated = if files_clean.is_empty() {
-        0
+        Ok(0)
     } else {
         crate::insights::claims::transfer_file_claims_with_holders(
             repo,
@@ -3463,9 +3465,9 @@ fn finish_claim_transfer_unlocked(
             files_clean,
             now,
         )
-        .map_err(CommandError::from)?
+        .map_err(CommandError::from)
     };
-    Ok((dirty_files_warning, file_claims_updated))
+    (dirty_files_warning, file_claims_updated)
 }
 
 /// Atomically transfers `files` and `symbols` from `from_peer` to `to_peer` following
@@ -3523,7 +3525,8 @@ pub fn transfer_claims_atomic(
     let from_remaining_out = bus_outcome.from_lane_remaining.clone();
     let to_lane_out = bus_outcome.to_lane.clone();
     let (dirty_files_warning, file_claims_updated) =
-        finish_claim_transfer_unlocked(&repo, bus_outcome, &files_clean, now)?;
+        finish_claim_transfer_unlocked(&repo, bus_outcome, &files_clean, now);
+    let file_claims_updated = file_claims_updated?;
 
     Ok(ClaimTransferResult {
         ok: true,
@@ -8309,9 +8312,8 @@ fn make_room_for_handoff(
             "active handoff cap ({MAX_HANDOFFS}) reached; complete or cancel open handoffs first"
         )));
     };
-    let mut gone = state.drop_record(i);
-    close_by_ttl(&mut gone, now);
-    Ok(Some(gone))
+    close_by_ttl(&mut state.handoffs[i], now);
+    Ok(Some(state.drop_record(i)))
 }
 
 /// Creates a durable structured work handoff in `lanes/handoffs.json` (`MAX_HANDOFFS = 128`, `0600`)
@@ -8746,12 +8748,22 @@ pub fn transition_work_handoff(
 
     // Steps 2 & 3 of claim transfer run strictly outside `.bus.lock`.
     if let Some(bus_outcome) = bus_transfer_opt {
-        let (dirty_files_warning, _) =
-            finish_claim_transfer_unlocked(&repo, bus_outcome, &handoff.files, now)?;
+        // From here on the handoff is accepted and its offerer told: an error would send the caller
+        // to repeat what cannot be repeated. What went wrong is a warning in the answer.
+        let (mut dirty_files_warning, file_claims) =
+            finish_claim_transfer_unlocked(&repo, bus_outcome, &handoff.files, now);
+        if file_claims.is_err() {
+            log::warn!(
+                target: "agent_bus",
+                "a handoff was accepted and its lane claims moved, but the file-claims log could not be updated"
+            );
+            dirty_files_warning.push(
+                "The lane claims moved, but the file-claims log could not be updated: it may still name the offerer for these files"
+                    .to_string(),
+            );
+        }
         if !dirty_files_warning.is_empty() {
             handoff.dirty_files_warning = dirty_files_warning.clone();
-            // The handoff is accepted and its offerer told, so an error here would send the caller
-            // to repeat what cannot be repeated. The answer has the warning either way.
             let stored = with_bus_lock(&lanes_dir, false, || {
                 let handoffs_path = lanes_dir.join(HANDOFFS_FILE);
                 let mut state: HandoffsState = read_json_bounded(&handoffs_path, 4 * 1024 * 1024)?;
@@ -8845,8 +8857,8 @@ pub struct RecordedResult {
 /// `completed`), so the intermediate state is passed through. A record already past the
 /// reported state (a cancelled handoff answered late) stays as it is and says so in `note`:
 /// the result row was posted either way. An offer only the clock closed is not past anything: its
-/// addressee was at work without saying so. `Ok(None)` when no record exists (a kickoff row, or a
-/// handoff older than the records).
+/// addressee was at work without saying so. `Ok(None)` when no record exists (a kickoff row, a
+/// handoff older than the records, or one whose record made room: [`handoff_status`] knows it).
 pub fn record_handoff_result(
     repo_path: &str,
     handoff_id: &str,
@@ -8951,8 +8963,8 @@ pub fn open_handoff_ids(repo_path: &str) -> Result<BTreeSet<String>, CommandErro
 fn terminal_handoff_threads(lanes_dir: &Path) -> HashSet<String> {
     read_json_bounded::<HandoffsState>(&lanes_dir.join(HANDOFFS_FILE), 4 * 1024 * 1024)
         .map(|state| {
-            let dropped = state.dropped_threads().map(|(thread, _)| thread);
-            let mut threads: HashSet<String> = dropped.collect();
+            let dropped = state.dropped.iter().filter(|d| !d.by_clock);
+            let mut threads: HashSet<String> = dropped.map(DroppedHandoff::thread).collect();
             threads.extend(
                 state
                     .handoffs
@@ -8965,14 +8977,13 @@ fn terminal_handoff_threads(lanes_dir: &Path) -> HashSet<String> {
         .unwrap_or_default()
 }
 
-/// Thread keys of the handoffs that are not open: the ones whose record has ended, by the clock
-/// too, and the ones somebody ended whose record is gone.
+/// Thread keys of the handoffs that are not open, by the clock too, their record dropped or not.
 pub(crate) fn ended_handoff_threads(repo_path: &str) -> Result<HashSet<String>, CommandError> {
     let (_repo, lanes_dir) = lanes_dir_for_repo(repo_path)?;
     with_bus_lock(&lanes_dir, false, || {
         let state: HandoffsState =
             read_json_bounded(&lanes_dir.join(HANDOFFS_FILE), STATE_FILE_CAP)?;
-        let dropped = state.dropped_threads().map(|(thread, _)| thread);
+        let dropped = state.dropped.iter().map(DroppedHandoff::thread);
         let mut threads: HashSet<String> = dropped.collect();
         let ended = state
             .handoffs
@@ -9003,6 +9014,25 @@ pub fn get_work_handoff(
             .into_iter()
             .find(|h| h.handoff_id == clean_id)
             .map(|h| h.read_at(now)))
+    })
+}
+
+/// Where a handoff stands, or how it ended if its record made room for a newer one. `Ok(None)`
+/// when none is known by this id.
+pub(crate) fn handoff_status(
+    repo_path: &str,
+    handoff_id: &str,
+) -> Result<Option<HandoffStatus>, CommandError> {
+    if let Some(record) = get_work_handoff(repo_path, handoff_id)? {
+        return Ok(Some(record.status));
+    }
+    let (_repo, lanes_dir) = lanes_dir_for_repo(repo_path)?;
+    with_bus_lock(&lanes_dir, false, || {
+        let state: HandoffsState =
+            read_json_bounded(&lanes_dir.join(HANDOFFS_FILE), STATE_FILE_CAP)?;
+        let mut dropped = state.dropped.iter();
+        let found = dropped.find(|d| d.handoff_id == handoff_id.trim());
+        Ok(found.map(|d| d.status))
     })
 }
 
@@ -9154,8 +9184,8 @@ pub fn list_inbox_threads_reporting(
         let (handoff_status_by_thread, handoffs_error): (HashMap<String, HandoffStatus>, _) =
             match records {
                 Ok(state) => {
-                    let mut statuses: HashMap<String, HandoffStatus> =
-                        state.dropped_threads().collect();
+                    let dropped = state.dropped.iter().map(|d| (d.thread(), d.status));
+                    let mut statuses: HashMap<String, HandoffStatus> = dropped.collect();
                     let recorded = state.handoffs.into_iter();
                     statuses.extend(recorded.map(|h| (h.thread_key, h.status)));
                     (statuses, None)

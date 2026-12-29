@@ -312,6 +312,24 @@ fn only_the_addressed_peer_may_answer_and_only_the_delegator_may_cancel() {
     assert_eq!(own["to_peer"], "claude:lead");
 }
 
+/// The record of an ended handoff may have made room for a newer one. How it ended still counts.
+#[test]
+fn an_ended_handoff_whose_record_made_room_is_not_cancelled_again() {
+    let fx = fixture();
+    handoff(&fx, json!({"handoff_id": "ho-gone-1"})).expect("handoff");
+    let path = fx.dir.path().join(".git/gitpulse/lanes/handoffs.json");
+    let mut state: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+    state["handoffs"] = json!([]);
+    state["dropped"] = json!([{"handoff_id": "ho-gone-1", "status": "declined"}]);
+    std::fs::write(&path, state.to_string()).unwrap();
+
+    let err = result_as(&fx, "claude:lead", "ho-gone-1", "cancelled", None).unwrap_err();
+    assert!(err.contains("this one is declined"), "{err}");
+    let late = result(&fx, "ho-gone-1", "blocked", None).expect("the addressee may still answer");
+    let note = late["record_note"].as_str().unwrap();
+    assert!(note.contains("its end stays declined"), "{note}");
+}
+
 #[test]
 fn done_needs_commits_ahead_unless_the_handoff_shared_no_work_and_the_result_has_evidence() {
     let fx = fixture();
