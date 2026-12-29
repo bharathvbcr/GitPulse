@@ -12937,6 +12937,11 @@ pub(crate) mod tests {
                 notice.provider_session_id = Some(session.into());
                 state.orchestration.note_hook_lifecycle(&notice);
             };
+            // Codex is typed into only once its hooks are known to report. Antigravity has no start.
+            if kind == "codex" {
+                report("session_start", &own);
+                report("session_start", &other);
+            }
             report("prompt_submitted", &own);
             if menu {
                 person_presses(&state, b"\x1b");
