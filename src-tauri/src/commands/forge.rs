@@ -730,6 +730,7 @@ pub async fn cmd_github_pr_action(
             | crate::github::PrAction::Close { .. }
             | crate::github::PrAction::Reopen { .. }
             | crate::github::PrAction::UpdateBranch { .. }
+            | crate::github::PrAction::AutoMerge { .. }
             | crate::github::PrAction::SetFileViewed { .. } => {}
         }
         // Read before the gate is asked, so a head that moved leaves no record

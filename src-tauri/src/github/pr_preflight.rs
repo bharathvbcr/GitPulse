@@ -24,7 +24,7 @@
 
 use super::{
     find_named_github_remote, gh_unavailable_reason, probe_gh_cli, view_pull_request,
-    PullRequestCheckRun,
+    PrBranchProtectionSummary, PullRequestCheckRun,
 };
 use crate::codeintel::{append_affected_reason, map_gaps, CodeintelAffectedTests, MapGaps};
 use crate::engine::git_cli::{git_captured, git_text, git_text_network};
@@ -118,6 +118,16 @@ pub struct PrPreflightReport {
     pub ci_status: String,
     pub failing_checks: Vec<PullRequestCheckRun>,
     pub pending_checks: Vec<PullRequestCheckRun>,
+    /// GitHub `mergeStateStatus` (`CLEAN`, `BLOCKED`, `BEHIND`, `DIRTY`, ...); empty for local branches.
+    #[serde(default)]
+    pub merge_state: String,
+    /// GitHub `reviewDecision` (`APPROVED`, `REVIEW_REQUIRED`, `CHANGES_REQUESTED`, ...); empty when unset.
+    #[serde(default)]
+    pub review_decision: String,
+    /// Read-only GraphQL branch-protection, approval, CODEOWNERS, and unresolved
+    /// review-thread summary when inspecting an existing pull request.
+    #[serde(default)]
+    pub branch_protection: Option<PrBranchProtectionSummary>,
     pub warnings: Vec<String>,
     pub blockers: Vec<String>,
 }
@@ -704,6 +714,94 @@ fn report_checks(
     (failing, pending)
 }
 
+/// Evaluates GitHub branch-protection, merge-state, review-decision, CODEOWNERS,
+/// required-check, and unresolved-thread requirements into `blockers` and `warnings`.
+pub(crate) fn report_branch_protection(
+    merge_state: &str,
+    review_decision: &str,
+    checks: &[PullRequestCheckRun],
+    branch_protection: Option<&PrBranchProtectionSummary>,
+    blockers: &mut Vec<String>,
+    warnings: &mut Vec<String>,
+) {
+    match merge_state.trim().to_ascii_uppercase().as_str() {
+        "BLOCKED" => {
+            blockers.push("GitHub branch protection blocks merge (merge state: BLOCKED)".into());
+        }
+        "BEHIND" => {
+            blockers
+                .push("Pull request branch is behind its base branch (merge state: BEHIND)".into());
+        }
+        "DIRTY" => {
+            if !blockers
+                .iter()
+                .any(|b| b.contains("GitHub reports merge conflicts"))
+            {
+                blockers.push("GitHub reports merge conflicts on this pull request".into());
+            }
+        }
+        _ => {}
+    }
+
+    match review_decision.trim().to_ascii_uppercase().as_str() {
+        "REVIEW_REQUIRED" => {
+            blockers.push(
+                "Required approving review is missing (review decision: REVIEW_REQUIRED)".into(),
+            );
+        }
+        "CHANGES_REQUESTED" => {
+            blockers.push("Reviewer requested changes (review decision: CHANGES_REQUESTED)".into());
+        }
+        _ => {}
+    }
+
+    if let Some(bp) = branch_protection {
+        if let Some(required) = bp.required_approving_review_count {
+            if required > 0 && bp.approving_review_count < required {
+                blockers.push(format!(
+                    "Branch protection requires {required} approving review(s) ({} approved)",
+                    bp.approving_review_count
+                ));
+            }
+        }
+        if bp.requires_code_owner_reviews == Some(true)
+            && bp.code_owner_approval_satisfied != Some(true)
+        {
+            blockers.push("CODEOWNERS review approval is required before merging".into());
+        }
+        if !bp.required_checks.is_empty() {
+            let unmet: Vec<&str> = bp
+                .required_checks
+                .iter()
+                .filter(|req| !checks.iter().any(|c| c.name == **req && c.bucket == "pass"))
+                .map(String::as_str)
+                .collect();
+            if !unmet.is_empty() {
+                blockers.push(format!(
+                    "Required status check(s) not passing: {}",
+                    unmet.join(", ")
+                ));
+            }
+        }
+        if bp.unresolved_thread_count > 0 {
+            let plus = if bp.unresolved_threads_truncated {
+                "+"
+            } else {
+                ""
+            };
+            blockers.push(format!(
+                "{}{plus} unresolved review thread(s) must be resolved before merging",
+                bp.unresolved_thread_count
+            ));
+        }
+        if !bp.available {
+            if let Some(ref notice) = bp.fallback_notice {
+                warnings.push(notice.clone());
+            }
+        }
+    }
+}
+
 /// Runs local-first preflight verification for either an existing pull request
 /// (`number: Some(n)`) or the current local branch (`number: None`, before
 /// `gh pr create`).
@@ -746,10 +844,17 @@ pub(crate) fn preflight_against(
 
     let mut staging_guard: Option<PreflightStagingRef> = None;
 
-    let (head_ref, base_ref, head_oid, ci_status, failing_checks, pending_checks) = if let Some(
-        pr_number,
-    ) = number
-    {
+    let (
+        head_ref,
+        base_ref,
+        head_oid,
+        ci_status,
+        failing_checks,
+        pending_checks,
+        merge_state,
+        review_decision,
+        branch_protection,
+    ) = if let Some(pr_number) = number {
         if pr_number == 0 {
             return Err("Invalid pull request number".into());
         }
@@ -796,6 +901,9 @@ pub(crate) fn preflight_against(
                 ci_status: "unknown".into(),
                 failing_checks: Vec::new(),
                 pending_checks: Vec::new(),
+                merge_state: String::new(),
+                review_decision: String::new(),
+                branch_protection: None,
                 warnings: vec![reason],
                 blockers: Vec::new(),
             });
@@ -841,6 +949,14 @@ pub(crate) fn preflight_against(
         }
 
         let (failing, pending) = report_checks(&detail.checks, &mut blockers, &mut warnings);
+        report_branch_protection(
+            &detail.merge_state,
+            &detail.review_decision,
+            &detail.checks,
+            detail.branch_protection.as_ref(),
+            &mut blockers,
+            &mut warnings,
+        );
 
         let effective_base = base_ref_override
             .filter(|s| !s.is_empty())
@@ -853,6 +969,9 @@ pub(crate) fn preflight_against(
             detail.ci_status,
             failing,
             pending,
+            detail.merge_state,
+            detail.review_decision,
+            detail.branch_protection,
         )
     } else {
         let head_branch = GitReader::current_branch(repo_path)?.unwrap_or_default();
@@ -876,6 +995,9 @@ pub(crate) fn preflight_against(
             "none".to_string(),
             Vec::new(),
             Vec::new(),
+            String::new(),
+            String::new(),
+            None,
         )
     };
 
@@ -983,6 +1105,9 @@ pub(crate) fn preflight_against(
         ci_status,
         failing_checks,
         pending_checks,
+        merge_state,
+        review_decision,
+        branch_protection,
         warnings,
         blockers,
     })
@@ -1010,6 +1135,70 @@ mod tests {
     use super::*;
     use crate::engine::provenance::{write_verification_note, VerificationNote};
     use crate::test_support::{git_in, git_repo};
+
+    #[test]
+    fn report_branch_protection_records_blockers_and_fallback_warning() {
+        let bp = PrBranchProtectionSummary {
+            available: true,
+            required_checks: vec!["CI / test".into(), "lint".into()],
+            required_approving_review_count: Some(2),
+            approving_review_count: 1,
+            requires_code_owner_reviews: Some(true),
+            code_owner_approval_satisfied: Some(false),
+            requires_conversation_resolution: Some(true),
+            unresolved_thread_count: 2,
+            unresolved_threads_truncated: false,
+            fallback_notice: None,
+        };
+        let checks = vec![PullRequestCheckRun {
+            name: "CI / test".into(),
+            status: "COMPLETED".into(),
+            conclusion: "SUCCESS".into(),
+            check_run_id: Some(1),
+            details_url: String::new(),
+            workflow_name: "CI".into(),
+            bucket: "pass".into(),
+        }];
+        let mut blockers = Vec::new();
+        let mut warnings = Vec::new();
+        report_branch_protection(
+            "BLOCKED",
+            "REVIEW_REQUIRED",
+            &checks,
+            Some(&bp),
+            &mut blockers,
+            &mut warnings,
+        );
+        assert!(blockers.iter().any(|b| b.contains("BLOCKED")));
+        assert!(blockers.iter().any(|b| b.contains("REVIEW_REQUIRED")));
+        assert!(blockers.iter().any(|b| b.contains("2 approving review")));
+        assert!(blockers.iter().any(|b| b.contains("CODEOWNERS")));
+        assert!(blockers.iter().any(|b| b.contains("lint")));
+        assert!(blockers
+            .iter()
+            .any(|b| b.contains("2 unresolved review thread")));
+        assert!(warnings.is_empty());
+
+        // Fallback mode still blocks on BEHIND / CHANGES_REQUESTED and warns on unavailable GraphQL.
+        let degraded = PrBranchProtectionSummary {
+            available: false,
+            fallback_notice: Some("GraphQL unavailable".into()),
+            ..PrBranchProtectionSummary::default()
+        };
+        let mut fb_blockers = Vec::new();
+        let mut fb_warnings = Vec::new();
+        report_branch_protection(
+            "BEHIND",
+            "CHANGES_REQUESTED",
+            &[],
+            Some(&degraded),
+            &mut fb_blockers,
+            &mut fb_warnings,
+        );
+        assert!(fb_blockers.iter().any(|b| b.contains("BEHIND")));
+        assert!(fb_blockers.iter().any(|b| b.contains("CHANGES_REQUESTED")));
+        assert_eq!(fb_warnings, vec!["GraphQL unavailable"]);
+    }
     use std::fs;
 
     fn make_commit(dir: &Path, file: &str, content: &str, msg: &str) -> String {
