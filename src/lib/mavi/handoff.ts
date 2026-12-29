@@ -349,7 +349,7 @@ export async function continueInMavi(
 
 /** Whether another agent can take this thread over now, and why not when it cannot. */
 export function canContinueWithAgent(record: ThreadRecord): HandoffResult {
-  if (record.target.kind !== "local") return { ok: false, reason: "A thread on an SSH host runs Claude Code only." };
+  if (record.target.kind !== "local") return { ok: false, reason: "A thread on an SSH host stays with its agent." };
   if (record.movedToTerminalAt) return { ok: false, reason: "This conversation is in a terminal tab. Bring it back first." };
   const summary = maviStore.summaryOf(record);
   if (summary && (summary.phase === "working" || summary.phase === "approval")) {

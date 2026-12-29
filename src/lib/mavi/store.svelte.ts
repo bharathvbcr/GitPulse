@@ -1106,6 +1106,7 @@ class MaviStore {
       seenAt: now,
       movedToTerminalAt: null,
       ...(backend === "claude" ? {} : { backend, launcherId: request.launcherId ?? null }),
+      ...(request.signinAccount ? { signinAccount: request.signinAccount } : {}),
       ...(options.handedOffFrom ? { handedOffFrom: options.handedOffFrom } : {}),
     };
     this.records = [record, ...this.records];
@@ -1154,6 +1155,7 @@ class MaviStore {
             dir: record.target.dir,
             mode: record.mode as MaviModeId,
             ...(record.target.runner_id ? { runnerId: record.target.runner_id } : {}),
+            ...(record.signinAccount ? { signinAccount: record.signinAccount } : {}),
           };
     const backend = backendOf(record);
     if (backend !== "claude") base.backend = backend;

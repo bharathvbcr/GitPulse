@@ -69,7 +69,7 @@
   } from "../../runners/client";
   import { acpLaunchers } from "../../mavi/launchers.svelte";
   import { MANVI_MODE_NOTE, confirmManviStart, describeManviTarget, isManviMode } from "../../mavi/manviThread";
-  import { attachmentsNote, newThreadProviders, providerLabel } from "../../mavi/providers";
+  import { attachmentsNote, newThreadProviders, providerLabel, runsOverSsh } from "../../mavi/providers";
   import { isTauri } from "../../platform";
   import { ipcErrorKind } from "../../ipc/invoke";
   import { admitAnyway, HOST_PRESSURE_REFUSAL } from "../../stores/hostLoadStore";
@@ -184,9 +184,9 @@
   let agentChosen = Boolean(untrack(() => initialAgent) || heldProvider || initialDraft?.agent);
   let agent = $state<MaviAgentKind>(firstAgent);
   let launcherId = $state<string | null>(untrack(() => initialLauncherId ?? heldProvider?.launcherId ?? null));
-  // Codex and ACP threads run only in a local worktree and take text alone;
-  // an ACP launcher also brings its own model and its own permission prompts.
-  let supportsSsh = $derived(agent === "claude");
+  // Codex and ACP threads take text alone; an ACP launcher also brings its own
+  // model and its own permission prompts.
+  let supportsSsh = $derived(runsOverSsh(agent));
   let supportsAttachments = $derived(agent === "claude" || agent === "agy");
   let hasModes = $derived(agent === "claude" || agent === "codex" || agent === "manvi");
   /** Whether Manvi can run a thread; read when the agent menu opens. */
@@ -198,17 +198,18 @@
     const pref = maviPrefs.defaultAgent;
     if (!initialAgent && !agentChosen) {
       agent = pref;
-      if (pref !== "claude" && untrack(() => where) === "ssh") where = "local";
+      if (!runsOverSsh(pref) && untrack(() => where) === "ssh") where = "local";
     }
   });
 
   let where = $state<"local" | "ssh">(
-    // Only Claude Code runs over ssh, whatever target the kept draft had.
-    firstAgent === "claude" ? (initialDraft?.where ?? "local") : "local",
+    // Whatever target the kept draft had.
+    runsOverSsh(firstAgent) ? (initialDraft?.where ?? "local") : "local",
   );
   let host = $state(initialDraft?.host ?? "");
   let dir = $state(initialDraft?.dir ?? "~/");
   let hosts = $state<string[]>([]);
+  /** The saved runners reached over plain ssh. A thread cannot run in a container. */
   let runners = $state<RunnerView[]>([]);
   let approvals = $state<ApprovalList | null>(null);
   let selectedRunnerId = $state<string | null>(null);
@@ -637,7 +638,7 @@
 
   onMount(() => {
     void maviClient.sshHosts().then((list) => (hosts = list)).catch(() => (hosts = []));
-    void listRunners().then((list) => (runners = list)).catch(() => (runners = []));
+    void listRunners().then((list) => (runners = list.filter((r) => !r.container))).catch(() => (runners = []));
     void listRunnerApprovals().then((list) => (approvals = list)).catch(() => (approvals = null));
     void acpLaunchers.load();
     if (message) fit();
@@ -677,9 +678,11 @@
   );
 
   $effect(() => {
-    // A changed host or directory needs a new check.
+    // A changed host, directory or agent needs a new check.
     void host;
     void dir;
+    void agent;
+    void launcherId;
     probe = null;
   });
 
@@ -779,8 +782,7 @@
     agent = nextAgent;
     launcherId = nextAgent === "acp" ? nextLauncher : null;
     model = defaultModelOf(nextAgent);
-    // Only Claude Code runs over ssh.
-    if (nextAgent !== "claude") where = "local";
+    if (!runsOverSsh(nextAgent)) where = "local";
     acknowledged = false;
     if (nextAgent === "manvi" && !isManviMode(mode)) mode = "ask";
   }
@@ -802,10 +804,10 @@
     error = null;
     try {
       const runnerId = matchedRunner?.id ?? selectedRunnerId ?? null;
-      const backend = agent !== "agy" ? agent : null;
+      const chosen = agent !== "agy" ? { backend: agent, launcherId } : null;
       const answer = await checkRemote(
         () => ({ host: host.trim(), dir: dir.trim() }),
-        (h, d) => maviClient.sshProbe(h, d, runnerId, backend),
+        (h, d) => maviClient.sshProbe(h, d, runnerId, chosen),
       );
       if (answer && "probe" in answer) probe = answer.probe;
       else if (answer) error = answer.error;
@@ -1514,8 +1516,8 @@
               aria-label="Where the agent runs"
             >
               <div class="p-2.5 flex flex-col gap-2.5">
-                {#if agent === "codex" || agent === "acp" || agent === "manvi"}
-                  <p class="text-micro text-textMuted px-1">{agentName} threads run on this computer. Only Claude Code runs on an SSH host.</p>
+                {#if agent === "manvi"}
+                  <p class="text-micro text-textMuted px-1">{agentName} threads run only in a folder on this computer.</p>
                 {/if}
                 <div class="gp-segmented w-full" data-size="sm" role="group" aria-label="Target environment">
                   <button
@@ -1538,7 +1540,7 @@
                       ? "Antigravity sessions run locally in the terminal dock"
                       : supportsSsh
                         ? "Run on an SSH host"
-                        : `${agentName} threads run only in a local worktree`}
+                        : `${agentName} threads run only in a folder on this computer`}
                     onclick={chooseSsh}
                   >
                     <Server size={12} aria-hidden="true" />

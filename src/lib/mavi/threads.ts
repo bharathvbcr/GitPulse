@@ -59,6 +59,8 @@ export interface ThreadRecord {
   readonly backend?: MaviBackend;
   /** The custom launcher profile an ACP thread runs; sent again on every start. */
   readonly launcherId?: string | null;
+  /** The Mac sign-in account picked for an ssh thread; sent again on every start. */
+  readonly signinAccount?: string;
   /** The thread that delegated this one, and the host's id for that delegation. */
   readonly parentKey?: string | null;
   readonly delegationId?: string | null;
@@ -166,6 +168,9 @@ export function readThreadRecords(storage: StorageLike | null): ThreadRecord[] {
         movedToTerminalAt: typeof r.movedToTerminalAt === "number" ? r.movedToTerminalAt : null,
         ...(workSummary ? { workSummary } : {}),
         ...provider,
+        ...(r.target.kind === "ssh" && typeof r.signinAccount === "string" && r.signinAccount
+          ? { signinAccount: r.signinAccount.slice(0, 64) }
+          : {}),
         ...parseLinks(r),
       });
       if (out.length >= MAX_THREAD_RECORDS) break;

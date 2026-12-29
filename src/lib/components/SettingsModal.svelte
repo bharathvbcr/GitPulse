@@ -188,6 +188,7 @@
   import AgentDelegationSetting from "./AgentDelegationSetting.svelte";
   import MaviClaudeSettings from "./MaviClaudeSettings.svelte";
   import MaviManviSetting from "./MaviManviSetting.svelte";
+  import MaviRemoteSettings from "./MaviRemoteSettings.svelte";
   import UsageLimitResumeSetting from "./UsageLimitResumeSetting.svelte";
   import ConversationIndexSetting from "./ConversationIndexSetting.svelte";
   import AgentStartSettings from "./AgentStartSettings.svelte";
@@ -2229,6 +2230,9 @@
                   </div>
                   <div data-setting="mavi-manvi-threads" hidden={!shown("mavi-manvi-threads")}>
                     <MaviManviSetting active={isOpen && activeSection === "agents"} />
+                  </div>
+                  <div data-setting="mavi-remote" hidden={!shown("mavi-remote")}>
+                    <MaviRemoteSettings active={isOpen && activeSection === "agents"} />
                   </div>
                   <div data-setting="mavi-claude" hidden={!shown("mavi-claude")}>
                     <MaviClaudeSettings active={isOpen && activeSection === "agents"} />

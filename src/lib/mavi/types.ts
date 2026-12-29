@@ -100,8 +100,12 @@ export interface MaviRemoteFileList {
 /** `MaviRemoteFilePreview` in ssh.rs (`cmd_mavi_read_remote_file`). */
 export interface MaviRemoteFilePreview {
   readonly path: string;
+  /** Empty for a binary file. */
   readonly content: string;
   readonly truncated: boolean;
+  readonly binary: boolean;
+  /** How many bytes were read. */
+  readonly bytes: number;
 }
 
 /** `MaviProbeKind` in src-tauri/src/mavi/ssh.rs. */

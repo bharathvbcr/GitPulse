@@ -11,6 +11,7 @@ import type { ManviReviewTarget } from "../github/manviReview";
 import type { EffortLevel } from "../terminal/agentDefaults";
 import { readAnswerHandle } from "./answerHandle";
 import type { MessageSearchRequest } from "./messageSearch";
+import type { ProviderChoice } from "./providers";
 import type {
   MaviApprovalDecision,
   MaviAttachmentInfo,
@@ -132,12 +133,14 @@ export const maviClient = {
   searchMessages: (request: MessageSearchRequest) => invoke<MaviMessageSearch>("cmd_mavi_search_messages", { request }),
   fileDiff: (id: string, path: string) => invoke<MaviFileDiff>("cmd_mavi_file_diff", { id, path }),
   sshHosts: () => invoke<string[]>("cmd_mavi_ssh_hosts"),
-  sshProbe: (host: string, dir: string, runnerId?: string | null, backend?: MaviBackend | null) =>
+  /** `agent` is the one to look for there; Claude Code when absent. */
+  sshProbe: (host: string, dir: string, runnerId?: string | null, agent?: ProviderChoice | null) =>
     invoke<MaviProbe>("cmd_mavi_ssh_probe", {
       host,
       dir,
       ...(runnerId ? { runnerId } : {}),
-      ...(backend ? { backend } : {}),
+      ...(agent ? { backend: agent.backend } : {}),
+      ...(agent?.launcherId ? { launcherId: agent.launcherId } : {}),
     }),
   listRemoteFiles: (host: string, dir: string, runnerId?: string | null) =>
     invoke<MaviRemoteFileList>("cmd_mavi_list_remote_files", {

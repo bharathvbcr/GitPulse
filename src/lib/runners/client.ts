@@ -53,6 +53,8 @@ export interface RunnerView {
   origin: Origin;
   added_at: string;
   target: string;
+  /** Commands run in a container there, not on the machine ssh reaches. */
+  container: boolean;
   last_probe: RunnerProbe | null;
   last_used_at: string | null;
   sessions: number;
