@@ -122,6 +122,12 @@ pub struct PolicyVerdict {
     pub detail: String,
     /// A machine-readable reason for `detail` ("not_installed", "timeout", …).
     pub detail_code: String,
+    /// Non-empty when a signed approval ticket cleared a remote PR mutation block.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub ticket_id: String,
+    /// Key fingerprint of the Ed25519 key that signed `ticket_id`.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub key_id: String,
 }
 
 /// How Manvi's `demoted` begins when it allowed a command because Waylode said
@@ -180,6 +186,8 @@ impl PolicyVerdict {
             degraded: d.degraded,
             detail: String::new(),
             detail_code: String::new(),
+            ticket_id: d.ticket_id,
+            key_id: d.key_id,
         }
     }
 
@@ -199,6 +207,8 @@ impl PolicyVerdict {
             degraded: Vec::new(),
             detail: err.message(),
             detail_code: err.code().to_string(),
+            ticket_id: String::new(),
+            key_id: String::new(),
         }
     }
 
@@ -408,6 +418,27 @@ pub(super) fn check_own_command(
     )
 }
 
+/// [`check_command_allowing`] carrying a signed, single-use human approval
+/// ticket for a remote PR mutation. Manvi verifies the Ed25519 signature,
+/// expiry, repository, PR number, head OID, and single-use nonce before
+/// admitting the command.
+pub(super) fn check_command_with_ticket(
+    root: &str,
+    command: &str,
+    scope: Option<&HostScope>,
+    allowed: &[String],
+    ticket: &super::approval_ticket::ApprovalTicket,
+) -> PolicyVerdict {
+    ask_command(
+        Lane::Shared,
+        root,
+        command,
+        scope,
+        allowed,
+        Some(Extra::ApprovalTicket(ticket)),
+    )
+}
+
 /// [`check_command_on`] for a line an agent typed, which is the one place a
 /// bound task's own `allowed_commands` is enforced rather than merely sent.
 ///
@@ -439,6 +470,15 @@ enum Extra<'a> {
     HostArgv(&'a super::host_route::Mark<'a>),
     /// An agent typed the line, and its task says which commands it may run.
     EnforceAllowlist,
+    /// A signed, single-use human approval ticket authorizing a remote PR mutation.
+    ApprovalTicket(&'a super::approval_ticket::ApprovalTicket),
+}
+
+/// Adds the ticket when the contract this build was made with declares one.
+fn attach_ticket(params: &mut serde_json::Value, ticket: &super::approval_ticket::ApprovalTicket) {
+    if super::protocol::CONTRACT_TAKES_TICKETS {
+        params["approval_ticket"] = serde_json::to_value(ticket).unwrap_or_default();
+    }
 }
 
 fn ask_command(
@@ -467,6 +507,9 @@ fn ask_command(
         Some(Extra::HostArgv(mark)) => params["host_argv"] = serde_json::json!(mark.argv()),
         Some(Extra::EnforceAllowlist) => {
             params["enforce_allowlist"] = serde_json::Value::Bool(true);
+        }
+        Some(Extra::ApprovalTicket(ticket)) => {
+            attach_ticket(&mut params, ticket);
         }
         None => {}
     }
@@ -674,6 +717,8 @@ pub fn evaluate_policy_dry_run(
             task_id: String::new(),
             detail: String::new(),
             detail_code: "empty_command".into(),
+            ticket_id: String::new(),
+            key_id: String::new(),
         };
         return PolicyDryRunResult {
             repo_path: canon_repo_str,
@@ -1147,6 +1192,8 @@ mod contract_tests {
             granted_by: String::new(),
             widened: String::new(),
             degraded: Vec::new(),
+            ticket_id: String::new(),
+            key_id: String::new(),
         };
 
         let clean = PolicyVerdict::from_decision(
@@ -1226,6 +1273,8 @@ mod contract_tests {
             granted_by: "bharath".into(),
             widened: "src/**".into(),
             degraded: vec!["repo_map.unavailable".into()],
+            ticket_id: String::new(),
+            key_id: String::new(),
         };
         assert_eq!(
             PolicyVerdict::from_decision("t", all.clone()).status,

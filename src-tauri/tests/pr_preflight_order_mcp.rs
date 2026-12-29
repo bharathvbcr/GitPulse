@@ -44,6 +44,26 @@ fn init_temp_repo() -> (tempfile::TempDir, PathBuf) {
     (dir, repo)
 }
 
+/// An input schema without the text on `approval_ticket`. That text says whether
+/// the Manvi this build is made for takes tickets, so it differs between builds.
+/// Everything else in the schema is compared as it is.
+fn without_ticket_wording(schema: &Value) -> Value {
+    let mut schema = schema.clone();
+    if let Some(ticket) = schema.pointer_mut("/properties/approval_ticket") {
+        let wording = ticket
+            .as_object_mut()
+            .and_then(|ticket| ticket.remove("description"));
+        assert!(
+            wording
+                .as_ref()
+                .and_then(Value::as_str)
+                .is_some_and(|text| !text.is_empty()),
+            "approval_ticket must say when to send one"
+        );
+    }
+    schema
+}
+
 #[test]
 fn pr_preflight_detects_ready_and_conflict_without_mutating_repo() {
     common::unmetered_spawns();
@@ -224,7 +244,8 @@ fn mcp_advertises_all_eight_pr_tools_and_matches_schema_snapshot() {
     for name in expected_read.into_iter().chain(expected_write) {
         let live = tools.iter().find(|t| t["name"] == name).unwrap();
         assert_eq!(
-            live["inputSchema"], snapshot[name],
+            without_ticket_wording(&live["inputSchema"]),
+            without_ticket_wording(&snapshot[name]),
             "schema snapshot mismatch for {name}"
         );
     }
@@ -425,7 +446,8 @@ fn mcp_advertises_pr_orchestration_tools_and_runs_local_pipeline() {
     ] {
         let live = tools.iter().find(|t| t["name"] == name).unwrap();
         assert_eq!(
-            live["inputSchema"], snapshot[name],
+            without_ticket_wording(&live["inputSchema"]),
+            without_ticket_wording(&snapshot[name]),
             "schema snapshot mismatch for {name}"
         );
     }

@@ -458,6 +458,10 @@ pub enum Spec {
         max_items: usize,
         item: fn() -> Value,
     },
+    Obj {
+        desc: &'static str,
+        schema: fn() -> Value,
+    },
 }
 
 impl Spec {
@@ -594,6 +598,13 @@ impl Spec {
                     schema["minItems"] = json!(min_items);
                 }
                 schema
+            }
+            Self::Obj { desc, schema } => {
+                let mut obj = schema();
+                if let Some(map) = obj.as_object_mut() {
+                    map.insert("description".to_string(), json!(desc));
+                }
+                obj
             }
         }
     }
@@ -859,6 +870,26 @@ impl<T: ToolArgs> FromArg for Vec<T> {
                 })
             })
             .collect()
+    }
+
+    fn absent(path: &str) -> Result<Self, Violation> {
+        Err(missing(path))
+    }
+}
+
+impl<T: ToolArgs> FromArg for Box<T> {
+    const REQUIRED: bool = true;
+
+    fn from_arg(value: &Value, _: &Spec, path: &str) -> Result<Self, Violation> {
+        if !value.is_object() {
+            return Err(wrong_type(path, "object", value));
+        }
+        T::from_args(value)
+            .map(Box::new)
+            .map_err(|violations| match violations.first() {
+                Some(violation) => Violation::new(join(path, &violation.path), &violation.message),
+                None => Violation::new(path, "invalid object"),
+            })
     }
 
     fn absent(path: &str) -> Result<Self, Violation> {

@@ -2244,6 +2244,41 @@ fn serve_command(
     Ok(command)
 }
 
+const APPROVAL_KEY_FLAG: &str = "--approval-public-key";
+
+/// Gives Manvi the public key the app signs approval tickets with, when this
+/// process has a use for one ([`super::approval_ticket::public_key_for_manvi`]).
+fn attach_approval_key(command: &mut Command, binary: &str) {
+    let key = super::approval_ticket::public_key_for_manvi();
+    pass_approval_key(command, key.as_deref(), || {
+        serve_usage(binary, Duration::from_secs(3))
+    });
+}
+
+/// `usage` is asked only when there is a key. A Manvi that does not know the
+/// flag would refuse to start, and then nothing could be judged, so it is started
+/// without the key: it admits no ticket and judges as it always did.
+fn pass_approval_key(
+    command: &mut Command,
+    key: Option<&str>,
+    usage: impl FnOnce() -> Result<String, String>,
+) {
+    let Some(key) = key else { return };
+    match usage() {
+        Ok(usage) if usage.contains(APPROVAL_KEY_FLAG.trim_start_matches('-')) => {
+            command.args([APPROVAL_KEY_FLAG, key]);
+        }
+        Ok(_) => log::warn!(
+            target: "harness",
+            "the installed Manvi takes no approval tickets; update Manvi"
+        ),
+        Err(why) => log::warn!(
+            target: "harness",
+            "Manvi is started without the approval key: {why}"
+        ),
+    }
+}
+
 /// Point `manvi serve` at the profile workbench.
 ///
 /// Manvi opens the profile through whichever `dcstore` it resolves:
@@ -2294,6 +2329,7 @@ fn spawn_with_profile(
             return Err(e);
         }
     };
+    attach_approval_key(&mut command, &binary);
     if let Some(profile) = profile {
         let store = crate::tool_install::components::verified_store_binary();
         attach_workbench(&mut command, &dir, profile, store.as_deref());
@@ -2470,7 +2506,6 @@ fn handshake_sidecar(
 /// What `binary serve --help` prints, for the capability probe: run bounded,
 /// from the temp directory, under the same environment allowlist every other
 /// call of `manvi` gets. Starting nothing and creating nothing.
-#[cfg(unix)]
 pub(crate) fn serve_usage(binary: &str, deadline: Duration) -> Result<String, String> {
     let mut command = Command::new(binary);
     command.args(["serve", "--help"]).env_clear();
@@ -2684,6 +2719,7 @@ fn spawn_hosted(
                     caps.as_ref(),
                 )
                 .map_err(|e| HostedFailure::Fallback(e.message()))?;
+                attach_approval_key(&mut command, &binary);
                 attach_workbench(&mut command, &plan.paths.dir, profile, store.as_deref());
                 command
                     .arg("--listen")
@@ -5973,6 +6009,40 @@ done
         };
         let plain = sidecar_command("/opt/bin/manvi", dir.path(), Some(&local), Some(&account));
         assert_eq!(plain.get_program(), std::ffi::OsStr::new("/opt/bin/manvi"));
+    }
+
+    #[test]
+    fn the_approval_key_is_passed_only_to_a_manvi_that_knows_it() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let args = |key: Option<&str>, usage: Result<String, String>| {
+            let mut command = sidecar_command("/opt/bin/manvi", dir.path(), None, None);
+            pass_approval_key(&mut command, key, || usage);
+            command
+                .get_args()
+                .map(|a| a.to_string_lossy().into_owned())
+                .collect::<Vec<_>>()
+        };
+        let plain = ["serve", "--posture", "host"];
+        let knows = || Ok("  --approval-public-key string".to_string());
+        assert_eq!(
+            args(Some("cHVi"), knows()),
+            [
+                "serve",
+                "--posture",
+                "host",
+                "--approval-public-key",
+                "cHVi"
+            ]
+        );
+        assert_eq!(args(Some("cHVi"), Ok("  --listen string".into())), plain);
+        assert_eq!(args(Some("cHVi"), Err("no answer".into())), plain);
+        assert_eq!(args(None, knows()), plain);
+    }
+
+    #[test]
+    fn manvi_is_not_asked_about_the_approval_key_when_there_is_none() {
+        let mut command = Command::new("/opt/bin/manvi");
+        pass_approval_key(&mut command, None, || panic!("asked"));
     }
 
     #[test]

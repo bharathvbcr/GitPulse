@@ -178,6 +178,20 @@ describe("what GitPulse sends is declared by the contract", () => {
     expect(missingRequired(keys, "CommandCheckParams")).toEqual([]);
   });
 
+  it("an approval ticket is signed and sent only when the contract declares it", () => {
+    const ask = block(policyRs, /\nfn ask_command\(/);
+    expect(ask).toMatch(/Extra::ApprovalTicket\(ticket\)\) => \{\s*attach_ticket\(&mut params, ticket\);/);
+    const attach = block(policyRs, /\nfn attach_ticket\(/);
+    expect(attach).toMatch(/\{\s*if super::protocol::CONTRACT_TAKES_TICKETS \{\s*params\["approval_ticket"\] = [^;]*;\s*\}\s*$/);
+    expect(policyRs.match(/"approval_ticket"/g)).toHaveLength(1);
+    const ticketRs = read("src-tauri", "src", "harness", "approval_ticket.rs");
+    for (const fn of [/pub\(crate\) fn mint_desktop_ticket\(/, /pub\(crate\) fn public_key_for_manvi\(/]) {
+      expect(block(ticketRs, fn)).toMatch(/\{\s*if !super::protocol::CONTRACT_TAKES_TICKETS \{\s*return (?:Ok\(None\)|None);/);
+    }
+    // The build script reads the same file as the digest and looks for the key.
+    expect(read("src-tauri", "build.rs")).toMatch(/WAYLODE_SERVE_TAKES_TICKETS=\{\}/);
+  });
+
   it("policy.check.file params are declared and complete", () => {
     const keys = paramKeys(block(policyRs, /pub fn check_file\(/));
     expect(keys).toEqual(expect.arrayContaining(["root", "path", "op", "scope"]));
