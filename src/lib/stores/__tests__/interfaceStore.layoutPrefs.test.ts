@@ -181,15 +181,36 @@ describe("interfaceStore layout, section and profile preferences", () => {
     }
   });
 
-  it("resets only the named fields of a settings section", () => {
+  it("resets only the named fields of a settings section and returns a restorable snapshot", () => {
     interfaceStore.setZenMode(true);
     interfaceStore.setSidebarSide("right");
     interfaceStore.setFontUi("Inter");
-    interfaceStore.resetSection(["zenMode", "sidebarSide"]);
+    interfaceStore.setStatusBarWidget("language", false);
+    interfaceStore.saveProfile({ id: "p1", name: "P1", schema: "waylode-profile/1", createdAt: 1, payload: {} });
+
+    const snapshot = interfaceStore.resetSection([
+      "zenMode",
+      "sidebarSide",
+      "statusBarWidgets",
+      "savedProfiles",
+    ]);
     const prefs = get(interfaceStore);
     expect(prefs.zenMode).toBe(false);
     expect(prefs.sidebarSide).toBe("left");
+    expect(prefs.statusBarWidgets.language).toBe(true);
     expect(prefs.fontUi).toBe("Inter");
+    expect(prefs.savedProfiles.map((p) => p.id)).toEqual(["p1"]);
+    expect(snapshot).toEqual({
+      zenMode: true,
+      sidebarSide: "right",
+      statusBarWidgets: expect.objectContaining({ language: false }),
+    });
+    expect("savedProfiles" in snapshot).toBe(false);
+
+    interfaceStore.applySettingsPatch(snapshot);
+    expect(get(interfaceStore).zenMode).toBe(true);
+    expect(get(interfaceStore).sidebarSide).toBe("right");
+    expect(get(interfaceStore).statusBarWidgets.language).toBe(false);
   });
 
   it("restores user defaults while keeping saved profiles", () => {
@@ -205,12 +226,30 @@ describe("interfaceStore layout, section and profile preferences", () => {
     expect(get(interfaceStore).savedProfiles).toEqual([]);
   });
 
-  it("holds the bars' contrast only when asked, and Reset appearance lets go", () => {
+  it("holds the bars' contrast only when asked, and Reset appearance lets go while returning a restorable snapshot", () => {
     expect(get(interfaceStore).holdChromeContrast).toBe(false);
     interfaceStore.setHoldChromeContrast(true);
+    interfaceStore.setMaterialIntensity("dark", 0.7);
+    interfaceStore.setNativeGlass(true);
+    interfaceStore.setHighRefresh(true);
     expect(get(interfaceStore).holdChromeContrast).toBe(true);
-    interfaceStore.resetAppearance();
+
+    const snapshot = interfaceStore.resetAppearance();
     expect(get(interfaceStore).holdChromeContrast).toBe(false);
+    expect(get(interfaceStore).materialIntensity.dark).toBe(0);
+    expect(get(interfaceStore).nativeGlass).toBe(false);
+    expect(get(interfaceStore).highRefresh).toBe(false);
+    expect("savedThemes" in snapshot).toBe(false);
+    expect(snapshot.holdChromeContrast).toBe(true);
+    expect(snapshot.materialIntensity?.dark).toBe(0.7);
+    expect(snapshot.nativeGlass).toBe(true);
+    expect(snapshot.highRefresh).toBe(true);
+
+    interfaceStore.applySettingsPatch(snapshot);
+    expect(get(interfaceStore).holdChromeContrast).toBe(true);
+    expect(get(interfaceStore).materialIntensity.dark).toBe(0.7);
+    expect(get(interfaceStore).nativeGlass).toBe(true);
+    expect(get(interfaceStore).highRefresh).toBe(true);
   });
 
   it("sets the UI font, field hue and wallpaper motion", () => {

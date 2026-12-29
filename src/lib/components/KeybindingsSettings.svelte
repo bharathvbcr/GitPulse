@@ -29,6 +29,11 @@
     importWaylodeConfig,
     serializeWaylodeConfig,
   } from "../settings/configPortability";
+  import {
+    applyKeymapPresetWithUndo,
+    confirmResetKeybindingsFile,
+    resetKeymapWithUndo,
+  } from "../settings/bulkResetUndo";
   import { copyText } from "../desktop/clipboard";
   import { formatError } from "../ui/formatError";
   import SettingSegment from "./SettingSegment.svelte";
@@ -233,7 +238,7 @@
           data-size="sm"
           data-testid="keybindings-reset-all"
           onclick={() => {
-            keymapStore.resetToDefaults();
+            resetKeymapWithUndo();
             recordingAction = null;
             recordError = null;
           }}
@@ -251,7 +256,10 @@
             options={PRESET_OPTIONS}
             value={$keymapStore.preset}
             onselect={(preset) => {
-              keymapStore.applyPreset(preset);
+              applyKeymapPresetWithUndo(
+                preset,
+                PRESET_OPTIONS.find((option) => option.value === preset)?.label,
+              );
               recordingAction = null;
               recordError = null;
             }}
@@ -284,7 +292,7 @@
             class="gp-btn shrink-0"
             data-size="sm"
             data-testid="keybindings-reset-file"
-            onclick={() => keymapStore.resetToDefaults({ force: true })}
+            onclick={() => void confirmResetKeybindingsFile()}
           >
             <RotateCcw size={11} />
             <span>Reset file to defaults</span>
