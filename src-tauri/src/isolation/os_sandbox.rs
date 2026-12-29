@@ -4424,11 +4424,24 @@ print("PROXIED_ALLOWED_OK")
             );
             return;
         }
+        // Its helper process can hang for good, which must not hold up the suite.
         let hdiutil = |args: &[&str]| {
-            let output = std::process::Command::new("/usr/bin/hdiutil")
+            let mut child = std::process::Command::new("/usr/bin/hdiutil")
                 .args(args)
-                .output_locked()
+                .stdin(std::process::Stdio::null())
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::piped())
+                .spawn_locked()
                 .unwrap();
+            let ended =
+                crate::test_support::wait_until(std::time::Duration::from_secs(120), || {
+                    child.try_wait().unwrap().is_some()
+                });
+            if !ended {
+                child.kill().unwrap();
+            }
+            let output = child.wait_with_output().unwrap();
+            assert!(ended, "hdiutil {args:?} did not end within two minutes");
             let said = String::from_utf8_lossy(&output.stderr).into_owned();
             assert!(output.status.success(), "hdiutil {args:?}: {said}");
         };
