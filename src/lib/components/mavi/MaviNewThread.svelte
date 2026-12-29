@@ -226,6 +226,8 @@
   );
   let mode = $state<MaviModeId>(initialDraft?.mode ?? seededMode());
   let acknowledged = $state(false);
+  /** The account sent with a start: only one that the form offers now. */
+  let chosenSigninAccount = $derived(signinChoices.includes(signinAccount) ? signinAccount : "");
   // A remote thread offers only the remote modes (spec 004 T-06): moving to
   // ssh with an unattended mode chosen falls back to Ask first, and drops a
   // bypass acknowledgement given for this Mac.
@@ -1001,7 +1003,7 @@
       host: host.trim(),
       dir: dir.trim(),
       runnerId: matchedRunner?.id ?? selectedRunnerId ?? undefined,
-      signinAccount: signinAccount.trim() || undefined,
+      signinAccount: chosenSigninAccount || undefined,
       mode: startMode,
       acknowledged: startMode === "bypass" ? acknowledged : false,
       model: agent === "acp" ? undefined : model.trim() || undefined,
@@ -1697,6 +1699,7 @@
               const picked = runners.find((r) => r.id === id);
               if (picked) host = picked.alias;
             }}
+              signinAccount = "";
           >
             <option value="">Custom SSH host</option>
             {#each runners as r (r.id)}
@@ -1718,6 +1721,7 @@
             }}
             placeholder="devbox or me@devbox.lan"
             autocomplete="off"
+              signinAccount = "";
             spellcheck="false"
           />
           <datalist id="mavi-ssh-hosts">
