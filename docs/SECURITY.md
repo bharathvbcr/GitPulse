@@ -1474,7 +1474,9 @@ Turning it on is a grant and asks in a native dialog.
 - **What it does not do:** it is not hidden from the host. Other processes running as that user, or a compromised
   host, can take it. Claude Code can strip it from the commands the agent runs (its subprocess scrub, one layer and
   not a guarantee), so a start is refused when the host's Claude Code is older than the version that has the scrub or
-  its version is unknown. The token lasts a year and the provider documents no way to revoke it.
+  its version is unknown. A runner session goes by the version the runner check recorded; a chat thread's start also
+  asks the `claude` that is about to run on the host, before it takes the token. The token lasts a year and the
+  provider documents no way to revoke it.
 - **Several accounts:** besides the unnamed token, tokens can be saved under names (lowercase letters, digits and
   `-`, at most 32 accounts), each its own app-owned Keychain item (`dev.vbcr.waylode.claude-setup-token.app.<name>`), created and read
   in-process like the unnamed one and never through `security` (no older `security`-made item ever held a named one).

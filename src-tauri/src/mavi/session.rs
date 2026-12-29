@@ -3372,8 +3372,13 @@ impl Session {
             }
             core.exit_ok = false;
         }
+        // A custom agent's conversation cannot be resumed.
+        let next = match self.backend {
+            MaviBackend::Acp => "Starting a new agent in this thread",
+            _ => "Resuming this conversation",
+        };
         self.notice(&format!(
-            "The agent may still be running on {host}: Waylode could not confirm that it ended there. Resuming this conversation ends it first."
+            "The agent may still be running on {host}: Waylode could not confirm that it ended there. {next} ends it first."
         ));
         self.emit_status();
     }

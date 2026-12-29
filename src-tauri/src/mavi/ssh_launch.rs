@@ -23,7 +23,9 @@ pub(super) type SignIn = Box<dyn Fn() -> Result<Option<Token>, String> + Send + 
 pub(super) struct SshLaunch {
     env: SshEnv,
     host: String,
-    /// Marks every agent of this thread on the host ([`ssh::RemoteAgent`]).
+    /// Marks every agent this start of the thread runs on the host
+    /// ([`ssh::RemoteAgent`]). New for each start, so that a late end of an
+    /// earlier one leaves the agent that took over alone.
     owner: String,
     sign_in: SignIn,
     /// Whether an agent of this thread was handed the sign-in.

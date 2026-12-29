@@ -53,6 +53,14 @@ released version needs a heading of the form `## [x.y.z] - YYYY-MM-DD` (or
 - **Merging a worktree that has already landed says why it is still there.** When a program
   was using it, its branch is protected or locked, or policy refused the removal, Waylode
   said "The merge ran without being judged by the policy gate." instead. Nothing had run.
+- **Codex and custom agents left on an SSH host.** Resuming a Codex thread after a lost
+  connection, or starting a custom agent in its thread again, now ends the agent that was
+  still running there. Before, both could work in the same folder. If the host refuses to
+  start Codex, the thread shows the host's reason.
+- **Your Mac's Claude sign-in on an SSH host.** A Manvi thread now asks the `claude` that
+  is about to start there for its version, not only the last runner check. One that is too
+  old to keep the sign-in from the commands the agent runs does not get it, and the thread
+  says so.
 
 ## [0.2.0-beta.2] - 2026-12-27
 
