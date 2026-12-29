@@ -170,6 +170,24 @@ exec sh -c "$last"
         "symlink escaping repo top-level must be refused: {sym_res:?}"
     );
 
+    // A thread in a folder of the repository: its agent works from that folder,
+    // so files are named from there, and nothing above it is listed or read.
+    let src = repo.join("src").to_string_lossy().into_owned();
+    let listed = ssh::list_remote_files_in_env(&env, "devbox", &src).unwrap();
+    assert_eq!(listed.files, ["main.rs"]);
+    let main = repo.join("src/main.rs");
+    for path in ["main.rs", main.to_str().unwrap()] {
+        let read = ssh::read_remote_file_in_env(&env, "devbox", &src, path).unwrap();
+        assert!(read.content.contains("hello remote"), "{read:?}");
+    }
+    let above = repo.join("notes.txt");
+    for path in ["notes.txt", "src/main.rs", above.to_str().unwrap()] {
+        assert!(
+            ssh::read_remote_file_in_env(&env, "devbox", &src, path).is_err(),
+            "{path}"
+        );
+    }
+
     // 5. Diff inside repo over same SshEnv
     let (ok, bytes, _) = ssh::run_remote_in_env(
         &env,

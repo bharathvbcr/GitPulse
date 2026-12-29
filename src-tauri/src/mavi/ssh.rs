@@ -481,26 +481,31 @@ pub(crate) fn run_remote_in_env(
     Ok((capped.run.status == 0, capped.run.stdout, capped.truncated))
 }
 
-/// The remote command that lists files inside `dir`'s repository top level
-/// (or `dir` itself outside Git), NUL-separated and bounded.
+/// The remote command that lists the files below `dir`, NUL-separated and
+/// bounded: the ones Git knows or would add, or all of them outside Git. They are
+/// named from `dir`, the folder the agent works from, and not from the top of a
+/// repository above it.
 pub(crate) fn remote_list_files_command(dir: &str) -> String {
     in_sh(&format!(
-        r#"cd {} || exit 97; {REMOTE_PATH_PREFIX}; LC_ALL=C; export LC_ALL; if top=$(git rev-parse --show-toplevel 2>/dev/null); then cd "$top" || exit 97; git --no-optional-locks ls-files --cached --others --exclude-standard -z 2>/dev/null || exit 96; else top=$(pwd -P) || exit 97; cd "$top" || exit 97; find . -maxdepth 6 -not -path '*/.*' -type f -print0 2>/dev/null | tr '\0' '\n' | sed 's|^\./||' | tr '\n' '\0'; fi"#,
+        r#"cd {} || exit 97; {REMOTE_PATH_PREFIX}; LC_ALL=C; export LC_ALL; if git rev-parse --show-toplevel >/dev/null 2>&1; then git --no-optional-locks ls-files --cached --others --exclude-standard -z 2>/dev/null || exit 96; else find . -maxdepth 6 -not -path '*/.*' -type f -print0 2>/dev/null | tr '\0' '\n' | sed 's|^\./||' | tr '\n' '\0'; fi"#,
         quoted_dir(dir)
     ))
 }
 
-/// The remote command that reads up to `max_bytes` of one file inside `dir`'s
-/// repository top level (or `dir` itself outside Git). Refuses any path outside
-/// `top` or escaping via symlink (exit 95), and non-regular files (exit 96).
+/// The remote command that reads up to `max_bytes` of one file below `dir`, named
+/// from there or by its absolute path. Refuses any path outside it or escaping via
+/// symlink (exit 95), and non-regular files (exit 96).
 pub(crate) fn remote_read_file_command(dir: &str, path: &str, max_bytes: usize) -> String {
     in_sh(&format!(
-        r#"cd {} || exit 97; {REMOTE_PATH_PREFIX}; LC_ALL=C; export LC_ALL; if top=$(git rev-parse --show-toplevel 2>/dev/null); then :; else top=$(pwd -P) || exit 97; fi; p={}; case "$p" in /*) case "$p" in "$top"/*) p=${{p#"$top"/}} ;; *) exit 95 ;; esac ;; esac; cd "$top" || exit 97; d=$(cd -P -- "$(dirname -- "$p")" 2>/dev/null && pwd -P) || exit 96; case "$d/" in "$top"/*) ;; *) exit 95 ;; esac; [ -f "$p" ] && [ ! -L "$p" ] || exit 96; head -c {} -- "$p""#,
+        r#"cd {} || exit 97; {REMOTE_PATH_PREFIX}; LC_ALL=C; export LC_ALL; top=$(pwd -P) || exit 97; p={}; case "$p" in /*) case "$p" in "$top"/*) p=${{p#"$top"/}} ;; *) exit 95 ;; esac ;; esac; cd "$top" || exit 97; d=$(cd -P -- "$(dirname -- "$p")" 2>/dev/null && pwd -P) || exit 96; case "$d/" in "$top"/*) ;; *) exit 95 ;; esac; [ -f "$p" ] && [ ! -L "$p" ] || exit 96; head -c {} -- "$p""#,
         quoted_dir(dir),
         quote(path),
         max_bytes.saturating_add(1)
     ))
 }
+
+/// Said of a file that is not below the folder of its thread.
+const OUTSIDE_FOLDER: &str = "That file is not in this chat's folder on the host.";
 
 /// Bounded remote file listing returned by `cmd_mavi_list_remote_files`.
 #[derive(Debug, Clone, serde::Serialize)]
@@ -600,7 +605,7 @@ pub(crate) fn read_remote_file_in_env(
         return Err("Give the remote directory as an absolute or ~/ path.".into());
     }
     if !valid_remote_path(path) {
-        return Err("That path is not inside the remote repository.".into());
+        return Err(OUTSIDE_FOLDER.into());
     }
     let argv = batch_ssh_args(
         env,
@@ -617,7 +622,7 @@ pub(crate) fn read_remote_file_in_env(
     .map_err(|r| r.message)?;
     match capped.run.status {
         0 => {}
-        95 => return Err("That path is not inside the remote repository.".into()),
+        95 => return Err(OUTSIDE_FOLDER.into()),
         96 => return Err("That file could not be read as a regular file on the host.".into()),
         97 => return Err("That directory does not exist on the host.".into()),
         _ => return Err("Couldn't read that file from the host.".into()),
