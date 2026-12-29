@@ -1006,8 +1006,8 @@ released version needs a heading of the form `## [x.y.z] - YYYY-MM-DD` (or
 - **The upgrade note written on first launch no longer checks the macOS Keychain.**
   It used to record whether six Waylode items existed. It read no values, and
   nothing used the answer.
-- **Old compiler caches can be removed.** Beta 1 and beta 2 kept compiled Rust
-  dependencies inside each repository's Git folder, where nothing uses them any more.
+- **Old compiler caches can be removed.** Beta 1 and early builds of beta 2 kept
+  compiled Rust dependencies inside each repository's Git folder, where nothing uses them any more.
   **Insights → Storage → Inspect shared caches** lists the ones it finds with their size,
   and removes one only after you review and confirm it.
 - **A terminal that shows nothing says so.** A tab whose program has shown no text for
@@ -1327,7 +1327,7 @@ released version needs a heading of the form `## [x.y.z] - YYYY-MM-DD` (or
   which commit may land and where an undo moves a branch, and were kept in the
   repository's `.git/gitpulse` folder. New ones are in Waylode's own state folder, and
   a Contained Claude Code, Grok or shell session can write neither place. Campaigns
-  from 0.2.0-beta.2 and earlier stay in the list as `imported`: they can be cancelled,
+  from early builds of 0.2.0-beta.2 stay in the list as `imported`: they can be cancelled,
   and not started or landed. Their files are not deleted. If you move a repository to
   another folder, its earlier campaigns and restack records no longer show there.
 - **A malformed certificate file is not quoted in the log.** When `SSL_CERT_FILE` or
