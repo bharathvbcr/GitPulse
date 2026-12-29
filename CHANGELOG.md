@@ -27,6 +27,18 @@ released version needs a heading of the form `## [x.y.z] - YYYY-MM-DD` (or
 
 ### Added
 
+- **Auto-merge from a pull request.** Off until a repository's
+  `.gitpulse/pr-gate-policy.json` sets `"allow_auto_merge": true`. Enabling it then
+  passes the same preflight, override and confirmation as a merge, and is pinned to
+  the commit on screen. Waylode does not delete the branch afterwards.
+- **What branch protection asks for.** A pull request's preflight lists the required
+  checks, approvals, code owners and review threads of its base branch. Open threads
+  block a merge only where the repository requires them resolved.
+- **Re-run and cancel checks from a pull request.** Each asks first and names the
+  workflow run. Cancelling says that it stops every unfinished job of the run. Job logs
+  are split into steps, with a search and **Next error**.
+- **Check annotations in the pull request diff.** They mark the line they name in
+  **Files**, and following one from a check opens the diff at that line.
 - **Screen reader mode.** **Settings → Terminal → Screen reader mode** is Auto, On or
   Off, and replaces **Terminal screen reader support**. Auto, the default, turns the
   accessible terminal tree on while VoiceOver runs. Plain shells then also get a

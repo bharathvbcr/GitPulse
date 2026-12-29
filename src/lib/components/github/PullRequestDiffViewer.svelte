@@ -2,7 +2,7 @@
 <!-- SPDX-License-Identifier: MIT OR Apache-2.0 -->
 
 <script lang="ts">
-  import { untrack } from "svelte";
+  import { tick, untrack } from "svelte";
   import ChevronDown from "@lucide/svelte/icons/chevron-down";
   import ChevronLeft from "@lucide/svelte/icons/chevron-left";
   import ChevronRight from "@lucide/svelte/icons/chevron-right";
@@ -43,11 +43,21 @@
   import { detectLanguageFromPath, tokenClass, type SupportedLanguage } from "../../files/syntaxHighlight";
   import { stepUnviewedFile } from "../../diff/viewedFiles";
   import type { AnnotatedDiffLine } from "../../diff/wordDiff";
+  import {
+    annotationsByPath,
+    annotationsOnRow,
+    annotationTone,
+    rowOfNewLine,
+    worstAnnotationTone,
+    type AnnotationTone,
+  } from "../../diff/checkAnnotations";
   import type { AddReviewCommentInput, ReviewComment, ReviewCommentSide } from "../../diff/reviewComments";
   import { computeLineRange, formatLineRange, isCompatibleDiffSide } from "../../diff/lineSelection";
   import { annotatedLineNumber, annotatedRangeSnippet } from "../../diff/remoteDiffModel";
   import type { ApplyLocalSuggestionOutcome, ApplySuggestionRequest } from "../../github/suggestions";
   import type {
+    CheckRunAnnotation,
+    DiffJumpTarget,
     PullRequestCommit,
     PullRequestFileContent,
     PullRequestReviewThread,
@@ -100,6 +110,11 @@
     activeRange?: RemoteCommitRangeSelection;
     rangeLoading?: boolean;
     onSelectRange?: (selection: RemoteCommitRangeSelection) => void;
+    /** What the checks said about lines of the new files; shown on the full diff only. */
+    annotations?: readonly CheckRunAnnotation[];
+    /** The line to bring on screen, until `onJumpHandled` says it is there or can't be. */
+    jumpTarget?: DiffJumpTarget | null;
+    onJumpHandled?: () => void;
     /** Initial diff layout mode ("unified" or "split"). */
     initialViewMode?: "unified" | "split";
     /** Initial scroll position for the virtualized diff viewport (useful for jumping/testing). */
@@ -136,6 +151,9 @@
     activeRange = { mode: "all" },
     rangeLoading = false,
     onSelectRange,
+    annotations = [],
+    jumpTarget = null,
+    onJumpHandled,
     initialViewMode = "unified",
     initialScrollTop = 0,
   }: Props = $props();
@@ -165,6 +183,10 @@
   let loadingBlobPath = $state<string | null>(null);
   let blobError = $state<string | null>(null);
   let unplacedOpen = $state(true);
+  let viewer = $state<HTMLElement>();
+  /** The line the last jump ended on, marked until another file is opened. */
+  let jumpedTo = $state<DiffJumpTarget | null>(null);
+  let jumpNotice = $state<string | null>(null);
 
   // Incremental range picker state when commits.length >= 2
   let rangeBaseSha = $state("");
@@ -261,6 +283,8 @@
   function selectFile(path: string) {
     selectedPath = path;
     scrollTop = 0;
+    jumpedTo = null;
+    jumpNotice = null;
     expandError = null;
     blobError = null;
     const state = fileStates[path];
@@ -268,6 +292,54 @@
       onLoadFile?.(path);
     }
   }
+
+  // An annotation counts lines at the head, and in a commit range the same number can be other code.
+  const annotationsOfPath = $derived(activeRange.mode === "all" ? annotationsByPath(annotations) : new Map<string, CheckRunAnnotation[]>());
+  const activeFileAnnotations = $derived((activeFile && annotationsOfPath.get(activeFile.path)) ?? []);
+
+  function endJump(notice: string | null): void {
+    jumpNotice = notice;
+    onJumpHandled?.();
+  }
+
+  // A jump can wait for its file: for the full diff to replace a range, or for a
+  // patch GitHub left out to be read. Each arrival runs this again.
+  $effect(() => {
+    const target = jumpTarget;
+    if (!target || activeRange.mode !== "all" || files.length === 0) return;
+    const { path, line } = target;
+    if (!files.some((file) => file.path === path)) {
+      endJump(`${path} is not among the files listed here.`);
+      return;
+    }
+    const waiting = fileStates[path]?.missing && !fileStates[path]?.error;
+    if (activeFile?.path !== path || (waiting && !fileStates[path]?.loading)) {
+      untrack(() => {
+        fileFilter = "";
+        selectFile(path);
+      });
+    }
+    if (activeFile?.path !== path || waiting) return;
+    const row = activeModel ? rowOfNewLine(activeModel, line, viewMode) : -1;
+    if (row < 0) {
+      endJump(`This diff does not show line ${line} of ${path}.`);
+      return;
+    }
+    scrollTop = Math.max(0, row - 3) * ROW_HEIGHT;
+    jumpedTo = target;
+    endJump(null);
+    void tick().then(() => viewer?.querySelector('[data-jump-target="true"]')?.scrollIntoView({ block: "center" }));
+  });
+
+  function jumpedToRow(path: string, line: RemoteDiffLine | null | undefined): boolean {
+    return jumpedTo?.path === path && line?.type !== "del" && line?.newNo === jumpedTo.line;
+  }
+
+  const ANNOTATION_TEXT: Record<AnnotationTone, string> = {
+    danger: "bg-danger/20 text-danger",
+    warn: "bg-warn/20 text-warn",
+    neutral: "bg-surface text-textMuted",
+  };
 
   function stepUnviewed(delta: 1 | -1) {
     const target = stepUnviewedFile(
@@ -694,6 +766,17 @@
   {#each lineSpans(activeLanguage, line) as span, spanIdx (spanIdx)}{#if span.token === "text"}{span.text}{:else}<span class={tokenClass(span.token)}>{span.text}</span>{/if}{/each}
 {/snippet}
 
+{#snippet annotationMark(line: RemoteDiffLine)}
+  {@const here = annotationsOnRow(activeFileAnnotations, line)}
+  {#if here.length > 0}
+    <span
+      class="ml-2 inline-block rounded px-1 text-micro font-sans {ANNOTATION_TEXT[worstAnnotationTone(here)]}"
+      title={here.map((annotation) => annotation.title || annotation.message).join("\n")}
+      data-testid="pr-diff-line-annotation"
+    >{here.length === 1 ? here[0].annotation_level || "notice" : `${here.length} annotations`}</span>
+  {/if}
+{/snippet}
+
 {#snippet hunkExpandBar(meta: RemoteHunkMeta, label: string, onlyBelow: boolean)}
   <div
     class="flex items-center justify-between gap-2 bg-accent/5 px-2.5 text-micro font-mono text-textMuted select-none"
@@ -732,7 +815,7 @@
   </div>
 {/snippet}
 
-<div class="space-y-2 text-meta" data-testid="pr-diff-viewer">
+<div class="space-y-2 text-meta" data-testid="pr-diff-viewer" bind:this={viewer}>
   {#if truncated}
     <div class="flex flex-wrap items-center gap-2 rounded border border-warn/35 bg-warn/10 px-2.5 py-1.5 text-micro text-textPrimary">
       <span>
@@ -970,6 +1053,7 @@
             {@const isChanged = changedSinceViewed?.has(file.path) ?? false}
             {@const tCounts = fileThreadCounts(file.path)}
             {@const cCount = fileCommentCount(file.path)}
+            {@const fileAnnotations = annotationsOfPath.get(file.path) ?? []}
             <div
               class="flex items-center gap-1.5 px-2 py-1.5 text-micro transition-colors {isSelected
                 ? 'bg-accent/15 text-textPrimary'
@@ -1008,6 +1092,14 @@
                   {/if}
                   {#if cCount > 0}
                     <span class="gp-chip" data-tone="accent">{cCount}n</span>
+                  {/if}
+                  {#if fileAnnotations.length > 0}
+                    <span
+                      class="gp-chip"
+                      data-tone={worstAnnotationTone(fileAnnotations)}
+                      title="{fileAnnotations.length} check {fileAnnotations.length === 1 ? 'annotation' : 'annotations'}"
+                      data-testid="pr-diff-file-annotation-count"
+                    >{fileAnnotations.length}a</span>
                   {/if}
                 </div>
               </button>
@@ -1055,6 +1147,10 @@
 
           {#if expandError}
             <div class="gp-notice m-2" data-tone="danger" role="alert">{expandError}</div>
+          {/if}
+
+          {#if jumpNotice}
+            <div class="gp-notice m-2" data-tone="unknown" role="status" data-testid="pr-diff-jump-notice">{jumpNotice}</div>
           {/if}
 
           {#if activeFileState?.truncated}
@@ -1138,10 +1234,13 @@
                       {@const side = item.type === "del" ? "old" : item.type === "add" ? "new" : "ctx"}
                       {@const lineNum = side === "old" ? (item.oldNo ?? 0) : (item.newNo ?? item.oldNo ?? 0)}
                       {@const selected = lineInDraftRange(activeFile.path, item)}
+                      {@const jumped = jumpedToRow(activeFile.path, item)}
                       <div
                         role="presentation"
                         class="group flex items-stretch {wordWrap ? 'whitespace-pre-wrap break-all' : 'whitespace-pre'} {selected
                           ? 'bg-accent/15 text-textPrimary'
+                          : jumped
+                          ? 'bg-warn/25 text-textPrimary'
                           : item.type === 'add'
                           ? 'bg-ok/10 text-textPrimary'
                           : item.type === 'del'
@@ -1154,6 +1253,7 @@
                         data-line-new={item.newNo ?? undefined}
                         data-line-old={item.oldNo ?? undefined}
                         data-selected-range={selected ? "true" : undefined}
+                        data-jump-target={jumped ? "true" : undefined}
                         onpointerenter={() => extendLineDrag(activeFile.path, item)}
                       >
                         {#if onAddComment && rowAnchor(item)}
@@ -1179,6 +1279,7 @@
                           {#if lineHasComments(activeFile.path, lineNum, side)}
                             <span class="ml-2 inline-block rounded bg-accent/20 px-1 text-micro font-sans text-accent">commented</span>
                           {/if}
+                          {@render annotationMark(item)}
                         </span>
                       </div>
                     {/if}
@@ -1254,9 +1355,12 @@
                         <div
                           role="presentation"
                           data-selected-range={lineInDraftRange(activeFile.path, splitRow.right) ? "true" : undefined}
+                          data-jump-target={jumpedToRow(activeFile.path, splitRow.right) ? "true" : undefined}
                           onpointerenter={() => extendLineDrag(activeFile.path, splitRow.right)}
                           class="group flex items-stretch min-w-0 {wordWrap ? 'whitespace-pre-wrap break-all' : 'whitespace-pre overflow-hidden'} {lineInDraftRange(activeFile.path, splitRow.right)
                             ? 'bg-accent/15 text-textPrimary'
+                            : jumpedToRow(activeFile.path, splitRow.right)
+                            ? 'bg-warn/25 text-textPrimary'
                             : splitRow.right?.type === 'add'
                             ? 'bg-ok/10 text-textPrimary'
                             : splitRow.right
@@ -1278,7 +1382,7 @@
                             <span class="w-5 shrink-0"></span>
                           {/if}
                           <span class="w-10 shrink-0 px-1.5 text-right select-none opacity-60">{splitRow.right?.newNo ?? ""}</span>
-                          <span class="px-1.5 flex-1 min-w-0">{#if splitRow.right}{@render renderSpans(splitRow.right)}{/if}</span>
+                          <span class="px-1.5 flex-1 min-w-0">{#if splitRow.right}{@render renderSpans(splitRow.right)}{@render annotationMark(splitRow.right)}{/if}</span>
                         </div>
                       </div>
                     {/if}
@@ -1318,8 +1422,18 @@
             </div>
           {/if}
 
-          {#if activeFileComments.length > 0 || activeFileThreads.length > 0}
+          {#if activeFileComments.length > 0 || activeFileThreads.length > 0 || activeFileAnnotations.length > 0}
             <div class="bg-surface/30 p-2 space-y-1.5" data-testid="pr-diff-file-annotations">
+              {#each activeFileAnnotations as annotation, annotationIndex (annotationIndex)}
+                <div class="rounded border border-border bg-background px-2.5 py-1.5 font-sans text-micro text-textPrimary" data-testid="pr-diff-check-annotation">
+                  <div class="flex flex-wrap items-center gap-1.5">
+                    <span class="gp-chip" data-tone={annotationTone(annotation.annotation_level)}>{annotation.annotation_level || "notice"}</span>
+                    <span class="font-mono text-textMuted">{annotation.path}{annotation.start_line ? `:${annotation.start_line}` : ""}{annotation.end_line > annotation.start_line ? `-${annotation.end_line}` : ""}</span>
+                    {#if annotation.title}<span class="font-medium">{annotation.title}</span>{/if}
+                  </div>
+                  {#if annotation.message}<p class="mt-0.5 whitespace-pre-wrap break-words">{annotation.message}</p>{/if}
+                </div>
+              {/each}
               {#each activeFileComments as c (c.id)}
                 <div class="flex items-start justify-between gap-2 rounded border border-accent/35 bg-accent/10 px-2.5 py-1.5 font-sans text-micro text-textPrimary" data-testid="pr-diff-inline-comment">
                   <div class="min-w-0 flex-1">

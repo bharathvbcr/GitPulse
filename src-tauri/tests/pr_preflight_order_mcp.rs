@@ -506,8 +506,14 @@ fn pr_coordinator_gate_policy_blocks_and_allows_with_override_and_policy_file() 
             bucket: "fail".into(),
             details_url: "https://github.com/org/repo/actions/runs/1/job/777".into(),
             check_run_id: Some(777),
+            workflow_run_id: Some(1),
+            is_actions_job: true,
         }],
         pending_checks: vec![],
+        merge_state: String::new(),
+        review_decision: String::new(),
+        branch_protection: None,
+        auto_merge_allowed: false,
         warnings: vec![],
         blockers: vec!["Local merge-tree detected 1 conflicting path(s) against main".into()],
     };
@@ -616,7 +622,7 @@ fn pr_coordinator_log_parser_and_lru_cache_and_unavailable_job_id() {
     );
 
     // job_id == 0 returns explicit available: false without shelling out.
-    let unavailable = fetch_check_run_logs_cached(dir.path().to_str().unwrap(), 0, "sha_abc");
+    let unavailable = fetch_check_run_logs_cached(dir.path().to_str().unwrap(), 0, "sha_abc", true);
     assert!(!unavailable.available);
     assert!(unavailable.error.is_some());
 }

@@ -69,6 +69,7 @@ const NOT_A_CLASSIFIER: readonly Entry[] = [
   { file: "lib/diff/patchBuilder.ts", line: "const ids = /^index ([0-9a-f]+)\\.\\.([0-9a-f]+)(?: |$)/.exec(line.content);", why: "reads the object ids on the index line of git's unified diff format out of a loaded patch, not an error" },
   { file: "lib/stores/lappiStore.ts", line: "const match = /^diff --git a\\/.+ b\\/(.+)$/.exec(line);", why: "extractPatchPaths reads the file header lines of git's unified diff format out of a loaded patch, which is the content being parsed, not an error" },
   { file: "lib/terminal/xtermLogger.ts", line: "return trimmed === \"\" || trimmed === \"null\" || trimmed === \"undefined\";", count: 2, why: "recognises the empty shader/program info log that @xterm/addon-webgl hands its logger on a lost WebGL context (`null` coerced to text); a third-party renderer's log message, not a backend error" },
+  { file: "lib/github/checkLogs.ts", line: "(text.includes(\"Process completed with exit code \") && !text.includes(\"Process completed with exit code 0\")) ||", count: 2, why: "matches GitHub Actions runner exit-code lines inside a fetched CI job log for the log viewer's error jump navigation, not a backend IPC error" },
 ];
 
 /**

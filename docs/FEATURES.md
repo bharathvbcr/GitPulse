@@ -127,7 +127,8 @@ Jump straight to the six capabilities that, combined, distinguish Waylode from t
 
 - **Pull requests**: view, read the conversation (comments, reviews and inline review comments, a page at a time), comment, tick checklist items, review, reply to and resolve review threads, approve, merge, check out, open as a worktree, create.
 - **Issues**, and issue to task.
-- **Actions**: workflows, runs, dispatch, rerun, cancel and timelines.
+- **Auto-merge** (off by default, per repository: `"allow_auto_merge": true` in `.gitpulse/pr-gate-policy.json`), behind the same preflight as a merge.
+- **Actions**: workflows, runs, dispatch, rerun, cancel and timelines, also from a pull request's checks.
 - **Releases** and tag publishing with a preflight.
 - **Firebase App Hosting** rollouts.
 - **GitHub avatars** on the graph.

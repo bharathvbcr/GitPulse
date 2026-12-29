@@ -696,6 +696,8 @@ fn observed_from_pr_action(action: &PrAction) -> Option<PrTriageObservedAction> 
         | PrAction::Close { .. }
         | PrAction::Reopen { .. }
         | PrAction::UpdateBranch { .. }
+        | PrAction::EnableAutoMerge { .. }
+        | PrAction::DisableAutoMerge { .. }
         | PrAction::SetFileViewed { .. } => None,
     }
 }

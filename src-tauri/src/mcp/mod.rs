@@ -9316,6 +9316,7 @@ pub(crate) fn handle_tool_call(requested: &str, arguments: &Value) -> Result<Val
                             &a.repo_path,
                             check_run_id,
                             &detail.head_oid,
+                            check.is_actions_job,
                         ));
                     } else {
                         logs.push(crate::github::CheckRunLogsReport::unavailable(

@@ -26,8 +26,8 @@ pub mod pr_worktree;
 mod remote_choice;
 mod ssh_alias;
 pub use pr_coordinator::{
-    fetch_check_run_logs_cached, CheckRunLogsReport, FailedCheckStep, PrCoordinator, PrCreateGate,
-    PrGatePolicy,
+    fetch_check_run_logs_cached, CheckLogStep, CheckRunLogsReport, FailedCheckStep, PrCoordinator,
+    PrCreateGate, PrGatePolicy,
 };
 /// Used by the crash report's commands, which only the app registers.
 #[cfg_attr(not(feature = "gui"), allow(dead_code))]
@@ -2874,6 +2874,30 @@ pub(crate) fn capture_gh_api(
     capture_gh_args(&args, timeout)
 }
 
+/// [`capture_gh_api`] for a text response that may hold terminal colors, as job
+/// logs do. Newer gh refuses to print those unless told to, and older gh does
+/// not know the flag, so it is sent only once gh has asked for it. The caller
+/// strips the sequences.
+pub(crate) fn capture_gh_api_text(
+    remote: &GitHubRepoRef,
+    endpoint: &str,
+    timeout: Duration,
+) -> Result<CapturedOutput, CommandError> {
+    let first = capture_gh_api(remote, endpoint, timeout)?;
+    if first.success || !first.stderr_text().contains(ALLOW_ESCAPES_FLAG) {
+        return Ok(first);
+    }
+    let mut args = vec![
+        "api".to_string(),
+        ALLOW_ESCAPES_FLAG.to_string(),
+        endpoint.to_string(),
+    ];
+    args.extend(api_host_flags(remote));
+    capture_gh_args(&args, timeout)
+}
+
+const ALLOW_ESCAPES_FLAG: &str = "--allow-escape-sequences";
+
 /// Argv of a read-only `gh api graphql` call for this remote with optional
 /// extra raw string variables (`-f`, never `-F`).
 pub(crate) fn gh_graphql_args_with_vars(
@@ -4024,6 +4048,15 @@ pub struct PullRequestCheckRun {
     /// Numeric GitHub Check Run ID when present in `databaseId` or `detailsUrl`,
     /// used for on-demand annotation fetches via `gh api`.
     pub check_run_id: Option<u64>,
+    /// Numeric GitHub Actions workflow run ID derived from `detailsUrl`
+    /// (`/actions/runs/<run_id>/job/<job_id>`), used for rerun/cancel controls.
+    #[serde(default)]
+    pub workflow_run_id: Option<u64>,
+    /// True only when the check run is backed by a GitHub Actions job URL
+    /// (`/actions/runs/<run_id>/job/<job_id>` on a GitHub host), guarding
+    /// `/actions/jobs/{id}/logs` calls against 404s on third-party check runs.
+    #[serde(default)]
+    pub is_actions_job: bool,
     pub details_url: String,
     pub workflow_name: String,
     /// Normalized bucket: `pass`, `fail`, `pending`, `skipping`, or `unknown`.
@@ -4069,6 +4102,32 @@ fn annotation_message(raw: &str) -> String {
         message.push_str(ANNOTATION_CUT_NOTE);
     }
     message
+}
+
+/// Extracts `(workflow_run_id, is_actions_job)` from a GitHub Actions job URL
+/// of the form `https://<github-host>/<owner>/<repo>/actions/runs/<run_id>/job/<job_id>`.
+pub(crate) fn extract_actions_run_info_from_url(url: &str) -> (Option<u64>, bool) {
+    let trimmed = url.split(['?', '#']).next().unwrap_or(url);
+    let Some(host) = trimmed
+        .strip_prefix("https://")
+        .and_then(|rest| rest.split('/').next())
+    else {
+        return (None, false);
+    };
+    if !is_github_host(host) {
+        return (None, false);
+    }
+    let segments: Vec<&str> = trimmed.split('/').collect();
+    for window in segments.windows(5) {
+        if window[0] == "actions" && window[1] == "runs" && window[3] == "job" {
+            if let (Ok(run_id), Ok(job_id)) = (window[2].parse::<u64>(), window[4].parse::<u64>()) {
+                if run_id > 0 && job_id > 0 {
+                    return (Some(run_id), true);
+                }
+            }
+        }
+    }
+    (None, false)
 }
 
 /// Extracts a numeric GitHub Check Run ID from a `detailsUrl` such as
@@ -4196,6 +4255,11 @@ pub(crate) fn parse_check_runs(value: &Option<Value>) -> Vec<PullRequestCheckRun
                 .filter(|id| *id > 0)
                 .or_else(|| extract_check_run_id_from_url(&details_url))
         };
+        let (workflow_run_id, is_actions_job) = if is_status_context {
+            (None, false)
+        } else {
+            extract_actions_run_info_from_url(&details_url)
+        };
         let bucket = classify_check_bucket(&status, &conclusion);
 
         out.push(PullRequestCheckRun {
@@ -4207,6 +4271,8 @@ pub(crate) fn parse_check_runs(value: &Option<Value>) -> Vec<PullRequestCheckRun
             status,
             conclusion,
             check_run_id,
+            workflow_run_id,
+            is_actions_job,
             details_url,
             workflow_name,
             bucket,
@@ -4361,6 +4427,53 @@ pub fn fetch_check_run_annotations(
     })
 }
 
+/// Branch-protection, review-requirement, CODEOWNERS, and unresolved
+/// review-thread summary for a pull request, read via a read-only GraphQL query
+/// with graceful fallback when ruleset permissions are unavailable.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct PrBranchProtectionSummary {
+    /// True when the GraphQL branch-protection query succeeded without
+    /// permission denial. False when token scopes, repository plan, or API
+    /// errors prevented reading ruleset details.
+    #[serde(default)]
+    pub available: bool,
+    /// Required status check contexts from branch protection rules.
+    #[serde(default)]
+    pub required_checks: Vec<String>,
+    /// Required approving review count from branch protection rules (`None` when unavailable).
+    #[serde(default)]
+    pub required_approving_review_count: Option<u64>,
+    /// Current count of approving reviews (`APPROVED`) on the pull request.
+    #[serde(default)]
+    pub approving_review_count: u64,
+    /// Whether branch protection requires review from CODEOWNERS (`None` when unavailable).
+    #[serde(default)]
+    pub requires_code_owner_reviews: Option<bool>,
+    /// Whether CODEOWNERS approval is satisfied (`None` when unavailable or not required).
+    #[serde(default)]
+    pub code_owner_approval_satisfied: Option<bool>,
+    /// Whether branch protection requires all review threads to be resolved (`None` when unavailable).
+    #[serde(default)]
+    pub requires_conversation_resolution: Option<bool>,
+    /// Number of currently unresolved review threads on the pull request.
+    #[serde(default)]
+    pub unresolved_thread_count: u64,
+    /// True when the pull request has more review threads than the summary cap fetched.
+    #[serde(default)]
+    pub unresolved_threads_truncated: bool,
+    /// Non-fatal advisory message when GraphQL ruleset data was unavailable.
+    #[serde(default)]
+    pub fallback_notice: Option<String>,
+}
+
+impl PrBranchProtectionSummary {
+    /// Whether open review threads hold a merge back: only where the branch
+    /// protection rule asks for every conversation to be resolved.
+    pub(crate) fn unresolved_threads_block(&self) -> bool {
+        self.requires_conversation_resolution == Some(true) && self.unresolved_thread_count > 0
+    }
+}
+
 /// One pull request in detail, from `gh pr view`: what a reader needs before
 /// reviewing or merging it.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -4409,6 +4522,9 @@ pub struct PullRequestDetail {
     /// same number somewhere else.
     #[serde(default)]
     pub repository: String,
+    /// True when GitHub auto-merge is currently enabled on this pull request.
+    #[serde(default)]
+    pub auto_merge_enabled: bool,
 }
 
 /// How much of a pull request's description, or of one conversation comment,
@@ -4454,6 +4570,8 @@ struct GhPullRequestDetail {
     created_at: Option<String>,
     #[serde(rename = "updatedAt", default)]
     updated_at: Option<String>,
+    #[serde(rename = "autoMergeRequest", default)]
+    auto_merge_request: Option<Value>,
 }
 
 /// The `gh pr view` arguments for one pull request. Every field name is from
@@ -4465,7 +4583,7 @@ fn pr_view_leading_args(number: &str) -> Vec<&str> {
         "view",
         number,
         "--json",
-        "number,title,state,url,isDraft,author,headRefName,baseRefName,headRefOid,body,additions,deletions,changedFiles,mergeable,mergeStateStatus,reviewDecision,statusCheckRollup,isCrossRepository,headRepositoryOwner,createdAt,updatedAt",
+        "number,title,state,url,isDraft,author,headRefName,baseRefName,headRefOid,body,additions,deletions,changedFiles,mergeable,mergeStateStatus,reviewDecision,statusCheckRollup,isCrossRepository,headRepositoryOwner,createdAt,updatedAt,autoMergeRequest",
     ]
 }
 
@@ -4506,7 +4624,204 @@ fn parse_pr_view(stdout: &[u8]) -> Result<PullRequestDetail, String> {
         created_at: pr.created_at.unwrap_or_default(),
         updated_at: pr.updated_at.unwrap_or_default(),
         repository: String::new(),
+        auto_merge_enabled: pr.auto_merge_request.is_some(),
     })
+}
+
+const PR_BRANCH_PROTECTION_FALLBACK_NOTICE: &str = "Branch-protection ruleset details unavailable via GraphQL; falling back to merge state and review decision.";
+
+fn build_pr_branch_protection_query(number: u64) -> String {
+    format!(
+        "query($owner: String!, $name: String!) {{ \
+           repository(owner: $owner, name: $name) {{ \
+             pullRequest(number: {number}) {{ \
+               latestReviews(first: 50) {{ nodes {{ state }} }} \
+               reviewThreads(first: 100) {{ pageInfo {{ hasNextPage }} nodes {{ isResolved }} }} \
+               baseRef {{ \
+                 branchProtectionRule {{ \
+                   requiredApprovingReviewCount \
+                   requiresCodeOwnerReviews \
+                   requiresConversationResolution \
+                   requiresStatusChecks \
+                   requiredStatusCheckContexts \
+                 }} \
+               }} \
+             }} \
+           }} \
+         }}"
+    )
+}
+
+/// Parses a read-only GraphQL branch-protection response for a pull request.
+///
+/// Degrades gracefully when GitHub returns GraphQL permission errors or omits
+/// `branchProtectionRule`, preserving any review-thread or review counts that
+/// were readable and attaching an advisory `fallback_notice`.
+pub(crate) fn parse_pr_branch_protection_graphql(
+    stdout: &[u8],
+    review_decision: &str,
+    merge_state: &str,
+) -> PrBranchProtectionSummary {
+    let fallback = |notice: String| PrBranchProtectionSummary {
+        available: false,
+        fallback_notice: Some(notice),
+        ..PrBranchProtectionSummary::default()
+    };
+    let Ok(doc) = serde_json::from_slice::<Value>(stdout) else {
+        return fallback(PR_BRANCH_PROTECTION_FALLBACK_NOTICE.to_string());
+    };
+    let has_graphql_errors = doc
+        .get("errors")
+        .and_then(Value::as_array)
+        .is_some_and(|errs| !errs.is_empty());
+    let Some(pr) = doc
+        .get("data")
+        .and_then(|d| d.get("repository"))
+        .and_then(|r| r.get("pullRequest"))
+        .filter(|v| !v.is_null())
+    else {
+        return fallback(PR_BRANCH_PROTECTION_FALLBACK_NOTICE.to_string());
+    };
+
+    let approving_review_count = pr
+        .get("latestReviews")
+        .and_then(|r| r.get("nodes"))
+        .and_then(Value::as_array)
+        .map(|nodes| {
+            nodes
+                .iter()
+                .filter(|n| {
+                    n.get("state")
+                        .and_then(Value::as_str)
+                        .is_some_and(|s| s.eq_ignore_ascii_case("APPROVED"))
+                })
+                .count() as u64
+        })
+        .unwrap_or(0);
+
+    let review_threads = pr.get("reviewThreads");
+    let unresolved_threads_truncated = review_threads
+        .and_then(|t| t.get("pageInfo"))
+        .and_then(|p| p.get("hasNextPage"))
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let unresolved_thread_count = review_threads
+        .and_then(|t| t.get("nodes"))
+        .and_then(Value::as_array)
+        .map(|nodes| {
+            nodes
+                .iter()
+                .filter(|n| {
+                    !n.get("isResolved")
+                        .and_then(Value::as_bool)
+                        .unwrap_or(false)
+                })
+                .count() as u64
+        })
+        .unwrap_or(0);
+
+    let rule = pr
+        .get("baseRef")
+        .and_then(|b| b.get("branchProtectionRule"))
+        .filter(|v| !v.is_null());
+
+    if let Some(rule) = rule {
+        let requires_status_checks = rule
+            .get("requiresStatusChecks")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        let required_checks = if requires_status_checks {
+            rule.get("requiredStatusCheckContexts")
+                .and_then(Value::as_array)
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(Value::as_str)
+                        .map(sanitize_gh_title)
+                        .filter(|s| !s.is_empty())
+                        .collect::<Vec<_>>()
+                })
+                .unwrap_or_default()
+        } else {
+            Vec::new()
+        };
+        let required_approving_review_count = rule
+            .get("requiredApprovingReviewCount")
+            .and_then(Value::as_u64);
+        let requires_code_owner_reviews = rule
+            .get("requiresCodeOwnerReviews")
+            .and_then(Value::as_bool);
+        let code_owner_approval_satisfied = match requires_code_owner_reviews {
+            Some(true) => {
+                let approved = review_decision.eq_ignore_ascii_case("APPROVED");
+                let blocked = merge_state.eq_ignore_ascii_case("BLOCKED");
+                Some(approved && !blocked)
+            }
+            _ => None,
+        };
+        let requires_conversation_resolution = rule
+            .get("requiresConversationResolution")
+            .and_then(Value::as_bool);
+
+        PrBranchProtectionSummary {
+            available: !has_graphql_errors,
+            required_checks,
+            required_approving_review_count,
+            approving_review_count,
+            requires_code_owner_reviews,
+            code_owner_approval_satisfied,
+            requires_conversation_resolution,
+            unresolved_thread_count,
+            unresolved_threads_truncated,
+            fallback_notice: if has_graphql_errors {
+                Some(PR_BRANCH_PROTECTION_FALLBACK_NOTICE.to_string())
+            } else {
+                None
+            },
+        }
+    } else {
+        // `branchProtectionRule` is null: either no classic rule exists,
+        // repository rulesets are used, or the token lacks permission to read
+        // branch protection rules.
+        let ruleset_unavailable = has_graphql_errors || merge_state.eq_ignore_ascii_case("BLOCKED");
+        PrBranchProtectionSummary {
+            available: !ruleset_unavailable,
+            required_checks: Vec::new(),
+            required_approving_review_count: None,
+            approving_review_count,
+            requires_code_owner_reviews: None,
+            code_owner_approval_satisfied: None,
+            requires_conversation_resolution: None,
+            unresolved_thread_count,
+            unresolved_threads_truncated,
+            fallback_notice: if ruleset_unavailable {
+                Some(PR_BRANCH_PROTECTION_FALLBACK_NOTICE.to_string())
+            } else {
+                None
+            },
+        }
+    }
+}
+
+/// Fetches read-only branch-protection, review, CODEOWNERS, and unresolved
+/// thread counts for `number`. Never fails the caller; returns a fallback
+/// summary with `available: false` when GraphQL or ruleset access fails.
+pub(crate) fn fetch_pr_branch_protection(
+    remote: &GitHubRepoRef,
+    number: u64,
+    review_decision: &str,
+    merge_state: &str,
+) -> PrBranchProtectionSummary {
+    let query = build_pr_branch_protection_query(number);
+    match capture_gh_graphql(remote, &query, Duration::from_secs(20)) {
+        Ok(captured) if !captured.stdout.is_empty() => {
+            parse_pr_branch_protection_graphql(&captured.stdout, review_decision, merge_state)
+        }
+        Ok(_) | Err(_) => PrBranchProtectionSummary {
+            available: false,
+            fallback_notice: Some(PR_BRANCH_PROTECTION_FALLBACK_NOTICE.to_string()),
+            ..PrBranchProtectionSummary::default()
+        },
+    }
 }
 
 /// Reads one pull request with `gh pr view`. Read-only, like the listings.
@@ -5877,6 +6192,17 @@ pub enum PrMergeMethod {
     Rebase,
 }
 
+impl PrMergeMethod {
+    /// The `gh pr merge` flag for this method.
+    fn gh_flag(self) -> &'static str {
+        match self {
+            Self::Merge => "--merge",
+            Self::Squash => "--squash",
+            Self::Rebase => "--rebase",
+        }
+    }
+}
+
 /// Side of a pull-request diff an inline review comment attaches to (`left` for
 /// deletions, `right` for additions and context lines). Serialized as `LEFT` /
 /// `RIGHT` in the GitHub REST Pull Request Reviews API payload.
@@ -6034,6 +6360,24 @@ pub enum PrAction {
         number: u64,
         #[serde(default)]
         rebase: bool,
+    },
+    /// Turns GitHub auto-merge on (`gh pr merge <n> --auto`) for the head the
+    /// reader saw. gh merges at once when GitHub's requirements are already
+    /// met, so this passes the same preflight gate as [`PrAction::Merge`], and
+    /// only where the repository's [`PrGatePolicy`] allows it. It has no
+    /// `delete_branch`: gh ignores `--delete-branch` together with `--auto`.
+    EnableAutoMerge {
+        number: u64,
+        method: PrMergeMethod,
+        head_oid: String,
+        #[serde(default)]
+        override_preflight: bool,
+        #[serde(default)]
+        override_reason: Option<String>,
+    },
+    /// Turns GitHub auto-merge off again (`gh pr merge <n> --disable-auto`).
+    DisableAutoMerge {
+        number: u64,
     },
     /// Sets the reader's own "Viewed" mark on one changed file. Only they see
     /// it. GitHub finds the pull request by `pull_request_id` alone.
@@ -7638,11 +7982,7 @@ pub fn pr_action_argv(
             {
                 return Err("Merge needs the head commit the pull request was reviewed at".into());
             }
-            let flag = match method {
-                PrMergeMethod::Merge => "--merge",
-                PrMergeMethod::Squash => "--squash",
-                PrMergeMethod::Rebase => "--rebase",
-            };
+            let flag = method.gh_flag();
             args.extend(
                 [
                     "merge",
@@ -7758,6 +8098,40 @@ pub fn pr_action_argv(
             if *rebase {
                 args.push("--rebase".into());
             }
+        }
+        PrAction::EnableAutoMerge {
+            number,
+            method,
+            head_oid,
+            override_preflight: _,
+            override_reason: _,
+        } => {
+            let number = pr_number_arg(*number)?;
+            if !matches!(head_oid.len(), 40 | 64)
+                || !head_oid.chars().all(|c| c.is_ascii_hexdigit())
+            {
+                return Err(
+                    "Auto-merge needs the head commit the pull request was reviewed at".into(),
+                );
+            }
+            args.extend(
+                [
+                    "merge",
+                    number.as_str(),
+                    "--auto",
+                    method.gh_flag(),
+                    "--match-head-commit",
+                    head_oid,
+                ]
+                .map(str::to_string),
+            );
+        }
+        PrAction::DisableAutoMerge { number } => {
+            args.extend([
+                "merge".to_string(),
+                pr_number_arg(*number)?,
+                "--disable-auto".to_string(),
+            ]);
         }
         PrAction::SetFileViewed {
             number,
@@ -8628,6 +9002,59 @@ mod tests {
         assert_eq!(prs[1].author, "");
         let wire = serde_json::to_value(&prs[1]).unwrap();
         assert!(wire.get("additions").is_none(), "{wire}");
+    }
+
+    #[test]
+    fn parse_check_runs_extracts_workflow_run_id_and_is_actions_job() {
+        let rollup = Some(serde_json::json!([
+            {
+                "__typename": "CheckRun",
+                "name": "cargo test",
+                "status": "COMPLETED",
+                "conclusion": "FAILURE",
+                "workflowName": "CI",
+                "detailsUrl": "https://github.com/acme/repo/actions/runs/555111/job/999222"
+            },
+            {
+                "__typename": "CheckRun",
+                "name": "codecov/patch",
+                "status": "COMPLETED",
+                "conclusion": "SUCCESS",
+                "databaseId": 777333,
+                "detailsUrl": "https://app.codecov.io/gh/acme/repo/pull/42"
+            },
+            {
+                "__typename": "CheckRun",
+                "name": "external-github-check",
+                "status": "COMPLETED",
+                "conclusion": "SUCCESS",
+                "detailsUrl": "https://github.com/acme/repo/runs/888444"
+            },
+            {
+                "__typename": "StatusContext",
+                "context": "ci/jenkins",
+                "state": "PENDING",
+                "targetUrl": "https://github.com/acme/repo/actions/runs/111/job/222"
+            }
+        ]));
+        let checks = parse_check_runs(&rollup);
+        assert_eq!(checks.len(), 4);
+
+        assert_eq!(checks[0].check_run_id, Some(999222));
+        assert_eq!(checks[0].workflow_run_id, Some(555111));
+        assert!(checks[0].is_actions_job);
+
+        assert_eq!(checks[1].check_run_id, Some(777333));
+        assert_eq!(checks[1].workflow_run_id, None);
+        assert!(!checks[1].is_actions_job);
+
+        assert_eq!(checks[2].check_run_id, Some(888444));
+        assert_eq!(checks[2].workflow_run_id, None);
+        assert!(!checks[2].is_actions_job);
+
+        assert_eq!(checks[3].check_run_id, None);
+        assert_eq!(checks[3].workflow_run_id, None);
+        assert!(!checks[3].is_actions_job);
     }
 
     #[test]
@@ -9863,6 +10290,27 @@ mod tests {
                     "-- not a flag",
                 ],
             ),
+            (
+                PrAction::EnableAutoMerge {
+                    number: 12,
+                    method: PrMergeMethod::Squash,
+                    head_oid: "a".repeat(40),
+                    override_preflight: false,
+                    override_reason: None,
+                },
+                vec![
+                    "merge",
+                    "12",
+                    "--auto",
+                    "--squash",
+                    "--match-head-commit",
+                    "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+                ],
+            ),
+            (
+                PrAction::DisableAutoMerge { number: 12 },
+                vec!["merge", "12", "--disable-auto"],
+            ),
         ] {
             let mut wanted = vec!["gh", "pr"];
             wanted.extend(expected);
@@ -9894,12 +10342,122 @@ mod tests {
                 number: 0,
                 rebase: false,
             },
+            PrAction::DisableAutoMerge { number: 0 },
+            PrAction::EnableAutoMerge {
+                number: 0,
+                method: PrMergeMethod::Squash,
+                head_oid: "a".repeat(40),
+                override_preflight: false,
+                override_reason: None,
+            },
+            PrAction::EnableAutoMerge {
+                number: 12,
+                method: PrMergeMethod::Merge,
+                head_oid: String::new(),
+                override_preflight: false,
+                override_reason: None,
+            },
         ] {
             assert!(
                 pr_action_argv(&acme(), &refused, None).is_err(),
                 "{refused:?}"
             );
         }
+    }
+
+    /// GitHub refuses the whole query when it declares a variable nobody sends.
+    #[test]
+    fn the_branch_protection_query_declares_only_variables_that_are_sent() {
+        let query = build_pr_branch_protection_query(7);
+        let args = gh_graphql_args(&acme(), &query);
+        let declared = query.split_once('(').unwrap().1.split_once(')').unwrap().0;
+        for variable in declared.split(',') {
+            let name = variable.trim().trim_start_matches('$');
+            let name = name.split_once(':').unwrap().0;
+            assert!(
+                args.iter().any(|arg| arg.starts_with(&format!("{name}="))),
+                "${name} is declared and never sent: {args:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn parse_pr_branch_protection_graphql_parses_rules_and_degrades_gracefully() {
+        let full = serde_json::json!({
+            "data": {
+                "repository": {
+                    "pullRequest": {
+                        "latestReviews": {
+                            "nodes": [
+                                { "state": "APPROVED" },
+                                { "state": "COMMENTED" }
+                            ]
+                        },
+                        "reviewThreads": {
+                            "pageInfo": { "hasNextPage": false },
+                            "nodes": [
+                                { "isResolved": false },
+                                { "isResolved": true }
+                            ]
+                        },
+                        "baseRef": {
+                            "branchProtectionRule": {
+                                "requiredApprovingReviewCount": 2,
+                                "requiresCodeOwnerReviews": true,
+                                "requiresConversationResolution": true,
+                                "requiresStatusChecks": true,
+                                "requiredStatusCheckContexts": ["CI / test", "lint"]
+                            }
+                        }
+                    }
+                }
+            }
+        });
+        let parsed = parse_pr_branch_protection_graphql(
+            full.to_string().as_bytes(),
+            "REVIEW_REQUIRED",
+            "BLOCKED",
+        );
+        assert!(parsed.available);
+        assert_eq!(parsed.required_checks, vec!["CI / test", "lint"]);
+        assert_eq!(parsed.required_approving_review_count, Some(2));
+        assert_eq!(parsed.approving_review_count, 1);
+        assert_eq!(parsed.requires_code_owner_reviews, Some(true));
+        assert_eq!(parsed.code_owner_approval_satisfied, Some(false));
+        assert_eq!(parsed.requires_conversation_resolution, Some(true));
+        assert_eq!(parsed.unresolved_thread_count, 1);
+        assert!(!parsed.unresolved_threads_truncated);
+        assert!(parsed.fallback_notice.is_none());
+
+        // Permission error on branchProtectionRule preserves thread counts and sets fallback notice.
+        let partial = serde_json::json!({
+            "data": {
+                "repository": {
+                    "pullRequest": {
+                        "latestReviews": { "nodes": [] },
+                        "reviewThreads": {
+                            "pageInfo": { "hasNextPage": false },
+                            "nodes": [{ "isResolved": false }]
+                        },
+                        "baseRef": { "branchProtectionRule": null }
+                    }
+                }
+            },
+            "errors": [{ "type": "FORBIDDEN", "message": "Resource not accessible" }]
+        });
+        let degraded = parse_pr_branch_protection_graphql(
+            partial.to_string().as_bytes(),
+            "REVIEW_REQUIRED",
+            "BLOCKED",
+        );
+        assert!(!degraded.available);
+        assert_eq!(degraded.unresolved_thread_count, 1);
+        assert!(degraded.fallback_notice.is_some());
+
+        // Malformed payload degrades cleanly without panicking.
+        let bad = parse_pr_branch_protection_graphql(b"not-json", "", "BLOCKED");
+        assert!(!bad.available);
+        assert!(bad.fallback_notice.is_some());
     }
 
     #[test]

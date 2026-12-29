@@ -230,9 +230,17 @@ export interface PullRequestCheckRun {
   status: string;
   conclusion: string;
   check_run_id: number | null;
+  workflow_run_id?: number | null;
+  is_actions_job?: boolean;
   details_url: string;
   workflow_name: string;
   bucket: string;
+}
+
+/** The file and line to show when an annotation on the overview is followed to the diff. */
+export interface DiffJumpTarget {
+  path: string;
+  line: number;
 }
 
 /** Mirrors `CheckRunAnnotation` in src-tauri/src/github/mod.rs. */
@@ -260,6 +268,14 @@ export interface FailedCheckStep {
   error_lines: string[];
 }
 
+/** Mirrors `CheckLogStep` in src-tauri/src/github/pr_coordinator.rs. */
+export interface CheckLogStep {
+  name: string;
+  has_error: boolean;
+  lines: string[];
+  truncated?: boolean;
+}
+
 /** Mirrors `CheckRunLogsReport` in src-tauri/src/github/pr_coordinator.rs. */
 export interface CheckRunLogsReport {
   available: boolean;
@@ -267,6 +283,9 @@ export interface CheckRunLogsReport {
   head_oid: string;
   cached: boolean;
   failed_steps: FailedCheckStep[];
+  steps?: CheckLogStep[];
+  /** Steps left out of `steps`. */
+  steps_omitted?: number;
   log_tail: string;
   truncated: boolean;
   total_bytes: number;
@@ -330,6 +349,20 @@ export interface PrPreflightDevmapBlast {
   reason: string | null;
 }
 
+/** Mirrors `PrBranchProtectionSummary` in src-tauri/src/github/mod.rs. */
+export interface PrBranchProtectionSummary {
+  available: boolean;
+  required_checks: string[];
+  required_approving_review_count: number | null;
+  approving_review_count: number;
+  requires_code_owner_reviews: boolean | null;
+  code_owner_approval_satisfied: boolean | null;
+  requires_conversation_resolution: boolean | null;
+  unresolved_thread_count: number;
+  unresolved_threads_truncated: boolean;
+  fallback_notice: string | null;
+}
+
 /** Mirrors `PrPreflightReport` in src-tauri/src/github/pr_preflight.rs. */
 export interface PrPreflightReport {
   verdict: string;
@@ -347,6 +380,11 @@ export interface PrPreflightReport {
   ci_status: string;
   failing_checks: PullRequestCheckRun[];
   pending_checks: PullRequestCheckRun[];
+  merge_state?: string;
+  review_decision?: string;
+  branch_protection?: PrBranchProtectionSummary | null;
+  /** Whether the repository's gate policy lets auto-merge be turned on from here. */
+  auto_merge_allowed?: boolean;
   warnings: string[];
   blockers: string[];
 }
@@ -440,6 +478,9 @@ export interface PullRequestDetail {
   updated_at?: string;
   /** The repository this was read from, as `repositoryRef` names it. Actions pass it back. */
   repository: string;
+  /** True when GitHub auto-merge is currently enabled on this pull request. */
+  auto_merge_enabled?: boolean;
+  /** Structured branch-protection and review-thread summary fetched via read-only GraphQL. */
 }
 
 /** Mirrors `PullRequestReviewComment` in src-tauri/src/github/mod.rs. */
@@ -947,6 +988,16 @@ export type PrAction =
   | { kind: "close"; number: number }
   | { kind: "reopen"; number: number }
   | { kind: "update_branch"; number: number; rebase?: boolean }
+  /** Refused until the repository's gate policy allows it, and then held to the gate of a merge. */
+  | {
+      kind: "enable_auto_merge";
+      number: number;
+      method: PrMergeMethod;
+      head_oid: string;
+      override_preflight?: boolean;
+      override_reason?: string;
+    }
+  | { kind: "disable_auto_merge"; number: number }
   /** The reader's own mark, which only they see: the one action that is not confirmed. */
   | { kind: "set_file_viewed"; number: number; pull_request_id: string; path: string; viewed: boolean };
 
