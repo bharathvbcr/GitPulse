@@ -1068,6 +1068,7 @@ fn a_repository(top: &Path) -> PathBuf {
 /// it, and the person is told that they ended.
 #[test]
 fn a_hosted_server_is_ended_when_the_repository_it_came_from_is_opened() {
+    crate::engine::process::forget_damaged_repositories();
     let serial = test_serial();
     let _reset = Reset;
     let _none = bind_no_binary(&serial);

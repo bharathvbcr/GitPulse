@@ -956,6 +956,32 @@ pub(crate) fn note_repository(path: &Path) {
     }
 }
 
+/// Takes the repositories off the list that by themselves let no checkout be trusted.
+///
+/// The list is the process's and never gets shorter. When a test leaves a worktree on it
+/// whose repository is gone, or another damaged one, every later test fails that expects
+/// a program in a checkout nobody opened to be found. So those call this first. What is
+/// taken off is named.
+#[cfg(test)]
+pub(crate) fn forget_damaged_repositories() {
+    let known: Vec<PathBuf> = lock(&KNOWN).iter().cloned().collect();
+    for root in damaged_among(&known) {
+        eprintln!("another test left a damaged repository: {}", root.display());
+        lock(&KNOWN).remove(&root);
+    }
+}
+
+/// Those of `known` that by themselves let no checkout be trusted.
+#[cfg(test)]
+pub(super) fn damaged_among(known: &[PathBuf]) -> Vec<PathBuf> {
+    let home = std::env::var_os("HOME").map(PathBuf::from);
+    let damaged = |root: &&PathBuf| {
+        let one = std::slice::from_ref(*root);
+        Boundary::of(one, home.as_deref()).map_or(true, |boundary| boundary.unplaced)
+    };
+    known.iter().filter(damaged).cloned().collect()
+}
+
 /// Whether [`search`] would keep every one of `paths` as a folder: it is outside the
 /// repositories `roots` are in, as far as it is there.
 pub(super) fn none_is_inside<P: AsRef<Path>>(

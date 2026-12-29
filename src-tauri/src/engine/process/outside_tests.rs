@@ -1250,9 +1250,36 @@ fn a_session_starts_a_path_or_says_why_not() {
     );
 }
 
+/// A worktree whose repository is gone speaks against every checkout, and is told from
+/// repositories that are whole or gone themselves. It is on no list the process shares:
+/// there it would fail the tests that run meanwhile.
+#[test]
+fn a_damaged_repository_is_told_from_a_whole_one() {
+    let disk = Disk::new();
+    let (left, whole, gone) = (disk.at("left"), disk.at("whole"), disk.at("gone"));
+    let record = gone.join(".git/worktrees/left");
+    write(
+        &left.join(".git"),
+        &format!("gitdir: {}\n", record.display()),
+    );
+    for repository in [&whole, &disk.at("repo")] {
+        main_checkout(repository);
+    }
+    let bin = disk.at("repo/tools");
+    tool_in(&bin);
+    let found = |root: &Path| find(root, std::slice::from_ref(&bin)).program;
+    assert_eq!(found(&left), Err(NotFound::OnlyInside(bin.clone())));
+    for root in [&whole, &gone] {
+        assert_eq!(found(root), Ok(bin.join(tool_file())));
+    }
+    let known = [left.clone(), whole, gone];
+    assert_eq!(super::outside::damaged_among(&known), [left]);
+}
+
 /// The lookup without a folder leaves out every repository that is open.
 #[test]
 fn a_tool_is_not_found_inside_a_repository_that_is_open() {
+    super::forget_damaged_repositories();
     let disk = Disk::new();
     main_checkout(&disk.at("repo"));
     let bin = disk.at("repo/tools");
