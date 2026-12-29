@@ -284,7 +284,7 @@ fn files_bytes_and_time_are_bounded_for_the_whole_operation() {
     assert!(files.contains("2 files conflict, and at most 1"), "{files}");
     let bytes = within(AutoResolveBudget::new(2, 300)).unwrap_err();
     assert!(bytes.contains("too large"), "{bytes}");
-    let late = within(AutoResolveBudget::until(Instant::now())).unwrap_err();
+    let late = within(AutoResolveBudget::lasting(Duration::ZERO)).unwrap_err();
     assert!(late.contains("time allowed"), "{late}");
 
     // What one merge used up is gone for the next one.
@@ -294,6 +294,30 @@ fn files_bytes_and_time_are_bounded_for_the_whole_operation() {
         Ok(OdbMerge::Settled { .. })
     ));
     assert!(merge(&repo, &mut shared).is_err());
+}
+
+/// A command that hangs is stopped when the time of the whole operation is up, and not
+/// after its own 90 s or, as `cat-file` was here, never.
+#[cfg(unix)]
+#[test]
+fn a_command_that_hangs_ends_with_the_time_of_the_operation() {
+    let repo = both_import(&|_| {});
+    for hangs in ["check-attr", "cat-file"] {
+        let (_dir, path) = super::super::post_land_restack::tests::wrapped_git(&format!(
+            r#"case " $* " in *" {hangs} "*) sleep 80;; esac"#
+        ));
+        let began = Instant::now();
+        let late = crate::engine::git_cli::with_test_git_path(&path, || {
+            merge(
+                &repo,
+                &mut AutoResolveBudget::lasting(Duration::from_secs(5)),
+            )
+        })
+        .unwrap_err();
+        assert!(late.contains("time allowed"), "{hangs}: {late}");
+        let took = began.elapsed();
+        assert!(took < Duration::from_secs(60), "{hangs}: {took:?}");
+    }
 }
 
 /// `git replay` and the copy by rule of a branch that has no conflict, without

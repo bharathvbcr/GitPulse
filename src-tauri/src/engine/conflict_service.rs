@@ -45,6 +45,7 @@ use crate::engine::land_queue::{
     ResolvedProposalLandRequest,
 };
 use crate::engine::object_quarantine::ObjectQuarantine;
+use crate::engine::process::within_deadline;
 use crate::harness::{GateArgv, HostCommand, HostRoute, PolicyVerdict, VerdictFold};
 use crate::ipc_error::{CommandError, IpcErrorKind};
 
@@ -54,7 +55,8 @@ pub(crate) const MAX_AUTO_RESOLVE_FILES: usize = 64;
 pub(crate) const MAX_AUTO_RESOLVE_BYTES: usize = 32 * 1024 * 1024;
 /// Most commits of one branch a restack copies one by one.
 pub(crate) const MAX_AUTO_RESOLVE_COMMITS: usize = 64;
-/// How long all of it may take. A merge holds the repository lock meanwhile.
+/// How long all of it may take, each command included. A merge holds the repository
+/// lock meanwhile.
 const AUTO_RESOLVE_TIME: Duration = Duration::from_secs(60);
 /// Most conflicted files of a checkout that are looked at in one call.
 pub(crate) const MAX_CHECKOUT_CONFLICTS: usize = 512;
@@ -91,10 +93,10 @@ impl AutoResolveBudget {
         Self::new(MAX_AUTO_RESOLVE_FILES, MAX_AUTO_RESOLVE_BYTES)
     }
 
-    /// [`Self::per_operation`] for one that has its own deadline as well.
-    pub(crate) fn until(deadline: Instant) -> Self {
+    /// [`Self::per_operation`] with less time.
+    pub(crate) fn lasting(time: Duration) -> Self {
         let mut budget = Self::per_operation();
-        budget.deadline = budget.deadline.min(deadline);
+        budget.deadline = Instant::now() + time.min(AUTO_RESOLVE_TIME);
         budget
     }
 
@@ -103,6 +105,19 @@ impl AutoResolveBudget {
             return Err("the time allowed for it is used up".into());
         }
         Ok(())
+    }
+
+    /// Runs `body` with each of its commands stopped when the time is up, and says so
+    /// instead of naming the command that was.
+    fn in_time<T>(
+        &mut self,
+        body: impl FnOnce(&mut Self) -> Result<T, CommandError>,
+    ) -> Result<T, CommandError> {
+        self.check_time()?;
+        within_deadline(self.deadline, || body(self)).map_err(|error| match self.check_time() {
+            Err(late) if error.kind() != IpcErrorKind::DeferredUnderLoad => late.into(),
+            _ => error,
+        })
     }
 
     fn charge(&mut self, sides: [Option<&[u8]>; 3]) -> Result<(), String> {
@@ -227,6 +242,15 @@ pub fn evaluate_auto_resolve_file(
 }
 
 fn evaluate_within(
+    repo_path: &str,
+    repo: &Path,
+    file_path: &str,
+    budget: &mut AutoResolveBudget,
+) -> Result<AutoResolveFilePreview, CommandError> {
+    budget.in_time(|budget| evaluate_file(repo_path, repo, file_path, budget))
+}
+
+fn evaluate_file(
     repo_path: &str,
     repo: &Path,
     file_path: &str,
@@ -512,7 +536,17 @@ pub(crate) fn merge_in_quarantine(
     merge_base: Option<&str>,
     budget: &mut AutoResolveBudget,
 ) -> Result<OdbMerge, CommandError> {
-    budget.check_time()?;
+    budget.in_time(|budget| merge_in_time(repo, quarantine, ours, theirs, merge_base, budget))
+}
+
+fn merge_in_time(
+    repo: &Path,
+    quarantine: &ObjectQuarantine,
+    ours: &str,
+    theirs: &str,
+    merge_base: Option<&str>,
+    budget: &mut AutoResolveBudget,
+) -> Result<OdbMerge, CommandError> {
     let alternates = quarantine.alternates();
     let inspection = inspect_merge_conflicts_in_quarantine_with_base(
         repo,
@@ -612,15 +646,14 @@ fn missing_from<'a>(
 
 /// Moves what `quarantine` holds into the repository, as the land queue does. No
 /// ref names it yet: that is a command of its own, which the gate is asked about.
-fn keep_objects(repo: &Path, quarantine: &ObjectQuarantine) -> Result<(), CommandError> {
+fn keep_objects(
+    repo: &Path,
+    quarantine: &ObjectQuarantine,
+    budget: &AutoResolveBudget,
+) -> Result<(), CommandError> {
     let objects = resolve_git_common_dir(repo)?.join("objects");
-    migrate_quarantine(
-        repo,
-        quarantine,
-        &objects,
-        Instant::now() + AUTO_RESOLVE_TIME,
-    )
-    .map_err(|error| CommandError::plain(error.to_string()))
+    migrate_quarantine(repo, quarantine, &objects, budget.deadline)
+        .map_err(|error| CommandError::plain(error.to_string()))
 }
 
 /// Whether one merge may settle its conflicts by rule, and what it settled.
@@ -660,17 +693,18 @@ impl AutoResolve {
     ) -> Result<String, CommandError> {
         let quarantine =
             ObjectQuarantine::new(repo).map_err(|e| CommandError::plain(e.to_string()))?;
-        let mut budget = AutoResolveBudget::per_operation();
-        match merge_in_quarantine(repo, &quarantine, ours, theirs, None, &mut budget)? {
-            OdbMerge::Settled { tree_oid, files } => {
-                keep_objects(repo, &quarantine)?;
-                self.files = files;
-                Ok(tree_oid)
+        AutoResolveBudget::per_operation().in_time(|budget| {
+            match merge_in_quarantine(repo, &quarantine, ours, theirs, None, budget)? {
+                OdbMerge::Settled { tree_oid, files } => {
+                    keep_objects(repo, &quarantine, budget)?;
+                    self.files = files;
+                    Ok(tree_oid)
+                }
+                OdbMerge::Left { why } => Err(why.into()),
+                // Git called it a conflict a moment ago.
+                OdbMerge::Clean { .. } => Err("git no longer reports the conflict".into()),
             }
-            OdbMerge::Left { why } => Err(why.into()),
-            // Git called it a conflict a moment ago.
-            OdbMerge::Clean { .. } => Err("git no longer reports the conflict".into()),
-        }
+        })
     }
 }
 
@@ -699,6 +733,17 @@ pub(crate) fn replay_by_rule(
     base: &str,
     old_tip: &str,
 ) -> Result<RuleReplay, CommandError> {
+    AutoResolveBudget::per_operation()
+        .in_time(|budget| replay_in_time(repo, onto, base, old_tip, budget))
+}
+
+fn replay_in_time(
+    repo: &Path,
+    onto: &str,
+    base: &str,
+    old_tip: &str,
+    budget: &mut AutoResolveBudget,
+) -> Result<RuleReplay, CommandError> {
     let left = |why: String| Ok(RuleReplay::Left { why });
     let range = format!("{base}..{old_tip}");
     let most = format!("--max-count={}", MAX_AUTO_RESOLVE_COMMITS + 1);
@@ -715,7 +760,6 @@ pub(crate) fn replay_by_rule(
     commits.reverse();
     let committer = git_text(repo, &["var", "GIT_COMMITTER_IDENT"])?;
     let quarantine = ObjectQuarantine::new(repo).map_err(|e| CommandError::plain(e.to_string()))?;
-    let mut budget = AutoResolveBudget::per_operation();
     let mut tip = onto.to_string();
     let mut expected_parent = base;
     let mut files: Vec<AutoResolvedFile> = Vec::new();
@@ -727,8 +771,7 @@ pub(crate) fn replay_by_rule(
             return left("its commits are not one after the other".into());
         }
         expected_parent = commit;
-        let merged =
-            merge_in_quarantine(repo, &quarantine, &tip, commit, Some(parent), &mut budget)?;
+        let merged = merge_in_quarantine(repo, &quarantine, &tip, commit, Some(parent), budget)?;
         let tree = match merged {
             OdbMerge::Clean { tree_oid } => tree_oid,
             OdbMerge::Settled {
@@ -782,7 +825,7 @@ pub(crate) fn replay_by_rule(
     if tip == onto {
         return left("nothing of its own would be left of it".into());
     }
-    keep_objects(repo, &quarantine)?;
+    keep_objects(repo, &quarantine, budget)?;
     Ok(RuleReplay::NewTip { tip, files })
 }
 

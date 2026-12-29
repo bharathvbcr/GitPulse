@@ -34,8 +34,8 @@ use serde::{Deserialize, Serialize};
 
 use crate::engine::conflict_resolver::{resolve_conflict_file_within, DevMapFallbackBudget};
 use crate::engine::git_cli::{
-    git_captured, git_spawn_quarantined_streaming, git_supports, resolve_git_common_dir,
-    without_lazy_fetch, MERGE_TREE_STDIN_ANSWERS,
+    git_captured, git_captured_quarantined, git_spawn_quarantined_streaming, git_supports,
+    resolve_git_common_dir, without_lazy_fetch, MERGE_TREE_STDIN_ANSWERS,
 };
 use crate::engine::git_writer::{
     apply_provenance_trailers, apply_provenance_trailers_with_enabled, is_full_oid,
@@ -10456,46 +10456,26 @@ pub(crate) fn migrate_quarantine(
         });
     }
 
-    let mut child = git_spawn_quarantined_streaming(
+    let mut listed = loose_oids.join("\n");
+    listed.push('\n');
+    let packed = git_captured_quarantined(
         repo,
         &["pack-objects", "-q", pack_prefix_str],
         quarantine.path(),
         quarantine.alternates(),
+        None,
+        Some(listed.as_bytes()),
         remaining.min(DEFAULT_TIMEOUT),
     )
     .map_err(|e| LandError::Failed {
         message: e.into_message(),
     })?;
-
-    {
-        let mut stdin = child.take_stdin().ok_or_else(|| LandError::Failed {
-            message: "pack-objects missing stdin".into(),
-        })?;
-        for oid in &loose_oids {
-            writeln!(stdin, "{oid}").map_err(|e| LandError::Failed {
-                message: format!("pack-objects stdin write failed: {e}"),
-            })?;
-        }
-        stdin.flush().map_err(|e| LandError::Failed {
-            message: format!("pack-objects stdin flush failed: {e}"),
-        })?;
-    }
-    let stderr = child.take_stderr();
-    let status = child.wait_and_reap().map_err(|e| LandError::Failed {
-        message: format!("pack-objects wait failed: {e}"),
-    })?;
-    if !status.success() {
-        let mut buf = Vec::new();
-        if let Some(err_stream) = stderr {
-            let _ = err_stream
-                .take(MAX_STREAM_STDERR_BYTES as u64)
-                .read_to_end(&mut buf);
-        }
+    if !packed.success {
         return Err(LandError::Failed {
             message: format!(
-                "git pack-objects failed (exit {:?}): {}",
-                status.code(),
-                String::from_utf8_lossy(&buf).trim()
+                "git pack-objects failed (exit {}): {}",
+                packed.status_code,
+                String::from_utf8_lossy(&packed.stderr).trim()
             ),
         });
     }
