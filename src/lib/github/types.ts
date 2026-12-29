@@ -911,7 +911,6 @@ export type PrAction =
       reviewers?: string[];
       labels?: string[];
       assignees?: string[];
-      push_if_missing?: boolean;
     }
   | {
       kind: "review";

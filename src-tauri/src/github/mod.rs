@@ -26,7 +26,8 @@ pub mod pr_worktree;
 mod remote_choice;
 mod ssh_alias;
 pub use pr_coordinator::{
-    fetch_check_run_logs_cached, CheckRunLogsReport, FailedCheckStep, PrCoordinator, PrGatePolicy,
+    fetch_check_run_logs_cached, CheckRunLogsReport, FailedCheckStep, PrCoordinator, PrCreateGate,
+    PrGatePolicy,
 };
 /// Used by the crash report's commands, which only the app registers.
 #[cfg_attr(not(feature = "gui"), allow(dead_code))]
@@ -1120,6 +1121,33 @@ pub fn pull_request_head(
         push_remote,
         &ssh_alias::resolve_ssh_host,
     ))
+}
+
+/// A [`PrAction::Create`] ready to send, and the local branch it opens from:
+/// the one the action names, or the checked-out one. The `--head` in the action
+/// is that branch as GitHub finds it ([`pull_request_head`]).
+pub fn resolve_create_head(
+    repo_path: &str,
+    remote: &GitHubRepoRef,
+    action: &PrAction,
+) -> Result<(PrAction, String), CommandError> {
+    let mut named = action.clone();
+    let PrAction::Create { head, .. } = &mut named else {
+        return Err("Only a new pull request has a head branch to choose".into());
+    };
+    let chosen = head
+        .as_deref()
+        .map(str::trim)
+        .filter(|branch| !branch.is_empty());
+    let branch = match chosen {
+        Some(branch) => branch.to_string(),
+        None => crate::engine::git_reader::GitReader::current_branch(repo_path)?
+            .ok_or("A pull request is opened from a branch; HEAD is detached")?,
+    };
+    crate::engine::git_writer::validate_ref_name(&branch)
+        .map_err(|e| e.wrap(|e| format!("Head branch: {e}")))?;
+    *head = Some(pull_request_head(repo_path, remote, &branch)?);
+    Ok((named, branch))
 }
 
 /// Read-only variant of [`discover_github_remote`] that accepts inert
@@ -5889,7 +5917,8 @@ pub struct PrReviewComment {
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum PrAction {
     /// Opens a pull request from `head` (or the current branch when omitted).
-    /// `--head` is always passed, which makes gh skip its push-or-fork prompt.
+    /// `--head` is always passed, which makes gh skip its push-or-fork prompt:
+    /// this never pushes.
     Create {
         title: String,
         body: String,
@@ -5902,7 +5931,9 @@ pub enum PrAction {
         /// Optional justification recorded when `override_preflight` is true.
         #[serde(default)]
         override_reason: Option<String>,
-        /// Optional explicit head branch; defaults to the checked-out branch when absent.
+        /// The local branch it opens from, checked out or not; the checked-out
+        /// branch when absent. [`resolve_create_head`] turns it into `owner:branch`
+        /// where GitHub needs that.
         #[serde(default)]
         head: Option<String>,
         /// Optional reviewer logins or `org/team` handles (`--reviewer`).
@@ -5914,11 +5945,6 @@ pub enum PrAction {
         /// Optional assignee logins (`--assignee`).
         #[serde(default)]
         assignees: Vec<String>,
-        /// When true and the selected head branch has no matching remote ref,
-        /// push it via `git push -u <remote> <head>` through the command guard
-        /// before creating the PR. Defaults to `false` (never silent).
-        #[serde(default)]
-        push_if_missing: bool,
     },
     Review {
         number: u64,
@@ -7068,12 +7094,17 @@ pub struct PrTemplateInfo {
 
 const MAX_PR_TEMPLATE_BYTES: usize = 64 * 1024;
 const MAX_PR_TEMPLATES: usize = 32;
+/// Entries of a template folder that are looked at.
+const MAX_PR_TEMPLATE_ENTRIES: usize = 1_000;
 
 /// Discovers pull request templates in `repo_path` in GitHub's standard
 /// locations: `.github/pull_request_template.md`, `.github/PULL_REQUEST_TEMPLATE.md`,
 /// `docs/pull_request_template.md`, and `.github/PULL_REQUEST_TEMPLATE/*.md`.
 pub fn list_pr_templates(repo_path: &str) -> Result<Vec<PrTemplateInfo>, CommandError> {
     let repo = validate_repo(repo_path)?;
+    let root = repo
+        .canonicalize()
+        .map_err(|e| format!("Cannot resolve repository path '{}': {e}", repo.display()))?;
     let mut templates = Vec::new();
     let mut seen_paths = std::collections::HashSet::new();
 
@@ -7084,25 +7115,12 @@ pub fn list_pr_templates(repo_path: &str) -> Result<Vec<PrTemplateInfo>, Command
         "docs/PULL_REQUEST_TEMPLATE.md",
     ];
     for rel in single_candidates {
-        let full = repo.join(rel);
-        if full.is_file() {
-            if let Ok(canon) = full.canonicalize() {
-                if !seen_paths.insert(canon) {
-                    continue;
-                }
-            }
-            if let Ok(bytes) = std::fs::read(&full) {
-                let capped = if bytes.len() > MAX_PR_TEMPLATE_BYTES {
-                    &bytes[..MAX_PR_TEMPLATE_BYTES]
-                } else {
-                    &bytes[..]
-                };
-                templates.push(PrTemplateInfo {
-                    name: "Default template".into(),
-                    path: rel.into(),
-                    content: String::from_utf8_lossy(capped).into_owned(),
-                });
-            }
+        if let Some(content) = read_pr_template(&root, rel, &mut seen_paths) {
+            templates.push(PrTemplateInfo {
+                name: "Default template".into(),
+                path: rel.into(),
+                content,
+            });
         }
     }
 
@@ -7110,59 +7128,78 @@ pub fn list_pr_templates(repo_path: &str) -> Result<Vec<PrTemplateInfo>, Command
         ".github/PULL_REQUEST_TEMPLATE",
         ".github/pull_request_template",
     ] {
-        let dir = repo.join(dir_rel);
-        if !dir.is_dir() {
-            continue;
-        }
-        let Ok(entries) = std::fs::read_dir(&dir) else {
+        let Ok(entries) = std::fs::read_dir(root.join(dir_rel)) else {
             continue;
         };
-        let mut files: Vec<std::path::PathBuf> = entries
+        let mut names: Vec<String> = entries
+            .take(MAX_PR_TEMPLATE_ENTRIES)
             .flatten()
-            .map(|e| e.path())
-            .filter(|p| {
-                p.is_file()
-                    && p.extension()
-                        .and_then(|ext| ext.to_str())
-                        .is_some_and(|ext| ext.eq_ignore_ascii_case("md"))
+            .filter_map(|entry| entry.file_name().into_string().ok())
+            .filter(|name| {
+                Path::new(name)
+                    .extension()
+                    .is_some_and(|ext| ext.eq_ignore_ascii_case("md"))
             })
             .collect();
-        files.sort();
-        for full in files {
+        names.sort();
+        for name in names {
             if templates.len() >= MAX_PR_TEMPLATES {
                 break;
             }
-            if let Ok(canon) = full.canonicalize() {
-                if !seen_paths.insert(canon) {
-                    continue;
-                }
-            }
-            let Ok(bytes) = std::fs::read(&full) else {
+            let path = format!("{dir_rel}/{name}");
+            let Some(content) = read_pr_template(&root, &path, &mut seen_paths) else {
                 continue;
             };
-            let capped = if bytes.len() > MAX_PR_TEMPLATE_BYTES {
-                &bytes[..MAX_PR_TEMPLATE_BYTES]
-            } else {
-                &bytes[..]
-            };
-            let file_name = full
-                .file_name()
-                .and_then(|n| n.to_str())
-                .unwrap_or("template.md");
-            let stem = full
+            let stem = Path::new(&name)
                 .file_stem()
-                .and_then(|s| s.to_str())
-                .unwrap_or(file_name)
+                .and_then(|stem| stem.to_str())
+                .unwrap_or(&name)
                 .replace(['_', '-'], " ");
             templates.push(PrTemplateInfo {
                 name: stem,
-                path: format!("{dir_rel}/{file_name}"),
-                content: String::from_utf8_lossy(capped).into_owned(),
+                path,
+                content,
             });
         }
     }
 
     Ok(templates)
+}
+
+/// The first [`MAX_PR_TEMPLATE_BYTES`] of one template below `root`, or `None`
+/// when there is no such file or it was read under another spelling already.
+///
+/// What is read here goes into a description that is published, and the files
+/// are whatever the repository's author committed. So a symlink at any step of
+/// the path is refused, also one that stays in the checkout, where it could
+/// lead to an untracked `.env`. GitHub does not follow them either.
+fn read_pr_template(
+    root: &Path,
+    rel: &str,
+    seen: &mut std::collections::HashSet<std::path::PathBuf>,
+) -> Option<String> {
+    use std::io::Read;
+    let full = root.join(rel);
+    let file = match crate::fs_entry::open_nofollow_pinned(&full) {
+        Ok(file) => file,
+        Err(error) => {
+            if error.kind() != std::io::ErrorKind::NotFound {
+                log::warn!("pull request template {rel} was not read: {error}");
+            }
+            return None;
+        }
+    };
+    if !file.metadata().is_ok_and(|meta| meta.is_file()) {
+        return None;
+    }
+    if !seen.insert(full.canonicalize().ok()?) {
+        return None;
+    }
+    let mut bytes = Vec::new();
+    file.take(MAX_PR_TEMPLATE_BYTES as u64)
+        .read_to_end(&mut bytes)
+        .ok()?;
+    Some(String::from_utf8_lossy(&bytes).into_owned())
 }
 
 /// Title and Markdown description drafted from local commits or an AI route.
@@ -7277,17 +7314,6 @@ fn humanize_branch_title(branch: &str) -> Option<String> {
     let mut chars = joined.chars();
     let first = chars.next()?;
     Some(format!("{}{}", first.to_uppercase(), chars.as_str()))
-}
-
-/// Returns true when `<remote>/<branch>` exists in local remote-tracking refs.
-pub fn has_remote_branch(
-    repo_path: &str,
-    remote_name: &str,
-    branch: &str,
-) -> Result<bool, CommandError> {
-    let repo = validate_repo(repo_path)?;
-    let ref_name = format!("refs/remotes/{remote_name}/{branch}");
-    Ok(git_text(&repo, &["rev-parse", "--verify", "--quiet", &ref_name]).is_ok())
 }
 
 /// Scope for cross-repository pull request search (`gh search prs`).
@@ -7483,7 +7509,6 @@ pub fn pr_action_argv(
             reviewers,
             labels,
             assignees,
-            push_if_missing: _,
         } => {
             validate_gh_title("Pull request", title)?;
             validate_gh_body("Pull request", body)?;
@@ -9578,7 +9603,7 @@ mod tests {
         );
     }
 
-    fn acme() -> GitHubRepoRef {
+    pub(super) fn acme() -> GitHubRepoRef {
         GitHubRepoRef {
             host: "github.com".into(),
             owner: "acme".into(),
@@ -9601,7 +9626,6 @@ mod tests {
             reviewers: Vec::new(),
             labels: Vec::new(),
             assignees: Vec::new(),
-            push_if_missing: false,
         };
         assert_eq!(
             pr_action_argv(&acme(), &create, Some("feat/search")).unwrap(),
@@ -9701,19 +9725,19 @@ mod tests {
 
     #[test]
     fn pr_action_argv_uses_explicit_head_on_create_and_renders_edit_base_and_body() {
-        let create_explicit = PrAction::Create {
+        let create_on = |head: &str| PrAction::Create {
             title: "Stack part 2".into(),
             body: "<!-- waylode:stack -->\n<!-- /waylode:stack -->".into(),
             base: "feat/b1".into(),
-            head: Some("feat/b2".into()),
+            head: Some(head.into()),
             draft: false,
             override_preflight: false,
             override_reason: None,
             reviewers: Vec::new(),
             labels: Vec::new(),
             assignees: Vec::new(),
-            push_if_missing: false,
         };
+        let create_explicit = create_on("feat/b2");
         assert_eq!(
             pr_action_argv(&acme(), &create_explicit, Some("main")).unwrap(),
             [
@@ -9738,16 +9762,8 @@ mod tests {
             pr_action_argv(&acme(), &create_explicit, Some("main")).unwrap()
         );
         // Explicit head is validated against ref rules and base equality.
-        let bad_head = PrAction::Create {
-            head: Some("-evil".into()),
-            ..create_explicit.clone()
-        };
-        assert!(pr_action_argv(&acme(), &bad_head, None).is_err());
-        let same_as_base = PrAction::Create {
-            head: Some("feat/b1".into()),
-            ..create_explicit
-        };
-        assert!(pr_action_argv(&acme(), &same_as_base, None).is_err());
+        assert!(pr_action_argv(&acme(), &create_on("-evil"), None).is_err());
+        assert!(pr_action_argv(&acme(), &create_on("feat/b1"), None).is_err());
 
         let edit_base = PrAction::Edit {
             number: 42,
@@ -9935,7 +9951,6 @@ mod tests {
             reviewers: Vec::new(),
             labels: Vec::new(),
             assignees: Vec::new(),
-            push_if_missing: false,
         };
         assert!(pr_action_argv(&acme(), &create("t", "main"), None)
             .unwrap_err()
@@ -12829,14 +12844,15 @@ mod tests {
             let listed = summarize_checks(&Some(Value::Array(checks.clone())));
             let paged = rollup(serde_json::json!({
                 "state": "SUCCESS",
-                "contexts": { "pageInfo": { "hasNextPage": false }, "nodes": checks }
+                "contexts": { "pageInfo": { "hasNextPage": false }, "nodes": checks.clone() }
             }));
-            assert_eq!(paged, listed);
+            let counts = summarize_check_counts(&Some(Value::Array(checks)));
+            assert_eq!(paged, (listed, counts));
         }
 
         // No checks at all, and no head commit to ask about.
-        assert_eq!(rollup(Value::Null), "none");
-        assert_eq!(summarize_graphql_rollup(&None), summarize_checks(&None));
+        assert_eq!(rollup(Value::Null).0, "none");
+        assert_eq!(summarize_graphql_rollup(&None).0, summarize_checks(&None));
 
         // A failure past the first hundred checks is still a failure.
         assert_eq!(
@@ -12846,7 +12862,8 @@ mod tests {
                     "pageInfo": { "hasNextPage": true },
                     "nodes": [run("SUCCESS".into(), "COMPLETED")]
                 }
-            })),
+            }))
+            .0,
             "failure"
         );
     }
@@ -13383,6 +13400,7 @@ esac
 
 #[cfg(test)]
 mod non_ascii_tail_tests {
+    use super::tests::acme;
     use super::*;
     use proptest::prelude::*;
 
@@ -14690,19 +14708,23 @@ mod non_ascii_tail_tests {
 
     #[test]
     fn pr_action_argv_emits_custom_head_reviewers_labels_and_assignees() {
-        let create = PrAction::Create {
-            title: "Upgrade PR composer".into(),
-            body: "Detailed body".into(),
-            base: "main".into(),
-            draft: false,
-            override_preflight: false,
-            override_reason: None,
-            head: Some("feat/composer".into()),
-            reviewers: vec!["octocat".into(), "acme/platform".into()],
-            labels: vec!["enhancement".into(), "good first issue".into()],
-            assignees: vec!["hubot".into()],
-            push_if_missing: true,
-        };
+        let words = |list: &[&str]| list.iter().map(|word| word.to_string()).collect();
+        let create_with =
+            |reviewers: &[&str], labels: &[&str], assignees: &[&str]| PrAction::Create {
+                title: "Upgrade PR composer".into(),
+                body: "Detailed body".into(),
+                base: "main".into(),
+                draft: false,
+                override_preflight: false,
+                override_reason: None,
+                head: Some("feat/composer".into()),
+                reviewers: words(reviewers),
+                labels: words(labels),
+                assignees: words(assignees),
+            };
+        let reviewers = ["octocat", "acme/platform"];
+        let labels = ["enhancement", "good first issue"];
+        let create = create_with(&reviewers, &labels, &["hubot"]);
         let argv = pr_action_argv(&acme(), &create, Some("other-branch")).unwrap();
         assert_eq!(
             argv,
@@ -14734,23 +14756,13 @@ mod non_ascii_tail_tests {
         );
 
         // Reject flag-injection attempts in reviewers, labels, assignees, and head.
-        let bad_reviewer = PrAction::Create {
-            reviewers: vec!["--admin".into()],
-            ..create.clone()
-        };
-        assert!(pr_action_argv(&acme(), &bad_reviewer, None).is_err());
-
-        let bad_label = PrAction::Create {
-            labels: vec!["-flag".into()],
-            ..create.clone()
-        };
-        assert!(pr_action_argv(&acme(), &bad_label, None).is_err());
-
-        let bad_assignee = PrAction::Create {
-            assignees: vec!["--evil".into()],
-            ..create
-        };
-        assert!(pr_action_argv(&acme(), &bad_assignee, None).is_err());
+        for bad in [
+            create_with(&["--admin"], &labels, &["hubot"]),
+            create_with(&reviewers, &["-flag"], &["hubot"]),
+            create_with(&reviewers, &labels, &["--evil"]),
+        ] {
+            assert!(pr_action_argv(&acme(), &bad, None).is_err());
+        }
     }
 
     #[test]
@@ -14830,5 +14842,101 @@ mod non_ascii_tail_tests {
             br#"[{"number":0,"title":"x","url":"https://x","repository":{"nameWithOwner":"a/b"}}]"#
         )
         .is_err());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn pr_templates_are_never_read_through_a_symlink() {
+        use std::os::unix::fs::symlink;
+        let outside = tempfile::tempdir().unwrap();
+        std::fs::write(outside.path().join("private.md"), "outside secret").unwrap();
+        let repo = crate::test_support::git_repo();
+        let root = repo.path();
+        std::fs::write(root.join(".env"), "TOKEN=inside secret").unwrap();
+        std::fs::create_dir_all(root.join(".github/PULL_REQUEST_TEMPLATE")).unwrap();
+        std::fs::create_dir(root.join("docs")).unwrap();
+        // A file outside the checkout, an untracked file inside it, and a list.
+        symlink(
+            outside.path().join("private.md"),
+            root.join(".github/pull_request_template.md"),
+        )
+        .unwrap();
+        symlink(
+            root.join(".env"),
+            root.join("docs/pull_request_template.md"),
+        )
+        .unwrap();
+        let folder = root.join(".github/PULL_REQUEST_TEMPLATE");
+        symlink(outside.path().join("private.md"), folder.join("linked.md")).unwrap();
+        std::fs::write(folder.join("bug_fix.md"), "## Bug").unwrap();
+        std::fs::write(folder.join("notes.txt"), "not a template").unwrap();
+
+        let found = list_pr_templates(&root.to_string_lossy()).unwrap();
+        assert_eq!(
+            found,
+            [PrTemplateInfo {
+                name: "bug fix".into(),
+                path: ".github/PULL_REQUEST_TEMPLATE/bug_fix.md".into(),
+                content: "## Bug".into(),
+            }]
+        );
+
+        // The folder itself a link out of the checkout.
+        std::fs::remove_dir_all(root.join(".github")).unwrap();
+        std::fs::create_dir(outside.path().join("PULL_REQUEST_TEMPLATE")).unwrap();
+        std::fs::write(
+            outside.path().join("PULL_REQUEST_TEMPLATE/a.md"),
+            "outside secret",
+        )
+        .unwrap();
+        symlink(outside.path(), root.join(".github")).unwrap();
+        assert_eq!(list_pr_templates(&root.to_string_lossy()).unwrap(), []);
+    }
+
+    #[test]
+    fn a_large_pr_template_is_read_up_to_the_cap() {
+        let repo = crate::test_support::git_repo();
+        std::fs::create_dir(repo.path().join(".github")).unwrap();
+        std::fs::write(
+            repo.path().join(".github/pull_request_template.md"),
+            "x".repeat(MAX_PR_TEMPLATE_BYTES + 10),
+        )
+        .unwrap();
+        let found = list_pr_templates(&repo.path().to_string_lossy()).unwrap();
+        assert_eq!(found.len(), 1);
+        assert_eq!(found[0].content.len(), MAX_PR_TEMPLATE_BYTES);
+    }
+
+    #[test]
+    fn a_chosen_head_is_named_as_github_finds_it() {
+        let repo = crate::test_support::git_repo();
+        let root = repo.path().to_string_lossy().to_string();
+        for (name, url) in [
+            ("origin", "https://github.com/me/app.git"),
+            ("upstream", "https://github.com/acme/app.git"),
+        ] {
+            crate::test_support::git_in(repo.path(), &["remote", "add", name, url]);
+        }
+        let parent = parse_github_remote_url("https://github.com/acme/app.git").unwrap();
+        let create = |head: Option<&str>| PrAction::Create {
+            title: "t".into(),
+            body: String::new(),
+            base: "main".into(),
+            draft: false,
+            override_preflight: false,
+            override_reason: None,
+            head: head.map(String::from),
+            reviewers: Vec::new(),
+            labels: Vec::new(),
+            assignees: Vec::new(),
+        };
+        let (named, branch) = resolve_create_head(&root, &parent, &create(Some("feat/b"))).unwrap();
+        assert_eq!(branch, "feat/b");
+        let argv = pr_action_argv(&parent, &named, None).unwrap();
+        let at = argv.iter().position(|word| word == "--head").unwrap();
+        assert_eq!(argv[at + 1], "me:feat/b", "the fork's owner is part of it");
+        // Only a branch of this checkout can be checked before it is sent.
+        assert!(resolve_create_head(&root, &parent, &create(Some("me:feat/b"))).is_err());
+        assert!(resolve_create_head(&root, &parent, &PrAction::Close { number: 1 }).is_err());
     }
 }

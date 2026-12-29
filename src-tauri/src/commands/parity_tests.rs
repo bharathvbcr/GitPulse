@@ -1025,6 +1025,96 @@ fn a_pull_request_action_goes_only_to_the_repository_shown() {
     );
 }
 
+/// A pull request opens from the branch it names, not the one checked out, and
+/// it can be refused before that branch is pushed.
+#[cfg(unix)]
+#[test]
+fn a_new_pull_request_is_judged_by_its_own_branch_before_any_push() {
+    for reply in [ALLOW, DENY] {
+        let fx = Fixture::new(reply);
+        let bin = tempfile::TempDir::new().unwrap();
+        let log = bin.path().join("gh.log");
+        crate::test_support::write_path_stub(
+            bin.path(),
+            "gh",
+            &format!(
+                "#!/bin/sh\n\
+                 case \"$1\" in --version) echo 'gh version 2.102.0'; exit 0;; esac\n\
+                 echo \"$*\" >> {}\n",
+                crate::test_support::sh_quote(&log)
+            ),
+            "",
+        );
+        let _env = crate::test_support::env::bind_env(&fx._serial)
+            .set("PATH", crate::test_support::prepend_path_dir(bin.path()));
+        let github = "https://github.com/acme/app.git";
+        git(fx.path(), &["remote", "set-url", "origin", github]);
+        for (branch, name) in [("feat/clean", "new.txt"), ("feat/conflict", "app.txt")] {
+            git(fx.path(), &["checkout", "-b", branch, "main"]);
+            std::fs::write(fx.path().join(name), branch).unwrap();
+            git(fx.path(), &["add", name]);
+            git(fx.path(), &["commit", "-m", branch]);
+        }
+        git(fx.path(), &["checkout", "main"]);
+        std::fs::write(fx.path().join("app.txt"), "two\n").unwrap();
+        git(fx.path(), &["commit", "-am", "main moves"]);
+        git(
+            fx.path(),
+            &["update-ref", "refs/remotes/origin/main", "main"],
+        );
+
+        let create = |head: &str| crate::github::PrAction::Create {
+            title: "t".into(),
+            body: String::new(),
+            base: "main".into(),
+            draft: false,
+            override_preflight: false,
+            override_reason: None,
+            head: Some(head.into()),
+            reviewers: Vec::new(),
+            labels: Vec::new(),
+            assignees: Vec::new(),
+        };
+        let check = |head: &str| {
+            fx.observe(cmd_github_pr_create_check(
+                fx.repo.clone(),
+                create(head),
+                "acme/app".into(),
+                false,
+            ))
+        };
+
+        // `main` is checked out, which is the base of all of them.
+        let (refused, seen) = check("feat/conflict");
+        let refused = refused.unwrap_err().message;
+        assert!(refused.contains("app.txt"), "{refused}");
+        assert!(seen.judged.is_empty(), "{:?}", seen.judged);
+        seen.assert_nothing_mutated("a conflicting head");
+
+        let (checked, seen) = check("feat/clean");
+        assert_eq!(checked.is_ok(), reply == ALLOW);
+        assert_eq!(seen.judged.len(), 1, "{:?}", seen.judged);
+        let at = seen.judged[0].iter().position(|w| w == "--head").unwrap();
+        assert_eq!(seen.judged[0][at + 1], "feat/clean");
+        seen.assert_nothing_mutated("a check");
+        assert!(!log.exists(), "gh ran for a check");
+
+        let (sent, seen) = fx.observe(cmd_github_pr_action(
+            fx.repo.clone(),
+            create("feat/clean"),
+            "acme/app".into(),
+        ));
+        assert_eq!(sent.is_ok(), reply == ALLOW);
+        seen.assert_nothing_mutated("a create");
+        let calls = std::fs::read_to_string(&log).unwrap_or_default();
+        assert_eq!(
+            calls.contains("--head feat/clean"),
+            reply == ALLOW,
+            "{calls}"
+        );
+    }
+}
+
 /// A rule about approving reads an approval, although it is sent through the
 /// API with its verdict on stdin.
 #[cfg(unix)]

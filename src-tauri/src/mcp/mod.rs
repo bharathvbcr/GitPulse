@@ -9476,7 +9476,6 @@ pub(crate) fn handle_tool_call(requested: &str, arguments: &Value) -> Result<Val
                 reviewers: Vec::new(),
                 labels: Vec::new(),
                 assignees: Vec::new(),
-                push_if_missing: false,
             };
             let argv = crate::github::pr_action_argv(&remote, &action, head.as_deref())
                 .map_err(CommandError::into_message)?;
@@ -9484,11 +9483,17 @@ pub(crate) fn handle_tool_call(requested: &str, arguments: &Value) -> Result<Val
             let (_preflight, gate) = coordinator
                 .enforce_create_gate(
                     &a.repo_path,
-                    &a.base,
-                    base_remote,
-                    draft,
-                    override_preflight,
-                    override_reason.as_deref(),
+                    &crate::github::PrCreateGate {
+                        head_ref: None,
+                        base_ref: &a.base,
+                        base_source: base_remote.map_or(
+                            crate::github::pr_preflight::BaseSource::Read,
+                            crate::github::pr_preflight::BaseSource::Remote,
+                        ),
+                        is_draft: draft,
+                        override_preflight,
+                        override_reason: override_reason.as_deref(),
+                    },
                 )
                 .map_err(CommandError::into_message)?;
             let refs: Vec<&str> = argv.iter().map(String::as_str).collect();

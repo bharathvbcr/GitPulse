@@ -125,7 +125,7 @@ describe("describePrAction", () => {
     expect(review.destructive).toBe(false);
   });
 
-  it("discloses origin, head branch, reviewers, labels, and assignees when push_if_missing is enabled", () => {
+  it("discloses the head branch, the push, reviewers, labels, and assignees", () => {
     const confirmation = describePrAction(
       {
         kind: "create",
@@ -136,14 +136,15 @@ describe("describePrAction", () => {
         reviewers: ["alice"],
         labels: ["enhancement"],
         assignees: ["bharath"],
-        push_if_missing: true,
         draft: false,
       },
       "acme/gitpulse",
-      { headBranch: "feat/pr-composer" },
+      { headBranch: "feat/pr-composer", publish: async () => true },
     );
     expect(confirmation.message).toContain("Open a pull request from feat/pr-composer into main?");
-    expect(confirmation.message).toContain("Push target: origin (feat/pr-composer).");
+    expect(confirmation.message).toContain("so Waylode pushes it first.");
+    // The push goes where the branch is configured to, which need not be origin.
+    expect(confirmation.message).not.toContain("origin");
     expect(confirmation.message).toContain("Reviewers: alice");
     expect(confirmation.message).toContain("Labels: enhancement");
     expect(confirmation.message).toContain("Assignees: bharath");

@@ -283,6 +283,7 @@
     "allow-cmd-github-pr-view",
     "allow-cmd-github-rerun-run",
     "allow-cmd-github-review-requests",
+    "allow-cmd-github-pr-create-check",
     "allow-cmd-github-pr-templates",
     "allow-cmd-github-pr-fill-from-commits",
     "allow-cmd-github-generate-pr-draft",

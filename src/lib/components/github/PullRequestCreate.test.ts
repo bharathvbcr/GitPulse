@@ -52,6 +52,12 @@ describe("PullRequestCreate from a branch that is not on a remote", () => {
     expect(submit).toMatch(/\},\s*shownRepository,\s*\{ headBranch: branch/);
   });
 
+  it("reads the preflight of the chosen branch, and pushes that one", () => {
+    expect(source).toContain("headRef: effectiveHead,");
+    const publish = source.slice(source.indexOf("async function publish("), source.indexOf("async function submit()"));
+    expect(publish).toContain("repoStore.push(undefined, branch, false, target)");
+  });
+
   it("is told by the panel when the checked-out branch tracks nothing or lost its remote branch", () => {
     expect(panel).toContain("(!currentBranchInfo.upstream || currentBranchInfo.is_gone)");
     expect(panel).toContain("unpublished={currentUnpublished}");

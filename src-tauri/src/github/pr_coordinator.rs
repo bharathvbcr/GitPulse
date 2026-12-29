@@ -22,7 +22,9 @@ use super::pr_order::{
     order_snapshot_entries_with_coordinator, ListedPrs, PrConflictPair, PrOrderReport,
     PrSnapshotEntry, PrSnapshotOptions,
 };
-use super::pr_preflight::{preflight_against, preflight_pull_request, PrPreflightReport};
+use super::pr_preflight::{
+    preflight_against, preflight_pull_request, BaseSource, PrPreflightReport,
+};
 use super::{
     bounded_error, capture_gh_api, discover_github_remote, gh_api_error_message,
     gh_unavailable_reason, probe_gh_cli, sanitize_gh_body,
@@ -123,6 +125,18 @@ pub enum PrGateAction {
         number: u64,
         expected_head_oid: String,
     },
+}
+
+/// The pull request [`PrCoordinator::enforce_create_gate`] is asked about.
+#[derive(Debug, Clone, Copy)]
+pub struct PrCreateGate<'a> {
+    /// The local branch it opens from; `None` is the checked-out branch.
+    pub head_ref: Option<&'a str>,
+    pub base_ref: &'a str,
+    pub base_source: BaseSource<'a>,
+    pub is_draft: bool,
+    pub override_preflight: bool,
+    pub override_reason: Option<&'a str>,
 }
 
 /// Result of evaluating a preflight report against [`PrGatePolicy`].
@@ -730,33 +744,47 @@ impl PrCoordinator {
         load_repo_gate_policy(&self.repo_root)
     }
 
-    /// Runs fresh local preflight and enforces [`PrGatePolicy`] before `gh pr create`.
-    pub fn enforce_create_gate(
+    /// Runs fresh local preflight of the branch `create` opens from against
+    /// [`PrGatePolicy`], and records nothing: what is asked before a push.
+    pub fn check_create_gate(
         &self,
         repo_path: &str,
-        base_ref: &str,
-        base_remote: Option<&str>,
-        is_draft: bool,
-        override_preflight: bool,
-        override_reason: Option<&str>,
+        create: &PrCreateGate<'_>,
     ) -> Result<(PrPreflightReport, PrGateEvaluation), CommandError> {
-        let report = preflight_against(repo_path, None, Some(base_ref), base_remote)?;
+        let report = preflight_against(
+            repo_path,
+            None,
+            Some(create.base_ref),
+            create.base_source,
+            create.head_ref,
+        )?;
         let policy = self.gate_policy();
         let action = PrGateAction::Create {
-            base_ref: base_ref.to_string(),
-            is_draft,
+            base_ref: create.base_ref.to_string(),
+            is_draft: create.is_draft,
         };
         let eval = evaluate_preflight_gate(
             &report,
             &policy,
             &action,
-            override_preflight,
-            override_reason,
+            create.override_preflight,
+            create.override_reason,
         )?;
+        Ok((report, eval))
+    }
+
+    /// [`Self::check_create_gate`] just before `gh pr create`, with an override
+    /// written to the audit record.
+    pub fn enforce_create_gate(
+        &self,
+        repo_path: &str,
+        create: &PrCreateGate<'_>,
+    ) -> Result<(PrPreflightReport, PrGateEvaluation), CommandError> {
+        let (report, eval) = self.check_create_gate(repo_path, create)?;
         if eval.overridden {
             self.record_override(
                 "create",
-                base_ref,
+                create.base_ref,
                 &report.head_oid,
                 &eval.blockers,
                 eval.override_reason.as_deref(),

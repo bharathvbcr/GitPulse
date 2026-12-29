@@ -5,6 +5,7 @@
 
 use super::policy::guard_naming_rule as guard;
 use super::*;
+use crate::github::pr_preflight::BaseSource;
 use crate::harness::GateArgv;
 use crate::ipc_error::CommandError;
 
@@ -444,9 +445,16 @@ pub async fn cmd_github_pr_preflight(
     repo_path: String,
     number: Option<u64>,
     base_ref: Option<String>,
+    head_ref: Option<String>,
 ) -> Result<crate::github::pr_preflight::PrPreflightReport, IpcError> {
     off_thread(move || {
-        crate::github::pr_preflight::preflight_pull_request(&repo_path, number, base_ref.as_deref())
+        crate::github::pr_preflight::preflight_against(
+            &repo_path,
+            number,
+            base_ref.as_deref(),
+            BaseSource::Read,
+            head_ref.as_deref(),
+        )
     })
     .await
 }
@@ -671,6 +679,7 @@ pub async fn cmd_github_pr_action(
 ) -> Result<Guarded<String>, IpcError> {
     off_thread(move || {
         let remote = crate::github::shown_github_remote(&repo_path, &repository)?;
+        let mut created_from = None;
         let argv = match &action {
             crate::github::PrAction::ToggleChecklistItem {
                 number,
@@ -706,17 +715,11 @@ pub async fn cmd_github_pr_action(
                 };
                 crate::github::pr_action_argv(&remote, &edit, None)?
             }
-            crate::github::PrAction::Create { ref head, .. } => {
-                let selected_branch = head
-                    .as_deref()
-                    .map(str::trim)
-                    .filter(|h| !h.is_empty())
-                    .map(String::from)
-                    .or(GitReader::current_branch(&repo_path)?);
-                let resolved_head = selected_branch
-                    .map(|branch| crate::github::pull_request_head(&repo_path, &remote, &branch))
-                    .transpose()?;
-                crate::github::pr_action_argv(&remote, &action, resolved_head.as_deref())?
+            crate::github::PrAction::Create { .. } => {
+                let (named, branch) =
+                    crate::github::resolve_create_head(&repo_path, &remote, &action)?;
+                created_from = Some(branch);
+                crate::github::pr_action_argv(&remote, &named, None)?
             }
             _ => crate::github::pr_action_argv(&remote, &action, None)?,
         };
@@ -732,11 +735,14 @@ pub async fn cmd_github_pr_action(
             } => {
                 coordinator.enforce_create_gate(
                     &repo_path,
-                    base,
-                    None,
-                    draft,
-                    override_preflight,
-                    override_reason.as_deref(),
+                    &crate::github::PrCreateGate {
+                        head_ref: created_from.as_deref(),
+                        base_ref: base,
+                        base_source: BaseSource::Read,
+                        is_draft: draft,
+                        override_preflight,
+                        override_reason: override_reason.as_deref(),
+                    },
                 )?;
             }
             crate::github::PrAction::Merge {
@@ -766,36 +772,6 @@ pub async fn cmd_github_pr_action(
             | crate::github::PrAction::UpdateBranch { .. }
             | crate::github::PrAction::SetFileViewed { .. } => {}
         }
-        // When `push_if_missing` is explicitly confirmed and the selected head
-        // branch has no remote-tracking ref on `origin`, push it through the
-        // command guard before invoking `gh pr create`.
-        if let crate::github::PrAction::Create {
-            ref head,
-            push_if_missing: true,
-            ..
-        } = action
-        {
-            let branch = head
-                .as_deref()
-                .map(str::trim)
-                .filter(|h| !h.is_empty())
-                .map(String::from)
-                .or(GitReader::current_branch(&repo_path)?);
-            if let Some(branch) = branch {
-                let plain_branch = branch.split_once(':').map(|(_, b)| b).unwrap_or(&branch);
-                crate::engine::git_writer::validate_ref_name(plain_branch)
-                    .map_err(|e| e.wrap(|e| format!("Head branch: {e}")))?;
-                if !crate::github::has_remote_branch(&repo_path, "origin", plain_branch)? {
-                    let push_words = ["git", "push", "-u", "origin", plain_branch];
-                    let _ = guard(&repo_path, &push_words)?;
-                    let repo = crate::engine::git_cli::validate_repo(&repo_path)?;
-                    crate::engine::git_cli::git_text(
-                        &repo,
-                        &["push", "-u", "origin", plain_branch],
-                    )?;
-                }
-            }
-        }
         // Read before the gate is asked, so a head that moved leaves no record
         // of an approval.
         crate::github::ensure_approval_head(&repo_path, &remote, &action)?;
@@ -804,6 +780,55 @@ pub async fn cmd_github_pr_action(
         let output = crate::github::run_pr_action(&repo_path, &argv, stdin.as_deref())?;
         crate::lappi::pr_triage::record_pr_triage_outcome(&repo_path, &action);
         Ok(Guarded { policy, output })
+    })
+    .await
+}
+
+/// Asks whether `action` could open its pull request, and sends nothing: the
+/// create gate reads the branch it opens from, and policy judges the
+/// `gh pr create` line. Asked before that branch is pushed, so a refusal leaves
+/// nothing published. [`cmd_github_pr_action`] asks both again when it sends.
+/// `base_is_pushed` says the base branch is pushed in the same go, as in a
+/// stack, so the local one is what the merge is checked against.
+#[tauri::command(async)]
+pub async fn cmd_github_pr_create_check(
+    repo_path: String,
+    action: crate::github::PrAction,
+    repository: String,
+    base_is_pushed: bool,
+) -> Result<(), IpcError> {
+    off_thread(move || {
+        let remote = crate::github::shown_github_remote(&repo_path, &repository)?;
+        let (named, branch) = crate::github::resolve_create_head(&repo_path, &remote, &action)?;
+        let argv = crate::github::pr_action_argv(&remote, &named, None)?;
+        let crate::github::PrAction::Create {
+            base,
+            draft,
+            override_preflight,
+            override_reason,
+            ..
+        } = &action
+        else {
+            return Err("Only a new pull request is checked before it is sent".into());
+        };
+        crate::github::PrCoordinator::for_repo(&repo_path).check_create_gate(
+            &repo_path,
+            &crate::github::PrCreateGate {
+                head_ref: Some(&branch),
+                base_ref: base,
+                base_source: if base_is_pushed {
+                    BaseSource::Local
+                } else {
+                    BaseSource::Read
+                },
+                is_draft: *draft,
+                override_preflight: *override_preflight,
+                override_reason: override_reason.as_deref(),
+            },
+        )?;
+        let words: Vec<&str> = argv.iter().map(String::as_str).collect();
+        guard(&repo_path, &words)?;
+        Ok(())
     })
     .await
 }

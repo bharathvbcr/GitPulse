@@ -289,6 +289,7 @@
         repoPath,
         number: null,
         baseRef: base.trim(),
+        headRef: effectiveHead,
       });
       if (guard.isLive()) {
         preflight = next;
@@ -312,12 +313,14 @@
     const targetBase = base.trim();
     overridePreflight = false;
     overrideReason = "";
-    if (!effectiveHead || !targetBase) {
-      preflight = null;
-      return;
-    }
-    void loadPreflight();
+    // What was read is about the branches named before.
+    preflight = null;
+    preflightError = null;
+    if (!effectiveHead || !targetBase) return;
+    // Both names can be typed, so wait for the end of one.
+    const timer = setTimeout(() => void loadPreflight(), 200);
     return () => {
+      clearTimeout(timer);
       preflightGuard?.cancel();
     };
   });
@@ -470,13 +473,12 @@
     onCancel();
   }
 
-  /** Pushes the checked-out branch and sets its upstream. False says why in `error`. */
+  /** Pushes the head branch; the checked-out one also gets its upstream. False says why in `error`. */
   async function publish(branch: string, target: ReturnType<typeof repoStore.captureTarget>): Promise<boolean> {
-    // Non-checked-out branches are pushed by the backend through the command guard via `push_if_missing`.
-    if (headBranch !== branch) {
-      return true;
-    }
-    const pushed = await repoStore.push(undefined, undefined, false, target);
+    const pushed =
+      headBranch === branch
+        ? await repoStore.push(undefined, undefined, false, target)
+        : await repoStore.push(undefined, branch, false, target);
     if (pushed.ok) return true;
     const copy = describeFailure({ verb: "push", object: branch }, pushed.error ?? pushed.cause);
     error = `${copy.headline} No pull request was opened.${copy.detail ? ` ${copy.detail}` : ""}`;
@@ -527,7 +529,6 @@
           ...(reviewers.length > 0 ? { reviewers } : {}),
           ...(labels.length > 0 ? { labels } : {}),
           ...(assignees.length > 0 ? { assignees } : {}),
-          push_if_missing: publishing,
         },
         shownRepository,
         { headBranch: branch, compareHead: compareRef(branch, remotes), ...(publishing ? { publish: () => publish(branch, target) } : {}) },
