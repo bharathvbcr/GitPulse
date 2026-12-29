@@ -1,0 +1,105 @@
+{
+  "platform": "macos",
+  "wheelHz": 120,
+  "notes": "GPU-backed macOS head-to-head benchmark configuration. Replace {reposRoot} or repo paths with local clones pinned to the exact commits below. Verify each installed application's licence terms before publishing benchmark numbers.",
+  "apps": [
+    {
+      "id": "waylode",
+      "name": "Waylode",
+      "version": "main (post-PR #2422)",
+      "licence": "MIT OR Apache-2.0",
+      "licenceChecked": "2026-12-29",
+      "argv": ["/Applications/Waylode.app/Contents/MacOS/waylode", "{repo}"],
+      "env": {},
+      "scrollAt": [720, 450],
+      "graphRect": [260, 80, 700, 740],
+      "statusRect": [20, 80, 230, 740]
+    },
+    {
+      "id": "tower",
+      "name": "Tower",
+      "version": "18.6 for Mac",
+      "licence": "Commercial (verify current EULA permits benchmarking before publishing)",
+      "licenceChecked": "2026-12-29",
+      "argv": ["/Applications/Tower.app/Contents/MacOS/Tower", "{repo}"],
+      "env": {},
+      "scrollAt": [720, 450],
+      "graphRect": [260, 80, 760, 740],
+      "statusRect": [20, 80, 230, 740]
+    },
+    {
+      "id": "fork",
+      "name": "Fork",
+      "version": "2.73 for Mac",
+      "licence": "Commercial (verify current EULA permits benchmarking before publishing)",
+      "licenceChecked": "2026-12-29",
+      "argv": ["/Applications/Fork.app/Contents/MacOS/Fork", "{repo}"],
+      "env": {},
+      "scrollAt": [720, 450],
+      "graphRect": [260, 80, 760, 740],
+      "statusRect": [20, 80, 230, 740]
+    },
+    {
+      "id": "github-desktop",
+      "name": "GitHub Desktop",
+      "version": "4.0.1",
+      "licence": "MIT",
+      "licenceChecked": "2026-12-29",
+      "argv": ["/Applications/GitHub Desktop.app/Contents/MacOS/GitHub Desktop", "{repo}"],
+      "env": {},
+      "scrollAt": [400, 450],
+      "graphRect": [20, 100, 320, 720],
+      "statusRect": [20, 100, 320, 720]
+    },
+    {
+      "id": "sublime-merge",
+      "name": "Sublime Merge",
+      "version": "Build 2136",
+      "licence": "Commercial (benchmarking permitted; measured in 2026-12-25 Linux run)",
+      "licenceChecked": "2026-12-29",
+      "argv": ["/Applications/Sublime Merge.app/Contents/SharedSupport/bin/smerge", "-n", "{repo}"],
+      "env": {},
+      "scrollAt": [720, 450],
+      "graphRect": [220, 80, 760, 740],
+      "statusRect": [20, 80, 190, 740]
+    },
+    {
+      "id": "lazygit",
+      "name": "lazygit (in Alacritty)",
+      "version": "0.68.0",
+      "licence": "MIT",
+      "licenceChecked": "2026-12-29",
+      "argv": ["/Applications/Alacritty.app/Contents/MacOS/alacritty", "-e", "lazygit", "-p", "{repo}"],
+      "env": {},
+      "scrollAt": [260, 620],
+      "graphRect": [20, 440, 460, 400],
+      "statusRect": [20, 120, 460, 300]
+    }
+  ],
+  "repos": [
+    {
+      "id": "small",
+      "url": "https://github.com/BurntSushi/ripgrep",
+      "head": "496a9db8afade4e21334133af92fabff15f7cf4e",
+      "path": "./bench-repos/ripgrep",
+      "touch": "README.md",
+      "watchMs": 15000
+    },
+    {
+      "id": "mono",
+      "url": "https://github.com/babel/babel",
+      "head": "f4fdeb394192d487b1485ff0f06f075b46390f5f",
+      "path": "./bench-repos/babel",
+      "touch": "README.md",
+      "watchMs": 15000
+    },
+    {
+      "id": "linux",
+      "url": "https://git.kernel.org/pub/scm/linux/kernel/git/torvalds/linux.git",
+      "head": "a79543c10b2022bbe6bc557a4c2f945f3b959e9e",
+      "path": "./bench-repos/linux",
+      "touch": "README",
+      "watchMs": 45000
+    }
+  ]
+}
