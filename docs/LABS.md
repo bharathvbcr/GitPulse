@@ -42,6 +42,6 @@ See [Edition boundary spec](../specs/003-primary-and-labs-editions/spec.md) for 
 
 ## Edition & Safety Boundaries
 
-- **Primary Offline Guarantee**: Waylode Primary never opens a relay socket or touches the Keychain unless you explicitly sign in and opt in.
+- **Primary Offline Guarantee**: Waylode Primary never opens a relay socket, or uses the Keychain for a cloud account, unless you explicitly sign in and opt in. It does use the macOS Keychain for secrets that stay on your Mac, and can do so at launch: signed builds keep the key that encrypts [saved terminal output](TERMINAL_HOST.md#saved-transcripts) there, and Waylode may check there for a [Claude API key](SECURITY.md#stored-keys-archives-opened-files-and-temporary-directories) you saved.
 - **Crypto-Audit Gate**: end-to-end encrypted capabilities (device sync, Space Radar, live team presence, Team Blast, Cloud A2A, and the team kill switch) fail closed in the host until an external cryptographic review is recorded.
 - **Zero Local Paywalls**: local Waylode, DevCouncil, Manvi, MarkDev, and BYOK workflows never require a Labs account.

@@ -7,10 +7,11 @@
 //! (refusing symlinks via `O_NOFOLLOW`) recording:
 //! - read-only SHA-256 checksums of existing `~/.config/waylode` config files
 //!   (never deleting or overwriting user data);
-//! - non-interactive inventory of OS keychain services (`dev.vbcr.waylode.*`
-//!   and `com.gitpulse.remote.signing`);
 //! - source signing mode (`ad-hoc` vs `developer-id`) and a handoff notice
 //!   directing users to the Developer ID signed unified `Waylode` release.
+//!
+//! The handoff never looks in the OS keychain: it runs on first launch, before
+//! the person has signed in to anything.
 
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -28,45 +29,8 @@ pub const MIGRATION_RECEIPT_SCHEMA_VERSION: u32 = 1;
 /// Canonical download URL for the Developer ID signed unified Waylode release.
 pub const UNIFIED_WAYLODE_DOWNLOAD_URL: &str = "https://github.com/bharathvbcr/GitPulse/releases";
 
-/// Keychain services inventoried by the bridge release for first-launch health
-/// verification in the unified signed build.
-pub const KNOWN_KEYCHAIN_SERVICES: &[&str] = &[
-    "dev.vbcr.waylode.account-session",
-    "dev.vbcr.waylode.device-keys",
-    "dev.vbcr.waylode.team-secrets",
-    "dev.vbcr.waylode.connectors",
-    "dev.vbcr.waylode.email-sync",
-    "com.gitpulse.remote.signing",
-];
-
-/// Non-interactive probe result for a single OS keychain service.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum KeychainProbeOutcome {
-    Readable,
-    NotFound,
-    AclMismatch { detail: String },
-    Unavailable { detail: String },
-}
-
-impl KeychainProbeOutcome {
-    fn status_label(&self) -> &'static str {
-        match self {
-            Self::Readable => "readable",
-            Self::NotFound => "not_found",
-            Self::AclMismatch { .. } => "acl_mismatch",
-            Self::Unavailable { .. } => "unavailable",
-        }
-    }
-
-    fn detail(&self) -> Option<String> {
-        match self {
-            Self::Readable | Self::NotFound => None,
-            Self::AclMismatch { detail } | Self::Unavailable { detail } => Some(detail.clone()),
-        }
-    }
-}
-
-/// Recorded state of one keychain service in the migration receipt.
+/// Recorded state of one keychain service, as receipts written before the
+/// keychain inventory was removed carry it.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct KeychainServiceRecord {
     pub service: String,
@@ -86,6 +50,9 @@ pub struct MigrationReceipt {
     pub target_download_url: String,
     pub handoff_notice: String,
     pub config_checksums: BTreeMap<String, String>,
+    /// Always written empty. The field stays because the unified release reads
+    /// it as required, and because older receipts on disk hold records.
+    #[serde(default)]
     pub keychain_services: Vec<KeychainServiceRecord>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub completed_at_unix: Option<u64>,
@@ -295,22 +262,6 @@ fn snapshot_config_checksums(config_dir: &Path) -> Result<BTreeMap<String, Strin
     Ok(checksums)
 }
 
-fn inventory_keychain_services(
-    probe: &dyn Fn(&str) -> KeychainProbeOutcome,
-) -> Vec<KeychainServiceRecord> {
-    KNOWN_KEYCHAIN_SERVICES
-        .iter()
-        .map(|service| {
-            let outcome = probe(service);
-            KeychainServiceRecord {
-                service: (*service).to_string(),
-                status: outcome.status_label().to_string(),
-                detail: outcome.detail(),
-            }
-        })
-        .collect()
-}
-
 /// Reads and parses an existing `migration-state.json` under `config_dir` if
 /// present, refusing symlinks via `O_NOFOLLOW`. Returns `Ok(None)` when no
 /// receipt file exists yet.
@@ -335,23 +286,20 @@ pub fn write_bridge_receipt(
     config_dir: &Path,
     app_version: &str,
     signing_mode: &str,
-    probe: &dyn Fn(&str) -> KeychainProbeOutcome,
 ) -> Result<MigrationReceipt, String> {
     if let Some(existing) = read_existing_bridge_receipt(config_dir)? {
         return Ok(existing);
     }
-    write_new_bridge_receipt(config_dir, app_version, signing_mode, probe)
+    write_new_bridge_receipt(config_dir, app_version, signing_mode)
 }
 
 fn write_new_bridge_receipt(
     config_dir: &Path,
     app_version: &str,
     signing_mode: &str,
-    probe: &dyn Fn(&str) -> KeychainProbeOutcome,
 ) -> Result<MigrationReceipt, String> {
     let receipt_path = config_dir.join(MIGRATION_STATE_FILE);
     let config_checksums = snapshot_config_checksums(config_dir)?;
-    let keychain_services = inventory_keychain_services(probe);
 
     let receipt = MigrationReceipt {
         schema_version: MIGRATION_RECEIPT_SCHEMA_VERSION,
@@ -361,10 +309,10 @@ fn write_new_bridge_receipt(
         target_download_url: UNIFIED_WAYLODE_DOWNLOAD_URL.to_string(),
         handoff_notice: format!(
             "Install the Developer ID signed Waylode release from {UNIFIED_WAYLODE_DOWNLOAD_URL}. \
-             Your configuration under ~/.config/waylode and OS keychain items have been preserved."
+             Your configuration under ~/.config/waylode has been preserved."
         ),
         config_checksums,
-        keychain_services,
+        keychain_services: Vec::new(),
         completed_at_unix: None,
         completed_app_version: None,
     };
@@ -375,44 +323,6 @@ fn write_new_bridge_receipt(
     Ok(receipt)
 }
 
-/// Non-interactive OS keychain probe used during bridge inventory.
-fn default_keychain_probe(service: &str) -> KeychainProbeOutcome {
-    #[cfg(target_os = "macos")]
-    {
-        match system_probe(
-            "/usr/bin/security",
-            &["find-generic-password", "-s", service],
-        ) {
-            Ok(output) if output.success => KeychainProbeOutcome::Readable,
-            Ok(output) => {
-                let stderr = output.stderr_text();
-                let code = output.status_code;
-                if code == 44 || stderr.contains("could not be found") {
-                    KeychainProbeOutcome::NotFound
-                } else if stderr.contains("-25293")
-                    || stderr.contains("-25308")
-                    || stderr.to_ascii_lowercase().contains("authorization")
-                    || stderr
-                        .to_ascii_lowercase()
-                        .contains("interaction is not allowed")
-                {
-                    KeychainProbeOutcome::AclMismatch { detail: stderr }
-                } else {
-                    KeychainProbeOutcome::Unavailable { detail: stderr }
-                }
-            }
-            Err(err) => KeychainProbeOutcome::Unavailable {
-                detail: err.into_message(),
-            },
-        }
-    }
-    #[cfg(not(target_os = "macos"))]
-    {
-        let _ = service;
-        KeychainProbeOutcome::NotFound
-    }
-}
-
 /// Runs the bridge handoff in `config_dir`, short-circuiting before invoking
 /// `detect_signing` (e.g. `/usr/bin/codesign` on macOS) whenever a valid
 /// `migration-state.json` receipt already exists.
@@ -420,7 +330,6 @@ pub fn run_bridge_handoff_in<FSign>(
     config_dir: &Path,
     app_version: &str,
     detect_signing: FSign,
-    probe: &dyn Fn(&str) -> KeychainProbeOutcome,
 ) -> Result<MigrationReceipt, String>
 where
     FSign: FnOnce() -> &'static str,
@@ -429,7 +338,7 @@ where
         return Ok(existing);
     }
     let signing_mode = detect_signing();
-    write_new_bridge_receipt(config_dir, app_version, signing_mode, probe)
+    write_new_bridge_receipt(config_dir, app_version, signing_mode)
 }
 
 /// Startup entrypoint called from `startup::spawn_post_webview_tasks` in the
@@ -438,12 +347,7 @@ where
 pub fn run_bridge_handoff_default() -> Result<MigrationReceipt, String> {
     let config_dir = crate::tool_config::default_config_dir()
         .ok_or_else(|| "cannot resolve ~/.config/waylode directory".to_string())?;
-    run_bridge_handoff_in(
-        &config_dir,
-        env!("CARGO_PKG_VERSION"),
-        detect_signing_mode,
-        &default_keychain_probe,
-    )
+    run_bridge_handoff_in(&config_dir, env!("CARGO_PKG_VERSION"), detect_signing_mode)
 }
 
 #[cfg(test)]
@@ -458,54 +362,28 @@ mod tests {
         std::fs::write(config_dir.join("ui.json"), r#"{"theme":"midnight"}"#).unwrap();
 
         let signing_calls = AtomicUsize::new(0);
-        let probe_calls = AtomicUsize::new(0);
 
-        // First launch: no receipt yet -> runs detect_signing once and probes keychain.
-        let first = run_bridge_handoff_in(
-            config_dir,
-            "0.2.0-beta.2",
-            || {
-                signing_calls.fetch_add(1, Ordering::SeqCst);
-                "ad-hoc"
-            },
-            &|_| {
-                probe_calls.fetch_add(1, Ordering::SeqCst);
-                KeychainProbeOutcome::NotFound
-            },
-        )
+        // First launch: no receipt yet -> runs detect_signing once.
+        let first = run_bridge_handoff_in(config_dir, "0.2.0-beta.2", || {
+            signing_calls.fetch_add(1, Ordering::SeqCst);
+            "ad-hoc"
+        })
         .expect("first-launch handoff should succeed");
 
         assert_eq!(signing_calls.load(Ordering::SeqCst), 1);
-        assert_eq!(
-            probe_calls.load(Ordering::SeqCst),
-            KNOWN_KEYCHAIN_SERVICES.len()
-        );
         assert_eq!(first.source_signing_mode, "ad-hoc");
 
-        // Warm launch: valid receipt already exists -> zero detect_signing or keychain calls.
-        let warm = run_bridge_handoff_in(
-            config_dir,
-            "0.2.0-beta.2",
-            || {
-                signing_calls.fetch_add(1, Ordering::SeqCst);
-                "developer-id"
-            },
-            &|_| {
-                probe_calls.fetch_add(1, Ordering::SeqCst);
-                KeychainProbeOutcome::Readable
-            },
-        )
+        // Warm launch: valid receipt already exists -> zero detect_signing calls.
+        let warm = run_bridge_handoff_in(config_dir, "0.2.0-beta.2", || {
+            signing_calls.fetch_add(1, Ordering::SeqCst);
+            "developer-id"
+        })
         .expect("warm-launch handoff should reuse existing receipt");
 
         assert_eq!(
             signing_calls.load(Ordering::SeqCst),
             1,
             "detect_signing_mode must not run when a valid migration-state.json exists"
-        );
-        assert_eq!(
-            probe_calls.load(Ordering::SeqCst),
-            KNOWN_KEYCHAIN_SERVICES.len(),
-            "keychain probes must not run on warm launch"
         );
         assert_eq!(warm, first);
     }
@@ -519,15 +397,10 @@ mod tests {
         std::os::unix::fs::symlink(&target, dir.path().join(MIGRATION_STATE_FILE)).unwrap();
 
         let signing_calls = AtomicUsize::new(0);
-        let err = run_bridge_handoff_in(
-            dir.path(),
-            "0.2.0-beta.2",
-            || {
-                signing_calls.fetch_add(1, Ordering::SeqCst);
-                "ad-hoc"
-            },
-            &|_| KeychainProbeOutcome::NotFound,
-        )
+        let err = run_bridge_handoff_in(dir.path(), "0.2.0-beta.2", || {
+            signing_calls.fetch_add(1, Ordering::SeqCst);
+            "ad-hoc"
+        })
         .expect_err("symlink receipt must be refused");
 
         assert!(err.contains("O_NOFOLLOW"));

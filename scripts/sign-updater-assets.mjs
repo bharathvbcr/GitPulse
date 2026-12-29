@@ -146,7 +146,7 @@ export const UPDATE_META_SCHEMA = 1;
 
 /**
  * @typedef {{
- *   schema: 1, version: string, channels: string[], min_supported: string | null, critical: boolean,
+ *   schema: 1, version: string, edition?: unknown, channels: string[], min_supported: string | null, critical: boolean,
  *   notes_sha256: string, platforms: Record<string, { file: string, sha256: string }>,
  * }} UpdateMeta
  */
